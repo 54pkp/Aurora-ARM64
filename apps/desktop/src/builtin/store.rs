@@ -11,6 +11,7 @@ use extensions::{Ctx, Extension, Manifest, PageSpec};
 use model::AppId;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use store::browse::BrowseInfo;
 use store::{Details, Item, Section, StoreClient, html::Block};
@@ -150,6 +151,10 @@ pub struct Store {
     cart_browser: Option<Arc<()>>,
     /// Big Picture's search, kept apart from the store page's own.
     tv_search: Option<(String, Shared<Vec<Item>>)>,
+    /// Bumped on locale reset, account switch, or offline transition so stale HTTP replies drop silently.
+    fetch_epoch: Arc<AtomicU64>,
+    /// Tracks whether the Steam session is currently online (guards hover microtrailers).
+    online: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -229,14 +234,29 @@ impl Store {
             frames: 0,
             drawn_frame: 0,
             trailer_drawn: false,
+            fetch_epoch: Arc::new(AtomicU64::new(1)),
+            online: true,
         }
+    }
+
+    fn bump_fetch_epoch(&self) -> u64 {
+        self.fetch_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     fn fetch<T: Send + 'static>(&self, fut: impl Future<Output = store::Result<T>> + Send + 'static) -> Shared<T> {
         let slot = Arc::new(Mutex::new(Load::Loading));
-        let (out, ctx) = (slot.clone(), self.egui.clone());
+        let out = Arc::downgrade(&slot);
+        let epoch_ref = self.fetch_epoch.clone();
+        let epoch = epoch_ref.load(Ordering::Acquire);
+        let ctx = self.egui.clone();
         self.rt.spawn(async move {
             let r = fut.await;
+            if epoch_ref.load(Ordering::Acquire) != epoch {
+                return;
+            }
+            let Some(out) = out.upgrade() else {
+                return;
+            };
             *out.lock().unwrap() = match r {
                 Ok(v) => Load::Ready(v),
                 Err(e) => Load::Failed(e.to_string()),
@@ -268,13 +288,18 @@ impl Store {
             self.details.insert(id, slot);
         }
         match &*self.details[&id].lock().unwrap() {
-            Load::Ready(d) => Some(Ok(d.clone())),
+            Load::Ready(d) if d.app_id == id => Some(Ok(d.clone())),
+            Load::Ready(_) => Some(Err(format!("app {id} isn't available in the store"))),
             Load::Failed(error) => Some(Err(error.clone())),
             Load::Loading => None,
         }
     }
 
     pub(crate) fn retry_details(&mut self, id: AppId) {
+        self.touch(id);
+        self.browse.remove(&id);
+        self.players.remove(&id);
+        self.history.remove(&id);
         let api = self.api.clone();
         let slot = self.fetch(async move { api.refresh_details(id).await.map(Arc::new) });
         self.details.insert(id, slot);
@@ -358,7 +383,7 @@ impl Store {
     /// `false` while signed in but Steam hasn't said the country yet.
     fn sync_locale(&mut self, ctx: &Ctx) -> bool {
         let wallet = ctx.state.wallet.map(|w| w.1);
-        let Some(country) = model::store_country(wallet, &ctx.state.country) else {
+        let Some(country) = model::store_country(wallet, ctx.state.country.trim()) else {
             if ctx.state.steam_id != 0 {
                 return false;
             }
@@ -368,6 +393,10 @@ impl Store {
     }
 
     fn sync_locale_to(&mut self, country: String) -> bool {
+        let country = country.trim().to_ascii_lowercase();
+        if country.is_empty() {
+            return false;
+        }
         let language = i18n::language().steam_name();
         if (self.locale.0.as_str(), self.locale.1.as_str()) != (country.as_str(), language) {
             self.api = self.api.with_locale(&country, language);
@@ -378,15 +407,17 @@ impl Store {
     }
 
     fn reset_locale_cache(&mut self) {
+        self.bump_fetch_epoch();
         self.front = None;
         self.details.clear();
         self.browse.clear();
         self.recent.clear();
+        self.players.clear();
         self.history.clear();
         self.wish_items = None;
         self.cart_names = None;
         self.recs = None;
-        self.trailer = None;
+        self.stop_trailer();
         self.micro = Default::default();
         self.shot = 0;
         self.shot_centered = None;
@@ -402,6 +433,68 @@ impl Store {
         // A worker keeps both Arcs. Clearing a map in place would allow its
         // late completion to write old descriptors or mark a new request idle.
         self.ratings = Default::default();
+        self.ratings_busy = Default::default();
+        self.ratings_pending.clear();
+    }
+
+    fn cancel_on_page_exit(&mut self) {
+        self.cart_browser = None;
+        self.cart_popup = None;
+        self.gift = None;
+        self.micro = Default::default();
+        self.stop_trailer();
+        self.discovery_skip = None;
+        self.discovery_wait = false;
+        self.discovery_late = false;
+        self.discovery_asked = None;
+        self.wish.cancel_edit();
+        self.suggest.close(&mut self.bar_query);
+        self.suggest = Default::default();
+    }
+
+    fn cancel_transient_on_offline(&mut self) {
+        self.online = false;
+        self.stop_trailer();
+        self.micro = Default::default();
+        self.suggest.close(&mut self.bar_query);
+        self.suggest = Default::default();
+        self.discovery_skip = None;
+        self.discovery_wait = false;
+        self.discovery_late = false;
+        self.discovery_asked = None;
+        self.wish.pending = None;
+        self.wish.cancel_edit();
+        self.free_pending = None;
+        self.bump_fetch_epoch();
+        if self.front.as_ref().is_some_and(is_loading) {
+            self.front = None;
+        }
+        if self.search.as_ref().is_some_and(|(_, s)| is_loading(s)) {
+            self.search = None;
+        }
+        if self.tv_search.as_ref().is_some_and(|(_, s)| is_loading(s)) {
+            self.tv_search = None;
+        }
+        if self.query.as_ref().is_some_and(|(_, _, s)| is_loading(s)) {
+            self.query = None;
+        }
+        if self.wish_items.as_ref().is_some_and(|(_, s)| is_loading(s)) {
+            self.wish_items = None;
+        }
+        if self.cart_names.as_ref().is_some_and(|(_, s)| is_loading(s)) {
+            self.cart_names = None;
+        }
+        if self.recs.as_ref().is_some_and(|(_, s)| is_loading(s)) {
+            self.recs = None;
+        }
+        if self.tags.as_ref().is_some_and(is_loading) {
+            self.tags = None;
+            self.tags_asked = None;
+        }
+        self.details.retain(|_, s| !is_loading(s));
+        self.browse.retain(|_, s| !is_loading(s));
+        self.players.retain(|_, p| !is_loading(&p.slot));
+        self.history.retain(|_, s| !is_loading(s));
         self.ratings_busy = Default::default();
         self.ratings_pending.clear();
     }
@@ -451,10 +544,16 @@ impl Store {
 
     fn open(&mut self, view: View) {
         self.discovery_skip = None;
+        if !matches!(view, View::Discovery(_)) {
+            self.discovery_wait = false;
+            self.discovery_late = false;
+            self.discovery_asked = None;
+        }
+        self.wish.cancel_edit();
         self.cart_browser = None;
-        self.gift = None;
         self.cart_popup = None;
-        self.trailer = None;
+        self.gift = None;
+        self.stop_trailer();
         self.micro = Default::default();
         self.suggest.close(&mut self.bar_query);
         self.suggest = Default::default();
@@ -604,7 +703,10 @@ impl Store {
             let slot = self.fetch(async move { api.search(&q).await });
             self.tv_search = Some((query.to_string(), slot));
         }
-        let (_, slot) = self.tv_search.as_ref()?;
+        let (q, slot) = self.tv_search.as_ref()?;
+        if q != query {
+            return None;
+        }
         match &*slot.lock().unwrap() {
             Load::Loading => None,
             Load::Ready(v) => Some(Ok(v.clone())),
@@ -658,9 +760,9 @@ impl Extension for Store {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        self.online = ctx.state.online();
         if matches!(event, client::Event::Link(link) if *link != client::Link::Online) {
-            self.suggest.close(&mut self.bar_query);
-            self.suggest = Default::default();
+            self.cancel_transient_on_offline();
         }
         if let Some(r) = &mut self.reviews {
             r.on_event(event, ctx);
@@ -691,17 +793,20 @@ impl Extension for Store {
             self.finish_skip(ctx, request, *confirmed);
         }
         if let client::Event::DiscoveryQueue(r) = event {
-            self.discovery_wait = false;
-            self.discovery_late = false;
-            self.discovery_asked = None;
-            // Page content, background, navigation and copied URL share these indices.
-            self.discovery = Some(r.clone().map(discovery::sanitize_queue));
+            if self.discovery_wait && ctx.state.online() && ctx.state.steam_id != 0 {
+                self.discovery_wait = false;
+                self.discovery_late = false;
+                self.discovery_asked = None;
+                // Page content, background, navigation and copied URL share these indices.
+                self.discovery = Some(r.clone().map(discovery::sanitize_queue));
+            }
         }
         if matches!(event, client::Event::Apps(_)) {
             // Equal-size catalog refreshes can still change the app IDs.
             self.owned_source = None;
         }
-        if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }) {
+        if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+            | client::Event::ConnectionError { .. } | client::Event::LoginFailed(_)) {
             self.owned_source = None;
             self.owned.clear();
             self.allowed.clear();
@@ -711,7 +816,11 @@ impl Extension for Store {
             // Keep an unsent draft across a reconnect of the same account.
             self.points = Default::default();
             self.bar_query.clear();
-            if matches!(self.view, View::Search(_) | View::Creator(_, _) | View::Discovery(_)) {
+            let signed_out = matches!(event, client::Event::LoggedOut { .. }
+                | client::Event::ConnectionError { .. } | client::Event::LoginFailed(_));
+            if matches!(self.view, View::Search(_) | View::Creator(_, _) | View::Discovery(_))
+                || (signed_out && self.view == View::Wishlist)
+            {
                 self.view = View::Home;
                 self.nav_out = None;
             }
@@ -721,6 +830,7 @@ impl Extension for Store {
             self.recs_language = None;
             self.recs = None;
             self.discovery = None;
+            self.discovery_skip = None;
             self.discovery_wait = false;
             self.discovery_late = false;
             self.discovery_asked = None;
@@ -733,9 +843,11 @@ impl Extension for Store {
             if self.free_pending == Some(*app_id) {
                 self.free_pending = None;
             }
-            match result {
-                Ok(()) => ctx.toast(t!("Added to your library. You can install it from there.")),
-                Err(e) => ctx.toast(i18n::tr_dyn(e).to_string()),
+            if ctx.state.online() && ctx.state.steam_id != 0 {
+                match result {
+                    Ok(()) => ctx.toast(t!("Added to your library. You can install it from there.")),
+                    Err(e) => ctx.toast(i18n::tr_dyn(e).to_string()),
+                }
             }
         }
     }
@@ -789,15 +901,17 @@ impl Extension for Store {
         }
         self.frames += 1;
         if self.frames.saturating_sub(self.drawn_frame) > 2 {
-            self.cart_browser = None;
-            self.cart_popup = None;
-            self.gift = None;
-            self.micro = Default::default();
+            self.cancel_on_page_exit();
         }
     }
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         self.drawn_frame = self.frames;
+        self.online = ctx.state.online();
+        if !self.online {
+            self.stop_trailer();
+            self.micro = Default::default();
+        }
         if let Some(arg) = self.nav_out.take() {
             ctx.navigate("store", arg);
         }
@@ -837,6 +951,10 @@ impl Extension for Store {
             });
         }
         if !self.sync_locale(ctx) {
+            self.stop_trailer();
+            self.micro = Default::default();
+            self.discovery_skip = None;
+            self.wish.cancel_edit();
             self.suggest.close(&mut self.bar_query);
             self.suggest = Default::default();
             // Don't load prices in the wrong currency while sign-in finishes.
@@ -878,7 +996,7 @@ impl Extension for Store {
             };
             if let Some(id) = bg_app {
                 let bg_url = self.details.get(&id).and_then(|s| match &*s.lock().unwrap() {
-                    Load::Ready(d) => Some(d.background.clone()),
+                    Load::Ready(d) if d.app_id == id => Some(d.background.clone()),
                     _ => None,
                 });
                 if let Some(url) = bg_url {
@@ -1303,8 +1421,8 @@ impl Store {
         let mut b = ui.new_child(egui::UiBuilder::new().max_rect(bottom).layout(Layout::right_to_left(Align::Center)));
         if owned {
             b.label(w::text_semibold(t!("In library"), 14.0, t.play));
-        } else {
-            w::price_tag(&mut b, t, &crate::builtin::localized_price_label(&item.price.label()), item.price.original_label().as_deref(), item.price.discount);
+        } else if let Some((label, original, discount)) = item_price_tag(&item.price) {
+            w::price_tag(&mut b, t, &label, original.as_deref(), discount);
         }
         b.add_space(10.0);
         b.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -1433,15 +1551,22 @@ impl Store {
         self.search = Some((self.view.clone(), slot));
     }
 
-    fn search_results(&mut self, ui: &mut Ui, t: &Theme, title: &str) {
-        w::page_title(ui, t, title, None);
-        self.ensure_search();
-        let Some((_, slot)) = &self.search else { return };
-        let items = match &*slot.lock().unwrap() {
+    fn current_search_items(&self) -> Option<Result<Arc<[Item]>, String>> {
+        let (key, slot) = self.search.as_ref()?;
+        if key != &self.view {
+            return None;
+        }
+        match &*slot.lock().unwrap() {
             Load::Loading => None,
             Load::Ready(v) => Some(Ok(v.clone())),
             Load::Failed(e) => Some(Err(e.clone())),
-        };
+        }
+    }
+
+    fn search_results(&mut self, ui: &mut Ui, t: &Theme, title: &str) {
+        w::page_title(ui, t, title, None);
+        self.ensure_search();
+        let items = self.current_search_items();
         match items {
             None => w::loading(ui, t, t!("Searching…")),
             Some(Err(e)) => w::empty(ui, t, icons::WARNING, t!("Search failed"), &e),
@@ -1468,8 +1593,8 @@ impl Store {
                     c.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.owned.contains(&item.app_id) {
                             w::pill(ui, t!("In library"), t.play, t.play.gamma_multiply(0.15));
-                        } else {
-                            w::price_tag(ui, t, &crate::builtin::localized_price_label(&item.price.label()), item.price.original_label().as_deref(), item.price.discount);
+                        } else if let Some((label, original, discount)) = item_price_tag(&item.price) {
+                            w::price_tag(ui, t, &label, original.as_deref(), discount);
                         }
                     });
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -1484,13 +1609,7 @@ impl Store {
     fn app_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId) {
         let max = 1200.0;
         let pad = pad_margin(ui, max);
-        self.touch(id);
-        let state = self.details.get(&id).map(|s| match &*s.lock().unwrap() {
-            Load::Loading => None,
-            Load::Ready(d) => Some(Ok(d.clone())),
-            Load::Failed(e) => Some(Err(e.clone())),
-        });
-        let d = match state.flatten() {
+        let d = match self.details_result(id) {
             Some(Ok(d)) => d,
             Some(Err(e)) => {
                 egui::Frame::new().inner_margin(Margin::same(32)).show(ui, |ui| {
@@ -1505,7 +1624,6 @@ impl Store {
                 return;
             }
             None => {
-                self.details(id);
                 w::loading(ui, t, t!("Loading game…"));
                 return;
             }
@@ -1538,7 +1656,7 @@ impl Store {
                 ui.vertical(|ui| {
                     ui.set_width(left_w);
                     let trailers = self.browse_info(id).map(|b| b.trailers.clone()).unwrap_or_default();
-                    self.media(ui, t, &d, &trailers, left_w);
+                    self.media(ui, t, &d, &trailers, left_w, ctx.state.online());
                 });
                 ui.vertical(|ui| {
                     ui.set_width(right_w);
@@ -1651,12 +1769,15 @@ impl Store {
                         } else if d.is_free {
                             // Like Steam's "Play Game": the free license goes on the account.
                             let pending = self.free_pending == Some(id);
+                            let can_claim = can_claim_free(ctx.state);
                             let label = if pending { t!("Adding…") } else { t!("Add to library") };
-                            let r = ui.add_enabled_ui(!pending, |ui| w::button(ui, t, Some(icons::PLUS), label, w::Kind::Play, w::Size::Lg)).inner;
+                            let r = ui.add_enabled_ui(!pending && can_claim, |ui| w::button(ui, t, Some(icons::PLUS), label, w::Kind::Play, w::Size::Lg)).inner;
                             if r.on_hover_text(t!("Free to play: adds it to your account, then you can install it")).clicked() {
                                 self.free_pending = Some(id);
                                 ctx.send(client::Command::RequestFreeLicense { app_id: id });
                             }
+                            ui.add_space(8.0);
+                            ui.label(w::text_semibold(t!("Free"), 15.0, t.text));
                         } else if d.coming_soon {
                             w::pill(ui, t!("Coming soon"), t.text, t.raised);
                             ui.add_space(8.0);
@@ -1671,10 +1792,15 @@ impl Store {
                                 }
                             }
                             match &d.price {
-                                Some(p) => w::price_tag(ui, t, &crate::builtin::localized_price_label(&p.label()), p.original_label().as_deref(), p.discount),
+                                Some(p) => {
+                                    if let Some((label, original, discount)) = item_price_tag(p) {
+                                        w::price_tag(ui, t, &label, original.as_deref(), discount);
+                                    }
+                                }
                                 None => {
-                                    let text = crate::builtin::localized_details_price(&d).unwrap_or_default();
-                                    ui.label(w::text_semibold(text, 15.0, t.text));
+                                    if let Some(text) = crate::builtin::localized_details_price(&d) {
+                                        ui.label(w::text_semibold(text, 15.0, t.text));
+                                    }
                                 }
                             }
                         }
@@ -1737,25 +1863,30 @@ impl Store {
         });
     }
 
-    fn media(&mut self, ui: &mut Ui, t: &Theme, d: &Details, trailers: &[store::browse::Trailer], width: f32) {
+    fn media(&mut self, ui: &mut Ui, t: &Theme, d: &Details, trailers: &[store::browse::Trailer], width: f32, online: bool) {
         // Trailers come first in the strip, like on Steam. `self.shot` counts
         // trailers first, then screenshots.
         let n_tr = trailers.len();
         let total = n_tr + d.screenshots.len();
         if total == 0 {
+            self.stop_trailer();
             let (r, _) = ui.allocate_exact_size(vec2(width, width * 0.5625), Sense::hover());
             w::image_or_skeleton(ui, t, r, &d.header, t.corner());
             return;
         }
         self.shot %= total;
         let (main, resp) = ui.allocate_exact_size(vec2(width, width * 0.5625), Sense::click());
-        if self.shot >= n_tr {
-            // Leaving the trailers stops playback.
-            self.trailer = None;
+        if self.shot >= n_tr || !online {
+            // Leaving the trailers or going offline stops playback cleanly.
+            self.stop_trailer();
         }
         if self.shot < n_tr {
             let tr = &trailers[self.shot];
-            let source = tr.hls.clone().map(video::Source::Hls).or_else(|| tr.micro_mp4.clone().map(video::Source::Mp4));
+            let source = if online {
+                tr.hls.clone().map(video::Source::Hls).or_else(|| tr.micro_mp4.clone().map(video::Source::Mp4))
+            } else {
+                None
+            };
             if let Some(src) = source {
                 self.trailer_drawn = true;
                 if self.trailer.as_ref().is_none_or(|(url, _)| url != src.url()) {
@@ -1912,7 +2043,11 @@ impl Store {
     /// painted above any playing preview clip.
     pub(super) fn store_card(&mut self, ui: &mut Ui, t: &Theme, item: &Item, width: f32, owned: bool) -> egui::Response {
         let (r, img) = card(ui, t, item, width, owned);
-        self.micro(ui, item.app_id, img, CornerRadius { nw: t.radius, ne: t.radius, sw: 0, se: 0 }, r.hovered());
+        if self.online {
+            self.micro(ui, item.app_id, img, CornerRadius { nw: t.radius, ne: t.radius, sw: 0, se: 0 }, r.hovered());
+        } else {
+            self.micro = Default::default();
+        }
         if owned && ui.is_rect_visible(img) {
             in_library_badge(ui, t, img);
         }
@@ -1944,8 +2079,8 @@ fn card(ui: &mut Ui, t: &Theme, item: &Item, width: f32, owned: bool) -> (egui::
         // Like Steam: games you own say so instead of showing a price.
         if owned {
             ui.label(w::text_semibold(t!("In library"), 13.0, t.play));
-        } else {
-            w::price_tag(ui, t, &crate::builtin::localized_price_label(&item.price.label()), item.price.original_label().as_deref(), item.price.discount);
+        } else if let Some((label, original, discount)) = item_price_tag(&item.price) {
+            w::price_tag(ui, t, &label, original.as_deref(), discount);
         }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             if item.windows {
@@ -2227,9 +2362,76 @@ fn view_arg(view: &View) -> Option<String> {
     }
 }
 
+fn is_loading<T>(slot: &Shared<T>) -> bool {
+    matches!(&*slot.lock().unwrap(), Load::Loading)
+}
+
+fn can_claim_free(state: &client::State) -> bool {
+    state.online() && state.steam_id != 0 && state.account != "demo"
+}
+
+fn infer_currency(formatted: &str) -> Option<&'static str> {
+    let s = formatted.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.contains("CDN$") { return Some("CAD"); }
+    if s.contains("Mex$") { return Some("MXN"); }
+    if s.contains("HK$") { return Some("HKD"); }
+    if s.contains("NZ$") { return Some("NZD"); }
+    if s.contains("A$") { return Some("AUD"); }
+    if s.contains("S$") { return Some("SGD"); }
+    if s.contains("R$") { return Some("BRL"); }
+    if s.contains("CHF") { return Some("CHF"); }
+    if s.contains("Rp") { return Some("IDR"); }
+    if s.contains("kr") { return Some("NOK"); }
+    if s.contains("zł") { return Some("PLN"); }
+    if s.contains('€') { return Some("EUR"); }
+    if s.contains('£') { return Some("GBP"); }
+    if s.contains('₽') { return Some("RUB"); }
+    if s.contains('₸') { return Some("KZT"); }
+    if s.contains('₴') { return Some("UAH"); }
+    if s.contains('₺') { return Some("TRY"); }
+    if s.contains('₩') { return Some("KRW"); }
+    if s.contains('₹') { return Some("INR"); }
+    if s.contains('₫') { return Some("VND"); }
+    if s.contains('₪') { return Some("ILS"); }
+    if s.contains('¥') || s.contains('￥') {
+        return Some(if s.contains('.') { "CNY" } else { "JPY" });
+    }
+    if s.starts_with("R ") { return Some("ZAR"); }
+    if s.contains('$') { return Some("USD"); }
+    None
+}
+
+/// Price display for a store card, carousel item, or search row: `(label, original, discount)`.
+/// Returns `None` when Steam omitted a price (e.g. coming soon or unavailable in this region).
+fn item_price_tag(price: &store::Price) -> Option<(String, Option<String>, u8)> {
+    price.final_.map(|_| {
+        (
+            crate::builtin::localized_price_label(&price.label()),
+            price.original_label(),
+            price.discount,
+        )
+    })
+}
+
 /// A store card from a store query result.
 pub(super) fn query_card(q: store::query::QueryItem) -> Item {
-    Item { app_id: q.app_id, name: q.name, header: q.header, large: q.capsule, price: q.price, windows: q.platforms.0 }
+    let mut price = q.price;
+    if q.coming_soon || (!q.is_free && q.formatted_price.is_none() && q.package_id.is_none()) {
+        price = store::Price::default();
+    } else {
+        if q.is_free && price.final_.is_none() {
+            price.final_ = Some(0);
+        }
+        if price.currency.is_empty()
+            && let Some(iso) = q.formatted_price.as_deref().and_then(infer_currency)
+        {
+            price.currency = iso.to_string();
+        }
+    }
+    Item { app_id: q.app_id, name: q.name, header: q.header, large: q.capsule, price, windows: q.platforms.0 }
 }
 
 #[cfg(test)]
@@ -2322,6 +2524,267 @@ mod tests {
         assert_eq!(view_arg(&View::Discovery(4)).as_deref(), Some("discovery/4"));
         assert_eq!(view_arg(&View::Browse).as_deref(), Some("browse"));
     }
+
+    fn run_event(store: &mut super::Store, state: &client::State, event: &client::Event) -> Vec<extensions::Action> {
+        use extensions::Extension;
+        let local = local::LocalState::default();
+        let theme = ui::Theme::default();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let mut ctx = extensions::Ctx::new(state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        store.on_event(event, &mut ctx);
+        actions
+    }
+
+    fn run_tick(store: &mut super::Store, state: &client::State) {
+        use extensions::Extension;
+        let local = local::LocalState::default();
+        let theme = ui::Theme::default();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let mut ctx = extensions::Ctx::new(state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        store.tick(&mut ctx);
+    }
+
+    #[test]
+    fn page_exit_and_offline_cancel_discovery_wishlist_suggest_and_trailer_state() {
+        let (_rt, mut store) = offline_store();
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "alice".into() });
+        state.country = "us".into();
+
+        // Simulate active discovery skip/wait, wishlist edit, suggest popup, trailer drawn flag, and cart browser.
+        store.open(View::Discovery(0));
+        store.discovery_wait = true;
+        store.discovery_asked = Some(std::time::Instant::now());
+        store.discovery_skip = Some((std::sync::Arc::new(()), std::time::Instant::now()));
+        store.wish.heart_pending = true;
+        store.suggest.open = true;
+        store.cart_browser = Some(std::sync::Arc::new(()));
+        store.trailer_drawn = true;
+
+        // Tick 3 frames without Store::page() drawing -> triggers page-exit cleanup.
+        store.drawn_frame = 0;
+        store.frames = 0;
+        for _ in 0..3 {
+            run_tick(&mut store, &state);
+        }
+        assert!(store.discovery_skip.is_none());
+        assert!(!store.discovery_wait && store.discovery_asked.is_none());
+        assert!(!store.wish.heart_pending);
+        assert!(!store.suggest.open);
+        assert!(store.cart_browser.is_none());
+        assert!(!store.trailer_drawn && store.trailer.is_none());
+
+        // Late DiscoveryQueue reply after page exit must not overwrite discovery state.
+        run_event(&mut store, &state, &client::Event::DiscoveryQueue(Ok(vec![570, 730])));
+        assert!(store.discovery.is_none());
+
+        // Offline transition cancels in-flight loading slots, discovery wait, free_pending, and wishlist pending
+        // while retaining already-loaded detail pages.
+        store.discovery_wait = true;
+        store.free_pending = Some(570);
+        store.wish.pending = Some(vec![570]);
+        store.start_search("hades".into());
+        store.ensure_search();
+        let ready_slot = super::Shared::new(std::sync::Mutex::new(super::Load::Ready(
+            std::sync::Arc::new(super::Details { app_id: 10, name: "Cached".into(), ..Default::default() }),
+        )));
+        let loading_slot = super::Shared::new(std::sync::Mutex::new(super::Load::Loading));
+        store.details.insert(10, ready_slot);
+        store.details.insert(20, loading_slot);
+
+        let offline = client::Event::Link(client::Link::Offline);
+        state.apply(&offline);
+        run_event(&mut store, &state, &offline);
+        assert!(!store.online);
+        assert!(!store.discovery_wait && store.discovery_skip.is_none());
+        assert!(store.free_pending.is_none());
+        assert!(store.wish.pending.is_none() && !store.wish.heart_pending);
+        assert!(store.search.is_none());
+        assert!(store.details.contains_key(&10));
+        assert!(!store.details.contains_key(&20));
+
+        // Even if an offline DiscoveryQueue or late FreeLicense arrives, neither mutates state or toasts.
+        assert!(run_event(&mut store, &state, &client::Event::DiscoveryQueue(Ok(vec![620]))).is_empty());
+        assert!(store.discovery.is_none());
+        assert!(run_event(&mut store, &state, &client::Event::FreeLicense { app_id: 570, result: Ok(()) }).is_empty());
+    }
+
+    #[test]
+    fn account_switch_and_auth_failure_reset_store_state_and_stale_views() {
+        let (_rt, mut store) = offline_store();
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "alice".into() });
+        store.open(View::Discovery(2));
+        store.discovery_wait = true;
+        run_event(&mut store, &state, &client::Event::DiscoveryQueue(Ok(vec![100, 200, 300])));
+        assert_eq!(store.discovery.as_ref().and_then(|r| r.as_ref().ok()).map(Vec::as_slice), Some(&[100, 200, 300][..]));
+
+        store.free_pending = Some(100);
+        store.owned.insert(100);
+        store.allowed.insert(200);
+        store.open(View::Wishlist);
+
+        let failed = client::Event::LoginFailed("expired".into());
+        state.apply(&failed);
+        run_event(&mut store, &state, &failed);
+        assert!(store.view == View::Home);
+        assert!(store.discovery.is_none() && !store.discovery_wait);
+        assert!(store.free_pending.is_none() && store.owned.is_empty() && store.allowed.is_empty());
+
+        // Switching to a new account also drops stale discovery/free/search state.
+        let login = client::Event::LoggedIn { steam_id: 9, account: "bob".into() };
+        state.apply(&login);
+        store.start_search("old".into());
+        store.free_pending = Some(55);
+        run_event(&mut store, &state, &login);
+        assert!(store.view == View::Home && store.search.is_none() && store.free_pending.is_none());
+    }
+
+    #[test]
+    fn stale_async_responses_never_overwrite_replaced_search_or_mismatched_detail_view() {
+        let (rt, mut store) = offline_store();
+        let (tx_old, rx_old) = tokio::sync::oneshot::channel::<store::Result<std::sync::Arc<[super::Item]>>>();
+        let (tx_new, rx_new) = tokio::sync::oneshot::channel::<store::Result<std::sync::Arc<[super::Item]>>>();
+
+        store.view = View::Search("first".into());
+        let old_slot = store.fetch(async move { rx_old.await.unwrap() });
+        store.search = Some((View::Search("first".into()), old_slot.clone()));
+
+        // User switches to a new search before the first response arrives.
+        store.view = View::Search("second".into());
+        // Mismatched cached key must not be exposed as the current search view.
+        assert!(store.current_search_items().is_none());
+
+        let new_slot = store.fetch(async move { rx_new.await.unwrap() });
+        store.search = Some((View::Search("second".into()), new_slot.clone()));
+        // Drop the local clone of old_slot so Store no longer owns it.
+        let old_weak = std::sync::Arc::downgrade(&old_slot);
+        drop(old_slot);
+        assert!(old_weak.upgrade().is_none());
+
+        // Deliver the stale response first, then the current response.
+        let item = |id, name: &str| super::Item {
+            app_id: id,
+            name: name.into(),
+            header: String::new(),
+            large: None,
+            price: store::Price::default(),
+            windows: true,
+        };
+        tx_old.send(Ok(std::sync::Arc::from(vec![item(1, "Stale")]))).unwrap();
+        tx_new.send(Ok(std::sync::Arc::from(vec![item(2, "Current")]))).unwrap();
+        rt.block_on(async {
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+        });
+
+        let current = store.current_search_items().unwrap().unwrap();
+        assert_eq!(current.len(), 1);
+        assert_eq!((current[0].app_id, current[0].name.as_str()), (2, "Current"));
+
+        // Bumping fetch_epoch (e.g. locale reset) also drops in-flight replies even if an Arc is held.
+        let (tx_stale_epoch, rx_stale_epoch) = tokio::sync::oneshot::channel::<store::Result<u32>>();
+        let held = store.fetch(async move { rx_stale_epoch.await.unwrap() });
+        store.reset_locale_cache();
+        tx_stale_epoch.send(Ok(99)).unwrap();
+        rt.block_on(async {
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+        });
+        assert!(matches!(&*held.lock().unwrap(), super::Load::Loading));
+
+        // Detail view rejects a mismatched AppId payload.
+        let wrong = super::Shared::new(std::sync::Mutex::new(super::Load::Ready(
+            std::sync::Arc::new(super::Details { app_id: 999, name: "Wrong".into(), ..Default::default() }),
+        )));
+        store.details.insert(42, wrong);
+        assert!(matches!(store.details_result(42), Some(Err(_))));
+    }
+
+    #[test]
+    fn free_price_region_labels_and_free_claim_guards_are_accurate() {
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            // Unpriced / coming-soon / region-unavailable items never claim "Free".
+            assert_eq!(super::item_price_tag(&store::Price::default()), None);
+
+            let base_query = store::query::QueryItem {
+                app_id: 730,
+                name: "Sample".into(),
+                header: String::new(),
+                capsule: None,
+                price: store::Price { initial: Some(0), final_: Some(0), discount: 0, currency: String::new() },
+                formatted_price: None,
+                formatted_original: None,
+                package_id: None,
+                giftable: false,
+                review_label: None,
+                review_percent: 0,
+                review_score: 0,
+                review_count: 0,
+                platforms: (true, false, false),
+                released: 0,
+                tags: Vec::new(),
+                coming_soon: true,
+                release_text: "TBA".into(),
+                is_free: false,
+                demo: None,
+                discount_ends: 0,
+            };
+            let upcoming = super::query_card(base_query.clone());
+            assert_eq!(super::item_price_tag(&upcoming.price), None);
+
+            let mut unpriced_region = base_query.clone();
+            unpriced_region.coming_soon = false;
+            assert_eq!(super::item_price_tag(&super::query_card(unpriced_region).price), None);
+
+            // Real free game localizes cleanly to "免费".
+            let mut free_item = base_query.clone();
+            free_item.coming_soon = false;
+            free_item.is_free = true;
+            assert_eq!(super::item_price_tag(&super::query_card(free_item).price), Some(("免费".into(), None, 0)));
+
+            // Paid query card infers regional currency from formatted_price instead of falling back to USD "$".
+            let mut cny_item = base_query.clone();
+            cny_item.coming_soon = false;
+            cny_item.package_id = Some(10);
+            cny_item.price = store::Price { initial: Some(6800), final_: Some(3400), discount: 50, currency: String::new() };
+            cny_item.formatted_price = Some("¥ 34.00".into());
+            let cny_card = super::query_card(cny_item);
+            assert_eq!(cny_card.price.currency, "CNY");
+            assert_eq!(super::item_price_tag(&cny_card.price), Some(("¥ 34.00".into(), Some("¥ 68.00".into()), 50)));
+
+            let mut jpy_item = base_query;
+            jpy_item.coming_soon = false;
+            jpy_item.package_id = Some(11);
+            jpy_item.price = store::Price { initial: Some(198_000), final_: Some(198_000), discount: 0, currency: String::new() };
+            jpy_item.formatted_price = Some("¥ 1,980".into());
+            let jpy_card = super::query_card(jpy_item);
+            assert_eq!(jpy_card.price.currency, "JPY");
+            assert_eq!(super::item_price_tag(&jpy_card.price), Some(("¥ 1,980".into(), None, 0)));
+        });
+
+        // Locale normalization rejects blank regions and trims/lowercases valid ones.
+        let (_rt, mut store) = offline_store();
+        assert!(!store.sync_locale_to("   ".into()));
+        assert!(store.sync_locale_to(" CN ".into()));
+        assert_eq!(store.locale.0, "cn");
+
+        // Free license claim requires online, signed-in, non-demo account.
+        let mut state = client::State::default();
+        assert!(!super::can_claim_free(&state));
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "demo".into() });
+        assert!(!super::can_claim_free(&state));
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "alice".into() });
+        assert!(super::can_claim_free(&state));
+        state.apply(&client::Event::Link(client::Link::Offline));
+        assert!(!super::can_claim_free(&state));
+    }
 }
 
 /// For Big Picture: trailers, review summaries and a trailer player.
@@ -2338,7 +2801,7 @@ impl Store {
     /// playing). True when it ended.
     pub(crate) fn play_trailer(&mut self, ctx: &Ctx, ui: &mut Ui, t: &Theme, rect: Rect, id: AppId, i: usize) -> bool {
         // Indices only belong to the browse response used on the details page.
-        if !self.sync_locale(ctx) || !self.browse.contains_key(&id) {
+        if !ctx.state.online() || !self.sync_locale(ctx) || !self.browse.contains_key(&id) {
             self.stop_trailer();
             return true;
         }
@@ -2380,5 +2843,6 @@ impl Store {
 
     pub(crate) fn stop_trailer(&mut self) {
         self.trailer = None;
+        self.trailer_drawn = false;
     }
 }

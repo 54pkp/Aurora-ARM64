@@ -1,15 +1,112 @@
 //! Cart replies stay inside one connected session. A new connection has no
 //! pending operation and cannot consume a ticket issued for an earlier cart.
+//! Every transaction pre-confirmation defaults to Cancel, drops on disconnect
+//! or account/currency change, and never fires on cancel.
 use crate::{CartStatus as Status, Event, Link, Sink};
+use model::SteamId;
 use std::{future::Future, pin::Pin, sync::Arc};
 
 pub(super) type Reply = Result<Vec<model::CartLine>, ()>;
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TransactionKind {
+    Cart,
+    Purchase,
+    Wallet,
+    Gift,
+    Refund,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Decision {
+    #[default]
+    Cancel,
+    Confirm,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl Decision {
+    pub(super) fn from_buttons(confirm: bool, cancel: bool) -> Self {
+        if confirm && !cancel {
+            Self::Confirm
+        } else {
+            Self::Cancel
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone)]
+pub(super) struct PreConfirm {
+    kind: TransactionKind,
+    owner: SteamId,
+    ticket: Arc<()>,
+    currency: Option<i32>,
+    default_decision: Decision,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl PreConfirm {
+    pub(super) fn open(
+        kind: TransactionKind,
+        owner: SteamId,
+        link: Link,
+        ticket: Arc<()>,
+        currency: Option<i32>,
+    ) -> Option<Self> {
+        if owner == 0 || link != Link::Online {
+            return None;
+        }
+        Some(Self {
+            kind,
+            owner,
+            ticket,
+            currency,
+            default_decision: Decision::default(),
+        })
+    }
+
+    pub(super) fn default_decision(&self) -> Decision {
+        self.default_decision
+    }
+
+    pub(super) fn resolve(
+        pending: &mut Option<Self>,
+        owner: SteamId,
+        link: Link,
+        live_ticket: Option<&Arc<()>>,
+        currency: Option<i32>,
+        confirm: bool,
+        cancel: bool,
+    ) -> Option<TransactionKind> {
+        let req = pending.take()?;
+        let session_live = owner != 0
+            && owner == req.owner
+            && link == Link::Online
+            && currency == req.currency
+            && live_ticket.is_some_and(|live| Arc::ptr_eq(live, &req.ticket));
+        let decision = Decision::from_buttons(confirm, cancel);
+        if cancel || !session_live {
+            return None;
+        }
+        if decision == Decision::Confirm {
+            Some(req.kind)
+        } else {
+            // Default stays Cancel: keep armed while untouched, never firing a transaction.
+            *pending = Some(req);
+            None
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Scope {
     status: Status,
     // A read failure cannot settle a previous edit whose outcome is unknown.
     checking_edit: bool,
+    preconfirm: Option<PreConfirm>,
     pub(super) pending: Option<Pin<Box<dyn Future<Output = Reply> + Send>>>,
 }
 
@@ -21,21 +118,65 @@ impl Scope {
 
     pub(super) fn connected(&mut self, sink: &Sink) {
         self.pending = None;
+        self.checking_edit = false;
+        self.preconfirm = None;
         self.publish(Status::Initial(Arc::new(())), sink);
     }
 
     pub(super) fn begin(&mut self, link: Link, ticket: &Arc<()>, edit: bool, sink: &Sink) -> bool {
+        if link != Link::Online {
+            self.preconfirm = None;
+            return false;
+        }
         let current = match &self.status {
             Status::Ready(key) => key,
             Status::Initial(key) | Status::Failed(key) | Status::Unconfirmed(key) if !edit => key,
             _ => return false,
         };
-        if link != Link::Online || self.pending.is_some() || !Arc::ptr_eq(ticket, current) {
+        if self.pending.is_some() || !Arc::ptr_eq(ticket, current) {
             return false;
         }
+        self.preconfirm = None;
         self.checking_edit = matches!(self.status, Status::Unconfirmed(_));
         self.publish(if edit { Status::Updating } else { Status::Loading }, sink);
         true
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn begin_preconfirm(
+        &mut self,
+        kind: TransactionKind,
+        owner: SteamId,
+        link: Link,
+        ticket: &Arc<()>,
+        currency: Option<i32>,
+    ) -> bool {
+        let Status::Ready(current) = &self.status else {
+            self.preconfirm = None;
+            return false;
+        };
+        if link != Link::Online || owner == 0 || self.pending.is_some() || !Arc::ptr_eq(ticket, current) {
+            self.preconfirm = None;
+            return false;
+        }
+        self.preconfirm = PreConfirm::open(kind, owner, link, ticket.clone(), currency);
+        self.preconfirm.is_some()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn resolve_preconfirm(
+        &mut self,
+        owner: SteamId,
+        link: Link,
+        currency: Option<i32>,
+        confirm: bool,
+        cancel: bool,
+    ) -> Option<TransactionKind> {
+        let live = match &self.status {
+            Status::Ready(key) if self.pending.is_none() => Some(key),
+            _ => None,
+        };
+        PreConfirm::resolve(&mut self.preconfirm, owner, link, live, currency, confirm, cancel)
     }
 
     pub(super) async fn next(&mut self) -> Reply {
@@ -47,6 +188,8 @@ impl Scope {
 
     pub(super) fn finish(&mut self, result: Reply, sink: &Sink) {
         self.pending = None;
+        self.preconfirm = None;
+        let checking_edit = std::mem::take(&mut self.checking_edit);
         if !matches!(self.status, Status::Loading | Status::Updating) {
             return;
         }
@@ -56,7 +199,7 @@ impl Scope {
                 sink(Event::Cart(lines));
                 Status::Ready(ticket)
             }
-            Err(()) if self.checking_edit || matches!(self.status, Status::Updating) => Status::Unconfirmed(ticket),
+            Err(()) if checking_edit || matches!(self.status, Status::Updating) => Status::Unconfirmed(ticket),
             Err(()) => Status::Failed(ticket),
         };
         self.publish(next, sink);
@@ -144,5 +287,118 @@ mod tests {
         send(Event::CartStatus(Status::Ready(old)));
         drain(&mut ui);
         assert!(ui.cart.is_none() && ui.cart_ticket().is_none() && ui.cart_load(false).is_some());
+    }
+
+    #[test]
+    fn reconnect_clears_checking_edit_so_fresh_read_failures_stay_failed() {
+        let sink: Sink = Arc::new(|_| {});
+        let old = Arc::new(());
+        let mut scope = Scope { status: Status::Unconfirmed(old.clone()), ..Default::default() };
+        assert!(scope.begin(Link::Online, &old, false, &sink));
+        assert!(scope.checking_edit);
+        // Reconnecting directly clears checking_edit and any pending future.
+        scope.connected(&sink);
+        assert!(!scope.checking_edit);
+        let Status::Initial(fresh) = scope.status.clone() else { panic!() };
+        assert!(scope.begin(Link::Online, &fresh, false, &sink));
+        scope.finish(Err(()), &sink);
+        assert!(matches!(scope.status, Status::Failed(_)));
+    }
+
+    #[test]
+    fn every_transaction_preconfirm_defaults_to_cancel_and_never_fires_on_cancel() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink: Sink = Arc::new(move |e| tx.send(e).unwrap());
+        let ticket = Arc::new(());
+        let mut scope = Scope { status: Status::Ready(ticket.clone()), ..Default::default() };
+
+        for kind in [
+            TransactionKind::Cart,
+            TransactionKind::Purchase,
+            TransactionKind::Wallet,
+            TransactionKind::Gift,
+            TransactionKind::Refund,
+        ] {
+            assert_eq!(Decision::default(), Decision::Cancel);
+            assert_eq!(Decision::from_buttons(false, false), Decision::Cancel);
+            assert_eq!(Decision::from_buttons(true, true), Decision::Cancel);
+            assert_eq!(Decision::from_buttons(true, false), Decision::Confirm);
+            assert!(scope.begin_preconfirm(kind, 7, Link::Online, &ticket, Some(23)));
+            assert_eq!(scope.preconfirm.as_ref().unwrap().default_decision(), Decision::Cancel);
+
+            // Untouched prompt defaults to Cancel and fires nothing.
+            assert_eq!(scope.resolve_preconfirm(7, Link::Online, Some(23), false, false), None);
+            assert!(scope.preconfirm.is_some());
+
+            // Cancel wins even when confirm is simultaneously true, and fires no events/transactions.
+            assert_eq!(scope.resolve_preconfirm(7, Link::Online, Some(23), true, true), None);
+            assert!(scope.preconfirm.is_none());
+            assert!(rx.try_recv().is_err());
+
+            // Explicit cancel clears prompt and fires nothing.
+            assert!(scope.begin_preconfirm(kind, 7, Link::Online, &ticket, Some(23)));
+            assert_eq!(scope.resolve_preconfirm(7, Link::Online, Some(23), false, true), None);
+            assert!(scope.preconfirm.is_none());
+            assert!(rx.try_recv().is_err());
+
+            // Explicit confirm on live session is single-use.
+            assert!(scope.begin_preconfirm(kind, 7, Link::Online, &ticket, Some(23)));
+            assert_eq!(scope.resolve_preconfirm(7, Link::Online, Some(23), true, false), Some(kind));
+            assert_eq!(scope.resolve_preconfirm(7, Link::Online, Some(23), true, false), None);
+            assert!(scope.preconfirm.is_none());
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn preconfirm_drops_stale_sessions_on_disconnect_account_change_currency_change_and_reload() {
+        let sink: Sink = Arc::new(|_| {});
+        let ticket = Arc::new(());
+
+        // Cannot arm when offline, reconnecting, signed out, or with a stale ticket.
+        let mut scope = Scope { status: Status::Ready(ticket.clone()), ..Default::default() };
+        assert!(!scope.begin_preconfirm(TransactionKind::Purchase, 7, Link::Offline, &ticket, Some(1)));
+        assert!(!scope.begin_preconfirm(
+            TransactionKind::Wallet,
+            7,
+            Link::Reconnecting { attempt: 1, retry_in: 2 },
+            &ticket,
+            Some(1),
+        ));
+        assert!(!scope.begin_preconfirm(TransactionKind::Gift, 0, Link::Online, &ticket, Some(1)));
+        assert!(!scope.begin_preconfirm(TransactionKind::Refund, 7, Link::Online, &Arc::new(()), Some(1)));
+
+        // Every session invalidation drops an armed preconfirm without firing.
+        for (owner, link, currency) in [
+            (7, Link::Offline, Some(1)),
+            (7, Link::Reconnecting { attempt: 1, retry_in: 1 }, Some(1)),
+            (0, Link::Online, Some(1)),
+            (8, Link::Online, Some(1)),
+            (7, Link::Online, Some(23)),
+            (7, Link::Online, None),
+        ] {
+            let mut s = Scope { status: Status::Ready(ticket.clone()), ..Default::default() };
+            assert!(s.begin_preconfirm(TransactionKind::Purchase, 7, Link::Online, &ticket, Some(1)));
+            assert_eq!(s.resolve_preconfirm(owner, link, currency, true, false), None);
+            assert!(s.preconfirm.is_none());
+            // Even if original session parameters return, the dropped prompt cannot revive.
+            assert_eq!(s.resolve_preconfirm(7, Link::Online, Some(1), true, false), None);
+        }
+
+        // Starting a cart reload/edit or reconnecting drops any armed preconfirm and pending future.
+        let guard = Arc::new(());
+        let held = guard.clone();
+        assert!(scope.begin_preconfirm(TransactionKind::Cart, 7, Link::Online, &ticket, Some(1)));
+        assert!(scope.begin(Link::Online, &ticket, false, &sink));
+        assert!(scope.preconfirm.is_none());
+        scope.pending = Some(Box::pin(async move {
+            std::future::pending::<()>().await;
+            drop(held);
+            Err(())
+        }));
+        scope.connected(&sink);
+        assert_eq!(Arc::strong_count(&guard), 1);
+        assert!(scope.preconfirm.is_none());
+        assert_eq!(scope.resolve_preconfirm(7, Link::Online, Some(1), true, false), None);
     }
 }

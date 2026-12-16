@@ -11,7 +11,7 @@ use i18n::t;
 use model::{FamilyActionDone, FamilyRole, Relationship, SteamId, art};
 use ui::{Theme, icons, widgets as w};
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AccountView {
     #[default]
     Home,
@@ -44,6 +44,7 @@ pub struct AccountPages {
     family_invite_query: String,
     family_invite_role: FamilyRole,
     family_confirm: Option<FamilyConfirm>,
+    family_confirm_fresh: bool,
     family_busy: bool,
     family_owner: SteamId,
     family_pending: bool,
@@ -68,6 +69,7 @@ impl Default for AccountPages {
             family_invite_query: String::new(),
             family_invite_role: FamilyRole::Adult,
             family_confirm: None,
+            family_confirm_fresh: false,
             family_busy: false,
             family_owner: 0,
             family_pending: false,
@@ -80,6 +82,10 @@ impl Default for AccountPages {
 
 fn family_owner(state: &client::State) -> SteamId {
     if state.phase == client::state::Phase::LoggedIn && state.account != "demo" { state.steam_id } else { 0 }
+}
+
+fn security_live(state: &client::State) -> bool {
+    state.online() && family_owner(state) != 0
 }
 
 fn can_accept_invite(inv: &model::FamilyInvite) -> bool {
@@ -160,6 +166,7 @@ impl AccountPages {
     fn header(&mut self, ui: &mut Ui, t: &Theme, title: &str, subtitle: Option<&str>) {
         if w::button(ui, t, Some(icons::CARET_LEFT), t!("Account"), w::Kind::Ghost, w::Size::Sm).clicked() {
             self.web.clear();
+            self.loading_more = false;
             self.view = AccountView::Home;
         }
         ui.add_space(4.0);
@@ -171,6 +178,8 @@ impl AccountPages {
         self.web.clear();
         self.view = view;
         self.asked = [false; 4];
+        self.loading_more = false;
+        self.discard_family_edits();
     }
 
     pub fn show(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
@@ -188,7 +197,7 @@ impl AccountPages {
     }
 
     pub fn ask_security(&mut self, ctx: &mut Ctx) {
-        if client::STANDALONE_ARM && (!ctx.state.online() || ctx.state.account == "demo" || ctx.state.steam_id == 0) {
+        if !security_live(ctx.state) {
             return;
         }
         if !self.asked[0] {
@@ -197,32 +206,54 @@ impl AccountPages {
         }
     }
 
+    /// Sensitive security, contact, and parental-control changes only open on
+    /// Steam's website; never mutate local account/family state or fake completion.
+    fn request_web_action(&mut self, ui: &Ui, ctx: &Ctx, site: Site) {
+        self.web.request(ui, ctx, site);
+    }
+
     fn details(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         self.header(ui, t, t!("Account details"), Some(t!("Your account's contact, security and sign-in details.")));
+        let live = security_live(ctx.state);
         self.ask_security(ctx);
         let security = ctx.state.account_security.clone();
 
+        section(ui, t, t!("Steam account"));
+        info_row(ui, t, t!("Account name"), &ctx.state.account, None);
+        info_row(ui, t, t!("Steam ID"), &ctx.state.steam_id.to_string(), None);
+        // The store country follows the wallet's currency, like Steam's page.
+        let country = model::store_country(ctx.state.wallet.map(|(_, c)| c), &ctx.state.country).map(|c| c.to_uppercase()).unwrap_or_else(|| "—".into());
+        info_row(ui, t, t!("Store country"), &country, None);
+        let balance = ctx.state.wallet.map(|(b, c)| model::format_money(b, c)).unwrap_or_else(|| "—".into());
+        if info_row(ui, t, t!("Steam Wallet"), &balance, Some(t!("Purchase history"))) {
+            self.open(AccountView::Purchases);
+        }
+        let vac = match ctx.state.profiles.get(&ctx.state.steam_id) {
+            Some(p) if p.vac_banned => t!("VAC bans on record").to_string(),
+            Some(_) => t!("No VAC bans").to_string(),
+            None => "…".into(),
+        };
+        info_row(ui, t, t!("VAC status"), &vac, None);
+
         section(ui, t, t!("Contact"));
+        wrapped(ui, w::text(t!("Account security and contact changes open on Steam's website and aren't completed locally."), 12.5, t.text_dim));
+        ui.add_space(4.0);
         let email = ctx.state.email.as_ref().map(|(e, ok)| if *ok { format!("{e}  ·  {}", t!("verified")) } else { format!("{e}  ·  {}", t!("not verified")) }).unwrap_or_else(|| "—".into());
         if info_row(ui, t, t!("Email address"), &email, Some(t!("Change email address"))) {
-            self.web.request(ui, ctx, Site::Email);
+            self.request_web_action(ui, ctx, Site::Email);
         }
         let phone = match &security {
             Some(Ok(s)) if s.phone_verified => t!("A verified phone number is on your account").to_string(),
-            _ if client::STANDALONE_ARM => t!("Unknown").to_string(),
+            _ if client::STANDALONE_ARM || !live => t!("Unknown").to_string(),
             Some(Ok(_)) => t!("No phone number").to_string(),
             _ => "…".into(),
         };
         if info_row(ui, t, t!("Phone number"), &phone, Some(t!("Manage phone number"))) {
-            self.web.request(ui, ctx, Site::Phone);
+            self.request_web_action(ui, ctx, Site::Phone);
         }
-        // The store country follows the wallet's currency, like Steam's page.
-        let country = model::store_country(ctx.state.wallet.map(|(_, c)| c), &ctx.state.country).map(|c| c.to_uppercase()).unwrap_or_else(|| "—".into());
-        info_row(ui, t, t!("Store country"), &country, None);
 
         section(ui, t, t!("Security"));
-        if (!client::STANDALONE_ARM || (ctx.state.online() && ctx.state.account != "demo" && ctx.state.steam_id != 0))
-            && not_ready(ui, t, security.as_ref()) {
+        if live && not_ready(ui, t, security.as_ref()) {
             self.asked[0] = false;
         }
         if let Some(Ok(s)) = &security {
@@ -234,7 +265,7 @@ impl AccountPages {
                 (if client::STANDALONE_ARM { t!("Unknown") } else { t!("Off: your account isn't protected") }).to_string()
             };
             if info_row(ui, t, t!("Steam Guard"), &guard, Some(t!("Manage Steam Guard"))) {
-                self.web.request(ui, ctx, Site::Guard);
+                self.request_web_action(ui, ctx, Site::Guard);
             }
             let password = match (s.password_changed, s.password_reset) {
                 (Some(c), _) => t!("Last changed: {date}", date = date(Some(c))).to_string(),
@@ -242,7 +273,10 @@ impl AccountPages {
                 _ => "—".to_string(),
             };
             if info_row(ui, t, t!("Password"), &password, Some(t!("Change password"))) {
-                self.web.request(ui, ctx, Site::Password);
+                self.request_web_action(ui, ctx, Site::Password);
+            }
+            if info_row(ui, t, t!("Authorized devices"), t!("See and remove devices signed in to your account"), Some(t!("Manage devices"))) {
+                self.request_web_action(ui, ctx, Site::Devices);
             }
             if s.email_changed.is_some() {
                 info_row(ui, t, t!("Email address last changed"), &date(s.email_changed), None);
@@ -255,39 +289,35 @@ impl AccountPages {
                     info_row(ui, t, &name, &value, None);
                 }
             }
-        } else if client::STANDALONE_ARM {
+        } else if client::STANDALONE_ARM || !live {
             if info_row(ui, t, t!("Steam Guard"), t!("Unknown"), Some(t!("Manage Steam Guard"))) {
-                self.web.request(ui, ctx, Site::Guard);
+                self.request_web_action(ui, ctx, Site::Guard);
             }
             if info_row(ui, t, t!("Password"), "—", Some(t!("Change password"))) {
-                self.web.request(ui, ctx, Site::Password);
+                self.request_web_action(ui, ctx, Site::Password);
+            }
+            if info_row(ui, t, t!("Authorized devices"), t!("See and remove devices signed in to your account"), Some(t!("Manage devices"))) {
+                self.request_web_action(ui, ctx, Site::Devices);
             }
         }
-
-        section(ui, t, t!("Steam account"));
-        info_row(ui, t, t!("Account name"), &ctx.state.account, None);
-        info_row(ui, t, t!("Steam ID"), &ctx.state.steam_id.to_string(), None);
-        let balance = ctx.state.wallet.map(|(b, c)| model::format_money(b, c)).unwrap_or_else(|| "—".into());
-        if info_row(ui, t, t!("Steam Wallet"), &balance, Some(t!("Purchase history"))) {
-            self.open(AccountView::Purchases);
-        }
-        let vac = match ctx.state.profiles.get(&ctx.state.steam_id) {
-            Some(p) if p.vac_banned => t!("VAC bans on record").to_string(),
-            Some(_) => t!("No VAC bans").to_string(),
-            None => "…".into(),
-        };
-        info_row(ui, t, t!("VAC status"), &vac, None);
     }
 
     fn purchases(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         self.header(ui, t, t!("Purchase history"), Some(t!("Store and in-game purchases, gifts, refunds, wallet and Market transactions.")));
-        if !self.asked[1] {
+        let live = security_live(ctx.state);
+        if live && !self.asked[1] {
             self.asked[1] = true;
             self.loading_more = false;
             ctx.send(Command::LoadPurchases { language: language(), cursor: None });
+        } else if !live {
+            self.loading_more = false;
         }
         let page = ctx.state.purchases.clone();
-        if not_ready(ui, t, page.as_ref()) {
+        if !live && page.is_none() {
+            wrapped(ui, w::text(t!("Connect to Steam to view this page."), 13.5, t.text_dim));
+            return;
+        }
+        if live && not_ready(ui, t, page.as_ref()) {
             self.asked[1] = false;
         }
         let Some(Ok(page)) = page else { return };
@@ -338,17 +368,13 @@ impl AccountPages {
             });
         }
         ui.add_space(10.0);
-        if let Some(cursor) = &page.more {
+        if live && let Some(cursor) = &page.more {
             if self.loading_more {
                 ui.spinner();
             } else if w::button(ui, t, None, t!("Load more transactions"), w::Kind::Secondary, w::Size::Md).clicked() {
                 self.loading_more = true;
                 ctx.send(Command::LoadPurchases { language: language(), cursor: Some(cursor.clone()) });
             }
-        }
-        // A finished "load more" changes the cursor.
-        if self.loading_more && ctx.state.purchases.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|p| p.more != page.more || p.rows.len() != page.rows.len()) {
-            self.loading_more = false;
         }
         ui.add_space(6.0);
         ui.label(w::text(t!("For help with a purchase, Steam Support has a page per transaction."), 12.0, t.text_faint));
@@ -359,12 +385,17 @@ impl AccountPages {
 
     fn licenses(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         self.header(ui, t, t!("Licenses and product key activations"), Some(t!("Every game, DLC and package on your account, and how you got it.")));
-        if !self.asked[2] {
+        let live = security_live(ctx.state);
+        if live && !self.asked[2] {
             self.asked[2] = true;
             ctx.send(Command::LoadLicenses { language: language() });
         }
         let list = ctx.state.licenses.clone();
-        if not_ready(ui, t, list.as_ref()) {
+        if !live && list.is_none() {
+            wrapped(ui, w::text(t!("Connect to Steam to view this page."), 13.5, t.text_dim));
+            return;
+        }
+        if live && not_ready(ui, t, list.as_ref()) {
             self.asked[2] = false;
         }
         let Some(Ok(list)) = list else { return };
@@ -390,12 +421,18 @@ impl AccountPages {
 
     fn discard_family_edits(&mut self) {
         self.family_confirm = None;
+        self.family_confirm_fresh = false;
         self.family_invite_open = false;
         self.family_invite_query.clear();
         self.family_invite_role = FamilyRole::Adult;
         self.family_renaming = false;
         self.family_rename_text.clear();
         self.family_create_name.clear();
+    }
+
+    fn open_family_confirm(&mut self, confirm: FamilyConfirm) {
+        self.family_confirm = Some(confirm);
+        self.family_confirm_fresh = true;
     }
 
     fn bind_family(&mut self, owner: SteamId) {
@@ -429,16 +466,57 @@ impl AccountPages {
 
     pub(super) fn family_event(&mut self, event: &client::Event, state: &client::State) {
         use client::Event;
+        if matches!(event, Event::Purchases { .. }) {
+            self.loading_more = false;
+        }
         if self.family_owner != 0 && (state.phase != client::state::Phase::LoggedIn || state.steam_id != self.family_owner) {
+            self.web.clear();
+            self.asked = [false; 4];
+            self.loading_more = false;
+            self.license_filter.clear();
+            self.view = AccountView::Home;
             self.bind_family(0);
         }
-        if !matches!(event, Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::Link(_)
-            | Event::Family { .. } | Event::FamilyAction(..)) {
+        if !matches!(
+            event,
+            Event::LoggedIn { .. }
+                | Event::LoggedOut { .. }
+                | Event::ConnectionError { .. }
+                | Event::LoginFailed(_)
+                | Event::LoginCancelled
+                | Event::Link(_)
+                | Event::Family { .. }
+                | Event::FamilyAction(..)
+        ) {
             return;
         }
         let me = family_owner(state);
+        if matches!(
+            event,
+            Event::LoggedOut { .. }
+                | Event::ConnectionError { .. }
+                | Event::LoginFailed(_)
+                | Event::LoginCancelled
+        ) {
+            self.web.clear();
+            self.asked = [false; 4];
+            self.loading_more = false;
+            self.license_filter.clear();
+            self.view = AccountView::Home;
+            self.bind_family(0);
+            self.invalidate_family();
+            return;
+        }
+        let owner_changed = self.family_owner != 0 && self.family_owner != me;
         self.bind_family(me);
         if !state.online() || matches!(event, Event::LoggedIn { .. }) {
+            self.web.clear();
+            self.asked = [false; 4];
+            self.loading_more = false;
+            if owner_changed || me == 0 {
+                self.license_filter.clear();
+                self.view = AccountView::Home;
+            }
             self.invalidate_family();
             return;
         }
@@ -522,8 +600,69 @@ impl AccountPages {
         ui.add_space(10.0);
     }
 
+    fn family_confirm_matches(&self, confirm: &FamilyConfirm, me: SteamId) -> bool {
+        let Some(status) = self.family_cache.as_deref() else { return false };
+        if !family_matches(me, status) {
+            return false;
+        }
+        match confirm {
+            FamilyConfirm::Leave { family_id, .. } => {
+                status.family.as_ref().is_some_and(|f| f.id == *family_id && f.members.iter().any(|m| m.steam_id == me))
+            }
+            FamilyConfirm::RemoveMember { family_id, steam_id, .. } => {
+                status.role == FamilyRole::Adult
+                    && *steam_id != 0
+                    && *steam_id != me
+                    && status.family.as_ref().is_some_and(|f| f.id == *family_id && f.members.iter().any(|m| m.steam_id == *steam_id))
+            }
+            FamilyConfirm::CancelInvite { family_id, steam_id, .. } => {
+                status.role == FamilyRole::Adult
+                    && *steam_id != 0
+                    && *steam_id != me
+                    && status.family.as_ref().is_some_and(|f| f.id == *family_id && f.invites.iter().any(|(id, _)| *id == *steam_id))
+            }
+            FamilyConfirm::DeclineInvite { family_id, .. } => {
+                status.family.is_none() && status.invites.iter().any(|inv| inv.family_id == *family_id)
+            }
+            FamilyConfirm::DeleteFamily { family_id, .. } => {
+                status.role == FamilyRole::Adult
+                    && status.family.as_ref().is_some_and(|f| f.id == *family_id && f.members.len() <= 1)
+            }
+        }
+    }
+
+    fn resolve_family_confirm(&mut self, state: &client::State, confirmed: bool, cancelled: bool) -> Option<Command> {
+        let confirm = self.family_confirm.as_ref()?.clone();
+        let me = family_owner(state);
+        let live = state.online()
+            && me != 0
+            && me == self.family_owner
+            && self.family_fresh
+            && !self.family_busy
+            && self.family_confirm_matches(&confirm, me);
+        if cancelled || !live {
+            self.family_confirm = None;
+            self.family_confirm_fresh = false;
+            return None;
+        }
+        if !confirmed {
+            return None;
+        }
+        self.family_confirm = None;
+        self.family_confirm_fresh = false;
+        self.family_busy = true;
+        Some(match confirm {
+            FamilyConfirm::Leave { family_id, .. } => Command::RemoveFromFamily { family_id, steam_id: me, language: language() },
+            FamilyConfirm::RemoveMember { family_id, steam_id, .. } => Command::RemoveFromFamily { family_id, steam_id, language: language() },
+            FamilyConfirm::CancelInvite { family_id, steam_id, .. } => Command::CancelFamilyInvite { family_id, steam_id, language: language() },
+            FamilyConfirm::DeclineInvite { family_id, .. } => Command::CancelFamilyInvite { family_id, steam_id: me, language: language() },
+            FamilyConfirm::DeleteFamily { family_id, .. } => Command::DeleteFamily { family_id, language: language() },
+        })
+    }
+
     fn family_confirm_modal(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let Some(confirm) = self.family_confirm.clone() else { return };
+        let fresh = std::mem::take(&mut self.family_confirm_fresh);
         let (title, body, action_label) = match &confirm {
             FamilyConfirm::Leave { family_name, .. } => (
                 t!("Leave {name}?", name = family_name).to_string(),
@@ -552,7 +691,7 @@ impl AccountPages {
             ),
         };
         let (mut confirmed, mut cancelled) = (false, false);
-        w::modal(ui.ctx(), egui::Id::unique("confirm-family-action")).show(ui.ctx(), |ui| {
+        let modal = w::modal(ui.ctx(), egui::Id::unique("confirm-family-action")).show(ui.ctx(), |ui| {
             ui.set_width(460.0);
             ui.label(w::text_bold(&title, 18.0, t.text));
             ui.add_space(8.0);
@@ -561,22 +700,22 @@ impl AccountPages {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 confirmed = w::button(ui, t, None, &action_label, w::Kind::Danger, w::Size::Md).clicked();
-                cancelled = w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked();
+                let cancel_btn = w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md);
+                if fresh {
+                    cancel_btn.request_focus();
+                }
+                cancelled = cancel_btn.clicked();
             });
         });
-        if confirmed {
-            self.family_confirm = None;
-            self.family_busy = true;
-            let me = ctx.state.steam_id;
-            match confirm {
-                FamilyConfirm::Leave { family_id, .. } => ctx.send(Command::RemoveFromFamily { family_id, steam_id: me, language: language() }),
-                FamilyConfirm::RemoveMember { family_id, steam_id, .. } => ctx.send(Command::RemoveFromFamily { family_id, steam_id, language: language() }),
-                FamilyConfirm::CancelInvite { family_id, steam_id, .. } => ctx.send(Command::CancelFamilyInvite { family_id, steam_id, language: language() }),
-                FamilyConfirm::DeclineInvite { family_id, .. } => ctx.send(Command::CancelFamilyInvite { family_id, steam_id: me, language: language() }),
-                FamilyConfirm::DeleteFamily { family_id, .. } => ctx.send(Command::DeleteFamily { family_id, language: language() }),
-            }
-        } else if cancelled {
-            self.family_confirm = None;
+        cancelled |= modal.should_close()
+            || ui.ctx().input(|i| {
+                i.key_pressed(egui::Key::Escape)
+                    || !i.viewport().focused.unwrap_or(i.raw.focused)
+                    || i.viewport().minimized == Some(true)
+                    || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))
+            });
+        if let Some(cmd) = self.resolve_family_confirm(ctx.state, confirmed && !fresh, cancelled) {
+            ctx.send(cmd);
         }
     }
 
@@ -589,7 +728,7 @@ impl AccountPages {
         let me = ctx.state.steam_id;
         let already = |id: SteamId| id == me || family.members.iter().any(|m| m.steam_id == id) || family.invites.iter().any(|(i, _)| *i == id);
 
-        w::modal(ui.ctx(), egui::Id::unique("family-invite-member")).show(ui.ctx(), |ui| {
+        let modal = w::modal(ui.ctx(), egui::Id::unique("family-invite-member")).show(ui.ctx(), |ui| {
             ui.set_width(480.0);
             ui.horizontal(|ui| {
                 ui.label(w::text_bold(t!("Invite to family"), 18.0, t.text));
@@ -682,7 +821,22 @@ impl AccountPages {
             });
         });
 
-        if let Some(steam_id) = chosen {
+        close |= modal.should_close()
+            || ui.ctx().input(|i| {
+                i.key_pressed(egui::Key::Escape)
+                    || !i.viewport().focused.unwrap_or(i.raw.focused)
+                    || i.viewport().minimized == Some(true)
+                    || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))
+            });
+        let live = ctx.state.online()
+            && family_owner(ctx.state) == self.family_owner
+            && self.family_owner != 0
+            && self.family_fresh
+            && !self.family_busy;
+        if close || !live {
+            self.family_invite_open = false;
+            self.family_invite_query.clear();
+        } else if let Some(steam_id) = chosen.filter(|id| !already(*id)) {
             self.family_invite_open = false;
             self.family_invite_query.clear();
             self.family_busy = true;
@@ -692,9 +846,24 @@ impl AccountPages {
                 role: self.family_invite_role,
                 language: language(),
             });
-        } else if close {
-            self.family_invite_open = false;
         }
+    }
+
+    fn family_web_parental_card(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        section(ui, t, t!("Parental controls and purchase requests"));
+        w::panel(t).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    wrapped(ui, w::text(t!("Parental controls and purchase requests open on Steam's site"), 13.0, t.text_dim));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if w::button(ui, t, Some(icons::GEAR), t!("Open on Steam"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                        self.request_web_action(ui, ctx, Site::Family);
+                    }
+                });
+            });
+        });
     }
 
     pub fn family(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
@@ -770,7 +939,7 @@ impl AccountPages {
                                         ctx.send(Command::JoinFamily { family_id: inv.family_id, language: language() });
                                     }
                                     if w::button(ui, t, Some(icons::X), t!("Decline"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                                        self.family_confirm = Some(FamilyConfirm::DeclineInvite {
+                                        self.open_family_confirm(FamilyConfirm::DeclineInvite {
                                             family_id: inv.family_id,
                                             inviter_name: inviter_name.clone(),
                                         });
@@ -806,14 +975,8 @@ impl AccountPages {
                         });
                     });
                 });
-                ui.add_space(8.0);
-                if w::button(ui, t, Some(icons::GEAR), t!("Open on Steam"), w::Kind::Ghost, w::Size::Sm)
-                    .on_hover_text(t!("Parental controls and purchase requests open on Steam's site"))
-                    .clicked()
-                {
-                    self.web.request(ui, ctx, Site::Family);
-                }
             });
+            self.family_web_parental_card(ui, t, ctx);
             if editable && !self.family_busy { self.family_confirm_modal(ui, t, ctx); }
             return;
         };
@@ -849,18 +1012,18 @@ impl AccountPages {
                     .on_hover_text(t!("Parental controls and purchase requests open on Steam's site"))
                     .clicked()
                 {
-                    self.web.request(ui, ctx, Site::Family);
+                    self.request_web_action(ui, ctx, Site::Family);
                 }
                 ui.add_enabled_ui(editable && !self.family_busy, |ui| {
                     if is_adult && family.members.len() <= 1 {
                         if w::button(ui, t, Some(icons::TRASH), t!("Delete family"), w::Kind::Danger, w::Size::Sm).clicked() {
-                            self.family_confirm = Some(FamilyConfirm::DeleteFamily {
+                            self.open_family_confirm(FamilyConfirm::DeleteFamily {
                                 family_id: family.id,
                                 family_name: family.name.clone(),
                             });
                         }
                     } else if w::button(ui, t, Some(icons::SIGN_OUT), t!("Leave family"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                        self.family_confirm = Some(FamilyConfirm::Leave {
+                        self.open_family_confirm(FamilyConfirm::Leave {
                             family_id: family.id,
                             family_name: family.name.clone(),
                         });
@@ -914,7 +1077,7 @@ impl AccountPages {
                         if is_adult && m.steam_id != me && m.steam_id != 0 {
                             ui.add_enabled_ui(editable && !self.family_busy, |ui| {
                                 if w::button(ui, t, Some(icons::TRASH), t!("Remove"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                                    self.family_confirm = Some(FamilyConfirm::RemoveMember {
+                                    self.open_family_confirm(FamilyConfirm::RemoveMember {
                                         family_id: family.id,
                                         steam_id: m.steam_id,
                                         name: name.clone(),
@@ -956,7 +1119,7 @@ impl AccountPages {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.add_enabled_ui(editable && !self.family_busy, |ui| {
                                     if w::button(ui, t, Some(icons::X), t!("Cancel invite"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                                        self.family_confirm = Some(FamilyConfirm::CancelInvite {
+                                        self.open_family_confirm(FamilyConfirm::CancelInvite {
                                             family_id: family.id,
                                             steam_id: *id,
                                             name: name.clone(),
@@ -1015,6 +1178,8 @@ impl AccountPages {
                 ctx.navigate("store", Some(a.app_id.to_string()));
             }
         }
+
+        self.family_web_parental_card(ui, t, ctx);
 
         if is_adult && !self.family_busy && family.free_spots > 0 {
             self.family_invite_modal(ui, t, ctx, family);
@@ -1107,5 +1272,139 @@ mod family_access_tests {
         assert!(page.family_confirm.is_none() && page.family_cache.is_none() && page.family_notice.is_none());
         assert!(!page.family_busy && page.family_rename_text.is_empty());
         assert!(page.request_family(true));
+    }
+
+    #[test]
+    fn family_confirm_defaults_to_cancel_and_rejects_stale_or_offline_sessions() {
+        let mut state = live();
+        let mut page = AccountPages::default();
+        let mut status = group(FamilyRole::Adult);
+        status.family.as_mut().unwrap().members.push(model::FamilyMember {
+            steam_id: 9,
+            role: FamilyRole::Child,
+            ..Default::default()
+        });
+        status.family.as_mut().unwrap().invites.push((12, FamilyRole::Child));
+        page.family_event(&Event::Family { steam_id: 7, result: Ok(status) }, &state);
+
+        // Cancel wins over simultaneous confirm and fires no command.
+        page.open_family_confirm(FamilyConfirm::RemoveMember { family_id: 11, steam_id: 9, name: "kid".into() });
+        assert!(page.family_confirm_fresh);
+        assert!(page.resolve_family_confirm(&state, false, false).is_none());
+        assert!(page.family_confirm.is_some() && !page.family_busy);
+        assert!(page.resolve_family_confirm(&state, true, true).is_none());
+        assert!(page.family_confirm.is_none() && !page.family_confirm_fresh && !page.family_busy);
+
+        // Explicit confirm on live matching snapshot dispatches once and marks busy.
+        page.open_family_confirm(FamilyConfirm::RemoveMember { family_id: 11, steam_id: 9, name: "kid".into() });
+        assert!(matches!(
+            page.resolve_family_confirm(&state, true, false),
+            Some(Command::RemoveFromFamily { family_id: 11, steam_id: 9, .. })
+        ));
+        assert!(page.family_busy && page.family_confirm.is_none());
+        assert!(page.resolve_family_confirm(&state, true, false).is_none());
+
+        // Offline transition drops confirmation even if confirm is true.
+        page.family_busy = false;
+        page.open_family_confirm(FamilyConfirm::CancelInvite { family_id: 11, steam_id: 12, name: "inv".into() });
+        state.apply(&Event::Link(Link::Offline));
+        assert!(page.resolve_family_confirm(&state, true, false).is_none());
+        assert!(page.family_confirm.is_none() && !page.family_busy);
+
+        // Back online with a fresh child role rejects adult-only actions and mismatched family IDs.
+        state.apply(&Event::Link(Link::Online));
+        page.family_event(&Event::Family { steam_id: 7, result: Ok(group(FamilyRole::Child)) }, &state);
+        page.open_family_confirm(FamilyConfirm::DeleteFamily { family_id: 11, family_name: "fam".into() });
+        assert!(page.resolve_family_confirm(&state, true, false).is_none());
+        assert!(page.family_confirm.is_none());
+
+        page.open_family_confirm(FamilyConfirm::Leave { family_id: 99, family_name: "wrong".into() });
+        assert!(page.resolve_family_confirm(&state, true, false).is_none());
+        assert!(page.family_confirm.is_none());
+
+        // Incoming invite decline requires a matching pending invite.
+        let pending_invite = model::FamilyStatus {
+            role: FamilyRole::Unknown,
+            family: None,
+            invites: vec![model::FamilyInvite { family_id: 22, inviter: 9, role: FamilyRole::Adult, awaiting_2fa: false }],
+            ..Default::default()
+        };
+        page.family_event(&Event::Family { steam_id: 7, result: Ok(pending_invite) }, &state);
+        page.open_family_confirm(FamilyConfirm::DeclineInvite { family_id: 22, inviter_name: "host".into() });
+        assert!(matches!(
+            page.resolve_family_confirm(&state, true, false),
+            Some(Command::CancelFamilyInvite { family_id: 22, steam_id: 7, .. })
+        ));
+    }
+
+    #[test]
+    fn account_session_transitions_invalidate_stale_subpages_and_loading_more() {
+        let mut state = live();
+        let mut page = AccountPages::default();
+        page.open(AccountView::Purchases);
+        page.asked = [true, true, true, true];
+        page.loading_more = true;
+        page.license_filter = "portal".into();
+        page.family_event(&Event::Family { steam_id: 7, result: Ok(group(FamilyRole::Adult)) }, &state);
+        page.open_family_confirm(FamilyConfirm::DeleteFamily { family_id: 11, family_name: "fam".into() });
+
+        // Purchases reply settles loading_more.
+        page.family_event(
+            &Event::Purchases { more: true, result: Ok(model::PurchasePage::default()) },
+            &state,
+        );
+        assert!(!page.loading_more);
+
+        // Switching Settings tabs discards open family confirmations/edits.
+        page.open(AccountView::Details);
+        assert!(page.family_confirm.is_none() && !page.family_confirm_fresh);
+
+        // Going offline resets asked flags and loading_more.
+        page.asked = [true, true, true, true];
+        page.loading_more = true;
+        let off = Event::Link(Link::Offline);
+        state.apply(&off);
+        page.family_event(&off, &state);
+        assert_eq!(page.asked, [false; 4]);
+        assert!(!page.loading_more && !page.family_fresh);
+
+        // Auth failure / logout resets subpage view, filters, and family cache.
+        state.apply(&Event::Link(Link::Online));
+        page.view = AccountView::Licenses;
+        page.license_filter = "secret".into();
+        let failed = Event::LoginFailed("expired".into());
+        state.apply(&failed);
+        page.family_event(&failed, &state);
+        assert_eq!(page.view, AccountView::Home);
+        assert!(page.license_filter.is_empty());
+        assert!(page.family_cache.is_none() && page.family_owner == 0);
+        assert_eq!(page.asked, [false; 4]);
+    }
+
+    #[test]
+    fn read_only_security_guards_and_family_actions_never_fake_local_completion() {
+        let mut state = State::default();
+        assert!(!security_live(&state));
+
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "demo".into() });
+        assert!(!security_live(&state));
+
+        state = live();
+        assert!(security_live(&state));
+        state.apply(&Event::Link(Link::Offline));
+        assert!(!security_live(&state));
+
+        // FamilyAction when idle or offline never fabricates a completion notice or edits cache.
+        let mut page = AccountPages::default();
+        state = live();
+        page.family_event(&Event::Family { steam_id: 7, result: Ok(group(FamilyRole::Adult)) }, &state);
+        page.family_event(&Event::FamilyAction(Ok(FamilyActionDone::Renamed)), &state);
+        assert!(page.family_notice.is_none() && page.family_fresh && page.family_cache.is_some());
+
+        // Confirmed rename invalidates local snapshot and waits for Steam's authoritative reload.
+        page.family_busy = true;
+        page.family_event(&Event::FamilyAction(Ok(FamilyActionDone::Renamed)), &state);
+        assert!(!page.family_busy && page.family_pending && !page.family_fresh && page.family_cache.is_none());
+        assert!(page.family_notice.as_ref().is_some_and(|(is_err, _)| !is_err));
     }
 }

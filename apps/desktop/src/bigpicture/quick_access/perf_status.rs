@@ -340,36 +340,40 @@ fn parse_battery_percent(uevent: &str) -> Option<u8> {
 
 #[cfg(any(test, target_os = "linux"))]
 fn parse_power_mw(uevent: &str) -> Option<u32> {
-    let vi_mw = (|| {
-        let uv = uevent_field(uevent, "VOLTAGE_NOW")?
+    let raw_uv = uevent_field(uevent, "VOLTAGE_NOW")
+        .and_then(|v| v.parse::<i64>().ok())
+        .map(i64::unsigned_abs);
+    let raw_ua = ["CURRENT_NOW", "CURRENT_AVG"].into_iter().find_map(|key| {
+        uevent_field(uevent, key)?
             .parse::<i64>()
-            .ok()?
-            .unsigned_abs();
-        if uv == 0 {
-            return None;
+            .ok()
+            .map(i64::unsigned_abs)
+    });
+    let vi_mw = match (raw_uv, raw_ua) {
+        (Some(uv), Some(ua)) if uv > 0 && ua > 0 => {
+            let mw = (u128::from(uv) * u128::from(ua)) / 1_000_000_000;
+            (50..=150_000).contains(&mw).then_some(mw as u32)
         }
-        let ua = ["CURRENT_NOW", "CURRENT_AVG"].into_iter().find_map(|key| {
-            uevent_field(uevent, key)?
-                .parse::<i64>()
-                .ok()
-                .map(i64::unsigned_abs)
-                .filter(|&ua| ua > 0)
-        })?;
-        let mw = (u128::from(uv) * u128::from(ua)) / 1_000_000_000;
-        (50..=150_000).contains(&mw).then_some(mw as u32)
-    })();
+        _ => None,
+    };
+    let is_idle_current = matches!(raw_ua, Some(0))
+        || uevent_field(uevent, "STATUS")
+            .is_some_and(|s| s.eq_ignore_ascii_case("Full"));
 
     for key in ["POWER_NOW", "POWER_AVG"] {
         if let Some(uw) = uevent_field(uevent, key).and_then(|v| v.parse::<i64>().ok()) {
             let mw = uw.unsigned_abs() / 1000;
             if (50..=150_000).contains(&mw) {
                 let mw = mw as u32;
-                // Guard against qcom-battmgr unsigned 16-bit wrap (~65.5 W while V*I is ~1 W).
+                // Guard against qcom-battmgr bogus ~65-72 W readings while V*I is ~1 W or battery is Full/0 A.
                 if let Some(real_vi) = vi_mw
                     && mw > 20_000
                     && mw > real_vi.saturating_mul(4)
                 {
                     return Some(real_vi);
+                }
+                if is_idle_current && mw > 20_000 {
+                    return vi_mw;
                 }
                 return Some(mw);
             }
