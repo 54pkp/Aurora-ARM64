@@ -146,10 +146,8 @@ pub(crate) struct WifiDetails {
     /// Cached signal percentage `0..=100` when connected and readable.
     pub signal: Option<u8>,
     /// True when all rfkill-managed radios are blocked (airplane mode).
-    #[allow(dead_code)]
     pub airplane_mode: bool,
     /// True when Wi-Fi is soft- or hard-blocked by rfkill.
-    #[allow(dead_code)]
     pub rfkill_blocked: bool,
 }
 
@@ -291,7 +289,6 @@ impl SystemStatus {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn bluetooth_detail(&self) -> String {
         match self.health.bluetooth.power {
             BluetoothPower::On => {
@@ -307,7 +304,42 @@ impl SystemStatus {
             }
             BluetoothPower::Off => t!("Off").into(),
             BluetoothPower::Unavailable => t!("Unavailable").into(),
-            BluetoothPower::Unknown => t!("Unknown").into(),
+            BluetoothPower::Unknown => match self.controls.radios.bluetooth {
+                super::controls::RadioState::On => t!("On").into(),
+                super::controls::RadioState::Off => t!("Off").into(),
+                super::controls::RadioState::Unavailable => t!("Unavailable").into(),
+                super::controls::RadioState::Unknown => t!("Unknown").into(),
+            },
+        }
+    }
+
+    pub(crate) fn bluetooth_toggle_target(&self) -> Option<bool> {
+        match self.controls.radios.bluetooth {
+            super::controls::RadioState::On => Some(false),
+            super::controls::RadioState::Off => Some(true),
+            super::controls::RadioState::Unavailable => None,
+            super::controls::RadioState::Unknown => match self.health.bluetooth.power {
+                BluetoothPower::On => Some(false),
+                BluetoothPower::Off => Some(true),
+                BluetoothPower::Unavailable | BluetoothPower::Unknown => None,
+            },
+        }
+    }
+
+    pub(crate) fn airplane_mode_detail(&self) -> String {
+        match self.controls.radios.airplane_mode {
+            super::controls::RadioState::On => t!("On").into(),
+            super::controls::RadioState::Off => t!("Off").into(),
+            super::controls::RadioState::Unavailable => t!("Unavailable").into(),
+            super::controls::RadioState::Unknown => {
+                if self.health.wifi_details.airplane_mode {
+                    t!("On").into()
+                } else if self.health.wifi != Wifi::Unknown || self.health.bluetooth.power != BluetoothPower::Unknown {
+                    t!("Off").into()
+                } else {
+                    t!("Unknown").into()
+                }
+            }
         }
     }
 

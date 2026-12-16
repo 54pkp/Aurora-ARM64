@@ -17,7 +17,7 @@ mod controls;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod telemetry;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub use controls::{Backlight, Output, SystemMonitor};
+pub use controls::{Backlight, Output, RadioError, RadioState, SystemMonitor};
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 pub use controls::Target;
 

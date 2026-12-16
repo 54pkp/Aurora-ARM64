@@ -3081,7 +3081,14 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             paint::line(&p, pos2(x, y + 36.0 * s), Align2::LEFT_CENTER, label, w::font(20.0 * s), f.t.text_dim, (f.view.right() - f.pad - x).max(0.0));
         }
     }
-    y += 72.0 * s + 56.0 * s;
+    y += 72.0 * s + 30.0 * s;
+    if let Some(d) = &details {
+        let pics_deck = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)).map(|a| a.deck);
+        paint_store_compat_badges(ui, f, left, &mut y, d, pics_deck);
+        y += 28.0 * s;
+    } else {
+        y += 26.0 * s;
+    }
 
     // Trailers: play over the page (A pauses, left/right seek, B closes).
     let trailers = with_store(f.app, f.actions, |st, _| st.trailers_for(id)).unwrap_or_default();
@@ -3130,6 +3137,115 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
 
     store_reviews(bp, ui, f, id, &mut y);
     y - top + 20.0 * s
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompatBadgeKind {
+    Positive,
+    Neutral,
+    Warning,
+    Muted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompatBadge {
+    icon: &'static str,
+    label: String,
+    kind: CompatBadgeKind,
+}
+
+fn store_app_compat_badges(details: &store::Details, pics_deck: Option<u8>) -> Vec<CompatBadge> {
+    let mut badges = Vec::new();
+    let deck = if details.steam_deck != store::SteamDeckCompat::Unknown {
+        details.steam_deck
+    } else {
+        pics_deck.map(store::SteamDeckCompat::from_category).unwrap_or(store::SteamDeckCompat::Unknown)
+    };
+    let (deck_icon, deck_status, deck_kind) = match deck {
+        store::SteamDeckCompat::Verified => (icons::CHECK, t!("Verified"), CompatBadgeKind::Positive),
+        store::SteamDeckCompat::Playable => (icons::INFO, t!("Playable"), CompatBadgeKind::Warning),
+        store::SteamDeckCompat::Unsupported => (icons::X, t!("Unsupported"), CompatBadgeKind::Muted),
+        store::SteamDeckCompat::Unknown => (icons::QUESTION, t!("Unknown"), CompatBadgeKind::Muted),
+    };
+    badges.push(CompatBadge {
+        icon: deck_icon,
+        label: format!("{}: {deck_status}", t!("Steam Deck")),
+        kind: deck_kind,
+    });
+    let (windows, mac, linux) = details.platforms;
+    if linux {
+        badges.push(CompatBadge { icon: icons::LINUX, label: "Linux".into(), kind: CompatBadgeKind::Positive });
+    }
+    if windows {
+        badges.push(CompatBadge { icon: icons::WINDOWS, label: "Windows".into(), kind: CompatBadgeKind::Neutral });
+    }
+    if mac {
+        badges.push(CompatBadge { icon: icons::APPLE, label: "macOS".into(), kind: CompatBadgeKind::Neutral });
+    }
+    match details.controller_support {
+        store::ControllerSupport::Full => badges.push(CompatBadge {
+            icon: icons::CONTROLLER,
+            label: t!("Full controller support").into(),
+            kind: CompatBadgeKind::Positive,
+        }),
+        store::ControllerSupport::Partial => badges.push(CompatBadge {
+            icon: icons::CONTROLLER,
+            label: t!("Partial controller support").into(),
+            kind: CompatBadgeKind::Neutral,
+        }),
+        store::ControllerSupport::None => {}
+    }
+    badges
+}
+
+fn paint_store_compat_badges(
+    ui: &Ui,
+    f: &Frame,
+    left: f32,
+    y: &mut f32,
+    details: &store::Details,
+    pics_deck: Option<u8>,
+) {
+    let s = f.s;
+    let max_right = f.view.right() - f.pad;
+    let p = ui.painter();
+    let badges = store_app_compat_badges(details, pics_deck);
+    let badge_h = 38.0 * s;
+    let gap_x = 12.0 * s;
+    let gap_y = 10.0 * s;
+    let pad_x = 14.0 * s;
+    let mut x = left;
+    let mut row_y = *y;
+    for badge in &badges {
+        let text = format!("{}  {}", badge.icon, badge.label);
+        let galley = p.layout_no_wrap(text.clone(), w::font_semibold(17.0 * s), f.t.text);
+        let width = (galley.size().x + pad_x * 2.0).min((max_right - left).max(80.0 * s));
+        if x > left && x + width > max_right {
+            x = left;
+            row_y += badge_h + gap_y;
+        }
+        let rect = Rect::from_min_size(pos2(x, row_y), vec2(width, badge_h));
+        let (fill, fg) = match badge.kind {
+            CompatBadgeKind::Positive => (f.t.play.gamma_multiply(0.18), f.t.play),
+            CompatBadgeKind::Warning => (f.t.away.gamma_multiply(0.18), f.t.away),
+            CompatBadgeKind::Neutral => (f.t.surface, f.t.text),
+            CompatBadgeKind::Muted => (f.t.surface, f.t.text_dim),
+        };
+        p.rect_filled(rect, paint::radius(10.0 * s), fill);
+        paint::line(p, rect.center(), Align2::CENTER_CENTER, &text, w::font_semibold(17.0 * s), fg, width - pad_x);
+        x += width + gap_x;
+    }
+    *y = row_y + badge_h + 10.0 * s;
+    paint::line(
+        p,
+        pos2(left, *y),
+        Align2::LEFT_TOP,
+        t!("Official Steam Deck rating (separate from Odin 3 runtime)."),
+        w::font(15.5 * s),
+        f.t.text_faint,
+        (max_right - left).max(80.0 * s),
+    );
+    *y += 24.0 * s;
 }
 
 fn review_filter() -> model::ReviewFilter {
@@ -4619,6 +4735,48 @@ mod store_price_tests {
             assert_eq!(store_app_buy_label(Some(&details)), t!("Buy for {price}", price = "免费"));
             details.price = Some(discounted);
             assert_eq!(store_app_buy_label(Some(&details)), t!("Buy for {price}", price = "¥ 34.00"));
+        });
+    }
+
+    #[test]
+    fn store_app_compat_badges_surface_platforms_deck_and_controller_in_zh_and_en() {
+        let mut details = store::Details {
+            platforms: (true, true, true),
+            steam_deck: store::SteamDeckCompat::Verified,
+            controller_support: store::ControllerSupport::Full,
+            ..Default::default()
+        };
+
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let badges = super::store_app_compat_badges(&details, None);
+            let labels: Vec<&str> = badges.iter().map(|b| b.label.as_str()).collect();
+            assert_eq!(labels, vec!["Steam Deck: Verified", "Linux", "Windows", "macOS", "Full controller support"]);
+        });
+
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let badges = super::store_app_compat_badges(&details, None);
+            let labels: Vec<&str> = badges.iter().map(|b| b.label.as_str()).collect();
+            assert_eq!(labels, vec!["Steam Deck: 已通过验证", "Linux", "Windows", "macOS", "完全支持控制器"]);
+        });
+
+        // Falls back to PICS deck rating when store report is Unknown, and handles Partial controller support.
+        details.steam_deck = store::SteamDeckCompat::Unknown;
+        details.platforms = (true, false, false);
+        details.controller_support = store::ControllerSupport::Partial;
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let badges = super::store_app_compat_badges(&details, Some(2));
+            let labels: Vec<&str> = badges.iter().map(|b| b.label.as_str()).collect();
+            assert_eq!(labels[0], "Steam Deck: 可玩");
+            assert_eq!(labels[1], "Windows");
+            assert_eq!(labels.len(), 3);
+        });
+
+        // Unsupported and no controller support.
+        details.controller_support = store::ControllerSupport::None;
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let badges = super::store_app_compat_badges(&details, Some(1));
+            let labels: Vec<&str> = badges.iter().map(|b| b.label.as_str()).collect();
+            assert_eq!(labels, vec!["Steam Deck: Unsupported", "Windows"]);
         });
     }
 }

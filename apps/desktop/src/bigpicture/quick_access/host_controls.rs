@@ -1,4 +1,4 @@
-use super::super::system::{Backlight, Output};
+use super::super::system::{Backlight, Output, RadioError};
 use super::{BigPicture, DrawerRows, Frame, Step, icons, level, qa_id, t};
 use super::{paint, w};
 use egui::{Align2, pos2};
@@ -42,12 +42,34 @@ fn crossed_unmute(last_mute: Option<(bool, Option<u16>, bool)>, muted: bool) -> 
     last_mute.is_some_and(|(was_muted, _, _)| was_muted && !muted)
 }
 
+fn bluetooth_toggle_action(
+    target: Option<bool>,
+    pending_radio: bool,
+    demo: bool,
+    unavailable: bool,
+) -> Option<bool> {
+    if demo || unavailable || pending_radio {
+        return None;
+    }
+    target
+}
+
+fn radio_error_note(error: RadioError) -> Option<&'static str> {
+    match error {
+        RadioError::None => None,
+        RadioError::Unconfirmed => Some(t!("Wireless change not confirmed.")),
+        RadioError::Unavailable => Some(t!("Wireless control unavailable.")),
+        RadioError::SshSessionActive => Some(t!("Wireless toggle blocked while SSH is active.")),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     preview: Option<(Output, Output)>,
     last_output: Option<Output>,
     last_volume: Option<u8>,
     last_mute: Option<(bool, Option<u16>, bool)>,
+    last_bluetooth: Option<(Option<bool>, bool)>,
     last_brightness: Option<u8>,
     last_light: Option<Backlight>,
     suspend: bool,
@@ -172,6 +194,13 @@ impl Panel {
         (same_output, same_mute, same_light)
     }
 
+    fn observe_bluetooth(&mut self, sys: &super::super::system::SystemStatus) -> bool {
+        let current = (sys.bluetooth_toggle_target(), sys.controls.pending_radio);
+        let same = self.last_bluetooth == Some(current);
+        self.last_bluetooth = Some(current);
+        same
+    }
+
     pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &Frame<'_>, step: Step) {
         let sys = &bp.sys_status;
         let controls = &sys.controls;
@@ -186,7 +215,8 @@ impl Panel {
             sys.can_set_brightness,
         );
         let (same_output, same_mute, same_light) = self.observe(sys);
-        if !same_output || !same_light || !same_mute {
+        let same_bluetooth = self.observe_bluetooth(sys);
+        if !same_output || !same_light || !same_mute || !same_bluetooth {
             if !same_output {
                 self.cancel();
             }
@@ -204,6 +234,48 @@ impl Panel {
             let s = rows.s;
             paint::wrapped(rows.ui.painter(), pos2(rect.left() + 12.0 * s, rect.top() + 10.0 * s),
                 &text, w::font(17.5 * s), rows.theme.text, (rect.width() - 24.0 * s).max(40.0), 3);
+        }
+        // Bluetooth: safe toggle when controllable, read-only status otherwise.
+        let bt_detail = sys.bluetooth_detail();
+        let bt_action = bluetooth_toggle_action(
+            sys.bluetooth_toggle_target(),
+            controls.pending_radio,
+            f.app.demo,
+            controls.unavailable,
+        );
+        if bt_action.is_some() || controls.pending_radio {
+            if rows.button(qa_id("system-bluetooth"), icons::PLUGS, t!("Bluetooth"), &bt_detail, false)
+                && rows.active
+                && same_bluetooth
+                && Self::directed_at(rows, step, "system-bluetooth")
+                && rows.focus.focused().is_some_and(|(rect, _)| rows.clip.contains(rect.center()))
+                && let Some(enable) = bt_action
+            {
+                bp.system.set_bluetooth(enable, &ctx);
+                ctx.request_repaint();
+            }
+        } else {
+            let rect = rows.next_rect(64.0);
+            let _ = rows.tile(qa_id("system-bluetooth"), rect);
+            let s = rows.s;
+            let text = format!("{} · {bt_detail}", t!("Bluetooth"));
+            paint::wrapped(rows.ui.painter(), pos2(rect.left() + 12.0 * s, rect.top() + 10.0 * s),
+                &text, w::font(17.5 * s), rows.theme.text, (rect.width() - 24.0 * s).max(40.0), 2);
+        }
+        // Airplane mode: read-only status row so remote Wi-Fi / SSH is never accidentally killed.
+        {
+            let rect = rows.next_rect(64.0);
+            let _ = rows.tile(qa_id("system-airplane"), rect);
+            let s = rows.s;
+            let text = format!("{} · {}", t!("Airplane mode"), sys.airplane_mode_detail());
+            paint::wrapped(rows.ui.painter(), pos2(rect.left() + 12.0 * s, rect.top() + 10.0 * s),
+                &text, w::font(17.5 * s), rows.theme.text, (rect.width() - 24.0 * s).max(40.0), 2);
+        }
+        if controls.radios.ssh_active {
+            rows.note(t!("Airplane mode toggle disabled while SSH is active."));
+        }
+        if let Some(note) = radio_error_note(controls.radio_error) {
+            rows.note(note);
         }
         if f.app.demo || controls.unavailable {
             self.cancel();
@@ -223,7 +295,7 @@ impl Panel {
         if controls.light_error {
             rows.note(t!("Brightness change not confirmed."));
         }
-        if controls.pending_audio || controls.pending_light || controls.switching {
+        if controls.pending_audio || controls.pending_light || controls.pending_radio || controls.switching {
             rows.note(t!("Checking changes…"));
         }
         if let Some(output) = &controls.current {
@@ -612,5 +684,35 @@ mod tests {
         p.focus(true);
         assert!(!p.ready(&ctx));
         assert!(p.ready(&ctx));
+    }
+
+    #[test]
+    fn bluetooth_toggle_action_and_observer_guard_against_stale_state() {
+        use super::super::super::system::RadioState;
+
+        assert_eq!(bluetooth_toggle_action(Some(true), false, false, false), Some(true));
+        assert_eq!(bluetooth_toggle_action(Some(true), true, false, false), None);
+        assert_eq!(bluetooth_toggle_action(Some(true), false, true, false), None);
+        assert_eq!(bluetooth_toggle_action(Some(true), false, false, true), None);
+        assert_eq!(bluetooth_toggle_action(None, false, false, false), None);
+
+        assert_eq!(radio_error_note(RadioError::None), None);
+        assert!(radio_error_note(RadioError::SshSessionActive).is_some());
+        assert!(radio_error_note(RadioError::Unavailable).is_some());
+        assert!(radio_error_note(RadioError::Unconfirmed).is_some());
+
+        let mut p = Panel::default();
+        let mut sys = super::super::super::system::SystemStatus::default();
+        sys.controls.radios.bluetooth = RadioState::Off;
+        // First observation seeds state and returns false so a held press cannot fire immediately.
+        assert!(!p.observe_bluetooth(&sys));
+        assert!(p.observe_bluetooth(&sys));
+        // External state change revokes same_bluetooth for one frame.
+        sys.controls.radios.bluetooth = RadioState::On;
+        assert!(!p.observe_bluetooth(&sys));
+        assert!(p.observe_bluetooth(&sys));
+        // Pending radio transition also resets stability.
+        sys.controls.pending_radio = true;
+        assert!(!p.observe_bluetooth(&sys));
     }
 }

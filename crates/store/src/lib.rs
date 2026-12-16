@@ -81,6 +81,36 @@ pub struct Section {
     pub items: Vec<Item>,
 }
 
+/// Official Steam Deck compatibility category reported by Steam.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SteamDeckCompat {
+    #[default]
+    Unknown,
+    Unsupported,
+    Playable,
+    Verified,
+}
+
+impl SteamDeckCompat {
+    pub fn from_category(code: u8) -> Self {
+        match code {
+            1 => Self::Unsupported,
+            2 => Self::Playable,
+            3 => Self::Verified,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Controller support level declared on the Steam store page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ControllerSupport {
+    #[default]
+    None,
+    Partial,
+    Full,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Details {
     pub app_id: AppId,
@@ -105,6 +135,10 @@ pub struct Details {
     pub metacritic: Option<u32>,
     pub recommendations: Option<u64>,
     pub platforms: (bool, bool, bool),
+    /// Official Steam Deck compatibility rating (separate from Odin 3 runtime).
+    pub steam_deck: SteamDeckCompat,
+    /// Controller support level declared on the Steam store page.
+    pub controller_support: ControllerSupport,
     pub languages: String,
     pub website: Option<String>,
     /// Steam content descriptor ids (1 = some nudity, 2 = violence/gore,
@@ -323,6 +357,8 @@ impl StoreClient {
             ),
             _ => Default::default(),
         };
+        let controller_support = parse_controller_support(d.controller_support.as_deref(), &d.categories);
+        let steam_deck = self.deck_compat_with_cache(id, max_age).await;
         Ok(Details {
             app_id: id,
             name: d.name,
@@ -355,6 +391,8 @@ impl StoreClient {
             metacritic: d.metacritic.map(|m| m.score),
             recommendations: d.recommendations.map(|r| r.total),
             platforms: d.platforms.map(|p| (p.windows, p.mac, p.linux)).unwrap_or((true, false, false)),
+            steam_deck,
+            controller_support,
             languages: html::text(&d.supported_languages),
             website: d.website.and_then(|w| html::valid_http_url(&w)),
             content_descriptors: d.content_descriptors.as_ref().map(|c| c.ids.clone()).unwrap_or_default(),
@@ -370,6 +408,68 @@ impl StoreClient {
             dlc: d.dlc,
         })
     }
+
+    async fn deck_compat_with_cache(&self, id: AppId, max_age: std::time::Duration) -> SteamDeckCompat {
+        let Ok(http) = self.http() else {
+            return SteamDeckCompat::Unknown;
+        };
+        let url = format!("https://store.steampowered.com/saleaction/ajaxgetdeckappcompatibilityreport?nAppID={id}");
+        match self.cached_json::<RawDeckReport>(http.get(&url), max_age).await {
+            Ok(report) => deck_compat_from_report(&report),
+            Err(_) => SteamDeckCompat::Unknown,
+        }
+    }
+}
+
+fn parse_controller_support(raw: Option<&str>, categories: &[RawDesc]) -> ControllerSupport {
+    if let Some(level) = raw.map(|s| s.trim().to_ascii_lowercase()) {
+        match level.as_str() {
+            "full" => return ControllerSupport::Full,
+            "partial" => return ControllerSupport::Partial,
+            _ => {}
+        }
+    }
+    let mut partial = false;
+    for cat in categories {
+        match cat.id {
+            Some(28) => return ControllerSupport::Full,
+            Some(18) => partial = true,
+            _ => {
+                let lower = cat.description.to_ascii_lowercase();
+                if lower.contains("full controller") || cat.description.contains("完全支持控制器") {
+                    return ControllerSupport::Full;
+                }
+                if lower.contains("partial controller") || cat.description.contains("部分支持控制器") {
+                    partial = true;
+                }
+            }
+        }
+    }
+    if partial { ControllerSupport::Partial } else { ControllerSupport::None }
+}
+
+fn deck_compat_from_report(report: &RawDeckReport) -> SteamDeckCompat {
+    if report.success != 1 {
+        return SteamDeckCompat::Unknown;
+    }
+    report
+        .results
+        .as_ref()
+        .map(|r| SteamDeckCompat::from_category(r.resolved_category))
+        .unwrap_or(SteamDeckCompat::Unknown)
+}
+
+#[derive(Deserialize)]
+struct RawDeckReport {
+    #[serde(default)]
+    success: u32,
+    results: Option<RawDeckResults>,
+}
+
+#[derive(Deserialize)]
+struct RawDeckResults {
+    #[serde(default)]
+    resolved_category: u8,
 }
 
 /// System requirements without the leading "Minimum:" / "Recommended:" label
@@ -527,6 +627,8 @@ struct RawDetails {
     recommendations: Option<RawRecs>,
     platforms: Option<RawPlatforms>,
     #[serde(default)]
+    controller_support: Option<String>,
+    #[serde(default)]
     supported_languages: String,
     website: Option<String>,
     content_descriptors: Option<RawDescriptors>,
@@ -560,6 +662,8 @@ struct RawDescriptors {
 
 #[derive(Deserialize)]
 struct RawDesc {
+    #[serde(default)]
+    id: Option<u32>,
     description: String,
 }
 #[derive(Deserialize)]
@@ -619,5 +723,52 @@ mod tests {
         });
         assert!(item.header.starts_with("https://"));
         assert_eq!(item.large, None);
+    }
+
+    #[test]
+    fn parses_steam_deck_compatibility_report_and_categories() {
+        use super::{RawDeckReport, SteamDeckCompat, deck_compat_from_report};
+
+        assert_eq!(SteamDeckCompat::from_category(0), SteamDeckCompat::Unknown);
+        assert_eq!(SteamDeckCompat::from_category(1), SteamDeckCompat::Unsupported);
+        assert_eq!(SteamDeckCompat::from_category(2), SteamDeckCompat::Playable);
+        assert_eq!(SteamDeckCompat::from_category(3), SteamDeckCompat::Verified);
+        assert_eq!(SteamDeckCompat::from_category(99), SteamDeckCompat::Unknown);
+
+        let verified: RawDeckReport =
+            serde_json::from_str(r#"{"success":1,"results":{"appid":620,"resolved_category":3}}"#).unwrap();
+        assert_eq!(deck_compat_from_report(&verified), SteamDeckCompat::Verified);
+
+        let playable: RawDeckReport =
+            serde_json::from_str(r#"{"success":1,"results":{"appid":570,"resolved_category":2}}"#).unwrap();
+        assert_eq!(deck_compat_from_report(&playable), SteamDeckCompat::Playable);
+
+        let failed: RawDeckReport =
+            serde_json::from_str(r#"{"success":0,"results":{"appid":570,"resolved_category":3}}"#).unwrap();
+        assert_eq!(deck_compat_from_report(&failed), SteamDeckCompat::Unknown);
+    }
+
+    #[test]
+    fn parses_controller_support_from_field_and_categories() {
+        use super::{ControllerSupport, RawDesc, parse_controller_support};
+
+        assert_eq!(parse_controller_support(Some("full"), &[]), ControllerSupport::Full);
+        assert_eq!(parse_controller_support(Some("Partial"), &[]), ControllerSupport::Partial);
+        assert_eq!(
+            parse_controller_support(None, &[RawDesc { id: Some(28), description: "Full controller support".into() }]),
+            ControllerSupport::Full
+        );
+        assert_eq!(
+            parse_controller_support(None, &[RawDesc { id: Some(18), description: "Partial Controller Support".into() }]),
+            ControllerSupport::Partial
+        );
+        assert_eq!(
+            parse_controller_support(None, &[RawDesc { id: None, description: "完全支持控制器".into() }]),
+            ControllerSupport::Full
+        );
+        assert_eq!(
+            parse_controller_support(None, &[RawDesc { id: Some(2), description: "Single-player".into() }]),
+            ControllerSupport::None
+        );
     }
 }

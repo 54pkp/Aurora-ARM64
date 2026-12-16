@@ -562,3 +562,45 @@ fn telemetry_disconnect_and_reconnect_clears_stale_network_and_bluetooth_details
     assert_eq!(sys.health.bluetooth.connected_devices, vec!["Headset"]);
     assert_eq!(sys.battery_percent, Some(58));
 }
+
+#[test]
+fn bluetooth_and_airplane_mode_details_combine_telemetry_and_radio_controls() {
+    use super::super::controls::RadioState;
+
+    let mut sys = SystemStatus::default();
+    assert_eq!(sys.bluetooth_detail(), t!("Unknown"));
+    assert_eq!(sys.bluetooth_toggle_target(), None);
+    assert_eq!(sys.airplane_mode_detail(), t!("Unknown"));
+
+    // Falls back to controls.radios when health telemetry has not reported yet.
+    sys.controls.radios.bluetooth = RadioState::Off;
+    sys.controls.radios.airplane_mode = RadioState::Off;
+    assert_eq!(sys.bluetooth_detail(), t!("Off"));
+    assert_eq!(sys.bluetooth_toggle_target(), Some(true));
+    assert_eq!(sys.airplane_mode_detail(), t!("Off"));
+
+    // Connected devices from bluetoothctl telemetry enrich the On state.
+    sys.controls.radios.bluetooth = RadioState::On;
+    sys.health.bluetooth = Bluetooth {
+        power: BluetoothPower::On,
+        connected_devices: vec!["Odin Controller".into()],
+    };
+    assert_eq!(sys.bluetooth_detail(), format!("{} · Odin Controller", t!("Connected")));
+    assert_eq!(sys.bluetooth_toggle_target(), Some(false));
+
+    // Airplane mode reflects rfkill telemetry when controls.radios is Unknown.
+    sys.controls.radios.airplane_mode = RadioState::Unknown;
+    sys.health.wifi = Wifi::Blocked;
+    sys.health.wifi_details.airplane_mode = true;
+    assert_eq!(sys.airplane_mode_detail(), t!("On"));
+
+    sys.health.wifi_details.airplane_mode = false;
+    sys.health.wifi = Wifi::Connected;
+    assert_eq!(sys.airplane_mode_detail(), t!("Off"));
+
+    // Explicit Unavailable radio blocks toggling.
+    sys.controls.radios.bluetooth = RadioState::Unavailable;
+    sys.controls.radios.airplane_mode = RadioState::Unavailable;
+    assert_eq!(sys.bluetooth_toggle_target(), None);
+    assert_eq!(sys.airplane_mode_detail(), t!("Unavailable"));
+}
