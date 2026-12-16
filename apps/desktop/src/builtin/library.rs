@@ -830,7 +830,10 @@ impl Extension for Library {
                     Err(e) => {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         let e = install_storage::failure(e);
-                        ctx.toast(t!("Download failed: {error}", error = e));
+                        match ctx.state.app_name(*app_id).filter(|n| !n.is_empty()) {
+                            Some(name) => ctx.toast(t!("{name}: download failed. {error}", name = name, error = e)),
+                            None => ctx.toast(t!("Download failed: {error}", error = e)),
+                        }
                     }
                 }
             }
@@ -5038,7 +5041,41 @@ pub(crate) mod install_storage {
                 return message(error).into();
             }
         }
+        // CDN status errors carry the full manifest URL. Show a short,
+        // translated reason instead of raw request details.
+        if let Some(code) = http_status(raw) {
+            return match code {
+                401 | 403 => t!("The download server refused access (HTTP {code}). Retry later from Downloads.", code = code),
+                404 => t!("The download content was not found (HTTP {code}). Check for an update and retry.", code = code),
+                429 | 500..=599 => t!("The download server is busy (HTTP {code}). Retry later from Downloads.", code = code),
+                _ => t!("The download server returned an error (HTTP {code}).", code = code),
+            };
+        }
         reason.to_owned()
+    }
+
+    fn http_status(raw: &str) -> Option<u16> {
+        let rest = &raw[raw.find("HTTP status ")?..];
+        let open = rest.find('(')?;
+        let digits: String = rest[open + 1..].chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u16>().ok().filter(|c| (400..600).contains(c))
+    }
+
+    #[cfg(test)]
+    mod failure_tests {
+        use super::failure;
+
+        #[test]
+        fn cdn_status_errors_hide_urls_and_keep_the_code() {
+            let raw = "download failed: HTTP status client error (403 Forbidden) for url (https://cdn.example/depot/1/manifest/2/5/3)";
+            let shown = failure(raw);
+            assert!(shown.contains("403"));
+            assert!(!shown.contains("https://"));
+            assert!(!shown.contains("manifest"));
+            let busy = failure("download failed: HTTP status server error (503 Service Unavailable) for url (https://x/y)");
+            assert!(busy.contains("503") && !busy.contains("https://"));
+            assert_eq!(failure("some other service message"), "some other service message");
+        }
     }
 
     pub(crate) type Probe = Result<(LibraryId, Space), StorageError>;

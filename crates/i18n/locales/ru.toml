@@ -4060,3 +4060,8 @@
 "Cannot remove compatibility tool '{tool}' while an active game session cannot be verified." = "Нельзя удалить инструмент совместимости «{tool}», пока невозможно проверить активную игровую сессию."
 "Cannot remove system-managed compatibility tool '{tool}'." = "Нельзя удалить системный инструмент совместимости «{tool}»."
 "Compatibility tool '{tool}' is missing or invalid. Original Steam settings were not changed." = "Инструмент совместимости «{tool}» отсутствует или повреждён. Исходные настройки Steam не изменены."
+"{name}: download failed. {error}" = "{name}: ошибка загрузки. {error}"
+"The download server refused access (HTTP {code}). Retry later from Downloads." = "Сервер загрузки отказал в доступе (HTTP {code}). Повторите позже в разделе «Загрузки»."
+"The download content was not found (HTTP {code}). Check for an update and retry." = "Содержимое загрузки не найдено (HTTP {code}). Проверьте обновления и повторите."
+"The download server is busy (HTTP {code}). Retry later from Downloads." = "Сервер загрузки занят (HTTP {code}). Повторите позже в разделе «Загрузки»."
+"The download server returned an error (HTTP {code})." = "Сервер загрузки вернул ошибку (HTTP {code})."

@@ -3921,3 +3921,8 @@
 "Cannot remove compatibility tool '{tool}' while an active game session cannot be verified." = "无法核实当前活动游戏会话，暂不允许卸载兼容工具“{tool}”。"
 "Cannot remove system-managed compatibility tool '{tool}'." = "无法卸载由系统或 Valve 管理的兼容工具“{tool}”。"
 "Compatibility tool '{tool}' is missing or invalid. Original Steam settings were not changed." = "兼容工具“{tool}”缺失或无效。原有 Steam 设置未被修改。"
+"{name}: download failed. {error}" = "{name}：下载失败。{error}"
+"The download server refused access (HTTP {code}). Retry later from Downloads." = "下载服务器拒绝访问（HTTP {code}）。请稍后在下载页重试。"
+"The download content was not found (HTTP {code}). Check for an update and retry." = "未找到下载内容（HTTP {code}）。请检查更新后重试。"
+"The download server is busy (HTTP {code}). Retry later from Downloads." = "下载服务器繁忙（HTTP {code}）。请稍后在下载页重试。"
+"The download server returned an error (HTTP {code})." = "下载服务器返回错误（HTTP {code}）。"

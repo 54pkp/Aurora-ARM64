@@ -3951,3 +3951,8 @@
 "Cannot remove compatibility tool '{tool}' while an active game session cannot be verified." = "No se puede eliminar la herramienta de compatibilidad «{tool}» mientras no se pueda verificar la sesión de juego activa."
 "Cannot remove system-managed compatibility tool '{tool}'." = "No se puede eliminar la herramienta de compatibilidad gestionada por el sistema «{tool}»."
 "Compatibility tool '{tool}' is missing or invalid. Original Steam settings were not changed." = "La herramienta de compatibilidad «{tool}» falta o no es válida. No se modificó la configuración original de Steam."
+"{name}: download failed. {error}" = "{name}: error en la descarga. {error}"
+"The download server refused access (HTTP {code}). Retry later from Downloads." = "El servidor de descargas denegó el acceso (HTTP {code}). Vuelve a intentarlo más tarde desde Descargas."
+"The download content was not found (HTTP {code}). Check for an update and retry." = "No se encontró el contenido de la descarga (HTTP {code}). Busca una actualización y vuelve a intentarlo."
+"The download server is busy (HTTP {code}). Retry later from Downloads." = "El servidor de descargas está ocupado (HTTP {code}). Vuelve a intentarlo más tarde desde Descargas."
+"The download server returned an error (HTTP {code})." = "El servidor de descargas devolvió un error (HTTP {code})."
