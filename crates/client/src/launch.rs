@@ -3828,6 +3828,7 @@ pub(crate) fn in_prefix(app: &OwnedApp, install_dir: &Path, program: &str, args:
     linux::plan(app, install_dir).ok()?.in_prefix(app, install_dir, program, args)
 }
 
+pub mod device_emulation;
 pub mod proton_preflight;
 pub mod runtime_config;
 

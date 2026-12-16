@@ -1,0 +1,944 @@
+//! Per-game handheld device emulation policy for opt-in launch environment
+//! overrides.
+//!
+//! Keeps device emulation strictly opt-in (`NativeOdin3` by default), respects
+//! explicit user Launch Options overrides (never clobbering user-supplied
+//! `SteamDeck=0`, etc.), leaves `PROTON_USE_WINED3D` and protected graphics /
+//! frame-generation / NPU variables untouched, and tracks injected keys in
+//! [`DeviceEmulationState`] so exiting or switching games produces zero
+//! cross-game bleed.
+
+use super::{UserOptions, is_env_name};
+use model::AppId;
+use std::collections::{BTreeMap, BTreeSet};
+use std::process::Command;
+use std::sync::Mutex;
+
+pub const ENV_STEAM_DECK: &str = "SteamDeck";
+pub const ENV_STEAM_OS: &str = "SteamOS";
+pub const ENV_STEAM_DECK_UPPER: &str = "STEAM_DECK";
+pub const ENV_SDL_BUTTON_LABELS: &str = "SDL_GAMECONTROLLER_USE_BUTTON_LABELS";
+pub const ENV_PROTON_USE_WINED3D: &str = "PROTON_USE_WINED3D";
+
+/// Exact environment variable names that device emulation must never inject,
+/// overwrite, or remove (WineD3D override, Auto-HDR, docked graphics, LSFG-VK,
+/// Vela, and NPU controls).
+pub const PROTECTED_ENV_VARS: &[&str] = &[
+    // WineD3D must remain untouched by device emulation.
+    ENV_PROTON_USE_WINED3D,
+    // Auto-HDR & docked display graphics variables.
+    "DXVK_HDR",
+    "PROTON_ENABLE_HDR",
+    "ENABLE_HDR_WSI",
+    "WINE_ENABLE_HDR",
+    "VK_HDR_ENABLE",
+    "WAYLANDDRV_PRIMARY_MONITOR",
+    "MESA_VK_WSI_PRESENT_MODE",
+    "DXVK_FRAME_RATE",
+    "DXVK_CONFIG",
+    "VKD3D_CONFIG",
+    "WINE_FULLSCREEN_FSR",
+    "WINE_FULLSCREEN_FSR_STRENGTH",
+    "WINE_FULLSCREEN_INTEGER_SCALING",
+    "SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY",
+    "TU_DEBUG",
+    // LSFG-VK / SGSR frame-generation variables.
+    "DISABLE_LSFG_SGSR",
+    "DISABLE_LSFG_VK",
+    "ENABLE_LSFG_VK",
+    "ENABLE_LSFG",
+    "LSFG_PROCESS",
+    "LSFG_MULTIPLIER",
+    // Vela frame-generation / upscaling variables.
+    "ENABLE_VELA",
+    "VELA_ENABLED",
+    "VELA_FRAMEGEN",
+    "DISABLE_VELA",
+    "VELA_MODE",
+    // NPU acceleration variables.
+    "ENABLE_NPU",
+    "DISABLE_NPU",
+    "ODIN_NPU_ENABLE",
+    "ODIN_NPU_DISABLE",
+];
+
+/// Prefix families protected from device emulation injection or removal.
+const PROTECTED_ENV_PREFIXES: &[&str] = &["LSFG_", "VELA_", "ODIN_NPU_", "NPU_"];
+
+/// Returns `true` when `key` belongs to the protected set (`PROTON_USE_WINED3D`,
+/// Auto-HDR, docked graphics, LSFG-VK, Vela, or NPU variables) and must never
+/// be injected, overwritten, or cleared by device emulation.
+pub fn is_protected_env_var(key: &str) -> bool {
+    PROTECTED_ENV_VARS.contains(&key)
+        || PROTECTED_ENV_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+}
+
+/// Face-button labeling convention mapped to `SDL_GAMECONTROLLER_USE_BUTTON_LABELS`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaceButtonLayout {
+    /// Positional Xbox / Steam Deck face layout (`SDL_GAMECONTROLLER_USE_BUTTON_LABELS=0`).
+    #[default]
+    Xbox,
+    /// Physical Nintendo / Odin face labels (`SDL_GAMECONTROLLER_USE_BUTTON_LABELS=1`).
+    Nintendo,
+}
+
+impl FaceButtonLayout {
+    /// Value to assign to `SDL_GAMECONTROLLER_USE_BUTTON_LABELS`.
+    pub const fn sdl_button_labels_value(self) -> &'static str {
+        match self {
+            Self::Xbox => "0",
+            Self::Nintendo => "1",
+        }
+    }
+}
+
+/// Per-game handheld device emulation preset.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceEmulationPreset {
+    /// Native Odin 3 identity: no Steam Deck / SteamOS spoofing injected.
+    #[default]
+    NativeOdin3,
+    /// Valve Steam Deck OLED identity (`SteamDeck=1`, `SteamOS=1`, `STEAM_DECK=1`).
+    SteamDeckOled,
+    /// Valve Steam Deck LCD identity (`SteamDeck=1`, `SteamOS=1`, `STEAM_DECK=1`).
+    SteamDeckLcd,
+    /// Generic Linux handheld identity (`SteamOS=1` without Steam Deck hardware lock-in).
+    GenericLinuxHandheld,
+    /// User-defined custom key/value emulation overrides.
+    Custom,
+}
+
+impl DeviceEmulationPreset {
+    /// Human-readable label for UI display.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::NativeOdin3 => "Native Odin 3",
+            Self::SteamDeckOled => "Steam Deck OLED",
+            Self::SteamDeckLcd => "Steam Deck LCD",
+            Self::GenericLinuxHandheld => "Generic Linux Handheld",
+            Self::Custom => "Custom",
+        }
+    }
+
+    /// Default face-button layout implied by this preset, if any.
+    pub const fn default_face_layout(self) -> Option<FaceButtonLayout> {
+        match self {
+            Self::NativeOdin3 | Self::Custom => None,
+            Self::SteamDeckOled | Self::SteamDeckLcd | Self::GenericLinuxHandheld => {
+                Some(FaceButtonLayout::Xbox)
+            }
+        }
+    }
+
+    /// Whether this preset emulates a Valve Steam Deck (`SteamDeck=1`).
+    pub const fn is_steam_deck(self) -> bool {
+        matches!(self, Self::SteamDeckOled | Self::SteamDeckLcd)
+    }
+
+    /// Whether this preset advertises a SteamOS handheld environment (`SteamOS=1`).
+    pub const fn emulates_steamos(self) -> bool {
+        matches!(
+            self,
+            Self::SteamDeckOled | Self::SteamDeckLcd | Self::GenericLinuxHandheld
+        )
+    }
+
+    /// Nominal target display refresh rate (Hz) associated with the emulated device.
+    pub const fn target_refresh_hz(self) -> Option<u16> {
+        match self {
+            Self::SteamDeckOled => Some(90),
+            Self::SteamDeckLcd => Some(60),
+            Self::NativeOdin3 | Self::GenericLinuxHandheld | Self::Custom => None,
+        }
+    }
+}
+
+/// Per-game handheld device emulation policy.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DeviceEmulationPolicy {
+    #[serde(default)]
+    pub preset: DeviceEmulationPreset,
+    /// Optional face-button label override. When `None`, the preset's
+    /// [`DeviceEmulationPreset::default_face_layout`] is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_layout: Option<FaceButtonLayout>,
+    /// Custom environment overrides used when `preset == DeviceEmulationPreset::Custom`.
+    /// Protected variables and invalid env names are filtered out during resolution.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_env: BTreeMap<String, String>,
+}
+
+impl DeviceEmulationPolicy {
+    pub fn native_odin3() -> Self {
+        Self::default()
+    }
+
+    pub fn from_preset(preset: DeviceEmulationPreset) -> Self {
+        Self {
+            preset,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_face_layout(mut self, layout: FaceButtonLayout) -> Self {
+        self.face_layout = Some(layout);
+        self
+    }
+
+    pub fn custom(custom_env: BTreeMap<String, String>) -> Self {
+        Self {
+            preset: DeviceEmulationPreset::Custom,
+            face_layout: None,
+            custom_env,
+        }
+    }
+
+    /// Returns `true` when this policy equals the opt-in-off default (`NativeOdin3`
+    /// with no face layout or custom env overrides).
+    pub fn is_default(&self) -> bool {
+        self.preset == DeviceEmulationPreset::NativeOdin3
+            && self.face_layout.is_none()
+            && self.custom_env.is_empty()
+    }
+
+    /// Effective face-button layout for this policy, if any.
+    pub fn effective_face_layout(&self) -> Option<FaceButtonLayout> {
+        self.face_layout.or_else(|| self.preset.default_face_layout())
+    }
+
+    /// Compute the raw opt-in environment overrides for this policy before
+    /// filtering against user Launch Options.
+    ///
+    /// Protected variables (`PROTON_USE_WINED3D`, Auto-HDR, LSFG-VK, Vela, NPU)
+    /// and invalid variable names/values are never emitted.
+    pub fn base_env_overrides(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        match self.preset {
+            DeviceEmulationPreset::NativeOdin3 => {}
+            DeviceEmulationPreset::SteamDeckOled | DeviceEmulationPreset::SteamDeckLcd => {
+                out.insert(ENV_STEAM_DECK.to_string(), "1".to_string());
+                out.insert(ENV_STEAM_OS.to_string(), "1".to_string());
+                out.insert(ENV_STEAM_DECK_UPPER.to_string(), "1".to_string());
+            }
+            DeviceEmulationPreset::GenericLinuxHandheld => {
+                out.insert(ENV_STEAM_OS.to_string(), "1".to_string());
+            }
+            DeviceEmulationPreset::Custom => {
+                for (key, value) in &self.custom_env {
+                    if is_valid_emulation_entry(key, value) {
+                        out.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+
+        if let Some(layout) = self.effective_face_layout() {
+            // For Custom preset, respect an explicit SDL_GAMECONTROLLER_USE_BUTTON_LABELS
+            // in custom_env unless face_layout was explicitly set.
+            if self.preset != DeviceEmulationPreset::Custom
+                || self.face_layout.is_some()
+                || !out.contains_key(ENV_SDL_BUTTON_LABELS)
+            {
+                out.insert(
+                    ENV_SDL_BUTTON_LABELS.to_string(),
+                    layout.sdl_button_labels_value().to_string(),
+                );
+            }
+        }
+
+        out
+    }
+
+    /// Compute exact opt-in launch environment overrides while respecting
+    /// explicit user override keys (e.g. from Launch Options).
+    pub fn resolve_env_with_user_overrides(
+        &self,
+        user_override_keys: &BTreeSet<String>,
+    ) -> BTreeMap<String, String> {
+        self.base_env_overrides()
+            .into_iter()
+            .filter(|(key, _)| !user_override_keys.contains(key) && !is_protected_env_var(key))
+            .collect()
+    }
+
+    /// Compute exact opt-in launch environment overrides while respecting
+    /// explicit overrides in a Steam Launch Options string (such as
+    /// `SteamDeck=0 %command%` or `env -u SteamDeck %command%`).
+    pub fn resolve_env_for_launch_options(
+        &self,
+        user_launch_options: &str,
+    ) -> BTreeMap<String, String> {
+        let user_keys = extract_user_override_keys(user_launch_options);
+        self.resolve_env_with_user_overrides(&user_keys)
+    }
+}
+
+fn is_valid_emulation_entry(key: &str, value: &str) -> bool {
+    is_env_name(key) && !key.contains('\0') && !value.contains('\0') && !is_protected_env_var(key)
+}
+
+/// Extract all environment variable keys explicitly controlled by a user's
+/// Launch Options string, including:
+/// - Leading `KEY=VALUE` assignments before `%command%`
+/// - Wrapper-embedded `KEY=VALUE` arguments (e.g. `env SteamDeck=0 %command%`)
+/// - Explicit `env -u KEY`, `env -uKEY`, or `env --unset=KEY` removals
+pub fn extract_user_override_keys(user_launch_options: &str) -> BTreeSet<String> {
+    let opts = UserOptions::parse(user_launch_options);
+    let mut keys = BTreeSet::new();
+
+    for (key, _) in &opts.env {
+        keys.insert(key.clone());
+    }
+
+    let mut iter = opts.wrapper.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "-u" || arg == "--unset" {
+            if let Some(name) = iter.next() {
+                if is_env_name(name) {
+                    keys.insert(name.clone());
+                }
+            }
+            continue;
+        }
+        if let Some(name) = arg.strip_prefix("--unset=") {
+            if is_env_name(name) {
+                keys.insert(name.to_string());
+            }
+            continue;
+        }
+        if let Some(name) = arg.strip_prefix("-u") {
+            if !name.is_empty() && is_env_name(name) {
+                keys.insert(name.to_string());
+            }
+            continue;
+        }
+        if let Some((name, _)) = arg.split_once('=') {
+            if is_env_name(name) {
+                keys.insert(name.to_string());
+            }
+        }
+    }
+
+    keys
+}
+
+/// Tracks device-emulation environment keys injected for the currently active
+/// game so exiting a game or switching directly to another game cleanly removes
+/// (or restores) every injected key with zero cross-game bleed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DeviceEmulationState {
+    active_game: Option<String>,
+    active_preset: Option<DeviceEmulationPreset>,
+    applied_keys: BTreeSet<String>,
+    previous_values: BTreeMap<String, Option<String>>,
+}
+
+impl DeviceEmulationState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn active_game(&self) -> Option<&str> {
+        self.active_game.as_deref()
+    }
+
+    pub fn active_preset(&self) -> Option<DeviceEmulationPreset> {
+        self.active_preset
+    }
+
+    pub fn applied_keys(&self) -> &BTreeSet<String> {
+        &self.applied_keys
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active_game.is_some()
+    }
+
+    /// Apply `policy` for `game_key` onto `env`, respecting explicit overrides in
+    /// `user_launch_options`.
+    ///
+    /// If another game was previously active, [`Self::clear_from_env`] runs first
+    /// so no keys bleed across games. Returns the exact map of keys injected for
+    /// this launch.
+    pub fn apply_to_env(
+        &mut self,
+        game_key: impl Into<String>,
+        policy: &DeviceEmulationPolicy,
+        user_launch_options: &str,
+        env: &mut BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        self.clear_from_env(env);
+
+        let overrides = policy.resolve_env_for_launch_options(user_launch_options);
+        for (key, value) in &overrides {
+            if is_protected_env_var(key) {
+                continue;
+            }
+            let prev = env.get(key).cloned();
+            self.previous_values.insert(key.clone(), prev);
+            self.applied_keys.insert(key.clone());
+            env.insert(key.clone(), value.clone());
+        }
+
+        self.active_game = Some(game_key.into());
+        self.active_preset = Some(policy.preset);
+        overrides
+    }
+
+    /// Convenience wrapper around [`Self::apply_to_env`] for a Steam [`AppId`],
+    /// loading the stored per-game policy if none is passed explicitly.
+    pub fn apply_for_app_to_env(
+        &mut self,
+        app_id: AppId,
+        policy: &DeviceEmulationPolicy,
+        user_launch_options: &str,
+        env: &mut BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        self.apply_to_env(format!("app:{app_id}"), policy, user_launch_options, env)
+    }
+
+    /// Cleanly remove all emulation keys previously injected into `env`
+    /// (restoring any pre-existing baseline values) and reset active state.
+    ///
+    /// Protected variables and keys not injected by device emulation are never
+    /// modified. Safe to call repeatedly (idempotent).
+    pub fn clear_from_env(&mut self, env: &mut BTreeMap<String, String>) {
+        for key in &self.applied_keys {
+            if is_protected_env_var(key) {
+                continue;
+            }
+            match self.previous_values.get(key) {
+                Some(Some(old_value)) => {
+                    env.insert(key.clone(), old_value.clone());
+                }
+                _ => {
+                    env.remove(key);
+                }
+            }
+        }
+        self.applied_keys.clear();
+        self.previous_values.clear();
+        self.active_game = None;
+        self.active_preset = None;
+    }
+
+    /// Apply `policy` onto a child [`Command`], respecting both
+    /// `user_launch_options` and any environment variables already configured on
+    /// `cmd`.
+    ///
+    /// Tracks the exact injected keys so [`Self::clear_from_command`] can strip
+    /// them if needed.
+    pub fn apply_to_command(
+        &mut self,
+        game_key: impl Into<String>,
+        policy: &DeviceEmulationPolicy,
+        user_launch_options: &str,
+        cmd: &mut Command,
+    ) -> BTreeMap<String, String> {
+        self.applied_keys.clear();
+        self.previous_values.clear();
+
+        let mut blocked = extract_user_override_keys(user_launch_options);
+        for (existing_key, _) in cmd.get_envs() {
+            if let Some(key_str) = existing_key.to_str() {
+                blocked.insert(key_str.to_string());
+            }
+        }
+
+        let overrides = policy.resolve_env_with_user_overrides(&blocked);
+        for (key, value) in &overrides {
+            if is_protected_env_var(key) {
+                continue;
+            }
+            cmd.env(key, value);
+            self.applied_keys.insert(key.clone());
+            self.previous_values.insert(key.clone(), None);
+        }
+
+        self.active_game = Some(game_key.into());
+        self.active_preset = Some(policy.preset);
+        overrides
+    }
+
+    /// Remove all tracked emulation keys from `cmd` and reset active state.
+    pub fn clear_from_command(&mut self, cmd: &mut Command) {
+        for key in &self.applied_keys {
+            if !is_protected_env_var(key) {
+                cmd.env_remove(key);
+            }
+        }
+        self.applied_keys.clear();
+        self.previous_values.clear();
+        self.active_game = None;
+        self.active_preset = None;
+    }
+}
+
+/// In-memory store for per-game device emulation policies.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PolicyStore {
+    policies: BTreeMap<AppId, DeviceEmulationPolicy>,
+}
+
+impl PolicyStore {
+    pub fn load(&mut self, values: BTreeMap<AppId, DeviceEmulationPolicy>) {
+        self.policies = values
+            .into_iter()
+            .filter(|(id, p)| *id != 0 && !p.is_default())
+            .collect();
+    }
+
+    pub fn save(&self) -> BTreeMap<AppId, DeviceEmulationPolicy> {
+        self.policies.clone()
+    }
+
+    pub fn get(&self, app_id: AppId) -> DeviceEmulationPolicy {
+        self.policies.get(&app_id).cloned().unwrap_or_default()
+    }
+
+    /// Update the stored policy for `app_id`. Returns `true` if the effective
+    /// policy changed.
+    pub fn set(&mut self, app_id: AppId, policy: DeviceEmulationPolicy) -> bool {
+        if app_id == 0 {
+            return false;
+        }
+        let prev = if policy.is_default() {
+            self.policies.remove(&app_id)
+        } else {
+            self.policies.insert(app_id, policy.clone())
+        };
+        prev.unwrap_or_default() != policy
+    }
+}
+
+static POLICIES: Mutex<PolicyStore> = Mutex::new(PolicyStore {
+    policies: BTreeMap::new(),
+});
+
+pub fn load(values: BTreeMap<AppId, DeviceEmulationPolicy>) {
+    POLICIES.lock().unwrap().load(values);
+}
+
+pub fn save() -> BTreeMap<AppId, DeviceEmulationPolicy> {
+    POLICIES.lock().unwrap().save()
+}
+
+pub fn policy(app_id: AppId) -> DeviceEmulationPolicy {
+    POLICIES.lock().unwrap().get(app_id)
+}
+
+pub fn set_policy(app_id: AppId, value: DeviceEmulationPolicy) {
+    let changed = POLICIES.lock().unwrap().set(app_id, value);
+    if changed {
+        crate::preferences_changed();
+    }
+}
+
+pub fn set_preset(app_id: AppId, preset: DeviceEmulationPreset) {
+    set_policy(app_id, DeviceEmulationPolicy::from_preset(preset));
+}
+
+pub fn clear_policy(app_id: AppId) {
+    set_policy(app_id, DeviceEmulationPolicy::native_odin3());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn baseline_with_protected_vars() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            // Auto-HDR & docked graphics
+            ("DXVK_HDR".into(), "1".into()),
+            ("PROTON_ENABLE_HDR".into(), "1".into()),
+            ("ENABLE_HDR_WSI".into(), "1".into()),
+            ("WINE_ENABLE_HDR".into(), "1".into()),
+            ("VK_HDR_ENABLE".into(), "1".into()),
+            // LSFG-VK / SGSR
+            ("DISABLE_LSFG_SGSR".into(), "0".into()),
+            ("ENABLE_LSFG_VK".into(), "1".into()),
+            ("LSFG_MULTIPLIER".into(), "2".into()),
+            // Vela
+            ("ENABLE_VELA".into(), "1".into()),
+            ("VELA_MODE".into(), "performance".into()),
+            // NPU
+            ("ENABLE_NPU".into(), "1".into()),
+            ("ODIN_NPU_ENABLE".into(), "1".into()),
+            ("ODIN_NPU_PROFILE".into(), "balanced".into()),
+            // WineD3D
+            ("PROTON_USE_WINED3D".into(), "1".into()),
+            // Ordinary unrelated session var
+            ("HOME".into(), "/home/odin".into()),
+        ])
+    }
+
+    #[test]
+    fn native_odin3_preset_is_strictly_opt_in_and_emits_nothing_by_default() {
+        let policy = DeviceEmulationPolicy::native_odin3();
+        assert!(policy.is_default());
+        assert_eq!(policy.preset, DeviceEmulationPreset::NativeOdin3);
+        assert!(policy.resolve_env_for_launch_options("").is_empty());
+
+        // Optional Nintendo face layout override works on NativeOdin3 without spoofing Steam Deck.
+        let nintendo = policy.with_face_layout(FaceButtonLayout::Nintendo);
+        let env = nintendo.resolve_env_for_launch_options("");
+        assert_eq!(env.len(), 1);
+        assert_eq!(
+            env.get(ENV_SDL_BUTTON_LABELS).map(String::as_str),
+            Some("1")
+        );
+        assert!(!env.contains_key(ENV_STEAM_DECK));
+        assert!(!env.contains_key(ENV_STEAM_OS));
+        assert!(!env.contains_key(ENV_STEAM_DECK_UPPER));
+        assert!(!env.contains_key(ENV_PROTON_USE_WINED3D));
+    }
+
+    #[test]
+    fn steam_deck_oled_and_lcd_presets_emit_exact_overrides() {
+        for preset in [
+            DeviceEmulationPreset::SteamDeckOled,
+            DeviceEmulationPreset::SteamDeckLcd,
+        ] {
+            let policy = DeviceEmulationPolicy::from_preset(preset);
+            let env = policy.resolve_env_for_launch_options("");
+            assert_eq!(env.get(ENV_STEAM_DECK).map(String::as_str), Some("1"));
+            assert_eq!(env.get(ENV_STEAM_OS).map(String::as_str), Some("1"));
+            assert_eq!(env.get(ENV_STEAM_DECK_UPPER).map(String::as_str), Some("1"));
+            assert_eq!(
+                env.get(ENV_SDL_BUTTON_LABELS).map(String::as_str),
+                Some("0")
+            );
+            assert!(!env.contains_key(ENV_PROTON_USE_WINED3D));
+            assert_eq!(env.len(), 4);
+        }
+
+        assert_eq!(DeviceEmulationPreset::SteamDeckOled.target_refresh_hz(), Some(90));
+        assert_eq!(DeviceEmulationPreset::SteamDeckLcd.target_refresh_hz(), Some(60));
+    }
+
+    #[test]
+    fn generic_linux_handheld_sets_steamos_without_steam_deck_flags() {
+        let policy = DeviceEmulationPolicy::from_preset(DeviceEmulationPreset::GenericLinuxHandheld);
+        let env = policy.resolve_env_for_launch_options("");
+        assert_eq!(env.get(ENV_STEAM_OS).map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get(ENV_SDL_BUTTON_LABELS).map(String::as_str),
+            Some("0")
+        );
+        assert!(!env.contains_key(ENV_STEAM_DECK));
+        assert!(!env.contains_key(ENV_STEAM_DECK_UPPER));
+        assert!(!env.contains_key(ENV_PROTON_USE_WINED3D));
+        assert_eq!(env.len(), 2);
+    }
+
+    #[test]
+    fn face_button_layout_switches_between_nintendo_and_xbox_labels() {
+        let deck_nintendo = DeviceEmulationPolicy::from_preset(DeviceEmulationPreset::SteamDeckOled)
+            .with_face_layout(FaceButtonLayout::Nintendo);
+        let env_n = deck_nintendo.resolve_env_for_launch_options("");
+        assert_eq!(
+            env_n.get(ENV_SDL_BUTTON_LABELS).map(String::as_str),
+            Some("1")
+        );
+
+        let deck_xbox = DeviceEmulationPolicy::from_preset(DeviceEmulationPreset::SteamDeckOled)
+            .with_face_layout(FaceButtonLayout::Xbox);
+        let env_x = deck_xbox.resolve_env_for_launch_options("");
+        assert_eq!(
+            env_x.get(ENV_SDL_BUTTON_LABELS).map(String::as_str),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn custom_preset_emits_valid_keys_and_blocks_protected_and_invalid_entries() {
+        let custom_env = BTreeMap::from([
+            ("SteamDeck".into(), "1".into()),
+            ("CUSTOM_DEVICE_TAG".into(), "odin3-custom".into()),
+            // Protected vars must be ignored even in Custom preset:
+            ("PROTON_USE_WINED3D".into(), "0".into()),
+            ("DXVK_HDR".into(), "0".into()),
+            ("PROTON_ENABLE_HDR".into(), "0".into()),
+            ("DISABLE_LSFG_SGSR".into(), "1".into()),
+            ("LSFG_FLOW_SCALE".into(), "0.5".into()),
+            ("ENABLE_VELA".into(), "0".into()),
+            ("VELA_QUALITY".into(), "low".into()),
+            ("ENABLE_NPU".into(), "0".into()),
+            ("ODIN_NPU_MODE".into(), "off".into()),
+            // Invalid env names / null bytes must be ignored:
+            ("123_INVALID".into(), "x".into()),
+            ("BAD\0KEY".into(), "x".into()),
+            ("VALID_KEY".into(), "bad\0val".into()),
+        ]);
+        let policy = DeviceEmulationPolicy::custom(custom_env)
+            .with_face_layout(FaceButtonLayout::Nintendo);
+        let resolved = policy.resolve_env_for_launch_options("");
+
+        assert_eq!(resolved.get("SteamDeck").map(String::as_str), Some("1"));
+        assert_eq!(
+            resolved.get("CUSTOM_DEVICE_TAG").map(String::as_str),
+            Some("odin3-custom")
+        );
+        assert_eq!(
+            resolved.get(ENV_SDL_BUTTON_LABELS).map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(resolved.len(), 3);
+    }
+
+    #[test]
+    fn user_launch_option_overrides_always_take_precedence() {
+        let policy = DeviceEmulationPolicy::from_preset(DeviceEmulationPreset::SteamDeckOled);
+
+        // Direct leading KEY=VALUE override: SteamDeck=0 must never be clobbered.
+        let resolved = policy.resolve_env_for_launch_options(
+            "SteamDeck=0 SDL_GAMECONTROLLER_USE_BUTTON_LABELS=1 %command% -fullscreen",
+        );
+        assert!(!resolved.contains_key(ENV_STEAM_DECK));
+        assert!(!resolved.contains_key(ENV_SDL_BUTTON_LABELS));
+        assert_eq!(resolved.get(ENV_STEAM_OS).map(String::as_str), Some("1"));
+        assert_eq!(
+            resolved.get(ENV_STEAM_DECK_UPPER).map(String::as_str),
+            Some("1")
+        );
+
+        // Wrapper-embedded KEY=VALUE and env -u / --unset overrides.
+        let resolved_wrapper = policy.resolve_env_for_launch_options(
+            "env -u SteamOS --unset=STEAM_DECK gamemoderun SteamDeck=0 %command%",
+        );
+        assert!(!resolved_wrapper.contains_key(ENV_STEAM_DECK));
+        assert!(!resolved_wrapper.contains_key(ENV_STEAM_OS));
+        assert!(!resolved_wrapper.contains_key(ENV_STEAM_DECK_UPPER));
+        assert_eq!(
+            resolved_wrapper
+                .get(ENV_SDL_BUTTON_LABELS)
+                .map(String::as_str),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn protected_hdr_lsfg_vela_npu_and_wined3d_vars_are_preserved_across_lifecycle() {
+        let baseline = baseline_with_protected_vars();
+        let mut env = baseline.clone();
+        let mut state = DeviceEmulationState::new();
+
+        let policy = DeviceEmulationPolicy::from_preset(DeviceEmulationPreset::SteamDeckOled);
+        state.apply_to_env("app:1091500", &policy, "", &mut env);
+
+        // Emulation keys were injected.
+        assert_eq!(env.get(ENV_STEAM_DECK).map(String::as_str), Some("1"));
+        assert_eq!(env.get(ENV_STEAM_OS).map(String::as_str), Some("1"));
+        assert_eq!(env.get(ENV_STEAM_DECK_UPPER).map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get(ENV_SDL_BUTTON_LABELS).map(String::as_str),
+            Some("0")
+        );
+
+        // Every baseline protected var is preserved intact.
+        for (k, v) in &baseline {
+            assert_eq!(env.get(k), Some(v), "protected/baseline var {k} altered");
+        }
+
+        // Exiting the game removes all injected emulation keys and leaves baseline intact.
+        state.clear_from_env(&mut env);
+        assert_eq!(env, baseline);
+        assert!(!state.is_active());
+        assert!(state.applied_keys().is_empty());
+    }
+
+    #[test]
+    fn switching_games_has_zero_cross_game_bleed() {
+        let baseline = baseline_with_protected_vars();
+        let mut env = baseline.clone();
+        let mut state = DeviceEmulationState::new();
+
+        // Game A: Steam Deck OLED
+        let game_a_policy = DeviceEmulationPolicy::from_preset(DeviceEmulationPreset::SteamDeckOled);
+        state.apply_for_app_to_env(1001, &game_a_policy, "", &mut env);
+        assert_eq!(state.active_game(), Some("app:1001"));
+        assert_eq!(state.active_preset(), Some(DeviceEmulationPreset::SteamDeckOled));
+        assert_eq!(env.get(ENV_STEAM_DECK).map(String::as_str), Some("1"));
+        assert_eq!(env.get(ENV_STEAM_DECK_UPPER).map(String::as_str), Some("1"));
+
+        // Switch directly to Game B: Generic Linux Handheld (no SteamDeck / STEAM_DECK).
+        let game_b_policy =
+            DeviceEmulationPolicy::from_preset(DeviceEmulationPreset::GenericLinuxHandheld)
+                .with_face_layout(FaceButtonLayout::Nintendo);
+        state.apply_for_app_to_env(2002, &game_b_policy, "", &mut env);
+        assert_eq!(state.active_game(), Some("app:2002"));
+        assert_eq!(
+            state.active_preset(),
+            Some(DeviceEmulationPreset::GenericLinuxHandheld)
+        );
+        assert!(!env.contains_key(ENV_STEAM_DECK));
+        assert!(!env.contains_key(ENV_STEAM_DECK_UPPER));
+        assert_eq!(env.get(ENV_STEAM_OS).map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get(ENV_SDL_BUTTON_LABELS).map(String::as_str),
+            Some("1")
+        );
+
+        // Switch directly to Game C: Custom preset with a custom key.
+        let game_c_policy = DeviceEmulationPolicy::custom(BTreeMap::from([(
+            "HANDHELD_CUSTOM_PROFILE".into(),
+            "deck_compat".into(),
+        )]));
+        state.apply_for_app_to_env(3003, &game_c_policy, "", &mut env);
+        assert!(!env.contains_key(ENV_STEAM_OS));
+        assert!(!env.contains_key(ENV_SDL_BUTTON_LABELS));
+        assert_eq!(
+            env.get("HANDHELD_CUSTOM_PROFILE").map(String::as_str),
+            Some("deck_compat")
+        );
+
+        // Switch directly to Game D: NativeOdin3 -> zero emulation keys remain.
+        let game_d_policy = DeviceEmulationPolicy::native_odin3();
+        state.apply_for_app_to_env(4004, &game_d_policy, "", &mut env);
+        assert_eq!(env, baseline);
+        assert!(state.applied_keys().is_empty());
+
+        // Exit Game D (and verify idempotent second clear).
+        state.clear_from_env(&mut env);
+        state.clear_from_env(&mut env);
+        assert_eq!(env, baseline);
+        assert!(!state.is_active());
+    }
+
+    #[test]
+    fn clear_from_env_restores_pre_existing_non_user_baseline_value() {
+        let mut env = BTreeMap::from([
+            (ENV_SDL_BUTTON_LABELS.to_string(), "1".to_string()),
+            ("DXVK_HDR".to_string(), "1".to_string()),
+        ]);
+        let mut state = DeviceEmulationState::new();
+        let policy = DeviceEmulationPolicy::from_preset(DeviceEmulationPreset::SteamDeckLcd);
+
+        state.apply_to_env("app:500", &policy, "", &mut env);
+        assert_eq!(
+            env.get(ENV_SDL_BUTTON_LABELS).map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(env.get(ENV_STEAM_DECK).map(String::as_str), Some("1"));
+
+        state.clear_from_env(&mut env);
+        // Restored original baseline value instead of deleting it; removed newly injected keys.
+        assert_eq!(
+            env.get(ENV_SDL_BUTTON_LABELS).map(String::as_str),
+            Some("1")
+        );
+        assert!(!env.contains_key(ENV_STEAM_DECK));
+        assert_eq!(env.get("DXVK_HDR").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn apply_and_clear_on_command_respects_existing_and_user_overrides() {
+        let mut cmd = Command::new("/not-run");
+        cmd.env("SteamDeck", "0")
+            .env("DXVK_HDR", "1")
+            .env("PROTON_USE_WINED3D", "1");
+
+        let mut state = DeviceEmulationState::new();
+        let policy = DeviceEmulationPolicy::from_preset(DeviceEmulationPreset::SteamDeckOled);
+        let injected = state.apply_to_command("app:777", &policy, "SteamOS=0 %command%", &mut cmd);
+
+        // SteamDeck was already on cmd, SteamOS was in user launch options -> neither clobbered.
+        assert!(!injected.contains_key(ENV_STEAM_DECK));
+        assert!(!injected.contains_key(ENV_STEAM_OS));
+        assert_eq!(
+            injected.get(ENV_STEAM_DECK_UPPER).map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            injected.get(ENV_SDL_BUTTON_LABELS).map(String::as_str),
+            Some("0")
+        );
+
+        let envs: BTreeMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+            .collect();
+        assert_eq!(
+            envs.get(OsStr::new("SteamDeck")).and_then(|v| v.as_deref()),
+            Some(OsStr::new("0"))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("DXVK_HDR")).and_then(|v| v.as_deref()),
+            Some(OsStr::new("1"))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("PROTON_USE_WINED3D"))
+                .and_then(|v| v.as_deref()),
+            Some(OsStr::new("1"))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("STEAM_DECK")).and_then(|v| v.as_deref()),
+            Some(OsStr::new("1"))
+        );
+
+        // Clearing removes only the keys we injected, never SteamDeck=0 or protected vars.
+        state.clear_from_command(&mut cmd);
+        let after: BTreeMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+            .collect();
+        assert_eq!(
+            after.get(OsStr::new("SteamDeck")).and_then(|v| v.as_deref()),
+            Some(OsStr::new("0"))
+        );
+        assert_eq!(
+            after.get(OsStr::new("DXVK_HDR")).and_then(|v| v.as_deref()),
+            Some(OsStr::new("1"))
+        );
+        assert_eq!(
+            after.get(OsStr::new("STEAM_DECK")).and_then(|v| v.as_deref()),
+            None
+        );
+        assert_eq!(
+            after
+                .get(OsStr::new("SDL_GAMECONTROLLER_USE_BUTTON_LABELS"))
+                .and_then(|v| v.as_deref()),
+            None
+        );
+    }
+
+    #[test]
+    fn policy_store_roundtrip_and_serde_serialization() {
+        let mut store = PolicyStore::default();
+        let oled = DeviceEmulationPolicy::from_preset(DeviceEmulationPreset::SteamDeckOled);
+        let custom = DeviceEmulationPolicy::custom(BTreeMap::from([(
+            "SteamDeck".into(),
+            "1".into(),
+        )]))
+        .with_face_layout(FaceButtonLayout::Nintendo);
+
+        assert!(!store.set(0, oled.clone()));
+        assert!(store.set(100, oled.clone()));
+        assert!(!store.set(100, oled.clone()));
+        assert!(store.set(200, custom.clone()));
+
+        let saved = store.save();
+        assert_eq!(saved.len(), 2);
+
+        let json = serde_json::to_string(&saved).expect("serialize policies");
+        let decoded: BTreeMap<AppId, DeviceEmulationPolicy> =
+            serde_json::from_str(&json).expect("deserialize policies");
+        assert_eq!(decoded, saved);
+
+        let mut restored = PolicyStore::default();
+        restored.load(decoded);
+        assert_eq!(restored.get(100), oled);
+        assert_eq!(restored.get(200), custom);
+        assert_eq!(restored.get(999), DeviceEmulationPolicy::native_odin3());
+
+        // Resetting back to default removes the entry from storage.
+        assert!(restored.set(100, DeviceEmulationPolicy::native_odin3()));
+        assert_eq!(restored.save().len(), 1);
+    }
+}
