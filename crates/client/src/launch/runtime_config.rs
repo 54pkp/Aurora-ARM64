@@ -610,6 +610,7 @@ pub fn verified_arm_guest_dll(app_id: AppId, is64: bool) -> Option<PathBuf> {
 /// - Only applies to Windows x86/x64 executables running under Proton,
 /// - Requires a valid offline-verified 32/64-bit DLL pair beside Aurora.
 #[cfg_attr(windows, allow(dead_code))]
+#[allow(dead_code)]
 pub(super) fn arm_guest_dll_for_launch(
     app_id: AppId,
     exe: &Path,

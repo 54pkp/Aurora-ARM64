@@ -1,6 +1,9 @@
 //! A press must not reach the game and a menu. Guide and Quick are separate
 //! D-Bus-only mappings. The rest of the pad is diverted for the shortest
 //! possible time, from the first down edge until the last release.
+use crate::bigpicture::quick_access::chord_bridge::{
+    ChordDebouncer, ChordTrigger, RELEASE_DRAIN_LIMIT,
+};
 use std::time::{Duration, Instant};
 
 #[repr(u8)]
@@ -74,7 +77,9 @@ pub(super) struct Gate {
     captured: bool,
     draining: bool,
     guide_chord: bool,
+    open_sent: bool,
     visible: bool,
+    debouncer: ChordDebouncer,
     opening: Option<Instant>,
     escape: Option<Instant>,
     awaiting: Option<Instant>,
@@ -127,6 +132,13 @@ impl Gate {
             if !down || !matches!(key, Key::Guide | Key::Quick) {
                 return Step::Ignore;
             }
+            // Reject post-close hardware microswitch bounce on QuickAccess
+            // before touching InputPlumber InterceptMode so direct scanout
+            // recovery is never interrupted.
+            if key == Key::Quick && !self.debouncer.can_accept(ChordTrigger::QuickAccess, now) {
+                self.blocked |= mask;
+                return Step::Ignore;
+            }
             self.captured = true;
             self.held = mask;
             self.opening = Some(now + Duration::from_secs(4));
@@ -152,21 +164,21 @@ impl Gate {
         if key == Key::Guide {
             if down {
                 self.escape = Some(now + Duration::from_secs(3));
-                self.guide_chord = false;
+                self.guide_chord = self.held & Key::Quick.mask() != 0;
                 return Step::Ignore;
             }
             self.escape = None;
-            if std::mem::take(&mut self.guide_chord) {
+            if std::mem::take(&mut self.guide_chord) || self.held & Key::Quick.mask() != 0 {
                 return Step::Ignore;
             }
-            return self.send(Key::Guide, now);
+            return self.send_chord(ChordTrigger::Guide, Key::Guide, now);
         }
         if key == Key::Quick {
             if down {
                 return Step::Ignore;
             }
             self.guide_chord = self.held & Key::Guide.mask() != 0;
-            return self.send(Key::Quick, now);
+            return self.send_chord(ChordTrigger::QuickAccess, Key::Quick, now);
         }
         if !down || self.held & Key::Quick.mask() != 0 {
             return Step::Ignore;
@@ -174,7 +186,12 @@ impl Gate {
         if self.held & Key::Guide.mask() != 0 {
             if !self.guide_chord && matches!(key, Key::South | Key::West) {
                 self.guide_chord = true;
-                return self.send(if key == Key::South { Key::Quick } else { Key::Keyboard }, now);
+                let (trigger, emitted) = if key == Key::South {
+                    (ChordTrigger::QuickAccess, Key::Quick)
+                } else {
+                    (ChordTrigger::Keyboard, Key::Keyboard)
+                };
+                return self.send_chord(trigger, emitted, now);
             }
             return Step::Ignore;
         }
@@ -189,6 +206,26 @@ impl Gate {
         self.send(key, now)
     }
 
+    fn send_chord(&mut self, trigger: ChordTrigger, key: Key, now: Instant) -> Step {
+        // Before the first frame maps, never let a duplicate chord bounce
+        // queue a close right behind the initial open trigger.
+        if !self.visible && self.open_sent {
+            return Step::Ignore;
+        }
+        if !self.debouncer.try_accept(trigger, now) {
+            if !self.visible && !self.open_sent {
+                // Transient capture for a bouncing Guide key: release without
+                // opening an overlay or trapping focus.
+                return self.closed(now);
+            }
+            return Step::Ignore;
+        }
+        if !self.visible {
+            self.open_sent = true;
+        }
+        self.send(key, now)
+    }
+
     fn send(&mut self, key: Key, now: Instant) -> Step {
         self.awaiting.get_or_insert(now + Duration::from_secs(4));
         Step::Key(key)
@@ -197,6 +234,7 @@ impl Gate {
     pub fn mapped(&mut self) {
         if self.captured && !self.draining {
             self.opening = None;
+            self.open_sent = false;
             self.visible = true;
             self.awaiting = None;
         }
@@ -220,9 +258,10 @@ impl Gate {
         self.repeat = None;
         self.opening = None;
         self.escape = None;
+        self.open_sent = false;
         self.visible = false;
         self.draining = true;
-        self.awaiting = Some(now + Duration::from_millis(850));
+        self.awaiting = Some(now + RELEASE_DRAIN_LIMIT);
         Step::Ignore
     }
 
@@ -231,7 +270,11 @@ impl Gate {
     }
 
     fn release(&mut self) -> Step {
-        *self = Self { blocked: self.blocked, ..Self::default() };
+        *self = Self {
+            blocked: self.blocked,
+            debouncer: self.debouncer,
+            ..Self::default()
+        };
         Step::Release
     }
 
@@ -406,6 +449,53 @@ mod tests {
         assert_eq!(g.due(t + Duration::from_millis(380)), Step::Key(Key::Down));
         g.ack();
         g.event("ui_down", 0.0, t);
+        assert_eq!(g.deadline(), None);
+    }
+
+    #[test]
+    fn quick_access_and_guide_chord_debounce_blocks_bounce_and_releases_cleanly() {
+        use crate::bigpicture::quick_access::chord_bridge::CHORD_DEBOUNCE;
+        let mut g = Gate::default();
+        let t = Instant::now();
+
+        // Pre-map bounce on QuickAccess must NOT queue a second Key::Quick.
+        assert_eq!(g.event("ui_quick", 1.0, t), Step::Acquire);
+        assert_eq!(g.event("ui_quick", 0.0, t), Step::Key(Key::Quick));
+        assert_eq!(g.event("ui_quick", 1.0, t + Duration::from_millis(15)), Step::Ignore);
+        assert_eq!(g.event("ui_quick", 0.0, t + Duration::from_millis(20)), Step::Ignore);
+
+        // Once mapped, bounce inside CHORD_DEBOUNCE is still suppressed.
+        g.mapped();
+        assert_eq!(g.event("ui_quick", 1.0, t + Duration::from_millis(80)), Step::Ignore);
+        assert_eq!(g.event("ui_quick", 0.0, t + Duration::from_millis(90)), Step::Ignore);
+
+        // Intentional press at or after CHORD_DEBOUNCE dismisses cleanly.
+        let t_close = t + CHORD_DEBOUNCE;
+        assert_eq!(g.event("ui_quick", 1.0, t_close), Step::Ignore);
+        assert_eq!(g.event("ui_quick", 0.0, t_close), Step::Key(Key::Quick));
+        assert_eq!(g.closed(t_close), Step::Release);
+        assert_eq!(g.deadline(), None);
+
+        // Post-close QuickAccess microswitch bounce must NOT even trigger Acquire.
+        assert_eq!(g.event("ui_quick", 1.0, t_close + Duration::from_millis(30)), Step::Ignore);
+        assert_eq!(g.event("ui_quick", 0.0, t_close + Duration::from_millis(35)), Step::Ignore);
+        assert_eq!(g.deadline(), None);
+
+        // Guide+A after debounce opens QAM without leaking South/Guide.
+        let t_reopen = t_close + CHORD_DEBOUNCE;
+        assert_eq!(g.event("ui_guide", 1.0, t_reopen), Step::Acquire);
+        assert_eq!(g.event("ui_accept", 1.0, t_reopen), Step::Key(Key::Quick));
+        assert_eq!(g.event("ui_guide", 0.0, t_reopen), Step::Ignore);
+        assert_eq!(g.event("ui_accept", 0.0, t_reopen), Step::Ignore);
+        assert_eq!(g.closed(t_reopen), Step::Release);
+
+        // Bouncing Guide immediately after closing Guide releases pad capture cleanly (no focus trap).
+        let t_guide = t_reopen + CHORD_DEBOUNCE;
+        assert_eq!(g.event("ui_guide", 1.0, t_guide), Step::Acquire);
+        assert_eq!(g.event("ui_guide", 0.0, t_guide), Step::Key(Key::Guide));
+        assert_eq!(g.closed(t_guide), Step::Release);
+        assert_eq!(g.event("ui_guide", 1.0, t_guide + Duration::from_millis(40)), Step::Acquire);
+        assert_eq!(g.event("ui_guide", 0.0, t_guide + Duration::from_millis(45)), Step::Release);
         assert_eq!(g.deadline(), None);
     }
 }

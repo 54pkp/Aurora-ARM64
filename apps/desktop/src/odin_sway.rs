@@ -1,5 +1,8 @@
 //! A dedicated Sway session. The supervisor owns both children and sleeps in
 //! epoll between lifecycle events. No process list scans or IPC polling.
+use crate::bigpicture::quick_access::chord_bridge::{
+    COMPOSITOR_ENV, MENU_CONTROLLER_ENV, menu_controller_env,
+};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -48,6 +51,14 @@ fn apply_placeholder_deferral(cmd: &mut Command, headless: bool, value: Option<&
         cmd.env(DEFER_PLACEHOLDER, enabled);
     } else {
         cmd.env_remove(DEFER_PLACEHOLDER);
+    }
+}
+
+fn apply_menu_controller(cmd: &mut Command, headless: bool, value: Option<&OsStr>) {
+    if let Some(enabled) = menu_controller_env(headless, value) {
+        cmd.env(MENU_CONTROLLER_ENV, enabled);
+    } else {
+        cmd.env_remove(MENU_CONTROLLER_ENV);
     }
 }
 
@@ -330,7 +341,9 @@ async fn run_once(settings: Settings, retryable: &mut bool) -> Result<()> {
         .env_remove("LD_PRELOAD")
         .env_remove("WLR_DRM_DEVICES")
         .env_remove("WLR_RENDER_DRM_DEVICE")
-        .env_remove("WLR_BACKENDS");
+        .env_remove("WLR_BACKENDS")
+        .env_remove(COMPOSITOR_ENV)
+        .env_remove(MENU_CONTROLLER_ENV);
     apply_placeholder_deferral(&mut cmd, settings.headless, env::var_os(DEFER_PLACEHOLDER).as_deref());
     if settings.headless {
         cmd.env("WLR_BACKENDS", "headless")
@@ -364,6 +377,7 @@ async fn run_once(settings: Settings, retryable: &mut bool) -> Result<()> {
             .current_dir(root)
             .env("XDG_SESSION_TYPE", "wayland")
             .env("XDG_CURRENT_DESKTOP", "sway")
+            .env(COMPOSITOR_ENV, if settings.vulkan { "sway-vk" } else { "sway" })
             .env("AURORA_WAYLAND_SESSION", if settings.headless { "probe" } else { "drm" })
             .env("AURORA_SWAY_PID", pid.to_string())
             .env("AURORA_SWAY_RENDERER", if settings.vulkan { "vulkan" } else { "gles2" })
@@ -374,6 +388,7 @@ async fn run_once(settings: Settings, retryable: &mut bool) -> Result<()> {
             .env_remove(DEFER_PLACEHOLDER)
             .env_remove(PARK_SPLIT)
             .env_remove("DISPLAY");
+        apply_menu_controller(&mut client, settings.headless, env::var_os(MENU_CONTROLLER_ENV).as_deref());
         if let Some(x11) = displays.x11 {
             client.env("DISPLAY", x11);
         }
@@ -490,5 +505,23 @@ mod tests {
             check_prelaunch_kms(s, |patched| observed = Some(patched));
             assert_eq!(observed, Some(expected_patched), "{args:?}");
         }
+    }
+
+    #[test]
+    fn drm_enables_menu_controller_unless_explicitly_zero() {
+        let env_entry = |headless, value| {
+            let mut cmd = Command::new("launch-aurora");
+            apply_menu_controller(&mut cmd, headless, value);
+            cmd.as_std()
+                .get_envs()
+                .find(|(k, _)| *k == OsStr::new(MENU_CONTROLLER_ENV))
+                .map(|(_, v)| v.map(OsStr::to_os_string))
+        };
+        assert_eq!(env_entry(false, None), Some(Some(OsStr::new("1").to_os_string())));
+        assert_eq!(env_entry(false, Some(OsStr::new("1"))), Some(Some(OsStr::new("1").to_os_string())));
+        assert_eq!(env_entry(false, Some(OsStr::new("0"))), Some(None));
+        // Virtual probes must always strip AURORA_MENU_CONTROLLER even if inherited.
+        assert_eq!(env_entry(true, None), Some(None));
+        assert_eq!(env_entry(true, Some(OsStr::new("1"))), Some(None));
     }
 }

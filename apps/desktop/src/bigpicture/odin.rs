@@ -6,7 +6,7 @@ use super::{BigPicture, Device, Frame, Page, PictureSurface, Playback, Press, St
 use crate::odin_layer::{self, Host, Message};
 use egui::{Context, Pos2, Rect, Vec2, ViewportId};
 use extensions::Action;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc};
 use std::time::{Duration, Instant};
 mod bridge;
 pub(crate) use bridge::guard;
@@ -160,6 +160,7 @@ struct Drawer {
     mapped: bool,
     closing: bool,
     dirty: bool,
+    alive: Arc<AtomicBool>,
     next: Arc<Mutex<Option<Instant>>>,
     events: Vec<egui::Event>,
     keys: Vec<Press>,
@@ -179,7 +180,9 @@ struct Drawer {
 impl Drop for Drawer {
     fn drop(&mut self) {
         // Guard failure, compositor disconnect and app teardown may bypass
-        // close(). Revoke the panel before Host is dropped in field order.
+        // close(). Stop repaint forwarding and revoke the panel before Host
+        // is dropped in field order.
+        self.alive.store(false, Ordering::Release);
         self.revoke_input();
     }
 }
@@ -194,6 +197,10 @@ impl Drawer {
 
     fn close(&mut self, submission: Option<String>) {
         if self.trace { eprintln!("aurora-layer-step: close"); }
+        self.alive.store(false, Ordering::Release);
+        if let Ok(mut pending) = self.next.lock() {
+            *pending = None;
+        }
         self.revoke_input();
         self.editor = None;
         self.closing = true;
@@ -225,9 +232,13 @@ impl Drawer {
         ui::install_fonts_for_theme(&ctx, false, t.weight_preset, None);
         crate::image_cache::ImageCache::install(&ctx, app._rt.handle().clone());
         t.apply(&ctx);
+        let alive = Arc::new(AtomicBool::new(true));
         let next: Arc<Mutex<Option<Instant>>> = Arc::default();
-        let (wake, target) = (Arc::clone(&next), main.clone());
+        let (active, wake, target) = (Arc::clone(&alive), Arc::clone(&next), main.clone());
         ctx.set_request_repaint_callback(move |request| {
+            if !active.load(Ordering::Acquire) {
+                return;
+            }
             let Some(at) = Instant::now().checked_add(request.delay) else {
                 return;
             };
@@ -248,6 +259,7 @@ impl Drawer {
             mapped: false,
             closing: false,
             dirty: true,
+            alive,
             next,
             events: vec![],
             keys: if keyboard.is_some() { vec![] } else { vec![press] },
@@ -472,9 +484,6 @@ impl Drawer {
                 }
             }
             bp.sys_status = bp.system.snapshot(bp.quick_access.is_some(), Some(ui.ctx()));
-            if bp.menu.is_some() || bp.quick_access.is_some() {
-                ui.ctx().request_repaint_after(Duration::from_secs(bp.sys_status.secs_until_next_minute.clamp(1, 60)));
-            }
             let s = bp.compute_scale(ui.ctx(), screen, app.prefs.bigpicture_scale);
             let t = app.prefs.theme.clone();
             let mut frame = Frame {
@@ -505,6 +514,9 @@ impl Drawer {
                 bp.menu = None;
                 bp.quick_access = None;
                 ui.ctx().request_repaint();
+            } else if bp.menu.is_some() || bp.quick_access.is_some() {
+                // Only schedule clock rollover while a drawer actually remains open.
+                ui.ctx().request_repaint_after(Duration::from_secs(bp.sys_status.secs_until_next_minute.clamp(1, 60)));
             }
         });
         std::mem::swap(&mut bp.system, &mut root.system);

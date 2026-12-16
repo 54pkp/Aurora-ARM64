@@ -17,6 +17,7 @@ use std::cmp::Reverse;
 use std::time::Duration;
 use ui::{Theme, icons, widgets as w};
 
+pub(crate) mod chord_bridge;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod color;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -392,7 +393,9 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     };
     let (theme, s, now) = (f.t.clone(), f.s, f.now);
     let Some((e, animating)) = drawer.position(now, f.app.prefs.bigpicture_instant_menus) else {
-        ui.ctx().request_repaint();
+        if bp.surface != super::PictureSurface::Drawer {
+            ui.ctx().request_repaint();
+        }
         return;
     };
     if animating {
@@ -402,7 +405,6 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if bp.surface == super::PictureSurface::Drawer
         && super::menu::retracted(drawer.closing.is_some(), e, width, ui.ctx().pixels_per_point())
     {
-        ui.ctx().request_repaint();
         return;
     }
     let (panel, outside) = drawer_panel(ui, &theme, screen, width, s, e, "bp-qa");

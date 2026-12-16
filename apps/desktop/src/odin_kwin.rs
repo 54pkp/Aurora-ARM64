@@ -8,6 +8,10 @@
 
 #![allow(dead_code)]
 
+use crate::bigpicture::quick_access::chord_bridge::{
+    MENU_CONTROLLER_ENV, ScanoutPhaseCounts, menu_controller_env,
+    verify_direct_scanout_recovery_contract,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -137,6 +141,7 @@ pub(crate) struct KwinSettings {
     pub direct_scanout: bool,
     pub allow_tearing: bool,
     pub defer_placeholder: bool,
+    pub menu_controller: bool,
     pub socket_name: String,
 }
 
@@ -158,6 +163,7 @@ impl KwinSettings {
             direct_scanout: true,
             allow_tearing: false,
             defer_placeholder: true,
+            menu_controller: !headless,
             socket_name: DEFAULT_SOCKET_NAME.to_owned(),
         };
         while let Some(arg) = iter.next() {
@@ -172,6 +178,8 @@ impl KwinSettings {
                 Some("--allow-tearing") => s.allow_tearing = true,
                 Some("--no-defer-placeholder") => s.defer_placeholder = false,
                 Some("--defer-placeholder") => s.defer_placeholder = true,
+                Some("--no-menu-controller") => s.menu_controller = false,
+                Some("--menu-controller") => s.menu_controller = !s.headless,
                 Some("--socket") => {
                     let Some(Some(name)) = iter.next() else {
                         return Err("missing value for --socket".into());
@@ -205,7 +213,7 @@ impl KwinSettings {
         get_env: impl Fn(&str) -> Option<OsString>,
         check_virtual_sandbox: impl FnOnce() -> Result<bool>,
     ) -> Result<Self> {
-        let settings = Self::parse(args)?;
+        let mut settings = Self::parse(args)?;
         const GRAPHICAL_SESSION_VARS: [&str; 6] = [
             "WAYLAND_DISPLAY",
             "WAYLAND_SOCKET",
@@ -224,10 +232,13 @@ impl KwinSettings {
             if get_env(PROBE_ENV).as_deref() != Some(OsStr::new("1")) || !check_virtual_sandbox()? {
                 return Err("use a render-node-only sandbox for --virtual".into());
             }
+            settings.menu_controller = false;
         } else if get_env(PROBE_ENV).is_some()
             || get_env("XDG_SESSION_ID").is_none_or(|v| v.is_empty())
         {
             return Err("a dedicated login session is required for --drm".into());
+        } else if menu_controller_env(false, get_env(MENU_CONTROLLER_ENV).as_deref()).is_none() {
+            settings.menu_controller = false;
         }
         Ok(settings)
     }
@@ -251,6 +262,7 @@ impl KwinSettings {
             "direct_scanout_requested": self.direct_scanout,
             "allow_tearing": self.allow_tearing,
             "placeholder_deferral": self.defer_placeholder,
+            "menu_controller": self.menu_controller && !self.headless,
             "socket": self.socket_name,
             "gamescope": false,
             "plasma_shell": false,
@@ -368,6 +380,10 @@ pub(crate) fn build_kwin_command(
     if !settings.direct_scanout {
         env_set.insert("KWIN_DRM_NO_DIRECT_SCANOUT".to_owned(), "1".to_owned());
     }
+    let enable_menu_controller = !settings.headless && settings.menu_controller;
+    if enable_menu_controller {
+        env_set.insert(MENU_CONTROLLER_ENV.to_owned(), "1".to_owned());
+    }
 
     let mut env_remove = vec![
         "ENABLE_GAMESCOPE_WSI".to_owned(),
@@ -381,6 +397,9 @@ pub(crate) fn build_kwin_command(
         "KWIN_DRM_DEVICES".to_owned(),
         "PLASMA_USE_QT_SCALING".to_owned(),
     ];
+    if !enable_menu_controller {
+        env_remove.push(MENU_CONTROLLER_ENV.to_owned());
+    }
     if !settings.headless {
         env_remove.push("KWIN_RENDER_NODES".to_owned());
     }
@@ -780,6 +799,8 @@ pub(crate) enum DeferralEvent {
         window_id: u64,
         scope_populated: bool,
     },
+    QamOverlayOpened,
+    QamOverlayClosed,
     LauncherFocused,
     Tick,
 }
@@ -792,6 +813,9 @@ pub(crate) enum DeferralAction {
         launcher_window: u64,
         game_window: u64,
     },
+    RestoreGameFocusAndScanout {
+        game_window: u64,
+    },
     RestoreLauncherFullscreen {
         launcher_window: u64,
     },
@@ -799,12 +823,16 @@ pub(crate) enum DeferralAction {
 
 /// State machine mirroring `odin_sway/focus/split.rs` placeholder deferral:
 /// parks/defers Aurora while a verified game owns fullscreen, ignores console
-/// helpers, and restores Aurora after bounded grace once the game exits.
+/// helpers, preserves launcher deferral across in-game QAM overlay show/hide
+/// cycles so direct scanout and game focus recover immediately, and restores
+/// Aurora after bounded grace once the game exits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PlaceholderDeferralTracker {
     launcher_window: Option<u64>,
     active_game: Option<(u64, String)>,
     launcher_deferred: bool,
+    qam_open: bool,
+    pending_restore_ready: bool,
     pending_restore_since_ms: Option<u64>,
 }
 
@@ -814,12 +842,24 @@ impl PlaceholderDeferralTracker {
             launcher_window: None,
             active_game: None,
             launcher_deferred: false,
+            qam_open: false,
+            pending_restore_ready: false,
             pending_restore_since_ms: None,
         }
     }
 
     pub(crate) fn is_deferred(&self) -> bool {
         self.launcher_deferred
+    }
+
+    pub(crate) fn is_qam_open(&self) -> bool {
+        self.qam_open
+    }
+
+    /// True iff a verified fullscreen game owns the output with the launcher
+    /// deferred and no in-game QAM layer surface mapped over it.
+    pub(crate) fn direct_scanout_eligible(&self) -> bool {
+        self.active_game.is_some() && self.launcher_deferred && !self.qam_open
     }
 
     pub(crate) fn on_event(&mut self, event: DeferralEvent, now_ms: u64) -> DeferralAction {
@@ -839,6 +879,7 @@ impl PlaceholderDeferralTracker {
                     return DeferralAction::None;
                 }
                 self.active_game = Some((window_id, scope));
+                self.pending_restore_ready = false;
                 self.pending_restore_since_ms = None;
                 if let Some(launcher_window) = self.launcher_window {
                     if !self.launcher_deferred {
@@ -867,7 +908,14 @@ impl PlaceholderDeferralTracker {
                     return DeferralAction::None;
                 }
                 if !scope_populated {
+                    if self.qam_open {
+                        // Wait until QAM finishes dismissing before restoring the launcher.
+                        self.pending_restore_ready = true;
+                        self.pending_restore_since_ms = None;
+                        return DeferralAction::None;
+                    }
                     self.launcher_deferred = false;
+                    self.pending_restore_ready = false;
                     self.pending_restore_since_ms = None;
                     return self.launcher_window.map_or(DeferralAction::None, |w| {
                         DeferralAction::RestoreLauncherFullscreen { launcher_window: w }
@@ -876,9 +924,40 @@ impl PlaceholderDeferralTracker {
                 self.pending_restore_since_ms = Some(now_ms);
                 DeferralAction::None
             }
+            DeferralEvent::QamOverlayOpened => {
+                self.qam_open = true;
+                DeferralAction::None
+            }
+            DeferralEvent::QamOverlayClosed => {
+                if !self.qam_open {
+                    return DeferralAction::None;
+                }
+                self.qam_open = false;
+                if let Some((game_window, _)) = self.active_game {
+                    return DeferralAction::RestoreGameFocusAndScanout { game_window };
+                }
+                let grace_elapsed = self
+                    .pending_restore_since_ms
+                    .is_some_and(|since| now_ms.saturating_sub(since) >= DEFER_GRACE_MS);
+                if self.launcher_deferred && (self.pending_restore_ready || grace_elapsed) {
+                    self.launcher_deferred = false;
+                    self.pending_restore_ready = false;
+                    self.pending_restore_since_ms = None;
+                    return self.launcher_window.map_or(DeferralAction::None, |w| {
+                        DeferralAction::RestoreLauncherFullscreen { launcher_window: w }
+                    });
+                }
+                DeferralAction::None
+            }
             DeferralEvent::LauncherFocused => {
+                // Ignore stray focus notifications hitting the deferred launcher
+                // while QAM is open over an active fullscreen game (prevents focus traps).
+                if self.qam_open && self.active_game.is_some() {
+                    return DeferralAction::None;
+                }
                 // User explicitly brought the launcher back: stop pending auto-restore.
                 self.launcher_deferred = false;
+                self.pending_restore_ready = false;
                 self.pending_restore_since_ms = None;
                 DeferralAction::None
             }
@@ -888,7 +967,13 @@ impl PlaceholderDeferralTracker {
                         && self.launcher_deferred
                         && now_ms.saturating_sub(since) >= DEFER_GRACE_MS
                     {
+                        if self.qam_open {
+                            self.pending_restore_ready = true;
+                            self.pending_restore_since_ms = None;
+                            return DeferralAction::None;
+                        }
                         self.launcher_deferred = false;
+                        self.pending_restore_ready = false;
                         self.pending_restore_since_ms = None;
                         return self.launcher_window.map_or(DeferralAction::None, |w| {
                             DeferralAction::RestoreLauncherFullscreen { launcher_window: w }
@@ -1347,6 +1432,25 @@ pub(crate) struct ThreePhaseSummary {
     pub full: PhaseTelemetry,
     pub menu: PhaseTelemetry,
     pub resumed: PhaseTelemetry,
+}
+
+impl ThreePhaseSummary {
+    /// Verify the `full -> menu -> resumed` direct-scanout recovery contract
+    /// (e.g. `149/149 -> 0/105 -> 213/213`).
+    pub(crate) fn verifies_qam_scanout_recovery(&self) -> bool {
+        let to_counts = |p: &PhaseTelemetry| ScanoutPhaseCounts {
+            presented: p.presented,
+            zero_copy: p.zero,
+            hardware: p.hardware,
+        };
+        self.full.verdict == "primary-consistent"
+            && self.resumed.verdict == "primary-consistent"
+            && verify_direct_scanout_recovery_contract(
+                to_counts(&self.full),
+                to_counts(&self.menu),
+                to_counts(&self.resumed),
+            )
+    }
 }
 
 /// Unified A/B telemetry report shared between KWin and Sway runs.
@@ -2001,9 +2105,25 @@ mod tests {
         assert_eq!(spec.env_set.get("DISABLE_GAMESCOPE_WSI").map(String::as_str), Some("1"));
         assert_eq!(spec.env_set.get("DISABLE_LSFG_SGSR").map(String::as_str), Some("1"));
         assert_eq!(spec.env_set.get("AURORA_COMPOSITOR").map(String::as_str), Some("kwin"));
+        assert_eq!(spec.env_set.get(MENU_CONTROLLER_ENV).map(String::as_str), Some("1"));
         assert_eq!(spec.env_set.get("KWIN_DRM_USE_COLOR_PIPELINE").map(String::as_str), Some("1"));
         assert!(spec.env_remove.contains(&"ENABLE_GAMESCOPE_WSI".to_owned()));
         assert!(spec.env_remove.contains(&"KWIN_DRM_NO_DIRECT_SCANOUT".to_owned()));
+
+        // Explicit opt-out disables the in-game menu controller bridge cleanly.
+        let no_menu = KwinSettings::parse(&["--drm", "--no-menu-controller"]).unwrap();
+        assert!(!no_menu.menu_controller);
+        let nspec = build_kwin_command(
+            &no_menu,
+            Path::new(DEFAULT_KWIN_BIN),
+            Path::new("/run/user/1000/aurora-kwin-44"),
+            Path::new("/run/user/1000"),
+            None,
+            Some("./launch-aurora"),
+        )
+        .unwrap();
+        assert!(!nspec.env_set.contains_key(MENU_CONTROLLER_ENV));
+        assert!(nspec.env_remove.contains(&MENU_CONTROLLER_ENV.to_owned()));
 
         // Explicitly disabling direct scanout sets KWIN_DRM_NO_DIRECT_SCANOUT=1 for A/B baseline.
         let baseline = KwinSettings::parse(&["--drm", "--no-direct-scanout", "--60hz"]).unwrap();
@@ -2035,6 +2155,8 @@ mod tests {
         assert!(vspec.args.contains(&"--virtual".to_owned()));
         assert!(!vspec.args.contains(&"--xwayland".to_owned()));
         assert_eq!(vspec.env_set.get("KWIN_RENDER_NODES").map(String::as_str), Some("/dev/dri/renderD128"));
+        assert!(!vspec.env_set.contains_key(MENU_CONTROLLER_ENV));
+        assert!(vspec.env_remove.contains(&MENU_CONTROLLER_ENV.to_owned()));
     }
 
     #[test]
@@ -2043,8 +2165,21 @@ mod tests {
             &["--drm"],
             |k| (k == "XDG_SESSION_ID").then(|| OsString::from("3")),
             || Ok(false),
-        );
-        assert!(drm_ok.is_ok());
+        )
+        .unwrap();
+        assert!(drm_ok.menu_controller);
+
+        let drm_opt_out = KwinSettings::read_with_env(
+            &["--drm"],
+            |k| match k {
+                "XDG_SESSION_ID" => Some(OsString::from("3")),
+                MENU_CONTROLLER_ENV => Some(OsString::from("0")),
+                _ => None,
+            },
+            || Ok(false),
+        )
+        .unwrap();
+        assert!(!drm_opt_out.menu_controller);
 
         // Nested session rejected.
         let nested = KwinSettings::read_with_env(
@@ -2496,6 +2631,12 @@ mod tests {
         assert_eq!(sway_report.compositor, CompositorKind::SwayVk);
         assert!(sway_report.direct_scanout_active);
         assert_eq!(sway_report.frames.dropped, 2);
+        assert!(
+            sway_report
+                .phases
+                .as_ref()
+                .is_some_and(ThreePhaseSummary::verifies_qam_scanout_recovery)
+        );
 
         let ab = compare_ab(&sway_report, &kwin_report);
         assert!(ab.comparable);
@@ -2534,5 +2675,78 @@ mod tests {
             TelemetryReport::evaluate_scanout_state(false, &kwin_frames, &samples, 30),
             (DirectScanoutState::Virtual, "virtual")
         );
+    }
+
+    #[test]
+    fn kwin_qam_overlay_lifecycle_restores_game_focus_and_direct_scanout_without_focus_traps() {
+        let mut tracker = PlaceholderDeferralTracker::new();
+        tracker.on_event(DeferralEvent::LauncherMapped { window_id: 1 }, 0);
+        assert_eq!(
+            tracker.on_event(
+                DeferralEvent::GameWindowMapped {
+                    window_id: 9,
+                    pid: 512,
+                    scope: "app.slice/app-aurora-game42-777.scope".into(),
+                    comm: "game.bin".into(),
+                    fullscreen: true,
+                },
+                100
+            ),
+            DeferralAction::DeferLauncherPlaceholder {
+                launcher_window: 1,
+                game_window: 9,
+            }
+        );
+        assert!(tracker.direct_scanout_eligible());
+        assert!(!tracker.is_qam_open());
+
+        // Opening QAM keeps launcher deferred and marks direct scanout paused for compositing.
+        assert_eq!(
+            tracker.on_event(DeferralEvent::QamOverlayOpened, 200),
+            DeferralAction::None
+        );
+        assert!(tracker.is_qam_open());
+        assert!(tracker.is_deferred());
+        assert!(!tracker.direct_scanout_eligible());
+
+        // Stray LauncherFocused while QAM is over a live game must NOT un-defer or trap focus.
+        assert_eq!(
+            tracker.on_event(DeferralEvent::LauncherFocused, 250),
+            DeferralAction::None
+        );
+        assert!(tracker.is_deferred());
+
+        // Dismissing QAM immediately restores game focus and direct-scanout eligibility.
+        assert_eq!(
+            tracker.on_event(DeferralEvent::QamOverlayClosed, 300),
+            DeferralAction::RestoreGameFocusAndScanout { game_window: 9 }
+        );
+        assert!(!tracker.is_qam_open());
+        assert!(tracker.is_deferred());
+        assert!(tracker.direct_scanout_eligible());
+
+        // If the game exits while QAM is open, closing QAM restores launcher fullscreen cleanly.
+        assert_eq!(
+            tracker.on_event(DeferralEvent::QamOverlayOpened, 400),
+            DeferralAction::None
+        );
+        assert_eq!(
+            tracker.on_event(
+                DeferralEvent::GameWindowClosed {
+                    window_id: 9,
+                    scope_populated: false,
+                },
+                450
+            ),
+            DeferralAction::None
+        );
+        assert!(tracker.is_deferred());
+        assert_eq!(
+            tracker.on_event(DeferralEvent::QamOverlayClosed, 500),
+            DeferralAction::RestoreLauncherFullscreen { launcher_window: 1 }
+        );
+        assert!(!tracker.is_deferred());
+        assert!(!tracker.is_qam_open());
+        assert!(!tracker.direct_scanout_eligible());
     }
 }
