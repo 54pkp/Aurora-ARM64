@@ -1,0 +1,860 @@
+//! Stage-2 Steam Input Controller Configurator Engine.
+//!
+//! Models Steam Input [`ActionSet`]s, LIFO [`ActionLayer`] stacks, [`ModeShift`]
+//! modifier remappings, [`ActivatorKind`] definitions, and the deterministic
+//! [`ActivatorRuntime`] / [`ActionLayerEngine`] state machines with clean reset
+//! semantics on controller disconnect or action-set switch (zero stuck outputs).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Logical game action name (e.g. `"Jump"`, `"Fire"`, `"MenuConfirm"`).
+pub type ActionId = String;
+
+/// Physical controller input identifier (e.g. `"button_a"`, `"left_bumper"`, `"dpad_up"`).
+pub type InputId = String;
+
+/// Name of an [`ActionLayer`] within an [`ActionSet`].
+pub type LayerId = String;
+
+/// Name of an [`ActionSet`] within an [`ActionLayerEngine`].
+pub type ActionSetId = String;
+
+/// Steam Input activator behavior attached to a binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+pub enum ActivatorKind {
+    /// Fires continuously while the physical input is held down.
+    #[default]
+    RegularPress,
+    /// Fires once the physical input has been held for at least `hold_ms` milliseconds
+    /// and remains active until released.
+    LongPress { hold_ms: u64 },
+    /// Fires when the physical input is pressed a second time within `window_ms`
+    /// milliseconds of the first press, remaining active while the second press is held.
+    DoublePress { window_ms: u64 },
+    /// Fires a single-tick pulse on the pressed-to-released transition.
+    ReleasePress,
+    /// Rapid-fires on/off every `interval_ms` milliseconds while held.
+    /// An `interval_ms` of `0` is clamped to `1` ms.
+    Turbo { interval_ms: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DoublePressState {
+    Idle,
+    FirstPressDown { press_ms: u64 },
+    AwaitingSecondPress { first_press_ms: u64 },
+    Active,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivatorState {
+    Regular,
+    LongPress { press_start_ms: Option<u64> },
+    DoublePress(DoublePressState),
+    ReleasePress { was_down: bool },
+    Turbo { press_start_ms: Option<u64> },
+}
+
+impl ActivatorState {
+    fn initial(kind: ActivatorKind) -> Self {
+        match kind {
+            ActivatorKind::RegularPress => Self::Regular,
+            ActivatorKind::LongPress { .. } => Self::LongPress { press_start_ms: None },
+            ActivatorKind::DoublePress { .. } => Self::DoublePress(DoublePressState::Idle),
+            ActivatorKind::ReleasePress => Self::ReleasePress { was_down: false },
+            ActivatorKind::Turbo { .. } => Self::Turbo { press_start_ms: None },
+        }
+    }
+}
+
+/// Deterministic per-binding activator state machine.
+///
+/// Driven by [`ActivatorRuntime::tick`] with monotonic millisecond timestamps.
+/// Call [`ActivatorRuntime::reset`] on controller disconnect or action-set switch
+/// to guarantee zero stuck outputs and suppress spurious release pulses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivatorRuntime {
+    kind: ActivatorKind,
+    state: ActivatorState,
+    last_output: bool,
+}
+
+impl ActivatorRuntime {
+    pub fn new(kind: ActivatorKind) -> Self {
+        Self {
+            kind,
+            state: ActivatorState::initial(kind),
+            last_output: false,
+        }
+    }
+
+    pub fn kind(&self) -> ActivatorKind {
+        self.kind
+    }
+
+    /// Returns the output produced by the most recent [`Self::tick`] (or `false` after [`Self::reset`]).
+    pub fn is_active(&self) -> bool {
+        self.last_output
+    }
+
+    /// Clear all internal timing/edge state and force output low (`false`).
+    pub fn reset(&mut self) {
+        self.state = ActivatorState::initial(self.kind);
+        self.last_output = false;
+    }
+
+    /// Advance the activator state machine for the current frame.
+    ///
+    /// Returns `true` when the bound action should be asserted on this tick.
+    pub fn tick(&mut self, input_down: bool, now_ms: u64) -> bool {
+        let out = match (self.kind, &mut self.state) {
+            (ActivatorKind::RegularPress, ActivatorState::Regular) => input_down,
+
+            (ActivatorKind::LongPress { hold_ms }, ActivatorState::LongPress { press_start_ms }) => {
+                if input_down {
+                    let start = *press_start_ms.get_or_insert(now_ms);
+                    now_ms.saturating_sub(start) >= hold_ms
+                } else {
+                    *press_start_ms = None;
+                    false
+                }
+            }
+
+            (ActivatorKind::DoublePress { window_ms }, ActivatorState::DoublePress(dp)) => {
+                match *dp {
+                    DoublePressState::Idle => {
+                        if input_down {
+                            *dp = DoublePressState::FirstPressDown { press_ms: now_ms };
+                        }
+                        false
+                    }
+                    DoublePressState::FirstPressDown { press_ms } => {
+                        if !input_down {
+                            *dp = DoublePressState::AwaitingSecondPress { first_press_ms: press_ms };
+                        }
+                        false
+                    }
+                    DoublePressState::AwaitingSecondPress { first_press_ms } => {
+                        if input_down {
+                            if now_ms.saturating_sub(first_press_ms) <= window_ms {
+                                *dp = DoublePressState::Active;
+                                true
+                            } else {
+                                *dp = DoublePressState::FirstPressDown { press_ms: now_ms };
+                                false
+                            }
+                        } else {
+                            if now_ms.saturating_sub(first_press_ms) > window_ms {
+                                *dp = DoublePressState::Idle;
+                            }
+                            false
+                        }
+                    }
+                    DoublePressState::Active => {
+                        if input_down {
+                            true
+                        } else {
+                            *dp = DoublePressState::Idle;
+                            false
+                        }
+                    }
+                }
+            }
+
+            (ActivatorKind::ReleasePress, ActivatorState::ReleasePress { was_down }) => {
+                if input_down {
+                    *was_down = true;
+                    false
+                } else if *was_down {
+                    *was_down = false;
+                    true
+                } else {
+                    false
+                }
+            }
+
+            (ActivatorKind::Turbo { interval_ms }, ActivatorState::Turbo { press_start_ms }) => {
+                if input_down {
+                    let start = *press_start_ms.get_or_insert(now_ms);
+                    let step = interval_ms.max(1);
+                    let phase = (now_ms.saturating_sub(start) / step) % 2;
+                    phase == 0
+                } else {
+                    *press_start_ms = None;
+                    false
+                }
+            }
+
+            // Unreachable: `state` is always initialized from `kind`.
+            _ => {
+                self.state = ActivatorState::initial(self.kind);
+                false
+            }
+        };
+
+        self.last_output = out;
+        out
+    }
+}
+
+/// Binding of a physical input to a logical action with an [`ActivatorKind`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ActionBinding {
+    pub action: ActionId,
+    #[serde(default)]
+    pub activator: ActivatorKind,
+}
+
+impl ActionBinding {
+    pub fn new(action: impl Into<ActionId>, activator: ActivatorKind) -> Self {
+        Self {
+            action: action.into(),
+            activator,
+        }
+    }
+
+    pub fn regular(action: impl Into<ActionId>) -> Self {
+        Self::new(action, ActivatorKind::RegularPress)
+    }
+}
+
+/// Temporarily remaps target inputs while `modifier` is held, reverting cleanly on release.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct ModeShift {
+    pub name: String,
+    pub modifier: InputId,
+    #[serde(default)]
+    pub bindings: BTreeMap<InputId, ActionBinding>,
+}
+
+impl ModeShift {
+    pub fn new(name: impl Into<String>, modifier: impl Into<InputId>) -> Self {
+        Self {
+            name: name.into(),
+            modifier: modifier.into(),
+            bindings: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_binding(mut self, input: impl Into<InputId>, binding: ActionBinding) -> Self {
+        self.bind(input, binding);
+        self
+    }
+
+    pub fn bind(&mut self, input: impl Into<InputId>, binding: ActionBinding) {
+        self.bindings.insert(input.into(), binding);
+    }
+}
+
+/// An overlay layer that overrides a subset of bindings/mode-shifts in its parent [`ActionSet`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct ActionLayer {
+    pub name: LayerId,
+    #[serde(default)]
+    pub bindings: BTreeMap<InputId, ActionBinding>,
+    #[serde(default)]
+    pub mode_shifts: Vec<ModeShift>,
+}
+
+impl ActionLayer {
+    pub fn new(name: impl Into<LayerId>) -> Self {
+        Self {
+            name: name.into(),
+            bindings: BTreeMap::new(),
+            mode_shifts: Vec::new(),
+        }
+    }
+
+    pub fn with_binding(mut self, input: impl Into<InputId>, binding: ActionBinding) -> Self {
+        self.bind(input, binding);
+        self
+    }
+
+    pub fn with_mode_shift(mut self, shift: ModeShift) -> Self {
+        self.add_mode_shift(shift);
+        self
+    }
+
+    pub fn bind(&mut self, input: impl Into<InputId>, binding: ActionBinding) {
+        self.bindings.insert(input.into(), binding);
+    }
+
+    pub fn add_mode_shift(&mut self, shift: ModeShift) {
+        self.mode_shifts.push(shift);
+    }
+}
+
+/// Base Steam Input action set containing default bindings, mode shifts, and named layers.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct ActionSet {
+    pub name: ActionSetId,
+    #[serde(default)]
+    pub bindings: BTreeMap<InputId, ActionBinding>,
+    #[serde(default)]
+    pub mode_shifts: Vec<ModeShift>,
+    #[serde(default)]
+    pub layers: BTreeMap<LayerId, ActionLayer>,
+}
+
+impl ActionSet {
+    pub fn new(name: impl Into<ActionSetId>) -> Self {
+        Self {
+            name: name.into(),
+            bindings: BTreeMap::new(),
+            mode_shifts: Vec::new(),
+            layers: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_binding(mut self, input: impl Into<InputId>, binding: ActionBinding) -> Self {
+        self.bind(input, binding);
+        self
+    }
+
+    pub fn with_mode_shift(mut self, shift: ModeShift) -> Self {
+        self.add_mode_shift(shift);
+        self
+    }
+
+    pub fn with_layer(mut self, layer: ActionLayer) -> Self {
+        self.add_layer(layer);
+        self
+    }
+
+    pub fn bind(&mut self, input: impl Into<InputId>, binding: ActionBinding) {
+        self.bindings.insert(input.into(), binding);
+    }
+
+    pub fn add_mode_shift(&mut self, shift: ModeShift) {
+        self.mode_shifts.push(shift);
+    }
+
+    pub fn add_layer(&mut self, layer: ActionLayer) {
+        self.layers.insert(layer.name.clone(), layer);
+    }
+}
+
+/// LIFO stack of active [`ActionLayer`] names.
+///
+/// The last pushed layer sits at the top of the stack and has the highest override
+/// precedence. Pushing a layer that is already active promotes it to the top without
+/// creating duplicate entries.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ActionLayerStack {
+    layers: Vec<LayerId>,
+}
+
+impl ActionLayerStack {
+    pub fn new() -> Self {
+        Self { layers: Vec::new() }
+    }
+
+    /// Push `layer` onto the top of the stack (or promote it to the top if already present).
+    pub fn push(&mut self, layer: impl Into<LayerId>) {
+        let name = layer.into();
+        if let Some(pos) = self.layers.iter().position(|existing| existing == &name) {
+            self.layers.remove(pos);
+        }
+        self.layers.push(name);
+    }
+
+    /// Pop the topmost (highest-precedence) layer from the stack.
+    pub fn pop(&mut self) -> Option<LayerId> {
+        self.layers.pop()
+    }
+
+    /// Remove a specific layer anywhere in the stack. Returns `true` if it was active.
+    pub fn remove(&mut self, layer: &str) -> bool {
+        if let Some(pos) = self.layers.iter().position(|existing| existing == layer) {
+            self.layers.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Deactivate all layers.
+    pub fn clear(&mut self) {
+        self.layers.clear();
+    }
+
+    pub fn contains(&self, layer: &str) -> bool {
+        self.layers.iter().any(|existing| existing == layer)
+    }
+
+    /// Active layers ordered from bottom (lowest precedence) to top (highest precedence).
+    pub fn as_slice(&self) -> &[LayerId] {
+        &self.layers
+    }
+
+    /// Iterate active layers in LIFO order (highest precedence first).
+    pub fn iter_lifo(&self) -> impl Iterator<Item = &str> {
+        self.layers.iter().rev().map(String::as_str)
+    }
+
+    pub fn len(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+}
+
+/// Complete Stage-2 Steam Input configurator runtime.
+///
+/// Evaluates active [`ActionSet`] bindings, LIFO [`ActionLayer`] overrides, active
+/// [`ModeShift`] remappings, and per-input [`ActivatorRuntime`] state machines.
+#[derive(Debug, Clone, Default)]
+pub struct ActionLayerEngine {
+    action_sets: BTreeMap<ActionSetId, ActionSet>,
+    active_set: Option<ActionSetId>,
+    layer_stack: ActionLayerStack,
+    runtimes: BTreeMap<InputId, (ActionBinding, ActivatorRuntime)>,
+    last_active_actions: BTreeSet<ActionId>,
+}
+
+impl ActionLayerEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register an [`ActionSet`]. If no set is active yet, this set becomes active.
+    pub fn register_action_set(&mut self, set: ActionSet) {
+        let name = set.name.clone();
+        self.action_sets.insert(name.clone(), set);
+        if self.active_set.is_none() {
+            self.active_set = Some(name);
+        }
+    }
+
+    /// Switch to another registered [`ActionSet`].
+    ///
+    /// Clears the active layer stack and resets all activator runtimes and outputs
+    /// so no actions can remain stuck across the transition.
+    pub fn switch_action_set(&mut self, set_name: &str) -> bool {
+        if !self.action_sets.contains_key(set_name) {
+            return false;
+        }
+        self.active_set = Some(set_name.to_string());
+        self.layer_stack.clear();
+        self.reset_runtimes();
+        true
+    }
+
+    pub fn active_action_set_name(&self) -> Option<&str> {
+        self.active_set.as_deref()
+    }
+
+    pub fn active_action_set(&self) -> Option<&ActionSet> {
+        self.active_set.as_deref().and_then(|name| self.action_sets.get(name))
+    }
+
+    /// Push a named layer defined on the currently active [`ActionSet`].
+    /// Returns `false` if no set is active or the layer is not defined on it.
+    pub fn push_layer(&mut self, layer_name: &str) -> bool {
+        let exists = self
+            .active_action_set()
+            .is_some_and(|set| set.layers.contains_key(layer_name));
+        if !exists {
+            return false;
+        }
+        self.layer_stack.push(layer_name);
+        true
+    }
+
+    pub fn pop_layer(&mut self) -> Option<LayerId> {
+        self.layer_stack.pop()
+    }
+
+    pub fn remove_layer(&mut self, layer_name: &str) -> bool {
+        self.layer_stack.remove(layer_name)
+    }
+
+    pub fn clear_layers(&mut self) {
+        self.layer_stack.clear();
+    }
+
+    pub fn layer_stack(&self) -> &ActionLayerStack {
+        &self.layer_stack
+    }
+
+    /// Reset all activator state machines and clear active outputs (e.g. on controller disconnect).
+    ///
+    /// Configured action sets and the selected set remain intact for reconnection.
+    pub fn on_disconnect(&mut self) {
+        self.reset_runtimes();
+    }
+
+    /// Outputs produced by the most recent [`Self::tick`] (empty after disconnect or set switch).
+    pub fn active_actions(&self) -> &BTreeSet<ActionId> {
+        &self.last_active_actions
+    }
+
+    /// Resolve the effective [`ActionBinding`] for `input` given the currently pressed inputs.
+    ///
+    /// Precedence (highest to lowest):
+    /// 1. Active [`ActionLayer`]s in LIFO order (top of stack first):
+    ///    a. Active [`ModeShift`]s on that layer (later-registered shift wins)
+    ///    b. Direct bindings on that layer
+    /// 2. Active base [`ActionSet`]:
+    ///    a. Active [`ModeShift`]s on the base set (later-registered shift wins)
+    ///    b. Direct bindings on the base set
+    pub fn resolve_binding(
+        &self,
+        input: &str,
+        pressed_inputs: &BTreeSet<InputId>,
+    ) -> Option<&ActionBinding> {
+        let set = self.active_action_set()?;
+
+        for layer_name in self.layer_stack.iter_lifo() {
+            let Some(layer) = set.layers.get(layer_name) else {
+                continue;
+            };
+            if let Some(binding) = resolve_mode_shifts(&layer.mode_shifts, input, pressed_inputs) {
+                return Some(binding);
+            }
+            if let Some(binding) = layer.bindings.get(input) {
+                return Some(binding);
+            }
+        }
+
+        if let Some(binding) = resolve_mode_shifts(&set.mode_shifts, input, pressed_inputs) {
+            return Some(binding);
+        }
+        set.bindings.get(input)
+    }
+
+    /// Evaluate one deterministic frame against `pressed_inputs` at timestamp `now_ms`.
+    ///
+    /// Returns the set of logical [`ActionId`]s active on this tick.
+    pub fn tick(
+        &mut self,
+        pressed_inputs: &BTreeSet<InputId>,
+        now_ms: u64,
+    ) -> BTreeSet<ActionId> {
+        let mut candidate_inputs: BTreeSet<InputId> = self.runtimes.keys().cloned().collect();
+
+        if let Some(set) = self.active_action_set() {
+            collect_inputs_from_bindings(&set.bindings, &mut candidate_inputs);
+            collect_inputs_from_shifts(&set.mode_shifts, &mut candidate_inputs);
+            for layer_name in self.layer_stack.as_slice() {
+                if let Some(layer) = set.layers.get(layer_name) {
+                    collect_inputs_from_bindings(&layer.bindings, &mut candidate_inputs);
+                    collect_inputs_from_shifts(&layer.mode_shifts, &mut candidate_inputs);
+                }
+            }
+        }
+
+        let mut active_actions = BTreeSet::new();
+
+        for input in candidate_inputs {
+            let resolved = self.resolve_binding(&input, pressed_inputs).cloned();
+            match resolved {
+                Some(binding) => {
+                    let needs_reset = self
+                        .runtimes
+                        .get(&input)
+                        .is_none_or(|(prev_binding, _)| prev_binding != &binding);
+                    if needs_reset {
+                        let runtime = ActivatorRuntime::new(binding.activator);
+                        self.runtimes.insert(input.clone(), (binding.clone(), runtime));
+                    }
+                    let is_down = pressed_inputs.contains(&input);
+                    if let Some((_, runtime)) = self.runtimes.get_mut(&input)
+                        && runtime.tick(is_down, now_ms)
+                    {
+                        active_actions.insert(binding.action);
+                    }
+                }
+                None => {
+                    self.runtimes.remove(&input);
+                }
+            }
+        }
+
+        self.last_active_actions = active_actions.clone();
+        active_actions
+    }
+
+    fn reset_runtimes(&mut self) {
+        for (_, runtime) in self.runtimes.values_mut() {
+            runtime.reset();
+        }
+        self.runtimes.clear();
+        self.last_active_actions.clear();
+    }
+}
+
+fn resolve_mode_shifts<'a>(
+    shifts: &'a [ModeShift],
+    input: &str,
+    pressed_inputs: &BTreeSet<InputId>,
+) -> Option<&'a ActionBinding> {
+    for shift in shifts.iter().rev() {
+        if pressed_inputs.contains(&shift.modifier)
+            && let Some(binding) = shift.bindings.get(input)
+        {
+            return Some(binding);
+        }
+    }
+    None
+}
+
+fn collect_inputs_from_bindings(
+    bindings: &BTreeMap<InputId, ActionBinding>,
+    out: &mut BTreeSet<InputId>,
+) {
+    for input in bindings.keys() {
+        out.insert(input.clone());
+    }
+}
+
+fn collect_inputs_from_shifts(shifts: &[ModeShift], out: &mut BTreeSet<InputId>) {
+    for shift in shifts {
+        collect_inputs_from_bindings(&shift.bindings, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inputs(list: &[&str]) -> BTreeSet<InputId> {
+        list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn actions(list: &[&str]) -> BTreeSet<ActionId> {
+        list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn regular_press_activator() {
+        let mut rt = ActivatorRuntime::new(ActivatorKind::RegularPress);
+        assert!(!rt.is_active());
+        assert!(!rt.tick(false, 0));
+        assert!(rt.tick(true, 10));
+        assert!(rt.is_active());
+        assert!(rt.tick(true, 50));
+        assert!(!rt.tick(false, 60));
+        assert!(!rt.is_active());
+    }
+
+    #[test]
+    fn long_press_activator_threshold_and_release() {
+        let mut rt = ActivatorRuntime::new(ActivatorKind::LongPress { hold_ms: 400 });
+        assert!(!rt.tick(true, 100));
+        assert!(!rt.tick(true, 499));
+        assert!(rt.tick(true, 500));
+        assert!(rt.tick(true, 750));
+        assert!(!rt.tick(false, 760));
+        // A new short tap after release must not immediately trigger.
+        assert!(!rt.tick(true, 800));
+        assert!(!rt.tick(false, 900));
+    }
+
+    #[test]
+    fn double_press_activator_within_and_outside_window() {
+        let mut rt = ActivatorRuntime::new(ActivatorKind::DoublePress { window_ms: 300 });
+        // First tap
+        assert!(!rt.tick(true, 100));
+        assert!(!rt.tick(false, 150));
+        // Second tap within 300 ms of first press (350 - 100 = 250 <= 300)
+        assert!(rt.tick(true, 350));
+        assert!(rt.tick(true, 420));
+        assert!(!rt.tick(false, 450));
+
+        // Next tap outside window: first tap at 1000, second at 1400 (> 300 ms)
+        assert!(!rt.tick(true, 1000));
+        assert!(!rt.tick(false, 1050));
+        assert!(!rt.tick(true, 1400)); // Starts a fresh first press
+        assert!(!rt.tick(false, 1450));
+        // Follow-up within 300 ms of 1400 succeeds
+        assert!(rt.tick(true, 1650));
+        assert!(!rt.tick(false, 1700));
+    }
+
+    #[test]
+    fn release_press_activator_fires_single_pulse_on_release() {
+        let mut rt = ActivatorRuntime::new(ActivatorKind::ReleasePress);
+        assert!(!rt.tick(false, 0));
+        assert!(!rt.tick(true, 10));
+        assert!(!rt.tick(true, 50));
+        // Single-tick pulse on release
+        assert!(rt.tick(false, 60));
+        // Subsequent released ticks stay low
+        assert!(!rt.tick(false, 70));
+    }
+
+    #[test]
+    fn turbo_activator_alternates_deterministically() {
+        let mut rt = ActivatorRuntime::new(ActivatorKind::Turbo { interval_ms: 50 });
+        assert!(rt.tick(true, 100)); // [0..50) -> on
+        assert!(rt.tick(true, 149));
+        assert!(!rt.tick(true, 150)); // [50..100) -> off
+        assert!(!rt.tick(true, 199));
+        assert!(rt.tick(true, 200)); // [100..150) -> on
+        assert!(!rt.tick(true, 250)); // [150..200) -> off
+        assert!(!rt.tick(false, 260));
+        // Re-pressing restarts phase cleanly at on
+        assert!(rt.tick(true, 270));
+    }
+
+    #[test]
+    fn turbo_zero_interval_does_not_divide_by_zero() {
+        let mut rt = ActivatorRuntime::new(ActivatorKind::Turbo { interval_ms: 0 });
+        assert!(rt.tick(true, 0));
+        assert!(!rt.tick(true, 1));
+        assert!(rt.tick(true, 2));
+    }
+
+    #[test]
+    fn action_layer_stack_lifo_precedence_and_operations() {
+        let base = ActionSet::new("Gameplay")
+            .with_binding("a", ActionBinding::regular("Jump"))
+            .with_binding("b", ActionBinding::regular("Crouch"))
+            .with_binding("x", ActionBinding::regular("Reload"))
+            .with_layer(
+                ActionLayer::new("Driving")
+                    .with_binding("a", ActionBinding::regular("Accelerate"))
+                    .with_binding("b", ActionBinding::regular("Brake")),
+            )
+            .with_layer(
+                ActionLayer::new("Turret")
+                    .with_binding("a", ActionBinding::regular("FireCannon")),
+            );
+
+        let mut engine = ActionLayerEngine::new();
+        engine.register_action_set(base);
+
+        // Base set only
+        assert_eq!(engine.tick(&inputs(&["a", "b", "x"]), 0), actions(&["Jump", "Crouch", "Reload"]));
+
+        // Push Driving: overrides a and b, leaves x untouched
+        assert!(engine.push_layer("Driving"));
+        assert_eq!(
+            engine.tick(&inputs(&["a", "b", "x"]), 10),
+            actions(&["Accelerate", "Brake", "Reload"])
+        );
+
+        // Push Turret on top: LIFO overrides a, Driving still overrides b, base handles x
+        assert!(engine.push_layer("Turret"));
+        assert_eq!(
+            engine.tick(&inputs(&["a", "b", "x"]), 20),
+            actions(&["FireCannon", "Brake", "Reload"])
+        );
+
+        // Promoting Driving moves it above Turret without duplicating
+        assert!(engine.push_layer("Driving"));
+        assert_eq!(engine.layer_stack().len(), 2);
+        assert_eq!(
+            engine.tick(&inputs(&["a", "b", "x"]), 30),
+            actions(&["Accelerate", "Brake", "Reload"])
+        );
+
+        // Pop Driving -> Turret is back on top
+        assert_eq!(engine.pop_layer().as_deref(), Some("Driving"));
+        assert_eq!(
+            engine.tick(&inputs(&["a", "b", "x"]), 40),
+            actions(&["FireCannon", "Crouch", "Reload"])
+        );
+
+        // Clear all layers -> back to base
+        engine.clear_layers();
+        assert!(engine.layer_stack().is_empty());
+        assert_eq!(engine.tick(&inputs(&["a", "b", "x"]), 50), actions(&["Jump", "Crouch", "Reload"]));
+
+        // Unknown layer rejected
+        assert!(!engine.push_layer("NonExistent"));
+    }
+
+    #[test]
+    fn mode_shift_activates_while_modifier_held_and_reverts_cleanly() {
+        let base = ActionSet::new("Combat")
+            .with_binding("a", ActionBinding::regular("Jump"))
+            .with_binding("x", ActionBinding::regular("LightAttack"))
+            .with_mode_shift(
+                ModeShift::new("AltSkills", "lb")
+                    .with_binding("a", ActionBinding::regular("Dash"))
+                    .with_binding("x", ActionBinding::regular("HeavyAttack")),
+            );
+
+        let mut engine = ActionLayerEngine::new();
+        engine.register_action_set(base);
+
+        // Without modifier: base bindings fire
+        assert_eq!(engine.tick(&inputs(&["a"]), 0), actions(&["Jump"]));
+
+        // Hold modifier lb while pressing a + x: remapped cleanly, Jump is NOT stuck
+        assert_eq!(
+            engine.tick(&inputs(&["lb", "a", "x"]), 10),
+            actions(&["Dash", "HeavyAttack"])
+        );
+
+        // Release modifier lb while still holding a: reverts cleanly to Jump, Dash is NOT stuck
+        assert_eq!(engine.tick(&inputs(&["a"]), 20), actions(&["Jump"]));
+
+        // Release all
+        assert!(engine.tick(&inputs(&[]), 30).is_empty());
+    }
+
+    #[test]
+    fn disconnect_and_action_set_switch_reset_without_stuck_outputs() {
+        let combat = ActionSet::new("Combat")
+            .with_binding("a", ActionBinding::regular("Jump"))
+            .with_binding("b", ActionBinding::new("ThrowGrenade", ActivatorKind::ReleasePress))
+            .with_binding("rt", ActionBinding::new("Fire", ActivatorKind::Turbo { interval_ms: 50 }))
+            .with_layer(
+                ActionLayer::new("Aiming")
+                    .with_binding("a", ActionBinding::new("HoldBreath", ActivatorKind::LongPress { hold_ms: 200 })),
+            );
+        let menu = ActionSet::new("Menu")
+            .with_binding("a", ActionBinding::regular("Confirm"));
+
+        let mut engine = ActionLayerEngine::new();
+        engine.register_action_set(combat);
+        engine.register_action_set(menu);
+        assert!(engine.push_layer("Aiming"));
+
+        // Hold a (LongPress), b (ReleasePress), rt (Turbo)
+        assert_eq!(engine.tick(&inputs(&["a", "b", "rt"]), 0), actions(&["Fire"]));
+        assert_eq!(engine.tick(&inputs(&["a", "b", "rt"]), 200), actions(&["HoldBreath", "Fire"]));
+
+        // Controller disconnects mid-hold: zero stuck outputs and no spurious ReleasePress pulse!
+        engine.on_disconnect();
+        assert!(engine.active_actions().is_empty());
+        assert!(engine.tick(&inputs(&[]), 210).is_empty());
+
+        // Reconnect and hold again, then switch ActionSet mid-hold
+        assert_eq!(engine.tick(&inputs(&["a", "b", "rt"]), 300), actions(&["Fire"]));
+        assert_eq!(engine.tick(&inputs(&["a", "b", "rt"]), 500), actions(&["HoldBreath", "Fire"]));
+
+        assert!(engine.switch_action_set("Menu"));
+        assert_eq!(engine.active_action_set_name(), Some("Menu"));
+        assert!(engine.layer_stack().is_empty());
+        assert!(engine.active_actions().is_empty());
+
+        // Next tick with empty inputs has zero stuck outputs and no ReleasePress pulse from Combat
+        assert!(engine.tick(&inputs(&[]), 510).is_empty());
+        // Menu bindings work cleanly
+        assert_eq!(engine.tick(&inputs(&["a"]), 520), actions(&["Confirm"]));
+    }
+
+    #[test]
+    fn serde_roundtrip_action_set() {
+        let set = ActionSet::new("Default")
+            .with_binding("a", ActionBinding::new("Jump", ActivatorKind::DoublePress { window_ms: 250 }))
+            .with_mode_shift(
+                ModeShift::new("Shift", "lb")
+                    .with_binding("a", ActionBinding::new("SuperJump", ActivatorKind::LongPress { hold_ms: 300 })),
+            )
+            .with_layer(
+                ActionLayer::new("Overlay")
+                    .with_binding("x", ActionBinding::new("Rapid", ActivatorKind::Turbo { interval_ms: 40 })),
+            );
+
+        let json = serde_json::to_string(&set).expect("serialize ActionSet");
+        let decoded: ActionSet = serde_json::from_str(&json).expect("deserialize ActionSet");
+        assert_eq!(decoded, set);
+    }
+}
