@@ -25,6 +25,39 @@ pub struct DownloadSettings {
     pub connections: u32,
 }
 
+const MIN_LIMIT_KBPS: u32 = 256;
+const MAX_LIMIT_KBPS: u32 = 100_000;
+const MIN_CONNECTIONS: u32 = 4;
+const MAX_CONNECTIONS: u32 = 48;
+
+impl DownloadSettings {
+    /// Clamp persisted or externally supplied values to safe bounds so
+    /// enabling a bandwidth cap can never send `0` (unlimited) or `0` workers.
+    fn sanitize(&mut self) {
+        let region = self.region.trim();
+        self.region = if region.is_empty()
+            || region.strip_prefix("host:").is_some_and(|h| h.trim().is_empty())
+        {
+            "auto".into()
+        } else {
+            region.to_owned()
+        };
+        self.limit_kbps = self.limit_kbps.clamp(MIN_LIMIT_KBPS, MAX_LIMIT_KBPS);
+        self.connections = self.connections.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
+    }
+
+    /// Effective `(limit_kbps, concurrency)` sent to the transfer engine.
+    fn effective_limits(&self) -> (u64, u32) {
+        let limit_kbps = if self.limit_bandwidth {
+            self.limit_kbps.clamp(MIN_LIMIT_KBPS, MAX_LIMIT_KBPS) as u64
+        } else {
+            0
+        };
+        let connections = self.connections.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
+        (limit_kbps, connections)
+    }
+}
+
 impl Default for DownloadSettings {
     fn default() -> Self {
         Self {
@@ -62,7 +95,7 @@ impl PlayPolicy {
             }
         }
         if let Some((game, started)) = edge {
-            if self.games.contains(&game) != started {
+            if game != 0 && self.games.contains(&game) != started {
                 if started { self.games.push(game); } else { self.games.retain(|&id| id != game); }
                 if !changed {
                     if let Some(job) = next { send(job, game, started); }
@@ -96,6 +129,91 @@ fn play_policy_tracks_late_workers_and_live_settings() {
                         (2,10,false), (2,11,false), (2,11,true), (2,11,false)]);
 }
 
+#[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+#[derive(Default)]
+struct DesktopPlayGuard {
+    running_games: Vec<model::AppId>,
+    auto_paused: Vec<model::AppId>,
+    blocking: bool,
+}
+
+#[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+impl DesktopPlayGuard {
+    fn clear(&mut self) {
+        self.running_games.clear();
+        self.auto_paused.clear();
+        self.blocking = false;
+    }
+
+    /// Pause active downloads on entering gameplay (or toggling `while_playing` off)
+    /// and resume only still-paused auto-paused transfers once all games exit or
+    /// `while_playing` is turned back on. Respects manual resumes/cancellations.
+    fn sync(
+        &mut self,
+        downloads: &std::collections::HashMap<model::AppId, model::DownloadStatus>,
+        allow_while_playing: bool,
+        edge: Option<(model::AppId, bool)>,
+        mut send: impl FnMut(client::Command),
+    ) -> bool {
+        if let Some((game, started)) = edge
+            && game != 0
+        {
+            if started {
+                if !self.running_games.contains(&game) {
+                    self.running_games.push(game);
+                }
+            } else {
+                self.running_games.retain(|&id| id != game);
+            }
+        }
+
+        let now_blocking = !allow_while_playing && !self.running_games.is_empty();
+        if !self.blocking && now_blocking {
+            self.blocking = true;
+            let mut active: Vec<model::AppId> = downloads
+                .iter()
+                .filter(|(_, d)| {
+                    matches!(
+                        d.phase,
+                        model::DownloadPhase::Preparing
+                            | model::DownloadPhase::Checking
+                            | model::DownloadPhase::Downloading
+                    ) && !d.paused
+                })
+                .map(|(&id, _)| id)
+                .collect();
+            active.sort_unstable();
+            let mut paused_any = false;
+            for id in active {
+                if !self.auto_paused.contains(&id) {
+                    self.auto_paused.push(id);
+                }
+                send(client::Command::PauseDownload { app_id: id });
+                paused_any = true;
+            }
+            return paused_any;
+        }
+        if self.blocking && !now_blocking {
+            self.blocking = false;
+            let mut to_resume: Vec<model::AppId> = self.auto_paused.drain(..).collect();
+            to_resume.sort_unstable();
+            for id in to_resume {
+                if downloads.get(&id).is_some_and(|d| {
+                    matches!(
+                        d.phase,
+                        model::DownloadPhase::Preparing
+                            | model::DownloadPhase::Checking
+                            | model::DownloadPhase::Downloading
+                    ) && d.paused
+                }) {
+                    send(client::Command::ResumeDownload { app_id: id });
+                }
+            }
+        }
+        false
+    }
+}
+
 pub struct Downloads {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     play: PlayPolicy,
@@ -110,8 +228,8 @@ pub struct Downloads {
     /// Last limits sent to the engine.
     sent: Option<(u64, u32)>,
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    /// Downloads we paused because a game started.
-    auto_paused: Vec<model::AppId>,
+    /// Gameplay pause/resume guard tracking running games and auto-paused downloads.
+    play_guard: DesktopPlayGuard,
     /// Network and disk speed (bytes/s), one sample a second, for the graph.
     history: std::collections::VecDeque<(u64, u64)>,
     last_sample: Option<std::time::Instant>,
@@ -144,18 +262,271 @@ fn is_finished_result(
 }
 
 fn queued_apps(queue: &[model::AppId], active: &[model::DownloadStatus]) -> Vec<model::AppId> {
-    queue
-        .iter()
-        .copied()
-        .filter(|id| !active.iter().any(|d| d.app_id == *id))
-        .collect()
+    let mut out = Vec::with_capacity(queue.len());
+    for &id in queue {
+        if id != 0 && !active.iter().any(|d| d.app_id == id) && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn is_same_unique_set(a: &[model::AppId], b: &[model::AppId]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for (idx, id) in a.iter().enumerate() {
+        if !b.contains(id) || a[..idx].contains(id) {
+            return false;
+        }
+    }
+    true
+}
+
+fn reconcile_pending_order(
+    pending: &mut Option<Vec<model::AppId>>,
+    engine: Vec<model::AppId>,
+) -> Vec<model::AppId> {
+    match pending.as_ref() {
+        Some(p) if *p == engine => {
+            *pending = None;
+            engine
+        }
+        Some(p) if is_same_unique_set(p, &engine) => p.clone(),
+        _ => {
+            *pending = None;
+            engine
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueMove {
+    Up(usize),
+    Down(usize),
+    Front(usize),
+    DragTo { app_id: model::AppId, index: usize },
+}
+
+fn reorder_queue(queue: &[model::AppId], mv: QueueMove) -> Option<Vec<model::AppId>> {
+    let mut order = queue.to_vec();
+    match mv {
+        QueueMove::Up(i) => {
+            if i == 0 || i >= order.len() {
+                return None;
+            }
+            order.swap(i, i - 1);
+        }
+        QueueMove::Down(i) => {
+            if i + 1 >= order.len() {
+                return None;
+            }
+            order.swap(i, i + 1);
+        }
+        QueueMove::Front(i) => {
+            if i == 0 || i >= order.len() {
+                return None;
+            }
+            let id = order.remove(i);
+            order.insert(0, id);
+        }
+        QueueMove::DragTo { app_id, index } => {
+            let pos = order.iter().position(|&id| id == app_id)?;
+            order.remove(pos);
+            order.insert(index.min(order.len()), app_id);
+        }
+    }
+    (order != queue).then_some(order)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TransferControls {
+    can_pause: bool,
+    can_resume: bool,
+    can_cancel: bool,
+    cancel_verify: bool,
+}
+
+impl TransferControls {
+    fn any(self) -> bool {
+        self.can_pause || self.can_resume || self.can_cancel
+    }
+}
+
+/// Allowed transfer actions for a live download row. Publishing (`Finishing`),
+/// terminal (`Done`/`Failed`), `Queued`, and mismatched worker rows never expose
+/// pause/resume/cancel controls; `Verifying` only permits `CancelVerify`.
+fn transfer_controls(
+    d: &model::DownloadStatus,
+    worker: Option<(model::AppId, u64)>,
+    require_worker: bool,
+) -> TransferControls {
+    use model::DownloadPhase::*;
+    match d.phase {
+        Verifying => TransferControls {
+            can_pause: false,
+            can_resume: false,
+            can_cancel: true,
+            cancel_verify: true,
+        },
+        Preparing | Checking | Downloading => {
+            if require_worker && !worker.is_some_and(|(id, _)| id == d.app_id) {
+                TransferControls {
+                    can_pause: false,
+                    can_resume: false,
+                    can_cancel: false,
+                    cancel_verify: false,
+                }
+            } else {
+                TransferControls {
+                    can_pause: !d.paused,
+                    can_resume: d.paused,
+                    can_cancel: true,
+                    cancel_verify: false,
+                }
+            }
+        }
+        Queued | Finishing | Failed | Done => TransferControls {
+            can_pause: false,
+            can_resume: false,
+            can_cancel: false,
+            cancel_verify: false,
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitSafety {
+    /// No active, queued, verifying, or finishing transfers.
+    SafeToExit,
+    /// Active, paused, verifying, or queued downloads exist; require explicit confirmation.
+    ConfirmActive { keep_in_tray: bool },
+    /// A download is publishing manifests (`Finishing`); interrupting now risks partial commit.
+    PublishingInProgress,
+}
+
+impl ExitSafety {
+    fn requires_confirmation(self) -> bool {
+        !matches!(self, Self::SafeToExit)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TransferSummary {
+    active: usize,
+    paused: usize,
+    queued: usize,
+    verifying: usize,
+    finishing: usize,
+    worker_starting: bool,
+    primary_app: Option<model::AppId>,
+}
+
+impl TransferSummary {
+    fn from_parts<'a>(
+        downloads: impl IntoIterator<Item = &'a model::DownloadStatus>,
+        queue: &[model::AppId],
+        worker: Option<(model::AppId, u64)>,
+    ) -> Self {
+        let mut active_list: Vec<&model::DownloadStatus> = downloads
+            .into_iter()
+            .filter(|d| is_running(d))
+            .collect();
+        active_list.sort_by_key(|d| d.app_id);
+
+        let active = active_list.len();
+        let finishing = active_list
+            .iter()
+            .filter(|d| d.phase == model::DownloadPhase::Finishing)
+            .count();
+        let verifying = active_list
+            .iter()
+            .filter(|d| d.phase == model::DownloadPhase::Verifying)
+            .count();
+        let paused = active_list
+            .iter()
+            .filter(|d| {
+                d.paused
+                    && !matches!(
+                        d.phase,
+                        model::DownloadPhase::Finishing | model::DownloadPhase::Verifying
+                    )
+            })
+            .count();
+
+        let active_owned: Vec<model::DownloadStatus> =
+            active_list.iter().copied().cloned().collect();
+        let queued_list = queued_apps(queue, &active_owned);
+        let queued = queued_list.len();
+        let worker_starting = worker
+            .is_some_and(|(id, _)| id != 0 && !active_list.iter().any(|d| d.app_id == id));
+
+        let primary_app = active_list
+            .iter()
+            .find(|d| d.phase == model::DownloadPhase::Finishing)
+            .or_else(|| active_list.iter().find(|d| !d.paused))
+            .or_else(|| active_list.first())
+            .map(|d| d.app_id)
+            .or_else(|| worker.map(|(id, _)| id).filter(|&id| id != 0))
+            .or_else(|| queued_list.first().copied());
+
+        Self {
+            active,
+            paused,
+            queued,
+            verifying,
+            finishing,
+            worker_starting,
+            primary_app,
+        }
+    }
+
+    fn from_state(state: &client::State) -> Self {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let worker = state.held.worker();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let worker = None;
+        Self::from_parts(state.downloads.values(), &state.download_queue, worker)
+    }
+
+    fn exit_safety(&self, tray_available: bool) -> ExitSafety {
+        if self.finishing > 0 {
+            ExitSafety::PublishingInProgress
+        } else if self.active > 0 || self.queued > 0 || self.worker_starting {
+            ExitSafety::ConfirmActive { keep_in_tray: tray_available }
+        } else {
+            ExitSafety::SafeToExit
+        }
+    }
+
+    fn speed_card_message(&self) -> Option<&'static str> {
+        if self.finishing > 0 {
+            Some(t!("Finishing…"))
+        } else if self.active == 0 {
+            if self.worker_starting {
+                Some(t!("Preparing…"))
+            } else if self.queued > 0 {
+                Some(t!("Queued"))
+            } else {
+                Some(t!("No active downloads"))
+            }
+        } else if self.verifying == 0 && self.paused == self.active {
+            Some(t!("Paused"))
+        } else {
+            None
+        }
+    }
 }
 
 fn all_paused(active: &[&model::DownloadStatus]) -> bool {
     !active.is_empty()
-        && active
-            .iter()
-            .all(|d| d.paused && d.phase != model::DownloadPhase::Finishing)
+        && active.iter().all(|d| {
+            d.paused
+                && !matches!(
+                    d.phase,
+                    model::DownloadPhase::Finishing | model::DownloadPhase::Verifying
+                )
+        })
 }
 
 /// Downloads that are still running (not queued, finished, or failed).
@@ -167,7 +538,7 @@ impl Downloads {
     pub fn new(flags: super::settings::SharedFlags) -> Self {
         Self { flags, regions: None, probing: false, region_sent: false, settings: Default::default(), sent: None,
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            auto_paused: Vec::new(),
+            play_guard: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             play: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -239,7 +610,10 @@ impl Extension for Downloads {
             self.sync_play(ctx, edge);
         }
         match event {
-            client::Event::LoggedIn { .. } => {
+            client::Event::LoggedIn { .. }
+            | client::Event::LoggedOut { .. }
+            | client::Event::LoginFailed(_)
+            | client::Event::ConnectionError { .. } => {
                 self.sent = None;
                 self.region_sent = false;
                 self.history.clear();
@@ -247,7 +621,7 @@ impl Extension for Downloads {
                 self.pending_order = None;
                 self.dragging = None;
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                self.auto_paused.clear();
+                self.play_guard.clear();
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             client::Event::DownloadQueue(_) => {
@@ -259,22 +633,12 @@ impl Extension for Downloads {
                 self.probing = false;
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            client::Event::GameStarted { .. } if !self.settings.while_playing => {
-                for (id, d) in &ctx.state.downloads {
-                    if matches!(d.phase, model::DownloadPhase::Downloading | model::DownloadPhase::Checking) && !d.paused {
-                        ctx.send(client::Command::PauseDownload { app_id: *id });
-                        self.auto_paused.push(*id);
-                    }
-                }
-                if !self.auto_paused.is_empty() {
-                    ctx.toast(t!("Downloads paused while you play"));
-                }
+            client::Event::GameStarted { app_id } => {
+                self.sync_desktop_play(ctx, Some((*app_id, true)));
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            client::Event::GameStopped { .. } => {
-                for id in self.auto_paused.drain(..) {
-                    ctx.send(client::Command::ResumeDownload { app_id: id });
-                }
+            client::Event::GameStopped { app_id } => {
+                self.sync_desktop_play(ctx, Some((*app_id, false)));
             }
             client::Event::Download(_) => self.sample(ctx),
             _ => {}
@@ -286,8 +650,9 @@ impl Extension for Downloads {
         let t = ctx.theme.clone();
         self.sync_limits(ctx);
         self.sample(ctx);
-        if running(ctx.state).next().is_some() {
-            // Keep the speed and graph moving while the page is open.
+        let summary = TransferSummary::from_state(ctx.state);
+        if summary.exit_safety(false).requires_confirmation() {
+            // Keep the speed and graph moving while active, starting, or queued transfers exist.
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -364,6 +729,8 @@ impl Extension for Downloads {
             self.flags.lock().unwrap().auto_window = self.settings.auto_window();
             self.sync_play(ctx, None);
         }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        self.sync_desktop_play(ctx, None);
         true
     }
 
@@ -377,6 +744,9 @@ impl Extension for Downloads {
 
     fn load(&mut self, data: &str) {
         self.settings = serde_json::from_str(data).unwrap_or_default();
+        self.settings.sanitize();
+        self.sent = None;
+        self.region_sent = false;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.flags.lock().unwrap().auto_window = self.settings.auto_window(); }
     }
@@ -389,13 +759,20 @@ impl Downloads {
     }
 
     /// Apply settings changed in Big Picture, like this page would.
-    pub(crate) fn tv_apply(&mut self, ctx: &Ctx, s: DownloadSettings) {
+    pub(crate) fn tv_apply(&mut self, ctx: &Ctx, mut s: DownloadSettings) {
+        s.sanitize();
         let moved = s.region != self.settings.region;
         self.settings = s;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.sync_play(ctx, None);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.flags.lock().unwrap().auto_window = self.settings.auto_window(); }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            let _ = self.play_guard.sync(&ctx.state.downloads, self.settings.while_playing, None, |cmd| {
+                ctx.send(cmd);
+            });
+        }
         self.sync_limits(ctx);
         if moved {
             ctx.send(region_command(&self.settings.region));
@@ -425,12 +802,21 @@ impl Downloads {
         });
     }
 
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    fn sync_desktop_play(&mut self, ctx: &mut Ctx, edge: Option<(model::AppId, bool)>) {
+        if self.play_guard.sync(&ctx.state.downloads, self.settings.while_playing, edge, |cmd| {
+            ctx.send(cmd);
+        }) {
+            ctx.toast(t!("Downloads paused while you play"));
+        }
+    }
+
     fn sync_limits(&mut self, ctx: &Ctx) {
         if !self.region_sent && ctx.state.steam_id != 0 {
             self.region_sent = true;
             ctx.send(region_command(&self.settings.region));
         }
-        let want = (if self.settings.limit_bandwidth { self.settings.limit_kbps as u64 } else { 0 }, self.settings.connections);
+        let want = self.settings.effective_limits();
         if self.sent != Some(want) {
             ctx.send(client::Command::DownloadLimits { limit_kbps: want.0, concurrency: want.1 });
             self.sent = Some(want);
@@ -510,18 +896,18 @@ impl Downloads {
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         let send = |cmd| ctx.send(cmd);
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        if !held_ui::active_controls(d, ctx.state.held.worker()) { return; }
+                        let controls = transfer_controls(d, ctx.state.held.worker(), true);
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                        if d.phase == model::DownloadPhase::Finishing { return; }
-                        if w::icon_button(ui, t, ui::icons::X, t!("Cancel"), false, 0).clicked() {
-                            send(if d.verifying() { client::Command::CancelVerify { app_id: d.app_id } } else { client::Command::CancelDownload { app_id: d.app_id } });
+                        let controls = transfer_controls(d, None, false);
+                        if !controls.any() { return; }
+                        if controls.can_cancel && w::icon_button(ui, t, ui::icons::X, t!("Cancel"), false, 0).clicked() {
+                            send(if controls.cancel_verify { client::Command::CancelVerify { app_id: d.app_id } } else { client::Command::CancelDownload { app_id: d.app_id } });
                         }
-                        if d.verifying() {
-                        } else if d.paused {
+                        if controls.can_resume {
                             if w::icon_button(ui, t, ui::icons::PLAY, t!("Resume"), false, 0).clicked() {
                                 send(client::Command::ResumeDownload { app_id: d.app_id });
                             }
-                        } else if w::icon_button(ui, t, "\u{E39E}", t!("Pause"), false, 0).clicked() {
+                        } else if controls.can_pause && w::icon_button(ui, t, "\u{E39E}", t!("Pause"), false, 0).clicked() {
                             send(client::Command::PauseDownload { app_id: d.app_id });
                         }
                     });
@@ -592,17 +978,7 @@ impl Downloads {
     ) {
         let engine = queued_apps(&ctx.state.download_queue, running);
         // Until the engine reports the order we sent, show that one.
-        let queue = match &self.pending_order {
-            Some(p) if *p == engine => {
-                self.pending_order = None;
-                engine
-            }
-            Some(p) if p.len() == engine.len() && p.iter().all(|id| engine.contains(id)) => p.clone(),
-            _ => {
-                self.pending_order = None;
-                engine
-            }
-        };
+        let queue = reconcile_pending_order(&mut self.pending_order, engine);
         if self.dragging.is_some_and(|d| !queue.contains(&d)) {
             self.dragging = None;
         }
@@ -640,20 +1016,13 @@ impl Downloads {
                         return;
                     }
                     if ui.add_enabled_ui(i + 1 < n, |ui| w::icon_button(ui, t, icons::CARET_DOWN, t!("Move down"), false, 0)).inner.clicked() {
-                        let mut order = queue.clone();
-                        order.swap(i, i + 1);
-                        moved = Some(order);
+                        moved = reorder_queue(&queue, QueueMove::Down(i));
                     }
                     if ui.add_enabled_ui(i > 0, |ui| w::icon_button(ui, t, icons::CARET_UP, t!("Move up"), false, 0)).inner.clicked() {
-                        let mut order = queue.clone();
-                        order.swap(i, i - 1);
-                        moved = Some(order);
+                        moved = reorder_queue(&queue, QueueMove::Up(i));
                     }
                     if i > 1 && w::icon_button(ui, t, icons::LIGHTNING, t!("Download next"), false, 0).clicked() {
-                        let mut order = queue.clone();
-                        order.remove(i);
-                        order.insert(0, id);
-                        moved = Some(order);
+                        moved = reorder_queue(&queue, QueueMove::Front(i));
                     }
                 });
             };
@@ -682,11 +1051,7 @@ impl Downloads {
                     ui.painter().hline(first.1.left()..=first.1.right(), y, egui::Stroke::new(2.0, t.accent));
                 }
                 if ui.input(|i| i.pointer.primary_released()) {
-                    let mut order: Vec<model::AppId> = others.iter().map(|(id, _)| *id).collect();
-                    order.insert(at.min(order.len()), d);
-                    if order != queue {
-                        moved = Some(order);
-                    }
+                    moved = reorder_queue(&queue, QueueMove::DragTo { app_id: d, index: at });
                     self.dragging = None;
                 }
             }
@@ -730,24 +1095,38 @@ impl Downloads {
             });
             ui.add_space(8.0);
             // Network speed over the last two minutes (disk speed as a fainter line).
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 70.0), Sense::hover());
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 70.0), Sense::hover());
             let p = ui.painter_at(rect);
             p.rect_filled(rect, t.corner_small(), t.raised);
             for i in 1..4 {
                 let y = rect.top() + rect.height() * i as f32 / 4.0;
                 p.hline(rect.x_range(), y, egui::Stroke::new(1.0, t.border));
             }
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let starting = ctx.state.held.worker().is_some();
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            let starting = false;
-            let message = if active.is_empty() {
-                Some(if starting { t!("Preparing…") } else { t!("No active downloads") }.to_string())
-            } else if all_paused(&active) {
-                Some(t!("Paused").to_string())
-            } else {
-                None
-            };
+            let summary = TransferSummary::from_state(ctx.state);
+            match summary.exit_safety(false) {
+                ExitSafety::SafeToExit => {}
+                ExitSafety::PublishingInProgress => {
+                    let _ = resp.on_hover_text(t!("Finishing…"));
+                }
+                ExitSafety::ConfirmActive { keep_in_tray } => {
+                    let tip = summary
+                        .primary_app
+                        .and_then(|id| ctx.state.app_name(id))
+                        .filter(|n| !n.is_empty())
+                        .map(|name| format!("{name} · {}", i18n::tr("A download is in progress")))
+                        .unwrap_or_else(|| {
+                            if keep_in_tray {
+                                i18n::tr("Keep downloading in the tray").to_string()
+                            } else {
+                                i18n::tr("A download is in progress").to_string()
+                            }
+                        });
+                    let _ = resp.on_hover_text(tip);
+                }
+            }
+            let message = summary.speed_card_message().map(str::to_string).or_else(|| {
+                all_paused(&active).then(|| t!("Paused").to_string())
+            });
             if self.history.len() >= 2 && message.is_none() {
                 let peak = self.history.iter().map(|(n, d)| (*n).max(*d)).max().unwrap_or(0).max(1_000_000) as f32;
                 let inner = rect.shrink2(vec2(0.0, 6.0));
@@ -799,7 +1178,7 @@ impl Downloads {
                 ui.label(w::text_medium(t!("Limit bandwidth"), 14.0, t.text));
                 ui.horizontal(|ui| {
                     ui.add(super::settings::toggle(&mut s.limit_bandwidth));
-                    ui.add_enabled(s.limit_bandwidth, egui::Slider::new(&mut s.limit_kbps, 256..=100_000).logarithmic(true).suffix(" KB/s"));
+                    ui.add_enabled(s.limit_bandwidth, egui::Slider::new(&mut s.limit_kbps, MIN_LIMIT_KBPS..=MAX_LIMIT_KBPS).logarithmic(true).suffix(" KB/s"));
                 });
                 ui.end_row();
 
@@ -808,13 +1187,23 @@ impl Downloads {
                 ui.end_row();
 
                 ui.label(w::text_medium(t!("Only auto-update games between"), 14.0, t.text));
-                ui.horizontal(|ui| {
-                    ui.add(super::settings::toggle(&mut s.schedule));
-                    ui.add_enabled_ui(s.schedule, |ui| {
-                        ui.add(egui::DragValue::new(&mut s.schedule_from).range(0..=23).suffix(":00"));
-                        ui.label("—");
-                        ui.add(egui::DragValue::new(&mut s.schedule_to).range(0..=23).suffix(":00"));
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(super::settings::toggle(&mut s.schedule));
+                        ui.add_enabled_ui(s.schedule, |ui| {
+                            ui.add(egui::DragValue::new(&mut s.schedule_from).range(0..=23).suffix(":00"));
+                            ui.label("—");
+                            ui.add(egui::DragValue::new(&mut s.schedule_to).range(0..=23).suffix(":00"));
+                        });
                     });
+                    if s.schedule {
+                        let note = if s.schedule_from == s.schedule_to {
+                            t!("Equal hours block all new automatic updates.")
+                        } else {
+                            t!("Local time. Existing downloads continue. No scheduled wake.")
+                        };
+                        ui.label(w::text(note, 12.0, if s.schedule_from == s.schedule_to { t.away } else { t.text_faint }));
+                    }
                 });
                 ui.end_row();
 
@@ -823,7 +1212,7 @@ impl Downloads {
                 ui.end_row();
 
                 ui.label(w::text_medium(t!("Parallel connections"), 14.0, t.text));
-                ui.add(egui::Slider::new(&mut s.connections, 4..=48));
+                ui.add(egui::Slider::new(&mut s.connections, MIN_CONNECTIONS..=MAX_CONNECTIONS));
                 ui.end_row();
             });
             ui.add_space(6.0);
@@ -919,9 +1308,20 @@ impl Downloads {
 
 /// "auto", a Steam cell id, or "host:<name>" for a partner CDN.
 fn region_command(region: &str) -> client::Command {
-    match region.strip_prefix("host:") {
-        Some(host) => client::Command::DownloadRegion { cell_id: None, host: Some(host.to_string()) },
-        None => client::Command::DownloadRegion { cell_id: region.parse().ok(), host: None },
+    let trimmed = region.trim();
+    match trimmed.strip_prefix("host:") {
+        Some(host) => {
+            let host = host.trim();
+            if host.is_empty() {
+                client::Command::DownloadRegion { cell_id: None, host: None }
+            } else {
+                client::Command::DownloadRegion { cell_id: None, host: Some(host.to_string()) }
+            }
+        }
+        None => client::Command::DownloadRegion {
+            cell_id: trimmed.parse::<u32>().ok().filter(|&id| id > 0),
+            host: None,
+        },
     }
 }
 
@@ -1026,12 +1426,7 @@ pub(crate) mod held_ui {
 
     // Transfer controls must not target a retired worker or a publishing job.
     pub(crate) fn active_controls(d: &model::DownloadStatus, worker: Option<(model::AppId, u64)>) -> bool {
-        use model::DownloadPhase::*;
-        match d.phase {
-            Verifying => true, // Separate CancelVerify command.
-            Preparing | Checking | Downloading => worker.is_some_and(|(id, _)| id == d.app_id),
-            Queued | Finishing | Failed | Done => false,
-        }
+        transfer_controls(d, worker, true).any()
     }
 
     pub(crate) fn activity(d: &model::DownloadStatus) -> &'static str {
@@ -1369,11 +1764,24 @@ impl DownloadSettings {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn parse_local_hm(local_hm: &str) -> Option<(u8, u8)> {
+    let (h, m) = local_hm.split_once(':')?;
+    if !(1..=2).contains(&h.len()) || m.len() != 2 {
+        return None;
+    }
+    if !h.bytes().all(|b| b.is_ascii_digit()) || !m.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hour = h.parse::<u8>().ok()?;
+    let minute = m.parse::<u8>().ok()?;
+    (hour < 24 && minute < 60).then_some((hour, minute))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) fn admits_update(window: Option<(u8, u8)>, local_hm: &str) -> bool {
     let Some((start, end)) = window else { return true };
-    let Some((h, m)) = local_hm.split_once(':') else { return false };
-    let (Ok(hour), Ok(minute)) = (h.parse::<u8>(), m.parse::<u8>()) else { return false };
-    if start >= 24 || end >= 24 || hour >= 24 || minute >= 60 { return false; }
+    if start >= 24 || end >= 24 { return false; }
+    let Some((hour, _minute)) = parse_local_hm(local_hm) else { return false };
     if start <= end {
         (start..end).contains(&hour)
     } else {
@@ -1388,12 +1796,11 @@ pub(crate) fn next_update_check(window: (u8, u8), hm: &str, seconds_remaining: u
     if window.0 >= 24 || window.1 >= 24 || window.0 == window.1 {
         return None;
     }
-    let (hour, minute) = hm.split_once(':')?;
-    let (hour, minute) = (hour.parse::<u64>().ok()?, minute.parse::<u64>().ok()?);
-    if hour >= 24 || minute >= 60 || !(1..=60).contains(&seconds_remaining) {
+    let (_hour, minute) = parse_local_hm(hm)?;
+    if !(1..=60).contains(&seconds_remaining) {
         return None;
     }
-    Some((59 - minute) * 60 + seconds_remaining)
+    Some((59 - minute as u64) * 60 + seconds_remaining)
 }
 
 // The desktop sliders store arbitrary values. A controller step should
@@ -1496,5 +1903,282 @@ mod download_policy_tests {
         assert!(!is_finished_result(&failed_dl, &[], true, false));
         assert!(!is_finished_result(&failed_dl, &[], false, true));
         assert!(is_finished_result(&failed_dl, &[20], false, false));
+
+        // Verifying is never reported as paused even if a stale paused flag is set.
+        let verifying = DownloadStatus { app_id: 11, phase: P::Verifying, paused: true, ..Default::default() };
+        assert!(!all_paused(&[&verifying]));
+    }
+
+    #[test]
+    fn bandwidth_and_connection_limits_clamp_bounds_and_never_disable_throttle_on_zero() {
+        let mut s = DownloadSettings {
+            region: "  host:   ".into(),
+            limit_bandwidth: true,
+            limit_kbps: 0,
+            connections: 0,
+            ..Default::default()
+        };
+        // Even before sanitize(), effective_limits() never sends 0 KB/s (unlimited) when throttling is on.
+        assert_eq!(s.effective_limits(), (MIN_LIMIT_KBPS as u64, MIN_CONNECTIONS));
+
+        s.sanitize();
+        assert_eq!(s.region, "auto");
+        assert_eq!(s.limit_kbps, MIN_LIMIT_KBPS);
+        assert_eq!(s.connections, MIN_CONNECTIONS);
+
+        // Excessive values clamp to the upper slider bounds.
+        s.limit_kbps = u32::MAX;
+        s.connections = 999;
+        assert_eq!(s.effective_limits(), (MAX_LIMIT_KBPS as u64, MAX_CONNECTIONS));
+        s.sanitize();
+        assert_eq!(s.limit_kbps, MAX_LIMIT_KBPS);
+        assert_eq!(s.connections, MAX_CONNECTIONS);
+
+        // Disabling limit_bandwidth sends 0 KB/s while still clamping concurrency.
+        s.limit_bandwidth = false;
+        s.connections = 2;
+        assert_eq!(s.effective_limits(), (0, MIN_CONNECTIONS));
+
+        // Corrupted JSON loaded through Extension::load is sanitized immediately.
+        let mut page = Downloads::new(Default::default());
+        page.load(r#"{"limit_bandwidth":true,"limit_kbps":0,"connections":0,"region":"   "}"#);
+        assert_eq!(page.settings.region, "auto");
+        assert_eq!(page.settings.limit_kbps, MIN_LIMIT_KBPS);
+        assert_eq!(page.settings.connections, MIN_CONNECTIONS);
+        assert_eq!(page.settings.effective_limits(), (MIN_LIMIT_KBPS as u64, MIN_CONNECTIONS));
+    }
+
+    #[test]
+    fn region_command_sanitizes_whitespace_zero_cell_and_blank_host() {
+        assert!(matches!(
+            region_command("auto"),
+            client::Command::DownloadRegion { cell_id: None, host: None }
+        ));
+        assert!(matches!(
+            region_command("  42 "),
+            client::Command::DownloadRegion { cell_id: Some(42), host: None }
+        ));
+        assert!(matches!(
+            region_command("0"),
+            client::Command::DownloadRegion { cell_id: None, host: None }
+        ));
+        assert!(matches!(
+            region_command("host:   "),
+            client::Command::DownloadRegion { cell_id: None, host: None }
+        ));
+        assert!(matches!(
+            region_command(" host: cdn.example.com "),
+            client::Command::DownloadRegion { cell_id: None, host: Some(h) } if h == "cdn.example.com"
+        ));
+    }
+
+    #[test]
+    fn schedule_window_rejects_signed_or_malformed_clocks_and_handles_midnight_wrap() {
+        // Midnight wrap-around boundaries: 22:00..06:00 admits 22:00..23:59 and 00:00..05:59 only.
+        assert!(!admits_update(Some((22, 6)), "21:59"));
+        assert!(admits_update(Some((22, 6)), "22:00"));
+        assert!(admits_update(Some((22, 6)), "23:59"));
+        assert!(admits_update(Some((22, 6)), "00:00"));
+        assert!(admits_update(Some((22, 6)), "05:59"));
+        assert!(!admits_update(Some((22, 6)), "06:00"));
+        assert!(admits_update(Some((23, 0)), "23:59"));
+        assert!(!admits_update(Some((23, 0)), "00:00"));
+
+        // Strict HH:MM parsing rejects signs, single-digit minutes, leading zeroes, and extra fields.
+        for bad in ["+02:00", "02:+30", "-1:00", "02:5", "002:30", "02:30:00", " 02:30", "02:30 "] {
+            assert!(!admits_update(Some((0, 23)), bad), "accepted malformed time {bad:?}");
+            assert!(next_update_check((22, 6), bad, 30).is_none(), "scheduled malformed time {bad:?}");
+        }
+        assert!(next_update_check((22, 6), "21:59", 0).is_none());
+        assert!(next_update_check((22, 6), "21:59", 61).is_none());
+        assert_eq!(next_update_check((22, 6), "23:59", 60), Some(60));
+    }
+
+    #[test]
+    fn queue_reordering_dedups_reconciles_pending_and_rejects_noop_or_oob() {
+        use model::{DownloadPhase as P, DownloadStatus};
+
+        let active = [DownloadStatus { app_id: 10, phase: P::Downloading, ..Default::default() }];
+        assert_eq!(queued_apps(&[0, 10, 20, 30, 20, 40, 0], &active), vec![20, 30, 40]);
+
+        let q = vec![20, 30, 40];
+        assert_eq!(reorder_queue(&q, QueueMove::Up(0)), None);
+        assert_eq!(reorder_queue(&q, QueueMove::Up(3)), None);
+        assert_eq!(reorder_queue(&q, QueueMove::Up(1)), Some(vec![30, 20, 40]));
+        assert_eq!(reorder_queue(&q, QueueMove::Down(2)), None);
+        assert_eq!(reorder_queue(&q, QueueMove::Down(0)), Some(vec![30, 20, 40]));
+        assert_eq!(reorder_queue(&q, QueueMove::Front(0)), None);
+        assert_eq!(reorder_queue(&q, QueueMove::Front(2)), Some(vec![40, 20, 30]));
+        assert_eq!(reorder_queue(&q, QueueMove::DragTo { app_id: 99, index: 0 }), None);
+        assert_eq!(reorder_queue(&q, QueueMove::DragTo { app_id: 20, index: 0 }), None);
+        assert_eq!(reorder_queue(&q, QueueMove::DragTo { app_id: 20, index: 99 }), Some(vec![30, 40, 20]));
+
+        // Pending order with duplicates must be rejected even if lengths match.
+        let mut pending = Some(vec![20, 20, 30]);
+        assert_eq!(reconcile_pending_order(&mut pending, vec![20, 30, 40]), vec![20, 30, 40]);
+        assert!(pending.is_none());
+
+        // Valid permutation is kept until engine catches up, then cleared.
+        let mut pending = Some(vec![40, 20, 30]);
+        assert_eq!(reconcile_pending_order(&mut pending, vec![20, 30, 40]), vec![40, 20, 30]);
+        assert!(pending.is_some());
+        assert_eq!(reconcile_pending_order(&mut pending, vec![40, 20, 30]), vec![40, 20, 30]);
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn transfer_controls_guard_pause_resume_cancel_verify_finishing_and_workers() {
+        use model::{DownloadPhase as P, DownloadStatus};
+
+        let mut d = DownloadStatus { app_id: 17, phase: P::Downloading, paused: false, ..Default::default() };
+        let active = transfer_controls(&d, Some((17, 5)), true);
+        assert!(active.can_pause && !active.can_resume && active.can_cancel && !active.cancel_verify);
+
+        d.paused = true;
+        let paused = transfer_controls(&d, Some((17, 5)), true);
+        assert!(!paused.can_pause && paused.can_resume && paused.can_cancel && !paused.cancel_verify);
+
+        // Retired or mismatched worker blocks all transfer controls when worker binding is required.
+        assert!(!transfer_controls(&d, None, true).any());
+        assert!(!transfer_controls(&d, Some((99, 5)), true).any());
+
+        // Verifying allows CancelVerify only (never Pause/Resume).
+        d.phase = P::Verifying;
+        let verify = transfer_controls(&d, None, true);
+        assert!(!verify.can_pause && !verify.can_resume && verify.can_cancel && verify.cancel_verify);
+
+        // Finishing, Queued, Done, and Failed never expose transfer controls.
+        for phase in [P::Queued, P::Finishing, P::Done, P::Failed] {
+            d.phase = phase;
+            assert!(!transfer_controls(&d, Some((17, 5)), true).any());
+            assert!(!transfer_controls(&d, None, false).any());
+        }
+    }
+
+    #[test]
+    fn play_policy_ignores_zero_app_id_and_desktop_play_guard_tracks_multi_game_and_manual_overrides() {
+        use model::{DownloadPhase as P, DownloadStatus};
+
+        // PlayPolicy ignores app_id 0.
+        let mut policy = PlayPolicy::default();
+        let mut arm_events = Vec::new();
+        policy.sync(Some(1), false, Some((0, true)), |j, g, p| arm_events.push((j, g, p)));
+        assert!(arm_events.is_empty());
+
+        // DesktopPlayGuard: pauses Preparing/Checking/Downloading, never touches Finishing/Verifying/manually paused.
+        let mut guard = DesktopPlayGuard::default();
+        let mut downloads = std::collections::HashMap::new();
+        downloads.insert(1, DownloadStatus { app_id: 1, phase: P::Downloading, paused: false, ..Default::default() });
+        downloads.insert(2, DownloadStatus { app_id: 2, phase: P::Downloading, paused: true, ..Default::default() });
+        downloads.insert(3, DownloadStatus { app_id: 3, phase: P::Finishing, paused: false, ..Default::default() });
+        downloads.insert(4, DownloadStatus { app_id: 4, phase: P::Verifying, paused: false, ..Default::default() });
+        downloads.insert(5, DownloadStatus { app_id: 5, phase: P::Preparing, paused: false, ..Default::default() });
+
+        let run = |guard: &mut DesktopPlayGuard,
+                   downloads: &std::collections::HashMap<model::AppId, model::DownloadStatus>,
+                   allow: bool,
+                   edge: Option<(model::AppId, bool)>| {
+            let mut cmds = Vec::new();
+            let toast = guard.sync(downloads, allow, edge, |cmd| match cmd {
+                client::Command::PauseDownload { app_id } => cmds.push(("pause", app_id)),
+                client::Command::ResumeDownload { app_id } => cmds.push(("resume", app_id)),
+                _ => {}
+            });
+            (toast, cmds)
+        };
+
+        // Zero app id ignored.
+        let (toast, cmds) = run(&mut guard, &downloads, false, Some((0, true)));
+        assert!(!toast && cmds.is_empty());
+
+        // First game starts: pauses 1 and 5 only.
+        let (toast, cmds) = run(&mut guard, &downloads, false, Some((100, true)));
+        assert!(toast);
+        assert_eq!(cmds, vec![("pause", 1), ("pause", 5)]);
+        downloads.get_mut(&1).unwrap().paused = true;
+        downloads.get_mut(&5).unwrap().paused = true;
+
+        // Second game starts, then first game stops: still playing game 200 -> do NOT resume yet.
+        let (toast, cmds) = run(&mut guard, &downloads, false, Some((200, true)));
+        assert!(!toast && cmds.is_empty());
+        let (toast, cmds) = run(&mut guard, &downloads, false, Some((100, false)));
+        assert!(!toast && cmds.is_empty());
+
+        // User cancels app 5 and manually resumes app 1 while game 200 is still running.
+        downloads.remove(&5);
+        downloads.get_mut(&1).unwrap().paused = false;
+        let (toast, cmds) = run(&mut guard, &downloads, false, None);
+        assert!(!toast && cmds.is_empty(), "manual resume must not be re-paused during gameplay");
+
+        // Last game stops: app 1 already resumed, app 5 cancelled, app 2 was manually paused -> no spurious resumes.
+        let (toast, cmds) = run(&mut guard, &downloads, false, Some((200, false)));
+        assert!(!toast && cmds.is_empty());
+
+        // Live toggle of while_playing while a game is running pauses and resumes cleanly.
+        let (toast, cmds) = run(&mut guard, &downloads, true, Some((300, true)));
+        assert!(!toast && cmds.is_empty());
+        let (toast, cmds) = run(&mut guard, &downloads, false, None);
+        assert!(toast);
+        assert_eq!(cmds, vec![("pause", 1)]);
+        downloads.get_mut(&1).unwrap().paused = true;
+        let (toast, cmds) = run(&mut guard, &downloads, true, None);
+        assert!(!toast);
+        assert_eq!(cmds, vec![("resume", 1)]);
+
+        // Logout clears tracked games and auto-paused state so nothing resumes on a fresh session.
+        downloads.get_mut(&1).unwrap().paused = false;
+        let (toast, _) = run(&mut guard, &downloads, false, Some((301, true)));
+        assert!(toast);
+        downloads.get_mut(&1).unwrap().paused = true;
+        guard.clear();
+        let (toast, cmds) = run(&mut guard, &downloads, false, Some((301, false)));
+        assert!(!toast && cmds.is_empty());
+    }
+
+    #[test]
+    fn exit_confirmation_guards_active_queued_verifying_worker_and_finishing_transfers() {
+        use model::{DownloadPhase as P, DownloadStatus};
+
+        // Empty or terminal-only downloads are safe to exit without confirmation.
+        let done = DownloadStatus { app_id: 1, phase: P::Done, ..Default::default() };
+        let failed = DownloadStatus { app_id: 2, phase: P::Failed, ..Default::default() };
+        let idle = TransferSummary::from_parts([&done, &failed], &[], None);
+        assert_eq!(idle.exit_safety(true), ExitSafety::SafeToExit);
+        assert!(!idle.exit_safety(true).requires_confirmation());
+        assert_eq!(idle.speed_card_message(), Some(t!("No active downloads")));
+
+        // Queued-only downloads require confirmation and never claim "No active downloads".
+        let queued = TransferSummary::from_parts(std::iter::empty::<&DownloadStatus>(), &[20, 30], None);
+        assert_eq!(queued.exit_safety(true), ExitSafety::ConfirmActive { keep_in_tray: true });
+        assert_eq!(queued.exit_safety(false), ExitSafety::ConfirmActive { keep_in_tray: false });
+        assert_eq!(queued.primary_app, Some(20));
+        assert_eq!(queued.speed_card_message(), Some(t!("Queued")));
+
+        // Dequeued worker before first progress tick still blocks silent exit.
+        let starting = TransferSummary::from_parts(std::iter::empty::<&DownloadStatus>(), &[], Some((42, 7)));
+        assert!(starting.worker_starting);
+        assert_eq!(starting.exit_safety(false), ExitSafety::ConfirmActive { keep_in_tray: false });
+        assert_eq!(starting.primary_app, Some(42));
+        assert_eq!(starting.speed_card_message(), Some(t!("Preparing…")));
+
+        // Paused download still requires exit confirmation and shows Paused banner.
+        let paused = DownloadStatus { app_id: 10, phase: P::Downloading, paused: true, ..Default::default() };
+        let paused_sum = TransferSummary::from_parts([&paused], &[], None);
+        assert_eq!(paused_sum.exit_safety(true), ExitSafety::ConfirmActive { keep_in_tray: true });
+        assert_eq!(paused_sum.speed_card_message(), Some(t!("Paused")));
+
+        // Verifying requires exit confirmation and is not treated as Paused.
+        let verifying = DownloadStatus { app_id: 15, phase: P::Verifying, paused: true, ..Default::default() };
+        let verify_sum = TransferSummary::from_parts([&verifying], &[], None);
+        assert_eq!(verify_sum.exit_safety(false), ExitSafety::ConfirmActive { keep_in_tray: false });
+        assert_eq!(verify_sum.speed_card_message(), None);
+
+        // Finishing/publishing escalates to PublishingInProgress and prioritizes the publishing app.
+        let finishing = DownloadStatus { app_id: 55, phase: P::Finishing, paused: true, ..Default::default() };
+        let fin_sum = TransferSummary::from_parts([&paused, &finishing], &[20], None);
+        assert_eq!(fin_sum.exit_safety(true), ExitSafety::PublishingInProgress);
+        assert!(fin_sum.exit_safety(true).requires_confirmation());
+        assert_eq!(fin_sum.primary_app, Some(55));
+        assert_eq!(fin_sum.speed_card_message(), Some(t!("Finishing…")));
     }
 }

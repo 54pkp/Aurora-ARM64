@@ -32,21 +32,21 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 
 <!-- odin3-progress:begin -->
 
-**23/118 acceptance checks passed (19.5%).** 73 in development, 3 untested and 19 with known gaps.
+**25/118 acceptance checks passed (21.2%).** 72 in development, 2 untested and 19 with known gaps.
 
 | Module | Total | Verified | In development | Untested | Known gaps |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Builds, sessions and rollback | 7 | 2 | 3 | 1 | 1 |
-| Wayland, direct scanout and HDR | 23 | 9 | 13 | 0 | 1 |
-| Accounts, offline mode and Chinese support | 11 | 2 | 9 | 0 | 0 |
+| Wayland, direct scanout and HDR | 23 | 10 | 12 | 0 | 1 |
+| Accounts, offline mode and Chinese support | 11 | 3 | 8 | 0 | 0 |
 | Home, library and installation | 11 | 4 | 7 | 0 | 0 |
 | Game launch, overlay and cloud saves | 17 | 4 | 11 | 1 | 1 |
 | Controllers and in-game keyboard | 5 | 0 | 5 | 0 | 0 |
-| System controls, performance and suspend | 9 | 0 | 8 | 1 | 0 |
+| System controls, performance and suspend | 9 | 0 | 9 | 0 | 0 |
 | Store, social features and community | 8 | 0 | 8 | 0 | 0 |
 | Decky Loader and plugin UI host | 6 | 2 | 4 | 0 | 0 |
 | Plugin features and interoperability | 21 | 0 | 5 | 0 | 16 |
-| **Total** | 118 | 23 | 73 | 3 | 19 |
+| **Total** | 118 | 25 | 72 | 2 | 19 |
 
 Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal weight. A row counts only when all its checks pass, including isolated device tests where specified. The 7 historical baselines and build records are excluded. This percentage measures verification coverage. It cannot predict the remaining work or the share of games that will run.
 

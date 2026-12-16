@@ -160,15 +160,15 @@ impl VerifyReport {
     }
 
     pub fn healthy(&self) -> bool {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if self.cancelled || self.files == 0 || self.ok != self.files || !self.unchecked_depots.is_empty() {
-            return false;
-        }
-        self.missing.is_empty() && self.corrupt.is_empty()
+        !self.cancelled
+            && self.files > 0
+            && self.ok == self.files
+            && self.unchecked_depots.is_empty()
+            && self.missing.is_empty()
+            && self.corrupt.is_empty()
     }
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn verify_stream(
     mut reader: impl Read,
     mut bytes: u64,
@@ -237,7 +237,6 @@ pub fn verify_selected(
 
 // InstalledDepots can include retained DLC as well as this install's
 // depots. Its order cannot prove which differing payload won an overlap.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn verification_targets(files: &mut Vec<FileEntry>) -> bool {
     if files.iter().any(|f| f.sha1.len() != 20) {
         return false;
@@ -270,9 +269,38 @@ fn verification_targets_require_unambiguous_overlaps() {
 /// Hash every file of every installed depot and compare with the manifests.
 pub fn verify(steam_root: &Path, game: &InstalledGame, progress: &Progress) -> VerifyReport {
     let mut report = VerifyReport::default();
+    if progress.cancel.load(Ordering::Acquire) {
+        report.cancelled = true;
+        return report;
+    }
+    if ensure_safe_input_path(&game.library, "source library").is_err()
+        || ensure_safe_input_path(&game.install_dir, "install folder").is_err()
+        || crate::is_soundtrack(game)
+    {
+        return report;
+    }
+    let manifest = manifest_file(game);
+    match parse_and_validate_acf_detailed(&manifest, Some(game.app_id)) {
+        Ok((_, _, acf_dir, _, _, _, is_music)) => {
+            let folder_name = game.install_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let dir_matches = if cfg!(windows) {
+                acf_dir.eq_ignore_ascii_case(folder_name)
+            } else {
+                acf_dir == folder_name
+            };
+            if is_music || !dir_matches {
+                return report;
+            }
+        }
+        Err(_) => {
+            if fs::symlink_metadata(&manifest).is_ok() {
+                return report;
+            }
+        }
+    }
+
     let mut work: Vec<FileEntry> = Vec::new();
     for d in installed_depots(game) {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if progress.cancel.load(Ordering::Acquire) {
             report.cancelled = true;
             return report;
@@ -283,14 +311,8 @@ pub fn verify(steam_root: &Path, game: &InstalledGame, progress: &Progress) -> V
             Ok(None) | Err(_) => report.unchecked_depots.push(d.depot),
         }
     }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !verification_targets(&mut work) {
         return report;
-    }
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    {
-        work.sort_by(|a, b| a.path.cmp(&b.path));
-        work.dedup_by(|a, b| a.path == b.path);
     }
     let Some(total) = work.iter().try_fold(0u64, |n, f| n.checked_add(f.size)) else { return report };
     progress.total_bytes.store(total, Ordering::Relaxed);
@@ -309,19 +331,12 @@ pub fn verify(steam_root: &Path, game: &InstalledGame, progress: &Progress) -> V
             continue;
         };
         let Some(ref canon_root) = canon_install else {
-            if cfg!(all(target_os = "linux", target_arch = "aarch64")) { break; }
-            report.corrupt.push(f.path);
-            progress.done_bytes.fetch_add(f.size, Ordering::Relaxed);
-            continue;
+            break;
         };
         let Ok(full) = resolve_inside_no_symlinks(&game.install_dir, canon_root, &rel) else {
-            if cfg!(all(target_os = "linux", target_arch = "aarch64")) { break; }
-            report.corrupt.push(f.path);
-            progress.done_bytes.fetch_add(f.size, Ordering::Relaxed);
-            continue;
+            break;
         };
         let metadata = fs::symlink_metadata(&full);
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(&metadata, Err(e) if e.kind() != std::io::ErrorKind::NotFound) {
             break;
         }
@@ -336,16 +351,10 @@ pub fn verify(steam_root: &Path, game: &InstalledGame, progress: &Progress) -> V
             continue;
         }
         let Ok(mut file) = fs::File::open(&full) else {
-            if cfg!(all(target_os = "linux", target_arch = "aarch64")) { break; }
-            report.missing.push(f.path);
-            progress.done_bytes.fetch_add(f.size, Ordering::Relaxed);
-            continue;
+            break;
         };
         let Ok(fmeta) = file.metadata() else {
-            if cfg!(all(target_os = "linux", target_arch = "aarch64")) { break; }
-            report.corrupt.push(f.path);
-            progress.done_bytes.fetch_add(f.size, Ordering::Relaxed);
-            continue;
+            break;
         };
         if !fmeta.is_file() || fmeta.len() != f.size {
             report.corrupt.push(f.path);
@@ -353,25 +362,13 @@ pub fn verify(steam_root: &Path, game: &InstalledGame, progress: &Progress) -> V
             continue;
         }
         let mut hasher = Sha1::new();
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if f.sha1.len() != 20 || !verify_stream(&mut file, f.size, &mut buf, progress, |part| hasher.update(part)) {
             // Leave this file uncounted. odin_verify::classify reports Incomplete,
             // not corruption or success, if the manifest or read is incomplete.
             report.cancelled = progress.cancel.load(Ordering::Relaxed);
             break;
         }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        loop {
-            match file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    hasher.update(&buf[..n]);
-                    progress.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                }
-                Err(_) => break,
-            }
-        }
-        if f.sha1.is_empty() || hasher.finalize().as_slice() == f.sha1.as_slice() {
+        if hasher.finalize().as_slice() == f.sha1.as_slice() {
             report.ok += 1;
         } else {
             report.corrupt.push(f.path);
@@ -389,9 +386,35 @@ pub fn uninstall(game: &InstalledGame) -> Result<(), String> {
 /// Uninstall file by file, counting deleted bytes in `progress` (run it
 /// off the UI thread: a big game takes a while).
 pub fn uninstall_with(game: &InstalledGame, progress: &Progress) -> Result<(), String> {
-    let common = game.library.join("steamapps").join("common");
+    if game.state == InstallState::Downloading {
+        return Err("Wait for the download to finish before modifying this game.".into());
+    }
+    ensure_not_soundtrack(game, false, "uninstall")?;
+    ensure_safe_input_path(&game.library, "source library")?;
+    ensure_safe_input_path(&game.install_dir, "install folder")?;
+
+    let steamapps = game.library.join("steamapps");
+    let common = steamapps.join("common");
     let dir = &game.install_dir;
     crate::validate_common_child(&common, dir)?;
+
+    let folder_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "invalid install folder name".to_string())?;
+
+    if progress.cancel.load(Ordering::Relaxed) {
+        return Err("Operation cancelled.".into());
+    }
+
+    let manifest = manifest_file(game);
+    validate_uninstall_manifest(&manifest, game, folder_name)?;
+    check_other_manifest_claims(&steamapps, game.app_id, folder_name, false)?;
+
+    // Stage the manifest aside atomically before deleting any game files so
+    // any cancellation or filesystem error restores the original manifest.
+    let mut manifest_guard = ManifestRollback::default();
+    manifest_guard.stage(&manifest, "uninstall-acf", game.app_id)?;
 
     match fs::symlink_metadata(&common) {
         Ok(cm) => {
@@ -423,6 +446,9 @@ pub fn uninstall_with(game: &InstalledGame, progress: &Progress) -> Result<(), S
                     let mut files = Vec::new();
                     let mut stack = vec![dir.clone()];
                     while let Some(d) = stack.pop() {
+                        if progress.cancel.load(Ordering::Relaxed) {
+                            return Err("Operation cancelled.".into());
+                        }
                         let Ok(dm) = fs::symlink_metadata(&d) else { continue };
                         if crate::is_symlink_or_reparse(&dm) || !dm.is_dir() {
                             continue;
@@ -442,6 +468,9 @@ pub fn uninstall_with(game: &InstalledGame, progress: &Progress) -> Result<(), S
                     }
                     progress.total_bytes.store(files.iter().map(|f| f.1).sum::<u64>().max(1), Ordering::Relaxed);
                     for (path, size, is_link) in files {
+                        if progress.cancel.load(Ordering::Relaxed) {
+                            return Err("Operation cancelled.".into());
+                        }
                         if is_link {
                             if let Ok(m) = fs::symlink_metadata(&path)
                                 && crate::is_symlink_or_reparse(&m)
@@ -462,7 +491,7 @@ pub fn uninstall_with(game: &InstalledGame, progress: &Progress) -> Result<(), S
                         }
                         progress.done_bytes.fetch_add(size, Ordering::Relaxed);
                     }
-                    fs::remove_dir_all(dir).map_err(|e| format!("could not delete {}: {e}", dir.display()))?;
+                    remove_tree_safe(dir).map_err(|e| format!("could not delete {}: {e}", dir.display()))?;
                 }
                 Ok(_) => {
                     return Err(format!("refusing to delete {}: not a directory", dir.display()));
@@ -475,10 +504,7 @@ pub fn uninstall_with(game: &InstalledGame, progress: &Progress) -> Result<(), S
         Err(e) => return Err(format!("could not inspect {}: {e}", common.display())),
     }
 
-    let manifest = manifest_file(game);
-    if fs::symlink_metadata(&manifest).is_ok() {
-        fs::remove_file(&manifest).map_err(|e| format!("could not delete {}: {e}", manifest.display()))?;
-    }
+    manifest_guard.commit()?;
     Ok(())
 }
 
@@ -1015,7 +1041,214 @@ struct ValidatedSource {
     ws_content: Option<(PathBuf, WalkedTree)>,
 }
 
-fn parse_and_validate_acf(path: &Path, expected_app: Option<AppId>) -> Result<(AppId, String, String, u64, InstallState, Vec<u8>), String> {
+fn manifest_has_music_config(app: &vdf::Obj) -> bool {
+    ["UserConfig", "MountedConfig"].into_iter().any(|section| {
+        app.obj(section).is_some_and(|cfg| {
+            cfg.str("additional_audio_formats").is_some()
+                || cfg.str("optional_audio_formats").is_some()
+        })
+    })
+}
+
+fn ensure_not_soundtrack(game: &InstalledGame, acf_music_config: bool, operation: &str) -> Result<(), String> {
+    if crate::is_soundtrack(game) || acf_music_config {
+        return Err(format!(
+            "refusing to {operation} soundtrack {}: soundtracks under steamapps/music are not managed as game installs",
+            game.install_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Atomically stages manifest files aside before destructive cleanup and
+/// restores them via `rename_new` if the operation fails or is cancelled.
+#[derive(Default)]
+struct ManifestRollback {
+    staged: Vec<(PathBuf, PathBuf)>,
+}
+
+impl ManifestRollback {
+    fn stage(&mut self, path: &Path, prefix: &str, app_id: AppId) -> Result<(), String> {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("could not inspect {}: {e}", path.display())),
+            Ok(m) if crate::is_symlink_or_reparse(&m) || !m.is_file() => {
+                return Err(format!("refusing non-regular manifest {}", path.display()));
+            }
+            Ok(_) => {}
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("manifest {} has no parent directory", path.display()))?;
+        let backup = parent.join(format!(".aurora-{prefix}-{app_id}-{}.bak", next_temp_tag()));
+        rename_new(path, &backup)
+            .map_err(|e| format!("could not stage manifest {}: {e}", path.display()))?;
+        self.staged.push((path.to_path_buf(), backup));
+        Ok(())
+    }
+
+    fn rollback(&mut self) {
+        while let Some((original, backup)) = self.staged.pop() {
+            // Never overwrite a newly created manifest at `original`.
+            let _ = rename_new(&backup, &original);
+        }
+    }
+
+    fn commit(mut self) -> Result<(), String> {
+        let mut first_err: Option<String> = None;
+        for (_, backup) in self.staged.drain(..) {
+            if let Err(e) = fs::remove_file(&backup) {
+                if let Ok(m) = fs::symlink_metadata(&backup)
+                    && !crate::is_symlink_or_reparse(&m)
+                {
+                    let mut perms = m.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&backup, perms);
+                    if let Err(e2) = fs::remove_file(&backup)
+                        && first_err.is_none()
+                    {
+                        first_err = Some(format!("could not remove backup {}: {e2}", backup.display()));
+                    }
+                } else if first_err.is_none() {
+                    first_err = Some(format!("could not remove backup {}: {e}", backup.display()));
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for ManifestRollback {
+    fn drop(&mut self) {
+        self.rollback();
+    }
+}
+
+fn validate_uninstall_manifest(path: &Path, game: &InstalledGame, folder_name: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("could not inspect {}: {e}", path.display())),
+        Ok(m) if crate::is_symlink_or_reparse(&m) || !m.is_file() => {
+            return Err(format!("refusing non-regular manifest {}", path.display()));
+        }
+        Ok(_) => {}
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return Err(format!("could not read {}", path.display()));
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(());
+    };
+    let Ok(doc) = vdf::parse(text) else {
+        return Ok(());
+    };
+    let Some(app) = doc.obj("AppState") else {
+        return Ok(());
+    };
+    if let Some(id) = app.u64("appid").and_then(|v| AppId::try_from(v).ok())
+        && id != game.app_id
+    {
+        return Err(format!("{} appid mismatch (expected {}, found {id})", path.display(), game.app_id));
+    }
+    if InstallState::from_flags(app.u64("StateFlags").unwrap_or(0)) == InstallState::Downloading {
+        return Err("Wait for the download to finish before modifying this game.".into());
+    }
+    if manifest_has_music_config(app) {
+        ensure_not_soundtrack(game, true, "uninstall")?;
+    }
+    if let Some(acf_dir) = app.str("installdir") {
+        if !crate::is_valid_folder_name(acf_dir) {
+            return Err(format!("{} has unsafe installdir {acf_dir:?}", path.display()));
+        }
+        let dir_matches = if cfg!(windows) {
+            acf_dir.eq_ignore_ascii_case(folder_name)
+        } else {
+            acf_dir == folder_name
+        };
+        if !dir_matches {
+            return Err(format!("manifest installdir {acf_dir:?} does not match {}", game.install_dir.display()));
+        }
+    }
+    Ok(())
+}
+
+fn check_other_manifest_claims(
+    steamapps: &Path,
+    app_id: AppId,
+    folder_name: &str,
+    reject_same_app: bool,
+) -> Result<(), String> {
+    let entries = match fs::read_dir(steamapps) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("could not read {}: {e}", steamapps.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("could not read {}: {e}", steamapps.display()))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(id_str) = name.strip_prefix("appmanifest_").and_then(|s| s.strip_suffix(".acf")) else {
+            continue;
+        };
+        let Ok(file_app_id) = id_str.parse::<AppId>() else {
+            continue;
+        };
+        if !reject_same_app && file_app_id == app_id {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if crate::is_symlink_or_reparse(&meta) || !meta.is_file() {
+            if reject_same_app && file_app_id == app_id {
+                return Err(format!("refusing non-regular manifest {}", path.display()));
+            }
+            continue;
+        }
+        if reject_same_app && file_app_id == app_id {
+            return Err(format!("destination library already has a manifest for app {app_id}"));
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(doc) = vdf::parse(&text) else {
+            continue;
+        };
+        let Some(app) = doc.obj("AppState") else {
+            continue;
+        };
+        let claimed_id = app
+            .u64("appid")
+            .and_then(|v| AppId::try_from(v).ok())
+            .unwrap_or(file_app_id);
+        if reject_same_app && claimed_id == app_id {
+            return Err(format!("destination library already has a manifest for app {app_id}"));
+        }
+        if let Some(other_dir) = app.str("installdir") {
+            let same_folder = if cfg!(windows) {
+                other_dir.eq_ignore_ascii_case(folder_name)
+            } else {
+                other_dir == folder_name
+            };
+            if same_folder && claimed_id != app_id {
+                return Err(format!(
+                    "refusing operation on {folder_name:?}: folder is also claimed by app {claimed_id}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_and_validate_acf_detailed(
+    path: &Path,
+    expected_app: Option<AppId>,
+) -> Result<(AppId, String, String, u64, InstallState, Vec<u8>, bool), String> {
     let _ = ensure_real_file(path, "appmanifest")?;
     let bytes = fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
     let text = std::str::from_utf8(&bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
@@ -1034,6 +1267,12 @@ fn parse_and_validate_acf(path: &Path, expected_app: Option<AppId>) -> Result<(A
     let name = app.str("name").filter(|s| !s.is_empty()).unwrap_or("Unknown").to_string();
     let build_id = app.u64("buildid").unwrap_or(0);
     let state = InstallState::from_flags(app.u64("StateFlags").unwrap_or(0));
+    let is_music = manifest_has_music_config(app);
+    Ok((app_id, name, installdir, build_id, state, bytes, is_music))
+}
+
+fn parse_and_validate_acf(path: &Path, expected_app: Option<AppId>) -> Result<(AppId, String, String, u64, InstallState, Vec<u8>), String> {
+    let (app_id, name, installdir, build_id, state, bytes, _) = parse_and_validate_acf_detailed(path, expected_app)?;
     Ok((app_id, name, installdir, build_id, state, bytes))
 }
 
@@ -1041,6 +1280,7 @@ fn validate_game_source(game: &InstalledGame) -> Result<ValidatedSource, String>
     if game.state == InstallState::Downloading {
         return Err("Wait for the download to finish before modifying this game.".into());
     }
+    ensure_not_soundtrack(game, false, "move or back up")?;
     ensure_safe_input_path(&game.library, "source library")?;
     ensure_safe_input_path(&game.install_dir, "install folder")?;
 
@@ -1067,7 +1307,8 @@ fn validate_game_source(game: &InstalledGame) -> Result<ValidatedSource, String>
     }
 
     let src_manifest = src_steamapps.join(format!("appmanifest_{}.acf", game.app_id));
-    let (_, acf_name, acf_dir, build_id, acf_state, manifest_bytes) = parse_and_validate_acf(&src_manifest, Some(game.app_id))?;
+    let (_, acf_name, acf_dir, build_id, acf_state, manifest_bytes, is_music) = parse_and_validate_acf_detailed(&src_manifest, Some(game.app_id))?;
+    ensure_not_soundtrack(game, is_music, "move or back up")?;
     if acf_state == InstallState::Downloading {
         return Err("Wait for the download to finish before modifying this game.".into());
     }
@@ -1312,6 +1553,11 @@ fn rename_new(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn rename_new(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(dst) {
+        Ok(_) => return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     fs::rename(src, dst)
 }
 
@@ -1544,7 +1790,15 @@ fn record_move(hash: &mut Sha256, m: &fs::Metadata, shared: bool) {
         }
     }
     #[cfg(not(unix))]
-    let _ = shared;
+    {
+        let _ = shared;
+        if let Ok(modified) = m.modified()
+            && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
+        {
+            hash.update(dur.as_secs().to_le_bytes());
+            hash.update(dur.subsec_nanos().to_le_bytes());
+        }
+    }
 }
 
 fn move_pair(from: &fs::Metadata, to: &fs::Metadata, shared: bool) -> MoveStamp {
@@ -1558,7 +1812,9 @@ fn check_pair(from: &Path, to: &Path, expected: &MoveStamp) -> Result<(), String
     let current = move_pair(&move_metadata(from, true)?, &move_metadata(to, true)?, expected.shared);
     // Unlinking another name of this same inode changes ctime. In that
     // case check bytes again, without accepting a replacement inode.
-    if current.digest != expected.digest || (expected.shared && sha256_file(from)? != sha256_file(to)?) {
+    if current.digest != expected.digest
+        || ((expected.shared || !cfg!(unix)) && sha256_file(from)? != sha256_file(to)?)
+    {
         return Err(MOVE_CHANGED.into());
     }
     Ok(())
@@ -1640,13 +1896,21 @@ fn remove_moved_files(
         let path = resolve_inside_no_symlinks(root, &canonical, rel)?;
         // The source or its verified copy can change while deleting earlier
         // entries. Do not unlink a late replacement or the last readable copy.
-        if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-            // A detached card may still be readable via the pinned fd. Recheck
-            // the live selection between batches as well as the individual files.
-            if i % 512 == 0 { check()?; }
-            check_pair(&path, &destination.join(rel), stamps.get(i).ok_or(MOVE_CHANGED)?)?;
+        // A detached card may still be readable via the pinned fd. Recheck
+        // the live selection between batches as well as the individual files.
+        if i % 512 == 0 { check()?; }
+        check_pair(&path, &destination.join(rel), stamps.get(i).ok_or(MOVE_CHANGED)?)?;
+        if fs::remove_file(&path).is_err() {
+            if let Ok(m) = fs::symlink_metadata(&path)
+                && !crate::is_symlink_or_reparse(&m)
+            {
+                let mut perms = m.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(&path, perms);
+            }
+            fs::remove_file(&path).map_err(|e| format!("{MOVE_CHANGED} {e}"))?;
         }
-        fs::remove_file(path).map_err(|e| format!("{MOVE_CHANGED} {e}"))?;
     }
     for rel in tree.dirs.iter().rev() {
         let path = resolve_inside_no_symlinks(root, &canonical, rel)?;
@@ -1781,7 +2045,13 @@ fn move_between(
     if canon_dst_lib == src.canon_lib {
         return Err("Source and destination library folders are the same.".into());
     }
-    if canon_dst_lib.starts_with(&src.canon_dir) || src.canon_dir.starts_with(&canon_dst_lib) {
+    let src_canon_apps = src.canon_lib.join("steamapps");
+    let dst_canon_apps = canon_dst_lib.join("steamapps");
+    if canon_dst_lib.starts_with(&src.canon_dir)
+        || src.canon_dir.starts_with(&canon_dst_lib)
+        || canon_dst_lib.starts_with(&src_canon_apps)
+        || src.canon_lib.starts_with(&dst_canon_apps)
+    {
         return Err("Destination library overlaps with the game folder.".into());
     }
 
@@ -1820,6 +2090,7 @@ fn move_between(
         Ok(())
     };
     check_source()?;
+    check_other_manifest_claims(&targets.dst_steamapps, game.app_id, &src.folder_name, true)?;
     let has_ws = src.ws_acf.is_some() || src.ws_content.is_some();
 
     let ws_bytes = src.ws_content.as_ref().map_or(0, |(_, t)| t.total_bytes);
@@ -1889,10 +2160,16 @@ fn move_between(
                     }
                     parse_and_validate_acf(&targets.dst_manifest, Some(game.app_id))?;
                     check_move_manifests(&src, &targets)?;
+                    let mut retire = ManifestRollback::default();
                     if let Some((old, _)) = &src.ws_acf {
-                        fs::remove_file(old).map_err(|e| format!("moved game, but could not remove {}: {e}", old.display()))?;
+                        retire
+                            .stage(old, "retire-wsacf", game.app_id)
+                            .map_err(|e| format!("moved game, but could not remove {}: {e}", old.display()))?;
                     }
-                    fs::remove_file(&src.src_manifest).map_err(|e| format!("could not remove old manifest {}: {e}", src.src_manifest.display()))?;
+                    retire
+                        .stage(&src.src_manifest, "retire-acf", game.app_id)
+                        .map_err(|e| format!("could not remove old manifest {}: {e}", src.src_manifest.display()))?;
+                    retire.commit()?;
                     Ok(())
                 })();
                 res?;
@@ -1974,27 +2251,21 @@ fn move_between(
     check_move_manifests(&src, &targets)?;
     if progress.cancel.load(Ordering::Relaxed) { return Err(MOVE_COPY_CANCELLED.into()); }
     let mut stamps = Vec::new();
-    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        sync_move_directories(&src, &targets)?;
-        stamps.try_reserve_exact(files_moved).map_err(|e| format!("{MOVE_CHANGED} {e}"))?;
-        let revision = move_revision(&src, game, &targets, |stamp| stamps.push(stamp))?;
-        check_move_tree(&game.install_dir, &targets.dst_dir, &src.game_tree, progress)?;
-        if let Some((path, tree)) = &src.ws_content {
-            check_move_tree(path, targets.dst_ws_content.as_deref().ok_or(MOVE_CHANGED)?, tree, progress)?;
-        }
-        check(MoveStep::Copied)?;
-        check_source()?;
-        if revision != move_revision(&src, game, &targets, |_| {})? { return Err(MOVE_CHANGED.into()); }
-        check_move_manifests(&src, &targets)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    sync_move_directories(&src, &targets)?;
+    stamps.try_reserve_exact(files_moved).map_err(|e| format!("{MOVE_CHANGED} {e}"))?;
+    let revision = move_revision(&src, game, &targets, |stamp| stamps.push(stamp))?;
+    check_move_tree(&game.install_dir, &targets.dst_dir, &src.game_tree, progress)?;
+    if let Some((path, tree)) = &src.ws_content {
+        check_move_tree(path, targets.dst_ws_content.as_deref().ok_or(MOVE_CHANGED)?, tree, progress)?;
     }
+    check(MoveStep::Copied)?;
+    check_source()?;
+    if revision != move_revision(&src, game, &targets, |_| {})? { return Err(MOVE_CHANGED.into()); }
+    check_move_manifests(&src, &targets)?;
     if progress.cancel.load(Ordering::Relaxed) { return Err(MOVE_COPY_CANCELLED.into()); }
-    let (game_stamps, workshop_stamps) = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        if stamps.len() != files_moved { return Err(MOVE_CHANGED.into()); }
-        stamps.split_at(src.game_tree.files.len())
-    } else {
-        (&[][..], &[][..])
-    };
+    if stamps.len() != files_moved { return Err(MOVE_CHANGED.into()); }
+    let (game_stamps, workshop_stamps) = stamps.split_at(src.game_tree.files.len());
     // After Workshop cleanup its source root should no longer exist.
     // Continue checking the main folder while processing subsequent batches.
     let still_copied = || {
@@ -2016,10 +2287,16 @@ fn move_between(
         check(MoveStep::Renamed)?;
         check_move_manifests(&src, &targets)?;
     }
+    let mut retire = ManifestRollback::default();
     if let Some((path, _)) = &src.ws_acf {
-        fs::remove_file(path).map_err(|e| format!("moved game, but could not remove {}: {e}", path.display()))?;
+        retire
+            .stage(path, "retire-wsacf", game.app_id)
+            .map_err(|e| format!("moved game, but could not remove {}: {e}", path.display()))?;
     }
-    fs::remove_file(&src.src_manifest).map_err(|e| format!("moved game, but could not remove {}: {e}", src.src_manifest.display()))?;
+    retire
+        .stage(&src.src_manifest, "retire-acf", game.app_id)
+        .map_err(|e| format!("moved game, but could not remove {}: {e}", src.src_manifest.display()))?;
+    retire.commit()?;
 
     if total_bytes == 0 {
         progress.done_bytes.store(1, Ordering::Relaxed);
@@ -3784,6 +4061,336 @@ mod tests {
             assert!(restore_game(&bkp_c, &lib_c2, &Progress::default()).is_err());
             assert!(!lib_c2.join("steamapps/common/GameC").exists());
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn build_test_depot_manifest(depot: u32, gid: u64, entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let payload = proto::ContentManifestPayload {
+            mappings: entries
+                .iter()
+                .map(|(name, bytes)| proto::content_manifest_payload::FileMapping {
+                    filename: Some((*name).into()),
+                    size: Some(bytes.len() as u64),
+                    sha_content: Some(Sha1::digest(bytes).to_vec()),
+                    ..Default::default()
+                })
+                .collect(),
+        }
+        .encode_to_vec();
+        let meta = proto::ContentManifestMetadata {
+            depot_id: Some(depot),
+            gid_manifest: Some(gid),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut data = Vec::new();
+        data.extend(PAYLOAD_MAGIC.to_le_bytes());
+        data.extend((payload.len() as u32).to_le_bytes());
+        data.extend(payload);
+        data.extend(METADATA_MAGIC.to_le_bytes());
+        data.extend((meta.len() as u32).to_le_bytes());
+        data.extend(meta);
+        data.extend(END_MAGIC.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn soundtracks_under_music_or_music_manifests_are_refused_and_untouched() {
+        let root = temp_root("soundtrack-guard");
+        let internal = root.join("internal-btrfs");
+        let sd = root.join("sdcard");
+        let bkp = root.join("backup");
+        fs::create_dir_all(internal.join("steamapps/music/Album OST")).unwrap();
+        fs::create_dir_all(&sd).unwrap();
+        fs::create_dir_all(&bkp).unwrap();
+        fs::write(internal.join("steamapps/music/Album OST/01.flac"), b"lossless-audio").unwrap();
+        let ost_acf = concat!(
+            "\"AppState\"\n{\n",
+            "\t\"appid\"\t\t\"8100\"\n",
+            "\t\"name\"\t\t\"Album OST\"\n",
+            "\t\"installdir\"\t\t\"Album OST\"\n",
+            "\t\"StateFlags\"\t\t\"4\"\n",
+            "}\n",
+        );
+        fs::write(internal.join("steamapps/appmanifest_8100.acf"), ost_acf).unwrap();
+
+        let ost = InstalledGame {
+            app_id: 8100,
+            name: "Album OST".into(),
+            install_dir: internal.join("steamapps/music/Album OST"),
+            library: internal.clone(),
+            size_on_disk: 14,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: InstallState::Installed,
+        };
+
+        assert!(move_game(&ost, &sd, &Progress::default()).is_err());
+        assert!(move_game_impl(&ost, &sd, &Progress::default(), false).is_err());
+        assert!(backup_game(&ost, &bkp, &Progress::default()).is_err());
+        assert!(uninstall(&ost).is_err());
+        assert_eq!(fs::read(internal.join("steamapps/music/Album OST/01.flac")).unwrap(), b"lossless-audio");
+        assert!(internal.join("steamapps/appmanifest_8100.acf").is_file());
+        assert!(!sd.join("steamapps/common/Album OST").exists());
+        assert!(!sd.join("steamapps/music/Album OST").exists());
+
+        // Even if a soundtrack row fell back to steamapps/common, a manifest carrying
+        // Steam's soundtrack audio-format config is refused by move, backup, and uninstall.
+        fs::create_dir_all(internal.join("steamapps/common/Shared Title")).unwrap();
+        fs::create_dir_all(internal.join("steamapps/music/Shared Title")).unwrap();
+        fs::write(internal.join("steamapps/common/Shared Title/file.dat"), b"common-data").unwrap();
+        fs::write(internal.join("steamapps/music/Shared Title/track.mp3"), b"music-data").unwrap();
+        let cfg_ost_acf = concat!(
+            "\"AppState\"\n{\n",
+            "\t\"appid\"\t\t\"8101\"\n",
+            "\t\"name\"\t\t\"Shared Title Soundtrack\"\n",
+            "\t\"installdir\"\t\t\"Shared Title\"\n",
+            "\t\"StateFlags\"\t\t\"4\"\n",
+            "\t\"UserConfig\"\n\t{\n\t\t\"additional_audio_formats\"\t\t\"flac\"\n\t}\n",
+            "}\n",
+        );
+        fs::write(internal.join("steamapps/appmanifest_8101.acf"), cfg_ost_acf).unwrap();
+        let fallback_ost = InstalledGame {
+            app_id: 8101,
+            name: "Shared Title Soundtrack".into(),
+            install_dir: internal.join("steamapps/common/Shared Title"),
+            library: internal.clone(),
+            size_on_disk: 11,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: InstallState::Installed,
+        };
+        assert!(move_game(&fallback_ost, &sd, &Progress::default()).is_err());
+        assert!(backup_game(&fallback_ost, &bkp, &Progress::default()).is_err());
+        assert!(uninstall(&fallback_ost).is_err());
+        assert_eq!(fs::read(internal.join("steamapps/music/Shared Title/track.mp3")).unwrap(), b"music-data");
+        assert!(internal.join("steamapps/appmanifest_8101.acf").is_file());
+
+        // Moving a real game in common leaves a sibling soundtrack under steamapps/music untouched.
+        let real_game = make_test_game(&internal, 8102, "RealGame", "RealGame", false);
+        fs::create_dir_all(internal.join("steamapps/music/RealGame")).unwrap();
+        fs::write(internal.join("steamapps/music/RealGame/ost.flac"), b"keep-ost").unwrap();
+        move_game_impl(&real_game, &sd, &Progress::default(), false).unwrap();
+        assert_eq!(fs::read(sd.join("steamapps/common/RealGame/readme.txt")).unwrap(), b"hello aurora");
+        assert_eq!(fs::read(internal.join("steamapps/music/RealGame/ost.flac")).unwrap(), b"keep-ost");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dual_drive_move_verifies_content_rejects_claims_overlaps_and_preserves_late_manifests() {
+        let root = temp_root("dual-drive-hardening");
+        let internal = root.join("internal-btrfs");
+        let sd = root.join("sdcard");
+        fs::create_dir_all(&internal).unwrap();
+        fs::create_dir_all(&sd).unwrap();
+
+        let game = make_test_game(&internal, 620, "Portal2", "Portal 2", true);
+        let compat_save = internal.join("steamapps/compatdata/620/pfx/save.sav");
+        fs::create_dir_all(compat_save.parent().unwrap()).unwrap();
+        fs::write(&compat_save, b"user-save-v1").unwrap();
+
+        // 1) Overlapping destination inside steamapps/compatdata is refused.
+        assert!(move_game(&game, &internal.join("steamapps/compatdata"), &Progress::default()).is_err());
+        assert_eq!(fs::read(&compat_save).unwrap(), b"user-save-v1");
+
+        // 2) Destination manifest claiming the same installdir (even if common/Portal2 is missing) is refused.
+        fs::create_dir_all(sd.join("steamapps/common")).unwrap();
+        let other_claim = sd.join("steamapps/appmanifest_999.acf");
+        fs::write(
+            &other_claim,
+            "\"AppState\" { \"appid\" \"999\" \"name\" \"Other\" \"installdir\" \"Portal2\" \"StateFlags\" \"4\" }",
+        )
+        .unwrap();
+        assert!(move_game_impl(&game, &sd, &Progress::default(), false).is_err());
+        assert!(other_claim.is_file());
+        assert!(game.install_dir.join("readme.txt").is_file());
+        fs::remove_file(&other_claim).unwrap();
+
+        // 3) Same-size edit on source during cross-drive copy fails verification and keeps source & saves intact.
+        let edited = std::cell::Cell::new(false);
+        let res = move_game_checked(&game, &sd, &Progress::default(), false, |step| {
+            if matches!(step, MoveStep::Copied) && !edited.replace(true) {
+                // Same 12-byte length as "hello aurora" to verify byte-for-byte check_move_tree.
+                fs::write(game.install_dir.join("readme.txt"), b"UPDATED SAVE").unwrap();
+            }
+            Ok(())
+        });
+        assert_eq!(res.unwrap_err(), MOVE_CHANGED);
+        assert_eq!(fs::read(game.install_dir.join("readme.txt")).unwrap(), b"UPDATED SAVE");
+        assert!(internal.join("steamapps/appmanifest_620.acf").is_file());
+        assert_eq!(fs::read(&compat_save).unwrap(), b"user-save-v1");
+
+        // 4) Late manifest collision on destination never clobbers the colliding manifest and rolls back cleanly.
+        let sd2 = root.join("sdcard2");
+        fs::create_dir_all(&sd2).unwrap();
+        let prepared = std::cell::Cell::new(false);
+        let res2 = move_game_checked(&game, &sd2, &Progress::default(), false, |step| {
+            if matches!(step, MoveStep::Prepare) && prepared.replace(true) {
+                fs::write(sd2.join("steamapps/appmanifest_620.acf"), b"foreign-manifest").unwrap();
+            }
+            Ok(())
+        });
+        assert!(res2.is_err());
+        assert_eq!(fs::read(sd2.join("steamapps/appmanifest_620.acf")).unwrap(), b"foreign-manifest");
+        assert!(!sd2.join("steamapps/common/Portal2").exists());
+        assert!(!sd2.join("steamapps/workshop/appworkshop_620.acf").exists());
+        assert!(internal.join("steamapps/appmanifest_620.acf").is_file());
+        assert_eq!(fs::read(&compat_save).unwrap(), b"user-save-v1");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uninstall_protects_compatdata_other_games_and_rolls_back_manifest_on_cancel_or_error() {
+        let root = temp_root("uninstall-hardening");
+        let lib = root.join("lib");
+        let target = make_test_game(&lib, 500, "TargetGame", "Target Game", false);
+        let other = make_test_game(&lib, 501, "OtherGame", "Other Game", false);
+        let compat_save = lib.join("steamapps/compatdata/500/pfx/user.sav");
+        fs::create_dir_all(compat_save.parent().unwrap()).unwrap();
+        fs::write(&compat_save, b"precious-save").unwrap();
+
+        // 1) Refuses while downloading.
+        let mut downloading = target.clone();
+        downloading.state = InstallState::Downloading;
+        assert!(uninstall(&downloading).is_err());
+        assert!(target.install_dir.join("readme.txt").is_file());
+
+        // 2) Refuses when manifest installdir does not match game.install_dir.
+        let mut wrong_dir = target.clone();
+        wrong_dir.install_dir = other.install_dir.clone();
+        assert!(uninstall(&wrong_dir).is_err());
+        assert!(other.install_dir.join("readme.txt").is_file());
+        assert!(lib.join("steamapps/appmanifest_500.acf").is_file());
+
+        // 3) Refuses when another manifest also claims the same installdir.
+        let shared_claim = lib.join("steamapps/appmanifest_502.acf");
+        fs::write(
+            &shared_claim,
+            "\"AppState\" { \"appid\" \"502\" \"name\" \"CoOwner\" \"installdir\" \"TargetGame\" \"StateFlags\" \"4\" }",
+        )
+        .unwrap();
+        assert!(uninstall(&target).is_err());
+        assert!(target.install_dir.join("readme.txt").is_file());
+        assert!(lib.join("steamapps/appmanifest_500.acf").is_file());
+        fs::remove_file(&shared_claim).unwrap();
+
+        // 4) Cancelled uninstall preserves all files and manifest with no leftover .bak.
+        let p = Progress::default();
+        p.cancel.store(true, Ordering::Relaxed);
+        assert!(uninstall_with(&target, &p).is_err());
+        assert!(target.install_dir.join("readme.txt").is_file());
+        assert!(lib.join("steamapps/appmanifest_500.acf").is_file());
+
+        // 5) ManifestRollback restores both manifests atomically if dropped without commit.
+        let acf_path = lib.join("steamapps/appmanifest_500.acf");
+        let original_acf = fs::read(&acf_path).unwrap();
+        {
+            let mut guard = ManifestRollback::default();
+            guard.stage(&acf_path, "test-rollback", 500).unwrap();
+            assert!(!acf_path.exists());
+            // Drop without commit -> rolls back atomically.
+        }
+        assert_eq!(fs::read(&acf_path).unwrap(), original_acf);
+
+        // 6) Successful uninstall removes target game + manifest while preserving compatdata and other games.
+        uninstall(&target).unwrap();
+        assert!(!target.install_dir.exists());
+        assert!(!acf_path.exists());
+        assert_eq!(fs::read(&compat_save).unwrap(), b"precious-save");
+        assert_eq!(fs::read(other.install_dir.join("readme.txt")).unwrap(), b"hello aurora");
+        assert!(lib.join("steamapps/appmanifest_501.acf").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_checks_manifest_identity_detects_missing_corrupt_and_honors_cancel() {
+        assert!(!VerifyReport::default().healthy());
+
+        let root = temp_root("verify-hardening");
+        let steam = root.join("steam");
+        let lib = root.join("sdcard");
+        let game_dir = lib.join("steamapps/common/VerifyGame");
+        fs::create_dir_all(steam.join("depotcache")).unwrap();
+        fs::create_dir_all(game_dir.join("bin")).unwrap();
+
+        let payload_a = b"alpha-content";
+        let payload_b = b"bravo-binary-data";
+        fs::write(game_dir.join("readme.txt"), payload_a).unwrap();
+        fs::write(game_dir.join("bin/game.bin"), payload_b).unwrap();
+
+        let depot_bytes = build_test_depot_manifest(701, 9999, &[
+            ("readme.txt", payload_a),
+            ("bin/game.bin", payload_b),
+        ]);
+        fs::write(steam.join("depotcache/701_9999.manifest"), depot_bytes).unwrap();
+        let acf = concat!(
+            "\"AppState\"\n{\n",
+            "\t\"appid\"\t\t\"700\"\n",
+            "\t\"name\"\t\t\"VerifyGame\"\n",
+            "\t\"installdir\"\t\t\"VerifyGame\"\n",
+            "\t\"StateFlags\"\t\t\"4\"\n",
+            "\t\"InstalledDepots\"\n\t{\n\t\t\"701\"\n\t\t{\n\t\t\t\"manifest\"\t\t\"9999\"\n\t\t\t\"size\"\t\t\"30\"\n\t\t}\n\t}\n",
+            "}\n",
+        );
+        fs::write(lib.join("steamapps/appmanifest_700.acf"), acf).unwrap();
+
+        let game = InstalledGame {
+            app_id: 700,
+            name: "VerifyGame".into(),
+            install_dir: game_dir.clone(),
+            library: lib.clone(),
+            size_on_disk: 30,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: InstallState::Installed,
+        };
+
+        // 1) Clean installation passes verification.
+        let ok_rep = verify(&steam, &game, &Progress::default());
+        assert!(ok_rep.healthy());
+        assert_eq!(ok_rep.files, 2);
+        assert_eq!(ok_rep.ok, 2);
+        assert_eq!(crate::odin_verify::classify(&ok_rep), crate::odin_verify::Outcome::Passed);
+
+        // 2) Same-length corruption is caught.
+        fs::write(game_dir.join("bin/game.bin"), b"BRAVO-binary-data").unwrap();
+        let bad_rep = verify(&steam, &game, &Progress::default());
+        assert!(!bad_rep.healthy());
+        assert_eq!(bad_rep.ok, 1);
+        assert_eq!(bad_rep.corrupt, vec!["bin/game.bin"]);
+        assert_eq!(crate::odin_verify::classify(&bad_rep), crate::odin_verify::Outcome::NeedsReview(1));
+
+        // 3) Missing file is reported in missing.
+        fs::write(game_dir.join("bin/game.bin"), payload_b).unwrap();
+        fs::remove_file(game_dir.join("readme.txt")).unwrap();
+        let miss_rep = verify(&steam, &game, &Progress::default());
+        assert!(!miss_rep.healthy());
+        assert_eq!(miss_rep.missing, vec!["readme.txt"]);
+
+        // 4) Cancelled verification is never healthy.
+        let p = Progress::default();
+        p.cancel.store(true, Ordering::Relaxed);
+        let cancel_rep = verify(&steam, &game, &p);
+        assert!(cancel_rep.cancelled);
+        assert!(!cancel_rep.healthy());
+        assert_eq!(crate::odin_verify::classify(&cancel_rep), crate::odin_verify::Outcome::Cancelled);
+
+        // 5) Mismatched installdir or soundtrack path is refused (never healthy).
+        let mut wrong = game.clone();
+        wrong.install_dir = lib.join("steamapps/music/VerifyGame");
+        let ost_rep = verify(&steam, &wrong, &Progress::default());
+        assert!(!ost_rep.healthy());
+        assert_eq!(ost_rep.files, 0);
 
         let _ = fs::remove_dir_all(&root);
     }
