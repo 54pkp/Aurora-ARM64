@@ -747,14 +747,28 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
 }
 
 /// Bounded retry budget for initial saved-account auto-connect when Wi-Fi/DNS
+/// or NTP clock sync (`chronyd` on ARM64 handhelds without persisted RTC)
 /// finishes coming up a few seconds after Aurora starts on a cold boot.
-const INITIAL_CONNECT_BUDGET: Duration = Duration::from_secs(15);
+const INITIAL_CONNECT_BUDGET: Duration = Duration::from_secs(25);
 const INITIAL_CONNECT_BACKOFFS: &[Duration] = &[
     Duration::from_millis(1500),
     Duration::from_millis(2000),
     Duration::from_millis(3000),
 ];
-const MAX_INITIAL_CONNECT_RETRIES: usize = 5;
+const MAX_INITIAL_CONNECT_RETRIES: usize = 8;
+
+fn is_transient_boot_tls_clock_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "certificate verify failed",
+        "tls_post_process_server_certificate",
+        "certificate is not yet valid",
+        "certificate has expired",
+        "notyetvalid",
+    ]
+    .into_iter()
+    .any(|needle| lower.contains(needle))
+}
 
 fn is_transient_dns_or_network_message(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
@@ -792,6 +806,7 @@ fn is_transient_boot_io_error(e: &std::io::Error) -> bool {
             | ErrorKind::HostUnreachable
             | ErrorKind::NetworkDown
     ) || is_transient_dns_or_network_message(&e.to_string())
+        || is_transient_boot_tls_clock_message(&e.to_string())
 }
 
 fn error_chain_has_transient_io(err: &(dyn std::error::Error + 'static)) -> bool {
@@ -799,6 +814,9 @@ fn error_chain_has_transient_io(err: &(dyn std::error::Error + 'static)) -> bool
     while let Some(source) = cur {
         if let Some(io_err) = source.downcast_ref::<std::io::Error>() {
             return is_transient_boot_io_error(io_err);
+        }
+        if is_transient_boot_tls_clock_message(&source.to_string()) {
+            return true;
         }
         cur = source.source();
     }
@@ -810,10 +828,15 @@ fn is_transient_boot_net_error(e: &net::Error) -> bool {
         net::Error::NoServers | net::Error::Timeout | net::Error::Disconnected => true,
         net::Error::Io(io_err) => is_transient_boot_io_error(io_err),
         net::Error::Http(http_err) => {
-            http_err.is_connect() || http_err.is_timeout() || error_chain_has_transient_io(http_err)
+            http_err.is_connect()
+                || http_err.is_timeout()
+                || error_chain_has_transient_io(http_err)
+                || is_transient_boot_tls_clock_message(&http_err.to_string())
         }
         net::Error::WebSocket(ws_err) => {
-            error_chain_has_transient_io(ws_err) || is_transient_dns_or_network_message(&ws_err.to_string())
+            error_chain_has_transient_io(ws_err)
+                || is_transient_dns_or_network_message(&ws_err.to_string())
+                || is_transient_boot_tls_clock_message(&ws_err.to_string())
         }
         net::Error::Decode(_) | net::Error::Truncated | net::Error::EResult(_, _) => false,
     }
@@ -978,20 +1001,31 @@ mod initial_connect_retry_tests {
             Duration::from_millis(3000),
             Duration::from_millis(3000),
             Duration::from_millis(3000),
+            Duration::from_millis(3000),
+            Duration::from_millis(3000),
+            Duration::from_millis(3000),
         ];
         let mut elapsed = Duration::ZERO;
         for step in expected {
             assert_eq!(retry.next_delay(&dns, start + elapsed), Some(step));
             elapsed += step;
         }
-        assert_eq!(elapsed, Duration::from_millis(12_500));
+        assert_eq!(elapsed, Duration::from_millis(21_500));
         // Retry count cap reached -> exhausted.
         assert_eq!(retry.next_delay(&dns, start + elapsed), None);
 
         // Time budget also bounds retries when an attempt itself was slow.
         let mut slow = InitialConnectRetry::new(start);
-        assert_eq!(slow.next_delay(&dns, start + Duration::from_secs(13)), Some(Duration::from_millis(1500)));
-        assert_eq!(slow.next_delay(&dns, start + Duration::from_millis(14_500)), None);
+        assert_eq!(slow.next_delay(&dns, start + Duration::from_secs(23)), Some(Duration::from_millis(1500)));
+        assert_eq!(slow.next_delay(&dns, start + Duration::from_millis(24_500)), None);
+
+        // Cold-boot unsynced clock TLS certificate verify error is retried within budget.
+        let tls_clock_err = Error::Net(net::Error::Io(std::io::Error::other(
+            "TLS error: native-tls error: error:0A000086:SSL routines:tls_post_process_server_certificate:certificate verify failed",
+        )));
+        assert!(is_transient_boot_connect_error(&tls_clock_err));
+        let mut tls_retry = InitialConnectRetry::new(start);
+        assert_eq!(tls_retry.next_delay(&tls_clock_err, start), Some(Duration::from_millis(1500)));
 
         // Non-transient error does not retry or consume attempts.
         let mut auth_check = InitialConnectRetry::new(start);
