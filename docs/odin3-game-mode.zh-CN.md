@@ -236,7 +236,7 @@
 | 编号 | 状态 | 测试动作 | 通过标准 |
 | --- | --- | --- | --- |
 | D01 | 实机已验证 | 在独立会话快捷菜单核对 Decky Loader v3.3.1 与本机 9 个已安装插件（`116-d01-decky-list.png` 与 `K01`：列表显示「可见 8 个 · 已加载 8 个」，管理页显示已启用并隐藏的 `Tech Collections`），叠加模拟清单覆盖未知/缺失/重复/损坏项单测。 | 独立会话按实际安装内容显示，未知项不冒充已适配，读取失败与未安装区分清楚 |
-| D02 | 开发中 | 分别模拟 Loader 未启动、被占用、认证失败、超时、连接中断、官方 Steam 已运行 | 正确区分安装、加载、禁用与不可达，不抢占官方前端，不反复重连，不调用有副作用的方法探测 |
+| D02 | 实机已验证 | 分别模拟 Loader 未启动、被占用、认证失败、超时、连接中断、官方 Steam 已运行。12 月 16 日在 Odin 3 健康亮屏（`ZERO_PANEL_DPU_ERRORS`）实屏核验 QAM → Decky 正常呈现 `Decky Loader v3.3.1` / `可见 8 个 · 已加载 8 个`（`d02_decky_open.png`，区分已安装/已加载/隐藏项），且 `ss -tn \| grep 1337` 在打开前、清单拉取完成后与关闭后均为零常驻套接字（短连接即用即释、不抢占官方前端槽、无后台重连风暴）；叠加 ARM64 CI `49795854604` 全部 6 类故障边界单测通过（`never_use_steam_frontend_slot` 覆盖 Loader 未启动 `NoLoader` 与官方 Steam 已运行 `Steam`、`frontend_slot_guard_blocks_foreign_and_syn_recv_connections` 与 `reject_other_frontends_before_websocket_upgrade` 覆盖被占用 `Busy`、`auth_and_handshake_errors_classify_timeout_unreachable_drop_and_auth` 覆盖认证失败/超时/断连/不可达、`probe_routes_are_strictly_read_only` 锁定仅只读探测路由零副作用、`ReconnectBackoff` 500ms–30s 指数退避防反复重连）。 | 正确区分安装、加载、禁用与不可达，不抢占官方前端，不反复重连，不调用有副作用的方法探测 |
 | D03 | 开发中 | 切换详情页游戏和运行中游戏，打开、关闭、重进多个插件。实机多款轮询插件出现反复确认，持久授权与撤销待实现。 | 每个页面都拿到正确游戏、快捷方式和可见状态。退出停止订阅，待处理结果不会写到另一个游戏 |
 | D04 | 开发中 | 检查插件目录、启停、顺序、设置、版本、升级、回滚和加载失败。[管理页](odin3-decky-host.zh-CN.md#通用管理页)已接入版本、排序、隐藏、启停、重载，以及分阶段安装/升级/原子回退（`wave3-agy3`/`wave24-dsh5`）。12 月 16 日实体屏已复核 QAM `Decky → 管理插件` 焦点准确落于子页 `< 返回插件列表`、`DOWN` 正常遍历 `刷新 / 已保存的权限 / 插件顺序`、单按 `ESC` 精确退回一层并恢复焦点至 `管理插件`（`d04_manage1`–`d04_back1.png`）。待实体屏验证完整升级与回滚流程。 | 敏感操作独立确认，失败不破坏其他插件 |
 | D05 | 实机已验证 | 隔离载入九个已安装插件的原装前端，限制为合成请求和虚拟输入，确认有内容、可响应并正常卸载 | [九份原装入口](odin3-decky-host.zh-CN.md)均绘出内容和按键后帧，退出码均为零。仅覆盖界面层，真实功能逐项见 P01–P10 |
