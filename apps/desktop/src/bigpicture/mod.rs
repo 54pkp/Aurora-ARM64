@@ -60,6 +60,7 @@ pub(crate) mod steam_skin_detail;
 pub(crate) mod steam_skin_osk;
 pub(crate) mod steam_sp_tokens;
 pub(crate) mod steam_skin_controller;
+pub(crate) mod steam_skin_store_extra;
 pub(crate) mod system;
 pub(crate) mod theme_tokens;
 pub(crate) mod ui_feedback;

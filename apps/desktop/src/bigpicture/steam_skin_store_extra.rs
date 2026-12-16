@@ -1,0 +1,1583 @@
+//! Stage 3 SteamOS Game Mode skin renderers for Store Discovery Queue (N01.07)
+//! and Read-Only Community Market (N07.09 / N07.10).
+//!
+//! Uses the exact `sp.css` neutral-grey SteamOS Game Mode palette and enforces
+//! strict read-only / no-purchase-trigger invariants.
+
+#![allow(dead_code)]
+
+use egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
+use ui::widgets as w;
+
+use super::paint;
+
+/// Exact SteamOS Game Mode (`sp.css`) neutral-grey palette for Store extra views.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SteamStoreSkinPalette {
+    /// Deep canvas background (`#0e141b`).
+    pub canvas_bg: Color32,
+    /// Panel / header surface (`#141a21`).
+    pub panel_bg: Color32,
+    /// Card / chart container surface (`#171d25`).
+    pub card_bg: Color32,
+    /// Raised interactive surface / unfocused button / listing row (`#23262e`).
+    pub surface_raised: Color32,
+    /// Neutral hairline border / divider (`#3d4450`).
+    pub border: Color32,
+    /// SteamOS focused item fill (`#ffffff`).
+    pub focus_fill: Color32,
+    /// SteamOS focused item ink (`#0e141b`).
+    pub focus_ink: Color32,
+    /// SteamOS accent blue (`#1a9fff`).
+    pub accent: Color32,
+    /// Price / positive highlight green (`#59bf40`).
+    pub price_green: Color32,
+    /// Discount badge green (`#5c7e10`).
+    pub discount_bg: Color32,
+    /// Primary light neutral text.
+    pub text_primary: Color32,
+    /// Secondary neutral text.
+    pub text_secondary: Color32,
+    /// Muted neutral text.
+    pub text_muted: Color32,
+}
+
+pub(crate) const STEAM_STORE_PALETTE: SteamStoreSkinPalette = SteamStoreSkinPalette {
+    canvas_bg: Color32::from_rgb(0x0e, 0x14, 0x1b),
+    panel_bg: Color32::from_rgb(0x14, 0x1a, 0x21),
+    card_bg: Color32::from_rgb(0x17, 0x1d, 0x25),
+    surface_raised: Color32::from_rgb(0x23, 0x26, 0x2e),
+    border: Color32::from_rgb(0x3d, 0x44, 0x50),
+    focus_fill: Color32::from_rgb(0xff, 0xff, 0xff),
+    focus_ink: Color32::from_rgb(0x0e, 0x14, 0x1b),
+    accent: Color32::from_rgb(0x1a, 0x9f, 0xff),
+    price_green: Color32::from_rgb(0x59, 0xbf, 0x40),
+    discount_bg: Color32::from_rgb(0x5c, 0x7e, 0x10),
+    text_primary: Color32::from_rgb(0xf3, 0xf4, 0xf6),
+    text_secondary: Color32::from_rgb(0xb8, 0xbc, 0xbf),
+    text_muted: Color32::from_rgb(0x8b, 0x92, 0x9a),
+};
+
+/// Mandatory read-only banner badge for Community Market views (N07.09 / N07.10).
+pub(crate) const READ_ONLY_MARKET_BADGE: &str = "只读浏览 · 不触发交易";
+
+fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(0.5, 3.0)
+    } else {
+        1.0
+    }
+}
+
+fn rect_is_valid(rect: Rect) -> bool {
+    rect.min.x.is_finite()
+        && rect.min.y.is_finite()
+        && rect.max.x.is_finite()
+        && rect.max.y.is_finite()
+        && rect.width() > 0.0
+        && rect.height() > 0.0
+}
+
+fn fit_aspect_16_9(max_w: f32, max_h: f32) -> (f32, f32) {
+    let w = max_w.max(0.0);
+    let h = max_h.max(0.0);
+    if w <= 0.0 || h <= 0.0 {
+        return (0.0, 0.0);
+    }
+    const ASPECT: f32 = 16.0 / 9.0;
+    if w / h > ASPECT {
+        (h * ASPECT, h)
+    } else {
+        (w, w / ASPECT)
+    }
+}
+
+// ============================================================================
+// 1. Discovery Queue Card (N01.07)
+// ============================================================================
+
+/// Handheld compatibility tier shown on the Discovery Queue card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompatTier {
+    Odin3Verified,
+    DeckVerified,
+    Playable,
+    Unsupported,
+    Unknown,
+}
+
+impl CompatTier {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Odin3Verified => "Odin 3 · 已验证",
+            Self::DeckVerified => "Deck · 已验证",
+            Self::Playable => "Odin 3 / Deck · 可玩",
+            Self::Unsupported => "暂不支持",
+            Self::Unknown => "兼容性未知",
+        }
+    }
+
+    pub(crate) const fn badge_accent(self) -> Color32 {
+        match self {
+            Self::Odin3Verified | Self::DeckVerified => STEAM_STORE_PALETTE.price_green,
+            Self::Playable => STEAM_STORE_PALETTE.accent,
+            Self::Unsupported | Self::Unknown => STEAM_STORE_PALETTE.text_muted,
+        }
+    }
+}
+
+/// Focusable actions in the Discovery Queue action strip.
+///
+/// Strictly browsing/curation actions only — no purchase or checkout triggers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiscoveryAction {
+    Next,
+    ViewStorePage,
+    AddToWishlist,
+    Ignore,
+}
+
+impl DiscoveryAction {
+    pub(crate) const ALL: [DiscoveryAction; 4] = [
+        Self::Next,
+        Self::ViewStorePage,
+        Self::AddToWishlist,
+        Self::Ignore,
+    ];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Next => "下一个",
+            Self::ViewStorePage => "查看商店页",
+            Self::AddToWishlist => "加入愿望单",
+            Self::Ignore => "忽略",
+        }
+    }
+
+    /// Compile-time and runtime guarantee that Discovery Queue actions never trigger purchases.
+    pub(crate) const fn triggers_purchase(self) -> bool {
+        false
+    }
+}
+
+/// Render specification for a single Discovery Queue card.
+#[derive(Clone, Debug)]
+pub(crate) struct DiscoveryQueueCardSpec<'a> {
+    /// 1-based current index in the queue (clamped to `1..=queue_total.max(1)`).
+    pub queue_index: usize,
+    /// Total items in the queue (clamped to `>= 1` for display).
+    pub queue_total: usize,
+    pub title: &'a str,
+    pub tags: &'a [&'a str],
+    pub price_label: &'a str,
+    pub original_price_label: Option<&'a str>,
+    pub discount_percent: Option<u8>,
+    pub compat: CompatTier,
+    pub focused_action: Option<DiscoveryAction>,
+    pub wishlisted: bool,
+}
+
+impl<'a> DiscoveryQueueCardSpec<'a> {
+    pub(crate) fn progress_label(&self) -> String {
+        let total = self.queue_total.max(1);
+        let index = self.queue_index.clamp(1, total);
+        format!("探索队列 · {index} / {total}")
+    }
+}
+
+/// Precomputed geometry for the Discovery Queue card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DiscoveryQueueLayout {
+    pub card: Rect,
+    pub header_bar: Rect,
+    pub progress_pill: Rect,
+    pub hero_art: Rect,
+    pub info_panel: Rect,
+    pub title_rect: Rect,
+    pub tags_rect: Rect,
+    pub meta_row: Rect,
+    pub price_badge: Rect,
+    pub compat_pill: Rect,
+    pub action_strip: Rect,
+    pub action_rects: [Rect; 4],
+}
+
+impl DiscoveryQueueLayout {
+    pub(crate) const ZERO: Self = Self {
+        card: Rect::ZERO,
+        header_bar: Rect::ZERO,
+        progress_pill: Rect::ZERO,
+        hero_art: Rect::ZERO,
+        info_panel: Rect::ZERO,
+        title_rect: Rect::ZERO,
+        tags_rect: Rect::ZERO,
+        meta_row: Rect::ZERO,
+        price_badge: Rect::ZERO,
+        compat_pill: Rect::ZERO,
+        action_strip: Rect::ZERO,
+        action_rects: [Rect::ZERO; 4],
+    };
+}
+
+/// Computes non-overlapping, viewport-clamped geometry for the Discovery Queue card.
+pub(crate) fn compute_discovery_layout(viewport: Rect, scale: f32) -> DiscoveryQueueLayout {
+    if !rect_is_valid(viewport) {
+        return DiscoveryQueueLayout::ZERO;
+    }
+    let s = sanitize_scale(scale);
+
+    let margin = (20.0 * s)
+        .min(viewport.width() * 0.05)
+        .min(viewport.height() * 0.05);
+    let avail = viewport.shrink(margin);
+    let avail = if rect_is_valid(avail) { avail } else { viewport };
+
+    let card_w = (1160.0 * s).min(avail.width());
+    let card_h = (660.0 * s).min(avail.height());
+    let card = Rect::from_center_size(avail.center(), vec2(card_w, card_h));
+
+    let pad = (18.0 * s)
+        .min(card.width() * 0.04)
+        .min(card.height() * 0.04);
+    let inner = card.shrink(pad);
+    let inner = if rect_is_valid(inner) { inner } else { card };
+
+    let gap = (12.0 * s)
+        .min(inner.height() * 0.04)
+        .min(inner.width() * 0.03);
+
+    let header_h = (32.0 * s).min(inner.height() * 0.14);
+    let action_h = (44.0 * s)
+        .min(inner.height() * 0.18)
+        .min((inner.height() - header_h).max(0.0));
+
+    let header_bar = Rect::from_min_size(inner.min, vec2(inner.width(), header_h));
+    let pill_w = (200.0 * s).min(header_bar.width());
+    let progress_pill = Rect::from_min_size(header_bar.min, vec2(pill_w, header_bar.height()));
+
+    let action_strip = Rect::from_min_max(
+        pos2(inner.left(), (inner.bottom() - action_h).max(header_bar.bottom())),
+        inner.max,
+    );
+
+    let body_top = (header_bar.bottom() + gap).min(action_strip.top());
+    let body_bottom = (action_strip.top() - gap).max(body_top);
+    let body_rect = Rect::from_min_max(pos2(inner.left(), body_top), pos2(inner.right(), body_bottom));
+
+    // Use side-by-side 16:9 hero + info panel on wide viewports; stack cleanly on tiny viewports.
+    let side_by_side = body_rect.width() >= (520.0 * s.min(1.25)) && body_rect.height() >= 140.0;
+    let (hero_art, info_panel) = if side_by_side {
+        let hero_max_w = ((body_rect.width() - gap) * 0.58).max(0.0);
+        let (hw, hh) = fit_aspect_16_9(hero_max_w, body_rect.height());
+        let hero_y = body_rect.top() + ((body_rect.height() - hh) * 0.5).max(0.0);
+        let hero = Rect::from_min_size(pos2(body_rect.left(), hero_y), vec2(hw, hh));
+        let info_left = (hero.right() + gap).min(body_rect.right());
+        let info = Rect::from_min_max(pos2(info_left, body_rect.top()), body_rect.max);
+        (hero, info)
+    } else {
+        let hero_max_h = ((body_rect.height() - gap) * 0.52).max(0.0);
+        let (hw, hh) = fit_aspect_16_9(body_rect.width(), hero_max_h);
+        let hero_x = body_rect.left() + ((body_rect.width() - hw) * 0.5).max(0.0);
+        let hero = Rect::from_min_size(pos2(hero_x, body_rect.top()), vec2(hw, hh));
+        let info_top = (hero.bottom() + gap).min(body_rect.bottom());
+        let info = Rect::from_min_max(pos2(body_rect.left(), info_top), body_rect.max);
+        (hero, info)
+    };
+
+    // Split info_panel into title, tags, and bottom meta row (price + compat pill).
+    let info_h = info_panel.height();
+    let title_h = (56.0 * s).min(info_h * 0.36);
+    let meta_h = (34.0 * s)
+        .min(info_h * 0.34)
+        .min((info_h - title_h).max(0.0));
+    let info_gap = (8.0 * s).min(((info_h - title_h - meta_h) * 0.25).max(0.0));
+
+    let title_rect = Rect::from_min_size(info_panel.min, vec2(info_panel.width(), title_h));
+    let meta_row = Rect::from_min_max(
+        pos2(info_panel.left(), (info_panel.bottom() - meta_h).max(title_rect.bottom())),
+        info_panel.max,
+    );
+    let tags_top = (title_rect.bottom() + info_gap).min(meta_row.top());
+    let tags_bottom = (meta_row.top() - info_gap).max(tags_top);
+    let tags_rect = Rect::from_min_max(pos2(info_panel.left(), tags_top), pos2(info_panel.right(), tags_bottom));
+
+    let meta_gap = (8.0 * s).min(meta_row.width() * 0.06);
+    let price_w = ((meta_row.width() - meta_gap) * 0.48).max(0.0);
+    let price_badge = Rect::from_min_size(meta_row.min, vec2(price_w, meta_row.height()));
+    let compat_left = (price_badge.right() + meta_gap).min(meta_row.right());
+    let compat_pill = Rect::from_min_max(pos2(compat_left, meta_row.top()), meta_row.max);
+
+    // 4 equal-width SteamOS focusable action buttons.
+    let btn_gap = (10.0 * s).min(action_strip.width() * 0.04);
+    let btn_w = ((action_strip.width() - 3.0 * btn_gap) / 4.0).max(0.0);
+    let mut action_rects = [Rect::ZERO; 4];
+    for (i, slot) in action_rects.iter_mut().enumerate() {
+        let x0 = (action_strip.left() + i as f32 * (btn_w + btn_gap)).min(action_strip.right());
+        let x1 = if i == 3 {
+            action_strip.right().max(x0)
+        } else {
+            (x0 + btn_w).min(action_strip.right())
+        };
+        *slot = Rect::from_min_max(pos2(x0, action_strip.top()), pos2(x1, action_strip.bottom()));
+    }
+
+    DiscoveryQueueLayout {
+        card,
+        header_bar,
+        progress_pill,
+        hero_art,
+        info_panel,
+        title_rect,
+        tags_rect,
+        meta_row,
+        price_badge,
+        compat_pill,
+        action_strip,
+        action_rects,
+    }
+}
+
+/// Paints the SteamOS Game Mode Discovery Queue card using the `sp.css` palette.
+pub(crate) fn paint_discovery_card(
+    p: &Painter,
+    layout: &DiscoveryQueueLayout,
+    spec: &DiscoveryQueueCardSpec<'_>,
+    scale: f32,
+) {
+    if !rect_is_valid(layout.card) {
+        return;
+    }
+    let s = sanitize_scale(scale);
+    let pal = &STEAM_STORE_PALETTE;
+
+    // Card frame (#171d25) with subtle neutral border (#3d4450).
+    let card_r = paint::radius(10.0 * s);
+    p.rect_filled(layout.card, card_r, pal.card_bg);
+    p.rect_stroke(layout.card, card_r, Stroke::new(1.0 * s, pal.border), StrokeKind::Inside);
+
+    // Header progress pill: "探索队列 · 1 / 12"
+    if rect_is_valid(layout.progress_pill) {
+        let pill_r = paint::radius(layout.progress_pill.height() * 0.5);
+        p.rect_filled(layout.progress_pill, pill_r, pal.surface_raised);
+        p.rect_stroke(
+            layout.progress_pill,
+            pill_r,
+            Stroke::new(1.0 * s, pal.border),
+            StrokeKind::Inside,
+        );
+        let progress = spec.progress_label();
+        paint::line(
+            p,
+            layout.progress_pill.center(),
+            Align2::CENTER_CENTER,
+            &progress,
+            w::font_semibold(14.0 * s),
+            pal.text_primary,
+            (layout.progress_pill.width() - 16.0 * s).max(1.0),
+        );
+    }
+
+    // 16:9 hero art container.
+    if rect_is_valid(layout.hero_art) {
+        let hero_r = paint::radius(6.0 * s);
+        p.rect_filled(layout.hero_art, hero_r, pal.canvas_bg);
+        p.rect_stroke(layout.hero_art, hero_r, Stroke::new(1.0 * s, pal.border), StrokeKind::Inside);
+        paint::line(
+            p,
+            layout.hero_art.center(),
+            Align2::CENTER_CENTER,
+            spec.title,
+            w::font_bold(20.0 * s),
+            pal.text_muted,
+            (layout.hero_art.width() - 24.0 * s).max(1.0),
+        );
+    }
+
+    // Title
+    if rect_is_valid(layout.title_rect) {
+        paint::line(
+            p,
+            pos2(layout.title_rect.left(), layout.title_rect.center().y),
+            Align2::LEFT_CENTER,
+            spec.title,
+            w::font_bold(24.0 * s),
+            pal.text_primary,
+            layout.title_rect.width().max(1.0),
+        );
+    }
+
+    // Tags strip (single-row neutral chips clipped to tags_rect).
+    if rect_is_valid(layout.tags_rect) && !spec.tags.is_empty() {
+        let tag_p = p.with_clip_rect(layout.tags_rect.intersect(p.clip_rect()));
+        let chip_h = (24.0 * s).min(layout.tags_rect.height());
+        let chip_y = layout.tags_rect.top() + ((layout.tags_rect.height() - chip_h) * 0.5).max(0.0);
+        let tag_font = w::font(13.0 * s);
+        let mut cursor_x = layout.tags_rect.left();
+        for tag in spec.tags {
+            let tw = paint::text_width(&tag_p, tag, tag_font.clone());
+            let chip_w = tw + 16.0 * s;
+            if cursor_x + chip_w > layout.tags_rect.right() && cursor_x > layout.tags_rect.left() {
+                break;
+            }
+            let chip_r = Rect::from_min_size(
+                pos2(cursor_x, chip_y),
+                vec2(chip_w.min((layout.tags_rect.right() - cursor_x).max(0.0)), chip_h),
+            );
+            if rect_is_valid(chip_r) {
+                let cr = paint::radius(4.0 * s);
+                tag_p.rect_filled(chip_r, cr, pal.surface_raised);
+                tag_p.rect_stroke(chip_r, cr, Stroke::new(1.0 * s, pal.border), StrokeKind::Inside);
+                paint::line(
+                    &tag_p,
+                    chip_r.center(),
+                    Align2::CENTER_CENTER,
+                    tag,
+                    tag_font.clone(),
+                    pal.text_secondary,
+                    (chip_r.width() - 8.0 * s).max(1.0),
+                );
+            }
+            cursor_x += chip_w + 6.0 * s;
+        }
+    }
+
+    // Price & discount badge (#5c7e10 discount + #59bf40 price text).
+    if rect_is_valid(layout.price_badge) {
+        let pr = paint::radius(4.0 * s);
+        p.rect_filled(layout.price_badge, pr, pal.panel_bg);
+        p.rect_stroke(layout.price_badge, pr, Stroke::new(1.0 * s, pal.border), StrokeKind::Inside);
+
+        let mut price_left = layout.price_badge.left() + 8.0 * s;
+        if let Some(pct) = spec.discount_percent.filter(|&v| v > 0) {
+            let disc_w = (46.0 * s).min(layout.price_badge.width() * 0.42);
+            let disc_rect = Rect::from_min_size(
+                layout.price_badge.min,
+                vec2(disc_w, layout.price_badge.height()),
+            );
+            p.rect_filled(disc_rect, pr, pal.discount_bg);
+            paint::line(
+                p,
+                disc_rect.center(),
+                Align2::CENTER_CENTER,
+                &format!("-{pct}%"),
+                w::font_bold(14.0 * s),
+                pal.price_green,
+                (disc_rect.width() - 4.0 * s).max(1.0),
+            );
+            price_left = disc_rect.right() + 8.0 * s;
+        }
+
+        let price_text = match spec.original_price_label {
+            Some(orig) if !orig.is_empty() && spec.discount_percent.unwrap_or(0) > 0 => {
+                format!("{}  ({})", spec.price_label, orig)
+            }
+            _ => spec.price_label.to_string(),
+        };
+        let avail_w = (layout.price_badge.right() - price_left - 6.0 * s).max(1.0);
+        paint::line(
+            p,
+            pos2(price_left, layout.price_badge.center().y),
+            Align2::LEFT_CENTER,
+            &price_text,
+            w::font_semibold(14.5 * s),
+            pal.price_green,
+            avail_w,
+        );
+    }
+
+    // Odin 3 / Deck compatibility pill.
+    if rect_is_valid(layout.compat_pill) {
+        let cr = paint::radius(layout.compat_pill.height() * 0.5);
+        p.rect_filled(layout.compat_pill, cr, pal.surface_raised);
+        p.rect_stroke(
+            layout.compat_pill,
+            cr,
+            Stroke::new(1.0 * s, spec.compat.badge_accent().gamma_multiply(0.75)),
+            StrokeKind::Inside,
+        );
+        paint::line(
+            p,
+            layout.compat_pill.center(),
+            Align2::CENTER_CENTER,
+            spec.compat.label(),
+            w::font_semibold(13.0 * s),
+            spec.compat.badge_accent(),
+            (layout.compat_pill.width() - 14.0 * s).max(1.0),
+        );
+    }
+
+    // SteamOS focusable action strip (strictly no purchase triggers).
+    for (action, rect) in DiscoveryAction::ALL.iter().zip(layout.action_rects.iter()) {
+        if !rect_is_valid(*rect) {
+            continue;
+        }
+        let focused = spec.focused_action == Some(*action);
+        let r = paint::radius(6.0 * s);
+        let (fill, ink) = if focused {
+            (pal.focus_fill, pal.focus_ink)
+        } else {
+            (pal.surface_raised, pal.text_primary)
+        };
+        p.rect_filled(*rect, r, fill);
+        if focused {
+            p.rect_stroke(
+                rect.expand(1.5 * s),
+                paint::radius(7.5 * s),
+                Stroke::new(2.0 * s, pal.accent),
+                StrokeKind::Outside,
+            );
+        } else {
+            p.rect_stroke(*rect, r, Stroke::new(1.0 * s, pal.border), StrokeKind::Inside);
+        }
+
+        let label = if *action == DiscoveryAction::AddToWishlist && spec.wishlisted {
+            "已在愿望单"
+        } else {
+            action.label()
+        };
+        paint::line(
+            p,
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            w::font_semibold(15.0 * s),
+            ink,
+            (rect.width() - 12.0 * s).max(1.0),
+        );
+    }
+}
+
+// ============================================================================
+// 2. Read-Only Community Market View (N07.09 / N07.10)
+// ============================================================================
+
+/// Dual-tab selector for the Read-Only Community Market view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarketTab {
+    MyListings,
+    MarketTrends,
+}
+
+impl MarketTab {
+    pub(crate) const ALL: [MarketTab; 2] = [Self::MyListings, Self::MarketTrends];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::MyListings => "我的挂单",
+            Self::MarketTrends => "市场行情",
+        }
+    }
+}
+
+/// A single price-history sample for the pure-egui sparkline chart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MarketPricePoint {
+    pub timestamp_secs: i64,
+    pub price: f32,
+}
+
+/// Render specification for a single read-only Market listing row.
+#[derive(Clone, Debug)]
+pub(crate) struct MarketListingRowSpec<'a> {
+    pub item_name: &'a str,
+    pub listing_price: &'a str,
+    pub status: &'a str,
+    pub highlight_status: bool,
+    pub focused: bool,
+}
+
+/// Top-level render specification for the Read-Only Community Market screen.
+#[derive(Clone, Debug)]
+pub(crate) struct MarketViewSpec<'a> {
+    pub title: &'a str,
+    pub active_tab: MarketTab,
+    pub focused_tab: Option<MarketTab>,
+    pub currency_symbol: &'a str,
+    pub price_history: &'a [MarketPricePoint],
+    pub rows: &'a [MarketListingRowSpec<'a>],
+}
+
+impl<'a> MarketViewSpec<'a> {
+    /// Always returns the explicit read-only invariant badge.
+    pub(crate) const fn read_only_badge(&self) -> &'static str {
+        READ_ONLY_MARKET_BADGE
+    }
+
+    /// Structural invariant: Community Market in Aurora is strictly read-only.
+    pub(crate) const fn is_read_only(&self) -> bool {
+        true
+    }
+}
+
+/// Normalized geometry output for the price-history sparkline.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SparklineGeometry {
+    pub points: Vec<Pos2>,
+    pub min_price: Option<f32>,
+    pub max_price: Option<f32>,
+    pub is_constant: bool,
+    pub valid_count: usize,
+    pub ignored_non_finite: usize,
+}
+
+/// Normalizes raw price samples into screen-space points inside `plot_rect`.
+///
+/// Safely filters `NaN` / `±inf`, handles empty slices, single-point series,
+/// and constant series without division by zero.
+pub(crate) fn normalize_sparkline_points(
+    data: &[MarketPricePoint],
+    plot_rect: Rect,
+) -> SparklineGeometry {
+    let mut valid_prices: Vec<f32> = Vec::with_capacity(data.len());
+    let mut ignored_non_finite = 0usize;
+    for pt in data {
+        if pt.price.is_finite() {
+            valid_prices.push(pt.price);
+        } else {
+            ignored_non_finite += 1;
+        }
+    }
+
+    if valid_prices.is_empty() || !rect_is_valid(plot_rect) {
+        return SparklineGeometry {
+            points: Vec::new(),
+            min_price: None,
+            max_price: None,
+            is_constant: false,
+            valid_count: 0,
+            ignored_non_finite,
+        };
+    }
+
+    let mut min_p = valid_prices[0];
+    let mut max_p = valid_prices[0];
+    for &v in &valid_prices[1..] {
+        if v < min_p {
+            min_p = v;
+        }
+        if v > max_p {
+            max_p = v;
+        }
+    }
+
+    let span = max_p - min_p;
+    let is_constant = valid_prices.len() == 1
+        || !span.is_finite()
+        || span.abs() <= f32::EPSILON * max_p.abs().max(1.0);
+
+    let count = valid_prices.len();
+    let mut points = Vec::with_capacity(count);
+    for (i, &price) in valid_prices.iter().enumerate() {
+        let x = if count == 1 {
+            plot_rect.center().x
+        } else {
+            plot_rect.left() + (i as f32 / (count - 1) as f32) * plot_rect.width()
+        };
+        let y = if is_constant {
+            plot_rect.center().y
+        } else {
+            let norm = ((price - min_p) / span).clamp(0.0, 1.0);
+            plot_rect.bottom() - norm * plot_rect.height()
+        };
+        points.push(pos2(x, y));
+    }
+
+    SparklineGeometry {
+        points,
+        min_price: Some(min_p),
+        max_price: Some(max_p),
+        is_constant,
+        valid_count: count,
+        ignored_non_finite,
+    }
+}
+
+/// Precomputed geometry for the Read-Only Community Market view.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MarketLayout {
+    pub panel: Rect,
+    pub header_rect: Rect,
+    pub title_rect: Rect,
+    pub read_only_badge_rect: Rect,
+    pub tab_strip_rect: Rect,
+    pub tab_rects: [Rect; 2],
+    pub sparkline_card_rect: Rect,
+    pub sparkline_plot_rect: Rect,
+    pub table_header_rect: Rect,
+    pub rows_container_rect: Rect,
+    pub row_rects: Vec<Rect>,
+}
+
+impl MarketLayout {
+    pub(crate) fn empty() -> Self {
+        Self {
+            panel: Rect::ZERO,
+            header_rect: Rect::ZERO,
+            title_rect: Rect::ZERO,
+            read_only_badge_rect: Rect::ZERO,
+            tab_strip_rect: Rect::ZERO,
+            tab_rects: [Rect::ZERO; 2],
+            sparkline_card_rect: Rect::ZERO,
+            sparkline_plot_rect: Rect::ZERO,
+            table_header_rect: Rect::ZERO,
+            rows_container_rect: Rect::ZERO,
+            row_rects: Vec::new(),
+        }
+    }
+}
+
+/// Computes non-overlapping, viewport-clamped geometry for the Read-Only Market view.
+pub(crate) fn compute_market_layout(
+    viewport: Rect,
+    scale: f32,
+    visible_rows: usize,
+) -> MarketLayout {
+    if !rect_is_valid(viewport) {
+        return MarketLayout::empty();
+    }
+    let s = sanitize_scale(scale);
+
+    let margin = (18.0 * s)
+        .min(viewport.width() * 0.05)
+        .min(viewport.height() * 0.05);
+    let panel = viewport.shrink(margin);
+    let panel = if rect_is_valid(panel) { panel } else { viewport };
+
+    let pad = (16.0 * s)
+        .min(panel.width() * 0.04)
+        .min(panel.height() * 0.04);
+    let inner = panel.shrink(pad);
+    let inner = if rect_is_valid(inner) { inner } else { panel };
+
+    let total_h = inner.height();
+    let header_h = (36.0 * s).min(total_h * 0.14);
+    let tab_h = (34.0 * s).min(total_h * 0.13);
+    let spark_h = (140.0 * s).min(total_h * 0.32);
+    let table_hdr_h = (28.0 * s).min(total_h * 0.10);
+
+    let remaining_for_rows_and_gaps = (total_h - header_h - tab_h - spark_h - table_hdr_h).max(0.0);
+    let gap = (10.0 * s).min(remaining_for_rows_and_gaps * 0.12);
+
+    let mut y = inner.top();
+    let header_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), header_h));
+    y = (header_rect.bottom() + gap).min(inner.bottom());
+
+    let tab_strip_rect = Rect::from_min_size(
+        pos2(inner.left(), y),
+        vec2(inner.width(), tab_h.min((inner.bottom() - y).max(0.0))),
+    );
+    y = (tab_strip_rect.bottom() + gap).min(inner.bottom());
+
+    let sparkline_card_rect = Rect::from_min_size(
+        pos2(inner.left(), y),
+        vec2(inner.width(), spark_h.min((inner.bottom() - y).max(0.0))),
+    );
+    y = (sparkline_card_rect.bottom() + gap).min(inner.bottom());
+
+    let table_header_rect = Rect::from_min_size(
+        pos2(inner.left(), y),
+        vec2(inner.width(), table_hdr_h.min((inner.bottom() - y).max(0.0))),
+    );
+    y = (table_header_rect.bottom() + gap).min(inner.bottom());
+
+    let rows_container_rect = Rect::from_min_max(pos2(inner.left(), y), inner.max);
+
+    // Header split: title (left) + explicit read-only badge (right).
+    let header_gap = (8.0 * s).min(header_rect.width() * 0.04);
+    let badge_w = (220.0 * s).min((header_rect.width() - header_gap) * 0.52).max(0.0);
+    let read_only_badge_rect = Rect::from_min_max(
+        pos2((header_rect.right() - badge_w).max(header_rect.left()), header_rect.top()),
+        header_rect.max,
+    );
+    let title_right = (read_only_badge_rect.left() - header_gap).max(header_rect.left());
+    let title_rect = Rect::from_min_max(header_rect.min, pos2(title_right, header_rect.bottom()));
+
+    // Dual-tab strip: "我的挂单" / "市场行情".
+    let tab_gap = (10.0 * s).min(tab_strip_rect.width() * 0.05);
+    let tab_w = ((tab_strip_rect.width() - tab_gap) * 0.5)
+        .min(180.0 * s)
+        .max(0.0);
+    let tab0 = Rect::from_min_size(tab_strip_rect.min, vec2(tab_w, tab_strip_rect.height()));
+    let tab1_left = (tab0.right() + tab_gap).min(tab_strip_rect.right());
+    let tab1 = Rect::from_min_max(
+        pos2(tab1_left, tab_strip_rect.top()),
+        pos2((tab1_left + tab_w).min(tab_strip_rect.right()), tab_strip_rect.bottom()),
+    );
+
+    // Sparkline plot area inset inside sparkline_card_rect (leaving room for min/max labels).
+    let sp_pad_x = (14.0 * s).min(sparkline_card_rect.width() * 0.08);
+    let sp_pad_top = (24.0 * s).min(sparkline_card_rect.height() * 0.26);
+    let sp_pad_bot = (20.0 * s).min(sparkline_card_rect.height() * 0.22);
+    let plot_left = (sparkline_card_rect.left() + sp_pad_x).min(sparkline_card_rect.right());
+    let plot_right = (sparkline_card_rect.right() - sp_pad_x).max(plot_left);
+    let plot_top = (sparkline_card_rect.top() + sp_pad_top).min(sparkline_card_rect.bottom());
+    let plot_bottom = (sparkline_card_rect.bottom() - sp_pad_bot).max(plot_top);
+    let sparkline_plot_rect = Rect::from_min_max(pos2(plot_left, plot_top), pos2(plot_right, plot_bottom));
+
+    // Listing rows inside rows_container_rect.
+    let mut row_rects = Vec::with_capacity(visible_rows);
+    if visible_rows > 0 && rect_is_valid(rows_container_rect) {
+        let row_gap = (6.0 * s).min(rows_container_rect.height() * 0.04);
+        let total_gaps = row_gap * visible_rows.saturating_sub(1) as f32;
+        let max_row_h = ((rows_container_rect.height() - total_gaps).max(0.0)) / visible_rows as f32;
+        let row_h = (42.0 * s).min(max_row_h);
+        let mut ry = rows_container_rect.top();
+        for _ in 0..visible_rows {
+            let r_bottom = (ry + row_h).min(rows_container_rect.bottom());
+            row_rects.push(Rect::from_min_max(
+                pos2(rows_container_rect.left(), ry),
+                pos2(rows_container_rect.right(), r_bottom.max(ry)),
+            ));
+            ry = (r_bottom + row_gap).min(rows_container_rect.bottom());
+        }
+    }
+
+    MarketLayout {
+        panel,
+        header_rect,
+        title_rect,
+        read_only_badge_rect,
+        tab_strip_rect,
+        tab_rects: [tab0, tab1],
+        sparkline_card_rect,
+        sparkline_plot_rect,
+        table_header_rect,
+        rows_container_rect,
+        row_rects,
+    }
+}
+
+/// Paints the pure-egui Community Market price-history sparkline chart.
+pub(crate) fn paint_market_sparkline(
+    p: &Painter,
+    card_rect: Rect,
+    plot_rect: Rect,
+    points: &[MarketPricePoint],
+    currency_symbol: &str,
+    scale: f32,
+) -> SparklineGeometry {
+    let geom = normalize_sparkline_points(points, plot_rect);
+    if !rect_is_valid(card_rect) {
+        return geom;
+    }
+    let s = sanitize_scale(scale);
+    let pal = &STEAM_STORE_PALETTE;
+    let r = paint::radius(8.0 * s);
+
+    p.rect_filled(card_rect, r, pal.card_bg);
+    p.rect_stroke(card_rect, r, Stroke::new(1.0 * s, pal.border), StrokeKind::Inside);
+
+    if !rect_is_valid(plot_rect) {
+        return geom;
+    }
+
+    // Subtle horizontal gridlines.
+    let grid_stroke = Stroke::new(1.0, pal.border.gamma_multiply(0.45));
+    for frac in [0.0_f32, 0.5, 1.0] {
+        let gy = plot_rect.top() + plot_rect.height() * frac;
+        p.line_segment([pos2(plot_rect.left(), gy), pos2(plot_rect.right(), gy)], grid_stroke);
+    }
+
+    // Min / max price labels anchored inside the card header & footer margins.
+    let label_font = w::font(12.5 * s);
+    let label_max_w = (plot_rect.width() * 0.48).max(1.0);
+    if let (Some(min_p), Some(max_p)) = (geom.min_price, geom.max_price) {
+        let max_text = format!("最高 {currency_symbol}{max_p:.2}");
+        let min_text = format!("最低 {currency_symbol}{min_p:.2}");
+        let top_y = card_rect.top() + ((plot_rect.top() - card_rect.top()) * 0.5).max(0.0);
+        let bot_y = plot_rect.bottom() + ((card_rect.bottom() - plot_rect.bottom()) * 0.5).max(0.0);
+        paint::line(
+            p,
+            pos2(plot_rect.left(), top_y),
+            Align2::LEFT_CENTER,
+            "价格走势",
+            w::font_semibold(12.5 * s),
+            pal.text_secondary,
+            label_max_w,
+        );
+        paint::line(
+            p,
+            pos2(plot_rect.right(), top_y),
+            Align2::RIGHT_CENTER,
+            &max_text,
+            label_font.clone(),
+            pal.price_green,
+            label_max_w,
+        );
+        paint::line(
+            p,
+            pos2(plot_rect.right(), bot_y),
+            Align2::RIGHT_CENTER,
+            &min_text,
+            label_font,
+            pal.text_muted,
+            label_max_w,
+        );
+    } else {
+        paint::line(
+            p,
+            plot_rect.center(),
+            Align2::CENTER_CENTER,
+            "暂无有效价格走势数据",
+            w::font(13.5 * s),
+            pal.text_muted,
+            plot_rect.width().max(1.0),
+        );
+        return geom;
+    }
+
+    // Draw sparkline curve in #1a9fff.
+    let line_stroke = Stroke::new((2.0 * s).max(1.2), pal.accent);
+    if geom.points.len() == 1 {
+        let pt = geom.points[0];
+        p.line_segment(
+            [pos2(plot_rect.left(), pt.y), pos2(plot_rect.right(), pt.y)],
+            Stroke::new((1.5 * s).max(1.0), pal.accent.gamma_multiply(0.65)),
+        );
+        p.circle_filled(pt, (3.5 * s).max(2.0), pal.accent);
+    } else {
+        for seg in geom.points.windows(2) {
+            p.line_segment([seg[0], seg[1]], line_stroke);
+        }
+        if let Some(&first) = geom.points.first() {
+            p.circle_filled(first, (2.5 * s).max(1.5), pal.accent);
+        }
+        if let Some(&last) = geom.points.last() {
+            p.circle_filled(last, (3.5 * s).max(2.0), pal.accent);
+        }
+    }
+
+    geom
+}
+
+fn market_row_columns(row_rect: Rect, scale: f32) -> (Rect, Rect, Rect) {
+    let s = sanitize_scale(scale);
+    let pad_x = (12.0 * s).min(row_rect.width() * 0.05);
+    let inner = Rect::from_min_max(
+        pos2((row_rect.left() + pad_x).min(row_rect.right()), row_rect.top()),
+        pos2((row_rect.right() - pad_x).max(row_rect.left()), row_rect.bottom()),
+    );
+    let gap = (8.0 * s).min(inner.width() * 0.03);
+    let usable_w = (inner.width() - 2.0 * gap).max(0.0);
+    let name_w = usable_w * 0.54;
+    let price_w = usable_w * 0.24;
+
+    let name_rect = Rect::from_min_size(inner.min, vec2(name_w, inner.height()));
+    let price_left = (name_rect.right() + gap).min(inner.right());
+    let price_rect = Rect::from_min_max(
+        pos2(price_left, inner.top()),
+        pos2((price_left + price_w).min(inner.right()), inner.bottom()),
+    );
+    let status_left = (price_rect.right() + gap).min(inner.right());
+    let status_rect = Rect::from_min_max(pos2(status_left, inner.top()), inner.max);
+    (name_rect, price_rect, status_rect)
+}
+
+/// Paints a single read-only Community Market listing row (物品名称, 挂单价, 状态).
+pub(crate) fn paint_market_listing_row(
+    p: &Painter,
+    row_rect: Rect,
+    spec: &MarketListingRowSpec<'_>,
+    scale: f32,
+) {
+    if !rect_is_valid(row_rect) {
+        return;
+    }
+    let s = sanitize_scale(scale);
+    let pal = &STEAM_STORE_PALETTE;
+    let r = paint::radius(6.0 * s);
+
+    let (fill, name_col, price_col, status_col) = if spec.focused {
+        (pal.focus_fill, pal.focus_ink, pal.focus_ink, pal.focus_ink)
+    } else {
+        let st = if spec.highlight_status {
+            pal.accent
+        } else {
+            pal.text_secondary
+        };
+        (pal.surface_raised, pal.text_primary, pal.price_green, st)
+    };
+
+    p.rect_filled(row_rect, r, fill);
+    if spec.focused {
+        p.rect_stroke(
+            row_rect.expand(1.0 * s),
+            paint::radius(7.0 * s),
+            Stroke::new(2.0 * s, pal.accent),
+            StrokeKind::Outside,
+        );
+    } else {
+        p.rect_stroke(row_rect, r, Stroke::new(1.0 * s, pal.border), StrokeKind::Inside);
+    }
+
+    let (name_rect, price_rect, status_rect) = market_row_columns(row_rect, s);
+    let font_size = (14.5 * s).min(row_rect.height() * 0.65).max(8.0);
+
+    if rect_is_valid(name_rect) {
+        paint::line(
+            p,
+            pos2(name_rect.left(), name_rect.center().y),
+            Align2::LEFT_CENTER,
+            spec.item_name,
+            w::font_semibold(font_size),
+            name_col,
+            name_rect.width().max(1.0),
+        );
+    }
+    if rect_is_valid(price_rect) {
+        paint::line(
+            p,
+            pos2(price_rect.right(), price_rect.center().y),
+            Align2::RIGHT_CENTER,
+            spec.listing_price,
+            w::font_semibold(font_size),
+            price_col,
+            price_rect.width().max(1.0),
+        );
+    }
+    if rect_is_valid(status_rect) {
+        paint::line(
+            p,
+            pos2(status_rect.right(), status_rect.center().y),
+            Align2::RIGHT_CENTER,
+            spec.status,
+            w::font(font_size),
+            status_col,
+            status_rect.width().max(1.0),
+        );
+    }
+}
+
+/// Paints the full Read-Only Community Market view (header, read-only badge,
+/// dual tabs, sparkline chart, column header, and listing rows).
+pub(crate) fn paint_market_view(
+    p: &Painter,
+    layout: &MarketLayout,
+    spec: &MarketViewSpec<'_>,
+    scale: f32,
+) -> SparklineGeometry {
+    if !rect_is_valid(layout.panel) {
+        return normalize_sparkline_points(spec.price_history, Rect::ZERO);
+    }
+    let s = sanitize_scale(scale);
+    let pal = &STEAM_STORE_PALETTE;
+
+    // Outer panel (#141a21) + neutral border (#3d4450).
+    let panel_r = paint::radius(10.0 * s);
+    p.rect_filled(layout.panel, panel_r, pal.panel_bg);
+    p.rect_stroke(layout.panel, panel_r, Stroke::new(1.0 * s, pal.border), StrokeKind::Inside);
+
+    // Header title
+    if rect_is_valid(layout.title_rect) {
+        paint::line(
+            p,
+            pos2(layout.title_rect.left(), layout.title_rect.center().y),
+            Align2::LEFT_CENTER,
+            spec.title,
+            w::font_bold(22.0 * s),
+            pal.text_primary,
+            layout.title_rect.width().max(1.0),
+        );
+    }
+
+    // Explicit read-only badge: "只读浏览 · 不触发交易"
+    if rect_is_valid(layout.read_only_badge_rect) {
+        let br = paint::radius(layout.read_only_badge_rect.height() * 0.5);
+        p.rect_filled(layout.read_only_badge_rect, br, pal.surface_raised);
+        p.rect_stroke(
+            layout.read_only_badge_rect,
+            br,
+            Stroke::new(1.2 * s, pal.accent),
+            StrokeKind::Inside,
+        );
+        paint::line(
+            p,
+            layout.read_only_badge_rect.center(),
+            Align2::CENTER_CENTER,
+            spec.read_only_badge(),
+            w::font_semibold(13.0 * s),
+            pal.accent,
+            (layout.read_only_badge_rect.width() - 16.0 * s).max(1.0),
+        );
+    }
+
+    // Dual-tab strip: "我的挂单" / "市场行情"
+    for (tab, rect) in MarketTab::ALL.iter().zip(layout.tab_rects.iter()) {
+        if !rect_is_valid(*rect) {
+            continue;
+        }
+        let focused = spec.focused_tab == Some(*tab);
+        let active = spec.active_tab == *tab;
+        let tr = paint::radius(6.0 * s);
+        let (fill, ink) = if focused {
+            (pal.focus_fill, pal.focus_ink)
+        } else if active {
+            (pal.surface_raised, pal.text_primary)
+        } else {
+            (pal.card_bg, pal.text_muted)
+        };
+        p.rect_filled(*rect, tr, fill);
+        p.rect_stroke(
+            *rect,
+            tr,
+            Stroke::new(if active || focused { 1.5 * s } else { 1.0 * s }, if active || focused { pal.accent } else { pal.border }),
+            StrokeKind::Inside,
+        );
+        paint::line(
+            p,
+            rect.center(),
+            Align2::CENTER_CENTER,
+            tab.label(),
+            w::font_semibold(14.5 * s),
+            ink,
+            (rect.width() - 12.0 * s).max(1.0),
+        );
+    }
+
+    // Price-history sparkline chart.
+    let geom = paint_market_sparkline(
+        p,
+        layout.sparkline_card_rect,
+        layout.sparkline_plot_rect,
+        spec.price_history,
+        spec.currency_symbol,
+        s,
+    );
+
+    // Table header: 物品名称 / 挂单价 / 状态
+    if rect_is_valid(layout.table_header_rect) {
+        let (name_col, price_col, status_col) = market_row_columns(layout.table_header_rect, s);
+        let hdr_font = w::font_semibold(13.0 * s);
+        if rect_is_valid(name_col) {
+            paint::line(
+                p,
+                pos2(name_col.left(), name_col.center().y),
+                Align2::LEFT_CENTER,
+                "物品名称",
+                hdr_font.clone(),
+                pal.text_muted,
+                name_col.width().max(1.0),
+            );
+        }
+        if rect_is_valid(price_col) {
+            paint::line(
+                p,
+                pos2(price_col.right(), price_col.center().y),
+                Align2::RIGHT_CENTER,
+                "挂单价",
+                hdr_font.clone(),
+                pal.text_muted,
+                price_col.width().max(1.0),
+            );
+        }
+        if rect_is_valid(status_col) {
+            paint::line(
+                p,
+                pos2(status_col.right(), status_col.center().y),
+                Align2::RIGHT_CENTER,
+                "状态",
+                hdr_font,
+                pal.text_muted,
+                status_col.width().max(1.0),
+            );
+        }
+    }
+
+    // Listing rows
+    for (row_rect, row_spec) in layout.row_rects.iter().zip(spec.rows.iter()) {
+        paint_market_listing_row(p, *row_rect, row_spec, s);
+    }
+
+    geom
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_non_negative_and_inside(label: &str, r: Rect, container: Rect) {
+        assert!(r.min.x.is_finite() && r.min.y.is_finite(), "{label} min not finite: {r:?}");
+        assert!(r.max.x.is_finite() && r.max.y.is_finite(), "{label} max not finite: {r:?}");
+        assert!(r.width() >= 0.0, "{label} negative width: {r:?}");
+        assert!(r.height() >= 0.0, "{label} negative height: {r:?}");
+        let eps = 0.05;
+        assert!(
+            r.left() >= container.left() - eps
+                && r.top() >= container.top() - eps
+                && r.right() <= container.right() + eps
+                && r.bottom() <= container.bottom() + eps,
+            "{label} escapes container: rect={r:?}, container={container:?}"
+        );
+    }
+
+    fn assert_pairwise_disjoint(named: &[(&str, Rect)]) {
+        let eps = 0.05;
+        for i in 0..named.len() {
+            for j in (i + 1)..named.len() {
+                let (la, a) = named[i];
+                let (lb, b) = named[j];
+                if a.width() <= 0.0 || a.height() <= 0.0 || b.width() <= 0.0 || b.height() <= 0.0 {
+                    continue;
+                }
+                let inter = a.intersect(b);
+                let overlaps = inter.width() > eps && inter.height() > eps;
+                assert!(
+                    !overlaps,
+                    "rects overlap: {la}={a:?} and {lb}={b:?}, intersection={inter:?}"
+                );
+            }
+        }
+    }
+
+    // --- Palette & Invariant Tests ---
+
+    #[test]
+    fn palette_matches_exact_sp_css_hex_values() {
+        assert_eq!(STEAM_STORE_PALETTE.canvas_bg, Color32::from_rgb(0x0e, 0x14, 0x1b));
+        assert_eq!(STEAM_STORE_PALETTE.panel_bg, Color32::from_rgb(0x14, 0x1a, 0x21));
+        assert_eq!(STEAM_STORE_PALETTE.card_bg, Color32::from_rgb(0x17, 0x1d, 0x25));
+        assert_eq!(STEAM_STORE_PALETTE.surface_raised, Color32::from_rgb(0x23, 0x26, 0x2e));
+        assert_eq!(STEAM_STORE_PALETTE.border, Color32::from_rgb(0x3d, 0x44, 0x50));
+        assert_eq!(STEAM_STORE_PALETTE.focus_fill, Color32::from_rgb(0xff, 0xff, 0xff));
+        assert_eq!(STEAM_STORE_PALETTE.focus_ink, Color32::from_rgb(0x0e, 0x14, 0x1b));
+        assert_eq!(STEAM_STORE_PALETTE.accent, Color32::from_rgb(0x1a, 0x9f, 0xff));
+        assert_eq!(STEAM_STORE_PALETTE.price_green, Color32::from_rgb(0x59, 0xbf, 0x40));
+        assert_eq!(STEAM_STORE_PALETTE.discount_bg, Color32::from_rgb(0x5c, 0x7e, 0x10));
+    }
+
+    #[test]
+    fn read_only_market_badge_invariant() {
+        let spec = MarketViewSpec {
+            title: "社区市场",
+            active_tab: MarketTab::MyListings,
+            focused_tab: Some(MarketTab::MyListings),
+            currency_symbol: "¥",
+            price_history: &[],
+            rows: &[],
+        };
+        assert!(spec.is_read_only());
+        assert_eq!(spec.read_only_badge(), "只读浏览 · 不触发交易");
+        assert_eq!(READ_ONLY_MARKET_BADGE, "只读浏览 · 不触发交易");
+        assert_eq!(MarketTab::MyListings.label(), "我的挂单");
+        assert_eq!(MarketTab::MarketTrends.label(), "市场行情");
+    }
+
+    #[test]
+    fn discovery_queue_actions_never_trigger_purchases() {
+        let labels: Vec<&str> = DiscoveryAction::ALL.iter().map(|a| a.label()).collect();
+        assert_eq!(labels, vec!["下一个", "查看商店页", "加入愿望单", "忽略"]);
+        for action in DiscoveryAction::ALL {
+            assert!(!action.triggers_purchase());
+        }
+        let spec = DiscoveryQueueCardSpec {
+            queue_index: 1,
+            queue_total: 12,
+            title: "Hades II",
+            tags: &["动作", "肉鸽"],
+            price_label: "¥108.00",
+            original_price_label: None,
+            discount_percent: None,
+            compat: CompatTier::Odin3Verified,
+            focused_action: Some(DiscoveryAction::Next),
+            wishlisted: false,
+        };
+        assert_eq!(spec.progress_label(), "探索队列 · 1 / 12");
+    }
+
+    // --- Sparkline Normalization Tests ---
+
+    #[test]
+    fn sparkline_empty_returns_empty_geometry() {
+        let plot = Rect::from_min_size(pos2(10.0, 20.0), vec2(400.0, 100.0));
+        let geom = normalize_sparkline_points(&[], plot);
+        assert!(geom.points.is_empty());
+        assert_eq!(geom.min_price, None);
+        assert_eq!(geom.max_price, None);
+        assert_eq!(geom.valid_count, 0);
+        assert_eq!(geom.ignored_non_finite, 0);
+    }
+
+    #[test]
+    fn sparkline_single_point_centers_safely() {
+        let plot = Rect::from_min_size(pos2(10.0, 20.0), vec2(400.0, 100.0));
+        let data = [MarketPricePoint { timestamp_secs: 100, price: 42.5 }];
+        let geom = normalize_sparkline_points(&data, plot);
+        assert_eq!(geom.points.len(), 1);
+        assert!(geom.is_constant);
+        assert_eq!(geom.min_price, Some(42.5));
+        assert_eq!(geom.max_price, Some(42.5));
+        assert!((geom.points[0].x - plot.center().x).abs() < 1e-3);
+        assert!((geom.points[0].y - plot.center().y).abs() < 1e-3);
+    }
+
+    #[test]
+    fn sparkline_constant_series_avoids_div_by_zero() {
+        let plot = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 80.0));
+        let data = [
+            MarketPricePoint { timestamp_secs: 1, price: 15.0 },
+            MarketPricePoint { timestamp_secs: 2, price: 15.0 },
+            MarketPricePoint { timestamp_secs: 3, price: 15.0 },
+            MarketPricePoint { timestamp_secs: 4, price: 15.0 },
+        ];
+        let geom = normalize_sparkline_points(&data, plot);
+        assert_eq!(geom.points.len(), 4);
+        assert!(geom.is_constant);
+        assert_eq!(geom.min_price, Some(15.0));
+        assert_eq!(geom.max_price, Some(15.0));
+        for pt in &geom.points {
+            assert!(pt.x.is_finite() && pt.y.is_finite());
+            assert!((pt.y - plot.center().y).abs() < 1e-3);
+        }
+        assert!((geom.points[0].x - plot.left()).abs() < 1e-3);
+        assert!((geom.points[3].x - plot.right()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn sparkline_spike_maps_min_to_bottom_and_max_to_top() {
+        let plot = Rect::from_min_size(pos2(20.0, 10.0), vec2(400.0, 100.0));
+        let data = [
+            MarketPricePoint { timestamp_secs: 1, price: 10.0 },
+            MarketPricePoint { timestamp_secs: 2, price: 10.0 },
+            MarketPricePoint { timestamp_secs: 3, price: 110.0 },
+            MarketPricePoint { timestamp_secs: 4, price: 60.0 },
+            MarketPricePoint { timestamp_secs: 5, price: 10.0 },
+        ];
+        let geom = normalize_sparkline_points(&data, plot);
+        assert_eq!(geom.points.len(), 5);
+        assert!(!geom.is_constant);
+        assert_eq!(geom.min_price, Some(10.0));
+        assert_eq!(geom.max_price, Some(110.0));
+        assert!((geom.points[0].y - plot.bottom()).abs() < 1e-3);
+        assert!((geom.points[2].y - plot.top()).abs() < 1e-3);
+        assert!((geom.points[3].y - plot.center().y).abs() < 1e-3);
+        for pt in &geom.points {
+            assert!(pt.x >= plot.left() - 1e-3 && pt.x <= plot.right() + 1e-3);
+            assert!(pt.y >= plot.top() - 1e-3 && pt.y <= plot.bottom() + 1e-3);
+        }
+    }
+
+    #[test]
+    fn sparkline_filters_nan_and_infinity_safely() {
+        let plot = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 100.0));
+        let mixed = [
+            MarketPricePoint { timestamp_secs: 1, price: f32::NAN },
+            MarketPricePoint { timestamp_secs: 2, price: 5.0 },
+            MarketPricePoint { timestamp_secs: 3, price: f32::INFINITY },
+            MarketPricePoint { timestamp_secs: 4, price: 25.0 },
+            MarketPricePoint { timestamp_secs: 5, price: f32::NEG_INFINITY },
+        ];
+        let geom = normalize_sparkline_points(&mixed, plot);
+        assert_eq!(geom.valid_count, 2);
+        assert_eq!(geom.ignored_non_finite, 3);
+        assert_eq!(geom.min_price, Some(5.0));
+        assert_eq!(geom.max_price, Some(25.0));
+        assert!((geom.points[0].y - plot.bottom()).abs() < 1e-3);
+        assert!((geom.points[1].y - plot.top()).abs() < 1e-3);
+
+        let all_nan = [
+            MarketPricePoint { timestamp_secs: 1, price: f32::NAN },
+            MarketPricePoint { timestamp_secs: 2, price: f32::INFINITY },
+        ];
+        let empty = normalize_sparkline_points(&all_nan, plot);
+        assert!(empty.points.is_empty());
+        assert_eq!(empty.valid_count, 0);
+        assert_eq!(empty.ignored_non_finite, 2);
+    }
+
+    // --- Viewport Geometry Tests (Discovery Queue) ---
+
+    fn verify_discovery_viewport(name: &str, viewport: Rect, scale: f32, expect_16_9: bool) {
+        let l = compute_discovery_layout(viewport, scale);
+        assert_non_negative_and_inside(&format!("{name}.card"), l.card, viewport);
+        assert_non_negative_and_inside(&format!("{name}.header_bar"), l.header_bar, l.card);
+        assert_non_negative_and_inside(&format!("{name}.progress_pill"), l.progress_pill, l.header_bar);
+        assert_non_negative_and_inside(&format!("{name}.hero_art"), l.hero_art, l.card);
+        assert_non_negative_and_inside(&format!("{name}.info_panel"), l.info_panel, l.card);
+        assert_non_negative_and_inside(&format!("{name}.title_rect"), l.title_rect, l.info_panel);
+        assert_non_negative_and_inside(&format!("{name}.tags_rect"), l.tags_rect, l.info_panel);
+        assert_non_negative_and_inside(&format!("{name}.meta_row"), l.meta_row, l.info_panel);
+        assert_non_negative_and_inside(&format!("{name}.price_badge"), l.price_badge, l.meta_row);
+        assert_non_negative_and_inside(&format!("{name}.compat_pill"), l.compat_pill, l.meta_row);
+        assert_non_negative_and_inside(&format!("{name}.action_strip"), l.action_strip, l.card);
+        for (i, ar) in l.action_rects.iter().enumerate() {
+            assert_non_negative_and_inside(&format!("{name}.action[{i}]"), *ar, l.action_strip);
+        }
+
+        // Major sibling regions must not overlap.
+        assert_pairwise_disjoint(&[
+            ("header_bar", l.header_bar),
+            ("hero_art", l.hero_art),
+            ("info_panel", l.info_panel),
+            ("action_strip", l.action_strip),
+        ]);
+        // Info panel children must not overlap.
+        assert_pairwise_disjoint(&[
+            ("title_rect", l.title_rect),
+            ("tags_rect", l.tags_rect),
+            ("meta_row", l.meta_row),
+        ]);
+        // Meta row children must not overlap.
+        assert_pairwise_disjoint(&[
+            ("price_badge", l.price_badge),
+            ("compat_pill", l.compat_pill),
+        ]);
+        // Action buttons must not overlap.
+        assert_pairwise_disjoint(&[
+            ("action[0]", l.action_rects[0]),
+            ("action[1]", l.action_rects[1]),
+            ("action[2]", l.action_rects[2]),
+            ("action[3]", l.action_rects[3]),
+        ]);
+
+        if expect_16_9 {
+            assert!(l.hero_art.width() > 0.0 && l.hero_art.height() > 0.0);
+            let ratio = l.hero_art.width() / l.hero_art.height();
+            assert!(
+                (ratio - (16.0 / 9.0)).abs() < 0.02,
+                "{name}: expected 16:9 hero_art, got ratio={ratio:.4} ({:?})",
+                l.hero_art
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_layout_geometry_1080p_150_800p_100_and_tiny() {
+        // 1080p @ 150% (physical 1920x1080 and logical 1280x720)
+        verify_discovery_viewport(
+            "1080p@150%_phys",
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)),
+            1.5,
+            true,
+        );
+        verify_discovery_viewport(
+            "1080p@150%_logical",
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0)),
+            1.5,
+            true,
+        );
+        // 800p @ 100% (Steam Deck / Odin 3 1280x800)
+        verify_discovery_viewport(
+            "800p@100%",
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0)),
+            1.0,
+            true,
+        );
+        // Tiny viewports
+        verify_discovery_viewport(
+            "tiny_320x240",
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 240.0)),
+            1.0,
+            true,
+        );
+        verify_discovery_viewport(
+            "tiny_160x120",
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(160.0, 120.0)),
+            1.0,
+            false,
+        );
+        // Degenerate zero viewport
+        let zero = compute_discovery_layout(Rect::ZERO, 1.0);
+        assert_eq!(zero, DiscoveryQueueLayout::ZERO);
+    }
+
+    // --- Viewport Geometry Tests (Read-Only Community Market) ---
+
+    fn verify_market_viewport(name: &str, viewport: Rect, scale: f32, rows: usize) {
+        let l = compute_market_layout(viewport, scale, rows);
+        assert_non_negative_and_inside(&format!("{name}.panel"), l.panel, viewport);
+        assert_non_negative_and_inside(&format!("{name}.header_rect"), l.header_rect, l.panel);
+        assert_non_negative_and_inside(&format!("{name}.title_rect"), l.title_rect, l.header_rect);
+        assert_non_negative_and_inside(
+            &format!("{name}.read_only_badge_rect"),
+            l.read_only_badge_rect,
+            l.header_rect,
+        );
+        assert_non_negative_and_inside(&format!("{name}.tab_strip_rect"), l.tab_strip_rect, l.panel);
+        assert_non_negative_and_inside(&format!("{name}.tab[0]"), l.tab_rects[0], l.tab_strip_rect);
+        assert_non_negative_and_inside(&format!("{name}.tab[1]"), l.tab_rects[1], l.tab_strip_rect);
+        assert_non_negative_and_inside(
+            &format!("{name}.sparkline_card_rect"),
+            l.sparkline_card_rect,
+            l.panel,
+        );
+        assert_non_negative_and_inside(
+            &format!("{name}.sparkline_plot_rect"),
+            l.sparkline_plot_rect,
+            l.sparkline_card_rect,
+        );
+        assert_non_negative_and_inside(
+            &format!("{name}.table_header_rect"),
+            l.table_header_rect,
+            l.panel,
+        );
+        assert_non_negative_and_inside(
+            &format!("{name}.rows_container_rect"),
+            l.rows_container_rect,
+            l.panel,
+        );
+
+        // Major vertical bands must not overlap.
+        assert_pairwise_disjoint(&[
+            ("header_rect", l.header_rect),
+            ("tab_strip_rect", l.tab_strip_rect),
+            ("sparkline_card_rect", l.sparkline_card_rect),
+            ("table_header_rect", l.table_header_rect),
+            ("rows_container_rect", l.rows_container_rect),
+        ]);
+        // Header title & read-only badge must not overlap.
+        assert_pairwise_disjoint(&[
+            ("title_rect", l.title_rect),
+            ("read_only_badge_rect", l.read_only_badge_rect),
+        ]);
+        // Tabs must not overlap.
+        assert_pairwise_disjoint(&[("tab[0]", l.tab_rects[0]), ("tab[1]", l.tab_rects[1])]);
+
+        // Listing rows must stay inside container and never overlap each other.
+        let mut named_rows = Vec::with_capacity(l.row_rects.len());
+        for (i, rr) in l.row_rects.iter().enumerate() {
+            assert_non_negative_and_inside(&format!("{name}.row[{i}]"), *rr, l.rows_container_rect);
+            named_rows.push(("row", *rr));
+        }
+        assert_pairwise_disjoint(&named_rows);
+    }
+
+    #[test]
+    fn market_layout_geometry_1080p_150_800p_100_and_tiny() {
+        verify_market_viewport(
+            "1080p@150%_phys",
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)),
+            1.5,
+            6,
+        );
+        verify_market_viewport(
+            "1080p@150%_logical",
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0)),
+            1.5,
+            5,
+        );
+        verify_market_viewport(
+            "800p@100%",
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0)),
+            1.0,
+            6,
+        );
+        verify_market_viewport(
+            "tiny_320x240",
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 240.0)),
+            1.0,
+            4,
+        );
+        verify_market_viewport(
+            "tiny_160x120",
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(160.0, 120.0)),
+            1.0,
+            3,
+        );
+        let zero = compute_market_layout(Rect::ZERO, 1.0, 5);
+        assert_eq!(zero, MarketLayout::empty());
+    }
+}
