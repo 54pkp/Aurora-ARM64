@@ -4120,3 +4120,5 @@
 "Confirmation timed out" = "Время ожидания подтверждения истекло"
 "Plugin timed out. Check the result before retrying." = "Время ожидания плагина истекло. Проверьте результат перед повторной попыткой."
 "Plugin call failed" = "Ошибка вызова плагина"
+"Per-controller calibration" = "Калибровка для отдельного контроллера"
+"Override deadzones and trigger thresholds only for {name}." = "Переопределить мёртвые зоны и пороги курков только для {name}."

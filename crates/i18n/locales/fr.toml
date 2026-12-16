@@ -4011,3 +4011,5 @@
 "Confirmation timed out" = "Délai de confirmation dépassé"
 "Plugin timed out. Check the result before retrying." = "Délai d’attente du plugin dépassé. Vérifiez le résultat avant de réessayer."
 "Plugin call failed" = "Échec de l’appel du plugin"
+"Per-controller calibration" = "Calibration par manette"
+"Override deadzones and trigger thresholds only for {name}." = "Remplacer les zones mortes et les seuils de gâchette uniquement pour {name}."

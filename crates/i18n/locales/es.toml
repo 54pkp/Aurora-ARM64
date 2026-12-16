@@ -4011,3 +4011,5 @@
 "Confirmation timed out" = "Se agotó el tiempo de confirmación"
 "Plugin timed out. Check the result before retrying." = "El complemento agotó el tiempo de espera. Comprueba el resultado antes de reintentar."
 "Plugin call failed" = "Error en la llamada del complemento"
+"Per-controller calibration" = "Calibración por mando"
+"Override deadzones and trigger thresholds only for {name}." = "Sobrescribir las zonas muertas y los umbrales de los gatillos solo para {name}."

@@ -962,9 +962,12 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         return;
                     }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if input.is_some() || !held.is_empty() {
-                        // Check each published stamp. Without a resume monitor,
-                        // finish the direction edge before draining its release.
+                    if input.is_some() {
+                        // Check each published stamp before draining further frames.
+                        break;
+                    }
+                    if !held.is_empty() {
+                        // Finish the direction edge before draining its release.
                         break;
                     }
                     let next = frames.try_recv();
@@ -1860,6 +1863,70 @@ mod tests {
             false,
         );
         assert_eq!(out, [Press::Screenshot]);
+    }
+
+    #[test]
+    fn directional_long_press_repeat_cadence_and_no_double_trigger() {
+        for level in [0u8, 1, 2] {
+            let (first, repeat) = repeat_times(level);
+            assert!(first > repeat);
+            let mut held = HeldDirections::default();
+            let mut out = Vec::new();
+            let t0 = Instant::now();
+
+            // Press D-pad Down: emits once immediately, never during the initial delay.
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: BTN_DPAD_DOWN, ..Default::default() },
+                &mut out,
+                false,
+            );
+            assert_eq!(held.due(t0, first, repeat).collect::<Vec<_>>(), [Dir::Down]);
+            // Polling again at the exact same instant or inside the initial delay must not double-trigger.
+            assert!(held.due(t0, first, repeat).next().is_none());
+            assert!(held.due(t0 + first - Duration::from_millis(1), first, repeat).next().is_none());
+
+            // Overlapping left-stick Down while D-pad Down is already held must not double-trigger.
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: BTN_DPAD_DOWN, ly: -0.9, ..Default::default() },
+                &mut out,
+                false,
+            );
+            assert!(held.due(t0 + first - Duration::from_millis(1), first, repeat).next().is_none());
+
+            // Exact initial delay fires first repeat; immediate re-poll at same instant does not double-trigger.
+            let t1 = t0 + first;
+            assert_eq!(held.due(t1, first, repeat).collect::<Vec<_>>(), [Dir::Down]);
+            assert!(held.due(t1, first, repeat).next().is_none());
+            assert!(held.due(t1 + repeat - Duration::from_millis(1), first, repeat).next().is_none());
+
+            // Releasing D-pad while stick stays held continues the steady repeat cadence smoothly.
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: 0, ly: -0.9, ..Default::default() },
+                &mut out,
+                false,
+            );
+            let t2 = t1 + repeat;
+            assert_eq!(held.due(t2, first, repeat).collect::<Vec<_>>(), [Dir::Down]);
+            assert!(held.due(t2, first, repeat).next().is_none());
+
+            // Returning to neutral clears the timer so a fresh press starts with the full initial delay again.
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: 0, ly: 0.0, ..Default::default() },
+                &mut out,
+                false,
+            );
+            assert!(held.due(t2 + repeat, first, repeat).next().is_none());
+
+            let t3 = t2 + repeat + Duration::from_millis(20);
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: BTN_DPAD_DOWN, ..Default::default() },
+                &mut out,
+                false,
+            );
+            assert_eq!(held.due(t3, first, repeat).collect::<Vec<_>>(), [Dir::Down]);
+            assert!(held.due(t3 + repeat, first, repeat).next().is_none());
+            assert_eq!(held.due(t3 + first, first, repeat).collect::<Vec<_>>(), [Dir::Down]);
+        }
     }
 }
 

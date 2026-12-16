@@ -351,6 +351,10 @@ impl Receipt {
         Ok(())
     }
 
+    pub(super) fn owns_mode(&self) -> bool {
+        self.owns_mode
+    }
+
     pub(super) fn update(&mut self, code: u8) -> bool {
         match code {
             TAKING => self.owns_mode = true,

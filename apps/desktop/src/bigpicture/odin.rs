@@ -639,6 +639,11 @@ const INPUT_LIMIT: Duration = Duration::from_secs(1);
 const TCG_LIMIT: Duration = Duration::from_secs(60);
 
 pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
+    app.bigpicture.sync_input_tuning(
+        app.prefs.bigpicture_swap_ab,
+        app.prefs.bigpicture_repeat,
+        app.prefs.bigpicture_stick,
+    );
     let playing = app.bigpicture.playback;
     let active = app.bigpicture.active && !app.demo && !app.exiting;
     let state = &mut app.bigpicture.odin;
@@ -818,10 +823,15 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             layer.drawer = None;
             if let Some(bridge) = &mut layer.controller {
                 if !was_closing {
-                    // Worker disconnected without a logical close.
-                    bridge.notify(plumber::RETIRE);
-                }
-                if !layer.paused && target != Playback::Idle {
+                    // Menu worker crashed or disconnected without a logical close:
+                    // restore InputPlumber InterceptMode to 0 immediately instead of
+                    // sending RETIRE (which enters draining mode and delays release).
+                    if !layer.paused && target != Playback::Idle {
+                        bridge.invalidate(false);
+                    } else {
+                        bridge.notify(plumber::CLOSED);
+                    }
+                } else if !layer.paused && target != Playback::Idle {
                     bridge.invalidate(false);
                 }
             }

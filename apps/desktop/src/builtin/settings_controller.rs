@@ -811,15 +811,31 @@ impl ControllerPage {
         self.detected_controllers_ui(ui, t, &snapshot, &cfg);
         ui.add_space(12.0);
         let active_pad = selected_controller(&self.selected_controller, &snapshot.controllers).map(|(_, c)| c);
+        let active_device = active_pad.and_then(|pad| {
+            let key = client::pads::device_calibration_key(pad.vendor_id, pad.product_id, &pad.name);
+            (!key.is_empty()).then_some((key, pad.name.as_str()))
+        });
+        let effective_cal = active_device
+            .as_ref()
+            .map_or_else(|| cfg.calibration.clamped(), |(key, _)| cfg.calibration_for(key));
         let gyro_availability = GyroAvailability::from_controller(active_pad);
-        self.test_inputs_ui(ui, t, &snapshot, &cfg.calibration, gyro_availability);
+        self.test_inputs_ui(ui, t, &snapshot, &effective_cal, gyro_availability);
         ui.add_space(12.0);
         steam_input_families_ui(ui, t, &mut cfg);
         ui.add_space(12.0);
-        calibration_ui(ui, t, &mut cfg.calibration, gyro_availability);
+        calibration_ui(
+            ui,
+            t,
+            &mut cfg,
+            active_device.as_ref().map(|(k, n)| (k.as_str(), *n)),
+            gyro_availability,
+        );
 
         if cfg != before {
             cfg.calibration = sanitize_calibration(cfg.calibration);
+            for cal in cfg.device_calibrations.values_mut() {
+                *cal = sanitize_calibration(*cal);
+            }
             client::set_controller_settings(cfg.clone());
         }
 
@@ -1949,18 +1965,52 @@ fn steam_input_families_ui(ui: &mut Ui, t: &Theme, cfg: &mut ControllerSettings)
     });
 }
 
-fn calibration_ui(ui: &mut Ui, t: &Theme, cal: &mut PadCalibration, gyro: GyroAvailability) {
+fn calibration_ui(
+    ui: &mut Ui,
+    t: &Theme,
+    cfg: &mut ControllerSettings,
+    active_device: Option<(&str, &str)>,
+    gyro: GyroAvailability,
+) {
     let gyro_available = gyro.is_available();
     w::card(t).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        let custom_for_device = active_device.is_some_and(|(key, _)| cfg.device_calibrations.contains_key(key));
+        let mut use_custom = custom_for_device;
         ui.horizontal(|ui| {
             ui.label(w::text_semibold(t!("Calibration & Deadzones"), 16.0, t.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if w::button(ui, t, Some(icons::RESTORE), t!("Reset to defaults"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                    *cal = PadCalibration::default();
+                    if let Some((key, _)) = active_device
+                        && cfg.device_calibrations.contains_key(key)
+                    {
+                        cfg.set_device_calibration(key, PadCalibration::default());
+                    } else {
+                        cfg.calibration = PadCalibration::default();
+                    }
                 }
             });
         });
+        if let Some((key, name)) = active_device {
+            ui.add_space(6.0);
+            let desc = t!("Override deadzones and trigger thresholds only for {name}.", name = name);
+            switch(ui, t, t!("Per-controller calibration"), &desc, &mut use_custom);
+            if use_custom != custom_for_device {
+                if use_custom {
+                    let seed = cfg.calibration.clamped();
+                    cfg.set_device_calibration(key, seed);
+                } else {
+                    cfg.clear_device_calibration(key);
+                }
+            }
+        }
+        let cal = if let Some((key, _)) = active_device
+            && let Some(device_cal) = cfg.device_calibrations.get_mut(key)
+        {
+            device_cal
+        } else {
+            &mut cfg.calibration
+        };
         ui.add_space(8.0);
 
         egui::Grid::new("controller-calibration-grid")
@@ -2963,5 +3013,41 @@ mod controller_hardening_tests {
             GyroAvailability::from_controller(None),
             GyroAvailability::NoActiveController
         );
+    }
+
+    #[test]
+    fn per_device_deadzone_override_and_game_steam_input_persist_in_controller_settings() {
+        const APP_ID: AppId = 990_404;
+        let pad_a = make_pad("ds5", "DualSense", 0x054c, 0x0ce6, "SDL3", true, true);
+        let pad_b = make_pad("xb", "Xbox 360", 0x045e, 0x028e, "SDL3", true, false);
+        let key_a = client::pads::device_calibration_key(pad_a.vendor_id, pad_a.product_id, &pad_a.name);
+        let key_b = client::pads::device_calibration_key(pad_b.vendor_id, pad_b.product_id, &pad_b.name);
+
+        let mut cfg = ControllerSettings::default();
+        cfg.calibration.left_deadzone = 0.14;
+        cfg.set_device_calibration(
+            &key_a,
+            PadCalibration { left_deadzone: 0.32, trigger_threshold: 0.24, ..Default::default() },
+        );
+        client::set_controller_settings(cfg);
+        client::set_app_controller(APP_ID, SteamInputOverride::Disable.to_raw());
+
+        // Persist and simulate a full client restart.
+        let snapshot = client::controller_settings();
+        assert_eq!(snapshot.calibration_for(&key_a).left_deadzone, 0.32);
+        assert_eq!(snapshot.calibration_for(&key_a).trigger_threshold, 0.24);
+        assert_eq!(snapshot.calibration_for(&key_b).left_deadzone, 0.14);
+        assert_eq!(snapshot.app_overrides.get(&APP_ID), Some(&SteamInputOverride::Disable.to_raw()));
+
+        let json = serde_json::to_string(&snapshot).unwrap();
+        client::set_controller_settings(ControllerSettings::default());
+        assert_eq!(SteamInputOverride::from_raw(client::app_controller(APP_ID)), SteamInputOverride::Default);
+
+        let restored: ControllerSettings = serde_json::from_str(&json).unwrap();
+        client::set_controller_settings(restored);
+        assert_eq!(SteamInputOverride::from_raw(client::app_controller(APP_ID)), SteamInputOverride::Disable);
+        assert_eq!(client::controller_settings().calibration_for(&key_a).left_deadzone, 0.32);
+
+        client::set_controller_settings(ControllerSettings::default());
     }
 }

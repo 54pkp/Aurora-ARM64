@@ -162,12 +162,57 @@ impl FamilyToggles {
     }
 }
 
-/// Persisted global controller settings (Steam Input family toggles + calibration).
+/// Build a stable per-device calibration key from USB/BT vendor+product IDs or
+/// normalized device name.
+pub fn device_calibration_key(vendor_id: u16, product_id: u16, name: &str) -> String {
+    if vendor_id != 0 || product_id != 0 {
+        format!("{vendor_id:04x}:{product_id:04x}")
+    } else {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("name:{}", trimmed.to_ascii_lowercase())
+        }
+    }
+}
+
+/// Persisted global controller settings (Steam Input family toggles, global +
+/// per-device calibration, and per-game Steam Input overrides).
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct ControllerSettings {
     pub families: FamilyToggles,
     pub calibration: PadCalibration,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_calibrations: BTreeMap<String, PadCalibration>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub app_overrides: BTreeMap<AppId, u8>,
+}
+
+impl ControllerSettings {
+    /// Resolve effective calibration for a specific controller, preferring a
+    /// per-device override when configured and falling back to global calibration.
+    pub fn calibration_for(&self, device_key: &str) -> PadCalibration {
+        let key = device_key.trim();
+        if !key.is_empty()
+            && let Some(cal) = self.device_calibrations.get(key)
+        {
+            return cal.clamped();
+        }
+        self.calibration.clamped()
+    }
+
+    pub fn set_device_calibration(&mut self, device_key: impl Into<String>, cal: PadCalibration) {
+        let key = device_key.into().trim().to_owned();
+        if !key.is_empty() {
+            self.device_calibrations.insert(key, cal.clamped());
+        }
+    }
+
+    pub fn clear_device_calibration(&mut self, device_key: &str) -> bool {
+        self.device_calibrations.remove(device_key.trim()).is_some()
+    }
 }
 
 /// Per-launch resolution of `GameSettings.controller` (`0` default, `1` enable, `2` disable)
@@ -236,22 +281,52 @@ pub fn settings() -> ControllerSettings {
 
 pub fn set_settings(mut next: ControllerSettings) {
     next.calibration = next.calibration.clamped();
-    *settings_lock().lock().unwrap_or_else(|e| e.into_inner()) = next;
+    next.device_calibrations = next
+        .device_calibrations
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let trimmed = k.trim().to_owned();
+            (!trimmed.is_empty()).then_some((trimmed, v.clamped()))
+        })
+        .collect();
+    next.app_overrides.retain(|_, v| matches!(*v, 1 | 2));
+    {
+        let mut settings_guard = settings_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut app_guard = app_controllers_lock().lock().unwrap_or_else(|e| e.into_inner());
+        *app_guard = next.app_overrides.clone();
+        *settings_guard = next;
+    }
     crate::preferences_changed();
 }
 
 pub fn set_app_controllers(map: BTreeMap<AppId, u8>) {
-    let mut guard = app_controllers_lock().lock().unwrap_or_else(|e| e.into_inner());
-    *guard = map.into_iter().filter(|(_, v)| *v != 0).collect();
+    let mut settings_guard = settings_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut app_guard = app_controllers_lock().lock().unwrap_or_else(|e| e.into_inner());
+    for (id, mode) in map {
+        if matches!(mode, 1 | 2) {
+            app_guard.entry(id).or_insert(mode);
+            settings_guard.app_overrides.entry(id).or_insert(mode);
+        }
+    }
 }
 
 pub fn set_app_controller(app_id: AppId, mode: u8) {
-    let mut guard = app_controllers_lock().lock().unwrap_or_else(|e| e.into_inner());
-    if mode == 0 {
-        guard.remove(&app_id);
-    } else {
-        guard.insert(app_id, mode);
+    {
+        let mut settings_guard = settings_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut app_guard = app_controllers_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(mode, 1 | 2) {
+            app_guard.insert(app_id, mode);
+            settings_guard.app_overrides.insert(app_id, mode);
+        } else {
+            app_guard.remove(&app_id);
+            settings_guard.app_overrides.remove(&app_id);
+        }
     }
+    crate::preferences_changed();
+}
+
+pub fn app_controllers() -> BTreeMap<AppId, u8> {
+    app_controllers_lock().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub fn app_controller(app_id: AppId) -> u8 {
@@ -405,6 +480,43 @@ pub fn virtual_pad_backend() -> &'static str {
 
 pub fn virtual_pad_hint() -> &'static str {
     crate::vpad::unavailable_hint()
+}
+
+/// Build a calibrated [`LauncherPadSample`] for the live launcher / Big Picture
+/// input pipeline so configured stick deadzones and trigger thresholds apply
+/// live (not only in UI inspection). Face buttons remain unswapped here because
+/// Big Picture applies `bigpicture_swap_ab` at the UI/pad-reader layer.
+#[allow(clippy::too_many_arguments)]
+fn build_launcher_sample(
+    id: u32,
+    buttons: u16,
+    misc: bool,
+    raw_lx: f32,
+    raw_ly: f32,
+    raw_rx: f32,
+    raw_ry: f32,
+    raw_lt: f32,
+    raw_rt: f32,
+    touchpads: [TouchpadFinger; 2],
+    cal: &PadCalibration,
+) -> LauncherPadSample {
+    let c = cal.clamped();
+    let (lx, ly) = shm::apply_stick_f32(raw_lx, raw_ly, c.left_deadzone);
+    let (rx, ry) = shm::apply_stick_f32(raw_rx, raw_ry, c.right_deadzone);
+    let lt = shm::apply_trigger_f32(raw_lt, c.trigger_threshold);
+    let rt = shm::apply_trigger_f32(raw_rt, c.trigger_threshold);
+    LauncherPadSample {
+        id,
+        buttons,
+        misc,
+        lx,
+        ly,
+        rx,
+        ry,
+        lt,
+        rt,
+        touchpads,
+    }
 }
 
 /// Build a [`LiveInput`] from raw normalized axes + XInput buttons and apply [`PadCalibration`].
@@ -1149,9 +1261,9 @@ mod platform {
     use super::shm::{self, Shared, State};
     use super::{
         ConnectedPadSummary, ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot, FORCE_RESCAN,
-        LauncherPadFrame, LauncherPadSample, build_live_input, emit_launcher_frame, has_launcher_subscriber,
-        publish_summary, rumble_lock, sdl_dyn::{self, Gp, Sdl}, settings, ui_active, vpad_active,
-        vpad_include_xbox,
+        LauncherPadFrame, build_launcher_sample, build_live_input, device_calibration_key, emit_launcher_frame,
+        has_launcher_subscriber, publish_summary, rumble_lock, sdl_dyn::{self, Gp, Sdl}, settings, ui_active,
+        vpad_active, vpad_include_xbox,
     };
     use std::collections::HashSet;
     use std::ffi::{c_char, c_void};
@@ -1399,7 +1511,6 @@ mod platform {
             }
 
             let cfg = settings();
-            let cal = cfg.calibration;
             let rumble_target = rumble_lock().lock().unwrap_or_else(|e| e.into_inner()).take();
             let game_active = USERS.load(Ordering::Acquire) > 0;
             let virtual_on = vpad_active();
@@ -1418,6 +1529,7 @@ mod platform {
                     unsafe { (sdl.close)(o.gp) };
                     return false;
                 }
+                let pad_cal = cfg.calibration_for(&device_calibration_key(o.vendor, o.product, &o.name));
                 let (buttons, misc, touchpad, paddles, sticks, triggers, motion) = sdl_dyn::read_raw(sdl, o.gp);
                 let lx_f = sticks[0] as f32 / 32767.0;
                 let ly_f = sticks[1] as f32 / 32767.0;
@@ -1426,18 +1538,19 @@ mod platform {
                 let lt_f = triggers[0].max(0) as f32 / 32767.0;
                 let rt_f = triggers[1].max(0) as f32 / 32767.0;
                 let touchpads = sdl_dyn::read_touchpads(sdl, o.gp, touchpad);
-                launcher_pads.push(LauncherPadSample {
-                    id: o.id,
+                launcher_pads.push(build_launcher_sample(
+                    o.id,
                     buttons,
                     misc,
-                    lx: lx_f.clamp(-1.0, 1.0),
-                    ly: ly_f.clamp(-1.0, 1.0),
-                    rx: rx_f.clamp(-1.0, 1.0),
-                    ry: ry_f.clamp(-1.0, 1.0),
-                    lt: lt_f.clamp(0.0, 1.0),
-                    rt: rt_f.clamp(0.0, 1.0),
+                    lx_f,
+                    ly_f,
+                    rx_f,
+                    ry_f,
+                    lt_f,
+                    rt_f,
                     touchpads,
-                });
+                    &pad_cal,
+                ));
 
                 summary.total += 1;
                 if let Some(m) = &o.mapping {
@@ -1481,7 +1594,7 @@ mod platform {
                 };
 
                 let id_str = format!("sdl-{}", o.id);
-                if rumble_target.as_deref() == Some(id_str.as_str()) && cal.rumble_enabled {
+                if rumble_target.as_deref() == Some(id_str.as_str()) && pad_cal.rumble_enabled {
                     unsafe { (sdl.rumble)(o.gp, 0xFFFF, 0xFFFF, 400) };
                 }
 
@@ -1492,14 +1605,14 @@ mod platform {
                     && super::should_publish_to_shm(o.family, o.has_hid_path, &cfg.families, real_xinput_count, &mut xbox_skipped);
                 if want_shm {
                     if let Some(s) = shared {
-                        let mut calibrated = cal.apply_to_state(raw_state);
+                        let mut calibrated = pad_cal.apply_to_state(raw_state);
                         calibrated.packet = o.last_shm.packet;
                         if calibrated != o.last_shm {
                             calibrated.packet = calibrated.packet.wrapping_add(1);
                         }
                         o.last_shm = calibrated;
                         s.slots[shm_idx].write(Some(calibrated));
-                        let want = if cal.rumble_enabled { s.slots[shm_idx].rumble() } else { (0, 0) };
+                        let want = if pad_cal.rumble_enabled { s.slots[shm_idx].rumble() } else { (0, 0) };
                         if want != o.rumble || (want != (0, 0) && o.rumbled.elapsed() > Duration::from_secs(20)) {
                             let ms = if want == (0, 0) { 0 } else { 30_000 };
                             unsafe { (sdl.rumble)(o.gp, want.0, want.1, ms) };
@@ -1528,7 +1641,7 @@ mod platform {
                         }
                     }
                     if let Some(vp) = o.vpad.as_mut() {
-                        let calibrated = cal.apply_to_state(raw_state);
+                        let calibrated = pad_cal.apply_to_state(raw_state);
                         let _ = vp.update(crate::vpad::VirtualPadState {
                             buttons: calibrated.buttons,
                             lx: calibrated.lx,
@@ -1539,7 +1652,7 @@ mod platform {
                             rt: calibrated.rt,
                         });
                         if let Some((low, high)) = vp.poll_rumble() {
-                            if cal.rumble_enabled {
+                            if pad_cal.rumble_enabled {
                                 let ms = if low == 0 && high == 0 { 0 } else { 30_000 };
                                 unsafe { (sdl.rumble)(o.gp, low, high, ms) };
                             }
@@ -1571,7 +1684,7 @@ mod platform {
                         accel,
                         gyro,
                         has_m,
-                        &cal,
+                        &pad_cal,
                     );
                     ui_list.push(DetectedController {
                         id: id_str,
@@ -1666,7 +1779,6 @@ mod platform {
                 }
             }
             let cfg = settings();
-            let cal = cfg.calibration;
             let rumble_target = rumble_lock().lock().unwrap_or_else(|e| e.into_inner()).take();
             let mut list = Vec::new();
             let mut launcher_pads = Vec::new();
@@ -1674,26 +1786,29 @@ mod platform {
                 for i in 0..4usize {
                     let mut xp = XPad::default();
                     if unsafe { get(i as u32, &mut xp) } == 0 {
+                        let name = format!("Xbox Controller #{}", i + 1);
+                        let pad_cal = cfg.calibration_for(&device_calibration_key(0x045e, 0, &name));
                         let lx_f = (xp.lx as f32 / 32767.0).clamp(-1.0, 1.0);
                         let ly_f = (xp.ly as f32 / 32767.0).clamp(-1.0, 1.0);
                         let rx_f = (xp.rx as f32 / 32767.0).clamp(-1.0, 1.0);
                         let ry_f = (xp.ry as f32 / 32767.0).clamp(-1.0, 1.0);
                         let lt_f = (xp.lt as f32 / 255.0).clamp(0.0, 1.0);
                         let rt_f = (xp.rt as f32 / 255.0).clamp(0.0, 1.0);
-                        launcher_pads.push(LauncherPadSample {
-                            id: i as u32 + 1,
-                            buttons: xp.buttons,
-                            misc: false,
-                            lx: lx_f,
-                            ly: ly_f,
-                            rx: rx_f,
-                            ry: ry_f,
-                            lt: lt_f,
-                            rt: rt_f,
-                            touchpads: Default::default(),
-                        });
+                        launcher_pads.push(build_launcher_sample(
+                            i as u32 + 1,
+                            xp.buttons,
+                            false,
+                            lx_f,
+                            ly_f,
+                            rx_f,
+                            ry_f,
+                            lt_f,
+                            rt_f,
+                            Default::default(),
+                            &pad_cal,
+                        ));
                         let id = format!("xinput-{i}");
-                        if rumble_target.as_deref() == Some(id.as_str()) && cal.rumble_enabled
+                        if rumble_target.as_deref() == Some(id.as_str()) && pad_cal.rumble_enabled
                             && let Some(set_fn) = set
                         {
                             let mut v = [0x5000u16, 0x9000u16];
@@ -1714,11 +1829,11 @@ mod platform {
                                 [0.0; 3],
                                 [0.0; 3],
                                 false,
-                                &cal,
+                                &pad_cal,
                             );
                             list.push(DetectedController {
                                 id,
-                                name: format!("Xbox Controller #{}", i + 1),
+                                name,
                                 family: ControllerFamily::Xbox,
                                 vendor_id: 0x045e,
                                 product_id: 0,
@@ -1763,9 +1878,9 @@ mod platform {
     use super::shm::State;
     use super::{
         ConnectedPadSummary, ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot, FORCE_RESCAN,
-        LauncherPadFrame, LauncherPadSample, LiveInput, build_live_input, emit_launcher_frame, has_launcher_subscriber,
-        publish_summary, rumble_lock, sdl_dyn::{self, Gp, Sdl}, settings, ui_active, vpad_active,
-        vpad_include_xbox,
+        LauncherPadFrame, LiveInput, build_launcher_sample, build_live_input, device_calibration_key,
+        emit_launcher_frame, has_launcher_subscriber, publish_summary, rumble_lock, sdl_dyn::{self, Gp, Sdl}, settings,
+        ui_active, vpad_active, vpad_include_xbox,
     };
     use std::collections::{HashMap, HashSet};
     use std::fs::File;
@@ -2081,7 +2196,6 @@ mod platform {
                 }
             }
             let cfg = settings();
-            let cal = cfg.calibration;
             let rumble_target = rumble_lock().lock().unwrap_or_else(|e| e.into_inner()).take();
             let virtual_on = vpad_active();
             let virtual_include_xbox = vpad_include_xbox();
@@ -2097,8 +2211,9 @@ mod platform {
                     unsafe { (sdl.close)(o.gp) };
                     return false;
                 }
+                let pad_cal = cfg.calibration_for(&device_calibration_key(o.vendor, o.product, &o.name));
                 let id_str = sdl_connection_id(o.id, o.launcher_id);
-                if rumble_target.as_deref() == Some(id_str.as_str()) && cal.rumble_enabled {
+                if rumble_target.as_deref() == Some(id_str.as_str()) && pad_cal.rumble_enabled {
                     let ok = unsafe { (sdl.rumble)(o.gp, 0xFFFF, 0xFFFF, 400) };
                     if !ok {
                         evdev_rumble_fallback(o.kernel_input.as_deref(), o.vendor, o.product);
@@ -2112,18 +2227,19 @@ mod platform {
                 let lt_f = (triggers[0].max(0) as f32 / 32767.0).clamp(0.0, 1.0);
                 let rt_f = (triggers[1].max(0) as f32 / 32767.0).clamp(0.0, 1.0);
                 let touchpads = sdl_dyn::read_touchpads(sdl, o.gp, touchpad);
-                launcher_pads.push(LauncherPadSample {
-                    id: o.launcher_id,
+                launcher_pads.push(build_launcher_sample(
+                    o.launcher_id,
                     buttons,
                     misc,
-                    lx: lx_f,
-                    ly: ly_f,
-                    rx: rx_f,
-                    ry: ry_f,
-                    lt: lt_f,
-                    rt: rt_f,
+                    lx_f,
+                    ly_f,
+                    rx_f,
+                    ry_f,
+                    lt_f,
+                    rt_f,
                     touchpads,
-                });
+                    &pad_cal,
+                ));
 
                 summary.total += 1;
                 if let Some(m) = &o.mapping {
@@ -2177,7 +2293,7 @@ mod platform {
                             family: o.family.slot_family(),
                             ..Default::default()
                         };
-                        let calibrated = cal.apply_to_state(raw_state);
+                        let calibrated = pad_cal.apply_to_state(raw_state);
                         let _ = vp.update(crate::vpad::VirtualPadState {
                             buttons: calibrated.buttons,
                             lx: calibrated.lx,
@@ -2188,7 +2304,7 @@ mod platform {
                             rt: calibrated.rt,
                         });
                         if let Some((low, high)) = vp.poll_rumble() {
-                            if cal.rumble_enabled {
+                            if pad_cal.rumble_enabled {
                                 let ms = if low == 0 && high == 0 { 0 } else { 30_000 };
                                 let ok = unsafe { (sdl.rumble)(o.gp, low, high, ms) };
                                 if !ok && (low != 0 || high != 0) {
@@ -2222,7 +2338,7 @@ mod platform {
                         accel,
                         gyro,
                         has_m,
-                        &cal,
+                        &pad_cal,
                     );
                     let slot = (slot_idx < 4).then(|| {
                         let s = slot_idx;
@@ -2785,7 +2901,6 @@ mod platform {
             }
 
             let cfg = settings();
-            let cal = cfg.calibration;
             let mut list = Vec::with_capacity(nodes.len());
             let mut launcher_pads = Vec::with_capacity(nodes.len());
             let mut summary = ConnectedPadSummary { sdl_active: false, ..Default::default() };
@@ -2816,19 +2931,21 @@ mod platform {
                         }
                     }
                 }
+                let pad_cal = cfg.calibration_for(&device_calibration_key(pad.vendor_id, pad.product_id, &pad.name));
                 if let OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } = node {
-                    launcher_pads.push(LauncherPadSample {
-                        id: pad.launcher_id,
-                        buttons: raw.buttons,
-                        misc: raw.misc,
-                        lx: raw.lx,
-                        ly: raw.ly,
-                        rx: raw.rx,
-                        ry: raw.ry,
-                        lt: raw.lt,
-                        rt: raw.rt,
-                        touchpads: raw.touchpads,
-                    });
+                    launcher_pads.push(build_launcher_sample(
+                        pad.launcher_id,
+                        raw.buttons,
+                        raw.misc,
+                        raw.lx,
+                        raw.ly,
+                        raw.rx,
+                        raw.ry,
+                        raw.lt,
+                        raw.rt,
+                        raw.touchpads,
+                        &pad_cal,
+                    ));
                 }
                 if ui_active() {
                     let live = match node {
@@ -2846,7 +2963,7 @@ mod platform {
                             [0.0; 3],
                             [0.0; 3],
                             false,
-                            &cal,
+                            &pad_cal,
                         ),
                         OpenNode::MetadataOnly => LiveInput::default(),
                     };
@@ -2997,6 +3114,7 @@ mod tests {
                 rumble_enabled: false,
                 nintendo_layout: true,
             },
+            ..Default::default()
         };
         let json = serde_json::to_string(&s).unwrap();
         let back: ControllerSettings = serde_json::from_str(&json).unwrap();
@@ -3005,11 +3123,144 @@ mod tests {
         set_settings(ControllerSettings {
             families: s.families,
             calibration: PadCalibration { left_deadzone: 0.99, gyro_sensitivity: 9.0, ..s.calibration },
+            ..Default::default()
         });
         let stored = settings();
         assert_eq!(stored.calibration.left_deadzone, 0.50);
         assert_eq!(stored.calibration.gyro_sensitivity, 4.0);
         set_settings(ControllerSettings::default());
+    }
+
+    #[test]
+    fn build_launcher_sample_applies_deadzones_and_trigger_thresholds_live() {
+        let cal = PadCalibration {
+            left_deadzone: 0.30,
+            right_deadzone: 0.25,
+            trigger_threshold: 0.20,
+            nintendo_layout: true,
+            ..Default::default()
+        };
+        // Inputs inside deadzone / below trigger threshold must zero out live.
+        let inside = build_launcher_sample(
+            1,
+            0x1000,
+            false,
+            0.20,
+            -0.15,
+            0.10,
+            0.18,
+            0.15,
+            0.19,
+            Default::default(),
+            &cal,
+        );
+        assert_eq!((inside.lx, inside.ly), (0.0, 0.0));
+        assert_eq!((inside.rx, inside.ry), (0.0, 0.0));
+        assert_eq!((inside.lt, inside.rt), (0.0, 0.0));
+        // Face buttons stay unswapped in LauncherPadSample so Big Picture swap_ab does not double-swap.
+        assert_eq!(inside.buttons, 0x1000);
+
+        // Inputs past deadzone / trigger threshold rescale smoothly into (0.0..=1.0).
+        let outside = build_launcher_sample(
+            2,
+            0x2000,
+            true,
+            0.65,
+            0.0,
+            0.0,
+            -0.625,
+            0.60,
+            1.0,
+            Default::default(),
+            &cal,
+        );
+        assert!((outside.lx - 0.5).abs() < 0.01);
+        assert_eq!(outside.ly, 0.0);
+        assert_eq!(outside.rx, 0.0);
+        assert!((outside.ry + 0.5).abs() < 0.01);
+        assert!((outside.lt - 0.5).abs() < 0.01);
+        assert!((outside.rt - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn per_device_calibration_overrides_global_and_persists_clamped() {
+        let mut cfg = ControllerSettings::default();
+        cfg.calibration.left_deadzone = 0.12;
+        let ds5_key = device_calibration_key(0x054c, 0x0ce6, "DualSense");
+        assert_eq!(ds5_key, "054c:0ce6");
+        let generic_key = device_calibration_key(0, 0, "  Odin Builtin Pad ");
+        assert_eq!(generic_key, "name:odin builtin pad");
+
+        cfg.set_device_calibration(
+            &ds5_key,
+            PadCalibration {
+                left_deadzone: 0.35,
+                right_deadzone: 0.90, // clamps to 0.50
+                trigger_threshold: 0.25,
+                ..Default::default()
+            },
+        );
+        let ds5_cal = cfg.calibration_for(&ds5_key);
+        assert_eq!(ds5_cal.left_deadzone, 0.35);
+        assert_eq!(ds5_cal.right_deadzone, 0.50);
+        assert_eq!(ds5_cal.trigger_threshold, 0.25);
+
+        // Other devices fall back to global calibration.
+        let xbox_cal = cfg.calibration_for(&device_calibration_key(0x045e, 0x028e, "Xbox 360"));
+        assert_eq!(xbox_cal.left_deadzone, 0.12);
+
+        // Round-trip through JSON preserves per-device overrides.
+        let json = serde_json::to_string(&cfg).unwrap();
+        let restored: ControllerSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.calibration_for(&ds5_key).left_deadzone, 0.35);
+        assert!(cfg.clear_device_calibration(&ds5_key));
+        assert_eq!(cfg.calibration_for(&ds5_key).left_deadzone, 0.12);
+    }
+
+    #[test]
+    fn per_game_steam_input_override_persists_across_restart_and_legacy_merge() {
+        const APP_A: AppId = 900_101;
+        const APP_B: AppId = 900_102;
+        const APP_C: AppId = 900_103;
+        let before_rev = crate::preferences_revision();
+
+        set_app_controller(APP_A, 2);
+        set_app_controller(APP_B, 1);
+        assert!(crate::preferences_revision() > before_rev);
+        assert_eq!(app_controller(APP_A), 2);
+        assert_eq!(app_controller(APP_B), 1);
+
+        // Snapshot persisted settings (as SteamApp::sync_client_preferences does).
+        let saved = settings();
+        assert_eq!(saved.app_overrides.get(&APP_A), Some(&2));
+        assert_eq!(saved.app_overrides.get(&APP_B), Some(&1));
+        let json = serde_json::to_string(&saved).unwrap();
+
+        // Simulate restart: reset in-memory state, then reload from JSON.
+        set_settings(ControllerSettings::default());
+        assert_eq!(app_controller(APP_A), 0);
+        assert_eq!(app_controller(APP_B), 0);
+
+        let reloaded: ControllerSettings = serde_json::from_str(&json).unwrap();
+        set_settings(reloaded);
+        assert_eq!(app_controller(APP_A), 2);
+        assert_eq!(app_controller(APP_B), 1);
+
+        // Legacy library map load must not clobber persisted overrides, but migrates new entries.
+        let mut legacy = BTreeMap::new();
+        legacy.insert(APP_A, 1); // stale vs persisted 2
+        legacy.insert(APP_C, 2); // legacy-only -> migrated
+        set_app_controllers(legacy);
+        assert_eq!(app_controller(APP_A), 2);
+        assert_eq!(app_controller(APP_B), 1);
+        assert_eq!(app_controller(APP_C), 2);
+
+        // Reset back to default removes persisted entry.
+        set_app_controller(APP_A, 0);
+        set_app_controller(APP_B, 0);
+        set_app_controller(APP_C, 0);
+        assert_eq!(app_controller(APP_A), 0);
+        assert!(!settings().app_overrides.contains_key(&APP_A));
     }
 
     #[test]

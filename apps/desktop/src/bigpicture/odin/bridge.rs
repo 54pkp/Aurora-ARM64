@@ -179,7 +179,11 @@ impl Bridge {
                         wake.request();
                     }
                     reader_lost.store(true, Ordering::Release);
-                    if process.wait().is_ok_and(|status| !status.success())
+                    let needs_rescue = match process.wait() {
+                        Ok(status) => !status.success() || receipt.as_ref().is_some_and(plumber::Receipt::owns_mode),
+                        Err(_) => true,
+                    };
+                    if needs_rescue
                         && let Some(receipt) = receipt
                     {
                         if let Err(e) = receipt.rescue() {

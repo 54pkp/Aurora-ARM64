@@ -350,3 +350,43 @@ async fn read_only_target_inspection_reports_active_profile_without_mutating_dev
     assert!(TargetProfile::inspect(&lease.bus).await.is_err());
     assert!(device.0.lock().unwrap().writes.is_empty());
 }
+
+#[tokio::test]
+async fn abnormal_menu_crash_resync_immediately_restores_intercept_mode_zero() {
+    let (_daemon, server, mut lease, device) = setup().await.unwrap();
+    let (mut app, guard) = UnixStream::pair().unwrap();
+    let client = async {
+        wait_for(&device, |m| m.path.is_empty()).await;
+        // Open menu and hold a navigation key as the menu worker crashes.
+        signal(&server, "ui_guide", 1.0).await;
+        signal(&server, "ui_guide", 0.0).await;
+        assert_eq!(app.read_u8().await.unwrap(), TAKING);
+        assert_eq!(app.read_u8().await.unwrap(), Key::Guide as u8);
+        assert_eq!(device.0.lock().unwrap().mode, ON);
+        app.write_u8(MAPPED).await.unwrap();
+        signal(&server, "ui_down", 1.0).await;
+        assert_eq!(app.read_u8().await.unwrap(), Key::Down as u8);
+
+        // Abnormal crash path sends RESYNC directly (without RETIRE),
+        // immediately restoring InterceptMode = 0 even while ui_down is still held.
+        app.write_u8(RESYNC).await.unwrap();
+        assert_eq!(app.read_u8().await.unwrap(), RELEASED);
+        assert_eq!(app.read_u8().await.unwrap(), INVALIDATED);
+        assert_eq!(device.0.lock().unwrap().mode, 0);
+
+        // Delayed release of ui_down must not re-acquire capture.
+        signal(&server, "ui_down", 0.0).await;
+        assert_eq!(device.0.lock().unwrap().mode, 0);
+        app.shutdown().await.unwrap();
+    };
+    let (status, _) = timeout(Duration::from_secs(8), async { tokio::join!(lease.run(guard), client) })
+        .await
+        .unwrap();
+    status.unwrap();
+    lease.restore().await.unwrap();
+    let final_state = device.0.lock().unwrap();
+    assert_eq!(final_state.mode, 0);
+    assert_eq!(final_state.yaml, MOCK_MAP);
+    assert_eq!(final_state.path, PATH);
+    assert_eq!(final_state.writes, ["temporary", "mode 3", "mode 0", "original"]);
+}

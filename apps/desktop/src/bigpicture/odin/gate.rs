@@ -227,6 +227,12 @@ impl Gate {
                 };
                 return self.send_chord(trigger, emitted, now);
             }
+            // Pressing Back (East) while holding Guide before an overlay opens
+            // cancels the pending hotkey cleanly so releasing Guide restores mode 0.
+            if key == Key::East && !self.visible && !self.open_sent {
+                self.guide_chord = true;
+                return self.closed(now);
+            }
             return Step::Ignore;
         }
         // Do not accept a button a player was pressing before the drawer
@@ -395,6 +401,7 @@ impl Gate {
         if let Some((key, at)) = self.repeat
             && at <= now
             && self.visible
+            && self.held & key.mask() != 0
         {
             self.repeat = Some((key, now + Duration::from_millis(95)));
             return self.send(key, now);
@@ -1186,5 +1193,56 @@ mod tests {
             assert_eq!(g.closed(t), Step::Release);
             assert!(!g.is_captured());
         }
+    }
+
+    #[test]
+    fn interrupted_guide_chord_cancels_cleanly_and_restores_ungrabbed_state() {
+        let mut g = Gate::default();
+        let t0 = Instant::now();
+
+        // Guide held -> acquires capture, then user interrupts with Back (ui_back) before opening.
+        assert_eq!(g.event("ui_guide", 1.0, t0), Step::Acquire);
+        assert!(g.is_captured());
+        assert_eq!(g.event("ui_back", 1.0, t0 + Duration::from_millis(20)), Step::Ignore);
+        assert!(g.draining());
+
+        // Releasing Guide and Back must NOT open a menu and must release grab cleanly.
+        assert_eq!(g.event("ui_guide", 0.0, t0 + Duration::from_millis(40)), Step::Ignore);
+        assert_eq!(g.event("ui_back", 0.0, t0 + Duration::from_millis(60)), Step::Release);
+        assert!(!g.is_captured());
+        assert!(!g.draining());
+        assert_eq!(g.deadline(), None);
+
+        // Next Guide tap works normally after recovery.
+        let t1 = t0 + Duration::from_millis(400);
+        assert_eq!(g.event("ui_guide", 1.0, t1), Step::Acquire);
+        assert_eq!(g.event("ui_guide", 0.0, t1 + Duration::from_millis(20)), Step::Key(Key::Guide));
+        assert_eq!(g.closed(t1 + Duration::from_millis(30)), Step::Release);
+        assert!(!g.is_captured());
+    }
+
+    #[test]
+    fn abnormal_menu_crash_invalidate_releases_held_chord_without_stuck_grab() {
+        let mut g = Gate::default();
+        let t0 = Instant::now();
+
+        // Menu opens and maps, user holds Down + Guide when the menu process crashes.
+        assert_eq!(g.event("ui_guide", 1.0, t0), Step::Acquire);
+        assert_eq!(g.event("ui_guide", 0.0, t0 + Duration::from_millis(10)), Step::Key(Key::Guide));
+        g.mapped();
+        assert_eq!(g.event("ui_down", 1.0, t0 + Duration::from_millis(20)), Step::Key(Key::Down));
+        assert_eq!(g.event("ui_guide", 1.0, t0 + Duration::from_millis(30)), Step::Ignore);
+
+        // Crash recovery invalidates the gate immediately (blocking held keys).
+        g.invalidate();
+        assert!(!g.is_captured());
+        assert!(!g.draining());
+        assert_eq!(g.deadline(), None);
+
+        // Delayed releases of previously held keys must be ignored and never re-acquire grab.
+        assert_eq!(g.event("ui_guide", 0.0, t0 + Duration::from_millis(50)), Step::Ignore);
+        assert_eq!(g.event("ui_down", 0.0, t0 + Duration::from_millis(60)), Step::Ignore);
+        assert!(!g.is_captured());
+        assert_eq!(g.held_mask(), 0);
     }
 }

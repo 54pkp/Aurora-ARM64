@@ -3981,3 +3981,5 @@
 "Confirmation timed out" = "确认已超时"
 "Plugin timed out. Check the result before retrying." = "插件响应超时。请先确认结果后再重试。"
 "Plugin call failed" = "插件调用失败"
+"Per-controller calibration" = "按手柄单独校准"
+"Override deadzones and trigger thresholds only for {name}." = "仅为 {name} 覆盖摇杆死区与扳机阈值。"
