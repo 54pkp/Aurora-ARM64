@@ -714,10 +714,7 @@ impl Library {
             .app_name(app)
             .map(String::from)
             .unwrap_or_else(|| g.name.clone());
-        let op_busy = ctx.state.playing == Some(app)
-            || ctx.state.moving.contains_key(&app)
-            || ctx.state.backing_up.contains_key(&app)
-            || ctx.state.downloads.get(&app).is_some_and(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed));
+        let op_busy = self.is_app_busy(ctx, app);
         w::panel(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(w::text_semibold(t!("Size of installation: {size}", size = ui::bytes(g.size_on_disk)), 15.0, t.text));
@@ -735,7 +732,7 @@ impl Library {
                         local::open_folder(&pfx);
                     }
                 }
-                if w::button(ui, t, Some(icons::SHIELD), t!("Verify integrity of game files"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                if ui.add_enabled_ui(!op_busy, |ui| w::button(ui, t, Some(icons::SHIELD), t!("Verify integrity of game files"), w::Kind::Secondary, w::Size::Sm)).inner.clicked() {
                     self.start_verify(ctx, g);
                 }
                 if ui.add_enabled_ui(!op_busy, |ui| w::button(ui, t, Some(icons::DRIVES), t!("Move install folder…"), w::Kind::Secondary, w::Size::Sm)).inner.clicked() {
@@ -797,7 +794,7 @@ impl Library {
         }
         ui.add_space(14.0);
         if !crate::builtin::is_soundtrack_app(&ctx.state, &ctx.local, app)
-            && w::button(ui, t, Some(icons::TRASH), t!("Uninstall…"), w::Kind::Danger, w::Size::Sm).clicked()
+            && ui.add_enabled_ui(!op_busy, |ui| w::button(ui, t, Some(icons::TRASH), t!("Uninstall…"), w::Kind::Danger, w::Size::Sm)).inner.clicked()
         {
             self.dialog = Some(super::Dialog::Uninstall);
             self.selected = Some(app);

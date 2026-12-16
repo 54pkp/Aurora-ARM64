@@ -10,7 +10,14 @@ pub struct Selection {
 }
 
 fn distinct(from: &Path, to: &Path) -> Result<(), StorageError> {
-    if from == to {
+    let invalid = |p: &Path| {
+        p.as_os_str().is_empty()
+            || p.components().any(|c| matches!(c, std::path::Component::ParentDir))
+    };
+    if invalid(from) || invalid(to) {
+        return Err(StorageError::UnsafeDirectory);
+    }
+    if from == to || from.starts_with(to) || to.starts_with(from) {
         Err(StorageError::Occupied)
     } else {
         Ok(())
@@ -53,6 +60,7 @@ impl Selection {
         if game.install_dir != game.library.join("steamapps/common").join(folder) {
             return Err(StorageError::UnsafeDirectory);
         }
+        distinct(&game.library, dest)?;
         let from = odin_storage::recheck(&game.library, Some(&self.from))?;
         let to = odin_storage::recheck(dest, Some(&self.to))?;
         let _source = from.check_game(
@@ -127,4 +135,29 @@ fn identical_library_paths_include_canonical_aliases() {
         Err(StorageError::Occupied)
     );
     assert_eq!(distinct(Path::new("sd"), Path::new("sd2")), Ok(()));
+}
+
+#[cfg(test)]
+#[test]
+fn overlapping_and_invalid_move_targets_are_rejected() {
+    assert_eq!(
+        distinct(Path::new("/mnt/sd/Steam"), Path::new("/mnt/sd/Steam/nested")),
+        Err(StorageError::Occupied)
+    );
+    assert_eq!(
+        distinct(Path::new("/mnt/sd/Steam/nested"), Path::new("/mnt/sd/Steam")),
+        Err(StorageError::Occupied)
+    );
+    assert_eq!(
+        distinct(Path::new(""), Path::new("/mnt/sd/Steam")),
+        Err(StorageError::UnsafeDirectory)
+    );
+    assert_eq!(
+        distinct(Path::new("/mnt/sd/../other"), Path::new("/mnt/internal")),
+        Err(StorageError::UnsafeDirectory)
+    );
+    assert_eq!(
+        distinct(Path::new("/mnt/internal/Steam"), Path::new("/mnt/sd/Steam")),
+        Ok(())
+    );
 }

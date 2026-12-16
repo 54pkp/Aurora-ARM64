@@ -451,7 +451,7 @@ fn review_meta(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, r: &model::UserReview, wid
     ui.vertical(|ui| {
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 3.0;
-        let (icon, verdict, color) = if r.recommended { (icons::THUMBS_UP, t!("Recommended"), t.online) } else { (icons::THUMBS_DOWN, t!("Not Recommended"), t.danger) };
+        let (icon, verdict, color) = if r.recommended { (icons::THUMBS_UP, t!("Recommended|review"), t.online) } else { (icons::THUMBS_DOWN, t!("Not Recommended"), t.danger) };
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
             if !r.url.is_empty() && w::icon_button(ui, t, icons::EXTERNAL, t!("Open on Steam"), false, 0).clicked() {
                 crate::links::open_http(&r.url);

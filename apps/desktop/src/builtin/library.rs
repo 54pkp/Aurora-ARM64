@@ -675,7 +675,12 @@ impl Extension for Library {
                     .unwrap_or_else(|| app_id.to_string());
                 match result {
                     Ok(rep) => ctx.toast(t!("{name} backed up to {path}", name = name, path = rep.backup_dir.display())),
-                    Err(e) => ctx.toast(i18n::tr_dyn(e)),
+                    Err(e) => {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        ctx.toast(i18n::tr_dyn(&install_storage::failure(e)));
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        ctx.toast(i18n::tr_dyn(e));
+                    }
                 }
             }
             client::Event::RestoreFinished { result } => match result {
@@ -683,7 +688,12 @@ impl Extension for Library {
                     ctx.toast(t!("{name} restored to {path}", name = rep.name, path = rep.library.display()));
                     ctx.act(extensions::Action::ReloadLocal);
                 }
-                Err(e) => ctx.toast(i18n::tr_dyn(e)),
+                Err(e) => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    ctx.toast(i18n::tr_dyn(&install_storage::failure(e)));
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    ctx.toast(i18n::tr_dyn(e));
+                }
             },
             client::Event::LoggedIn { steam_id, .. } => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4105,6 +4115,10 @@ impl Library {
             ctx.toast(soundtrack_notice());
             return;
         }
+        if self.is_app_busy(ctx, g.app_id) {
+            ctx.toast(t!("Busy"));
+            return;
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.reports.remove(&g.app_id);
         ctx.send(Command::VerifyGame {
@@ -4862,7 +4876,7 @@ impl Library {
             self.dialog = None;
             return;
         }
-        let running = ctx.state.playing == Some(id);
+        let blocked = uninstall_block(ctx.state, self.uninstalling.contains_key(&id), id);
         ui::widgets::modal(ui.ctx(), egui::Id::unique(("uninstall", id))).show(ui.ctx(), |ui| {
             ui.set_width(460.0);
             ui.label(w::text(icons::TRASH, 28.0, t.danger));
@@ -4872,12 +4886,12 @@ impl Library {
             ui.label(w::text(g.install_dir.display().to_string(), 13.0, t.text).monospace());
             ui.add_space(4.0);
             ui.add(egui::Label::new(w::text(t!("Saves kept inside the game folder are deleted too. Steam Cloud saves aren't affected."), 12.5, t.text_faint)).wrap());
-            if running {
-                ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Close the game first.")), 13.0, t.away));
+            if let Some(reason) = blocked {
+                ui.label(w::text(format!("{}  {}", icons::WARNING, reason), 13.0, t.away));
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let go = ui.add_enabled_ui(!running, |ui| w::button(ui, t, Some(icons::TRASH), t!("Uninstall"), w::Kind::Danger, w::Size::Md)).inner.clicked();
+                let go = ui.add_enabled_ui(blocked.is_none(), |ui| w::button(ui, t, Some(icons::TRASH), t!("Uninstall"), w::Kind::Danger, w::Size::Md)).inner.clicked();
                 if go {
                     // Deleting a big game takes a while: do it in the
                     // background, with progress on the game's button.
@@ -5063,7 +5077,8 @@ pub(crate) mod install_storage {
 
     #[cfg(test)]
     mod failure_tests {
-        use super::failure;
+        use super::{failure, message};
+        use local::odin_storage::StorageError;
 
         #[test]
         fn cdn_status_errors_hide_urls_and_keep_the_code() {
@@ -5075,6 +5090,32 @@ pub(crate) mod install_storage {
             let busy = failure("download failed: HTTP status server error (503 Service Unavailable) for url (https://x/y)");
             assert!(busy.contains("503") && !busy.contains("https://"));
             assert_eq!(failure("some other service message"), "some other service message");
+        }
+
+        #[test]
+        fn storage_errors_surface_clear_space_and_unmounted_diagnostics() {
+            let low = StorageError::Insufficient {
+                required: 4 * 1024 * 1024 * 1024,
+                available: 1024 * 1024 * 1024,
+            };
+            let direct = failure(&low.to_string());
+            assert!(direct.contains(message(low)));
+            assert!(direct.contains("GB"));
+            let prefixed = failure(&format!("disk error: {low}"));
+            assert_eq!(prefixed, direct);
+
+            for err in [
+                StorageError::Unavailable,
+                StorageError::Full,
+                StorageError::ReadOnly,
+                StorageError::PermissionDenied,
+                StorageError::Occupied,
+                StorageError::LibraryChanged,
+                StorageError::SpaceUnknown,
+            ] {
+                assert_eq!(failure(&err.to_string()), message(err));
+                assert_eq!(failure(&format!("disk error: {err}")), message(err));
+            }
         }
     }
 
@@ -7652,6 +7693,10 @@ impl Library {
             ctx.toast(soundtrack_notice());
             return;
         }
+        if self.is_app_busy(ctx, g.app_id) {
+            ctx.toast(t!("Busy"));
+            return;
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.reports.remove(&g.app_id);
         ctx.send(Command::VerifyGame {
@@ -7665,9 +7710,11 @@ impl Library {
 
     pub(crate) fn is_app_busy(&self, ctx: &Ctx, id: AppId) -> bool {
         ctx.state.playing == Some(id)
+            || ctx.state.launching == Some(id)
             || self.uninstalling.contains_key(&id)
             || ctx.state.moving.contains_key(&id)
             || ctx.state.backing_up.contains_key(&id)
+            || ctx.state.restoring.as_ref().is_some_and(|r| r.app_id == id)
             || ctx.state.download_queue.contains(&id)
             || ctx.state.cloud_syncing.contains(&id)
             || ctx.state.downloads.get(&id).is_some_and(|d| {
@@ -7741,4 +7788,80 @@ pub(crate) struct GameManageSnapshot {
     pub enabled_dlc: BTreeSet<AppId>,
     pub uninstalling: bool,
     pub verify_report: Option<(usize, usize, bool)>,
+}
+
+fn uninstall_block(state: &client::State, uninstalling: bool, id: AppId) -> Option<&'static str> {
+    if state.playing == Some(id) || state.launching == Some(id) {
+        return Some(t!("Close the game first."));
+    }
+    if state.cloud_syncing.contains(&id) {
+        return Some(t!("Syncing Steam Cloud…"));
+    }
+    if state.download_queue.contains(&id)
+        || state
+            .downloads
+            .get(&id)
+            .is_some_and(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+    {
+        return Some(t!("Wait for the download to finish first."));
+    }
+    if uninstalling
+        || state.moving.contains_key(&id)
+        || state.backing_up.contains_key(&id)
+        || state.restoring.as_ref().is_some_and(|r| r.app_id == id)
+    {
+        return Some(t!("Busy"));
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn uninstall_block_guards_all_active_operations() {
+    let mut state = client::State::default();
+    assert!(uninstall_block(&state, false, 42).is_none());
+    assert!(uninstall_block(&state, true, 42).is_some());
+
+    state.playing = Some(42);
+    assert!(uninstall_block(&state, false, 42).is_some());
+    assert!(uninstall_block(&state, false, 7).is_none());
+    state.playing = None;
+
+    state.launching = Some(42);
+    assert!(uninstall_block(&state, false, 42).is_some());
+    state.launching = None;
+
+    state.cloud_syncing.insert(42);
+    assert!(uninstall_block(&state, false, 42).is_some());
+    state.cloud_syncing.clear();
+
+    state.moving.insert(42, client::state::TransferProgress { done_bytes: 0, total_bytes: 10 });
+    assert!(uninstall_block(&state, false, 42).is_some());
+    state.moving.clear();
+
+    state.backing_up.insert(42, client::state::TransferProgress { done_bytes: 0, total_bytes: 10 });
+    assert!(uninstall_block(&state, false, 42).is_some());
+    state.backing_up.clear();
+
+    state.restoring = Some(client::state::RestoreProgress {
+        app_id: 42,
+        name: "Game".into(),
+        done_bytes: 0,
+        total_bytes: 10,
+    });
+    assert!(uninstall_block(&state, false, 42).is_some());
+    assert!(uninstall_block(&state, false, 7).is_none());
+    state.restoring = None;
+
+    state.downloads.insert(
+        42,
+        model::DownloadStatus {
+            app_id: 42,
+            phase: model::DownloadPhase::Verifying,
+            ..Default::default()
+        },
+    );
+    assert!(uninstall_block(&state, false, 42).is_some());
+    state.downloads.get_mut(&42).unwrap().phase = model::DownloadPhase::Done;
+    assert!(uninstall_block(&state, false, 42).is_none());
 }

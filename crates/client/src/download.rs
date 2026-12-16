@@ -944,6 +944,52 @@ mod cancel_tests {
     }
 
     #[test]
+    fn cancel_preserves_user_saves_and_non_game_directories() {
+        let lib = std::env::temp_dir().join(format!("sir-cancel-saves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lib);
+        let common = lib.join("steamapps").join("common");
+        let game = common.join("Game");
+        let saves = game.join("saves");
+        let compatdata = lib.join("steamapps").join("compatdata").join("1");
+        let userdata = lib.join("userdata").join("12345");
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::create_dir_all(&compatdata).unwrap();
+        std::fs::create_dir_all(&userdata).unwrap();
+        std::fs::write(saves.join("slot1.sav"), b"save-data").unwrap();
+        std::fs::write(game.join("content.pak.sirpart"), b"partial").unwrap();
+        std::fs::write(compatdata.join("user.reg"), b"prefix").unwrap();
+        std::fs::write(userdata.join("profile.sav"), b"cloud-save").unwrap();
+
+        let req = InstallRequest {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            target: None,
+            app_id: 1,
+            library: lib.clone(),
+            steam_root: lib.clone(),
+            branch: "public".into(),
+            language: "english".into(),
+            skip_dlc: vec![],
+            add_dlc: vec![],
+            platform: String::new(),
+        };
+
+        // Cancelling an update removes only .sirpart files and never deletes user saves.
+        remove_unfinished(&req, &game, false);
+        assert!(!game.join("content.pak.sirpart").exists());
+        assert_eq!(std::fs::read(saves.join("slot1.sav")).unwrap(), b"save-data");
+
+        // Even a fresh-install cancel must never delete compatdata, userdata, or common itself.
+        for protected in [&compatdata, &userdata, &common] {
+            remove_unfinished(&req, protected, true);
+            assert!(protected.exists(), "protected dir was removed: {}", protected.display());
+        }
+        assert_eq!(std::fs::read(compatdata.join("user.reg")).unwrap(), b"prefix");
+        assert_eq!(std::fs::read(userdata.join("profile.sav")).unwrap(), b"cloud-save");
+
+        let _ = std::fs::remove_dir_all(lib);
+    }
+
+    #[test]
     fn dropped_and_added_cleanup_rejects_traversal() {
         let root = std::env::temp_dir().join(format!("sir-dl-aur02-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);

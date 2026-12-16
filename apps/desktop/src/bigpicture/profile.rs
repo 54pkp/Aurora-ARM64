@@ -2116,7 +2116,7 @@ pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
             let tx = img.right() + 20.0 * s;
             let tw = (card.right() - tx - 22.0 * s).max(100.0);
             let (icon, verdict, col) = if r.recommended {
-                (icons::THUMBS_UP, t!("Recommended"), f.t.online)
+                (icons::THUMBS_UP, t!("Recommended|review"), f.t.online)
             } else {
                 (icons::THUMBS_DOWN, t!("Not Recommended"), f.t.danger)
             };

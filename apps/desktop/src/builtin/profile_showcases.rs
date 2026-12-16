@@ -794,7 +794,7 @@ fn review(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, s: &Showcase) {
         ui.vertical(|ui| {
             ui.label(w::text_semibold(game_name(ctx, id, app), 16.0, t.text));
             if let Some(r) = &found {
-                let (icon, label, color) = if r.recommended { (icons::THUMBS_UP, t!("Recommended"), t.online) } else { (icons::THUMBS_DOWN, t!("Not Recommended"), t.danger) };
+                let (icon, label, color) = if r.recommended { (icons::THUMBS_UP, t!("Recommended|review"), t.online) } else { (icons::THUMBS_DOWN, t!("Not Recommended"), t.danger) };
                 ui.label(w::text(format!("{icon}  {label}"), 14.0, color));
                 if !r.hours.is_empty() {
                     ui.label(w::text(&r.hours, 12.0, t.text_faint));
