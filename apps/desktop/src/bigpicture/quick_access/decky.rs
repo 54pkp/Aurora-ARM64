@@ -22,6 +22,17 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use tokio::task::JoinHandle;
 use ui::{icons, widgets as w};
 
+pub(super) fn scan_local_plugin_count() -> super::perf_status::DeckyPluginsStatus {
+    let inv = Inventory::scan();
+    if inv.unavailable {
+        super::perf_status::DeckyPluginsStatus::Unavailable
+    } else {
+        super::perf_status::DeckyPluginsStatus::InstalledLocal {
+            installed: inv.plugins.len(),
+        }
+    }
+}
+
 pub(super) fn dedicated_session() -> bool {
     cfg!(target_arch = "aarch64") && std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1")
 }
@@ -62,6 +73,22 @@ impl Drop for Panel {
 }
 
 impl Panel {
+    pub(super) fn plugin_counts(&self) -> super::perf_status::DeckyPluginsStatus {
+        let Some(snapshot) = &self.snapshot else {
+            return super::perf_status::DeckyPluginsStatus::Unavailable;
+        };
+        if snapshot.local.unavailable {
+            return super::perf_status::DeckyPluginsStatus::Unavailable;
+        }
+        let total = snapshot.local.plugins.len();
+        if snapshot.runtime.is_ok() {
+            let active = snapshot.local.plugins.iter().filter(|p| p.status == Status::Loaded).count();
+            super::perf_status::DeckyPluginsStatus::Verified { active, total }
+        } else {
+            super::perf_status::DeckyPluginsStatus::InstalledLocal { installed: total }
+        }
+    }
+
     #[cfg(target_arch = "aarch64")]
     pub(super) fn detail_changed(&self, detail: Option<u32>) -> bool {
         self.bound.is_some_and(|(_, previous, _, _)| previous != detail)

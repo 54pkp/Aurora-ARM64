@@ -366,6 +366,7 @@ async fn run_once(settings: Settings, retryable: &mut bool) -> Result<()> {
             .env("XDG_CURRENT_DESKTOP", "sway")
             .env("AURORA_WAYLAND_SESSION", if settings.headless { "probe" } else { "drm" })
             .env("AURORA_SWAY_PID", pid.to_string())
+            .env("AURORA_SWAY_RENDERER", if settings.vulkan { "vulkan" } else { "gles2" })
             .env("SWAYSOCK", displays.ipc)
             .env("WAYLAND_DISPLAY", displays.wayland)
             .env_remove("WLR_ODIN_SCANOUT_ROTATION")

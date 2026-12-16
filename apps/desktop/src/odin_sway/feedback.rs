@@ -27,6 +27,17 @@ pub(crate) enum View {
     Output { frames: u8, confirmed: u8 },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutputSummary {
+    pub view: Option<View>,
+    pub internal_active: bool,
+    pub external_active: bool,
+    pub virtual_active: bool,
+    pub active_connector: Option<String>,
+    pub refresh_mhz: Option<u32>,
+    pub hdr: Option<bool>,
+}
+
 fn powered_output(data: &Value, virtual_output: bool) -> Option<&Value> {
     let name = if virtual_output { "HEADLESS-1" } else { "DSI-1" };
     // Check identity before filtering lifecycle flags. A stale duplicate
@@ -76,6 +87,62 @@ fn parse(data: &Value, virtual_output: bool) -> Option<View> {
     })
 }
 
+fn sane_output_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+fn mode_refresh_mhz(output: &Value) -> Option<u32> {
+    let raw = output.get("current_mode")?.get("refresh")?.as_u64()?;
+    let mhz = i32::try_from(raw).ok()?;
+    (mhz > 0).then_some(mhz as u32)
+}
+
+fn parse_summary(data: &Value, virtual_output: bool) -> Option<OutputSummary> {
+    let outputs = data.as_array()?;
+    let view = parse(data, virtual_output);
+    let mut internal: Option<&Value> = None;
+    let mut external: Option<&Value> = None;
+    let mut virtual_out: Option<&Value> = None;
+    for output in outputs {
+        if output["active"] != true || output["power"] != true {
+            continue;
+        }
+        let Some(name) = output.get("name").and_then(Value::as_str).filter(|n| sane_output_name(n)) else {
+            continue;
+        };
+        if name.starts_with("HEADLESS-") {
+            virtual_out.get_or_insert(output);
+        } else if name.starts_with("DSI-") || name.starts_with("eDP-") {
+            internal.get_or_insert(output);
+        } else if name.starts_with("DP-")
+            || name.starts_with("HDMI-")
+            || name.starts_with("DVI-")
+            || name.starts_with("VGA-")
+        {
+            external.get_or_insert(output);
+        }
+    }
+    let primary = if external.is_some() && internal.is_none() {
+        external
+    } else {
+        internal.or(external).or(virtual_out)
+    };
+    if view.is_none() && primary.is_none() {
+        return None;
+    }
+    Some(OutputSummary {
+        view,
+        internal_active: internal.is_some(),
+        external_active: external.is_some(),
+        virtual_active: virtual_out.is_some(),
+        active_connector: primary.and_then(|o| o.get("name")?.as_str()).map(str::to_owned),
+        refresh_mhz: primary.and_then(mode_refresh_mhz),
+        hdr: primary.and_then(|o| o.get("hdr")?.as_bool()),
+    })
+}
+
 pub(crate) struct Request {
     socket: PathBuf,
     pid: i32,
@@ -110,8 +177,13 @@ impl Request {
         }
         Some(Self { socket, pid, demo })
     }
+    #[allow(dead_code)]
     pub(crate) async fn read(self) -> Option<View> {
         parse(&self.outputs().await?, self.demo)
+    }
+
+    pub(crate) async fn read_summary(self) -> Option<OutputSummary> {
+        parse_summary(&self.outputs().await?, self.demo)
     }
 
     pub(crate) async fn read_panel_hz(self) -> Option<String> {
@@ -229,5 +301,34 @@ mod tests {
         assert_eq!(parse(&d, false), None);
         d[0]["aurora_before_menu"]["hardware"] = json!(1);
         assert_eq!(parse(&d, true), None);
+    }
+
+    #[test]
+    fn output_summary_distinguishes_internal_docked_and_hdr_state() {
+        let internal = json!([{
+            "name": "DSI-1",
+            "active": true,
+            "power": true,
+            "hdr": false,
+            "current_mode": {"width": 1080, "height": 1920, "refresh": 120000},
+            "aurora_before_menu": {"version": 1, "frames": 60, "hardware": 60, "direct": 60, "zero_copy": 60}
+        }]);
+        let summary = parse_summary(&internal, false).unwrap();
+        assert!(summary.internal_active && !summary.external_active && !summary.virtual_active);
+        assert_eq!(summary.active_connector.as_deref(), Some("DSI-1"));
+        assert_eq!(summary.refresh_mhz, Some(120000));
+        assert_eq!(summary.hdr, Some(false));
+        assert_eq!(summary.view, Some(View::Output { frames: 60, confirmed: 60 }));
+
+        let docked = json!([
+            {"name": "DSI-1", "active": false, "power": false, "current_mode": {"refresh": 120000}},
+            {"name": "DP-1", "active": true, "power": true, "hdr": true, "current_mode": {"refresh": 60000}}
+        ]);
+        let summary = parse_summary(&docked, false).unwrap();
+        assert!(!summary.internal_active && summary.external_active);
+        assert_eq!(summary.active_connector.as_deref(), Some("DP-1"));
+        assert_eq!(summary.refresh_mhz, Some(60000));
+        assert_eq!(summary.hdr, Some(true));
+        assert_eq!(summary.view, None);
     }
 }

@@ -2,7 +2,7 @@
 //! or start a recurring monitoring job from the Performance page.
 use super::{DrawerRows, Frame, qa_id};
 use crate::odin_sway::color::{self, Report};
-use crate::odin_sway::feedback::{Request, View};
+use crate::odin_sway::feedback::{OutputSummary, Request, View};
 use i18n::t;
 use tokio::{sync::oneshot, task::JoinHandle};
 use ui::icons;
@@ -13,8 +13,9 @@ pub(super) struct Panel {
     result: Option<Option<Report>>,
     requested: bool,
     demo: Option<bool>,
-    counters: Option<(oneshot::Receiver<Option<View>>, JoinHandle<()>)>,
+    counters: Option<(oneshot::Receiver<Option<OutputSummary>>, JoinHandle<()>)>,
     snapshot: Option<View>,
+    summary: Option<OutputSummary>,
 }
 
 impl Drop for Panel {
@@ -47,6 +48,14 @@ impl Panel {
         self.demo = Some(demo);
     }
 
+    pub(super) fn summary(&self) -> Option<&OutputSummary> {
+        self.summary.as_ref()
+    }
+
+    pub(super) fn report(&self) -> Option<&Report> {
+        self.result.as_ref().and_then(|r| r.as_ref())
+    }
+
     pub(super) fn label(&self) -> &'static str {
         match self.result {
             Some(Some(_)) => "capabilities",
@@ -62,7 +71,7 @@ impl Panel {
                 let (tx, rx) = oneshot::channel();
                 let ctx = rows.ui.ctx().clone();
                 let task = frame.app._rt.spawn(async move {
-                    if tx.send(request.read().await).is_ok() {
+                    if tx.send(request.read_summary().await).is_ok() {
                         ctx.request_repaint();
                     }
                 });
@@ -73,7 +82,8 @@ impl Panel {
             match rx.try_recv() {
                 Err(oneshot::error::TryRecvError::Empty) => {}
                 other => {
-                    self.snapshot = other.unwrap_or(None);
+                    self.summary = other.unwrap_or(None);
+                    self.snapshot = self.summary.as_ref().and_then(|s| s.view);
                     self.counters = None;
                 }
             }

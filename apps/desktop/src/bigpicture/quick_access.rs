@@ -23,6 +23,7 @@ mod color;
 mod host_controls;
 #[cfg(target_os = "linux")]
 mod decky;
+mod perf_status;
 
 const OPEN_SECS: f32 = 0.24;
 const STOP_CONFIRM_SECS: f64 = 4.0;
@@ -130,6 +131,7 @@ pub struct QuickAccess {
     panel_rate: PanelRate,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     controls: host_controls::Panel,
+    perf_status: perf_status::Panel,
     opened: f64,
     closing: Option<f64>,
     pending: PendingInput,
@@ -150,6 +152,7 @@ impl QuickAccess {
     pub(super) fn revoke_decky(&mut self) -> bool {
         // Session changes reach both drawers here, even outside the plugin page.
         self.color.invalidate();
+        self.perf_status.invalidate();
         if self.section != Section::Decky || !self.decky.revoke_view(&mut self.sections[Section::Decky.index()]) {
             return false;
         }
@@ -174,6 +177,7 @@ impl QuickAccess {
             panel_rate: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             controls: host_controls::Panel::default(),
+            perf_status: perf_status::Panel::default(),
             opened: now,
             closing: None,
             pending: PendingInput::default(),
@@ -190,6 +194,7 @@ impl QuickAccess {
     pub(super) fn system_focus(&mut self, focused: bool) {
         self.controls.focus(focused);
         if !focused {
+            self.perf_status.leave();
             self.pending = PendingInput { block_activate: true, ..Default::default() };
             self.stop.0 = None;
         }
@@ -200,6 +205,7 @@ impl QuickAccess {
         self.decky.cancel();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.controls.cancel();
+        self.perf_status.leave();
         self.closing.get_or_insert(now);
         self.pending = PendingInput::default();
         self.stop.0 = None;
@@ -267,9 +273,10 @@ impl QuickAccess {
                 while self.decky.back(&mut self.sections[self.section.index()]) {}
                 self.decky.cancel();
             }
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if self.section == Section::Performance {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 self.color.clear_check();
+                self.perf_status.leave();
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if section == Section::System { self.controls.enter(); } else { self.controls.cancel(); }
@@ -407,6 +414,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     // as well. A seat without a keyboard still accepts controller input.
     let focused = !bp.chat_input_blocked && super::handoff::focused(ui.ctx());
     if !focused {
+        drawer.perf_status.leave();
         drawer.pending = PendingInput::default();
         drawer.stop.0 = None;
     }
@@ -525,9 +533,22 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             if color_visible {
                 drawer.color.enter(f.app.demo);
                 drawer.color.before(&mut rows, f);
-                if !f.app.demo {
-                    panel_rate_row(&mut rows, &mut drawer.panel_rate, f);
-                }
+            }
+            if !f.app.demo {
+                let live = perf_status::LiveContext {
+                    #[cfg(target_os = "linux")]
+                    decky: drawer.decky.plugin_counts(),
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    sway_summary: if color_visible { drawer.color.summary() } else { None },
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    color_report: if color_visible { drawer.color.report() } else { None },
+                    _marker: std::marker::PhantomData,
+                };
+                drawer.perf_status.show(&mut rows, bp, f, live);
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if color_visible && !f.app.demo {
+                panel_rate_row(&mut rows, &mut drawer.panel_rate, f);
             }
             performance_rows(&mut rows, bp, f, step)
         }
@@ -556,6 +577,21 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !close && color_visible {
         drawer.color.show(&mut rows, f);
+    }
+    if !close && drawer.section == Section::Performance && f.app.demo {
+        let live = perf_status::LiveContext {
+            #[cfg(target_os = "linux")]
+            decky: drawer.decky.plugin_counts(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            sway_summary: if color_visible { drawer.color.summary() } else { None },
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            color_report: if color_visible { drawer.color.report() } else { None },
+            _marker: std::marker::PhantomData,
+        };
+        drawer.perf_status.show(&mut rows, bp, f, live);
+    }
+    if close || drawer.closing.is_some() || drawer.section != Section::Performance {
+        drawer.perf_status.leave();
     }
     let height = rows.y - top + 16.0 * s;
     section.focus.end(&[], Id::NULL);
@@ -1366,6 +1402,31 @@ mod tests {
         assert!(!stop.select(99, 1.0 + STOP_CONFIRM_SECS));
         assert!(stop.select(99, 2.0 + STOP_CONFIRM_SECS));
         assert!(!stop.select(99, 3.0 + STOP_CONFIRM_SECS));
+    }
+
+    #[test]
+    fn perf_status_leaves_dormant_on_tab_switch_and_close_with_zero_focus_trap() {
+        let mut drawer = QuickAccess::new(0.0, Section::Performance);
+        assert_eq!(drawer.perf_status.lifecycle(), perf_status::Lifecycle::Dormant);
+
+        // Focus a read-only telemetry card; D-pad, LB/RB and B must never trap focus.
+        drawer.sections[Section::Performance.index()].focus.current = Some(qa_id("perf-battery"));
+        drawer.input(&[(Press::Move(Dir::Down), false)], 1.0);
+        assert_eq!(drawer.pending.dir, Some(Dir::Down));
+        assert!(!drawer.pending.press);
+
+        // Switching away via RB returns perf_status to Dormant immediately.
+        drawer.input(&[(Press::Rb, false)], 2.0);
+        assert_eq!(drawer.section, Section::Notifications);
+        assert_eq!(drawer.perf_status.lifecycle(), perf_status::Lifecycle::Dormant);
+
+        // Switching back via LB restores Performance and B closes cleanly.
+        drawer.input(&[(Press::Lb, false)], 3.0);
+        assert_eq!(drawer.section, Section::Performance);
+        assert_eq!(drawer.sections[Section::Performance.index()].focus.current, Some(qa_id("perf-battery")));
+        drawer.input(&[(Press::B, false)], 4.0);
+        assert!(drawer.closing.is_some());
+        assert_eq!(drawer.perf_status.lifecycle(), perf_status::Lifecycle::Dormant);
     }
 
     #[test]

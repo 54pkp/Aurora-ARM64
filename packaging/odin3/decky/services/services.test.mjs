@@ -84,17 +84,19 @@ test("same-app writes keep order, preserve quoting and require explicit acknowle
     return false;
   });
   const name = Apps.SetShortcutName(shortcut.appid, "Example");
-  const options = Apps.SetShortcutLaunchOptions(shortcut.appid, '  %command% "a b" ');
+  const options = Apps.SetShortcutLaunchOptions(shortcut.appid, '--flag "a b"');
+  assert.throws(() => Apps.SetShortcutLaunchOptions(shortcut.appid, '  %command% "a b" '));
   assert.equal(calls.length, 1);
   confirm(true);
   await name;
   await assert.rejects(options);
   assert.deepEqual(calls[1], ["set_launch_options", {
-    appid: shortcut.appid, shortcut: true, launch_options: '  %command% "a b" ',
+    appid: shortcut.appid, shortcut: true, launch_options: '--flag "a b"',
   }]);
   assert.equal(appDetailsStore.GetAppDetails(shortcut.appid).strLaunchOptions, "");
   assert.throws(() => Apps.RemoveShortcut(11));
-  await assert.rejects(Apps.AddShortcut("Test", "Example", "", ""));
+  assert.throws(() => Apps.AddShortcut("Test", "Example", "", ""));
+  await assert.rejects(Apps.AddShortcut("Test", "/usr/bin/example", "", ""));
 });
 
 test("launch uses exact unsigned AppID and never dispatches arbitrary Steam URLs", async t => {
@@ -312,7 +314,8 @@ test("shortcut creation and controller configuration use explicit arguments", as
     if (method === "get_controller_config") return {bConfigurationEnabled: true, nControllerType: 4};
     return true;
   });
-  const id = await Apps.AddShortcut("B", "binary", "folder", "--test");
+  const id = await Apps.AddShortcut("B", "/usr/bin/binary", "/var/home/armada/folder", "--test");
+  assert.throws(() => Apps.AddShortcut("B", "binary", "folder", "--test"));
   const template = "template://controller_neptune_gamepad.vdf";
   const cfg = await Input.GetConfigForAppAndController(id, 0);
   assert.equal(cfg.nControllerType, 4);
@@ -320,7 +323,7 @@ test("shortcut creation and controller configuration use explicit arguments", as
   assert.throws(() => Input.SetSelectedConfigForApp(id, 0, "file:///input", false, 0));
   assert.throws(() => Input.GetConfigForAppAndController(id, 16));
   assert.deepEqual(calls, [
-    ["add_shortcut", {name: "B", exe: "binary", start_dir: "folder", launch_options: "--test"}],
+    ["add_shortcut", {name: "B", exe: "/usr/bin/binary", start_dir: "/var/home/armada/folder", launch_options: "--test"}],
     ["get_controller_config", {appid: shortcut.appid, index: 0}],
     ["set_controller_config", {appid: shortcut.appid, index: 0, template}],
   ]);
