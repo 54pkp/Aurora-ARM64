@@ -42,6 +42,7 @@ mod paint;
 pub(crate) mod perf_hud_layout;
 mod pinyin;
 mod profile;
+pub(crate) mod qol_ergonomics;
 pub(crate) mod quick_access;
 mod screens;
 pub(crate) use screens::library_search::Query as LibraryQuery;
