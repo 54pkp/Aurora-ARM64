@@ -42,6 +42,306 @@ pub struct InstallRequest {
     pub platform: String,
 }
 
+/// Number of bytes in one kibibyte (`1 KiB = 1024 bytes`).
+pub const BYTES_PER_KIB: u64 = 1024;
+const MINUTES_PER_DAY: u16 = 24 * 60;
+
+/// Local wall-clock time of day (`00:00`..=`23:59`) for scheduled download windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+pub struct LocalClockTime {
+    pub hour: u8,
+    pub minute: u8,
+}
+
+impl LocalClockTime {
+    pub const fn new(hour: u8, minute: u8) -> Self {
+        Self {
+            hour: hour % 24,
+            minute: if minute > 59 { 59 } else { minute },
+        }
+    }
+
+    pub const fn from_hour(hour: u8) -> Self {
+        Self::new(hour, 0)
+    }
+
+    pub const fn minutes_since_midnight(self) -> u16 {
+        let h = (self.hour % 24) as u16;
+        let m = (if self.minute > 59 { 59 } else { self.minute }) as u16;
+        h * 60 + m
+    }
+}
+
+/// Half-open daily download window `[start, end)` in local wall-clock time.
+/// Supports midnight-wrapping windows (e.g. `23:00–07:00`) where `start > end`.
+/// When `start == end`, the window spans the full 24-hour day and is always open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScheduleWindow {
+    pub start: LocalClockTime,
+    pub end: LocalClockTime,
+}
+
+impl ScheduleWindow {
+    pub const fn new(start: LocalClockTime, end: LocalClockTime) -> Self {
+        Self { start, end }
+    }
+
+    pub const fn from_hours(start_hour: u8, end_hour: u8) -> Self {
+        Self {
+            start: LocalClockTime::from_hour(start_hour),
+            end: LocalClockTime::from_hour(end_hour),
+        }
+    }
+
+    pub const fn contains(self, now: LocalClockTime) -> bool {
+        let s = self.start.minutes_since_midnight();
+        let e = self.end.minutes_since_midnight();
+        let t = now.minutes_since_midnight();
+        if s == e {
+            true
+        } else if s < e {
+            t >= s && t < e
+        } else {
+            t >= s || t < e
+        }
+    }
+
+    pub const fn minutes_until_open(self, now: LocalClockTime) -> u16 {
+        if self.contains(now) {
+            return 0;
+        }
+        let s = self.start.minutes_since_midnight();
+        let t = now.minutes_since_midnight();
+        if s >= t {
+            s - t
+        } else {
+            (MINUTES_PER_DAY - t) + s
+        }
+    }
+}
+
+/// Per-game override for allowing background downloads while a game is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum GameplayThrottleOverride {
+    #[default]
+    UseGlobal,
+    AlwaysAllow,
+    NeverAllow,
+}
+
+impl GameplayThrottleOverride {
+    pub const fn allows_while_playing(self, global_allow: bool) -> bool {
+        match self {
+            Self::UseGlobal => global_allow,
+            Self::AlwaysAllow => true,
+            Self::NeverAllow => false,
+        }
+    }
+}
+
+/// Whether a download was explicitly started by the user or queued as an auto-update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum DownloadTriggerKind {
+    Manual,
+    #[default]
+    AutoUpdate,
+}
+
+/// Bandwidth cap and scheduled-window policy compatible with `download_schedule.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ThrottlePolicy {
+    pub auto_updates_enabled: bool,
+    pub allow_while_playing: bool,
+    pub allowed_window: Option<ScheduleWindow>,
+    pub limit_bandwidth: bool,
+    pub limit_kib_per_sec: u32,
+}
+
+impl Default for ThrottlePolicy {
+    fn default() -> Self {
+        Self {
+            auto_updates_enabled: true,
+            allow_while_playing: false,
+            allowed_window: None,
+            limit_bandwidth: false,
+            limit_kib_per_sec: 10_240,
+        }
+    }
+}
+
+impl ThrottlePolicy {
+    /// Exact byte/sec bandwidth cap, or `None` when throttling is disabled or `0`.
+    pub const fn cap_bytes_per_sec(&self) -> Option<u64> {
+        if !self.limit_bandwidth || self.limit_kib_per_sec == 0 {
+            None
+        } else {
+            Some(self.limit_kib_per_sec as u64 * BYTES_PER_KIB)
+        }
+    }
+
+    /// Effective KiB/s limit for [`depot::Progress::limit_kbps`] (`0` = unlimited).
+    pub const fn effective_limit_kbps(&self) -> u64 {
+        if !self.limit_bandwidth || self.limit_kib_per_sec == 0 {
+            0
+        } else {
+            self.limit_kib_per_sec as u64
+        }
+    }
+}
+
+/// Runtime context evaluated against a [`ThrottlePolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThrottleContext {
+    pub now: LocalClockTime,
+    pub trigger: DownloadTriggerKind,
+    pub is_playing: bool,
+    pub per_game_override: GameplayThrottleOverride,
+}
+
+impl Default for ThrottleContext {
+    fn default() -> Self {
+        Self {
+            now: LocalClockTime::from_hour(0),
+            trigger: DownloadTriggerKind::AutoUpdate,
+            is_playing: false,
+            per_game_override: GameplayThrottleOverride::UseGlobal,
+        }
+    }
+}
+
+/// Reason a background auto-update was deferred by the schedule/gameplay policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThrottleDeferReason {
+    AutoUpdatesDisabled,
+    BlockedWhilePlaying,
+    OutsideScheduleWindow {
+        opens_at: LocalClockTime,
+        minutes_until_open: u16,
+    },
+}
+
+/// Outcome of evaluating a [`ThrottlePolicy`] against a [`ThrottleContext`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThrottleDecision {
+    Allow {
+        cap_bytes_per_sec: Option<u64>,
+        limit_kbps: u64,
+    },
+    Defer {
+        reason: ThrottleDeferReason,
+    },
+}
+
+impl ThrottleDecision {
+    pub const fn is_allowed(self) -> bool {
+        matches!(self, Self::Allow { .. })
+    }
+
+    pub const fn cap_bytes_per_sec(self) -> Option<u64> {
+        match self {
+            Self::Allow { cap_bytes_per_sec, .. } => cap_bytes_per_sec,
+            Self::Defer { .. } => None,
+        }
+    }
+
+    pub const fn limit_kbps(self) -> u64 {
+        match self {
+            Self::Allow { limit_kbps, .. } => limit_kbps,
+            Self::Defer { .. } => 0,
+        }
+    }
+
+    pub const fn defer_reason(self) -> Option<ThrottleDeferReason> {
+        match self {
+            Self::Allow { .. } => None,
+            Self::Defer { reason } => Some(reason),
+        }
+    }
+}
+
+/// Deterministic evaluator for bandwidth caps and scheduled download windows.
+///
+/// Manual downloads always proceed immediately while respecting any active
+/// bandwidth cap; background auto-updates honor `auto_updates_enabled`,
+/// `allow_while_playing` / `per_game_override`, and `allowed_window`.
+pub const fn evaluate_throttle(
+    policy: &ThrottlePolicy,
+    ctx: &ThrottleContext,
+) -> ThrottleDecision {
+    let cap_bytes_per_sec = policy.cap_bytes_per_sec();
+    let limit_kbps = policy.effective_limit_kbps();
+
+    if matches!(ctx.trigger, DownloadTriggerKind::Manual) {
+        return ThrottleDecision::Allow { cap_bytes_per_sec, limit_kbps };
+    }
+
+    if !policy.auto_updates_enabled {
+        return ThrottleDecision::Defer {
+            reason: ThrottleDeferReason::AutoUpdatesDisabled,
+        };
+    }
+
+    if ctx.is_playing && !ctx.per_game_override.allows_while_playing(policy.allow_while_playing) {
+        return ThrottleDecision::Defer {
+            reason: ThrottleDeferReason::BlockedWhilePlaying,
+        };
+    }
+
+    if let Some(window) = policy.allowed_window {
+        if !window.contains(ctx.now) {
+            return ThrottleDecision::Defer {
+                reason: ThrottleDeferReason::OutsideScheduleWindow {
+                    opens_at: window.start,
+                    minutes_until_open: window.minutes_until_open(ctx.now),
+                },
+            };
+        }
+    }
+
+    ThrottleDecision::Allow { cap_bytes_per_sec, limit_kbps }
+}
+
+/// Apply a [`ThrottlePolicy`] decision directly to a live [`depot::Progress`].
+///
+/// Updates `progress.limit_kbps` immediately. When deferred, sets
+/// `progress.paused = true` so active background transfers pause cleanly; when
+/// allowed, preserves any existing user-initiated pause state.
+pub fn apply_throttle_to_progress(
+    progress: &depot::Progress,
+    policy: &ThrottlePolicy,
+    ctx: &ThrottleContext,
+) -> ThrottleDecision {
+    let decision = evaluate_throttle(policy, ctx);
+    match decision {
+        ThrottleDecision::Allow { limit_kbps, .. } => {
+            progress.limit_kbps.store(limit_kbps, Ordering::Relaxed);
+        }
+        ThrottleDecision::Defer { .. } => {
+            progress.limit_kbps.store(policy.effective_limit_kbps(), Ordering::Relaxed);
+            progress.paused.store(true, Ordering::Relaxed);
+        }
+    }
+    decision
+}
+
+static ACTIVE_THROTTLE_POLICY: std::sync::LazyLock<std::sync::RwLock<ThrottlePolicy>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(ThrottlePolicy::default()));
+
+/// Store the active bandwidth/schedule throttle policy used by new downloads.
+pub fn set_active_throttle_policy(policy: ThrottlePolicy) {
+    if let Ok(mut guard) = ACTIVE_THROTTLE_POLICY.write() {
+        *guard = policy;
+    }
+}
+
+/// Read the currently configured bandwidth/schedule throttle policy.
+pub fn active_throttle_policy() -> ThrottlePolicy {
+    ACTIVE_THROTTLE_POLICY
+        .read()
+        .map(|guard| *guard)
+        .unwrap_or_default()
+}
+
 /// Persisted entry for an unfinished download (active or queued) across restarts.
 /// Backward-compatible with legacy JSON arrays of plain `InstallRequest` objects.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -457,6 +757,10 @@ pub(crate) async fn run_tracked(
     owner: u64,
     progress: Arc<depot::Progress>,
 ) -> Result<depot::Report, Failure> {
+    let policy_kbps = active_throttle_policy().effective_limit_kbps();
+    if policy_kbps > 0 && progress.limit_kbps.load(Ordering::Relaxed) == 0 {
+        progress.limit_kbps.store(policy_kbps, Ordering::Relaxed);
+    }
     progress.set_phase(depot::Phase::Preparing);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (placement, writer) = odin::open_writer(&req)?;
@@ -1424,5 +1728,125 @@ mod cancel_tests {
         assert!(decoded[1].paused);
 
         assert!(decode_queue(b"{not-an-array").is_none());
+    }
+}
+
+#[cfg(test)]
+mod throttle_tests {
+    use super::*;
+
+    #[test]
+    fn scheduled_window_handles_daytime_midnight_wrap_and_full_day() {
+        let daytime = ScheduleWindow::from_hours(1, 7);
+        assert!(!daytime.contains(LocalClockTime::new(0, 59)));
+        assert_eq!(daytime.minutes_until_open(LocalClockTime::new(0, 59)), 1);
+        assert!(daytime.contains(LocalClockTime::new(1, 0)));
+        assert!(daytime.contains(LocalClockTime::new(6, 59)));
+        assert!(!daytime.contains(LocalClockTime::new(7, 0)));
+        assert_eq!(daytime.minutes_until_open(LocalClockTime::new(7, 0)), 18 * 60);
+
+        let overnight = ScheduleWindow::from_hours(23, 7);
+        assert!(overnight.contains(LocalClockTime::new(23, 0)));
+        assert!(overnight.contains(LocalClockTime::new(0, 0)));
+        assert!(overnight.contains(LocalClockTime::new(6, 59)));
+        assert!(!overnight.contains(LocalClockTime::new(7, 0)));
+        assert!(!overnight.contains(LocalClockTime::new(22, 59)));
+        assert_eq!(overnight.minutes_until_open(LocalClockTime::new(22, 59)), 1);
+
+        let all_day = ScheduleWindow::from_hours(3, 3);
+        assert!(all_day.contains(LocalClockTime::new(15, 30)));
+        assert_eq!(all_day.minutes_until_open(LocalClockTime::new(15, 30)), 0);
+    }
+
+    #[test]
+    fn manual_downloads_bypass_schedule_and_gameplay_but_enforce_bandwidth_cap() {
+        let policy = ThrottlePolicy {
+            auto_updates_enabled: false,
+            allow_while_playing: false,
+            allowed_window: Some(ScheduleWindow::from_hours(2, 6)),
+            limit_bandwidth: true,
+            limit_kib_per_sec: 4_096,
+        };
+        let ctx = ThrottleContext {
+            now: LocalClockTime::new(14, 0),
+            trigger: DownloadTriggerKind::Manual,
+            is_playing: true,
+            per_game_override: GameplayThrottleOverride::NeverAllow,
+        };
+        let decision = evaluate_throttle(&policy, &ctx);
+        assert_eq!(
+            decision,
+            ThrottleDecision::Allow {
+                cap_bytes_per_sec: Some(4_096 * BYTES_PER_KIB),
+                limit_kbps: 4_096,
+            }
+        );
+        assert!(decision.is_allowed());
+        assert_eq!(decision.cap_bytes_per_sec(), Some(4_194_304));
+        assert_eq!(decision.limit_kbps(), 4_096);
+        assert_eq!(decision.defer_reason(), None);
+    }
+
+    #[test]
+    fn apply_throttle_updates_progress_cap_and_pauses_when_deferred() {
+        let progress = depot::Progress::default();
+        let policy = ThrottlePolicy {
+            auto_updates_enabled: true,
+            allow_while_playing: false,
+            allowed_window: Some(ScheduleWindow::from_hours(23, 7)),
+            limit_bandwidth: true,
+            limit_kib_per_sec: 2_048,
+        };
+
+        // Inside window & not playing -> allowed, sets limit_kbps without forcing pause.
+        let allowed = apply_throttle_to_progress(
+            &progress,
+            &policy,
+            &ThrottleContext {
+                now: LocalClockTime::new(23, 30),
+                trigger: DownloadTriggerKind::AutoUpdate,
+                is_playing: false,
+                per_game_override: GameplayThrottleOverride::UseGlobal,
+            },
+        );
+        assert!(allowed.is_allowed());
+        assert_eq!(progress.limit_kbps.load(Ordering::Relaxed), 2_048);
+        assert!(!progress.paused.load(Ordering::Relaxed));
+
+        // Launching a game with default policy defers auto-update and pauses progress.
+        let blocked = apply_throttle_to_progress(
+            &progress,
+            &policy,
+            &ThrottleContext {
+                now: LocalClockTime::new(23, 35),
+                trigger: DownloadTriggerKind::AutoUpdate,
+                is_playing: true,
+                per_game_override: GameplayThrottleOverride::UseGlobal,
+            },
+        );
+        assert_eq!(blocked.defer_reason(), Some(ThrottleDeferReason::BlockedWhilePlaying));
+        assert!(progress.paused.load(Ordering::Relaxed));
+
+        // Per-game AlwaysAllow permits download while playing, but preserves user pause state.
+        let override_allow = apply_throttle_to_progress(
+            &progress,
+            &policy,
+            &ThrottleContext {
+                now: LocalClockTime::new(23, 40),
+                trigger: DownloadTriggerKind::AutoUpdate,
+                is_playing: true,
+                per_game_override: GameplayThrottleOverride::AlwaysAllow,
+            },
+        );
+        assert!(override_allow.is_allowed());
+        assert!(progress.paused.load(Ordering::Relaxed), "must not clobber existing pause");
+
+        // Disabled or zero bandwidth cap resolves to unlimited (0 KiB/s).
+        let unlimited_policy = ThrottlePolicy { limit_bandwidth: false, limit_kib_per_sec: 5_000, ..policy };
+        assert_eq!(unlimited_policy.cap_bytes_per_sec(), None);
+        assert_eq!(unlimited_policy.effective_limit_kbps(), 0);
+        let zero_policy = ThrottlePolicy { limit_bandwidth: true, limit_kib_per_sec: 0, ..policy };
+        assert_eq!(zero_policy.cap_bytes_per_sec(), None);
+        assert_eq!(zero_policy.effective_limit_kbps(), 0);
     }
 }

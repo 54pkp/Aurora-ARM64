@@ -934,10 +934,95 @@ impl InitialConnectRetry {
     }
 }
 
+/// Minimum wall-clock step (in seconds) considered a cold-boot RTC/NTP jump
+/// (such as Odin 3's `Oct 18 08:00` built-in epoch advancing to real network
+/// time via `chronyd`) that should immediately cancel any long TLS-failure
+/// reconnect backoff.
+pub const CLOCK_STEP_THRESHOLD_SECS: i64 = 60;
+
+static CLOCK_STEP_TX: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(0u64).0);
+
+fn subscribe_clock_step() -> tokio::sync::watch::Receiver<u64> {
+    CLOCK_STEP_TX.subscribe()
+}
+
+fn notify_clock_stepped_on(tx: &tokio::sync::watch::Sender<u64>, delta_secs: i64) -> bool {
+    if delta_secs.abs() <= CLOCK_STEP_THRESHOLD_SECS {
+        return false;
+    }
+    tx.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    true
+}
+
+/// Notify the Steam CM session loop that the system wall clock stepped by
+/// `delta_secs` (e.g. `chronyd` stepping Odin 3's cold-boot `Oct 18 08:00`
+/// clock forward to real network time). When `delta_secs.abs() > 60`, any
+/// active reconnect backoff timer is cancelled immediately so Steam CM
+/// reconnects seamlessly without waiting out a long TLS-failure backoff.
+#[allow(dead_code)]
+pub fn notify_clock_stepped(delta_secs: i64) -> bool {
+    notify_clock_stepped_on(&CLOCK_STEP_TX, delta_secs)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClockJumpMonitor {
+    last_mono: tokio::time::Instant,
+    last_wall: std::time::SystemTime,
+}
+
+impl ClockJumpMonitor {
+    fn now() -> Self {
+        Self::at(tokio::time::Instant::now(), std::time::SystemTime::now())
+    }
+
+    fn at(mono: tokio::time::Instant, wall: std::time::SystemTime) -> Self {
+        Self { last_mono: mono, last_wall: wall }
+    }
+
+    /// Compare elapsed wall-clock time against elapsed monotonic time.
+    /// Returns `Some(delta_secs)` when the wall clock stepped by more than
+    /// [`CLOCK_STEP_THRESHOLD_SECS`].
+    fn detect_jump_secs(
+        &mut self,
+        now_mono: tokio::time::Instant,
+        now_wall: std::time::SystemTime,
+    ) -> Option<i64> {
+        let mono_secs = now_mono.saturating_duration_since(self.last_mono).as_secs();
+        let wall_signed: i128 = match now_wall.duration_since(self.last_wall) {
+            Ok(d) => d.as_secs() as i128,
+            Err(e) => -(e.duration().as_secs() as i128),
+        };
+        self.last_mono = now_mono;
+        self.last_wall = now_wall;
+        let jump = wall_signed - (mono_secs as i128);
+        let jump_i64 = jump.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        (jump_i64.abs() > CLOCK_STEP_THRESHOLD_SECS).then_some(jump_i64)
+    }
+
+    fn poll_jump_secs(&mut self) -> Option<i64> {
+        self.detect_jump_secs(tokio::time::Instant::now(), std::time::SystemTime::now())
+    }
+}
+
 async fn connect_with_boot_retry<T, F, Fut>(
     cmds: &mut Cmds,
     next: &mut Option<Command>,
     retry: &mut InitialConnectRetry,
+    connect: F,
+) -> Result<T, Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, Error>>,
+{
+    connect_with_boot_retry_with_clock(cmds, next, retry, subscribe_clock_step(), connect).await
+}
+
+async fn connect_with_boot_retry_with_clock<T, F, Fut>(
+    cmds: &mut Cmds,
+    next: &mut Option<Command>,
+    retry: &mut InitialConnectRetry,
+    mut clock_rx: tokio::sync::watch::Receiver<u64>,
     mut connect: F,
 ) -> Result<T, Error>
 where
@@ -956,7 +1041,15 @@ where
                     delay_ms = delay.as_millis() as u64,
                     "initial auto-connect hit transient network/DNS error; retrying"
                 );
-                cmds.login_wait(next, tokio::time::sleep(delay)).await?;
+                let wait_step = async {
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => false,
+                        res = clock_rx.changed() => res.is_ok(),
+                    }
+                };
+                if cmds.login_wait(next, wait_step).await? {
+                    tracing::info!("system clock stepped during initial auto-connect; retrying immediately");
+                }
             }
         }
     }
@@ -2000,6 +2093,45 @@ impl ReconnectBackoff {
             None => now,
         }
     }
+
+    /// Reset backoff state after a significant system wall-clock jump (e.g.
+    /// cold-boot `Oct 18 08:00` advancing to real network time via `chronyd`)
+    /// so any long TLS-failure backoff is cancelled immediately.
+    fn on_clock_stepped(&mut self, now: tokio::time::Instant) -> tokio::time::Instant {
+        self.attempt = 0;
+        self.connected_at = None;
+        self.last_attempt_at = None;
+        now
+    }
+}
+
+fn handle_clock_step_in_session(
+    link: Link,
+    reconnect_in_flight: bool,
+    reconnect_backoff: &mut ReconnectBackoff,
+    retry_at: &mut Option<tokio::time::Instant>,
+    clock_step_pending: &mut bool,
+    now: tokio::time::Instant,
+    mut set_link: impl FnMut(Link),
+) -> bool {
+    match link {
+        Link::Offline | Link::Online => {
+            // Preserve explicit Offline Mode (never auto-reconnect) and
+            // already-online sessions.
+            *clock_step_pending = false;
+            false
+        }
+        Link::Reconnecting { .. } => {
+            if reconnect_in_flight {
+                *clock_step_pending = true;
+                return true;
+            }
+            *clock_step_pending = false;
+            *retry_at = Some(reconnect_backoff.on_clock_stepped(now));
+            set_link(Link::Reconnecting { attempt: 1, retry_in: 0 });
+            true
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2069,6 +2201,156 @@ mod reconnect_backoff_tests {
         assert_eq!(next, start + RECONNECT_MANUAL_MIN_GAP);
         let later = start + RECONNECT_MANUAL_MIN_GAP + Duration::from_millis(10);
         assert_eq!(b.manual_retry_at(later), later);
+    }
+
+    #[test]
+    fn clock_step_cancels_long_tls_backoff_and_preserves_offline_mode() {
+        let start = tokio::time::Instant::now();
+        let mut backoff_state = ReconnectBackoff::new(42);
+        // Simulate repeated TLS-failure retries escalating into a long ~60s backoff.
+        let mut last_delay = Duration::ZERO;
+        let mut last_attempt = 0;
+        for _ in 0..6 {
+            let (attempt, delay) = backoff_state.on_transient_failure();
+            last_attempt = attempt;
+            last_delay = delay;
+        }
+        assert_eq!(last_attempt, 6);
+        assert!(last_delay >= Duration::from_secs(30));
+
+        // 1. Explicit Link::Offline must NEVER auto-reconnect when the clock steps.
+        let mut retry_at = None;
+        let mut pending = false;
+        let mut updates = Vec::new();
+        assert!(!handle_clock_step_in_session(
+            Link::Offline,
+            false,
+            &mut backoff_state,
+            &mut retry_at,
+            &mut pending,
+            start,
+            |link| updates.push(link),
+        ));
+        assert!(retry_at.is_none());
+        assert!(!pending);
+        assert!(updates.is_empty());
+
+        // 2. While waiting in a long Link::Reconnecting backoff, clock step resets immediately.
+        let mut retry_at = Some(start + last_delay);
+        let jump_time = start + Duration::from_secs(2);
+        assert!(handle_clock_step_in_session(
+            Link::Reconnecting { attempt: last_attempt, retry_in: last_delay.as_secs() as u32 },
+            false,
+            &mut backoff_state,
+            &mut retry_at,
+            &mut pending,
+            jump_time,
+            |link| updates.push(link),
+        ));
+        assert_eq!(retry_at, Some(jump_time));
+        assert!(!pending);
+        assert_eq!(updates, vec![Link::Reconnecting { attempt: 1, retry_in: 0 }]);
+        // Next transient failure starts fresh from attempt 1 (short backoff), not attempt 7.
+        let (next_attempt, next_delay) = backoff_state.on_transient_failure();
+        assert_eq!(next_attempt, 1);
+        assert!(next_delay <= Duration::from_secs(2));
+
+        // 3. Clock step while a reconnect is already in-flight arms immediate retry if it fails.
+        let mut inflight_retry = None;
+        let mut inflight_updates = Vec::new();
+        assert!(handle_clock_step_in_session(
+            Link::Reconnecting { attempt: 3, retry_in: 0 },
+            true,
+            &mut backoff_state,
+            &mut inflight_retry,
+            &mut pending,
+            jump_time,
+            |link| inflight_updates.push(link),
+        ));
+        assert!(pending);
+        assert!(inflight_retry.is_none());
+        assert!(inflight_updates.is_empty());
+    }
+
+    #[test]
+    fn clock_jump_monitor_detects_cold_boot_oct_18_to_real_time_step() {
+        let t0 = tokio::time::Instant::now();
+        // Odin 3 cold-boot built-in epoch: 2026-10-18 00:00:00 UTC (08:00 CST).
+        let oct_18 = std::time::UNIX_EPOCH + Duration::from_secs(1_792_281_600);
+        let mut mon = ClockJumpMonitor::at(t0, oct_18);
+
+        // Normal 30s elapsed (wall and monotonic advance together) -> no jump.
+        assert_eq!(
+            mon.detect_jump_secs(t0 + Duration::from_secs(30), oct_18 + Duration::from_secs(30)),
+            None
+        );
+        // Exactly 60s drift is at threshold (not > 60s) -> no jump.
+        assert_eq!(
+            mon.detect_jump_secs(t0 + Duration::from_secs(35), oct_18 + Duration::from_secs(95)),
+            None
+        );
+        // chronyd steps clock forward by +5,155,145s (~59.67 days) to real time.
+        let after_step_wall = oct_18 + Duration::from_secs(95 + 42 + 5_155_145);
+        assert_eq!(
+            mon.detect_jump_secs(t0 + Duration::from_secs(35 + 42), after_step_wall),
+            Some(5_155_145)
+        );
+    }
+
+    #[test]
+    fn notify_clock_stepped_enforces_threshold_and_wakes_boot_retry() {
+        assert!(!notify_clock_stepped(0));
+        assert!(!notify_clock_stepped(CLOCK_STEP_THRESHOLD_SECS));
+        assert!(!notify_clock_stepped(-CLOCK_STEP_THRESHOLD_SECS));
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let (clock_tx, clock_rx) = tokio::sync::watch::channel(0u64);
+            assert!(!notify_clock_stepped_on(&clock_tx, 60));
+
+            let (_cmd_tx, rx) = mpsc::unbounded_channel();
+            let mut cmds = Cmds {
+                rx,
+                cloud: CloudInbox::default(),
+                auto_downloads: true,
+                remember_login: true,
+                deferred: Default::default(),
+            };
+            let mut next = None;
+            const LONG_DELAY: &[Duration] = &[Duration::from_secs(30)];
+            let mut retry = InitialConnectRetry::with_schedule(
+                tokio::time::Instant::now(),
+                Duration::from_secs(60),
+                LONG_DELAY,
+                3,
+            );
+            let mut attempts = 0usize;
+            let tx_trigger = clock_tx.clone();
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                connect_with_boot_retry_with_clock(&mut cmds, &mut next, &mut retry, clock_rx, || {
+                    attempts += 1;
+                    if attempts == 1 {
+                        let tx2 = tx_trigger.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            assert!(notify_clock_stepped_on(&tx2, 5_155_145));
+                        });
+                        std::future::ready(Err(Error::Net(net::Error::Io(std::io::Error::other(
+                            "TLS error: certificate verify failed: certificate is not yet valid",
+                        )))))
+                    } else {
+                        std::future::ready(Ok("reconnected-after-clock-step"))
+                    }
+                }),
+            )
+            .await
+            .expect("clock step must cancel the 30s TLS backoff sleep immediately")
+            .expect("second attempt after clock step should succeed");
+            assert_eq!(result, "reconnected-after-clock-step");
+            assert_eq!(attempts, 2);
+            assert!(next.is_none());
+        });
     }
 }
 
@@ -2239,6 +2521,9 @@ async fn online(
     let (probe_tx, mut probe_rx) = mpsc::unbounded_channel::<(u64, bool)>();
     let (flush_tx, mut flush_rx) = mpsc::unbounded_channel::<()>();
     let mut retry_at: Option<tokio::time::Instant> = None;
+    let mut clock_rx = subscribe_clock_step();
+    let mut clock_jump_monitor = ClockJumpMonitor::now();
+    let mut clock_step_pending = false;
     let mut reconnect_backoff = ReconnectBackoff::new(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2635,6 +2920,7 @@ async fn online(
                     reconnecting = None;
                     st.from_offline = false;
                     retry_at = None;
+                    clock_step_pending = false;
                     reconnect_backoff.on_offline();
                     if st.link == Link::Online {
                         let _ = conn.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff {});
@@ -4193,6 +4479,7 @@ async fn online(
                     Ok((c, e, info)) => {
                         events = e;
                         quiet_tx = None;
+                        clock_step_pending = false;
                         reconnect_backoff.on_connected(tokio::time::Instant::now());
                         hb = tokio::time::interval(Duration::from_secs(info.heartbeat.clamp(5, 60) as u64));
                         hb.tick().await;
@@ -4208,8 +4495,15 @@ async fn online(
                             // A "Go online" from offline mode that didn't work: stay offline.
                             Link::Reconnecting { .. } if st.from_offline => {
                                 st.from_offline = false;
+                                clock_step_pending = false;
                                 st.set_link(Link::Offline, sink);
                                 sink(Event::Error(format!("Couldn't connect to Steam: {e}")));
+                            }
+                            Link::Reconnecting { .. } if std::mem::take(&mut clock_step_pending) => {
+                                let now = tokio::time::Instant::now();
+                                retry_at = Some(reconnect_backoff.on_clock_stepped(now));
+                                st.set_link(Link::Reconnecting { attempt: 1, retry_in: 0 }, sink);
+                                tracing::info!("in-flight reconnect failed around clock step; retrying immediately");
                             }
                             Link::Reconnecting { .. } => {
                                 let now = tokio::time::Instant::now();
@@ -4237,7 +4531,33 @@ async fn online(
                     }
                 }
             }
+            Ok(()) = clock_rx.changed() => {
+                if handle_clock_step_in_session(
+                    st.link,
+                    reconnecting.is_some(),
+                    &mut reconnect_backoff,
+                    &mut retry_at,
+                    &mut clock_step_pending,
+                    tokio::time::Instant::now(),
+                    |link| st.set_link(link, sink),
+                ) {
+                    tracing::info!("system clock stepped; cancelling reconnect backoff and retrying Steam CM immediately");
+                }
+            }
             _ = hb.tick() => {
+                if let Some(delta_secs) = clock_jump_monitor.poll_jump_secs() {
+                    if handle_clock_step_in_session(
+                        st.link,
+                        reconnecting.is_some(),
+                        &mut reconnect_backoff,
+                        &mut retry_at,
+                        &mut clock_step_pending,
+                        tokio::time::Instant::now(),
+                        |link| st.set_link(link, sink),
+                    ) {
+                        tracing::info!(delta_secs, "detected wall-clock jump on heartbeat; resetting Steam CM reconnect backoff");
+                    }
+                }
                 if st.link == Link::Online {
                     if conn.send(emsg::CLIENT_HEARTBEAT, &CMsgClientHeartBeat { send_reply: Some(false) }).is_err() {
                         lost!("the connection is closed");
