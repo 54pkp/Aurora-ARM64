@@ -1,4 +1,8 @@
-use super::{Audio, Backend, Backlight, Light, Output, RadioRequest, RadioState, Radios, Target};
+use super::{Audio, Backend, Backlight, Light, MixerSnapshot, Output, RadioRequest, RadioState, Radios, Target};
+use super::super::audio_mixer::{
+    self, AppAudioStream, DEFAULT_SAFE_VOLUME_PCT, parse_pactl_list_sink_inputs, parse_wpctl_status,
+    set_stream_volume_clamped,
+};
 use super::super::telemetry::{self, Health};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -632,6 +636,71 @@ impl<E: Executor> Host<E> {
         Radios { wifi, bluetooth, airplane_mode, ssh_active }
     }
 
+    fn read_mixer_snapshot(&mut self) -> MixerSnapshot {
+        let wpctl_snap = self
+            .exec
+            .command("wpctl", &["status"])
+            .as_deref()
+            .map(parse_wpctl_status);
+        let (mic_source_id, mic_muted) = wpctl_snap
+            .as_ref()
+            .and_then(|s| s.sources.iter().find(|src| src.is_default))
+            .map_or((None, None), |src| (Some(src.id.clone()), Some(src.muted)));
+
+        let mut streams = self
+            .exec
+            .command("pactl", &["list", "sink-inputs"])
+            .as_deref()
+            .map(parse_pactl_list_sink_inputs)
+            .unwrap_or_default();
+
+        if streams.is_empty()
+            && let Some(snap) = wpctl_snap
+        {
+            streams = snap
+                .streams
+                .into_iter()
+                .map(|st| AppAudioStream {
+                    stream_id: st.id,
+                    app_name: st.friendly_name,
+                    binary_name: String::new(),
+                    app_id: None,
+                    volume_pct: st.volume_pct.unwrap_or(100),
+                    muted: st.muted,
+                })
+                .collect();
+        }
+        MixerSnapshot { streams, mic_source_id, mic_muted }
+    }
+
+    fn write_stream_volume(&mut self, stream_id: &str, volume_pct: u8) -> bool {
+        let Ok(cmd) = set_stream_volume_clamped(stream_id, u16::from(volume_pct), DEFAULT_SAFE_VOLUME_PCT) else {
+            return false;
+        };
+        let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+        if self.exec.command(&cmd.program, &args).is_some() {
+            return true;
+        }
+        if stream_id.bytes().all(|b| b.is_ascii_digit()) {
+            let clamped = audio_mixer::clamp_volume_to_ceiling(u16::from(volume_pct), DEFAULT_SAFE_VOLUME_PCT);
+            let frac = format!("{:.2}", f32::from(clamped) / 100.0_f32);
+            return self.exec.command("wpctl", &["set-volume", stream_id, &frac]).is_some();
+        }
+        false
+    }
+
+    fn write_mic_mute(&mut self, source_id: &str, muted: bool) -> bool {
+        if !sane_name(source_id) {
+            return false;
+        }
+        let flag = if muted { "1" } else { "0" };
+        if source_id.bytes().all(|b| b.is_ascii_digit()) {
+            self.exec.command("wpctl", &["set-mute", source_id, flag]).is_some()
+        } else {
+            self.exec.command("pactl", &["set-source-mute", source_id, flag]).is_some()
+        }
+    }
+
     fn write_radio(&mut self, request: RadioRequest) -> bool {
         match request {
             RadioRequest::Wifi(enable) => {
@@ -884,6 +953,15 @@ impl<E: Executor> Backend for Host<E> {
     }
     fn set_radio(&mut self, request: RadioRequest) -> bool {
         self.write_radio(request)
+    }
+    fn mixer_snapshot(&mut self) -> MixerSnapshot {
+        self.read_mixer_snapshot()
+    }
+    fn set_stream_volume(&mut self, stream_id: &str, volume_pct: u8) -> bool {
+        self.write_stream_volume(stream_id, volume_pct)
+    }
+    fn set_mic_mute(&mut self, source_id: &str, muted: bool) -> bool {
+        self.write_mic_mute(source_id, muted)
     }
 }
 
