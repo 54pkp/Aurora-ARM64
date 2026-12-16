@@ -1,0 +1,1215 @@
+//! Steam Game Mode gyroscope / motion-control configuration, zero-drift bias
+//! calibration, and deterministic IMU-to-input processing.
+//!
+//! This module is intentionally pure and platform-independent so it can be
+//! driven by SDL3, evdev, or synthetic test frames and degrades gracefully
+//! with [`GyroError::NoImuSensor`] / [`GyroOutput::NoImuSensor`] on controllers
+//! that do not expose an IMU (such as virtual Xbox 360 / XInput gamepads).
+
+use std::fmt;
+
+/// Minimum allowed gyro sensitivity multiplier.
+pub const MIN_SENSITIVITY: f32 = 0.1;
+/// Maximum allowed gyro sensitivity multiplier.
+pub const MAX_SENSITIVITY: f32 = 5.0;
+/// Default gyro sensitivity multiplier.
+pub const DEFAULT_SENSITIVITY: f32 = 1.0;
+
+/// Minimum allowed angular-rate deadzone in degrees per second.
+pub const MIN_DEADZONE_DEG_S: f32 = 0.0;
+/// Maximum allowed angular-rate deadzone in degrees per second.
+pub const MAX_DEADZONE_DEG_S: f32 = 45.0;
+/// Default angular-rate deadzone in degrees per second.
+pub const DEFAULT_DEADZONE_DEG_S: f32 = 1.5;
+
+/// Default analog trigger pull threshold (`0.0..=1.0`) for trigger-gated gyro.
+pub const DEFAULT_TRIGGER_THRESHOLD: f32 = 0.25;
+/// Default angular rate (`deg/s`) producing full stick deflection (`±1.0`) at sensitivity `1.0`.
+pub const DEFAULT_STICK_FULL_SCALE_DEG_S: f32 = 90.0;
+/// Default mouse counts emitted per degree of rotation at sensitivity `1.0`.
+pub const DEFAULT_MOUSE_COUNTS_PER_DEG: f32 = 1.0;
+/// Default angular-rate threshold (`deg/s`) for D-pad activation after deadzone.
+pub const DEFAULT_DPAD_THRESHOLD_DEG_S: f32 = 15.0;
+
+/// Maximum `dt_secs` accepted by [`GyroProcessor::step`] to prevent large jumps on frame stalls.
+pub const MAX_DT_SECS: f32 = 0.25;
+/// Maximum absolute mouse delta magnitude per step.
+pub const MAX_MOUSE_DELTA: f32 = 10_000.0;
+
+/// Default number of stationary samples required to complete zero-drift calibration.
+pub const DEFAULT_CALIBRATION_SAMPLES: usize = 120;
+/// Default angular-rate threshold (`deg/s`) above which a calibration frame is rejected as a motion spike.
+pub const DEFAULT_MOTION_SPIKE_THRESHOLD_DEG_S: f32 = 15.0;
+
+/// Steam Deck Game Mode gyro output behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+pub enum GyroBehavior {
+    #[default]
+    Off,
+    AsRightStick,
+    AsLeftStick,
+    AsMouse,
+    AsDpad,
+}
+
+impl GyroBehavior {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::AsRightStick => "As Joystick (Right)",
+            Self::AsLeftStick => "As Joystick (Left)",
+            Self::AsMouse => "As Mouse",
+            Self::AsDpad => "Directional Pad",
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Steam Deck Game Mode gyro activation gating mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+pub enum GyroActivation {
+    #[default]
+    AlwaysOn,
+    LeftTriggerPull,
+    RightTriggerPull,
+    StickTouch,
+    BackPaddle,
+    ButtonHold,
+}
+
+impl GyroActivation {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AlwaysOn => "Always On",
+            Self::LeftTriggerPull => "Left Trigger Full/Soft Pull",
+            Self::RightTriggerPull => "Right Trigger Full/Soft Pull",
+            Self::StickTouch => "Thumbstick Touch",
+            Self::BackPaddle => "Back Grip Paddle",
+            Self::ButtonHold => "Button Hold",
+        }
+    }
+}
+
+/// Physical orientation frame mapping device IMU axes `[x, y, z]` (pitch, yaw,
+/// roll in `deg/s`, right-handed SDL3 convention) into 2D aim axes `(aim_x, aim_y)`
+/// where `+aim_x` is right and `+aim_y` is up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+pub enum GyroOrientation {
+    /// Portrait-oriented handheld (body X/Y rotated 90 degrees relative to landscape).
+    HandheldPortrait,
+    /// Standard horizontal handheld (Steam Deck / ROG Ally / Odin in landscape).
+    #[default]
+    HandheldLandscape,
+    /// Separate controller held flat on a desk or lap (roll steers horizontally).
+    ControllerFlat,
+}
+
+impl GyroOrientation {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::HandheldPortrait => "Handheld (Portrait)",
+            Self::HandheldLandscape => "Handheld (Landscape)",
+            Self::ControllerFlat => "Controller (Flat)",
+        }
+    }
+
+    /// Project corrected body-frame angular velocity `[x, y, z]` (`deg/s`)
+    /// into screen-aligned `(aim_x, aim_y)` (`+aim_x` right, `+aim_y` up).
+    pub fn project(self, rate_deg_s: [f32; 3]) -> (f32, f32) {
+        let [x, y, z] = rate_deg_s;
+        match self {
+            Self::HandheldLandscape => (sanitize_finite(-y), sanitize_finite(x)),
+            Self::HandheldPortrait => (sanitize_finite(x), sanitize_finite(y)),
+            Self::ControllerFlat => (sanitize_finite(-z), sanitize_finite(x)),
+        }
+    }
+}
+
+/// Per-axis inversion toggles for gyro output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AxisInversion {
+    pub invert_x: bool,
+    pub invert_y: bool,
+}
+
+impl AxisInversion {
+    pub fn apply(self, x: f32, y: f32) -> (f32, f32) {
+        let ox = if self.invert_x { -x } else { x };
+        let oy = if self.invert_y { -y } else { y };
+        (sanitize_finite(ox), sanitize_finite(oy))
+    }
+}
+
+/// Complete Steam Game Mode gyroscope configuration.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct GyroConfig {
+    pub behavior: GyroBehavior,
+    pub activation: GyroActivation,
+    pub orientation: GyroOrientation,
+    pub inversion: AxisInversion,
+    /// Sensitivity multiplier clamped to `0.1..=5.0`.
+    pub sensitivity: f32,
+    /// Radial angular-rate deadzone in `deg/s` (`0.0..=45.0`).
+    pub deadzone_deg_s: f32,
+    /// Analog trigger pull threshold (`0.05..=0.95`) for trigger-gated modes.
+    pub trigger_threshold: f32,
+    /// Angular rate (`deg/s`) producing full stick deflection at sensitivity `1.0`.
+    pub stick_full_scale_deg_s: f32,
+    /// Mouse counts emitted per degree of rotation at sensitivity `1.0`.
+    pub mouse_counts_per_deg: f32,
+    /// Angular rate threshold (`deg/s`) for `GyroBehavior::AsDpad`.
+    pub dpad_threshold_deg_s: f32,
+}
+
+impl Default for GyroConfig {
+    fn default() -> Self {
+        Self {
+            behavior: GyroBehavior::Off,
+            activation: GyroActivation::AlwaysOn,
+            orientation: GyroOrientation::HandheldLandscape,
+            inversion: AxisInversion::default(),
+            sensitivity: DEFAULT_SENSITIVITY,
+            deadzone_deg_s: DEFAULT_DEADZONE_DEG_S,
+            trigger_threshold: DEFAULT_TRIGGER_THRESHOLD,
+            stick_full_scale_deg_s: DEFAULT_STICK_FULL_SCALE_DEG_S,
+            mouse_counts_per_deg: DEFAULT_MOUSE_COUNTS_PER_DEG,
+            dpad_threshold_deg_s: DEFAULT_DPAD_THRESHOLD_DEG_S,
+        }
+    }
+}
+
+impl GyroConfig {
+    /// Return a copy with all numeric fields sanitized against NaN/Inf and
+    /// clamped into their documented valid ranges.
+    pub fn clamped(self) -> Self {
+        Self {
+            behavior: self.behavior,
+            activation: self.activation,
+            orientation: self.orientation,
+            inversion: self.inversion,
+            sensitivity: sanitize_or_default(
+                self.sensitivity,
+                DEFAULT_SENSITIVITY,
+                MIN_SENSITIVITY,
+                MAX_SENSITIVITY,
+            ),
+            deadzone_deg_s: sanitize_or_default(
+                self.deadzone_deg_s,
+                DEFAULT_DEADZONE_DEG_S,
+                MIN_DEADZONE_DEG_S,
+                MAX_DEADZONE_DEG_S,
+            ),
+            trigger_threshold: sanitize_or_default(
+                self.trigger_threshold,
+                DEFAULT_TRIGGER_THRESHOLD,
+                0.05,
+                0.95,
+            ),
+            stick_full_scale_deg_s: sanitize_or_default(
+                self.stick_full_scale_deg_s,
+                DEFAULT_STICK_FULL_SCALE_DEG_S,
+                10.0,
+                720.0,
+            ),
+            mouse_counts_per_deg: sanitize_or_default(
+                self.mouse_counts_per_deg,
+                DEFAULT_MOUSE_COUNTS_PER_DEG,
+                0.05,
+                100.0,
+            ),
+            dpad_threshold_deg_s: sanitize_or_default(
+                self.dpad_threshold_deg_s,
+                DEFAULT_DPAD_THRESHOLD_DEG_S,
+                1.0,
+                180.0,
+            ),
+        }
+    }
+}
+
+/// Current activation-input state sampled alongside an IMU frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GyroTriggerState {
+    /// Left analog trigger in `[0.0, 1.0]`.
+    pub left_trigger: f32,
+    /// Right analog trigger in `[0.0, 1.0]`.
+    pub right_trigger: f32,
+    /// Capacitive thumbstick or trackpad touch active.
+    pub stick_touch: bool,
+    /// Assigned back grip paddle pressed.
+    pub back_paddle: bool,
+    /// Assigned activation button held.
+    pub button_hold: bool,
+}
+
+impl GyroTriggerState {
+    /// Build a [`GyroTriggerState`] from a [`super::LiveInput`] snapshot.
+    pub fn from_live_input(
+        live: &super::LiveInput,
+        stick_touch: bool,
+        activation_button_mask: u16,
+    ) -> Self {
+        Self {
+            left_trigger: sanitize_clamp(live.lt, 0.0, 1.0),
+            right_trigger: sanitize_clamp(live.rt, 0.0, 1.0),
+            stick_touch,
+            back_paddle: live.paddles.iter().any(|&p| p),
+            button_hold: activation_button_mask != 0 && (live.buttons & activation_button_mask) != 0,
+        }
+    }
+
+    /// Evaluate whether the configured [`GyroActivation`] gate is currently satisfied.
+    pub fn is_active(self, mode: GyroActivation, trigger_threshold: f32) -> bool {
+        let thresh = sanitize_or_default(trigger_threshold, DEFAULT_TRIGGER_THRESHOLD, 0.05, 0.95);
+        match mode {
+            GyroActivation::AlwaysOn => true,
+            GyroActivation::LeftTriggerPull => {
+                sanitize_clamp(self.left_trigger, 0.0, 1.0) >= thresh
+            }
+            GyroActivation::RightTriggerPull => {
+                sanitize_clamp(self.right_trigger, 0.0, 1.0) >= thresh
+            }
+            GyroActivation::StickTouch => self.stick_touch,
+            GyroActivation::BackPaddle => self.back_paddle,
+            GyroActivation::ButtonHold => self.button_hold,
+        }
+    }
+}
+
+/// Errors reported by gyro sensor availability checks and calibration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GyroError {
+    /// Active controller (e.g. virtual Xbox 360 / XInput pad) exposes no IMU sensor.
+    NoImuSensor,
+    /// Calibration sample submitted while no calibration session is active.
+    CalibrationNotStarted,
+    /// Non-finite (NaN or infinite) IMU sample encountered during calibration.
+    NonFiniteSample,
+}
+
+impl fmt::Display for GyroError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoImuSensor => f.write_str("active controller does not expose an IMU sensor"),
+            Self::CalibrationNotStarted => f.write_str("gyro calibration has not been started"),
+            Self::NonFiniteSample => f.write_str("gyro IMU sample contained NaN or infinite values"),
+        }
+    }
+}
+
+impl std::error::Error for GyroError {}
+
+/// Check whether a controller reports an IMU sensor, returning
+/// [`GyroError::NoImuSensor`] for controllers without gyro hardware.
+pub fn check_controller_imu(controller: &super::DetectedController) -> Result<(), GyroError> {
+    if controller.has_gyro {
+        Ok(())
+    } else {
+        Err(GyroError::NoImuSensor)
+    }
+}
+
+/// Stationary zero-rate bias offset (`deg/s`) subtracted from raw IMU frames.
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct GyroBias {
+    /// Stationary zero-rate offset in `deg/s` for `[x, y, z]`.
+    pub offset_deg_s: [f32; 3],
+    /// `true` once a calibration session has completed and committed this bias.
+    pub calibrated: bool,
+}
+
+impl GyroBias {
+    pub fn sanitized(self) -> Self {
+        Self {
+            offset_deg_s: [
+                sanitize_finite(self.offset_deg_s[0]),
+                sanitize_finite(self.offset_deg_s[1]),
+                sanitize_finite(self.offset_deg_s[2]),
+            ],
+            calibrated: self.calibrated,
+        }
+    }
+
+    /// Subtract this bias from a raw IMU sample (`deg/s`), sanitizing NaN/Inf.
+    pub fn apply(self, raw_deg_s: [f32; 3]) -> [f32; 3] {
+        let bias = self.sanitized().offset_deg_s;
+        [
+            sanitize_finite(sanitize_finite(raw_deg_s[0]) - bias[0]),
+            sanitize_finite(sanitize_finite(raw_deg_s[1]) - bias[1]),
+            sanitize_finite(sanitize_finite(raw_deg_s[2]) - bias[2]),
+        ]
+    }
+}
+
+/// Lifecycle state of [`GyroCalibrator`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalibrationState {
+    Idle,
+    Sampling {
+        collected: usize,
+        target: usize,
+        rejected_spikes: usize,
+    },
+    Completed,
+    Cancelled,
+    Unavailable,
+}
+
+/// Result of submitting one IMU frame to [`GyroCalibrator::push_sample`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CalibrationSampleOutcome {
+    /// Stationary sample accepted; continue collecting until `collected == target`.
+    Accepted { collected: usize, target: usize },
+    /// Frame rejected because angular velocity exceeded the stationary spike threshold.
+    RejectedSpike { rejected_spikes: usize },
+    /// Target stationary sample count reached; new zero-drift bias committed.
+    Completed(GyroBias),
+}
+
+/// Zero-drift gyroscope bias calibrator.
+///
+/// Samples stationary IMU frames, rejects motion spikes, reports
+/// [`GyroError::NoImuSensor`] gracefully when no IMU is present, and supports
+/// [`GyroCalibrator::cancel`] without modifying any previously committed bias.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GyroCalibrator {
+    committed_bias: GyroBias,
+    has_imu: bool,
+    target_samples: usize,
+    spike_threshold_deg_s: f32,
+    state: CalibrationState,
+    sum: [f64; 3],
+    collected: usize,
+    rejected_spikes: usize,
+}
+
+impl GyroCalibrator {
+    /// Create a calibrator with default sample count and spike threshold.
+    pub fn new(has_imu: bool) -> Self {
+        Self::with_params(
+            has_imu,
+            DEFAULT_CALIBRATION_SAMPLES,
+            DEFAULT_MOTION_SPIKE_THRESHOLD_DEG_S,
+        )
+    }
+
+    /// Create a calibrator with explicit sample count and motion-spike threshold (`deg/s`).
+    pub fn with_params(has_imu: bool, target_samples: usize, spike_threshold_deg_s: f32) -> Self {
+        let target = target_samples.max(1);
+        let spike = sanitize_or_default(
+            spike_threshold_deg_s,
+            DEFAULT_MOTION_SPIKE_THRESHOLD_DEG_S,
+            0.5,
+            180.0,
+        );
+        Self {
+            committed_bias: GyroBias::default(),
+            has_imu,
+            target_samples: target,
+            spike_threshold_deg_s: spike,
+            state: if has_imu {
+                CalibrationState::Idle
+            } else {
+                CalibrationState::Unavailable
+            },
+            sum: [0.0; 3],
+            collected: 0,
+            rejected_spikes: 0,
+        }
+    }
+
+    /// Create a calibrator seeded with a previously saved [`GyroBias`].
+    pub fn with_prior_bias(has_imu: bool, prior: GyroBias) -> Self {
+        let mut cal = Self::new(has_imu);
+        cal.committed_bias = prior.sanitized();
+        cal
+    }
+
+    pub const fn has_imu(&self) -> bool {
+        self.has_imu
+    }
+
+    /// Update IMU sensor availability. Losing the IMU cancels in-flight
+    /// sampling without altering the previously committed bias.
+    pub fn set_has_imu(&mut self, has_imu: bool) {
+        self.has_imu = has_imu;
+        if !has_imu {
+            self.reset_working_buffer();
+            self.state = CalibrationState::Unavailable;
+        } else if self.state == CalibrationState::Unavailable {
+            self.state = CalibrationState::Idle;
+        }
+    }
+
+    pub const fn state(&self) -> CalibrationState {
+        self.state
+    }
+
+    /// Currently committed zero-drift bias (unchanged while sampling or after cancel).
+    pub const fn bias(&self) -> GyroBias {
+        self.committed_bias
+    }
+
+    /// Calibration progress in `[0.0, 1.0]`.
+    pub fn progress(&self) -> f32 {
+        match self.state {
+            CalibrationState::Completed => 1.0,
+            CalibrationState::Sampling { collected, target, .. } => {
+                (collected as f32 / target.max(1) as f32).clamp(0.0, 1.0)
+            }
+            CalibrationState::Idle | CalibrationState::Cancelled | CalibrationState::Unavailable => {
+                0.0
+            }
+        }
+    }
+
+    /// Begin a new stationary calibration session.
+    ///
+    /// Returns [`GyroError::NoImuSensor`] if the active controller has no IMU.
+    /// Does not modify [`Self::bias`] until calibration completes.
+    pub fn start(&mut self) -> Result<(), GyroError> {
+        if !self.has_imu {
+            self.reset_working_buffer();
+            self.state = CalibrationState::Unavailable;
+            return Err(GyroError::NoImuSensor);
+        }
+        self.reset_working_buffer();
+        self.state = CalibrationState::Sampling {
+            collected: 0,
+            target: self.target_samples,
+            rejected_spikes: 0,
+        };
+        Ok(())
+    }
+
+    /// Feed a raw IMU angular-velocity sample (`deg/s`) into an active calibration session.
+    pub fn push_sample(&mut self, raw_deg_s: [f32; 3]) -> Result<CalibrationSampleOutcome, GyroError> {
+        if !self.has_imu {
+            self.reset_working_buffer();
+            self.state = CalibrationState::Unavailable;
+            return Err(GyroError::NoImuSensor);
+        }
+        if !matches!(self.state, CalibrationState::Sampling { .. }) {
+            return Err(GyroError::CalibrationNotStarted);
+        }
+        if !raw_deg_s.iter().all(|v| v.is_finite()) {
+            return Err(GyroError::NonFiniteSample);
+        }
+
+        let x = raw_deg_s[0] as f64;
+        let y = raw_deg_s[1] as f64;
+        let z = raw_deg_s[2] as f64;
+        let mag = (x * x + y * y + z * z).sqrt();
+        let threshold = self.spike_threshold_deg_s as f64;
+
+        let deviation_spike = if self.collected > 0 {
+            let n = self.collected as f64;
+            let dx = x - self.sum[0] / n;
+            let dy = y - self.sum[1] / n;
+            let dz = z - self.sum[2] / n;
+            (dx * dx + dy * dy + dz * dz).sqrt() > threshold
+        } else {
+            false
+        };
+
+        if mag > threshold || deviation_spike {
+            self.rejected_spikes += 1;
+            self.state = CalibrationState::Sampling {
+                collected: self.collected,
+                target: self.target_samples,
+                rejected_spikes: self.rejected_spikes,
+            };
+            return Ok(CalibrationSampleOutcome::RejectedSpike {
+                rejected_spikes: self.rejected_spikes,
+            });
+        }
+
+        self.sum[0] += x;
+        self.sum[1] += y;
+        self.sum[2] += z;
+        self.collected += 1;
+
+        if self.collected >= self.target_samples {
+            let n = self.collected as f64;
+            let bias = GyroBias {
+                offset_deg_s: [
+                    sanitize_finite((self.sum[0] / n) as f32),
+                    sanitize_finite((self.sum[1] / n) as f32),
+                    sanitize_finite((self.sum[2] / n) as f32),
+                ],
+                calibrated: true,
+            };
+            self.committed_bias = bias;
+            self.state = CalibrationState::Completed;
+            Ok(CalibrationSampleOutcome::Completed(bias))
+        } else {
+            self.state = CalibrationState::Sampling {
+                collected: self.collected,
+                target: self.target_samples,
+                rejected_spikes: self.rejected_spikes,
+            };
+            Ok(CalibrationSampleOutcome::Accepted {
+                collected: self.collected,
+                target: self.target_samples,
+            })
+        }
+    }
+
+    /// Cancel an in-progress calibration without altering the previously committed bias.
+    pub fn cancel(&mut self) -> GyroBias {
+        self.reset_working_buffer();
+        self.state = if self.has_imu {
+            CalibrationState::Cancelled
+        } else {
+            CalibrationState::Unavailable
+        };
+        self.committed_bias
+    }
+
+    fn reset_working_buffer(&mut self) {
+        self.sum = [0.0; 3];
+        self.collected = 0;
+        self.rejected_spikes = 0;
+    }
+}
+
+/// Digital D-pad output produced by [`GyroBehavior::AsDpad`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GyroDpad {
+    pub up: bool,
+    pub down: bool,
+    pub left: bool,
+    pub right: bool,
+}
+
+impl GyroDpad {
+    /// Convert to standard XInput D-pad button bitmask
+    /// (`0x0001` up, `0x0002` down, `0x0004` left, `0x0008` right).
+    pub const fn to_xinput_bits(self) -> u16 {
+        let mut bits = 0u16;
+        if self.up {
+            bits |= 0x0001;
+        }
+        if self.down {
+            bits |= 0x0002;
+        }
+        if self.left {
+            bits |= 0x0004;
+        }
+        if self.right {
+            bits |= 0x0008;
+        }
+        bits
+    }
+}
+
+/// Deterministic output emitted by [`GyroProcessor::step`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GyroOutput {
+    /// Gyro behavior is `Off` or the configured activation gate is not currently active.
+    Inactive,
+    /// Active controller exposes no IMU sensor (e.g. virtual Xbox 360).
+    NoImuSensor,
+    /// Normalized right-stick deflection `(x, y)` each in `[-1.0, 1.0]`.
+    RightStick { x: f32, y: f32 },
+    /// Normalized left-stick deflection `(x, y)` each in `[-1.0, 1.0]`.
+    LeftStick { x: f32, y: f32 },
+    /// Finite relative mouse delta `(dx, dy)` (`+dx` right, `-dy` up in screen coordinates).
+    MouseDelta { dx: f32, dy: f32 },
+    /// Digital D-pad state derived from angular velocity.
+    Dpad(GyroDpad),
+}
+
+/// Deterministic gyroscope-to-input processor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GyroProcessor {
+    config: GyroConfig,
+    bias: GyroBias,
+    has_imu: bool,
+}
+
+impl GyroProcessor {
+    pub fn new(config: GyroConfig, has_imu: bool) -> Self {
+        Self {
+            config: config.clamped(),
+            bias: GyroBias::default(),
+            has_imu,
+        }
+    }
+
+    pub fn with_bias(config: GyroConfig, bias: GyroBias, has_imu: bool) -> Self {
+        Self {
+            config: config.clamped(),
+            bias: bias.sanitized(),
+            has_imu,
+        }
+    }
+
+    pub const fn config(&self) -> GyroConfig {
+        self.config
+    }
+
+    pub fn set_config(&mut self, config: GyroConfig) {
+        self.config = config.clamped();
+    }
+
+    pub const fn bias(&self) -> GyroBias {
+        self.bias
+    }
+
+    pub fn set_bias(&mut self, bias: GyroBias) {
+        self.bias = bias.sanitized();
+    }
+
+    pub const fn has_imu(&self) -> bool {
+        self.has_imu
+    }
+
+    pub fn set_has_imu(&mut self, has_imu: bool) {
+        self.has_imu = has_imu;
+    }
+
+    /// Report whether the active controller exposes an IMU sensor.
+    pub fn sensor_status(&self) -> Result<(), GyroError> {
+        if self.has_imu {
+            Ok(())
+        } else {
+            Err(GyroError::NoImuSensor)
+        }
+    }
+
+    /// Process one raw IMU angular-velocity frame (`deg/s`) deterministically.
+    ///
+    /// - Degrades gracefully to [`GyroOutput::NoImuSensor`] when `has_imu` is `false`.
+    /// - Returns [`GyroOutput::Inactive`] when behavior is `Off` or `trigger_state`
+    ///   does not satisfy the configured [`GyroActivation`].
+    /// - Clamps all NaN/Inf inputs and outputs so stick values stay within
+    ///   `[-1.0, 1.0]` and mouse deltas remain finite.
+    pub fn step(
+        &self,
+        raw_deg_s: [f32; 3],
+        trigger_state: GyroTriggerState,
+        dt_secs: f32,
+    ) -> GyroOutput {
+        if !self.has_imu {
+            return GyroOutput::NoImuSensor;
+        }
+        if !self.config.behavior.is_enabled() {
+            return GyroOutput::Inactive;
+        }
+        if !trigger_state.is_active(self.config.activation, self.config.trigger_threshold) {
+            return GyroOutput::Inactive;
+        }
+
+        let corrected = self.bias.apply(raw_deg_s);
+        let (aim_x, aim_y) = self.config.orientation.project(corrected);
+        let (dz_x, dz_y) = apply_radial_deadzone(aim_x, aim_y, self.config.deadzone_deg_s);
+        let (inv_x, inv_y) = self.config.inversion.apply(dz_x, dz_y);
+
+        let rate_x = sanitize_finite(inv_x * self.config.sensitivity);
+        let rate_y = sanitize_finite(inv_y * self.config.sensitivity);
+
+        match self.config.behavior {
+            GyroBehavior::Off => GyroOutput::Inactive,
+            GyroBehavior::AsRightStick => {
+                let (x, y) = normalize_stick(rate_x, rate_y, self.config.stick_full_scale_deg_s);
+                GyroOutput::RightStick { x, y }
+            }
+            GyroBehavior::AsLeftStick => {
+                let (x, y) = normalize_stick(rate_x, rate_y, self.config.stick_full_scale_deg_s);
+                GyroOutput::LeftStick { x, y }
+            }
+            GyroBehavior::AsMouse => {
+                let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
+                    dt_secs.min(MAX_DT_SECS)
+                } else {
+                    0.0
+                };
+                let scale = dt * self.config.mouse_counts_per_deg;
+                let dx = sanitize_clamp(rate_x * scale, -MAX_MOUSE_DELTA, MAX_MOUSE_DELTA);
+                let dy = sanitize_clamp(-rate_y * scale, -MAX_MOUSE_DELTA, MAX_MOUSE_DELTA);
+                GyroOutput::MouseDelta { dx, dy }
+            }
+            GyroBehavior::AsDpad => {
+                let thresh = self.config.dpad_threshold_deg_s;
+                GyroOutput::Dpad(GyroDpad {
+                    up: rate_y >= thresh,
+                    down: rate_y <= -thresh,
+                    left: rate_x <= -thresh,
+                    right: rate_x >= thresh,
+                })
+            }
+        }
+    }
+}
+
+fn apply_radial_deadzone(x: f32, y: f32, deadzone: f32) -> (f32, f32) {
+    let mag = x.hypot(y);
+    if !mag.is_finite() || mag <= deadzone || mag == 0.0 {
+        return (0.0, 0.0);
+    }
+    let scale = (mag - deadzone) / mag;
+    (sanitize_finite(x * scale), sanitize_finite(y * scale))
+}
+
+fn normalize_stick(rate_x: f32, rate_y: f32, full_scale_deg_s: f32) -> (f32, f32) {
+    if !full_scale_deg_s.is_finite() || full_scale_deg_s <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let mut x = sanitize_finite(rate_x / full_scale_deg_s);
+    let mut y = sanitize_finite(rate_y / full_scale_deg_s);
+    let mag = x.hypot(y);
+    if !mag.is_finite() {
+        return (0.0, 0.0);
+    }
+    if mag > 1.0 {
+        x /= mag;
+        y /= mag;
+    }
+    (sanitize_clamp(x, -1.0, 1.0), sanitize_clamp(y, -1.0, 1.0))
+}
+
+fn sanitize_finite(v: f32) -> f32 {
+    if v.is_finite() {
+        if v == 0.0 { 0.0 } else { v }
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_clamp(v: f32, min: f32, max: f32) -> f32 {
+    if v.is_finite() {
+        let clamped = v.clamp(min, max);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_or_default(v: f32, default: f32, min: f32, max: f32) -> f32 {
+    if v.is_finite() {
+        let clamped = v.clamp(min, max);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    } else {
+        default.clamp(min, max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+        (a - b).abs() <= eps
+    }
+
+    #[test]
+    fn calibration_converges_and_rejects_motion_spikes() {
+        let mut cal = GyroCalibrator::with_params(true, 4, 15.0);
+        assert_eq!(cal.state(), CalibrationState::Idle);
+        assert_eq!(cal.push_sample([0.0, 0.0, 0.0]), Err(GyroError::CalibrationNotStarted));
+
+        cal.start().unwrap();
+        assert_eq!(
+            cal.push_sample([1.0, -2.0, 0.5]).unwrap(),
+            CalibrationSampleOutcome::Accepted { collected: 1, target: 4 }
+        );
+        // Motion spike should be rejected without advancing collected count.
+        assert_eq!(
+            cal.push_sample([42.0, 0.0, 0.0]).unwrap(),
+            CalibrationSampleOutcome::RejectedSpike { rejected_spikes: 1 }
+        );
+        // Non-finite sample should return NonFiniteSample error.
+        assert_eq!(
+            cal.push_sample([f32::NAN, 0.0, 0.0]),
+            Err(GyroError::NonFiniteSample)
+        );
+        assert_eq!(
+            cal.push_sample([1.4, -1.8, 0.3]).unwrap(),
+            CalibrationSampleOutcome::Accepted { collected: 2, target: 4 }
+        );
+        assert_eq!(
+            cal.push_sample([0.6, -2.2, 0.7]).unwrap(),
+            CalibrationSampleOutcome::Accepted { collected: 3, target: 4 }
+        );
+
+        let completed = cal.push_sample([1.0, -2.0, 0.5]).unwrap();
+        let bias = match completed {
+            CalibrationSampleOutcome::Completed(b) => b,
+            other => panic!("expected Completed, got {other:?}"),
+        };
+        assert!(bias.calibrated);
+        assert!(approx_eq(bias.offset_deg_s[0], 1.0, 1e-4));
+        assert!(approx_eq(bias.offset_deg_s[1], -2.0, 1e-4));
+        assert!(approx_eq(bias.offset_deg_s[2], 0.5, 1e-4));
+        assert_eq!(cal.state(), CalibrationState::Completed);
+        assert_eq!(cal.progress(), 1.0);
+
+        // Processor using committed bias should zero out stationary drift.
+        let cfg = GyroConfig {
+            behavior: GyroBehavior::AsRightStick,
+            deadzone_deg_s: 0.0,
+            ..GyroConfig::default()
+        };
+        let proc = GyroProcessor::with_bias(cfg, bias, true);
+        assert_eq!(
+            proc.step([1.0, -2.0, 0.5], GyroTriggerState::default(), 0.016),
+            GyroOutput::RightStick { x: 0.0, y: 0.0 }
+        );
+    }
+
+    #[test]
+    fn calibration_cancel_preserves_prior_bias() {
+        let prior = GyroBias {
+            offset_deg_s: [0.75, -1.25, 0.25],
+            calibrated: true,
+        };
+        let mut cal = GyroCalibrator::with_prior_bias(true, prior);
+        cal.start().unwrap();
+        cal.push_sample([5.0, 5.0, 5.0]).unwrap();
+        cal.push_sample([5.0, 5.0, 5.0]).unwrap();
+
+        let preserved = cal.cancel();
+        assert_eq!(cal.state(), CalibrationState::Cancelled);
+        assert_eq!(preserved, prior);
+        assert_eq!(cal.bias(), prior);
+        assert_eq!(cal.progress(), 0.0);
+    }
+
+    #[test]
+    fn trigger_gating_all_activation_modes() {
+        let base = GyroConfig {
+            behavior: GyroBehavior::AsRightStick,
+            deadzone_deg_s: 0.0,
+            trigger_threshold: 0.3,
+            ..GyroConfig::default()
+        };
+        let sample = [0.0, -45.0, 0.0]; // +45 deg/s yaw right in landscape -> x = 0.5
+
+        // AlwaysOn
+        let p = GyroProcessor::new(
+            GyroConfig { activation: GyroActivation::AlwaysOn, ..base },
+            true,
+        );
+        assert_eq!(
+            p.step(sample, GyroTriggerState::default(), 0.016),
+            GyroOutput::RightStick { x: 0.5, y: 0.0 }
+        );
+
+        // LeftTriggerPull
+        let p = GyroProcessor::new(
+            GyroConfig { activation: GyroActivation::LeftTriggerPull, ..base },
+            true,
+        );
+        assert_eq!(
+            p.step(sample, GyroTriggerState { left_trigger: 0.29, ..Default::default() }, 0.016),
+            GyroOutput::Inactive
+        );
+        assert_eq!(
+            p.step(sample, GyroTriggerState { left_trigger: 0.30, ..Default::default() }, 0.016),
+            GyroOutput::RightStick { x: 0.5, y: 0.0 }
+        );
+
+        // RightTriggerPull
+        let p = GyroProcessor::new(
+            GyroConfig { activation: GyroActivation::RightTriggerPull, ..base },
+            true,
+        );
+        assert_eq!(
+            p.step(sample, GyroTriggerState { right_trigger: 0.1, ..Default::default() }, 0.016),
+            GyroOutput::Inactive
+        );
+        assert_eq!(
+            p.step(sample, GyroTriggerState { right_trigger: 0.8, ..Default::default() }, 0.016),
+            GyroOutput::RightStick { x: 0.5, y: 0.0 }
+        );
+
+        // StickTouch
+        let p = GyroProcessor::new(
+            GyroConfig { activation: GyroActivation::StickTouch, ..base },
+            true,
+        );
+        assert_eq!(p.step(sample, GyroTriggerState::default(), 0.016), GyroOutput::Inactive);
+        assert_eq!(
+            p.step(sample, GyroTriggerState { stick_touch: true, ..Default::default() }, 0.016),
+            GyroOutput::RightStick { x: 0.5, y: 0.0 }
+        );
+
+        // BackPaddle
+        let p = GyroProcessor::new(
+            GyroConfig { activation: GyroActivation::BackPaddle, ..base },
+            true,
+        );
+        assert_eq!(p.step(sample, GyroTriggerState::default(), 0.016), GyroOutput::Inactive);
+        assert_eq!(
+            p.step(sample, GyroTriggerState { back_paddle: true, ..Default::default() }, 0.016),
+            GyroOutput::RightStick { x: 0.5, y: 0.0 }
+        );
+
+        // ButtonHold
+        let p = GyroProcessor::new(
+            GyroConfig { activation: GyroActivation::ButtonHold, ..base },
+            true,
+        );
+        assert_eq!(p.step(sample, GyroTriggerState::default(), 0.016), GyroOutput::Inactive);
+        assert_eq!(
+            p.step(sample, GyroTriggerState { button_hold: true, ..Default::default() }, 0.016),
+            GyroOutput::RightStick { x: 0.5, y: 0.0 }
+        );
+    }
+
+    #[test]
+    fn behavior_transforms_orientations_and_inversion() {
+        let base = GyroConfig {
+            deadzone_deg_s: 0.0,
+            stick_full_scale_deg_s: 90.0,
+            mouse_counts_per_deg: 2.0,
+            dpad_threshold_deg_s: 20.0,
+            ..GyroConfig::default()
+        };
+
+        // Off
+        let p_off = GyroProcessor::new(GyroConfig { behavior: GyroBehavior::Off, ..base }, true);
+        assert_eq!(
+            p_off.step([45.0, -45.0, 0.0], GyroTriggerState::default(), 0.01),
+            GyroOutput::Inactive
+        );
+
+        // AsLeftStick in HandheldLandscape: [pitch=45, yaw=-90, roll=0] -> aim (90, 45) -> radial clamp
+        let p_left = GyroProcessor::new(
+            GyroConfig { behavior: GyroBehavior::AsLeftStick, ..base },
+            true,
+        );
+        match p_left.step([45.0, -90.0, 0.0], GyroTriggerState::default(), 0.01) {
+            GyroOutput::LeftStick { x, y } => {
+                assert!(x > 0.0 && x <= 1.0);
+                assert!(y > 0.0 && y <= 1.0);
+                assert!(approx_eq(x.hypot(y), 1.0, 1e-5));
+            }
+            other => panic!("expected LeftStick, got {other:?}"),
+        }
+
+        // AsMouse: [pitch=30, yaw=-60, roll=0] at dt=0.1, counts_per_deg=2.0 -> dx = 12.0, dy = -6.0
+        let p_mouse = GyroProcessor::new(
+            GyroConfig { behavior: GyroBehavior::AsMouse, ..base },
+            true,
+        );
+        match p_mouse.step([30.0, -60.0, 0.0], GyroTriggerState::default(), 0.1) {
+            GyroOutput::MouseDelta { dx, dy } => {
+                assert!(approx_eq(dx, 12.0, 1e-4));
+                assert!(approx_eq(dy, -6.0, 1e-4));
+            }
+            other => panic!("expected MouseDelta, got {other:?}"),
+        }
+
+        // AsDpad
+        let p_dpad = GyroProcessor::new(
+            GyroConfig { behavior: GyroBehavior::AsDpad, ..base },
+            true,
+        );
+        let dpad_out = p_dpad.step([25.0, -30.0, 0.0], GyroTriggerState::default(), 0.01);
+        assert_eq!(
+            dpad_out,
+            GyroOutput::Dpad(GyroDpad {
+                up: true,
+                down: false,
+                left: false,
+                right: true,
+            })
+        );
+        if let GyroOutput::Dpad(d) = dpad_out {
+            assert_eq!(d.to_xinput_bits(), 0x0001 | 0x0008);
+        }
+
+        // Orientation frames: HandheldPortrait & ControllerFlat
+        let p_portrait = GyroProcessor::new(
+            GyroConfig {
+                behavior: GyroBehavior::AsRightStick,
+                orientation: GyroOrientation::HandheldPortrait,
+                ..base
+            },
+            true,
+        );
+        assert_eq!(
+            p_portrait.step([45.0, 0.0, 0.0], GyroTriggerState::default(), 0.01),
+            GyroOutput::RightStick { x: 0.5, y: 0.0 }
+        );
+
+        let p_flat = GyroProcessor::new(
+            GyroConfig {
+                behavior: GyroBehavior::AsRightStick,
+                orientation: GyroOrientation::ControllerFlat,
+                ..base
+            },
+            true,
+        );
+        assert_eq!(
+            p_flat.step([0.0, 0.0, -45.0], GyroTriggerState::default(), 0.01),
+            GyroOutput::RightStick { x: 0.5, y: 0.0 }
+        );
+
+        // Axis inversion
+        let p_inv = GyroProcessor::new(
+            GyroConfig {
+                behavior: GyroBehavior::AsRightStick,
+                inversion: AxisInversion { invert_x: true, invert_y: true },
+                ..base
+            },
+            true,
+        );
+        assert_eq!(
+            p_inv.step([45.0, -45.0, 0.0], GyroTriggerState::default(), 0.01),
+            GyroOutput::RightStick { x: -0.5, y: -0.5 }
+        );
+    }
+
+    #[test]
+    fn sensitivity_clamping_and_deadzone() {
+        let clamped_low = GyroConfig { sensitivity: 0.001, deadzone_deg_s: -5.0, ..Default::default() }.clamped();
+        assert_eq!(clamped_low.sensitivity, MIN_SENSITIVITY);
+        assert_eq!(clamped_low.deadzone_deg_s, MIN_DEADZONE_DEG_S);
+
+        let clamped_high = GyroConfig { sensitivity: 99.0, deadzone_deg_s: 200.0, ..Default::default() }.clamped();
+        assert_eq!(clamped_high.sensitivity, MAX_SENSITIVITY);
+        assert_eq!(clamped_high.deadzone_deg_s, MAX_DEADZONE_DEG_S);
+
+        let proc = GyroProcessor::new(
+            GyroConfig {
+                behavior: GyroBehavior::AsRightStick,
+                sensitivity: 2.0,
+                deadzone_deg_s: 5.0,
+                stick_full_scale_deg_s: 100.0,
+                ..Default::default()
+            },
+            true,
+        );
+        // Inside deadzone -> exact zero.
+        assert_eq!(
+            proc.step([3.0, -4.0, 0.0], GyroTriggerState::default(), 0.016),
+            GyroOutput::RightStick { x: 0.0, y: 0.0 }
+        );
+        // Above deadzone: |aim_x| = 15, after deadzone = 10, * sens 2.0 = 20, / 100 = 0.2.
+        match proc.step([0.0, -15.0, 0.0], GyroTriggerState::default(), 0.016) {
+            GyroOutput::RightStick { x, y } => {
+                assert!(approx_eq(x, 0.2, 1e-5));
+                assert!(approx_eq(y, 0.0, 1e-5));
+            }
+            other => panic!("expected RightStick, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nan_and_infinity_are_clamped_safely() {
+        let cfg = GyroConfig {
+            behavior: GyroBehavior::AsRightStick,
+            sensitivity: f32::NAN,
+            deadzone_deg_s: f32::INFINITY,
+            stick_full_scale_deg_s: f32::NEG_INFINITY,
+            ..Default::default()
+        };
+        let proc = GyroProcessor::new(cfg, true);
+        assert_eq!(proc.config().sensitivity, DEFAULT_SENSITIVITY);
+        assert_eq!(proc.config().deadzone_deg_s, DEFAULT_DEADZONE_DEG_S);
+
+        match proc.step([f32::NAN, f32::INFINITY, f32::NEG_INFINITY], GyroTriggerState::default(), f32::NAN) {
+            GyroOutput::RightStick { x, y } => {
+                assert!(x.is_finite() && (-1.0..=1.0).contains(&x));
+                assert!(y.is_finite() && (-1.0..=1.0).contains(&y));
+                assert_eq!((x, y), (0.0, 0.0));
+            }
+            other => panic!("expected RightStick, got {other:?}"),
+        }
+
+        // Mouse mode with non-finite or negative dt_secs emits (0.0, 0.0).
+        let proc_mouse = GyroProcessor::new(
+            GyroConfig {
+                behavior: GyroBehavior::AsMouse,
+                deadzone_deg_s: 0.0,
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(
+            proc_mouse.step([10.0, -20.0, 0.0], GyroTriggerState::default(), f32::NAN),
+            GyroOutput::MouseDelta { dx: 0.0, dy: 0.0 }
+        );
+        assert_eq!(
+            proc_mouse.step([10.0, -20.0, 0.0], GyroTriggerState::default(), -0.5),
+            GyroOutput::MouseDelta { dx: 0.0, dy: 0.0 }
+        );
+        assert_eq!(
+            proc_mouse.step([10.0, -20.0, 0.0], GyroTriggerState::default(), f32::INFINITY),
+            GyroOutput::MouseDelta { dx: 0.0, dy: 0.0 }
+        );
+
+        // NaN trigger does not falsely activate trigger-gated gyro.
+        let proc_trig = GyroProcessor::new(
+            GyroConfig {
+                behavior: GyroBehavior::AsRightStick,
+                activation: GyroActivation::LeftTriggerPull,
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(
+            proc_trig.step(
+                [0.0, -45.0, 0.0],
+                GyroTriggerState { left_trigger: f32::NAN, ..Default::default() },
+                0.016,
+            ),
+            GyroOutput::Inactive
+        );
+    }
+
+    #[test]
+    fn no_imu_sensor_degrades_gracefully() {
+        // Processor without IMU (e.g. virtual Xbox 360).
+        let proc = GyroProcessor::new(
+            GyroConfig {
+                behavior: GyroBehavior::AsRightStick,
+                ..Default::default()
+            },
+            false,
+        );
+        assert_eq!(proc.sensor_status(), Err(GyroError::NoImuSensor));
+        assert_eq!(
+            proc.step([10.0, -20.0, 5.0], GyroTriggerState::default(), 0.016),
+            GyroOutput::NoImuSensor
+        );
+
+        // Calibrator without IMU preserves prior bias and reports NoImuSensor.
+        let prior = GyroBias { offset_deg_s: [0.2, -0.3, 0.1], calibrated: true };
+        let mut cal = GyroCalibrator::with_prior_bias(false, prior);
+        assert_eq!(cal.state(), CalibrationState::Unavailable);
+        assert_eq!(cal.start(), Err(GyroError::NoImuSensor));
+        assert_eq!(cal.push_sample([0.0, 0.0, 0.0]), Err(GyroError::NoImuSensor));
+        assert_eq!(cal.bias(), prior);
+    }
+
+    #[test]
+    fn config_and_bias_serde_round_trip() {
+        let cfg = GyroConfig {
+            behavior: GyroBehavior::AsMouse,
+            activation: GyroActivation::StickTouch,
+            orientation: GyroOrientation::ControllerFlat,
+            inversion: AxisInversion { invert_x: true, invert_y: false },
+            sensitivity: 2.5,
+            deadzone_deg_s: 3.0,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let decoded: GyroConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, cfg);
+
+        let bias = GyroBias { offset_deg_s: [0.5, -0.25, 1.0], calibrated: true };
+        let bjson = serde_json::to_string(&bias).unwrap();
+        let bdecoded: GyroBias = serde_json::from_str(&bjson).unwrap();
+        assert_eq!(bdecoded, bias);
+    }
+}

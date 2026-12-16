@@ -21,6 +21,7 @@ pub use shm::{
     FAMILY_PLAYSTATION, FAMILY_SWITCH_PRO, FAMILY_XBOX, PadCalibration,
 };
 
+pub mod gyro;
 mod inspection;
 pub mod action_layers;
 pub mod emulation;
