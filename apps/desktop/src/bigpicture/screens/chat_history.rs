@@ -5,6 +5,194 @@ use std::time::{Duration, Instant};
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 pub(super) const MAX_DISPLAY_CHARS: usize = 4096;
 
+/// Exact Steam Game Mode Friends & Chat color tokens (`sp.css` / `steam_skin_views.rs`).
+pub(super) const STEAM_ROSTER_BG: egui::Color32 = egui::Color32::from_rgb(0x17, 0x1D, 0x25);
+pub(super) const STEAM_TRANSCRIPT_BG: egui::Color32 = egui::Color32::from_rgb(0x14, 0x1A, 0x21);
+#[allow(dead_code)]
+pub(super) const STEAM_BUBBLE_INCOMING: egui::Color32 = egui::Color32::from_rgb(0x24, 0x2A, 0x34);
+#[allow(dead_code)]
+pub(super) const STEAM_BUBBLE_OUTGOING: egui::Color32 = egui::Color32::from_rgb(0x1A, 0x4B, 0x73);
+pub(super) const STEAM_FRIEND_IN_GAME: egui::Color32 = egui::Color32::from_rgb(0x90, 0xBA, 0x3C);
+pub(super) const STEAM_FRIEND_ONLINE: egui::Color32 = egui::Color32::from_rgb(0x57, 0xCB, 0xDE);
+#[allow(dead_code)]
+pub(super) const STEAM_FRIEND_OFFLINE: egui::Color32 = egui::Color32::from_rgb(0x89, 0x89, 0x89);
+pub(super) const STEAM_BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(0x3D, 0x44, 0x50);
+pub(super) const STEAM_TEXT_SECONDARY: egui::Color32 = egui::Color32::from_rgb(0xB8, 0xBC, 0xBF);
+pub(super) const STEAM_WARNING_AMBER: egui::Color32 = egui::Color32::from_rgb(0xFF, 0xC5, 0x3D);
+pub(super) const STEAM_DANGER_RED: egui::Color32 = egui::Color32::from_rgb(0xE9, 0x3D, 0x82);
+pub(super) const STEAM_ACCENT_BLUE: egui::Color32 = egui::Color32::from_rgb(0x1A, 0x9F, 0xFF);
+
+/// Returns `true` when the active Big Picture skin is `ActiveSkin::SteamGameMode`.
+#[inline]
+pub(super) fn is_steam_skin(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(egui::Id::from("aurora_active_skin"))
+            == Some(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode)
+    })
+}
+
+#[allow(dead_code)]
+#[inline]
+fn is_zh_cn() -> bool {
+    i18n::language() == i18n::Lang::SimplifiedChinese
+}
+
+/// Resolve friend status accent color: exact Steam Game Mode hex values
+/// (`#90ba3c` In-Game / `#57cbde` Online / `#898989` Offline) when `steam_skin`
+/// is active, or the untouched Aurora default theme color otherwise.
+#[allow(dead_code)]
+pub(super) fn presence_accent_color(persona: &model::Persona, theme: &ui::Theme, steam_skin: bool) -> egui::Color32 {
+    if !steam_skin {
+        return crate::shell::status_color(theme, persona);
+    }
+    if persona.in_game() {
+        STEAM_FRIEND_IN_GAME
+    } else if matches!(persona.state, model::PersonaState::Offline | model::PersonaState::Invisible) {
+        STEAM_FRIEND_OFFLINE
+    } else {
+        STEAM_FRIEND_ONLINE
+    }
+}
+
+/// Chat bubble fill color for incoming (`#242a34`) / outgoing (`#1a4b73`) messages
+/// in Steam Game Mode, preserving exact Aurora defaults when inactive.
+#[allow(dead_code)]
+pub(super) fn bubble_fill(outgoing: bool, theme: &ui::Theme, steam_skin: bool) -> egui::Color32 {
+    if steam_skin {
+        if outgoing { STEAM_BUBBLE_OUTGOING } else { STEAM_BUBBLE_INCOMING }
+    } else if outgoing {
+        theme.accent.gamma_multiply(0.55)
+    } else {
+        theme.raised
+    }
+}
+
+/// Split-pane roster (`#171d25`) and chat transcript (`#141a21`) surfaces for Steam Game Mode.
+#[allow(dead_code)]
+pub(super) fn pane_surfaces(steam_skin: bool) -> (egui::Color32, egui::Color32) {
+    if steam_skin {
+        (STEAM_ROSTER_BG, STEAM_TRANSCRIPT_BG)
+    } else {
+        (egui::Color32::from_black_alpha(64), egui::Color32::from_black_alpha(90))
+    }
+}
+
+/// N05.08 privacy-redacted preview helper: redacts non-empty previews when
+/// `hide_chat_previews` is enabled, and sanitizes control/bidi chars otherwise.
+#[allow(dead_code)]
+pub(super) fn preview_text(raw: &str, hide_chat_previews: bool) -> String {
+    let clean = sanitize_display_text(raw);
+    if hide_chat_previews && !clean.trim().is_empty() {
+        if is_zh_cn() {
+            "已隐藏消息内容".to_owned()
+        } else {
+            "Message preview hidden".to_owned()
+        }
+    } else {
+        clean
+    }
+}
+
+/// Scene 8 QoL: default Friends focus lands on the first non-collapsed
+/// In-Game or Online friend when available, falling back to the first visible
+/// Offline friend before section headers.
+#[allow(dead_code)]
+pub(super) fn default_friend_focus_target(
+    friends: &[model::Persona],
+    collapsed_groups: &std::collections::BTreeSet<u8>,
+) -> Option<model::SteamId> {
+    let group_key = |p: &model::Persona| -> u8 {
+        if p.in_game() {
+            0
+        } else if matches!(p.state, model::PersonaState::Offline | model::PersonaState::Invisible) {
+            2
+        } else {
+            1
+        }
+    };
+    for target_group in [0u8, 1u8, 2u8] {
+        if collapsed_groups.contains(&target_group) {
+            continue;
+        }
+        if let Some(first) = friends.iter().find(|p| group_key(p) == target_group) {
+            return Some(first.steam_id);
+        }
+    }
+    None
+}
+
+/// Scene 8 QoL: paint chat composer placeholder strictly clipped to `inner` so
+/// localized or long names never overflow narrow panes into the Send button.
+#[allow(dead_code)]
+pub(super) fn paint_clipped_placeholder(
+    painter: &egui::Painter,
+    inner: egui::Rect,
+    placeholder: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+) {
+    if inner.width() <= 1.0 || inner.height() <= 1.0 {
+        return;
+    }
+    let clipped = painter.with_clip_rect(inner);
+    super::paint::line(
+        &clipped,
+        egui::pos2(inner.left(), inner.center().y),
+        egui::Align2::LEFT_CENTER,
+        placeholder,
+        font,
+        color,
+        inner.width(),
+    );
+}
+
+/// Scene 8 QoL: guard against empty-draft or offline Send activations so
+/// pressing Send produces clear muted/feedback state instead of a dead click.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SendGuard {
+    Ready,
+    Offline,
+    EmptyDraft,
+}
+
+#[allow(dead_code)]
+pub(super) fn evaluate_send_guard(connected: bool, draft: &str) -> SendGuard {
+    if !connected {
+        SendGuard::Offline
+    } else if !has_display_text(draft) || draft.trim().is_empty() {
+        SendGuard::EmptyDraft
+    } else {
+        SendGuard::Ready
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn send_guard_feedback(guard: SendGuard) -> Option<&'static str> {
+    match guard {
+        SendGuard::Ready => None,
+        SendGuard::Offline => Some(i18n::t!("You're offline")),
+        SendGuard::EmptyDraft => Some(if is_zh_cn() {
+            "请输入消息后再发送"
+        } else {
+            "Type a message before sending"
+        }),
+    }
+}
+
+/// Scene 8 QoL: caret alpha respects input focus and reduced-motion preferences
+/// (hidden when unfocused, steady solid when `reduced_motion` is active).
+#[allow(dead_code)]
+pub(super) fn caret_alpha(now: f64, focused: bool, reduced_motion: bool) -> f32 {
+    if !focused {
+        0.0
+    } else if reduced_motion {
+        1.0
+    } else {
+        ((now * 3.0).sin() as f32 * 0.5 + 0.5).powf(0.6)
+    }
+}
+
 pub(super) fn is_stripped_control(ch: char) -> bool {
     (ch.is_control() && ch != '\n' && ch != '\t')
         || matches!(ch, '\u{FEFF}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
@@ -178,6 +366,12 @@ pub(super) fn unavailable(bp: &mut super::BigPicture, ui: &super::Ui, f: &super:
     }
     let s = f.s;
     let rect = egui::Rect::from_min_size(pos2(f.view.left() + f.pad, top + 16.0 * s), vec2(f.view.width() - 2.0 * f.pad, 64.0 * s));
+    if is_steam_skin(ui.ctx()) {
+        let p = ui.painter();
+        let frame_rect = rect.expand2(vec2(8.0 * s, 8.0 * s));
+        p.rect_filled(frame_rect, super::paint::radius(4.0 * s), STEAM_TRANSCRIPT_BG);
+        p.rect_stroke(frame_rect, super::paint::radius(4.0 * s), egui::Stroke::new(1.0, STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
+    }
     // A room and its parent group can disappear together. A release on the
     // old room's Back row must not also pop the group below it.
     let id = Id::unique(("bp-chat-unavailable", f.app.state.steam_id, bp.page().key()));
@@ -342,6 +536,15 @@ pub(super) fn header(
     let earlier = history.earlier(now, &step, cursor);
     let mut right = f.view.right() - f.pad;
     let s = f.s;
+    let steam_skin = is_steam_skin(ui.ctx());
+    if steam_skin {
+        let divider_y = center.y + 40.0 * s;
+        ui.painter().hline(
+            (f.view.left() + f.pad)..=(f.view.right() - f.pad),
+            divider_y,
+            egui::Stroke::new(1.0, STEAM_BORDER_SUBTLE),
+        );
+    }
     let warning = t!("Not sent");
     let show_link = show_connection_notice(online, has_visible_messages(state, target));
     let (notice_size, notice_offset) = notice_layout(rejected, show_link, s);
@@ -356,8 +559,9 @@ pub(super) fn header(
         let loading_font = super::w::font_medium(20.0 * s);
         let loading_width = notice_width(available, paint::text_width(ui.painter(), t!("Loading…"), loading_font.clone()));
         if loading_width > 0.0 {
+            let loading_color = if steam_skin { STEAM_TEXT_SECONDARY } else { f.t.text_dim };
             let bounds = paint::line(ui.painter(), pos2(right, center.y), egui::Align2::RIGHT_CENTER,
-                t!("Loading…"), loading_font, f.t.text_dim, loading_width);
+                t!("Loading…"), loading_font, loading_color, loading_width);
             right = bounds.left() - 16.0 * s;
         }
     } else {
@@ -433,9 +637,11 @@ pub(super) fn header(
         let painter = ui.painter();
         let font = super::w::font_semibold(notice_size);
         let mut used = 0.0_f32;
+        let danger_col = if steam_skin { STEAM_DANGER_RED } else { f.t.danger };
+        let away_col = if steam_skin { STEAM_WARNING_AMBER } else { f.t.away };
         for (show, label, y, color) in [
-            (rejected, warning, center.y - notice_offset, f.t.danger),
-            (show_link, empty, center.y + notice_offset, f.t.away),
+            (rejected, warning, center.y - notice_offset, danger_col),
+            (show_link, empty, center.y + notice_offset, away_col),
         ] {
             if show {
                 let room = right - center.x;
@@ -681,5 +887,117 @@ mod tests {
         let clamped = sanitize_display_text(&huge);
         assert_eq!(clamped.chars().count(), MAX_DISPLAY_CHARS + 1);
         assert!(clamped.ends_with('…'));
+    }
+
+    #[test]
+    fn steam_skin_presence_colors_and_bubbles_match_spec() {
+        let theme = ui::Theme::default();
+        let in_game = model::Persona {
+            steam_id: 10,
+            state: model::PersonaState::Online,
+            game_app_id: Some(730),
+            ..Default::default()
+        };
+        let online = model::Persona {
+            steam_id: 11,
+            state: model::PersonaState::Online,
+            ..Default::default()
+        };
+        let away = model::Persona {
+            steam_id: 12,
+            state: model::PersonaState::Away,
+            ..Default::default()
+        };
+        let offline = model::Persona {
+            steam_id: 13,
+            state: model::PersonaState::Offline,
+            ..Default::default()
+        };
+        let invisible = model::Persona {
+            steam_id: 14,
+            state: model::PersonaState::Invisible,
+            ..Default::default()
+        };
+
+        // SteamGameMode exact presence accents (#90ba3c / #57cbde / #898989).
+        assert_eq!(presence_accent_color(&in_game, &theme, true), STEAM_FRIEND_IN_GAME);
+        assert_eq!(presence_accent_color(&online, &theme, true), STEAM_FRIEND_ONLINE);
+        assert_eq!(presence_accent_color(&away, &theme, true), STEAM_FRIEND_ONLINE);
+        assert_eq!(presence_accent_color(&offline, &theme, true), STEAM_FRIEND_OFFLINE);
+        assert_eq!(presence_accent_color(&invisible, &theme, true), STEAM_FRIEND_OFFLINE);
+
+        // AuroraDefault preserves existing shell::status_color identically.
+        assert_eq!(presence_accent_color(&in_game, &theme, false), crate::shell::status_color(&theme, &in_game));
+        assert_eq!(presence_accent_color(&online, &theme, false), crate::shell::status_color(&theme, &online));
+        assert_eq!(presence_accent_color(&offline, &theme, false), crate::shell::status_color(&theme, &offline));
+
+        // SteamGameMode bubbles (#242a34 incoming, #1a4b73 outgoing) & panes (#171d25 / #141a21).
+        assert_eq!(bubble_fill(false, &theme, true), STEAM_BUBBLE_INCOMING);
+        assert_eq!(bubble_fill(true, &theme, true), STEAM_BUBBLE_OUTGOING);
+        assert_eq!(bubble_fill(false, &theme, false), theme.raised);
+        assert_eq!(bubble_fill(true, &theme, false), theme.accent.gamma_multiply(0.55));
+        assert_eq!(pane_surfaces(true), (STEAM_ROSTER_BG, STEAM_TRANSCRIPT_BG));
+
+        // Skin detection reads aurora_active_skin temp state cleanly.
+        let ctx = egui::Context::default();
+        assert!(!is_steam_skin(&ctx));
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::from("aurora_active_skin"),
+                crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+        });
+        assert!(is_steam_skin(&ctx));
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::from("aurora_active_skin"),
+                crate::bigpicture::steam_skin_switch::ActiveSkin::AuroraDefault,
+            );
+        });
+        assert!(!is_steam_skin(&ctx));
+    }
+
+    #[test]
+    fn empty_send_guard_privacy_redaction_caret_and_default_friend_focus() {
+        // Empty-send guard blocks blank/control-only drafts and offline state with clear feedback.
+        assert_eq!(evaluate_send_guard(false, "hello"), SendGuard::Offline);
+        assert_eq!(send_guard_feedback(SendGuard::Offline), Some(i18n::t!("You're offline")));
+        assert_eq!(evaluate_send_guard(true, ""), SendGuard::EmptyDraft);
+        assert_eq!(evaluate_send_guard(true, "   \n\t "), SendGuard::EmptyDraft);
+        assert_eq!(evaluate_send_guard(true, "\0\x07\u{202E}"), SendGuard::EmptyDraft);
+        assert!(send_guard_feedback(SendGuard::EmptyDraft).is_some_and(|msg| !msg.is_empty()));
+        assert_eq!(evaluate_send_guard(true, "hi"), SendGuard::Ready);
+        assert_eq!(send_guard_feedback(SendGuard::Ready), None);
+
+        // N05.08 privacy-redacted preview never leaks message content when enabled.
+        let redacted = preview_text("Secret invite code 1234", true);
+        assert!(!redacted.contains("Secret"));
+        assert!(!redacted.contains("1234"));
+        assert!(!redacted.is_empty());
+        assert_eq!(preview_text("   ", true), "   ");
+        assert_eq!(preview_text("hello\0world", false), "helloworld");
+
+        // Reduced-motion caret: hidden unfocused, steady 1.0 under reduced motion.
+        assert_eq!(caret_alpha(1.25, false, false), 0.0);
+        assert_eq!(caret_alpha(1.25, false, true), 0.0);
+        assert_eq!(caret_alpha(1.25, true, true), 1.0);
+        assert_eq!(caret_alpha(99.9, true, true), 1.0);
+        let animated = caret_alpha(0.5, true, false);
+        assert!((0.0..=1.0).contains(&animated));
+
+        // Friends default focus lands on first online/in-game friend over offline/headers.
+        let friends = vec![
+            model::Persona { steam_id: 100, state: model::PersonaState::Offline, ..Default::default() },
+            model::Persona { steam_id: 200, state: model::PersonaState::Online, ..Default::default() },
+            model::Persona { steam_id: 300, state: model::PersonaState::Online, game_app_id: Some(570), ..Default::default() },
+        ];
+        let mut collapsed = std::collections::BTreeSet::new();
+        assert_eq!(default_friend_focus_target(&friends, &collapsed), Some(300));
+        collapsed.insert(0);
+        assert_eq!(default_friend_focus_target(&friends, &collapsed), Some(200));
+        collapsed.insert(1);
+        assert_eq!(default_friend_focus_target(&friends, &collapsed), Some(100));
+        collapsed.insert(2);
+        assert_eq!(default_friend_focus_target(&friends, &collapsed), None);
     }
 }

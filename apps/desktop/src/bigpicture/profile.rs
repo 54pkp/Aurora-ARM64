@@ -18,6 +18,122 @@ use ui::{Theme, icons, widgets as w};
 
 const REVIEWS_PER_PAGE: u32 = 10;
 
+/// Exact SteamOS Game Mode neutral-grey & presence palette (`sp.css`).
+const STEAM_BG_VIEWPORT: Color32 = Color32::from_rgb(0x14, 0x1A, 0x21);
+const STEAM_BG_ELEVATED: Color32 = Color32::from_rgb(0x17, 0x1D, 0x25);
+const STEAM_BG_HOVER: Color32 = Color32::from_rgb(0x2D, 0x32, 0x3D);
+const STEAM_BORDER: Color32 = Color32::from_rgb(0x3D, 0x44, 0x50);
+const STEAM_ACCENT_BLUE: Color32 = Color32::from_rgb(0x1A, 0x9F, 0xFF);
+const STEAM_FRIEND_IN_GAME: Color32 = Color32::from_rgb(0x90, 0xBA, 0x3C);
+const STEAM_FRIEND_ONLINE: Color32 = Color32::from_rgb(0x57, 0xCB, 0xDE);
+const STEAM_FRIEND_OFFLINE: Color32 = Color32::from_rgb(0x89, 0x89, 0x89);
+const STEAM_TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF3, 0xF6, 0xFA);
+
+#[inline]
+fn is_steam_skin(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(egui::Id::from("aurora_active_skin"))
+            == Some(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode)
+    })
+}
+
+#[inline]
+fn is_zh_cn() -> bool {
+    i18n::language() == i18n::Lang::SimplifiedChinese
+}
+
+fn profile_presence_color(persona: &model::Persona, t: &Theme, steam_skin: bool) -> Color32 {
+    if !steam_skin {
+        return crate::shell::status_color(t, persona);
+    }
+    if persona.in_game() {
+        STEAM_FRIEND_IN_GAME
+    } else if matches!(persona.state, model::PersonaState::Offline | model::PersonaState::Invisible) {
+        STEAM_FRIEND_OFFLINE
+    } else {
+        STEAM_FRIEND_ONLINE
+    }
+}
+
+#[inline]
+fn surface_card_fill(t: &Theme, steam_skin: bool, aurora_alpha: f32) -> Color32 {
+    if steam_skin {
+        STEAM_BG_ELEVATED
+    } else {
+        t.chrome.gamma_multiply(aurora_alpha)
+    }
+}
+
+#[inline]
+fn surface_row_fill(t: &Theme, steam_skin: bool, aurora_alpha: f32, glow: f32) -> Color32 {
+    if steam_skin {
+        w::mix(STEAM_BG_ELEVATED, STEAM_BG_HOVER, glow)
+    } else {
+        w::mix(t.chrome.gamma_multiply(aurora_alpha), t.raised, glow)
+    }
+}
+
+#[inline]
+fn surface_border(steam_skin: bool, aurora_alpha: u8) -> Stroke {
+    if steam_skin {
+        Stroke::new(1.0, STEAM_BORDER)
+    } else {
+        Stroke::new(1.0, Color32::from_white_alpha(aurora_alpha))
+    }
+}
+
+#[inline]
+fn surface_radius(aurora_px: f32, steam_skin: bool, s: f32) -> f32 {
+    if steam_skin { 4.0 * s } else { aurora_px * s }
+}
+
+/// Reduced-motion caret timestamp: steady solid caret (`now = 0.0`) when
+/// `bigpicture_instant_menus` is enabled.
+#[inline]
+fn osk_caret_time(f: &Frame) -> f64 {
+    if f.app.prefs.bigpicture_instant_menus { 0.0 } else { f.now }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommentPostGuard {
+    Ready,
+    Offline,
+    EmptyDraft,
+    TooLong,
+}
+
+fn evaluate_comment_post(online: bool, draft: &str) -> CommentPostGuard {
+    if !online {
+        CommentPostGuard::Offline
+    } else {
+        let trimmed = draft.trim();
+        if trimmed.is_empty() {
+            CommentPostGuard::EmptyDraft
+        } else if trimmed.chars().count() > 1000 {
+            CommentPostGuard::TooLong
+        } else {
+            CommentPostGuard::Ready
+        }
+    }
+}
+
+fn comment_guard_feedback(guard: CommentPostGuard, state: &client::State) -> Option<&'static str> {
+    match guard {
+        CommentPostGuard::Ready => None,
+        CommentPostGuard::Offline => Some(offline_status_label(state)),
+        CommentPostGuard::EmptyDraft => Some(if is_zh_cn() {
+            "请输入评论内容后再发布"
+        } else {
+            "Write a comment before posting"
+        }),
+        CommentPostGuard::TooLong => Some(if is_zh_cn() {
+            "评论内容不能超过 1000 个字符"
+        } else {
+            "Comment must be 1000 characters or fewer"
+        }),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub(crate) enum ProfileGameSort {
     #[default]
@@ -561,6 +677,7 @@ fn section_header_button(
     btn: Option<(Id, Option<&str>, &str)>,
 ) -> bool {
     let s = f.s;
+    let steam_skin = is_steam_skin(ui.ctx());
     if let Some((id, icon, label)) = btn {
         let bw = paint::pill_width(ui, icon.is_some(), label, s);
         let (r, hit) = button(bp, ui, f, id, pos2(left + width - bw, *y), bw, icon, label, Kind::Secondary, None);
@@ -570,9 +687,12 @@ fn section_header_button(
             Align2::LEFT_CENTER,
             title,
             w::font_bold(30.0 * s),
-            f.t.text,
+            if steam_skin { STEAM_TEXT_PRIMARY } else { f.t.text },
             (width - bw - 24.0 * s).max(80.0 * s),
         );
+        if steam_skin {
+            ui.painter().hline(left..=(left + width), r.bottom() + 8.0 * s, Stroke::new(1.0, STEAM_BORDER));
+        }
         *y = r.bottom() + 18.0 * s;
         hit.activated
     } else {
@@ -618,24 +738,39 @@ fn open_game(bp: &mut BigPicture, f: &Frame, app: AppId) {
     bp.open(if owned { Page::Game(app) } else { Page::StoreApp(app) }, f.now);
 }
 
-fn open_badge(bp: &mut BigPicture, id: SteamId, badge: &model::Badge, now: f64) {
+fn open_badge(bp: &mut BigPicture, id: SteamId, badge: &model::Badge, now: f64, actions: &mut Vec<Action>) {
     match card_set_of(&badge.url) {
         Some((app, foil)) => bp.open(Page::ProfileCards(id, app, foil), now),
         None if !badge.url.is_empty() => {
             crate::links::open_http(&badge.url);
         }
-        None => {}
+        None => {
+            let title = badge.title.trim();
+            let detail = badge.detail.trim();
+            let msg = if !title.is_empty() && !detail.is_empty() {
+                format!("{title} · {detail}")
+            } else if !title.is_empty() {
+                title.to_owned()
+            } else if is_zh_cn() {
+                "该徽章没有更多详情".to_owned()
+            } else {
+                "No additional badge details available".to_owned()
+            };
+            actions.push(Action::Toast(msg));
+        }
     }
 }
 
 /// Steam-style level ring; color steps every 10 levels.
-fn paint_level_badge(p: &egui::Painter, t: &Theme, center: egui::Pos2, level: u32, s: f32) {
+fn paint_level_badge(p: &egui::Painter, t: &Theme, center: egui::Pos2, level: u32, s: f32, steam_skin: bool) {
     let colors = [0x9B9B9B, 0xC02942, 0xD95B43, 0xFECC23, 0x467A3C, 0x4E8DDB, 0x7652C9, 0xC252C9, 0x542437, 0x997C52];
     let c = colors[(level as usize / 10) % colors.len()];
     let color = Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
-    p.circle_filled(center, 22.0 * s, t.chrome.gamma_multiply(0.85));
+    let fill = if steam_skin { STEAM_BG_VIEWPORT } else { t.chrome.gamma_multiply(0.85) };
+    let text_col = if steam_skin { STEAM_TEXT_PRIMARY } else { t.text };
+    p.circle_filled(center, 22.0 * s, fill);
     p.circle_stroke(center, 22.0 * s, Stroke::new(3.0 * s, color));
-    p.text(center, Align2::CENTER_CENTER, level.to_string(), w::font_bold(17.0 * s), t.text);
+    p.text(center, Align2::CENTER_CENTER, level.to_string(), w::font_bold(17.0 * s), text_col);
 }
 
 /// Strip Steam HTML/BBCode tags into readable plain text for Big Picture painter.
@@ -735,6 +870,7 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
     };
 
     // ---- Hero Identity Card ----
+    let steam_skin = is_steam_skin(ui.ctx());
     let summary_text = info.as_ref().map(|i| plain_markup(&i.summary));
     let summary_lines = summary_text
         .as_deref()
@@ -745,23 +881,26 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
     let hero_rect = Rect::from_min_size(pos2(left, y), vec2(width, hero_h));
     if hero_rect.intersects(ui.clip_rect()) {
         let p = ui.painter();
-        p.rect_filled(hero_rect, paint::radius(18.0 * s), f.t.chrome.gamma_multiply(0.84));
-        p.rect_stroke(hero_rect, paint::radius(18.0 * s), Stroke::new(1.0, Color32::from_white_alpha(26)), egui::StrokeKind::Inside);
+        let hero_rad = paint::radius(surface_radius(18.0, steam_skin, s));
+        p.rect_filled(hero_rect, hero_rad, surface_card_fill(&f.t, steam_skin, 0.84));
+        p.rect_stroke(hero_rect, hero_rad, surface_border(steam_skin, 26), egui::StrokeKind::Inside);
 
         let av_outer = Rect::from_min_size(hero_rect.min + vec2(26.0 * s, 26.0 * s), vec2(156.0 * s, 156.0 * s));
         let av_inner = av_outer.shrink(12.0 * s);
         let still = art::avatar_full(persona.avatar_hash.as_deref());
         let avatar_url = info.as_ref().and_then(|i| i.animated_avatar.as_deref()).unwrap_or(&still);
-        if !w::paint_cover(ui, av_inner, avatar_url, paint::radius(10.0 * s)) {
-            paint::skeleton(ui, &f.t, av_inner, paint::radius(10.0 * s));
+        let av_rad = paint::radius(if steam_skin { 4.0 * s } else { 10.0 * s });
+        if !w::paint_cover(ui, av_inner, avatar_url, av_rad) {
+            paint::skeleton(ui, &f.t, av_inner, av_rad);
         }
+        let status_col = profile_presence_color(&persona, &f.t, steam_skin);
         if let Some(frame) = info.as_ref().and_then(|i| i.avatar_frame.as_deref()) {
             w::paint_cover(ui, av_outer, frame, CornerRadius::ZERO);
         } else {
             ui.painter().rect_stroke(
                 av_inner.expand(1.5 * s),
-                paint::radius(11.0 * s),
-                Stroke::new(3.0 * s, crate::shell::status_color(&f.t, &persona)),
+                paint::radius(if steam_skin { 5.0 * s } else { 11.0 * s }),
+                Stroke::new(3.0 * s, status_col),
                 egui::StrokeKind::Outside,
             );
         }
@@ -770,10 +909,12 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
         let tw = (hero_rect.right() - tx - 28.0 * s).max(120.0);
         let p = ui.painter();
         let name_font = w::font_bold(34.0 * s);
-        let nw = paint::text_width(p, &name, name_font.clone()).min(tw - 60.0 * s);
+        let badge_reserve = if level.is_some() { 64.0 * s } else { 0.0 };
+        let nw = paint::text_width(p, &name, name_font.clone()).min((tw - badge_reserve).max(40.0 * s));
         paint::line(p, pos2(tx, hero_rect.top() + 28.0 * s), Align2::LEFT_TOP, &name, name_font, Color32::WHITE, nw);
         if let Some(lvl) = level {
-            paint_level_badge(p, &f.t, pos2(tx + nw + 34.0 * s, hero_rect.top() + 47.0 * s), lvl, s);
+            let badge_x = (tx + nw + 32.0 * s).min(hero_rect.right() - 28.0 * s);
+            paint_level_badge(p, &f.t, pos2(badge_x, hero_rect.top() + 47.0 * s), lvl, s, steam_skin);
         }
 
         let mut ty = hero_rect.top() + 74.0 * s;
@@ -785,7 +926,6 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
             }
         }
         let status_str = crate::shell::status_text(&f.app.state, &persona);
-        let status_col = crate::shell::status_color(&f.t, &persona);
         paint::line(p, pos2(tx, ty), Align2::LEFT_TOP, &status_str, w::font_semibold(18.5 * s), status_col, tw);
         ty += 30.0 * s;
 
@@ -874,24 +1014,27 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
             .unwrap_or_default();
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, 98.0 * s));
         let hit = bp.focus.item(ui, Id::unique(("bp-prof-ingame", id)), rect, ui.clip_rect(), Place::Page);
+        let ingame_rad = surface_radius(14.0, steam_skin, s);
+        let ingame_col = if steam_skin { STEAM_FRIEND_IN_GAME } else { f.t.in_game };
         if rect.intersects(ui.clip_rect()) {
             let p = ui.painter();
-            p.rect_filled(rect, paint::radius(14.0 * s), w::mix(f.t.chrome.gamma_multiply(0.84), f.t.raised, hit.glow));
-            p.rect_stroke(rect, paint::radius(14.0 * s), Stroke::new(1.5 * s, f.t.in_game.gamma_multiply(0.55)), egui::StrokeKind::Inside);
+            p.rect_filled(rect, paint::radius(ingame_rad), surface_row_fill(&f.t, steam_skin, 0.84, hit.glow));
+            p.rect_stroke(rect, paint::radius(ingame_rad), Stroke::new(1.5 * s, ingame_col.gamma_multiply(0.55)), egui::StrokeKind::Inside);
             let mut tx = rect.left() + 20.0 * s;
             if let Some(app) = persona.game_app_id {
                 let img = Rect::from_center_size(pos2(rect.left() + 106.0 * s, rect.center().y), vec2(170.0 * s, 72.0 * s));
-                if !w::paint_cover(ui, img, &art::header(app), paint::radius(8.0 * s)) {
-                    paint::skeleton(ui, &f.t, img, paint::radius(8.0 * s));
+                let img_rad = paint::radius(if steam_skin { 2.0 * s } else { 8.0 * s });
+                if !w::paint_cover(ui, img, &art::header(app), img_rad) {
+                    paint::skeleton(ui, &f.t, img, img_rad);
                 }
                 tx = img.right() + 22.0 * s;
             }
             let p = ui.painter();
-            paint::line(p, pos2(tx, rect.top() + 22.0 * s), Align2::LEFT_TOP, &w::sentence_case(t!("CURRENTLY IN GAME")), w::font_semibold(15.5 * s), f.t.in_game, rect.right() - tx - 20.0 * s);
+            paint::line(p, pos2(tx, rect.top() + 22.0 * s), Align2::LEFT_TOP, &w::sentence_case(t!("CURRENTLY IN GAME")), w::font_semibold(15.5 * s), ingame_col, rect.right() - tx - 20.0 * s);
             paint::line(p, pos2(tx, rect.bottom() - 22.0 * s), Align2::LEFT_BOTTOM, &game, w::font_bold(24.0 * s), f.t.text, rect.right() - tx - 20.0 * s);
         }
         if hit.focused {
-            bp.focus.ring_around(rect, 14.0 * s);
+            bp.focus.ring_around(rect, ingame_rad);
         }
         if hit.activated && let Some(app) = persona.game_app_id {
             open_game(bp, f, app);
@@ -1011,6 +1154,8 @@ fn profile_links_grid(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32
     let gap = 14.0 * s;
     let cell_w = (width - gap * (cols - 1) as f32) / cols as f32;
     let cell_h = 66.0 * s;
+    let steam_skin = is_steam_skin(ui.ctx());
+    let cell_rad = surface_radius(12.0, steam_skin, s);
 
     for row in entries.chunks(cols) {
         for (c, (key, icon, label, count, target)) in row.iter().enumerate() {
@@ -1018,9 +1163,9 @@ fn profile_links_grid(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32
             let hit = bp.focus.item(ui, Id::unique(("bp-prof-link", id, *key)), rect, ui.clip_rect(), Place::Page);
             if rect.intersects(ui.clip_rect()) {
                 let p = ui.painter();
-                p.rect_filled(rect, paint::radius(12.0 * s), w::mix(f.t.chrome.gamma_multiply(0.80), f.t.raised, hit.glow));
-                p.rect_stroke(rect, paint::radius(12.0 * s), Stroke::new(1.0, Color32::from_white_alpha(20)), egui::StrokeKind::Inside);
-                p.text(pos2(rect.left() + 24.0 * s, rect.center().y), Align2::CENTER_CENTER, *icon, w::font(22.0 * s), f.t.accent);
+                p.rect_filled(rect, paint::radius(cell_rad), surface_row_fill(&f.t, steam_skin, 0.80, hit.glow));
+                p.rect_stroke(rect, paint::radius(cell_rad), surface_border(steam_skin, 20), egui::StrokeKind::Inside);
+                p.text(pos2(rect.left() + 24.0 * s, rect.center().y), Align2::CENTER_CENTER, *icon, w::font(22.0 * s), if steam_skin { STEAM_ACCENT_BLUE } else { f.t.accent });
                 let right_pad = if !count.is_empty() { 76.0 * s } else { 36.0 * s };
                 paint::line(p, pos2(rect.left() + 48.0 * s, rect.center().y), Align2::LEFT_CENTER, label, w::font_semibold(19.5 * s), f.t.text, rect.width() - 48.0 * s - right_pad);
                 if !count.is_empty() {
@@ -1032,7 +1177,7 @@ fn profile_links_grid(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32
                 }
             }
             if hit.focused {
-                bp.focus.ring_around(rect, 12.0 * s);
+                bp.focus.ring_around(rect, cell_rad);
             }
             if hit.activated {
                 match target {
@@ -1068,11 +1213,16 @@ fn profile_badges_strip(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f
     }
 
     // Level + XP progress card
+    let steam_skin = is_steam_skin(ui.ctx());
+    let card_rad = surface_radius(14.0, steam_skin, s);
     let card = Rect::from_min_size(pos2(left, y), vec2(width, 94.0 * s));
     if card.intersects(ui.clip_rect()) {
         let p = ui.painter();
-        p.rect_filled(card, paint::radius(14.0 * s), f.t.chrome.gamma_multiply(0.82));
-        paint_level_badge(p, &f.t, pos2(card.left() + 42.0 * s, card.center().y), b.level, s);
+        p.rect_filled(card, paint::radius(card_rad), surface_card_fill(&f.t, steam_skin, 0.82));
+        if steam_skin {
+            p.rect_stroke(card, paint::radius(card_rad), Stroke::new(1.0, STEAM_BORDER), egui::StrokeKind::Inside);
+        }
+        paint_level_badge(p, &f.t, pos2(card.left() + 42.0 * s, card.center().y), b.level, s, steam_skin);
         let tx = card.left() + 82.0 * s;
         let sub = [b.xp.as_str(), b.next.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("  ·  ");
         paint::line(p, pos2(tx, card.top() + 18.0 * s), Align2::LEFT_TOP, &t!("Level {n}", n = b.level), w::font_bold(22.0 * s), f.t.text, card.right() - tx - 24.0 * s);
@@ -1089,12 +1239,13 @@ fn profile_badges_strip(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f
     if !b.items.is_empty() {
         let gap = 14.0 * s;
         let tile = 92.0 * s;
+        let tile_rad = surface_radius(12.0, steam_skin, s);
         let cols = (((width + gap) / (tile + gap)).floor() as usize).clamp(4, 10);
         for (i, badge) in b.items.iter().take(cols).enumerate() {
             let r = Rect::from_min_size(pos2(left + i as f32 * (tile + gap), y), vec2(tile, tile));
             let hit = bp.focus.item(ui, Id::unique(("bp-prof-badge-top", id, i)), r, ui.clip_rect(), Place::Page);
             if r.intersects(ui.clip_rect()) {
-                ui.painter().rect_filled(r, paint::radius(12.0 * s), w::mix(f.t.chrome.gamma_multiply(0.82), f.t.raised, hit.glow));
+                ui.painter().rect_filled(r, paint::radius(tile_rad), surface_row_fill(&f.t, steam_skin, 0.82, hit.glow));
                 if let Some(u) = &badge.icon {
                     if !w::paint_contain(ui, r.shrink(10.0 * s), u, Align2::CENTER_CENTER) {
                         paint::skeleton(ui, &f.t, r.shrink(10.0 * s), paint::radius(8.0 * s));
@@ -1104,10 +1255,10 @@ fn profile_badges_strip(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f
                 }
             }
             if hit.focused {
-                bp.focus.ring_around(r, 12.0 * s);
+                bp.focus.ring_around(r, tile_rad);
             }
             if hit.activated {
-                open_badge(bp, id, badge, f.now);
+                open_badge(bp, id, badge, f.now, f.actions);
             }
         }
         y += tile + 32.0 * s;
@@ -1220,8 +1371,8 @@ fn profile_recent_games(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f
         hours = format!("{:.1}", recent_minutes as f64 / 60.0),
         total = total_hours
     );
-    paint::line(ui.painter(), pos2(left, y - 10.0 * s), Align2::LEFT_TOP, &stats, w::font(17.5 * s), f.t.text_dim, width);
-    y += 26.0 * s;
+    paint::line(ui.painter(), pos2(left, y - 4.0 * s), Align2::LEFT_TOP, &stats, w::font(17.5 * s), f.t.text_dim, width);
+    y += 30.0 * s;
 
     games.sort_by_key(|g| std::cmp::Reverse((g.playtime_2weeks, g.last_played)));
     let shown: Vec<_> = games.iter().filter(|g| g.last_played.is_some() || g.playtime_2weeks > 0).take(4).collect();
@@ -1243,10 +1394,15 @@ fn profile_recent_games(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f
 #[allow(clippy::too_many_arguments)]
 fn profile_game_row(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, y: f32, width: f32, g: &model::PlayerGame, salt: &str, show_achievements: bool) -> f32 {
     let s = f.s;
+    let steam_skin = is_steam_skin(ui.ctx());
+    let row_rad = surface_radius(12.0, steam_skin, s);
     let rect = Rect::from_min_size(pos2(left, y), vec2(width, 84.0 * s));
     let hit = bp.focus.item(ui, Id::unique(("bp-prof-game", salt, g.app_id)), rect, ui.clip_rect(), Place::Page);
     if rect.intersects(ui.clip_rect()) {
-        ui.painter().rect_filled(rect, paint::radius(12.0 * s), w::mix(f.t.chrome.gamma_multiply(0.80), f.t.raised, hit.glow));
+        ui.painter().rect_filled(rect, paint::radius(row_rad), surface_row_fill(&f.t, steam_skin, 0.80, hit.glow));
+        if steam_skin {
+            ui.painter().rect_stroke(rect, paint::radius(row_rad), Stroke::new(1.0, STEAM_BORDER), egui::StrokeKind::Inside);
+        }
         let img = Rect::from_center_size(pos2(rect.left() + 86.0 * s, rect.center().y), vec2(142.0 * s, 66.0 * s));
         if !w::paint_cover(ui, img, &art::header(g.app_id), paint::radius(8.0 * s)) {
             paint::skeleton(ui, &f.t, img, paint::radius(8.0 * s));
@@ -1399,13 +1555,18 @@ fn profile_friends_preview(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left
     let gap = 14.0 * s;
     let cell_w = (width - gap) / cols as f32;
     let cell_h = 74.0 * s;
+    let steam_skin = is_steam_skin(ui.ctx());
+    let cell_rad = surface_radius(12.0, steam_skin, s);
     for row in friends.iter().take(8).collect::<Vec<_>>().chunks(cols) {
         for (c, fr) in row.iter().enumerate() {
             let rect = Rect::from_min_size(pos2(left + c as f32 * (cell_w + gap), y), vec2(cell_w, cell_h));
             let hit = bp.focus.item(ui, Id::unique(("bp-prof-fr", fr.steam_id)), rect, ui.clip_rect(), Place::Page);
             if rect.intersects(ui.clip_rect()) {
-                let col = crate::shell::status_color(&f.t, fr);
-                ui.painter().rect_filled(rect, paint::radius(12.0 * s), w::mix(f.t.chrome.gamma_multiply(0.80), f.t.raised, hit.glow));
+                let col = profile_presence_color(fr, &f.t, steam_skin);
+                ui.painter().rect_filled(rect, paint::radius(cell_rad), surface_row_fill(&f.t, steam_skin, 0.80, hit.glow));
+                if steam_skin {
+                    ui.painter().rect_stroke(rect, paint::radius(cell_rad), Stroke::new(1.0, STEAM_BORDER), egui::StrokeKind::Inside);
+                }
                 let av = Rect::from_center_size(pos2(rect.left() + 38.0 * s, rect.center().y), vec2(48.0 * s, 48.0 * s));
                 super::menu::avatar(ui, &f.t, av, fr.avatar_hash.as_deref(), col, s);
                 let tx = av.right() + 14.0 * s;
@@ -1414,7 +1575,7 @@ fn profile_friends_preview(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left
                 paint::line(p, pos2(tx, rect.bottom() - 14.0 * s), Align2::LEFT_BOTTOM, &crate::shell::status_text(&f.app.state, fr), w::font(15.5 * s), col, rect.right() - tx - 16.0 * s);
             }
             if hit.focused {
-                bp.focus.ring_around(rect, 12.0 * s);
+                bp.focus.ring_around(rect, cell_rad);
             }
             if hit.activated {
                 bp.open(Page::Profile(fr.steam_id), f.now);
@@ -1467,6 +1628,8 @@ fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
     };
 
     // Comment composer toggle (overlay OSK opens on A/click or X when focused)
+    let steam_skin = is_steam_skin(ui.ctx());
+    let comp_rad = surface_radius(12.0, steam_skin, s);
     let hint = if mine { t!("Write a comment on your profile…") } else { t!("Add a comment…") };
     let post_w = paint::pill_width(ui, true, t!("Post comment"), s);
     let composer_w = (width - post_w - 16.0 * s).max(200.0 * s);
@@ -1477,8 +1640,13 @@ fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
     let comp_hit = bp.focus.item(ui, Id::unique(("bp-prof-c-input", id)), composer_r, ui.clip_rect(), Place::Page);
     if composer_r.intersects(ui.clip_rect()) {
         let p = ui.painter();
-        p.rect_filled(composer_r, paint::radius(12.0 * s), w::mix(f.t.chrome.gamma_multiply(0.86), f.t.raised, comp_hit.glow));
-        p.rect_stroke(composer_r, paint::radius(12.0 * s), Stroke::new(1.5 * s, if bp.profile.comment_open { f.t.accent } else { Color32::from_white_alpha(28) }), egui::StrokeKind::Inside);
+        p.rect_filled(composer_r, paint::radius(comp_rad), surface_row_fill(&f.t, steam_skin, 0.86, comp_hit.glow));
+        let border = if bp.profile.comment_open {
+            Stroke::new(1.5 * s, if steam_skin { STEAM_ACCENT_BLUE } else { f.t.accent })
+        } else {
+            surface_border(steam_skin, 28)
+        };
+        p.rect_stroke(composer_r, paint::radius(comp_rad), border, egui::StrokeKind::Inside);
         let inner = Rect::from_min_max(
             pos2(composer_r.left() + 18.0 * s, composer_r.top() + 8.0 * s),
             pos2(composer_r.right() - 88.0 * s, composer_r.bottom() - 8.0 * s),
@@ -1490,7 +1658,7 @@ fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
             hint,
             w::font(18.5 * s),
             &f.t,
-            f.now,
+            osk_caret_time(f),
             bp.profile.comment_open || comp_hit.focused,
             if bp.profile.comment_open { bp.osk.caret } else { bp.profile.comment_draft.chars().count() },
             bp.profile.comment_open && bp.osk.selected_all,
@@ -1498,7 +1666,7 @@ fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
         p.text(pos2(composer_r.right() - 16.0 * s, composer_r.center().y), Align2::RIGHT_CENTER, format!("{}/1000", bp.profile.comment_draft.chars().count()), w::font(14.5 * s), f.t.text_faint);
     }
     if comp_hit.focused {
-        bp.focus.ring_around(composer_r, 12.0 * s);
+        bp.focus.ring_around(composer_r, comp_rad);
     }
     if comp_hit.activated || (comp_hit.focused && f.x && !bp.profile.comment_open) {
         bp.profile.comment_open = !bp.profile.comment_open;
@@ -1507,8 +1675,8 @@ fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
         }
     }
 
-    let trimmed = bp.profile.comment_draft.trim().to_string();
-    let can_post = online && !trimmed.is_empty() && trimmed.chars().count() <= 1000;
+    let post_guard = evaluate_comment_post(online, &bp.profile.comment_draft);
+    let can_post = post_guard == CommentPostGuard::Ready;
     let (post_r, post_hit) = button(
         bp,
         ui,
@@ -1521,8 +1689,13 @@ fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
         if can_post { Kind::Primary } else { Kind::Secondary },
         None,
     );
-    if post_hit.activated && can_post {
-        f.app.client.send(Command::PostComment { steam_id: id, text: trimmed });
+    if post_hit.activated {
+        if can_post {
+            let trimmed = bp.profile.comment_draft.trim().to_string();
+            f.app.client.send(Command::PostComment { steam_id: id, text: trimmed });
+        } else if let Some(msg) = comment_guard_feedback(post_guard, &f.app.state) {
+            f.actions.push(Action::Toast(msg.into()));
+        }
     }
     y = composer_r.bottom().max(post_r.bottom()) + 18.0 * s;
 
@@ -1682,8 +1855,8 @@ pub(super) fn games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     if !mine && shared > 0 {
         sub = format!("{sub} · {}", t!("{n} in common with you", n = shared));
     }
-    paint::line(ui.painter(), pos2(left, y - 10.0 * s), Align2::LEFT_TOP, &sub, w::font(18.0 * s), f.t.text_dim, width);
-    y += 30.0 * s;
+    paint::line(ui.painter(), pos2(left, y - 4.0 * s), Align2::LEFT_TOP, &sub, w::font(18.0 * s), f.t.text_dim, width);
+    y += 34.0 * s;
 
     // Search + Sort bar
     let search_id = Id::unique(("bp-prof-games-search", id));
@@ -1741,7 +1914,7 @@ pub(super) fn games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         p.rect_stroke(field, paint::radius(29.0 * s), Stroke::new(2.0 * s, f.t.accent.gamma_multiply(0.8)), egui::StrokeKind::Inside);
         p.text(pos2(field.left() + 24.0 * s, field.center().y), Align2::LEFT_CENTER, icons::SEARCH, w::font(22.0 * s), f.t.text_dim);
         let inner = Rect::from_min_max(pos2(field.left() + 60.0 * s, field.top() + 8.0 * s), pos2(field.right() - 24.0 * s, field.bottom() - 8.0 * s));
-        osk::paint_single_line_field(p, inner, &bp.profile.games_search, t!("Search games"), w::font_semibold(21.0 * s), &f.t, f.now, true, bp.osk.caret, bp.osk.selected_all);
+        osk::paint_single_line_field(p, inner, &bp.profile.games_search, t!("Search games"), w::font_semibold(21.0 * s), &f.t, osk_caret_time(f), true, bp.osk.caret, bp.osk.selected_all);
         y += 74.0 * s;
     }
 
@@ -1812,11 +1985,16 @@ pub(super) fn badges_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     };
 
     // Level card
+    let steam_skin = is_steam_skin(ui.ctx());
+    let card_rad = surface_radius(14.0, steam_skin, s);
     let card = Rect::from_min_size(pos2(left, y), vec2(width, 98.0 * s));
     if card.intersects(ui.clip_rect()) {
         let p = ui.painter();
-        p.rect_filled(card, paint::radius(14.0 * s), f.t.chrome.gamma_multiply(0.84));
-        paint_level_badge(p, &f.t, pos2(card.left() + 44.0 * s, card.center().y), b.level, s);
+        p.rect_filled(card, paint::radius(card_rad), surface_card_fill(&f.t, steam_skin, 0.84));
+        if steam_skin {
+            p.rect_stroke(card, paint::radius(card_rad), Stroke::new(1.0, STEAM_BORDER), egui::StrokeKind::Inside);
+        }
+        paint_level_badge(p, &f.t, pos2(card.left() + 44.0 * s, card.center().y), b.level, s, steam_skin);
         let tx = card.left() + 86.0 * s;
         paint::line(p, pos2(tx, card.top() + 18.0 * s), Align2::LEFT_TOP, &t!("Level {n}", n = b.level), w::font_bold(23.0 * s), f.t.text, card.right() - tx - 24.0 * s);
         let sub = [b.xp.as_str(), b.next.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("  ·  ");
@@ -1870,7 +2048,7 @@ pub(super) fn badges_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             bp.focus.ring_around(rect, 12.0 * s);
         }
         if hit.activated {
-            open_badge(bp, id, badge, f.now);
+            open_badge(bp, id, badge, f.now, f.actions);
         }
         y += 104.0 * s;
     }
@@ -2090,8 +2268,8 @@ pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
         Some(Ok(r)) => r,
     };
 
-    paint::line(ui.painter(), pos2(left, y - 10.0 * s), Align2::LEFT_TOP, &t!("{n} reviews", n = reviews.total), w::font(18.0 * s), f.t.text_dim, width);
-    y += 30.0 * s;
+    paint::line(ui.painter(), pos2(left, y - 4.0 * s), Align2::LEFT_TOP, &t!("{n} reviews", n = reviews.total), w::font(18.0 * s), f.t.text_dim, width);
+    y += 34.0 * s;
 
     if reviews.items.is_empty() {
         if back_empty(bp, ui, f, y, icons::THUMBS_UP, t!("No reviews yet"), "") {
@@ -2232,8 +2410,8 @@ pub(super) fn groups_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         Some(Ok(g)) => g,
     };
 
-    paint::line(ui.painter(), pos2(left, y - 10.0 * s), Align2::LEFT_TOP, &t!("{n} groups", n = groups.len()), w::font(18.0 * s), f.t.text_dim, width);
-    y += 30.0 * s;
+    paint::line(ui.painter(), pos2(left, y - 4.0 * s), Align2::LEFT_TOP, &t!("{n} groups", n = groups.len()), w::font(18.0 * s), f.t.text_dim, width);
+    y += 34.0 * s;
 
     if groups.is_empty() {
         if back_empty(bp, ui, f, y, icons::USERS_THREE, t!("Not in any groups"), "") {
@@ -2310,6 +2488,14 @@ pub(super) fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 
     let bottom = f.view.bottom() - 10.0 * s;
     let rail_view = Rect::from_min_max(pos2(left - 10.0 * s, top), pos2(left + rail_w + 10.0 * s, bottom));
     let body_view = Rect::from_min_max(pos2(body_left - 10.0 * s, top), pos2(body_left + body_w + 10.0 * s, bottom));
+    let steam_skin = is_steam_skin(ui.ctx());
+    if steam_skin {
+        let p = ui.painter();
+        p.rect_filled(rail_view, paint::radius(4.0 * s), STEAM_BG_ELEVATED);
+        p.rect_stroke(rail_view, paint::radius(4.0 * s), Stroke::new(1.0, STEAM_BORDER), egui::StrokeKind::Inside);
+        p.rect_filled(body_view, paint::radius(4.0 * s), STEAM_BG_VIEWPORT);
+        p.rect_stroke(body_view, paint::radius(4.0 * s), Stroke::new(1.0, STEAM_BORDER), egui::StrokeKind::Inside);
+    }
 
     // ---- Left section rail ----
     let rail_clip = rail_view.intersect(ui.clip_rect());
@@ -2525,7 +2711,7 @@ fn edit_text_row(
             hint,
             w::font_medium(17.5 * s),
             &f.t,
-            f.now,
+            osk_caret_time(f),
             active,
             if active { bp.osk.caret } else { value.chars().count() },
             active && bp.osk.selected_all,
@@ -3544,5 +3730,71 @@ mod tests {
         assert_eq!(boundary_pagination_focus(prev, next, fallback, 3, 3, false), prev);
         assert_eq!(boundary_pagination_focus(prev, next, fallback, 1, 1, true), fallback);
         assert_eq!(boundary_pagination_focus(prev, next, fallback, 1, 1, false), fallback);
+    }
+
+    #[test]
+    fn steam_skin_profile_presence_colors_and_skin_detection() {
+        let theme = Theme::default();
+        let in_game = model::Persona {
+            steam_id: 1,
+            state: model::PersonaState::Online,
+            game_app_id: Some(440),
+            ..Default::default()
+        };
+        let online = model::Persona {
+            steam_id: 2,
+            state: model::PersonaState::Online,
+            ..Default::default()
+        };
+        let offline = model::Persona {
+            steam_id: 3,
+            state: model::PersonaState::Offline,
+            ..Default::default()
+        };
+        assert_eq!(profile_presence_color(&in_game, &theme, true), STEAM_FRIEND_IN_GAME);
+        assert_eq!(profile_presence_color(&online, &theme, true), STEAM_FRIEND_ONLINE);
+        assert_eq!(profile_presence_color(&offline, &theme, true), STEAM_FRIEND_OFFLINE);
+        assert_eq!(profile_presence_color(&in_game, &theme, false), crate::shell::status_color(&theme, &in_game));
+        assert_eq!(profile_presence_color(&online, &theme, false), crate::shell::status_color(&theme, &online));
+        assert_eq!(profile_presence_color(&offline, &theme, false), crate::shell::status_color(&theme, &offline));
+
+        let ctx = egui::Context::default();
+        assert!(!is_steam_skin(&ctx));
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::from("aurora_active_skin"),
+                crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+        });
+        assert!(is_steam_skin(&ctx));
+    }
+
+    #[test]
+    fn empty_comment_guard_and_badge_dead_click_emit_clear_feedback() {
+        let state = client::State::default();
+        assert_eq!(evaluate_comment_post(false, "hello"), CommentPostGuard::Offline);
+        assert_eq!(comment_guard_feedback(CommentPostGuard::Offline, &state), Some(offline_status_label(&state)));
+        assert_eq!(evaluate_comment_post(true, ""), CommentPostGuard::EmptyDraft);
+        assert_eq!(evaluate_comment_post(true, "   \t\n "), CommentPostGuard::EmptyDraft);
+        assert!(comment_guard_feedback(CommentPostGuard::EmptyDraft, &state).is_some_and(|s| !s.is_empty()));
+        let too_long = "a".repeat(1001);
+        assert_eq!(evaluate_comment_post(true, &too_long), CommentPostGuard::TooLong);
+        assert!(comment_guard_feedback(CommentPostGuard::TooLong, &state).is_some_and(|s| !s.is_empty()));
+        assert_eq!(evaluate_comment_post(true, "Nice profile!"), CommentPostGuard::Ready);
+        assert_eq!(comment_guard_feedback(CommentPostGuard::Ready, &state), None);
+
+        // open_badge with no card set and empty URL emits a toast instead of a silent dead click.
+        let mut bp = BigPicture::default();
+        let mut actions = Vec::new();
+        let badge = model::Badge {
+            title: "Years of Service".into(),
+            detail: "500 XP".into(),
+            unlocked: String::new(),
+            icon: None,
+            url: String::new(),
+        };
+        open_badge(&mut bp, 1, &badge, 1.0, &mut actions);
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(&actions[0], Action::Toast(msg) if msg.contains("Years of Service")));
     }
 }

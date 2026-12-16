@@ -91,6 +91,14 @@ pub(super) fn visible(m: &model::GroupMessage) -> bool {
     !m.deleted && (super::chat_history::has_display_text(&m.text) || m.invite.as_ref().is_some_and(|inv| inv.app_id != 0))
 }
 
+/// N05.08 privacy-redacted invite preview: applies both launch-argument redaction
+/// and privacy preview masking when `hide_chat_previews` is enabled.
+#[allow(dead_code)]
+pub(super) fn redacted_preview(state: &client::State, text: &str, invite: Option<&GameInvite>, hide_chat_previews: bool) -> String {
+    let sanitized = body(state, text, invite);
+    super::chat_history::preview_text(&sanitized, hide_chat_previews)
+}
+
 fn is_expired(invite_time: u64, now_unix: u64) -> bool {
     invite_time == 0 || (now_unix > 0 && now_unix.saturating_sub(invite_time) > INVITE_MAX_AGE_SECS)
 }
@@ -412,12 +420,90 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     };
     let gap = if show_secondary { 10.0 * s } else { 0.0 };
     let main_rect = Rect::from_min_size(row_rect.min, vec2((row_rect.width() - secondary_w - gap).max(1.0), row_rect.height()));
-    let hit = compact_row(bp, ui, f, key, main_rect, icons::CONTROLLER, &caption(state, card.app), action);
-    let secondary_hit = if show_secondary {
-        let secondary_rect = Rect::from_min_size(pos2(main_rect.right() + gap, row_rect.top()), vec2(secondary_w, row_rect.height()));
-        Some(compact_row(bp, ui, f, secondary_key, secondary_rect, icons::X, secondary_label, ""))
+    let steam_skin = super::chat_history::is_steam_skin(ui.ctx());
+    let (hit, secondary_hit) = if steam_skin {
+        let accent = match status {
+            InviteStatus::Joinable => super::chat_history::STEAM_FRIEND_IN_GAME,
+            InviteStatus::NotOwned => super::chat_history::STEAM_FRIEND_ONLINE,
+            InviteStatus::NeedsInstall | InviteStatus::ViewGame => super::chat_history::STEAM_ACCENT_BLUE,
+        };
+        let paint_steam_row = |bp: &mut BigPicture,
+                               id: Id,
+                               rect: Rect,
+                               icon: &str,
+                               label: &str,
+                               value: &str,
+                               accent_bar: Option<egui::Color32>| {
+            let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::Place::Page);
+            let p = ui.painter();
+            let rad = super::paint::radius(4.0 * s);
+            let (fill, text_col, val_col, icon_col) = if hit.focused {
+                (
+                    egui::Color32::WHITE,
+                    egui::Color32::from_rgb(0x0E, 0x14, 0x1B),
+                    egui::Color32::from_rgb(0x0E, 0x14, 0x1B),
+                    egui::Color32::from_rgb(0x0E, 0x14, 0x1B),
+                )
+            } else {
+                (
+                    super::w::mix(
+                        super::chat_history::STEAM_ROSTER_BG,
+                        super::chat_history::STEAM_BUBBLE_INCOMING,
+                        hit.glow,
+                    ),
+                    egui::Color32::from_rgb(0xF3, 0xF6, 0xFA),
+                    accent,
+                    accent,
+                )
+            };
+            p.rect_filled(rect, rad, fill);
+            p.rect_stroke(
+                rect,
+                rad,
+                egui::Stroke::new(
+                    if hit.focused { 2.0 * s } else { 1.0 },
+                    if hit.focused { egui::Color32::WHITE } else { super::chat_history::STEAM_BORDER_SUBTLE },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            if let Some(bar_col) = accent_bar {
+                let bar = Rect::from_min_size(rect.min, vec2(3.0 * s, rect.height()));
+                p.rect_filled(bar, super::paint::radius(2.0 * s), bar_col);
+            }
+            let text_x = rect.left() + 49.0 * s;
+            p.text(pos2(rect.left() + 26.0 * s, rect.center().y), egui::Align2::CENTER_CENTER, icon, super::w::font(22.0 * s), icon_col);
+            let val_w = if value.is_empty() {
+                0.0
+            } else {
+                super::paint::text_width(p, value, super::w::font_semibold(19.0 * s)).min(rect.width() * 0.42)
+            };
+            let label_w = (rect.right() - text_x - val_w - if value.is_empty() { 18.0 * s } else { 34.0 * s }).max(1.0);
+            super::paint::line(p, pos2(text_x, rect.center().y), egui::Align2::LEFT_CENTER, label, super::w::font_semibold(20.0 * s), text_col, label_w);
+            if !value.is_empty() {
+                super::paint::line(p, pos2(rect.right() - 18.0 * s, rect.center().y), egui::Align2::RIGHT_CENTER, value, super::w::font_semibold(19.0 * s), val_col, val_w);
+            }
+            if hit.focused {
+                bp.focus.ring_around(rect, 4.0 * s);
+            }
+            hit
+        };
+        let main_hit = paint_steam_row(bp, key, main_rect, icons::CONTROLLER, &caption(state, card.app), action, Some(accent));
+        let sec_hit = if show_secondary {
+            let secondary_rect = Rect::from_min_size(pos2(main_rect.right() + gap, row_rect.top()), vec2(secondary_w, row_rect.height()));
+            Some(paint_steam_row(bp, secondary_key, secondary_rect, icons::X, secondary_label, "", None))
+        } else {
+            None
+        };
+        (main_hit, sec_hit)
     } else {
-        None
+        let main_hit = compact_row(bp, ui, f, key, main_rect, icons::CONTROLLER, &caption(state, card.app), action);
+        let sec_hit = if show_secondary {
+            let secondary_rect = Rect::from_min_size(pos2(main_rect.right() + gap, row_rect.top()), vec2(secondary_w, row_rect.height()));
+            Some(compact_row(bp, ui, f, secondary_key, secondary_rect, icons::X, secondary_label, ""))
+        } else {
+            None
+        };
+        (main_hit, sec_hit)
     };
 
     if !bp.chat_follow && bp.focus.current != Some(key) && bp.focus.current != Some(secondary_key) && area.height() >= 40.0 * s {
@@ -878,5 +964,20 @@ mod tests {
         let non_friend_card = Card { friend: false, ..card };
         assert_eq!(invite_status(&non_friend_card, GameAccess::Ready), InviteStatus::ViewGame);
         assert_eq!(invite_destination(&non_friend_card, InviteStatus::ViewGame), InviteTarget::Game(42));
+    }
+
+    #[test]
+    fn privacy_redacted_invite_preview_hides_body_and_launch_args() {
+        let state = client::State::default();
+        let invite = GameInvite { app_id: 42, connect: "+connect_lobby 999".into() };
+        let text = format!("Join me now! {}", invite.link());
+        let shown = redacted_preview(&state, &text, Some(&invite), false);
+        assert!(shown.contains("Join me now!"));
+        assert!(!shown.contains("+connect_lobby"));
+
+        let hidden = redacted_preview(&state, &text, Some(&invite), true);
+        assert!(!hidden.contains("Join me now!"));
+        assert!(!hidden.contains("+connect_lobby"));
+        assert!(!hidden.is_empty());
     }
 }
