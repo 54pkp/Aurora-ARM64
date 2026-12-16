@@ -25,6 +25,17 @@ async fn check_session() -> Result<(), Failure> {
     Ok(())
 }
 
+pub(crate) fn check_connect_backoff(_now: std::time::Instant) -> Result<(), Failure> {
+    Ok(())
+}
+
+pub(crate) fn record_connect_outcome<T>(
+    _result: &Result<T, Failure>,
+    _cancelled: bool,
+    _now: std::time::Instant,
+) {
+}
+
 async fn connect() -> Result<Socket, Failure> {
     let (a, b) = tokio::io::duplex(512);
     let client = Socket::from_raw_socket(a, Role::Client, None).await;

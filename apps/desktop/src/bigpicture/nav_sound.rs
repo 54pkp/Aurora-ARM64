@@ -40,6 +40,7 @@ pub enum Cue {
 }
 
 impl Cue {
+    #[cfg(test)]
     pub const ALL: [Cue; 4] = [Cue::FocusMove, Cue::Confirm, Cue::Back, Cue::TabSwitch];
 
     fn filename(self) -> &'static str {

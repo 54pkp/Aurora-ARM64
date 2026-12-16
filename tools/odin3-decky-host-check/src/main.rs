@@ -101,6 +101,13 @@ mod local_bridge {
 
 mod inventory {
     include!(concat!(env!("OUT_DIR"), "/metadata.rs"));
+
+    #[derive(Default)]
+    pub(crate) struct Inventory {
+        pub(crate) loader_installed: bool,
+        pub(crate) version: Option<String>,
+        pub(crate) unavailable: bool,
+    }
 }
 
 // The standalone host check never writes the product's grant store. Persistent
