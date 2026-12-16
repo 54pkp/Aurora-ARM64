@@ -178,6 +178,7 @@ impl Settings {
                  {xwayland_rules}\
                  seat * hide_cursor 500\n\
                  seat * hide_cursor when-typing enable\n\
+                 bindsym --no-repeat F12 nop aurora-screenshot\n\
                  output {panel} mode 1080x1920@{}Hz transform {} scale 1\n\
                  exec exec \"$AURORA_SWAY_EXECUTABLE\" --odin-sway-ready\n",
             self.hz, self.transform
@@ -592,6 +593,14 @@ mod tests {
             assert!(cfg.contains("seat * hide_cursor 500\n"), "{cfg}");
             assert!(cfg.contains("seat * hide_cursor when-typing enable\n"), "{cfg}");
             assert!(!command_toggles_dpms(&cfg));
+        }
+    }
+
+    #[test]
+    fn generated_sway_configs_bind_f12_for_aurora_screenshot() {
+        for args in [vec!["--drm"], vec!["--virtual"]] {
+            let cfg = Settings::parse(&args).unwrap().config();
+            assert!(cfg.contains("bindsym --no-repeat F12 nop aurora-screenshot\n"), "{cfg}");
         }
     }
 }

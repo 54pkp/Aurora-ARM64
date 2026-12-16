@@ -152,6 +152,63 @@ pub(super) fn save_local_screenshot(
         .map_err(TargetError::WriteFailed)
 }
 
+/// Persist a captured PNG screenshot strictly locally after verifying target
+/// storage availability. Never initiates any network or cloud upload.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn save_local_screenshot_png(
+    steam_root: &Path,
+    account_id: u32,
+    app_id: AppId,
+    logged_in: bool,
+    demo: bool,
+    png: &[u8],
+) -> Result<PathBuf, TargetError> {
+    let _target = validate_local_target(steam_root, account_id, app_id, logged_in, demo)?;
+    client::ingame::save_screenshot_png(steam_root, account_id, app_id, png)
+        .map_err(TargetError::WriteFailed)
+}
+
+/// Sway binding command emitted by `--odin-sway` for global F12 screenshots.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) const SWAY_SCREENSHOT_COMMAND: &str = "nop aurora-screenshot";
+
+/// Match a Sway `binding` IPC event (`0x80000005`) produced by our F12 binding.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn is_sway_screenshot_binding(event: &serde_json::Value) -> bool {
+    event["change"].as_str() == Some("run")
+        && event["binding"]["command"].as_str() == Some(SWAY_SCREENSHOT_COMMAND)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn capture_wayland_png_with(grim_bin: &OsStr) -> Result<Vec<u8>, String> {
+    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    let output = std::process::Command::new(grim_bin)
+        .args(["-t", "png", "-"])
+        .output()
+        .map_err(|e| format!("Wayland screenshot tool unavailable: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.trim();
+        return Err(if msg.is_empty() {
+            format!("Wayland screenshot capture failed ({})", output.status)
+        } else {
+            format!("Wayland screenshot capture failed: {msg}")
+        });
+    }
+    if !output.stdout.starts_with(PNG_MAGIC) {
+        return Err("Wayland screenshot capture returned invalid PNG data".into());
+    }
+    Ok(output.stdout)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn capture_wayland_screenshot_png() -> Result<Vec<u8>, String> {
+    let bin = std::env::var_os("AURORA_GRIM_BIN")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from("grim"));
+    capture_wayland_png_with(bin.as_os_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,5 +295,62 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         symlink(&outside, root.join("userdata")).unwrap();
         assert_eq!(validate_local_target(&root, 42, 570, true, false), Err(TargetError::UnsafePath));
+    }
+
+    #[test]
+    fn save_local_screenshot_png_writes_png_registers_in_gallery_and_records_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let img = image::RgbImage::from_pixel(16, 12, image::Rgb([40, 120, 220]));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+
+        let path = save_local_screenshot_png(root, 42, 70300, true, false, &png).unwrap();
+        assert!(path.is_file());
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("png"));
+        assert!(path.starts_with(client::ingame::screenshots_dir(root, 42, 70300)));
+
+        // Gallery immediately discovers the saved PNG and its thumbnail.
+        let list = client::ingame::list_screenshots(root, 42, 70300);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].path, path);
+        assert!(list[0].thumb.as_ref().is_some_and(|t| t.is_file()));
+
+        // Receipt log records local-only saved receipt for this app + account.
+        let mut log = ReceiptLog::default();
+        log.record_saved(70300, 42, Some(path.clone()));
+        let receipt = log.latest_for(70300, 42).unwrap();
+        assert_eq!(receipt.upload, UploadDisposition::LocalOnly);
+        assert_eq!(receipt.outcome, ReceiptOutcome::Saved { path: Some(path) });
+
+        // Corrupt PNG bytes fail cleanly without creating a gallery entry for another app.
+        let err = save_local_screenshot_png(root, 42, 440, true, false, b"not-a-png").unwrap_err();
+        assert!(matches!(err, TargetError::WriteFailed(_)));
+        assert!(client::ingame::list_screenshots(root, 42, 440).is_empty());
+    }
+
+    #[test]
+    fn sway_screenshot_binding_matcher_only_accepts_f12_run_event() {
+        let valid = serde_json::json!({
+            "change": "run",
+            "binding": {
+                "command": SWAY_SCREENSHOT_COMMAND,
+                "symbol": "F12"
+            }
+        });
+        assert!(is_sway_screenshot_binding(&valid));
+
+        let wrong_change = serde_json::json!({
+            "change": "other",
+            "binding": { "command": SWAY_SCREENSHOT_COMMAND }
+        });
+        assert!(!is_sway_screenshot_binding(&wrong_change));
+
+        let wrong_cmd = serde_json::json!({
+            "change": "run",
+            "binding": { "command": "fullscreen toggle" }
+        });
+        assert!(!is_sway_screenshot_binding(&wrong_cmd));
     }
 }

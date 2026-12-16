@@ -391,7 +391,7 @@ fn automatic_screenshot_sources_need_an_account_root() {
     assert_ne!(account_remote(root, 7), account_remote(root, 8));
 }
 
-fn reserve_screenshot_file(dir: &std::path::Path) -> Result<(std::path::PathBuf, std::fs::File), String> {
+fn reserve_screenshot_file(dir: &std::path::Path, ext: &str) -> Result<(std::path::PathBuf, std::fs::File), String> {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
     let z = days + 719_468;
@@ -405,7 +405,7 @@ fn reserve_screenshot_file(dir: &std::path::Path) -> Result<(std::path::PathBuf,
     let y = yoe + era * 400 + (m <= 2) as i64;
     let stamp = format!("{y:04}{m:02}{d:02}{:02}{:02}{:02}", rem / 3600, rem / 60 % 60, rem % 60);
     for n in 1..=10_000u32 {
-        let path = dir.join(format!("{stamp}_{n}.jpg"));
+        let path = dir.join(format!("{stamp}_{n}.{ext}"));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -432,7 +432,7 @@ fn save_screenshot_rgb_in(dir: &std::path::Path, width: u32, height: u32, rgb: V
     }
     std::fs::create_dir_all(dir.join("thumbnails")).map_err(|e| e.to_string())?;
     let img = image::RgbImage::from_raw(width, height, rgb).ok_or("bad image size")?;
-    let (path, file) = reserve_screenshot_file(dir)?;
+    let (path, file) = reserve_screenshot_file(dir, "jpg")?;
     let write_res = (|| -> Result<(), String> {
         let mut writer = std::io::BufWriter::new(file);
         img.write_to(&mut writer, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?;
@@ -445,6 +445,40 @@ fn save_screenshot_rgb_in(dir: &std::path::Path, width: u32, height: u32, rgb: V
     let th = THUMB_WIDTH.min(width).max(1);
     let thumb = image::imageops::thumbnail(&img, th, (height as u64 * th as u64 / width.max(1) as u64).max(1) as u32);
     let _ = thumb.save_with_format(dir.join("thumbnails").join(path.file_name().unwrap_or_default()), image::ImageFormat::Jpeg);
+    Ok(path)
+}
+
+/// Persist a validated PNG screenshot + 200px wide thumbnail into Aurora's screenshot directory.
+pub fn save_screenshot_png(steam_root: &std::path::Path, account_id: u32, app_id: AppId, png: &[u8]) -> Result<std::path::PathBuf, String> {
+    save_screenshot_png_in(&screenshots_dir(steam_root, account_id, app_id), png)
+}
+
+fn save_screenshot_png_in(dir: &std::path::Path, png: &[u8]) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    const THUMB_WIDTH: u32 = 200;
+    if png.is_empty() {
+        return Err("empty PNG screenshot".into());
+    }
+    let decoded = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .map_err(|e| format!("invalid PNG screenshot: {e}"))?;
+    let width = decoded.width();
+    let height = decoded.height();
+    if width == 0 || height == 0 {
+        return Err("empty screenshot dimensions".into());
+    }
+    std::fs::create_dir_all(dir.join("thumbnails")).map_err(|e| e.to_string())?;
+    let (path, mut file) = reserve_screenshot_file(dir, "png")?;
+    let write_res = (|| -> Result<(), String> {
+        file.write_all(png).map_err(|e| e.to_string())?;
+        file.flush().map_err(|e| e.to_string())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    let th = THUMB_WIDTH.min(width).max(1);
+    let thumb = decoded.thumbnail(th, (height as u64 * th as u64 / width.max(1) as u64).max(1) as u32);
+    let _ = thumb.save_with_format(dir.join("thumbnails").join(path.file_name().unwrap_or_default()), image::ImageFormat::Png);
     Ok(path)
 }
 
@@ -609,6 +643,27 @@ mod tests {
         delete_screenshot(&saved).unwrap();
         assert!(list_screenshots(&root, 12345, 553850).is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saves_and_lists_png_screenshots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let img = image::RgbImage::from_pixel(16, 12, image::Rgb([30, 140, 210]));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+
+        let saved = save_screenshot_png(root, 42, 70300, &png).unwrap();
+        assert!(saved.is_file());
+        assert_eq!(saved.extension().and_then(|e| e.to_str()), Some("png"));
+        let list = list_screenshots(root, 42, 70300);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].path, saved);
+        assert!(list[0].thumb.as_ref().is_some_and(|t| t.is_file()));
+
+        // Invalid PNG bytes are rejected cleanly without writing files.
+        assert!(save_screenshot_png(root, 42, 70300, b"not-a-png").is_err());
+        assert_eq!(list_screenshots(root, 42, 70300).len(), 1);
     }
 
     #[test]

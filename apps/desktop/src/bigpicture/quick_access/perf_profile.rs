@@ -13,640 +13,53 @@
 //!   never touches Odin 3 NPU Power settings (100% read-only invariant).
 
 use super::{DrawerRows, Frame, Step, choice, game_name, paint, qa_id, stepped, toggle_value};
+#[allow(unused_imports)]
+pub use client::perf_profile::{
+    FpsLimit, GameProfileEntry, LoadStatus, MANAGED_AURORA_PERF_KEYS, OverlayLevel, PROFILES_FILENAME,
+    PROTECTED_AUTO_HDR_VARS, PROTECTED_PLUGIN_VARS, PerformanceProfile, ProfileScope, ProfileStore, RefreshTarget,
+    SCHEMA_VERSION, ScalingFilter, apply_profile_to_command_with, apply_to_command, build_runtime_env,
+    default_profiles_path, is_protected_env_key, load_from_path, merge_runtime_env, save_to_path,
+};
 use egui::{Align2, Id, pos2, vec2};
 use i18n::t;
 use model::AppId;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use ui::{icons, widgets as w};
 
-pub const SCHEMA_VERSION: u32 = 1;
-pub const PROFILES_FILENAME: &str = "perf_profiles.json";
-const MAX_PROFILE_BYTES: u64 = 1024 * 1024;
-
-/// Auto-HDR and Wayland/display routing variables that performance profile export
-/// must never overwrite, alter, or remove.
-pub const PROTECTED_AUTO_HDR_VARS: &[&str] = &[
-    "DXVK_HDR",
-    "PROTON_ENABLE_HDR",
-    "ENABLE_HDR_WSI",
-    "WINE_ENABLE_HDR",
-    "VK_HDR_ENABLE",
-    "WAYLANDDRV_PRIMARY_MONITOR",
-    "PROTON_ENABLE_WAYLAND",
-    "PROTON_USE_WAYLAND",
-    "WINE_GRAPHICS_DRIVER",
-    "SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY",
-    "VKD3D_CONFIG",
-    "TU_DEBUG",
-];
-
-/// Armada Control, LSFG-VK, and Vela frame-generation/plugin variables that
-/// performance profile export must never overwrite or conflict with.
-pub const PROTECTED_PLUGIN_VARS: &[&str] = &[
-    "DISABLE_LSFG_SGSR",
-    "DISABLE_LSFG_VK",
-    "ENABLE_LSFG_VK",
-    "ENABLE_LSFG",
-    "LSFG_PROCESS",
-    "LSFG_MULTIPLIER",
-    "ENABLE_VELA",
-    "VELA_ENABLED",
-    "VELA_FRAMEGEN",
-    "DISABLE_VELA",
-    "VELA_MODE",
-];
-
-/// Prefixes reserved for plugins and Odin 3 NPU/TDP power control (read-only invariant).
-const PROTECTED_KEY_PREFIXES: &[&str] = &["ARMADA_", "LSFG_", "VELA_", "ODIN_NPU_", "NPU_", "TDP_", "POWER_LIMIT"];
-
-const MANGOHUD_DETAILED_TOKENS: &[&str] = &[
-    "cpu_stats",
-    "gpu_stats",
-    "cpu_temp",
-    "gpu_temp",
-    "ram",
-    "vram",
-    "frame_timing",
-    "battery",
-    "battery_watt",
-];
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FpsLimit {
-    #[default]
-    Off,
-    #[serde(rename = "30")]
-    Fps30,
-    #[serde(rename = "40")]
-    Fps40,
-    #[serde(rename = "45")]
-    Fps45,
-    #[serde(rename = "60")]
-    Fps60,
-    #[serde(rename = "90")]
-    Fps90,
-    #[serde(rename = "120")]
-    Fps120,
-}
-
-impl FpsLimit {
-    pub const ALL: [Self; 7] = [
-        Self::Off,
-        Self::Fps30,
-        Self::Fps40,
-        Self::Fps45,
-        Self::Fps60,
-        Self::Fps90,
-        Self::Fps120,
-    ];
-
-    pub const fn as_u32(self) -> Option<u32> {
-        match self {
-            Self::Off => None,
-            Self::Fps30 => Some(30),
-            Self::Fps40 => Some(40),
-            Self::Fps45 => Some(45),
-            Self::Fps60 => Some(60),
-            Self::Fps90 => Some(90),
-            Self::Fps120 => Some(120),
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => t!("Off"),
-            Self::Fps30 => "30 FPS",
-            Self::Fps40 => "40 FPS",
-            Self::Fps45 => "45 FPS",
-            Self::Fps60 => "60 FPS",
-            Self::Fps90 => "90 FPS",
-            Self::Fps120 => "120 FPS",
-        }
+fn fps_limit_label(limit: FpsLimit) -> &'static str {
+    match limit {
+        FpsLimit::Off => t!("Off"),
+        FpsLimit::Fps30 => "30 FPS",
+        FpsLimit::Fps40 => "40 FPS",
+        FpsLimit::Fps45 => "45 FPS",
+        FpsLimit::Fps60 => "60 FPS",
+        FpsLimit::Fps90 => "90 FPS",
+        FpsLimit::Fps120 => "120 FPS",
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RefreshTarget {
-    #[default]
-    Auto,
-    #[serde(rename = "60")]
-    Hz60,
-    #[serde(rename = "120")]
-    Hz120,
-}
-
-impl RefreshTarget {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::Hz60, Self::Hz120];
-
-    pub const fn as_hz(self) -> Option<u32> {
-        match self {
-            Self::Auto => None,
-            Self::Hz60 => Some(60),
-            Self::Hz120 => Some(120),
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => t!("Auto"),
-            Self::Hz60 => "60 Hz",
-            Self::Hz120 => "120 Hz",
-        }
+fn refresh_target_label(target: RefreshTarget) -> &'static str {
+    match target {
+        RefreshTarget::Auto => t!("Auto"),
+        RefreshTarget::Hz60 => "60 Hz",
+        RefreshTarget::Hz120 => "120 Hz",
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OverlayLevel {
-    #[default]
-    Off,
-    Fps,
-    Detailed,
-}
-
-impl OverlayLevel {
-    pub const ALL: [Self; 3] = [Self::Off, Self::Fps, Self::Detailed];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => t!("Off"),
-            Self::Fps => "FPS",
-            Self::Detailed => t!("Detailed"),
-        }
+fn overlay_level_label(level: OverlayLevel) -> &'static str {
+    match level {
+        OverlayLevel::Off => t!("Off"),
+        OverlayLevel::Fps => "FPS",
+        OverlayLevel::Detailed => t!("Detailed"),
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScalingFilter {
-    #[default]
-    Linear,
-    Nearest,
-    Fsr,
-}
-
-impl ScalingFilter {
-    pub const ALL: [Self; 3] = [Self::Linear, Self::Nearest, Self::Fsr];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Linear => t!("Linear"),
-            Self::Nearest => t!("Nearest"),
-            Self::Fsr => "FSR",
-        }
+fn scaling_filter_label(filter: ScalingFilter) -> &'static str {
+    match filter {
+        ScalingFilter::Linear => t!("Linear"),
+        ScalingFilter::Nearest => t!("Nearest"),
+        ScalingFilter::Fsr => "FSR",
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PerformanceProfile {
-    pub fps_limit: FpsLimit,
-    pub refresh_target: RefreshTarget,
-    pub allow_tearing: bool,
-    pub overlay_level: OverlayLevel,
-    pub scaling_filter: ScalingFilter,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct GameProfileEntry {
-    pub enabled: bool,
-    pub profile: PerformanceProfile,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProfileScope {
-    Global,
-    PerGame(AppId),
-}
-
-fn default_version() -> u32 {
-    SCHEMA_VERSION
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ProfileStore {
-    #[serde(default = "default_version")]
-    pub version: u32,
-    pub global: PerformanceProfile,
-    pub per_game: BTreeMap<AppId, GameProfileEntry>,
-}
-
-impl Default for ProfileStore {
-    fn default() -> Self {
-        Self {
-            version: SCHEMA_VERSION,
-            global: PerformanceProfile::default(),
-            per_game: BTreeMap::new(),
-        }
-    }
-}
-
-impl ProfileStore {
-    /// Normalize invariants after deserialization or before persisting.
-    pub fn sanitize(&mut self) {
-        if self.version == 0 {
-            self.version = SCHEMA_VERSION;
-        }
-        // AppID 0 is invalid and must never store a per-game override.
-        self.per_game.remove(&0);
-    }
-
-    pub fn is_per_game_enabled(&self, app_id: Option<AppId>) -> bool {
-        app_id
-            .filter(|&id| id != 0)
-            .is_some_and(|id| self.per_game.get(&id).is_some_and(|entry| entry.enabled))
-    }
-
-    pub fn active_scope(&self, app_id: Option<AppId>) -> ProfileScope {
-        match app_id.filter(|&id| id != 0) {
-            Some(id) if self.per_game.get(&id).is_some_and(|entry| entry.enabled) => ProfileScope::PerGame(id),
-            _ => ProfileScope::Global,
-        }
-    }
-
-    /// Resolve the active profile for `app_id`. Falls back cleanly to `global`
-    /// whenever no game is running, `app_id == 0`, or the game's per-game toggle is off.
-    pub fn active_profile(&self, app_id: Option<AppId>) -> PerformanceProfile {
-        match self.active_scope(app_id) {
-            ProfileScope::PerGame(id) => self.per_game.get(&id).map_or(self.global, |entry| entry.profile),
-            ProfileScope::Global => self.global,
-        }
-    }
-
-    /// Enable or disable the per-game profile for `app_id`.
-    /// When enabling for the first time, seeds from a copy of the current global
-    /// profile so toggling on never causes an unexpected settings jump.
-    pub fn set_per_game_enabled(&mut self, app_id: AppId, enabled: bool) -> bool {
-        if app_id == 0 {
-            return false;
-        }
-        if enabled {
-            if let Some(entry) = self.per_game.get_mut(&app_id) {
-                if entry.enabled {
-                    return false;
-                }
-                entry.enabled = true;
-                true
-            } else {
-                self.per_game.insert(
-                    app_id,
-                    GameProfileEntry {
-                        enabled: true,
-                        profile: self.global,
-                    },
-                );
-                true
-            }
-        } else if let Some(entry) = self.per_game.get_mut(&app_id) {
-            if !entry.enabled {
-                return false;
-            }
-            entry.enabled = false;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Mutate whichever profile is currently active for `app_id` (per-game if enabled,
-    /// otherwise global). Never mutates any other game's entry.
-    pub fn update_active(&mut self, app_id: Option<AppId>, mutate: impl FnOnce(&mut PerformanceProfile)) -> bool {
-        let target = match self.active_scope(app_id) {
-            ProfileScope::PerGame(id) => match self.per_game.get_mut(&id) {
-                Some(entry) => &mut entry.profile,
-                None => &mut self.global,
-            },
-            ProfileScope::Global => &mut self.global,
-        };
-        let before = *target;
-        mutate(target);
-        *target != before
-    }
-
-    /// Reset the currently active profile (per-game if enabled, else global) to defaults.
-    pub fn reset_active(&mut self, app_id: Option<AppId>) -> bool {
-        self.update_active(app_id, |profile| {
-            *profile = PerformanceProfile::default();
-        })
-    }
-}
-
-// ---- Atomic JSON persistence ----
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LoadStatus {
-    Loaded,
-    Missing,
-    CorruptFallback,
-}
-
-pub fn default_profiles_path() -> PathBuf {
-    client::store::config_dir().join(PROFILES_FILENAME)
-}
-
-pub fn load_from_path(path: &Path) -> (ProfileStore, LoadStatus) {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return (ProfileStore::default(), LoadStatus::Missing);
-        }
-        Err(err) => {
-            tracing::warn!("could not stat performance profiles at {}: {err}", path.display());
-            return (ProfileStore::default(), LoadStatus::CorruptFallback);
-        }
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PROFILE_BYTES {
-        tracing::warn!(
-            "refusing unsafe or oversized performance profile file at {}, restoring defaults",
-            path.display()
-        );
-        return (ProfileStore::default(), LoadStatus::CorruptFallback);
-    }
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) => {
-            tracing::warn!("could not open performance profiles at {}: {err}", path.display());
-            return (ProfileStore::default(), LoadStatus::CorruptFallback);
-        }
-    };
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-    if let Err(err) = file.take(MAX_PROFILE_BYTES + 1).read_to_end(&mut bytes) {
-        tracing::warn!("could not read performance profiles at {}: {err}", path.display());
-        return (ProfileStore::default(), LoadStatus::CorruptFallback);
-    }
-    if bytes.len() as u64 > MAX_PROFILE_BYTES {
-        tracing::warn!("performance profiles at {} exceeded size limit, restoring defaults", path.display());
-        return (ProfileStore::default(), LoadStatus::CorruptFallback);
-    }
-    match serde_json::from_slice::<ProfileStore>(&bytes) {
-        Ok(mut store) => {
-            store.sanitize();
-            (store, LoadStatus::Loaded)
-        }
-        Err(err) => {
-            tracing::warn!(
-                "corrupt performance profiles at {} ({err}), falling back to defaults",
-                path.display()
-            );
-            (ProfileStore::default(), LoadStatus::CorruptFallback)
-        }
-    }
-}
-
-fn open_unique_temp(dir: &Path, base_name: &str) -> std::io::Result<(std::fs::File, PathBuf)> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    for _ in 0..32 {
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!(".{base_name}.{pid}-{seq}.tmp"));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&candidate) {
-            Ok(file) => return Ok((file, candidate)),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "could not allocate unique temporary file for performance profiles",
-    ))
-}
-
-/// Persist `store` atomically (unique temp file in target dir -> write -> fsync -> rename).
-pub fn save_to_path(path: &Path, store: &ProfileStore) -> std::io::Result<()> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(dir)?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)?;
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "refusing to overwrite symlink performance profile file",
-        ));
-    }
-
-    let mut clean = store.clone();
-    clean.sanitize();
-    let mut payload = serde_json::to_vec_pretty(&clean)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    payload.push(b'\n');
-
-    let base_name = path.file_name().and_then(|n| n.to_str()).unwrap_or(PROFILES_FILENAME);
-    let (mut file, tmp) = open_unique_temp(dir, base_name)?;
-    let write_res = (|| -> std::io::Result<()> {
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
-}
-
-// ---- Pure MangoHud & runtime environment override export ----
-
-fn is_truthy(value: &str) -> bool {
-    value == "1"
-        || value.eq_ignore_ascii_case("true")
-        || value.eq_ignore_ascii_case("on")
-        || value.eq_ignore_ascii_case("yes")
-}
-
-fn is_falsy(value: &str) -> bool {
-    value == "0"
-        || value.eq_ignore_ascii_case("false")
-        || value.eq_ignore_ascii_case("off")
-        || value.eq_ignore_ascii_case("no")
-}
-
-/// Returns `true` for any environment key owned by Auto-HDR, Armada Control,
-/// LSFG-VK, Vela, or Odin 3 NPU / vela-npu Power controls that must never be mutated.
-pub fn is_protected_env_key(key: &str) -> bool {
-    if PROTECTED_AUTO_HDR_VARS.contains(&key) || PROTECTED_PLUGIN_VARS.contains(&key) {
-        return true;
-    }
-    let upper = key.to_ascii_uppercase();
-    PROTECTED_KEY_PREFIXES.iter().any(|prefix| upper.starts_with(prefix))
-        || upper.contains("VELA-NPU")
-        || upper.contains("VELA_NPU")
-        || upper.contains("_NPU_")
-        || upper.ends_with("_NPU")
-}
-
-/// Detects whether LSFG-VK/SGSR or Vela frame generation is active in `existing_env`,
-/// matching Aurora's Odin wrapper conflict detection rules.
-fn has_active_framegen(existing_env: &BTreeMap<String, String>) -> bool {
-    for (key, value) in existing_env {
-        let value = value.trim();
-        match key.as_str() {
-            "DISABLE_LSFG_SGSR" | "DISABLE_LSFG_VK" | "DISABLE_VELA" if value == "0" => return true,
-            "ENABLE_LSFG_VK" | "ENABLE_LSFG" | "ENABLE_VELA" | "VELA_ENABLED" | "VELA_FRAMEGEN"
-                if is_truthy(value) =>
-            {
-                return true;
-            }
-            "LSFG_PROCESS" if !value.is_empty() => return true,
-            "LSFG_MULTIPLIER" if !value.is_empty() && value != "0" && value != "1" => return true,
-            "VELA_MODE"
-                if !value.is_empty()
-                    && !is_falsy(value)
-                    && !value.eq_ignore_ascii_case("none")
-                    && !value.eq_ignore_ascii_case("disabled") =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-fn mangohud_explicitly_disabled(existing_env: &BTreeMap<String, String>) -> bool {
-    existing_env.get("MANGOHUD").is_some_and(|value| is_falsy(value.trim()))
-}
-
-fn merge_mangohud_config(existing: Option<&str>, overlay: OverlayLevel, fps_limit: FpsLimit) -> String {
-    let mut tokens: Vec<String> = Vec::new();
-    if let Some(raw) = existing {
-        for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-            let drop_display = part == "no_display" || part == "fps_only";
-            let drop_fps = fps_limit.as_u32().is_some() && part.starts_with("fps_limit=");
-            if !drop_display && !drop_fps {
-                tokens.push(part.to_owned());
-            }
-        }
-    }
-    let push_unique = |list: &mut Vec<String>, token: &str| {
-        if !list.iter().any(|existing| existing == token) {
-            list.push(token.to_owned());
-        }
-    };
-    match overlay {
-        OverlayLevel::Off => push_unique(&mut tokens, "no_display"),
-        OverlayLevel::Fps => push_unique(&mut tokens, "fps_only"),
-        OverlayLevel::Detailed => {
-            for token in MANGOHUD_DETAILED_TOKENS {
-                push_unique(&mut tokens, token);
-            }
-        }
-    }
-    if let Some(fps) = fps_limit.as_u32() {
-        tokens.push(format!("fps_limit={fps}"));
-    }
-    tokens.join(",")
-}
-
-/// Pure translation from an active `PerformanceProfile` to MangoHud / runtime env
-/// overrides, respecting `existing_env` so Auto-HDR, Armada Control, LSFG-VK, Vela,
-/// and Odin 3 NPU Power settings are never broken or modified.
-pub fn build_runtime_env(
-    profile: &PerformanceProfile,
-    existing_env: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
-    let mut overrides = BTreeMap::new();
-    let framegen_active = has_active_framegen(existing_env);
-
-    // 1. FPS limit + Performance overlay via MangoHud (unless user explicitly forced MANGOHUD=0).
-    let needs_mangohud = profile.fps_limit.as_u32().is_some() || profile.overlay_level != OverlayLevel::Off;
-    if let Some(fps) = profile.fps_limit.as_u32() {
-        overrides.insert("AURORA_PERF_FPS_LIMIT".to_owned(), fps.to_string());
-    }
-    if needs_mangohud && !mangohud_explicitly_disabled(existing_env) {
-        overrides.insert("MANGOHUD".to_owned(), "1".to_owned());
-        let config = merge_mangohud_config(
-            existing_env.get("MANGOHUD_CONFIG").map(String::as_str),
-            profile.overlay_level,
-            profile.fps_limit,
-        );
-        overrides.insert("MANGOHUD_CONFIG".to_owned(), config);
-    }
-
-    // 2. Refresh rate target (declarative hint; never writes sysfs or forces docked modes).
-    if let Some(hz) = profile.refresh_target.as_hz() {
-        overrides.insert("AURORA_PERF_REFRESH_HZ".to_owned(), hz.to_string());
-    }
-
-    // 3. Allow tearing (opt-in only; preserves explicit user/HDR present mode and framegen pacing).
-    if profile.allow_tearing {
-        overrides.insert("AURORA_PERF_ALLOW_TEARING".to_owned(), "1".to_owned());
-        if !existing_env.contains_key("MESA_VK_WSI_PRESENT_MODE") && !framegen_active {
-            overrides.insert("MESA_VK_WSI_PRESENT_MODE".to_owned(), "immediate".to_owned());
-        }
-    }
-
-    // 4. Scaling filter (Linear is native default; FSR defers to LSFG-VK/Vela or explicit user vars).
-    match profile.scaling_filter {
-        ScalingFilter::Linear => {}
-        ScalingFilter::Nearest => {
-            overrides.insert("AURORA_PERF_SCALING_FILTER".to_owned(), "nearest".to_owned());
-            if !existing_env.contains_key("WINE_FULLSCREEN_INTEGER_SCALING")
-                && !existing_env.contains_key("WINE_FULLSCREEN_FSR")
-                && !framegen_active
-            {
-                overrides.insert("WINE_FULLSCREEN_INTEGER_SCALING".to_owned(), "1".to_owned());
-            }
-        }
-        ScalingFilter::Fsr => {
-            overrides.insert("AURORA_PERF_SCALING_FILTER".to_owned(), "fsr".to_owned());
-            if !existing_env.contains_key("WINE_FULLSCREEN_FSR")
-                && !existing_env.contains_key("WINE_FULLSCREEN_INTEGER_SCALING")
-                && !framegen_active
-            {
-                overrides.insert("WINE_FULLSCREEN_FSR".to_owned(), "1".to_owned());
-            }
-        }
-    }
-
-    // Defense-in-depth guard: never emit any protected Auto-HDR, plugin, or NPU power key.
-    overrides.retain(|key, _| !is_protected_env_key(key));
-    overrides
-}
-
-/// Produce a clean launch environment by cloning `baseline` and applying only the
-/// active profile's safe overrides. Starting from `baseline` guarantees zero leakage
-/// across game switches and preserves every Auto-HDR / plugin variable intact.
-pub fn merge_runtime_env(
-    profile: &PerformanceProfile,
-    baseline: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
-    let mut merged = baseline.clone();
-    for (key, value) in build_runtime_env(profile, baseline) {
-        merged.insert(key, value);
-    }
-    merged
 }
 
 // ---- QAM Performance tab controller ----
@@ -759,7 +172,7 @@ impl Panel {
             qa_id("perf-profile-fps-limit"),
             icons::CHART_BAR,
             t!("FPS limit"),
-            profile.fps_limit.label(),
+            fps_limit_label(profile.fps_limit),
         );
         if fps_delta != 0 {
             let next = stepped(&FpsLimit::ALL, profile.fps_limit, fps_delta);
@@ -772,7 +185,7 @@ impl Panel {
             qa_id("perf-profile-refresh"),
             icons::MONITOR,
             t!("Refresh rate"),
-            profile.refresh_target.label(),
+            refresh_target_label(profile.refresh_target),
         );
         if refresh_delta != 0 {
             let next = stepped(&RefreshTarget::ALL, profile.refresh_target, refresh_delta);
@@ -796,7 +209,7 @@ impl Panel {
             qa_id("perf-profile-overlay"),
             icons::EYE,
             t!("Performance overlay"),
-            profile.overlay_level.label(),
+            overlay_level_label(profile.overlay_level),
         );
         if overlay_delta != 0 {
             let next = stepped(&OverlayLevel::ALL, profile.overlay_level, overlay_delta);
@@ -809,7 +222,7 @@ impl Panel {
             qa_id("perf-profile-scaling"),
             icons::SPARKLE,
             t!("Scaling filter"),
-            profile.scaling_filter.label(),
+            scaling_filter_label(profile.scaling_filter),
         );
         if scaling_delta != 0 {
             let next = stepped(&ScalingFilter::ALL, profile.scaling_filter, scaling_delta);

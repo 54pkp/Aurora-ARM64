@@ -65,6 +65,7 @@ pub(crate) fn http() -> reqwest::Client {
     HTTP.clone()
 }
 pub mod offline;
+pub mod perf_profile;
 pub mod support;
 mod pics;
 mod session;

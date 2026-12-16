@@ -1058,6 +1058,7 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_d
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let cmd = odin_scope(cmd, steam_app_id);
         let mut cmd = cmd;
+        crate::perf_profile::apply_to_command(&mut cmd, steam_app_id);
         return cmd.spawn().map(Some).map_err(|e| format!("couldn't start {}: {e}", exe.display()));
     }
     #[cfg(windows)]
@@ -1067,7 +1068,9 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_d
         if ext == "exe" {
             let mut cmd = Command::new(&exe);
             cmd.args(&opts.args).current_dir(&dir);
-            match opts.wrap(cmd).spawn() {
+            let mut cmd = opts.wrap(cmd);
+            crate::perf_profile::apply_to_command(&mut cmd, steam_app_id);
+            match cmd.spawn() {
                 Ok(child) => return Ok(Some(child)),
                 // ERROR_ELEVATION_REQUIRED: the shell asks for admin rights.
                 Err(e) if e.raw_os_error() == Some(740) => {}
@@ -1114,6 +1117,8 @@ fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, cmd: Command) 
     let cmd = opts.wrap(cmd);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let cmd = odin_scope(cmd, Some(app.app_id));
+    let mut cmd = cmd;
+    crate::perf_profile::apply_to_command(&mut cmd, Some(app.app_id));
     #[cfg(target_os = "linux")]
     if colon::colon_folder(install_dir).is_some() && linux::plan(app, install_dir).is_ok_and(|p| !p.uses_proton()) {
         return colon::redirect(cmd, install_dir);

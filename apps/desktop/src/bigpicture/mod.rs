@@ -1228,6 +1228,9 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                     bp.osk.set_confirm_down(down);
                 }
             }
+            PadEvent::Press(Press::Screenshot) if playing => {
+                app.overlay.request_screenshot();
+            }
             PadEvent::Press(press) if signed_in || bp.active => {
                 if focused && bp.active && bp.menu.as_mut().is_some_and(|m| m.capture_pad(press)) {
                     continue;
@@ -1670,6 +1673,9 @@ impl BigPicture {
                     Press::QuickAccess => {
                         self.open_quick_access(&ctx, quick_access::Section::System, now);
                         nav_sound::play(nav_sound::Cue::Confirm, nav_sounds);
+                    }
+                    Press::Screenshot => {
+                        app.overlay.request_screenshot();
                     }
                 }
             }

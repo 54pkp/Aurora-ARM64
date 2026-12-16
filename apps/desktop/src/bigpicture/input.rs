@@ -195,6 +195,8 @@ pub enum Press {
     QuickAccess,
     /// Guide + X (or hardware keyboard toggle): show/hide the overlay OSK.
     ToggleOsk,
+    /// Guide + RB: capture a local screenshot of the active game.
+    Screenshot,
 }
 
 /// What the last input came from: hints show buttons or keys to match.
@@ -649,7 +651,7 @@ impl HeldDirections {
             // InputPlumber can encode hardware QuickAccess as Guide+South
             // regardless of the user's swap preference.
             let physical_quick = cfg!(all(target_os = "linux", target_arch = "aarch64")) && bit == BTN_A;
-            if physical_quick || mapped == Some(Press::A) || mapped == Some(Press::X) {
+            if physical_quick || mapped == Some(Press::A) || mapped == Some(Press::X) || bit == BTN_RB {
                 if pressed {
                     if self.guide_chorded {
                         return None;
@@ -657,6 +659,8 @@ impl HeldDirections {
                     self.guide_chorded = true;
                     return Some(if physical_quick || mapped == Some(Press::A) {
                         Press::QuickAccess
+                    } else if bit == BTN_RB {
+                        Press::Screenshot
                     } else {
                         Press::ToggleOsk
                     });
@@ -928,9 +932,16 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         }
                     }
                     if !active {
-                        for p in presses.drain(..).filter(|p| *p == Press::Guide) {
+                        for p in presses.drain(..).filter(|p| matches!(p, Press::Guide | Press::Screenshot)) {
                             if !send(PadEvent::Press(p)) {
                                 return;
+                            }
+                            if p == Press::Screenshot {
+                                ctx.send_viewport_cmd_to(
+                                    egui::ViewportId::ROOT,
+                                    egui::ViewportCommand::RequestPaintWhileHidden,
+                                );
+                                crate::ingame::wake(&ctx, Duration::ZERO);
                             }
                         }
                         break;
@@ -1822,6 +1833,33 @@ mod tests {
             );
             assert_eq!(out, [Press::QuickAccess]);
         }
+    }
+
+    #[test]
+    fn guide_rb_chord_emits_screenshot_without_bare_guide_or_rb() {
+        let mut held = HeldDirections::default();
+        let mut out = Vec::new();
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ..Default::default() },
+            &mut out,
+            false,
+        );
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE | BTN_RB, ..Default::default() },
+            &mut out,
+            false,
+        );
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ..Default::default() },
+            &mut out,
+            false,
+        );
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, buttons: 0, ..Default::default() },
+            &mut out,
+            false,
+        );
+        assert_eq!(out, [Press::Screenshot]);
     }
 }
 

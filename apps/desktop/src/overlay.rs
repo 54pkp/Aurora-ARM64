@@ -242,8 +242,13 @@ pub struct Overlay {
     screenshot_saves: Vec<(AppId, u32, tokio::sync::oneshot::Receiver<Result<std::path::PathBuf, String>>)>,
     /// Strictly local screenshot capture receipts for the active session.
     screenshot_receipts: screenshot_receipts::ReceiptLog,
-    /// Pending screenshot request from the overlay UI button.
+    /// Pending screenshot request from the overlay UI button, F12, or controller chord.
     take_shot_requested: bool,
+    /// Cross-thread flag set by the Sway global F12 binding IPC listener.
+    shot_pressed: Arc<AtomicBool>,
+    /// Whether the Sway `["binding"]` IPC listener has been spawned.
+    #[cfg(target_os = "linux")]
+    sway_shot_started: bool,
     /// App ID whose notes are currently loaded, and debounce timestamp for saving.
     notes_app: Option<AppId>,
     // Notes and pasted links share game/account boundaries. TextEdit keeps
@@ -324,6 +329,9 @@ impl Overlay {
             screenshot_saves: Vec::new(),
             screenshot_receipts: Default::default(),
             take_shot_requested: false,
+            shot_pressed: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            sway_shot_started: false,
             notes_app: None,
             editor_epoch: 0,
             notes_dirty: None,
@@ -336,6 +344,34 @@ impl Overlay {
         if self.game.is_none() || self.game.is_some_and(|(id, _)| id == app_id) {
             self.controller_route_enabled = Some(enabled);
         }
+    }
+
+    /// Queue a screenshot capture for the active running game (e.g. from F12 or Guide+RB).
+    pub fn request_screenshot(&mut self) {
+        if self.game.is_some() {
+            self.take_shot_requested = true;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_sway_screenshot_listener(&mut self, ctx: &egui::Context, rt: &tokio::runtime::Runtime) {
+        if self.sway_shot_started {
+            return;
+        }
+        self.sway_shot_started = true;
+        let Ok(sock_path) = std::env::var("SWAYSOCK") else { return };
+        if sock_path.is_empty() {
+            return;
+        }
+        let expected_pid = std::env::var("AURORA_SWAY_PID")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|&p| p > 0);
+        let flag = self.shot_pressed.clone();
+        let ctx = ctx.clone();
+        rt.spawn(async move {
+            run_sway_screenshot_listener(sock_path, expected_pid, flag, ctx).await;
+        });
     }
 
     pub fn set_controller_applied(&mut self, app_id: AppId, source: String) {
@@ -385,6 +421,7 @@ impl Overlay {
         self.screenshots.clear();
         self.screenshots_dirty = true;
         self.take_shot_requested = false;
+        self.shot_pressed.store(false, Ordering::Relaxed);
         self.notes_app = (app_id != 0).then_some(app_id);
         self.notes_dirty = None;
         self.notes = if app_id != 0 {
@@ -401,6 +438,8 @@ impl Overlay {
     /// Register Shift+Tab only while the game is the focused window (or the
     /// overlay is open, so Shift+Tab can close it).
     fn sync_hotkey(&mut self, game_dir: Option<&std::path::Path>, ctx: &egui::Context, rt: &tokio::runtime::Runtime) {
+        #[cfg(target_os = "linux")]
+        self.ensure_sway_screenshot_listener(ctx, rt);
         let fallback = self.ingame.is_none() && self.game.is_some() && (self.enabled || self.any_pinned());
         if fallback {
             if let Some(rx) = self.foreground_check.as_mut() {
@@ -489,6 +528,7 @@ impl Overlay {
         self.screenshots_dirty = true;
         self.screenshot_receipts.clear();
         self.take_shot_requested = false;
+        self.shot_pressed.store(false, Ordering::Relaxed);
         self.retire_game_tools();
         self.chat_with = None;
         self.group_ui = Default::default();
@@ -674,6 +714,7 @@ impl Overlay {
         self.screenshots.clear();
         self.screenshots_dirty = true;
         self.take_shot_requested = false;
+        self.shot_pressed.store(false, Ordering::Relaxed);
         // Preserve the running game, hotkeys, controller routing and notes.
         self.chat_with = None;
         self.group_ui = Default::default();
@@ -1058,6 +1099,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         let same_account = origin_account != 0 && origin_account == current_account;
         match saved {
             Ok(path) => {
+                tracing::info!("screenshot saved for app {origin_app}: {}", path.display());
                 if same_account {
                     app.overlay.screenshot_receipts.record_saved(origin_app, origin_account, Some(path));
                 }
@@ -1112,6 +1154,17 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         app.overlay.suspended = false;
     }
     let enabled = app.overlay.enabled && app.prefs.overlay_enabled;
+    // Consume global Sway F12 binding or direct F12 keypress while a game is running.
+    if app.overlay.shot_pressed.swap(false, Ordering::AcqRel) && current.is_some() {
+        app.overlay.take_shot_requested = true;
+    }
+    if current.is_some()
+        && !ctx.egui_wants_keyboard_input()
+        && ctx.input(|i| i.key_pressed(egui::Key::F12) && i.modifiers.is_none())
+    {
+        app.overlay.take_shot_requested = true;
+    }
+    process_screenshot_request(app, ctx, current);
     let Some(s) = app.overlay.ingame.as_mut() else { return };
     let origin_app = s.conn.app_id;
     let res = s.poll();
@@ -1250,6 +1303,132 @@ fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, r
     }
 }
 
+/// Dispatch a pending screenshot request via the in-process renderer when
+/// connected, or via Wayland compositor capture (`grim`) for SDL/OpenGL/Wayland
+/// games without an in-process overlay hook.
+fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_game: Option<AppId>) {
+    if !std::mem::take(&mut app.overlay.take_shot_requested) {
+        return;
+    }
+    let Some(app_id) = active_game else {
+        return;
+    };
+    if let Some(s) = app.overlay.ingame.as_ref()
+        && s.is_active_for(Some(app_id))
+        && s.take_screenshot()
+    {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+        let account_id = model::account_id(app.state.steam_id);
+        let logged_in = app.state.phase == client::state::Phase::LoggedIn;
+        let demo = app.demo;
+        let steam_root = app.local.steam_root.clone();
+        let ctx_clone = ctx.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.overlay.screenshot_saves.push((app_id, account_id, rx));
+        app._rt.spawn_blocking(move || {
+            let res = screenshot_receipts::validate_local_target(&steam_root, account_id, app_id, logged_in, demo)
+                .map_err(|e| e.detail())
+                .and_then(|_| screenshot_receipts::capture_wayland_screenshot_png())
+                .and_then(|png| {
+                    screenshot_receipts::save_local_screenshot_png(
+                        &steam_root,
+                        account_id,
+                        app_id,
+                        logged_in,
+                        demo,
+                        &png,
+                    )
+                    .map_err(|e| e.detail())
+                });
+            let _ = tx.send(res);
+            ctx_clone.send_viewport_cmd_to(
+                egui::ViewportId::ROOT,
+                egui::ViewportCommand::RequestPaintWhileHidden,
+            );
+            ctx_clone.request_repaint();
+        });
+        return;
+    }
+    let account = model::account_id(app.state.steam_id);
+    app.overlay.screenshot_receipts.record_failed(app_id, account, "capture connection unavailable");
+    app.toast(
+        ctx.input(|i| i.time),
+        t!("Couldn't save screenshot"),
+        t!("Capture requires an in-game connection."),
+    );
+}
+
+#[cfg(target_os = "linux")]
+async fn run_sway_screenshot_listener(
+    sock_path: String,
+    expected_pid: Option<i32>,
+    flag: Arc<AtomicBool>,
+    ctx: egui::Context,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const MAGIC: &[u8; 6] = b"i3-ipc";
+    const SUBSCRIBE: u32 = 2;
+    const BINDING_EVENT: u32 = 0x8000_0005;
+
+    let Ok(mut stream) = tokio::net::UnixStream::connect(&sock_path).await else {
+        tracing::debug!("sway screenshot listener: could not connect to {sock_path}");
+        return;
+    };
+    let Ok(cred) = stream.peer_cred() else {
+        tracing::warn!("sway screenshot listener: could not verify IPC peer credentials");
+        return;
+    };
+    // SAFETY: geteuid has no preconditions.
+    let uid_ok = cred.uid() == unsafe { libc::geteuid() };
+    let pid_ok = expected_pid.is_none_or(|p| cred.pid() == Some(p));
+    if !uid_ok || !pid_ok {
+        tracing::warn!("sway screenshot listener: refusing unexpected IPC peer");
+        return;
+    }
+    let body = br#"["binding"]"#;
+    let mut req = Vec::with_capacity(14 + body.len());
+    req.extend_from_slice(MAGIC);
+    req.extend_from_slice(&(body.len() as u32).to_ne_bytes());
+    req.extend_from_slice(&SUBSCRIBE.to_ne_bytes());
+    req.extend_from_slice(body);
+    if stream.write_all(&req).await.is_err() {
+        return;
+    }
+    loop {
+        let mut hdr = [0u8; 14];
+        if stream.read_exact(&mut hdr).await.is_err() {
+            return;
+        }
+        if &hdr[..6] != MAGIC {
+            return;
+        }
+        let len = u32::from_ne_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
+        let kind = u32::from_ne_bytes([hdr[10], hdr[11], hdr[12], hdr[13]]);
+        if len > 256 * 1024 {
+            return;
+        }
+        let mut payload = vec![0u8; len];
+        if stream.read_exact(&mut payload).await.is_err() {
+            return;
+        }
+        if kind == BINDING_EVENT
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&payload)
+            && screenshot_receipts::is_sway_screenshot_binding(&val)
+        {
+            flag.store(true, Ordering::Release);
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::ROOT,
+                egui::ViewportCommand::RequestPaintWhileHidden,
+            );
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            crate::ingame::wake(&ctx, std::time::Duration::ZERO);
+        }
+    }
+}
+
 /// What the overview and achievements need, once per game session.
 fn load_once(app: &mut SteamApp) {
     if !app.overlay.open || app.overlay.asked {
@@ -1277,16 +1456,6 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
     let active_game = app.overlay.game.map(|(id, _)| id);
     let enabled = app.overlay.enabled && app.prefs.overlay_enabled;
     let session_ok = s.is_active_for(active_game);
-    if std::mem::take(&mut app.overlay.take_shot_requested) && (!session_ok || !s.take_screenshot()) {
-        let account = model::account_id(app.state.steam_id);
-        let target_app = active_game.unwrap_or(s.conn.app_id);
-        app.overlay.screenshot_receipts.record_failed(target_app, account, "capture connection unavailable");
-        app.toast(
-            ctx.input(|i| i.time),
-            t!("Couldn't save screenshot"),
-            t!("Capture requires an in-game connection."),
-        );
-    }
     let t = app.prefs.theme.clone();
     s.theme(&t);
     // Opened or closed here (tray, a game's dialog request): tell the game.
