@@ -573,6 +573,17 @@ impl Library {
                 });
             });
         }
+        if let Some(notice) = crate::bigpicture::remote_play::game_notice(
+            owned.map_or(&[], |o| o.categories.as_slice()),
+        ) {
+            section(
+                ui,
+                t,
+                crate::bigpicture::remote_play::SETTINGS_TITLE,
+                notice,
+                |_| {},
+            );
+        }
     }
 
     fn tab_updates(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, installed: Option<&InstalledGame>, owned: Option<&OwnedApp>) {

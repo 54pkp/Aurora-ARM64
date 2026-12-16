@@ -1986,6 +1986,10 @@ impl Library {
                     f.features.insert(c);
                 }
             }
+            if let Some(notice) = crate::bigpicture::remote_play::filter_notice(&f.features) {
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(w::text(notice, 12.0, t.text_dim)).wrap());
+            }
             group(ui, compat_label::steam_deck_filter_heading());
             let deck = [(3u8, t!("Verified")), (2, t!("Playable")), (1, t!("Unsupported")), (0, t!("Unknown"))];
             if let Some(i) = check_grid(ui, t, "f-deck", 4, deck.iter().map(|(v, l)| (f.deck.contains(v), l.to_string()))) {

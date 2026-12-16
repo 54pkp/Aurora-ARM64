@@ -676,6 +676,22 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         let _ = g;
     }
 
+    if let Some(notice) = super::remote_play::game_notice(
+        owned.as_ref().map_or(&[], |a| a.categories.as_slice()),
+    ) {
+        y = paint::wrapped(
+            ui.painter(),
+            pos2(left, y),
+            notice,
+            w::font(18.0 * s),
+            f.t.text_dim,
+            width,
+            usize::MAX,
+        )
+        .bottom()
+            + 16.0 * s;
+    }
+
     // ---- Steam Cloud ----
     if secondary {
         y = paint::wrapped(ui.painter(), pos2(left, y), t!("Cloud management, moving and uninstalling use the default copy."),

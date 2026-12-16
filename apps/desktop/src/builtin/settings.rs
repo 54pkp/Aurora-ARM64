@@ -491,6 +491,19 @@ fn library(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
     if info_row(ui, t, t!("Library folders"), &t!("{n} folders", n = n), Some(t!("Add library folder…"))) {
         add_library_folder(ctx);
     }
+    ui.add_space(12.0);
+    w::card(t).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(w::text_semibold(crate::bigpicture::remote_play::SETTINGS_TITLE, 15.0, t.text));
+        ui.add(
+            egui::Label::new(w::text(
+                crate::bigpicture::remote_play::SETTINGS_DETAIL,
+                12.5,
+                t.text_dim,
+            ))
+            .wrap(),
+        );
+    });
     #[cfg(not(windows))]
     proton_version(ui, t);
 }

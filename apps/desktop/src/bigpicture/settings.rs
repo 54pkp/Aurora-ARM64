@@ -871,6 +871,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     flags.show_whats_new,
                     flag(|x| &mut x.show_whats_new),
                 ),
+                Row::Info {
+                    label: super::remote_play::SETTINGS_TITLE.into(),
+                    value: super::remote_play::SETTINGS_SHORT_STATUS.into(),
+                },
             ];
             let rows = crate::offline_ui::pending_save_rows(&f.app.state, &f.app.local);
             if !rows.is_empty() {

@@ -540,16 +540,143 @@ fn message(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, m: &mode
         filler.context_menu(|ui| super::chat_render::context_menu_items(ui, t, &m.text, &m.media));
     }
     if let Some(inv) = &m.invite {
-        game_invite_card(ui, t, state, inv, m.from == state.steam_id, join);
+        game_invite_card(ui, t, state, m.from, m.time, inv, m.from == state.steam_id, join);
     }
     if let Some(ginv) = &m.group_invite {
         group_chat::invite_card(ui, t, state, client, ginv, m.from == state.steam_id, join);
     }
 }
 
-pub(crate) fn game_invite_card(ui: &mut Ui, t: &Theme, state: &State, inv: &model::GameInvite, mine: bool, join: &mut Option<Action>) {
+/// Tracks desktop chat invite session scope across disconnects, reconnects, and
+/// account switches so stale pre-disconnect lobby invites cannot be joined.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InviteSessionGuard {
+    account: SteamId,
+    epoch: u64,
+    was_online: bool,
+    seen_online: HashSet<u64>,
+    retired: HashSet<u64>,
+}
+
+impl InviteSessionGuard {
+    pub(crate) fn sync_session(&mut self, account: SteamId, online: bool) {
+        if account != self.account {
+            self.account = account;
+            self.epoch = self.epoch.wrapping_add(1).max(1);
+            self.was_online = online;
+            self.seen_online.clear();
+            self.retired.clear();
+            return;
+        }
+        if !online && self.was_online {
+            self.was_online = false;
+            self.retired.extend(self.seen_online.drain());
+        } else if online && !self.was_online {
+            self.was_online = true;
+            self.epoch = self.epoch.wrapping_add(1).max(1);
+        }
+    }
+
+    pub(crate) fn fingerprint(account: SteamId, from: SteamId, time: u64, inv: &model::GameInvite) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        account.hash(&mut h);
+        from.hash(&mut h);
+        time.hash(&mut h);
+        inv.app_id.hash(&mut h);
+        inv.connect.hash(&mut h);
+        h.finish()
+    }
+
+    pub(crate) fn allow(&mut self, fp: u64, online: bool) -> bool {
+        if !online || self.account == 0 {
+            self.retired.insert(fp);
+            return false;
+        }
+        if self.retired.contains(&fp) {
+            return false;
+        }
+        self.seen_online.insert(fp);
+        true
+    }
+}
+
+pub(crate) fn invite_joinable(state: &State, from: SteamId, inv: &model::GameInvite) -> bool {
+    if state.steam_id == 0
+        || state.phase != client::state::Phase::LoggedIn
+        || !state.online()
+        || from == 0
+        || from == state.steam_id
+        || inv.app_id == 0
+    {
+        return false;
+    }
+    if matches!(
+        state.friends.get(&from),
+        Some(model::Relationship::Blocked | model::Relationship::Ignored)
+    ) {
+        return false;
+    }
+    if !inv.connect.is_empty() {
+        if inv.connect.len() >= 256 {
+            return false;
+        }
+        let Ok(args) = model::safe_connect_tokens(&inv.connect) else {
+            return false;
+        };
+        if args.is_empty() {
+            return false;
+        }
+        if args[0] == "+connect_lobby" {
+            let lobby_id = args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            if lobby_id == 0 {
+                return false;
+            }
+        }
+        if state.friends.get(&from) == Some(&model::Relationship::Friend) {
+            let live_match = state.personas.get(&from).is_some_and(|p| {
+                p.steam_id == from
+                    && p.game_app_id == Some(inv.app_id)
+                    && !matches!(p.state, PersonaState::Offline | PersonaState::Invisible)
+                    && p.join_args().as_deref() == Some(inv.connect.as_str())
+            });
+            if !live_match {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub(crate) fn game_invite_card(
+    ui: &mut Ui,
+    t: &Theme,
+    state: &State,
+    from: SteamId,
+    time: u64,
+    inv: &model::GameInvite,
+    mine: bool,
+    join: &mut Option<Action>,
+) {
     let name = state.app_name(inv.app_id).map(String::from).unwrap_or_else(|| t!("App {id}", id = inv.app_id).to_string());
     let width = ui.available_width().min(380.0);
+    let can_join = if !mine {
+        let online = state.steam_id != 0
+            && state.phase == client::state::Phase::LoggedIn
+            && state.online();
+        let guard_id = egui::Id::new("desktop-game-invite-guard");
+        let mut guard = ui
+            .ctx()
+            .data(|d| d.get_temp::<InviteSessionGuard>(guard_id))
+            .unwrap_or_default();
+        guard.sync_session(state.steam_id, online);
+        let fp = InviteSessionGuard::fingerprint(state.steam_id, from, time, inv);
+        let allowed = guard.allow(fp, online) && invite_joinable(state, from, inv);
+        ui.ctx().data_mut(|d| d.insert_temp(guard_id, guard));
+        allowed
+    } else {
+        false
+    };
     egui::Frame::new()
         .fill(t.raised)
         .stroke(Stroke::new(1.0, t.border))
@@ -567,9 +694,13 @@ pub(crate) fn game_invite_card(ui: &mut Ui, t: &Theme, state: &State, inv: &mode
                     ui.label(w::text_bold(head, 10.5, t.text_faint));
                     ui.add(egui::Label::new(w::text_bold(&name, 14.0, t.text)).truncate());
                     if !mine {
-                        let label = if inv.connect.is_empty() { t!("Play") } else { t!("Join game") };
-                        if w::button(ui, t, Some(icons::PLAY), label, w::Kind::Primary, w::Size::Sm).clicked() {
-                            *join = Some(Action::JoinGame { app_id: inv.app_id, connect: inv.connect.clone() });
+                        if can_join {
+                            let label = if inv.connect.is_empty() { t!("Play") } else { t!("Join game") };
+                            if w::button(ui, t, Some(icons::PLAY), label, w::Kind::Primary, w::Size::Sm).clicked() {
+                                *join = Some(Action::JoinGame { app_id: inv.app_id, connect: inv.connect.clone() });
+                            }
+                        } else {
+                            ui.label(w::text(t!("Unavailable"), 12.0, t.text_faint));
                         }
                     }
                 });
@@ -1182,5 +1313,72 @@ mod tests {
         }
         let last = heights[heights.len() - 1];
         assert!((last - heights[5]).abs() < 0.5, "window grew: {:?}", &heights[..]);
+    }
+
+    #[test]
+    fn invite_session_guard_retires_stale_invites_on_reconnect_and_resets_on_account_switch() {
+        let mut guard = InviteSessionGuard::default();
+        let inv_old = model::GameInvite { app_id: 440, connect: "+connect_lobby 55".into() };
+        let inv_new = model::GameInvite { app_id: 440, connect: "+connect_lobby 56".into() };
+        let fp_old = InviteSessionGuard::fingerprint(100, 200, 10, &inv_old);
+        let fp_new = InviteSessionGuard::fingerprint(100, 200, 11, &inv_new);
+
+        guard.sync_session(100, true);
+        assert!(guard.allow(fp_old, true));
+
+        // Going offline retires all invites seen in the prior connection epoch.
+        guard.sync_session(100, false);
+        assert!(!guard.allow(fp_old, false));
+
+        // Same-account reconnect must keep the pre-disconnect invite retired,
+        // while allowing a fresh invite received after reconnect.
+        guard.sync_session(100, true);
+        assert!(!guard.allow(fp_old, true));
+        assert!(guard.allow(fp_new, true));
+
+        // Account switch resets scope cleanly and binds fingerprints to the new account.
+        let fp_other_acct = InviteSessionGuard::fingerprint(999, 200, 10, &inv_old);
+        guard.sync_session(999, true);
+        assert!(guard.allow(fp_other_acct, true));
+    }
+
+    #[test]
+    fn invite_joinable_validates_online_presence_safe_tokens_and_lobby_match() {
+        let mut state = State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 100;
+        state.link = client::Link::Online;
+        state.friends.insert(200, model::Relationship::Friend);
+        state.personas.insert(
+            200,
+            model::Persona {
+                steam_id: 200,
+                game_app_id: Some(440),
+                lobby: Some(55),
+                state: PersonaState::Online,
+                ..Default::default()
+            },
+        );
+
+        let valid = model::GameInvite { app_id: 440, connect: "+connect_lobby 55".into() };
+        assert!(invite_joinable(&state, 200, &valid));
+
+        // Wrong lobby or offline friend is rejected.
+        let wrong_lobby = model::GameInvite { app_id: 440, connect: "+connect_lobby 99".into() };
+        assert!(!invite_joinable(&state, 200, &wrong_lobby));
+        let zero_lobby = model::GameInvite { app_id: 440, connect: "+connect_lobby 0".into() };
+        assert!(!invite_joinable(&state, 200, &zero_lobby));
+        let unsafe_tok = model::GameInvite { app_id: 440, connect: "+connect 1.2.3.4;evil".into() };
+        assert!(!invite_joinable(&state, 200, &unsafe_tok));
+
+        // Offline local session rejects all invites.
+        state.link = client::Link::Offline;
+        assert!(!invite_joinable(&state, 200, &valid));
+
+        // Self-invite or blocked sender is rejected even when online.
+        state.link = client::Link::Online;
+        assert!(!invite_joinable(&state, 100, &valid));
+        state.friends.insert(200, model::Relationship::Blocked);
+        assert!(!invite_joinable(&state, 200, &valid));
     }
 }

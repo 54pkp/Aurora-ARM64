@@ -10,6 +10,7 @@
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,78 @@ const FOCUS_DEBOUNCE: Duration = Duration::from_millis(45);
 const ACTION_DEBOUNCE: Duration = Duration::from_millis(25);
 /// Drop a queued cue if it waited too long behind an in-flight sound.
 const MAX_QUEUE_AGE: Duration = Duration::from_millis(120);
+/// Hard upper bound for a single short UI cue subprocess (all cues are <= 64 ms).
+const PLAYBACK_TIMEOUT: Duration = Duration::from_millis(600);
+/// Poll interval while waiting for the playback subprocess to exit.
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Initial cooldown after a backend failure or timeout (e.g. PipeWire restarting).
+const INITIAL_FAILURE_BACKOFF: Duration = Duration::from_secs(3);
+/// Maximum cooldown between automatic PipeWire recovery attempts.
+const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Effective playback gates evaluated before enqueuing any UI navigation sound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaybackPolicy {
+    /// User setting: UI navigation sounds enabled (`Prefs::ui_nav_sounds`).
+    pub ui_nav_sounds: bool,
+    /// User setting: Do Not Disturb mode (`Prefs::do_not_disturb`).
+    pub do_not_disturb: bool,
+    /// System master audio mute state (`SystemStatus::volume_muted`).
+    pub system_muted: bool,
+    /// System master volume percentage 0..=100 if known (`SystemStatus::volume_percent`).
+    pub volume_percent: Option<u8>,
+}
+
+impl PlaybackPolicy {
+    /// Whether navigation audio is permitted under current user and system audio gates.
+    pub const fn allows_playback(self) -> bool {
+        self.ui_nav_sounds
+            && !self.do_not_disturb
+            && !self.system_muted
+            && !matches!(self.volume_percent, Some(0))
+    }
+
+    /// Normalized master volume in `0.01..=1.0`, or `None` when suppressed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn effective_volume(self) -> Option<f32> {
+        if !self.allows_playback() {
+            return None;
+        }
+        Some(match self.volume_percent {
+            Some(pct) => (f32::from(pct.min(100)) / 100.0).clamp(0.01, 1.0),
+            None => 1.0,
+        })
+    }
+}
+
+/// Exponential cooldown applied when the audio server (e.g. PipeWire) is
+/// temporarily unavailable or hangs, preventing runaway failing subprocesses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FailureBackoff {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+}
+
+impl FailureBackoff {
+    pub(crate) fn is_cooling_down(&self, now: Instant) -> bool {
+        self.cooldown_until.is_some_and(|until| now < until)
+    }
+
+    pub(crate) fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.cooldown_until = None;
+    }
+
+    pub(crate) fn record_failure(&mut self, now: Instant) -> Duration {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let shift = self.consecutive_failures.saturating_sub(1).min(4);
+        let delay = INITIAL_FAILURE_BACKOFF
+            .saturating_mul(1u32 << shift)
+            .min(MAX_FAILURE_BACKOFF);
+        self.cooldown_until = Some(now + delay);
+        delay
+    }
+}
 
 /// UI navigation audio cues.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -218,7 +291,7 @@ impl Backend {
         None
     }
 
-    fn play_file(&self, path: &Path) {
+    fn play_file(&self, path: &Path) -> bool {
         let mut cmd = Command::new(&self.bin);
         if self.kind == BackendKind::APlay {
             cmd.arg("-q");
@@ -227,7 +300,28 @@ impl Backend {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let _ = cmd.status();
+        let Ok(mut child) = cmd.spawn() else {
+            return false;
+        };
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) => {
+                    if started.elapsed() >= PLAYBACK_TIMEOUT {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return false;
+                    }
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+            }
+        }
     }
 }
 
@@ -289,7 +383,50 @@ impl CueFiles {
 struct Mailbox {
     pending: Mutex<Option<(Cue, Instant)>>,
     limiter: Mutex<RateLimiter>,
+    backoff: Mutex<FailureBackoff>,
+    available: AtomicBool,
     wake: Condvar,
+}
+
+impl Mailbox {
+    fn new() -> Self {
+        Self {
+            pending: Mutex::new(None),
+            limiter: Mutex::new(RateLimiter::default()),
+            backoff: Mutex::new(FailureBackoff::default()),
+            available: AtomicBool::new(true),
+            wake: Condvar::new(),
+        }
+    }
+
+    /// Non-blocking enqueue for the UI thread: drops cleanly if no backend is
+    /// available, PipeWire is in failure cooldown, rate-limited, or contended.
+    fn try_enqueue(&self, cue: Cue, now: Instant) -> bool {
+        if !self.available.load(Ordering::Acquire) {
+            return false;
+        }
+        match self.backoff.try_lock() {
+            Ok(backoff) if backoff.is_cooling_down(now) => return false,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        match self.limiter.try_lock() {
+            Ok(mut limiter) => {
+                if !limiter.allow(cue, now) {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+        if let Ok(mut pending) = self.pending.try_lock() {
+            // Overwrite any unstarted cue so rapid navigation never builds a backlog.
+            *pending = Some((cue, now));
+            self.wake.notify_one();
+            true
+        } else {
+            false
+        }
+    }
 }
 
 struct Player {
@@ -301,18 +438,13 @@ impl Player {
         static PLAYER: OnceLock<Option<Player>> = OnceLock::new();
         PLAYER
             .get_or_init(|| {
-                let backend = Backend::detect()?;
-                let files = CueFiles::materialize()?;
-                let mailbox: &'static Mailbox = Box::leak(Box::new(Mailbox {
-                    pending: Mutex::new(None),
-                    limiter: Mutex::new(RateLimiter::default()),
-                    wake: Condvar::new(),
-                }));
+                let mailbox: &'static Mailbox = Box::leak(Box::new(Mailbox::new()));
                 let spawn_ok = std::thread::Builder::new()
                     .name("bp-nav-sound".into())
-                    .spawn(move || worker_loop(mailbox, backend, files))
+                    .spawn(move || worker_loop(mailbox))
                     .is_ok();
                 if !spawn_ok {
+                    mailbox.available.store(false, Ordering::Release);
                     return None;
                 }
                 Some(Player { mailbox })
@@ -321,26 +453,19 @@ impl Player {
     }
 
     fn enqueue(&self, cue: Cue, now: Instant) -> bool {
-        {
-            let Ok(mut limiter) = self.mailbox.limiter.lock() else {
-                return false;
-            };
-            if !limiter.allow(cue, now) {
-                return false;
-            }
-        }
-        if let Ok(mut pending) = self.mailbox.pending.lock() {
-            // Overwrite any unstarted cue so rapid navigation never builds a backlog.
-            *pending = Some((cue, now));
-            self.mailbox.wake.notify_one();
-            true
-        } else {
-            false
-        }
+        self.mailbox.try_enqueue(cue, now)
     }
 }
 
-fn worker_loop(mailbox: &'static Mailbox, backend: Backend, files: CueFiles) {
+fn worker_loop(mailbox: &'static Mailbox) {
+    let Some(backend) = Backend::detect() else {
+        mailbox.available.store(false, Ordering::Release);
+        return;
+    };
+    let Some(mut files) = CueFiles::materialize() else {
+        mailbox.available.store(false, Ordering::Release);
+        return;
+    };
     loop {
         let item = {
             let Ok(mut guard) = mailbox.pending.lock() else {
@@ -355,25 +480,66 @@ fn worker_loop(mailbox: &'static Mailbox, backend: Backend, files: CueFiles) {
             guard.take()
         };
         if let Some((cue, queued_at)) = item {
-            if queued_at.elapsed() <= MAX_QUEUE_AGE {
-                backend.play_file(files.path(cue));
+            if queued_at.elapsed() > MAX_QUEUE_AGE {
+                continue;
+            }
+            if let Ok(backoff) = mailbox.backoff.lock()
+                && backoff.is_cooling_down(Instant::now())
+            {
+                continue;
+            }
+            if !files.path(cue).is_file() {
+                if let Some(rebuilt) = CueFiles::materialize() {
+                    files = rebuilt;
+                } else {
+                    if let Ok(mut backoff) = mailbox.backoff.lock() {
+                        backoff.record_failure(Instant::now());
+                    }
+                    continue;
+                }
+            }
+            let ok = backend.play_file(files.path(cue));
+            if let Ok(mut backoff) = mailbox.backoff.lock() {
+                if ok {
+                    backoff.record_success();
+                } else {
+                    backoff.record_failure(Instant::now());
+                }
             }
         }
     }
 }
 
-/// Play a UI navigation cue asynchronously if `enabled` is true.
+/// Play a UI navigation cue asynchronously if `policy` allows playback.
 ///
-/// Non-blocking, debounced, and silently no-ops when disabled or when no audio
-/// playback backend (`pw-play`, `paplay`, `aplay`) is available.
-pub fn play(cue: Cue, enabled: bool) -> bool {
-    if !enabled {
+/// Respects the UI nav-sound toggle, Do Not Disturb, system mute, and 0%
+/// volume; non-blocking, debounced/coalesced, and silently backs off if
+/// PipeWire is temporarily unavailable.
+pub fn play_with_policy(cue: Cue, policy: PlaybackPolicy) -> bool {
+    if !policy.allows_playback() {
         return false;
     }
     let Some(player) = Player::global() else {
         return false;
     };
     player.enqueue(cue, Instant::now())
+}
+
+/// Play a UI navigation cue asynchronously if `enabled` is true.
+///
+/// Non-blocking, debounced, and silently no-ops when disabled or when no audio
+/// playback backend (`pw-play`, `paplay`, `aplay`) is available.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn play(cue: Cue, enabled: bool) -> bool {
+    play_with_policy(
+        cue,
+        PlaybackPolicy {
+            ui_nav_sounds: enabled,
+            do_not_disturb: false,
+            system_muted: false,
+            volume_percent: None,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -461,5 +627,88 @@ mod tests {
         let encoded = serde_json::to_string(&prefs).unwrap();
         let decoded: crate::app::Prefs = serde_json::from_str(&encoded).unwrap();
         assert!(decoded.ui_nav_sounds);
+    }
+
+    #[test]
+    fn playback_policy_respects_toggle_dnd_mute_and_zero_volume() {
+        let base = PlaybackPolicy {
+            ui_nav_sounds: true,
+            do_not_disturb: false,
+            system_muted: false,
+            volume_percent: Some(65),
+        };
+        assert!(base.allows_playback());
+        assert_eq!(base.effective_volume(), Some(0.65));
+
+        // Unknown volume (host without volume probe) still allows playback.
+        let unknown_vol = PlaybackPolicy { volume_percent: None, ..base };
+        assert!(unknown_vol.allows_playback());
+        assert_eq!(unknown_vol.effective_volume(), Some(1.0));
+
+        // Each mute/suppression gate blocks playback cleanly.
+        for blocked in [
+            PlaybackPolicy { ui_nav_sounds: false, ..base },
+            PlaybackPolicy { do_not_disturb: true, ..base },
+            PlaybackPolicy { system_muted: true, ..base },
+            PlaybackPolicy { volume_percent: Some(0), ..base },
+        ] {
+            assert!(!blocked.allows_playback());
+            assert_eq!(blocked.effective_volume(), None);
+            for cue in Cue::ALL {
+                assert!(!play_with_policy(cue, blocked));
+            }
+        }
+    }
+
+    #[test]
+    fn failure_backoff_cools_down_exponentially_and_resets_on_success() {
+        let mut backoff = FailureBackoff::default();
+        let t0 = Instant::now();
+        assert!(!backoff.is_cooling_down(t0));
+
+        let d1 = backoff.record_failure(t0);
+        assert_eq!(d1, INITIAL_FAILURE_BACKOFF);
+        assert!(backoff.is_cooling_down(t0 + Duration::from_secs(1)));
+        assert!(!backoff.is_cooling_down(t0 + d1));
+
+        let d2 = backoff.record_failure(t0 + d1);
+        assert_eq!(d2, INITIAL_FAILURE_BACKOFF * 2);
+
+        // Repeated failures cap at MAX_FAILURE_BACKOFF.
+        let mut t = t0 + d1 + d2;
+        for _ in 0..8 {
+            let d = backoff.record_failure(t);
+            assert!(d <= MAX_FAILURE_BACKOFF);
+            t += d;
+        }
+        assert_eq!(backoff.record_failure(t), MAX_FAILURE_BACKOFF);
+
+        // Recovery clears cooldown immediately.
+        backoff.record_success();
+        assert!(!backoff.is_cooling_down(t));
+    }
+
+    #[test]
+    fn mailbox_coalesces_bursts_and_drops_when_unavailable_or_cooling_down() {
+        let mb = Mailbox::new();
+        let t0 = Instant::now();
+
+        // First focus move enqueues; rapid burst within debounce window is dropped.
+        assert!(mb.try_enqueue(Cue::FocusMove, t0));
+        assert!(!mb.try_enqueue(Cue::FocusMove, t0 + Duration::from_millis(10)));
+
+        // A distinct action cue overwrites the single pending slot without building a queue.
+        let t1 = t0 + Duration::from_millis(15);
+        assert!(mb.try_enqueue(Cue::Confirm, t1));
+        assert_eq!(*mb.pending.lock().unwrap(), Some((Cue::Confirm, t1)));
+
+        // When PipeWire is cooling down, UI enqueue silently returns false without waking.
+        mb.backoff.lock().unwrap().record_failure(t1);
+        assert!(!mb.try_enqueue(Cue::Back, t1 + Duration::from_millis(30)));
+
+        // Once unavailable (no backend), enqueue always returns false.
+        mb.backoff.lock().unwrap().record_success();
+        mb.available.store(false, Ordering::Release);
+        assert!(!mb.try_enqueue(Cue::TabSwitch, t1 + Duration::from_millis(100)));
     }
 }

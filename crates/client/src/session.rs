@@ -2640,6 +2640,8 @@ async fn online(
                         let _ = conn.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff {});
                         chat_window.disconnect(chat_sink);
                         chat_window = crate::chat_delivery::Window::new();
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        { join_login = 0; }
                         let (tx, rx) = st.drop_connection(sink, Link::Offline);
                         events = rx;
                         quiet_tx = Some(tx);
@@ -2658,6 +2660,9 @@ async fn online(
                     let _ = set_persona(&conn, s);
                 }
                 Some(Command::JoinRunningGame { app_id, friend, connect }) => {
+                    if !friend_join::allow_direct_join_running(&st, app_id, friend, &connect) {
+                        continue;
+                    }
                     let lobby = lobby_of(&connect);
                     st.ipc.push(app_id, crate::ipc::protocol::GameEvent::JoinRequested { lobby, friend, connect });
                 }
@@ -3093,9 +3098,7 @@ async fn online(
                 }
                 Some(Command::SearchGroupMembers { group_id, query }) => crate::chat_groups::search_members(st.conn.clone(), group_id, query, chat_sink.clone()),
                 Some(Command::InviteToLobby { owner, app_id, lobby, friend }) => {
-                    if lobby == 0 || st.playing != Some(app_id)
-                        || !crate::chat_delivery::may_invite(st.me, owner, friend, st.friends.get(&friend).copied())
-                    {
+                    if !friend_join::allow_lobby_invite(&st, owner, app_id, lobby, friend) {
                         continue;
                     }
                     // Steam's own lobby invite: it lets them in (private and

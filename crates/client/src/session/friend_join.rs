@@ -4,6 +4,138 @@ use super::*;
 
 const UNAVAILABLE: &str = "Unable to join. Check your friend's game and try again.";
 
+static EPOCH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_epoch() -> u64 {
+    EPOCH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Account + connection-epoch token bound to a single pending game/lobby join.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingJoinToken {
+    pub(crate) account: SteamId,
+    pub(crate) epoch: u64,
+    pub(crate) friend: SteamId,
+    pub(crate) app_id: AppId,
+    pub(crate) connect: String,
+}
+
+/// Tracks the active logged-in account and connection epoch so any pending
+/// lobby invite or join token issued before a disconnect, reconnect, or
+/// account switch is strictly invalidated.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct JoinEpoch {
+    account: SteamId,
+    epoch: u64,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl JoinEpoch {
+    pub(crate) fn new(account: SteamId) -> Self {
+        let epoch = if account != 0 { next_epoch() } else { 0 };
+        Self { account, epoch }
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.epoch = 0;
+    }
+
+    pub(crate) fn on_reconnect(&mut self, account: SteamId) {
+        self.account = account;
+        self.epoch = if account != 0 { next_epoch() } else { 0 };
+    }
+
+    pub(crate) fn on_account_switch(&mut self, new_account: SteamId) {
+        self.account = new_account;
+        self.epoch = if new_account != 0 { next_epoch() } else { 0 };
+    }
+
+    pub(crate) fn issue_token(
+        &self,
+        friend: SteamId,
+        app_id: AppId,
+        connect: impl Into<String>,
+    ) -> Option<PendingJoinToken> {
+        let connect = connect.into();
+        if self.account == 0
+            || self.epoch == 0
+            || friend == 0
+            || friend == self.account
+            || app_id == 0
+            || connect.is_empty()
+            || connect.len() >= 256
+        {
+            return None;
+        }
+        Some(PendingJoinToken {
+            account: self.account,
+            epoch: self.epoch,
+            friend,
+            app_id,
+            connect,
+        })
+    }
+
+    pub(crate) fn validate_token(
+        &self,
+        token: &PendingJoinToken,
+        online: bool,
+        relation: Option<Relationship>,
+        persona: Option<&Persona>,
+    ) -> bool {
+        online
+            && self.account != 0
+            && self.epoch != 0
+            && token.account == self.account
+            && token.epoch == self.epoch
+            && token.friend != self.account
+            && relation == Some(Relationship::Friend)
+            && valid_presence(persona, token.friend, token.app_id, &token.connect)
+    }
+}
+
+/// Validate a direct `Command::JoinRunningGame` so stale, offline,
+/// cross-account, or mismatched-lobby requests never reach IPC.
+pub(super) fn allow_direct_join_running(
+    st: &Online,
+    app_id: AppId,
+    friend: SteamId,
+    connect: &str,
+) -> bool {
+    st.link == Link::Online
+        && st.me != 0
+        && friend != st.me
+        && connect.len() < 256
+        && st.playing == Some(app_id)
+        && st.running.contains_key(&app_id)
+        && !st.pending_play.contains(&app_id)
+        && st.friends.get(&friend) == Some(&Relationship::Friend)
+        && valid_presence(st.personas.get(&friend), friend, app_id, connect)
+}
+
+/// Validate an outgoing `Command::InviteToLobby` against the live online
+/// session, current account, and active running game.
+pub(super) fn allow_lobby_invite(
+    st: &Online,
+    owner: SteamId,
+    app_id: AppId,
+    lobby: u64,
+    friend: SteamId,
+) -> bool {
+    st.link == Link::Online
+        && lobby != 0
+        && app_id != 0
+        && st.playing == Some(app_id)
+        && crate::chat_delivery::may_invite(
+            st.me,
+            owner,
+            friend,
+            st.friends.get(&friend).copied(),
+        )
+}
+
 pub(super) fn valid_presence(
     persona: Option<&Persona>,
     friend: SteamId,
@@ -151,5 +283,65 @@ mod tests {
             7,
             p.connect.as_deref().unwrap()
         ));
+    }
+
+    #[test]
+    fn join_epoch_invalidates_pending_tokens_across_disconnect_reconnect_and_account_switch() {
+        let mut epoch = JoinEpoch::new(100);
+        let p = Persona {
+            steam_id: 31,
+            game_app_id: Some(7),
+            state: PersonaState::Online,
+            lobby: Some(55),
+            ..Default::default()
+        };
+        let token = epoch.issue_token(31, 7, "+connect_lobby 55").unwrap();
+        assert!(epoch.validate_token(&token, true, Some(Relationship::Friend), Some(&p)));
+
+        // Offline immediately blocks delivery even with matching epoch.
+        assert!(!epoch.validate_token(&token, false, Some(Relationship::Friend), Some(&p)));
+
+        // Disconnect invalidates the current epoch; no new tokens can be issued while disconnected.
+        epoch.invalidate();
+        assert!(!epoch.validate_token(&token, true, Some(Relationship::Friend), Some(&p)));
+        assert!(epoch.issue_token(31, 7, "+connect_lobby 55").is_none());
+
+        // Same-account reconnect creates a fresh epoch: the old token stays permanently invalid.
+        epoch.on_reconnect(100);
+        assert!(!epoch.validate_token(&token, true, Some(Relationship::Friend), Some(&p)));
+        let fresh = epoch.issue_token(31, 7, "+connect_lobby 55").unwrap();
+        assert!(epoch.validate_token(&fresh, true, Some(Relationship::Friend), Some(&p)));
+
+        // Switching accounts (and even switching back) invalidates prior tokens.
+        epoch.on_account_switch(200);
+        assert!(!epoch.validate_token(&fresh, true, Some(Relationship::Friend), Some(&p)));
+        epoch.on_account_switch(100);
+        assert!(!epoch.validate_token(&fresh, true, Some(Relationship::Friend), Some(&p)));
+    }
+
+    #[test]
+    fn join_epoch_rejects_self_zero_oversized_and_mismatched_lobby_tokens() {
+        let epoch = JoinEpoch::new(100);
+        assert!(epoch.issue_token(0, 7, "+connect_lobby 5").is_none());
+        assert!(epoch.issue_token(100, 7, "+connect_lobby 5").is_none());
+        assert!(epoch.issue_token(31, 0, "+connect_lobby 5").is_none());
+        assert!(epoch.issue_token(31, 7, "").is_none());
+        assert!(epoch.issue_token(31, 7, "a".repeat(256)).is_none());
+
+        let token = epoch.issue_token(31, 7, "+connect_lobby 5").unwrap();
+        let mut p = Persona {
+            steam_id: 31,
+            game_app_id: Some(7),
+            state: PersonaState::Online,
+            lobby: Some(99),
+            ..Default::default()
+        };
+        // Wrong lobby -> rejected.
+        assert!(!epoch.validate_token(&token, true, Some(Relationship::Friend), Some(&p)));
+        // Non-friend -> rejected even if lobby matches.
+        p.lobby = Some(5);
+        assert!(!epoch.validate_token(&token, true, Some(Relationship::None), Some(&p)));
+        assert!(!epoch.validate_token(&token, true, None, Some(&p)));
+        assert!(epoch.validate_token(&token, true, Some(Relationship::Friend), Some(&p)));
     }
 }

@@ -411,13 +411,40 @@ fn status_block(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, page: &ProfilePage, perso
     // Steam's green "Join Game", when the game can be joined.
     if class == "in-game" {
         let join = join_from_link(&page.join_link, persona.game_app_id).or_else(|| Some((persona.game_app_id?, persona.join_args()?)));
-        if let Some((app_id, connect)) = join {
+        if let Some((app_id, connect)) = join
+            && can_join_profile_game(ctx.state, persona, app_id, &connect)
+        {
             ui.add_space(4.0);
             if join_button(ui, t!("Join Game")).on_hover_text(&connect).clicked() {
                 ctx.act(extensions::Action::JoinGame { app_id, connect });
             }
         }
     }
+}
+
+fn can_join_profile_game(
+    state: &client::State,
+    persona: &Persona,
+    app_id: model::AppId,
+    connect: &str,
+) -> bool {
+    if state.steam_id == 0
+        || state.phase != client::state::Phase::LoggedIn
+        || !state.online()
+        || persona.steam_id == 0
+        || persona.steam_id == state.steam_id
+        || app_id == 0
+        || connect.is_empty()
+        || connect.len() >= 256
+    {
+        return false;
+    }
+    let Ok(args) = model::safe_connect_tokens(connect) else {
+        return false;
+    };
+    !args.is_empty()
+        && (args[0] != "+connect_lobby"
+            || args.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) != 0)
 }
 
 /// The game and join arguments in a Steam join link:
@@ -769,5 +796,32 @@ mod tests {
             assert_eq!(join_from_link(&format!("steam://connect/{server}"), Some(440)), Some((440, format!("+connect {server}"))));
         }
         assert_eq!(join_from_link("steam://joinlobby/440/1234/5678", None), Some((440, "+connect_lobby 1234".into())));
+    }
+
+    #[test]
+    fn profile_join_requires_online_other_account_and_safe_lobby_token() {
+        use super::can_join_profile_game;
+
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 100;
+        state.link = client::Link::Online;
+        let friend = model::Persona {
+            steam_id: 200,
+            game_app_id: Some(440),
+            lobby: Some(1234),
+            state: model::PersonaState::Online,
+            ..Default::default()
+        };
+        assert!(can_join_profile_game(&state, &friend, 440, "+connect_lobby 1234"));
+        assert!(!can_join_profile_game(&state, &friend, 440, "+connect_lobby 0"));
+        assert!(!can_join_profile_game(&state, &friend, 440, "+connect 1.2.3.4;evil"));
+
+        // Cannot join self or join while offline.
+        let mut self_persona = friend.clone();
+        self_persona.steam_id = 100;
+        assert!(!can_join_profile_game(&state, &self_persona, 440, "+connect_lobby 1234"));
+        state.link = client::Link::Offline;
+        assert!(!can_join_profile_game(&state, &friend, 440, "+connect_lobby 1234"));
     }
 }

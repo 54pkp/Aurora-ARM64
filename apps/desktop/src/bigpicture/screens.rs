@@ -5038,7 +5038,27 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
     if next(bp, ui, f, "profile", icons::USER_CIRCLE, t!("View profile"), Kind::Secondary) {
         bp.open(Page::Profile(id), f.now);
     }
-    y + 112.0 * s - top
+    let mut bottom = y + 112.0 * s;
+    let playing_cats = f
+        .app
+        .state
+        .playing
+        .and_then(|app_id| f.app.state.apps.as_ref()?.get(&app_id))
+        .map(|a| a.categories.as_slice());
+    if let Some(notice) = super::remote_play::friend_invite_notice(playing_cats) {
+        bottom = paint::wrapped(
+            ui.painter(),
+            pos2(left, bottom),
+            notice,
+            w::font(18.0 * s),
+            f.t.text_dim,
+            available,
+            usize::MAX,
+        )
+        .bottom()
+            + 20.0 * s;
+    }
+    bottom - top
 }
 
 mod chat_history;
