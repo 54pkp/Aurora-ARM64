@@ -10,7 +10,7 @@
 
 面向 **AYN Odin 3 和 Armada Linux** 的独立游戏模式。目标是从开机、登录、选游戏到游玩、呼出快捷菜单和休眠恢复，日常只用 Aurora。主界面使用 Rust 和 egui，游戏优先走原生 Wayland，按需使用 Xwayland、FEX、Wine 或 Proton。
 
-**开发预览 · 2026-12-16 18:15（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
+**开发预览 · 2026-12-16 23:37（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
 
 **《VVVVVV》、《TUNIC》以及经授权官方 Steam 交接的《讨鬼传 2》均已在奥丁 3 无 Gamescope 原生 Sway Vulkan 120 Hz 内屏全屏运行。** 首轮 17 项实体屏失败已全部清零（17/17 通过）。在完整端到端回归验收完成前仍建议保留原有启动入口。
 
@@ -22,11 +22,11 @@
 
 [构建 `7bc2aea`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49561785978) 的 ARM64 测试有 1469 项通过，3 项忽略。新版在 120 Hz 内屏启动时，自动登录早于网络就绪而失败。手动重试一次后，Aurora 识别到 SD 卡 109 条安装记录、机身 13 条。卡上有一张原声带，游戏库的「已安装」显示 121 款游戏。
 
-**本轮实机结果**　首轮已冻结 86 个独立场景（58 通过、17 失败、8 受阻、3 观察）。第二轮在 Odin 3 真实 120 Hz 内屏上（独立 Sway / Sway Vulkan，零 Gamescope、零 DSI 报错）对 17 项失败场景逐一复测，**现已 17/17（100%）全部通过并清零**：`A04`、`B03`、`C05`、`D02`、`D04`、`D05`、`D07`、`E02`、`E03`、`F02`、`H09`、`I02`、`K06`、`K07`、`K09`、`L12`、`P04`。清理残留 `STEAM_MULTIPLE_XWAYLANDS` / `GAMESCOPE_*` 环境变量并为真实（非 1×1 占位）`steam_app_*` 窗口增加自动置顶全屏后，`D05`《讨鬼传 2》经授权交接官方 Steam 无需人工干预自动全屏进入 1920×1080 画面，优雅退出后自动还原 Aurora 焦点并弹出 `D07` 云同步退出确认，退出后零残留（`G04`）。同机 120 Hz 实屏基准中，**Sway Vulkan（`--drm --vulkan --lab-on`）** 达成 **待机 100%（51/51）** 与 **《VVVVVV》98.04%（50/51）硬件直接扫描输出**（`rotation_mask=8`、`1920×1080` XR24 UBWC、`sway` 0.2% CPU / 77.7 MB RSS），QAM 性能页实屏直出读数（`W23`）、《TUNIC》原生 Wine Wayland（`PROTON_ENABLE_WAYLAND=1`，`xdg_shell` 零 Xwayland、`sway` 0.3% CPU、干净退出零残留，`W04`/`G01b`）、PipeWire 音量与静音（`0.48 [MUTED] → 0.48`）及 3 路输出与 DSI 背光（`3072 → 3277 → 3072`）实时同步（`S01`）全部通过，并修复了高通 `qcom-battmgr` 满电误报 `72.4 W`（实显 `100% · 已充满 · 26.0 °C`）。同机 **KWin Wayland 6.8.4（`--odin-kwin --drm`）** 保持 GPU 合成（`0/5`、`rotation_mask=1`、`AR30`、227.4 MB RSS）。下表的 118 项按完整流程独立计数，不与局部复测混算。
+**本轮实机结果**　首轮 86 个场景中，58 个通过、17 个失败、8 个受阻，另有 3 项观察。第二轮复测的 17 项均通过。[第三轮内屏回归](docs/odin3-game-mode.zh-CN.md#第三轮内屏回归)使用[构建 `300253b`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49795854604)。《VVVVVV》在 120 Hz 内屏以 1920 × 1080 显示，发出关闭窗口请求后约 0.4 秒内恢复游戏详情页焦点。测试结束后已恢复官方 Steam 游戏模式。
 
-**开发构建**　[构建 `d78c297`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49721748834) 已 100% 绿灯通过 `Linux ARM64` 工作流（零编译警告），新增 `wave24` 云存档覆盖前备份（`G15`/`G16`）、QAM 补帧状态（`W16`）、Wine Cellar 活跃工具保护（`P05`），以及 `wave25` 零 DPMS 休眠唤醒恢复（`S07`）与手柄热插拔/Guide 组合键加固（`G07`–`G10`）。这些新代码路径在实机验证前均不计入通过。本批最新合入 `wave20–wave23`（`S03`/`S08`/`S09` 设置/电源取消守卫/外设热插拔、`D03`/`D04`/`P08`/`P10` Decky 5 元组持久授权绑定、单插件故障隔离与 NPU 只读锁、`W05`/`W16` `tools/odin3_compositor_bench.py` 与 `framegen_status.rs` LSFG-VK 只读守卫、`C07`/`C08` 离线拼音 OSK 与敏感字段锁定、`L03`/`L05` 本地收藏夹与非 Steam 快捷方式、`G02a`/`G05` 普通故障禁升级 Steam 诊断，以及 `D05` Gamescope 环境变量清理与自动置顶修复）。掌机上继续保留首轮基线 `7bc2aea`、官方游戏模式及原启动入口作为回退路径。
+**开发构建**　[`38fdc6c`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49830957464) 的自动测试有 2,107 项通过、3 项忽略。取消下载前会复核当前任务，CDN 错误信息会移除请求地址。云端删除记录变化后，旧的冲突选择失效。拼音键盘对扳机抖动增加了保护，创意工坊可以只读预览缺少独立缓存的依赖项。后续构建 [`f024198`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49832739391) 在获取请求码失败时停止请求清单，复核同一存档同时存在有效副本和删除记录的情况，并修复工坊长列表返回焦点。该版自动测试有 2,112 项通过、3 项忽略。[`c009c82`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49835015576) 在云同步覆盖本地存档前逐份核对备份内容。以上改动仍待实机验证。
 
-**当前限制**　第二轮 17 项失败清零后的完整回归、KWin 与 Sway Vulkan 同场景帧时间与功耗 A/B 对照（`W05`）、`P05` 实机休眠唤醒（`S07`）、《TUNIC》Steamworks 兼容、Decky 插件真实写入流（`P01a–P10`）及云存档冲突实机处理（`G16`）仍待继续验证。[查看本轮实机记录](docs/odin3-game-mode.zh-CN.md#新版实机广测)。
+**当前限制**　实机有一项清单下载返回 HTTP 403，原因待查。完整回归、游戏内文字输入、云存档冲突处理、休眠唤醒、《TUNIC》Steamworks 和真实游戏直出仍需验收。
 
 <!-- odin3-progress:begin -->
 
