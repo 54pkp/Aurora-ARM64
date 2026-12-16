@@ -740,8 +740,9 @@ fn read_supply<E: Executor>(exec: &mut E, name: &str) -> Option<String> {
     Some(row)
 }
 
-/// Only these files, never Wi-Fi profiles, scans or power controls. Keep all
-/// helpers behind the existing bounded process executor on bp-sys-ctrl.
+/// Read-only S02 telemetry collection behind the bounded process executor on
+/// `bp-sys-ctrl`. Never scans Wi-Fi, never writes sysfs/radios, and never cuts
+/// or reconfigures any active network interface.
 pub(super) fn collect<E: Executor>(exec: &mut E) -> Health {
     let names = exec
         .command("/usr/bin/ls", &["-1", "--", "/sys/class/power_supply"])
@@ -766,10 +767,49 @@ pub(super) fn collect<E: Executor>(exec: &mut E) -> Health {
         samples.push(None);
     }
     let battery = telemetry::supplies(samples.iter().map(Option::as_deref));
-    let wifi = exec
-        .command("/usr/bin/nmcli", &["--wait", "1", "--colors", "no", "-t", "-f", "TYPE,STATE", "device", "status"])
-        .as_deref()
-        .map(telemetry::wifi)
-        .unwrap_or_default();
-    Health { battery, wifi }
+
+    let nm_status = exec.command(
+        "/usr/bin/nmcli",
+        &["--wait", "1", "--colors", "no", "-t", "-f", "TYPE,STATE", "device", "status"],
+    );
+    let nm_wifi = nm_status.as_deref().map(telemetry::wifi).unwrap_or_default();
+    let active_wifi = if nm_wifi == telemetry::Wifi::Connected {
+        exec.command(
+            "/usr/bin/nmcli",
+            &[
+                "--wait",
+                "1",
+                "--colors",
+                "no",
+                "-t",
+                "-f",
+                "ACTIVE,SSID,SIGNAL",
+                "dev",
+                "wifi",
+                "list",
+                "--rescan",
+                "no",
+            ],
+        )
+    } else {
+        None
+    };
+    let rfkill_raw = if !matches!(nm_wifi, telemetry::Wifi::Connected | telemetry::Wifi::Connecting) {
+        exec.command("rfkill", &["-n", "-o", "TYPE,SOFT,HARD"])
+    } else {
+        None
+    };
+    let (wifi, wifi_details) =
+        telemetry::resolve_wifi(nm_status.as_deref(), rfkill_raw.as_deref(), active_wifi.as_deref());
+
+    let bt_show = exec.command("bluetoothctl", &["show"]);
+    let bt_power = telemetry::resolve_bluetooth_power(bt_show.as_deref(), rfkill_raw.as_deref());
+    let bt_connected = if bt_power == telemetry::BluetoothPower::On {
+        exec.command("bluetoothctl", &["devices", "Connected"])
+    } else {
+        None
+    };
+    let bluetooth = telemetry::resolve_bluetooth(bt_show.as_deref(), rfkill_raw.as_deref(), bt_connected.as_deref());
+
+    Health { battery, wifi, wifi_details, bluetooth }
 }

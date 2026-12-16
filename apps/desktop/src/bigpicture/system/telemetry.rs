@@ -31,8 +31,42 @@ impl Charge {
 pub(crate) struct Details {
     seconds: Option<u32>,
     tenths: Option<i16>,
+    power_mw: Option<u32>,
     fault: bool,
     low: bool,
+}
+
+/// Parse instantaneous battery power draw in milliwatts, guarding against
+/// Qualcomm `qcom-battmgr` unsigned 32-bit negative-rate wraparound values
+/// (e.g. `4294967295` µW / `~4294 W` when full or transitioning) and other
+/// driver sentinels.
+fn parse_power_mw<'a>(get: &impl Fn(&str) -> Option<&'a str>, charge: Charge) -> Option<u32> {
+    if !matches!(charge, Charge::Charging | Charge::Discharging) {
+        return None;
+    }
+    const MAX_POWER_UW: u64 = 250_000_000;
+    const MAX_CURRENT_UA: u64 = 30_000_000;
+    const MIN_VOLTAGE_UV: u64 = 1_000_000;
+    const MAX_VOLTAGE_UV: u64 = 30_000_000;
+
+    if let Some(raw_power) = get("POWER_NOW") {
+        let uw = raw_power.parse::<i64>().ok()?.unsigned_abs();
+        if uw == 0 || uw > MAX_POWER_UW {
+            return None;
+        }
+        return u32::try_from((uw + 500) / 1000).ok().filter(|&mw| mw > 0);
+    }
+
+    let ua = get("CURRENT_NOW")?.parse::<i64>().ok()?.unsigned_abs();
+    let uv = get("VOLTAGE_NOW")?.parse::<u64>().ok()?;
+    if ua == 0 || ua > MAX_CURRENT_UA || !(MIN_VOLTAGE_UV..=MAX_VOLTAGE_UV).contains(&uv) {
+        return None;
+    }
+    let uw = (u128::from(ua) * u128::from(uv)) / 1_000_000;
+    if uw == 0 || uw > u128::from(MAX_POWER_UW) {
+        return None;
+    }
+    u32::try_from((uw + 500) / 1000).ok().filter(|&mw| mw > 0)
 }
 
 impl Details {
@@ -53,15 +87,16 @@ impl Details {
         // Display bounds filter sentinels and unit mismatches. They are
         // neither thermal limits nor inputs to any power policy.
         let tenths = get("TEMP").and_then(|s| s.parse().ok()).filter(|v| (-600..=1500).contains(v));
+        let power_mw = parse_power_mw(get, charge);
         let keys = match charge {
             Charge::Charging => ["TIME_TO_FULL_AVG", "TIME_TO_FULL_NOW"],
             Charge::Discharging => ["TIME_TO_EMPTY_AVG", "TIME_TO_EMPTY_NOW"],
-            _ => return Self { seconds: None, tenths, fault, low },
+            _ => return Self { seconds: None, tenths, power_mw: None, fault, low },
         };
         let seconds = keys
             .into_iter()
             .find_map(|key| get(key)?.parse::<u32>().ok().filter(|&s| (1..=604800).contains(&s) && s != 65535));
-        Self { seconds, tenths, fault, low }
+        Self { seconds, tenths, power_mw, fault, low }
     }
 
     fn common(&mut self, other: Self) {
@@ -70,6 +105,9 @@ impl Details {
         }
         if self.tenths != other.tenths {
             self.tenths = None;
+        }
+        if self.power_mw != other.power_mw {
+            self.power_mw = None;
         }
         self.fault |= other.fault;
         self.low |= other.low;
@@ -95,25 +133,67 @@ pub(crate) enum Wifi {
     Connected,
     Disconnected,
     Connecting,
+    /// Wi-Fi radio is soft-blocked (rfkill or airplane mode).
+    Blocked,
+    /// Wi-Fi adapter is absent or hardware-blocked.
     Unavailable,
 }
 
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WifiDetails {
+    /// Sanitized active SSID when connected and readable (read-only).
+    pub ssid: Option<String>,
+    /// Cached signal percentage `0..=100` when connected and readable.
+    pub signal: Option<u8>,
+    /// True when all rfkill-managed radios are blocked (airplane mode).
+    #[allow(dead_code)]
+    pub airplane_mode: bool,
+    /// True when Wi-Fi is soft- or hard-blocked by rfkill.
+    #[allow(dead_code)]
+    pub rfkill_blocked: bool,
+}
+
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BluetoothPower {
+    #[default]
+    Unknown,
+    Unavailable,
+    Off,
+    On,
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Bluetooth {
+    pub power: BluetoothPower,
+    /// Connected peripheral display names (sanitized, deduplicated, bounded).
+    pub connected_devices: Vec<String>,
+}
+
+impl Bluetooth {
+    #[allow(dead_code)]
+    pub(crate) fn connected_count(&self) -> usize {
+        self.connected_devices.len()
+    }
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Health {
     pub battery: Battery,
     pub wifi: Wifi,
+    pub wifi_details: WifiDetails,
+    pub bluetooth: Bluetooth,
 }
 
 impl Health {
-    pub fn apply(self, status: &mut SystemStatus) {
-        status.health = self;
+    pub fn apply(&self, status: &mut SystemStatus) {
+        status.health = self.clone();
         status.battery_percent = match self.battery {
             Battery::Present { percent, .. } => percent,
             _ => None,
         };
         status.battery_charging = matches!(self.battery, Battery::Present { charge: Charge::Charging, .. });
     }
-    pub fn incomplete(self) -> bool {
+    pub fn incomplete(&self) -> bool {
         matches!(
             self.battery,
             Battery::Unknown
@@ -182,6 +262,11 @@ impl SystemStatus {
                         text.push_str(&estimate);
                     }
                 }
+                if !details.fault
+                    && let Some(mw) = details.power_mw
+                {
+                    text.push_str(&format!(" · {:.1} W", mw as f32 / 1000.0));
+                }
                 if let Some(temp) = details.tenths {
                     text.push_str(&format!(" · {:.1} °C", f32::from(temp) / 10.0));
                 }
@@ -190,20 +275,46 @@ impl SystemStatus {
         }
     }
 
-    pub(crate) fn wifi_detail(&self) -> &'static str {
+    pub(crate) fn wifi_detail(&self) -> String {
         match self.health.wifi {
-            Wifi::Connected => t!("Connected"),
-            Wifi::Disconnected => t!("Disconnected"),
-            Wifi::Connecting => t!("Connecting…"),
-            Wifi::Unavailable => t!("Adapter unavailable"),
-            Wifi::Unknown => t!("Unknown"),
+            Wifi::Connected => match (&self.health.wifi_details.ssid, self.health.wifi_details.signal) {
+                (Some(ssid), Some(signal)) => format!("{} · {ssid} ({signal}%)", t!("Connected")),
+                (Some(ssid), None) => format!("{} · {ssid}", t!("Connected")),
+                (None, Some(signal)) => format!("{} ({signal}%)", t!("Connected")),
+                (None, None) => t!("Connected").into(),
+            },
+            Wifi::Disconnected => t!("Disconnected").into(),
+            Wifi::Connecting => t!("Connecting…").into(),
+            Wifi::Blocked => t!("Off").into(),
+            Wifi::Unavailable => t!("Adapter unavailable").into(),
+            Wifi::Unknown => t!("Unknown").into(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn bluetooth_detail(&self) -> String {
+        match self.health.bluetooth.power {
+            BluetoothPower::On => {
+                let devices = &self.health.bluetooth.connected_devices;
+                match devices.as_slice() {
+                    [] => t!("On").into(),
+                    [single] => format!("{} · {single}", t!("Connected")),
+                    [first, second] => format!("{} (2) · {first}, {second}", t!("Connected")),
+                    [first, second, rest @ ..] => {
+                        format!("{} ({}) · {first}, {second} +{}", t!("Connected"), devices.len(), rest.len())
+                    }
+                }
+            }
+            BluetoothPower::Off => t!("Off").into(),
+            BluetoothPower::Unavailable => t!("Unavailable").into(),
+            BluetoothPower::Unknown => t!("Unknown").into(),
         }
     }
 
     /// A connectivity glyph, not an estimate of signal strength or Internet access.
     pub(crate) fn paint_wifi(&self, p: &egui::Painter, right: egui::Pos2, s: f32, color: egui::Color32) -> f32 {
         use egui::{Shape, Stroke, vec2};
-        if !matches!(self.health.wifi, Wifi::Connected | Wifi::Disconnected) {
+        if !matches!(self.health.wifi, Wifi::Connected | Wifi::Disconnected | Wifi::Blocked) {
             return 0.0;
         }
         let center = right + vec2(-12.0, 7.0) * s;
@@ -218,15 +329,137 @@ impl SystemStatus {
             p.add(Shape::line(points, stroke));
         }
         p.circle_filled(center, 1.9 * s, color);
-        if self.health.wifi == Wifi::Disconnected {
+        if matches!(self.health.wifi, Wifi::Disconnected | Wifi::Blocked) {
             p.line_segment([center + vec2(-10.0, -16.0) * s, center + vec2(9.0, 1.0) * s], stroke);
         }
         24.0 * s
     }
 }
 
-// Only TYPE and STATE. nmcli must never be asked for SSIDs, active profiles,
-// credentials, IPs, scans or connectivity tests.
+fn sanitize_label(raw: &str, max_chars: usize) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(max_chars)
+        .collect();
+    let trimmed = clean.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn unescape_nmcli_terse(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn strip_ansi(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('\x40'..='\x7e').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_mac_address(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 17
+        && bytes.iter().enumerate().all(|(i, &b)| {
+            if i % 3 == 2 {
+                b == b':'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RfkillState {
+    #[default]
+    None,
+    Unblocked,
+    SoftBlocked,
+    HardBlocked,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RfkillSummary {
+    wifi: RfkillState,
+    bluetooth: RfkillState,
+    any: bool,
+    any_unblocked: bool,
+}
+
+fn merge_rfkill_slot(slot: &mut RfkillState, soft_blocked: bool, hard_blocked: bool) {
+    let next = if hard_blocked {
+        RfkillState::HardBlocked
+    } else if soft_blocked {
+        RfkillState::SoftBlocked
+    } else {
+        RfkillState::Unblocked
+    };
+    *slot = match (*slot, next) {
+        (RfkillState::Unblocked, _) | (_, RfkillState::Unblocked) => RfkillState::Unblocked,
+        (RfkillState::SoftBlocked, _) | (_, RfkillState::SoftBlocked) => RfkillState::SoftBlocked,
+        (RfkillState::HardBlocked, _) | (_, RfkillState::HardBlocked) => RfkillState::HardBlocked,
+        _ => RfkillState::None,
+    };
+}
+
+fn parse_rfkill_summary(text: &str) -> Option<RfkillSummary> {
+    let mut out = RfkillSummary::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let kind = parts.next()?.to_ascii_lowercase();
+        let soft = match parts.next()?.to_ascii_lowercase().as_str() {
+            "blocked" => true,
+            "unblocked" => false,
+            _ => return None,
+        };
+        let hard = match parts.next()?.to_ascii_lowercase().as_str() {
+            "blocked" => true,
+            "unblocked" => false,
+            _ => return None,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        out.any = true;
+        if !soft && !hard {
+            out.any_unblocked = true;
+        }
+        match kind.as_str() {
+            "wlan" | "wifi" => merge_rfkill_slot(&mut out.wifi, soft, hard),
+            "bluetooth" => merge_rfkill_slot(&mut out.bluetooth, soft, hard),
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+// Only TYPE and STATE. Read-only device status query; never scans or mutates profiles.
 pub(super) fn wifi(text: &str) -> Wifi {
     let mut result = Wifi::Unknown;
     for row in text.lines() {
@@ -241,6 +474,140 @@ pub(super) fn wifi(text: &str) -> Wifi {
         }
     }
     result
+}
+
+/// Parse cached active SSID and signal from `nmcli -t -f ACTIVE,SSID,SIGNAL dev wifi list --rescan no`.
+pub(super) fn parse_active_wifi(text: &str) -> (Option<String>, Option<u8>) {
+    let mut best: Option<(Option<String>, Option<u8>)> = None;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        let Some(rest) = line.strip_prefix("yes:") else { continue };
+        let Some((raw_ssid, raw_signal)) = rest.rsplit_once(':') else { continue };
+        let ssid = sanitize_label(&unescape_nmcli_terse(raw_ssid), 64);
+        let signal = raw_signal.trim().parse::<u8>().ok().filter(|&s| s <= 100);
+        match &best {
+            None => best = Some((ssid, signal)),
+            Some((_, prev_sig)) if signal > *prev_sig => best = Some((ssid, signal)),
+            _ => {}
+        }
+    }
+    best.unwrap_or((None, None))
+}
+
+/// Combine read-only `nmcli` status, optional `rfkill`, and optional cached
+/// active AP info to distinguish connected (with SSID/signal), connecting,
+/// disconnected, rfkill/airplane blocked, adapter unavailable, and telemetry
+/// unavailable (`Wifi::Unknown`).
+pub(super) fn resolve_wifi(
+    nm_status: Option<&str>,
+    rfkill: Option<&str>,
+    active_wifi: Option<&str>,
+) -> (Wifi, WifiDetails) {
+    let nm = nm_status.map(wifi).unwrap_or(Wifi::Unknown);
+    if nm == Wifi::Connected {
+        let (ssid, signal) = active_wifi.map(parse_active_wifi).unwrap_or((None, None));
+        return (Wifi::Connected, WifiDetails { ssid, signal, airplane_mode: false, rfkill_blocked: false });
+    }
+    if nm == Wifi::Connecting {
+        return (Wifi::Connecting, WifiDetails::default());
+    }
+    if let Some(rf) = rfkill.and_then(parse_rfkill_summary) {
+        let airplane_mode = rf.any && !rf.any_unblocked;
+        match rf.wifi {
+            RfkillState::HardBlocked => {
+                return (
+                    Wifi::Unavailable,
+                    WifiDetails { ssid: None, signal: None, airplane_mode, rfkill_blocked: true },
+                );
+            }
+            RfkillState::SoftBlocked => {
+                return (
+                    Wifi::Blocked,
+                    WifiDetails { ssid: None, signal: None, airplane_mode, rfkill_blocked: true },
+                );
+            }
+            RfkillState::None if rf.any && nm == Wifi::Unknown => {
+                return (Wifi::Unavailable, WifiDetails::default());
+            }
+            RfkillState::Unblocked | RfkillState::None => {}
+        }
+    }
+    (nm, WifiDetails::default())
+}
+
+pub(super) fn parse_bluetooth_power(text: &str) -> BluetoothPower {
+    let cleaned = strip_ansi(text);
+    if cleaned.lines().any(|l| l.trim().eq_ignore_ascii_case("no default controller available")) {
+        return BluetoothPower::Unavailable;
+    }
+    let mut powered = None;
+    for line in cleaned.lines() {
+        let Some(val) = line.trim().strip_prefix("Powered:") else { continue };
+        let next = match val.trim() {
+            "yes" => BluetoothPower::On,
+            "no" => BluetoothPower::Off,
+            _ => return BluetoothPower::Unknown,
+        };
+        if powered.is_some_and(|prev| prev != next) {
+            return BluetoothPower::Unknown;
+        }
+        powered = Some(next);
+    }
+    powered.unwrap_or(BluetoothPower::Unknown)
+}
+
+pub(super) fn parse_bluetooth_connected(text: &str) -> Vec<String> {
+    let cleaned = strip_ansi(text);
+    let mut seen_macs = std::collections::HashSet::new();
+    let mut devices = Vec::new();
+    for line in cleaned.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("Device ") else { continue };
+        let (mac, raw_name) = match rest.split_once(' ') {
+            Some((m, n)) => (m, n),
+            None => (rest, ""),
+        };
+        if !is_mac_address(mac) {
+            continue;
+        }
+        if !seen_macs.insert(mac.to_ascii_uppercase()) {
+            continue;
+        }
+        let name = sanitize_label(raw_name, 64).unwrap_or_else(|| mac.to_ascii_uppercase());
+        devices.push(name);
+        if devices.len() >= 32 {
+            break;
+        }
+    }
+    devices
+}
+
+pub(super) fn resolve_bluetooth_power(bt_show: Option<&str>, rfkill: Option<&str>) -> BluetoothPower {
+    let rf = rfkill.and_then(parse_rfkill_summary);
+    let bt_ctrl = bt_show.map(parse_bluetooth_power).unwrap_or(BluetoothPower::Unknown);
+    match (rf.map(|r| r.bluetooth), bt_ctrl) {
+        (Some(RfkillState::HardBlocked), _) => BluetoothPower::Unavailable,
+        (Some(RfkillState::SoftBlocked), _) => BluetoothPower::Off,
+        (_, state @ (BluetoothPower::On | BluetoothPower::Off | BluetoothPower::Unavailable)) => state,
+        (Some(RfkillState::None), BluetoothPower::Unknown) if rf.is_some_and(|r| r.any) => {
+            BluetoothPower::Unavailable
+        }
+        _ => BluetoothPower::Unknown,
+    }
+}
+
+pub(super) fn resolve_bluetooth(
+    bt_show: Option<&str>,
+    rfkill: Option<&str>,
+    bt_connected: Option<&str>,
+) -> Bluetooth {
+    let power = resolve_bluetooth_power(bt_show, rfkill);
+    let connected_devices = if power == BluetoothPower::On {
+        bt_connected.map(parse_bluetooth_connected).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Bluetooth { power, connected_devices }
 }
 
 fn percent<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> Option<u8> {
@@ -313,8 +680,10 @@ pub(super) fn supplies<'a>(samples: impl IntoIterator<Item = Option<&'a str>>) -
         }
         if !system {
             let name = get("NAME").unwrap_or_default().to_ascii_lowercase();
-            let conventional = matches!(name.as_str(), "battery" | "bms" | "main-battery" | "qcom-battery")
-                || name.strip_prefix("bat").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+            let conventional = matches!(
+                name.as_str(),
+                "battery" | "bms" | "main-battery" | "qcom-battery" | "qcom-battmgr-bat"
+            ) || name.strip_prefix("bat").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
             if !conventional {
                 fallback = Battery::Unknown;
                 continue;

@@ -448,6 +448,9 @@ fn simulated_inventory_survives_failure_then_recovers_without_state_leak() {
     let mut script = Script::default();
     let list = "/usr/bin/ls -1 -- /sys/class/power_supply";
     let wifi = "/usr/bin/nmcli --wait 1 --colors no -t -f TYPE,STATE device status";
+    let wifi_active = "/usr/bin/nmcli --wait 1 --colors no -t -f ACTIVE,SSID,SIGNAL dev wifi list --rescan no";
+    let rfkill = "rfkill -n -o TYPE,SOFT,HARD";
+    let bt_show = "bluetoothctl show";
     let first = "/usr/bin/cat /sys/class/power_supply/BAT0/uevent";
     let second = "/usr/bin/cat /sys/class/power_supply/battery/uevent";
     let data = "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_CAPACITY=12\nPOWER_SUPPLY_STATUS=Not charging\n";
@@ -456,11 +459,17 @@ fn simulated_inventory_survives_failure_then_recovers_without_state_leak() {
     script.push("/usr/bin/cat /sys/class/power_supply/BAT0/type", None);
     script.push(second, Some(data));
     script.push(wifi, Some("wifi:connected"));
+    script.push(wifi_active, Some("yes:OdinNet:80\n"));
+    script.push(bt_show, None);
     script.push(list, None);
     script.push(wifi, None);
+    script.push(rfkill, None);
+    script.push(bt_show, None);
     script.push(list, Some("battery\n"));
     script.push(second, Some(&data.replace("12", "70").replace("Not charging", "Charging")));
     script.push(wifi, Some("wifi:disconnected"));
+    script.push(rfkill, Some("wlan unblocked unblocked\nbluetooth unblocked unblocked\n"));
+    script.push(bt_show, Some("\tPowered: no\n"));
     let mut state = State::default();
     let mut worker = script.host();
     for (pct, charging, link) in [
@@ -482,7 +491,7 @@ fn simulated_inventory_survives_failure_then_recovers_without_state_leak() {
 fn wake_rechecks_a_plausible_first_read_once_without_replaying_writes() {
     use super::super::telemetry::{Battery, Wifi};
     let monitor = SystemMonitor::default();
-    for wifi in [Wifi::Disconnected, Wifi::Connecting, Wifi::Unavailable, Wifi::Unknown] {
+    for wifi in [Wifi::Disconnected, Wifi::Connecting, Wifi::Blocked, Wifi::Unavailable, Wifi::Unknown] {
         monitor.invalidate_status();
         let mut state = std::mem::take(&mut *monitor.shared.0.lock().unwrap());
         state.complete(Report::default()); // revoked worker
@@ -544,6 +553,8 @@ fn fallback_uses_only_fixed_files_and_discards_unusable_paths() {
         script.push(&format!("/usr/bin/cat /sys/class/power_supply/{name}/{field}"), value);
     }
     script.push("/usr/bin/nmcli --wait 1 --colors no -t -f TYPE,STATE device status", None);
+    script.push("rfkill -n -o TYPE,SOFT,HARD", None);
+    script.push("bluetoothctl show", None);
     let mut worker = script.host();
     let mut status = SystemStatus::default();
     worker.telemetry().apply(&mut status);
@@ -1193,4 +1204,121 @@ fn ssh_session_guard_blocks_wifi_off_and_airplane_on_without_disconnecting() {
     monitor.set_airplane_mode(true, &ctx);
     assert!(monitor.shared.0.lock().unwrap().queued.radio.is_none());
     assert_eq!(monitor.shared.0.lock().unwrap().report.radio_error, RadioError::SshSessionActive);
+}
+
+#[test]
+fn telemetry_polling_handles_wifi_rfkill_bluetooth_qcom_and_reconnect_safely() {
+    use super::super::telemetry::{BluetoothPower, Wifi};
+
+    let list = "/usr/bin/ls -1 -- /sys/class/power_supply";
+    let qcom_uevent = "/usr/bin/cat /sys/class/power_supply/qcom-battmgr-bat/uevent";
+    let wifi_status = "/usr/bin/nmcli --wait 1 --colors no -t -f TYPE,STATE device status";
+    let wifi_active = "/usr/bin/nmcli --wait 1 --colors no -t -f ACTIVE,SSID,SIGNAL dev wifi list --rescan no";
+    let rfkill = "rfkill -n -o TYPE,SOFT,HARD";
+    let bt_show = "bluetoothctl show";
+    let bt_connected = "bluetoothctl devices Connected";
+
+    let mut script = Script::default();
+
+    // Poll 1: Connected Wi-Fi with SSID/signal, Bluetooth On with 2 peripherals,
+    // and Qualcomm qcom-battmgr-bat Full with bogus wrapped POWER_NOW.
+    script.push(list, Some("qcom-battmgr-bat\n"));
+    script.push(
+        qcom_uevent,
+        Some(concat!(
+            "POWER_SUPPLY_TYPE=Battery\n",
+            "POWER_SUPPLY_PRESENT=1\n",
+            "POWER_SUPPLY_STATUS=Full\n",
+            "POWER_SUPPLY_CAPACITY=100\n",
+            "POWER_SUPPLY_POWER_NOW=4294967295\n",
+        )),
+    );
+    script.push(wifi_status, Some("wifi:connected\n"));
+    script.push(wifi_active, Some("yes:Lab\\:5G:91\n"));
+    script.push(bt_show, Some("Controller AA:BB:CC:DD:EE:FF\n\tPowered: yes\n"));
+    script.push(
+        bt_connected,
+        Some("Device 11:22:33:44:55:66 DualSense\nDevice 22:33:44:55:66:77 AirPods\n"),
+    );
+
+    // Poll 2: Airplane mode (rfkill soft-blocked all) + bluetoothctl timeout (None).
+    script.push(list, Some("qcom-battmgr-bat\n"));
+    script.push(
+        qcom_uevent,
+        Some(concat!(
+            "POWER_SUPPLY_TYPE=Battery\n",
+            "POWER_SUPPLY_PRESENT=1\n",
+            "POWER_SUPPLY_STATUS=Discharging\n",
+            "POWER_SUPPLY_CAPACITY=97\n",
+            "POWER_SUPPLY_POWER_NOW=9500000\n",
+        )),
+    );
+    script.push(wifi_status, Some("wifi:unavailable\n"));
+    script.push(rfkill, Some("wlan blocked unblocked\nbluetooth blocked unblocked\n"));
+    script.push(bt_show, None);
+
+    // Poll 3: Reconnect recovery (Wi-Fi reconnected, Bluetooth On, devices Connected timed out).
+    script.push(list, Some("qcom-battmgr-bat\n"));
+    script.push(
+        qcom_uevent,
+        Some(concat!(
+            "POWER_SUPPLY_TYPE=Battery\n",
+            "POWER_SUPPLY_PRESENT=1\n",
+            "POWER_SUPPLY_STATUS=Charging\n",
+            "POWER_SUPPLY_CAPACITY=98\n",
+            "POWER_SUPPLY_POWER_NOW=14200000\n",
+        )),
+    );
+    script.push(wifi_status, Some("wifi:connected\n"));
+    script.push(wifi_active, Some("yes:Lab\\:5G:88\n"));
+    script.push(bt_show, Some("Controller AA:BB:CC:DD:EE:FF\n\tPowered: yes\n"));
+    script.push(bt_connected, None);
+
+    let mut worker = script.host();
+    let mut state = State::default();
+
+    // Verify Poll 1
+    state.queued.read_sysfs = true;
+    state.next();
+    state.complete(Report { health: worker.telemetry(), ..Default::default() });
+    let s1 = state.cached();
+    assert_eq!(s1.battery_percent, Some(100));
+    assert!(!s1.battery_charging);
+    assert!(!s1.battery_detail().contains(" W"));
+    assert_eq!(s1.health.wifi, Wifi::Connected);
+    assert_eq!(s1.health.wifi_details.ssid.as_deref(), Some("Lab:5G"));
+    assert_eq!(s1.health.wifi_details.signal, Some(91));
+    assert_eq!(s1.health.bluetooth.power, BluetoothPower::On);
+    assert_eq!(s1.health.bluetooth.connected_devices, vec!["DualSense", "AirPods"]);
+
+    // Verify Poll 2: airplane mode clears stale SSID/BT devices, rfkill fallback reports BT Off.
+    state.queued.read_sysfs = true;
+    state.next();
+    state.complete(Report { health: worker.telemetry(), ..Default::default() });
+    let s2 = state.cached();
+    assert_eq!(s2.battery_percent, Some(97));
+    assert!(s2.battery_detail().contains("9.5 W"));
+    assert_eq!(s2.health.wifi, Wifi::Blocked);
+    assert!(s2.health.wifi_details.airplane_mode);
+    assert!(s2.health.wifi_details.rfkill_blocked);
+    assert_eq!(s2.health.wifi_details.ssid, None);
+    assert_eq!(s2.health.bluetooth.power, BluetoothPower::Off);
+    assert!(s2.health.bluetooth.connected_devices.is_empty());
+
+    // Verify Poll 3: reconnect recovery restores Wi-Fi + charging; BT devices timeout degrades cleanly.
+    state.queued.read_sysfs = true;
+    state.next();
+    state.complete(Report { health: worker.telemetry(), ..Default::default() });
+    let s3 = state.cached();
+    assert_eq!(s3.battery_percent, Some(98));
+    assert!(s3.battery_charging);
+    assert!(s3.battery_detail().contains("14.2 W"));
+    assert_eq!(s3.health.wifi, Wifi::Connected);
+    assert_eq!(s3.health.wifi_details.ssid.as_deref(), Some("Lab:5G"));
+    assert_eq!(s3.health.wifi_details.signal, Some(88));
+    assert!(!s3.health.wifi_details.airplane_mode);
+    assert_eq!(s3.health.bluetooth.power, BluetoothPower::On);
+    assert!(s3.health.bluetooth.connected_devices.is_empty());
+
+    assert!(worker.exec.0.is_empty());
 }
