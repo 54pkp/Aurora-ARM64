@@ -181,6 +181,16 @@ export function MenuItem({onSelected, onClick, tone, className, children, ...pro
       if (dialog?.close() !== false) action();
     }}>{children}</DialogButton>;
 }
+export function MenuGroup({label, children, className, ...props}) {
+  return <div role="group" aria-label={typeof label === "string" ? label : undefined} {...domProps(props)}
+    className={classes("dfl-menu-group", className)}>
+    {label != null && <div className="dfl-section-title">{label}</div>}
+    {children}
+  </div>;
+}
+export function MenuSeparator({className, ...props}) {
+  return <hr role="separator" {...domProps(props)} className={classes("dfl-menu-separator", className)}/>;
+}
 
 export function Dropdown({rgOptions = [], selectedOption, strDefaultLabel, onChange, onMenuWillOpen,
   onMenuClosed, renderButtonValue, disabled, label, ...props}) {

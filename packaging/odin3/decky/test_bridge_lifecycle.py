@@ -17,6 +17,7 @@ if not names.issubset({n.name for n in callbacks}):
     raise RuntimeError("bridge callbacks have changed")
 snippet = """def synthetic(buf, boot):
     started = stopping = changed = drawing = scheduled = False
+    visible = True
     terminal = None
     last = 0.0
     def begin_snapshot():
@@ -57,7 +58,7 @@ class Bridge(unittest.TestCase):
             os=NS(read=lambda fd, size: dispose_line), time=NS(monotonic=lambda: 10.0),
             json=json, MAX_POST=192 * 1024, MAX_COMMAND=8 * 1024 * 1024,
             MAX_PNG=6 * 1024 * 1024, width=320, height=240, require=require,
-            evaluate=lambda action, data: record(action), allowed={"dispose", "emit", "bridge"},
+            evaluate=lambda action, data: record(action), allowed={"dispose", "emit", "bridge", "visible"},
             send=lambda item, payload=b"": record("send", item, payload),
             capture=lambda: record("capture"),
         )
@@ -314,6 +315,39 @@ class Bridge(unittest.TestCase):
         self.start(b'{"action":"invalid"}\n{"action":"emit"}\n')
         self.post("ready")
         self.assertEqual(self.trace, [("boot",), ("quit",)])
+
+    def test_hidden_view_skips_snapshots_and_resumes_when_visible(self):
+        self.start()
+        self.post("ready")
+        self.env["os"].read = lambda *_: b'{"action":"visible","data":false}\n'
+        self.assertTrue(self.receive(None, 1))
+        before = list(self.trace)
+        self.post("dirty")
+        self.assertEqual(self.trace, before)
+        self.assertEqual(self.timers, [])
+        self.begin()
+        self.snapshot()
+        self.assertFalse(self.drawing())
+        self.assertEqual(self.trace, before)
+        self.env["os"].read = lambda *_: b'{"action":"visible","data":true}\n'
+        self.assertTrue(self.receive(None, 1))
+        self.assertEqual(self.trace[-2][0], "visible")
+        self.assertEqual(self.trace[-1][0], "timeout")
+        self.assertEqual(len(self.timers), 1)
+
+    def test_storage_sync_forwarded_while_live_and_dropped_when_stopping(self):
+        self.start()
+        self.post("ready")
+        self.post("storage_sync", action="storage_sync", op="set", key="theme", val="dark")
+        self.assertEqual(self.trace[-1], (
+            "send",
+            {"type": "storage_sync", "action": "storage_sync", "op": "set", "key": "theme", "val": "dark"},
+            b"",
+        ))
+        self.assertFalse(self.receive(None, 1))
+        before = list(self.trace)
+        self.post("storage_sync", action="storage_sync", op="clear", key=None, val=None)
+        self.assertEqual(self.trace, before)
 
 
 if __name__ == "__main__":

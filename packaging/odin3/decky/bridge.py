@@ -106,18 +106,22 @@ def main():
     web.connect("web-process-terminated", terminated)
     started = False
     stopping = False
+    visible = boot.get("visible", True) is not False
     changed = False
     drawing = False
     scheduled = False
     last = 0.0
 
     def snapshot_done(view, result):
-        nonlocal drawing, last
+        nonlocal changed, drawing, last
         try:
             # Finish the async operation, even when the WebView terminated
             # earlier in the same GLib dispatch. No new frame after settlement.
             texture = view.get_snapshot_finish(result)
             if stopping or terminal is not None:
+                return
+            if not visible:
+                changed = True
                 return
             if (texture.get_width(), texture.get_height()) != (width, height):
                 send({"type": "error", "message": "Invalid frame size"})
@@ -142,13 +146,13 @@ def main():
             return
         finally:
             drawing = False
-        if changed:
+        if changed and visible:
             schedule()
 
     def capture():
         nonlocal changed, drawing, scheduled
         scheduled = False
-        if drawing or stopping or terminal is not None or not changed:
+        if drawing or stopping or terminal is not None or not changed or not visible:
             return False
         changed = False
         drawing = True
@@ -163,7 +167,7 @@ def main():
     def schedule():
         nonlocal changed, scheduled
         changed = True
-        if not scheduled and not drawing and not stopping and terminal is None:
+        if visible and not scheduled and not drawing and not stopping and terminal is None:
             scheduled = True
             # Coalesce only dirty pages. No periodic screenshot or JS timer.
             delay = max(12, round(33 - (time.monotonic() - last) * 1000))
@@ -198,7 +202,7 @@ def main():
         return False
 
     def receive(_channel, condition):
-        nonlocal buf
+        nonlocal buf, visible
         if stopping or terminal is not None:
             return False
         try:
@@ -219,6 +223,13 @@ def main():
                     raise ValueError()
                 if op == "dispose":
                     return stop()
+                if op == "visible":
+                    was_visible = visible
+                    visible = bool(event.get("data"))
+                    evaluate(op, event.get("data"))
+                    if visible and not was_visible and changed:
+                        schedule()
+                    continue
                 evaluate(op, event.get("data"))
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, GLib.Error):
             settle(75)
@@ -276,6 +287,7 @@ def main():
                 "bridge_open",
                 "bridge_send",
                 "bridge_close",
+                "storage_sync",
             ):
                 send(item)
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, GLib.Error):

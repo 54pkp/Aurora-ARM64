@@ -5,12 +5,54 @@
   overflow: hidden;
 }
 .plugin-content, .dfl-layer, #toast, #root > [role=alert] {
-  --dfl-base: #141f2b;
-  --dfl-raised: #2e4153;
-  --dfl-muted: #b3c6d6;
-  --dfl-accent: #70d5ff;
-  --dfl-line: #ffffff21;
-  color: #f3f8fc;
+  /* SteamOS Big Picture / Decky standard design tokens */
+  --gpSystemLightestGrey: #dcdedf;
+  --gpSystemLighterGrey: #b8bcbf;
+  --gpSystemLightGrey: #8b929a;
+  --gpSystemGrey: #67707b;
+  --gpSystemDarkGrey: #3d4450;
+  --gpSystemDarkerGrey: #23262e;
+  --gpSystemDarkestGrey: #0e141b;
+  --gpBackground-LightSofter: #6998bb24;
+  --gpBackground-LightSoft: #3b5a7280;
+  --gpBackground-LightMedium: #678ba670;
+  --gpBackground-LightHard: #93b3c824;
+  --gpBackground-LightHarder: #93b3c838;
+  --gpBackground-DarkSofter: #0e141b40;
+  --gpBackground-DarkSoft: #0e141b80;
+  --gpBackground-DarkMedium: #0e141bcc;
+  --gpBackground-DarkHard: #0e141be6;
+  --gpBackground-Neutral-LightSofter: #ebf6ff1a;
+  --gpBackground-Neutral-LightSoft: #ebf6ff33;
+  --gpBackground-Neutral-LightMedium: #ebf6ff4d;
+  --gpBackground-Neutral-LightHard: #ebf6ff66;
+  --gpBackground-Neutral-LightHarder: #ebf6ff80;
+  --gpColor-Blue: #1a9fff;
+  --gpColor-BlueHi: #00bbff;
+  --gpColor-Green: #5ba32b;
+  --gpColor-GreenHi: #59bf40;
+  --gpColor-Orange: #e35e1c;
+  --gpColor-Red: #d94126;
+  --gpColor-RedHi: #ee563b;
+  --gpColor-Yellow: #ffc82c;
+  --gpColor-ChalkyBlue: #66c0f4;
+  --gpSpace-Gutter: 24px;
+  --gpSpace-Gap: 12px;
+  --gpCorner-Small: 3px;
+  --gpCorner-Medium: 5px;
+  --gpCorner-Large: 8px;
+  --decky-bg: #0e141b;
+  --decky-surface: #23262e;
+  --decky-accent: #1a9fff;
+  --decky-text: #f3f8fc;
+  --decky-text-muted: #b8bcbf;
+  --decky-border: #ffffff21;
+  --dfl-base: var(--decky-bg);
+  --dfl-raised: var(--decky-surface);
+  --dfl-muted: var(--decky-text-muted);
+  --dfl-accent: var(--decky-accent);
+  --dfl-line: var(--decky-border);
+  color: var(--decky-text);
   color-scheme: dark;
   font: 17px/1.42 "Noto Sans CJK SC", "Noto Sans", "Microsoft YaHei", sans-serif;
   overflow-wrap: anywhere;
@@ -58,6 +100,27 @@
   margin-block: 0 12px;
   font-size: 21px;
   font-weight: 650;
+}
+.plugin-title-view {
+  margin-block: 0 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--dfl-line);
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-menu-separator) {
+  border: 0;
+  border-top: 1px solid var(--dfl-line);
+  margin: 8px 0;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-checkbox) {
+  width: 36px;
+  min-height: 36px;
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+}
+:is(.plugin-content, .dfl-layer) :where(.dfl-checkbox[aria-checked=true]) {
+  background-color: var(--dfl-accent);
+  color: #0e141b;
 }
 :is(.plugin-content, .dfl-layer) :where(.dfl-row) { padding: 4px 0; }
 :is(.plugin-content, .dfl-layer) :where(.dfl-field, .dfl-split, .dfl-footer, [data-decky-flow=row]) {

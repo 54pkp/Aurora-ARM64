@@ -82,19 +82,34 @@ test("posts a UTF-16 selection and applies the matching Rust reply once", () => 
   assert.equal(packets.length, 1);
 });
 
-test("password, protected and read-only fields are refused before reading value", () => {
-  for (const props of [{type: "password"}, {readOnly: true}, {disabled: true}, {mask: "disc"},
-    {type: "hidden"}, {name: "apiKey"}, {placeholder: "验证码"}, {id: "account"},
-      {placeholder: "Mot de passe"}, {placeholder: "Contraseña"}, {placeholder: "Пароль"}]) {
+test("password and protected fields use masked entry without reading existing value, while disabled/hidden/readOnly are refused", () => {
+  for (const props of [{type: "password"}, {mask: "disc"},
+    {name: "apiKey"}, {placeholder: "验证码"}, {id: "account"},
+    {placeholder: "Mot de passe"}, {placeholder: "Contraseña"}, {placeholder: "Пароль"}]) {
     const field = Object.assign(new Field(), props);
     Object.defineProperty(field, "value", {get: () => assert.fail("read protected value")});
-    assert.equal(requestWebKeyboard(field), false);
+    const id = open(field);
+    assert.deepEqual(packets.at(-1), {type: "keyboard", id, value: "", secret: true,
+      selectionStart: 0, selectionEnd: 0, maxLength: -1, inputType: "password"});
+    const changes = [];
+    finishWebKeyboard({id, value: "s3cr3t", caret: 6}, v => changes.push(v));
+    assert.deepEqual(changes, ["s3cr3t"]);
   }
   for (const [name, value] of [["data-decky-secret", ""], ["autocomplete", "one-time-code"],
     ["autocomplete", "current-password"], ["aria-label", "用户名"]]) {
     const field = new Field();
     field.attrs.set(name, value);
     Object.defineProperty(field, "value", {get: () => assert.fail("read protected value")});
+    const id = open(field);
+    assert.equal(packets.at(-1).secret, true);
+    assert.equal(packets.at(-1).inputType, "password");
+    assert.equal(packets.at(-1).value, "");
+    cancelWebKeyboard();
+  }
+  packets.length = 0;
+  for (const props of [{readOnly: true}, {disabled: true}, {type: "hidden"}]) {
+    const field = Object.assign(new Field(), props);
+    Object.defineProperty(field, "value", {get: () => assert.fail("read refused value")});
     assert.equal(requestWebKeyboard(field), false);
   }
   for (const context of [{readOnly: true}, {visible: false}]) {

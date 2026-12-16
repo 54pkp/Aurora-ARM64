@@ -516,3 +516,34 @@ test("loginStore clears on account switch and rejects invalid or logged-out acco
     view.services.dispose();
   }
 });
+
+test("GameSessions, System, SystemNetworkStore and Browser stubs expose snapshots and forward OpenURL", async t => {
+  const {services, calls, SteamClient, SystemNetworkStore} = setup(t, {}, () => true);
+  const lifetimes = [];
+  const netEvents = [];
+  const sub1 = SteamClient.GameSessions.RegisterForAppLifetimeNotifications(evt => lifetimes.push(evt));
+  const sub2 = SteamClient.System.Network.RegisterForDeviceChanges(state => netEvents.push(state));
+
+  assert.equal(SystemNetworkStore.isOnline, true);
+  assert.deepEqual(await SteamClient.System.GetSystemInfo(), {});
+
+  services.update({
+    appLifetime: {unAppID: 620, nInstanceID: 1, bRunning: true},
+    networkState: {bHasInternetConnection: false, bHasNetworkConnection: true},
+    systemInfo: {sOSName: "AuroraOS"},
+  });
+  assert.deepEqual(lifetimes, [{unAppID: 620, nInstanceID: 1, bRunning: true}]);
+  assert.deepEqual(netEvents, [{bHasInternetConnection: false, bHasNetworkConnection: true}]);
+  assert.equal(SystemNetworkStore.isOnline, false);
+  assert.equal(SystemNetworkStore.hasNetworkConnection, true);
+  assert.deepEqual(await SteamClient.System.Network.GetSystemState(),
+    {bHasInternetConnection: false, bHasNetworkConnection: true});
+  assert.deepEqual(await SteamClient.System.GetSystemInfo(), {sOSName: "AuroraOS"});
+
+  await SteamClient.Browser.OpenURL("https://example.com/docs");
+  assert.deepEqual(calls, [["open_external_url", {url: "https://example.com/docs"}]]);
+  assert.throws(() => SteamClient.Browser.OpenURL("javascript:alert(1)"));
+
+  sub1.unregister();
+  sub2.unregister();
+});

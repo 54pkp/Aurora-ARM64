@@ -113,6 +113,21 @@ export function DialogButton(props) {
 export function DialogButtonPrimary(props) {
   return <DialogButton {...props} className={classes("dfl-primary", props.className)}/>;
 }
+export function DialogButtonSecondary(props) {
+  return <DialogButton {...props} className={classes("dfl-secondary", props.className)}/>;
+}
+export function DialogCheckbox({checked, onChange, onClick, label, description, disabled, className, ...props}) {
+  const box = <DialogButton {...props} role="checkbox" aria-checked={!!checked} disabled={disabled}
+    className={classes("dfl-checkbox", className)} onClick={event => {
+      onClick?.(event);
+      if (!event.defaultPrevented) onChange?.(!checked);
+    }}>{checked ? "✓" : ""}</DialogButton>;
+  return label != null || description != null ?
+    <Field {...{label, description, disabled}}>{box}</Field> : box;
+}
+export function ScrollPanel({children, className, ...props}) {
+  return <Focusable {...props} className={classes("dfl-scroll-panel", className)}>{children}</Focusable>;
+}
 export function PanelSection({title, children, className, ...props}) {
   useFocusRecovery(props);
   return <section {...domProps(props)} className={classes("dfl-section", className)}>
@@ -245,6 +260,36 @@ export function Spinner({className, ...props}) {
   return <span aria-label={text("Loading")} role="status" {...domProps(props)}
     className={classes("dfl-spinner", className)}>⋯</span>;
 }
+export function SteamSpinner({className, ...props}) {
+  return <Spinner {...props} className={classes("dfl-steam-spinner", className)}/>;
+}
 export function Marquee({children, className, ...props}) {
   return <span {...domProps(props)} className={classes("dfl-marquee", className)}>{children}</span>;
+}
+export function ReorderableList({entries = [], onSave, interactables: Interactables, fieldProps}) {
+  const ordered = React.useMemo(
+    () => (Array.isArray(entries) ? [...entries].sort((a, b) => (a?.position ?? 0) - (b?.position ?? 0)) : []),
+    [entries],
+  );
+  function moveItem(index, delta) {
+    const nextIndex = index + delta;
+    if (nextIndex < 0 || nextIndex >= ordered.length) return;
+    const copy = ordered.slice();
+    const [item] = copy.splice(index, 1);
+    copy.splice(nextIndex, 0, item);
+    onSave?.(copy.map((entry, position) => ({...entry, position})));
+  }
+  return <div className="dfl-reorderable-list" role="list">
+    {ordered.map((entry, index) => <div key={entry?.position ?? index} role="listitem" className="dfl-reorderable-item">
+      <Field {...fieldProps} label={entry?.label}>
+        <div className="dfl-split">
+          {Interactables ? <Interactables entry={entry}/> : null}
+          <DialogButton className="dfl-compact" disabled={index === 0} aria-label="Move up"
+            onClick={() => moveItem(index, -1)}>↑</DialogButton>
+          <DialogButton className="dfl-compact" disabled={index === ordered.length - 1} aria-label="Move down"
+            onClick={() => moveItem(index, 1)}>↓</DialogButton>
+        </div>
+      </Field>
+    </div>)}
+  </div>;
 }

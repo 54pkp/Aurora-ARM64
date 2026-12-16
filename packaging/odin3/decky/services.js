@@ -1,6 +1,6 @@
 // Installed once per Decky WebView, before loading the unmodified module.
 // Host snapshots arrive only through update(), never through plugin events.
-import {appId, requireId, createBridge} from "./services/bridge.js";
+import {appId, channel, requireId, createBridge} from "./services/bridge.js";
 import {createApps} from "./services/apps.js";
 import {createCollections} from "./services/collections.js";
 import {createSettings} from "./services/settings.js";
@@ -80,15 +80,51 @@ export function installServices({context, router, send, on, off, toasts, changed
     else delete router.MainRunningApp;
   });
 
+  const appLifetime = channel(bridge);
+  const displayEvents = channel(bridge);
+  const perfEvents = channel(bridge);
+  const audioEvents = channel(bridge);
+  const networkEvents = channel(bridge);
+  let displayState, perfState, audioState, networkState, systemInfo;
+
   const SteamClient = bridge.api("SteamClient", {
     Apps: apps.Apps, Settings: settings.Settings, Downloads: settings.Downloads,
     URL: apps.URL, Input: settings.Input,
+    GameSessions: bridge.api("SteamClient.GameSessions", {
+      RegisterForAppLifetimeNotifications: cb => appLifetime.subscribe(cb),
+    }),
+    System: bridge.api("SteamClient.System", {
+      Display: bridge.api("SteamClient.System.Display", {
+        RegisterForStateChanges: cb => displayEvents.subscribe(cb, () => displayState && [displayState]),
+      }),
+      Perf: bridge.api("SteamClient.System.Perf", {
+        RegisterForStateChanges: cb => perfEvents.subscribe(cb, () => perfState && [perfState]),
+      }),
+      Audio: bridge.api("SteamClient.System.Audio", {
+        RegisterForStateChanges: cb => audioEvents.subscribe(cb, () => audioState && [audioState]),
+      }),
+      Network: bridge.api("SteamClient.System.Network", {
+        RegisterForDeviceChanges: cb => networkEvents.subscribe(cb, () => networkState && [networkState]),
+        GetSystemState: async () => networkState ?? {bHasInternetConnection: true, bHasNetworkConnection: true},
+      }),
+      GetSystemInfo: async () => systemInfo ?? {},
+      ReportSystemInfo: async () => systemInfo ?? {},
+    }),
+    Browser: bridge.api("SteamClient.Browser", {
+      OpenURL: value => router.NavigateToExternalWeb(value),
+    }),
     User: bridge.api("SteamClient.User", {
       StartRestart() { throw bridge.failure("SteamClient.User.StartRestart"); },
     }),
   });
   expose(window, {
     Router: router, SteamClient, ...settings.globals,
+    SystemNetworkStore: bridge.api("SystemNetworkStore", {
+      get hasInternetConnection() { return networkState?.bHasInternetConnection ?? true; },
+      get hasNetworkConnection() { return networkState?.bHasNetworkConnection ?? true; },
+      get isOnline() { return networkState?.bHasInternetConnection ?? true; },
+      get networkState() { return networkState; },
+    }),
     App: bridge.api("App", {
       async WaitForServicesInitialized() {
         if (!bridge.live) throw new Error("SteamUI unavailable");
@@ -114,12 +150,22 @@ export function installServices({context, router, send, on, off, toasts, changed
     }),
   });
 
+  function clearSystemChannels() {
+    appLifetime.clear();
+    displayEvents.clear();
+    perfEvents.clear();
+    audioEvents.clear();
+    networkEvents.clear();
+    displayState = perfState = audioState = networkState = systemInfo = undefined;
+  }
+
   function revokeSession() {
     login = undefined;
     bridge.dispose();
     collections.dispose();
     apps.reset();
     settings.reset();
+    clearSystemChannels();
     viewed = undefined;
     changed?.();
   }
@@ -150,6 +196,26 @@ export function installServices({context, router, send, on, off, toasts, changed
     collections.update(data);
     apps.update(data);
     settings.update(data);
+    if (data.appLifetime && typeof data.appLifetime === "object") appLifetime.emit(data.appLifetime);
+    if ("displayState" in data && JSON.stringify(displayState) !== JSON.stringify(data.displayState)) {
+      displayState = data.displayState;
+      if (displayState) displayEvents.emit(displayState);
+    }
+    if ("perfState" in data && JSON.stringify(perfState) !== JSON.stringify(data.perfState)) {
+      perfState = data.perfState;
+      if (perfState) perfEvents.emit(perfState);
+    }
+    if ("audioState" in data && JSON.stringify(audioState) !== JSON.stringify(data.audioState)) {
+      audioState = data.audioState;
+      if (audioState) audioEvents.emit(audioState);
+    }
+    if ("networkState" in data && JSON.stringify(networkState) !== JSON.stringify(data.networkState)) {
+      networkState = data.networkState;
+      if (networkState) networkEvents.emit(networkState);
+    }
+    if ("systemInfo" in data && data.systemInfo && typeof data.systemInfo === "object") {
+      systemInfo = data.systemInfo;
+    }
     changed?.();
   }
 
@@ -165,6 +231,7 @@ export function installServices({context, router, send, on, off, toasts, changed
       collections.dispose();
       apps.reset();
       settings.dispose();
+      clearSystemChannels();
       viewed = undefined;
       for (const restore of undo.reverse()) restore();
     },

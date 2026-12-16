@@ -18,9 +18,9 @@ let services,transport=null,observer,closing=0;
 const post=message=>window.webkit.messageHandlers.aurora.postMessage(JSON.stringify(message));
 const send=message=>{if(alive)post(message)};
 const rpc=requests(send), {request,reply}=rpc;
-const listeners=new Map(), routes=new Map();
+const listeners=new Map(), routes=new Map(), routePatches=new Map(), globalComponents=new Map();
 let plugin=null,root=null,url=null,context=null,openRoute=null,alive=true,started=false;
-let dirty=false,ready=false,failed=false,released=false,acknowledged=false;
+let dirty=false,ready=false,failed=false,released=false,acknowledged=false,unhookStorage=null;
 const changed=()=>{
   if(dirty||!alive||!ready)return;
   dirty=true;
@@ -96,6 +96,29 @@ const routerHook={
     const previous=routes.get(path);
     if(routes.delete(path))retireRoute(previous);
   },
+  addPatch(path,patch){
+    if(!alive||failed||typeof path!=="string"||typeof patch!=="function")return patch;
+    if(!routePatches.has(path))routePatches.set(path,new Set());
+    routePatches.get(path).add(patch);
+    return patch;
+  },
+  removePatch(path,patch){
+    if(!alive||failed||typeof path!=="string")return;
+    const group=routePatches.get(path);
+    if(!group)return;
+    if(patch)group.delete(patch);
+    else group.clear();
+    if(group.size===0)routePatches.delete(path);
+  },
+  addGlobalComponent(name,component){
+    if(!alive||failed||typeof name!=="string"||!name||!component)return;
+    globalComponents.set(name,component);
+    if(root && plugin)render();
+  },
+  removeGlobalComponent(name){
+    if(!alive||failed||typeof name!=="string")return;
+    if(globalComponents.delete(name) && root && plugin)render();
+  },
 };
 // A more specific route can be registered after this page mounted. Only
 // retiring the registration actually on screen should pop its visit.
@@ -148,12 +171,101 @@ function returnToParent(){
 }
 function unavailable(){return Promise.reject(new Error("This host operation is not available"))}
 const toaster={toast:toasts};
+function fetchNoCors(input,options={}){
+  if(!alive||failed||typeof input!=="string")return unavailable();
+  let parsed;
+  try{parsed=new URL(input)}catch{return Promise.reject(new Error("Invalid URL"))}
+  if(!["http:","https:"].includes(parsed.protocol))return Promise.reject(new Error("Unsupported protocol"));
+  const method=typeof options?.method==="string"?options.method.toUpperCase():"GET";
+  const headers=options?.headers && typeof options.headers==="object"?Object.fromEntries(
+    Object.entries(options.headers).filter(([k,v])=>typeof k==="string"&&typeof v==="string")
+  ):undefined;
+  const body=typeof options?.body==="string"?options.body:undefined;
+  return request("fetch_no_cors",{url:parsed.href,method,headers,body},"service");
+}
+function openFilePicker(selectionType,startPath,includeFiles=true,validFileExtensions,fileRegex,defaultHidden=false,includeFolders=false){
+  if(!alive||failed)return unavailable();
+  return request("open_file_picker",{
+    selectionType:typeof selectionType==="number"?selectionType:0,
+    startPath:typeof startPath==="string"?startPath:"",
+    includeFiles:!!includeFiles,
+    validFileExtensions:Array.isArray(validFileExtensions)?validFileExtensions.filter(x=>typeof x==="string"):undefined,
+    fileRegex:typeof fileRegex==="string"?fileRegex:undefined,
+    defaultHidden:!!defaultHidden,
+    includeFolders:!!includeFolders,
+  },"service");
+}
+function openFilePickerV2(selectionType,startPath,includeFiles=true,includeFolders=false,filter,defaultHidden=false){
+  return openFilePicker(selectionType,startPath,includeFiles,
+    Array.isArray(filter)?filter:undefined,
+    typeof filter==="string"?filter:undefined,
+    defaultHidden,includeFolders);
+}
+function getExternalResourceURL(input){
+  return typeof input==="string"?input:"";
+}
+function createLegacyPluginAPI(pluginName){
+  const callPluginMethod=(method,args={})=>call(method,args);
+  const callServerMethod=(method,args={})=>call(method,args);
+  return Object.freeze({
+    pluginName,
+    callPluginMethod,
+    callServerMethod,
+    openFilePicker,
+    openFilePickerV2,
+    fetchNoCors,
+    getExternalResourceURL,
+    routerHook,
+    toaster,
+    addEventListener:on,
+    removeEventListener:off,
+    executeInTab:unavailable,
+    injectCssIntoTab:unavailable,
+    removeCssFromTab:unavailable,
+  });
+}
 function connect(version,name){
   if(!alive||![1,2].includes(version)||name!==context?.name)throw new Error("Decky module identity mismatch");
   return Object.freeze({_version:version,call,callable:method=>(...args)=>call(method,...args),
-    useQuickAccessVisible:window.DFL.useQuickAccessVisible,addEventListener:on,removeEventListener:off,toaster,routerHook,openFilePicker:unavailable,
-    executeInTab:unavailable,injectCssIntoTab:unavailable,removeCssFromTab:unavailable,
-    fetchNoCors:unavailable,openFilePickerV2:unavailable});
+    useQuickAccessVisible:window.DFL.useQuickAccessVisible,addEventListener:on,removeEventListener:off,toaster,routerHook,
+    openFilePicker,openFilePickerV2,fetchNoCors,getExternalResourceURL,
+    executeInTab:unavailable,injectCssIntoTab:unavailable,removeCssFromTab:unavailable});
+}
+function installStorageSync(initial){
+  const storage=window.localStorage;
+  if(!storage)return null;
+  const proto=Object.getPrototypeOf(storage);
+  const origSet=proto.setItem, origRemove=proto.removeItem, origClear=proto.clear;
+  if(initial && typeof initial==="object"){
+    for(const [k,v] of Object.entries(initial)){
+      if(typeof k==="string"&&typeof v==="string"&&k.length<=512&&v.length<=65536){
+        try{origSet.call(storage,k,v)}catch{}
+      }
+    }
+  }
+  const sync=(op,key,val)=>{
+    if(!alive||failed)return;
+    send({type:"storage_sync",action:"storage_sync",op,key,val});
+  };
+  proto.setItem=function(key,val){
+    const k=String(key), v=String(val);
+    origSet.call(this,k,v);
+    if(this===storage && k.length<=512 && v.length<=65536)sync("set",k,v);
+  };
+  proto.removeItem=function(key){
+    const k=String(key);
+    origRemove.call(this,k);
+    if(this===storage && k.length<=512)sync("remove",k,null);
+  };
+  proto.clear=function(){
+    origClear.call(this);
+    if(this===storage)sync("clear",null,null);
+  };
+  return ()=>{
+    if(proto.setItem!==origSet)proto.setItem=origSet;
+    if(proto.removeItem!==origRemove)proto.removeItem=origRemove;
+    if(proto.clear!==origClear)proto.clear=origClear;
+  };
 }
 function bind(){
   window.__auroraDirty=changed;
@@ -169,12 +281,45 @@ function bind(){
   const {ui:uiContext,services:serviceContext}=contextsFor(context);
   const DFL=components({router,toasts,changed,context:uiContext});
   const backend=(route,...args)=>{
-    if(route==="loader/call_plugin_method"&&args[0]===context.name)return call(...args.slice(1));
+    if((route==="loader/call_plugin_method"||route==="loader/call_legacy_plugin_method")&&typeof args[0]==="string"&&args[0]){
+      if(args[0]===context.name)return call(...args.slice(1));
+      return request("call_plugin_method",{
+        plugin:args[0],method:args[1],args:args.slice(2),legacy:route==="loader/call_legacy_plugin_method"
+      },"service");
+    }
     return unavailable();
   };
-  Object.assign(window,{SP_REACT:React,SP_JSX:jsx,SP_REACTDOM:{...ReactDOM,createRoot},DFL,
-    React,ReactDOM,Router:router,DeckyBackend:{call:backend,callable:route=>(...args)=>backend(route,...args)},
-    DeckyPluginLoader:{routerHook,toaster},LocalizationManager:{m_strLanguage:context.language,GetLanguage:()=>context.language},
+  const legacyRoots=new WeakMap();
+  const compatReactDOM={
+    ...ReactDOM,createRoot,
+    render(element,container,callback){
+      if(!container)return null;
+      let r=legacyRoots.get(container);
+      if(!r){r=createRoot(container);legacyRoots.set(container,r)}
+      r.render(element);
+      if(typeof callback==="function")queueMicrotask(callback);
+      return null;
+    },
+    unmountComponentAtNode(container){
+      const r=legacyRoots.get(container);
+      if(!r)return false;
+      legacyRoots.delete(container);
+      r.unmount();
+      return true;
+    },
+  };
+  const plugins=Array.isArray(context.plugins)?Object.freeze([...context.plugins]):Object.freeze([]);
+  const SP_JSX_DEV=Object.freeze({...jsx,jsxDEV:jsx.jsx});
+  Object.assign(window,{SP_REACT:React,SP_JSX:jsx,SP_JSX_DEV,SP_REACTDOM:compatReactDOM,DFL,
+    React,ReactDOM:compatReactDOM,Router:router,DeckyBackend:{call:backend,callable:route=>(...args)=>backend(route,...args)},
+    DeckyPluginLoader:{
+      routerHook,toaster,plugins,
+      hasPlugin:name=>plugins.some(p=>p===name||p?.name===name),
+      callServerMethod:(method,args={})=>call(method,args),
+      callPluginMethod:(method,args={})=>call(method,args),
+    },
+    createLegacyPluginAPI,
+    LocalizationManager:{m_strLanguage:context.language,GetLanguage:()=>context.language},
     __DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit:{connect}});
   services=installServices({context:serviceContext,router,send,on,off,toasts,changed,
     request:(method,args)=>request(method,args,"service")});
@@ -190,9 +335,18 @@ function render(){
   const sub=routes.get(matchRoute(openRoute));
   openVersion=sub?.version;
   const view=sub?React.createElement(sub.component,sub.props??{}):plugin.content;
-  ReactDOM.flushSync(()=>root.render(<Boundary key={openRoute==null?"quick":openVersion+":"+openRoute}>
-    <div className="plugin-content">{view}</div>
-  </Boundary>));
+  const globals=[...globalComponents.entries()].map(([name,Comp])=>
+    React.createElement(Boundary,{key:"global:"+name},typeof Comp==="function"?React.createElement(Comp):Comp)
+  );
+  ReactDOM.flushSync(()=>root.render(<>
+    <Boundary key={openRoute==null?"quick":openVersion+":"+openRoute}>
+      <div className="plugin-content">
+        {openRoute==null && plugin.titleView && <div className="plugin-title-view">{plugin.titleView}</div>}
+        {view}
+      </div>
+    </Boundary>
+    {globals}
+  </>));
   queueMicrotask(()=>{if(alive && version===renderVersion){focusFirst();changed()}});
 }
 function back(){
@@ -210,8 +364,9 @@ function back(){
 async function boot(data){
   if(started||!alive)return;
   started=true;
-  const {source,...config}=data;
+  const {source,storage,...config}=data;
   context=Object.freeze(config);
+  unhookStorage=installStorageSync(storage);
   bind();
   const css=document.createElement("style");css.textContent=style;document.head.appendChild(css);
   root=createRoot(document.getElementById("root"));
@@ -219,7 +374,7 @@ async function boot(data){
   const entry=(await import(url)).default;
   if(!alive)return;
   if(typeof entry!=="function")throw new Error("No Decky default export");
-  const instance=await entry();
+  const instance=await entry(createLegacyPluginAPI(context.name));
   if(!alive){dismount(instance);return}
   plugin=instance;
   if(!plugin || !("content" in plugin))throw new Error("No Decky panel");
@@ -262,7 +417,9 @@ function release(){
   cleanup(()=>root?.unmount());
   const dismounted=dismount(plugin);
   cleanup(()=>services?.dispose());
-  listeners.clear();routes.clear();routeHistory.length=0;prepareRouteFocus();
+  try{unhookStorage?.()}catch{}
+  unhookStorage=null;
+  listeners.clear();routes.clear();routePatches.clear();globalComponents.clear();routeHistory.length=0;prepareRouteFocus();
   if(url)URL.revokeObjectURL(url);
   observer=plugin=root=services=url=openRoute=null;
   releasedReceipt={dismounted,revoked};

@@ -7,6 +7,10 @@ export const GamepadButton = Object.freeze({
   BUMPER_LEFT: 5, BUMPER_RIGHT: 6, TRIGGER_LEFT: 7, TRIGGER_RIGHT: 8,
   DIR_UP: 9, DIR_DOWN: 10, DIR_LEFT: 11, DIR_RIGHT: 12, SELECT: 13, START: 14,
 });
+export const GamepadEvent = Object.freeze({
+  GAMEPAD_BUTTON_DOWN: 0, GAMEPAD_BUTTON_UP: 1, GAMEPAD_DIRECTION: 2,
+  FOCUS_CHANGED: 3, FOCUS_RING_CHANGED: 4,
+});
 const buttonNames = {
   accept: "OK", back: "CANCEL", x: "SECONDARY", y: "OPTIONS",
   lb: "BUMPER_LEFT", rb: "BUMPER_RIGHT", lt: "TRIGGER_LEFT", rt: "TRIGGER_RIGHT",
@@ -275,12 +279,8 @@ export function setView(value) {
 export function requestKeyboard(node) {
   editing = null;
   if (!visible || readOnly || !scope()?.contains(node) || node.readOnly || !usable(node)) return;
-  if (secret(node)) {
-    toast("Password entry unavailable");
-    return;
-  }
   if (!focus(node)) return;
-  if (secret(node) || node.readOnly || !usable(node)) return;
+  if (node.readOnly || !usable(node)) return;
   editing = node;
   node.addEventListener("blur", discardEdit, {once: true});
   if (!requestWebKeyboard(node)) {
