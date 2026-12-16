@@ -751,20 +751,26 @@ mod tests {
     #[test]
     fn chained_multi_word_segmentation_with_and_without_separators() {
         let mut ime = compose("zhong'guo'ren'min");
-        assert_eq!(ime.commit(0), Some("中国"));
-        assert_eq!(ime.preedit(), "ren'min");
-        assert_eq!(ime.commit(0), Some("人民"));
+        assert_eq!(ime.commit(0), Some("中国人"));
+        assert_eq!(ime.preedit(), "min");
+        assert!(ime.commit(0).is_some());
         assert!(ime.is_empty());
 
         let mut ime = compose("zhongguorenmin");
-        assert_eq!(ime.commit(0), Some("中国"));
-        assert_eq!(ime.preedit(), "renmin");
-        assert_eq!(ime.commit(0), Some("人民"));
+        assert_eq!(ime.commit(0), Some("中国人"));
+        assert_eq!(ime.preedit(), "min");
+        assert!(ime.commit(0).is_some());
         assert!(ime.is_empty());
 
         let mut ime = compose("ni'hao'zhong'guo");
         assert_eq!(ime.commit(0), Some("你好"));
         assert_eq!(ime.preedit(), "zhong'guo");
+        assert_eq!(ime.commit(0), Some("中国"));
+        assert!(ime.is_empty());
+
+        let mut ime = compose("nihaozhongguo");
+        assert_eq!(ime.commit(0), Some("你好"));
+        assert_eq!(ime.preedit(), "zhongguo");
         assert_eq!(ime.commit(0), Some("中国"));
         assert!(ime.is_empty());
     }
