@@ -12,7 +12,14 @@
 //!   Auto-HDR, Armada Control, LSFG-VK, and Vela variables untouched, and
 //!   never touches Odin 3 NPU Power settings (100% read-only invariant).
 
-use super::{DrawerRows, Frame, Step, choice, game_name, paint, qa_id, stepped, toggle_value};
+use super::super::steam_skin_panels::SteamSkinPalette;
+use super::super::system::armada_power::{
+    self, ArmadaPowerError, ArmadaPowerProfile, ArmadaPowerTelemetry, ArgvCommand,
+};
+use super::{
+    DrawerRows, Frame, Step, game_name, paint, qa_button, qa_caption, qa_choice, qa_id, qa_tile,
+    qa_toggle, stepped,
+};
 #[allow(unused_imports)]
 pub use client::perf_profile::{
     FpsLimit, GameProfileEntry, LoadStatus, MANAGED_AURORA_PERF_KEYS, MAX_SHARPNESS, MIN_SHARPNESS, OverlayLevel,
@@ -21,7 +28,7 @@ pub use client::perf_profile::{
     clamp_sharpness, clear_runtime_overrides, default_profiles_path, is_protected_env_key, load_from_path,
     merge_runtime_env, save_to_path, transition_runtime_env,
 };
-use egui::{Align2, Id, pos2, vec2};
+use egui::{Align2, pos2, vec2};
 use i18n::t;
 use model::AppId;
 use std::collections::BTreeMap;
@@ -266,6 +273,59 @@ impl AsyncSaver {
     }
 }
 
+/// Returns `Some(app_id)` when the user is editing a per-game profile on a
+/// game's Detail or Manage page before launching it (`S04.10` / `S04.11`).
+pub(super) fn pre_launch_target(active_app: Option<AppId>, running_app: Option<AppId>) -> Option<AppId> {
+    let active = active_app.filter(|&id| id != 0)?;
+    (running_app != Some(active)).then_some(active)
+}
+
+/// Builds a validated `busctl` command to switch the Armada power profile,
+/// strictly enforcing `FORBIDDEN_NPU_PREFIX` (zero writes to `/run/vela-npu/power/`).
+pub(super) fn build_armada_profile_command(profile: ArmadaPowerProfile) -> Result<ArgvCommand, ArmadaPowerError> {
+    let cmd = armada_power::cmd_set_profile(profile);
+    cmd.validate()?;
+    if armada_power::is_forbidden_npu_str(&cmd.program)
+        || cmd.args.iter().any(|arg| armada_power::is_forbidden_npu_str(arg))
+    {
+        return Err(ArmadaPowerError::ForbiddenNpuWrite {
+            path: armada_power::FORBIDDEN_NPU_PREFIX.to_owned(),
+        });
+    }
+    Ok(cmd)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_armada_telemetry_blocking() -> Option<ArmadaPowerTelemetry> {
+    use armada_power::{ArmadaBusctlRawOutputs, ArmadaProperty};
+
+    fn read_prop(prop: ArmadaProperty) -> Option<String> {
+        let cmd = armada_power::cmd_get_armada_property(prop);
+        let mut std_cmd = cmd.to_std_command().ok()?;
+        let out = std_cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8(out.stdout).ok()
+    }
+
+    let profile = read_prop(ArmadaProperty::Profile);
+    let temperature = read_prop(ArmadaProperty::Temperature);
+    let fan_rpm = read_prop(ArmadaProperty::FanRpm);
+    let governor = read_prop(ArmadaProperty::CpuScalingGovernor);
+    if profile.is_none() && temperature.is_none() && fan_rpm.is_none() && governor.is_none() {
+        return None;
+    }
+    let raw = ArmadaBusctlRawOutputs {
+        profile: profile.as_deref(),
+        temperature: temperature.as_deref(),
+        fan_rpm: fan_rpm.as_deref(),
+        governor: governor.as_deref(),
+        ..Default::default()
+    };
+    ArmadaPowerTelemetry::from_busctl_outputs(&raw).ok()
+}
+
 // ---- QAM Performance tab controller ----
 
 #[derive(Default)]
@@ -280,6 +340,10 @@ pub(super) struct Panel {
     corrupt_fallback: bool,
     save_error: bool,
     saver: AsyncSaver,
+    armada_requested: bool,
+    armada_pending: Option<oneshot::Receiver<Option<ArmadaPowerTelemetry>>>,
+    armada_telemetry: Option<ArmadaPowerTelemetry>,
+    armada_profile: ArmadaPowerProfile,
 }
 
 impl Panel {
@@ -292,6 +356,9 @@ impl Panel {
         self.last_app = None;
         self.active_override_app = None;
         self.save_error = false;
+        self.armada_requested = false;
+        self.armada_pending = None;
+        self.armada_telemetry = None;
     }
 
     fn sync_active_override(&mut self, active_app: Option<AppId>) {
@@ -331,6 +398,23 @@ impl Panel {
                 Err(oneshot::error::TryRecvError::Empty) => {}
                 Err(oneshot::error::TryRecvError::Closed) => {
                     self.pending_load = None;
+                }
+            }
+        }
+        if let Some(rx) = self.armada_pending.as_mut() {
+            match rx.try_recv() {
+                Ok(telemetry) => {
+                    if let Some(t) = telemetry.as_ref()
+                        && let Some(p) = t.profile
+                    {
+                        self.armada_profile = p;
+                    }
+                    self.armada_telemetry = telemetry;
+                    self.armada_pending = None;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.armada_pending = None;
                 }
             }
         }
@@ -384,6 +468,56 @@ impl Panel {
         }
     }
 
+    fn ensure_armada_telemetry(&mut self, isolated: bool, frame: &Frame<'_>, ctx: egui::Context) {
+        if self.armada_requested || isolated {
+            return;
+        }
+        self.armada_requested = true;
+        #[cfg(target_os = "linux")]
+        {
+            let (tx, rx) = oneshot::channel();
+            self.armada_pending = Some(rx);
+            frame.app._rt.spawn(async move {
+                let result = tokio::task::spawn_blocking(probe_armada_telemetry_blocking)
+                    .await
+                    .ok()
+                    .flatten();
+                if tx.send(result).is_ok() {
+                    ctx.request_repaint();
+                }
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (frame, ctx);
+        }
+    }
+
+    fn apply_armada_profile(&mut self, profile: ArmadaPowerProfile, isolated: bool, frame: &Frame<'_>) {
+        self.armada_profile = profile;
+        if isolated {
+            return;
+        }
+        let Ok(cmd) = build_armada_profile_command(profile) else {
+            return;
+        };
+        #[cfg(target_os = "linux")]
+        {
+            frame.app._rt.spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(mut std_cmd) = cmd.to_std_command() {
+                        let _ = std_cmd.status();
+                    }
+                })
+                .await;
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (cmd, frame);
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         rows: &mut DrawerRows<'_>,
@@ -394,11 +528,12 @@ impl Panel {
         let isolated = f.app.demo || std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1");
         self.poll_background();
         self.ensure_loaded(isolated, f, rows.ui.ctx().clone());
+        self.ensure_armada_telemetry(isolated, f, rows.ui.ctx().clone());
 
         let active_app = playing.filter(|&id| id != 0);
         self.observe_app(active_app);
 
-        rows.caption(t!("Performance profile"));
+        qa_caption(rows, t!("Performance profile"));
 
         let scope = self.store.active_scope(active_app);
         scope_row(rows, scope, &f.app.state);
@@ -406,8 +541,12 @@ impl Panel {
         let mut changed = false;
 
         if let Some(app_id) = active_app {
+            if pre_launch_target(active_app, f.app.state.playing).is_some() {
+                let game = game_name(&f.app.state, app_id);
+                rows.note(&t!("Editing pre-launch profile for {game}", game = game));
+            }
             let per_game_on = self.store.is_per_game_enabled(Some(app_id));
-            if let Some(next) = toggle_row(
+            if let Some(next) = qa_toggle(
                 rows,
                 step,
                 qa_id("perf-profile-per-game"),
@@ -423,7 +562,38 @@ impl Panel {
 
         let profile = self.store.active_profile(active_app);
 
-        let fps_delta = choice(
+        let armada_delta = qa_choice(
+            rows,
+            step,
+            qa_id("perf-armada-profile"),
+            icons::LIGHTNING,
+            t!("Power"),
+            self.armada_profile.label(i18n::language()),
+        );
+        if armada_delta != 0 {
+            let next = stepped(&ArmadaPowerProfile::ALL, self.armada_profile, armada_delta);
+            if next != self.armada_profile {
+                self.apply_armada_profile(next, isolated, f);
+                rows.ui.ctx().request_repaint();
+            }
+        }
+        if let Some(tel) = &self.armada_telemetry {
+            let mut parts = Vec::new();
+            if let Some(temp) = tel.temperature_c {
+                parts.push(format!("{temp:.1}°C"));
+            }
+            if let Some(rpm) = tel.fan_rpm {
+                parts.push(format!("{rpm} RPM"));
+            }
+            if let Some(gov) = tel.governor {
+                parts.push(gov.label(i18n::language()).to_owned());
+            }
+            if !parts.is_empty() {
+                rows.note(&parts.join(" · "));
+            }
+        }
+
+        let fps_delta = qa_choice(
             rows,
             step,
             qa_id("perf-profile-fps-limit"),
@@ -436,7 +606,7 @@ impl Panel {
             changed |= self.store.update_active(active_app, |p| p.fps_limit = next);
         }
 
-        let refresh_delta = choice(
+        let refresh_delta = qa_choice(
             rows,
             step,
             qa_id("perf-profile-refresh"),
@@ -449,7 +619,7 @@ impl Panel {
             changed |= self.store.update_active(active_app, |p| p.refresh_target = next);
         }
 
-        if let Some(next) = toggle_row(
+        if let Some(next) = qa_toggle(
             rows,
             step,
             qa_id("perf-profile-tearing"),
@@ -460,7 +630,7 @@ impl Panel {
             changed |= self.store.update_active(active_app, |p| p.allow_tearing = next);
         }
 
-        let overlay_delta = choice(
+        let overlay_delta = qa_choice(
             rows,
             step,
             qa_id("perf-profile-overlay"),
@@ -473,7 +643,7 @@ impl Panel {
             changed |= self.store.update_active(active_app, |p| p.overlay_level = next);
         }
 
-        let scaling_delta = choice(
+        let scaling_delta = qa_choice(
             rows,
             step,
             qa_id("perf-profile-scaling"),
@@ -488,7 +658,7 @@ impl Panel {
 
         let sharpness = clamp_sharpness(profile.sharpness);
         let sharpness_label = format!("{sharpness}/{MAX_SHARPNESS}");
-        let sharpness_delta = choice(
+        let sharpness_delta = qa_choice(
             rows,
             step,
             qa_id("perf-profile-sharpness"),
@@ -503,7 +673,8 @@ impl Panel {
 
         let current_profile = self.store.active_profile(active_app);
         if current_profile != PerformanceProfile::default()
-            && rows.button(
+            && qa_button(
+                rows,
                 qa_id("perf-profile-reset"),
                 icons::RESTORE,
                 t!("Reset profile"),
@@ -546,12 +717,13 @@ impl Panel {
 
 fn scope_row(rows: &mut DrawerRows<'_>, scope: ProfileScope, state: &client::State) {
     let rect = rows.next_rect(64.0);
-    let _ = rows.tile(qa_id("perf-profile-scope"), rect);
+    let (hit, steam_skin) = qa_tile(rows, qa_id("perf-profile-scope"), rect);
     if !rect.intersects(rows.clip) {
         return;
     }
     let s = rows.s;
     let p = rows.ui.painter();
+    let palette = SteamSkinPalette::steam_deck_dark();
     let (icon, icon_color, value) = match scope {
         ProfileScope::PerGame(id) => {
             let name = game_name(state, id);
@@ -560,10 +732,16 @@ fn scope_row(rows: &mut DrawerRows<'_>, scope: ProfileScope, state: &client::Sta
             } else {
                 t!("Per-game · {name} (#{id})", name = name, id = id)
             };
-            (icons::SLIDERS, rows.theme.in_game, label)
+            let color = if steam_skin && hit.focused { palette.focus_text } else { rows.theme.in_game };
+            (icons::SLIDERS, color, label)
         }
-        ProfileScope::Global => (icons::GLOBE, rows.theme.accent, t!("Global profile").to_owned()),
+        ProfileScope::Global => {
+            let color = if steam_skin && hit.focused { palette.focus_text } else { rows.theme.accent };
+            (icons::GLOBE, color, t!("Global profile").to_owned())
+        }
     };
+    let label_fg = if steam_skin && hit.focused { palette.focus_subtext } else { rows.theme.text_dim };
+    let value_fg = if steam_skin && hit.focused { palette.focus_text } else { rows.theme.text };
     p.text(
         rect.left_center() + vec2(26.0 * s, 0.0),
         Align2::CENTER_CENTER,
@@ -579,7 +757,7 @@ fn scope_row(rows: &mut DrawerRows<'_>, scope: ProfileScope, state: &client::Sta
         Align2::LEFT_TOP,
         t!("Active profile"),
         w::font_semibold(15.5 * s),
-        rows.theme.text_dim,
+        label_fg,
         max_w,
     );
     paint::line(
@@ -588,33 +766,9 @@ fn scope_row(rows: &mut DrawerRows<'_>, scope: ProfileScope, state: &client::Sta
         Align2::LEFT_BOTTOM,
         &value,
         w::font_semibold(18.5 * s),
-        rows.theme.text,
+        value_fg,
         max_w,
     );
-}
-
-fn toggle_row(
-    rows: &mut DrawerRows<'_>,
-    step: Step,
-    item: Id,
-    icon: &str,
-    label: &str,
-    on: bool,
-) -> Option<bool> {
-    let rect = rows.next_rect(56.0);
-    let hit = rows.tile(item, rect);
-    rows.button_text(rect, icon, label, toggle_value(on), rows.theme.text);
-    if !(rows.active && rect.intersect(rows.clip).is_positive()) {
-        return None;
-    }
-    let delta = step.for_item(item, hit.activated);
-    let next = match delta {
-        0 => return None,
-        d if d > 1 => !on,
-        d if d < 0 => false,
-        _ => true,
-    };
-    (next != on).then_some(next)
 }
 
 #[cfg(test)]
@@ -1127,5 +1281,46 @@ mod tests {
         assert!(reloaded.global.allow_tearing);
         let (failed, succeeded) = saver.poll_status();
         assert!(!failed && succeeded);
+    }
+
+    #[test]
+    fn s04_10_and_s04_11_pre_launch_per_game_profiles_are_exposed_and_isolated() {
+        // Pre-launch target is detected when viewing Game A while no game is running.
+        assert_eq!(pre_launch_target(Some(1091500), None), Some(1091500));
+        // When Game A is already running, it is not a pre-launch edit.
+        assert_eq!(pre_launch_target(Some(1091500), Some(1091500)), None);
+        // AppId 0 or None is never a pre-launch target.
+        assert_eq!(pre_launch_target(Some(0), None), None);
+        assert_eq!(pre_launch_target(None, None), None);
+
+        // Switching Page::Game(A) -> Page::Game(B) isolates per-game overrides cleanly.
+        let mut panel = Panel::default();
+        panel.loaded = true;
+        assert!(panel.observe_app(Some(1091500)));
+        assert!(panel.store.set_per_game_enabled(1091500, true));
+        assert!(panel.store.update_active(Some(1091500), |p| p.fps_limit = FpsLimit::Fps40));
+
+        assert!(panel.observe_app(Some(730)));
+        assert_eq!(panel.store.active_scope(Some(730)), ProfileScope::Global);
+        assert_eq!(panel.store.active_profile(Some(730)).fps_limit, FpsLimit::Off);
+
+        assert!(panel.store.set_per_game_enabled(730, true));
+        assert!(panel.store.update_active(Some(730), |p| p.fps_limit = FpsLimit::Fps120));
+        assert_eq!(panel.store.active_profile(Some(1091500)).fps_limit, FpsLimit::Fps40);
+        assert_eq!(panel.store.active_profile(Some(730)).fps_limit, FpsLimit::Fps120);
+    }
+
+    #[test]
+    fn armada_power_profile_commands_never_touch_forbidden_npu_prefix() {
+        for profile in ArmadaPowerProfile::ALL {
+            let cmd = build_armada_profile_command(profile).expect("valid armada busctl command");
+            assert_eq!(cmd.program, armada_power::BUSCTL_PROGRAM);
+            assert!(!armada_power::is_forbidden_npu_str(&cmd.program));
+            assert!(
+                cmd.args.iter().all(|a| !armada_power::is_forbidden_npu_str(a) && !a.contains("/run/vela-npu/power")),
+                "command must never touch NPU power: {:?}",
+                cmd.args
+            );
+        }
     }
 }

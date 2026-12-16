@@ -1,6 +1,10 @@
 use super::super::nav_sound::Cue;
+use super::super::steam_skin_panels::SteamSkinPalette;
 use super::super::system::{Backlight, Output, RadioError};
-use super::{BigPicture, DrawerRows, Frame, Step, icons, level, play_sound, qa_id, t};
+use super::{
+    BigPicture, DrawerRows, Frame, Step, icons, level, play_sound, qa_button, qa_caption, qa_id,
+    qa_tile, qa_toggle, t,
+};
 use super::{paint, w};
 use egui::{Align2, pos2};
 
@@ -223,7 +227,8 @@ impl Panel {
             }
             ctx.request_repaint();
         }
-        rows.caption(t!("System"));
+        qa_caption(rows, t!("System"));
+        let palette = SteamSkinPalette::steam_deck_dark();
         // Read-only focus targets let the D-pad reveal each status even on
         // the game layer where no wheel or right-stick event is available.
         for (key, text) in [
@@ -231,10 +236,11 @@ impl Panel {
             ("system-wifi", format!("{} · {}", t!("Wi-Fi"), sys.wifi_detail())),
         ] {
             let rect = rows.next_rect(84.0);
-            let _ = rows.tile(qa_id(key), rect);
+            let (hit, steam_skin) = qa_tile(rows, qa_id(key), rect);
             let s = rows.s;
+            let fg = if steam_skin && hit.focused { palette.focus_text } else { rows.theme.text };
             paint::wrapped(rows.ui.painter(), pos2(rect.left() + 12.0 * s, rect.top() + 10.0 * s),
-                &text, w::font(17.5 * s), rows.theme.text, (rect.width() - 24.0 * s).max(40.0), 3);
+                &text, w::font(17.5 * s), fg, (rect.width() - 24.0 * s).max(40.0), 3);
         }
         // Bluetooth: safe toggle when controllable, read-only status otherwise.
         let bt_detail = sys.bluetooth_detail();
@@ -245,7 +251,7 @@ impl Panel {
             controls.unavailable,
         );
         if bt_action.is_some() || controls.pending_radio {
-            if rows.button(qa_id("system-bluetooth"), icons::PLUGS, t!("Bluetooth"), &bt_detail, false)
+            if qa_button(rows, qa_id("system-bluetooth"), icons::PLUGS, t!("Bluetooth"), &bt_detail, false)
                 && rows.active
                 && same_bluetooth
                 && Self::directed_at(rows, step, "system-bluetooth")
@@ -258,20 +264,22 @@ impl Panel {
             }
         } else {
             let rect = rows.next_rect(64.0);
-            let _ = rows.tile(qa_id("system-bluetooth"), rect);
+            let (hit, steam_skin) = qa_tile(rows, qa_id("system-bluetooth"), rect);
             let s = rows.s;
+            let fg = if steam_skin && hit.focused { palette.focus_text } else { rows.theme.text };
             let text = format!("{} · {bt_detail}", t!("Bluetooth"));
             paint::wrapped(rows.ui.painter(), pos2(rect.left() + 12.0 * s, rect.top() + 10.0 * s),
-                &text, w::font(17.5 * s), rows.theme.text, (rect.width() - 24.0 * s).max(40.0), 2);
+                &text, w::font(17.5 * s), fg, (rect.width() - 24.0 * s).max(40.0), 2);
         }
         // Airplane mode: read-only status row so remote Wi-Fi / SSH is never accidentally killed.
         {
             let rect = rows.next_rect(64.0);
-            let _ = rows.tile(qa_id("system-airplane"), rect);
+            let (hit, steam_skin) = qa_tile(rows, qa_id("system-airplane"), rect);
             let s = rows.s;
+            let fg = if steam_skin && hit.focused { palette.focus_text } else { rows.theme.text };
             let text = format!("{} · {}", t!("Airplane mode"), sys.airplane_mode_detail());
             paint::wrapped(rows.ui.painter(), pos2(rect.left() + 12.0 * s, rect.top() + 10.0 * s),
-                &text, w::font(17.5 * s), rows.theme.text, (rect.width() - 24.0 * s).max(40.0), 2);
+                &text, w::font(17.5 * s), fg, (rect.width() - 24.0 * s).max(40.0), 2);
         }
         if controls.radios.ssh_active {
             rows.note(t!("Airplane mode toggle disabled while SSH is active."));
@@ -284,7 +292,7 @@ impl Panel {
             rows.note(t!("System controls unavailable."));
             return;
         }
-        if rows.button(qa_id("system-refresh"), icons::GEAR, t!("Refresh devices"), "", false) && rows.active {
+        if qa_button(rows, qa_id("system-refresh"), icons::GEAR, t!("Refresh devices"), "", false) && rows.active {
             play_sound(bp, f, Cue::Confirm);
             self.cancel();
             bp.system.refresh_now(Some(&ctx));
@@ -310,8 +318,10 @@ impl Panel {
             // Focus::end moves the controller back to the first status tile.
             if controls.outputs.len() > 1 {
                 let rect = rows.next_rect(88.0);
-                let hit = rows.tile(item, rect);
+                let (hit, steam_skin) = qa_tile(rows, item, rect);
                 let s = rows.s;
+                let title_fg = if steam_skin && hit.focused { palette.focus_text } else { rows.theme.text };
+                let sub_fg = if steam_skin && hit.focused { palette.focus_subtext } else { rows.theme.text_dim };
                 let name_y = rect.bottom() - 26.0 * s;
                 let name_at = pos2(rect.center().x, name_y);
                 // Scrolling the selected name out of view revokes confirmation,
@@ -344,7 +354,7 @@ impl Panel {
                 for (icon, x) in
                     [(icons::CARET_LEFT, rect.left() + 26.0 * s), (icons::CARET_RIGHT, rect.right() - 26.0 * s)]
                 {
-                    p.text(pos2(x, rect.center().y), Align2::CENTER_CENTER, icon, w::font(21.0 * s), rows.theme.text);
+                    p.text(pos2(x, rect.center().y), Align2::CENTER_CENTER, icon, w::font(21.0 * s), title_fg);
                 }
                 let width = (rect.width() - 108.0 * s).max(1.0);
                 paint::line(
@@ -353,16 +363,16 @@ impl Panel {
                     Align2::CENTER_CENTER,
                     text,
                     w::font_semibold(20.0 * s),
-                    rows.theme.text,
+                    title_fg,
                     width,
                 );
                 let selected = self.preview.as_ref().map_or(output, |(_, to)| to);
                 let idx = controls.outputs.iter().position(|o| o == selected).unwrap_or(0);
                 let name = format!("{}/{}  {}", idx + 1, controls.outputs.len(), selected.label);
-                paint::line(p, name_at, Align2::CENTER_CENTER, &name, w::font(18.0 * s), rows.theme.text_dim, width);
+                paint::line(p, name_at, Align2::CENTER_CENTER, &name, w::font(18.0 * s), sub_fg, width);
             } else {
                 self.cancel();
-                rows.caption(t!("Default output"));
+                qa_caption(rows, t!("Default output"));
                 rows.note(&output.label);
             }
             if self.preview.is_some() {
@@ -388,7 +398,7 @@ impl Panel {
             let action = if sys.volume_muted { t!("Unmute") } else { t!("Mute") };
             let toggle = mute_action(sys.volume_muted, controls.raw_volume, controls.pending_audio, sys.can_set_volume);
             if (sys.can_set_volume || controls.pending_audio)
-                && rows.button(qa_id("mute"), icon, action, "", false)
+                && qa_button(rows, qa_id("mute"), icon, action, "", false)
                 && rows.active
                 && same_mute
                 && Self::directed_at(rows, step, "mute")
@@ -403,6 +413,51 @@ impl Panel {
                     MuteAction::Unmute(seen) => bp.system.unmute(output, seen, &ctx),
                 }
                 ctx.request_repaint();
+            }
+            // Active game / app per-stream volume slider (live PipeWire/PulseAudio mixer).
+            let active_stream = f
+                .app
+                .state
+                .playing
+                .and_then(|playing_id| controls.app_streams.iter().find(|st| st.app_id == Some(playing_id)))
+                .or_else(|| controls.app_streams.first());
+            if let Some(stream) = active_stream {
+                let label = if stream.app_name.is_empty() {
+                    t!("Per-app volume").to_owned()
+                } else {
+                    format!("{} · {}", t!("Per-app volume"), stream.app_name)
+                };
+                if let Some(value) = level(
+                    rows,
+                    step,
+                    "app-volume",
+                    icons::SPEAKER_HIGH,
+                    &label,
+                    Some(clamp_percent(stream.volume_pct)),
+                    0,
+                    !controls.pending_mixer,
+                ) {
+                    play_sound(bp, f, Cue::FocusMove);
+                    bp.system.set_stream_volume(&stream.stream_id, value, &ctx);
+                    ctx.request_repaint();
+                }
+            }
+            if let Some(source_id) = controls.mic_source_id.clone() {
+                let mic_muted = controls.mic_muted.unwrap_or(false);
+                let mic_icon = if mic_muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH };
+                if let Some(next_muted) = qa_toggle(
+                    rows,
+                    step,
+                    qa_id("mic-mute"),
+                    mic_icon,
+                    t!("Microphone mute"),
+                    mic_muted,
+                ) && !controls.pending_mixer
+                {
+                    play_sound(bp, f, Cue::Confirm);
+                    bp.system.set_mic_mute(&source_id, next_muted, &ctx);
+                    ctx.request_repaint();
+                }
             }
         } else {
             self.cancel();

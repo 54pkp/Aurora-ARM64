@@ -1,6 +1,6 @@
 //! Query compositor counts once. Never sample the game, change its LUTs
 //! or start a recurring monitoring job from the Performance page.
-use super::{DrawerRows, Frame, qa_id};
+use super::{DrawerRows, Frame, qa_button, qa_caption, qa_id};
 use crate::odin_sway::color::{self, Report};
 use crate::odin_sway::feedback::{OutputSummary, Request, View};
 use i18n::t;
@@ -203,7 +203,7 @@ impl Panel {
             }
         }
         let Some(snapshot) = self.snapshot else { return };
-        rows.caption(t!("Before opening the menu · Last 2 s"));
+        qa_caption(rows, t!("Before opening the menu · Last 2 s"));
         match snapshot {
             View::NoFrames => rows.note(t!("No recent display frames.")),
             View::Virtual(frames) => rows.note(&t!(
@@ -222,7 +222,7 @@ impl Panel {
 
     pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, frame: &Frame<'_>) {
         rows.separator();
-        rows.caption(t!("Direct scanout and color"));
+        qa_caption(rows, t!("Direct scanout and color"));
         if let Some((rx, _)) = self.pending.as_mut() {
             match rx.try_recv() {
                 Err(oneshot::error::TryRecvError::Empty) => {
@@ -272,7 +272,8 @@ impl Panel {
                 rows.note(&notice);
             }
         }
-        if rows.button(
+        if qa_button(
+            rows,
             qa_id("plane-check"),
             icons::MONITOR,
             t!("Check the internal panel"),

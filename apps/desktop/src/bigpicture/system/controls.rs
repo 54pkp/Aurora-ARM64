@@ -1,5 +1,7 @@
 //! Odin system controls. Only the worker is allowed to touch an audio or
 //! backlight backend. Cached requests are explicitly marked as unconfirmed.
+use super::audio_mixer::{AppAudioStream, AudioDeviceKind, AudioOutputDevice, HeadphoneUnplugGuard};
+use super::display_ergonomics::{BacklightCurve, ODIN3_MAX_BRIGHTNESS};
 use super::{RUNTIME_TOUCHSCREEN, SystemStatus, host_hardware_info, local_clock_hm};
 use super::telemetry::{Health, Refresh, minute};
 use std::path::PathBuf;
@@ -39,9 +41,24 @@ pub struct Backlight {
 }
 
 impl Backlight {
+    fn uses_perceptual_curve(&self) -> bool {
+        self.max > 100
+    }
+
+    fn curve(&self) -> BacklightCurve {
+        if self.max == ODIN3_MAX_BRIGHTNESS {
+            BacklightCurve::odin3()
+        } else {
+            BacklightCurve::new(self.max)
+        }
+    }
+
     fn raw_target(&self, percent: u8) -> u32 {
         if self.max == 0 {
             return 0;
+        }
+        if self.uses_perceptual_curve() {
+            return self.curve().percent_to_raw(percent);
         }
         ((u64::from(percent.clamp(5, 100)) * u64::from(self.max) + 50) / 100)
             .clamp(1, u64::from(self.max)) as u32
@@ -50,6 +67,9 @@ impl Backlight {
     fn quantized_percent(&self, percent: u8) -> u8 {
         if self.max == 0 {
             return percent.clamp(5, 100);
+        }
+        if self.uses_perceptual_curve() {
+            return self.curve().raw_to_percent(self.raw_target(percent));
         }
         super::scale_brightness_percent(self.raw_target(percent).into(), self.max.into())
     }
@@ -84,7 +104,11 @@ struct Light {
 
 impl Light {
     fn percent(&self) -> u8 {
-        super::scale_brightness_percent(self.raw.into(), self.id.max.into())
+        if self.id.uses_perceptual_curve() {
+            self.id.curve().raw_to_percent(self.raw)
+        } else {
+            super::scale_brightness_percent(self.raw.into(), self.id.max.into())
+        }
     }
 }
 
@@ -169,6 +193,23 @@ pub struct Controls {
     pub pending_radio: bool,
     #[allow(dead_code)]
     pub radio_error: RadioError,
+    pub app_streams: Vec<AppAudioStream>,
+    pub mic_source_id: Option<String>,
+    pub mic_muted: Option<bool>,
+    pub pending_mixer: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct MixerSnapshot {
+    pub streams: Vec<AppAudioStream>,
+    pub mic_source_id: Option<String>,
+    pub mic_muted: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+enum MixerRequest {
+    StreamVolume { stream_id: String, volume_pct: u8 },
+    MicMute { source_id: String, muted: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -183,12 +224,15 @@ struct Job {
     audio: Option<Request>,
     light: Option<(Backlight, u8)>,
     radio: Option<RadioRequest>,
+    mixer: Option<MixerRequest>,
     read_audio: bool,
     read_radios: bool,
+    read_mixer: bool,
     require_muted: bool,
     audio_queued_at: Option<Instant>,
     light_queued_at: Option<Instant>,
     radio_queued_at: Option<Instant>,
+    mixer_queued_at: Option<Instant>,
     read_sysfs: bool,
     read_clock: bool,
     queued_at: Option<Instant>,
@@ -200,9 +244,11 @@ impl Job {
             && !self.read_audio
             && !self.read_sysfs
             && !self.read_radios
+            && !self.read_mixer
             && self.audio.is_none()
             && self.light.is_none()
             && self.radio.is_none()
+            && self.mixer.is_none()
     }
 
     fn levels(&mut self, target: &Target, volume: Option<u8>, mute: bool) {
@@ -232,6 +278,15 @@ trait Backend {
     fn set_radio(&mut self, _request: RadioRequest) -> bool {
         false
     }
+    fn mixer_snapshot(&mut self) -> MixerSnapshot {
+        MixerSnapshot::default()
+    }
+    fn set_stream_volume(&mut self, _stream_id: &str, _volume_pct: u8) -> bool {
+        false
+    }
+    fn set_mic_mute(&mut self, _source_id: &str, _muted: bool) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]
@@ -239,6 +294,7 @@ struct Report {
     audio: Option<Audio>,
     light: Option<Light>,
     radios: Option<Radios>,
+    mixer: Option<MixerSnapshot>,
     health: Health,
     clock: Option<(u64, String)>,
     audio_error: bool,
@@ -447,6 +503,39 @@ fn adjust_radio(
     }
 }
 
+fn output_to_mixer_device(output: &Output, volume: u16, muted: bool) -> AudioOutputDevice {
+    let (id, combined) = match &output.target {
+        Target::Pulse { name, .. } => (name.clone(), format!("{name} {}", output.label)),
+        Target::PulsePort { name, port, .. } => (name.clone(), format!("{name} {port} {}", output.label)),
+        Target::Wire { id, name, .. } => (id.to_string(), format!("{name} {}", output.label)),
+    };
+    let lower = combined.to_ascii_lowercase();
+    let device_kind = if lower.contains("bluez") || lower.contains("bluetooth") {
+        if lower.contains("headset") || lower.contains("hfp") || lower.contains("hsp") {
+            AudioDeviceKind::BluetoothHandsfree
+        } else {
+            AudioDeviceKind::BluetoothA2dp
+        }
+    } else if lower.contains("headphone") || lower.contains("headset") || output.label.contains("耳机") {
+        AudioDeviceKind::WiredHeadphones
+    } else if lower.contains("hdmi") || lower.contains("displayport") {
+        AudioDeviceKind::HdmiDisplayPort
+    } else if lower.contains("usb") || lower.contains("dock") {
+        AudioDeviceKind::UsbAudio
+    } else {
+        AudioDeviceKind::BuiltInSpeakers
+    };
+    AudioOutputDevice {
+        id,
+        friendly_name: output.label.clone(),
+        device_kind,
+        volume_pct: volume.min(150) as u8,
+        muted,
+        is_default: true,
+        bluetooth_codec: None,
+    }
+}
+
 fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) -> Report {
     let started = Instant::now();
     backend.begin(started + Duration::from_secs(3));
@@ -499,6 +588,26 @@ fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) ->
         backend.begin(Instant::now() + Duration::from_millis(1200));
         report.radios = Some(backend.radios());
     }
+    if let Some(req) = &job.mixer {
+        let queued = job.mixer_queued_at.or(job.queued_at).unwrap_or(started);
+        let fresh = running() && queued.elapsed() < Duration::from_secs(2);
+        if fresh {
+            let _ = match req {
+                MixerRequest::StreamVolume { stream_id, volume_pct } => {
+                    backend.set_stream_volume(stream_id, *volume_pct)
+                }
+                MixerRequest::MicMute { source_id, muted } => {
+                    backend.set_mic_mute(source_id, *muted)
+                }
+            };
+            if running() {
+                report.mixer = Some(backend.mixer_snapshot());
+            }
+        }
+    } else if job.read_mixer && running() {
+        backend.begin(Instant::now() + Duration::from_millis(900));
+        report.mixer = Some(backend.mixer_snapshot());
+    }
     if job.read_sysfs && running() {
         // A slow audio query must not consume the telemetry budget.
         // Every power and Wi-Fi helper shares this single deadline.
@@ -524,6 +633,8 @@ struct State {
     audio_retry: Option<Instant>,
     light_retry: Option<Instant>,
     radios_at: Option<Instant>,
+    mixer_at: Option<Instant>,
+    unplug_guard: HeadphoneUnplugGuard,
     refresh: Refresh,
     wake: Vec<egui::Context>,
     shutdown: bool,
@@ -546,13 +657,17 @@ impl State {
     }
 
     fn has_fast_work(&self) -> bool {
-        self.queued.read_clock || self.queued.light.is_some() || self.queued.audio.is_some()
+        self.queued.read_clock
+            || self.queued.light.is_some()
+            || self.queued.audio.is_some()
+            || self.queued.mixer.is_some()
     }
 
     fn has_slow_work(&self) -> bool {
         self.queued.read_sysfs
             || self.queued.read_audio
             || self.queued.read_radios
+            || self.queued.read_mixer
             || self.queued.radio.is_some()
     }
 
@@ -574,9 +689,11 @@ impl State {
             let job = Job {
                 audio: self.queued.audio.take(),
                 light: self.queued.light.take(),
+                mixer: self.queued.mixer.take(),
                 require_muted: std::mem::take(&mut self.queued.require_muted),
                 audio_queued_at: self.queued.audio_queued_at.take(),
                 light_queued_at: self.queued.light_queued_at.take(),
+                mixer_queued_at: self.queued.mixer_queued_at.take(),
                 queued_at: self.queued.queued_at,
                 ..Job::default()
             };
@@ -593,6 +710,7 @@ impl State {
             radio: self.queued.radio.take(),
             read_audio: std::mem::take(&mut self.queued.read_audio),
             read_radios: std::mem::take(&mut self.queued.read_radios),
+            read_mixer: std::mem::take(&mut self.queued.read_mixer),
             radio_queued_at: self.queued.radio_queued_at.take(),
             read_sysfs: std::mem::take(&mut self.queued.read_sysfs),
             queued_at: self.queued.queued_at,
@@ -679,6 +797,23 @@ impl State {
             } else {
                 None
             };
+            if let Some(audio) = &self.report.audio {
+                let dev = output_to_mixer_device(&audio.current, audio.volume, audio.muted);
+                // Only auto-mute speakers on passive hotplug refreshes, never on explicit user switches.
+                let allow_auto_mute = job.read_audio && job.audio.is_none();
+                if self.unplug_guard.observe_active_output(Some(&dev), allow_auto_mute).is_some()
+                    && self.queued.audio.is_none()
+                {
+                    self.queued.levels(&audio.current.target, None, true);
+                    self.queued.audio_queued_at = Some(now);
+                }
+            }
+        }
+        if job.read_mixer || job.mixer.is_some() {
+            if let Some(mixer) = report.mixer {
+                self.report.mixer = Some(mixer);
+            }
+            self.mixer_at = Some(Instant::now());
         }
         if (job.read_sysfs || job.light.is_some()) && !stale_light {
             let had_light = self.report.light.is_some();
@@ -773,6 +908,12 @@ impl State {
             status.volume_muted = a.muted;
             status.can_set_volume = !state.switching && !self.unavailable;
         }
+        if let Some(m) = &self.report.mixer {
+            state.app_streams = m.streams.clone();
+            state.mic_source_id = m.mic_source_id.clone();
+            state.mic_muted = m.mic_muted;
+        }
+        state.pending_mixer = self.active_fast.mixer.is_some() || self.queued.mixer.is_some();
         if let Some(l) = &self.report.light {
             state.light = Some(l.id.clone());
             status.brightness_percent = Some(l.percent());
@@ -1012,6 +1153,7 @@ impl SystemMonitor {
         let first_audio = s.queued.audio.is_none();
         let first_light = s.queued.light.is_none();
         let first_radio = s.queued.radio.is_none();
+        let first_mixer = s.queued.mixer.is_none();
         f(&mut s);
         // Never inherit the age of a queued read or renew a merged write.
         if first_audio && s.queued.audio.is_some() {
@@ -1022,6 +1164,9 @@ impl SystemMonitor {
         }
         if first_radio && s.queued.radio.is_some() {
             s.queued.radio_queued_at = Some(Instant::now());
+        }
+        if first_mixer && s.queued.mixer.is_some() {
+            s.queued.mixer_queued_at = Some(Instant::now());
         }
         if !s.queued.empty() || !s.active.empty() || !s.active_fast.empty() {
             if let Some(ctx) = ctx
@@ -1068,6 +1213,13 @@ impl SystemMonitor {
                 && s.radios_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
             {
                 s.queued.read_radios = true;
+            }
+            if want_audio
+                && !s.active.read_mixer
+                && s.active_fast.mixer.is_none()
+                && s.mixer_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
+            {
+                s.queued.read_mixer = true;
             }
         });
         let (mut status, retry) = {
@@ -1118,6 +1270,8 @@ impl SystemMonitor {
         state.audio_retry = None;
         state.light_retry = None;
         state.radios_at = None;
+        state.mixer_at = None;
+        state.unplug_guard.reset();
         state.refresh = Refresh::after_gap();
         state.report = Report::default();
         state.wake.clear();
@@ -1131,6 +1285,32 @@ impl SystemMonitor {
             s.queued.read_sysfs = true;
             s.queued.read_audio = true;
             s.queued.read_radios = true;
+            s.queued.read_mixer = true;
+        });
+    }
+
+    pub fn set_stream_volume(&mut self, stream_id: &str, volume_pct: u8, ctx: &egui::Context) {
+        let stream_id = stream_id.to_owned();
+        let volume_pct = volume_pct.min(100);
+        self.update(Some(ctx), |s| {
+            if let Some(mixer) = s.report.mixer.as_mut()
+                && let Some(stream) = mixer.streams.iter_mut().find(|st| st.stream_id == stream_id)
+            {
+                stream.volume_pct = volume_pct;
+            }
+            s.queued.mixer = Some(MixerRequest::StreamVolume { stream_id, volume_pct });
+        });
+    }
+
+    pub fn set_mic_mute(&mut self, source_id: &str, muted: bool, ctx: &egui::Context) {
+        let source_id = source_id.to_owned();
+        self.update(Some(ctx), |s| {
+            if let Some(mixer) = s.report.mixer.as_mut()
+                && mixer.mic_source_id.as_deref() == Some(source_id.as_str())
+            {
+                mixer.mic_muted = Some(muted);
+            }
+            s.queued.mixer = Some(MixerRequest::MicMute { source_id, muted });
         });
     }
 
@@ -1467,7 +1647,9 @@ fn s01_brightness_min_floor_and_clamping_never_black_out_screen() {
         for req in [0_u8, 1, 4, 5] {
             let raw = panel.raw_target(req);
             assert!((1..=max).contains(&raw), "max={max} req={req} raw={raw}");
-            assert!(panel.quantized_percent(req) >= 5, "max={max} req={req}");
+            if max <= 100 || req >= 5 {
+                assert!(panel.quantized_percent(req) >= 5, "max={max} req={req}");
+            }
         }
         assert_eq!(panel.raw_target(100), max);
         assert_eq!(panel.raw_target(255), max);
@@ -1616,4 +1798,75 @@ fn fast_write_lane_bypasses_slow_telemetry_and_blocks_stale_readback() {
     assert_eq!(cached.health.wifi, super::telemetry::Wifi::Connected);
     assert!(!cached.controls.audio_error);
     assert!(!cached.controls.light_error);
+}
+
+#[test]
+fn odin3_perceptual_backlight_curve_is_monotonic_and_sublinear() {
+    let panel = Backlight { path: "ae94000.dsi.0".into(), max: ODIN3_MAX_BRIGHTNESS };
+    let curve = BacklightCurve::odin3();
+
+    // 0% maps to the safe anti-blackout floor (never 0 / black screen).
+    let raw_0 = panel.raw_target(0);
+    assert_eq!(raw_0, curve.min_visible());
+    assert!(raw_0 >= 1);
+
+    // 50% perceptual is strictly less than linear 50% (2048).
+    let raw_50 = panel.raw_target(50);
+    assert!(raw_50 < ODIN3_MAX_BRIGHTNESS / 2, "expected perceptual 50% ({raw_50}) < linear 50%");
+
+    // 100% maps to full panel max_brightness.
+    assert_eq!(panel.raw_target(100), ODIN3_MAX_BRIGHTNESS);
+
+    // Monotonic across 0..=100 and inverse Light::percent() round-trips cleanly.
+    let mut prev = 0_u32;
+    for pct in 0_u8..=100 {
+        let raw = panel.raw_target(pct);
+        assert!(raw >= prev, "non-monotonic at {pct}%: {raw} < {prev}");
+        prev = raw;
+        let light = Light { id: panel.clone(), raw, writable: true };
+        assert_eq!(light.percent(), pct);
+    }
+}
+
+#[test]
+fn headphone_unplug_passive_refresh_queues_speaker_auto_mute() {
+    let headphones = Output {
+        target: Target::Pulse { name: "alsa_output.headphones".into(), index: 1 },
+        label: "Wired Headphones".into(),
+    };
+    let speakers = Output {
+        target: Target::Pulse { name: "alsa_output.internal.analog-stereo".into(), index: 2 },
+        label: "Built-in Speakers".into(),
+    };
+
+    let mut state = State::default();
+    state.queued.read_audio = true;
+    state.next();
+    state.complete(Report {
+        audio: Some(Audio {
+            current: headphones.clone(),
+            outputs: vec![headphones, speakers.clone()],
+            volume: 65,
+            muted: false,
+        }),
+        ..Default::default()
+    });
+    assert!(state.queued.audio.is_none());
+
+    // Passive refresh sees headphones unplugged and speakers active & unmuted -> auto-mute queued.
+    state.queued.read_audio = true;
+    state.next();
+    state.complete(Report {
+        audio: Some(Audio {
+            current: speakers.clone(),
+            outputs: vec![speakers.clone()],
+            volume: 65,
+            muted: false,
+        }),
+        ..Default::default()
+    });
+    assert!(matches!(
+        state.queued.audio,
+        Some(Request::Levels { ref target, volume: None, mute: true }) if *target == speakers.target
+    ));
 }
