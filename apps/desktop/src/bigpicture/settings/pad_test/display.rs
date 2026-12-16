@@ -1,9 +1,20 @@
 use super::{Buttons, Device, MotionReason, View};
 use crate::bigpicture::paint;
+use crate::bigpicture::steam_skin_settings;
+use crate::bigpicture::steam_skin_switch::ActiveSkin;
+use client::pads::gyro::{CalibrationState, GyroBias};
 use client::{LiveInput, PadCalibration};
-use egui::{Align2, Color32, Id, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2, vec2};
+use egui::{Align2, Color32, CornerRadius, Id, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, vec2};
 use i18n::t;
 use ui::{Theme, widgets as w};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GyroCalUi {
+    pub(super) state: CalibrationState,
+    pub(super) progress: f32,
+    pub(super) bias: GyroBias,
+    pub(super) can_calibrate: bool,
+}
 
 fn sanitize_axis(v: f32) -> f32 {
     if !v.is_finite() {
@@ -87,12 +98,34 @@ fn format_device_subtitle(pad: &Device) -> String {
 struct Canvas<'a> {
     p: &'a Painter,
     t: &'a Theme,
+    steam_skin: bool,
     at: Pos2,
     s: f32,
     text_scale: f32,
 }
 
 impl Canvas<'_> {
+    fn bg_color(&self) -> Color32 {
+        if self.steam_skin { steam_skin_settings::COLOR_CONTENT_BG } else { self.t.bg }
+    }
+    fn surface_color(&self) -> Color32 {
+        if self.steam_skin { steam_skin_settings::COLOR_ROW_SURFACE } else { self.t.surface }
+    }
+    fn raised_color(&self) -> Color32 {
+        if self.steam_skin { steam_skin_settings::COLOR_RAIL_ACTIVE_IDLE } else { self.t.raised }
+    }
+    fn accent_color(&self) -> Color32 {
+        if self.steam_skin { steam_skin_settings::COLOR_ACCENT } else { self.t.accent }
+    }
+    fn text_color(&self) -> Color32 {
+        if self.steam_skin { steam_skin_settings::COLOR_TEXT_PRIMARY } else { self.t.text }
+    }
+    fn text_dim_color(&self) -> Color32 {
+        if self.steam_skin { steam_skin_settings::COLOR_TEXT_SECONDARY } else { self.t.text_dim }
+    }
+    fn card_radius(&self) -> CornerRadius {
+        if self.steam_skin { CornerRadius::same(4) } else { paint::radius(18.0 * self.s) }
+    }
     fn point(&self, x: f32, y: f32) -> Pos2 {
         self.at + vec2(x, y) * self.s
     }
@@ -116,34 +149,41 @@ impl Canvas<'_> {
     }
     fn card(&self, x: f32, y: f32, w: f32, h: f32) {
         self.p
-            .rect_filled(self.box_at(x, y, w, h), paint::radius(18.0 * self.s), self.t.surface);
+            .rect_filled(self.box_at(x, y, w, h), self.card_radius(), self.surface_color());
     }
     fn key(&self, x: f32, y: f32, width: f32, label: &str, bit: u32, view: &View) {
         let t = self.t;
         let seen = view.seen.0 & bit != 0;
         let on = view.live.as_ref().is_some_and(|l| Buttons::from_live(l).0 & bit != 0);
+        let accent = self.accent_color();
+        let raised = self.raised_color();
         let bg = if on {
-            t.accent
+            accent
         } else if seen {
-            w::mix(t.raised, t.accent, 0.16)
+            w::mix(raised, accent, 0.16)
         } else {
-            t.raised
+            raised
         };
         let r = self.box_at(x, y, width, 44.0);
-        self.p.rect_filled(r, paint::radius(11.0 * self.s), bg);
+        let key_rad = if self.steam_skin { CornerRadius::same(4) } else { paint::radius(11.0 * self.s) };
+        self.p.rect_filled(r, key_rad, bg);
         let color = if on {
-            t.on_accent
+            if self.steam_skin { steam_skin_settings::COLOR_FOCUS_TEXT } else { t.on_accent }
         } else if seen {
-            t.text
+            self.text_color()
         } else {
-            t.text_dim
+            self.text_dim_color()
         };
         self.center(x, y, width - 6.0, label, color, 19.0);
         if seen {
             self.p.circle_filled(
                 self.point(x + width * 0.5 - 7.0, y - 15.0),
                 2.8 * self.s,
-                if on { t.on_accent } else { t.accent },
+                if on {
+                    if self.steam_skin { steam_skin_settings::COLOR_FOCUS_TEXT } else { t.on_accent }
+                } else {
+                    accent
+                },
             );
         }
     }
@@ -343,7 +383,26 @@ pub(super) fn draw(
     leaving: bool,
     swap: bool,
 ) -> bool {
+    draw_with_gyro(ui, t, user_scale, pad, view, c, leaving, swap, None).0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_with_gyro(
+    ui: &mut Ui,
+    t: &Theme,
+    user_scale: f32,
+    pad: &Device,
+    view: &View,
+    c: PadCalibration,
+    leaving: bool,
+    swap: bool,
+    gyro: Option<GyroCalUi>,
+) -> (bool, bool) {
     let c = c.clamped();
+    let steam_skin = ui
+        .ctx()
+        .data(|d| d.get_temp::<ActiveSkin>(Id::unique("aurora_active_skin")))
+        .is_some_and(ActiveSkin::is_steam_game_mode);
     let screen = ui.max_rect();
     let safe_w = if screen.width().is_finite() { screen.width().max(0.0) } else { 0.0 };
     let safe_h = if screen.height().is_finite() { screen.height().max(0.0) } else { 0.0 };
@@ -356,26 +415,31 @@ pub(super) fn draw(
     let d = Canvas {
         p: ui.painter(),
         t,
+        steam_skin,
         at: screen.center() - vec2(640., 360.) * s,
         s,
         text_scale,
     };
-    d.p.rect_filled(screen, 0, t.bg);
-    d.text(44., 43., 660., Align2::LEFT_CENTER, t!("Controller input test"), t.text, 34.);
+    let text_col = d.text_color();
+    let dim_col = d.text_dim_color();
+    let accent_col = d.accent_color();
+    d.p.rect_filled(screen, 0, d.bg_color());
+    d.text(44., 43., 660., Align2::LEFT_CENTER, t!("Controller input test"), text_col, 34.);
     d.text(
         44.,
         88.,
         840.,
         Align2::LEFT_CENTER,
         &format_device_subtitle(pad),
-        t.text_dim,
+        dim_col,
         19.,
     );
+    let mut calibrate_clicked = false;
     if let Some(live) = view.live.as_ref() {
-        d.p.circle_stroke(d.point(951., 47.), 7. * s, Stroke::new(2. * s, t.text));
-        d.text(968., 47., 111., Align2::LEFT_CENTER, t!("Raw"), t.text_dim, 18.);
-        d.p.circle_filled(d.point(1081., 47.), 7. * s, t.accent);
-        d.text(1098., 47., 146., Align2::LEFT_CENTER, t!("Calibrated"), t.text, 18.);
+        d.p.circle_stroke(d.point(951., 47.), 7. * s, Stroke::new(2. * s, text_col));
+        d.text(968., 47., 111., Align2::LEFT_CENTER, t!("Raw"), dim_col, 18.);
+        d.p.circle_filled(d.point(1081., 47.), 7. * s, accent_col);
+        d.text(1098., 47., 146., Align2::LEFT_CENTER, t!("Calibrated"), text_col, 18.);
         d.card(222., 362., 360., 484.);
         d.card(1058., 362., 360., 484.);
         d.card(640., 362., 436., 484.);
@@ -383,29 +447,97 @@ pub(super) fn draw(
         d.side(1058., false, live, c);
         d.buttons(view);
         d.motion(pad, live, &view.motion_reason, c);
+        if let Some(cal_ui) = gyro {
+            match cal_ui.state {
+                CalibrationState::Sampling { collected, target, .. } => {
+                    let bar = d.box_at(640., 590., 360., 14.);
+                    let bar_rad = if steam_skin { CornerRadius::same(4) } else { paint::radius(6. * s) };
+                    d.p.rect_filled(bar, bar_rad, d.bg_color());
+                    let frac = cal_ui.progress.clamp(0.0, 1.0);
+                    if frac > 0.0 {
+                        d.p.rect_filled(
+                            Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height())),
+                            bar_rad,
+                            accent_col,
+                        );
+                    }
+                    let status = format!("{} ({collected}/{target})", t!("Calibrating…"));
+                    d.center(640., 590., 350., &status, text_col, 13.);
+                }
+                _ if cal_ui.can_calibrate => {
+                    if cal_ui.bias.calibrated {
+                        let [bx, by, bz] = cal_ui.bias.offset_deg_s;
+                        let bias_txt = format!("Bias ({bx:+.2}, {by:+.2}, {bz:+.2})");
+                        d.center(640., 590., 350., &bias_txt, dim_col, 13.);
+                    }
+                    let cal_btn_h = 44.0_f32.max(36.0 * s) / s;
+                    let cal_rect = d.box_at(640., 659., 316., cal_btn_h.min(62.0));
+                    let cal_hit = ui.interact(cal_rect, Id::unique("calibrate-gyro-drift"), Sense::click());
+                    let btn_rad = if steam_skin { CornerRadius::same(4) } else { paint::radius(11. * s) };
+                    let (btn_bg, btn_fg) = if cal_hit.hovered() {
+                        if steam_skin {
+                            (steam_skin_settings::COLOR_FOCUS_PILL, steam_skin_settings::COLOR_FOCUS_TEXT)
+                        } else {
+                            (accent_col, t.on_accent)
+                        }
+                    } else {
+                        (d.raised_color(), text_col)
+                    };
+                    d.p.rect_filled(cal_rect, btn_rad, btn_bg);
+                    if steam_skin && cal_hit.hovered() {
+                        d.p.rect_stroke(
+                            cal_rect,
+                            btn_rad,
+                            Stroke::new(1.5, accent_col),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    d.center(640., 659., 300., t!("Calibrate Gyro Zero-Drift"), btn_fg, 17.);
+                    calibrate_clicked = cal_hit.clicked();
+                }
+                _ => {}
+            }
+        }
     } else {
         let message = if view.disconnected {
             t!("Controller disconnected. Return to settings and select it again.")
         } else {
             t!("Waiting for controller data…")
         };
-        d.center(640., 356., 1160., message, t.text, 27.);
+        d.center(640., 356., 1160., message, text_col, 27.);
     }
     let notice = if leaving {
         t!("Release the controls and center the sticks to return.")
+    } else if gyro.is_some_and(|g| matches!(g.state, CalibrationState::Sampling { .. })) {
+        t!("Calibrating…")
     } else if c.nintendo_layout {
         t!("Showing input before Nintendo button remapping.")
     } else {
         t!("A dot marks each button you have pressed. No settings will change.")
     };
-    d.text(44., 659., 830., Align2::LEFT_CENTER, notice, t.text_dim, 19.);
+    let notice_max_w = if gyro.is_some_and(|g| g.can_calibrate) { 420. } else { 830. };
+    d.text(44., 659., notice_max_w, Align2::LEFT_CENTER, notice, dim_col, 19.);
     let finish = d.box_at(1074., 659., 328., 62.);
     let hit = ui.interact(finish, Id::unique("close-controller-test"), Sense::click());
-    d.p.rect_filled(
-        finish,
-        paint::radius(13. * s),
-        if hit.hovered() { t.accent } else { t.raised },
-    );
+    let finish_rad = if steam_skin { CornerRadius::same(4) } else { paint::radius(13. * s) };
+    let (finish_bg, finish_fg) = if hit.hovered() {
+        if steam_skin {
+            (steam_skin_settings::COLOR_FOCUS_PILL, steam_skin_settings::COLOR_FOCUS_TEXT)
+        } else {
+            (accent_col, t.on_accent)
+        }
+    } else {
+        (d.raised_color(), text_col)
+    };
+    d.p.rect_filled(finish, finish_rad, finish_bg);
+    if steam_skin && hit.hovered() {
+        d.p.rect_stroke(
+            finish,
+            finish_rad,
+            Stroke::new(1.5, accent_col),
+            StrokeKind::Inside,
+        );
+    }
     let button = if swap { "A" } else { "B" };
     let label = if leaving {
         t!("Returning…").to_string()
@@ -417,10 +549,10 @@ pub(super) fn draw(
         659.,
         314.,
         &label,
-        if hit.hovered() { t.on_accent } else { t.text },
+        finish_fg,
         21.,
     );
-    hit.clicked()
+    (hit.clicked(), calibrate_clicked)
 }
 
 #[cfg(test)]

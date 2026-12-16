@@ -56,6 +56,14 @@ pub const CONTENT_PADDING: f32 = 28.0;
 pub const STANDARD_ROW_HEIGHT: f32 = 52.0;
 /// Standard category rail row height in logical pixels.
 pub const RAIL_ROW_HEIGHT: f32 = 44.0;
+/// Minimum pointer/touch target height floor in logical pixels.
+pub const MIN_TOUCH_TARGET_PX: f32 = 44.0;
+
+/// Compute scaled SteamOS settings rail row height enforcing the `>= 44.0px` touch target floor.
+pub fn scaled_rail_row_height(s: f32) -> f32 {
+    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+    (STANDARD_ROW_HEIGHT * s).max(MIN_TOUCH_TARGET_PX)
+}
 /// Horizontal inset inside the category rail.
 pub const RAIL_PADDING_X: f32 = 12.0;
 /// Vertical inset inside the category rail.
@@ -905,6 +913,29 @@ pub fn paint_settings_value_row(
     }
 }
 
+/// Paint a segmented storage category breakdown bar (Games / Shaders / Compatdata / Workshop / Free).
+pub fn paint_storage_breakdown_bar(
+    painter: &Painter,
+    rect: Rect,
+    segments: &[(f32, Color32)],
+) {
+    if !rect.is_positive() {
+        return;
+    }
+    let rounding = CornerRadius::same(4);
+    painter.rect_filled(rect, rounding, COLOR_RAIL_ACTIVE_IDLE);
+    let mut x = rect.left();
+    for &(frac, color) in segments {
+        let f = if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 };
+        let w = (rect.width() * f).min(rect.right() - x).max(0.0);
+        if w > 0.5 {
+            let seg = Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height()));
+            painter.rect_filled(seg, CornerRadius::same(2), color);
+            x += w;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 5. Unit Tests
 // ---------------------------------------------------------------------------
@@ -1207,5 +1238,8 @@ mod tests {
         assert_eq!(COLOR_RAIL_ACTIVE_IDLE, Color32::from_rgb(0x23, 0x26, 0x2e));
         assert_eq!(RAIL_WIDTH, 280.0);
         assert_eq!(MAX_CONTENT_WIDTH, 1100.0);
+        assert!(scaled_rail_row_height(0.67) >= 44.0);
+        assert!(scaled_rail_row_height(1.0) >= 52.0);
+        assert!(scaled_rail_row_height(f32::NAN) >= 44.0);
     }
 }
