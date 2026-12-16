@@ -122,6 +122,17 @@ impl OfflineUnavailable {
             }
         }
     }
+
+    /// Offline startup failures require a prior online sign-in rather than an automatic retry loop.
+    pub const fn is_retryable(self) -> bool {
+        false
+    }
+}
+
+impl std::fmt::Display for OfflineUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
 }
 
 fn decode_account(owner: SteamId, text: &str) -> Option<AccountCache> {
@@ -169,6 +180,9 @@ pub fn load_account(steam_id: SteamId) -> Option<AccountCache> {
 pub fn inspect_account_for(steam_id: SteamId, account: &str) -> Result<AccountCache, OfflineUnavailable> {
     if steam_id == 0 || account.trim().is_empty() {
         return Err(OfflineUnavailable::InvalidAccount);
+    }
+    if is_ephemeral(steam_id) {
+        return Err(OfflineUnavailable::NoCachedAccount);
     }
     inspect_account_at(&dir(steam_id).join("account.json"), steam_id, account)
 }
@@ -266,13 +280,24 @@ fn publish_in_order(
 fn save_confirmed_account(cache: &AccountCache, order: u64, gaps: &crate::pics::Gaps) {
     if !cache.belongs_to(cache.steam_id) || is_ephemeral(cache.steam_id) { return; }
     let path = dir(cache.steam_id).join("account.json");
-    let Ok(json) = serde_json::to_vec(cache) else { return };
     // Preserve unreadable, conflicting or newer snapshots. Never replace a
     // healthy nonempty library with an ambiguous empty result.
     static WRITES: std::sync::Mutex<BTreeMap<SteamId, u64>> = std::sync::Mutex::new(BTreeMap::new());
     let Ok(mut writes) = WRITES.lock() else { return };
-    publish_in_order(&mut writes, cache.steam_id, order, || {
-        match std::fs::read_to_string(&path) {
+    save_confirmed_account_at(&path, &mut writes, cache, order, gaps);
+}
+
+fn save_confirmed_account_at(
+    path: &Path,
+    writes: &mut BTreeMap<SteamId, u64>,
+    cache: &AccountCache,
+    order: u64,
+    gaps: &crate::pics::Gaps,
+) {
+    if !cache.belongs_to(cache.steam_id) || is_ephemeral(cache.steam_id) { return; }
+    let Ok(json) = serde_json::to_vec(cache) else { return };
+    publish_in_order(writes, cache.steam_id, order, || {
+        match std::fs::read_to_string(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Ok(text) if can_replace(cache, &text) => {
                 // Check under the existing publication lock, including delayed
@@ -285,7 +310,7 @@ fn save_confirmed_account(cache: &AccountCache, order: u64, gaps: &crate::pics::
             }
             _ => return false,
         }
-        match crate::store::write_private(&path, &json) {
+        match crate::store::write_private(path, &json) {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!("offline library could not be saved ({:?})", e.kind());
@@ -467,45 +492,73 @@ fn merge_one_session(list: &mut Vec<PlaySession>, incoming: PlaySession) {
         return;
     }
     if incoming.start > 0 {
-        if let Some(pending) = list.iter_mut().find(|x| {
+        let reported_idx = list.iter().position(|x| {
+            x.reported
+                && x.app_id == incoming.app_id
+                && x.start == incoming.start
+                && x.offline == incoming.offline
+        });
+        let pending_idx = list.iter().position(|x| {
             !x.reported
                 && x.app_id == incoming.app_id
                 && x.start == incoming.start
                 && x.offline == incoming.offline
-        }) {
-            if !incoming.reported {
-                pending.seconds = pending.seconds.max(incoming.seconds);
+        });
+
+        if !incoming.reported {
+            if let Some(r_idx) = reported_idx {
+                let covered = list[r_idx].seconds;
+                if incoming.seconds <= covered {
+                    return;
+                }
+                if let Some(delta_start) = incoming.start.checked_add(covered) {
+                    let delta = PlaySession {
+                        app_id: incoming.app_id,
+                        start: delta_start,
+                        seconds: incoming.seconds - covered,
+                        offline: incoming.offline,
+                        reported: false,
+                    };
+                    merge_one_session(list, delta);
+                }
                 return;
             }
-            if incoming.seconds >= pending.seconds {
-                pending.seconds = incoming.seconds;
-                pending.reported = true;
+            if let Some(p_idx) = pending_idx {
+                list[p_idx].seconds = list[p_idx].seconds.max(incoming.seconds);
                 return;
             }
-        }
-        let reported_max = list
-            .iter()
-            .filter(|x| {
-                x.reported
-                    && x.app_id == incoming.app_id
-                    && x.start == incoming.start
-                    && x.offline == incoming.offline
-            })
-            .map(|x| x.seconds)
-            .max();
-        if let Some(covered) = reported_max {
-            if incoming.seconds <= covered {
+        } else {
+            let covered = if let Some(r_idx) = reported_idx {
+                if incoming.seconds > list[r_idx].seconds {
+                    list[r_idx].seconds = incoming.seconds;
+                }
+                list[r_idx].seconds
+            } else {
+                incoming.seconds
+            };
+            if let Some(p_idx) = pending_idx {
+                let pending_secs = list[p_idx].seconds;
+                if reported_idx.is_some() {
+                    list.remove(p_idx);
+                } else {
+                    list[p_idx].seconds = covered;
+                    list[p_idx].reported = true;
+                }
+                if pending_secs > covered
+                    && let Some(delta_start) = incoming.start.checked_add(covered)
+                {
+                    let delta = PlaySession {
+                        app_id: incoming.app_id,
+                        start: delta_start,
+                        seconds: pending_secs - covered,
+                        offline: incoming.offline,
+                        reported: false,
+                    };
+                    merge_one_session(list, delta);
+                }
                 return;
             }
-            if !incoming.reported {
-                let delta = PlaySession {
-                    app_id: incoming.app_id,
-                    start: incoming.start.saturating_add(covered),
-                    seconds: incoming.seconds - covered,
-                    offline: incoming.offline,
-                    reported: false,
-                };
-                merge_one_session(list, delta);
+            if reported_idx.is_some() {
                 return;
             }
         }
@@ -524,6 +577,14 @@ pub fn merge_play_sessions(existing: &[PlaySession], incoming: &[PlaySession]) -
     merged
 }
 
+/// Deduplicated, normalized offline play sessions that still need to be sent to Steam.
+pub fn unsent_play_sessions(sessions: &[PlaySession]) -> Vec<PlaySession> {
+    merge_play_sessions(&[], sessions)
+        .into_iter()
+        .filter(|s| !s.reported && s.seconds > 0)
+        .collect()
+}
+
 pub fn play_sessions(steam_id: SteamId) -> Vec<PlaySession> {
     if steam_id == 0 {
         return Vec::new();
@@ -532,7 +593,8 @@ pub fn play_sessions(steam_id: SteamId) -> Vec<PlaySession> {
 }
 
 fn play_sessions_at(path: &Path) -> Vec<PlaySession> {
-    read(path).unwrap_or_default()
+    let raw: Vec<PlaySession> = read(path).unwrap_or_default();
+    merge_play_sessions(&[], &raw)
 }
 
 pub fn record_play(steam_id: SteamId, s: PlaySession) {
@@ -547,9 +609,9 @@ fn record_play_at(path: &Path, s: PlaySession) {
         return;
     }
     let _guard = PLAYTIME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let existing = play_sessions_at(path);
-    let merged = merge_play_sessions(&existing, &[s]);
-    if merged != existing {
+    let raw: Vec<PlaySession> = read(path).unwrap_or_default();
+    let merged = merge_play_sessions(&raw, &[s]);
+    if merged != raw {
         write(path, &merged);
     }
 }
@@ -567,43 +629,29 @@ fn mark_reported_at(path: &Path, sent: &[PlaySession]) {
         return;
     }
     let _guard = PLAYTIME_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let mut list = play_sessions_at(path);
-    let mut changed = false;
-    for s in list.iter_mut() {
-        if !s.reported
-            && sent.iter().any(|x| {
-                x.app_id == s.app_id
-                    && x.start == s.start
-                    && x.seconds == s.seconds
-                    && x.offline == s.offline
-            })
-        {
-            s.reported = true;
-            changed = true;
-        }
+    let raw: Vec<PlaySession> = read(path).unwrap_or_default();
+    if raw.is_empty() {
+        return;
     }
-    let mut deduped: BTreeMap<(AppId, u64, u64, bool), bool> = BTreeMap::new();
-    for s in &list {
+    let mut updated = merge_play_sessions(&[], &raw);
+    for s in sent {
         if s.app_id == 0 || s.seconds == 0 {
-            changed = true;
             continue;
         }
-        let key = (s.app_id, s.start, s.seconds, s.offline);
-        let entry = deduped.entry(key).or_insert(false);
-        *entry |= s.reported;
+        let has_match = updated.iter().any(|x| {
+            x.app_id == s.app_id
+                && x.start == s.start
+                && x.offline == s.offline
+                && (x.seconds == s.seconds || s.start > 0)
+        });
+        if has_match {
+            let mut reported = s.clone();
+            reported.reported = true;
+            merge_one_session(&mut updated, reported);
+        }
     }
-    let mut normalized: Vec<PlaySession> = deduped
-        .into_iter()
-        .map(|((app_id, start, seconds, offline), reported)| PlaySession {
-            app_id,
-            start,
-            seconds,
-            offline,
-            reported,
-        })
-        .collect();
-    normalized.sort_by_key(play_session_sort_key);
-    if changed || normalized != list {
+    let normalized = merge_play_sessions(&[], &updated);
+    if normalized != raw {
         write(path, &normalized);
     }
 }
@@ -1214,5 +1262,240 @@ mod tests {
         assert_eq!(playtime_totals(&dup_slice), vec![(570, 240, 60)]);
         assert_eq!(reconnect_playtime_minutes(Some(100), &dup_slice, 570), Some(101));
         assert_eq!(reconnect_playtime_minutes(None, &dup_slice, 570), Some(1));
+    }
+
+    #[test]
+    fn uncached_first_launch_returns_actionable_non_retryable_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_path = tmp.path().join("account.json");
+        let fresh_owner = (7u64 << 32) + 404;
+
+        // First-time launch with no cached account fails cleanly with an actionable reason.
+        let err = inspect_account_at(&missing_path, fresh_owner, "newuser").unwrap_err();
+        assert_eq!(err, OfflineUnavailable::NoCachedAccount);
+        assert!(!err.is_retryable());
+        assert_eq!(err.to_string(), err.reason());
+        assert!(err.reason().contains("signed in online"));
+
+        // Every OfflineUnavailable variant is non-retryable and has a non-empty reason.
+        for variant in [
+            OfflineUnavailable::InvalidAccount,
+            OfflineUnavailable::NoCachedAccount,
+            OfflineUnavailable::AccountMismatch,
+            OfflineUnavailable::CorruptCache,
+        ] {
+            assert!(!variant.is_retryable());
+            assert!(!variant.reason().trim().is_empty());
+            assert_eq!(variant.to_string(), variant.reason());
+        }
+
+        // Empty, whitespace, truncated, or directory paths fail as CorruptCache without panicking.
+        for bad in ["", "   ", "{", "[]"] {
+            std::fs::write(&missing_path, bad).unwrap();
+            assert_eq!(
+                inspect_account_at(&missing_path, fresh_owner, "newuser").unwrap_err(),
+                OfflineUnavailable::CorruptCache
+            );
+        }
+        let dir_path = tmp.path().join("not-a-file");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        assert_eq!(
+            inspect_account_at(&dir_path, fresh_owner, "newuser").unwrap_err(),
+            OfflineUnavailable::CorruptCache
+        );
+
+        // Ephemeral ("Remember me" refused) accounts never enter offline mode.
+        let ephemeral_id = (7u64 << 32) + 405;
+        mark_ephemeral(ephemeral_id);
+        assert_eq!(
+            inspect_account_for(ephemeral_id, "tempuser").unwrap_err(),
+            OfflineUnavailable::NoCachedAccount
+        );
+        clear_ephemeral(ephemeral_id);
+    }
+
+    #[test]
+    fn cached_offline_multi_account_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let alice_id = (1u64 << 32) + 1001;
+        let bob_id = (1u64 << 32) + 1002;
+        let aliased_alice = (2u64 << 32) + 1001;
+
+        let alice_dir = tmp.path().join("1001");
+        let bob_dir = tmp.path().join("1002");
+        let alice_account_path = alice_dir.join("account.json");
+        let bob_account_path = bob_dir.join("account.json");
+
+        let alice_cache: AccountCache = serde_json::from_value(serde_json::json!({
+            "steam_id": alice_id,
+            "account": "Alice",
+            "persona_name": "AliceP",
+            "saved": 1_700_000_100,
+            "apps": [
+                {"app_id": 440, "name": "TF2", "kind": "game", "launch": [], "install_dir": "Team Fortress 2"}
+            ]
+        }))
+        .unwrap();
+        let bob_cache: AccountCache = serde_json::from_value(serde_json::json!({
+            "steam_id": bob_id,
+            "account": "Bob",
+            "persona_name": "BobP",
+            "saved": 1_700_000_200,
+            "apps": [
+                {"app_id": 620, "name": "Portal 2", "kind": "game", "launch": [], "install_dir": "Portal 2"}
+            ]
+        }))
+        .unwrap();
+        let aliased_cache: AccountCache = serde_json::from_value(serde_json::json!({
+            "steam_id": aliased_alice,
+            "account": "Intruder",
+            "saved": 1_700_000_300,
+            "apps": [
+                {"app_id": 999, "name": "Foreign", "kind": "game", "launch": []}
+            ]
+        }))
+        .unwrap();
+
+        let gaps = crate::pics::Gaps::default();
+        let mut writes = BTreeMap::new();
+        save_confirmed_account_at(&alice_account_path, &mut writes, &alice_cache, 1, &gaps);
+        save_confirmed_account_at(&bob_account_path, &mut writes, &bob_cache, 2, &gaps);
+        // An aliased 64-bit owner sharing the low 32-bit directory cannot overwrite Alice's snapshot.
+        save_confirmed_account_at(&alice_account_path, &mut writes, &aliased_cache, 3, &gaps);
+
+        let loaded_alice = inspect_account_at(&alice_account_path, alice_id, "alice").unwrap();
+        assert_eq!(loaded_alice.steam_id, alice_id);
+        assert_eq!(loaded_alice.apps.len(), 1);
+        assert_eq!(loaded_alice.apps[0].app_id, 440);
+        assert_eq!(loaded_alice.apps[0].install_dir, "Team Fortress 2");
+
+        let loaded_bob = inspect_account_at(&bob_account_path, bob_id, "BOB").unwrap();
+        assert_eq!(loaded_bob.steam_id, bob_id);
+        assert_eq!(loaded_bob.apps.len(), 1);
+        assert_eq!(loaded_bob.apps[0].app_id, 620);
+        assert_eq!(loaded_bob.apps[0].install_dir, "Portal 2");
+
+        // Cross-account inspection fails closed with AccountMismatch.
+        assert_eq!(
+            inspect_account_at(&alice_account_path, bob_id, "bob").unwrap_err(),
+            OfflineUnavailable::AccountMismatch
+        );
+        assert_eq!(
+            inspect_account_at(&alice_account_path, aliased_alice, "intruder").unwrap_err(),
+            OfflineUnavailable::AccountMismatch
+        );
+        assert_eq!(
+            inspect_account_at(&bob_account_path, alice_id, "alice").unwrap_err(),
+            OfflineUnavailable::AccountMismatch
+        );
+
+        // Offline playtime files are isolated per account directory.
+        let alice_playtime = alice_dir.join("playtime.json");
+        let bob_playtime = bob_dir.join("playtime.json");
+        record_play_at(
+            &alice_playtime,
+            PlaySession { app_id: 440, start: 1_700_001_000, seconds: 240, offline: true, reported: false },
+        );
+        record_play_at(
+            &bob_playtime,
+            PlaySession { app_id: 620, start: 1_700_002_000, seconds: 600, offline: true, reported: false },
+        );
+        assert_eq!(playtime_totals(&play_sessions_at(&alice_playtime)), vec![(440, 240, 240)]);
+        assert_eq!(playtime_totals(&play_sessions_at(&bob_playtime)), vec![(620, 600, 600)]);
+    }
+
+    #[test]
+    fn idempotent_playtime_reconciliation_across_reconnect_flaps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("playtime.json");
+
+        // Record an offline session and flush it on reconnect #1.
+        let initial = PlaySession { app_id: 440, start: 1_700_000_000, seconds: 180, offline: true, reported: false };
+        record_play_at(&path, initial.clone());
+        let first_batch = unsent_play_sessions(&play_sessions_at(&path));
+        assert_eq!(first_batch, vec![initial.clone()]);
+
+        // Simulate in-flight checkpoint extension while the reconnect #1 RPC is still in flight.
+        let extended = PlaySession { seconds: 300, ..initial.clone() };
+        record_play_at(&path, extended);
+        assert_eq!(playtime_totals(&play_sessions_at(&path)), vec![(440, 300, 300)]);
+
+        // Reconnect #1 RPC succeeds for the 180s snapshot: only the 120s tail remains unsent.
+        mark_reported_at(&path, &first_batch);
+        let after_first = play_sessions_at(&path);
+        assert_eq!(playtime_totals(&after_first), vec![(440, 300, 120)]);
+        let second_batch = unsent_play_sessions(&after_first);
+        assert_eq!(
+            second_batch,
+            vec![PlaySession { app_id: 440, start: 1_700_000_180, seconds: 120, offline: true, reported: false }]
+        );
+        assert_eq!(reconnect_playtime_minutes(Some(13), &after_first, 440), Some(15));
+
+        // Flaky network flap re-applies the first receipt repeatedly: strictly idempotent.
+        mark_reported_at(&path, &first_batch);
+        mark_reported_at(&path, &first_batch);
+        assert_eq!(play_sessions_at(&path), after_first);
+
+        // Reconnect #2 flushes the 120s delta; repeated mark_reported calls stay idempotent.
+        mark_reported_at(&path, &second_batch);
+        mark_reported_at(&path, &second_batch);
+        let after_second = play_sessions_at(&path);
+        assert_eq!(playtime_totals(&after_second), vec![(440, 300, 0)]);
+        assert!(unsent_play_sessions(&after_second).is_empty());
+        assert_eq!(reconnect_playtime_minutes(Some(15), &after_second, 440), Some(15));
+
+        // Order independence of merge_play_sessions across pending/reported permutations.
+        let pending_long = PlaySession { app_id: 570, start: 2_000, seconds: 300, offline: true, reported: false };
+        let reported_short = PlaySession { app_id: 570, start: 2_000, seconds: 180, offline: true, reported: true };
+        let reported_long = PlaySession { app_id: 570, start: 2_000, seconds: 300, offline: true, reported: true };
+        assert_eq!(
+            merge_play_sessions(&[pending_long.clone()], &[reported_short.clone()]),
+            merge_play_sessions(&[reported_short.clone()], &[pending_long])
+        );
+        assert_eq!(
+            merge_play_sessions(&[reported_short.clone()], &[reported_long.clone()]),
+            merge_play_sessions(&[reported_long], &[reported_short])
+        );
+
+        // Legacy duplicate entries on disk are normalized before upload.
+        let legacy_path = tmp.path().join("legacy-playtime.json");
+        let legacy_raw = vec![initial.clone(), initial.clone()];
+        write(&legacy_path, &legacy_raw);
+        assert_eq!(play_sessions_at(&legacy_path), vec![initial.clone()]);
+        assert_eq!(unsent_play_sessions(&play_sessions_at(&legacy_path)), vec![initial.clone()]);
+
+        // Marking reported on a missing/purged file never resurrects deleted sessions.
+        let purged_path = tmp.path().join("purged-playtime.json");
+        mark_reported_at(&purged_path, &[initial]);
+        assert!(play_sessions_at(&purged_path).is_empty());
+    }
+
+    #[test]
+    fn reconnect_cache_refresh_and_status_recovery_across_flaps() {
+        let mut refresh = CacheRefresh::default();
+        // Offline startup cannot publish snapshots before an online catalog refresh completes.
+        assert!(!refresh.can_publish(false));
+        assert!(!refresh.can_publish(true));
+
+        // First reconnect starts a refresh, then flakes before the response returns.
+        let flap1 = refresh.begin(true);
+        refresh.disconnected();
+        assert!(!refresh.received(flap1));
+        assert!(!refresh.can_publish(true));
+
+        // Second reconnect succeeds; stale flap1 response is ignored while flap2 restores online publish readiness.
+        let flap2 = refresh.begin(true);
+        assert!(!refresh.received(flap1));
+        assert!(refresh.received(flap2));
+        assert!(refresh.can_publish(true));
+        assert!(!refresh.can_publish(false));
+
+        // Another disconnect immediately revokes publish readiness until a fresh online refresh completes.
+        refresh.disconnected();
+        assert!(!refresh.can_publish(true));
+        let flap3 = refresh.begin(true);
+        assert!(!refresh.received(flap2));
+        assert!(refresh.received(flap3));
+        assert!(refresh.can_publish(true));
     }
 }
