@@ -578,6 +578,7 @@ mod tests {
         assert!(!session.load_timed_out(20_000));
 
         // Account switch drops both pending load and prior row anchor.
+        session.observe(7, true);
         session.begin_load(20_000);
         session.row_anchor = Some((7, 17, Some(3)));
         assert!(session.observe(8, true));

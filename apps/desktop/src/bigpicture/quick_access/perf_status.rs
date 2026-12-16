@@ -343,22 +343,29 @@ fn parse_power_mw(uevent: &str) -> Option<u32> {
     let raw_uv = uevent_field(uevent, "VOLTAGE_NOW")
         .and_then(|v| v.parse::<i64>().ok())
         .map(i64::unsigned_abs);
-    let raw_ua = ["CURRENT_NOW", "CURRENT_AVG"].into_iter().find_map(|key| {
+    let nonzero_ua = ["CURRENT_NOW", "CURRENT_AVG"].into_iter().find_map(|key| {
         uevent_field(uevent, key)?
             .parse::<i64>()
             .ok()
             .map(i64::unsigned_abs)
+            .filter(|&ua| ua > 0)
     });
-    let vi_mw = match (raw_uv, raw_ua) {
-        (Some(uv), Some(ua)) if uv > 0 && ua > 0 => {
+    let saw_zero_ua = ["CURRENT_NOW", "CURRENT_AVG"].into_iter().any(|key| {
+        uevent_field(uevent, key)
+            .and_then(|v| v.parse::<i64>().ok())
+            .is_some_and(|ua| ua == 0)
+    });
+    let vi_mw = match (raw_uv, nonzero_ua) {
+        (Some(uv), Some(ua)) if uv > 0 => {
             let mw = (u128::from(uv) * u128::from(ua)) / 1_000_000_000;
             (50..=150_000).contains(&mw).then_some(mw as u32)
         }
         _ => None,
     };
-    let is_idle_current = matches!(raw_ua, Some(0))
-        || uevent_field(uevent, "STATUS")
-            .is_some_and(|s| s.eq_ignore_ascii_case("Full"));
+    let is_idle_current = nonzero_ua.is_none()
+        && (saw_zero_ua
+            || uevent_field(uevent, "STATUS")
+                .is_some_and(|s| s.eq_ignore_ascii_case("Full")));
 
     for key in ["POWER_NOW", "POWER_AVG"] {
         if let Some(uw) = uevent_field(uevent, key).and_then(|v| v.parse::<i64>().ok()) {

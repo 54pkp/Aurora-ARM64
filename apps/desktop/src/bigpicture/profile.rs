@@ -699,7 +699,7 @@ fn profile_display_name(state: &client::State, id: SteamId) -> String {
     }
     let display = state.persona(id).display_name();
     let trimmed = display.trim();
-    if !trimmed.is_empty() && trimmed != "0" {
+    if !trimmed.is_empty() && trimmed != "0" && trimmed != id.to_string() {
         trimmed.to_string()
     } else {
         t!("Friend {id}", id = id)
