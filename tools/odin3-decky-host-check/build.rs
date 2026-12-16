@@ -54,13 +54,14 @@ fn select(root: &Path, name: &str, required: &[(&str, &str)]) -> String {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=HOST_CHECK_ROOT");
-    let root = PathBuf::from(env::var_os("HOST_CHECK_ROOT").expect("use check.py"))
-        .join("apps/desktop/src/bigpicture/quick_access/decky");
+    let repo = PathBuf::from(env::var_os("HOST_CHECK_ROOT").expect("use check.py"));
+    let root = repo.join("apps/desktop/src/bigpicture/quick_access/decky");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     for (name, visibility, path) in [
         ("runtime", "", "host/runtime.rs"),
         ("touch", "", "host/touch.rs"),
         ("real_renderer", "", "renderer.rs"),
+        ("redaction", "", "redaction.rs"),
         ("standard", "pub(super) ", "loader/standard.rs"),
     ] {
         let path = root.join(path);
@@ -72,6 +73,14 @@ fn main() {
         )
         .unwrap();
     }
+    let process_guard = repo.join("apps/desktop/src/bigpicture/system/process_guard.rs");
+    assert!(process_guard.symlink_metadata().unwrap().is_file());
+    println!("cargo:rerun-if-changed={}", process_guard.display());
+    fs::write(
+        out.join("process_guard_module.rs"),
+        format!("#[path={process_guard:?}] pub(crate) mod process_guard;\n"),
+    )
+    .unwrap();
     fs::write(
         out.join("parent.rs"),
         select(

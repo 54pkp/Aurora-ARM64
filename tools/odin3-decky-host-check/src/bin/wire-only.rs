@@ -13,6 +13,7 @@ mod inventory {
         pub(crate) unavailable: bool,
     }
 }
+include!(concat!(env!("OUT_DIR"), "/redaction_module.rs"));
 #[path = "../loader.rs"]
 mod loader;
 use loader::standard::{self, Access, Approval};

@@ -73,6 +73,16 @@ pub(super) mod shortcuts {
     }
 }
 
+mod i18n_stub {
+    macro_rules! t {
+        ($s:literal) => {
+            $s
+        };
+    }
+    pub(super) use t;
+}
+use i18n_stub::t;
+
 include!(concat!(env!("OUT_DIR"), "/runtime_module.rs"));
 use runtime::Fault;
 include!(concat!(env!("OUT_DIR"), "/parent.rs"));

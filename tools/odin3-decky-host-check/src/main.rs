@@ -23,6 +23,13 @@ mod loader;
 mod observer;
 mod pixels;
 include!(concat!(env!("OUT_DIR"), "/real_renderer_module.rs"));
+include!(concat!(env!("OUT_DIR"), "/redaction_module.rs"));
+
+mod bigpicture {
+    pub(crate) mod system {
+        include!(concat!(env!("OUT_DIR"), "/process_guard_module.rs"));
+    }
+}
 
 // The offline runner has no library provider, account, or path to consent.
 // An uninhabited preview prevents the fixture from accessing a real Shelf.
@@ -151,6 +158,45 @@ mod grants {
     pub(crate) fn is_forbidden_npu_method(method: &str) -> bool {
         method.to_ascii_lowercase().contains("npu")
             || method.eq_ignore_ascii_case("set_vela_service_enabled")
+    }
+
+    pub(crate) fn is_read_poll_method(_method: &str) -> bool {
+        false
+    }
+
+    #[derive(Default)]
+    pub(crate) struct SessionGrants;
+
+    impl SessionGrants {
+        pub(crate) fn new() -> Self {
+            Self
+        }
+        pub(crate) fn approve_read_poll(
+            &mut self,
+            _scope: &Scope,
+            _owner: u64,
+            _plugin: &Plugin,
+            _code: &str,
+            _method: &str,
+            _args: &[Value],
+        ) -> bool {
+            false
+        }
+        pub(crate) fn allowed_verified(
+            &self,
+            _scope: &Scope,
+            _owner: u64,
+            _plugin: &Plugin,
+            _code: &str,
+            _method: &str,
+            _args: &[Value],
+        ) -> bool {
+            false
+        }
+        pub(crate) fn revoke_method(&mut self, _scope: &Scope, _method: &str, _args: &[Value]) -> bool {
+            false
+        }
+        pub(crate) fn clear(&mut self) {}
     }
 
     impl Scope {
