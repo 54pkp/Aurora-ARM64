@@ -54,6 +54,10 @@ pub struct Focus {
     /// True after `pause_frame()` so the next `begin_frame()` keeps `last`
     /// intact instead of overwriting it with the cleared `items` buffer.
     paused: bool,
+    /// Smooth 120 Hz focus ring rect glide across distinct focused cards (`Q-P2-1`).
+    ring_spring: super::ui_motion::FocusRectSpring,
+    /// Last focused item ID tracked by `ring_spring` (same ID snaps 1:1 with scroll).
+    ring_spring_id: Option<Id>,
 }
 
 pub struct Hit {
@@ -207,14 +211,29 @@ impl Focus {
                 self.current = Some(id);
                 self.by_pointer = false;
                 activated = true;
+                if let Some(policy) = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<super::nav_sound::PlaybackPolicy>(Id::unique("aurora_nav_sound_policy")))
+                {
+                    super::nav_sound::play_with_policy(super::nav_sound::Cue::Confirm, policy);
+                }
             }
         }
         let focused = self.current == Some(id);
-        if focused && self.press && visible.is_positive() {
+        // Q-P1-4: Honor a focused A press even if the item is currently scrolling into view.
+        if focused && self.press {
             activated = true;
             self.press = false;
+            if !visible.is_positive() {
+                self.moved = true;
+            }
         }
-        let glow = ui.ctx().animate_bool_with_time(id.with("bp-focus"), focused, 0.18);
+        let reduced_motion = super::paint::is_reduced_motion_ctx(ui.ctx());
+        let glow = if reduced_motion {
+            if focused { 1.0 } else { 0.0 }
+        } else {
+            ui.ctx().animate_bool_with_time(id.with("bp-focus"), focused, 0.18)
+        };
         if focused {
             self.ring_target = Some((id, rect, 0.0, None));
         }
@@ -290,25 +309,42 @@ impl Focus {
             return;
         }
         let Some((bounds, place)) = self.focused() else { return };
-        let (_, rect, r_override, clip_override) = self
+        let (_, target_rect, r_override, clip_override) = self
             .ring_target
             .filter(|(id, _, _, _)| Some(*id) == self.current)
             .unwrap_or((Id::NULL, bounds, 0.0, None));
-        let now = ui.input(|i| i.time);
-        let mut pulse = 0.25f32;
-        if now - self.changed_at < 0.22 {
-            let e = ((now - self.changed_at) / 0.22) as f32;
-            pulse = pulse.max(0.25 + 0.55 * (e * std::f32::consts::PI).sin());
+        let reduced_motion = super::paint::is_reduced_motion_ctx(ui.ctx());
+        if self.ring_spring_id == self.current {
+            // Same focused item scrolling or resizing in place: track 1:1 with zero lag.
+            self.ring_spring.snap_to(target_rect);
+        } else {
+            self.ring_spring_id = self.current;
+            self.ring_spring.set_target(target_rect, reduced_motion);
+        }
+        let dt = ui.input(|i| i.stable_dt);
+        let rect = self.ring_spring.advance(dt, reduced_motion).unwrap_or(target_rect);
+        if self.ring_spring.is_animating() {
             ui.ctx().request_repaint();
         }
-        if let Some(at) = self.bump {
-            let elapsed = ((now - at) / 0.25) as f32;
-            if elapsed >= 1.0 {
-                self.bump = None;
-            } else {
-                pulse = pulse.max((elapsed * std::f32::consts::PI).sin());
+        let now = ui.input(|i| i.time);
+        let mut pulse = 0.25f32;
+        if !reduced_motion {
+            if now - self.changed_at < 0.22 {
+                let e = ((now - self.changed_at) / 0.22) as f32;
+                pulse = pulse.max(0.25 + 0.55 * (e * std::f32::consts::PI).sin());
                 ui.ctx().request_repaint();
             }
+            if let Some(at) = self.bump {
+                let elapsed = ((now - at) / 0.25) as f32;
+                if elapsed >= 1.0 {
+                    self.bump = None;
+                } else {
+                    pulse = pulse.max((elapsed * std::f32::consts::PI).sin());
+                    ui.ctx().request_repaint();
+                }
+            }
+        } else {
+            self.bump = None;
         }
         let radius = if r_override > 0.0 { r_override } else { radius };
         let p = match (clip_override, place) {
@@ -316,6 +352,10 @@ impl Focus {
             (None, Place::Page) => ui.painter().with_clip_rect(page_clip),
             (None, Place::Bar) => ui.painter().clone(),
         };
+        if super::paint::is_steam_skin_ctx(ui.ctx()) {
+            super::paint::focus_ring(&p, t, rect, radius, s, 1.0);
+            return;
+        }
         // Soft outer glow, wider and fainter outward.
         for i in 1..=5 {
             let grow = i as f32 * 3.0 * s + pulse * 2.0 * s;
@@ -483,6 +523,10 @@ impl Scroller {
         if !self.pos.is_finite() {
             self.pos = self.target;
         }
+        if super::paint::is_reduced_motion_ctx(ui.ctx()) {
+            self.pos = self.target;
+            return false;
+        }
         let raw_dt = ui.input(|i| i.stable_dt);
         let dt = if raw_dt.is_finite() { raw_dt.clamp(0.0, 0.1) } else { 0.0 };
         let k = 1.0 - (-dt * 12.0).exp();
@@ -595,20 +639,83 @@ mod tests {
     }
 
     #[test]
-    fn offscreen_page_item_does_not_consume_press() {
+    fn focused_a_press_succeeds_while_offscreen_mid_scroll() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(300.0, 200.0));
         let clip = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(300.0, 100.0));
         let id = Id::unique("offscreen-item");
         let mut focus = Focus { current: Some(id), ..Default::default() };
         let offscreen = Rect::from_min_size(egui::pos2(10.0, 150.0), egui::vec2(100.0, 40.0));
-        let mut activated = true;
+        let mut activated = false;
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus.begin(ui, None, true);
             activated = focus.item(ui, id, offscreen, clip, Place::Page).activated;
         });
         output.textures_delta.clear();
-        assert!(!activated);
+        assert!(activated, "Q-P1-4: focused A press must succeed while scrolling into view");
+        assert!(focus.moved, "Q-P1-4: offscreen activation must mark moved to scroll into view");
+    }
+
+    #[test]
+    fn focus_ring_spring_snaps_with_reduced_motion_and_glides_when_disabled() {
+        let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
+        let a = Id::unique("spring-a");
+        let b = Id::unique("spring-b");
+        let ra = Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(100.0, 50.0));
+        let rb = Rect::from_min_size(egui::pos2(220.0, 160.0), egui::vec2(100.0, 50.0));
+
+        // 1. Reduced motion == true: snaps in 1 frame with zero animation frames.
+        let ctx_rm = egui::Context::default();
+        super::super::paint::set_reduced_motion_ctx(&ctx_rm, true);
+        let mut focus_rm = Focus { current: Some(a), ..Default::default() };
+        let mut out = ctx_rm.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |ui| {
+            focus_rm.begin(ui, None, false);
+            focus_rm.item(ui, a, ra, screen, Place::Page);
+            focus_rm.item(ui, b, rb, screen, Place::Page);
+            focus_rm.paint_ring(ui, &Theme::default(), 1.0, 8.0, screen);
+        });
+        out.textures_delta.clear();
+        let mut out = ctx_rm.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.016), ..Default::default() }, |ui| {
+            focus_rm.begin(ui, Some(Dir::Down), false);
+            focus_rm.item(ui, a, ra, screen, Place::Page);
+            focus_rm.item(ui, b, rb, screen, Place::Page);
+            focus_rm.paint_ring(ui, &Theme::default(), 1.0, 8.0, screen);
+        });
+        out.textures_delta.clear();
+        assert_eq!(focus_rm.current, Some(b));
+        assert!(!focus_rm.ring_spring.is_animating());
+        assert_eq!(focus_rm.ring_spring.rect(), Some(rb));
+
+        // 2. Reduced motion == false: eases smoothly toward target over intermediate frames.
+        let ctx_smooth = egui::Context::default();
+        super::super::paint::set_reduced_motion_ctx(&ctx_smooth, false);
+        let mut focus_sm = Focus { current: Some(a), ..Default::default() };
+        let mut out = ctx_smooth.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |ui| {
+            focus_sm.begin(ui, None, false);
+            focus_sm.item(ui, a, ra, screen, Place::Page);
+            focus_sm.item(ui, b, rb, screen, Place::Page);
+            focus_sm.paint_ring(ui, &Theme::default(), 1.0, 8.0, screen);
+        });
+        out.textures_delta.clear();
+        let mut out = ctx_smooth.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.016),
+                ..Default::default()
+            },
+            |ui| {
+                focus_sm.begin(ui, Some(Dir::Down), false);
+                focus_sm.item(ui, a, ra, screen, Place::Page);
+                focus_sm.item(ui, b, rb, screen, Place::Page);
+                focus_sm.paint_ring(ui, &Theme::default(), 1.0, 8.0, screen);
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(focus_sm.current, Some(b));
+        assert!(focus_sm.ring_spring.is_animating());
+        let mid = focus_sm.ring_spring.rect().expect("mid rect");
+        assert!(mid.center().x > ra.center().x && mid.center().x < rb.center().x);
+        assert!(mid.center().y > ra.center().y && mid.center().y < rb.center().y);
     }
 
     #[test]

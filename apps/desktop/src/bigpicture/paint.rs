@@ -11,6 +11,40 @@ use super::focus::Hit;
 /// Minimum comfortable logical hit-target dimension for handheld controls (Odin 3 1080p@150%).
 pub const MIN_HIT_TARGET_PX: f32 = 44.0;
 
+/// Steam Game Mode (`sp.css`) core surface/accent constants used by `paint.rs` primitives.
+const STEAM_SURFACE_PANEL: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
+const STEAM_SURFACE_DARK: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+const STEAM_SURFACE_HOVER: Color32 = Color32::from_rgb(0x2d, 0x32, 0x3d);
+const STEAM_BORDER: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
+const STEAM_ACCENT_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
+const STEAM_PLAY_GREEN: Color32 = Color32::from_rgb(0x59, 0xbf, 0x40);
+const STEAM_DANGER_RED: Color32 = Color32::from_rgb(0xd9, 0x41, 0x26);
+const STEAM_TEXT_MUTED: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
+
+/// Returns `true` when `ActiveSkin::SteamGameMode` is active in `ctx` temp storage.
+#[inline]
+pub(crate) fn is_steam_skin_ctx(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<super::steam_skin_switch::ActiveSkin>(egui::Id::unique("aurora_active_skin"))
+            .is_some_and(super::steam_skin_switch::ActiveSkin::is_steam_game_mode)
+    })
+}
+
+/// Returns `true` when reduced-motion / instant-menus mode is active in `ctx` temp storage.
+#[inline]
+pub(crate) fn is_reduced_motion_ctx(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<bool>(egui::Id::unique("aurora_reduced_motion"))
+            .unwrap_or(false)
+    })
+}
+
+/// Publishes the current `bigpicture_instant_menus` / reduced-motion preference to `ctx`.
+#[inline]
+pub(crate) fn set_reduced_motion_ctx(ctx: &egui::Context, enabled: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_reduced_motion"), enabled));
+}
+
 /// A child Ui over `rect` drawn at `opacity` (for fades).
 pub fn faded(ui: &mut Ui, rect: Rect, opacity: f32) -> Ui {
     let mut c = ui.new_child(UiBuilder::new().max_rect(rect));
@@ -75,6 +109,25 @@ pub fn focus_contrast_colors(t: &Theme, glow: f32) -> (Color32, Color32, Color32
 /// so focus remains clearly visible on pure white, bright pastel, and dark cover art.
 pub fn focus_ring(p: &Painter, t: &Theme, rect: Rect, r: f32, s: f32, glow: f32) {
     if glow <= 0.01 || !rect.is_positive() {
+        return;
+    }
+    if is_steam_skin_ctx(p.ctx()) {
+        let g = glow.clamp(0.0, 1.0);
+        let steam_r = radius(r.clamp(2.0 * s, 4.0 * s));
+        let inner_w = (1.25 * s).clamp(1.0, 2.0);
+        let ring_w = (2.0 * s).clamp(1.5, 3.5);
+        p.rect_stroke(
+            rect,
+            steam_r,
+            Stroke::new(inner_w, STEAM_SURFACE_DARK.gamma_multiply(0.9 * g)),
+            StrokeKind::Inside,
+        );
+        p.rect_stroke(
+            rect,
+            steam_r,
+            Stroke::new(ring_w, Color32::WHITE.gamma_multiply(g)),
+            StrokeKind::Outside,
+        );
         return;
     }
     let (outer_halo, primary_stroke, inner_keyline) = focus_contrast_colors(t, glow);
@@ -152,7 +205,7 @@ fn draw_shadow(p: &Painter, rect: Rect, r: f32, s: f32, strength: f32, color: Co
 
 /// A light sheen that sweeps across `rect` once, `e` going 0→1.
 pub fn sheen(p: &Painter, rect: Rect, e: f32) {
-    if !(0.0..1.0).contains(&e) || !rect.is_positive() {
+    if is_reduced_motion_ctx(p.ctx()) || !(0.0..1.0).contains(&e) || !rect.is_positive() {
         return;
     }
     let alpha = ((std::f32::consts::PI * e).sin() * 0.16 * 255.0) as u8;
@@ -211,22 +264,37 @@ pub fn glow(p: &Painter, center: Pos2, r: f32, color: Color32) {
 /// A game's art in a tile that grows and glows with focus.
 /// `urls` in order of preference. Returns the drawn (grown) rect.
 pub fn art_tile(ui: &mut Ui, t: &Theme, rect: Rect, urls: &[&str], title: &str, hit: &Hit, s: f32, sheen_e: f32) -> Rect {
-    let r = 10.0 * s;
+    let steam = is_steam_skin_ctx(ui.ctx());
+    let reduced = is_reduced_motion_ctx(ui.ctx());
+    let r = if steam { 4.0 * s } else { 10.0 * s };
     let r_corner = radius(r);
-    let shown = grow(rect, 1.0 + 0.07 * hit.glow);
+    let growth = if reduced {
+        1.0
+    } else if steam {
+        1.0 + 0.04 * hit.glow
+    } else {
+        1.0 + 0.07 * hit.glow
+    };
+    let shown = grow(rect, growth);
     shadow(ui.painter(), shown, r, s, 0.35 + 0.65 * hit.glow, Color32::from_black_alpha(200));
     if !w::paint_cover_first(ui, shown, urls, r_corner) {
         // Loading, or no art at all: the name on a gradient (like the library's tiles).
         title_card(ui.painter(), t, shown, title, s);
     }
     let p = ui.painter();
-    if hit.focused {
+    if hit.focused && !reduced {
         sheen(p, shown, sheen_e);
     }
     if hit.glow > 0.01 {
         focus_ring(p, t, shown, r, s, hit.glow);
     } else {
-        let edge = if t.dark { Color32::from_white_alpha(18) } else { Color32::from_black_alpha(24) };
+        let edge = if steam {
+            STEAM_BORDER.gamma_multiply(0.55)
+        } else if t.dark {
+            Color32::from_white_alpha(18)
+        } else {
+            Color32::from_black_alpha(24)
+        };
         p.rect_stroke(shown, r_corner, Stroke::new(s.clamp(0.75, 1.5), edge), StrokeKind::Inside);
     }
     shown
@@ -234,6 +302,26 @@ pub fn art_tile(ui: &mut Ui, t: &Theme, rect: Rect, urls: &[&str], title: &str, 
 
 /// Art-less card: the title on the theme's gradient.
 pub fn title_card(p: &Painter, t: &Theme, rect: Rect, title: &str, s: f32) {
+    if is_steam_skin_ctx(p.ctx()) {
+        let r = 4.0 * s;
+        let r_corner = radius(r);
+        p.rect_filled(rect, r_corner, STEAM_SURFACE_PANEL);
+        let inner = rect.shrink(1.0);
+        if inner.is_positive() {
+            w::gradient(&p.with_clip_rect(inner), inner, STEAM_SURFACE_HOVER, STEAM_SURFACE_DARK, false);
+        }
+        p.rect_stroke(rect, r_corner, Stroke::new(1.0, STEAM_BORDER.gamma_multiply(0.65)), StrokeKind::Inside);
+        wrapped(
+            p,
+            rect.min + vec2(14.0 * s, 14.0 * s),
+            title,
+            w::font_bold(20.0 * s),
+            Color32::WHITE,
+            (rect.width() - 28.0 * s).max(1.0),
+            4,
+        );
+        return;
+    }
     let r = 10.0 * s;
     p.rect_filled(rect, radius(r), t.surface);
     let inner = rect.shrink(r);
@@ -256,42 +344,79 @@ pub enum Kind {
 /// A big pill button. `progress` fills it (downloads).
 pub fn pill(ui: &Ui, t: &Theme, rect: Rect, icon: Option<&str>, label: &str, kind: Kind, hit: &Hit, s: f32, progress: Option<f32>) -> Rect {
     let p = ui.painter();
-    let shown = grow(rect, 1.0 + 0.04 * hit.glow);
-    let r = shown.height() / 2.0;
-    let r_corner = radius(r);
-    let (fill, text) = match kind {
-        Kind::Play => (t.play, Color32::WHITE),
-        Kind::Primary => (t.accent, t.on_accent),
-        Kind::Danger => (t.danger, Color32::WHITE),
-        Kind::Secondary => (w::mix(t.raised, Color32::WHITE, 0.06), t.text),
-        Kind::Muted => (t.surface, t.text_dim),
-    };
-    let fill = w::mix(fill, Color32::WHITE, 0.12 * hit.glow);
-    if matches!(kind, Kind::Play | Kind::Primary) {
-        draw_shadow(p, shown, r, s, 0.3 + 0.5 * hit.glow, fill, 0.0);
+    let steam = is_steam_skin_ctx(ui.ctx());
+    let reduced = is_reduced_motion_ctx(ui.ctx());
+    let shown = if reduced {
+        rect
+    } else if steam {
+        grow(rect, 1.0 + 0.02 * hit.glow)
     } else {
-        shadow(p, shown, r, s, 0.3 + 0.5 * hit.glow, Color32::from_black_alpha(160));
+        grow(rect, 1.0 + 0.04 * hit.glow)
+    };
+    let r = if steam { 4.0 * s } else { shown.height() / 2.0 };
+    let r_corner = radius(r);
+    let (fill, text) = if steam {
+        let (base_fill, base_text) = match kind {
+            Kind::Play => (STEAM_PLAY_GREEN, STEAM_SURFACE_DARK),
+            Kind::Primary => (STEAM_ACCENT_BLUE, STEAM_SURFACE_DARK),
+            Kind::Danger => (STEAM_DANGER_RED, Color32::WHITE),
+            Kind::Secondary => (STEAM_SURFACE_PANEL, Color32::WHITE),
+            Kind::Muted => (STEAM_SURFACE_DARK, STEAM_TEXT_MUTED),
+        };
+        if kind == Kind::Muted {
+            (w::mix(base_fill, STEAM_SURFACE_PANEL, hit.glow), base_text)
+        } else {
+            let fg = if hit.focused || hit.glow > 0.5 { STEAM_SURFACE_DARK } else { base_text };
+            (w::mix(base_fill, Color32::WHITE, hit.glow), fg)
+        }
+    } else {
+        let (base_fill, base_text) = match kind {
+            Kind::Play => (t.play, Color32::WHITE),
+            Kind::Primary => (t.accent, t.on_accent),
+            Kind::Danger => (t.danger, Color32::WHITE),
+            Kind::Secondary => (w::mix(t.raised, Color32::WHITE, 0.06), t.text),
+            Kind::Muted => (t.surface, t.text_dim),
+        };
+        (w::mix(base_fill, Color32::WHITE, 0.12 * hit.glow), base_text)
+    };
+    if !steam {
+        if matches!(kind, Kind::Play | Kind::Primary) {
+            draw_shadow(p, shown, r, s, 0.3 + 0.5 * hit.glow, fill, 0.0);
+        } else {
+            shadow(p, shown, r, s, 0.3 + 0.5 * hit.glow, Color32::from_black_alpha(160));
+        }
     }
     p.rect_filled(shown, r_corner, fill);
     if let Some(f) = progress {
         let done = Rect::from_min_size(shown.min, vec2(shown.width() * f.clamp(0.0, 1.0), shown.height()));
-        p.with_clip_rect(done).rect_filled(shown, r_corner, w::mix(t.accent, Color32::WHITE, 0.1));
+        let prog_fill = if steam { STEAM_ACCENT_BLUE } else { w::mix(t.accent, Color32::WHITE, 0.1) };
+        p.with_clip_rect(done).rect_filled(shown, r_corner, prog_fill);
     }
     // A sheen on the main buttons now and then, so they read as "press me".
-    if matches!(kind, Kind::Play | Kind::Primary) {
+    if !steam && !reduced && matches!(kind, Kind::Play | Kind::Primary) {
         let time = ui.input(|i| i.time) as f32;
         sheen(p, shown, (time * 0.25).fract() * 2.5);
     }
     if hit.glow > 0.01 {
-        let g = hit.glow.clamp(0.0, 1.0);
-        let keyline = if relative_luminance(fill) > 0.55 {
-            Color32::from_black_alpha((170.0 * g).round() as u8)
+        if steam {
+            focus_ring(p, t, shown, r, s, hit.glow);
         } else {
-            Color32::from_white_alpha((195.0 * g).round() as u8)
-        };
-        p.rect_stroke(shown, r_corner, Stroke::new((1.5 * s).clamp(1.0, 2.5), keyline), StrokeKind::Inside);
+            let g = hit.glow.clamp(0.0, 1.0);
+            let keyline = if relative_luminance(fill) > 0.55 {
+                Color32::from_black_alpha((170.0 * g).round() as u8)
+            } else {
+                Color32::from_white_alpha((195.0 * g).round() as u8)
+            };
+            p.rect_stroke(shown, r_corner, Stroke::new((1.5 * s).clamp(1.0, 2.5), keyline), StrokeKind::Inside);
+        }
     } else if matches!(kind, Kind::Secondary | Kind::Muted) {
-        let border = if t.dark { Color32::from_white_alpha(26) } else { Color32::from_black_alpha(28) };
+        let border = if steam {
+            STEAM_BORDER
+        } else if t.dark {
+            Color32::from_white_alpha(26)
+        } else {
+            Color32::from_black_alpha(28)
+        };
         p.rect_stroke(shown, r_corner, Stroke::new(s.clamp(1.0, 1.5), border), StrokeKind::Inside);
     }
     let font = w::font_bold(24.0 * s);
@@ -325,13 +450,20 @@ pub fn pill_width(ui: &Ui, icon: bool, label: &str, s: f32) -> f32 {
 /// Thin progress bar with a subtle moving shine when `animate` is true.
 pub fn bar(ui: &Ui, t: &Theme, rect: Rect, value: f32, animate: bool) {
     let p = ui.painter();
-    let r = rect.height() / 2.0;
-    p.rect_filled(rect, radius(r), track_bg(t));
+    let steam = is_steam_skin_ctx(ui.ctx());
+    let reduced = is_reduced_motion_ctx(ui.ctx());
+    let r = if steam { (rect.height() / 2.0).min(4.0) } else { rect.height() / 2.0 };
+    let r_corner = radius(r);
+    p.rect_filled(rect, r_corner, if steam { STEAM_SURFACE_DARK } else { track_bg(t) });
     let done = Rect::from_min_size(rect.min, vec2(rect.width() * value.clamp(0.0, 1.0), rect.height()));
     if done.width() > 0.5 {
         let c = p.with_clip_rect(done);
-        w::gradient(&c, rect, t.accent, t.accent_2, true);
-        if animate {
+        if steam {
+            c.rect_filled(rect, r_corner, STEAM_ACCENT_BLUE);
+        } else {
+            w::gradient(&c, rect, t.accent, t.accent_2, true);
+        }
+        if animate && !reduced {
             let time = ui.input(|i| i.time) as f32;
             sheen(&c, Rect::from_min_size(done.min, vec2(done.width().max(rect.height() * 4.0), rect.height())), (time * 0.6).fract());
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
@@ -356,15 +488,17 @@ pub fn skeleton(ui: &Ui, t: &Theme, rect: Rect, r: CornerRadius) {
 
 /// A compact status badge/pill (for unread counts, running game, Deck telemetry).
 pub fn badge(p: &Painter, pos: Pos2, align: Align2, text: &str, s: f32, bg: Color32, fg: Color32) -> Rect {
+    let steam = is_steam_skin_ctx(p.ctx());
     let font = w::font_bold(15.0 * s);
     let galley = (!text.is_empty()).then(|| p.layout_no_wrap(text.to_string(), font, fg));
     let tw = galley.as_ref().map_or(0.0, |g| g.size().x);
     let h = 28.0 * s;
     let wdt = (tw + 18.0 * s).max(h);
     let rect = align.anchor_size(pos, vec2(wdt, h));
-    let r_corner = radius(h / 2.0);
+    let r_corner = radius(if steam { 4.0 * s } else { h / 2.0 });
     p.rect_filled(rect, r_corner, bg);
-    p.rect_stroke(rect, r_corner, Stroke::new(s.clamp(0.75, 1.5), fg.gamma_multiply(0.22)), StrokeKind::Inside);
+    let stroke_color = if steam { STEAM_BORDER } else { fg.gamma_multiply(0.22) };
+    p.rect_stroke(rect, r_corner, Stroke::new(s.clamp(0.75, 1.5), stroke_color), StrokeKind::Inside);
     if let Some(g) = galley {
         let text_rect = Align2::CENTER_CENTER.anchor_size(rect.center(), g.size());
         p.galley(text_rect.min, g, fg);
@@ -503,5 +637,44 @@ mod tests {
         assert!((relative_luminance(Color32::WHITE) - 1.0).abs() < 1e-5);
         assert!(relative_luminance(Color32::GREEN) > relative_luminance(Color32::RED));
         assert!(relative_luminance(Color32::RED) > relative_luminance(Color32::BLUE));
+    }
+
+    #[test]
+    fn steam_skin_focus_ring_uses_crisp_white_without_aurora_halo() {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::unique("aurora_active_skin"),
+                super::super::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+        });
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 200.0));
+        let card = Rect::from_min_size(pos2(40.0, 40.0), vec2(120.0, 60.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus_ring(ui.painter(), &Theme::default(), card, 12.0, 1.0, 1.0);
+        });
+        out.textures_delta.clear();
+        let strokes: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some((r.stroke.color, r.corner_radius)),
+            _ => None,
+        }).collect();
+        // Exactly 2 strokes: dark inner contrast edge + crisp white outer ring (no 3rd halo).
+        assert_eq!(strokes.len(), 2);
+        assert_eq!(strokes[1].0, Color32::WHITE);
+        assert_eq!(strokes[1].1, CornerRadius::same(4));
+    }
+
+    #[test]
+    fn sheen_suppressed_under_reduced_motion() {
+        let ctx = egui::Context::default();
+        set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 200.0));
+        let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(120.0, 60.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            sheen(ui.painter(), rect, 0.5);
+        });
+        out.textures_delta.clear();
+        let meshes = out.shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count();
+        assert_eq!(meshes, 0);
     }
 }
