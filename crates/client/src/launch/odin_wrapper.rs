@@ -22,6 +22,7 @@ const GAMESCOPE_WSI: &str = "ENABLE_GAMESCOPE_WSI";
 enum WrapperKind {
     Armada,
     GameMode,
+    Npu,
     LsfgVk,
     Vela,
     MangoHud,
@@ -37,11 +38,12 @@ pub enum FrameGenPlugin {
 }
 
 /// Cross-plugin wrapper and default-environment requests (Armada Control,
-/// GameMode, LSFG-VK/SGSR, Vela, MangoHud) merged with a game's Launch Options.
+/// GameMode, NPU, LSFG-VK/SGSR, Vela, MangoHud) merged with a game's Launch Options.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PluginLaunchSpec {
     pub armada_control: bool,
     pub gamemode: bool,
+    pub npu_wrapper: bool,
     pub framegen: FrameGenPlugin,
     pub mangohud: bool,
     pub mangohud_dlsym: bool,
@@ -115,6 +117,7 @@ pub struct LaunchEnvState {
     baseline: BTreeMap<String, String>,
     current: BTreeMap<String, String>,
     active_game: Option<String>,
+    active_wrappers: Vec<String>,
 }
 
 impl LaunchEnvState {
@@ -123,11 +126,16 @@ impl LaunchEnvState {
             current: baseline.clone(),
             baseline,
             active_game: None,
+            active_wrappers: Vec::new(),
         }
     }
 
     pub fn active_game(&self) -> Option<&str> {
         self.active_game.as_deref()
+    }
+
+    pub fn active_wrappers(&self) -> &[String] {
+        &self.active_wrappers
     }
 
     pub fn baseline_env(&self) -> &BTreeMap<String, String> {
@@ -156,6 +164,7 @@ impl LaunchEnvState {
             self.current.insert(key.clone(), value.clone());
         }
         self.active_game = Some(game_key.into());
+        self.active_wrappers = composed.wrapper.clone();
     }
 
     /// Apply a launch-scoped override (e.g. display routing) without mutating the baseline.
@@ -171,10 +180,11 @@ impl LaunchEnvState {
         }
     }
 
-    /// Restore the exact clean default baseline environment on game exit.
+    /// Restore the exact clean default baseline environment and wrapper state on game exit.
     pub fn exit_game(&mut self) {
         self.current = self.baseline.clone();
         self.active_game = None;
+        self.active_wrappers.clear();
     }
 
     /// Apply the active game's environment delta relative to the baseline onto `cmd`.
@@ -204,6 +214,12 @@ fn known_wrapper(word: &str) -> Option<(WrapperKind, &'static str)> {
         "gamemoderun" | "/usr/bin/gamemoderun" | "/bin/gamemoderun" => {
             Some((WrapperKind::GameMode, "/usr/bin/gamemoderun"))
         }
+        "odin3-npu-run" | "/usr/bin/odin3-npu-run" | "/bin/odin3-npu-run" => {
+            Some((WrapperKind::Npu, "/usr/bin/odin3-npu-run"))
+        }
+        "npu-run" | "/usr/bin/npu-run" | "/bin/npu-run" => {
+            Some((WrapperKind::Npu, "/usr/bin/npu-run"))
+        }
         "lsfg-vk" | "/usr/bin/lsfg-vk" | "/bin/lsfg-vk" => Some((WrapperKind::LsfgVk, "/usr/bin/lsfg-vk")),
         "vela" | "/usr/bin/vela" | "/bin/vela" => Some((WrapperKind::Vela, "/usr/bin/vela")),
         "vela-run" | "/usr/bin/vela-run" | "/bin/vela-run" => Some((WrapperKind::Vela, "/usr/bin/vela-run")),
@@ -230,6 +246,10 @@ fn is_falsy(value: &str) -> bool {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct FrameGenSignals {
+    armada_on: bool,
+    armada_off: bool,
+    npu_on: bool,
+    npu_off: bool,
     lsfg_on: bool,
     lsfg_off: bool,
     vela_on: bool,
@@ -301,6 +321,34 @@ fn signals_from_env<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> 
                     sig.mangohud_off = true;
                 }
             }
+            "ENABLE_ARMADA_CONTROL" => {
+                if is_truthy(value) {
+                    sig.armada_on = true;
+                } else if is_falsy(value) {
+                    sig.armada_off = true;
+                }
+            }
+            "DISABLE_ARMADA_CONTROL" => {
+                if value == "0" {
+                    sig.armada_on = true;
+                } else if value == "1" {
+                    sig.armada_off = true;
+                }
+            }
+            "ENABLE_NPU" | "ODIN_NPU_ENABLE" => {
+                if is_truthy(value) {
+                    sig.npu_on = true;
+                } else if is_falsy(value) {
+                    sig.npu_off = true;
+                }
+            }
+            "DISABLE_NPU" | "ODIN_NPU_DISABLE" => {
+                if value == "0" {
+                    sig.npu_on = true;
+                } else if value == "1" {
+                    sig.npu_off = true;
+                }
+            }
             _ => {}
         }
     }
@@ -317,6 +365,12 @@ fn check_internal_signals(sig: FrameGenSignals) -> Result<(), WrapperConflict> {
     if sig.vela_on && sig.vela_off {
         return Err(WrapperConflict::ContradictsUserOverride("ENABLE_VELA"));
     }
+    if sig.armada_on && sig.armada_off {
+        return Err(WrapperConflict::ContradictsUserOverride("ENABLE_ARMADA_CONTROL"));
+    }
+    if sig.npu_on && sig.npu_off {
+        return Err(WrapperConflict::ContradictsUserOverride("ENABLE_NPU"));
+    }
     Ok(())
 }
 
@@ -329,10 +383,12 @@ fn detect_user_conflict(env: &[(String, String)], wrapper: &[String]) -> Result<
     for word in wrapper {
         if let Some((kind, _)) = known_wrapper(word) {
             match kind {
+                WrapperKind::Armada => sig.armada_on = true,
+                WrapperKind::Npu => sig.npu_on = true,
                 WrapperKind::LsfgVk => sig.lsfg_on = true,
                 WrapperKind::Vela => sig.vela_on = true,
                 WrapperKind::MangoHud => sig.mangohud_on = true,
-                WrapperKind::Armada | WrapperKind::GameMode => {}
+                WrapperKind::GameMode => {}
             }
         }
     }
@@ -448,6 +504,7 @@ fn compose_launch_inner(
     let mut inline_env_pairs: Vec<(String, String)> = Vec::new();
     let mut has_armada = false;
     let mut has_gamemode = false;
+    let mut npu_path: Option<&'static str> = None;
     let mut has_lsfg = false;
     let mut vela_path: Option<&'static str> = None;
     let mut has_mangohud = false;
@@ -494,6 +551,9 @@ fn compose_launch_inner(
             match kind {
                 WrapperKind::Armada => has_armada = true,
                 WrapperKind::GameMode => has_gamemode = true,
+                WrapperKind::Npu => {
+                    npu_path.get_or_insert(path);
+                }
                 WrapperKind::LsfgVk => has_lsfg = true,
                 WrapperKind::Vela => {
                     vela_path.get_or_insert(path);
@@ -529,6 +589,12 @@ fn compose_launch_inner(
         .chain(inline_env_pairs.iter())
         .map(|(k, v)| (k.as_str(), v.as_str()));
     let mut user_sig = signals_from_env(user_env_pairs);
+    if has_armada {
+        user_sig.armada_on = true;
+    }
+    if npu_path.is_some() {
+        user_sig.npu_on = true;
+    }
     if has_lsfg {
         user_sig.lsfg_on = true;
     }
@@ -541,6 +607,12 @@ fn compose_launch_inner(
     check_internal_signals(user_sig).map_err(WrapperComposeError::Conflict)?;
 
     let mut plugin_sig = signals_from_env(plugins.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    if plugins.armada_control {
+        plugin_sig.armada_on = true;
+    }
+    if plugins.npu_wrapper {
+        plugin_sig.npu_on = true;
+    }
     match plugins.framegen {
         FrameGenPlugin::None => {}
         FrameGenPlugin::LsfgVk => plugin_sig.lsfg_on = true,
@@ -553,6 +625,16 @@ fn compose_launch_inner(
 
     if (user_sig.lsfg_on || plugin_sig.lsfg_on) && (user_sig.vela_on || plugin_sig.vela_on) {
         return Err(WrapperComposeError::Conflict(WrapperConflict::ConflictingFrameGen));
+    }
+    if plugin_sig.armada_on && user_sig.armada_off {
+        return Err(WrapperComposeError::Conflict(
+            WrapperConflict::ContradictsUserOverride("ENABLE_ARMADA_CONTROL"),
+        ));
+    }
+    if plugin_sig.npu_on && user_sig.npu_off {
+        return Err(WrapperComposeError::Conflict(
+            WrapperConflict::ContradictsUserOverride("ENABLE_NPU"),
+        ));
     }
     if plugin_sig.lsfg_on && user_sig.lsfg_off {
         return Err(WrapperComposeError::Conflict(
@@ -592,11 +674,14 @@ fn compose_launch_inner(
         }
         merged_env.push((key.clone(), value.clone()));
     }
-    for (key, value) in parsed.env {
+    for (idx, (key, value)) in parsed.env.iter().enumerate() {
+        if parsed.env[idx + 1..].iter().any(|(later, _)| later == key) {
+            continue;
+        }
         if dedicated_wayland && key == GAMESCOPE_WSI && value == "1" {
             continue;
         }
-        merged_env.push((key, value));
+        merged_env.push((key.clone(), value.clone()));
     }
 
     let mut wrapper = Vec::new();
@@ -608,6 +693,9 @@ fn compose_launch_inner(
     }
     if plugins.gamemode || has_gamemode {
         wrapper.push("/usr/bin/gamemoderun".into());
+    }
+    if plugins.npu_wrapper || npu_path.is_some() {
+        wrapper.push(npu_path.unwrap_or("/usr/bin/odin3-npu-run").into());
     }
     if plugins.framegen == FrameGenPlugin::LsfgVk || has_lsfg {
         wrapper.push("/usr/bin/lsfg-vk".into());
@@ -682,6 +770,7 @@ fn check_for_session(
     let mut out = Vec::with_capacity(words.len());
     let mut seen_armada = false;
     let mut seen_gamemode = false;
+    let mut seen_npu = false;
     let mut seen_lsfg = false;
     let mut seen_vela = false;
     let mut mangohud_idx: Option<usize> = None;
@@ -746,6 +835,12 @@ fn check_for_session(
             WrapperKind::GameMode => {
                 if !seen_gamemode {
                     seen_gamemode = true;
+                    out.push(path.into());
+                }
+            }
+            WrapperKind::Npu => {
+                if !seen_npu {
+                    seen_npu = true;
                     out.push(path.into());
                 }
             }
@@ -994,6 +1089,7 @@ mod tests {
         let plugins = PluginLaunchSpec {
             armada_control: true,
             gamemode: true,
+            npu_wrapper: false,
             framegen: FrameGenPlugin::LsfgVk,
             mangohud: true,
             mangohud_dlsym: true,
@@ -1042,6 +1138,7 @@ mod tests {
         let plugins = PluginLaunchSpec {
             armada_control: true,
             gamemode: false,
+            npu_wrapper: false,
             framegen: FrameGenPlugin::Vela,
             mangohud: true,
             mangohud_dlsym: false,
@@ -1262,8 +1359,113 @@ mod tests {
         // Exiting Game B restores the exact clean baseline environment.
         state.exit_game();
         assert_eq!(state.active_game(), None);
+        assert!(state.active_wrappers().is_empty());
         assert!(!state.current_env().contains_key("SDL_VIDEODRIVER"));
         assert_eq!(state.current_env(), state.baseline_env());
+        assert_eq!(state.current_env(), &baseline);
+    }
+
+    #[test]
+    fn armada_npu_vela_lsfg_wrappers_are_idempotent_and_preserve_user_hdr_and_quoted_args() {
+        let plugins = PluginLaunchSpec {
+            armada_control: true,
+            gamemode: false,
+            npu_wrapper: true,
+            framegen: FrameGenPlugin::Vela,
+            mangohud: false,
+            mangohud_dlsym: false,
+            env: vec![
+                // Plugin defaults must never overwrite user HDR or custom env vars.
+                ("DXVK_HDR".into(), "0".into()),
+                ("PROTON_ENABLE_HDR".into(), "0".into()),
+                ("ENABLE_HDR_WSI".into(), "0".into()),
+                ("ENABLE_VELA".into(), "1".into()),
+            ],
+        };
+        let input = concat!(
+            r#"DXVK_HDR=1 DXVK_HDR=1 PROTON_ENABLE_HDR=1 ENABLE_HDR_WSI=1 "#,
+            r#"armada-run /usr/bin/odin3-npu-run npu-run vela /bin/armada-run /usr/bin/vela "#,
+            r#"%command% --save "/mnt/SD Card/My Games/Save 1.dat" --tag 'Odin "3"'"#,
+        );
+        let first = compose_steam_launch(input, &plugins, true).unwrap();
+        assert_eq!(
+            first.wrapper,
+            [
+                "/usr/bin/armada-run",
+                "/usr/bin/odin3-npu-run",
+                "/usr/bin/vela",
+            ]
+        );
+        // Duplicate DXVK_HDR=1 is deduplicated and user HDR values win over plugin 0 defaults.
+        assert_eq!(
+            first.env.iter().filter(|(k, _)| k == "DXVK_HDR").count(),
+            1
+        );
+        for (k, v) in [
+            ("DXVK_HDR", "1"),
+            ("PROTON_ENABLE_HDR", "1"),
+            ("ENABLE_HDR_WSI", "1"),
+            ("ENABLE_VELA", "1"),
+        ] {
+            assert!(first.env.contains(&(k.into(), v.into())), "missing {k}={v}");
+        }
+        assert_eq!(
+            first.args,
+            ["--save", "/mnt/SD Card/My Games/Save 1.dat", "--tag", r#"Odin "3""#]
+        );
+
+        // Strictly idempotent when re-composed on the rendered launch options.
+        let rendered = first.to_launch_options();
+        let second = compose_steam_launch(&rendered, &plugins, true).unwrap();
+        assert_eq!(second, first);
+        assert_eq!(second.to_launch_options(), rendered);
+
+        // Standalone check() also deduplicates NPU wrappers.
+        let deduped = checked("odin3-npu-run /usr/bin/npu-run armada-run armada-run %command% -novid").unwrap();
+        assert_eq!(deduped.wrapper, ["/usr/bin/odin3-npu-run", "/usr/bin/armada-run"]);
+        assert_eq!(deduped.args, ["-novid"]);
+    }
+
+    #[test]
+    fn armada_and_npu_conflicts_are_reported_explicitly_and_exit_restores_clean_state() {
+        let npu_spec = PluginLaunchSpec {
+            armada_control: true,
+            npu_wrapper: true,
+            ..Default::default()
+        };
+        let npu_err = compose_steam_launch("DISABLE_NPU=1 %command%", &npu_spec, true).unwrap_err();
+        assert_eq!(
+            npu_err,
+            WrapperComposeError::Conflict(WrapperConflict::ContradictsUserOverride("ENABLE_NPU"))
+        );
+        assert!(npu_err.to_string().contains("ENABLE_NPU"));
+
+        let armada_err =
+            compose_steam_launch("ENABLE_ARMADA_CONTROL=0 %command%", &npu_spec, true).unwrap_err();
+        assert_eq!(
+            armada_err,
+            WrapperComposeError::Conflict(WrapperConflict::ContradictsUserOverride("ENABLE_ARMADA_CONTROL"))
+        );
+        assert!(armada_err.to_string().contains("ENABLE_ARMADA_CONTROL"));
+
+        // Standalone check() rejects contradictory NPU/Armada wrapper + disable env.
+        assert_eq!(checked("DISABLE_NPU=1 odin3-npu-run %command%"), Err(CONFLICT));
+        assert_eq!(checked("ENABLE_ARMADA_CONTROL=0 armada-run %command%"), Err(CONFLICT));
+
+        // Clean state restoration tracks both active wrappers and env vars on enter/exit.
+        let baseline = BTreeMap::from([("DXVK_HDR".into(), "1".into())]);
+        let mut state = LaunchEnvState::new(baseline.clone());
+        assert!(state.active_wrappers().is_empty());
+        let composed = compose_steam_launch("TU_DEBUG=gmem %command%", &npu_spec, true).unwrap();
+        state.enter_game("steam:999", &composed, true);
+        assert_eq!(
+            state.active_wrappers(),
+            ["/usr/bin/armada-run", "/usr/bin/odin3-npu-run"]
+        );
+        assert_eq!(state.current_env().get("TU_DEBUG").map(String::as_str), Some("gmem"));
+        state.exit_game();
+        assert!(state.active_wrappers().is_empty());
+        assert_eq!(state.active_game(), None);
         assert_eq!(state.current_env(), &baseline);
     }
 }

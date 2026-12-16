@@ -13,7 +13,8 @@
 //! tab is active, preserving full game direct scanout.
 
 use super::framegen_status::{
-    FrameGenSnapshot, detect_framegen_live, format_framegen_summary, framegen_row_label,
+    FrameGenSnapshot, detect_framegen_live, format_framegen_fallback_notice,
+    format_framegen_summary_for_output, framegen_row_label,
 };
 use super::{BigPicture, DrawerRows, Frame, paint, qa_id};
 use egui::{Align2, pos2, vec2};
@@ -165,6 +166,26 @@ pub(super) enum DirectScanoutStatus {
     Active { confirmed: u8, frames: u8 },
 }
 
+impl DirectScanoutStatus {
+    /// Returns `true` only when live DRM or presentation feedback confirms
+    /// hardware direct scanout on a physical display. Virtual outputs and
+    /// missing/unconfirmed feedback always return `false`.
+    #[allow(dead_code)]
+    pub(super) fn is_hardware_direct(self) -> bool {
+        matches!(self, Self::HardwareDirect { .. } | Self::Active { .. })
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn is_virtual(self) -> bool {
+        matches!(self, Self::VirtualOutput | Self::Virtual(_))
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn is_missing_feedback(self) -> bool {
+        matches!(self, Self::Unavailable | Self::Unconfirmed | Self::NoRecentFrames)
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum DeckyPluginsStatus {
@@ -281,6 +302,86 @@ fn detect_compositor(env: &CompositorEnv<'_>) -> CompositorKind {
         return CompositorKind::MacOs;
     }
     CompositorKind::Unknown
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct VirtualOutputEnv<'a> {
+    wlr_backends: Option<&'a str>,
+    wayland_display: Option<&'a str>,
+    kwin_wayland_no_drm: Option<&'a str>,
+    qt_qpa_platform: Option<&'a str>,
+    aurora_virtual_output: Option<&'a str>,
+}
+
+fn is_env_truthy(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+            || v.eq_ignore_ascii_case("on")
+    })
+}
+
+/// Detect headless, nested Wayland/X11, or KWin virtual output sessions from
+/// environment markers so they are never misreported as hardware direct scanout.
+fn detect_virtual_output_env(env: &VirtualOutputEnv<'_>) -> bool {
+    if is_env_truthy(env.aurora_virtual_output) || is_env_truthy(env.kwin_wayland_no_drm) {
+        return true;
+    }
+    if let Some(backends) = env.wlr_backends {
+        for token in backends.split(',').map(str::trim) {
+            if token.eq_ignore_ascii_case("headless")
+                || token.eq_ignore_ascii_case("wayland")
+                || token.eq_ignore_ascii_case("x11")
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(platform) = env.qt_qpa_platform.map(str::trim) {
+        if platform.eq_ignore_ascii_case("offscreen") || platform.eq_ignore_ascii_case("minimal") {
+            return true;
+        }
+    }
+    if let Some(display) = env.wayland_display.map(str::trim) {
+        let low = display.to_ascii_lowercase();
+        if low.contains("headless") || low.contains("virtual") {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_virtual_output_from_env() -> bool {
+    let get = |key: &str| std::env::var(key).ok();
+    let wlr_backends = get("WLR_BACKENDS");
+    let wayland_display = get("WAYLAND_DISPLAY");
+    let kwin_wayland_no_drm = get("KWIN_WAYLAND_NO_DRM");
+    let qt_qpa_platform = get("QT_QPA_PLATFORM");
+    let aurora_virtual_output = get("AURORA_VIRTUAL_OUTPUT");
+    detect_virtual_output_env(&VirtualOutputEnv {
+        wlr_backends: wlr_backends.as_deref(),
+        wayland_display: wayland_display.as_deref(),
+        kwin_wayland_no_drm: kwin_wayland_no_drm.as_deref(),
+        qt_qpa_platform: qt_qpa_platform.as_deref(),
+        aurora_virtual_output: aurora_virtual_output.as_deref(),
+    })
+}
+
+#[allow(dead_code)]
+fn is_virtual_connector_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    low.starts_with("headless")
+        || low.starts_with("virtual")
+        || low.starts_with("wl-")
+        || low.starts_with("x11-")
+        || low.contains("kwin-virtual")
+        || low.contains("-virtual-")
+        || low.contains("-headless-")
+        || low.contains("-wl-")
 }
 
 fn detect_compositor_from_env() -> CompositorKind {
@@ -655,6 +756,7 @@ fn classify_drm_connectors<'a>(connectors: impl IntoIterator<Item = DrmConnector
     let mut connected_internal = false;
     let mut connected_external = false;
     let mut connected_external_label: Option<String> = None;
+    let mut connected_virtual = false;
 
     for conn in list {
         if !conn.connected || conn.name.contains("-Writeback-") {
@@ -666,6 +768,9 @@ fn classify_drm_connectors<'a>(connectors: impl IntoIterator<Item = DrmConnector
             || conn.name.contains("-DVI-")
             || conn.name.contains("-VGA-");
         if !is_internal && !is_external {
+            if is_virtual_connector_name(conn.name) {
+                connected_virtual = true;
+            }
             continue;
         }
         let active = conn.enabled.unwrap_or(true);
@@ -701,6 +806,7 @@ fn classify_drm_connectors<'a>(connectors: impl IntoIterator<Item = DrmConnector
                 connector: connected_external_label,
                 refresh_mhz: None,
             },
+            (false, false) if connected_virtual => DisplayTopology::Virtual,
             (false, false) => DisplayTopology::Unknown,
         },
     }
@@ -987,6 +1093,7 @@ fn merge_sway_display(
             && trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
         .then(|| trimmed.to_owned())
     });
+    let virtual_connector = active_connector.is_some_and(is_virtual_connector_name);
     if internal_active && external_active {
         display.topology = DisplayTopology::Dual { refresh_mhz };
     } else if external_active {
@@ -996,7 +1103,7 @@ fn merge_sway_display(
         };
     } else if internal_active {
         display.topology = DisplayTopology::Internal { refresh_mhz };
-    } else if virtual_active {
+    } else if virtual_active || virtual_connector {
         display.topology = DisplayTopology::Virtual;
     }
     if let Some(enabled) = hdr {
@@ -1187,7 +1294,8 @@ fn rotation_degrees_label(rotation_mask: u64) -> Option<&'static str> {
     }
 }
 
-pub(super) fn format_scanout_summary(scanout: DirectScanoutStatus) -> String {
+pub(super) fn format_scanout_summary_for_lang(scanout: DirectScanoutStatus, lang: i18n::Lang) -> String {
+    let zh = lang == i18n::Lang::SimplifiedChinese;
     match scanout {
         DirectScanoutStatus::HardwareDirect {
             rotation_mask,
@@ -1203,7 +1311,13 @@ pub(super) fn format_scanout_summary(scanout: DirectScanoutStatus) -> String {
         DirectScanoutStatus::GpuComposite { buffer: [bw, bh] } => {
             format!("{} · {bw}×{bh}", t!("GPU composite"))
         }
-        DirectScanoutStatus::VirtualOutput => t!("Virtual output").to_owned(),
+        DirectScanoutStatus::VirtualOutput => {
+            if zh {
+                "虚拟输出（非硬件直出）".to_owned()
+            } else {
+                t!("Virtual output").to_owned()
+            }
+        }
         DirectScanoutStatus::Active { confirmed, frames } => {
             t!("Direct scanout ({confirmed}/{frames})", confirmed = confirmed, frames = frames)
         }
@@ -1213,11 +1327,39 @@ pub(super) fn format_scanout_summary(scanout: DirectScanoutStatus) -> String {
         DirectScanoutStatus::Composited { frames } => {
             t!("Composited (0/{frames})", frames = frames)
         }
-        DirectScanoutStatus::Unconfirmed => t!("Scanout unconfirmed").to_owned(),
-        DirectScanoutStatus::NoRecentFrames => t!("No recent frames").to_owned(),
-        DirectScanoutStatus::Virtual(frames) => t!("Virtual ({frames} frames)", frames = frames),
-        DirectScanoutStatus::Unavailable => t!("Scanout unavailable").to_owned(),
+        DirectScanoutStatus::Unconfirmed => {
+            if zh {
+                "状态未知/无反馈（未确认）".to_owned()
+            } else {
+                t!("Scanout unconfirmed").to_owned()
+            }
+        }
+        DirectScanoutStatus::NoRecentFrames => {
+            if zh {
+                "状态未知/无反馈（近期无帧）".to_owned()
+            } else {
+                t!("No recent frames").to_owned()
+            }
+        }
+        DirectScanoutStatus::Virtual(frames) => {
+            if zh {
+                format!("虚拟输出（{frames} 帧 · 非硬件直出）")
+            } else {
+                t!("Virtual ({frames} frames)", frames = frames)
+            }
+        }
+        DirectScanoutStatus::Unavailable => {
+            if zh {
+                "状态未知/无反馈".to_owned()
+            } else {
+                "Status unknown / no feedback".to_owned()
+            }
+        }
     }
+}
+
+pub(super) fn format_scanout_summary(scanout: DirectScanoutStatus) -> String {
+    format_scanout_summary_for_lang(scanout, i18n::language())
 }
 
 #[allow(dead_code)]
@@ -1394,25 +1536,51 @@ fn collect_snapshot_blocking(isolated: bool) -> TelemetrySnapshot {
         };
     }
     let framegen = detect_framegen_live();
+    let virtual_env = detect_virtual_output_from_env();
     #[cfg(target_os = "linux")]
     {
+        let topology = if virtual_env {
+            DisplayTopology::Virtual
+        } else {
+            collect_linux_drm_topology()
+        };
+        let scanout = if matches!(topology, DisplayTopology::Virtual) {
+            DirectScanoutStatus::VirtualOutput
+        } else {
+            DirectScanoutStatus::Unavailable
+        };
         TelemetrySnapshot {
             battery: collect_linux_battery(),
             thermals: collect_linux_thermals(),
             display: DisplayTelemetry {
-                topology: collect_linux_drm_topology(),
+                topology,
                 hdr: HdrStatus::Unknown,
             },
             compositor,
-            scanout: DirectScanoutStatus::Unavailable,
+            scanout,
             framegen,
             decky: super::decky::scan_local_plugin_count(),
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let topology = if virtual_env {
+            DisplayTopology::Virtual
+        } else {
+            DisplayTopology::Unknown
+        };
+        let scanout = if virtual_env {
+            DirectScanoutStatus::VirtualOutput
+        } else {
+            DirectScanoutStatus::Unavailable
+        };
         TelemetrySnapshot {
+            display: DisplayTelemetry {
+                topology,
+                hdr: HdrStatus::Unknown,
+            },
             compositor,
+            scanout,
             framegen,
             ..Default::default()
         }
@@ -1595,6 +1763,9 @@ impl Panel {
                 view.display = merge_hdr_capability(view.display, report.hdr_metadata_property);
             }
         }
+        if matches!(view.display.topology, DisplayTopology::Virtual) && !view.scanout.is_virtual() {
+            view.scanout = DirectScanoutStatus::VirtualOutput;
+        }
         let _ = &live;
 
         rows.caption(t!("Performance & Display"));
@@ -1604,7 +1775,12 @@ impl Panel {
         let display_text = format_display_summary(&view.display);
         let compositor_text = compositor_label(view.compositor);
         let scanout_text = format_scanout_summary(view.scanout);
-        let framegen_text = format_framegen_summary(&view.framegen);
+        let framegen_text = format_framegen_summary_for_output(
+            &view.framegen,
+            view.scanout.is_virtual() || matches!(view.display.topology, DisplayTopology::Virtual),
+            view.scanout.is_missing_feedback(),
+            i18n::language(),
+        );
         let decky_text = format_decky_summary(view.decky);
 
         let battery_warn = view.battery.fault || view.battery.percent.is_some_and(|p| p <= 15);
@@ -1615,6 +1791,10 @@ impl Panel {
         status_row(rows, "perf-scanout", icons::EYE, t!("Direct scanout"), &scanout_text, false);
         status_row(rows, "perf-framegen", icons::SPARKLE, framegen_row_label(), &framegen_text, false);
         status_row(rows, "perf-decky", icons::PUZZLE, t!("Decky plugins"), &decky_text, false);
+        let auto_hdr_active = matches!(view.display.hdr, HdrStatus::Active | HdrStatus::CapableUnknown);
+        if let Some(notice) = format_framegen_fallback_notice(&view.framegen, auto_hdr_active) {
+            rows.note(&notice);
+        }
 
         let refresh_badge = if self.lifecycle == Lifecycle::Refreshing {
             t!("Reading telemetry…")
@@ -2706,6 +2886,7 @@ POWER_SUPPLY_POWER_NOW=72433729";
     fn telemetry_snapshot_integrates_readonly_framegen_status_and_direct_scanout_guard() {
         use super::super::framegen_status::{
             FrameGenBackend, FrameGenEnv, FrameGenState, detect_framegen_from,
+            format_framegen_summary,
         };
 
         // Default and isolated snapshots keep frame-gen off and direct scanout preserved.
@@ -2758,5 +2939,112 @@ POWER_SUPPLY_POWER_NOW=72433729";
             format_framegen_summary(&active_snap.framegen),
             t!("LSFG-VK active ({multiplier}x)", multiplier = 2)
         );
+    }
+
+    #[test]
+    fn virtual_outputs_headless_nested_and_kwin_virtual_are_labeled_as_virtual_not_direct_scanout() {
+        // Headless Sway, nested Wayland/X11 Sway, and KWin virtual sessions are detected as virtual.
+        assert!(detect_virtual_output_env(&VirtualOutputEnv {
+            wlr_backends: Some("headless"),
+            ..Default::default()
+        }));
+        assert!(detect_virtual_output_env(&VirtualOutputEnv {
+            wlr_backends: Some("drm,wayland"),
+            ..Default::default()
+        }));
+        assert!(detect_virtual_output_env(&VirtualOutputEnv {
+            wlr_backends: Some("x11"),
+            ..Default::default()
+        }));
+        assert!(detect_virtual_output_env(&VirtualOutputEnv {
+            kwin_wayland_no_drm: Some("1"),
+            ..Default::default()
+        }));
+        assert!(detect_virtual_output_env(&VirtualOutputEnv {
+            qt_qpa_platform: Some("offscreen"),
+            ..Default::default()
+        }));
+        assert!(detect_virtual_output_env(&VirtualOutputEnv {
+            wayland_display: Some("kwin-virtual-0"),
+            ..Default::default()
+        }));
+        assert!(!detect_virtual_output_env(&VirtualOutputEnv {
+            wlr_backends: Some("drm,libinput"),
+            wayland_display: Some("wayland-1"),
+            ..Default::default()
+        }));
+
+        // DRM virtual/headless/nested connectors classify as DisplayTopology::Virtual.
+        for conn in ["card0-Virtual-1", "card0-HEADLESS-1", "card0-WL-1"] {
+            let topo = classify_drm_connectors([DrmConnector {
+                name: conn,
+                connected: true,
+                enabled: Some(true),
+            }]);
+            assert_eq!(topo, DisplayTopology::Virtual, "{conn}");
+        }
+
+        // Sway/KWin virtual connector names force Virtual topology when no physical output is active.
+        for conn in ["HEADLESS-1", "WL-1", "X11-1", "Virtual-1", "KWin-Virtual-1"] {
+            let disp = merge_sway_display(
+                DisplayTelemetry::default(),
+                false,
+                false,
+                false,
+                Some(conn),
+                Some(60_000),
+                None,
+            );
+            assert_eq!(disp.topology, DisplayTopology::Virtual, "{conn}");
+        }
+
+        // Virtual output status never reports hardware direct scanout in zh-CN or English.
+        assert!(!DirectScanoutStatus::VirtualOutput.is_hardware_direct());
+        assert!(DirectScanoutStatus::VirtualOutput.is_virtual());
+        assert!(!DirectScanoutStatus::Virtual(48).is_hardware_direct());
+        assert!(DirectScanoutStatus::Virtual(48).is_virtual());
+
+        let zh_virt = format_scanout_summary_for_lang(
+            DirectScanoutStatus::VirtualOutput,
+            i18n::Lang::SimplifiedChinese,
+        );
+        assert!(zh_virt.contains("虚拟输出"), "{zh_virt}");
+        assert!(!zh_virt.contains("硬件直接扫描输出"), "{zh_virt}");
+
+        let zh_virt_frames = format_scanout_summary_for_lang(
+            DirectScanoutStatus::Virtual(60),
+            i18n::Lang::SimplifiedChinese,
+        );
+        assert!(zh_virt_frames.contains("虚拟输出"), "{zh_virt_frames}");
+        assert!(zh_virt_frames.contains("60"), "{zh_virt_frames}");
+    }
+
+    #[test]
+    fn missing_drm_or_presentation_feedback_reports_unknown_no_feedback_not_direct_scanout() {
+        for status in [
+            DirectScanoutStatus::Unavailable,
+            DirectScanoutStatus::Unconfirmed,
+            DirectScanoutStatus::NoRecentFrames,
+        ] {
+            assert!(!status.is_hardware_direct(), "{status:?}");
+            assert!(status.is_missing_feedback(), "{status:?}");
+            let zh = format_scanout_summary_for_lang(status, i18n::Lang::SimplifiedChinese);
+            assert!(zh.contains("状态未知/无反馈"), "{status:?} => {zh}");
+            assert!(!zh.contains("硬件直接扫描输出"), "{status:?} => {zh}");
+        }
+
+        assert_eq!(
+            format_scanout_summary_for_lang(
+                DirectScanoutStatus::Unavailable,
+                i18n::Lang::SimplifiedChinese
+            ),
+            "状态未知/无反馈"
+        );
+        let en = format_scanout_summary_for_lang(
+            DirectScanoutStatus::Unavailable,
+            i18n::Lang::English,
+        );
+        assert!(en.contains("unknown") && en.contains("no feedback"), "{en}");
+        assert!(!en.to_ascii_lowercase().contains("direct scanout"), "{en}");
     }
 }

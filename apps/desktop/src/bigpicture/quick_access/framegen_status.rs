@@ -294,6 +294,93 @@ pub(crate) fn format_framegen_summary(snapshot: &FrameGenSnapshot) -> String {
 }
 
 #[allow(dead_code)]
+pub(crate) fn format_framegen_summary_for_output(
+    snapshot: &FrameGenSnapshot,
+    virtual_output: bool,
+    feedback_missing: bool,
+    lang: i18n::Lang,
+) -> String {
+    let zh = lang == i18n::Lang::SimplifiedChinese;
+    if virtual_output {
+        return match &snapshot.state {
+            FrameGenState::DisabledDirectScanoutSafe => {
+                if zh {
+                    "已关闭 · 虚拟输出（非硬件直出）".to_owned()
+                } else {
+                    "Off · Virtual output".to_owned()
+                }
+            }
+            FrameGenState::InstalledInactive => {
+                if zh {
+                    "LSFG-VK 已就绪（未启用）· 虚拟输出（非硬件直出）".to_owned()
+                } else {
+                    "LSFG-VK ready (off) · Virtual output".to_owned()
+                }
+            }
+            FrameGenState::Active { multiplier, .. } => {
+                if zh {
+                    format!("LSFG-VK 已启用（{multiplier}x · 虚拟输出）")
+                } else {
+                    format!("LSFG-VK active ({multiplier}x · Virtual output)")
+                }
+            }
+            FrameGenState::Unavailable => {
+                if zh {
+                    "LSFG-VK 不可用 · 虚拟输出（非硬件直出）".to_owned()
+                } else {
+                    "LSFG-VK unavailable · Virtual output".to_owned()
+                }
+            }
+        };
+    }
+    if feedback_missing {
+        return match &snapshot.state {
+            FrameGenState::DisabledDirectScanoutSafe => {
+                if zh {
+                    "已关闭 · 状态未知/无反馈".to_owned()
+                } else {
+                    "Off · Status unknown / no feedback".to_owned()
+                }
+            }
+            FrameGenState::InstalledInactive => {
+                if zh {
+                    "LSFG-VK 已就绪（未启用）· 状态未知/无反馈".to_owned()
+                } else {
+                    "LSFG-VK ready (off) · Status unknown / no feedback".to_owned()
+                }
+            }
+            FrameGenState::Active { .. } => format_framegen_summary(snapshot),
+            FrameGenState::Unavailable => {
+                if zh {
+                    "LSFG-VK 不可用 · 状态未知/无反馈".to_owned()
+                } else {
+                    "LSFG-VK unavailable · Status unknown / no feedback".to_owned()
+                }
+            }
+        };
+    }
+    format_framegen_summary(snapshot)
+}
+
+/// Clear Chinese fallback notice when frame generation is requested/unavailable
+/// in the current mode, explicitly guaranteeing existing Auto-HDR settings are
+/// never silently overwritten or cleared.
+#[allow(dead_code)]
+pub(crate) fn format_framegen_fallback_notice(
+    snapshot: &FrameGenSnapshot,
+    auto_hdr_enabled: bool,
+) -> Option<String> {
+    if !matches!(snapshot.state, FrameGenState::Unavailable) {
+        return None;
+    }
+    if auto_hdr_enabled {
+        Some("当前显示模式/环境不支持帧生成（LSFG-VK 不可用），已自动回退；现有 Auto-HDR 设置已保留，未被覆盖。".to_owned())
+    } else {
+        Some("当前显示模式/环境不支持帧生成（LSFG-VK 不可用），已自动回退，未修改现有显示与 Auto-HDR 设置。".to_owned())
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn format_framegen_detail(snapshot: &FrameGenSnapshot) -> String {
     match &snapshot.state {
         FrameGenState::DisabledDirectScanoutSafe => {
@@ -509,5 +596,60 @@ mod tests {
             format_framegen_summary(&active_mode),
             t!("LSFG-VK active ({multiplier}x · {mode})", multiplier = 2, mode = "mailbox")
         );
+    }
+
+    #[test]
+    fn virtual_output_and_missing_feedback_never_falsely_claim_direct_scanout() {
+        let off = FrameGenSnapshot::default();
+        let unavail = detect_framegen_from(
+            false,
+            false,
+            &FrameGenEnv {
+                enable_lsfg_vk: Some("1".into()),
+                ..Default::default()
+            },
+        );
+
+        let virt_zh = format_framegen_summary_for_output(&off, true, false, i18n::Lang::SimplifiedChinese);
+        assert!(virt_zh.contains("虚拟输出"), "{virt_zh}");
+        assert!(!virt_zh.contains("保持硬件直接扫描输出"), "{virt_zh}");
+
+        let virt_en = format_framegen_summary_for_output(&unavail, true, false, i18n::Lang::English);
+        assert!(virt_en.contains("Virtual output"), "{virt_en}");
+        assert!(!virt_en.contains("Direct scanout preserved"), "{virt_en}");
+
+        let no_fb_zh = format_framegen_summary_for_output(&off, false, true, i18n::Lang::SimplifiedChinese);
+        assert!(no_fb_zh.contains("状态未知/无反馈"), "{no_fb_zh}");
+        assert!(!no_fb_zh.contains("保持硬件直接扫描输出"), "{no_fb_zh}");
+
+        let unavail_no_fb_zh =
+            format_framegen_summary_for_output(&unavail, false, true, i18n::Lang::SimplifiedChinese);
+        assert!(unavail_no_fb_zh.contains("状态未知/无反馈"), "{unavail_no_fb_zh}");
+    }
+
+    #[test]
+    fn unavailable_framegen_emits_chinese_fallback_notice_and_preserves_auto_hdr() {
+        let off = FrameGenSnapshot::default();
+        assert_eq!(format_framegen_fallback_notice(&off, true), None);
+
+        let unavail = detect_framegen_from(
+            true,
+            false,
+            &FrameGenEnv {
+                enable_lsfg_vk: Some("1".into()),
+                multiplier: Some("2".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(unavail.state, FrameGenState::Unavailable);
+
+        let with_hdr = format_framegen_fallback_notice(&unavail, true).unwrap();
+        assert!(with_hdr.contains("不支持帧生成"), "{with_hdr}");
+        assert!(with_hdr.contains("Auto-HDR"), "{with_hdr}");
+        assert!(with_hdr.contains("保留"), "{with_hdr}");
+
+        let without_hdr = format_framegen_fallback_notice(&unavail, false).unwrap();
+        assert!(without_hdr.contains("不支持帧生成"), "{without_hdr}");
+        assert!(without_hdr.contains("未修改"), "{without_hdr}");
     }
 }
