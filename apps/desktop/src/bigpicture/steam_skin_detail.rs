@@ -34,7 +34,7 @@ pub const HERO_HEIGHT_RATIO: f32 = 0.38;
 pub const HERO_MIN_HEIGHT: f32 = 180.0;
 pub const HERO_MAX_HEIGHT: f32 = 360.0;
 pub const ACTION_STRIP_HEIGHT: f32 = 68.0;
-pub const SUBTAB_BAR_HEIGHT: f32 = 40.0;
+pub const SUBTAB_BAR_HEIGHT: f32 = 44.0;
 
 /// Primary action button state on the Game Detail action bar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1045,8 +1045,8 @@ mod tests {
 
         assert!((layout.hero_banner.height() - 273.6).abs() < 0.05);
         assert!((layout.action_meta_strip.height() - 68.0).abs() < 1e-3);
-        assert!((layout.subtab_bar.height() - 40.0).abs() < 1e-3);
-        assert!((layout.content_viewport.height() - (720.0 - 273.6 - 68.0 - 40.0)).abs() < 0.05);
+        assert!((layout.subtab_bar.height() - 44.0).abs() < 1e-3);
+        assert!((layout.content_viewport.height() - (720.0 - 273.6 - 68.0 - 44.0)).abs() < 0.05);
         assert!(layout.primary_button.width() >= 170.0);
         assert!(layout.metadata_strip.width() > 300.0);
     }
@@ -1060,8 +1060,8 @@ mod tests {
 
         assert!((layout.hero_banner.height() - 304.0).abs() < 0.05);
         assert!((layout.action_meta_strip.height() - 68.0).abs() < 1e-3);
-        assert!((layout.subtab_bar.height() - 40.0).abs() < 1e-3);
-        assert!((layout.content_viewport.height() - 388.0).abs() < 0.05);
+        assert!((layout.subtab_bar.height() - 44.0).abs() < 1e-3);
+        assert!((layout.content_viewport.height() - 384.0).abs() < 0.05);
     }
 
     #[test]

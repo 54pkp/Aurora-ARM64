@@ -135,13 +135,31 @@ pub fn y_hint(bp: &BigPicture) -> Option<String> {
 // ---------- shared pieces ----------
 
 /// Fade and rise in, one after another, when a page opens.
-fn appear(ui: &Ui, bp: &BigPicture, order: usize) -> (f32, f32) {
+/// Respects reduced motion (`bigpicture_instant_menus`) by snapping immediately.
+fn appear_motion(ui: &Ui, bp: &BigPicture, order: usize, reduced_motion: bool) -> (f32, f32) {
+    if reduced_motion {
+        return (1.0, 0.0);
+    }
     let k = since(ui, bp.page_since + 0.045 * order.min(10) as f64, 0.4);
     (k, (1.0 - k) * 26.0)
 }
 
+fn paint_steam_viewport_bg(ui: &Ui, f: &Frame, top: f32) -> bool {
+    if is_steam_skin(ui.ctx()) {
+        let vp_fill = Rect::from_min_size(
+            pos2(f.view.left(), top),
+            vec2(f.view.width(), f.view.height().max(720.0 * f.s)),
+        );
+        ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, super::steam_skin_library::STEAM_VIEWPORT_BG);
+        true
+    } else {
+        false
+    }
+}
+
 pub(super) fn heading(ui: &Ui, f: &Frame, y: &mut f32, title: &str) {
-    ui.painter().text(pos2(f.view.left() + f.pad, *y), Align2::LEFT_TOP, title, w::font_bold(30.0 * f.s), f.t.text);
+    let color = if is_steam_skin(ui.ctx()) { Color32::WHITE } else { f.t.text };
+    ui.painter().text(pos2(f.view.left() + f.pad, *y), Align2::LEFT_TOP, title, w::font_bold(30.0 * f.s), color);
     *y += 54.0 * f.s;
 }
 
@@ -182,7 +200,7 @@ fn shelf(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, y: &mut f32, key: &str, n:
 
 /// A game's portrait art tile (with a caption under it) and what A does.
 fn capsule(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, r: Rect, hit: &Hit, order: usize, id: AppId, name: &str, caption: &str, dim: bool) {
-    let (k, dy) = appear(ui, bp, order);
+    let (k, dy) = appear_motion(ui, bp, order, f.app.prefs.bigpicture_instant_menus);
     let r = r.translate(vec2(0.0, dy * f.s));
     let mut c = paint::faded(ui, r.expand(40.0 * f.s), k);
     let sheen = (f.now - bp.focus.changed_at) as f32 / 0.7;
@@ -206,7 +224,7 @@ fn capsule(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, r: Rect, hit: &Hit, orde
 /// A wide picture tile (store capsules, news) with up to two lines under it.
 #[allow(clippy::too_many_arguments)]
 fn wide(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, r: Rect, hit: &Hit, order: usize, urls: &[&str], title: &str, sub: &str, sub_color: Color32) -> Rect {
-    let (k, dy) = appear(ui, bp, order);
+    let (k, dy) = appear_motion(ui, bp, order, f.app.prefs.bigpicture_instant_menus);
     let r = r.translate(vec2(0.0, dy * f.s));
     let mut c = paint::faded(ui, r.expand(40.0 * f.s), k);
     let sheen = (f.now - bp.focus.changed_at) as f32 / 0.7;
@@ -242,20 +260,61 @@ mod support;
 /// Compact settings row with a clipped label and a separate status column.
 pub(super) fn compact_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, rect: Rect, icon: &str, label: &str, value: &str) -> Hit {
     let s = f.s;
+    let steam_skin = is_steam_skin(ui.ctx());
+    let rect = if steam_skin && rect.height() < 44.0 {
+        Rect::from_min_size(rect.min, vec2(rect.width(), 44.0))
+    } else {
+        rect
+    };
     let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
     let p = ui.painter();
-    p.rect_filled(rect, paint::radius(10.0 * s), w::mix(f.t.surface, f.t.surface_hover, hit.glow));
     let text_x = rect.left() + 49.0 * s;
     let value_width = if value.is_empty() { 0.0 } else { rect.width() * 0.30 };
-    p.text(pos2(rect.left() + 23.0 * s, rect.center().y), Align2::CENTER_CENTER, icon, w::font(21.0 * s), f.t.accent);
-    paint::line(p, pos2(text_x, rect.center().y), Align2::LEFT_CENTER, label, w::font_semibold(21.0 * s),
-        f.t.text, rect.right() - text_x - value_width - 16.0 * s);
-    if !value.is_empty() {
-        paint::line(p, pos2(rect.right() - 16.0 * s, rect.center().y), Align2::RIGHT_CENTER, value, w::font_medium(18.0 * s),
-            f.t.text_dim, value_width);
-    }
-    if hit.focused {
-        bp.focus.ring_around(rect, 10.0 * s);
+    if steam_skin {
+        let rad = paint::radius(4.0 * s);
+        let (fill, icon_col, label_col, val_col) = if hit.focused {
+            (
+                Color32::WHITE,
+                super::steam_skin_views::STEAM_TEXT_ON_FOCUS,
+                super::steam_skin_views::STEAM_TEXT_ON_FOCUS,
+                super::steam_skin_views::STEAM_TEXT_ON_FOCUS,
+            )
+        } else {
+            (
+                super::steam_skin_views::STEAM_SURFACE_ELEVATED,
+                super::steam_skin_views::STEAM_DOWNLOAD_NET_BLUE,
+                super::steam_skin_views::STEAM_TEXT_PRIMARY,
+                super::steam_skin_views::STEAM_TEXT_SECONDARY,
+            )
+        };
+        p.rect_filled(rect, rad, fill);
+        if !hit.focused {
+            p.rect_stroke(
+                rect,
+                rad,
+                egui::Stroke::new(1.0, super::steam_skin_views::STEAM_BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+        }
+        p.text(pos2(rect.left() + 23.0 * s, rect.center().y), Align2::CENTER_CENTER, icon, w::font(21.0 * s), icon_col);
+        paint::line(p, pos2(text_x, rect.center().y), Align2::LEFT_CENTER, label, w::font_semibold(21.0 * s),
+            label_col, rect.right() - text_x - value_width - 16.0 * s);
+        if !value.is_empty() {
+            paint::line(p, pos2(rect.right() - 16.0 * s, rect.center().y), Align2::RIGHT_CENTER, value, w::font_medium(18.0 * s),
+                val_col, value_width);
+        }
+    } else {
+        p.rect_filled(rect, paint::radius(10.0 * s), w::mix(f.t.surface, f.t.surface_hover, hit.glow));
+        p.text(pos2(rect.left() + 23.0 * s, rect.center().y), Align2::CENTER_CENTER, icon, w::font(21.0 * s), f.t.accent);
+        paint::line(p, pos2(text_x, rect.center().y), Align2::LEFT_CENTER, label, w::font_semibold(21.0 * s),
+            f.t.text, rect.right() - text_x - value_width - 16.0 * s);
+        if !value.is_empty() {
+            paint::line(p, pos2(rect.right() - 16.0 * s, rect.center().y), Align2::RIGHT_CENTER, value, w::font_medium(18.0 * s),
+                f.t.text_dim, value_width);
+        }
+        if hit.focused {
+            bp.focus.ring_around(rect, 10.0 * s);
+        }
     }
     hit
 }
@@ -508,6 +567,40 @@ struct CachedGameNotes {
     notes: std::sync::Arc<local::notes::GameNotes>,
 }
 
+#[derive(Clone)]
+struct CachedSoundtrackAlbum {
+    app_id: AppId,
+    dir: std::path::PathBuf,
+    album: std::sync::Arc<Option<local::soundtrack::SoundtrackAlbum>>,
+}
+
+fn cached_soundtrack_album(
+    ui: &Ui,
+    app_id: AppId,
+    dir: &std::path::Path,
+) -> std::sync::Arc<Option<local::soundtrack::SoundtrackAlbum>> {
+    let key = Id::unique(("bp-soundtrack-album", app_id));
+    if let Some(cached) = ui.ctx().data(|d| d.get_temp::<CachedSoundtrackAlbum>(key))
+        && cached.app_id == app_id
+        && cached.dir == dir
+    {
+        return cached.album;
+    }
+    let loaded = local::soundtrack::enumerate_soundtrack_tracks(dir).ok();
+    let album = std::sync::Arc::new(loaded);
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            key,
+            CachedSoundtrackAlbum {
+                app_id,
+                dir: dir.to_path_buf(),
+                album: album.clone(),
+            },
+        );
+    });
+    album
+}
+
 /// Load per-game local notes once per `(steam_id, app_id)` and cache in `egui` temp data.
 fn cached_game_notes(ui: &Ui, steam_id: u64, app_id: AppId) -> std::sync::Arc<local::notes::GameNotes> {
     let key = Id::unique(("bp-game-notes-cache", steam_id, app_id));
@@ -730,9 +823,21 @@ fn home_steam_skin(
         card_rounding: 2.0,
         ui_scale: s,
     };
-    let layout = ssl::compute_recent_carousel_layout(carousel_vp, carousel.len(), focused_idx, 1.0, &cfg);
+    let reduced_motion = f.app.prefs.bigpicture_instant_menus;
+    let expand_dur = if reduced_motion { 0.0_f32 } else { 0.16_f32 };
+    let focused_focus_id = if focused_idx == 0 {
+        Id::unique(("bp-home-main", focused_id))
+    } else {
+        Id::unique(("bp-recent", focused_id))
+    };
+    let focus_expand_t = ui.ctx().animate_bool_with_time(
+        focused_focus_id.with("steam-home-expand"),
+        bp.focus.current == Some(focused_focus_id) || focused_idx == 0,
+        expand_dur,
+    );
+    let layout = ssl::compute_recent_carousel_layout(carousel_vp, carousel.len(), focused_idx, focus_expand_t, &cfg);
 
-    let section_title = if is_zh_cn() { "最近玩过" } else { t!("Recently played") };
+    let section_title = t!("Recently played");
     ui.painter().text(
         layout.header_rect.left_center(),
         Align2::LEFT_CENTER,
@@ -784,11 +889,16 @@ fn home_steam_skin(
                 running: is_running,
                 deck_compat,
             };
+            let card_focus_t = ui.ctx().animate_bool_with_time(
+                focus_id.with("steam-home-glow"),
+                hit.focused,
+                expand_dur,
+            );
             ssl::paint_recent_carousel_card(
                 ui,
                 card,
                 &item,
-                if hit.focused { 1.0 } else { 0.0 },
+                card_focus_t,
                 cfg.card_rounding,
             );
         }
@@ -850,7 +960,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let history = crate::offline_ui::play_history(&f.app.state, &f.app.local.accounts, id, installed);
             bp.bg_want = Some(id);
             let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, y), vec2(f.view.width() - 2.0 * f.pad, 430.0 * s));
-            let (k, dy) = appear(ui, bp, 0);
+            let (k, dy) = appear_motion(ui, bp, 0, f.app.prefs.bigpicture_instant_menus);
             let rect = rect.translate(vec2(0.0, dy * s));
             let c = paint::faded(ui, rect.expand(60.0 * s), k);
             let r = 18.0 * s;
@@ -1097,6 +1207,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).min(1100.0 * s);
     let mut y = top + 20.0 * s;
+    let steam_skin = paint_steam_viewport_bg(ui, f, top);
     bp.bg_want = Some(id);
 
     let (posts, _) = with_library(f.app, f.actions, |lib, _| lib.whats_new_posts(&[id])).unwrap_or_default();
@@ -1123,7 +1234,11 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     if let Some(url) = event.header.as_deref().or(event.capsule.as_deref()) {
         let img_h = (width * 0.42).min(360.0 * s);
         let img_r = Rect::from_min_size(pos2(left, y), vec2(width, img_h));
-        if w::paint_cover(ui, img_r, url, paint::radius(14.0 * s)) {
+        let img_rad = paint::radius(if steam_skin { 4.0 * s } else { 14.0 * s });
+        if w::paint_cover(ui, img_r, url, img_rad) {
+            if steam_skin {
+                p.rect_stroke(img_r, img_rad, egui::Stroke::new(1.0, super::steam_skin_views::STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
+            }
             y = img_r.bottom() + 26.0 * s;
         }
     }
@@ -1501,6 +1616,11 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame, filters: LibraryFilt
             installed_size_bytes: (g.installed || g.size_on_disk > 0).then_some(g.size_on_disk),
         }
     });
+    if !query.is_empty() {
+        library_search::rank_filtered_entries(&bp.library_query, &mut all_games, |g| {
+            (g.id, g.name.as_str(), g.installed, g.last_played)
+        });
+    }
     if !collections.is_empty() {
         let visible: std::collections::HashSet<_> = all_games.iter().map(|g| g.id).collect();
         for (_, members) in &mut collections {
@@ -1528,12 +1648,28 @@ pub(super) fn library_search_box(bp: &mut BigPicture, ui: &Ui, f: &Frame, mut y:
             bp.osk.field_rect = Some(field);
         }
         let hit = bp.focus.item(ui, Id::unique("bp-lib-filter-box"), field, ui.clip_rect(), Place::Page);
+        let steam_skin = is_steam_skin(ui.ctx());
         let p = ui.painter().clone();
-        p.rect_filled(field, paint::radius(36.0 * s), Color32::from_black_alpha(125));
+        let field_r = if steam_skin { 4.0 * s } else { 36.0 * s };
+        let field_bg = if steam_skin {
+            super::steam_skin_views::STEAM_BG_DEEP
+        } else {
+            Color32::from_black_alpha(125)
+        };
+        let field_border = if steam_skin {
+            if bp.library_search_open || hit.focused {
+                super::steam_skin_views::STEAM_DOWNLOAD_NET_BLUE
+            } else {
+                super::steam_skin_views::STEAM_BORDER_SUBTLE
+            }
+        } else {
+            f.t.accent.gamma_multiply(if bp.library_search_open { 0.85 } else { 0.45 })
+        };
+        p.rect_filled(field, paint::radius(field_r), field_bg);
         p.rect_stroke(
             field,
-            paint::radius(36.0 * s),
-            egui::Stroke::new(2.0 * s, f.t.accent.gamma_multiply(if bp.library_search_open { 0.85 } else { 0.45 })),
+            paint::radius(field_r),
+            egui::Stroke::new(2.0 * s, field_border),
             egui::StrokeKind::Inside,
         );
         p.text(pos2(field.left() + 30.0 * s, field.center().y), Align2::LEFT_CENTER, icons::SEARCH, w::font(26.0 * s), f.t.text_dim);
@@ -1551,7 +1687,7 @@ pub(super) fn library_search_box(bp: &mut BigPicture, ui: &Ui, f: &Frame, mut y:
             bp.library_search_open && bp.osk.selected_all,
         );
         if hit.focused {
-            bp.focus.ring_around(field, 36.0 * s);
+            bp.focus.ring_around(field, field_r);
         }
         if hit.activated {
             bp.library_search_open = true;
@@ -1789,7 +1925,6 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
     let old = view.filters;
     if steam_skin {
         use super::steam_skin_library as ssl;
-        let zh = is_zh_cn();
         let (n_installed, n_all, n_favorites, first_collection) = {
             let cache = bp.library_cache.as_ref().unwrap();
             (
@@ -1813,42 +1948,42 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
         let is_soundtracks_active = view.filters.kind.is_some_and(local::is_music_kind);
         let steam_tabs: [(&str, &str, usize, bool, Id); 6] = [
             (
-                if zh { "已安装" } else { "Installed" },
+                t!("Installed"),
                 "installed",
                 n_installed,
                 current == LibraryFilter::Installed && !is_soundtracks_active,
                 Id::unique("bp-lib-filter-installed"),
             ),
             (
-                if zh { "全部" } else { "All" },
+                t!("All"),
                 "all",
                 n_all,
                 current == LibraryFilter::All && !is_soundtracks_active,
                 Id::unique("bp-lib-filter-all"),
             ),
             (
-                if zh { "收藏" } else { "Favorites" },
+                t!("Favorites"),
                 "favorites",
                 n_favorites,
                 current == LibraryFilter::Favorites && !is_soundtracks_active,
                 Id::unique("bp-lib-filter-favorites"),
             ),
             (
-                if zh { "合集" } else { "Collections" },
+                t!("Collections"),
                 "collections",
                 bp.library_cache.as_ref().map_or(0, |c| c.collections.len()),
                 matches!(current, LibraryFilter::Collection(_)) && !is_soundtracks_active,
                 Id::unique("bp-lib-steam-collections"),
             ),
             (
-                if zh { "非 Steam" } else { "Non-Steam" },
+                t!("Non-Steam"),
                 "nonsteam",
                 n_non_steam,
                 current == LibraryFilter::NonSteam,
                 Id::unique("bp-lib-filter-shortcuts"),
             ),
             (
-                if zh { "原声音轨" } else { "Soundtracks" },
+                t!("Soundtracks"),
                 "soundtracks",
                 n_soundtracks,
                 is_soundtracks_active,
@@ -1856,7 +1991,7 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
             ),
         ];
 
-        let bar_h = 44.0 * s;
+        let bar_h = (44.0 * s).max(44.0);
         let bar_w = (right - left).max(160.0);
         let tab_gap = 8.0 * s;
         let tab_w = ((bar_w - tab_gap * 5.0) / 6.0).max(40.0);
@@ -2068,6 +2203,7 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
             }
             if control("refresh", t!("Recheck install folders"), false) && folders.ready.get().is_some() {
                 ui.ctx().data_mut(|d| d.remove::<FolderCheck>(Id::unique("bp-lib-folders")));
+                f.actions.push(Action::Toast(t!("Scanning…").into()));
                 ui.ctx().request_repaint();
             }
         }
@@ -2159,10 +2295,46 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
         (tile, gap, row_h, cols)
     };
     let clip = ui.clip_rect();
+    let reduced_motion = f.app.prefs.bigpicture_instant_menus;
+    let grid_anim_dur = if reduced_motion { 0.0_f32 } else { 0.14_f32 };
     let jump = page_target(bp, f, cols, row_h, filtered.iter().map(|&(_, id)| id));
     let focused_row = filtered.iter().position(|&(_, id)| Some(id) == bp.focus.current).map(|k| k / cols);
     let restore = view.before_search.as_ref().map(|&(_, id)| id);
     bp.preferred = Some(filtered[0].1);
+
+    // Viewport-driven cover prefetch windowing (visible / near / far rows).
+    let mut visible_ids: Vec<u32> = Vec::new();
+    let mut near_ids: Vec<u32> = Vec::new();
+    let mut far_ids: Vec<u32> = Vec::new();
+    {
+        let all_games = &bp.library_cache.as_ref().unwrap().all_games;
+        for (k, &(index, _)) in filtered.iter().enumerate() {
+            let row = k / cols;
+            let row_top = y + row as f32 * row_h;
+            let row_bottom = row_top + tile.y;
+            let app_id = all_games[index].id;
+            if row_bottom >= clip.top() && row_top <= clip.bottom() {
+                visible_ids.push(app_id);
+            } else if row_bottom + row_h >= clip.top() && row_top - row_h <= clip.bottom() {
+                near_ids.push(app_id);
+            } else if row_bottom + row_h * 2.0 >= clip.top() && row_top - row_h * 2.0 <= clip.bottom() {
+                far_ids.push(app_id);
+            }
+        }
+    }
+    let prefetch_key = Id::unique(("bp-lib-cover-prefetch", bp.in_game()));
+    let scheduler = ui.ctx().data_mut(|d| {
+        d.get_temp_mut_or_insert_with(prefetch_key, || {
+            std::sync::Arc::new(std::sync::Mutex::new(
+                super::cover_prefetch::CoverPrefetchScheduler::default(),
+            ))
+        })
+        .clone()
+    });
+    if let Ok(mut sched) = scheduler.lock() {
+        sched.update_viewport(&visible_ids, &near_ids, &far_ids);
+        let _batch = sched.pop_decode_batch(super::cover_prefetch::DEFAULT_MAX_UPLOADS_PER_FRAME);
+    }
     // Register the viewport and one neighboring row for D-pad navigation.
     // Keep jump, return and focus targets alive while the scroll catches up.
     for (k, &(index, focus_id)) in filtered.iter().enumerate() {
@@ -2226,12 +2398,17 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
                     .and_then(|apps| apps.get(&id))
                     .map_or(ssl::DeckCompatBadge::Unknown, |a| deck_compat_from_rating(a.deck));
                 let strip_h = (28.0 * s).min(r.height() * 0.25).max(16.0);
+                let focused_rect = if reduced_motion {
+                    r
+                } else {
+                    ssl::scale_rect_from_center(r, ssl::GRID_FOCUS_ZOOM)
+                };
                 let cell = ssl::LibraryGridCellLayout {
                     index: k,
                     row,
                     col,
                     base_rect: r,
-                    focused_rect: ssl::scale_rect_from_center(r, ssl::GRID_FOCUS_ZOOM),
+                    focused_rect,
                     overlay_strip_rect: Rect::from_min_max(pos2(r.left(), r.bottom() - strip_h), r.max),
                     focused: hit.focused,
                 };
@@ -2242,7 +2419,12 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
                     has_update,
                     deck_compat,
                 };
-                ssl::paint_library_grid_cell(ui, &cell, &item, if hit.focused { 1.0 } else { 0.0 }, 2.0);
+                let cell_focus_t = ui.ctx().animate_bool_with_time(
+                    focus_id.with("steam-lib-zoom"),
+                    hit.focused,
+                    grid_anim_dur,
+                );
+                ssl::paint_library_grid_cell(ui, &cell, &item, cell_focus_t, 2.0);
                 if hit.focused {
                     bp.bg_want = Some(id);
                 }
@@ -2567,7 +2749,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         ssl::paint_game_detail_hero(ui, &hero_layout, &[&hero_u, &header_u], &[&logo_u], &name);
         hero_layout.hero_rect.bottom() + 14.0 * s
     } else {
-        let (k, dy) = appear(ui, bp, 0);
+        let (k, dy) = appear_motion(ui, bp, 0, f.app.prefs.bigpicture_instant_menus);
         let logo = Rect::from_min_size(pos2(left, top + 70.0 * s + dy * s), vec2(620.0 * s, 230.0 * s));
         let c = paint::faded(ui, logo.expand(20.0 * s), k);
         if !w::paint_contain(&c, logo, &art::logo(id), Align2::LEFT_BOTTOM) {
@@ -2705,7 +2887,56 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             let r = p.text(pos2(fx, y + 26.0 * s), Align2::LEFT_TOP, value, w::font_semibold(28.0 * s), f.t.text);
             fx = r.right().max(fx + 180.0 * s) + 60.0 * s;
         }
-        return y + 100.0 * s - top + 40.0 * s;
+        y += 90.0 * s;
+        if let Some(copy) = &soundtrack_copy {
+            let album = cached_soundtrack_album(ui, id, &copy.install_dir);
+            if let Some(album) = album.as_ref()
+                && !album.is_empty()
+            {
+                let track_w = (right - left).min(960.0 * s);
+                for (idx, track) in album.tracks.iter().take(24).enumerate() {
+                    let row_h = (48.0 * s).max(44.0);
+                    let row = Rect::from_min_size(pos2(left, y), vec2(track_w, row_h));
+                    let rad = paint::radius(if steam_skin { 4.0 * s } else { 8.0 * s });
+                    p.rect_filled(
+                        row,
+                        rad,
+                        if steam_skin { super::steam_skin_views::STEAM_SURFACE_ELEVATED } else { f.t.surface },
+                    );
+                    if steam_skin {
+                        p.rect_stroke(
+                            row,
+                            rad,
+                            egui::Stroke::new(1.0, super::steam_skin_views::STEAM_BORDER_SUBTLE),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let num = track.track_number.unwrap_or((idx + 1) as u32);
+                    let left_label = format!("{num:02}.  {}", track.title);
+                    let meta = format!("{}  ·  {}", track.format.extension().to_uppercase(), ui::bytes(track.size_bytes));
+                    paint::line(
+                        &p,
+                        pos2(row.left() + 16.0 * s, row.center().y),
+                        Align2::LEFT_CENTER,
+                        &left_label,
+                        w::font_semibold(18.0 * s),
+                        if steam_skin { super::steam_skin_views::STEAM_TEXT_PRIMARY } else { f.t.text },
+                        (track_w - 180.0 * s).max(100.0),
+                    );
+                    paint::line(
+                        &p,
+                        pos2(row.right() - 16.0 * s, row.center().y),
+                        Align2::RIGHT_CENTER,
+                        &meta,
+                        w::font(16.0 * s),
+                        if steam_skin { super::steam_skin_views::STEAM_TEXT_MUTED } else { f.t.text_dim },
+                        150.0 * s,
+                    );
+                    y = row.bottom() + 8.0 * s;
+                }
+            }
+        }
+        return y - top + 40.0 * s;
     }
 
     let action = with_library(f.app, f.actions, |lib, cx| lib.action_for_copy(cx, id, installed.as_ref())).unwrap_or(MainAction::StorePage);
@@ -2985,6 +3216,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
                 // Start the same bounded preview read now. One deferred paint
                 // lets idle pages pick up the result without a polling loop.
                 let _ = client::launch_mode_peek(app, &game.install_dir);
+                f.actions.push(Action::Toast(t!("Launch preview refreshed").into()));
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
             }
             if hit.focused {
@@ -3038,6 +3270,11 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         };
         let owned_app = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id));
         let compat_badge = detail_compat_from_app(owned_app);
+        let subtab_key = Id::unique(("bp-game-detail-subtab", id));
+        let mut active_subtab = ui
+            .ctx()
+            .data(|d| d.get_temp::<ssd::GameDetailSubTab>(subtab_key))
+            .unwrap_or_default();
         let spec = ssd::GameDetailHeaderSpec {
             title: name.clone(),
             primary_action: ssd::PrimaryActionKind::Play,
@@ -3047,7 +3284,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             compat_badge,
             is_favorite: is_fav,
             has_controller_layout: installed.is_some(),
-            active_tab: ssd::GameDetailSubTab::Activity,
+            active_tab: active_subtab,
         };
         let mut meta_layout = ssd::compute_detail_layout(strip_rect);
         meta_layout.metadata_strip = strip_rect;
@@ -3058,7 +3295,33 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             ssd::STEAM_BORDER,
         );
         ssd::paint_detail_metadata_strip(&p, &meta_layout, &spec, is_zh_cn());
-        y = strip_rect.bottom() + 20.0 * s;
+        y = strip_rect.bottom() + 12.0 * s;
+
+        let subtab_h = (ssd::SUBTAB_BAR_HEIGHT * s).max(ssd::SUBTAB_BAR_HEIGHT);
+        let subtab_bar = Rect::from_min_size(pos2(left, y), vec2((right - left).max(120.0), subtab_h));
+        let tab_gap = 6.0 * s;
+        let tab_count = ssd::GameDetailSubTab::ALL.len();
+        let tab_w = ((subtab_bar.width() - (tab_count as f32 - 1.0) * tab_gap).max(0.0) / tab_count as f32).min(160.0 * s);
+        let mut subtab_rects = [Rect::NOTHING; 6];
+        let mut focused_subtab = None;
+        let clip = ui.clip_rect();
+        for (idx, tab) in ssd::GameDetailSubTab::ALL.into_iter().enumerate() {
+            let tx = subtab_bar.left() + idx as f32 * (tab_w + tab_gap);
+            let rect = Rect::from_min_size(pos2(tx, subtab_bar.top()), vec2(tab_w, subtab_h));
+            subtab_rects[idx] = rect;
+            let hit = bp.focus.item(ui, Id::unique(("bp-game-subtab", id, idx)), rect, clip, Place::Page);
+            if hit.focused {
+                focused_subtab = Some(tab);
+            }
+            if hit.activated {
+                active_subtab = tab;
+                ui.ctx().data_mut(|d| d.insert_temp(subtab_key, active_subtab));
+            }
+        }
+        meta_layout.subtab_bar = subtab_bar;
+        meta_layout.subtab_rects = subtab_rects;
+        ssd::paint_detail_subtabs(&p, &meta_layout, active_subtab, is_zh_cn(), focused_subtab);
+        y = subtab_bar.bottom() + 18.0 * s;
     } else {
         let mut x = f.view.left() + f.pad;
         for (label, value) in &facts {
@@ -3171,9 +3434,10 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         let tile = vec2(120.0 * s, 120.0 * s);
         let tiles = shelf(bp, ui, f, &mut y, "achievements", list.len(), tile, |i| Id::unique(("bp-ach", i)));
         let mut focused = None;
+        let reduced_motion = f.app.prefs.bigpicture_instant_menus;
         for (i, r, hit) in tiles {
             let a = &list[i];
-            let shown = paint::grow(r, 1.0 + 0.08 * hit.glow);
+            let shown = if reduced_motion { r } else { paint::grow(r, 1.0 + 0.08 * hit.glow) };
             paint::shadow(ui.painter(), shown, 12.0 * s, s, 0.4 + 0.6 * hit.glow, Color32::from_black_alpha(200));
             let url = if a.unlocked { &a.icon } else { &a.icon_gray };
             if !w::paint_cover(ui, shown, url, paint::radius(12.0 * s)) {
@@ -3229,11 +3493,17 @@ fn compatibility_choices<'a>(native: Option<(bool, bool)>, default: Option<&str>
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod runtime_choice;
 
+#[cfg(any(test, target_os = "linux"))]
+fn compat_tool_save_error(err: &impl std::fmt::Display) -> String {
+    t!("Compatibility tool could not be saved: {err}", err = err.to_string())
+}
+
 #[cfg(target_os = "linux")]
 fn compatibility_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     let s = f.s;
     let left = f.view.left() + f.pad;
     let mut y = top + 24.0 * s;
+    let _steam_skin = paint_steam_viewport_bg(ui, f, top);
     heading(ui, f, &mut y, t!("Compatibility"));
     if is_soundtrack_app(&f.app.state, &f.app.local, id) {
         empty(
@@ -3317,7 +3587,9 @@ fn compatibility_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         let status = if selected { t!("Selected") } else { "" };
         let hit = compact_row(bp, ui, f, row, rect, icon, &label, status);
         if hit.activated && !selected {
-            let _ = client::runtime_config::set_compat_tool(id, choice.map(String::from));
+            if let Err(err) = client::runtime_config::set_compat_tool(id, choice.map(String::from)) {
+                f.actions.push(Action::Toast(compat_tool_save_error(&err)));
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 bp.odin_display_cache = None;
@@ -3392,6 +3664,7 @@ fn controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     let s = f.s;
     let left = f.view.left() + f.pad;
     let mut y = top + 12.0 * s;
+    let _steam_skin = paint_steam_viewport_bg(ui, f, top);
     heading(ui, f, &mut y, t!("Steam Input"));
     bp.bg_want = Some(id);
     let current = client::app_controller(id);
@@ -3437,6 +3710,7 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
     let s = f.s;
     let left = f.view.left() + f.pad;
     let mut y = top + 24.0 * s;
+    let steam_skin = paint_steam_viewport_bg(ui, f, top);
     heading(ui, f, &mut y, t!("Notifications"));
     let settings_id = Id::unique("bp-notification-settings");
     let (r, settings) = button(bp, ui, f, settings_id, pos2(left, y), 0.0, Some(icons::GEAR), t!("Settings"), Kind::Secondary, None);
@@ -3471,12 +3745,28 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
             let rect = Rect::from_min_size(pos2(left, y), vec2(width, 64.0 * s));
             let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
             let painter = ui.painter();
-            painter.rect_filled(rect, paint::radius(12.0 * s), w::mix(f.t.accent.gamma_multiply(0.14), f.t.accent.gamma_multiply(0.28), hit.glow));
-            painter.text(pos2(left + 22.0 * s, rect.center().y), Align2::LEFT_CENTER, icon, w::font(24.0 * s), f.t.accent);
-            paint::line(painter, pos2(left + 62.0 * s, rect.center().y), Align2::LEFT_CENTER, &text, w::font_semibold(20.0 * s), f.t.text, width - 108.0 * s);
-            painter.text(pos2(rect.right() - 20.0 * s, rect.center().y), Align2::RIGHT_CENTER, icons::CARET_RIGHT, w::font(18.0 * s), f.t.text_dim);
-            if hit.focused {
-                bp.focus.ring_around(rect, 12.0 * s);
+            if steam_skin {
+                let rad = paint::radius(4.0 * s);
+                let (fill, fg, ic_col) = if hit.focused {
+                    (Color32::WHITE, super::steam_skin_views::STEAM_TEXT_ON_FOCUS, super::steam_skin_views::STEAM_TEXT_ON_FOCUS)
+                } else {
+                    (super::steam_skin_views::STEAM_SURFACE_ELEVATED, super::steam_skin_views::STEAM_TEXT_PRIMARY, super::steam_skin_views::STEAM_DOWNLOAD_NET_BLUE)
+                };
+                painter.rect_filled(rect, rad, fill);
+                if !hit.focused {
+                    painter.rect_stroke(rect, rad, egui::Stroke::new(1.0, super::steam_skin_views::STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
+                }
+                painter.text(pos2(left + 22.0 * s, rect.center().y), Align2::LEFT_CENTER, icon, w::font(24.0 * s), ic_col);
+                paint::line(painter, pos2(left + 62.0 * s, rect.center().y), Align2::LEFT_CENTER, &text, w::font_semibold(20.0 * s), fg, width - 108.0 * s);
+                painter.text(pos2(rect.right() - 20.0 * s, rect.center().y), Align2::RIGHT_CENTER, icons::CARET_RIGHT, w::font(18.0 * s), fg);
+            } else {
+                painter.rect_filled(rect, paint::radius(12.0 * s), w::mix(f.t.accent.gamma_multiply(0.14), f.t.accent.gamma_multiply(0.28), hit.glow));
+                painter.text(pos2(left + 22.0 * s, rect.center().y), Align2::LEFT_CENTER, icon, w::font(24.0 * s), f.t.accent);
+                paint::line(painter, pos2(left + 62.0 * s, rect.center().y), Align2::LEFT_CENTER, &text, w::font_semibold(20.0 * s), f.t.text, width - 108.0 * s);
+                painter.text(pos2(rect.right() - 20.0 * s, rect.center().y), Align2::RIGHT_CENTER, icons::CARET_RIGHT, w::font(18.0 * s), f.t.text_dim);
+                if hit.focused {
+                    bp.focus.ring_around(rect, 12.0 * s);
+                }
             }
             if hit.activated {
                 let row = model::Notification { kind, ..Default::default() };
@@ -3494,19 +3784,46 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
             let (icon, label) = crate::shell::notification_preview_text(&f.app.state, n, private);
             let color = if n.read { f.t.text_dim } else { f.t.text };
             if rect.intersects(ui.clip_rect()) {
-                ui.painter().rect_filled(rect, paint::radius(12.0 * s), w::mix(f.t.surface, f.t.raised, hit.glow));
-                let pic = Rect::from_center_size(pos2(left + 44.0 * s, rect.center().y), vec2(54.0 * s, 54.0 * s));
-                crate::shell::notification_picture_scaled(ui, &f.t, &f.app.state, n, icon, pic, s, private);
-                let painter = ui.painter();
-                let x = pic.right() + 18.0 * s;
-                let text_w = (rect.right() - x - 34.0 * s).max(40.0);
-                paint::wrapped(painter, pos2(x, rect.top() + 14.0 * s), &label, w::font_medium(20.0 * s), color, text_w, 2);
-                paint::line(painter, pos2(x, rect.bottom() - 12.0 * s), Align2::LEFT_BOTTOM, &ui::ago(n.time), w::font(15.5 * s), f.t.text_faint, text_w);
-                if !n.read {
-                    painter.circle_filled(rect.right_center() - vec2(18.0 * s, 0.0), 5.0 * s, f.t.accent);
+                if steam_skin {
+                    let rad = paint::radius(4.0 * s);
+                    let (fill, row_fg, time_fg) = if hit.focused {
+                        (Color32::WHITE, super::steam_skin_views::STEAM_TEXT_ON_FOCUS, super::steam_skin_views::STEAM_TEXT_ON_FOCUS)
+                    } else {
+                        (
+                            super::steam_skin_views::STEAM_SURFACE_ELEVATED,
+                            if n.read { super::steam_skin_views::STEAM_TEXT_SECONDARY } else { super::steam_skin_views::STEAM_TEXT_PRIMARY },
+                            super::steam_skin_views::STEAM_TEXT_MUTED,
+                        )
+                    };
+                    ui.painter().rect_filled(rect, rad, fill);
+                    if !hit.focused {
+                        ui.painter().rect_stroke(rect, rad, egui::Stroke::new(1.0, super::steam_skin_views::STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
+                    }
+                    let pic = Rect::from_center_size(pos2(left + 44.0 * s, rect.center().y), vec2(54.0 * s, 54.0 * s));
+                    crate::shell::notification_picture_scaled(ui, &f.t, &f.app.state, n, icon, pic, s, private);
+                    let painter = ui.painter();
+                    let x = pic.right() + 18.0 * s;
+                    let text_w = (rect.right() - x - 34.0 * s).max(40.0);
+                    paint::wrapped(painter, pos2(x, rect.top() + 14.0 * s), &label, w::font_medium(20.0 * s), row_fg, text_w, 2);
+                    paint::line(painter, pos2(x, rect.bottom() - 12.0 * s), Align2::LEFT_BOTTOM, &ui::ago(n.time), w::font(15.5 * s), time_fg, text_w);
+                    if !n.read {
+                        painter.circle_filled(rect.right_center() - vec2(18.0 * s, 0.0), 5.0 * s, super::steam_skin_views::STEAM_DOWNLOAD_NET_BLUE);
+                    }
+                } else {
+                    ui.painter().rect_filled(rect, paint::radius(12.0 * s), w::mix(f.t.surface, f.t.raised, hit.glow));
+                    let pic = Rect::from_center_size(pos2(left + 44.0 * s, rect.center().y), vec2(54.0 * s, 54.0 * s));
+                    crate::shell::notification_picture_scaled(ui, &f.t, &f.app.state, n, icon, pic, s, private);
+                    let painter = ui.painter();
+                    let x = pic.right() + 18.0 * s;
+                    let text_w = (rect.right() - x - 34.0 * s).max(40.0);
+                    paint::wrapped(painter, pos2(x, rect.top() + 14.0 * s), &label, w::font_medium(20.0 * s), color, text_w, 2);
+                    paint::line(painter, pos2(x, rect.bottom() - 12.0 * s), Align2::LEFT_BOTTOM, &ui::ago(n.time), w::font(15.5 * s), f.t.text_faint, text_w);
+                    if !n.read {
+                        painter.circle_filled(rect.right_center() - vec2(18.0 * s, 0.0), 5.0 * s, f.t.accent);
+                    }
                 }
             }
-            if hit.focused {
+            if hit.focused && !steam_skin {
                 bp.focus.ring_around(rect, 12.0 * s);
             }
             if hit.activated {
@@ -3537,6 +3854,7 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
     let mut y = top + 16.0 * s;
+    let steam_skin = paint_steam_viewport_bg(ui, f, top);
 
     if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_poll_advance(cx, pos)).flatten() {
         bp.replace_top(Page::DiscoveryQueue(next_pos), f.now);
@@ -3651,10 +3969,117 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
 
     bp.bg_want = Some(id);
     let details = with_store(f.app, f.actions, |st, cx| st.details_for(cx, id)).flatten();
-    let header = Rect::from_min_size(pos2(left, y), vec2(560.0 * s, 262.0 * s));
-    let (k, dy) = appear(ui, bp, 0);
-    let c = paint::faded(ui, header.expand(40.0 * s), k);
     let header_url = details.as_ref().map(|d| d.header.clone()).unwrap_or_else(|| art::header(id));
+    let owned = f.app.state.apps.as_ref().is_some_and(|a| a.contains_key(&id)) || f.app.local.games.iter().any(|g| g.app_id == id);
+
+    if steam_skin {
+        use super::steam_skin_store_extra as ssse;
+        let vp = Rect::from_min_size(pos2(f.view.left(), y), vec2(f.view.width(), (f.view.height() - (y - top)).max(460.0 * s)));
+        let layout = ssse::compute_discovery_layout(vp, s);
+        let title = details
+            .as_ref()
+            .map(|d| d.name.clone())
+            .or_else(|| f.app.state.app_name(id).map(str::to_owned))
+            .unwrap_or_else(|| format!("App {id}"));
+        let tag_strings: Vec<String> = details
+            .as_ref()
+            .map(|d| d.genres.iter().take(4).cloned().collect())
+            .unwrap_or_default();
+        let tag_refs: Vec<&str> = tag_strings.iter().map(String::as_str).collect();
+        let price_label = if owned {
+            t!("In your library").to_string()
+        } else if details.as_ref().is_some_and(|d| d.is_free) {
+            t!("Free").to_string()
+        } else {
+            details
+                .as_ref()
+                .and_then(crate::builtin::localized_details_price)
+                .unwrap_or_default()
+        };
+        let compat = match details.as_ref().map(|d| d.steam_deck) {
+            Some(store::SteamDeckCompat::Verified) => ssse::CompatTier::DeckVerified,
+            Some(store::SteamDeckCompat::Playable) => ssse::CompatTier::Playable,
+            Some(store::SteamDeckCompat::Unsupported) => ssse::CompatTier::Unsupported,
+            _ => ssse::CompatTier::Unknown,
+        };
+        let demo = f.app.demo;
+        let wished = if !owned {
+            with_store(f.app, f.actions, |st, cx| {
+                (st.wishlist_editable(cx) && (!demo || cx.state.account == "demo")).then(|| st.is_wishlisted(cx, id))
+            })
+            .flatten()
+        } else {
+            None
+        };
+
+        let next_id = Id::unique(("bp-dq-next", pos));
+        let det_id = Id::unique(("bp-dq-details", pos));
+        let wish_id = Id::unique(("bp-dq-wish", pos));
+        let back_id = Id::unique(("bp-dq-back", pos));
+        bp.preferred = Some(next_id);
+        let action_ids = [
+            (ssse::DiscoveryAction::Next, next_id),
+            (ssse::DiscoveryAction::ViewStorePage, det_id),
+            (ssse::DiscoveryAction::AddToWishlist, wish_id),
+            (ssse::DiscoveryAction::Ignore, back_id),
+        ];
+        let clip = ui.clip_rect();
+        let mut focused_action = None;
+        let mut activated_action = None;
+        for ((act, aid), rect) in action_ids.into_iter().zip(layout.action_rects.iter()) {
+            let hit = bp.focus.item(ui, aid, *rect, clip, Place::Page);
+            if hit.focused {
+                focused_action = Some(act);
+            }
+            if hit.activated {
+                activated_action = Some(act);
+            }
+        }
+        let spec = ssse::DiscoveryQueueCardSpec {
+            queue_index: pos + 1,
+            queue_total: queue.len(),
+            title: &title,
+            tags: &tag_refs,
+            price_label: &price_label,
+            original_price_label: None,
+            discount_percent: None,
+            compat,
+            focused_action,
+            wishlisted: wished.unwrap_or(false),
+        };
+        ssse::paint_discovery_card(ui.painter(), &layout, &spec, s);
+        let _ = w::paint_cover(ui, layout.hero_art, &header_url, paint::radius(6.0 * s));
+
+        if let Some(act) = activated_action {
+            match act {
+                ssse::DiscoveryAction::Next if !advancing => {
+                    if let Some(next_pos) = with_store(f.app, f.actions, |st, cx| st.bp_discovery_advance(cx, pos, id)).flatten() {
+                        bp.replace_top(Page::DiscoveryQueue(next_pos), f.now);
+                        return layout.card.bottom() - top + 30.0 * s;
+                    }
+                }
+                ssse::DiscoveryAction::ViewStorePage => {
+                    bp.open(Page::StoreApp(id), f.now);
+                    return layout.card.bottom() - top + 30.0 * s;
+                }
+                ssse::DiscoveryAction::AddToWishlist => {
+                    if let Some(is_wished) = wished {
+                        with_store(f.app, f.actions, |st, cx| st.toggle_wishlist(cx, id, is_wished));
+                    }
+                }
+                ssse::DiscoveryAction::Ignore => {
+                    with_store(f.app, f.actions, |st, _| st.bp_discovery_cancel());
+                    bp.back(f.now);
+                }
+                ssse::DiscoveryAction::Next => {}
+            }
+        }
+        return layout.card.bottom() - top + 30.0 * s;
+    }
+
+    let header = Rect::from_min_size(pos2(left, y), vec2(560.0 * s, 262.0 * s));
+    let (k, dy) = appear_motion(ui, bp, 0, f.app.prefs.bigpicture_instant_menus);
+    let c = paint::faded(ui, header.expand(40.0 * s), k);
     paint::shadow(c.painter(), header, 14.0 * s, s, 0.8, Color32::from_black_alpha(220));
     if !w::paint_cover(&c, header.translate(vec2(0.0, dy * s)), &header_url, paint::radius(14.0 * s)) {
         paint::skeleton(&c, &f.t, header, paint::radius(14.0 * s));
@@ -3663,7 +4088,6 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
     let tx = header.right() + 40.0 * s;
     let tw = (f.view.right() - f.pad - tx).max(200.0 * s);
     let p = ui.painter().clone();
-    let owned = f.app.state.apps.as_ref().is_some_and(|a| a.contains_key(&id)) || f.app.local.games.iter().any(|g| g.app_id == id);
     match &details {
         Some(d) => {
             let r = paint::wrapped(&p, pos2(tx, y), &d.name, w::font_bold(38.0 * s), f.t.text, tw, 2);
@@ -3802,6 +4226,7 @@ fn store_handoff_confirm(
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
     let mut y = top + 18.0 * s;
+    let _steam_skin = paint_steam_viewport_bg(ui, f, top);
     let (title, url) = store_handoff_meta(handoff);
     let notice = Store::external_purchase_notice(&f.app.state.country, f.app.state.wallet.map(|w| w.1));
     heading(ui, f, &mut y, title);
@@ -3863,6 +4288,7 @@ fn cart_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32) -> f32 {
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
     let mut y = top + 16.0 * s;
+    let _steam_skin = paint_steam_viewport_bg(ui, f, top);
     heading(ui, f, &mut y, t!("Your cart"));
     let note = Store::cart_note(&f.app.state);
     y = paint::wrapped(ui.painter(), pos2(left, y), note, w::font(20.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 12.0 * s;
@@ -4005,6 +4431,117 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
     let mut y = top + 16.0 * s;
+    let steam_skin = paint_steam_viewport_bg(ui, f, top);
+    if steam_skin {
+        use super::steam_skin_store_extra as ssse;
+        // Build read-only price-history sparkline points & listing rows for the active tab.
+        let mut price_points: Vec<ssse::MarketPricePoint> = Vec::new();
+        let mut currency_symbol = "$".to_string();
+        if let Some(Ok(history)) = &f.app.state.market_history {
+            for entry in history.entries.iter().rev().take(24) {
+                if entry.price > 0 {
+                    let sym = model::currency(entry.currency).0;
+                    if !sym.is_empty() {
+                        currency_symbol = sym.to_string();
+                    }
+                    price_points.push(ssse::MarketPricePoint {
+                        timestamp_secs: entry.time as i64,
+                        price: entry.price as f32 / 100.0,
+                    });
+                }
+            }
+        }
+        let mut row_owned: Vec<(String, String, String, bool)> = Vec::new();
+        match tab {
+            MarketTab::BuyOrders => {
+                if let Some(Ok(data)) = &f.app.state.my_listings {
+                    for order in data.buy_orders.iter().take(8) {
+                        let (title, price) = market_buy_order_summary(order);
+                        row_owned.push((title, price, t!("Buy orders").to_string(), true));
+                    }
+                }
+            }
+            MarketTab::History => {
+                if let Some(Ok(history)) = &f.app.state.market_history {
+                    for entry in history.entries.iter().take(8) {
+                        let (title, price) = market_history_summary(entry);
+                        row_owned.push((title, price, market_history_kind_label(entry.kind).to_string(), false));
+                    }
+                }
+            }
+            MarketTab::Listings => {
+                if let Some(Ok(data)) = &f.app.state.my_listings {
+                    for l in data.listings.iter().take(8) {
+                        let price = if l.amount > 1 && l.buyer_pays > 0 {
+                            format!("{} × {}", l.amount, market_money(l.buyer_pays, l.currency))
+                        } else {
+                            market_money(l.buyer_pays, l.currency)
+                        };
+                        row_owned.push((l.name.clone(), price, t!("On sale").to_string(), true));
+                    }
+                }
+            }
+        }
+        let vp = Rect::from_min_size(pos2(f.view.left(), y), vec2(f.view.width(), f.view.height().max(540.0 * s)));
+        let layout = ssse::compute_market_layout(vp, s, row_owned.len());
+        let active_ssse_tab = match tab {
+            MarketTab::History => ssse::MarketTab::MarketTrends,
+            MarketTab::BuyOrders | MarketTab::Listings => ssse::MarketTab::MyListings,
+        };
+        let clip = ui.clip_rect();
+        let tab0_id = Id::unique("bp-market-tab-orders");
+        let tab1_id = Id::unique("bp-market-tab-history");
+        bp.preferred = Some(if active_ssse_tab == ssse::MarketTab::MyListings { tab0_id } else { tab1_id });
+        let hit_t0 = bp.focus.item(ui, tab0_id, layout.tab_rects[0], clip, Place::Page);
+        let hit_t1 = bp.focus.item(ui, tab1_id, layout.tab_rects[1], clip, Place::Page);
+        let focused_tab = if hit_t0.focused {
+            Some(ssse::MarketTab::MyListings)
+        } else if hit_t1.focused {
+            Some(ssse::MarketTab::MarketTrends)
+        } else {
+            None
+        };
+        if hit_t0.activated && tab != MarketTab::BuyOrders {
+            bp.replace_top(Page::Market(MarketTab::BuyOrders), f.now);
+            return layout.panel.bottom() - top + 24.0 * s;
+        }
+        if hit_t1.activated && tab != MarketTab::History {
+            bp.replace_top(Page::Market(MarketTab::History), f.now);
+            return layout.panel.bottom() - top + 24.0 * s;
+        }
+        let mut row_specs: Vec<ssse::MarketListingRowSpec<'_>> = Vec::with_capacity(row_owned.len());
+        for (i, (item_name, listing_price, status, highlight)) in row_owned.iter().enumerate() {
+            let focused = layout
+                .row_rects
+                .get(i)
+                .is_some_and(|r| bp.focus.item(ui, Id::unique(("bp-market-steam-row", i)), *r, clip, Place::Page).focused);
+            row_specs.push(ssse::MarketListingRowSpec {
+                item_name,
+                listing_price,
+                status,
+                highlight_status: *highlight,
+                focused,
+            });
+        }
+        let view_spec = ssse::MarketViewSpec {
+            title: t!("Community Market"),
+            active_tab: active_ssse_tab,
+            focused_tab,
+            currency_symbol: &currency_symbol,
+            price_history: &price_points,
+            rows: &row_specs,
+        };
+        let _ = ssse::paint_market_view(ui.painter(), &layout, &view_spec, s);
+        let _ = ssse::paint_market_sparkline(
+            ui.painter(),
+            layout.sparkline_card_rect,
+            layout.sparkline_plot_rect,
+            &price_points,
+            &currency_symbol,
+            s,
+        );
+        return layout.panel.bottom() - top + 24.0 * s;
+    }
     heading(ui, f, &mut y, t!("Community Market"));
     y = paint::wrapped(
         ui.painter(),
@@ -4139,6 +4676,7 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
 fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let s = f.s;
     let mut y = top + 16.0 * s;
+    let _steam_skin = paint_steam_viewport_bg(ui, f, top);
     let search_id = Id::unique("bp-store-search");
     let (search, hit) = button(bp, ui, f, search_id, pos2(f.view.left() + f.pad, y), 520.0 * s, Some(icons::SEARCH), t!("Search the store"), Kind::Secondary, None);
     if hit.activated {
@@ -4273,9 +4811,19 @@ fn store_tile(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, r: Rect, hit: &Hit, o
     let urls: Vec<&str> = if shown.is_none() { vec![] } else if large { item.large.as_deref().into_iter().chain(std::iter::once(item.header.as_str())).collect() } else { vec![item.header.as_str()] };
     let drawn = wide(bp, ui, f, r, hit, order, &urls, &item.name, &price, color);
     if let Some(discount) = store_tile_discount(owned, &item.price) {
+        let steam_skin = is_steam_skin(ui.ctx());
         let badge = Rect::from_min_size(drawn.right_bottom() - vec2(84.0 * f.s, 40.0 * f.s), vec2(76.0 * f.s, 32.0 * f.s));
-        ui.painter().rect_filled(badge, paint::radius(8.0 * f.s), f.t.discount);
-        ui.painter().text(badge.center(), Align2::CENTER_CENTER, discount, w::font_bold(19.0 * f.s), Color32::from_rgb(0xBE, 0xEE, 0x11));
+        let (bg, fg, rad) = if steam_skin {
+            (
+                super::steam_skin_store_extra::STEAM_STORE_PALETTE.discount_bg,
+                super::steam_skin_store_extra::STEAM_STORE_PALETTE.price_green,
+                paint::radius(4.0 * f.s),
+            )
+        } else {
+            (f.t.discount, Color32::from_rgb(0xBE, 0xEE, 0x11), paint::radius(8.0 * f.s))
+        };
+        ui.painter().rect_filled(badge, rad, bg);
+        ui.painter().text(badge.center(), Align2::CENTER_CENTER, discount, w::font_bold(19.0 * f.s), fg);
     }
     if hit.focused && shown == Some(true) {
         bp.bg_want = Some(item.app_id);
@@ -4299,6 +4847,7 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         return store_handoff_confirm(bp, ui, f, top, handoff, first, Id::unique(("bp-sa-main", id)));
     }
     let s = f.s;
+    let steam_skin = paint_steam_viewport_bg(ui, f, top);
     match with_store(f.app, f.actions, |store, cx| store.big_picture_access(cx, id)).flatten() {
         Some(Ok(true)) => {}
         Some(Ok(false)) => {
@@ -4322,12 +4871,13 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let mut y = top + 20.0 * s;
     let left = f.view.left() + f.pad;
     let header = Rect::from_min_size(pos2(left, y), vec2(640.0 * s, 300.0 * s));
-    let (k, dy) = appear(ui, bp, 0);
+    let (k, dy) = appear_motion(ui, bp, 0, f.app.prefs.bigpicture_instant_menus);
     let c = paint::faded(ui, header.expand(40.0 * s), k);
     let header_url = details.as_ref().map(|d| d.header.clone()).unwrap_or_else(|| art::header(id));
-    paint::shadow(c.painter(), header, 14.0 * s, s, 0.8, Color32::from_black_alpha(220));
-    if !w::paint_cover(&c, header.translate(vec2(0.0, dy * s)), &header_url, paint::radius(14.0 * s)) {
-        paint::skeleton(&c, &f.t, header, paint::radius(14.0 * s));
+    let header_r = if steam_skin { 4.0 * s } else { 14.0 * s };
+    paint::shadow(c.painter(), header, header_r, s, 0.8, Color32::from_black_alpha(220));
+    if !w::paint_cover(&c, header.translate(vec2(0.0, dy * s)), &header_url, paint::radius(header_r)) {
+        paint::skeleton(&c, &f.t, header, paint::radius(header_r));
     }
     let tx = header.right() + 48.0 * s;
     let tw = f.view.right() - f.pad - tx;
@@ -4415,7 +4965,7 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         heading(ui, f, &mut y, t!("Trailers"));
         let tiles = shelf(bp, ui, f, &mut y, "trailers", trailers.len(), vec2(480.0 * s, 270.0 * s), |i| Id::unique(("bp-trailer", i)));
         for (i, r, hit) in tiles {
-            let (k, dy) = appear(ui, bp, i + 1);
+            let (k, dy) = appear_motion(ui, bp, i + 1, f.app.prefs.bigpicture_instant_menus);
             let mut c = paint::faded(ui, r.expand(40.0 * s), k);
             let sheen = (f.now - bp.focus.changed_at) as f32 / 0.7;
             let shown = paint::art_tile(&mut c, &f.t, r.translate(vec2(0.0, dy * s)), &[&trailers[i].thumbnail], "", &hit, s, sheen);
@@ -4439,7 +4989,7 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             let shots = d.screenshots.clone();
             let tiles = shelf(bp, ui, f, &mut y, "shots", shots.len(), vec2(480.0 * s, 270.0 * s), |i| Id::unique(("bp-shot", i)));
             for (i, r, hit) in tiles {
-                let (k, dy) = appear(ui, bp, i + 1);
+                let (k, dy) = appear_motion(ui, bp, i + 1, f.app.prefs.bigpicture_instant_menus);
                 let mut c = paint::faded(ui, r.expand(40.0 * s), k);
                 let sheen = (f.now - bp.focus.changed_at) as f32 / 0.7;
                 let shown = paint::art_tile(&mut c, &f.t, r.translate(vec2(0.0, dy * s)), &[&shots[i].thumb], "", &hit, s, sheen);
@@ -4544,13 +5094,27 @@ fn paint_store_compat_badges(
             row_y += badge_h + gap_y;
         }
         let rect = Rect::from_min_size(pos2(x, row_y), vec2(width, badge_h));
-        let (fill, fg) = match badge.kind {
-            CompatBadgeKind::Positive => (f.t.play.gamma_multiply(0.18), f.t.play),
-            CompatBadgeKind::Warning => (f.t.away.gamma_multiply(0.18), f.t.away),
-            CompatBadgeKind::Neutral => (f.t.surface, f.t.text),
-            CompatBadgeKind::Muted => (f.t.surface, f.t.text_dim),
+        let steam_skin = is_steam_skin(ui.ctx());
+        let (fill, fg) = if steam_skin {
+            match badge.kind {
+                CompatBadgeKind::Positive => (super::steam_skin_views::STEAM_SURFACE_ELEVATED, super::steam_skin_views::STEAM_DOWNLOAD_DISK_GREEN),
+                CompatBadgeKind::Warning => (super::steam_skin_views::STEAM_SURFACE_ELEVATED, Color32::from_rgb(0xff, 0xc5, 0x3d)),
+                CompatBadgeKind::Neutral => (super::steam_skin_views::STEAM_SURFACE_ELEVATED, super::steam_skin_views::STEAM_TEXT_PRIMARY),
+                CompatBadgeKind::Muted => (super::steam_skin_views::STEAM_SURFACE_ELEVATED, super::steam_skin_views::STEAM_TEXT_MUTED),
+            }
+        } else {
+            match badge.kind {
+                CompatBadgeKind::Positive => (f.t.play.gamma_multiply(0.18), f.t.play),
+                CompatBadgeKind::Warning => (f.t.away.gamma_multiply(0.18), f.t.away),
+                CompatBadgeKind::Neutral => (f.t.surface, f.t.text),
+                CompatBadgeKind::Muted => (f.t.surface, f.t.text_dim),
+            }
         };
-        p.rect_filled(rect, paint::radius(10.0 * s), fill);
+        let rad = paint::radius(if steam_skin { 4.0 * s } else { 10.0 * s });
+        p.rect_filled(rect, rad, fill);
+        if steam_skin {
+            p.rect_stroke(rect, rad, egui::Stroke::new(1.0, super::steam_skin_views::STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
+        }
         paint::line(p, rect.center(), Align2::CENTER_CENTER, &text, w::font_semibold(17.0 * s), fg, width - pad_x);
         x += width + gap_x;
     }
@@ -4616,17 +5180,37 @@ fn store_reviews(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, y: 
         }
     };
     if !summary.items.is_empty() {
+        let steam_skin = is_steam_skin(ui.ctx());
+        let reduced_motion = f.app.prefs.bigpicture_instant_menus;
         let tiles = shelf(bp, ui, f, y, "reviews", summary.items.len(), vec2(560.0 * s, 230.0 * s), |i| Id::unique(("bp-review", &summary.items[i].id)));
         for (i, r, hit) in tiles {
             let review = &summary.items[i];
-            let shown = paint::grow(r, 1.0 + 0.03 * hit.glow);
-            paint::shadow(ui.painter(), shown, 12.0 * s, s, 0.4 + 0.6 * hit.glow, Color32::from_black_alpha(200));
-            ui.painter().rect_filled(shown, paint::radius(12.0 * s), f.t.surface);
+            let shown = if reduced_motion { r } else { paint::grow(r, 1.0 + 0.03 * hit.glow) };
+            let card_r = if steam_skin { 4.0 * s } else { 12.0 * s };
+            if !steam_skin {
+                paint::shadow(ui.painter(), shown, card_r, s, 0.4 + 0.6 * hit.glow, Color32::from_black_alpha(200));
+            }
+            ui.painter().rect_filled(
+                shown,
+                paint::radius(card_r),
+                if steam_skin { super::steam_skin_views::STEAM_SURFACE_ELEVATED } else { f.t.surface },
+            );
+            if steam_skin {
+                ui.painter().rect_stroke(
+                    shown,
+                    paint::radius(card_r),
+                    egui::Stroke::new(
+                        if hit.focused { 2.0 } else { 1.0 },
+                        if hit.focused { Color32::WHITE } else { super::steam_skin_views::STEAM_BORDER_SUBTLE },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+            }
             let origin = shown.left_top() + vec2(20.0 * s, 20.0 * s);
             review_heading(ui, f, origin, review);
             paint::wrapped(ui.painter(), origin + vec2(0.0, 66.0 * s), &review.text.replace('\n', " "), w::font(18.0 * s), f.t.text_dim, shown.width() - 40.0 * s, 5);
-            if hit.focused {
-                bp.focus.ring_around(shown, 12.0 * s);
+            if hit.focused && !steam_skin {
+                bp.focus.ring_around(shown, card_r);
             }
             if hit.activated {
                 bp.open(Page::Review(id, review.id.clone()), f.now);
@@ -4684,6 +5268,9 @@ fn review_page(ui: &mut Ui, f: &mut Frame, top: f32, id: AppId, review_id: &str)
 /// A trailer over the whole page.
 fn video_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, i: usize) -> f32 {
     let s = f.s;
+    if is_steam_skin(ui.ctx()) {
+        ui.painter().rect_filled(f.view, egui::CornerRadius::ZERO, super::steam_skin_views::STEAM_BG_DEEP);
+    }
     bp.bg_want = Some(id);
     bp.video_on = true;
     let area = f.view.shrink2(vec2(f.pad, 10.0 * s));
@@ -4766,10 +5353,18 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
     let name = f.app.state.app_name(id).unwrap_or_default().to_string();
     let left = f.view.left() + f.pad;
     let mut y = top + 20.0 * s;
+    let steam_skin = paint_steam_viewport_bg(ui, f, top);
     let header = Rect::from_min_size(pos2(left, y), vec2(560.0 * s, 262.0 * s));
-    paint::shadow(ui.painter(), header, 14.0 * s, s, 0.8, Color32::from_black_alpha(220));
-    if !w::paint_cover(ui, header, &art::header(id), paint::radius(14.0 * s)) {
-        paint::skeleton(ui, &f.t, header, paint::radius(14.0 * s));
+    let header_r = if steam_skin { 4.0 * s } else { 14.0 * s };
+    if steam_skin {
+        let panel = Rect::from_min_size(pos2(left - 12.0 * s, y - 12.0 * s), vec2(f.view.width() - 2.0 * f.pad + 24.0 * s, 286.0 * s));
+        ui.painter().rect_filled(panel, paint::radius(4.0 * s), super::steam_skin_views::STEAM_SURFACE_ELEVATED);
+        ui.painter().rect_stroke(panel, paint::radius(4.0 * s), egui::Stroke::new(1.0, super::steam_skin_views::STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
+    } else {
+        paint::shadow(ui.painter(), header, 14.0 * s, s, 0.8, Color32::from_black_alpha(220));
+    }
+    if !w::paint_cover(ui, header, &art::header(id), paint::radius(header_r)) {
+        paint::skeleton(ui, &f.t, header, paint::radius(header_r));
     }
     let p = ui.painter().clone();
     let tx = header.right() + 48.0 * s;
@@ -4911,6 +5506,11 @@ pub fn shot_count(app: &mut SteamApp, actions: &mut Vec<Action>, id: AppId) -> u
 /// One screenshot over the whole page; left/right flip through them.
 fn shots(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, i: usize) -> f32 {
     let s = f.s;
+    let steam_skin = is_steam_skin(ui.ctx());
+    let reduced_motion = f.app.prefs.bigpicture_instant_menus;
+    if steam_skin {
+        ui.painter().rect_filled(f.view, egui::CornerRadius::ZERO, super::steam_skin_views::STEAM_BG_DEEP);
+    }
     bp.bg_want = Some(id);
     let list = with_store(f.app, f.actions, |st, cx| st.details_for(cx, id).map(|d| d.screenshots.clone())).flatten().unwrap_or_default();
     let area = f.view.shrink2(vec2(f.pad, 20.0 * s));
@@ -4958,17 +5558,22 @@ fn shots(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, i: usize) -
         return f.view.height();
     };
     let (at, way) = bp.shot_since;
-    let k = since(ui, at, 0.3);
+    let k = if reduced_motion { 1.0 } else { since(ui, at, 0.3) };
     let r = area.translate(vec2((1.0 - k) * 120.0 * s * way, 0.0));
     let c = paint::faded(ui, area.expand(200.0 * s), k);
     // The thumbnail first (it's already loaded), then the full picture over it.
     let fit = |c: &Ui, url: &str| w::paint_contain(c, r, url, Align2::CENTER_CENTER);
     if !fit(&c, &shot.full) && !fit(&c, &shot.thumb) {
-        paint::skeleton(ui, &f.t, area, paint::radius(12.0 * s));
+        paint::skeleton(ui, &f.t, area, paint::radius(if steam_skin { 4.0 * s } else { 12.0 * s }));
     }
     let label = format!("{} / {}", i + 1, list.len());
     let pill = Rect::from_center_size(pos2(area.center().x, area.bottom() - 24.0 * s), vec2(130.0 * s, 44.0 * s));
-    ui.painter().rect_filled(pill, paint::radius(22.0 * s), Color32::from_black_alpha(170));
+    if steam_skin {
+        ui.painter().rect_filled(pill, paint::radius(4.0 * s), super::steam_skin_views::STEAM_SURFACE_ELEVATED);
+        ui.painter().rect_stroke(pill, paint::radius(4.0 * s), egui::Stroke::new(1.0, super::steam_skin_views::STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
+    } else {
+        ui.painter().rect_filled(pill, paint::radius(22.0 * s), Color32::from_black_alpha(170));
+    }
     ui.painter().text(pill.center(), Align2::CENTER_CENTER, label, w::font_semibold(20.0 * s), f.t.text);
     f.view.height()
 }
@@ -5030,6 +5635,7 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let mut y = top + 16.0 * s;
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
+    let steam_skin = paint_steam_viewport_bg(ui, f, top);
     // Search a moment after typing stops.
     debounce_store_query(&mut bp.submitted, bp.query.trim(), f.now - bp.query_changed);
 
@@ -5038,8 +5644,23 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let field = Rect::from_min_size(pos2(left, y), vec2(width.min(1100.0 * s), 80.0 * s));
     let hit = bp.focus.item(ui, box_id, field, ui.clip_rect(), Place::Page);
     let p = ui.painter().clone();
-    p.rect_filled(field, paint::radius(40.0 * s), Color32::from_black_alpha(120));
-    p.rect_stroke(field, paint::radius(40.0 * s), egui::Stroke::new(2.0 * s, f.t.accent.gamma_multiply(if bp.search_osk_open || hit.focused { 0.85 } else { 0.5 })), egui::StrokeKind::Inside);
+    let field_r = if steam_skin { 4.0 * s } else { 40.0 * s };
+    let field_bg = if steam_skin {
+        super::steam_skin_views::STEAM_BG_DEEP
+    } else {
+        Color32::from_black_alpha(120)
+    };
+    let field_stroke = if steam_skin {
+        if bp.search_osk_open || hit.focused {
+            super::steam_skin_views::STEAM_DOWNLOAD_NET_BLUE
+        } else {
+            super::steam_skin_views::STEAM_BORDER_SUBTLE
+        }
+    } else {
+        f.t.accent.gamma_multiply(if bp.search_osk_open || hit.focused { 0.85 } else { 0.5 })
+    };
+    p.rect_filled(field, paint::radius(field_r), field_bg);
+    p.rect_stroke(field, paint::radius(field_r), egui::Stroke::new(2.0 * s, field_stroke), egui::StrokeKind::Inside);
     p.text(pos2(field.left() + 34.0 * s, field.center().y), Align2::LEFT_CENTER, icons::SEARCH, w::font(28.0 * s), f.t.text_dim);
     let inner = Rect::from_min_max(pos2(field.left() + 80.0 * s, field.top() + 12.0 * s), pos2(field.right() - 32.0 * s, field.bottom() - 12.0 * s));
     super::osk::paint_single_line_field(
@@ -5055,11 +5676,12 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         (bp.search_osk_open || hit.focused) && bp.osk.selected_all,
     );
     if hit.focused {
-        bp.focus.ring_around(field, 40.0 * s);
+        bp.focus.ring_around(field, field_r);
     }
-    if hit.activated || (hit.focused && !bp.search_osk_open && f.x) {
+    if hit.activated || (!bp.search_osk_open && f.x && ui.is_enabled()) {
         bp.search_osk_open = true;
         bp.osk.reset_focus();
+        bp.focus.current = Some(box_id);
     }
     y += 80.0 * s + 32.0 * s;
     bp.preferred = Some(box_id);
@@ -5138,11 +5760,46 @@ fn downloads_queue_default_focus(queue_len: usize, index: usize, id: AppId) -> I
     }
 }
 
+#[derive(Clone, Default)]
+struct DownloadThroughputHistory {
+    last_sample: f64,
+    net_bps: Vec<f64>,
+    disk_bps: Vec<f64>,
+    peak_net_bps: f64,
+    total_bytes: u64,
+}
+
+impl DownloadThroughputHistory {
+    fn record(&mut self, now: f64, net_bps: f64, disk_bps: f64, total_bytes: u64) {
+        self.total_bytes = self.total_bytes.max(total_bytes);
+        if net_bps.is_finite() && net_bps > self.peak_net_bps {
+            self.peak_net_bps = net_bps;
+        }
+        if self.net_bps.is_empty() || (now - self.last_sample) >= 0.5 {
+            self.last_sample = now;
+            if self.net_bps.len() >= 48 {
+                self.net_bps.remove(0);
+            }
+            if self.disk_bps.len() >= 48 {
+                self.disk_bps.remove(0);
+            }
+            self.net_bps.push(if net_bps.is_finite() && net_bps > 0.0 { net_bps } else { 0.0 });
+            self.disk_bps.push(if disk_bps.is_finite() && disk_bps > 0.0 { disk_bps } else { 0.0 });
+        }
+    }
+}
+
 fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let s = f.s;
     let mut y = top + 16.0 * s;
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
+    let steam_skin = is_steam_skin(ui.ctx());
+    let reduced_motion = f.app.prefs.bigpicture_instant_menus;
+    if steam_skin {
+        let vp_fill = Rect::from_min_size(pos2(f.view.left(), top), vec2(f.view.width(), f.view.height().max(720.0 * s)));
+        ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, super::steam_skin_views::STEAM_SURFACE);
+    }
     let mut active: Vec<model::DownloadStatus> = f.app.state.downloads.values().filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).cloned().collect();
     active.sort_by_key(|d| d.app_id);
     // Only eight rows are rendered. Keep references until the visible IDs
@@ -5182,13 +5839,135 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     }
 
     let p = ui.painter().clone();
-    for (n, d) in active.iter().enumerate() {
+    if steam_skin {
+        use super::steam_skin_views as ssv;
+        let cur_net: f64 = active.iter().filter(|d| !d.paused).map(|d| d.speed as f64).sum();
+        let cur_disk: f64 = active.iter().filter(|d| !d.paused).map(|d| d.disk_speed as f64).sum();
+        let total_bytes: u64 = active
+            .iter()
+            .chain(completed.iter())
+            .fold(0u64, |acc, d| acc.saturating_add(d.downloaded));
+        let hist_key = Id::unique(("bp-dl-throughput-hist", bp.in_game()));
+        let mut hist = ui
+            .ctx()
+            .data(|d| d.get_temp::<DownloadThroughputHistory>(hist_key))
+            .unwrap_or_default();
+        hist.record(f.now, cur_net, cur_disk, total_bytes);
+        ui.ctx().data_mut(|d| d.insert_temp(hist_key, hist.clone()));
+
+        let dl_bounds = Rect::from_min_size(pos2(f.view.left(), y - 16.0 * s), vec2(f.view.width(), f.view.height().max(540.0 * s)));
+        let dl_layout = ssv::layout_downloads_page(
+            dl_bounds,
+            &hist.net_bps,
+            &hist.disk_bps,
+            !active.is_empty(),
+            [
+                (ssv::DownloadQueueBucket::UpNext, queue.len()),
+                (ssv::DownloadQueueBucket::Scheduled, updates.len()),
+                (ssv::DownloadQueueBucket::Completed, completed.len()),
+            ],
+            s,
+        );
+        let stats = ssv::ThroughputStats {
+            current_net_bps: cur_net,
+            peak_net_bps: hist.peak_net_bps,
+            total_bytes: hist.total_bytes,
+            current_disk_bps: cur_disk,
+        };
+        ssv::paint_throughput_graph(&p, &dl_layout.graph, &stats, s);
+        y = dl_layout.graph.outer.bottom() + 20.0 * s;
+
+        if let (Some(d), Some(mut hero_layout)) = (active.first(), dl_layout.hero) {
+            let id = d.app_id;
+            let dy_shift = y - hero_layout.container.top();
+            hero_layout.container = hero_layout.container.translate(vec2(0.0, dy_shift));
+            hero_layout.art_rect = hero_layout.art_rect.translate(vec2(0.0, dy_shift));
+            hero_layout.title_rect = hero_layout.title_rect.translate(vec2(0.0, dy_shift));
+            hero_layout.progress_bar = hero_layout.progress_bar.translate(vec2(0.0, dy_shift));
+            hero_layout.pause_resume_btn = hero_layout.pause_resume_btn.translate(vec2(0.0, dy_shift));
+            hero_layout.cancel_btn = hero_layout.cancel_btn.translate(vec2(0.0, dy_shift));
+
+            let name = f.app.state.app_name(id).unwrap_or_default().to_string();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let status = i18n::tr_dyn(crate::builtin::downloads::held_ui::activity(d));
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let status = if d.paused { t!("Paused").to_string() } else { i18n::tr_dyn(d.activity()) };
+            let (done, total) = d.shown();
+            let size_text = format!("{} / {}", ui::bytes(done), ui::bytes(total));
+            let eta_text = if !d.paused && d.speed > 0 {
+                let left_bytes = d.download_total.saturating_sub(d.downloaded);
+                let eta = ui::playtime(left_bytes / d.speed / 60 + 1);
+                t!("{time} left", time = eta)
+            } else {
+                String::new()
+            };
+            let active_view = ssv::ActiveDownloadView {
+                title: name,
+                subtitle: status,
+                progress: d.fraction(),
+                paused: d.paused,
+                size_text,
+                eta_text,
+            };
+
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let controls_ok = crate::builtin::downloads::held_ui::active_controls(d, f.app.state.held.worker());
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let controls_ok = true;
+
+            let mut focused_btn = None;
+            let mut pause_activated = false;
+            let mut cancel_activated = false;
+            if controls_ok {
+                if !d.verifying() {
+                    let pause_id = Id::unique(("bp-dl-pause", id));
+                    let hit = bp.focus.item(ui, pause_id, hero_layout.pause_resume_btn, ui.clip_rect(), Place::Page);
+                    bp.preferred = Some(pause_id);
+                    if hit.focused {
+                        focused_btn = Some(0);
+                    }
+                    pause_activated = hit.activated;
+                }
+                let cancel_id = Id::unique(("bp-dl-cancel", id, d.verifying()));
+                let cancel_hit = bp.focus.item(ui, cancel_id, hero_layout.cancel_btn, ui.clip_rect(), Place::Page);
+                if cancel_hit.focused {
+                    focused_btn = Some(1);
+                }
+                cancel_activated = cancel_hit.activated;
+            }
+            ssv::paint_active_download_hero(&p, &hero_layout, &active_view, focused_btn, s);
+            let _ = w::paint_cover(ui, hero_layout.art_rect, &art::header(id), paint::radius(6.0 * s));
+            if pause_activated {
+                f.app.client.send(if d.paused { Command::ResumeDownload { app_id: id } } else { Command::PauseDownload { app_id: id } });
+            }
+            if cancel_activated {
+                cancel_transfer(bp, ui, f, id, d.verifying());
+            }
+            bp.bg_want = bp.bg_want.or(Some(id));
+            y = hero_layout.container.bottom() + 20.0 * s;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if d.paused {
+                if let Some(reason) = crate::builtin::downloads::held_ui::pause_error(&f.app.state.held, id) {
+                    y = paint::wrapped(&p, pos2(left, y), &reason, w::font(21.0 * s), f.t.away, width, 4).bottom() + 14.0 * s;
+                }
+            }
+        }
+    }
+
+    let active_start = if steam_skin && !active.is_empty() { 1 } else { 0 };
+    for (n, d) in active.iter().enumerate().skip(active_start) {
         let id = d.app_id;
         let card = Rect::from_min_size(pos2(left, y), vec2(width, 210.0 * s));
-        let (k, dy) = appear(ui, bp, n);
+        let (k, dy) = appear_motion(ui, bp, n, reduced_motion);
         let card = card.translate(vec2(0.0, dy * s));
         let c = paint::faded(ui, card.expand(30.0 * s), k);
-        c.painter().rect_filled(card, paint::radius(18.0 * s), Color32::from_black_alpha(110));
+        if steam_skin {
+            let r = paint::radius(4.0 * s);
+            c.painter().rect_filled(card, r, super::steam_skin_views::STEAM_SURFACE_ELEVATED);
+            c.painter().rect_stroke(card, r, egui::Stroke::new(1.0, super::steam_skin_views::STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
+        } else {
+            c.painter().rect_filled(card, paint::radius(18.0 * s), Color32::from_black_alpha(110));
+        }
         let art_w = (360.0 * s).min(width * 0.28);
         let art_r = Rect::from_min_size(card.min + vec2(18.0 * s, 18.0 * s), vec2(art_w, 174.0 * s));
         if !w::paint_cover(&c, art_r, &art::header(id), paint::radius(12.0 * s)) {
@@ -5308,80 +6087,186 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     // Queued downloads with controller-friendly Move Up / Move Down / Remove!
     if !queue.is_empty() {
         y += 14.0 * s;
-        heading(ui, f, &mut y, t!("Up next"));
-        for (n, id) in queue.iter().enumerate() {
-            let row = Rect::from_min_size(pos2(left, y), vec2(width, 116.0 * s));
-            p.rect_filled(row, paint::radius(14.0 * s), Color32::from_black_alpha(80));
-            let art_r = Rect::from_min_size(row.min + vec2(14.0 * s, 12.0 * s), vec2(198.0 * s, 92.0 * s));
-            if !w::paint_cover(ui, art_r, &art::header(*id), paint::radius(10.0 * s)) {
-                paint::skeleton(ui, &f.t, art_r, paint::radius(10.0 * s));
+        if steam_skin {
+            use super::steam_skin_views as ssv;
+            let header_rect = Rect::from_min_size(pos2(left, y), vec2(width, 32.0 * s));
+            let row_h = 116.0 * s;
+            let row_gap = 14.0 * s;
+            let rows_start_y = header_rect.bottom() + 10.0 * s;
+            let mut row_layouts = Vec::with_capacity(queue.len());
+            let mut items = Vec::with_capacity(queue.len());
+            for (n, id) in queue.iter().enumerate() {
+                let ry = rows_start_y + n as f32 * (row_h + row_gap);
+                let container = Rect::from_min_size(pos2(left, ry), vec2(width, row_h));
+                let art_rect = Rect::from_min_size(container.min + vec2(14.0 * s, 12.0 * s), vec2(198.0 * s, 92.0 * s));
+                let text_rect = Rect::from_min_size(
+                    pos2(art_rect.right() + 24.0 * s, container.top() + 26.0 * s),
+                    vec2((width - 660.0 * s).max(160.0 * s), 64.0 * s),
+                );
+                row_layouts.push(ssv::QueueRowLayout {
+                    container,
+                    art_rect,
+                    text_rect,
+                    action_rect: Rect::NOTHING,
+                });
+                let name = f.app.state.app_name(*id).unwrap_or_default().to_string();
+                items.push(ssv::QueueItemView {
+                    title: name,
+                    status_text: t!("Queued · position {n}", n = n + 1),
+                    size_text: String::new(),
+                    progress: None,
+                    bucket: ssv::DownloadQueueBucket::UpNext,
+                });
             }
-            let name = f.app.state.app_name(*id).unwrap_or_default().to_string();
-            paint::line(&p, pos2(art_r.right() + 24.0 * s, row.center().y - 4.0 * s), Align2::LEFT_BOTTOM, &name, w::font_semibold(24.0 * s), f.t.text, (width - 660.0 * s).max(160.0 * s));
-            p.text(pos2(art_r.right() + 24.0 * s, row.center().y + 4.0 * s), Align2::LEFT_TOP, t!("Queued · position {n}", n = n + 1), w::font(18.0 * s), f.t.text_dim);
+            let sec_layout = ssv::QueueSectionLayout {
+                bucket: ssv::DownloadQueueBucket::UpNext,
+                header_rect,
+                rows: row_layouts,
+            };
+            ssv::paint_queue_section(&p, &sec_layout, &items, s);
+            y = rows_start_y;
+            for (n, (id, row_layout)) in queue.iter().zip(sec_layout.rows.iter()).enumerate() {
+                let row = row_layout.container;
+                let art_r = row_layout.art_rect;
+                if !w::paint_cover(ui, art_r, &art::header(*id), paint::radius(4.0 * s)) {
+                    paint::skeleton(ui, &f.t, art_r, paint::radius(4.0 * s));
+                }
+                let rm_label = t!("Remove");
+                let rm_w = paint::pill_width(ui, true, rm_label, s);
+                let rm_x = row.right() - 20.0 * s - rm_w;
+                let mut left_x = rm_x;
+                let dn_x = if n + 1 < queue.len() {
+                    let dn_w = paint::pill_width(ui, true, "", s).max(84.0 * s);
+                    left_x -= dn_w + 10.0 * s;
+                    Some((left_x, dn_w))
+                } else {
+                    None
+                };
+                let up_x = if n > 0 {
+                    let up_w = paint::pill_width(ui, true, "", s).max(84.0 * s);
+                    left_x -= up_w + 10.0 * s;
+                    Some((left_x, up_w))
+                } else {
+                    None
+                };
+                let open_x = if up_x.is_none() && dn_x.is_none() {
+                    let open_label = t!("Game details");
+                    let open_w = paint::pill_width(ui, true, open_label, s);
+                    left_x -= open_w + 10.0 * s;
+                    Some((left_x, open_w, open_label))
+                } else {
+                    None
+                };
+                if n == 0 && bp.preferred.is_none() {
+                    bp.preferred = Some(downloads_queue_default_focus(queue.len(), n, *id));
+                }
+                if let Some((x, w)) = up_x {
+                    let (_, up_hit) = button(bp, ui, f, Id::unique(("bp-q-up", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::CARET_UP), "", Kind::Secondary, None);
+                    if up_hit.activated {
+                        let mut next = queue.clone();
+                        next.swap(n - 1, n);
+                        f.app.client.send(Command::ReorderDownloads(next));
+                    }
+                }
+                if let Some((x, w)) = dn_x {
+                    let (_, dn_hit) = button(bp, ui, f, Id::unique(("bp-q-down", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::CARET_DOWN), "", Kind::Secondary, None);
+                    if dn_hit.activated {
+                        let mut next = queue.clone();
+                        next.swap(n, n + 1);
+                        f.app.client.send(Command::ReorderDownloads(next));
+                    }
+                }
+                if let Some((x, w, open_label)) = open_x {
+                    let (_, open_hit) = button(bp, ui, f, Id::unique(("bp-q-open", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::INFO), open_label, Kind::Primary, None);
+                    if open_hit.activated {
+                        open_game(bp, f, *id);
+                    }
+                }
+                let (_, rm_hit) = button(bp, ui, f, Id::unique(("bp-q-remove", *id)), pos2(rm_x, row.center().y - 36.0 * s), rm_w, Some(icons::TRASH), rm_label, Kind::Secondary, None);
+                if rm_hit.activated {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    download_queue::review(bp, ui, f, *id, true);
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    f.app.client.send(Command::CancelDownload { app_id: *id });
+                }
+                y = row.bottom() + row_gap;
+            }
+        } else {
+            heading(ui, f, &mut y, t!("Up next"));
+            for (n, id) in queue.iter().enumerate() {
+                let row = Rect::from_min_size(pos2(left, y), vec2(width, 116.0 * s));
+                p.rect_filled(row, paint::radius(14.0 * s), Color32::from_black_alpha(80));
+                let art_r = Rect::from_min_size(row.min + vec2(14.0 * s, 12.0 * s), vec2(198.0 * s, 92.0 * s));
+                if !w::paint_cover(ui, art_r, &art::header(*id), paint::radius(10.0 * s)) {
+                    paint::skeleton(ui, &f.t, art_r, paint::radius(10.0 * s));
+                }
+                let name = f.app.state.app_name(*id).unwrap_or_default().to_string();
+                paint::line(&p, pos2(art_r.right() + 24.0 * s, row.center().y - 4.0 * s), Align2::LEFT_BOTTOM, &name, w::font_semibold(24.0 * s), f.t.text, (width - 660.0 * s).max(160.0 * s));
+                p.text(pos2(art_r.right() + 24.0 * s, row.center().y + 4.0 * s), Align2::LEFT_TOP, t!("Queued · position {n}", n = n + 1), w::font(18.0 * s), f.t.text_dim);
 
-            let rm_label = t!("Remove");
-            let rm_w = paint::pill_width(ui, true, rm_label, s);
-            let rm_x = row.right() - 20.0 * s - rm_w;
-            let mut left_x = rm_x;
-            let dn_x = if n + 1 < queue.len() {
-                let dn_w = paint::pill_width(ui, true, "", s).max(84.0 * s);
-                left_x -= dn_w + 10.0 * s;
-                Some((left_x, dn_w))
-            } else {
-                None
-            };
-            let up_x = if n > 0 {
-                let up_w = paint::pill_width(ui, true, "", s).max(84.0 * s);
-                left_x -= up_w + 10.0 * s;
-                Some((left_x, up_w))
-            } else {
-                None
-            };
-            let open_x = if up_x.is_none() && dn_x.is_none() {
-                let open_label = t!("Game details");
-                let open_w = paint::pill_width(ui, true, open_label, s);
-                left_x -= open_w + 10.0 * s;
-                Some((left_x, open_w, open_label))
-            } else {
-                None
-            };
+                let rm_label = t!("Remove");
+                let rm_w = paint::pill_width(ui, true, rm_label, s);
+                let rm_x = row.right() - 20.0 * s - rm_w;
+                let mut left_x = rm_x;
+                let dn_x = if n + 1 < queue.len() {
+                    let dn_w = paint::pill_width(ui, true, "", s).max(84.0 * s);
+                    left_x -= dn_w + 10.0 * s;
+                    Some((left_x, dn_w))
+                } else {
+                    None
+                };
+                let up_x = if n > 0 {
+                    let up_w = paint::pill_width(ui, true, "", s).max(84.0 * s);
+                    left_x -= up_w + 10.0 * s;
+                    Some((left_x, up_w))
+                } else {
+                    None
+                };
+                let open_x = if up_x.is_none() && dn_x.is_none() {
+                    let open_label = t!("Game details");
+                    let open_w = paint::pill_width(ui, true, open_label, s);
+                    left_x -= open_w + 10.0 * s;
+                    Some((left_x, open_w, open_label))
+                } else {
+                    None
+                };
 
-            // Register non-destructive actions BEFORE Remove so default focus NEVER
-            // lands on Remove (s45-w9 safe focus).
-            if n == 0 && bp.preferred.is_none() {
-                bp.preferred = Some(downloads_queue_default_focus(queue.len(), n, *id));
-            }
-            if let Some((x, w)) = up_x {
-                let (_, up_hit) = button(bp, ui, f, Id::unique(("bp-q-up", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::CARET_UP), "", Kind::Secondary, None);
-                if up_hit.activated {
-                    let mut next = queue.clone();
-                    next.swap(n - 1, n);
-                    f.app.client.send(Command::ReorderDownloads(next));
+                // Register non-destructive actions BEFORE Remove so default focus NEVER
+                // lands on Remove (s45-w9 safe focus).
+                if n == 0 && bp.preferred.is_none() {
+                    bp.preferred = Some(downloads_queue_default_focus(queue.len(), n, *id));
                 }
-            }
-            if let Some((x, w)) = dn_x {
-                let (_, dn_hit) = button(bp, ui, f, Id::unique(("bp-q-down", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::CARET_DOWN), "", Kind::Secondary, None);
-                if dn_hit.activated {
-                    let mut next = queue.clone();
-                    next.swap(n, n + 1);
-                    f.app.client.send(Command::ReorderDownloads(next));
+                if let Some((x, w)) = up_x {
+                    let (_, up_hit) = button(bp, ui, f, Id::unique(("bp-q-up", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::CARET_UP), "", Kind::Secondary, None);
+                    if up_hit.activated {
+                        let mut next = queue.clone();
+                        next.swap(n - 1, n);
+                        f.app.client.send(Command::ReorderDownloads(next));
+                    }
                 }
-            }
-            if let Some((x, w, open_label)) = open_x {
-                let (_, open_hit) = button(bp, ui, f, Id::unique(("bp-q-open", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::INFO), open_label, Kind::Primary, None);
-                if open_hit.activated {
-                    open_game(bp, f, *id);
+                if let Some((x, w)) = dn_x {
+                    let (_, dn_hit) = button(bp, ui, f, Id::unique(("bp-q-down", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::CARET_DOWN), "", Kind::Secondary, None);
+                    if dn_hit.activated {
+                        let mut next = queue.clone();
+                        next.swap(n, n + 1);
+                        f.app.client.send(Command::ReorderDownloads(next));
+                    }
                 }
+                if let Some((x, w, open_label)) = open_x {
+                    let (_, open_hit) = button(bp, ui, f, Id::unique(("bp-q-open", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::INFO), open_label, Kind::Primary, None);
+                    if open_hit.activated {
+                        open_game(bp, f, *id);
+                    }
+                }
+                let (_, rm_hit) = button(bp, ui, f, Id::unique(("bp-q-remove", *id)), pos2(rm_x, row.center().y - 36.0 * s), rm_w, Some(icons::TRASH), rm_label, Kind::Secondary, None);
+                if rm_hit.activated {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    download_queue::review(bp, ui, f, *id, true);
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    f.app.client.send(Command::CancelDownload { app_id: *id });
+                }
+                y += 116.0 * s + 14.0 * s;
             }
-            let (_, rm_hit) = button(bp, ui, f, Id::unique(("bp-q-remove", *id)), pos2(rm_x, row.center().y - 36.0 * s), rm_w, Some(icons::TRASH), rm_label, Kind::Secondary, None);
-            if rm_hit.activated {
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                download_queue::review(bp, ui, f, *id, true);
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                f.app.client.send(Command::CancelDownload { app_id: *id });
-            }
-            y += 116.0 * s + 14.0 * s;
         }
     }
 
@@ -5418,7 +6303,13 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
         for (uid, name, size, lib_path, required) in &updates {
             let row = Rect::from_min_size(pos2(left, y), vec2(width, 108.0 * s));
-            p.rect_filled(row, paint::radius(14.0 * s), Color32::from_black_alpha(75));
+            if steam_skin {
+                let rr = paint::radius(4.0 * s);
+                p.rect_filled(row, rr, super::steam_skin_views::STEAM_SURFACE_ELEVATED);
+                p.rect_stroke(row, rr, egui::Stroke::new(1.0, super::steam_skin_views::STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
+            } else {
+                p.rect_filled(row, paint::radius(14.0 * s), Color32::from_black_alpha(75));
+            }
             let art_r = Rect::from_min_size(row.min + vec2(14.0 * s, 10.0 * s), vec2(188.0 * s, 88.0 * s));
             if !w::paint_cover(ui, art_r, &art::header(*uid), paint::radius(10.0 * s)) {
                 paint::skeleton(ui, &f.t, art_r, paint::radius(10.0 * s));
@@ -5576,11 +6467,24 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let s = f.s;
     let mut y = top + 16.0 * s;
     let left = f.view.left() + f.pad;
+    let steam_skin = is_steam_skin(ui.ctx());
+    let reduced_motion = f.app.prefs.bigpicture_instant_menus;
+    let (roster_bg, transcript_bg) = chat_history::pane_surfaces(steam_skin);
+    if steam_skin {
+        let vp_fill = Rect::from_min_size(pos2(f.view.left(), top), vec2(f.view.width(), f.view.height().max(720.0 * s)));
+        ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, transcript_bg);
+    }
     let list = f.app.state.friend_list();
     let sections = group_friends(&list);
     let online = list.iter().filter(|p| FriendGroup::classify(p) != FriendGroup::Offline).count();
     let p = ui.painter().clone();
-    p.text(pos2(left, y), Align2::LEFT_TOP, t!("{n} of {total} online", n = online, total = list.len()), w::font_medium(22.0 * s), f.t.text_dim);
+    p.text(
+        pos2(left, y),
+        Align2::LEFT_TOP,
+        t!("{n} of {total} online", n = online, total = list.len()),
+        w::font_medium(22.0 * s),
+        if steam_skin { chat_history::STEAM_TEXT_SECONDARY } else { f.t.text_dim },
+    );
     y += 56.0 * s;
     if list.is_empty() {
         empty(bp, ui, f, y, icons::USERS, t!("No friends yet"), t!("Friends you add on Steam show up here."), None);
@@ -5593,7 +6497,8 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let card_h = 132.0 * s;
     let clip = ui.clip_rect();
     let mut anim_idx = 0usize;
-    let mut first_focus: Option<Id> = None;
+    let mut first_focus: Option<Id> = chat_history::default_friend_focus_target(&list, &bp.friends_collapsed)
+        .map(|sid| Id::unique(("bp-friend", sid)));
 
     for section in &sections {
         let header_id = section.group.header_id();
@@ -5601,6 +6506,121 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             first_focus = Some(header_id);
         }
         let collapsed = bp.friends_collapsed.contains(&section.group.key());
+        if steam_skin {
+            use super::steam_skin_views as ssv;
+            let status_kind = match section.group {
+                FriendGroup::InGame => ssv::FriendStatus::InGame,
+                FriendGroup::Online => ssv::FriendStatus::Online,
+                FriendGroup::Offline => ssv::FriendStatus::Offline,
+            };
+            let header_h = (48.0 * s).max(44.0);
+            let header_rect = Rect::from_min_size(pos2(left, y), vec2(width, header_h));
+            let header_hit = bp.focus.item(ui, header_id, header_rect, clip, Place::Page);
+            if header_hit.activated {
+                toggle_friend_group(bp, section.group);
+                ui.ctx().request_repaint();
+            }
+            if header_rect.bottom() >= clip.top() && header_rect.top() <= clip.bottom() {
+                ui.painter().rect_filled(
+                    header_rect,
+                    paint::radius(4.0 * s),
+                    if header_hit.focused { ssv::STEAM_SURFACE_HOVER } else { roster_bg },
+                );
+                if header_hit.focused {
+                    ui.painter().rect_stroke(
+                        header_rect,
+                        paint::radius(4.0 * s),
+                        egui::Stroke::new(2.0, Color32::WHITE),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+            y += header_h + 10.0 * s;
+
+            let row_h = (64.0 * s).max(48.0);
+            let row_gap = 8.0 * s;
+            let mut row_layouts = Vec::new();
+            let mut entries = Vec::new();
+            let mut focused_row = None;
+            let private = f.app.prefs.hide_chat_previews;
+
+            if !collapsed {
+                for (k, fr) in section.members.iter().enumerate() {
+                    let ry = y + k as f32 * (row_h + row_gap);
+                    let container = Rect::from_min_size(pos2(left, ry), vec2(width, row_h));
+                    let card_id = Id::unique(("bp-friend", fr.steam_id));
+                    let hit = bp.focus.item(ui, card_id, container, clip, Place::Page);
+                    if hit.activated {
+                        bp.open(Page::Friend(fr.steam_id), f.now);
+                    }
+                    if hit.focused {
+                        focused_row = Some(k);
+                        if let Some(g) = fr.game_app_id {
+                            bp.bg_want = Some(g);
+                        }
+                    }
+                    let ip = 8.0 * s;
+                    let av_size = (row_h - 2.0 * ip).max(32.0);
+                    let avatar_rect = Rect::from_min_size(pos2(container.left() + ip, container.center().y - av_size * 0.5), vec2(av_size, av_size));
+                    let unread_n = f.app.state.unread.get(&fr.steam_id).copied().unwrap_or(0);
+                    let badge_size = (24.0 * s).min(row_h - 2.0 * ip);
+                    let badge_rect = Some(Rect::from_min_size(
+                        pos2(container.right() - ip - badge_size, container.center().y - badge_size * 0.5),
+                        vec2(badge_size, badge_size),
+                    ));
+                    let text_left = avatar_rect.right() + 14.0 * s;
+                    let text_right = container.right() - ip - badge_size - 12.0 * s;
+                    let text_rect = Rect::from_min_size(
+                        pos2(text_left, container.top() + ip),
+                        vec2((text_right - text_left).max(40.0), (row_h - 2.0 * ip).max(20.0)),
+                    );
+                    row_layouts.push(ssv::FriendRowLayout {
+                        container,
+                        avatar_rect,
+                        text_rect,
+                        badge_rect,
+                    });
+                    let mut activity = crate::shell::status_text(&f.app.state, fr);
+                    if bp.drafts.has(ChatTarget::Friend(fr.steam_id)) {
+                        activity = format!("{} · {activity}", t!("Draft"));
+                    }
+                    entries.push(ssv::FriendEntryView {
+                        name: fr.display_name(),
+                        status: status_kind,
+                        activity,
+                        last_preview: None,
+                        unread_count: unread_n,
+                    });
+                }
+            }
+
+            let sec_layout = ssv::FriendSectionLayout {
+                status: status_kind,
+                collapsed,
+                header_rect: header_rect.shrink2(vec2(14.0 * s, 0.0)),
+                rows: row_layouts,
+            };
+            ssv::paint_friend_section(ui.painter(), &sec_layout, &entries, private, focused_row, s);
+            if !collapsed {
+                for (row, fr) in sec_layout.rows.iter().zip(section.members.iter()) {
+                    if row.container.bottom() < clip.top() || row.container.top() > clip.bottom() {
+                        continue;
+                    }
+                    let _ = w::paint_cover(ui, row.avatar_rect, &art::avatar_full(fr.avatar_hash.as_deref()), paint::radius(4.0 * s));
+                    let accent = chat_history::presence_accent_color(fr, &f.t, true);
+                    ui.painter().rect_stroke(
+                        row.avatar_rect,
+                        paint::radius(4.0 * s),
+                        egui::Stroke::new((2.5 * s).max(1.5), accent),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                y += section.members.len() as f32 * (row_h + row_gap) + 12.0 * s;
+            } else {
+                y += 8.0 * s;
+            }
+            continue;
+        }
         let chevron = if collapsed { "▸" } else { "▾" };
         let header_label = format!("{chevron}  {} ({})", section.group.label(), section.members.len());
         let header_rect = Rect::from_min_size(pos2(left, y), vec2(width, 52.0 * s));
@@ -5650,13 +6670,13 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             if r.bottom() < clip.top() || r.top() > clip.bottom() {
                 continue;
             }
-            let (a, dy) = appear(ui, bp, cur_idx.min(10));
+            let (a, dy) = appear_motion(ui, bp, cur_idx.min(10), reduced_motion);
             let r = r.translate(vec2(0.0, dy * s));
             let c = paint::faded(ui, r.expand(30.0 * s), a);
-            let shown = paint::grow(r, 1.0 + 0.03 * hit.glow);
+            let shown = if reduced_motion { r } else { paint::grow(r, 1.0 + 0.03 * hit.glow) };
             let fill = w::mix(Color32::from_black_alpha(100), Color32::from_white_alpha(26), hit.glow);
             c.painter().rect_filled(shown, paint::radius(16.0 * s), fill);
-            let color = crate::shell::status_color(&f.t, fr);
+            let color = chat_history::presence_accent_color(fr, &f.t, false);
             let av = Rect::from_center_size(pos2(shown.left() + 70.0 * s, shown.center().y), vec2(84.0 * s, 84.0 * s));
             if !w::paint_cover(&c, av, &art::avatar_full(fr.avatar_hash.as_deref()), paint::radius(42.0 * s)) {
                 c.painter().circle_filled(av.center(), 42.0 * s, f.t.raised);
@@ -5721,6 +6741,11 @@ fn group_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mod
     let s = f.s;
     let left = f.view.left() + f.pad;
     let mut y = top + 16.0 * s;
+    if is_steam_skin(ui.ctx()) {
+        let (_, bg) = chat_history::pane_surfaces(true);
+        let vp_fill = Rect::from_min_size(pos2(f.view.left(), top), vec2(f.view.width(), f.view.height().max(720.0 * s)));
+        ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, bg);
+    }
     if channels.is_empty() {
         return chat_history::unavailable(bp, ui, f, top);
     }
@@ -5740,14 +6765,34 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
     let s = f.s;
     let left = f.view.left() + f.pad;
     let mut y = top + 24.0 * s;
-    let fr = f.app.state.persona(id);
-    let color = crate::shell::status_color(&f.t, &fr);
-    let p = ui.painter().clone();
-    let av = Rect::from_min_size(pos2(left, y), vec2(184.0 * s, 184.0 * s));
-    if !w::paint_cover(ui, av, &art::avatar_full(fr.avatar_hash.as_deref()), paint::radius(92.0 * s)) {
-        p.circle_filled(av.center(), 92.0 * s, f.t.raised);
+    let steam_skin = is_steam_skin(ui.ctx());
+    if steam_skin {
+        let (_, bg) = chat_history::pane_surfaces(true);
+        let vp_fill = Rect::from_min_size(pos2(f.view.left(), top), vec2(f.view.width(), f.view.height().max(720.0 * s)));
+        ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, bg);
     }
-    p.circle_stroke(av.center(), 96.0 * s, egui::Stroke::new(4.0 * s, color));
+    let fr = f.app.state.persona(id);
+    let color = chat_history::presence_accent_color(&fr, &f.t, steam_skin);
+    let p = ui.painter().clone();
+    if steam_skin {
+        let card = Rect::from_min_size(pos2(left - 12.0 * s, y - 12.0 * s), vec2(f.view.width() - 2.0 * f.pad + 24.0 * s, 208.0 * s));
+        p.rect_filled(card, paint::radius(4.0 * s), super::steam_skin_views::STEAM_SURFACE_ELEVATED);
+        p.rect_stroke(card, paint::radius(4.0 * s), egui::Stroke::new(1.0, chat_history::STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
+    }
+    let av = Rect::from_min_size(pos2(left, y), vec2(184.0 * s, 184.0 * s));
+    let av_r = if steam_skin { paint::radius(6.0 * s) } else { paint::radius(92.0 * s) };
+    if !w::paint_cover(ui, av, &art::avatar_full(fr.avatar_hash.as_deref()), av_r) {
+        if steam_skin {
+            p.rect_filled(av, av_r, super::steam_skin_views::STEAM_BG_DEEP);
+        } else {
+            p.circle_filled(av.center(), 92.0 * s, f.t.raised);
+        }
+    }
+    if steam_skin {
+        p.rect_stroke(av, av_r, egui::Stroke::new(4.0 * s, color), egui::StrokeKind::Inside);
+    } else {
+        p.circle_stroke(av.center(), 96.0 * s, egui::Stroke::new(4.0 * s, color));
+    }
     let tx = av.right() + 44.0 * s;
     let tw = f.view.right() - f.pad - tx;
     paint::line(&p, pos2(tx, av.center().y - 10.0 * s), Align2::LEFT_BOTTOM, &fr.display_name(), w::font_bold(52.0 * s), f.t.text, tw);
@@ -5857,12 +6902,29 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     let s = f.s;
     let left = f.view.left() + f.pad;
     let right = f.view.right() - f.pad;
+    let steam_skin = is_steam_skin(ui.ctx());
+    let (_, transcript_bg) = chat_history::pane_surfaces(steam_skin);
+    if steam_skin {
+        let vp_fill = Rect::from_min_size(pos2(f.view.left(), f.view.top()), vec2(f.view.width(), f.view.height()));
+        ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, transcript_bg);
+    }
     let opened = bp.chat_for != Some(target);
-    let (name, status, avatar, color) = match target {
+    let (name, status, avatar, color, peer_status_kind) = match target {
         ChatTarget::Friend(id) => {
             let friend = f.app.state.persona(id);
             let status = if f.app.state.is_typing(id) { t!("typing…").into() } else { crate::shell::status_text(&f.app.state, &friend) };
-            (friend.display_name(), status, art::avatar_full(friend.avatar_hash.as_deref()), crate::shell::status_color(&f.t, &friend))
+            let kind = match FriendGroup::classify(&friend) {
+                FriendGroup::InGame => super::steam_skin_views::FriendStatus::InGame,
+                FriendGroup::Online => super::steam_skin_views::FriendStatus::Online,
+                FriendGroup::Offline => super::steam_skin_views::FriendStatus::Offline,
+            };
+            (
+                friend.display_name(),
+                status,
+                art::avatar_full(friend.avatar_hash.as_deref()),
+                chat_history::presence_accent_color(&friend, &f.t, steam_skin),
+                kind,
+            )
         }
         ChatTarget::Group(group_id, chat_id) => {
             let Some(group) = f.app.state.chat_groups.get(&group_id) else {
@@ -5871,7 +6933,13 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             let Some(channel) = group.channel(chat_id).filter(|c| !c.voice_allowed) else {
                 return chat_history::unavailable(bp, ui, f, top);
             };
-            (channel.name.clone(), f.app.state.group_display_name(group), group.avatar_url.clone().unwrap_or_default(), f.t.accent)
+            (
+                channel.name.clone(),
+                f.app.state.group_display_name(group),
+                group.avatar_url.clone().unwrap_or_default(),
+                if steam_skin { chat_history::STEAM_ACCENT_BLUE } else { f.t.accent },
+                super::steam_skin_views::FriendStatus::Online,
+            )
         }
     };
     // A missing group or channel must not consume its one-time history request.
@@ -5921,9 +6989,17 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     let bottom = input_bottom - 20.0 * s;
     let field = Rect::from_min_max(pos2(left, bottom - field_h), pos2(left + field_w, bottom));
     let hit = bp.focus.item(ui, input_id, field, ui.clip_rect(), Place::Page);
-    let r = (36.0 * s).min(field.height() / 2.0);
-    p.rect_filled(field, paint::radius(r), Color32::from_black_alpha(130));
-    let stroke = w::mix(f.t.accent.gamma_multiply(0.45), f.t.accent, hit.glow);
+    let r = if steam_skin { 4.0 * s } else { (36.0 * s).min(field.height() / 2.0) };
+    p.rect_filled(
+        field,
+        paint::radius(r),
+        if steam_skin { super::steam_skin_views::STEAM_BG_DEEP } else { Color32::from_black_alpha(130) },
+    );
+    let stroke = if steam_skin {
+        if hit.focused || bp.chat_keys { chat_history::STEAM_ACCENT_BLUE } else { chat_history::STEAM_BORDER_SUBTLE }
+    } else {
+        w::mix(f.t.accent.gamma_multiply(0.45), f.t.accent, hit.glow)
+    };
     p.rect_stroke(field, paint::radius(r), egui::Stroke::new((2.0 + hit.glow) * s, stroke), egui::StrokeKind::Inside);
     if hit.focused {
         bp.focus.ring_around(field, r);
@@ -5945,11 +7021,15 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         painter.galley(at, galley, f.t.text);
         cursor.translate(at.to_vec2())
     };
-    let blink = ((f.now * 3.0).sin() as f32 * 0.5 + 0.5).powf(0.6);
-    p.vline(caret.right() + 3.0 * s, (caret.top() + 3.0 * s)..=(caret.bottom() - 3.0 * s), egui::Stroke::new(3.0 * s, f.t.accent.gamma_multiply(blink)));
-    if hit.activated || (hit.focused && f.x) {
+    let blink = chat_history::caret_alpha(f.now, hit.focused || bp.chat_keys, f.app.prefs.bigpicture_instant_menus);
+    if blink > 0.01 {
+        let caret_col = if steam_skin { chat_history::STEAM_ACCENT_BLUE } else { f.t.accent };
+        p.vline(caret.right() + 3.0 * s, (caret.top() + 3.0 * s)..=(caret.bottom() - 3.0 * s), egui::Stroke::new(3.0 * s, caret_col.gamma_multiply(blink)));
+    }
+    if hit.activated || (!bp.chat_keys && f.x && ui.is_enabled()) {
         bp.chat_keys = true;
         bp.osk.reset_focus();
+        bp.focus.current = Some(input_id);
     }
     let empty_box = !connected || bp.drafts.text.trim().is_empty();
     let (_, send_hit) = button(bp, ui, f, Id::unique(("bp-chat-send", target)), pos2(field.right() + 18.0 * s, bottom - 72.0 * s), send_w, Some(icons::SEND), send_label, if empty_box { Kind::Secondary } else { Kind::Primary }, None);
@@ -5979,9 +7059,24 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             }).collect(),
     };
     let hist = bp.focus.item(ui, chat_history_id(), area, ui.clip_rect(), Place::Page);
-    p.rect_filled(area, paint::radius(18.0 * s), Color32::from_black_alpha(90));
+    if steam_skin {
+        use super::steam_skin_views as ssv;
+        let frame_layout = ssv::FriendsChatLayout {
+            bounds: area,
+            roster_rect: Rect::NOTHING,
+            chat_rect: area,
+            chat_header_rect: Rect::NOTHING,
+            chat_messages_rect: area.shrink(2.0),
+            chat_input_rect: Rect::NOTHING,
+            sections: Vec::new(),
+            bubbles: Vec::new(),
+        };
+        ssv::paint_chat_bubbles(&p, &frame_layout, &[], &name, peer_status_kind, f.app.prefs.hide_chat_previews, s);
+    } else {
+        p.rect_filled(area, paint::radius(18.0 * s), transcript_bg);
+    }
     if hist.focused {
-        bp.focus.ring_around(area, 18.0 * s);
+        bp.focus.ring_around(area, if steam_skin { 10.0 * s } else { 18.0 * s });
     }
     let pad = 22.0 * s;
     let wrap = (area.width() * 0.68).max(200.0 * s);
@@ -6133,7 +7228,11 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                     }
                 });
             }
-            clip.rect_filled(bubble, paint::radius(16.0 * s), if mine { f.t.accent.gamma_multiply(0.55) } else { f.t.raised });
+            clip.rect_filled(
+                bubble,
+                paint::radius(if steam_skin { 6.0 * s } else { 16.0 * s }),
+                chat_history::bubble_fill(mine, &f.t, steam_skin),
+            );
             let pieces = ui::steam_text::parse(text, ui::steam_text::Mode::Chat);
             if ui::steam_text::has_inline_media(&pieces) {
                 let inner = bubble.shrink2(vec2(18.0 * s, 12.0 * s));
@@ -6289,8 +7388,9 @@ fn draw_inventory_focus_strip(
     let pad_y = 12.0 * s;
     let gap_x = 10.0 * s;
     let gap_y = 8.0 * s;
-    let row_h = 44.0 * s;
-    let item_h = 36.0 * s;
+    let steam_skin = is_steam_skin(ui.ctx());
+    let row_h = if steam_skin { (44.0 * s).max(44.0) } else { 44.0 * s };
+    let item_h = if steam_skin { (40.0 * s).max(44.0) } else { 36.0 * s };
     let clip = area.intersect(ui.clip_rect());
     let mut activated: Option<InventoryControlAction> = None;
 
@@ -6301,11 +7401,25 @@ fn draw_inventory_focus_strip(
      -> bool {
         let hit = focus.item(ui, ctrl.id, rect, clip, Place::Page);
         let p = ui.painter();
-        let r = rect.height() / 2.0;
-        let base_bg = if ctrl.active { t.accent } else { w::mix(t.raised, Color32::WHITE, 0.06) };
-        let fill = w::mix(base_bg, Color32::WHITE, 0.14 * hit.glow);
-        let fg = if ctrl.active { t.on_accent } else { t.text };
+        let r = if steam_skin { 4.0 * s } else { rect.height() / 2.0 };
+        let (fill, fg) = if steam_skin {
+            if hit.focused {
+                (Color32::WHITE, super::steam_skin_views::STEAM_TEXT_ON_FOCUS)
+            } else if ctrl.active {
+                (super::steam_skin_views::STEAM_DOWNLOAD_NET_BLUE, Color32::WHITE)
+            } else {
+                (super::steam_skin_views::STEAM_SURFACE_ELEVATED, super::steam_skin_views::STEAM_TEXT_PRIMARY)
+            }
+        } else {
+            let base_bg = if ctrl.active { t.accent } else { w::mix(t.raised, Color32::WHITE, 0.06) };
+            let fill = w::mix(base_bg, Color32::WHITE, 0.14 * hit.glow);
+            let fg = if ctrl.active { t.on_accent } else { t.text };
+            (fill, fg)
+        };
         p.rect_filled(rect, paint::radius(r), fill);
+        if steam_skin && !hit.focused && !ctrl.active {
+            p.rect_stroke(rect, paint::radius(r), egui::Stroke::new(1.0, super::steam_skin_views::STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
+        }
         let mut text_x = rect.left() + 16.0 * s;
         if let Some(icon) = ctrl.icon {
             p.text(pos2(text_x, rect.center().y), Align2::LEFT_CENTER, icon, w::font(font_size), fg);
@@ -6313,7 +7427,7 @@ fn draw_inventory_focus_strip(
         }
         let max_w = (rect.right() - text_x - 14.0 * s).max(16.0 * s);
         paint::line(p, pos2(text_x, rect.center().y), Align2::LEFT_CENTER, &ctrl.label, w::font_semibold(font_size), fg, max_w);
-        if hit.focused {
+        if hit.focused && !steam_skin {
             focus.ring_around(rect, r);
         }
         hit.activated
@@ -6984,5 +8098,52 @@ mod steam_skin_screens_tests {
         assert_eq!(detail_compat_from_app(Some(&verified)), ssd::CompatBadgeKind::VerifiedOdin3);
         assert_eq!(detail_compat_from_app(Some(&playable)), ssd::CompatBadgeKind::Playable);
         assert_eq!(detail_compat_from_app(Some(&unsupported)), ssd::CompatBadgeKind::Unsupported);
+    }
+
+    #[test]
+    fn downloads_throughput_history_normalizes_zero_and_burst_safely() {
+        let mut hist = DownloadThroughputHistory::default();
+        hist.record(0.0, 0.0, 0.0, 0);
+        let zero = super::super::steam_skin_views::normalize_throughput(&hist.net_bps, &hist.disk_bps);
+        assert_eq!(zero.scale_max_bps, 0.0);
+        assert_eq!(zero.net_norm, vec![0.0_f32]);
+
+        hist.record(0.6, 50_000_000.0, 25_000_000.0, 1024);
+        hist.record(1.2, f64::NAN, -10.0, 2048);
+        let burst = super::super::steam_skin_views::normalize_throughput(&hist.net_bps, &hist.disk_bps);
+        assert_eq!(burst.sample_count, 3);
+        assert!(burst.scale_max_bps > 50_000_000.0);
+        assert!(burst.net_norm.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert!(burst.disk_norm.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn chat_history_steam_colors_and_presence_accents_match_spec() {
+        let theme = ui::Theme::default();
+        let (roster_bg, transcript_bg) = chat_history::pane_surfaces(true);
+        assert_eq!(roster_bg, chat_history::STEAM_ROSTER_BG);
+        assert_eq!(transcript_bg, chat_history::STEAM_TRANSCRIPT_BG);
+        assert_eq!(chat_history::bubble_fill(true, &theme, true), chat_history::STEAM_BUBBLE_OUTGOING);
+        assert_eq!(chat_history::bubble_fill(false, &theme, true), chat_history::STEAM_BUBBLE_INCOMING);
+
+        let mut p = model::Persona {
+            steam_id: 1,
+            state: PersonaState::Online,
+            game_app_id: Some(570),
+            ..Default::default()
+        };
+        assert_eq!(chat_history::presence_accent_color(&p, &theme, true), chat_history::STEAM_FRIEND_IN_GAME);
+        p.game_app_id = None;
+        assert_eq!(chat_history::presence_accent_color(&p, &theme, true), chat_history::STEAM_FRIEND_ONLINE);
+        p.state = PersonaState::Offline;
+        assert_eq!(chat_history::presence_accent_color(&p, &theme, true), chat_history::STEAM_FRIEND_OFFLINE);
+    }
+
+    #[test]
+    fn detail_subtab_height_meets_touch_target_floor_and_compat_error_surfaces() {
+        assert!(ssd::SUBTAB_BAR_HEIGHT >= 44.0_f32);
+        let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "read-only fs");
+        let msg = compat_tool_save_error(&err);
+        assert!(msg.contains("read-only fs"), "unexpected message: {msg}");
     }
 }
