@@ -8,6 +8,7 @@ use model::AppId;
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 
 pub(crate) const PAUSED: &str = "Cloud upload paused. The account or save version could not be confirmed. Review the files in Steam Cloud settings.";
 pub(crate) const QUEUE_ERROR: &str = "Could not verify the pending cloud save record. Automatic upload was stopped.";
@@ -405,7 +406,7 @@ pub(crate) struct Run {
 
 impl Run {
     pub(crate) async fn begin(target: Target) -> Option<Self> {
-        if target.steam_id == 0 || target.app_id == 0 {
+        if target.steam_id == 0 || target.app_id == 0 || !supports_cloud(target.config.as_ref()) {
             return None;
         }
         tokio::task::spawn_blocking(move || {
@@ -504,6 +505,50 @@ pub(crate) enum SkipReason {
     OfficialSteamAuthority,
     /// Account or app identity is missing or does not match the active login.
     InvalidIdentity,
+    /// Another Aurora cloud sync is already active for this app.
+    AuroraSyncInProgress,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl SkipReason {
+    /// Disabled, unsupported, handoff-owned, and duplicate in-flight skips are
+    /// silent so Aurora never raises false conflict prompts or notification spam.
+    pub(crate) fn is_quiet(self) -> bool {
+        matches!(
+            self,
+            Self::GlobalDisabled
+                | Self::AppDisabled
+                | Self::UnsupportedByApp
+                | Self::OfficialSteamAuthority
+                | Self::AuroraSyncInProgress
+        )
+    }
+}
+
+/// Live single-owner sync lease held by an in-flight Aurora cloud sync.
+/// Revoked immediately if official Steam handoff takes over, cloud sync is
+/// disabled globally or per-game, or the active account changes.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(crate) struct SyncLease {
+    owner: u64,
+    app_id: AppId,
+    token: Weak<()>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl SyncLease {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.token.strong_count() > 0
+    }
+
+    pub(crate) fn owner(&self) -> u64 {
+        self.owner
+    }
+
+    pub(crate) fn app_id(&self) -> AppId {
+        self.app_id
+    }
 }
 
 /// Result of evaluating Aurora's cloud sync scope and single-authority guard.
@@ -533,6 +578,8 @@ pub(crate) struct SyncScopeGuard {
     global_enabled: bool,
     disabled_apps: BTreeSet<AppId>,
     official_handoffs: BTreeSet<AppId>,
+    active_aurora_syncs: BTreeMap<AppId, Arc<()>>,
+    notified_skips: BTreeMap<AppId, SkipReason>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -547,6 +594,8 @@ impl SyncScopeGuard {
             global_enabled,
             disabled_apps: disabled_apps.into_iter().collect(),
             official_handoffs: BTreeSet::new(),
+            active_aurora_syncs: BTreeMap::new(),
+            notified_skips: BTreeMap::new(),
         }
     }
 
@@ -554,7 +603,8 @@ impl SyncScopeGuard {
         self.owner
     }
 
-    /// Replace active account preferences and drop any previous account's handoff leases.
+    /// Replace active account preferences and drop any previous account's handoff
+    /// and Aurora sync leases.
     pub(crate) fn switch_account(
         &mut self,
         next_owner: u64,
@@ -565,34 +615,62 @@ impl SyncScopeGuard {
         self.global_enabled = global_enabled;
         self.disabled_apps = disabled_apps.into_iter().collect();
         self.official_handoffs.clear();
+        self.active_aurora_syncs.clear();
+        self.notified_skips.clear();
     }
 
     pub(crate) fn set_global_enabled(&mut self, enabled: bool) {
         self.global_enabled = enabled;
+        if !enabled {
+            self.active_aurora_syncs.clear();
+        } else {
+            self.notified_skips
+                .retain(|_, reason| *reason != SkipReason::GlobalDisabled);
+        }
     }
 
     pub(crate) fn set_app_disabled(&mut self, app_id: AppId, disabled: bool) {
         if disabled {
             self.disabled_apps.insert(app_id);
+            self.active_aurora_syncs.remove(&app_id);
         } else {
             self.disabled_apps.remove(&app_id);
+            if self.notified_skips.get(&app_id) == Some(&SkipReason::AppDisabled) {
+                self.notified_skips.remove(&app_id);
+            }
         }
     }
 
-    /// Grant single-authority cloud ownership to the official Steam client for this launch.
+    /// Grant single-authority cloud ownership to the official Steam client for this launch
+    /// and immediately revoke any in-flight Aurora sync lease for the same app.
     pub(crate) fn begin_official_handoff(&mut self, app_id: AppId) {
         if app_id != 0 {
             self.official_handoffs.insert(app_id);
+            self.active_aurora_syncs.remove(&app_id);
         }
     }
 
     /// Release official Steam handoff ownership once the handed-off session completes.
     pub(crate) fn end_official_handoff(&mut self, app_id: AppId) {
         self.official_handoffs.remove(&app_id);
+        if self.notified_skips.get(&app_id) == Some(&SkipReason::OfficialSteamAuthority) {
+            self.notified_skips.remove(&app_id);
+        }
     }
 
     pub(crate) fn is_official_handoff(&self, app_id: AppId) -> bool {
         self.official_handoffs.contains(&app_id)
+    }
+
+    /// Report which client currently holds exclusive sync ownership for `app_id`, if any.
+    pub(crate) fn current_owner(&self, app_id: AppId) -> Option<SyncAuthority> {
+        if self.official_handoffs.contains(&app_id) {
+            Some(SyncAuthority::OfficialSteamHandoff)
+        } else if self.active_aurora_syncs.contains_key(&app_id) {
+            Some(SyncAuthority::Aurora)
+        } else {
+            None
+        }
     }
 
     /// Decide whether Aurora may run cloud download/upload/conflict checks for this target.
@@ -639,6 +717,61 @@ impl SyncScopeGuard {
                 ..Default::default()
             })
         }
+    }
+
+    /// Acquire an exclusive Aurora sync lease for `target`.
+    /// Returns a quiet `CloudReport` (zero conflicts, zero errors, zero uploads)
+    /// when disabled, unsupported, owned by an official Steam handoff, or when
+    /// another Aurora sync is already active for the same app.
+    pub(crate) fn try_acquire_aurora_sync(
+        &mut self,
+        target: &Target,
+        authority: SyncAuthority,
+    ) -> Result<SyncLease, model::CloudReport> {
+        self.guard_sync(target, authority)?;
+        if self.active_aurora_syncs.contains_key(&target.app_id) {
+            return Err(model::CloudReport {
+                app_id: target.app_id,
+                ..Default::default()
+            });
+        }
+        let token = Arc::new(());
+        let lease = SyncLease {
+            owner: target.steam_id,
+            app_id: target.app_id,
+            token: Arc::downgrade(&token),
+        };
+        self.active_aurora_syncs.insert(target.app_id, token);
+        self.notified_skips.remove(&target.app_id);
+        Ok(lease)
+    }
+
+    /// Release an active Aurora sync lease only if it still matches the current
+    /// live lease for `app_id`.
+    pub(crate) fn release_aurora_sync(&mut self, app_id: AppId, lease: &SyncLease) -> bool {
+        let matches = self
+            .active_aurora_syncs
+            .get(&app_id)
+            .is_some_and(|current| Weak::ptr_eq(&Arc::downgrade(current), &lease.token));
+        if matches {
+            self.active_aurora_syncs.remove(&app_id);
+        }
+        matches
+    }
+
+    /// Decide whether a user-facing skip notice should be emitted.
+    /// Quiet skip reasons (global/per-game disabled, unsupported app, official
+    /// Steam handoff, duplicate in-flight sync) NEVER emit notifications, and
+    /// non-quiet reasons are deduplicated per app to prevent duplicate notices.
+    pub(crate) fn should_emit_skip_notice(&mut self, app_id: AppId, reason: SkipReason) -> bool {
+        if reason.is_quiet() {
+            return false;
+        }
+        if self.notified_skips.get(&app_id) == Some(&reason) {
+            return false;
+        }
+        self.notified_skips.insert(app_id, reason);
+        true
     }
 }
 
@@ -1328,5 +1461,117 @@ mod cloud_ownership {
             ledger.verify_upload_ownership(A, 42, &scope_a, slot_name, &shared_path, &sha_b, 256),
             Err(PAUSED)
         );
+    }
+
+    #[test]
+    fn single_sync_owner_lease_revokes_on_official_handoff_disable_and_account_switch() {
+        let supported = model::CloudConfig {
+            quota: 4096,
+            max_files: 16,
+            save_files: vec![],
+        };
+        let target = Target {
+            app_id: 440,
+            steam_id: A,
+            install_dir: PathBuf::from("games/tf2"),
+            steam_root: None,
+            config: Some(supported),
+            cell_id: 0,
+            prefix_user: None,
+        };
+        let mut guard = SyncScopeGuard::new(A, true, []);
+        assert_eq!(guard.current_owner(440), None);
+
+        // Acquire exclusive Aurora sync lease.
+        let lease1 = guard
+            .try_acquire_aurora_sync(&target, SyncAuthority::Aurora)
+            .expect("first Aurora acquire should succeed");
+        assert!(lease1.is_valid());
+        assert_eq!((lease1.owner(), lease1.app_id()), (A, 440));
+        assert_eq!(guard.current_owner(440), Some(SyncAuthority::Aurora));
+
+        // Second concurrent Aurora acquire for the same app is quietly blocked.
+        let concurrent = guard
+            .try_acquire_aurora_sync(&target, SyncAuthority::Aurora)
+            .unwrap_err();
+        assert_eq!(concurrent.app_id, 440);
+        assert!(concurrent.conflicts.is_empty() && concurrent.errors.is_empty());
+        assert_eq!((concurrent.uploaded, concurrent.downloaded), (0, 0));
+
+        // Official Steam handoff immediately revokes the live Aurora lease.
+        guard.begin_official_handoff(440);
+        assert!(!lease1.is_valid());
+        assert_eq!(guard.current_owner(440), Some(SyncAuthority::OfficialSteamHandoff));
+        assert!(guard.try_acquire_aurora_sync(&target, SyncAuthority::Aurora).is_err());
+
+        // Ending handoff restores Aurora authority; stale lease cannot release the new lease.
+        guard.end_official_handoff(440);
+        let lease2 = guard
+            .try_acquire_aurora_sync(&target, SyncAuthority::Aurora)
+            .expect("acquire after handoff end should succeed");
+        assert!(!guard.release_aurora_sync(440, &lease1));
+        assert!(lease2.is_valid());
+
+        // Per-game disable immediately revokes live Aurora lease.
+        guard.set_app_disabled(440, true);
+        assert!(!lease2.is_valid());
+        assert_eq!(guard.current_owner(440), None);
+        guard.set_app_disabled(440, false);
+
+        // Global disable immediately revokes live Aurora lease.
+        let lease3 = guard
+            .try_acquire_aurora_sync(&target, SyncAuthority::Aurora)
+            .unwrap();
+        guard.set_global_enabled(false);
+        assert!(!lease3.is_valid());
+        guard.set_global_enabled(true);
+
+        // Account switch immediately revokes live Aurora lease.
+        let lease4 = guard
+            .try_acquire_aurora_sync(&target, SyncAuthority::Aurora)
+            .unwrap();
+        guard.switch_account(B, true, []);
+        assert!(!lease4.is_valid());
+        assert_eq!(guard.current_owner(440), None);
+
+        // Quiet skip reasons emit zero notifications; non-quiet reasons deduplicate.
+        for reason in [
+            SkipReason::GlobalDisabled,
+            SkipReason::AppDisabled,
+            SkipReason::UnsupportedByApp,
+            SkipReason::OfficialSteamAuthority,
+            SkipReason::AuroraSyncInProgress,
+        ] {
+            assert!(reason.is_quiet());
+            assert!(!guard.should_emit_skip_notice(440, reason));
+            assert!(!guard.should_emit_skip_notice(440, reason));
+        }
+        assert!(guard.should_emit_skip_notice(440, SkipReason::InvalidIdentity));
+        assert!(!guard.should_emit_skip_notice(440, SkipReason::InvalidIdentity));
+    }
+
+    #[tokio::test]
+    async fn run_begin_rejects_unsupported_app_without_ufs_config() {
+        let root = tempfile::tempdir().unwrap();
+        let none_target = Target {
+            app_id: 99,
+            steam_id: A,
+            install_dir: root.path().to_path_buf(),
+            steam_root: None,
+            config: None,
+            cell_id: 0,
+            prefix_user: None,
+        };
+        assert!(Run::begin(none_target.clone()).await.is_none());
+
+        let empty_ufs_target = Target {
+            config: Some(model::CloudConfig {
+                quota: 0,
+                max_files: 0,
+                save_files: vec![],
+            }),
+            ..none_target
+        };
+        assert!(Run::begin(empty_ufs_target).await.is_none());
     }
 }

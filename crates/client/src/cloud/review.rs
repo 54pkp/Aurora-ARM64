@@ -767,7 +767,7 @@ pub(crate) fn restore_from_backup(receipt: &BackupReceipt) -> Result<RestoreOutc
 
 /// Transfer direction tracked by an idempotent conflict-resolution retry journal.
 #[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum RetryDirection {
     /// Cloud wins: back up existing local saves first, then overwrite with cloud bytes.
     CloudWins,
@@ -847,7 +847,7 @@ fn batch_fingerprint(
 /// already-committed files (never duplicating commits or overwriting the original
 /// backup), and rejects stale retries if the batch items change.
 #[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RetryJournal {
     account: u64,
     app_id: u32,
@@ -884,6 +884,38 @@ impl RetryJournal {
         self.committed
             .get(cloud_name)
             .is_some_and(|sha| sha == target_sha)
+    }
+
+    pub(crate) fn is_complete(&self, items: &[PlannedTransfer]) -> bool {
+        !items.is_empty()
+            && items
+                .iter()
+                .all(|item| self.is_committed(&item.cloud_name, &item.target_sha))
+    }
+
+    /// Persist this retry journal to private storage so an interrupted conflict
+    /// resolution can resume idempotently without losing the pre-overwrite backup.
+    pub(crate) fn save(&self, path: &Path) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        crate::store::write_private(path, &bytes).map_err(|e| e.to_string())
+    }
+
+    /// Reload and verify a persisted retry journal (and its pre-overwrite backup,
+    /// if one was created) before resuming a conflict resolution attempt.
+    pub(crate) fn load(path: &Path) -> Result<Self, String> {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        if super::is_symlink_or_reparse(&meta) || !meta.is_file() {
+            return Err("retry journal path is not a regular file".into());
+        }
+        let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+        let journal: Self = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        if journal.account == 0 || journal.app_id == 0 || !is_valid_sha1(&journal.fingerprint) {
+            return Err("retry journal failed integrity checks".into());
+        }
+        if let Some(receipt) = &journal.backup {
+            receipt.verify()?;
+        }
+        Ok(journal)
     }
 
     /// Execute (or idempotently retry) a Cloud-wins conflict resolution.
@@ -925,6 +957,21 @@ impl RetryJournal {
         let mut skipped_already_committed = 0usize;
         for item in items {
             if self.is_committed(&item.cloud_name, &item.target_sha) {
+                skipped_already_committed += 1;
+                continue;
+            }
+            // If a prior attempt crashed after writing the verified target file
+            // but before recording it in the journal, treat it as already committed
+            // rather than re-fetching or overwriting the original backup.
+            if self.backup.is_some()
+                && let Ok(meta) = std::fs::symlink_metadata(&item.local_path)
+                && !super::is_symlink_or_reparse(&meta)
+                && meta.is_file()
+                && let Ok((existing_sha, _)) = super::hash_local(&item.local_path)
+                && existing_sha == item.target_sha
+            {
+                self.committed
+                    .insert(item.cloud_name.clone(), item.target_sha.clone());
                 skipped_already_committed += 1;
                 continue;
             }
@@ -1792,5 +1839,76 @@ mod cloud_policy {
         assert_eq!(uploaded_third, 0);
         assert_eq!(local_third.applied_this_attempt, 0);
         assert_eq!(local_third.skipped_already_committed, 2);
+    }
+
+    #[test]
+    fn persisted_retry_journal_resumes_idempotently_after_mid_batch_crash_without_duplicate_commits() {
+        let root = tempfile::tempdir().unwrap();
+        let saves_dir = root.path().join("saves");
+        let backup_root = root.path().join("cloud-backups/7");
+        let journal_path = root.path().join("retry-journal.json");
+        std::fs::create_dir_all(&saves_dir).unwrap();
+
+        let slot1 = saves_dir.join("slot1.sav");
+        let slot2 = saves_dir.join("slot2.sav");
+        let local1 = b"local-slot1-before-overwrite";
+        let local2 = b"local-slot2-before-overwrite";
+        let cloud1 = b"cloud-slot1-target";
+        let cloud2 = b"cloud-slot2-target";
+        std::fs::write(&slot1, local1).unwrap();
+        std::fs::write(&slot2, local2).unwrap();
+
+        let plan = vec![
+            PlannedTransfer {
+                cloud_name: "slots/slot1.sav".into(),
+                local_path: slot1.clone(),
+                target_sha: super::super::hex(&super::super::sha1(cloud1)),
+            },
+            PlannedTransfer {
+                cloud_name: "slots/slot2.sav".into(),
+                local_path: slot2.clone(),
+                target_sha: super::super::hex(&super::super::sha1(cloud2)),
+            },
+        ];
+
+        let mut journal = RetryJournal::new(17, 7, RetryDirection::CloudWins, &plan).unwrap();
+        assert!(!journal.is_complete(&plan));
+        // Attempt 1 writes slot1, creates and verifies backup, then fails on slot2.
+        assert!(
+            journal
+                .execute_cloud_wins(&backup_root, 1_767_225_700, &plan, |item| {
+                    if item.cloud_name == "slots/slot1.sav" {
+                        Ok(cloud1.to_vec())
+                    } else {
+                        Err("simulated crash".into())
+                    }
+                })
+                .is_err()
+        );
+        journal.save(&journal_path).unwrap();
+
+        // Simulate a crash where slot2 also finished writing to disk before journal persistence.
+        std::fs::write(&slot2, cloud2).unwrap();
+
+        // Reload journal and retry: zero re-fetches, original backup preserved, complete!
+        let mut reloaded = RetryJournal::load(&journal_path).unwrap();
+        let mut fetch_calls = 0usize;
+        let resumed = reloaded
+            .execute_cloud_wins(&backup_root, 1_767_225_710, &plan, |_| {
+                fetch_calls += 1;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        assert_eq!(fetch_calls, 0);
+        assert_eq!(resumed.applied_this_attempt, 0);
+        assert_eq!(resumed.skipped_already_committed, 2);
+        assert_eq!(resumed.total_committed, 2);
+        assert!(reloaded.is_complete(&plan));
+
+        // Rollback still restores exact pre-overwrite local saves from the original backup.
+        let restored = reloaded.rollback().unwrap();
+        assert_eq!(restored.restored_files, 2);
+        assert_eq!(std::fs::read(&slot1).unwrap(), local1);
+        assert_eq!(std::fs::read(&slot2).unwrap(), local2);
     }
 }

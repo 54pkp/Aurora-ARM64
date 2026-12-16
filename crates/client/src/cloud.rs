@@ -979,6 +979,31 @@ pub(crate) async fn sync_if(
     sync_reviewed(conn, t, mode, keep_local, keep_cloud, valid, &mut review, &claim, false).await
 }
 
+/// Run a cloud sync gated by `SyncScopeGuard` (global/per-game toggles, app
+/// `ufs` support, and single-sync-owner lease vs official Steam handoff).
+/// When skipped, returns a quiet `CloudReport` with zero network traffic, zero
+/// false conflict prompts, zero errors, and zero uploads.
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sync_guarded(
+    conn: &Connection,
+    t: &Target,
+    mode: Mode,
+    keep_local: &[String],
+    keep_cloud: &[String],
+    guard: &mut ownership::SyncScopeGuard,
+    authority: ownership::SyncAuthority,
+    valid: &(dyn Fn() -> bool + Sync),
+) -> CloudReport {
+    let lease = match guard.try_acquire_aurora_sync(t, authority) {
+        Ok(lease) => lease,
+        Err(quiet) => return quiet,
+    };
+    let report = sync_if(conn, t, mode, keep_local, keep_cloud, &|| valid() && lease.is_valid()).await;
+    guard.release_aurora_sync(t.app_id, &lease);
+    report
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_reviewed(
     conn: &Connection,
@@ -1994,6 +2019,78 @@ mod cloud_policy {
         assert!(!report.errors.is_empty() && report.conflicts.is_empty());
         assert!(!batch_ready(&report));
         assert_eq!((report.uploaded, report.downloaded), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn sync_guarded_blocks_disabled_unsupported_and_official_handoff_without_network_or_conflicts() {
+        let conn = Connection::closed();
+        let supported = CloudConfig {
+            quota: 1024 * 1024,
+            max_files: 16,
+            save_files: vec![],
+        };
+        let base_target = Target {
+            app_id: 440,
+            steam_id: 76561197960265729,
+            install_dir: PathBuf::new(),
+            steam_root: None,
+            config: Some(supported),
+            cell_id: 0,
+            prefix_user: None,
+        };
+        let mut guard = ownership::SyncScopeGuard::new(base_target.steam_id, true, []);
+
+        // 1) App without ufs config (None or empty) -> quiet skip, zero network/conflicts/uploads.
+        for cfg in [
+            None,
+            Some(CloudConfig { quota: 0, max_files: 0, save_files: vec![] }),
+        ] {
+            let unsupported = Target { config: cfg, ..base_target.clone() };
+            let report = sync_guarded(
+                &conn, &unsupported, Mode::Sync, &[], &[],
+                &mut guard, ownership::SyncAuthority::Aurora, &|| true,
+            ).await;
+            assert!(report.errors.is_empty() && report.conflicts.is_empty() && report.review.is_none());
+            assert_eq!((report.uploaded, report.downloaded), (0, 0));
+        }
+
+        // 2) Global cloud sync disabled -> quiet skip.
+        guard.set_global_enabled(false);
+        let global_off = sync_guarded(
+            &conn, &base_target, Mode::Upload, &[], &[],
+            &mut guard, ownership::SyncAuthority::Aurora, &|| true,
+        ).await;
+        assert!(global_off.errors.is_empty() && global_off.conflicts.is_empty());
+        assert_eq!((global_off.uploaded, global_off.downloaded), (0, 0));
+        guard.set_global_enabled(true);
+
+        // 3) Per-game cloud sync disabled -> quiet skip.
+        guard.set_app_disabled(440, true);
+        let app_off = sync_guarded(
+            &conn, &base_target, Mode::Upload, &[], &[],
+            &mut guard, ownership::SyncAuthority::Aurora, &|| true,
+        ).await;
+        assert!(app_off.errors.is_empty() && app_off.conflicts.is_empty());
+        assert_eq!((app_off.uploaded, app_off.downloaded), (0, 0));
+        guard.set_app_disabled(440, false);
+
+        // 4) Official Steam handoff owns the session -> quiet skip.
+        guard.begin_official_handoff(440);
+        let handoff = sync_guarded(
+            &conn, &base_target, Mode::Sync, &[], &[],
+            &mut guard, ownership::SyncAuthority::Aurora, &|| true,
+        ).await;
+        assert!(handoff.errors.is_empty() && handoff.conflicts.is_empty());
+        assert_eq!((handoff.uploaded, handoff.downloaded), (0, 0));
+        guard.end_official_handoff(440);
+
+        // 5) Once allowed, sync_guarded enters sync_if (hits closed conn) and releases its lease.
+        let allowed = sync_guarded(
+            &conn, &base_target, Mode::Download, &[], &[],
+            &mut guard, ownership::SyncAuthority::Aurora, &|| true,
+        ).await;
+        assert!(!allowed.errors.is_empty());
+        assert_eq!(guard.current_owner(440), None);
     }
 }
 
