@@ -132,7 +132,13 @@ fn checked_mode_with_host(
         STANDALONE_ARM,
         force_official,
         std::env::var_os("STEAMINRUST_PROTON_CLIENT").as_deref(),
-        steamclient_dll,
+        |is64| {
+            steamclient_dll(is64).or_else(|| {
+                (STANDALONE_ARM && !steam_drm && ac.is_none())
+                    .then(|| runtime_config::verified_arm_guest_dll(app.app_id, is64))
+                    .flatten()
+            })
+        },
     );
     #[cfg(windows)]
     return Ok(windows_mode(app, install_dir));
@@ -684,6 +690,19 @@ pub fn steamclient_dll(is64: bool) -> Option<PathBuf> {
     candidates.into_iter().find(|p| pe_is_64bit(p) == Some(is64))
 }
 
+/// Per-app steamclient DLL resolution:
+/// - Outside standalone ARM64, uses [`steamclient_dll`].
+/// - On standalone ARM64, requires the game's explicit opt-in
+///   (`AURORA_ARM_GUEST_STEAMCLIENT`, default OFF) and an offline-verified
+///   32/64-bit DLL pair beside Aurora.
+pub fn steamclient_dll_for_app(app_id: AppId, is64: bool) -> Option<PathBuf> {
+    if STANDALONE_ARM {
+        steamclient_dll(is64).or_else(|| runtime_config::verified_arm_guest_dll(app_id, is64))
+    } else {
+        steamclient_dll(is64)
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[derive(Clone, PartialEq, Eq)]
 struct SelectedCopy<V> {
@@ -847,6 +866,7 @@ pub fn spawn(
             }
         }
         cmd.env_remove("AURORA_ODIN_SESSION");
+        cmd.env_remove(runtime_config::ENV_ARM_GUEST_STEAMCLIENT);
     }
     let mut cmd = finish(app, install_dir, &opts, cmd);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -960,7 +980,10 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
         } else {
             "Steam Play needs a Steam install for Proton"
         })?;
-        cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", linux::client_shim(&root)?);
+        cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", linux::client_shim(&root, app.app_id)?);
+        if STANDALONE_ARM {
+            cmd.env(runtime_config::ENV_ARM_GUEST_STEAMCLIENT, "1");
+        }
         if prefix_knows_client(app, install_dir) {
             cmd.env("PROTON_DISABLE_LSTEAMCLIENT", "1");
         } else {
@@ -3350,15 +3373,21 @@ pub fn native_build(app: &OwnedApp, install_dir: &Path) -> Option<(bool, bool)> 
     None
 }
 
+pub(crate) fn app_proton_in_memory(app: AppId) -> Option<String> {
+    PROTON_PER_APP.lock().unwrap().get(&app).cloned()
+}
+
 /// Force a Proton for one game ([`NATIVE`], [`DEFAULT_PROTON`] or a tool's
 /// internal name); `None`/empty = the default.
 pub fn set_app_proton(app: AppId, name: Option<String>) {
+    let normalized = name.filter(|s| !s.is_empty());
     let mut map = PROTON_PER_APP.lock().unwrap();
-    let changed = match name.filter(|s| !s.is_empty()) {
-        Some(n) => map.insert(app, n.clone()).as_ref() != Some(&n),
+    let changed = match &normalized {
+        Some(n) => map.insert(app, n.clone()).as_ref() != Some(n),
         None => map.remove(&app).is_some(),
     };
     drop(map);
+    runtime_config::sync_cached_compat_tool(app, normalized);
     if changed {
         // A forced Proton can turn a native game into a Proton one.
         *MODE_CACHE.lock().unwrap() = None;
@@ -3368,7 +3397,10 @@ pub fn set_app_proton(app: AppId, name: Option<String>) {
 
 /// The Proton forced for this game, if any.
 pub fn app_proton(app: AppId) -> Option<String> {
-    PROTON_PER_APP.lock().unwrap().get(&app).cloned()
+    if let Some(in_mem) = app_proton_in_memory(app) {
+        return Some(in_mem);
+    }
+    runtime_config::saved_compat_tool(app)
 }
 
 /// Every per-game choice (saved with the preferences).
@@ -3469,7 +3501,7 @@ pub(crate) fn prefix_setup(app: &OwnedApp, install_dir: &Path) -> Option<Command
     // Our DLLs, copied into the prefix as on a real launch. Stage the shim
     // before touching the prefix so a missing/invalid ARM64 pair fails closed.
     let root = local::find_steam_root()?;
-    let shim = linux::client_shim(&root).ok()?;
+    let shim = linux::client_shim(&root, app.app_id).ok()?;
     let mut cmd = plan.in_prefix(app, install_dir, "cmd", &["/c".into(), "exit".into()])?;
     cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", shim);
     Some(cmd)
@@ -3511,6 +3543,8 @@ fn run_quietly_legacy(cmd: &mut Command, limit: Duration) -> Result<(), String> 
 pub(crate) fn in_prefix(app: &OwnedApp, install_dir: &Path, program: &str, args: &[String]) -> Option<Command> {
     linux::plan(app, install_dir).ok()?.in_prefix(app, install_dir, program, args)
 }
+
+pub mod runtime_config;
 
 #[cfg(target_os = "linux")]
 #[path = "launch_colon.rs"]
@@ -3944,10 +3978,17 @@ mod linux {
     /// Proton copies those two into the prefix's Steam folder on every
     /// launch, and the game's steam_api loads them from there. A later
     /// launch through Steam itself copies Valve's back.
-    pub fn client_shim(root: &Path) -> Result<PathBuf, String> {
+    pub fn client_shim(root: &Path, app_id: model::AppId) -> Result<PathBuf, String> {
         let dir = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").ok_or("no data folder")?.data_dir().join("proton-steam");
         if super::STANDALONE_ARM {
             let pair = super::arm_guest_steamclient_pair()
+                .or_else(|| {
+                    super::runtime_config::load(app_id)
+                        .arm_guest_steamclient
+                        .then(super::runtime_config::verified_guest_pair)
+                        .flatten()
+                        .map(|(dll32, dll64)| super::ArmGuestSteamclientPair { dll32, dll64 })
+                })
                 .ok_or_else(|| "Aurora ARM64 guest steamclient DLL pair is unavailable or invalid".to_string())?;
             return client_shim_arm_in(root, &dir, &pair);
         }
@@ -3957,7 +3998,7 @@ mod linux {
         let _ = link_entries(&root.join("legacycompat"), &compat, &["steamclient.dll", "steamclient64.dll"]);
         for (is64, name) in [(true, "steamclient64.dll"), (false, "steamclient.dll")] {
             let dst = compat.join(name);
-            match super::steamclient_dll(is64) {
+            match super::steamclient_dll_for_app(app_id, is64) {
                 Some(src) if !up_to_date(&src, &dst) => {
                     let tmp = compat.join(format!(".{name}.tmp"));
                     std::fs::copy(&src, &tmp).and_then(|_| std::fs::rename(&tmp, &dst)).map_err(|e| format!("{}: {e}", dst.display()))?;

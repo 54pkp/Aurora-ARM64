@@ -23,6 +23,7 @@ use ui::{icons, widgets as w};
 mod move_ui;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) mod install;
+mod runtime_ui;
 
 pub(super) struct LaunchEdit {
     pub(super) app: AppId,
@@ -133,6 +134,7 @@ pub struct ManageState {
     family_details: Option<(model::SteamId, AppId)>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     family_copy: family_copy::Panel,
+    runtime: runtime_ui::Panel,
 }
 
 impl ManageState {
@@ -171,6 +173,9 @@ impl ManageState {
             self.family_details = None;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             self.family_copy.clear_view();
+            self.runtime.clear();
+        } else {
+            self.runtime.invalidate();
         }
         self.cache_key = Some(key);
         self.probed_at = Some(Instant::now());
@@ -482,26 +487,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         }
     }
 
-    if installed.is_some() && !f.app.demo {
-        #[cfg(target_os = "linux")]
-        {
-            let current_tool = client::app_proton(id).unwrap_or_else(|| t!("Automatic").into());
-            if compact_row(
-                bp,
-                ui,
-                f,
-                Id::unique(("bp-manage-compat", id)),
-                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                icons::WINDOWS,
-                t!("Compatibility"),
-                &current_tool,
-            )
-            .activated
-            {
-                bp.open(Page::Compatibility(id), f.now);
-            }
-            y += row_step;
-        }
+    if let Some(g) = installed.as_ref().filter(|_| !f.app.demo) {
         let ctrl_label = match client::app_controller(id) {
             1 => t!("Enable Steam Input"),
             2 => t!("Disable Steam Input"),
@@ -522,6 +508,22 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             bp.open(Page::Controller(id), f.now);
         }
         y += row_step;
+
+        #[cfg(target_os = "linux")]
+        runtime_ui::show(
+            bp,
+            ui,
+            f,
+            id,
+            g,
+            owned.as_ref(),
+            op_busy || running || f.app.state.launching == Some(id),
+            &mut y,
+            left,
+            width,
+        );
+        #[cfg(not(target_os = "linux"))]
+        let _ = g;
     }
 
     // ---- Steam Cloud ----

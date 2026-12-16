@@ -5603,8 +5603,8 @@ impl Online {
             crate::LaunchMode::Aurora => {
                 let token = self.ipc.register(app_id);
                 let is64 = launch::exe_is_64bit(app, dir);
-                let dll64 = launch::steamclient_dll(true);
-                let dll32 = launch::steamclient_dll(false);
+                let dll64 = launch::steamclient_dll_for_app(app_id, true);
+                let dll32 = launch::steamclient_dll_for_app(app_id, false);
                 let primary_ok = match is64 {
                     Some(true) => dll64.is_some(),
                     Some(false) => dll32.is_some(),

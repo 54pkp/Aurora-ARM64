@@ -796,7 +796,7 @@ fn variable(key: &str, value: &str) -> Result<(), &'static str> {
     let redirects = match key {
         "GAMEMODERUNEXEC" | "BASH_ENV" | "ENV" | "LD_PRELOAD" | "LD_AUDIT" => !value.is_empty(),
         // A saved option or env wrapper cannot attest an Aurora guest library.
-        "STEAMINRUST_STEAMCLIENT32" | "STEAMINRUST_STEAMCLIENT64" => !value.is_empty(),
+        "STEAMINRUST_STEAMCLIENT32" | "STEAMINRUST_STEAMCLIENT64" | "AURORA_ARM_GUEST_STEAMCLIENT" => !value.is_empty(),
         "PATH" | "STEAM_COMPAT_DATA_PATH" | "STEAM_COMPAT_CLIENT_INSTALL_PATH" | "STEAM_COMPAT_INSTALL_PATH" => true,
         "MANGOHUD_CONFIG" => value.split([',', ';', ':', '\n']).any(|item| {
             item.split_once('=')
@@ -917,6 +917,8 @@ mod tests {
             "STEAM_COMPAT_CLIENT_INSTALL_PATH=/tmp %command%",
             "STEAMINRUST_STEAMCLIENT32=/fixture/steamclient.dll %command%",
             "env -- STEAMINRUST_STEAMCLIENT64=/fixture/steamclient64.dll %command%",
+            "AURORA_ARM_GUEST_STEAMCLIENT=1 %command%",
+            "env -- AURORA_ARM_GUEST_STEAMCLIENT=1 %command%",
             "MANGOHUD_CONFIG=fps,exec=steam mangohud %command%",
             r#"MANGOHUD_CONFIG="fps, exec = steam" mangohud %command%"#,
         ] {

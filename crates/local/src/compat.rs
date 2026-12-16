@@ -34,6 +34,20 @@ impl CompatTool {
     }
 
     pub fn is_arm64(&self) -> bool {
+        self.arm64()
+    }
+
+    /// True when this tool was discovered inside a Wine Cellar directory.
+    pub fn is_wine_cellar(&self) -> bool {
+        self.app_id.is_none()
+            && self.dir.components().any(|c| {
+                c.as_os_str().to_str().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("wine-cellar") || s.eq_ignore_ascii_case("winecellar")
+                })
+            })
+    }
+
+    fn arm64(&self) -> bool {
         match self.app_id {
             Some(PROTON_EXPERIMENTAL_ARM64 | PROTON_11_ARM64) => return true,
             Some(PROTON_EXPERIMENTAL | PROTON_11) => return false,
@@ -95,14 +109,37 @@ fn display_label(name: &str, fallback: &str, arm64: bool) -> String {
     }
 }
 
+/// Candidate directories for custom Steam Play compatibility tools and Wine Cellar.
+fn compat_tool_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![root.join("compatibilitytools.d")];
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("share"))
+        });
+    if let Some(base) = data_home {
+        dirs.push(base.join("wine-cellar"));
+        dirs.push(base.join("Steam").join("compatibilitytools.d"));
+    }
+    dirs.push(PathBuf::from("/usr/share/steam/compatibilitytools.d"));
+    dirs.push(PathBuf::from("/usr/local/share/steam/compatibilitytools.d"));
+    dirs.push(PathBuf::from("/usr/share/wine-cellar"));
+    let mut unique = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        if !unique.iter().any(|existing| existing == &dir) {
+            unique.push(dir);
+        }
+    }
+    unique
+}
+
 /// Every installed tool: Valve's Proton apps in the Steam libraries, then
-/// custom tools in `compatibilitytools.d` (the user's and the system's).
+/// custom tools in `compatibilitytools.d` and Wine Cellar directories.
 pub fn compat_tools(root: &Path) -> Vec<CompatTool> {
-    compat_tools_in(root, [
-        root.join("compatibilitytools.d"),
-        PathBuf::from("/usr/share/steam/compatibilitytools.d"),
-        PathBuf::from("/usr/local/share/steam/compatibilitytools.d"),
-    ])
+    compat_tools_in(root, compat_tool_dirs(root))
 }
 
 fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<CompatTool> {
@@ -151,22 +188,48 @@ fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<
         let Ok(entries) = std::fs::read_dir(&base) else { continue };
         for e in entries.flatten() {
             let folder = e.path();
-            if !folder.file_name().and_then(|n| n.to_str()).is_some_and(crate::is_valid_folder_name) {
+            let Some(folder_name) = folder.file_name().and_then(|n| n.to_str()).filter(|n| crate::is_valid_folder_name(n)).map(str::to_owned) else {
                 continue;
-            }
-            let Some(m) = read_vdf(&folder.join("compatibilitytool.vdf")) else { continue };
-            let Some(tools) = m.obj("compatibilitytools").and_then(|c| c.obj("compat_tools")) else { continue };
-            for (name, v) in tools.iter() {
-                let Some(t) = v.as_obj() else { continue };
-                let dir = match t.str("install_path") {
-                    None | Some(".") => folder.clone(),
-                    Some(sub) if crate::is_valid_folder_name(sub) => folder.join(sub),
-                    Some(_) => continue,
-                };
-                if !dir.join("proton").is_file() || out.iter().any(|x: &CompatTool| x.name.eq_ignore_ascii_case(name)) {
-                    continue;
+            };
+            let vdf_path = folder.join("compatibilitytool.vdf");
+            if let Some(m) = read_vdf(&vdf_path) {
+                let Some(tools) = m.obj("compatibilitytools").and_then(|c| c.obj("compat_tools")) else { continue };
+                for (name, v) in tools.iter() {
+                    let Some(t) = v.as_obj() else { continue };
+                    let dir = match t.str("install_path") {
+                        None | Some(".") => folder.clone(),
+                        Some(sub) if crate::is_valid_folder_name(sub) => folder.join(sub),
+                        Some(_) => continue,
+                    };
+                    if !dir.join("proton").is_file() || out.iter().any(|x: &CompatTool| x.name.eq_ignore_ascii_case(name)) {
+                        continue;
+                    }
+                    let mut tool = CompatTool {
+                        app_id: None,
+                        name: name.to_string(),
+                        display: String::new(),
+                        runtime_app: runtime_of(&dir),
+                        dir,
+                    };
+                    let native_arm = tool.arm64();
+                    tool.display = display_label(t.str("display_name").unwrap_or_default(), name, native_arm);
+                    out.push(tool);
                 }
-                out.push(CompatTool { app_id: None, name: name.to_string(), display: display_label(t.str("display_name").unwrap_or_default(), name, false), runtime_app: runtime_of(&dir), dir });
+            } else if std::fs::symlink_metadata(&vdf_path).is_err()
+                && folder.symlink_metadata().is_ok_and(|m| m.is_dir())
+                && folder.join("proton").is_file()
+                && !out.iter().any(|x: &CompatTool| x.name.eq_ignore_ascii_case(&folder_name))
+            {
+                let mut tool = CompatTool {
+                    app_id: None,
+                    name: folder_name.clone(),
+                    display: String::new(),
+                    runtime_app: runtime_of(&folder),
+                    dir: folder,
+                };
+                let native_arm = tool.arm64();
+                tool.display = display_label(&folder_name, &folder_name, native_arm);
+                out.push(tool);
             }
         }
     }
@@ -610,6 +673,35 @@ mod tests {
         // Strict read-only reuse: config.vdf bytes must remain untouched.
         assert_eq!(std::fs::read(&cfg_path).unwrap(), raw);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovers_wine_cellar_versions_with_and_without_vdf() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aurora-wine-cellar-{}-{nonce}", std::process::id()));
+        let cellar = root.join("wine-cellar");
+        let with_vdf = cellar.join("WC-Proton-9");
+        let bare_arm = cellar.join("WineCellar-Proton-10-arm64");
+        std::fs::create_dir_all(&with_vdf).unwrap();
+        std::fs::create_dir_all(&bare_arm).unwrap();
+        std::fs::write(with_vdf.join("proton"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(
+            with_vdf.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "WC-Proton-9" { "install_path" "." "display_name" "Wine Cellar Proton 9" } } }"#,
+        )
+        .unwrap();
+        std::fs::write(bare_arm.join("proton"), b"#!/bin/sh\n").unwrap();
+
+        let tools = compat_tools_in(&root, [cellar]);
+        assert_eq!(tools.len(), 2);
+        let first = tools.iter().find(|t| t.name == "WC-Proton-9").expect("vdf Wine Cellar tool");
+        assert_eq!(first.display, "Wine Cellar Proton 9");
+        assert!(first.is_wine_cellar());
+        assert!(!first.is_arm64());
+        let second = tools.iter().find(|t| t.name == "WineCellar-Proton-10-arm64").expect("standalone Wine Cellar tool");
+        assert!(second.is_wine_cellar());
+        assert!(second.is_arm64());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -309,7 +309,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         } else if draft.can_apply() && row(bp, ui, f, y, visit.with("apply"), icons::CHECK, t!("Apply"), "") {
             let fresh = Check::read(id, source(bp, f, id, dir), draft.choice.clone());
             if draft.unchanged(&fresh, &picker.saved.choice, &client::app_proton(id)) {
-                client::set_app_proton(id, draft.choice.clone());
+                let _ = client::runtime_config::set_compat_tool(id, draft.choice.clone());
                 refresh = true;
             } else {
                 picker.changed = true;

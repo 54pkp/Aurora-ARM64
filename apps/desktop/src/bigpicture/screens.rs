@@ -2535,7 +2535,7 @@ fn compatibility_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         let status = if selected { t!("Selected") } else { "" };
         let hit = compact_row(bp, ui, f, row, rect, icon, &label, status);
         if hit.activated && !selected {
-            client::set_app_proton(id, choice.map(String::from));
+            let _ = client::runtime_config::set_compat_tool(id, choice.map(String::from));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 bp.odin_display_cache = None;
