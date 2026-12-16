@@ -3978,6 +3978,7 @@ pub(crate) fn in_prefix(app: &OwnedApp, install_dir: &Path, program: &str, args:
 
 pub mod device_emulation;
 pub mod proton_preflight;
+pub use proton_preflight::{format_missing_compat_tool, missing_compat_tool_name};
 pub mod runtime_config;
 pub mod armada_session;
 
@@ -4264,7 +4265,7 @@ mod linux {
             )
             .map_err(|err| {
                 tracing::warn!(code = err.code(), tool = %tool.name, "non-steam proton preflight failed");
-                err.to_string()
+                err.ui_message()
             })?;
             std::fs::create_dir_all(&data).map_err(|e| format!("couldn't create the Proton prefix: {e}"))?;
             tracing::info!("launching non-Steam game {} with {}", exe.display(), tool.display);
@@ -4590,7 +4591,7 @@ mod linux {
             )
             .map_err(|err| {
                 tracing::warn!(code = err.code(), tool = %tool.name, "proton preflight validation failed");
-                err.to_string()
+                err.ui_message()
             })?;
             for warning in &report.warnings {
                 tracing::warn!(tool = %tool.name, "{warning}");

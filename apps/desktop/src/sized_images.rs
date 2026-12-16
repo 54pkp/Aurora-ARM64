@@ -12,7 +12,7 @@ use egui::ColorImage;
 use egui::load::{BytesPoll, ImageLoadResult, ImageLoader, ImagePoll, LoadError, SizeHint};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Decoded pictures nobody picked up for this long are dropped.
@@ -46,7 +46,7 @@ pub fn inline_url(url: &str, max_w: f32, max_h: f32, ppp: f32) -> String {
 }
 
 enum Entry {
-    Pending,
+    Pending(Vec<egui::Context>),
     Ready(Arc<ColorImage>, Instant),
     Failed(String, Instant),
 }
@@ -64,7 +64,7 @@ fn evict_sized_entries(
             return true;
         }
         match e {
-            Entry::Pending => true,
+            Entry::Pending(_) => true,
             Entry::Ready(_, at) => now.saturating_duration_since(*at) <= UNCLAIMED_FOR,
             Entry::Failed(_, at) => now.saturating_duration_since(*at) < FAILED_TTL,
         }
@@ -145,19 +145,30 @@ pub struct SizedLoader {
     swept: Mutex<Instant>,
 }
 
+static SHARED_SIZED_LOADER: OnceLock<Arc<SizedLoader>> = OnceLock::new();
+
 impl SizedLoader {
+    /// Returns the process-wide shared [`SizedLoader`] worker pool and cache so
+    /// secondary `egui::Context` instances (e.g. in-game layers or auxiliary
+    /// windows) reuse the same decode worker threads and decoded cache.
+    pub fn shared() -> Arc<Self> {
+        Arc::clone(SHARED_SIZED_LOADER.get_or_init(|| {
+            let entries: Arc<Mutex<HashMap<String, Entry>>> = Default::default();
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(MAX_QUEUED_JOBS);
+            let rx = Arc::new(Mutex::new(rx));
+            // A few decoders: enough to keep up with scrolling, few enough that a
+            // page of art doesn't hold dozens of full-size pictures at once.
+            let threads = std::thread::available_parallelism().map(|n| (n.get() / 2).clamp(1, 3)).unwrap_or(2);
+            for i in 0..threads {
+                let (rx, entries) = (rx.clone(), entries.clone());
+                let _ = std::thread::Builder::new().name(format!("picture-decode-{i}")).spawn(move || worker(&rx, &entries));
+            }
+            Arc::new(SizedLoader { entries, jobs: Mutex::new(tx), swept: Mutex::new(Instant::now()) })
+        }))
+    }
+
     pub fn install(ctx: &egui::Context) {
-        let entries: Arc<Mutex<HashMap<String, Entry>>> = Default::default();
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(MAX_QUEUED_JOBS);
-        let rx = Arc::new(Mutex::new(rx));
-        // A few decoders: enough to keep up with scrolling, few enough that a
-        // page of art doesn't hold dozens of full-size pictures at once.
-        let threads = std::thread::available_parallelism().map(|n| (n.get() / 2).clamp(1, 3)).unwrap_or(2);
-        for i in 0..threads {
-            let (rx, entries) = (rx.clone(), entries.clone());
-            let _ = std::thread::Builder::new().name(format!("picture-decode-{i}")).spawn(move || worker(&rx, &entries));
-        }
-        ctx.add_image_loader(Arc::new(SizedLoader { entries, jobs: Mutex::new(tx), swept: Mutex::new(Instant::now()) }));
+        ctx.add_image_loader(Self::shared());
     }
 
     /// Drop decoded pictures that were never uploaded (scrolled past while decoding)
@@ -179,7 +190,7 @@ fn worker(rx: &Mutex<Receiver<Job>>, entries: &Mutex<HashMap<String, Entry>>) {
     loop {
         let Ok(job) = rx.lock().unwrap().recv() else { return };
         // Skip obsolete jobs whose entry was forgotten while waiting in the queue.
-        if !matches!(entries.lock().unwrap().get(&job.uri), Some(Entry::Pending)) {
+        if !matches!(entries.lock().unwrap().get(&job.uri), Some(Entry::Pending(_))) {
             continue;
         }
         let result = decode_with(&job.bytes, job.cover, job.w, job.h, &mut resizer).map(|mut image| {
@@ -192,7 +203,8 @@ fn worker(rx: &Mutex<Receiver<Job>>, entries: &Mutex<HashMap<String, Entry>>) {
         });
         let mut map = entries.lock().unwrap();
         // Forgotten meanwhile (another page): don't keep it.
-        if matches!(map.get(&job.uri), Some(Entry::Pending)) {
+        if let Some(Entry::Pending(waiters)) = map.get_mut(&job.uri) {
+            let waiters = std::mem::take(waiters);
             let now = Instant::now();
             let keep = job.uri.clone();
             map.insert(job.uri, match result {
@@ -202,6 +214,9 @@ fn worker(rx: &Mutex<Receiver<Job>>, entries: &Mutex<HashMap<String, Entry>>) {
             evict_sized_entries(&mut map, Some(&keep), now, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
             drop(map);
             job.ctx.request_repaint();
+            for ctx in waiters {
+                ctx.request_repaint();
+            }
         }
     }
 }
@@ -421,7 +436,12 @@ impl ImageLoader for SizedLoader {
             let mut map = self.entries.lock().unwrap();
             let mut expired_failed = false;
             match map.get_mut(uri) {
-                Some(Entry::Pending) => return Ok(ImagePoll::Pending { size: None }),
+                Some(Entry::Pending(waiters)) => {
+                    if waiters.len() < 4 {
+                        waiters.push(ctx.clone());
+                    }
+                    return Ok(ImagePoll::Pending { size: None });
+                }
                 Some(Entry::Ready(image, at)) => {
                     *at = now;
                     return Ok(ImagePoll::Ready { image: image.clone() });
@@ -442,7 +462,7 @@ impl ImageLoader for SizedLoader {
             Ok(BytesPoll::Ready { bytes, .. }) => {
                 let is_anim = is_animated_image(&bytes);
                 let job = Job { uri: uri.to_string(), bytes: bytes.clone(), cover, blur, w, h, ctx: ctx.clone() };
-                self.entries.lock().unwrap().insert(uri.to_string(), Entry::Pending);
+                self.entries.lock().unwrap().insert(uri.to_string(), Entry::Pending(Vec::new()));
                 match self.jobs.lock().unwrap().try_send(job) {
                     Ok(()) => {
                         // The decoder has its own copy now; the disk cache has the file.
@@ -490,7 +510,7 @@ impl ImageLoader for SizedLoader {
     }
 
     fn has_pending(&self) -> bool {
-        self.entries.lock().unwrap().values().any(|e| matches!(e, Entry::Pending))
+        self.entries.lock().unwrap().values().any(|e| matches!(e, Entry::Pending(_)))
     }
 }
 
@@ -686,5 +706,44 @@ mod tests {
         apng.extend_from_slice(b"0000acTL0000");
         assert!(is_animated_image(&apng));
         assert!(!is_animated_image(b"\x89PNG\r\n\x1a\n0000IHDR0000"));
+    }
+
+    #[test]
+    fn shared_pool_is_reused_across_calls_and_contexts() {
+        let a = SizedLoader::shared();
+        let b = SizedLoader::shared();
+        assert!(Arc::ptr_eq(&a, &b), "SizedLoader::shared() must return the same process-wide pool");
+
+        let ctx1 = egui::Context::default();
+        let ctx2 = egui::Context::default();
+        SizedLoader::install(&ctx1);
+        SizedLoader::install(&ctx2);
+
+        let loader_id = a.id().to_owned();
+        let in_ctx1 = ctx1
+            .loaders()
+            .image
+            .lock()
+            .iter()
+            .filter(|l| l.id() == loader_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        let in_ctx2 = ctx2
+            .loaders()
+            .image
+            .lock()
+            .iter()
+            .filter(|l| l.id() == loader_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(in_ctx1.len(), 1);
+        assert_eq!(in_ctx2.len(), 1);
+        assert!(
+            std::ptr::eq(
+                Arc::as_ptr(&in_ctx1[0]) as *const (),
+                Arc::as_ptr(&in_ctx2[0]) as *const (),
+            ),
+            "multiple egui::Context installs must share the exact same SizedLoader instance"
+        );
     }
 }

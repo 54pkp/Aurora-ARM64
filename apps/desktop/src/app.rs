@@ -705,6 +705,12 @@ struct WakeDisplayReport {
     sway: Option<crate::odin_sway::feedback::OutputSummary>,
 }
 
+struct PendingThemeTexture {
+    path: PathBuf,
+    wrap_mode: egui::TextureWrapMode,
+    rx: mpsc::Receiver<Result<egui::ColorImage, String>>,
+}
+
 pub struct SteamApp {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) resume: Option<crate::odin_resume::Monitor>,
@@ -741,6 +747,13 @@ pub struct SteamApp {
     pub registry: Registry,
     pub prefs: Prefs,
     pub saved: Vec<SavedAccount>,
+    saved_tx: mpsc::Sender<Vec<SavedAccount>>,
+    saved_rx: mpsc::Receiver<Vec<SavedAccount>>,
+    initial_saved_pending: bool,
+    startup_boot: std::time::Instant,
+    startup_scheduler: crate::bigpicture::startup_scheduler::StartupScheduler,
+    theme_init_rx: Option<mpsc::Receiver<(themes::ThemeManager, Option<String>)>>,
+    theme_init_spawned: bool,
     /// First launch: the language picker is showing, with this one picked.
     pub ask_language: Option<i18n::Lang>,
     pub login: crate::login::LoginForm,
@@ -803,7 +816,11 @@ pub struct SteamApp {
     preferences_revision: Option<u64>,
     applied_fonts_key: Option<String>,
     bg_tex: Option<(PathBuf, egui::TextureWrapMode, egui::TextureHandle)>,
+    bg_tex_pending: Option<PendingThemeTexture>,
+    bg_tex_failed: Option<(PathBuf, egui::TextureWrapMode)>,
     logo_tex: Option<(PathBuf, egui::TextureWrapMode, egui::TextureHandle)>,
+    logo_tex_pending: Option<PendingThemeTexture>,
+    logo_tex_failed: Option<(PathBuf, egui::TextureWrapMode)>,
     last_hot_reload_check: f64,
     native_appearance: Option<themes::native::NativeAppearanceWatcher>,
     #[cfg(target_os = "linux")]
@@ -895,48 +912,33 @@ impl SteamApp {
         // screen). Other systems keep grayscale text: only Linux gets the
         // per-channel blending (see vendor/egui_glow).
         ui::install_fonts_with(&cc.egui_ctx, lcd_subpixel_enabled());
-        let mut prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).unwrap_or_default();
+        let startup_boot = std::time::Instant::now();
+        let mut startup_scheduler = crate::bigpicture::startup_scheduler::StartupScheduler::new();
+        let _ = startup_scheduler.poll_due_tasks(0);
+        let prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).unwrap_or_default();
         let cfg_dir = client::store::config_dir();
-        let mut theme_manager = themes::ThemeManager::new(cfg_dir.join("themes"), cfg_dir.join("theme-data"));
-        match theme_manager.sync_bundled_themes() {
-            Ok(report) => {
-                if !report.installed.is_empty() || !report.updated.is_empty() {
-                    tracing::info!(
-                        installed = ?report.installed,
-                        updated = ?report.updated,
-                        "synced bundled themes"
-                    );
-                }
-            }
-            Err(e) => tracing::warn!("sync bundled themes: {e}"),
-        }
-        theme_manager.scan();
-        let mut last_error = None;
-        if let Some(id) = prefs.active_theme_id.as_deref() {
-            if let Err(e) = theme_manager.activate(Some(id)) {
-                tracing::warn!("activate theme '{id}': {e}");
-                last_error = Some(e.to_string());
-            }
-        }
-        let initial_lib_nodes = theme_manager
-            .resolved
-            .as_ref()
-            .map(|r| r.layout.library.clone())
-            .unwrap_or_default();
-        let initial_snapshot = theme_manager.resolved.as_ref().map(snapshot_resolved);
-        prefs.theme = theme_manager
-            .resolved
-            .as_ref()
-            .map(|r| r.theme.clone())
-            .unwrap_or_else(Theme::default);
+        // Defer synchronous bundled-theme sync and directory scanning to a background
+        // task scheduled after first paint so frame 1 stays inside the 150ms boot budget.
+        let theme_manager = themes::ThemeManager::new(cfg_dir.join("themes"), cfg_dir.join("theme-data"));
+        let initial_lib_nodes = Vec::new();
+        let initial_snapshot = None;
         let themes = Arc::new(Mutex::new(ThemeState {
             manager: theme_manager,
             hot_reload: prefs.hot_reload_themes,
-            last_error,
+            last_error: None,
             dirty: true,
             revision: 1,
         }));
         let library_layout = Arc::new(Mutex::new(initial_lib_nodes));
+        let phase0_ms = startup_boot.elapsed().as_millis() as u64;
+        startup_scheduler.complete_task(
+            crate::bigpicture::startup_scheduler::StartupTaskId::LoadLocalConfigAndSkin,
+            phase0_ms,
+        );
+        startup_scheduler.complete_task(
+            crate::bigpicture::startup_scheduler::StartupTaskId::LoadCachedLibraryIndex,
+            phase0_ms,
+        );
         // `--lang=en` / `--lang=ru` overrides the saved choice (screenshots, testing).
         let lang_flag = std::env::args().find_map(|a| a.strip_prefix("--lang=").map(String::from));
         // The language picked in setup counts until one is chosen in the app.
@@ -1031,38 +1033,15 @@ impl SteamApp {
             registry.load(id, data);
         }
 
-        let saved = client::store::load();
-        // Someone who already signed in here has used the app before.
-        let ask_language = ask_language.filter(|_| saved.is_empty());
+        let (saved_tx, saved_rx) = mpsc::channel();
+        let saved = Vec::new();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let mut boot_net = None;
-        let mut auto_account = None;
-        if !demo {
-            if let Some(acc) = prefs.auto_login.as_ref().filter(|_| !prefs.ask_account && !std::env::args().any(|a| a == "--no-auto-login")) {
-                if let Some(_saved) = saved.iter().find(|s| &s.account_name == acc) {
-                    auto_account = Some(acc.clone());
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    let defer = {
-                        if !prefs.wants_offline && !prefs.auto_offline && client::store::preview_root().is_none() {
-                            boot_net = odin_boot_net::Wait::start(acc, _saved.steam_id);
-                        }
-                        boot_net.is_some()
-                    };
-                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                    let defer = false;
-                    // Offline mode sticks across restarts until "Go online".
-                    if !defer {
-                        if prefs.wants_offline {
-                            client.send(Command::StartOffline { account: acc.clone() });
-                        } else if client::store::preview_root().is_none() {
-                            client.auto_login_saved(acc.clone());
-                        } else {
-                            client.send(Command::LoginSaved { account: acc.clone() });
-                        }
-                    }
-                }
-            }
-        }
+        let boot_net = None;
+        let speculative_auto_account = (!demo
+            && !prefs.ask_account
+            && !std::env::args().any(|a| a == "--no-auto-login"))
+            .then(|| prefs.auto_login.clone())
+            .flatten();
 
         let overlay = crate::overlay::Overlay::new(&cc.egui_ctx);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1116,6 +1095,13 @@ impl SteamApp {
             registry,
             prefs,
             saved,
+            saved_tx,
+            saved_rx,
+            initial_saved_pending: true,
+            startup_boot,
+            startup_scheduler,
+            theme_init_rx: None,
+            theme_init_spawned: false,
             ask_language,
             login: Default::default(),
             toasts: Vec::new(),
@@ -1166,7 +1152,11 @@ impl SteamApp {
             preferences_revision: None,
             applied_fonts_key: Some(format!("{:?}", ui::theme::WeightPreset::Heavy)),
             bg_tex: None,
+            bg_tex_pending: None,
+            bg_tex_failed: None,
             logo_tex: None,
+            logo_tex_pending: None,
+            logo_tex_failed: None,
             last_hot_reload_check: 0.0,
             native_appearance: None,
             #[cfg(target_os = "linux")]
@@ -1179,17 +1169,8 @@ impl SteamApp {
         if let Some(page) = flag("page") {
             app.go(page, flag("arg"));
         }
-        let auto_owner = auto_account.as_deref().and_then(|account| {
-            app.saved.iter().find(|a| a.account_name.eq_ignore_ascii_case(account)).map(|a| a.steam_id)
-        });
-        app.login.saved_focus = auto_owner;
-        app.login.loading_offline = auto_account.is_some() && app.prefs.wants_offline;
-        app.login.splash_offline_ready = !app.login.loading_offline
-            && auto_account.as_deref().zip(auto_owner).is_some_and(|(account, owner)| {
-                client::offline::load_account(owner)
-                    .is_some_and(|cache| cache.account.eq_ignore_ascii_case(account))
-            });
-        app.login.signing_in = auto_account;
+        app.login.loading_offline = speculative_auto_account.is_some() && app.prefs.wants_offline;
+        app.login.signing_in = speculative_auto_account;
         // `--overlay` opens the Shift+Tab overlay right away (for previews).
         // `--friends` opens the Friends & Chat window right away (for previews).
         if std::env::args().any(|a| a == "--friends") {
@@ -1206,6 +1187,7 @@ impl SteamApp {
             }
             app.overlay.open = true;
         }
+        app.reload_saved_async(&cc.egui_ctx);
         if !no_local {
             app.reload_local_async(&cc.egui_ctx);
         }
@@ -1255,6 +1237,161 @@ impl SteamApp {
         });
     }
 
+    fn reload_saved_async(&self, ctx: &egui::Context) {
+        let tx = self.saved_tx.clone();
+        let ctx = ctx.clone();
+        self._rt.spawn_blocking(move || {
+            let saved = client::store::load();
+            let _ = tx.send(saved);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    }
+
+    fn finish_initial_saved_load(&mut self) {
+        if !self.saved.is_empty() {
+            self.ask_language = None;
+        }
+        if self.state.phase == Phase::LoggedIn || self.login.cancelling {
+            return;
+        }
+        let no_auto = std::env::args().any(|a| a == "--no-auto-login");
+        if !self.demo {
+            if let Some(acc) = self
+                .prefs
+                .auto_login
+                .clone()
+                .filter(|_| !self.prefs.ask_account && !no_auto)
+            {
+                if let Some(saved_acc) = self.saved.iter().find(|s| s.account_name == acc) {
+                    let saved_steam_id = saved_acc.steam_id;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let defer = {
+                        if !self.prefs.wants_offline
+                            && !self.prefs.auto_offline
+                            && client::store::preview_root().is_none()
+                        {
+                            self.boot_net = odin_boot_net::Wait::start(&acc, saved_steam_id);
+                        }
+                        self.boot_net.is_some()
+                    };
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let defer = {
+                        let _ = saved_steam_id;
+                        false
+                    };
+                    // Offline mode sticks across restarts until "Go online".
+                    if !defer {
+                        if self.prefs.wants_offline {
+                            self.client.send(Command::StartOffline { account: acc.clone() });
+                        } else if client::store::preview_root().is_none() {
+                            self.client.auto_login_saved(acc.clone());
+                        } else {
+                            self.client.send(Command::LoginSaved { account: acc.clone() });
+                        }
+                    }
+                    let auto_owner = self
+                        .saved
+                        .iter()
+                        .find(|a| a.account_name.eq_ignore_ascii_case(&acc))
+                        .map(|a| a.steam_id);
+                    self.login.saved_focus = auto_owner;
+                    self.login.loading_offline = self.prefs.wants_offline;
+                    self.login.splash_offline_ready = !self.login.loading_offline
+                        && auto_owner.is_some_and(|owner| {
+                            client::offline::load_account(owner)
+                                .is_some_and(|cache| cache.account.eq_ignore_ascii_case(&acc))
+                        });
+                    self.login.signing_in = Some(acc);
+                    return;
+                }
+            }
+        }
+        if self.login.signing_in == self.prefs.auto_login {
+            self.login.signing_in = None;
+            self.login.loading_offline = false;
+        }
+    }
+
+    fn poll_startup_scheduler(&mut self, ctx: &egui::Context) {
+        use crate::bigpicture::startup_scheduler::StartupTaskId;
+        let now_ms = self.startup_boot.elapsed().as_millis() as u64;
+        for task in self.startup_scheduler.poll_due_tasks(now_ms) {
+            match task {
+                StartupTaskId::ConnectSteamSession if !self.theme_init_spawned => {
+                    self.theme_init_spawned = true;
+                    let active_theme_id = self.prefs.active_theme_id.clone();
+                    let (tx, rx) = mpsc::channel();
+                    self.theme_init_rx = Some(rx);
+                    let repaint = ctx.clone();
+                    self._rt.spawn_blocking(move || {
+                        let cfg_dir = client::store::config_dir();
+                        let mut manager =
+                            themes::ThemeManager::new(cfg_dir.join("themes"), cfg_dir.join("theme-data"));
+                        match manager.sync_bundled_themes() {
+                            Ok(report) => {
+                                if !report.installed.is_empty() || !report.updated.is_empty() {
+                                    tracing::info!(
+                                        installed = ?report.installed,
+                                        updated = ?report.updated,
+                                        "synced bundled themes"
+                                    );
+                                }
+                            }
+                            Err(e) => tracing::warn!("sync bundled themes: {e}"),
+                        }
+                        manager.scan();
+                        let mut last_error = None;
+                        if let Some(id) = active_theme_id.as_deref() {
+                            if let Err(e) = manager.activate(Some(id)) {
+                                tracing::warn!("activate theme '{id}': {e}");
+                                last_error = Some(e.to_string());
+                            }
+                        }
+                        let _ = tx.send((manager, last_error));
+                        repaint.request_repaint_of(egui::ViewportId::ROOT);
+                    });
+                }
+                other => {
+                    self.startup_scheduler.complete_task(other, now_ms);
+                }
+            }
+        }
+        let mut theme_done = false;
+        if let Some(rx) = &self.theme_init_rx {
+            match rx.try_recv() {
+                Ok((mut manager, last_error)) => {
+                    let mut st = self.themes.lock().unwrap();
+                    if st.revision > 1 {
+                        if let Some(user_id) = st.manager.active_id.clone() {
+                            let _ = manager.activate(Some(&user_id));
+                        }
+                    } else {
+                        st.last_error = last_error;
+                    }
+                    st.manager = manager;
+                    st.revision = st.revision.wrapping_add(1);
+                    st.dirty = true;
+                    drop(st);
+                    self.startup_scheduler.complete_task(StartupTaskId::ConnectSteamSession, now_ms);
+                    theme_done = true;
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.startup_scheduler.fail_task(
+                        StartupTaskId::ConnectSteamSession,
+                        now_ms,
+                        "theme init worker disconnected",
+                    );
+                    theme_done = true;
+                }
+            }
+        }
+        if theme_done {
+            self.theme_init_rx = None;
+        }
+    }
+
     fn reset_account_ui(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.state.held.leave();
@@ -1294,6 +1431,16 @@ impl SteamApp {
             self.content_language = language;
             clear_localized_reads(&mut self.state);
             self.bigpicture.on_language_changed(language);
+        }
+        self.poll_startup_scheduler(ctx);
+        let mut saved_updated = false;
+        while let Ok(saved) = self.saved_rx.try_recv() {
+            self.saved = saved;
+            saved_updated = true;
+        }
+        if saved_updated && self.initial_saved_pending {
+            self.initial_saved_pending = false;
+            self.finish_initial_saved_load();
         }
         let mut local_updated = false;
         while let Ok(l) = self.local_rx.try_recv() {
@@ -1431,7 +1578,7 @@ impl SteamApp {
                         self.prefs.auto_login = None;
                         self.prefs.wants_offline = false;
                     }
-                    self.saved = client::store::load();
+                    self.reload_saved_async(ctx);
                 }
                 // Store actions that failed (they used to be silent).
                 Event::StoreError(e) => {
@@ -1465,10 +1612,10 @@ impl SteamApp {
                     if !once.protected() && self.prefs.auto_login.as_deref().is_some_and(|last| self.login.awaiting_saved(last)) {
                         self.prefs.auto_login = None;
                     }
-                    self.saved = client::store::load();
+                    self.reload_saved_async(ctx);
                     self.login.on_failed(msg, !self.saved.is_empty());
                 }
-                Event::AccountInfo { .. } => self.saved = client::store::load(),
+                Event::AccountInfo { .. } => self.reload_saved_async(ctx),
                 Event::GroupJoined(gid) => {
                     if self.friends_window.open {
                         self.friends_window.chat = Some(crate::builtin::group_chat::ChatTarget::Group(*gid));
@@ -2036,8 +2183,26 @@ impl SteamApp {
             }
             self.applied_fonts_key = fonts_key;
         }
-        sync_texture(ctx, &mut self.bg_tex, bg_path.as_deref(), bg_wrap, "theme-bg");
-        sync_texture(ctx, &mut self.logo_tex, logo_path.as_deref(), egui::TextureWrapMode::ClampToEdge, "theme-logo");
+        sync_texture(
+            self._rt.handle(),
+            ctx,
+            &mut self.bg_tex,
+            &mut self.bg_tex_pending,
+            &mut self.bg_tex_failed,
+            bg_path.as_deref(),
+            bg_wrap,
+            "theme-bg",
+        );
+        sync_texture(
+            self._rt.handle(),
+            ctx,
+            &mut self.logo_tex,
+            &mut self.logo_tex_pending,
+            &mut self.logo_tex_failed,
+            logo_path.as_deref(),
+            egui::TextureWrapMode::ClampToEdge,
+            "theme-logo",
+        );
     }
 
     fn cancel_steam_handoffs(&mut self) {
@@ -2916,6 +3081,12 @@ impl eframe::App for SteamApp {
     }
 
     fn post_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let now_ms = self.startup_boot.elapsed().as_millis() as u64;
+        if self.startup_scheduler.mark_first_frame_painted(now_ms) {
+            // Wake once after the Phase 2 stagger offset so deferred theme sync runs
+            // even when the pointer/gamepad is idle right after boot.
+            ctx.request_repaint_after_for(std::time::Duration::from_millis(260), egui::ViewportId::ROOT);
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if self.boot_net.is_some() {
             odin_boot_net::finish_frame(self, ctx);
@@ -3550,58 +3721,99 @@ fn snapshot_resolved(res: &themes::ResolvedTheme) -> themes::ResolvedTheme {
     }
 }
 
+fn decode_theme_image_file(p: &std::path::Path) -> Result<egui::ColorImage, String> {
+    const MAX_THEME_IMG_DIM: u32 = 8192;
+    const MAX_THEME_IMG_ALLOC: u64 = 64 << 20;
+    let meta = std::fs::symlink_metadata(p).map_err(|_| "refused non-regular file or symlink".to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("refused non-regular file or symlink".into());
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_THEME_IMG_DIM);
+    limits.max_image_height = Some(MAX_THEME_IMG_DIM);
+    limits.max_alloc = Some(MAX_THEME_IMG_ALLOC);
+    let img = image::ImageReader::open(p)
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.with_guessed_format().map_err(|e| e.to_string()))
+        .and_then(|mut r| {
+            r.limits(limits);
+            r.decode().map_err(|e| e.to_string())
+        })?;
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
 fn sync_texture(
+    rt: &tokio::runtime::Handle,
     ctx: &egui::Context,
     slot: &mut Option<(PathBuf, egui::TextureWrapMode, egui::TextureHandle)>,
+    pending: &mut Option<PendingThemeTexture>,
+    failed: &mut Option<(PathBuf, egui::TextureWrapMode)>,
     path: Option<&std::path::Path>,
     wrap_mode: egui::TextureWrapMode,
     name: &str,
 ) {
-    const MAX_THEME_IMG_DIM: u32 = 8192;
-    const MAX_THEME_IMG_ALLOC: u64 = 64 << 20;
     match path {
         None => {
             *slot = None;
+            *pending = None;
+            *failed = None;
         }
         Some(p) => {
             if slot.as_ref().is_some_and(|(cached, w, _)| cached.as_path() == p && *w == wrap_mode) {
+                *pending = None;
+                *failed = None;
                 return;
             }
-            if std::fs::symlink_metadata(p).is_err_and(|_| true)
-                || std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink() || !m.is_file())
-            {
-                tracing::warn!("theme image {}: refused non-regular file or symlink", p.display());
-                *slot = None;
+            if let Some(in_flight) = pending.as_ref() {
+                if in_flight.path.as_path() == p && in_flight.wrap_mode == wrap_mode {
+                    let recv = in_flight.rx.try_recv();
+                    match recv {
+                        Ok(Ok(color_img)) => {
+                            let opts = egui::TextureOptions {
+                                wrap_mode,
+                                ..egui::TextureOptions::LINEAR
+                            };
+                            let handle = ctx.load_texture(name, color_img, opts);
+                            *slot = Some((p.to_path_buf(), wrap_mode, handle));
+                            *pending = None;
+                            *failed = None;
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!("theme image {}: {e}", p.display());
+                            *slot = None;
+                            *pending = None;
+                            *failed = Some((p.to_path_buf(), wrap_mode));
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            *slot = None;
+                            *pending = None;
+                            *failed = Some((p.to_path_buf(), wrap_mode));
+                        }
+                    }
+                    return;
+                }
+                *pending = None;
+            }
+            if failed.as_ref().is_some_and(|(fp, fw)| fp.as_path() == p && *fw == wrap_mode) {
                 return;
             }
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(MAX_THEME_IMG_DIM);
-            limits.max_image_height = Some(MAX_THEME_IMG_DIM);
-            limits.max_alloc = Some(MAX_THEME_IMG_ALLOC);
-            let decoded = image::ImageReader::open(p)
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.with_guessed_format().map_err(|e| e.to_string()))
-                .and_then(|mut r| {
-                    r.limits(limits);
-                    r.decode().map_err(|e| e.to_string())
-                });
-            match decoded {
-                Ok(img) => {
-                    let rgba = img.to_rgba8();
-                    let size = [rgba.width() as usize, rgba.height() as usize];
-                    let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                    let opts = egui::TextureOptions {
-                        wrap_mode,
-                        ..egui::TextureOptions::LINEAR
-                    };
-                    let handle = ctx.load_texture(name, color_img, opts);
-                    *slot = Some((p.to_path_buf(), wrap_mode, handle));
-                }
-                Err(e) => {
-                    tracing::warn!("theme image {}: {e}", p.display());
-                    *slot = None;
-                }
-            }
+            let path_buf = p.to_path_buf();
+            let (tx, rx) = mpsc::channel();
+            let repaint = ctx.clone();
+            let decode_path = path_buf.clone();
+            rt.spawn_blocking(move || {
+                let decoded = decode_theme_image_file(&decode_path);
+                let _ = tx.send(decoded);
+                repaint.request_repaint_of(egui::ViewportId::ROOT);
+            });
+            *pending = Some(PendingThemeTexture {
+                path: path_buf,
+                wrap_mode,
+                rx,
+            });
         }
     }
 }

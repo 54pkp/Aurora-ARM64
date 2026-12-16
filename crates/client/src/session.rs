@@ -782,9 +782,13 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
                 let Some(a) = saved else { continue };
                 tracing::warn!("saved sign-in could not reach Steam");
                 let offline_ready = offline::load_account_for(a.steam_id, &a.account_name).is_some();
-                sink(Event::ConnectionError { account: a.account_name, message: e.to_string(), offline_ready });
+                sink(Event::ConnectionError {
+                    account: a.account_name,
+                    message: format_connection_error(&e),
+                    offline_ready,
+                });
             }
-            Err(e) => sink(Event::LoginFailed(e.to_string())),
+            Err(e) => sink(Event::LoginFailed(format_connection_error(&e))),
         }
     }
 }
@@ -800,6 +804,16 @@ const INITIAL_CONNECT_BACKOFFS: &[Duration] = &[
 ];
 const MAX_INITIAL_CONNECT_RETRIES: usize = 8;
 
+/// Deterministic diagnostic marker prepended to TLS certificate clock-skew
+/// connection failures so UI layers can reliably detect cold-boot clock skew.
+pub const TLS_CLOCK_SKEW_MARKER: &str = "[clock_skew:CERT_NOT_YET_VALID]";
+
+/// Returns `true` when an error message indicates a TLS certificate failure
+/// likely caused by an unsynced cold-boot system clock (`CERT_NOT_YET_VALID`).
+pub fn is_tls_clock_skew_error(msg: &str) -> bool {
+    is_transient_boot_tls_clock_message(msg)
+}
+
 fn is_transient_boot_tls_clock_message(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     [
@@ -808,9 +822,43 @@ fn is_transient_boot_tls_clock_message(msg: &str) -> bool {
         "certificate is not yet valid",
         "certificate has expired",
         "notyetvalid",
+        "cert_not_yet_valid",
+        "not valid yet",
+        "clock_skew",
     ]
     .into_iter()
     .any(|needle| lower.contains(needle))
+}
+
+fn error_has_tls_clock_skew(err: &Error) -> bool {
+    if is_transient_boot_tls_clock_message(&err.to_string()) {
+        return true;
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = match err {
+        Error::Net(net::Error::Io(e)) => Some(e),
+        Error::Net(net::Error::Http(e)) => Some(e),
+        Error::Net(net::Error::WebSocket(e)) => Some(e),
+        _ => None,
+    };
+    while let Some(source) = cur {
+        if is_transient_boot_tls_clock_message(&source.to_string()) {
+            return true;
+        }
+        cur = source.source();
+    }
+    false
+}
+
+fn format_connection_error(err: &Error) -> String {
+    let raw = err.to_string();
+    if error_has_tls_clock_skew(err)
+        && !raw.contains("CERT_NOT_YET_VALID")
+        && !raw.contains("clock_skew")
+    {
+        format!("{TLS_CLOCK_SKEW_MARKER} {raw}")
+    } else {
+        raw
+    }
 }
 
 fn is_transient_dns_or_network_message(msg: &str) -> bool {
@@ -2296,6 +2344,38 @@ mod reconnect_backoff_tests {
             mon.detect_jump_secs(t0 + Duration::from_secs(35 + 42), after_step_wall),
             Some(5_155_145)
         );
+    }
+
+    #[test]
+    fn tls_cert_not_yet_valid_error_is_tagged_as_clock_skew_recoverable() {
+        let cert_err = Error::Net(net::Error::Io(std::io::Error::other(
+            "TLS error: certificate verify failed: certificate is not yet valid",
+        )));
+        assert!(is_transient_boot_connect_error(&cert_err));
+        let formatted = format_connection_error(&cert_err);
+        assert!(formatted.contains("clock_skew"), "expected clock_skew marker: {formatted}");
+        assert!(
+            formatted.contains("CERT_NOT_YET_VALID"),
+            "expected CERT_NOT_YET_VALID marker: {formatted}"
+        );
+        assert!(is_tls_clock_skew_error(&formatted));
+        assert!(is_tls_clock_skew_error("SSL_ERROR_SYSCALL: CERT_NOT_YET_VALID"));
+
+        // Ordinary transport errors are not misclassified as TLS clock skew.
+        let plain_err = Error::Net(net::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        )));
+        let plain_formatted = format_connection_error(&plain_err);
+        assert!(!plain_formatted.contains("clock_skew"));
+        assert!(!is_tls_clock_skew_error(&plain_formatted));
+
+        // Pre-tagged errors are not double-tagged.
+        let pre_tagged = Error::Net(net::Error::Io(std::io::Error::other(
+            "[clock_skew:CERT_NOT_YET_VALID] tls handshake failed",
+        )));
+        let once = format_connection_error(&pre_tagged);
+        assert_eq!(once.matches("CERT_NOT_YET_VALID").count(), 1);
     }
 
     #[test]

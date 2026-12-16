@@ -140,11 +140,19 @@ fn main() -> eframe::Result {
         // Our own title bar (see chrome.rs) instead of the Windows one.
         .with_decorations(false)
         .with_transparent(!odin_session_env);
-    // Dedicated Odin Wayland sessions run fullscreen without a desktop titlebar
-    // or taskbar icon (and winit's Wayland backend ignores window icons), so
-    // skip synchronous 256x256 SVG rasterization on the critical path to first frame.
-    if !odin_session_env {
-        viewport = viewport.with_icon(std::sync::Arc::new(ui::brand::window_icon(256)));
+    // Dedicated Odin Wayland sessions and standard Linux Wayland sessions do not
+    // use client-supplied window icons (winit's Wayland backend ignores them in
+    // favor of `.desktop` app-id lookup), so skip synchronous 256x256 resvg
+    // rasterization on the critical path to first frame. On platforms that use a
+    // window icon, read the cached RGBA buffer when available to avoid resvg.
+    let wayland_display = std::env::var_os("WAYLAND_DISPLAY");
+    let xdg_session_type = std::env::var("XDG_SESSION_TYPE").ok();
+    if !should_skip_boot_window_icon(odin_session_env, wayland_display.as_deref(), xdg_session_type.as_deref()) {
+        let icon_cache_path = preview
+            .is_none()
+            .then(|| image_cache::dir().with_file_name("window-icon-256.rgba"));
+        let icon = load_or_rasterize_window_icon(256, icon_cache_path.as_deref());
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
 
     let options = eframe::NativeOptions {
@@ -162,6 +170,59 @@ fn main() -> eframe::Result {
         odin_session::verify_window(cc)?;
         Ok(Box::new(app::SteamApp::new(cc, link)))
     }))
+}
+
+fn should_skip_boot_window_icon(
+    odin_session_env: bool,
+    wayland_display: Option<&std::ffi::OsStr>,
+    xdg_session_type: Option<&str>,
+) -> bool {
+    if odin_session_env {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if wayland_display.is_some_and(|v| !v.is_empty())
+            || xdg_session_type.is_some_and(|v| v.eq_ignore_ascii_case("wayland"))
+        {
+            return true;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (wayland_display, xdg_session_type);
+    false
+}
+
+fn load_or_rasterize_window_icon(size: u32, cache_path: Option<&std::path::Path>) -> egui::IconData {
+    let expected_len = (size as usize).saturating_mul(size as usize).saturating_mul(4);
+    if let Some(path) = cache_path {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if !meta.file_type().is_symlink() && meta.is_file() && meta.len() == expected_len as u64 {
+                if let Ok(rgba) = std::fs::read(path) {
+                    if rgba.len() == expected_len {
+                        return egui::IconData { rgba, width: size, height: size };
+                    }
+                }
+            }
+        }
+    }
+    let icon = ui::brand::window_icon(size);
+    if let Some(path) = cache_path {
+        if icon.rgba.len() == expected_len {
+            let path = path.to_path_buf();
+            let bytes = icon.rgba.clone();
+            let _ = std::thread::Builder::new().name("icon-cache-save".into()).spawn(move || {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let tmp = path.with_extension("rgba.tmp");
+                if std::fs::write(&tmp, &bytes).is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+            });
+        }
+    }
+    icon
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -550,5 +611,25 @@ mod startup_flag_tests {
         }
         assert_eq!(std::fs::read_to_string(dir.join("aurora.old.log")).unwrap(), "run-1\n");
         assert_eq!(std::fs::read_to_string(dir.join("aurora.log")).unwrap(), "run-2\n");
+    }
+
+    #[test]
+    fn boot_window_icon_skips_odin_and_reuses_cached_rgba() {
+        assert!(super::should_skip_boot_window_icon(true, None, None));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(super::should_skip_boot_window_icon(false, Some(std::ffi::OsStr::new("wayland-0")), None));
+            assert!(super::should_skip_boot_window_icon(false, None, Some("wayland")));
+            assert!(!super::should_skip_boot_window_icon(false, None, Some("x11")));
+        }
+
+        let temp = tempfile::Builder::new().prefix("aurora-icon-cache-").tempdir().unwrap();
+        let cache = temp.path().join("window-icon-16.rgba");
+        let fake_rgba = vec![0xABu8; 16 * 16 * 4];
+        std::fs::write(&cache, &fake_rgba).unwrap();
+        let loaded = super::load_or_rasterize_window_icon(16, Some(&cache));
+        assert_eq!(loaded.width, 16);
+        assert_eq!(loaded.height, 16);
+        assert_eq!(loaded.rgba, fake_rgba);
     }
 }
