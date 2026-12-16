@@ -18,14 +18,25 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import errno
 import json
 import math
+import os
+import re
+import stat
+import struct
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from pathlib import Path
 from typing import Any, Sequence
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms (e.g. Windows)
+    fcntl = None  # type: ignore[assignment]
 
 SCHEMA_VERSION = 1
 
@@ -44,6 +55,28 @@ BOGUS_POWER_RATIO = 4.0
 FRAMETIME_DROP_TIE_PCT = 0.5
 FRAMETIME_P99_TIE_MS = 1.0
 POWER_TIE_W = 0.2
+
+# Linux DRM WAIT_VBLANK ioctl constants (<drm/drm.h>, <asm-generic/ioctl.h>).
+DRM_IOCTL_BASE = ord("d")
+DRM_VBLANK_RELATIVE = 0x1
+DRM_VBLANK_HIGH_CRTC_SHIFT = 1
+DRM_VBLANK_HIGH_CRTC_MASK = 0x0000003E
+DRM_VBLANK_SECONDARY = 0x20000000
+DRM_WAIT_VBLANK_STRUCT_FMT = "@IIll"
+DRM_WAIT_VBLANK_STRUCT_SIZE = struct.calcsize(DRM_WAIT_VBLANK_STRUCT_FMT)
+DRM_IOCTL_WAIT_VBLANK = (
+    (3 << 30)
+    | (DRM_WAIT_VBLANK_STRUCT_SIZE << 16)
+    | (DRM_IOCTL_BASE << 8)
+    | 0x3A
+)
+DEFAULT_DRI_DEVICES: tuple[str, ...] = ("/dev/dri/card0", "/dev/dri/card1")
+DEFAULT_SYSFS_VBLANK_PATHS: tuple[str, ...] = (
+    "/sys/kernel/debug/dri/0/vblank",
+    "/sys/kernel/debug/dri/1/vblank",
+    "/sys/class/drm/card0/device/drm_vblank",
+    "/sys/class/drm/card1/device/drm_vblank",
+)
 
 COMPOSITOR_PROC_ALIASES: dict[str, tuple[str, ...]] = {
     "sway": ("sway", "sway-odin3", "aurora-sway"),
@@ -261,11 +294,13 @@ def compute_frametime_stats(timestamps_ns: Sequence[int], target_hz: float) -> d
             "effective_fps": 0.0,
             "dropped_frames": 0,
             "drop_pct": 0.0,
+            "dropped_frame_pct": 0.0,
         }
 
     ordered = sorted(intervals_ms)
     total_ms = sum(intervals_ms)
     dropped = sum(1 for dt_ms in intervals_ms if dt_ms > drop_threshold_ms)
+    drop_pct = (dropped / count) * 100.0
 
     return {
         "count": count,
@@ -275,32 +310,24 @@ def compute_frametime_stats(timestamps_ns: Sequence[int], target_hz: float) -> d
         "max_ms": float(ordered[-1]),
         "effective_fps": (1000.0 * count / total_ms) if total_ms > 0.0 else 0.0,
         "dropped_frames": dropped,
-        "drop_pct": (dropped / count) * 100.0,
+        "drop_pct": drop_pct,
+        "dropped_frame_pct": drop_pct,
     }
 
 
-def parse_frametime_csv(path: str | Path) -> list[int]:
-    """Read nanosecond timestamps from an optional DRM vblank / frametime CSV.
-
-    Supports:
-      - Named column: t_ns / timestamp_ns / vblank_ns
-      - Named column: frametime_ms / dt_ms (integrated into synthetic ns timestamps)
-      - Headerless single-column integer ns timestamps
-    """
-    p = Path(path)
-    if not p.is_file():
-        return []
-    text = p.read_text(encoding="utf-8", errors="replace").strip()
-    if not text:
+def _parse_frametime_csv_text(text: str) -> list[int]:
+    """Parse nanosecond timestamps from CSV or headerless single-column text."""
+    stripped = text.strip()
+    if not stripped:
         return []
 
-    rows = list(csv.reader(text.splitlines()))
+    rows = list(csv.reader(stripped.splitlines()))
     if not rows:
         return []
 
     header = [col.strip().lower() for col in rows[0]]
-    ns_col_names = ("t_ns", "timestamp_ns", "vblank_ns", "ns")
-    ms_col_names = ("frametime_ms", "dt_ms", "frame_ms")
+    ns_col_names = ("t_ns", "timestamp_ns", "vblank_ns", "presented_ns", "ns")
+    ms_col_names = ("frametime_ms", "frame_time_ms", "dt_ms", "frame_ms")
 
     ns_idx = next((i for i, c in enumerate(header) if c in ns_col_names), None)
     if ns_idx is not None:
@@ -338,6 +365,416 @@ def parse_frametime_csv(path: str | Path) -> list[int]:
         except ValueError:
             continue
     return out
+
+
+def parse_frametime_csv(path: str | Path) -> list[int]:
+    """Read nanosecond timestamps from an optional DRM vblank / frametime CSV.
+
+    Supports:
+      - Named column: t_ns / timestamp_ns / vblank_ns / presented_ns
+      - Named column: frametime_ms / frame_time_ms / dt_ms (integrated into synthetic ns timestamps)
+      - Headerless single-column integer ns timestamps
+    """
+    p = Path(path)
+    if not p.is_file():
+        return []
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return _parse_frametime_csv_text(text)
+
+
+_RE_WP_PRESENTED = re.compile(
+    r"wp_presentation_feedback@\d+\.presented\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)"
+)
+_RE_KV_PAIR = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)")
+_RE_SYSFS_VBLANK_SEQ = re.compile(
+    r"(?:\bvblank(?:_count)?|\bseq(?:uence)?)\s*[=:]?\s*(\d+)", re.IGNORECASE
+)
+
+
+def _extract_ts_from_mapping(mapping: dict[str, Any]) -> tuple[int | None, float | None]:
+    """Extract either an absolute timestamp in ns or a frame delta in ms from a dict."""
+    event = mapping.get("event")
+    if isinstance(event, str) and event.strip().lower() == "discarded":
+        return None, None
+
+    if "tv_sec_hi" in mapping and "tv_sec_lo" in mapping and "tv_nsec" in mapping:
+        try:
+            sec = (int(mapping["tv_sec_hi"]) << 32) | int(mapping["tv_sec_lo"])
+            nsec = int(mapping["tv_nsec"])
+            return sec * 1_000_000_000 + nsec, None
+        except (TypeError, ValueError):
+            pass
+
+    for sec_key in ("tv_sec", "sec"):
+        if sec_key in mapping:
+            if "tv_nsec" in mapping or "nsec" in mapping:
+                nsec_key = "tv_nsec" if "tv_nsec" in mapping else "nsec"
+                try:
+                    return int(mapping[sec_key]) * 1_000_000_000 + int(mapping[nsec_key]), None
+                except (TypeError, ValueError):
+                    pass
+            if "tv_usec" in mapping or "usec" in mapping:
+                usec_key = "tv_usec" if "tv_usec" in mapping else "usec"
+                try:
+                    return (
+                        int(mapping[sec_key]) * 1_000_000_000 + int(mapping[usec_key]) * 1_000,
+                        None,
+                    )
+                except (TypeError, ValueError):
+                    pass
+
+    for ns_key in ("t_ns", "timestamp_ns", "vblank_ns", "presented_ns"):
+        if ns_key in mapping:
+            try:
+                return int(float(mapping[ns_key])), None
+            except (TypeError, ValueError):
+                pass
+
+    for ms_key in ("frametime_ms", "frame_time_ms", "dt_ms", "frame_ms"):
+        if ms_key in mapping:
+            try:
+                dt_ms = float(mapping[ms_key])
+                if dt_ms > 0.0:
+                    return None, dt_ms
+            except (TypeError, ValueError):
+                pass
+
+    return None, None
+
+
+def parse_frametime_log_text(text: str) -> list[int]:
+    """Parse nanosecond presentation timestamps from wp_presentation or compositor logs.
+
+    Supported formats:
+      - WAYLAND_DEBUG=1 `wp_presentation_feedback@N.presented(tv_sec_hi, tv_sec_lo, tv_nsec, ...)`
+      - JSON / NDJSON lines with `tv_sec`/`tv_nsec`, `tv_sec`/`tv_usec`, `t_ns`/`vblank_ns`,
+        or `frametime_ms`/`dt_ms`
+      - Key-value log lines (e.g. `presented tv_sec=12 tv_nsec=340000000`, `vblank_ns=...`,
+        `frametime_ms=8.33`)
+      - Fallback to CSV / headerless integer ns timestamps
+    """
+    abs_ts: list[int] = []
+    rel_dt_ms: list[float] = []
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        # 1. WAYLAND_DEBUG wp_presentation_feedback.presented(...)
+        m_wp = _RE_WP_PRESENTED.search(line)
+        if m_wp:
+            sec_hi = int(m_wp.group(1))
+            sec_lo = int(m_wp.group(2))
+            nsec = int(m_wp.group(3))
+            abs_ts.append(((sec_hi << 32) | sec_lo) * 1_000_000_000 + nsec)
+            continue
+
+        # 2. JSON / NDJSON line
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                obj = None
+            if isinstance(obj, dict):
+                ts_ns, dt_ms = _extract_ts_from_mapping(obj)
+                if ts_ns is not None:
+                    abs_ts.append(ts_ns)
+                    continue
+                if dt_ms is not None:
+                    rel_dt_ms.append(dt_ms)
+                    continue
+
+        # 3. Key-value frame event line
+        if "discarded" in line.lower() and "presented" not in line.lower():
+            continue
+        kv_pairs = _RE_KV_PAIR.findall(line)
+        if kv_pairs:
+            kv_map = {k.lower(): v for k, v in kv_pairs}
+            ts_ns, dt_ms = _extract_ts_from_mapping(kv_map)
+            if ts_ns is not None:
+                abs_ts.append(ts_ns)
+                continue
+            if dt_ms is not None:
+                rel_dt_ms.append(dt_ms)
+                continue
+
+    if abs_ts:
+        return abs_ts
+
+    if rel_dt_ms:
+        out = [0]
+        acc = 0
+        for dt_ms in rel_dt_ms:
+            acc += int(round(dt_ms * 1_000_000.0))
+            out.append(acc)
+        return out
+
+    return _parse_frametime_csv_text(text)
+
+
+def parse_frametime_log(path: str | Path) -> list[int]:
+    """Read and parse a wp_presentation / compositor frame-event log file (read-only)."""
+    p = Path(path)
+    if not p.is_file():
+        return []
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return parse_frametime_log_text(text)
+
+
+def drm_vblank_request_type(crtc_index: int = 0, *, relative: bool = True) -> int:
+    """Encode drm_vblank_seq_type flags for DRM_IOCTL_WAIT_VBLANK."""
+    req_type = DRM_VBLANK_RELATIVE if relative else 0
+    if crtc_index == 1:
+        req_type |= DRM_VBLANK_SECONDARY
+    elif crtc_index > 1:
+        req_type |= (crtc_index << DRM_VBLANK_HIGH_CRTC_SHIFT) & DRM_VBLANK_HIGH_CRTC_MASK
+    return req_type
+
+
+def pack_drm_vblank_request(
+    crtc_index: int = 0,
+    sequence: int = 1,
+    *,
+    relative: bool = True,
+    fmt: str = DRM_WAIT_VBLANK_STRUCT_FMT,
+) -> bytearray:
+    """Pack a `union drm_wait_vblank` request buffer for ioctl()."""
+    req_type = drm_vblank_request_type(crtc_index, relative=relative)
+    buf = bytearray(struct.calcsize(fmt))
+    struct.pack_into(fmt, buf, 0, req_type, int(sequence), 0, 0)
+    return buf
+
+
+def unpack_drm_vblank_reply(
+    buf: bytes | bytearray,
+    *,
+    fmt: str = DRM_WAIT_VBLANK_STRUCT_FMT,
+) -> dict[str, int]:
+    """Unpack a `struct drm_wait_vblank_reply` buffer and compute timestamp_ns."""
+    reply_type, sequence, tval_sec, tval_usec = struct.unpack_from(fmt, buf, 0)
+    if tval_sec > 0 or tval_usec > 0:
+        timestamp_ns = int(tval_sec) * 1_000_000_000 + int(tval_usec) * 1_000
+    else:
+        timestamp_ns = 0
+    return {
+        "type": int(reply_type),
+        "sequence": int(sequence),
+        "tval_sec": int(tval_sec),
+        "tval_usec": int(tval_usec),
+        "timestamp_ns": timestamp_ns,
+    }
+
+
+def parse_drm_vblank_sysfs_text(text: str) -> tuple[int | None, int | None]:
+    """Parse (vblank_seq, timestamp_ns) from a sysfs/debugfs drm_vblank file."""
+    stripped = text.strip()
+    if not stripped:
+        return None, None
+
+    # Plain integer vblank counter (e.g. "12345")
+    if stripped.isdigit():
+        return int(stripped), None
+
+    kv_pairs = _RE_KV_PAIR.findall(stripped)
+    ts_ns: int | None = None
+    if kv_pairs:
+        kv_map = {k.lower(): v for k, v in kv_pairs}
+        ts_ns, _ = _extract_ts_from_mapping(kv_map)
+
+    seq: int | None = None
+    m_seq = _RE_SYSFS_VBLANK_SEQ.search(stripped)
+    if m_seq:
+        try:
+            seq = int(m_seq.group(1))
+        except ValueError:
+            seq = None
+
+    return seq, ts_ns
+
+
+class DrmVblankSampler:
+    """Strictly read-only, stdlib-only DRM CRTC vblank sampler with sysfs fallback.
+
+    Runs in a daemon background thread during `--collect` so vblank timestamps are
+    captured at full panel refresh rate (60/120 Hz) without blocking the 100 ms
+    telemetry polling loop. Degrades gracefully on non-Linux or when `/dev/dri`
+    is inaccessible.
+    """
+
+    def __init__(
+        self,
+        duration_s: float,
+        *,
+        vblank_device: str | None = None,
+        vblank_crtc: int | None = None,
+        sysfs_poll_s: float = 0.004,
+    ) -> None:
+        self.duration_s = max(0.0, float(duration_s))
+        self.vblank_device = vblank_device
+        self.vblank_crtc = vblank_crtc
+        self.sysfs_poll_s = max(0.001, float(sysfs_poll_s))
+
+        self._timestamps_ns: list[int] = []
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.source: str | None = None
+        self.device: str | None = None
+        self.crtc: int | None = None
+
+    def start(self) -> None:
+        if self.duration_s <= 0.0 and not self.vblank_device:
+            return
+        self._thread = threading.Thread(
+            target=self._run,
+            name="odin3-drm-vblank-sampler",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _record_ts(self, ts_ns: int) -> None:
+        if ts_ns <= 0:
+            return
+        with self._lock:
+            if not self._timestamps_ns or ts_ns > self._timestamps_ns[-1]:
+                self._timestamps_ns.append(ts_ns)
+
+    def _try_drm_ioctl(self, deadline: float) -> bool:
+        if fcntl is None or not sys.platform.startswith("linux"):
+            return False
+
+        candidates = (self.vblank_device,) if self.vblank_device else DEFAULT_DRI_DEVICES
+        crtc_candidates = (self.vblank_crtc,) if self.vblank_crtc is not None else (0, 1)
+        open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+
+        for dev_path in candidates:
+            if not dev_path:
+                continue
+            try:
+                st = os.stat(dev_path)
+            except OSError:
+                continue
+            if not stat.S_ISCHR(st.st_mode):
+                continue
+
+            fd: int | None = None
+            try:
+                fd = os.open(dev_path, open_flags)
+            except OSError:
+                continue
+
+            try:
+                chosen_crtc: int | None = None
+                for crtc_idx in crtc_candidates:
+                    probe_buf = pack_drm_vblank_request(crtc_idx, sequence=0, relative=True)
+                    try:
+                        fcntl.ioctl(fd, DRM_IOCTL_WAIT_VBLANK, probe_buf, True)
+                    except OSError:
+                        continue
+                    chosen_crtc = crtc_idx
+                    reply = unpack_drm_vblank_reply(probe_buf)
+                    ts_ns = reply["timestamp_ns"] or time.monotonic_ns()
+                    self._record_ts(ts_ns)
+                    break
+
+                if chosen_crtc is None:
+                    continue
+
+                self.source = "drm_vblank_ioctl"
+                self.device = dev_path
+                self.crtc = chosen_crtc
+
+                while not self._stop_event.is_set() and time.monotonic() < deadline:
+                    wait_buf = pack_drm_vblank_request(chosen_crtc, sequence=1, relative=True)
+                    try:
+                        fcntl.ioctl(fd, DRM_IOCTL_WAIT_VBLANK, wait_buf, True)
+                    except OSError as exc:
+                        if exc.errno == errno.EINTR:
+                            continue
+                        break
+                    reply = unpack_drm_vblank_reply(wait_buf)
+                    ts_ns = reply["timestamp_ns"] or time.monotonic_ns()
+                    self._record_ts(ts_ns)
+
+                return True
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        return False
+
+    def _try_sysfs_vblank(self, deadline: float) -> bool:
+        candidates = (self.vblank_device,) if self.vblank_device else DEFAULT_SYSFS_VBLANK_PATHS
+        chosen_path: Path | None = None
+        for raw_path in candidates:
+            if not raw_path:
+                continue
+            p = Path(raw_path)
+            try:
+                if p.is_file():
+                    p.read_text(encoding="utf-8", errors="replace")
+                    chosen_path = p
+                    break
+            except OSError:
+                continue
+
+        if chosen_path is None:
+            return False
+
+        self.source = "sysfs_drm_vblank"
+        self.device = str(chosen_path)
+        last_seq: int | None = None
+
+        while not self._stop_event.is_set():
+            try:
+                text = chosen_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                break
+            seq, ts_ns = parse_drm_vblank_sysfs_text(text)
+            if ts_ns is not None:
+                self._record_ts(ts_ns)
+                if seq is not None:
+                    last_seq = seq
+            elif seq is not None:
+                if last_seq is None or seq > last_seq:
+                    self._record_ts(time.monotonic_ns())
+                    last_seq = seq
+
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            sleep_for = min(self.sysfs_poll_s, deadline - now)
+            if sleep_for > 0:
+                self._stop_event.wait(sleep_for)
+
+        return True
+
+    def _run(self) -> None:
+        deadline = time.monotonic() + self.duration_s
+        try:
+            if self._try_drm_ioctl(deadline):
+                return
+            self._try_sysfs_vblank(deadline)
+        except Exception:
+            # Never crash telemetry collection on vblank probing errors.
+            return
+
+    def stop_and_collect(self, join_timeout: float = 0.25) -> tuple[list[int], str | None, str | None]:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=join_timeout)
+        with self._lock:
+            return list(self._timestamps_ns), self.source, self.device
 
 
 def _parse_int(raw: str | None) -> int | None:
@@ -626,6 +1063,9 @@ def collect_live_report(
     game_proc: str | None = None,
     interval_ms: int = 100,
     frametime_csv: str | None = None,
+    frametime_log: str | None = None,
+    vblank_device: str | None = None,
+    vblank_crtc: int | None = None,
     battery_uevent_path: str | Path = "/sys/class/power_supply/battery/uevent",
     thermal_root: str | Path = "/sys/class/thermal",
 ) -> dict[str, Any]:
@@ -634,6 +1074,15 @@ def collect_live_report(
     duration_s = max(0.0, float(seconds))
     start_mono = time.monotonic()
     deadline = start_mono + duration_s
+
+    vblank_sampler: DrmVblankSampler | None = None
+    if not frametime_log and not frametime_csv:
+        vblank_sampler = DrmVblankSampler(
+            duration_s,
+            vblank_device=vblank_device,
+            vblank_crtc=vblank_crtc,
+        )
+        vblank_sampler.start()
 
     scanout_counts: Counter[str] = Counter()
     fourcc_counts: Counter[str] = Counter()
@@ -726,11 +1175,30 @@ def collect_live_report(
 
     elapsed_s = max(0.0, time.monotonic() - start_mono)
 
-    # Frametime source: prefer explicit DRM vblank/frametime CSV when supplied.
-    if frametime_csv:
+    vblank_timestamps: list[int] = []
+    vblank_source: str | None = None
+    vblank_dev_used: str | None = None
+    if vblank_sampler is not None:
+        vblank_timestamps, vblank_source, vblank_dev_used = vblank_sampler.stop_and_collect()
+
+    # Frametime source priority:
+    #   1. Explicit wp_presentation / compositor frame-event log (--frametime-log)
+    #   2. Explicit frametime/vblank CSV (--frametime-csv)
+    #   3. Live DRM vblank ioctl or sysfs/drm_vblank sampler
+    #   4. Fallback to odin3-planes framebuffer change timestamps
+    if frametime_log:
+        log_timestamps = parse_frametime_log(frametime_log)
+        frametime_stats = compute_frametime_stats(log_timestamps, hz)
+        frametime_source = "frametime_log"
+    elif frametime_csv:
         csv_timestamps = parse_frametime_csv(frametime_csv)
         frametime_stats = compute_frametime_stats(csv_timestamps, hz)
         frametime_source = "csv"
+    elif len(vblank_timestamps) >= 2 and vblank_source:
+        frametime_stats = compute_frametime_stats(vblank_timestamps, hz)
+        frametime_source = vblank_source
+        if vblank_dev_used:
+            frametime_stats["device"] = vblank_dev_used
     else:
         frametime_stats = compute_frametime_stats(fb_timestamps_ns, hz)
         frametime_source = "planes_fb_changes"
@@ -847,6 +1315,21 @@ def _metric_float(d: dict[str, Any], *keys: str) -> float | None:
         return None
 
 
+def _frametime_metric(report: dict[str, Any], *keys: str) -> float | None:
+    """Read a frametime metric when valid samples exist, supporting alias keys."""
+    ft = report.get("frametime")
+    if not isinstance(ft, dict):
+        return None
+    cnt = ft.get("count")
+    if isinstance(cnt, (int, float)) and not isinstance(cnt, bool) and cnt <= 0:
+        return None
+    for key in keys:
+        val = _metric_float(ft, key)
+        if val is not None:
+            return val
+    return None
+
+
 def _compare_pair_by_rubric(a: dict[str, Any], b: dict[str, Any]) -> tuple[int, str]:
     """Compare two reports strictly by Aurora's rubric.
 
@@ -869,20 +1352,25 @@ def _compare_pair_by_rubric(a: dict[str, Any], b: dict[str, Any]) -> tuple[int, 
         return 1, "Functionality completeness"
 
     # Tier 2: Frametime & latency
-    a_drop = _metric_float(a, "frametime", "drop_pct")
-    b_drop = _metric_float(b, "frametime", "drop_pct")
+    a_drop = _frametime_metric(a, "drop_pct", "dropped_frame_pct")
+    b_drop = _frametime_metric(b, "drop_pct", "dropped_frame_pct")
     if a_drop is not None and b_drop is not None and abs(a_drop - b_drop) > FRAMETIME_DROP_TIE_PCT:
         return (-1 if a_drop < b_drop else 1), "Frametime & latency (dropped frames)"
 
-    a_p99 = _metric_float(a, "frametime", "p99_ms")
-    b_p99 = _metric_float(b, "frametime", "p99_ms")
+    a_p99 = _frametime_metric(a, "p99_ms")
+    b_p99 = _frametime_metric(b, "p99_ms")
     if a_p99 is not None and b_p99 is not None and abs(a_p99 - b_p99) > FRAMETIME_P99_TIE_MS:
         return (-1 if a_p99 < b_p99 else 1), "Frametime & latency (P99 frametime)"
 
-    a_p95 = _metric_float(a, "frametime", "p95_ms")
-    b_p95 = _metric_float(b, "frametime", "p95_ms")
+    a_p95 = _frametime_metric(a, "p95_ms")
+    b_p95 = _frametime_metric(b, "p95_ms")
     if a_p95 is not None and b_p95 is not None and abs(a_p95 - b_p95) > FRAMETIME_P99_TIE_MS:
         return (-1 if a_p95 < b_p95 else 1), "Frametime & latency (P95 frametime)"
+
+    a_p50 = _frametime_metric(a, "p50_ms")
+    b_p50 = _frametime_metric(b, "p50_ms")
+    if a_p50 is not None and b_p50 is not None and abs(a_p50 - b_p50) > FRAMETIME_P99_TIE_MS:
+        return (-1 if a_p50 < b_p50 else 1), "Frametime & latency (P50 frametime)"
 
     a_ds = _metric_float(a, "scanout", "direct_scanout_pct")
     b_ds = _metric_float(b, "scanout", "direct_scanout_pct")
@@ -901,8 +1389,14 @@ def _compare_pair_by_rubric(a: dict[str, Any], b: dict[str, Any]) -> tuple[int, 
         return (-1 if a_cpu < b_cpu else 1), "Lower power consumption (compositor CPU)"
 
     # Fine-grained tie-breaker if still equal within tolerances.
+    if a_drop is not None and b_drop is not None and a_drop != b_drop:
+        return (-1 if a_drop < b_drop else 1), "Frametime & latency (dropped frames tie-break)"
     if a_p99 is not None and b_p99 is not None and a_p99 != b_p99:
         return (-1 if a_p99 < b_p99 else 1), "Frametime & latency (P99 tie-break)"
+    if a_p95 is not None and b_p95 is not None and a_p95 != b_p95:
+        return (-1 if a_p95 < b_p95 else 1), "Frametime & latency (P95 tie-break)"
+    if a_p50 is not None and b_p50 is not None and a_p50 != b_p50:
+        return (-1 if a_p50 < b_p50 else 1), "Frametime & latency (P50 tie-break)"
     if a_pwr is not None and b_pwr is not None and a_pwr != b_pwr:
         return (-1 if a_pwr < b_pwr else 1), "Lower power consumption (power tie-break)"
 
@@ -1025,7 +1519,7 @@ def compare_reports_markdown(reports: Sequence[dict[str, Any]]) -> str:
         ft = rep.get("frametime") or {}
         hz = _metric_float(rep, "target_hz")
         ds_pct = _metric_float(rep, "scanout", "direct_scanout_pct")
-        drop_pct = _metric_float(rep, "frametime", "drop_pct")
+        drop_pct = _frametime_metric(rep, "drop_pct", "dropped_frame_pct")
 
         row = [
             str(rep.get("compositor", "unknown")),
@@ -1106,6 +1600,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--game-proc", default=None, help="Optional game process name to track CPU% and RSS MB.")
     parser.add_argument("--interval-ms", type=int, default=100, help="Polling interval in milliseconds.")
     parser.add_argument("--frametime-csv", default=None, help="Optional DRM vblank/frametime CSV input.")
+    parser.add_argument(
+        "--frametime-log",
+        default=None,
+        help="Optional wp_presentation / compositor frame-event log input.",
+    )
+    parser.add_argument(
+        "--vblank-device",
+        default=None,
+        help="Optional DRM device (/dev/dri/card0, card1) or sysfs drm_vblank file for live vblank sampling.",
+    )
+    parser.add_argument(
+        "--vblank-crtc",
+        type=int,
+        default=None,
+        help="Optional DRM CRTC pipe index (0, 1, ...) for DRM_IOCTL_WAIT_VBLANK.",
+    )
     parser.add_argument("--battery-uevent", default="/sys/class/power_supply/battery/uevent", help="Battery uevent path.")
     parser.add_argument("--thermal-root", default="/sys/class/thermal", help="Thermal zones root directory.")
     parser.add_argument("--out", default=None, help="Output JSON report path for --collect.")
@@ -1131,6 +1641,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             game_proc=args.game_proc,
             interval_ms=args.interval_ms,
             frametime_csv=args.frametime_csv,
+            frametime_log=args.frametime_log,
+            vblank_device=args.vblank_device,
+            vblank_crtc=args.vblank_crtc,
             battery_uevent_path=args.battery_uevent,
             thermal_root=args.thermal_root,
         )
