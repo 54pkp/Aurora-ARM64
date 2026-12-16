@@ -12,6 +12,67 @@ use std::{
     time::Instant,
 };
 use tokio::sync::mpsc::{self, Receiver, Sender, error::TrySendError};
+
+// The offline host-check fixture never reads or writes local shortcuts.
+pub(super) mod shortcuts {
+    use crate::inventory::Plugin;
+    use serde_json::Value;
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct Context;
+
+    #[derive(Clone, Debug)]
+    pub(crate) enum Operation {}
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Error {
+        Storage,
+    }
+
+    impl Error {
+        pub(crate) fn client_message(self) -> &'static str {
+            "Aurora shortcut service unavailable"
+        }
+    }
+
+    impl Operation {
+        pub(crate) fn is_mutating(&self) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn grant_method(&self) -> &'static str {
+            match *self {}
+        }
+
+        pub(crate) fn canonical_args(&self) -> String {
+            match *self {}
+        }
+    }
+
+    impl Context {
+        pub(crate) fn for_view(
+            _owner: Option<u64>,
+            _plugin: &Plugin,
+            _fixture: bool,
+            _read_only: bool,
+        ) -> Option<Self> {
+            None
+        }
+
+        pub(crate) fn execute(self, op: Operation) -> Result<Value, Error> {
+            match op {}
+        }
+    }
+
+    pub(crate) fn is_shortcut_method(_method: &str, _args: &Value) -> bool {
+        false
+    }
+
+    pub(crate) fn parse_request(_method: &str, _args: &Value) -> Result<Operation, Error> {
+        Err(Error::Storage)
+    }
+}
+
 include!(concat!(env!("OUT_DIR"), "/runtime_module.rs"));
 use runtime::Fault;
 include!(concat!(env!("OUT_DIR"), "/parent.rs"));
