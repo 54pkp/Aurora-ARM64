@@ -724,12 +724,20 @@ pub struct SteamApp {
     pub state: State,
     content_language: &'static str,
     pub local: LocalState,
+    #[allow(dead_code)]
+    pub(crate) local_rev: u64,
+    #[allow(dead_code)]
+    pub(crate) apps_rev: u64,
+    #[allow(dead_code)]
+    pub(crate) player_games_rev: u64,
     local_tx: mpsc::Sender<LocalState>,
     local_rx: mpsc::Receiver<LocalState>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     boot_net: Option<odin_boot_net::Wait>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     boot_media: Option<odin_boot_media::Watch>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    boot_media_started: bool,
     pub registry: Registry,
     pub prefs: Prefs,
     pub saved: Vec<SavedAccount>,
@@ -798,7 +806,10 @@ pub struct SteamApp {
     logo_tex: Option<(PathBuf, egui::TextureWrapMode, egui::TextureHandle)>,
     last_hot_reload_check: f64,
     native_appearance: Option<themes::native::NativeAppearanceWatcher>,
+    #[cfg(target_os = "linux")]
+    native_appearance_probe_until: Option<f64>,
     applied_native_artwork: Option<Arc<ui::native_style::NativeControlArtwork>>,
+    drained_in_logic: bool,
 }
 
 // Only localized read results are filtered. Never drop mutation receipts or unlock events.
@@ -812,6 +823,36 @@ fn content_reply_matches(event: &Event, current: &str) -> bool {
             | Response::Achievements { language, .. }) => language == current,
         _ => true,
     }
+}
+
+fn bump_state_revs(
+    e: &Event,
+    prev_steam_id: model::SteamId,
+    apps_rev: &mut u64,
+    player_games_rev: &mut u64,
+) {
+    match e {
+        Event::Apps(_) => *apps_rev = apps_rev.wrapping_add(1),
+        Event::PlayerGames { .. } => *player_games_rev = player_games_rev.wrapping_add(1),
+        Event::LoggedOut { .. } | Event::LoginFailed(_) | Event::ConnectionError { .. } => {
+            *apps_rev = apps_rev.wrapping_add(1);
+            *player_games_rev = player_games_rev.wrapping_add(1);
+        }
+        Event::LoggedIn { steam_id, .. } if prev_steam_id != *steam_id => {
+            *apps_rev = apps_rev.wrapping_add(1);
+            *player_games_rev = player_games_rev.wrapping_add(1);
+        }
+        _ => {}
+    }
+}
+
+fn is_odin_session() -> bool {
+    cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        && std::env::var_os("AURORA_ODIN_SESSION").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+fn skip_pending_size_spin(fullscreen: bool, viewport_fullscreen: bool, odin_session: bool) -> bool {
+    fullscreen || viewport_fullscreen || odin_session
 }
 
 fn clear_localized_reads(state: &mut State) {
@@ -928,14 +969,10 @@ impl SteamApp {
         // Store pages and game news, saved next to the pictures.
         store::disk::init(crate::image_cache::dir().with_file_name("pages"));
         // `--no-local`: don't read this PC's Steam library (clean demo screenshots).
-        let local = if std::env::args().any(|a| a == "--no-local") {
-            LocalState::default()
-        } else {
-            local::load(None).unwrap_or_else(|e| {
-                tracing::warn!("local Steam library: {e}");
-                LocalState::default()
-            })
-        };
+        // Start with an empty local snapshot and load asynchronously so frame 1
+        // never blocks on VDF / appmanifest disk scans.
+        let no_local = std::env::args().any(|a| a == "--no-local");
+        let local = LocalState::default();
 
         let demo = std::env::args().any(|a| a == "--demo");
         let (tx, events) = mpsc::channel();
@@ -1067,8 +1104,13 @@ impl SteamApp {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             boot_net,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            boot_media: odin_boot_media::Watch::start(&local, &cc.egui_ctx, demo),
+            boot_media: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            boot_media_started: false,
             local,
+            local_rev: 0,
+            apps_rev: 0,
+            player_games_rev: 0,
             local_tx,
             local_rx,
             registry,
@@ -1127,7 +1169,10 @@ impl SteamApp {
             logo_tex: None,
             last_hot_reload_check: 0.0,
             native_appearance: None,
+            #[cfg(target_os = "linux")]
+            native_appearance_probe_until: None,
             applied_native_artwork: None,
+            drained_in_logic: false,
         };
         // `--page=inventory --arg=listings`: open a page at startup (handy with --demo).
         let flag = |name: &str| std::env::args().find_map(|a| a.strip_prefix(&format!("--{name}=")).map(String::from));
@@ -1161,6 +1206,9 @@ impl SteamApp {
             }
             app.overlay.open = true;
         }
+        if !no_local {
+            app.reload_local_async(&cc.egui_ctx);
+        }
         app
     }
 
@@ -1192,13 +1240,17 @@ impl SteamApp {
         if client::store::preview_root().is_some() {
             return;
         }
-        let root = self.local.steam_root.clone();
+        let root = (!self.local.steam_root.as_os_str().is_empty())
+            .then(|| self.local.steam_root.clone());
         let tx = self.local_tx.clone();
         let ctx = ctx.clone();
         self._rt.spawn_blocking(move || {
-            if let Ok(l) = local::load(Some(root)) {
-                let _ = tx.send(l);
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            match local::load(root) {
+                Ok(l) => {
+                    let _ = tx.send(l);
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+                Err(e) => tracing::warn!("local Steam library: {e}"),
             }
         });
     }
@@ -1243,8 +1295,18 @@ impl SteamApp {
             clear_localized_reads(&mut self.state);
             self.bigpicture.on_language_changed(language);
         }
+        let mut local_updated = false;
         while let Ok(l) = self.local_rx.try_recv() {
             self.local = l;
+            local_updated = true;
+        }
+        if local_updated {
+            self.local_rev = self.local_rev.wrapping_add(1);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !self.boot_media_started {
+                self.boot_media_started = true;
+                self.boot_media = odin_boot_media::Watch::start(&self.local, ctx, self.demo);
+            }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if !self.exiting && self.state.launching.is_none() && self.state.playing.is_none()
@@ -1331,7 +1393,9 @@ impl SteamApp {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             self.bigpicture.before_decky_event(&e, &self.state);
             let was_online = self.state.online();
+            let prev_steam_id = self.state.steam_id;
             self.state.apply(&e);
+            bump_state_revs(&e, prev_steam_id, &mut self.apps_rev, &mut self.player_games_rev);
             if client::STANDALONE_ARM {
                 self.launch_progress.observe(&e, self.state.launching);
             }
@@ -1503,9 +1567,7 @@ impl SteamApp {
                     self.overlay.set_controller_applied(*app_id, source.clone());
                 }
                 Event::MoveFinished { result: Ok(_), .. } | Event::RestoreFinished { result: Ok(_), .. } => {
-                    if client::store::preview_root().is_none() && let Ok(l) = local::load(Some(self.local.steam_root.clone())) {
-                        self.local = l;
-                    }
+                    self.reload_local_async(ctx);
                 }
                 Event::Error(msg) => {
                     if let Some((app_id, kind)) = self.steam_handoff_tracker.on_error(self.state.steam_id, now, msg) {
@@ -1729,9 +1791,7 @@ impl SteamApp {
                     self.navigate("community".into(), Some(arg));
                 }
                 Action::ReloadLocal => {
-                    if client::store::preview_root().is_none() && let Ok(l) = local::load(Some(self.local.steam_root.clone())) {
-                        self.local = l;
-                    }
+                    self.reload_local_async(ctx);
                 }
                 Action::MarkRead(id) => {
                     self.state.unread.remove(&id);
@@ -1874,11 +1934,31 @@ impl SteamApp {
             // The watcher reads desktop settings off the UI thread. Keep it
             // alive only for opted-in themes, independently of file hot reload.
             if native {
+                let created = self.native_appearance.is_none();
                 let watcher = self.native_appearance.get_or_insert_with(themes::native::NativeAppearanceWatcher::new);
+                #[cfg(target_os = "linux")]
+                if created {
+                    self.native_appearance_probe_until = Some(now + 2.0);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = created;
                 if let Some(appearance) = watcher.latest() {
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.native_appearance_probe_until = None;
+                    }
                     if st.manager.set_native_appearance(appearance) {
                         st.revision = st.revision.wrapping_add(1);
                         st.dirty = true;
+                    }
+                } else {
+                    #[cfg(target_os = "linux")]
+                    if let Some(until) = self.native_appearance_probe_until {
+                        if now < until {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                        } else {
+                            self.native_appearance_probe_until = None;
+                        }
                     }
                 }
                 if let Some(artwork) = watcher.latest_artwork() {
@@ -1888,9 +1968,12 @@ impl SteamApp {
                         self.applied_native_artwork = Some(artwork);
                     }
                 }
-                ctx.request_repaint_after(std::time::Duration::from_millis(500));
             } else {
                 self.native_appearance = None;
+                #[cfg(target_os = "linux")]
+                {
+                    self.native_appearance_probe_until = None;
+                }
                 self.applied_native_artwork = None;
                 ui::native_style::clear(ctx);
             }
@@ -2829,6 +2912,7 @@ impl eframe::App for SteamApp {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         crate::bigpicture::odin::logic(self, ctx);
         crate::overlay::logic(self, ctx);
+        self.drained_in_logic = true;
     }
 
     fn post_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -2903,21 +2987,20 @@ impl eframe::App for SteamApp {
         if self.exiting && self.hidden {
             return;
         }
-        // "Limit to 60 fps" (Settings > Accessibility): at most 60 frames a
-        // second, even on faster monitors. A frame that comes sooner waits
-        // out the rest of its 1/60 s. Idle windows draw nothing, and slower
-        // timed redraws keep their own pace.
+        let ctx = ui.ctx().clone();
+        // "Limit to 60 fps" (Settings > Accessibility): never sleep on the GUI
+        // thread (which stalls Wayland/input dispatch); pace redraws via egui's
+        // repaint scheduler instead.
         if self.prefs.cap_fps {
             const MIN_FRAME: std::time::Duration = std::time::Duration::from_micros(16_667);
             if let Some(last) = self.last_frame {
                 let elapsed = last.elapsed();
                 if elapsed < MIN_FRAME {
-                    std::thread::sleep(MIN_FRAME - elapsed);
+                    ctx.request_repaint_after(MIN_FRAME.saturating_sub(elapsed));
                 }
             }
         }
         self.last_frame = Some(std::time::Instant::now());
-        let ctx = ui.ctx().clone();
         self.sync_theme_state(&ctx);
         self.autoscroll.paint(&ctx, self.prefs.theme.accent);
         if self.applied_zoom != self.prefs.zoom {
@@ -2965,13 +3048,15 @@ impl eframe::App for SteamApp {
             }
         }
         self.sync_client_preferences(false);
-        self.drain_events(&ctx, &mut actions);
-        self.taskbar.update(&self.state.downloads);
-        self.handle_tray(&ctx, frame, &mut actions);
-        if self.exiting && self.hidden {
-            return;
+        if !std::mem::take(&mut self.drained_in_logic) {
+            self.drain_events(&ctx, &mut actions);
+            self.handle_tray(&ctx, frame, &mut actions);
+            if self.exiting && self.hidden {
+                return;
+            }
+            self.handle_links(&ctx, frame, &mut actions);
         }
-        self.handle_links(&ctx, frame, &mut actions);
+        self.taskbar.update(&self.state.downloads);
 
         // Closing the window hides it in the tray (like Steam) unless "Exit" was chosen.
         // With no tray icon (e.g. GNOME without the AppIndicator extension), closing quits.
@@ -3171,21 +3256,32 @@ impl eframe::App for SteamApp {
         // maximized (it starts that way when the last session ended
         // maximized): ask again until the window has it, then lock it.
         if let Some((size, resizable, tries)) = self.pending_size {
-            let (now, maximized) = ctx.input(|i| (i.viewport().inner_rect.map(|r| r.size()), i.viewport().maximized.unwrap_or(false)));
-            let done = now.is_some_and(|s| (s - egui::Vec2::from(size)).abs().max_elem() < 2.0);
-            if done || tries >= 120 {
-                if !resizable {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
-                }
+            let (now, maximized, vp_fullscreen) = ctx.input(|i| {
+                let vp = i.viewport();
+                (
+                    vp.inner_rect.map(|r| r.size()),
+                    vp.maximized.unwrap_or(false),
+                    vp.fullscreen.unwrap_or(false),
+                )
+            });
+            if skip_pending_size_spin(fullscreen, vp_fullscreen, is_odin_session()) {
                 self.pending_size = None;
             } else {
-                if maximized {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-                } else if tries % 10 == 9 {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.into()));
+                let done = now.is_some_and(|s| (s - egui::Vec2::from(size)).abs().max_elem() < 2.0);
+                if done || tries >= 120 {
+                    if !resizable {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
+                    }
+                    self.pending_size = None;
+                } else {
+                    if maximized {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                    } else if tries % 10 == 9 {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.into()));
+                    }
+                    self.pending_size = Some((size, resizable, tries + 1));
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
                 }
-                self.pending_size = Some((size, resizable, tries + 1));
-                ctx.request_repaint_after(std::time::Duration::from_millis(16));
             }
         }
         // Center when a size is pending and the monitor size has arrived.
@@ -3621,6 +3717,65 @@ mod tests {
         let json = serde_json::to_string(&prefs).unwrap();
         let restored: Prefs = serde_json::from_str(&json).unwrap();
         assert!(restored.small_mode);
+    }
+
+    #[test]
+    fn state_revision_counters_track_apps_and_player_games_mutations() {
+        use client::Event;
+        let (mut apps_rev, mut pg_rev) = (0u64, 0u64);
+
+        super::bump_state_revs(&Event::Level(10), 42, &mut apps_rev, &mut pg_rev);
+        assert_eq!((apps_rev, pg_rev), (0, 0));
+
+        super::bump_state_revs(&Event::Apps(Vec::new()), 42, &mut apps_rev, &mut pg_rev);
+        assert_eq!((apps_rev, pg_rev), (1, 0));
+
+        super::bump_state_revs(
+            &Event::PlayerGames { steam_id: 42, result: Ok(Vec::new()) },
+            42,
+            &mut apps_rev,
+            &mut pg_rev,
+        );
+        assert_eq!((apps_rev, pg_rev), (1, 1));
+
+        // Same-account reconnect preserves catalog; no bump.
+        super::bump_state_revs(
+            &Event::LoggedIn { steam_id: 42, account: "a".into() },
+            42,
+            &mut apps_rev,
+            &mut pg_rev,
+        );
+        assert_eq!((apps_rev, pg_rev), (1, 1));
+
+        // Switching accounts resets catalog; bumps both.
+        super::bump_state_revs(
+            &Event::LoggedIn { steam_id: 99, account: "b".into() },
+            42,
+            &mut apps_rev,
+            &mut pg_rev,
+        );
+        assert_eq!((apps_rev, pg_rev), (2, 2));
+
+        // Full state resets bump both counters.
+        super::bump_state_revs(&Event::LoggedOut { reason: "bye".into() }, 99, &mut apps_rev, &mut pg_rev);
+        assert_eq!((apps_rev, pg_rev), (3, 3));
+        super::bump_state_revs(&Event::LoginFailed("err".into()), 0, &mut apps_rev, &mut pg_rev);
+        assert_eq!((apps_rev, pg_rev), (4, 4));
+        super::bump_state_revs(
+            &Event::ConnectionError { account: "a".into(), message: "net".into(), offline_ready: false },
+            0,
+            &mut apps_rev,
+            &mut pg_rev,
+        );
+        assert_eq!((apps_rev, pg_rev), (5, 5));
+    }
+
+    #[test]
+    fn pending_size_spin_skips_fullscreen_and_odin_sessions() {
+        assert!(!super::skip_pending_size_spin(false, false, false));
+        assert!(super::skip_pending_size_spin(true, false, false));
+        assert!(super::skip_pending_size_spin(false, true, false));
+        assert!(super::skip_pending_size_spin(false, false, true));
     }
 }
 
