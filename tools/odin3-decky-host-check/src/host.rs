@@ -44,7 +44,7 @@ pub(super) mod shortcuts {
             match *self {}
         }
 
-        pub(crate) fn canonical_args(&self) -> String {
+        pub(crate) fn canonical_args(&self) -> Vec<Value> {
             match *self {}
         }
     }
