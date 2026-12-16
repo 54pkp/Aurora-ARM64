@@ -2116,7 +2116,7 @@ mod tests {
             bp_forget_confirm: Some(("alice".into(), 11, 5.0)),
             ..Default::default()
         };
-        let logged_out = Event::LoggedOut { reason: "Logged out".into() };
+        let logged_out = client::Event::LoggedOut { reason: "Logged out".into() };
         assert!(form.admit_event(&logged_out));
         assert!(form.password.is_empty());
         assert!(form.code.is_empty());
