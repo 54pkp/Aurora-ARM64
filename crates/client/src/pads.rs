@@ -22,6 +22,7 @@ pub use shm::{
 };
 
 mod inspection;
+pub mod reorder;
 
 use model::AppId;
 use std::collections::BTreeMap;

@@ -1,0 +1,1385 @@
+//! Multi-gamepad hotplug, deterministic slot ordering, user reordering,
+//! disconnect zero-stuck-button guards, device ownership restoration (G07),
+//! and back-paddle P1–P4 mapping with per-game overrides (G08.10).
+
+use super::{ConnectionKind, LauncherPadFrame, LauncherPadSample};
+use model::AppId;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+
+/// Default maximum number of active controller slots exposed to games/launcher.
+pub const DEFAULT_MAX_SLOTS: usize = 4;
+
+/// Schema version for serialized [`PaddleConfig`] documents.
+pub const PADDLE_CONFIG_VERSION: u32 = 1;
+
+// ============================================================================
+// G07: Multi-gamepad hotplug, reorder & disconnect zero-stuck-button guard
+// ============================================================================
+
+/// Physical transport of a controller. Variant order defines default slot priority:
+/// built-in handheld gamepad first, then USB, then Bluetooth, then unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportKind {
+    BuiltIn,
+    Usb,
+    Bluetooth,
+    Unknown,
+}
+
+impl TransportKind {
+    /// Classify controller transport from its name, optional OS device path, and connection hint.
+    pub fn classify(name: &str, device_path: Option<&str>, connection: ConnectionKind) -> Self {
+        let lower_name = name.to_ascii_lowercase();
+        let lower_path = device_path.unwrap_or("").to_ascii_lowercase();
+
+        if lower_name.contains("odin")
+            || lower_name.contains("ayn")
+            || lower_name.contains("steam deck")
+            || lower_name.contains("neptune")
+            || lower_name.contains("built-in")
+            || lower_name.contains("builtin")
+            || lower_name.contains("internal")
+            || lower_path.contains("platform-")
+            || lower_path.contains("soc:")
+            || lower_path.contains("gpio")
+            || lower_path.contains("i2c-")
+        {
+            return Self::BuiltIn;
+        }
+
+        if lower_name.contains("bluetooth")
+            || lower_path.contains("bluetooth")
+            || lower_path.contains("uhid")
+            || lower_path.contains("bth")
+            || lower_path.contains("0005:")
+            || connection == ConnectionKind::Wireless
+        {
+            return Self::Bluetooth;
+        }
+
+        if lower_name.contains("usb")
+            || lower_path.contains("usb")
+            || lower_path.contains("0003:")
+            || lower_path.contains("xhci")
+            || connection == ConnectionKind::Wired
+        {
+            return Self::Usb;
+        }
+
+        Self::Unknown
+    }
+}
+
+/// Backend that produced a discovered controller stream.
+/// Variant order defines deduplication priority: SDL3 wins over evdev and XInput
+/// so a single physical device never produces duplicate SDL3 + evdev input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputSourceKind {
+    Sdl3,
+    Evdev,
+    XInput,
+}
+
+/// Canonical physical-device identity used to deduplicate streams across SDL3 and evdev
+/// and to keep user-reordered slots stable across hotplug cycles.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PhysicalDeviceKey(String);
+
+impl PhysicalDeviceKey {
+    /// Build a stable physical identity from USB/BT vendor/product IDs, an optional
+    /// hardware serial or topology path, and the device name.
+    ///
+    /// Bare transient Linux device nodes (`/dev/input/eventN`, `/dev/input/jsN`) are
+    /// ignored in favor of `(vid, pid, normalized_name)` so SDL3 and evdev always
+    /// collapse onto the same key even when they report different path formats.
+    pub fn from_hardware(
+        vendor_id: u16,
+        product_id: u16,
+        serial_or_phys: Option<&str>,
+        name: &str,
+    ) -> Self {
+        let stable_id = serial_or_phys
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_transient_devnode(s))
+            .map(normalize_token);
+
+        let key = match stable_id {
+            Some(id) if !id.is_empty() => format!("{vendor_id:04x}:{product_id:04x}:id:{id}"),
+            _ => {
+                let norm_name = normalize_token(name);
+                if norm_name.is_empty() {
+                    format!("{vendor_id:04x}:{product_id:04x}:unnamed")
+                } else {
+                    format!("{vendor_id:04x}:{product_id:04x}:name:{norm_name}")
+                }
+            }
+        };
+        Self(key)
+    }
+
+    /// Construct directly from a pre-normalized canonical identifier.
+    pub fn from_raw(key: impl Into<String>) -> Self {
+        Self(key.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for PhysicalDeviceKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn is_transient_devnode(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let trimmed = lower.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("/dev/input/event")
+        .or_else(|| trimmed.strip_prefix("/dev/input/js"))
+        .or_else(|| trimmed.strip_prefix("event"))
+        .or_else(|| trimmed.strip_prefix("js"))
+    {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn normalize_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if matches!(ch, ':' | '-' | '_' | '/' | '.' | ' ') && !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// A candidate controller input stream reported by a backend (SDL3, evdev, or XInput).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredDevice {
+    pub stream_id: u32,
+    pub physical_key: PhysicalDeviceKey,
+    pub name: String,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub transport: TransportKind,
+    pub source: InputSourceKind,
+    pub device_path: Option<String>,
+}
+
+/// Active deterministic slot assignment for a single physical controller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotAssignment {
+    pub slot: usize,
+    pub stream_id: u32,
+    pub physical_key: PhysicalDeviceKey,
+    pub name: String,
+    pub transport: TransportKind,
+    pub source: InputSourceKind,
+}
+
+/// Outcome of reconciling discovered devices into deterministic active slots.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReconcileResult {
+    /// Active deduplicated slot assignments in slot order (`0..slots.len()`).
+    pub slots: Vec<SlotAssignment>,
+    /// Duplicate or over-capacity stream IDs suppressed so no double input can occur.
+    pub suppressed_stream_ids: Vec<u32>,
+    /// Neutral release samples emitted for devices that disconnected during this reconcile.
+    pub disconnect_releases: Vec<LauncherPadSample>,
+    /// Physical devices newly connected in this reconcile.
+    pub connected_keys: Vec<PhysicalDeviceKey>,
+    /// Physical devices disconnected in this reconcile.
+    pub disconnected_keys: Vec<PhysicalDeviceKey>,
+}
+
+/// Recorded pre-session device ownership / grab state so original ownership can be
+/// cleanly restored on controller disconnect or Game Mode exit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceOwnershipRecord {
+    pub device_path: String,
+    pub physical_key: PhysicalDeviceKey,
+    pub original_owner: String,
+    pub original_mode: u32,
+    pub exclusive_grab: bool,
+}
+
+/// Tracks acquired controller device nodes and restores original ownership cleanly in LIFO order.
+#[derive(Debug, Clone, Default)]
+pub struct OwnershipTracker {
+    records: Vec<DeviceOwnershipRecord>,
+}
+
+impl OwnershipTracker {
+    pub fn new() -> Self {
+        Self { records: Vec::new() }
+    }
+
+    /// Record device acquisition. Idempotent per `device_path` so the original
+    /// pre-session owner/mode is never overwritten by a repeat acquire.
+    pub fn acquire(&mut self, record: DeviceOwnershipRecord) -> bool {
+        if self.records.iter().any(|r| r.device_path == record.device_path) {
+            return false;
+        }
+        self.records.push(record);
+        true
+    }
+
+    /// Remove and return the ownership record for a specific device path.
+    pub fn release_path(&mut self, device_path: &str) -> Option<DeviceOwnershipRecord> {
+        let pos = self.records.iter().position(|r| r.device_path == device_path)?;
+        Some(self.records.remove(pos))
+    }
+
+    /// Remove and return all ownership records belonging to a physical device (LIFO order).
+    pub fn release_physical(&mut self, key: &PhysicalDeviceKey) -> Vec<DeviceOwnershipRecord> {
+        let mut released = Vec::new();
+        let mut idx = self.records.len();
+        while idx > 0 {
+            idx -= 1;
+            if &self.records[idx].physical_key == key {
+                released.push(self.records.remove(idx));
+            }
+        }
+        released
+    }
+
+    /// Restore all tracked device ownerships in reverse acquisition (LIFO) order using `restore_fn`.
+    /// Records for which `restore_fn` returns `true` are removed and returned; any that fail
+    /// remain tracked so a subsequent retry can restore them.
+    pub fn restore_all_with<F>(&mut self, mut restore_fn: F) -> Vec<DeviceOwnershipRecord>
+    where
+        F: FnMut(&DeviceOwnershipRecord) -> bool,
+    {
+        let mut restored = Vec::new();
+        let mut remaining = Vec::new();
+        while let Some(record) = self.records.pop() {
+            if restore_fn(&record) {
+                restored.push(record);
+            } else {
+                remaining.push(record);
+            }
+        }
+        remaining.reverse();
+        self.records = remaining;
+        restored
+    }
+
+    /// Drain all tracked ownership records in LIFO order (idempotent on repeat calls).
+    pub fn restore_all(&mut self) -> Vec<DeviceOwnershipRecord> {
+        self.restore_all_with(|_| true)
+    }
+
+    pub fn active_records(&self) -> &[DeviceOwnershipRecord] {
+        &self.records
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+}
+
+/// Summary returned by [`ControllerSlotManager::shutdown`] on clean exit.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExitCleanupReport {
+    pub released_samples: Vec<LauncherPadSample>,
+    pub restored_ownerships: Vec<DeviceOwnershipRecord>,
+}
+
+/// Return a completely neutral sample for `id` (all buttons released, all axes zeroed).
+pub fn neutral_sample(id: u32) -> LauncherPadSample {
+    LauncherPadSample { id, ..Default::default() }
+}
+
+/// Whether a sample has no pressed buttons, no deflected sticks/triggers, and no active touchpads.
+pub fn is_neutral_sample(sample: &LauncherPadSample) -> bool {
+    sample.buttons == 0
+        && !sample.misc
+        && sample.lx.abs() <= 0.25
+        && sample.ly.abs() <= 0.25
+        && sample.rx.abs() <= 0.25
+        && sample.ry.abs() <= 0.25
+        && sample.lt <= 0.2
+        && sample.rt <= 0.2
+        && sample.touchpads.iter().all(|t| !t.down && !t.click)
+}
+
+fn sanitize_axis(v: f32, min: f32, max: f32) -> f32 {
+    if v.is_finite() {
+        let clamped = v.clamp(min, max);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_sample(sample: &mut LauncherPadSample) {
+    sample.lx = sanitize_axis(sample.lx, -1.0, 1.0);
+    sample.ly = sanitize_axis(sample.ly, -1.0, 1.0);
+    sample.rx = sanitize_axis(sample.rx, -1.0, 1.0);
+    sample.ry = sanitize_axis(sample.ry, -1.0, 1.0);
+    sample.lt = sanitize_axis(sample.lt, 0.0, 1.0);
+    sample.rt = sanitize_axis(sample.rt, 0.0, 1.0);
+    for pad in &mut sample.touchpads {
+        pad.x = sanitize_axis(pad.x, 0.0, 1.0);
+        pad.y = sanitize_axis(pad.y, 0.0, 1.0);
+    }
+}
+
+/// Suppress any controls that are still held from `guard` until each control independently
+/// returns to neutral. Returns `true` if any control is still being suppressed.
+fn suppress_until_neutral(guard: &mut LauncherPadSample, current: &mut LauncherPadSample) -> bool {
+    guard.buttons &= current.buttons;
+    current.buttons &= !guard.buttons;
+    guard.misc &= current.misc;
+    current.misc &= !guard.misc;
+
+    let mut pending = guard.buttons != 0 || guard.misc;
+
+    for (ox, oy, x, y) in [
+        (&mut guard.lx, &mut guard.ly, &mut current.lx, &mut current.ly),
+        (&mut guard.rx, &mut guard.ry, &mut current.rx, &mut current.ry),
+    ] {
+        if ox.abs().max(oy.abs()) > 0.25 && x.abs().max(y.abs()) > 0.25 {
+            (*x, *y) = (0.0, 0.0);
+            pending = true;
+        } else {
+            (*ox, *oy) = (0.0, 0.0);
+        }
+    }
+
+    for (before, now) in [(&mut guard.lt, &mut current.lt), (&mut guard.rt, &mut current.rt)] {
+        if *before > 0.2 && *now > 0.2 {
+            *now = 0.0;
+            pending = true;
+        } else {
+            *before = 0.0;
+        }
+    }
+
+    for (before, now) in guard.touchpads.iter_mut().zip(&mut current.touchpads) {
+        if (before.down || before.click) && (now.down || now.click) {
+            *now = Default::default();
+            pending = true;
+        } else {
+            *before = Default::default();
+        }
+    }
+
+    pending
+}
+
+/// Manages deterministic multi-gamepad slot assignment, user reordering, SDL3/evdev
+/// stream deduplication, zero-stuck-button disconnect/reconnect guards, and exit cleanup.
+#[derive(Debug, Clone)]
+pub struct ControllerSlotManager {
+    max_slots: usize,
+    preferred_order: Vec<PhysicalDeviceKey>,
+    slots: Vec<SlotAssignment>,
+    suppressed_stream_ids: BTreeSet<u32>,
+    active_samples: HashMap<u32, LauncherPadSample>,
+    /// Stream IDs that recently disconnected or reconnected and must arm a neutral-release
+    /// guard if their first post-reconnect sample arrives with held controls.
+    awaiting_clean_reconnect: BTreeSet<u32>,
+    /// Per-stream held controls being suppressed until returned to neutral after reconnect.
+    reconnect_suppression: HashMap<u32, LauncherPadSample>,
+    ownership: OwnershipTracker,
+}
+
+impl Default for ControllerSlotManager {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_SLOTS)
+    }
+}
+
+impl ControllerSlotManager {
+    pub fn new(max_slots: usize) -> Self {
+        Self {
+            max_slots: max_slots.max(1),
+            preferred_order: Vec::new(),
+            slots: Vec::new(),
+            suppressed_stream_ids: BTreeSet::new(),
+            active_samples: HashMap::new(),
+            awaiting_clean_reconnect: BTreeSet::new(),
+            reconnect_suppression: HashMap::new(),
+            ownership: OwnershipTracker::new(),
+        }
+    }
+
+    pub fn slots(&self) -> &[SlotAssignment] {
+        &self.slots
+    }
+
+    pub fn suppressed_stream_ids(&self) -> &BTreeSet<u32> {
+        &self.suppressed_stream_ids
+    }
+
+    pub fn preferred_order(&self) -> &[PhysicalDeviceKey] {
+        &self.preferred_order
+    }
+
+    pub fn ownership(&self) -> &OwnershipTracker {
+        &self.ownership
+    }
+
+    pub fn ownership_mut(&mut self) -> &mut OwnershipTracker {
+        &mut self.ownership
+    }
+
+    /// Reconcile a fresh backend discovery snapshot into deterministic, deduplicated slots.
+    ///
+    /// - Each [`PhysicalDeviceKey`] yields at most one active input stream (SDL3 preferred
+    ///   over evdev, eliminating SDL3 + evdev double input).
+    /// - Slot order respects user [`reorder`](Self::reorder) preferences first, then
+    ///   deterministic transport priority (`BuiltIn < Usb < Bluetooth < Unknown`) and
+    ///   stable hardware tie-breakers.
+    /// - Any device that disappears produces a clean neutral release sample so no buttons
+    ///   or axes can remain stuck, and arms the reconnect guard for its stream ID.
+    pub fn reconcile(&mut self, discovered: &[DiscoveredDevice]) -> ReconcileResult {
+        // 1. Deduplicate by PhysicalDeviceKey: lowest (source, stream_id) wins.
+        let mut by_key: BTreeMap<PhysicalDeviceKey, Vec<&DiscoveredDevice>> = BTreeMap::new();
+        for dev in discovered {
+            by_key.entry(dev.physical_key.clone()).or_default().push(dev);
+        }
+
+        let mut winners: Vec<&DiscoveredDevice> = Vec::with_capacity(by_key.len());
+        let mut suppressed: BTreeSet<u32> = BTreeSet::new();
+        for (_key, mut group) in by_key {
+            group.sort_by_key(|d| (d.source, d.stream_id));
+            if let Some((winner, dupes)) = group.split_first() {
+                winners.push(*winner);
+                for dup in dupes {
+                    suppressed.insert(dup.stream_id);
+                }
+            }
+        }
+
+        // 2. Sort winners deterministically using preferred_order, then transport & hardware key.
+        winners.sort_by(|a, b| {
+            let pref_a = self
+                .preferred_order
+                .iter()
+                .position(|k| k == &a.physical_key)
+                .unwrap_or(usize::MAX);
+            let pref_b = self
+                .preferred_order
+                .iter()
+                .position(|k| k == &b.physical_key)
+                .unwrap_or(usize::MAX);
+            (
+                pref_a,
+                a.transport,
+                &a.physical_key,
+                a.vendor_id,
+                a.product_id,
+                &a.name,
+                a.stream_id,
+            )
+                .cmp(&(
+                    pref_b,
+                    b.transport,
+                    &b.physical_key,
+                    b.vendor_id,
+                    b.product_id,
+                    &b.name,
+                    b.stream_id,
+                ))
+        });
+
+        // Cap to max_slots; overflow streams are suppressed deterministically.
+        if winners.len() > self.max_slots {
+            for overflow in winners.drain(self.max_slots..) {
+                suppressed.insert(overflow.stream_id);
+            }
+        }
+
+        let new_slots: Vec<SlotAssignment> = winners
+            .into_iter()
+            .enumerate()
+            .map(|(slot, d)| SlotAssignment {
+                slot,
+                stream_id: d.stream_id,
+                physical_key: d.physical_key.clone(),
+                name: d.name.clone(),
+                transport: d.transport,
+                source: d.source,
+            })
+            .collect();
+
+        // 3. Diff previous vs new active physical keys & streams.
+        let prev_by_key: HashMap<PhysicalDeviceKey, u32> = self
+            .slots
+            .iter()
+            .map(|s| (s.physical_key.clone(), s.stream_id))
+            .collect();
+        let next_keys: BTreeSet<PhysicalDeviceKey> =
+            new_slots.iter().map(|s| s.physical_key.clone()).collect();
+
+        let mut connected_keys = Vec::new();
+        for s in &new_slots {
+            if !prev_by_key.contains_key(&s.physical_key) {
+                connected_keys.push(s.physical_key.clone());
+                self.awaiting_clean_reconnect.insert(s.stream_id);
+            }
+        }
+
+        let mut disconnected_keys = Vec::new();
+        let mut disconnect_releases = Vec::new();
+        for old in &self.slots {
+            if !next_keys.contains(&old.physical_key) {
+                disconnected_keys.push(old.physical_key.clone());
+                self.active_samples.remove(&old.stream_id);
+                self.reconnect_suppression.remove(&old.stream_id);
+                self.awaiting_clean_reconnect.insert(old.stream_id);
+                disconnect_releases.push(neutral_sample(old.stream_id));
+            }
+        }
+
+        // Also release any active sample whose stream_id switched (e.g. evdev -> SDL3 takeover).
+        let next_stream_ids: BTreeSet<u32> = new_slots.iter().map(|s| s.stream_id).collect();
+        let stale_streams: Vec<u32> = self
+            .active_samples
+            .keys()
+            .copied()
+            .filter(|id| !next_stream_ids.contains(id))
+            .collect();
+        for id in stale_streams {
+            self.active_samples.remove(&id);
+            self.reconnect_suppression.remove(&id);
+            self.awaiting_clean_reconnect.insert(id);
+            if !disconnect_releases.iter().any(|s| s.id == id) {
+                disconnect_releases.push(neutral_sample(id));
+            }
+        }
+
+        self.slots = new_slots.clone();
+        self.suppressed_stream_ids = suppressed.clone();
+
+        ReconcileResult {
+            slots: new_slots,
+            suppressed_stream_ids: suppressed.into_iter().collect(),
+            disconnect_releases,
+            connected_keys,
+            disconnected_keys,
+        }
+    }
+
+    /// User-initiated controller reorder: move the controller currently in `from_slot`
+    /// to `to_slot` and persist the preference across future hotplugs.
+    pub fn reorder(&mut self, from_slot: usize, to_slot: usize) -> bool {
+        if from_slot >= self.slots.len() || to_slot >= self.slots.len() {
+            return false;
+        }
+        if from_slot == to_slot {
+            return true;
+        }
+
+        let moved = self.slots.remove(from_slot);
+        self.slots.insert(to_slot, moved);
+        for (idx, assignment) in self.slots.iter_mut().enumerate() {
+            assignment.slot = idx;
+        }
+
+        // Persist the new active order at the front of preferred_order while keeping
+        // any currently-disconnected preferred keys after them in relative order.
+        let active_keys: Vec<PhysicalDeviceKey> =
+            self.slots.iter().map(|s| s.physical_key.clone()).collect();
+        let active_set: BTreeSet<PhysicalDeviceKey> = active_keys.iter().cloned().collect();
+        let mut next_pref = active_keys;
+        for old_key in &self.preferred_order {
+            if !active_set.contains(old_key) {
+                next_pref.push(old_key.clone());
+            }
+        }
+        self.preferred_order = next_pref;
+        true
+    }
+
+    /// Move a specific physical controller to `target_slot`.
+    pub fn move_to_slot(&mut self, key: &PhysicalDeviceKey, target_slot: usize) -> bool {
+        let Some(from_slot) = self.slots.iter().position(|s| &s.physical_key == key) else {
+            return false;
+        };
+        self.reorder(from_slot, target_slot)
+    }
+
+    /// Clear user-defined ordering so the next [`reconcile`](Self::reconcile) restores
+    /// default deterministic transport ordering (`BuiltIn -> Usb -> Bluetooth`).
+    pub fn reset_order(&mut self) {
+        self.preferred_order.clear();
+    }
+
+    /// Filter a live [`LauncherPadFrame`] through the slot manager:
+    ///
+    /// 1. Drops suppressed duplicate streams (preventing SDL3 + evdev double input).
+    /// 2. Deduplicates any duplicate stream IDs and sanitizes non-finite axes.
+    /// 3. Orders samples to match active slot assignments.
+    /// 4. Emits clean neutral release samples for any previously active stream that
+    ///    disappeared mid-frame, and arms the reconnect guard so a reconnecting pad
+    ///    with held buttons/axes never causes stuck inputs or phantom repeats.
+    pub fn filter_frame(&mut self, frame: &mut LauncherPadFrame) -> Vec<LauncherPadSample> {
+        let mut unique: Vec<LauncherPadSample> = Vec::with_capacity(frame.pads.len());
+        for mut sample in frame.pads.drain(..) {
+            if self.suppressed_stream_ids.contains(&sample.id) {
+                continue;
+            }
+            sanitize_sample(&mut sample);
+            if let Some(existing) = unique.iter_mut().find(|p| p.id == sample.id) {
+                *existing = sample;
+            } else {
+                unique.push(sample);
+            }
+        }
+
+        // Order samples by active slot assignment when slots are populated.
+        if !self.slots.is_empty() {
+            unique.sort_by_key(|s| {
+                self.slots
+                    .iter()
+                    .position(|slot| slot.stream_id == s.id)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+
+        let present_ids: BTreeSet<u32> = unique.iter().map(|s| s.id).collect();
+
+        // Emit neutral release for any stream that was active and disappeared.
+        let mut disconnect_releases = Vec::new();
+        let vanished: Vec<u32> = self
+            .active_samples
+            .keys()
+            .copied()
+            .filter(|id| !present_ids.contains(id))
+            .collect();
+        for id in vanished {
+            self.active_samples.remove(&id);
+            self.reconnect_suppression.remove(&id);
+            self.awaiting_clean_reconnect.insert(id);
+            disconnect_releases.push(neutral_sample(id));
+        }
+
+        // Apply zero-stuck-button guard for newly reconnected streams.
+        for sample in &mut unique {
+            if self.awaiting_clean_reconnect.remove(&sample.id) {
+                if !is_neutral_sample(sample) {
+                    let mut guard = *sample;
+                    if suppress_until_neutral(&mut guard, sample) {
+                        self.reconnect_suppression.insert(sample.id, guard);
+                    }
+                }
+            } else {
+                let clear_guard = match self.reconnect_suppression.get_mut(&sample.id) {
+                    Some(guard) => !suppress_until_neutral(guard, sample),
+                    None => false,
+                };
+                if clear_guard {
+                    self.reconnect_suppression.remove(&sample.id);
+                }
+            }
+            self.active_samples.insert(sample.id, *sample);
+        }
+
+        frame.connected = unique.len();
+        frame.pads = unique;
+        disconnect_releases
+    }
+
+    /// Cleanly release all held buttons/axes on every active stream and restore all
+    /// tracked original device ownerships in LIFO order. Safe to call multiple times.
+    pub fn shutdown(&mut self) -> ExitCleanupReport {
+        let mut ids: BTreeSet<u32> = self.active_samples.keys().copied().collect();
+        for slot in &self.slots {
+            ids.insert(slot.stream_id);
+        }
+        let released_samples: Vec<LauncherPadSample> =
+            ids.into_iter().map(neutral_sample).collect();
+
+        self.active_samples.clear();
+        self.reconnect_suppression.clear();
+        self.awaiting_clean_reconnect.clear();
+        self.slots.clear();
+        self.suppressed_stream_ids.clear();
+
+        let restored_ownerships = self.ownership.restore_all();
+
+        ExitCleanupReport { released_samples, restored_ownerships }
+    }
+}
+
+// ============================================================================
+// G08.10: Back paddles P1–P4 mapping model
+// ============================================================================
+
+/// Odin 3 / Steam Deck back paddles (`P1`–`P4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Paddle {
+    Paddle1,
+    Paddle2,
+    Paddle3,
+    Paddle4,
+}
+
+impl Paddle {
+    pub const ALL: [Self; 4] = [Self::Paddle1, Self::Paddle2, Self::Paddle3, Self::Paddle4];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Paddle1 => 0,
+            Self::Paddle2 => 1,
+            Self::Paddle3 => 2,
+            Self::Paddle4 => 3,
+        }
+    }
+
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Paddle1),
+            1 => Some(Self::Paddle2),
+            2 => Some(Self::Paddle3),
+            3 => Some(Self::Paddle4),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Paddle1 => "P1",
+            Self::Paddle2 => "P2",
+            Self::Paddle3 => "P3",
+            Self::Paddle4 => "P4",
+        }
+    }
+
+    /// Steam Deck / SDL3 paddle label matching `LiveInput::paddles` order (`[R4, L4, R5, L5]`).
+    pub const fn steam_deck_label(self) -> &'static str {
+        match self {
+            Self::Paddle1 => "R4",
+            Self::Paddle2 => "L4",
+            Self::Paddle3 => "R5",
+            Self::Paddle4 => "L5",
+        }
+    }
+}
+
+/// Standard gamepad action that a back paddle can emit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaddleAction {
+    #[default]
+    Unbound,
+    A,
+    B,
+    X,
+    Y,
+    Lb,
+    Rb,
+    L3,
+    R3,
+}
+
+impl PaddleAction {
+    pub const ALL: [Self; 9] = [
+        Self::Unbound,
+        Self::A,
+        Self::B,
+        Self::X,
+        Self::Y,
+        Self::Lb,
+        Self::Rb,
+        Self::L3,
+        Self::R3,
+    ];
+
+    /// XInput button bitmask matching `pads::sdl_dyn::BUTTONS` and `LauncherPadSample::buttons`.
+    pub const fn xinput_bit(self) -> u16 {
+        match self {
+            Self::Unbound => 0,
+            Self::A => 0x1000,
+            Self::B => 0x2000,
+            Self::X => 0x4000,
+            Self::Y => 0x8000,
+            Self::Lb => 0x0100,
+            Self::Rb => 0x0200,
+            Self::L3 => 0x0040,
+            Self::R3 => 0x0080,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unbound => "Unbound",
+            Self::A => "A",
+            Self::B => "B",
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Lb => "LB",
+            Self::Rb => "RB",
+            Self::L3 => "L3",
+            Self::R3 => "R3",
+        }
+    }
+
+    pub const fn is_bound(self) -> bool {
+        !matches!(self, Self::Unbound)
+    }
+}
+
+/// Action bindings for all four back paddles (`Paddle1`..`Paddle4`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PaddleMapping {
+    pub paddle1: PaddleAction,
+    pub paddle2: PaddleAction,
+    pub paddle3: PaddleAction,
+    pub paddle4: PaddleAction,
+}
+
+impl PaddleMapping {
+    pub const fn new(
+        paddle1: PaddleAction,
+        paddle2: PaddleAction,
+        paddle3: PaddleAction,
+        paddle4: PaddleAction,
+    ) -> Self {
+        Self { paddle1, paddle2, paddle3, paddle4 }
+    }
+
+    pub const fn get(&self, paddle: Paddle) -> PaddleAction {
+        match paddle {
+            Paddle::Paddle1 => self.paddle1,
+            Paddle::Paddle2 => self.paddle2,
+            Paddle::Paddle3 => self.paddle3,
+            Paddle::Paddle4 => self.paddle4,
+        }
+    }
+
+    pub fn set(&mut self, paddle: Paddle, action: PaddleAction) {
+        match paddle {
+            Paddle::Paddle1 => self.paddle1 = action,
+            Paddle::Paddle2 => self.paddle2 = action,
+            Paddle::Paddle3 => self.paddle3 = action,
+            Paddle::Paddle4 => self.paddle4 = action,
+        }
+    }
+
+    pub const fn is_all_unbound(&self) -> bool {
+        !self.paddle1.is_bound()
+            && !self.paddle2.is_bound()
+            && !self.paddle3.is_bound()
+            && !self.paddle4.is_bound()
+    }
+
+    /// Merge currently pressed back paddles (`[P1, P2, P3, P4]`) into an XInput button bitmask.
+    pub fn apply_to_buttons(&self, mut buttons: u16, paddles: [bool; 4]) -> u16 {
+        for paddle in Paddle::ALL {
+            if paddles[paddle.index()] {
+                buttons |= self.get(paddle).xinput_bit();
+            }
+        }
+        buttons
+    }
+
+    /// Apply currently pressed back paddles directly onto a [`LauncherPadSample`].
+    pub fn apply_to_sample(&self, sample: &mut LauncherPadSample, paddles: [bool; 4]) {
+        sample.buttons = self.apply_to_buttons(sample.buttons, paddles);
+    }
+}
+
+/// Validation or serialization error for [`PaddleConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaddleConfigError {
+    UnsupportedVersion { found: u32, supported: u32 },
+    InvalidAppId(AppId),
+    Serialization(String),
+}
+
+impl fmt::Display for PaddleConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedVersion { found, supported } => {
+                write!(f, "unsupported paddle config version {found} (expected {supported})")
+            }
+            Self::InvalidAppId(app_id) => {
+                write!(f, "invalid app_id {app_id} for per-game paddle override")
+            }
+            Self::Serialization(msg) => write!(f, "paddle config serialization error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for PaddleConfigError {}
+
+fn default_paddle_config_version() -> u32 {
+    PADDLE_CONFIG_VERSION
+}
+
+/// Global back-paddle bindings plus optional per-game overrides keyed by [`AppId`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PaddleConfig {
+    #[serde(default = "default_paddle_config_version")]
+    pub version: u32,
+    pub global: PaddleMapping,
+    pub per_game: BTreeMap<AppId, PaddleMapping>,
+}
+
+impl Default for PaddleConfig {
+    fn default() -> Self {
+        Self {
+            version: PADDLE_CONFIG_VERSION,
+            global: PaddleMapping::default(),
+            per_game: BTreeMap::new(),
+        }
+    }
+}
+
+impl PaddleConfig {
+    /// Resolve the effective paddle mapping for `app_id`, falling back to `global`.
+    pub fn effective_for_app(&self, app_id: Option<AppId>) -> &PaddleMapping {
+        app_id
+            .and_then(|id| self.per_game.get(&id))
+            .unwrap_or(&self.global)
+    }
+
+    pub fn set_global(&mut self, mapping: PaddleMapping) {
+        self.global = mapping;
+    }
+
+    /// Set a per-game override. Rejects `app_id == 0`.
+    pub fn set_app_override(
+        &mut self,
+        app_id: AppId,
+        mapping: PaddleMapping,
+    ) -> Result<(), PaddleConfigError> {
+        if app_id == 0 {
+            return Err(PaddleConfigError::InvalidAppId(app_id));
+        }
+        self.per_game.insert(app_id, mapping);
+        Ok(())
+    }
+
+    pub fn clear_app_override(&mut self, app_id: AppId) -> bool {
+        self.per_game.remove(&app_id).is_some()
+    }
+
+    pub fn has_app_override(&self, app_id: AppId) -> bool {
+        self.per_game.contains_key(&app_id)
+    }
+
+    /// Validate schema version and per-game override keys.
+    pub fn validate(&self) -> Result<(), PaddleConfigError> {
+        if self.version != PADDLE_CONFIG_VERSION {
+            return Err(PaddleConfigError::UnsupportedVersion {
+                found: self.version,
+                supported: PADDLE_CONFIG_VERSION,
+            });
+        }
+        if self.per_game.contains_key(&0) {
+            return Err(PaddleConfigError::InvalidAppId(0));
+        }
+        Ok(())
+    }
+
+    /// Validate and serialize to pretty JSON.
+    pub fn to_json(&self) -> Result<String, PaddleConfigError> {
+        self.validate()?;
+        serde_json::to_string_pretty(self)
+            .map_err(|e| PaddleConfigError::Serialization(e.to_string()))
+    }
+
+    /// Deserialize from JSON and validate schema/keys.
+    pub fn from_json(raw: &str) -> Result<Self, PaddleConfigError> {
+        let cfg: Self = serde_json::from_str(raw)
+            .map_err(|e| PaddleConfigError::Serialization(e.to_string()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pads::TouchpadFinger;
+
+    fn dev(
+        stream_id: u32,
+        vid: u16,
+        pid: u16,
+        serial_or_phys: Option<&str>,
+        name: &str,
+        transport: TransportKind,
+        source: InputSourceKind,
+    ) -> DiscoveredDevice {
+        DiscoveredDevice {
+            stream_id,
+            physical_key: PhysicalDeviceKey::from_hardware(vid, pid, serial_or_phys, name),
+            name: name.to_string(),
+            vendor_id: vid,
+            product_id: pid,
+            transport,
+            source,
+            device_path: serial_or_phys.map(str::to_string),
+        }
+    }
+
+    fn pad(id: u32, buttons: u16) -> LauncherPadSample {
+        LauncherPadSample { id, buttons, ..Default::default() }
+    }
+
+    #[test]
+    fn deduplicates_sdl3_and_evdev_for_same_physical_device() {
+        let mut mgr = ControllerSlotManager::default();
+        let builtin_sdl = dev(
+            10,
+            0x2dc8,
+            0x3106,
+            None,
+            "AYN Odin 3 Gamepad",
+            TransportKind::BuiltIn,
+            InputSourceKind::Sdl3,
+        );
+        // Same physical device reported by Linux evdev with a transient /dev/input/event4 path.
+        let builtin_evdev = dev(
+            101,
+            0x2dc8,
+            0x3106,
+            Some("/dev/input/event4"),
+            "AYN Odin 3 Gamepad",
+            TransportKind::BuiltIn,
+            InputSourceKind::Evdev,
+        );
+
+        assert_eq!(builtin_sdl.physical_key, builtin_evdev.physical_key);
+
+        let res = mgr.reconcile(&[builtin_evdev.clone(), builtin_sdl.clone()]);
+        assert_eq!(res.slots.len(), 1);
+        assert_eq!(res.slots[0].stream_id, 10);
+        assert_eq!(res.slots[0].source, InputSourceKind::Sdl3);
+        assert_eq!(res.suppressed_stream_ids, vec![101]);
+
+        // Incoming frame carrying both SDL3 and evdev samples must drop the evdev duplicate.
+        let mut frame = LauncherPadFrame {
+            connected: 2,
+            pads: vec![pad(10, 0x1000), pad(101, 0x1000)],
+        };
+        let releases = mgr.filter_frame(&mut frame);
+        assert!(releases.is_empty());
+        assert_eq!(frame.connected, 1);
+        assert_eq!(frame.pads.len(), 1);
+        assert_eq!(frame.pads[0].id, 10);
+    }
+
+    #[test]
+    fn deterministic_slot_assignment_and_user_reorder_persist_across_hotplug() {
+        let mut mgr = ControllerSlotManager::default();
+        let bt = dev(
+            30,
+            0x054c,
+            0x0ce6,
+            Some("aa:bb:cc:dd:ee:01"),
+            "DualSense Wireless",
+            TransportKind::Bluetooth,
+            InputSourceKind::Sdl3,
+        );
+        let usb = dev(
+            20,
+            0x045e,
+            0x02ea,
+            Some("usb-0000:00:14.0-1"),
+            "Xbox One USB",
+            TransportKind::Usb,
+            InputSourceKind::Sdl3,
+        );
+        let builtin = dev(
+            10,
+            0x2dc8,
+            0x3106,
+            Some("platform-odin-pad"),
+            "Odin 3 Built-in",
+            TransportKind::BuiltIn,
+            InputSourceKind::Sdl3,
+        );
+
+        // Regardless of discovery order, default priority is BuiltIn -> Usb -> Bluetooth.
+        let res = mgr.reconcile(&[bt.clone(), usb.clone(), builtin.clone()]);
+        assert_eq!(
+            res.slots.iter().map(|s| s.stream_id).collect::<Vec<_>>(),
+            vec![10, 20, 30]
+        );
+
+        // User moves Bluetooth controller (slot 2) to slot 0 (Player 1).
+        assert!(mgr.reorder(2, 0));
+        assert_eq!(
+            mgr.slots().iter().map(|s| s.stream_id).collect::<Vec<_>>(),
+            vec![30, 10, 20]
+        );
+
+        // Unplug Bluetooth controller -> remaining slots keep relative order (BuiltIn, Usb).
+        let unplug = mgr.reconcile(&[usb.clone(), builtin.clone()]);
+        assert_eq!(
+            unplug.slots.iter().map(|s| s.stream_id).collect::<Vec<_>>(),
+            vec![10, 20]
+        );
+        assert_eq!(unplug.disconnected_keys, vec![bt.physical_key.clone()]);
+        assert_eq!(unplug.disconnect_releases, vec![neutral_sample(30)]);
+
+        // Reconnect Bluetooth controller with a new stream_id -> returns to Player 1 (slot 0)!
+        let mut bt_reconnected = bt.clone();
+        bt_reconnected.stream_id = 31;
+        let replug = mgr.reconcile(&[usb.clone(), builtin.clone(), bt_reconnected]);
+        assert_eq!(
+            replug.slots.iter().map(|s| s.stream_id).collect::<Vec<_>>(),
+            vec![31, 10, 20]
+        );
+        assert_eq!(replug.connected_keys, vec![bt.physical_key.clone()]);
+
+        // Frame samples are automatically ordered to match active slot order.
+        let mut frame = LauncherPadFrame {
+            connected: 3,
+            pads: vec![pad(20, 0), pad(10, 0), pad(31, 0)],
+        };
+        mgr.filter_frame(&mut frame);
+        assert_eq!(
+            frame.pads.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![31, 10, 20]
+        );
+
+        // Resetting order restores deterministic BuiltIn -> Usb -> Bluetooth.
+        mgr.reset_order();
+        let reset = mgr.reconcile(&[bt, usb, builtin]);
+        assert_eq!(
+            reset.slots.iter().map(|s| s.stream_id).collect::<Vec<_>>(),
+            vec![10, 20, 30]
+        );
+    }
+
+    #[test]
+    fn disconnect_releases_held_controls_and_reconnect_prevents_stuck_buttons() {
+        let mut mgr = ControllerSlotManager::default();
+        let pad_dev = dev(
+            7,
+            0x045e,
+            0x02ea,
+            Some("usb-1"),
+            "Xbox Pad",
+            TransportKind::Usb,
+            InputSourceKind::Sdl3,
+        );
+        mgr.reconcile(&[pad_dev.clone()]);
+
+        // First neutral frame clears initial connect guard.
+        let mut neutral = LauncherPadFrame { connected: 1, pads: vec![pad(7, 0)] };
+        assert!(mgr.filter_frame(&mut neutral).is_empty());
+
+        // Player holds A + stick + trigger + touchpad.
+        let held = LauncherPadSample {
+            id: 7,
+            buttons: 0x1000,
+            misc: true,
+            lx: 0.95,
+            ly: -0.8,
+            rx: 0.0,
+            ry: 0.0,
+            lt: 0.9,
+            rt: 0.0,
+            touchpads: [
+                TouchpadFinger { down: true, click: true, x: 0.5, y: 0.5 },
+                TouchpadFinger::default(),
+            ],
+        };
+        let mut active = LauncherPadFrame { connected: 1, pads: vec![held] };
+        assert!(mgr.filter_frame(&mut active).is_empty());
+        assert_eq!(active.pads, vec![held]);
+
+        // Controller abruptly disconnects while buttons & axes are held -> clean neutral release!
+        let mut empty = LauncherPadFrame { connected: 0, pads: vec![] };
+        let releases = mgr.filter_frame(&mut empty);
+        assert_eq!(releases, vec![neutral_sample(7)]);
+
+        // Reconnect while A & left stick are still held -> suppressed until released (no phantom repeat).
+        let mut reconnected_held = LauncherPadFrame { connected: 1, pads: vec![held] };
+        assert!(mgr.filter_frame(&mut reconnected_held).is_empty());
+        assert_eq!(reconnected_held.pads, vec![neutral_sample(7)]);
+
+        // Once controls return to neutral, subsequent fresh presses pass through cleanly.
+        let mut settled = LauncherPadFrame { connected: 1, pads: vec![pad(7, 0)] };
+        mgr.filter_frame(&mut settled);
+        let mut fresh_press = LauncherPadFrame { connected: 1, pads: vec![pad(7, 0x1000)] };
+        mgr.filter_frame(&mut fresh_press);
+        assert_eq!(fresh_press.pads, vec![pad(7, 0x1000)]);
+    }
+
+    #[test]
+    fn ownership_restores_cleanly_in_lifo_order_on_exit() {
+        let mut mgr = ControllerSlotManager::default();
+        let d1 = dev(
+            1,
+            0x2dc8,
+            0x3106,
+            Some("platform-odin"),
+            "Odin Built-in",
+            TransportKind::BuiltIn,
+            InputSourceKind::Sdl3,
+        );
+        let d2 = dev(
+            2,
+            0x054c,
+            0x0ce6,
+            Some("bt-01"),
+            "DualSense",
+            TransportKind::Bluetooth,
+            InputSourceKind::Sdl3,
+        );
+        mgr.reconcile(&[d1.clone(), d2.clone()]);
+
+        let rec1 = DeviceOwnershipRecord {
+            device_path: "/dev/input/event2".into(),
+            physical_key: d1.physical_key.clone(),
+            original_owner: "root:input".into(),
+            original_mode: 0o660,
+            exclusive_grab: true,
+        };
+        let rec2 = DeviceOwnershipRecord {
+            device_path: "/dev/input/event5".into(),
+            physical_key: d2.physical_key.clone(),
+            original_owner: "root:input".into(),
+            original_mode: 0o660,
+            exclusive_grab: false,
+        };
+
+        assert!(mgr.ownership_mut().acquire(rec1.clone()));
+        // Duplicate acquire for same path is idempotent and preserves original metadata.
+        assert!(!mgr.ownership_mut().acquire(DeviceOwnershipRecord {
+            original_owner: "aurora:aurora".into(),
+            ..rec1.clone()
+        }));
+        assert!(mgr.ownership_mut().acquire(rec2.clone()));
+        assert_eq!(mgr.ownership().active_records().len(), 2);
+
+        let report = mgr.shutdown();
+        assert_eq!(report.released_samples, vec![neutral_sample(1), neutral_sample(2)]);
+        assert_eq!(report.restored_ownerships, vec![rec2, rec1]);
+        assert!(mgr.ownership().is_empty());
+        assert!(mgr.slots().is_empty());
+
+        // Second shutdown is idempotent.
+        let second = mgr.shutdown();
+        assert!(second.released_samples.is_empty());
+        assert!(second.restored_ownerships.is_empty());
+    }
+
+    #[test]
+    fn transport_classification_handles_builtin_usb_bluetooth() {
+        assert_eq!(
+            TransportKind::classify("AYN Odin 3 Controller", None, ConnectionKind::Unknown),
+            TransportKind::BuiltIn
+        );
+        assert_eq!(
+            TransportKind::classify("Generic Pad", Some("/dev/input/by-path/platform-gpio"), ConnectionKind::Wired),
+            TransportKind::BuiltIn
+        );
+        assert_eq!(
+            TransportKind::classify("DualSense", None, ConnectionKind::Wireless),
+            TransportKind::Bluetooth
+        );
+        assert_eq!(
+            TransportKind::classify("Xbox Controller", Some("usb-0000:00:14.0-2"), ConnectionKind::Wired),
+            TransportKind::Usb
+        );
+    }
+
+    #[test]
+    fn paddle_mapping_applies_p1_to_p4_actions_to_buttons() {
+        let mut mapping = PaddleMapping::default();
+        assert!(mapping.is_all_unbound());
+
+        mapping.set(Paddle::Paddle1, PaddleAction::A);
+        mapping.set(Paddle::Paddle2, PaddleAction::B);
+        mapping.set(Paddle::Paddle3, PaddleAction::L3);
+        mapping.set(Paddle::Paddle4, PaddleAction::Rb);
+        assert!(!mapping.is_all_unbound());
+
+        // Pressing P1 + P3 adds A (0x1000) and L3 (0x0040) without clobbering existing X (0x4000).
+        let mut sample = pad(1, PaddleAction::X.xinput_bit());
+        mapping.apply_to_sample(&mut sample, [true, false, true, false]);
+        assert_eq!(
+            sample.buttons,
+            PaddleAction::X.xinput_bit()
+                | PaddleAction::A.xinput_bit()
+                | PaddleAction::L3.xinput_bit()
+        );
+
+        // Unbound paddle contributes zero bits.
+        let unbound = PaddleMapping::default();
+        assert_eq!(unbound.apply_to_buttons(0x0010, [true, true, true, true]), 0x0010);
+    }
+
+    #[test]
+    fn paddle_config_per_game_override_serialization_and_validation() {
+        let mut cfg = PaddleConfig::default();
+        cfg.set_global(PaddleMapping::new(
+            PaddleAction::A,
+            PaddleAction::B,
+            PaddleAction::Lb,
+            PaddleAction::Rb,
+        ));
+        let elden_ring: AppId = 1245620;
+        let override_map = PaddleMapping::new(
+            PaddleAction::B,
+            PaddleAction::L3,
+            PaddleAction::R3,
+            PaddleAction::Unbound,
+        );
+        assert_eq!(cfg.set_app_override(0, override_map), Err(PaddleConfigError::InvalidAppId(0)));
+        assert!(cfg.set_app_override(elden_ring, override_map).is_ok());
+
+        assert_eq!(cfg.effective_for_app(None), &cfg.global);
+        assert_eq!(cfg.effective_for_app(Some(570)), &cfg.global);
+        assert_eq!(cfg.effective_for_app(Some(elden_ring)), &override_map);
+
+        // Round-trip JSON serialization + validation.
+        let json = cfg.to_json().expect("valid paddle config must serialize");
+        let parsed = PaddleConfig::from_json(&json).expect("serialized config must round-trip");
+        assert_eq!(parsed, cfg);
+
+        // Clearing override falls back to global.
+        assert!(cfg.clear_app_override(elden_ring));
+        assert!(!cfg.has_app_override(elden_ring));
+        assert_eq!(cfg.effective_for_app(Some(elden_ring)), &cfg.global);
+
+        // Validation rejects unsupported versions, app_id 0, and unknown JSON fields.
+        let bad_version = r#"{"version": 99, "global": {}, "per_game": {}}"#;
+        assert_eq!(
+            PaddleConfig::from_json(bad_version),
+            Err(PaddleConfigError::UnsupportedVersion { found: 99, supported: 1 })
+        );
+
+        let bad_app_id = r#"{"version": 1, "global": {}, "per_game": {"0": {"paddle1": "a"}}}"#;
+        assert_eq!(
+            PaddleConfig::from_json(bad_app_id),
+            Err(PaddleConfigError::InvalidAppId(0))
+        );
+
+        let unknown_field = r#"{"version": 1, "global": {"paddle5": "a"}, "per_game": {}}"#;
+        assert!(matches!(
+            PaddleConfig::from_json(unknown_field),
+            Err(PaddleConfigError::Serialization(_))
+        ));
+    }
+}
