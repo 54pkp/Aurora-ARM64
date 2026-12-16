@@ -82,6 +82,7 @@ pub(super) enum Step {
     Acquire,
     Key(Key),
     Release,
+    #[allow(dead_code)]
     Abort,
 }
 
@@ -392,11 +393,11 @@ impl Gate {
             || self.opening.is_some_and(|t| t <= now)
             || self.awaiting.is_some_and(|t| t <= now)
         {
-            if self.draining {
-                return self.release();
-            }
-            *self = Self::default();
-            return Step::Abort;
+            // Recoverable escape / timeout: release InputPlumber InterceptMode
+            // back to PASS (0) immediately and block any still-held buttons so
+            // their release never triggers a stale tap. Keeping the guard alive
+            // lets the next Guide/QAM press reopen cleanly.
+            return self.release();
         }
         if let Some((key, at)) = self.repeat
             && at <= now
@@ -802,17 +803,70 @@ mod tests {
         let mut g = Gate::default();
         let t = Instant::now();
         g.event("ui_quick", 1.0, t);
-        assert_eq!(g.due(t + Duration::from_secs(5)), Step::Abort);
-        open(&mut g, t);
-        g.event("ui_accept", 1.0, t);
-        assert_eq!(g.due(t + Duration::from_secs(5)), Step::Abort);
-        open(&mut g, t);
-        g.event("ui_guide", 1.0, t);
-        assert_eq!(g.due(t + Duration::from_secs(3)), Step::Abort);
-        open(&mut g, t);
-        g.event("ui_back", 1.0, t);
-        g.closed(t);
-        assert_eq!(g.due(t + Duration::from_secs(1)), Step::Release);
+        assert_eq!(g.due(t + Duration::from_secs(5)), Step::Release);
+        assert_eq!(g.event("ui_quick", 0.0, t + Duration::from_secs(5)), Step::Ignore);
+        let t1 = t + Duration::from_secs(6);
+        open(&mut g, t1);
+        g.event("ui_accept", 1.0, t1);
+        assert_eq!(g.due(t1 + Duration::from_secs(5)), Step::Release);
+        assert_eq!(g.event("ui_accept", 0.0, t1 + Duration::from_secs(5)), Step::Ignore);
+        let t2 = t1 + Duration::from_secs(6);
+        open(&mut g, t2);
+        g.event("ui_guide", 1.0, t2);
+        assert_eq!(g.due(t2 + Duration::from_secs(3)), Step::Release);
+        assert_eq!(g.event("ui_guide", 0.0, t2 + Duration::from_secs(3)), Step::Ignore);
+        let t3 = t2 + Duration::from_secs(4);
+        open(&mut g, t3);
+        g.event("ui_back", 1.0, t3);
+        g.closed(t3);
+        assert_eq!(g.due(t3 + Duration::from_secs(1)), Step::Release);
+    }
+
+    #[test]
+    fn emergency_3s_guide_hold_resets_to_pass_and_allows_subsequent_qam_reopen() {
+        let mut g = Gate::default();
+        let t0 = Instant::now();
+
+        // 1. Hold Guide for 3 s from idle (before any overlay maps):
+        //    must immediately emit Step::Release (InterceptMode = PASS) instead of Abort.
+        assert_eq!(g.event("ui_guide", 1.0, t0), Step::Acquire);
+        assert!(g.is_captured());
+        let t_escape = t0 + Duration::from_secs(3);
+        assert_eq!(g.due(t_escape), Step::Release);
+        assert!(!g.is_captured());
+        assert!(!g.draining());
+        assert_eq!(g.held_mask(), 0);
+        assert_eq!(g.deadline(), None);
+
+        // Releasing the still-held Guide button must be absorbed (no stale Guide tap).
+        assert_eq!(g.event("ui_guide", 0.0, t_escape + Duration::from_millis(50)), Step::Ignore);
+        assert!(!g.is_captured());
+
+        // Subsequent QAM press reopens cleanly.
+        let t_qam = t_escape + Duration::from_millis(200);
+        assert_eq!(g.event("ui_quick", 1.0, t_qam), Step::Acquire);
+        assert_eq!(g.event("ui_quick", 0.0, t_qam + Duration::from_millis(20)), Step::Key(Key::Quick));
+        g.mapped();
+        assert_eq!(g.deadline(), None);
+
+        // 2. Hold Guide for 3 s while QAM is mapped:
+        //    must also reset cleanly to PASS and allow another QAM reopen afterwards.
+        let t_hold2 = t_qam + Duration::from_secs(1);
+        assert_eq!(g.event("ui_guide", 1.0, t_hold2), Step::Ignore);
+        let t_escape2 = t_hold2 + Duration::from_secs(3);
+        assert_eq!(g.due(t_escape2), Step::Release);
+        assert!(!g.is_captured());
+        assert_eq!(g.deadline(), None);
+        assert_eq!(g.event("ui_guide", 0.0, t_escape2 + Duration::from_millis(50)), Step::Ignore);
+
+        let t_qam2 = t_escape2 + Duration::from_millis(200);
+        assert_eq!(g.event("ui_guide", 1.0, t_qam2), Step::Acquire);
+        assert_eq!(g.event("ui_accept", 1.0, t_qam2 + Duration::from_millis(10)), Step::Key(Key::Quick));
+        g.mapped();
+        assert_eq!(g.event("ui_accept", 0.0, t_qam2 + Duration::from_millis(20)), Step::Ignore);
+        assert_eq!(g.event("ui_guide", 0.0, t_qam2 + Duration::from_millis(25)), Step::Ignore);
+        assert_eq!(g.closed(t_qam2 + Duration::from_millis(30)), Step::Release);
+        assert!(!g.is_captured());
     }
     #[test]
     fn repeat_only_when_held_and_stop_after_release() {

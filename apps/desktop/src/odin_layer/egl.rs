@@ -1,9 +1,11 @@
-//! An EGL context for one disposable layer. No context switch on winit's
+//! Warmable EGL context for the in-game layer. No context switch on winit's
 //! thread and no Vulkan injection into the game. The connection is private.
+//! When hiding the overlay, only the `EGLSurface` is detached so `EGLDisplay`,
+//! `EGLContext`, GLES3 shaders, and `egui_glow::Painter` textures stay warm.
 use super::{Frame, Result};
 use eframe::{egui_glow, glow};
 use glutin::{
-    api::egl::{context::PossiblyCurrentContext, display::Display, surface::Surface},
+    api::egl::{config::Config, context::PossiblyCurrentContext, display::Display, surface::Surface},
     config::{Api, ConfigTemplateBuilder, GlConfig},
     context::{ContextApi, ContextAttributesBuilder, Version},
     display::GlDisplay,
@@ -28,10 +30,11 @@ impl Drop for PrivateDisplay {
 
 pub(super) struct Renderer<'a> {
     painter: egui_glow::Painter,
-    surface: Surface<WindowSurface>,
+    surface: Option<Surface<WindowSurface>>,
     ctx: PossiblyCurrentContext,
+    config: Config,
     _display: PrivateDisplay,
-    _wayland: (&'a Connection, &'a WlSurface),
+    _conn: &'a Connection,
     size: [u32; 2],
 }
 
@@ -43,14 +46,14 @@ fn dimensions([w, h]: [u32; 2]) -> Result<(NonZeroU32, NonZeroU32)> {
 }
 
 impl<'a> Renderer<'a> {
-    pub(super) fn new(conn: &'a Connection, wl: &'a WlSurface, size: [u32; 2]) -> Result<Self> {
+    pub(super) fn new(conn: &'a Connection, wl: &WlSurface, size: [u32; 2]) -> Result<Self> {
         let (w, h) = dimensions(size)?;
         let display_ptr = NonNull::new(conn.backend().display_ptr().cast()).ok_or("missing wl_display")?;
         let wl_ptr = NonNull::new(wl.id().as_ptr().cast()).ok_or("missing wl_surface")?;
         let display_handle = WaylandDisplayHandle::new(display_ptr).into();
         let window_handle = WaylandWindowHandle::new(wl_ptr).into();
-        // SAFETY: the connection and surface live until after the renderer
-        // drops. Both originate from the same private libwayland connection.
+        // SAFETY: the connection lives until after the renderer drops, and the
+        // EGLSurface is always detached before `wl` is destroyed.
         let owner = PrivateDisplay(Some(unsafe { Display::new(display_handle)? }));
         let display = owner.0.as_ref().unwrap();
         let template = ConfigTemplateBuilder::new().with_api(Api::GLES2).with_alpha_size(8).build();
@@ -81,38 +84,78 @@ impl<'a> Renderer<'a> {
         let painter = egui_glow::Painter::new(Arc::new(gl), "", None, false)?;
         Ok(Self {
             painter,
-            surface,
+            surface: Some(surface),
             ctx,
+            config,
             _display: owner,
-            _wayland: (conn, wl),
+            _conn: conn,
             size,
         })
     }
 
+    pub(super) fn has_surface(&self) -> bool {
+        self.surface.is_some()
+    }
+
+    /// Destroy only the `EGLSurface` so `wl_surface` and `zwlr_layer_surface_v1`
+    /// can be unmapped/destroyed (restoring direct scanout) while `EGLDisplay`,
+    /// `EGLContext`, GLES3 shaders, and `egui_glow::Painter` remain warm.
+    pub(super) fn detach_surface(&mut self) {
+        if self.surface.is_some() {
+            let _ = self.ctx.make_not_current_in_place();
+            self.surface = None;
+        }
+    }
+
+    /// Re-bind the warm `EGLContext` and `egui_glow::Painter` to a newly
+    /// configured `wl_surface` without re-initializing EGL or recompiling shaders.
+    pub(super) fn attach_surface(&mut self, wl: &WlSurface, size: [u32; 2]) -> Result<()> {
+        self.detach_surface();
+        let (w, h) = dimensions(size)?;
+        let wl_ptr = NonNull::new(wl.id().as_ptr().cast()).ok_or("missing wl_surface")?;
+        let window_handle = WaylandWindowHandle::new(wl_ptr).into();
+        let window = SurfaceAttributesBuilder::<WindowSurface>::new().build(window_handle, w, h);
+        let display = self._display.0.as_ref().ok_or("missing EGL display")?;
+        // SAFETY: `wl` belongs to `self._conn` and outlives the `EGLSurface`,
+        // which is always detached before `wl.destroy()`.
+        let surface = unsafe { display.create_window_surface(&self.config, &window)? };
+        self.ctx.make_current(&surface)?;
+        let _ = surface.set_swap_interval(&self.ctx, SwapInterval::DontWait);
+        self.surface = Some(surface);
+        self.size = size;
+        Ok(())
+    }
+
     pub(super) fn update_textures_only(&mut self, mut frame: Frame) {
+        if self.surface.is_none() {
+            return;
+        }
         // The next layout may reference atlas entries created by this frame.
         // Apply uploads and frees in order without clearing or swapping.
         self.painter.paint_and_update_textures(self.size, frame.ppp, &[], &mut frame.textures);
     }
 
     pub(super) fn paint(&mut self, mut frame: Frame, size: [u32; 2]) -> Result<()> {
+        let surface = self.surface.as_ref().ok_or("paint without attached EGL surface")?;
         if self.size != size {
             let (w, h) = dimensions(size)?;
-            self.surface.resize(&self.ctx, w, h);
+            surface.resize(&self.ctx, w, h);
             self.size = size;
         }
         self.painter.clear(size, [0.0; 4]);
         self.painter
             .paint_and_update_textures(size, frame.ppp, &frame.primitives, &mut frame.textures);
-        self.surface.swap_buffers(&self.ctx)?;
+        surface.swap_buffers(&self.ctx)?;
         Ok(())
     }
 }
 
 impl Drop for Renderer<'_> {
     fn drop(&mut self) {
-        self.painter.destroy();
-        let _ = self.ctx.make_not_current_in_place();
+        if self.surface.is_some() {
+            self.painter.destroy();
+            let _ = self.ctx.make_not_current_in_place();
+        }
     }
 }
 

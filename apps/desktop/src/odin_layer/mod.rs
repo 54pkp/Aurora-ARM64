@@ -65,12 +65,17 @@ pub(crate) enum Message {
     KeyboardFocus(Option<bool>),
     Text(text::Status),
     NotInserted,
+    /// Layer surface and EGLSurface were unmapped/destroyed while EGLContext,
+    /// GLES3 shaders, and font atlas remain warm for instant reopen.
+    Hidden,
     Closed,
 }
 
 enum Work {
+    Show { trace: bool },
     Render(Frame),
     Commit(String),
+    Hide,
 }
 
 pub(crate) struct Host {
@@ -81,11 +86,19 @@ pub(crate) struct Host {
 
 impl Host {
     pub fn open(repaint: egui::Context, keyboard: Option<Owner>, trace: bool) -> io::Result<Self> {
+        Self::spawn(repaint, keyboard, trace, false)
+    }
+
+    pub fn open_warm(repaint: egui::Context, trace: bool) -> io::Result<Self> {
+        Self::spawn(repaint, None, trace, true)
+    }
+
+    fn spawn(repaint: egui::Context, keyboard: Option<Owner>, trace: bool, warm: bool) -> io::Result<Self> {
         let (sender, events) = mpsc::channel();
-        let (frames, receiver) = mpsc::sync_channel(1);
+        let (frames, receiver) = mpsc::sync_channel(8);
         let (wake, socket) = UnixStream::pair()?;
-        // One byte per frame. The capacity-one queue prevents unbounded
-        // buffering and preserves every textures_delta, including frees.
+        // Bounded queue preserves every textures_delta (including frees) while
+        // leaving headroom for Hide/Show lifecycle commands.
         let state = State {
             trace,
             sender,
@@ -98,7 +111,7 @@ impl Host {
         };
         std::thread::Builder::new().name("odin-layer".into()).spawn(move || {
             let mut state = state;
-            if let Err(e) = worker(&mut state, socket, receiver, keyboard) {
+            if let Err(e) = worker(&mut state, socket, receiver, keyboard, warm) {
                 if keyboard.is_some() {
                     eprintln!("aurora-layer: private game keyboard unavailable");
                 } else {
@@ -108,6 +121,14 @@ impl Host {
             state.send(Message::Closed);
         })?;
         Ok(Self { events, frames, wake })
+    }
+
+    pub fn show(&mut self, trace: bool) -> bool {
+        self.frames.try_send(Work::Show { trace }).is_ok() && self.wake.write_all(&[1]).is_ok()
+    }
+
+    pub fn hide(&mut self) -> bool {
+        self.frames.try_send(Work::Hide).is_ok() && self.wake.write_all(&[1]).is_ok()
     }
 
     pub fn submit(&mut self, frame: Frame) -> bool {
@@ -249,7 +270,13 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, &'static str> fo
     }
 }
 
-fn worker(state: &mut State, mut wake: UnixStream, frames: Receiver<Work>, keyboard: Option<Owner>) -> Result<()> {
+fn worker(
+    state: &mut State,
+    mut wake: UnixStream,
+    frames: Receiver<Work>,
+    keyboard: Option<Owner>,
+    warm: bool,
+) -> Result<()> {
     use std::io::Read;
     let (target, conn) = if let Some(owner) = keyboard {
         Guard::connect(owner)?
@@ -260,178 +287,282 @@ fn worker(state: &mut State, mut wake: UnixStream, frames: Receiver<Work>, keybo
     let q = queue.handle();
     let compositor: wl_compositor::WlCompositor = globals.bind(&q, 1..=5, ())?;
     let shell: ZwlrLayerShellV1 = globals.bind(&q, 1..=4, ())?;
-    let seat = seat::bind(&globals, &q);
-    if target.is_some() {
-        let session = text::Session::bind(&globals, seat.as_ref(), &q);
-        state.send(Message::Text(session.status()));
-        state.text = Some(session);
-    } else if keyboard.is_some() {
-        state.send(Message::Text(text::Status::Unsupported));
-    }
-    let surface = compositor.create_surface(&q, ());
     let namespace = if keyboard.is_some() { "aurora-game-keyboard" } else { "aurora-game-menu" };
-    let layer = shell.get_layer_surface(&surface, None, Layer::Overlay, namespace.into(), &q, ());
-    layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
-    layer.set_size(0, 0);
-    layer.set_exclusive_zone(-1);
-    // Taking keyboard focus would deactivate the game's text-input-v3 field.
-    layer.set_keyboard_interactivity(if keyboard.is_some() {
-        KeyboardInteractivity::None
-    } else {
-        KeyboardInteractivity::Exclusive
-    });
-    // The first commit must be empty. No EGL surface until configure/ack.
-    surface.commit();
-    let mut renderer = None;
-    let mut has_buffer = false;
-    let mut presentation = None;
-    let started = std::time::Instant::now();
-    loop {
-        queue.dispatch_pending(state)?;
-        if state.closed {
-            break;
+    let mut renderer: Option<egl::Renderer<'_>> = None;
+    let mut presentation: Option<Option<wp_presentation::WpPresentation>> = None;
+
+    'session: loop {
+        state.closed = false;
+        state.size = None;
+        state.seat = Default::default();
+        let seat = seat::bind(&globals, &q);
+        if target.is_some() {
+            let session = text::Session::bind(&globals, seat.as_ref(), &q);
+            state.send(Message::Text(session.status()));
+            state.text = Some(session);
+        } else if keyboard.is_some() {
+            state.send(Message::Text(text::Status::Unsupported));
         }
-        if renderer.is_none()
-            && let Some(size) = state.size
-        {
-            renderer = Some(egl::Renderer::new(&conn, &surface, size)?);
-            if state.trace { eprintln!("aurora-layer-step: renderer"); }
-        }
-        queue.flush()?;
-        let Some(guard) = queue.prepare_read() else { continue };
-        let mut fds = [conn.as_fd().as_raw_fd(), wake.as_raw_fd()].map(|fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        let timeout = if state.size.is_none() {
-            let deadline = Duration::from_secs(3).saturating_sub(started.elapsed());
-            deadline.as_millis() as i32
+        let surface = compositor.create_surface(&q, ());
+        let layer = shell.get_layer_surface(&surface, None, Layer::Overlay, namespace.into(), &q, ());
+        layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+        layer.set_size(0, 0);
+        layer.set_exclusive_zone(-1);
+        // Taking keyboard focus would deactivate the game's text-input-v3 field.
+        layer.set_keyboard_interactivity(if keyboard.is_some() {
+            KeyboardInteractivity::None
         } else {
-            -1
-        };
-        // SAFETY: both descriptors are borrowed from live owners. poll only
-        // writes revents on the two stack entries.
-        let count = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
-        if count == 0 {
-            return Err("layer configure timed out".into());
-        }
-        if count < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e.into());
-        }
-        if fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-            break;
-        }
-        if fds[0].revents != 0 {
-            guard.read()?;
+            KeyboardInteractivity::Exclusive
+        });
+        // The first commit must be empty. No EGL surface until configure/ack.
+        surface.commit();
+        let mut has_buffer = false;
+        let started = std::time::Instant::now();
+        let mut shutdown = !warm;
+
+        'active: loop {
             queue.dispatch_pending(state)?;
             if state.closed {
-                break;
+                shutdown = true;
+                break 'active;
             }
-        } else {
-            drop(guard);
-        }
-        if fds[1].revents & libc::POLLIN != 0 {
-            if wake.read(&mut [0])? == 0 {
-                break;
-            }
-            let frame = match frames.try_recv() {
-                Err(_) => break,
-                Ok(Work::Render(frame)) => frame,
-                Ok(Work::Commit(value)) => {
-                    // A compositor that stops dispatching must not keep
-                    // the pad captured. The barrier monitors cancellation
-                    // and never waits indefinitely for a display.sync.
-                    if target.as_ref().is_some_and(Guard::unchanged)
-                        && text::synchronize(&conn, &mut queue, state, &wake)?
-                        && !state.closed
-                        && state.text.as_mut().is_some_and(|t| t.commit(value))
-                    {
-                        conn.flush()?;
-                    } else {
-                        state.send(Message::NotInserted);
-                    }
-                    break;
+            if let Some(size) = state.size {
+                if renderer.is_none() {
+                    renderer = Some(egl::Renderer::new(&conn, &surface, size)?);
+                    if state.trace { eprintln!("aurora-layer-step: renderer"); }
+                } else if !renderer.as_ref().unwrap().has_surface() {
+                    renderer.as_mut().unwrap().attach_surface(&surface, size)?;
+                    if state.trace { eprintln!("aurora-layer-step: reattach"); }
                 }
+            }
+            queue.flush()?;
+            let Some(guard) = queue.prepare_read() else { continue };
+            let mut fds = [conn.as_fd().as_raw_fd(), wake.as_raw_fd()].map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            let timeout = if state.size.is_none() {
+                let deadline = Duration::from_secs(3).saturating_sub(started.elapsed());
+                deadline.as_millis() as i32
+            } else {
+                -1
             };
-            let size = state.size.ok_or("frame before configure")?;
-            if renderer.is_none() {
-                renderer = Some(egl::Renderer::new(&conn, &surface, size)?);
-                if state.trace { eprintln!("aurora-layer-step: renderer"); }
+            // SAFETY: both descriptors are borrowed from live owners. poll only
+            // writes revents on the two stack entries.
+            let count = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+            if count == 0 {
+                drop(guard);
+                return Err("layer configure timed out".into());
             }
-            // A configure may arrive while the UI is tessellating the old layout.
-            // Return its slot without registering a callback or mapping a buffer.
-            if frame.layout_size != size {
-                renderer.as_mut().unwrap().update_textures_only(frame);
-                if state.trace { eprintln!("aurora-layer-step: skip"); }
-                state.send(Message::Redraw);
-                continue;
+            if count < 0 {
+                drop(guard);
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e.into());
             }
-            surface.frame(&q, ());
-            // Only the isolated test drawer supplies a label. Normal sessions
-            // incur no feedback objects, per-frame logging or capture.
-            if let Some(label) = frame.probe_label {
-                let feedback: &mut Option<wp_presentation::WpPresentation> =
-                    presentation.get_or_insert_with(|| globals.bind(&q, 1..=1, ()).ok());
-                if let Some(p) = feedback {
-                    p.feedback(&surface, &q, label);
+            if fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                drop(guard);
+                shutdown = true;
+                break 'active;
+            }
+            if fds[0].revents != 0 {
+                guard.read()?;
+                queue.dispatch_pending(state)?;
+                if state.closed {
+                    shutdown = true;
+                    break 'active;
+                }
+            } else {
+                drop(guard);
+            }
+            if fds[1].revents & libc::POLLIN != 0 {
+                let mut buf = [0u8; 16];
+                if wake.read(&mut buf)? == 0 {
+                    shutdown = true;
+                    break 'active;
+                }
+                loop {
+                    let frame = match frames.try_recv() {
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            shutdown = true;
+                            break 'active;
+                        }
+                        Ok(Work::Hide) => break 'active,
+                        Ok(Work::Show { trace }) => {
+                            state.trace = trace;
+                            continue;
+                        }
+                        Ok(Work::Render(frame)) => frame,
+                        Ok(Work::Commit(value)) => {
+                            // A compositor that stops dispatching must not keep
+                            // the pad captured. The barrier monitors cancellation
+                            // and never waits indefinitely for a display.sync.
+                            if target.as_ref().is_some_and(Guard::unchanged)
+                                && text::synchronize(&conn, &mut queue, state, &wake)?
+                                && !state.closed
+                                && state.text.as_mut().is_some_and(|t| t.commit(value))
+                            {
+                                conn.flush()?;
+                            } else {
+                                state.send(Message::NotInserted);
+                            }
+                            shutdown = true;
+                            break 'active;
+                        }
+                    };
+                    let size = state.size.ok_or("frame before configure")?;
+                    if renderer.is_none() {
+                        renderer = Some(egl::Renderer::new(&conn, &surface, size)?);
+                        if state.trace { eprintln!("aurora-layer-step: renderer"); }
+                    } else if !renderer.as_ref().unwrap().has_surface() {
+                        renderer.as_mut().unwrap().attach_surface(&surface, size)?;
+                        if state.trace { eprintln!("aurora-layer-step: reattach"); }
+                    }
+                    // A configure may arrive while the UI is tessellating the old layout.
+                    // Return its slot without registering a callback or mapping a buffer.
+                    if frame.layout_size != size {
+                        renderer.as_mut().unwrap().update_textures_only(frame);
+                        if state.trace { eprintln!("aurora-layer-step: skip"); }
+                        state.send(Message::Redraw);
+                        continue;
+                    }
+                    surface.frame(&q, ());
+                    // Only the isolated test drawer supplies a label. Normal sessions
+                    // incur no feedback objects, per-frame logging or capture.
+                    if let Some(label) = frame.probe_label {
+                        let feedback: &mut Option<wp_presentation::WpPresentation> =
+                            presentation.get_or_insert_with(|| globals.bind(&q, 1..=1, ()).ok());
+                        if let Some(p) = feedback {
+                            p.feedback(&surface, &q, label);
+                        }
+                    }
+                    if state.trace { eprintln!("aurora-layer-step: paint"); }
+                    renderer.as_mut().unwrap().paint(frame, size)?;
+                    if state.trace { eprintln!("aurora-layer-step: swap"); }
+                    has_buffer = true;
                 }
             }
-            if state.trace { eprintln!("aurora-layer-step: paint"); }
-            renderer.as_mut().unwrap().paint(frame, size)?;
-            if state.trace { eprintln!("aurora-layer-step: swap"); }
-            has_buffer = true;
         }
-    }
-    // Release cursor and seat bindings before unmapping so Sway never keeps a
-    // software cursor or exclusive keyboard grab over the fullscreen game
-    // after multi-page menu return (W15.03/W15.04).
-    state.seat.release_on_close();
-    if let Some(seat) = seat {
-        seat.release();
-    }
-    let teardown = TeardownPlan::for_surface(has_buffer, state.closed);
-    // Remove the full-output layer before blocking in EGL teardown. A
-    // null-buffer commit with cleared keyboard interactivity and input/opaque
-    // regions unmaps a layer surface cleanly without destroying the native
-    // window that EGL still owns. The controller gate still waits for
-    // Message::Closed after EGL and the connection have been released.
-    if teardown.release_interactivity_and_regions {
-        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        let empty = compositor.create_region(&q, ());
-        surface.set_input_region(Some(&empty));
-        surface.set_opaque_region(None);
-        empty.destroy();
-    }
-    if teardown.unmap_null_buffer {
-        surface.attach(None, 0, 0);
-        if surface.version() >= 4 {
-            surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+
+        // Release cursor and seat bindings before unmapping so Sway never keeps a
+        // software cursor or exclusive keyboard grab over the fullscreen game
+        // after multi-page menu return (W15.03/W15.04).
+        state.seat.release_on_close();
+        if let Some(seat) = seat {
+            seat.release();
+        }
+        let teardown = TeardownPlan::for_surface(has_buffer, state.closed);
+        // Remove the full-output layer before detaching EGLSurface. A
+        // null-buffer commit with cleared keyboard interactivity and input/opaque
+        // regions unmaps a layer surface cleanly without destroying the native
+        // window that EGL still owns.
+        if teardown.release_interactivity_and_regions {
+            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            let empty = compositor.create_region(&q, ());
+            surface.set_input_region(Some(&empty));
+            surface.set_opaque_region(None);
+            empty.destroy();
+        }
+        if teardown.unmap_null_buffer {
+            surface.attach(None, 0, 0);
+            if surface.version() >= 4 {
+                surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+            } else {
+                surface.damage(0, 0, i32::MAX, i32::MAX);
+            }
+        }
+        if teardown.commit_before_egl_drop {
+            surface.commit();
+            conn.flush()?;
+            if teardown.unmap_null_buffer && presentation.is_some() {
+                mark_teardown("unmap");
+            }
+        }
+
+        if !shutdown && warm && !state.closed {
+            // Keep EGLDisplay, EGLContext, GLES3 shaders, and font atlas warm;
+            // destroy only EGLSurface + zwlr_layer_surface_v1 + wl_surface so
+            // hardware direct scanout resumes immediately.
+            if let Some(r) = &mut renderer {
+                r.detach_surface();
+            }
+            layer.destroy();
+            surface.destroy();
+            conn.flush()?;
+            if presentation.is_some() {
+                mark_teardown("destroy");
+            }
+            state.send(Message::Hidden);
+
+            'parked: loop {
+                queue.dispatch_pending(state)?;
+                queue.flush()?;
+                let Some(guard) = queue.prepare_read() else { continue };
+                let mut fds = [conn.as_fd().as_raw_fd(), wake.as_raw_fd()].map(|fd| libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                // SAFETY: both descriptors are borrowed from live owners.
+                let count = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                if count < 0 {
+                    drop(guard);
+                    let e = io::Error::last_os_error();
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(e.into());
+                }
+                if fds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                    drop(guard);
+                    break 'session;
+                }
+                if fds[0].revents != 0 {
+                    guard.read()?;
+                    queue.dispatch_pending(state)?;
+                } else {
+                    drop(guard);
+                }
+                if fds[1].revents & libc::POLLIN != 0 {
+                    let mut buf = [0u8; 16];
+                    if wake.read(&mut buf)? == 0 {
+                        break 'session;
+                    }
+                    loop {
+                        match frames.try_recv() {
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => break 'session,
+                            Ok(Work::Show { trace }) => {
+                                state.trace = trace;
+                                break 'parked;
+                            }
+                            Ok(Work::Hide) => state.send(Message::Hidden),
+                            Ok(Work::Render(_)) | Ok(Work::Commit(_)) => {}
+                        }
+                    }
+                }
+            }
         } else {
-            surface.damage(0, 0, i32::MAX, i32::MAX);
+            renderer = None;
+            layer.destroy();
+            surface.destroy();
+            conn.flush()?;
+            if presentation.is_some() {
+                mark_teardown("destroy");
+            }
+            break 'session;
         }
     }
-    if teardown.commit_before_egl_drop {
-        surface.commit();
-        conn.flush()?;
-        if teardown.unmap_null_buffer && presentation.is_some() {
-            mark_teardown("unmap");
-        }
-    }
+
     drop(renderer);
-    layer.destroy();
-    surface.destroy();
     if shell.version() >= 3 {
         shell.destroy();
     }
     conn.flush()?;
-    if presentation.is_some() {
-        mark_teardown("destroy");
-    }
     Ok(())
 }
 

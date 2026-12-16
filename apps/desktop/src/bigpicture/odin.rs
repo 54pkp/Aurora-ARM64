@@ -19,6 +19,84 @@ pub(crate) mod language_probe;
 mod pinyin_probe;
 mod plumber;
 
+const BRIDGE_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
+/// Target pixels-per-point for the in-game Odin layer (1280×720 logical over
+/// 1920×1080 physical on Odin 3's 6" 367 PPI DSI-1 panel).
+const ODIN_LAYER_PPP: f32 = 1.5;
+
+#[derive(Default)]
+struct BridgeRetry {
+    next_attempt: Option<Instant>,
+    warned: bool,
+}
+
+impl BridgeRetry {
+    fn on_failure(&mut self, now: Instant) -> bool {
+        self.next_attempt = Some(now + BRIDGE_RETRY_COOLDOWN);
+        let should_warn = !self.warned;
+        self.warned = true;
+        should_warn
+    }
+
+    fn should_retry(&self, now: Instant) -> bool {
+        self.next_attempt.is_some_and(|at| now >= at)
+    }
+
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.next_attempt.map(|at| at.saturating_duration_since(now))
+    }
+
+    fn on_started(&mut self) {
+        self.next_attempt = None;
+        self.warned = false;
+    }
+
+    fn reset(&mut self) {
+        self.next_attempt = None;
+        self.warned = false;
+    }
+}
+
+fn layer_pixels_per_point(main: &Context) -> f32 {
+    let main_ppp = main.pixels_per_point();
+    if main_ppp.is_finite() && main_ppp >= ODIN_LAYER_PPP {
+        main_ppp
+    } else {
+        ODIN_LAYER_PPP
+    }
+}
+
+fn scale_input_event(event: egui::Event, ppp: f32) -> egui::Event {
+    if !ppp.is_finite() || ppp <= 0.0 || (ppp - 1.0).abs() < f32::EPSILON {
+        return event;
+    }
+    match event {
+        egui::Event::PointerMoved(pos) => egui::Event::PointerMoved(Pos2::new(pos.x / ppp, pos.y / ppp)),
+        egui::Event::PointerButton { pos, button, pressed, modifiers } => egui::Event::PointerButton {
+            pos: Pos2::new(pos.x / ppp, pos.y / ppp),
+            button,
+            pressed,
+            modifiers,
+        },
+        egui::Event::MouseWheel { unit, delta, phase, source, modifiers } => egui::Event::MouseWheel {
+            unit,
+            delta: delta / ppp,
+            phase,
+            source,
+            modifiers,
+        },
+        other => other,
+    }
+}
+
+struct WarmLayer {
+    host: Host,
+    ctx: Context,
+    weight_preset: ui::WeightPreset,
+    alive: Arc<AtomicBool>,
+    next: Arc<Mutex<Option<Instant>>>,
+}
+
 #[derive(Default)]
 pub(super) struct GameMenu {
     test: Option<mpsc::Receiver<ProbeEvent>>,
@@ -27,6 +105,8 @@ pub(super) struct GameMenu {
     game: Playback,
     controller: Option<bridge::Bridge>,
     drawer: Option<Drawer>,
+    warm: Option<WarmLayer>,
+    retry: BridgeRetry,
 }
 
 impl GameMenu {
@@ -40,7 +120,9 @@ impl GameMenu {
     }
 
     pub(super) fn close_for_account_change(&mut self) {
+        self.warm = None;
         if let Some(drawer) = &mut self.drawer {
+            drawer.warm = false;
             drawer.sheet.drafts = Default::default();
             drawer.sheet.chat_layout_cache = None;
             drawer.sheet.osk.reset_focus();
@@ -52,9 +134,15 @@ impl GameMenu {
 
     pub(super) fn invalidate_input(&mut self, preparing: bool) {
         self.paused = preparing;
+        if preparing {
+            self.warm = None;
+        }
         // Retain the receiver until the worker finishes tearing down EGL.
         // Queued input and plugin permissions are revoked immediately.
         if let Some(drawer) = &mut self.drawer {
+            if preparing {
+                drawer.warm = false;
+            }
             drawer.sheet.system.invalidate_status();
             drawer.close(None);
         }
@@ -153,16 +241,15 @@ fn probe_keys(ctx: &Context) -> Option<mpsc::Receiver<ProbeEvent>> {
 }
 
 struct Drawer {
-    host: Host,
-    ctx: Context,
+    runtime: Option<WarmLayer>,
+    warm: bool,
+    parked: bool,
     size: Option<[u32; 2]>,
     slot: bool,
     submitted: bool,
     mapped: bool,
     closing: bool,
     dirty: bool,
-    alive: Arc<AtomicBool>,
-    next: Arc<Mutex<Option<Instant>>>,
     events: Vec<egui::Event>,
     keys: Vec<Press>,
     pending_since: Option<Instant>,
@@ -183,12 +270,18 @@ impl Drop for Drawer {
         // Guard failure, compositor disconnect and app teardown may bypass
         // close(). Stop repaint forwarding and revoke the panel before Host
         // is dropped in field order.
-        self.alive.store(false, Ordering::Release);
+        if let Some(rt) = &self.runtime {
+            rt.alive.store(false, Ordering::Release);
+        }
         self.revoke_input();
     }
 }
 
 impl Drawer {
+    fn take_warm(&mut self) -> Option<WarmLayer> {
+        self.runtime.take()
+    }
+
     fn revoke_input(&mut self) {
         drop(self.sheet.quick_access.take());
         self.pending_since = None;
@@ -198,22 +291,40 @@ impl Drawer {
 
     fn close(&mut self, submission: Option<String>) {
         if self.trace { eprintln!("aurora-layer-step: close"); }
-        self.alive.store(false, Ordering::Release);
-        if let Ok(mut pending) = self.next.lock() {
-            *pending = None;
+        if let Some(rt) = &self.runtime {
+            rt.alive.store(false, Ordering::Release);
+            if let Ok(mut pending) = rt.next.lock() {
+                *pending = None;
+            }
         }
         self.revoke_input();
         self.editor = None;
         self.closing = true;
-        if let Some(text) = submission
-            && self.host.commit_text(text)
-        {
-            return;
+        if let Some(rt) = &mut self.runtime {
+            if let Some(text) = submission {
+                self.warm = false;
+                if rt.host.commit_text(text) {
+                    return;
+                }
+                rt.host.close();
+                return;
+            }
+            if self.warm && rt.host.hide() {
+                return;
+            }
+            self.warm = false;
+            rt.host.close();
         }
-        self.host.close();
     }
 
-    fn open(main: &Context, app: &SteamApp, press: Press, keyboard: Option<Owner>, probe: bool) -> std::io::Result<Self> {
+    fn open(
+        main: &Context,
+        app: &SteamApp,
+        press: Press,
+        keyboard: Option<Owner>,
+        probe: bool,
+        warm_pool: &mut Option<WarmLayer>,
+    ) -> std::io::Result<Self> {
         let started = Instant::now();
         let trace = probe && std::env::var("AURORA_LAYER_TRACE").as_deref() == Ok("1");
         // Only the isolated CPU-emulated test guest gets a longer allowance.
@@ -226,42 +337,88 @@ impl Drawer {
             && !std::path::Path::new("/dev/dri").exists()
             && std::fs::read_to_string("/proc/cmdline")
                 .is_ok_and(|s| s.split_ascii_whitespace().any(|arg| arg == "rdinit=/init"));
-        let host = Host::open(main.clone(), keyboard, trace)?;
-        let ctx = Context::default();
         let t = &app.prefs.theme;
-        egui_extras::install_image_loaders(&ctx);
-        ui::install_fonts_for_theme(&ctx, false, t.weight_preset, None);
-        crate::image_cache::ImageCache::install(&ctx, app._rt.handle().clone());
-        t.apply(&ctx);
-        let alive = Arc::new(AtomicBool::new(true));
-        let next: Arc<Mutex<Option<Instant>>> = Arc::default();
-        let (active, wake, target) = (Arc::clone(&alive), Arc::clone(&next), main.clone());
-        ctx.set_request_repaint_callback(move |request| {
-            if !active.load(Ordering::Acquire) {
-                return;
+        let target_ppp = layer_pixels_per_point(main);
+        let warm = keyboard.is_none();
+        let reused = if warm {
+            warm_pool.take().and_then(|mut cached| {
+                if cached.weight_preset != t.weight_preset {
+                    return None;
+                }
+                loop {
+                    match cached.host.events.try_recv() {
+                        Ok(Message::Closed) | Err(mpsc::TryRecvError::Disconnected) => return None,
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Ok(_) => {}
+                    }
+                }
+                if !cached.host.show(trace) {
+                    return None;
+                }
+                t.apply(&cached.ctx);
+                cached.ctx.set_pixels_per_point(target_ppp);
+                egui::Popup::close_all(&cached.ctx);
+                cached.ctx.memory_mut(|m| m.stop_text_input());
+                if let Ok(mut pending) = cached.next.lock() {
+                    *pending = None;
+                }
+                cached.alive.store(true, Ordering::Release);
+                Some(cached)
+            })
+        } else {
+            None
+        };
+        let runtime = match reused {
+            Some(cached) => cached,
+            None => {
+                let host = if warm {
+                    Host::open_warm(main.clone(), trace)?
+                } else {
+                    Host::open(main.clone(), keyboard, trace)?
+                };
+                let ctx = Context::default();
+                egui_extras::install_image_loaders(&ctx);
+                ui::install_fonts_for_theme(&ctx, false, t.weight_preset, None);
+                crate::image_cache::ImageCache::install(&ctx, app._rt.handle().clone());
+                t.apply(&ctx);
+                ctx.set_pixels_per_point(target_ppp);
+                let alive = Arc::new(AtomicBool::new(true));
+                let next: Arc<Mutex<Option<Instant>>> = Arc::default();
+                let (active, wake, target) = (Arc::clone(&alive), Arc::clone(&next), main.clone());
+                ctx.set_request_repaint_callback(move |request| {
+                    if !active.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let Some(at) = Instant::now().checked_add(request.delay) else {
+                        return;
+                    };
+                    if let Ok(mut pending) = wake.lock()
+                        && pending.is_none_or(|old| at < old)
+                    {
+                        *pending = Some(at);
+                        drop(pending);
+                        target.request_repaint_after_for(request.delay, ViewportId::ROOT);
+                    }
+                });
+                WarmLayer {
+                    host,
+                    ctx,
+                    weight_preset: t.weight_preset,
+                    alive,
+                    next,
+                }
             }
-            let Some(at) = Instant::now().checked_add(request.delay) else {
-                return;
-            };
-            if let Ok(mut pending) = wake.lock()
-                && pending.is_none_or(|old| at < old)
-            {
-                *pending = Some(at);
-                drop(pending);
-                target.request_repaint_after_for(request.delay, ViewportId::ROOT);
-            }
-        });
+        };
         Ok(Self {
-            host,
-            ctx,
+            runtime: Some(runtime),
+            warm,
+            parked: false,
             size: None,
             slot: false,
             submitted: false,
             mapped: false,
             closing: false,
             dirty: true,
-            alive,
-            next,
             events: vec![],
             keys: if keyboard.is_some() { vec![] } else { vec![press] },
             pending_since: None,
@@ -280,8 +437,19 @@ impl Drawer {
 
     fn receive(&mut self, main: &Context, app: &mut SteamApp) -> bool {
         loop {
-            match self.host.events.try_recv() {
-                Ok(Message::Closed) | Err(mpsc::TryRecvError::Disconnected) => return false,
+            let msg = match self.runtime.as_mut() {
+                Some(rt) => rt.host.events.try_recv(),
+                None => return false,
+            };
+            match msg {
+                Ok(Message::Hidden) => {
+                    self.parked = self.warm;
+                    return false;
+                }
+                Ok(Message::Closed) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.parked = false;
+                    return false;
+                }
                 Err(mpsc::TryRecvError::Empty) => return true,
                 Ok(Message::Configure(size)) => {
                     if self.trace { eprintln!("aurora-layer-step: configure"); }
@@ -391,7 +559,9 @@ impl Drawer {
         if !self.slot {
             return true;
         }
-        if let Ok(mut next) = self.next.lock() {
+        let Some(rt) = self.runtime.as_ref() else { return false };
+        let ctx = rt.ctx.clone();
+        if let Ok(mut next) = rt.next.lock() {
             if next.is_some_and(|deadline| deadline <= Instant::now()) {
                 self.dirty = true;
             }
@@ -408,18 +578,21 @@ impl Drawer {
             eprintln!("aurora-layer-tcg: key {}", at.elapsed().as_millis());
         }
         self.pending_since = None;
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h as f32));
+        let target_ppp = layer_pixels_per_point(main);
+        ctx.set_pixels_per_point(target_ppp);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32 / target_ppp, h as f32 / target_ppp));
         let now = self.started.elapsed().as_secs_f64();
+        let events = self.events.drain(..).map(|e| scale_input_event(e, target_ppp)).collect();
         let mut raw = egui::RawInput {
             screen_rect: Some(screen),
             time: Some(now),
             focused: true,
-            events: std::mem::take(&mut self.events),
+            events,
             max_texture_side: Some(8192),
             ..Default::default()
         };
         let vp = raw.viewports.entry(ViewportId::ROOT).or_default();
-        vp.native_pixels_per_point = Some(1.0);
+        vp.native_pixels_per_point = Some(target_ppp);
         vp.monitor_size = Some(screen.size());
         vp.focused = Some(true);
         // The root can keep receiving compositor frames while a layer is up.
@@ -434,7 +607,7 @@ impl Drawer {
             self.keys.push(key);
         }
         let mut transitioned = false;
-        let mut out = self.ctx.run_ui(raw, |ui| {
+        let mut out = ctx.run_ui(raw, |ui| {
             transitioned = false;
             if let Some(editor) = &mut self.editor {
                 let s = bp.compute_scale(ui.ctx(), screen, app.prefs.bigpicture_scale);
@@ -554,7 +727,7 @@ impl Drawer {
         };
         if probe && self.ime.running() {
             self.dirty = true;
-            self.ctx.request_repaint();
+            ctx.request_repaint();
         }
         if probe && !transitioned && self.last_label != label {
             let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -579,14 +752,15 @@ impl Drawer {
         if let Some(vp) = out.viewport_output.get(&ViewportId::ROOT)
             && vp.repaint_delay < Duration::from_secs(3600)
             && let Some(at) = Instant::now().checked_add(vp.repaint_delay)
-            && let Ok(mut pending) = self.next.lock()
+            && let Some(rt) = self.runtime.as_ref()
+            && let Ok(mut pending) = rt.next.lock()
             && pending.is_none_or(|v| at < v)
         {
             *pending = Some(at);
             main.request_repaint_after_for(vp.repaint_delay, ViewportId::ROOT);
         }
         let ppp = out.pixels_per_point;
-        let primitives = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+        let primitives = ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
         // Skip the completely transparent bootstrap frame when the opening
         // animation has not reached the visible part of the screen yet.
         let probe_label = if probe
@@ -612,7 +786,7 @@ impl Drawer {
             .is_none_or(|vp| vp.repaint_delay >= Duration::from_millis(40));
         let scene = self.damage.prepare(primitives, ppp, &out.textures_delta, probe_label, idle);
         if probe && idle {
-            let causes = self.ctx.repaint_causes();
+            let causes = ctx.repaint_causes();
             let cause = causes.first().map(|c| (c.file.rsplit('/').next().unwrap_or("?"), c.line));
             eprintln!("aurora-layer-idle: {} {cause:?}", if scene.is_some() {"submit"} else {"unchanged"});
         }
@@ -621,13 +795,17 @@ impl Drawer {
         };
         self.slot = false;
         self.submitted = true;
-        if !self.host.submit(odin_layer::Frame {
-            layout_size: [w, h],
-            primitives,
-            probe_label,
-            ppp,
-            textures: out.textures_delta,
-        }) {
+        let submitted = self.runtime.as_mut().is_some_and(|rt| {
+            rt.host.submit(odin_layer::Frame {
+                layout_size: [w, h],
+                primitives,
+                probe_label,
+                ppp,
+                textures: out.textures_delta,
+            })
+        });
+        if !submitted {
+            self.warm = false;
             self.close(None);
         } else if self.trace {
             eprintln!("aurora-layer-step: sent_frame");
@@ -659,17 +837,40 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         // previous title. Require the guard's bus cutoff before dispatch.
         state.invalidate_input(state.paused);
         state.game = target;
+        state.retry.reset();
         if target == Playback::Idle {
+            state.warm = None;
             if state.drawer.is_none() {
                 state.controller = None;
             }
         } else if state.controller.is_none() {
             match bridge::Bridge::start(main) {
-                Ok(bridge) => state.controller = Some(bridge),
+                Ok(bridge) => {
+                    state.controller = Some(bridge);
+                    state.retry.on_started();
+                }
                 Err(e) => {
                     eprintln!("aurora-menu-input: {e}");
                     failed = true;
                 }
+            }
+        }
+    } else if target != Playback::Idle
+        && !state.paused
+        && state.controller.is_none()
+        && state.drawer.is_none()
+        && state.retry.should_retry(Instant::now())
+    {
+        // Recover cleanly after an InputPlumber restart or transient guard exit
+        // once the retry cooldown expires, instead of permanently killing Guide/QAM.
+        match bridge::Bridge::start(main) {
+            Ok(bridge) => {
+                state.controller = Some(bridge);
+                state.retry.on_started();
+            }
+            Err(e) => {
+                eprintln!("aurora-menu-input: {e}");
+                failed = true;
             }
         }
     }
@@ -733,6 +934,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             }
         }
     }
+    let mut bridge_pressed = false;
     if let Some(bridge) = &mut state.controller {
         loop {
             let press = match bridge.next_press(app.prefs.bigpicture_swap_ab) {
@@ -743,28 +945,52 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                     break;
                 }
             };
+            bridge_pressed = true;
             buttons.push(press);
         }
     }
     if failed {
         state.drawer = None;
+        state.warm = None;
         state.controller = None;
-        app.toast(
-            main.input(|i| i.time),
-            i18n::t!("Controller"),
-            i18n::t!("The in-game controller menu is unavailable. Check InputPlumber and its active profile."),
-        );
+        if target != Playback::Idle {
+            let now = Instant::now();
+            let warn = state.retry.on_failure(now);
+            if let Some(delay) = state.retry.remaining(now) {
+                main.request_repaint_after_for(delay, ViewportId::ROOT);
+            }
+            if warn {
+                app.toast(
+                    main.input(|i| i.time),
+                    i18n::t!("Controller"),
+                    i18n::t!("The in-game controller menu is unavailable. Check InputPlumber and its active profile."),
+                );
+            }
+        }
         return;
     }
     // A wake scheduled while draining the bridge will invalidate the
     // drawer in SteamApp::logic. Never dispatch these keys in the meantime.
     if state.paused {
         // Still drain the closing surface until its worker confirms Closed.
+        if bridge_pressed
+            && state.drawer.is_none()
+            && let Some(bridge) = &mut state.controller
+        {
+            bridge.notify(plumber::CLOSED);
+        }
         buttons.clear();
     }
-    if app.resume.as_ref().is_some_and(|m| m.has_pending())
-        || (buttons.is_empty() && state.drawer.is_none())
-    {
+    if app.resume.as_ref().is_some_and(|m| m.has_pending()) {
+        if bridge_pressed
+            && state.drawer.is_none()
+            && let Some(bridge) = &mut state.controller
+        {
+            bridge.notify(plumber::CLOSED);
+        }
+        return;
+    }
+    if buttons.is_empty() && state.drawer.is_none() {
         return;
     }
     let mut bp = std::mem::take(&mut app.bigpicture);
@@ -797,31 +1023,39 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 {
                     Some(Owner::Game(id))
                 } else {
-                    if let Some(bridge) = &mut layer.controller {
-                        bridge.notify(plumber::CLOSED);
-                    }
                     continue;
                 }
             } else {
                 None
             };
-            match Drawer::open(main, app, key, keyboard, probe) {
+            match Drawer::open(main, app, key, keyboard, probe, &mut layer.warm) {
                 Ok(drawer) => layer.drawer = Some(drawer),
                 Err(e) => {
                     eprintln!("aurora-layer: failed to start: {e}");
-                    if let Some(bridge) = &mut layer.controller {
-                        bridge.notify(plumber::CLOSED);
-                    }
                 }
             }
         }
+    }
+    // Never leak InputPlumber InterceptMode = ON if drained presses were
+    // discarded without opening a drawer (Idle, disabled OSK, non-open key, or open failure).
+    if bridge_pressed
+        && layer.drawer.is_none()
+        && let Some(bridge) = &mut layer.controller
+    {
+        bridge.notify(plumber::CLOSED);
     }
     if let Some(drawer) = &mut layer.drawer {
         let was_closing = drawer.closing;
         let was_mapped = drawer.mapped;
         let had_keys = !drawer.keys.is_empty();
         if !drawer.draw(main, &mut bp, app, &mut actions, probe) {
-            layer.drawer = None;
+            if let Some(mut retired) = layer.drawer.take()
+                && retired.parked
+                && !layer.paused
+                && target != Playback::Idle
+            {
+                layer.warm = retired.take_warm();
+            }
             if let Some(bridge) = &mut layer.controller {
                 if !was_closing {
                     // Menu worker crashed or disconnected without a logical close:
@@ -850,10 +1084,67 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     }
     if target == Playback::Idle && layer.drawer.is_none() {
         layer.controller = None;
+        layer.warm = None;
+        layer.retry.reset();
     }
     bp.odin = layer;
     app.bigpicture = bp;
     if !actions.is_empty() {
         app.apply_actions(main, actions);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_retry_enforces_cooldown_and_resets_after_recovery() {
+        let mut retry = BridgeRetry::default();
+        let t0 = Instant::now();
+        assert!(!retry.should_retry(t0));
+
+        // First failure schedules cooldown and emits one warning.
+        assert!(retry.on_failure(t0));
+        assert!(!retry.should_retry(t0 + Duration::from_secs(1)));
+        assert!(retry.should_retry(t0 + BRIDGE_RETRY_COOLDOWN));
+
+        // Repeated failure while InputPlumber is still down suppresses duplicate toasts.
+        assert!(!retry.on_failure(t0 + BRIDGE_RETRY_COOLDOWN));
+        assert!(!retry.should_retry(t0 + BRIDGE_RETRY_COOLDOWN + Duration::from_millis(500)));
+        assert!(retry.should_retry(t0 + BRIDGE_RETRY_COOLDOWN * 2));
+
+        // Successful restart clears cooldown and re-arms warning for future faults.
+        retry.on_started();
+        assert!(!retry.should_retry(t0 + BRIDGE_RETRY_COOLDOWN * 3));
+        assert!(retry.on_failure(t0 + BRIDGE_RETRY_COOLDOWN * 3));
+    }
+
+    #[test]
+    fn layer_ppp_and_input_event_scaling_match_150_percent_logical_viewport() {
+        assert!((ODIN_LAYER_PPP - 1.5).abs() < f32::EPSILON);
+        assert_eq!((1920.0 / ODIN_LAYER_PPP, 1080.0 / ODIN_LAYER_PPP), (1280.0, 720.0));
+
+        let moved = scale_input_event(egui::Event::PointerMoved(Pos2::new(960.0, 540.0)), ODIN_LAYER_PPP);
+        assert_eq!(moved, egui::Event::PointerMoved(Pos2::new(640.0, 360.0)));
+
+        let click = scale_input_event(
+            egui::Event::PointerButton {
+                pos: Pos2::new(150.0, 300.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            ODIN_LAYER_PPP,
+        );
+        assert_eq!(
+            click,
+            egui::Event::PointerButton {
+                pos: Pos2::new(100.0, 200.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }
+        );
     }
 }

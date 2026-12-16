@@ -45,7 +45,7 @@ if [ -n "$role" ]; then
       export DISABLE_GAMESCOPE_WSI=1
     fi
   fi
-  export DISABLE_LSFG_SGSR=1 AURORA_ODIN_SESSION=1
+  export DISABLE_LSFG_SGSR=1 AURORA_ODIN_SESSION=1 AURORA_DISPLAY_PPI="${AURORA_DISPLAY_PPI:-367}"
   if [ "$role" = probe ]; then
     # Probe has no user account, gamepad or X11 connection.
     unset DISPLAY

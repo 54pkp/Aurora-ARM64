@@ -116,6 +116,13 @@ fn menu_route(game: Option<AppId>, enabled: bool, session: Option<(AppId, bool)>
     }
 }
 
+/// True when running inside the dedicated Odin handheld Sway session, where
+/// `odin_layer` owns the native layer-shell in-game overlay and a competing
+/// desktop fullscreen fallback window must not be spawned.
+fn is_odin_session() -> bool {
+    std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1")
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl Overlay {
     pub(crate) fn menu_route(&self, global: bool) -> OverlayMenu {
@@ -125,7 +132,7 @@ impl Overlay {
     }
 
     pub(crate) fn toggle_window(&mut self, ctx: &egui::Context, global: bool) {
-        if self.menu_route(global) != OverlayMenu::Window {
+        if is_odin_session() || self.menu_route(global) != OverlayMenu::Window {
             return;
         }
         // A suspended viewport is hidden but still has open=true. Re-open it
@@ -440,7 +447,8 @@ impl Overlay {
     fn sync_hotkey(&mut self, game_dir: Option<&std::path::Path>, ctx: &egui::Context, rt: &tokio::runtime::Runtime) {
         #[cfg(target_os = "linux")]
         self.ensure_sway_screenshot_listener(ctx, rt);
-        let fallback = self.ingame.is_none() && self.game.is_some() && (self.enabled || self.any_pinned());
+        let fallback =
+            self.ingame.is_none() && self.game.is_some() && (self.enabled || self.any_pinned()) && !is_odin_session();
         if fallback {
             if let Some(rx) = self.foreground_check.as_mut() {
                 match rx.try_recv() {
@@ -1595,6 +1603,11 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
         repaint_fallback(ctx);
     }
     if app.overlay.ingame.is_none() {
+        if is_odin_session() {
+            app.overlay.open = false;
+            app.overlay.fallback_vp_active = false;
+            return;
+        }
         if app.overlay.game.is_some() {
             let want_fallback_ui = app.overlay.open || (app.overlay.any_pinned() && app.overlay.game_front);
             if want_fallback_ui != app.overlay.fallback_vp_active
@@ -1661,6 +1674,12 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
     // while the window gets no frames).
     if app.overlay.ingame.is_some() {
         keep_ticking(app, ctx);
+        return;
+    }
+    if is_odin_session() {
+        app.overlay.open = false;
+        app.overlay.passthrough = None;
+        app.overlay.fallback_vp_active = false;
         return;
     }
     let viewport = overlay_viewport();
