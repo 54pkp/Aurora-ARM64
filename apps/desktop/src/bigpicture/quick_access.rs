@@ -1647,3 +1647,25 @@ fn arrows_switch_sections_only_when_a_tab_has_focus() {
     drawer.input(&[(Press::Move(Dir::Left), false)], 4.0);
     assert_eq!(drawer.section, Section::Performance);
 }
+
+#[cfg(test)]
+#[test]
+fn reduced_motion_qam_collapses_animation_without_skipping_focus_restoration() {
+    let mut drawer = QuickAccess::new(5.0, Section::System);
+    // Opens immediately to full extent with animating=false under reduced motion.
+    assert_eq!(drawer.position(5.0, true), Some((1.0, false)));
+
+    let vol_id = qa_id("volume");
+    let perf_id = qa_id("perf-profile");
+    drawer.sections[Section::System.index()].focus.current = Some(vol_id);
+    drawer.select(Section::Performance);
+    drawer.sections[Section::Performance.index()].focus.current = Some(perf_id);
+    drawer.select(Section::System);
+    assert_eq!(drawer.sections[Section::System.index()].focus.current, Some(vol_id));
+
+    // Closing collapses immediately to None under reduced motion while preserving section focus.
+    drawer.close(5.0);
+    assert_eq!(drawer.position(5.0, true), None);
+    assert_eq!(drawer.sections[Section::System.index()].focus.current, Some(vol_id));
+    assert_eq!(drawer.sections[Section::Performance.index()].focus.current, Some(perf_id));
+}

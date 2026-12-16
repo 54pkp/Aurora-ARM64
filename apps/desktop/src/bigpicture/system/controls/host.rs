@@ -97,13 +97,7 @@ fn sane_port(port: &str) -> bool {
 }
 
 fn label(desc: Option<&str>, name: &str) -> String {
-    let clean: String = desc
-        .unwrap_or("")
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(*c, '\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
-        .take(96)
-        .collect();
-    if clean.trim().is_empty() { name.to_owned() } else { clean.trim().to_owned() }
+    super::super::friendly_audio_sink_name(desc, name)
 }
 
 fn pulse_snapshot(default: &str, json: &str) -> Option<Audio> {
@@ -252,7 +246,7 @@ impl<E: Executor> Host<E> {
                 return None;
             }
             let target = Target::Pulse { name: name.into(), index };
-            outputs.push(Output { target, label: name.to_owned() });
+            outputs.push(Output { target, label: label(None, name) });
         }
         Some(outputs)
     }

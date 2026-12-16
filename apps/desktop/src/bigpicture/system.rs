@@ -102,6 +102,7 @@ pub struct SystemStatus {
 #[derive(Default)]
 struct SharedAudio {
     volume_percent: Option<u8>,
+    pre_mute_volume: Option<u8>,
     volume_muted: bool,
     can_control: bool,
     last_refresh: Option<Instant>,
@@ -174,7 +175,14 @@ impl ControlWorker {
                     {
                         match result {
                             Some((v, m)) => {
-                                shared.volume_percent = Some(v);
+                                if m && v == 0 && shared.pre_mute_volume.is_some() {
+                                    shared.volume_percent = shared.pre_mute_volume;
+                                } else {
+                                    if v > 0 {
+                                        shared.pre_mute_volume = Some(v);
+                                    }
+                                    shared.volume_percent = Some(v);
+                                }
                                 shared.volume_muted = m;
                                 shared.can_control = true;
                             }
@@ -322,6 +330,7 @@ impl SystemMonitor {
         if let Ok(mut audio) = self.audio.lock() {
             audio.volume_percent = Some(clamped);
             if clamped > 0 {
+                audio.pre_mute_volume = Some(clamped);
                 audio.volume_muted = false;
             }
         }
@@ -341,17 +350,27 @@ impl SystemMonitor {
         let _ = ctx;
     }
 
-    /// Toggle system master mute, coalesced on the control worker.
+    /// Toggle system master mute, coalesced on the control worker while preserving
+    /// the exact prior volume percentage across mute/unmute transitions.
     pub fn toggle_mute(&mut self, ctx: Option<egui::Context>) {
-        let target_muted = if let Ok(mut audio) = self.audio.lock() {
-            audio.volume_muted = !audio.volume_muted;
-            audio.volume_muted
+        let (target_muted, restore_vol) = if let Ok(mut audio) = self.audio.lock() {
+            let mut vol = audio.volume_percent;
+            let mut muted = audio.volume_muted;
+            let mut prior = audio.pre_mute_volume;
+            let result = apply_mute_toggle(&mut vol, &mut muted, &mut prior);
+            audio.volume_percent = vol;
+            audio.volume_muted = muted;
+            audio.pre_mute_volume = prior;
+            result
         } else {
             return;
         };
         #[cfg(target_os = "linux")]
         {
             self.worker().update(|st| {
+                if let Some(pct) = restore_vol {
+                    st.set_volume = Some(pct);
+                }
                 st.set_mute = Some(target_muted);
                 if let Some(c) = ctx {
                     st.ctx = Some(c);
@@ -360,7 +379,7 @@ impl SystemMonitor {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (target_muted, ctx);
+            let _ = (target_muted, restore_vol, ctx);
         }
     }
 
@@ -993,6 +1012,204 @@ pub(crate) fn parse_pactl_volume(output: &str) -> Option<u8> {
     None
 }
 
+/// Toggle mute while preserving the exact prior non-zero volume percentage.
+/// Returns `(new_muted, volume_to_restore)` where `volume_to_restore` is `Some(pct)`
+/// when unmuting recovers a saved volume after the backend reported `0%` while muted.
+#[allow(dead_code)]
+pub(crate) fn apply_mute_toggle(
+    volume_percent: &mut Option<u8>,
+    volume_muted: &mut bool,
+    pre_mute_volume: &mut Option<u8>,
+) -> (bool, Option<u8>) {
+    if !*volume_muted {
+        if let Some(pct) = *volume_percent
+            && pct > 0
+        {
+            *pre_mute_volume = Some(pct.min(100));
+        }
+        *volume_muted = true;
+        (true, None)
+    } else {
+        *volume_muted = false;
+        let zero_or_missing = volume_percent.is_none_or(|v| v == 0);
+        if zero_or_missing
+            && let Some(prior) = *pre_mute_volume
+        {
+            let clamped = prior.min(100);
+            *volume_percent = Some(clamped);
+            return (false, Some(clamped));
+        }
+        (false, None)
+    }
+}
+
+fn sanitize_audio_label(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(96)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn is_raw_audio_node_name(text: &str) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    let low = text.to_ascii_lowercase();
+    low.starts_with("alsa_output.")
+        || low.starts_with("alsa_input.")
+        || low.starts_with("alsa_card.")
+        || low.starts_with("bluez_output.")
+        || low.starts_with("bluez_sink.")
+        || low.starts_with("pipewire")
+        || low.starts_with("auto_null")
+        || low.starts_with("[out]")
+        || low.contains("hifi__")
+        || low.contains("__sink")
+        || low.contains("platform-sound")
+        || low.contains(".analog-")
+        || low.contains(".hdmi-")
+        || low.contains(".iec958-")
+        || (!text.contains(' ') && (text.contains('_') || text.contains('.')))
+}
+
+fn has_dp_token(low: &str) -> bool {
+    low.contains("displayport")
+        || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
+            tok == "dp"
+                || (tok.starts_with("dp")
+                    && tok.len() <= 4
+                    && tok[2..].bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+fn is_generic_audio_desc(desc_low: &str) -> bool {
+    matches!(
+        desc_low,
+        "speaker"
+            | "speakers"
+            | "built-in"
+            | "built-in audio"
+            | "built-in speaker"
+            | "built-in speakers"
+            | "internal speaker"
+            | "internal speakers"
+            | "built-in audio analog stereo"
+            | "built-in audio digital stereo (hdmi)"
+            | "headphones"
+            | "headphone"
+            | "headset"
+            | "hdmi"
+            | "displayport"
+            | "hdmi / displayport"
+            | "bluetooth"
+            | "bluetooth audio"
+            | "usb audio"
+            | "dummy output"
+            | "auto null"
+    )
+}
+
+fn humanize_audio_fallback(node_name: &str) -> String {
+    let mut s = node_name.trim();
+    for prefix in ["alsa_output.", "alsa_input.", "alsa_card.", "bluez_output.", "bluez_sink."] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            break;
+        }
+    }
+    for suffix in ["__sink", "_sink", ".sink", "-sink"] {
+        if let Some(rest) = s.strip_suffix(suffix) {
+            s = rest;
+            break;
+        }
+    }
+    let replaced: String = s
+        .chars()
+        .map(|c| if matches!(c, '_' | '.') { ' ' } else { c })
+        .collect();
+    replaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Map raw ALSA/PipeWire sink names and descriptions to concise human-readable
+/// Chinese/English device labels with a clean fallback.
+pub(crate) fn friendly_audio_sink_name_for_lang(
+    desc: Option<&str>,
+    node_name: &str,
+    lang: i18n::Lang,
+) -> String {
+    let clean_desc = desc.map(sanitize_audio_label).unwrap_or_default();
+    let clean_node = sanitize_audio_label(node_name);
+    let desc_is_raw = is_raw_audio_node_name(&clean_desc);
+    let desc_low = clean_desc.to_ascii_lowercase();
+    let custom_desc = !desc_is_raw && !is_generic_audio_desc(&desc_low);
+    let zh = lang == i18n::Lang::SimplifiedChinese;
+
+    // Preserve genuinely descriptive user-facing hardware names (e.g. "Sony WH-1000XM5").
+    if custom_desc {
+        return clean_desc;
+    }
+
+    let combined = format!("{clean_node} {clean_desc}").to_ascii_lowercase();
+
+    if combined.contains("bluez")
+        || combined.contains("bluetooth")
+        || combined.contains("a2dp")
+        || combined.contains("hfp")
+        || combined.contains("hsp")
+    {
+        return if zh { "蓝牙音频" } else { "Bluetooth Audio" }.to_owned();
+    }
+    if combined.contains("hdmi") || has_dp_token(&combined) {
+        return "HDMI / DisplayPort".to_owned();
+    }
+    if combined.contains("headphone")
+        || combined.contains("headset")
+        || combined.contains("earpiece")
+        || combined.contains("jack")
+        || combined.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "phones")
+    {
+        return if zh { "耳机" } else { "Headphones" }.to_owned();
+    }
+    if combined.contains("usb") {
+        return if zh { "USB 音频" } else { "USB Audio" }.to_owned();
+    }
+    if combined.contains("auto_null")
+        || combined.contains("dummy")
+        || combined.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "null")
+    {
+        return if zh { "虚拟输出" } else { "Dummy Output" }.to_owned();
+    }
+    if combined.contains("speaker")
+        || combined.contains("internal")
+        || combined.contains("built-in")
+        || combined.contains("builtin")
+        || combined.contains("platform-sound")
+        || combined.contains("analog-stereo")
+        || combined.contains("analog-output")
+    {
+        return if zh { "内置扬声器" } else { "Built-in Speakers" }.to_owned();
+    }
+
+    let fallback = if !clean_desc.is_empty() && !desc_is_raw {
+        clean_desc
+    } else {
+        humanize_audio_fallback(&clean_node)
+    };
+    if fallback.is_empty() {
+        if zh { "音频输出" } else { "Audio Output" }.to_owned()
+    } else {
+        fallback
+    }
+}
+
+/// Map raw ALSA/PipeWire sink names using the currently active UI language.
+#[allow(dead_code)]
+pub(crate) fn friendly_audio_sink_name(desc: Option<&str>, node_name: &str) -> String {
+    friendly_audio_sink_name_for_lang(desc, node_name, i18n::language())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1134,5 +1351,115 @@ mod tests {
         monitor.set_volume(30, None);
         assert_eq!(monitor.audio.lock().unwrap().volume_percent, Some(30));
         assert!(!monitor.audio.lock().unwrap().volume_muted);
+    }
+
+    #[test]
+    fn s01_friendly_audio_sink_naming_maps_raw_pipewire_alsa_and_fallbacks() {
+        let zh = i18n::Lang::SimplifiedChinese;
+        let en = i18n::Lang::English;
+
+        // Raw ALSA/PipeWire UCM node names map to concise Chinese/English labels.
+        assert_eq!(
+            friendly_audio_sink_name_for_lang(None, "alsa_output.platform-sound.HiFi__Speaker__sink", zh),
+            "内置扬声器"
+        );
+        assert_eq!(
+            friendly_audio_sink_name_for_lang(None, "alsa_output.platform-sound.HiFi__Speaker__sink", en),
+            "Built-in Speakers"
+        );
+        assert_eq!(
+            friendly_audio_sink_name_for_lang(
+                Some("alsa_output.platform-sound.HiFi__Headphones__sink"),
+                "alsa_output.platform-sound.HiFi__Headphones__sink",
+                zh
+            ),
+            "耳机"
+        );
+        assert_eq!(
+            friendly_audio_sink_name_for_lang(None, "alsa_output.platform-sound.HiFi__Headphones__sink", en),
+            "Headphones"
+        );
+        assert_eq!(
+            friendly_audio_sink_name_for_lang(None, "alsa_output.pci-0000_04_00.1.hdmi-stereo", zh),
+            "HDMI / DisplayPort"
+        );
+        assert_eq!(
+            friendly_audio_sink_name_for_lang(None, "alsa_output.platform-sound.HiFi__DP__sink", en),
+            "HDMI / DisplayPort"
+        );
+        assert_eq!(
+            friendly_audio_sink_name_for_lang(None, "bluez_output.AA_BB_CC_DD_EE_FF.1", zh),
+            "蓝牙音频"
+        );
+        assert_eq!(
+            friendly_audio_sink_name_for_lang(None, "bluez_output.AA_BB_CC_DD_EE_FF.1", en),
+            "Bluetooth Audio"
+        );
+        assert_eq!(
+            friendly_audio_sink_name_for_lang(None, "alsa_output.usb-Generic_DAC_00-00.analog-stereo", zh),
+            "USB 音频"
+        );
+
+        // Descriptive custom hardware names are preserved (with control/bidi chars stripped).
+        assert_eq!(
+            friendly_audio_sink_name_for_lang(
+                Some("Sony WH-1000XM5\u{202e}\n"),
+                "bluez_output.AA_BB_CC_DD_EE_FF.1",
+                zh
+            ),
+            "Sony WH-1000XM5"
+        );
+
+        // Clean fallbacks for unrecognized or empty node names.
+        assert_eq!(friendly_audio_sink_name_for_lang(None, "alsa_output.custom_dac_sink", en), "custom dac");
+        assert_eq!(friendly_audio_sink_name_for_lang(None, "", zh), "音频输出");
+        assert_eq!(friendly_audio_sink_name_for_lang(None, "", en), "Audio Output");
+    }
+
+    #[test]
+    fn s01_mute_unmute_preserves_exact_prior_volume_percentage() {
+        let mut vol = Some(67u8);
+        let mut muted = false;
+        let mut prior = None;
+
+        // Mute preserves 67% and records it as prior.
+        assert_eq!(apply_mute_toggle(&mut vol, &mut muted, &mut prior), (true, None));
+        assert!(muted);
+        assert_eq!(vol, Some(67));
+        assert_eq!(prior, Some(67));
+
+        // Unmute keeps exact 67%.
+        assert_eq!(apply_mute_toggle(&mut vol, &mut muted, &mut prior), (false, None));
+        assert!(!muted);
+        assert_eq!(vol, Some(67));
+
+        // If backend reports 0% while muted, unmuting restores the exact prior 67%.
+        assert_eq!(apply_mute_toggle(&mut vol, &mut muted, &mut prior), (true, None));
+        vol = Some(0);
+        assert_eq!(apply_mute_toggle(&mut vol, &mut muted, &mut prior), (false, Some(67)));
+        assert!(!muted);
+        assert_eq!(vol, Some(67));
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn s01_monitor_toggle_mute_preserves_and_restores_exact_prior_volume() {
+        let mut monitor = SystemMonitor::default();
+        monitor.set_volume(73, None);
+        monitor.toggle_mute(None);
+        {
+            let audio = monitor.audio.lock().unwrap();
+            assert!(audio.volume_muted);
+            assert_eq!(audio.volume_percent, Some(73));
+            assert_eq!(audio.pre_mute_volume, Some(73));
+        }
+        // Simulate a backend reporting 0% while muted; unmute must restore exact 73%.
+        monitor.audio.lock().unwrap().volume_percent = Some(0);
+        monitor.toggle_mute(None);
+        {
+            let audio = monitor.audio.lock().unwrap();
+            assert!(!audio.volume_muted);
+            assert_eq!(audio.volume_percent, Some(73));
+        }
     }
 }

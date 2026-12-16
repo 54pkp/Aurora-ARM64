@@ -1322,3 +1322,67 @@ fn telemetry_polling_handles_wifi_rfkill_bluetooth_qcom_and_reconnect_safely() {
 
     assert!(worker.exec.0.is_empty());
 }
+
+#[test]
+fn pipewire_raw_sink_names_map_to_friendly_labels_and_mute_preserves_volume() {
+    const SPK: &str = "id 41, type PipeWire:Interface:Node\n\
+        * media.class = \"Audio/Sink\"\n\
+        * node.name = \"alsa_output.platform-sound.HiFi__Speaker__sink\"\n\
+        * node.description = \"alsa_output.platform-sound.HiFi__Speaker__sink\"\n\
+        * object.serial = \"410\"\n";
+    const HDMI: &str = "id 42, type PipeWire:Interface:Node\n\
+        * media.class = \"Audio/Sink\"\n\
+        * node.name = \"alsa_output.pci-0000_04_00.1.hdmi-stereo\"\n\
+        * object.serial = \"420\"\n";
+
+    let mut script = Script::default();
+    script.push("pactl get-default-sink", None);
+    script.push("wpctl inspect @DEFAULT_AUDIO_SINK@", Some(SPK));
+    script.push("wpctl get-volume 41", Some("Volume: 0.68\n"));
+    script.push(
+        "wpctl status -n",
+        Some("Audio\n ├─ Sinks:\n │ * 41. alsa_output.platform-sound.HiFi__Speaker__sink\n │ 42. alsa_output.pci-0000_04_00.1.hdmi-stereo\n ├─ Sources:"),
+    );
+    script.push("wpctl inspect 42", Some(HDMI));
+    script.push("wpctl inspect @DEFAULT_AUDIO_SINK@", Some(SPK));
+
+    let audio = script.host().audio().unwrap();
+    assert!(matches!(audio.current.label.as_str(), "Built-in Speakers" | "内置扬声器"));
+    assert_eq!(audio.outputs.len(), 2);
+    assert_eq!(audio.outputs[1].label, "HDMI / DisplayPort");
+    assert_eq!(audio.volume, 68);
+    assert!(!audio.muted);
+
+    // Mute and unmute preserve the exact prior 68% volume.
+    let target = audio.current.target.clone();
+    let mut mute_script = Script::default();
+    for (vol_out, cmd, after_vol) in [
+        ("Volume: 0.68\n", "wpctl set-mute 41 1", "Volume: 0.68 [MUTED]\n"),
+        ("Volume: 0.68 [MUTED]\n", "wpctl set-mute 41 0", "Volume: 0.68\n"),
+    ] {
+        mute_script.push("pactl get-default-sink", None);
+        mute_script.push("wpctl inspect @DEFAULT_AUDIO_SINK@", Some(SPK));
+        mute_script.push("wpctl get-volume 41", Some(vol_out));
+        mute_script.push("wpctl status -n", None);
+        mute_script.push("wpctl inspect @DEFAULT_AUDIO_SINK@", Some(SPK));
+        mute_script.push(cmd, Some(""));
+        mute_script.push("pactl get-default-sink", None);
+        mute_script.push("wpctl inspect @DEFAULT_AUDIO_SINK@", Some(SPK));
+        mute_script.push("wpctl get-volume 41", Some(after_vol));
+        mute_script.push("wpctl status -n", None);
+        mute_script.push("wpctl inspect @DEFAULT_AUDIO_SINK@", Some(SPK));
+    }
+    let mut host = mute_script.host();
+    let (muted_after, ok_mute) = adjust_audio(&mut host, &Request::Levels { target: target.clone(), volume: None, mute: true });
+    assert!(ok_mute);
+    let muted_after = muted_after.unwrap();
+    assert!(muted_after.muted);
+    assert_eq!(muted_after.volume, 68);
+
+    let (unmuted_after, ok_unmute) = adjust_audio(&mut host, &Request::Unmute { target, seen: 68 });
+    assert!(ok_unmute);
+    let unmuted_after = unmuted_after.unwrap();
+    assert!(!unmuted_after.muted);
+    assert_eq!(unmuted_after.volume, 68);
+    assert!(host.exec.0.is_empty());
+}

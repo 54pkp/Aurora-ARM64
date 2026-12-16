@@ -1040,14 +1040,15 @@ pub(super) fn running_game(rows: &mut DrawerRows<'_>, state: &client::State, id:
 /// None releases the layer without waiting for another animation frame.
 /// Immediate mode still goes through the normal confirm/back navigation.
 pub(super) fn drawer_position(now: f64, opened: f64, closing: Option<f64>, secs: f32, instant: bool) -> Option<(f32, bool)> {
-    if instant {
+    let duration = super::motion_duration(secs, instant);
+    if duration <= 0.0 {
         return closing.is_none().then_some((1.0, false));
     }
-    let animating = now - closing.unwrap_or(opened) < f64::from(secs);
+    let animating = now - closing.unwrap_or(opened) < f64::from(duration);
     if closing.is_some() && !animating {
         return None;
     }
-    let extent = drawer_extent(now, opened, closing, secs);
+    let extent = drawer_extent(now, opened, closing, duration);
     Some((extent, animating))
 }
 
@@ -2064,5 +2065,39 @@ mod power_tests {
         let (after_lock, dl_lock1) = review_snapshot(View::ConfirmSystem(PowerAction::Lock), &lock_state, &power);
         assert_eq!(dl_lock1, None);
         assert!(lock_menu.review(after_lock, false));
+    }
+
+    #[test]
+    fn reduced_motion_collapses_menu_and_modal_durations_while_restoring_focus() {
+        // Explicit 0s or reduced-motion flag both collapse slide/fade to instant completion.
+        assert_eq!(drawer_position(0.0, 0.0, None, OPEN_SECS, true), Some((1.0, false)));
+        assert_eq!(drawer_position(0.0, 0.0, None, 0.0, false), Some((1.0, false)));
+        assert_eq!(drawer_position(0.0, 0.0, Some(0.0), OPEN_SECS, true), None);
+        assert_eq!(drawer_position(0.0, 0.0, Some(0.0), 0.0, false), None);
+
+        // Backing out of confirmation modal overlays still restores exact parent row focus
+        // before collapsing the main menu drawer to closed on the final Back press.
+        let mut m = Menu::new(1.0);
+        m.set_view(View::ConfirmSystem(PowerAction::Sleep));
+        assert_eq!(m.focus.current, Some(menu_id("cancel")));
+
+        assert!(m.input(&[(Press::B, false)], 1.0) == Outcome::None);
+        assert_eq!(m.view, View::SystemPower);
+        assert_eq!(m.focus.current, Some(power_row_id(PowerAction::Sleep)));
+        assert!(m.closing.is_none());
+
+        assert!(m.input(&[(Press::B, false)], 1.0) == Outcome::None);
+        assert_eq!(m.view, View::Power);
+        assert_eq!(m.focus.current, Some(menu_id("system")));
+        assert!(m.closing.is_none());
+
+        assert!(m.input(&[(Press::B, false)], 1.0) == Outcome::None);
+        assert_eq!(m.view, View::Main);
+        assert_eq!(m.focus.current, Some(menu_id("home")));
+        assert!(m.closing.is_none());
+
+        assert!(m.input(&[(Press::B, false)], 1.0) == Outcome::None);
+        assert!(m.closing.is_some());
+        assert_eq!(drawer_position(1.0, m.opened, m.closing, OPEN_SECS, true), None);
     }
 }

@@ -1871,17 +1871,22 @@ impl BigPicture {
         } else {
             ((scroll_pos - 12.0 * s) / (top_h * 0.85).max(1.0)).clamp(0.0, 1.0)
         };
-        let dt = ui.input(|i| i.stable_dt.min(0.1));
-        let k = 1.0 - (-dt * 14.0).exp();
-        self.bar_hide += (target_hide - self.bar_hide) * k;
-        if (target_hide - self.bar_hide).abs() < 0.005 {
+        let reduced_motion = app.prefs.bigpicture_instant_menus;
+        if reduced_motion {
             self.bar_hide = target_hide;
         } else {
-            ui.ctx().request_repaint();
+            let dt = ui.input(|i| i.stable_dt.min(0.1));
+            let k = 1.0 - (-dt * 14.0).exp();
+            self.bar_hide += (target_hide - self.bar_hide) * k;
+            if (target_hide - self.bar_hide).abs() < 0.005 {
+                self.bar_hide = target_hide;
+            } else {
+                ui.ctx().request_repaint();
+            }
         }
 
         // Pages slide and fade in.
-        let e = since(ui, self.page_since, 0.32);
+        let e = motion_since(ui, self.page_since, 0.32, reduced_motion);
         let dx = (1.0 - e) * 80.0 * s * self.slide;
         let mut content = paint::faded(ui, screen, e.max(0.0));
         if overlay_blocks_bg {
@@ -2024,7 +2029,7 @@ impl BigPicture {
                 ctx.request_repaint();
             }
         }
-        self.intro(ui, &t, screen, s, now, f.app.demo);
+        self.intro(ui, &t, screen, s, now, f.app.demo, f.app.prefs.bigpicture_instant_menus);
 
         // Event-driven repaint scheduling (no unconditional 33ms idle loop):
         // - Search debounce timer
@@ -2088,10 +2093,11 @@ impl BigPicture {
             }
         }
 
+        let reduced_motion = f.app.prefs.bigpicture_instant_menus;
         if let Page::Game(id) | Page::GameManage(id) | Page::GameLanguage(id) = self.page() {
-            let e = since(ui, self.page_since, 0.7);
+            let e = motion_since(ui, self.page_since, 0.7, reduced_motion);
             let rect = paint::grow(screen, 1.0 + (1.0 - e) * 0.04);
-            let artwork = paint::faded(ui, screen, since(ui, self.page_since, 0.35));
+            let artwork = paint::faded(ui, screen, motion_since(ui, self.page_since, 0.35, reduced_motion));
             let uri = w::paint_blurred_cover_first(&artwork, screen, rect, &[&model::art::hero(id), &model::art::header(id)]);
             if self.game_backdrop != uri {
                 if let Some(old) = self.game_backdrop.take() {
@@ -2115,7 +2121,7 @@ impl BigPicture {
             self.bg_cur = Some(want);
             self.bg_since = now;
         }
-        let fade = since(ui, self.bg_since, 0.55);
+        let fade = motion_since(ui, self.bg_since, 0.55, reduced_motion);
         if fade >= 1.0 {
             self.bg_prev = None;
         }
@@ -2340,14 +2346,18 @@ impl BigPicture {
         }
         // The selected tab's fill, underline and focus outline share one animation.
         let target = tabs[self.tab.index()].0;
-        let dt = ui.input(|i| i.stable_dt.min(0.1));
-        let k = 1.0 - (-dt * 14.0).exp();
-        let cur = self.tab_pill.map(|c| Rect::from_min_max(c.min + (target.min - c.min) * k, c.max + (target.max - c.max) * k)).unwrap_or(target);
-        let cur = if (cur.min - target.min).length() > 0.5 || (cur.max - target.max).length() > 0.5 {
-            ui.ctx().request_repaint();
-            cur
-        } else {
+        let cur = if f.app.prefs.bigpicture_instant_menus {
             target
+        } else {
+            let dt = ui.input(|i| i.stable_dt.min(0.1));
+            let k = 1.0 - (-dt * 14.0).exp();
+            let cur = self.tab_pill.map(|c| Rect::from_min_max(c.min + (target.min - c.min) * k, c.max + (target.max - c.max) * k)).unwrap_or(target);
+            if (cur.min - target.min).length() > 0.5 || (cur.max - target.max).length() > 0.5 {
+                ui.ctx().request_repaint();
+                cur
+            } else {
+                target
+            }
         };
         self.tab_pill = Some(cur);
         // A resize or cluster change can overtake the sliding highlight.
@@ -2499,8 +2509,12 @@ impl BigPicture {
     }
 
     /// Entering: the logo blooms and fades as the screen appears.
-    fn intro(&self, ui: &mut Ui, t: &Theme, screen: Rect, s: f32, now: f64, demo: bool) {
-        let e = ((now - self.entered_at) / 0.9) as f32;
+    fn intro(&self, ui: &mut Ui, t: &Theme, screen: Rect, s: f32, now: f64, demo: bool, reduced_motion: bool) {
+        let duration = motion_duration(0.9, reduced_motion);
+        if duration <= 0.0 {
+            return;
+        }
+        let e = ((now - self.entered_at) / f64::from(duration)) as f32;
         if !(0.0..1.0).contains(&e) {
             return;
         }
@@ -2513,6 +2527,27 @@ impl BigPicture {
         let mut c = paint::faded(ui, Rect::from_center_size(screen.center(), vec2(size, size)), fade);
         w::logo(&mut c, t, size);
         p.text(screen.center() + vec2(0.0, size * 0.75 + 20.0 * s), Align2::CENTER_TOP, self.intro_mode_label(demo), w::font_bold(30.0 * s), t.text.gamma_multiply(fade));
+    }
+}
+
+/// Collapse slide/fade animation duration to `0.0` when reduced-motion /
+/// instant-menus accessibility mode is active.
+pub(crate) fn motion_duration(secs: f32, reduced_motion: bool) -> f32 {
+    if reduced_motion || !secs.is_finite() {
+        0.0
+    } else {
+        secs.max(0.0)
+    }
+}
+
+/// Eased `0.0..=1.0` transition progress that collapses immediately to `1.0`
+/// (without requesting extra repaints) when reduced-motion is active.
+pub(crate) fn motion_since(ui: &Ui, start: f64, secs: f32, reduced_motion: bool) -> f32 {
+    let duration = motion_duration(secs, reduced_motion);
+    if duration <= 0.0 {
+        1.0
+    } else {
+        since(ui, start, duration)
     }
 }
 
@@ -3224,5 +3259,44 @@ mod layout_tests {
         // Reused deck_preview controls stay intact on BigPicture.
         let bp = BigPicture { deck_preview: true, ..Default::default() };
         assert!(bp.is_deck_preview() && bp.deck_mode());
+    }
+
+    #[test]
+    fn reduced_motion_collapses_animation_durations_to_zero_and_preserves_focus() {
+        assert_eq!(motion_duration(0.32, true), 0.0);
+        assert_eq!(motion_duration(0.9, true), 0.0);
+        assert_eq!(motion_duration(f32::NAN, false), 0.0);
+        assert_eq!(motion_duration(-0.5, false), 0.0);
+        assert_eq!(motion_duration(0.32, false), 0.32);
+
+        let ctx = egui::Context::default();
+        let mut instant_progress = 0.0;
+        let mut normal_progress = 1.0;
+        let _ = ctx.run_ui(egui::RawInput { time: Some(10.0), ..Default::default() }, |ui| {
+            instant_progress = motion_since(ui, 10.0, 0.32, true);
+            normal_progress = motion_since(ui, 10.0, 0.32, false);
+        });
+        assert_eq!(instant_progress, 1.0);
+        assert_eq!(normal_progress, 0.0);
+
+        // Opening and closing main menu, QAM drawer, and modal overlays under
+        // reduced motion must not clear or skip background focus restoration.
+        let saved_focus = Id::unique("bp-test-game-tile");
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.focus.current = Some(saved_focus);
+        bp.open_menu(1.0);
+        assert!(bp.menu.is_some());
+        bp.focus.pause_frame();
+        bp.menu = None;
+        assert_eq!(bp.focus.current, Some(saved_focus));
+
+        bp.open_quick_access(&ctx, quick_access::Section::System, 2.0);
+        assert!(bp.quick_access.is_some());
+        bp.focus.pause_frame();
+        bp.quick_access = None;
+        assert_eq!(bp.focus.current, Some(saved_focus));
+
+        bp.cloud_conflict.close();
+        assert_eq!(bp.focus.current, Some(saved_focus));
     }
 }
