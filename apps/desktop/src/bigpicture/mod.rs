@@ -34,6 +34,7 @@ pub(crate) mod osk_layouts;
 #[cfg(target_os = "linux")]
 pub(crate) mod web_input;
 mod paint;
+pub(crate) mod perf_hud_layout;
 mod pinyin;
 mod profile;
 pub(crate) mod quick_access;
