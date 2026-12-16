@@ -6,14 +6,20 @@ use super::menu::{
     DrawerRows, active_downloads, avatar, clipped_child, drawer_panel, drawer_position, friend_is_online, friend_unread,
     game_name, running_game, scroll_body,
 };
+use super::nav_sound::{self, Cue};
+use super::steam_skin_panels::{self, SteamSkinPalette};
+use super::system::color_adjust::{ColorPreset, DisplayColorEngine};
+use super::system::display_ergonomics::{HDR_NIGHT_MODE_BYPASS_NOTICE, NightModeConfig};
 use super::{BigPicture, ChatTarget, Frame, Page, Tab, paint, settings};
 use crate::builtin::settings::FpsCorner;
 use client::Command;
-use egui::{Align2, Id, Rangef, Rect, Ui, pos2, vec2};
+use egui::{Align2, Color32, Id, Rangef, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
-use model::{AppId, DownloadStatus, PersonaState};
+use model::{AppId, DownloadStatus, PersonaState, SteamId};
 use std::cmp::Reverse;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::time::Duration;
 use ui::{Theme, icons, widgets as w};
 
@@ -40,6 +46,168 @@ const SECTIONS: &[Section] = &[
 ];
 const STATUSES: [PersonaState; 5] =
     [PersonaState::Online, PersonaState::Away, PersonaState::Busy, PersonaState::Invisible, PersonaState::Offline];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SteamRailTab {
+    Notifications,
+    Friends,
+    Settings,
+    Performance,
+    Help,
+    #[cfg(target_os = "linux")]
+    Decky,
+}
+
+const STEAM_RAIL_TABS: &[SteamRailTab] = &[
+    SteamRailTab::Notifications,
+    SteamRailTab::Friends,
+    SteamRailTab::Settings,
+    SteamRailTab::Performance,
+    SteamRailTab::Help,
+    #[cfg(target_os = "linux")]
+    SteamRailTab::Decky,
+];
+
+impl SteamRailTab {
+    fn from_section(section: Section) -> Self {
+        match section {
+            Section::Notifications => Self::Notifications,
+            Section::Friends => Self::Friends,
+            Section::System => Self::Settings,
+            Section::Performance => Self::Performance,
+            #[cfg(target_os = "linux")]
+            Section::Decky => Self::Decky,
+        }
+    }
+
+    fn section(self) -> Option<Section> {
+        match self {
+            Self::Notifications => Some(Section::Notifications),
+            Self::Friends => Some(Section::Friends),
+            Self::Settings => Some(Section::System),
+            Self::Performance => Some(Section::Performance),
+            Self::Help => None,
+            #[cfg(target_os = "linux")]
+            Self::Decky => Some(Section::Decky),
+        }
+    }
+
+    fn tab_id(self) -> Id {
+        match self.section() {
+            Some(sec) => qa_tab_id(sec),
+            None => qa_help_tab_id(),
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Notifications => icons::BELL,
+            Self::Friends => icons::USERS,
+            Self::Settings => icons::GEAR,
+            Self::Performance => icons::LIGHTNING,
+            Self::Help => icons::QUESTION,
+            #[cfg(target_os = "linux")]
+            Self::Decky => icons::PLUGS,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Notifications => loc("通知", "Notifications"),
+            Self::Friends => loc("好友", "Friends"),
+            Self::Settings => loc("快捷设置", "Quick Settings"),
+            Self::Performance => loc("性能", "Performance"),
+            Self::Help => loc("帮助", "Help"),
+            #[cfg(target_os = "linux")]
+            Self::Decky => "Decky",
+        }
+    }
+}
+
+fn is_zh_cn() -> bool {
+    i18n::language() == i18n::Lang::SimplifiedChinese
+}
+
+fn loc(zh: &'static str, en: &'static str) -> &'static str {
+    if is_zh_cn() { zh } else { en }
+}
+
+pub(super) fn is_steam_skin(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<super::steam_skin_switch::ActiveSkin>(egui::Id::from("aurora_active_skin"))
+            == Some(super::steam_skin_switch::ActiveSkin::SteamGameMode)
+    })
+}
+
+pub(super) fn play_sound(bp: &BigPicture, f: &Frame<'_>, cue: Cue) {
+    nav_sound::play_with_policy(
+        cue,
+        nav_sound::PlaybackPolicy {
+            ui_nav_sounds: f.app.prefs.ui_nav_sounds,
+            do_not_disturb: f.app.prefs.do_not_disturb,
+            system_muted: bp.sys_status.volume_muted,
+            volume_percent: bp.sys_status.volume_percent,
+        },
+    );
+}
+
+fn hdr_env_active() -> bool {
+    std::env::var_os("ENABLE_HDR_WSI").is_some_and(|v| v != "0" && !v.is_empty())
+        || std::env::var_os("DXVK_HDR").is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+#[derive(Default)]
+struct FriendRowsCache {
+    fingerprint: u64,
+    initialized: bool,
+    ids: Vec<SteamId>,
+}
+
+impl FriendRowsCache {
+    fn sync(&mut self, state: &client::State) -> &[SteamId] {
+        let mut hasher = DefaultHasher::new();
+        let mut online_count = 0usize;
+        for (&id, rel) in &state.friends {
+            if *rel != model::Relationship::Friend {
+                continue;
+            }
+            if let Some(p) = state.personas.get(&id)
+                && friend_is_online(p)
+            {
+                online_count += 1;
+                id.hash(&mut hasher);
+                (p.state as u8).hash(&mut hasher);
+                p.in_game().hash(&mut hasher);
+                p.game_app_id.hash(&mut hasher);
+                p.game_name.hash(&mut hasher);
+                friend_unread(state, id).hash(&mut hasher);
+            }
+        }
+        online_count.hash(&mut hasher);
+        let fp = hasher.finish();
+        if !self.initialized || self.fingerprint != fp {
+            self.fingerprint = fp;
+            self.initialized = true;
+            self.ids.clear();
+            for (&id, rel) in &state.friends {
+                if *rel != model::Relationship::Friend {
+                    continue;
+                }
+                if let Some(p) = state.personas.get(&id)
+                    && friend_is_online(p)
+                {
+                    self.ids.push(id);
+                }
+            }
+            self.ids.sort_by_key(|&id| {
+                let in_game = state.personas.get(&id).is_some_and(|p| p.in_game());
+                (Reverse(in_game), Reverse(friend_unread(state, id)), id)
+            });
+            self.ids.truncate(20);
+        }
+        &self.ids
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Section {
@@ -126,6 +294,13 @@ pub struct QuickAccess {
     pub section: Section,
     tabs: &'static [Section],
     sections: [SectionState; SECTIONS.len()],
+    help_state: SectionState,
+    help_active: bool,
+    steam_mode: bool,
+    pending_sound: Option<Cue>,
+    friend_cache: FriendRowsCache,
+    night_mode: NightModeConfig,
+    display_color: DisplayColorEngine,
     #[cfg(target_os = "linux")]
     decky: decky::Panel,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -174,6 +349,13 @@ impl QuickAccess {
             section: if tabs.contains(&section) { section } else { Section::System },
             tabs,
             sections: Default::default(),
+            help_state: SectionState::default(),
+            help_active: false,
+            steam_mode: false,
+            pending_sound: None,
+            friend_cache: FriendRowsCache::default(),
+            night_mode: NightModeConfig::default(),
+            display_color: DisplayColorEngine::default(),
             #[cfg(target_os = "linux")]
             decky: decky::Panel::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -212,6 +394,9 @@ impl QuickAccess {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.controls.cancel();
         self.perf_status.leave();
+        if self.closing.is_none() {
+            self.pending_sound = Some(Cue::Back);
+        }
         self.closing.get_or_insert(now);
         self.pending = PendingInput::default();
         self.stop.0 = None;
@@ -271,32 +456,113 @@ impl QuickAccess {
         detached
     }
 
+    fn steam_rail_tabs(&self) -> &'static [SteamRailTab] {
+        #[cfg(target_os = "linux")]
+        {
+            if self.tabs.contains(&Section::Decky) {
+                STEAM_RAIL_TABS
+            } else {
+                &STEAM_RAIL_TABS[..STEAM_RAIL_TABS.len() - 1]
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            STEAM_RAIL_TABS
+        }
+    }
+
+    fn active_steam_tab(&self) -> SteamRailTab {
+        if self.help_active {
+            SteamRailTab::Help
+        } else {
+            SteamRailTab::from_section(self.section)
+        }
+    }
+
+    fn active_focus(&self) -> &Focus {
+        if self.help_active {
+            &self.help_state.focus
+        } else {
+            &self.sections[self.section.index()].focus
+        }
+    }
+
+    fn active_focus_mut(&mut self) -> &mut Focus {
+        if self.help_active {
+            &mut self.help_state.focus
+        } else {
+            &mut self.sections[self.section.index()].focus
+        }
+    }
+
+    fn leave_current_section(&mut self) {
+        #[cfg(target_os = "linux")]
+        if !self.help_active && self.section == Section::Decky {
+            // Leave every nested page on a section switch. B still goes back one level.
+            while self.decky.back(&mut self.sections[self.section.index()]) {}
+            self.decky.cancel();
+        }
+        if !self.help_active && self.section == Section::Performance {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            self.color.clear_check();
+            self.perf_status.leave();
+        }
+    }
+
     pub(super) fn select(&mut self, section: Section) {
-        if self.section != section {
-            #[cfg(target_os = "linux")]
-            if self.section == Section::Decky {
-                // Leave every nested page on a section switch. B still goes back one level.
-                while self.decky.back(&mut self.sections[self.section.index()]) {}
-                self.decky.cancel();
-            }
-            if self.section == Section::Performance {
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                self.color.clear_check();
-                self.perf_status.leave();
-            }
+        if self.section != section || self.help_active {
+            self.leave_current_section();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if section == Section::System { self.controls.enter(); } else { self.controls.cancel(); }
+            self.help_active = false;
             self.section = section;
             self.protect_decky = false;
             self.pending = PendingInput::default();
             self.stop.0 = None;
+            self.pending_sound = Some(Cue::TabSwitch);
+        }
+    }
+
+    fn select_steam_tab(&mut self, tab: SteamRailTab) {
+        if self.active_steam_tab() == tab {
+            return;
+        }
+        if let Some(section) = tab.section() {
+            self.select(section);
+        } else {
+            self.leave_current_section();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            self.controls.cancel();
+            self.help_active = true;
+            self.protect_decky = false;
+            self.pending = PendingInput::default();
+            self.stop.0 = None;
+            self.pending_sound = Some(Cue::TabSwitch);
         }
     }
 
     fn step_section(&mut self, delta: i32, wrap: bool) {
+        if self.steam_mode {
+            let previous = self.active_steam_tab();
+            let current = self.active_focus().current;
+            let rail = self.steam_rail_tabs();
+            let pos = rail.iter().position(|&t| t == previous).unwrap_or(0) as i32;
+            let count = rail.len() as i32;
+            let next = if wrap { (pos + delta).rem_euclid(count) } else { (pos + delta).clamp(0, count - 1) };
+            let target = rail[next as usize];
+            self.select_steam_tab(target);
+            self.block_navigation_activation();
+            if target != previous && current.is_some_and(is_qa_tab) {
+                let focus = self.active_focus_mut();
+                focus.current = Some(target.tab_id());
+                focus.by_pointer = false;
+            }
+            return;
+        }
         let previous = self.section;
         let current = self.sections[previous.index()].focus.current;
-        let index = previous.index() as i32 + delta;
+        let pos = self.tabs.iter().position(|&t| t == previous).unwrap_or(0) as i32;
+        let index = pos + delta;
         let count = self.tabs.len() as i32;
         let next = if wrap { index.rem_euclid(count) } else { index.clamp(0, count - 1) };
         self.select(self.tabs[next as usize]);
@@ -351,12 +617,17 @@ impl QuickAccess {
             }
             match p {
                 Press::Move(d @ (Dir::Left | Dir::Right))
-                    if self.sections[self.section.index()].focus.current.is_some_and(is_qa_tab) =>
+                    if !self.steam_mode && self.active_focus().current.is_some_and(is_qa_tab) =>
                 {
                     self.step_section(if *d == Dir::Left { -1 } else { 1 }, false);
                 }
+                Press::Move(d @ (Dir::Up | Dir::Down))
+                    if self.steam_mode && self.active_focus().current.is_some_and(is_qa_tab) =>
+                {
+                    self.step_section(if *d == Dir::Up { -1 } else { 1 }, false);
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                Press::Move(d) if self.section == Section::System => {
+                Press::Move(d) if !self.help_active && self.section == Section::System => {
                     // Vertical navigation must settle before a following
                     // horizontal step or confirm can modify a device.
                     self.block_navigation_activation();
@@ -365,7 +636,7 @@ impl QuickAccess {
                     }
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                Press::B if self.section == Section::System && self.controls.cancel() => {
+                Press::B if !self.help_active && self.section == Section::System && self.controls.cancel() => {
                     // The layer dispatches each key separately before one draw.
                     // A repeat after Back must not recreate the cancelled preview.
                     self.pending = PendingInput { cancelled_output: true, block_activate: true, ..Default::default() };
@@ -380,7 +651,7 @@ impl QuickAccess {
                 Press::Lb => self.step_section(-1, true),
                 Press::Rb => self.step_section(1, true),
                 #[cfg(target_os = "linux")]
-                Press::B if self.section == Section::Decky && self.decky.back(&mut self.sections[self.section.index()]) => {
+                Press::B if !self.help_active && self.section == Section::Decky && self.decky.back(&mut self.sections[self.section.index()]) => {
                     // The game drawer dispatches each button independently.
                     self.pending = PendingInput { block_activate: true, ..Default::default() };
                     self.stop.0 = None;
@@ -405,15 +676,87 @@ fn qa_tab_id(tab: Section) -> Id {
     Id::unique(("bp-qa-tab", tab.index()))
 }
 
+fn qa_help_tab_id() -> Id {
+    Id::unique(("bp-qa-tab", "help"))
+}
+
 fn is_qa_tab(id: Id) -> bool {
-    SECTIONS.iter().any(|&tab| qa_tab_id(tab) == id)
+    id == qa_help_tab_id() || SECTIONS.iter().any(|&tab| qa_tab_id(tab) == id)
+}
+
+fn steam_drawer_theme(base: &Theme, palette: &SteamSkinPalette) -> Theme {
+    let mut t = base.clone();
+    t.chrome = palette.qam_panel_bg;
+    t.raised = palette.value_pill_bg;
+    t.surface = palette.value_pill_bg;
+    t.surface_hover = palette.focus_fill;
+    t.border = palette.divider_hairline;
+    t.accent = palette.accent_blue;
+    t.accent_2 = palette.accent_blue;
+    t.text = palette.text_primary;
+    t.text_dim = palette.text_secondary;
+    t.text_faint = palette.text_section;
+    t.on_accent = Color32::WHITE;
+    t
+}
+
+fn initial_focus_candidates(section: Section, help_active: bool, playing: Option<AppId>) -> Vec<Id> {
+    let mut ids = Vec::with_capacity(7);
+    if let Some(id) = playing {
+        ids.push(Id::unique(("bp-qa-view", id)));
+    }
+    if help_active {
+        ids.push(qa_id("help-chord-0"));
+        return ids;
+    }
+    match section {
+        Section::System => {
+            ids.push(qa_id("volume"));
+            ids.push(qa_id("brightness"));
+            ids.push(qa_id("night-mode"));
+            ids.push(qa_id("system-battery"));
+            ids.push(qa_id("fullscreen"));
+            ids.push(qa_id("leave"));
+        }
+        Section::Performance => {
+            ids.push(qa_id("perf-profile-scope"));
+            ids.push(qa_id("overlay-enabled"));
+            ids.push(qa_id("display-color-preset"));
+        }
+        Section::Notifications => {
+            ids.push(qa_id("mark-all"));
+            ids.push(qa_id("notification-toasts"));
+        }
+        Section::Friends => {
+            ids.push(qa_id("friends-page"));
+        }
+        #[cfg(target_os = "linux")]
+        Section::Decky => {
+            ids.push(qa_id("decky-refresh"));
+        }
+    }
+    ids
 }
 
 pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let Some(mut drawer) = bp.quick_access.take() else {
         return;
     };
-    let (theme, s, now) = (f.t.clone(), f.s, f.now);
+    let (base_theme, s, now) = (f.t.clone(), f.s, f.now);
+    let steam_skin = is_steam_skin(ui.ctx());
+    drawer.steam_mode = steam_skin;
+    if !steam_skin && drawer.help_active {
+        drawer.help_active = false;
+    }
+    if let Some(cue) = drawer.pending_sound.take() {
+        play_sound(bp, f, cue);
+    }
+    if let Some(cfg) = ui.ctx().data(|d| d.get_temp::<NightModeConfig>(Id::from("aurora_night_mode_config"))) {
+        drawer.night_mode = cfg;
+    }
+    if let Some(eng) = ui.ctx().data(|d| d.get_temp::<DisplayColorEngine>(Id::from("aurora_display_color_engine"))) {
+        drawer.display_color = eng;
+    }
     let Some((e, animating)) = drawer.position(now, f.app.prefs.bigpicture_instant_menus) else {
         if bp.surface != super::PictureSurface::Drawer {
             ui.ctx().request_repaint();
@@ -423,17 +766,47 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if animating {
         ui.ctx().request_repaint();
     }
-    let width = (660.0 * s).min(screen.width() * 0.90);
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let theme = if steam_skin { steam_drawer_theme(&base_theme, &palette) } else { base_theme };
+    let width = if steam_skin {
+        (steam_skin_panels::QAM_TOTAL_WIDTH * s).min(screen.width() * 0.90)
+    } else {
+        (660.0 * s).min(screen.width() * 0.90)
+    };
     if bp.surface == super::PictureSurface::Drawer
         && super::menu::retracted(drawer.closing.is_some(), e, width, ui.ctx().pixels_per_point())
     {
         return;
     }
-    let (panel, outside) = drawer_panel(ui, &theme, screen, width, s, e, "bp-qa");
+    let (panel, outside, content_pane, rail_rect) = if steam_skin {
+        let panel = Rect::from_min_size(pos2(screen.right() - width * e, screen.top()), vec2(width, screen.height()));
+        let outside_rect = Rect::from_min_max(screen.min, pos2(panel.left(), screen.bottom()));
+        let rail_w = (steam_skin_panels::QAM_RAIL_WIDTH * s).min(width);
+        let rail = Rect::from_min_max(pos2(panel.right() - rail_w, panel.top()), panel.max);
+        let pane = Rect::from_min_max(panel.min, pos2(rail.left(), panel.bottom()));
+        let p = ui.painter().with_clip_rect(screen);
+        p.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(6, 10, 14, (184.0 * e) as u8));
+        paint::shadow(&p, panel, 0.0, s, e, Color32::from_black_alpha(200));
+        p.rect_filled(pane, 0.0, palette.qam_panel_bg);
+        p.rect_filled(rail, 0.0, palette.qam_rail_bg);
+        p.line_segment(
+            [pos2(rail.left(), panel.top()), pos2(rail.left(), panel.bottom())],
+            Stroke::new(1.0 * s, palette.qam_rail_divider),
+        );
+        let visible = panel.intersect(screen);
+        if visible.is_positive() {
+            ui.interact(visible, Id::unique(("bp-qa", "panel")), Sense::click());
+        }
+        let clicked = ui.interact(outside_rect, Id::unique(("bp-qa", "outside")), Sense::click()).clicked();
+        (panel, clicked, pane, Some(rail))
+    } else {
+        let (panel, clicked) = drawer_panel(ui, &theme, screen, width, s, e, "bp-qa");
+        (panel, clicked, panel, None)
+    };
     #[cfg(target_os="linux")]
-    let editing=drawer.decky.editing();
+    let editing = !drawer.help_active && drawer.decky.editing();
     #[cfg(not(target_os="linux"))]
-    let editing=false;
+    let editing = false;
     // A game layer's RawInput is synthetic. Use its actual seat focus
     // as well. A seat without a keyboard still accepts controller input.
     let focused = !bp.chat_input_blocked && super::handoff::focused(ui.ctx());
@@ -444,21 +817,40 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     }
     if focused && outside && !drawer.protect_decky && !editing && drawer.closing.is_none() {
         drawer.close(now);
+        if let Some(cue) = drawer.pending_sound.take() {
+            play_sound(bp, f, cue);
+        }
         ui.ctx().request_repaint();
     }
     let active = focused && !std::mem::take(&mut drawer.protect_decky) && !editing && drawer.closing.is_none();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let active = if drawer.section == Section::System {
+    let active = if !drawer.help_active && drawer.section == Section::System {
         if !bp.in_game() { drawer.system_focus(focused); }
         active && !drawer.pending.cancelled_output && drawer.controls.ready(ui.ctx())
     } else { active };
-    let pad = (32.0 * s).min(width * 0.1);
-    let span = Rangef::new(panel.left() + pad, panel.right() - pad);
-    let tabs = Rect::from_min_size(pos2(span.min, panel.top() + 68.0 * s), vec2(span.span(), 66.0 * s));
-    let section = &mut drawer.sections[drawer.section.index()];
+    let pad = if steam_skin {
+        (steam_skin_panels::QAM_CONTENT_PAD_X * s).min(content_pane.width() * 0.12)
+    } else {
+        (32.0 * s).min(width * 0.1)
+    };
+    let span = Rangef::new(content_pane.left() + pad, content_pane.right() - pad);
+    let tabs = if steam_skin {
+        Rect::from_min_size(content_pane.min, vec2(content_pane.width(), steam_skin_panels::QAM_HEADER_HEIGHT * s))
+    } else {
+        Rect::from_min_size(pos2(span.min, panel.top() + 68.0 * s), vec2(span.span(), 66.0 * s))
+    };
+    let active_rail_tabs = drawer.steam_rail_tabs();
+    let active_steam_tab = drawer.active_steam_tab();
+    let help_active = drawer.help_active;
+    let active_section = drawer.section;
+    let section = if help_active {
+        &mut drawer.help_state
+    } else {
+        &mut drawer.sections[active_section.index()]
+    };
     let input = std::mem::take(&mut drawer.pending);
     #[cfg(target_os = "linux")]
-    let decky_subpage = drawer.section == Section::Decky && drawer.decky.in_subpage();
+    let decky_subpage = !help_active && active_section == Section::Decky && drawer.decky.in_subpage();
     #[cfg(not(target_os = "linux"))]
     let decky_subpage = false;
     #[cfg(target_os = "linux")]
@@ -469,15 +861,17 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         section.focus.current = Some(target);
         section.focus.by_pointer = false;
     }
-    let current = section.focus.current;
-    let available_tab = current.filter(|id| is_qa_tab(*id)).unwrap_or_else(|| qa_tab_id(drawer.section));
+    let prev_focus = section.focus.current;
+    let available_tab = prev_focus
+        .filter(|id| is_qa_tab(*id))
+        .unwrap_or_else(|| if steam_skin { active_steam_tab.tab_id() } else { qa_tab_id(active_section) });
     let (nav, horizontal) = match input.dir.filter(|_| active) {
-        Some(Dir::Left) => (None, -1),
-        Some(Dir::Right) => (None, 1),
+        Some(Dir::Left) if !(steam_skin && prev_focus.is_some_and(is_qa_tab)) => (None, -1),
+        Some(Dir::Right) if !(steam_skin && prev_focus.is_some_and(is_qa_tab)) => (None, 1),
         dir => (dir, 0),
     };
     let step = Step {
-        item: current.filter(|_| section.focus.current_place() == Some(Place::Page)),
+        item: prev_focus.filter(|_| section.focus.current_place() == Some(Place::Page)),
         delta: horizontal,
     };
     section.focus.begin_drawer(
@@ -487,6 +881,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         |id| {
             if decky_subpage {
                 is_qa_tab(id) || id == qa_id("close")
+            } else if steam_skin {
+                false
             } else {
                 is_qa_tab(id) && id != available_tab
             }
@@ -495,8 +891,35 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     );
     let mut header_ui = clipped_child(ui, panel, panel.intersect(screen));
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
-    let (header_close, tab_clicked) = draw_header(drawer.tabs, drawer.section, &mut section.focus, &mut header_ui, f, panel, tabs, active, pad_mode);
-    let active = active && !header_close && tab_clicked.is_none();
+    let (header_close, tab_clicked, steam_tab_clicked) = if let Some(rail) = rail_rect {
+        let (closed, rail_click) = draw_steam_header_and_rail(
+            active_rail_tabs,
+            active_steam_tab,
+            &mut section.focus,
+            &mut header_ui,
+            f,
+            content_pane,
+            tabs,
+            rail,
+            active,
+            &palette,
+        );
+        (closed, None, rail_click)
+    } else {
+        let (closed, top_click) = draw_header(
+            drawer.tabs,
+            active_section,
+            &mut section.focus,
+            &mut header_ui,
+            f,
+            panel,
+            tabs,
+            active,
+            pad_mode,
+        );
+        (closed, top_click, None)
+    };
+    let active = active && !header_close && tab_clicked.is_none() && steam_tab_clicked.is_none();
 
     let playing = f.app.state.playing;
     let download = if playing.is_none() {
@@ -508,21 +931,25 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         drawer.stop.0 = None;
     }
 
-    let banner_top = (tabs.bottom() + 24.0 * s).min(panel.bottom());
+    let banner_top = if steam_skin {
+        (tabs.bottom() + 8.0 * s).min(content_pane.bottom())
+    } else {
+        (tabs.bottom() + 24.0 * s).min(content_pane.bottom())
+    };
     let banner_height = if playing.is_some() {
         208.0 * s
     } else {
         download.as_ref().map_or(0.0, |d| if d.verifying() { 82.0 * s } else { 146.0 * s })
     };
-    let pinned = banner_height > 0.0 && panel.bottom() - banner_top - banner_height >= 140.0 * s;
-    let footer = (16.0 * s).min((panel.bottom() - banner_top) * 0.1);
+    let pinned = banner_height > 0.0 && content_pane.bottom() - banner_top - banner_height >= 140.0 * s;
+    let footer = (16.0 * s).min((content_pane.bottom() - banner_top) * 0.1);
     let body_top = banner_top + if pinned { banner_height } else { 0.0 };
-    let viewport = Rect::from_min_max(pos2(panel.left(), body_top), pos2(panel.right(), panel.bottom() - footer));
+    let viewport = Rect::from_min_max(pos2(content_pane.left(), body_top), pos2(content_pane.right(), content_pane.bottom() - footer));
     let body_clip = viewport.intersect(screen);
     let body_ui = clipped_child(ui, viewport, body_clip);
     let mut close = header_close;
     if pinned {
-        let bounds = Rect::from_min_max(pos2(panel.left(), banner_top), pos2(panel.right(), body_top));
+        let bounds = Rect::from_min_max(pos2(content_pane.left(), banner_top), pos2(content_pane.right(), body_top));
         let clip = bounds.intersect(screen);
         let banner_ui = clipped_child(ui, bounds, clip);
         let mut rows = DrawerRows {
@@ -564,70 +991,74 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         if !active {
             drawer.color.invalidate();
         }
-        active && drawer.section == Section::Performance
+        active && !help_active && active_section == Section::Performance
     };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !color_visible {
         drawer.panel_rate = None;
     }
-    close |= match drawer.section {
-        Section::System => {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            drawer.controls.show(&mut rows, bp, f, step);
-            system_rows(&mut rows, bp, f, step)
-        }
-        Section::Performance => {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if color_visible {
-                drawer.color.enter(f.app.demo);
-                drawer.color.before(&mut rows, f);
+    close |= if help_active {
+        help_rows(&mut rows, steam_skin, &palette)
+    } else {
+        match active_section {
+            Section::System => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                drawer.controls.show(&mut rows, bp, f, step);
+                system_rows(&mut rows, bp, f, step, steam_skin, &palette, &mut drawer.night_mode)
             }
-            if !f.app.demo {
-                let live = perf_status::LiveContext {
-                    #[cfg(target_os = "linux")]
-                    decky: drawer.decky.plugin_counts(),
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    sway_summary: if color_visible { drawer.color.summary() } else { None },
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    color_report: if color_visible { drawer.color.report() } else { None },
-                    _marker: std::marker::PhantomData,
-                };
-                drawer.perf_status.show(&mut rows, bp, f, live);
-            }
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if color_visible && !f.app.demo {
-                panel_rate_row(&mut rows, &mut drawer.panel_rate, f);
-            }
-            drawer.perf_profile.show(&mut rows, f, playing, step);
-            performance_rows(&mut rows, bp, f, step)
-        }
-        Section::Notifications => notification_rows(&mut rows, bp, f),
-        Section::Friends => friend_rows(&mut rows, bp, f),
-        #[cfg(target_os = "linux")]
-        Section::Decky => {
-            let detail = match bp.page() {
-                Page::Game(id) | Page::GameManage(id) => Some(id),
-                _ => None,
-            };
-            // A second event drain can run between poll() and rendering.
-            #[cfg(target_arch = "aarch64")]
-            let ready = {
-                if bp.decky_pending.poll {
-                    rows.ui.ctx().request_repaint();
+            Section::Performance => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if color_visible {
+                    drawer.color.enter(f.app.demo);
+                    drawer.color.before(&mut rows, f);
                 }
-                !bp.decky_pending.poll && !bp.decky_pending.apps && !bp.decky_pending.game
-            };
-            #[cfg(not(target_arch = "aarch64"))]
-            let ready = true;
-            decky_nav = drawer.decky.show(&mut rows, f, bp.playback, detail, ready);
-            false
+                if !f.app.demo {
+                    let live = perf_status::LiveContext {
+                        #[cfg(target_os = "linux")]
+                        decky: drawer.decky.plugin_counts(),
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        sway_summary: if color_visible { drawer.color.summary() } else { None },
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        color_report: if color_visible { drawer.color.report() } else { None },
+                        _marker: std::marker::PhantomData,
+                    };
+                    drawer.perf_status.show(&mut rows, bp, f, live);
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if color_visible && !f.app.demo {
+                    panel_rate_row(&mut rows, &mut drawer.panel_rate, f);
+                }
+                drawer.perf_profile.show(&mut rows, f, playing, step);
+                performance_rows(&mut rows, bp, f, step, steam_skin, &palette, &mut drawer.display_color)
+            }
+            Section::Notifications => notification_rows(&mut rows, bp, f, steam_skin, &palette),
+            Section::Friends => friend_rows(&mut rows, bp, f, &mut drawer.friend_cache),
+            #[cfg(target_os = "linux")]
+            Section::Decky => {
+                let detail = match bp.page() {
+                    Page::Game(id) | Page::GameManage(id) => Some(id),
+                    _ => None,
+                };
+                // A second event drain can run between poll() and rendering.
+                #[cfg(target_arch = "aarch64")]
+                let ready = {
+                    if bp.decky_pending.poll {
+                        rows.ui.ctx().request_repaint();
+                    }
+                    !bp.decky_pending.poll && !bp.decky_pending.apps && !bp.decky_pending.game
+                };
+                #[cfg(not(target_arch = "aarch64"))]
+                let ready = true;
+                decky_nav = drawer.decky.show(&mut rows, f, bp.playback, detail, ready);
+                false
+            }
         }
     };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !close && color_visible {
         drawer.color.show(&mut rows, f);
     }
-    if !close && drawer.section == Section::Performance && f.app.demo {
+    if !close && !help_active && active_section == Section::Performance && f.app.demo {
         let live = perf_status::LiveContext {
             #[cfg(target_os = "linux")]
             decky: drawer.decky.plugin_counts(),
@@ -639,7 +1070,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         };
         drawer.perf_status.show(&mut rows, bp, f, live);
     }
-    if close || drawer.closing.is_some() || drawer.section != Section::Performance {
+    if close || drawer.closing.is_some() || help_active || active_section != Section::Performance {
         drawer.perf_status.leave();
     }
     let height = rows.y - top + 16.0 * s;
@@ -651,13 +1082,20 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     };
     #[cfg(not(target_os = "linux"))]
     let fallback_focus: Option<Id> = None;
-    if let Some(target) = fallback_focus {
-        section.focus.end(&[target], target);
+    let initial_assigned = if let Some(target) = fallback_focus {
+        section.focus.end(&[target], target)
     } else {
-        section.focus.end(&[], Id::NULL);
+        let candidates = initial_focus_candidates(active_section, help_active, playing);
+        let fallback_tab = if steam_skin { active_steam_tab.tab_id() } else { qa_tab_id(active_section) };
+        section.focus.end(&candidates, fallback_tab)
+    };
+    if initial_assigned {
+        ui.ctx().request_repaint();
+    } else if prev_focus.is_some() && section.focus.current != prev_focus && input.dir.is_some() {
+        play_sound(bp, f, Cue::FocusMove);
     }
     if let Some((rect, Place::Page)) = section.focus.focused() {
-        section.focus.ring_around_clipped(rect, 12.0 * s, body_clip);
+        section.focus.ring_around_clipped(rect, if steam_skin { 4.0 * s } else { 12.0 * s }, body_clip);
     }
     scroll_body(
         &body_ui,
@@ -669,7 +1107,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         active && !close,
     );
     // The focus painter uses the row's clip, including for the pinned banner.
-    section.focus.paint_ring(ui, &theme, s, 12.0 * s, body_clip);
+    section.focus.paint_ring(ui, &theme, s, if steam_skin { 4.0 * s } else { 12.0 * s }, body_clip);
     #[cfg(target_os = "linux")]
     if let Some(nav) = decky_nav {
         drawer.decky.navigate(nav, section);
@@ -680,9 +1118,24 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     }
     if close {
         drawer.close(now);
+        if let Some(cue) = drawer.pending_sound.take() {
+            play_sound(bp, f, cue);
+        }
+        ui.ctx().request_repaint();
+    } else if let Some(tab) = steam_tab_clicked {
+        drawer.select_steam_tab(tab);
+        if let Some(cue) = drawer.pending_sound.take() {
+            play_sound(bp, f, cue);
+        }
+        let focus = drawer.active_focus_mut();
+        focus.current = Some(tab.tab_id());
+        focus.by_pointer = false;
         ui.ctx().request_repaint();
     } else if let Some(tab) = tab_clicked {
         drawer.select(tab);
+        if let Some(cue) = drawer.pending_sound.take() {
+            play_sound(bp, f, cue);
+        }
         let focus = &mut drawer.sections[tab.index()].focus;
         focus.current = Some(qa_tab_id(tab));
         focus.by_pointer = false;
@@ -707,8 +1160,8 @@ fn draw_header(
         f.t.text,
         (tabs.width() - 64.0 * s).max(0.0),
     );
-    let close = Rect::from_center_size(pos2(tabs.right() - 22.0 * s, panel.top() + 36.0 * s), vec2(40.0 * s, 40.0 * s));
-    p.circle_filled(close.center(), 19.0 * s, egui::Color32::from_white_alpha(12));
+    let close = Rect::from_center_size(pos2(tabs.right() - 23.0 * s, panel.top() + 36.0 * s), vec2(46.0 * s, 46.0 * s));
+    p.circle_filled(close.center(), 22.0 * s, egui::Color32::from_white_alpha(12));
     p.text(close.center(), Align2::CENTER_CENTER, icons::X, w::font(21.0 * s), f.t.text_dim);
     let clip = if active { ui.clip_rect() } else { Rect::NOTHING };
     let close_hit = focus.item(ui, qa_id("close"), close, clip, Place::Bar);
@@ -716,7 +1169,7 @@ fn draw_header(
         response.on_hover_text(t!("Close"));
     }
     if close_hit.focused {
-        focus.ring_around_clipped(close, 20.0 * s, ui.clip_rect());
+        focus.ring_around_clipped(close, 23.0 * s, ui.clip_rect());
     }
 
     let notifications = f.app.state.notifications.as_ref().map_or(0, |n| n.unread);
@@ -790,7 +1243,7 @@ fn draw_header(
             _ => 0,
         };
         if unread > 0 {
-            count_badge(&p, &f.t, rect.right_top() + vec2(-5.0 * s, 4.0 * s), Align2::RIGHT_TOP, unread, s * 0.78);
+            count_badge(&p, &f.t, rect.right_top() + vec2(-5.0 * s, 4.0 * s), Align2::RIGHT_TOP, unread, s * 0.92);
         }
     }
     p.hline(
@@ -798,6 +1251,112 @@ fn draw_header(
         tabs.bottom() + 12.0 * s,
         egui::Stroke::new(1.0, egui::Color32::from_white_alpha(18)),
     );
+    (close_hit.activated, clicked)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_steam_header_and_rail(
+    rail_tabs: &[SteamRailTab],
+    active_tab: SteamRailTab,
+    focus: &mut Focus,
+    ui: &mut Ui,
+    f: &Frame<'_>,
+    content_pane: Rect,
+    header_rect: Rect,
+    rail_rect: Rect,
+    active: bool,
+    palette: &SteamSkinPalette,
+) -> (bool, Option<SteamRailTab>) {
+    let s = f.s;
+    let p = ui.painter().with_clip_rect(content_pane.union(rail_rect));
+    let clip = if active { ui.clip_rect() } else { Rect::NOTHING };
+    let pad_x = (steam_skin_panels::QAM_CONTENT_PAD_X * s).min(content_pane.width() * 0.12);
+
+    // >= 46*s Close button in the top-right corner of the 332px content pane.
+    let close_size = 46.0 * s;
+    let close = Rect::from_center_size(
+        pos2(header_rect.right() - pad_x * 0.5 - close_size * 0.5, header_rect.center().y),
+        vec2(close_size, close_size),
+    );
+    let close_hit = focus.item(ui, qa_id("close"), close, clip, Place::Bar);
+    if let Some(response) = close_hit.response {
+        response.on_hover_text(t!("Close"));
+    }
+    if close_hit.focused {
+        p.rect_filled(close, paint::radius(4.0 * s), palette.focus_fill);
+    }
+    p.text(
+        close.center(),
+        Align2::CENTER_CENTER,
+        icons::X,
+        w::font(19.0 * s),
+        if close_hit.focused { palette.focus_text } else { palette.text_secondary },
+    );
+
+    paint::line(
+        &p,
+        pos2(header_rect.left() + pad_x, header_rect.center().y),
+        Align2::LEFT_CENTER,
+        active_tab.title(),
+        w::font_bold(20.0 * s),
+        palette.text_primary,
+        (close.left() - (header_rect.left() + pad_x) - 8.0 * s).max(1.0),
+    );
+    p.line_segment(
+        [
+            pos2(header_rect.left() + pad_x, header_rect.bottom()),
+            pos2(header_rect.right() - pad_x, header_rect.bottom()),
+        ],
+        Stroke::new(1.0 * s, palette.divider_hairline),
+    );
+
+    let notifications = f.app.state.notifications.as_ref().map_or(0, |n| n.unread) as usize;
+    let friend_messages = f
+        .app
+        .state
+        .unread
+        .iter()
+        .filter(|(id, _)| f.app.state.friends.get(id) == Some(&model::Relationship::Friend))
+        .map(|(_, n)| n)
+        .sum::<usize>();
+
+    let slots = steam_skin_panels::compute_qam_live_rail_slots(rail_rect, rail_tabs.len(), s);
+    let mut clicked = None;
+    for (&tab, slot) in rail_tabs.iter().zip(slots.iter()) {
+        let hit = focus.item(ui, tab.tab_id(), slot.rect, clip, Place::Bar);
+        if let Some(response) = hit.response {
+            response.on_hover_text(tab.title());
+        }
+        if hit.activated && tab != active_tab {
+            clicked = Some(tab);
+        }
+        steam_skin_panels::paint_qam_rail_slot(
+            &p,
+            slot,
+            tab.icon(),
+            tab == active_tab,
+            hit.focused,
+            s,
+            palette,
+        );
+        let unread = match tab {
+            SteamRailTab::Notifications => notifications,
+            SteamRailTab::Friends => friend_messages,
+            _ => 0,
+        };
+        if unread > 0 {
+            let label = if unread > 99 { "99+".to_owned() } else { unread.to_string() };
+            paint::badge(
+                &p,
+                slot.rect.right_top() + vec2(-5.0 * s, 6.0 * s),
+                Align2::RIGHT_TOP,
+                &label,
+                s * 0.78,
+                palette.accent_blue,
+                Color32::WHITE,
+            );
+        }
+    }
     (close_hit.activated, clicked)
 }
 
@@ -910,8 +1469,44 @@ fn toggle_value(on: bool) -> &'static str {
     if on { t!("On") } else { t!("Off") }
 }
 
+fn toggle_row(
+    rows: &mut DrawerRows<'_>,
+    steam_skin: bool,
+    palette: &SteamSkinPalette,
+    id: Id,
+    icon: &str,
+    label: &str,
+    on: bool,
+) -> bool {
+    if !steam_skin {
+        return rows.button(id, icon, label, toggle_value(on), false);
+    }
+    let rect = rows.next_rect(48.0);
+    let clip = if rows.active { rows.clip } else { Rect::NOTHING };
+    let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
+    steam_skin_panels::paint_qam_toggle_row(
+        rows.ui.painter(),
+        rect,
+        label,
+        if on { 1.0 } else { 0.0 },
+        hit.focused,
+        rows.s,
+        palette,
+    );
+    hit.activated
+}
+
+fn section_caption(rows: &mut DrawerRows<'_>, steam_skin: bool, palette: &SteamSkinPalette, title: &str) {
+    if !steam_skin {
+        rows.caption(title);
+    } else {
+        let rect = rows.next_rect(26.0);
+        steam_skin_panels::paint_qam_section_header(rows.ui.painter(), rect, title, rows.s, palette);
+    }
+}
+
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-fn legacy_device_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, step: Step) {
+fn legacy_device_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &Frame<'_>, step: Step) {
     let sys = &bp.sys_status;
     let has_device = sys.can_set_volume || sys.volume_percent.is_some() || sys.brightness_percent.is_some() || sys.battery_percent.is_some();
     if has_device {
@@ -920,12 +1515,14 @@ fn legacy_device_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, step: Step
     if sys.can_set_volume || sys.volume_percent.is_some() {
         let icon = if sys.volume_muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH };
         if let Some(pct) = level(rows, step, "volume", icon, t!("Volume"), sys.volume_percent, 0, sys.can_set_volume) {
+            play_sound(bp, f, Cue::FocusMove);
             bp.system.set_volume(pct, Some(rows.ui.ctx().clone()));
             rows.ui.ctx().request_repaint();
         }
         let (icon, label) =
             if sys.volume_muted { (icons::SPEAKER_X, t!("Unmute")) } else { (icons::SPEAKER_HIGH, t!("Mute")) };
         if sys.can_set_volume && rows.button(qa_id("mute"), icon, label, "", false) {
+            play_sound(bp, f, Cue::Confirm);
             bp.system.toggle_mute(Some(rows.ui.ctx().clone()));
             rows.ui.ctx().request_repaint();
         }
@@ -934,6 +1531,7 @@ fn legacy_device_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, step: Step
         && let Some(pct) =
             level(rows, step, "brightness", icons::SPARKLE, t!("Brightness"), Some(brightness), 5, sys.can_set_brightness)
     {
+        play_sound(bp, f, Cue::FocusMove);
         bp.system.set_brightness(pct, Some(rows.ui.ctx().clone()));
         rows.ui.ctx().request_repaint();
     }
@@ -950,15 +1548,58 @@ fn legacy_device_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, step: Step
     }
 }
 
-fn system_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>, step: Step) -> bool {
+fn system_rows(
+    rows: &mut DrawerRows<'_>,
+    bp: &mut BigPicture,
+    f: &mut Frame<'_>,
+    step: Step,
+    steam_skin: bool,
+    palette: &SteamSkinPalette,
+    night_mode: &mut NightModeConfig,
+) -> bool {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    legacy_device_rows(rows, bp, step);
-    rows.caption(t!("Account"));
-    if !bp.in_game() && rows.button(qa_id("fullscreen"), icons::MONITOR, t!("Fullscreen"), toggle_value(!bp.is_windowed()), false) {
+    legacy_device_rows(rows, bp, f, step);
+    section_caption(rows, steam_skin, palette, loc("显示护眼", "Display"));
+    let hdr_active = hdr_env_active();
+    let nm_eval = night_mode.evaluate(0, hdr_active);
+    if toggle_row(
+        rows,
+        steam_skin,
+        palette,
+        qa_id("night-mode"),
+        icons::EYE,
+        loc("夜间模式", "Night Mode"),
+        night_mode.enabled,
+    ) {
+        night_mode.enabled = !night_mode.enabled;
+        if night_mode.enabled {
+            night_mode.use_schedule = false;
+        }
+        let cfg = *night_mode;
+        rows.ui.ctx().data_mut(|d| d.insert_temp(Id::from("aurora_night_mode_config"), cfg));
+        play_sound(bp, f, Cue::Confirm);
+        rows.ui.ctx().request_repaint();
+    }
+    if nm_eval.is_hdr_bypassed() {
+        rows.note(if is_zh_cn() {
+            nm_eval.notice.unwrap_or(HDR_NIGHT_MODE_BYPASS_NOTICE)
+        } else {
+            "Night Mode paused while HDR is active."
+        });
+    } else if night_mode.enabled {
+        rows.note(&format!("{} · {}K", loc("暖色温已启用", "Warm tint active"), night_mode.clamped_kelvin()));
+    }
+    rows.separator();
+    section_caption(rows, steam_skin, palette, t!("Account"));
+    if !bp.in_game()
+        && toggle_row(rows, steam_skin, palette, qa_id("fullscreen"), icons::MONITOR, t!("Fullscreen"), !bp.is_windowed())
+    {
+        play_sound(bp, f, Cue::Confirm);
         bp.toggle_fullscreen(rows.ui.ctx());
     }
     let (icon, label) = if bp.in_game() { (icons::PLAY, t!("Return to game")) } else { (icons::DESKTOP, t!("Exit Big Picture")) };
     if rows.button(qa_id("leave"), icon, label, "", false) {
+        play_sound(bp, f, Cue::Confirm);
         bp.leave(rows.ui.ctx());
         return true;
     }
@@ -966,6 +1607,7 @@ fn system_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>
         let online = f.app.state.online();
         let label = if online { t!("Go offline") } else { t!("Go online") };
         if rows.button(qa_id("offline"), icons::GLOBE, label, "", false) {
+            play_sound(bp, f, Cue::Confirm);
             if !f.app.login.offline_once.protected() {
                 f.app.prefs.wants_offline = online;
             }
@@ -978,6 +1620,7 @@ fn system_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>
     if delta != 0 {
         let next = stepped(&STATUSES, status, delta);
         if next != status {
+            play_sound(bp, f, Cue::Confirm);
             f.app.client.send(Command::SetPersonaState(next));
         }
     }
@@ -985,10 +1628,12 @@ fn system_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>
     if f.app.state.steam_id != 0
         && rows.button(qa_id("profile"), icons::USER_CIRCLE, t!("Profile"), icons::CARET_RIGHT, false)
     {
+        play_sound(bp, f, Cue::Confirm);
         bp.open(Page::Profile(f.app.state.steam_id), f.now);
         return true;
     }
     if rows.button(qa_id("settings"), icons::GEAR, t!("Settings"), icons::CARET_RIGHT, false) {
+        play_sound(bp, f, Cue::Confirm);
         bp.open_settings_at(settings::GENERAL, f.now);
         return true;
     }
@@ -1006,47 +1651,81 @@ fn level(
     writable: bool,
 ) -> Option<u8> {
     let s = rows.s;
-    let rect = rows.next_rect(80.0);
+    let steam_skin = is_steam_skin(rows.ui.ctx());
+    let rect = rows.next_rect(if steam_skin { 64.0 } else { 80.0 });
     let item = qa_id(key);
-    let hit = writable.then(|| rows.tile(item, rect));
-    let p = rows.ui.painter();
-    if !writable {
-        p.rect_filled(rect, paint::radius(12.0 * s), egui::Color32::from_white_alpha(9));
-    }
-    let pad = 18.0 * s;
-    p.text(rect.min + vec2(pad, 24.0 * s), Align2::LEFT_CENTER, icon, w::font(22.0 * s), rows.theme.accent);
-    paint::line(
-        p,
-        rect.min + vec2(pad + 34.0 * s, 24.0 * s),
-        Align2::LEFT_CENTER,
-        label,
-        w::font_semibold(20.5 * s),
-        rows.theme.text,
-        rect.width() - 120.0 * s,
-    );
     let value = current.map_or_else(|| "—".to_string(), |pct| format!("{pct}%"));
-    p.text(
-        rect.right_top() + vec2(-pad, 24.0 * s),
-        Align2::RIGHT_CENTER,
-        value,
-        w::font_semibold(19.0 * s),
-        rows.theme.text_dim,
-    );
-    let bar = Rect::from_min_size(
-        rect.left_bottom() + vec2(pad, -24.0 * s),
-        vec2((rect.width() - pad * 2.0).max(1.0), 9.0 * s),
-    );
-    paint::level_bar(p, rows.theme, bar, f32::from(current.unwrap_or(0)) / 100.0, writable);
-    let hit = hit.filter(|_| rows.active && rect.intersect(rows.clip).is_positive())?;
+    let (hit, bar) = if steam_skin {
+        let clip = if rows.active { rows.clip } else { Rect::NOTHING };
+        let hit = writable.then(|| rows.focus.item(rows.ui, item, rect, clip, rows.place));
+        let focused = hit.as_ref().is_some_and(|h| h.focused);
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let selected_notch = ((usize::from(current.unwrap_or(0).min(100)) + 5) / 10).min(10);
+        let geom = steam_skin_panels::paint_notch_slider(
+            rows.ui.painter(),
+            rect,
+            label,
+            &value,
+            11,
+            selected_notch,
+            focused,
+            s,
+            &palette,
+        );
+        (hit, geom.track_rect)
+    } else {
+        let hit = writable.then(|| rows.tile(item, rect));
+        let p = rows.ui.painter();
+        if !writable {
+            p.rect_filled(rect, paint::radius(12.0 * s), egui::Color32::from_white_alpha(9));
+        }
+        let pad = 18.0 * s;
+        p.text(rect.min + vec2(pad, 24.0 * s), Align2::LEFT_CENTER, icon, w::font(22.0 * s), rows.theme.accent);
+        paint::line(
+            p,
+            rect.min + vec2(pad + 34.0 * s, 24.0 * s),
+            Align2::LEFT_CENTER,
+            label,
+            w::font_semibold(20.5 * s),
+            rows.theme.text,
+            rect.width() - 120.0 * s,
+        );
+        p.text(
+            rect.right_top() + vec2(-pad, 24.0 * s),
+            Align2::RIGHT_CENTER,
+            value,
+            w::font_semibold(19.0 * s),
+            rows.theme.text_dim,
+        );
+        let bar = Rect::from_min_size(
+            rect.left_bottom() + vec2(pad, -24.0 * s),
+            vec2((rect.width() - pad * 2.0).max(1.0), 9.0 * s),
+        );
+        paint::level_bar(p, rows.theme, bar, f32::from(current.unwrap_or(0)) / 100.0, writable);
+        (hit, bar)
+    };
+    let visible = rect.intersect(rows.clip);
+    let hit = hit.filter(|_| rows.active && visible.is_positive())?;
+    // Full-row touch slider drag & click across the entire row width in both skins.
+    let pointer_dragging = rows.ui.rect_contains_pointer(visible) && rows.ui.input(|i| i.pointer.primary_down());
+    let pointer = hit
+        .response
+        .as_ref()
+        .filter(|r| r.clicked() || pointer_dragging)
+        .and_then(|r| r.interact_pointer_pos())
+        .or_else(|| pointer_dragging.then(|| rows.ui.input(|i| i.pointer.interact_pos())).flatten());
+    if let Some(pointer) = pointer
+        && rect.contains(pointer)
+    {
+        let frac = ((pointer.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
+        let percent = (frac * 100.0).round() as u8;
+        rows.focus.current = Some(item);
+        rows.focus.by_pointer = true;
+        return Some(percent.clamp(minimum, 100)).filter(|pct| Some(*pct) != current);
+    }
     let delta = step.for_item(item, hit.activated);
     if delta == 0 {
         return None;
-    }
-    if let Some(pointer) = hit.response.as_ref().filter(|r| r.clicked()).and_then(|r| r.interact_pointer_pos())
-        && bar.expand2(vec2(0.0, 12.0 * s)).contains(pointer)
-    {
-        let percent = ((pointer.x - bar.left()) / bar.width() * 100.0).round() as u8;
-        return Some(percent.clamp(minimum, 100)).filter(|pct| Some(*pct) != current);
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if hit.response.as_ref().is_some_and(|r| r.clicked())
@@ -1095,18 +1774,29 @@ fn panel_rate_row(rows: &mut DrawerRows<'_>, slot: &mut PanelRate, frame: &Frame
     rows.note(t!("Last mode reading in Hz. Game FPS may differ."));
 }
 
-fn performance_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>, step: Step) -> bool {
+fn performance_rows(
+    rows: &mut DrawerRows<'_>,
+    bp: &mut BigPicture,
+    f: &mut Frame<'_>,
+    step: Step,
+    steam_skin: bool,
+    palette: &SteamSkinPalette,
+    display_color: &mut DisplayColorEngine,
+) -> bool {
     let shared = f.app.shared_flags();
     let flags = *shared.lock().unwrap();
-    rows.caption(t!("In-game overlay"));
-    if rows.button(
+    section_caption(rows, steam_skin, palette, t!("In-game overlay"));
+    if toggle_row(
+        rows,
+        steam_skin,
+        palette,
         qa_id("overlay-enabled"),
         icons::MONITOR,
         t!("Show the overlay in games"),
-        toggle_value(flags.overlay_enabled),
-        false,
+        flags.overlay_enabled,
     ) {
         shared.lock().unwrap().overlay_enabled = !flags.overlay_enabled;
+        play_sound(bp, f, Cue::Confirm);
         rows.ui.ctx().request_repaint();
     }
     rows.note(t!("Open in supported games with Shift+Tab or Guide. Applies on the next game launch."));
@@ -1116,19 +1806,23 @@ fn performance_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fram
         let next = stepped(&FpsCorner::ALL, flags.fps_counter, delta);
         if next != flags.fps_counter {
             shared.lock().unwrap().fps_counter = next;
+            play_sound(bp, f, Cue::Confirm);
             rows.ui.ctx().request_repaint();
         }
     }
     if flags.fps_counter != FpsCorner::Off
-        && rows.button(
+        && toggle_row(
+            rows,
+            steam_skin,
+            palette,
             qa_id("fps-contrast"),
             icons::EYE,
             t!("High contrast color"),
-            toggle_value(flags.fps_high_contrast),
-            false,
+            flags.fps_high_contrast,
         )
     {
         shared.lock().unwrap().fps_high_contrast = !flags.fps_high_contrast;
+        play_sound(bp, f, Cue::Confirm);
         rows.ui.ctx().request_repaint();
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1154,30 +1848,83 @@ fn performance_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fram
         if let Some(label) = label
             && rows.button(qa_id("preview"), icons::EYE, label, "", false)
         {
+            play_sound(bp, f, Cue::Confirm);
             if route == OverlayMenu::Window {
                 f.app.overlay.toggle_window(rows.ui.ctx(), flags.overlay_enabled);
                 return true;
             }
             f.actions.push(Action::ToggleOverlay);
+            return true;
         }
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     if rows.button(qa_id("preview"), icons::EYE, t!("Preview overlay"), "", false) {
+        play_sound(bp, f, Cue::Confirm);
         f.actions.push(Action::ToggleOverlay);
+        return true;
+    }
+    rows.separator();
+    section_caption(rows, steam_skin, palette, loc("显示颜色", "Display Color"));
+    display_color.hdr_guard.hdr_active = hdr_env_active();
+    let color_out = display_color.evaluate();
+    let preset_label = if is_zh_cn() {
+        display_color.settings.preset.label_zh()
+    } else {
+        display_color.settings.preset.label_en()
+    };
+    let color_delta = choice(
+        rows,
+        step,
+        qa_id("display-color-preset"),
+        icons::PALETTE,
+        loc("色彩预设", "Color Preset"),
+        preset_label,
+    );
+    if color_delta != 0 {
+        let next = stepped(&ColorPreset::ALL, display_color.settings.preset, color_delta);
+        if next != display_color.settings.preset {
+            display_color.settings.apply_preset(next);
+            let eng = *display_color;
+            rows.ui.ctx().data_mut(|d| d.insert_temp(Id::from("aurora_display_color_engine"), eng));
+            play_sound(bp, f, Cue::Confirm);
+            rows.ui.ctx().request_repaint();
+        }
+    }
+    if color_out.bypassed_for_hdr {
+        let notice = if is_zh_cn() {
+            color_out.notice_zh.unwrap_or("")
+        } else {
+            color_out.notice_en.unwrap_or("")
+        };
+        if !notice.is_empty() {
+            rows.note(notice);
+        }
+    } else {
+        let s_cfg = display_color.settings.sanitized();
+        rows.note(&format!(
+            "{}: {:.2}x · {}: {}K",
+            loc("鲜艳度", "Vibrancy"),
+            s_cfg.vibrancy,
+            loc("色温", "Temp"),
+            s_cfg.temperature_k
+        ));
     }
     #[cfg(target_os = "linux")]
     {
         rows.separator();
         let precompile = client::shaders::precompile();
-        if rows.button(
+        if toggle_row(
+            rows,
+            steam_skin,
+            palette,
             qa_id("shader-precompile"),
             icons::LIGHTNING,
             t!("Compile shaders before a game starts"),
-            toggle_value(precompile),
-            false,
+            precompile,
         ) {
             client::shaders::set_precompile(!precompile);
             client::apply_steam_prefs();
+            play_sound(bp, f, Cue::Confirm);
             rows.ui.ctx().request_repaint();
         }
     }
@@ -1187,6 +1934,7 @@ fn performance_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fram
         ("overlay-settings", t!("In-game overlay"), icons::MONITOR, settings::OVERLAY),
     ] {
         if rows.button(qa_id(key), icon, label, icons::CARET_RIGHT, false) {
+            play_sound(bp, f, Cue::Confirm);
             bp.open_settings_at(section, f.now);
             return true;
         }
@@ -1194,49 +1942,66 @@ fn performance_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fram
     false
 }
 
-fn notification_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>) -> bool {
+fn notification_rows(
+    rows: &mut DrawerRows<'_>,
+    bp: &mut BigPicture,
+    f: &mut Frame<'_>,
+    steam_skin: bool,
+    palette: &SteamSkinPalette,
+) -> bool {
     let unread = f.app.state.notifications.as_ref().map_or(0, |n| n.unread);
     rows.heading(&t!("{n} unread", n = unread));
     rows.gap(4.0);
     if unread > 0 && !f.app.demo && f.app.state.notification_live() && rows.button(qa_id("mark-all"), icons::CHECK, t!("Mark all as read"), "", false) {
+        play_sound(bp, f, Cue::Confirm);
         if let Some(cmd) = f.app.state.mark_notification_read(None) { f.app.client.send(cmd); }
     }
     let shared = f.app.shared_flags();
     let flags = *shared.lock().unwrap();
-    if rows.button(
+    if toggle_row(
+        rows,
+        steam_skin,
+        palette,
         qa_id("notification-toasts"),
         icons::BELL,
         t!("Do Not Disturb"),
-        toggle_value(flags.do_not_disturb),
-        false,
+        flags.do_not_disturb,
     ) {
         shared.lock().unwrap().do_not_disturb = !flags.do_not_disturb;
+        play_sound(bp, f, Cue::Confirm);
         f.app.refresh_popups();
         rows.ui.ctx().request_repaint();
     }
-    if rows.button(
+    if toggle_row(
+        rows,
+        steam_skin,
+        palette,
         qa_id("chat-toasts"),
         icons::CHAT,
         t!("New chat messages"),
-        toggle_value(flags.toast_messages),
-        false,
+        flags.toast_messages,
     ) {
         shared.lock().unwrap().toast_messages = !flags.toast_messages;
+        play_sound(bp, f, Cue::Confirm);
         f.app.refresh_popups();
         rows.ui.ctx().request_repaint();
     }
-    if rows.button(
+    if toggle_row(
+        rows,
+        steam_skin,
+        palette,
         qa_id("hide-chat-previews"),
         icons::EYE_SLASH,
         t!("Hide chat previews"),
-        toggle_value(flags.hide_chat_previews),
-        false,
+        flags.hide_chat_previews,
     ) {
         shared.lock().unwrap().hide_chat_previews = !flags.hide_chat_previews;
+        play_sound(bp, f, Cue::Confirm);
         f.app.refresh_popups();
         rows.ui.ctx().request_repaint();
     }
     if rows.button(qa_id("notifications-page"), icons::BELL, t!("Notifications"), icons::CARET_RIGHT, false) {
+        play_sound(bp, f, Cue::Confirm);
         bp.open(Page::Notifications, f.now);
         return true;
     }
@@ -1324,23 +2089,27 @@ fn notification_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fra
     }
 }
 
-fn friend_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &Frame<'_>) -> bool {
+fn friend_rows(
+    rows: &mut DrawerRows<'_>,
+    bp: &mut BigPicture,
+    f: &Frame<'_>,
+    cache: &mut FriendRowsCache,
+) -> bool {
     if rows.button(qa_id("friends-page"), icons::USERS, t!("Friends"), icons::CARET_RIGHT, false) {
+        play_sound(bp, f, Cue::Confirm);
         bp.switch_tab(Tab::Friends, f.now, true);
         return true;
     }
     rows.separator();
     let state = &f.app.state;
-    let mut friends = state.friend_list();
-    friends.retain(friend_is_online);
-    friends.sort_by_key(|p| (Reverse(p.in_game()), Reverse(friend_unread(state, p.steam_id))));
-    if friends.is_empty() {
+    let ids = cache.sync(state);
+    if ids.is_empty() {
         rows.note(t!("No friends online"));
     }
     let mut selected = None;
     let s = rows.s;
-    for friend in friends.iter().take(20) {
-        let id = friend.steam_id;
+    for &id in ids {
+        let Some(friend) = state.personas.get(&id) else { continue };
         let rect = rows.next_rect(74.0);
         let hit = rows.tile(Id::unique(("bp-qa-friend", id)), rect);
         let color = crate::shell::status_color(&f.t, friend);
@@ -1380,9 +2149,51 @@ fn friend_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &Frame<'_>) ->
         }
     }
     if let Some(id) = selected {
+        play_sound(bp, f, Cue::Confirm);
         bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
         return true;
     }
+    false
+}
+
+fn help_rows(rows: &mut DrawerRows<'_>, steam_skin: bool, palette: &SteamSkinPalette) -> bool {
+    section_caption(rows, steam_skin, palette, loc("Steam 组合键速查", "Steam + Button Chords"));
+    let chords: [(&str, &str, &str, &str); 6] = [
+        ("help-chord-0", "Guide + A", "快速访问菜单", "Quick Access Menu"),
+        ("help-chord-1", "Guide + X", "显示屏幕键盘", "Show On-Screen Keyboard"),
+        ("help-chord-2", "Guide + RB", "截取屏幕截图", "Take Screenshot"),
+        ("help-chord-3", "Guide + LS", "调节屏幕亮度", "Adjust Brightness"),
+        ("help-chord-4", "Guide + LB", "切换屏幕放大镜", "Toggle Magnifier"),
+        ("help-chord-5", "Guide + B", "长按强制关闭游戏", "Hold to Force Stop Game"),
+    ];
+    let s = rows.s;
+    let zh = is_zh_cn();
+    for (key, chord, desc_zh, desc_en) in chords {
+        let desc = if zh { desc_zh } else { desc_en };
+        let rect = rows.next_rect(50.0);
+        if steam_skin {
+            let clip = if rows.active { rows.clip } else { Rect::NOTHING };
+            let hit = rows.focus.item(rows.ui, qa_id(key), rect, clip, rows.place);
+            steam_skin_panels::paint_qam_action_row(
+                rows.ui.painter(),
+                rect,
+                icons::CONTROLLER,
+                desc,
+                chord,
+                hit.focused,
+                false,
+                s,
+                palette,
+            );
+        } else {
+            let _ = rows.tile(qa_id(key), rect);
+            rows.button_text(rect, icons::CONTROLLER, desc, chord, rows.theme.text);
+        }
+    }
+    rows.note(loc(
+        "按住 Guide（Steam）键并按下对应按键即可随时触发系统快捷操作。",
+        "Hold Guide (Steam) and press a button to trigger system shortcuts anytime.",
+    ));
     false
 }
 
@@ -1668,4 +2479,101 @@ fn reduced_motion_qam_collapses_animation_without_skipping_focus_restoration() {
     assert_eq!(drawer.position(5.0, true), None);
     assert_eq!(drawer.sections[Section::System.index()].focus.current, Some(vol_id));
     assert_eq!(drawer.sections[Section::Performance.index()].focus.current, Some(perf_id));
+}
+
+#[cfg(test)]
+#[test]
+fn steam_skin_detection_defaults_to_aurora_and_toggles_cleanly() {
+    use super::steam_skin_switch::ActiveSkin;
+    let ctx = egui::Context::default();
+    assert!(!is_steam_skin(&ctx));
+    ctx.data_mut(|d| d.insert_temp(Id::from("aurora_active_skin"), ActiveSkin::AuroraDefault));
+    assert!(!is_steam_skin(&ctx));
+    ctx.data_mut(|d| d.insert_temp(Id::from("aurora_active_skin"), ActiveSkin::SteamGameMode));
+    assert!(is_steam_skin(&ctx));
+}
+
+#[cfg(test)]
+#[test]
+fn steam_qam_rail_navigates_all_tabs_including_help_and_queues_nav_sounds() {
+    let mut drawer = QuickAccess::new(0.0, Section::System);
+    drawer.steam_mode = true;
+    drawer.tabs = SECTIONS;
+    assert_eq!(drawer.active_steam_tab(), SteamRailTab::Settings);
+
+    // RB moves Settings -> Performance -> Help, queuing TabSwitch sound.
+    drawer.input(&[(Press::Rb, false)], 1.0);
+    assert_eq!(drawer.active_steam_tab(), SteamRailTab::Performance);
+    assert_eq!(drawer.pending_sound, Some(Cue::TabSwitch));
+    drawer.pending_sound = None;
+
+    drawer.input(&[(Press::Rb, false)], 2.0);
+    assert_eq!(drawer.active_steam_tab(), SteamRailTab::Help);
+    assert!(drawer.help_active);
+    assert_eq!(drawer.pending_sound, Some(Cue::TabSwitch));
+
+    // Vertical Up/Down on the right icon rail steps between rail tabs when a rail tab is focused.
+    drawer.help_state.focus.current = Some(qa_help_tab_id());
+    drawer.input(&[(Press::Move(Dir::Up), false)], 3.0);
+    assert_eq!(drawer.active_steam_tab(), SteamRailTab::Performance);
+    assert!(!drawer.help_active);
+    assert_eq!(
+        drawer.sections[Section::Performance.index()].focus.current,
+        Some(qa_tab_id(Section::Performance))
+    );
+
+    // Closing queues Back sound.
+    drawer.input(&[(Press::B, false)], 4.0);
+    assert!(drawer.closing.is_some());
+    assert_eq!(drawer.pending_sound, Some(Cue::Back));
+}
+
+#[cfg(test)]
+#[test]
+fn initial_focus_candidates_prioritize_running_game_and_cover_all_sections() {
+    let running = initial_focus_candidates(Section::System, false, Some(570));
+    assert_eq!(running.first().copied(), Some(Id::unique(("bp-qa-view", 570u32))));
+
+    let help = initial_focus_candidates(Section::System, true, None);
+    assert_eq!(help.first().copied(), Some(qa_id("help-chord-0")));
+
+    let perf = initial_focus_candidates(Section::Performance, false, None);
+    assert!(perf.contains(&qa_id("overlay-enabled")));
+    assert!(perf.contains(&qa_id("display-color-preset")));
+}
+
+#[cfg(test)]
+#[test]
+fn friend_rows_cache_sorts_in_game_and_unread_without_rebuilding_on_unchanged_state() {
+    let mut state = client::State::default();
+    let online_id = 76561197960265731u64;
+    let ingame_id = 76561197960265732u64;
+    let offline_id = 76561197960265733u64;
+    for id in [online_id, ingame_id, offline_id] {
+        state.friends.insert(id, model::Relationship::Friend);
+    }
+    state.personas.insert(
+        online_id,
+        model::Persona { steam_id: online_id, state: PersonaState::Online, ..Default::default() },
+    );
+    state.personas.insert(
+        ingame_id,
+        model::Persona { steam_id: ingame_id, state: PersonaState::Online, game_app_id: Some(570), ..Default::default() },
+    );
+    state.personas.insert(
+        offline_id,
+        model::Persona { steam_id: offline_id, state: PersonaState::Offline, ..Default::default() },
+    );
+
+    let mut cache = FriendRowsCache::default();
+    assert_eq!(cache.sync(&state), &[ingame_id, online_id]);
+    let fp1 = cache.fingerprint;
+    // Second call on unchanged state keeps identical fingerprint and order.
+    assert_eq!(cache.sync(&state), &[ingame_id, online_id]);
+    assert_eq!(cache.fingerprint, fp1);
+
+    // Unread message invalidates fingerprint cleanly.
+    state.unread.insert(online_id, 3);
+    let _ = cache.sync(&state);
+    assert_ne!(cache.fingerprint, fp1);
 }

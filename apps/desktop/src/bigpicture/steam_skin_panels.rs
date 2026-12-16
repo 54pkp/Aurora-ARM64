@@ -29,8 +29,10 @@ pub const QAM_FOOTER_HEIGHT: f32 = 40.0;
 pub const QAM_CONTENT_PAD_X: f32 = 16.0;
 /// Vertical inner padding for controls inside the QAM scrollable pane.
 pub const QAM_CONTENT_PAD_Y: f32 = 12.0;
-/// Height of each icon button on the right-edge vertical QAM rail.
+/// Height of each icon button on the right-edge vertical QAM rail (static 5-tab layout).
 pub const QAM_TAB_BUTTON_HEIGHT: f32 = 48.0;
+/// Live Steam Game Mode (`sp.css` `--tab-height: 64px`) height of each vertical icon rail tab.
+pub const QAM_LIVE_TAB_HEIGHT: f32 = 64.0;
 /// Vertical spacing between adjacent icon buttons on the QAM rail.
 pub const QAM_TAB_BUTTON_GAP: f32 = 6.0;
 /// Top margin above the first icon button on the QAM rail.
@@ -111,28 +113,29 @@ impl Default for SteamSkinPalette {
 }
 
 impl SteamSkinPalette {
+    /// Exact Steam Game Mode (`sp.css`) cool neutral-grey palette.
     pub const fn steam_deck_dark() -> Self {
         Self {
-            backdrop_scrim: Color32::from_rgba_premultiplied(8, 10, 14, 178),
-            qam_panel_bg: Color32::from_rgb(20, 24, 30),
-            qam_rail_bg: Color32::from_rgb(14, 18, 23),
-            qam_rail_divider: Color32::from_rgba_premultiplied(20, 22, 26, 255),
-            settings_bg: Color32::from_rgb(18, 22, 28),
-            settings_rail_bg: Color32::from_rgb(24, 29, 37),
-            focus_fill: Color32::from_rgb(244, 246, 249),
-            focus_text: Color32::from_rgb(18, 22, 28),
-            focus_subtext: Color32::from_rgb(72, 80, 92),
-            accent_blue: Color32::from_rgb(26, 159, 255),
-            text_primary: Color32::from_rgb(235, 240, 246),
-            text_secondary: Color32::from_rgb(156, 166, 180),
-            text_section: Color32::from_rgb(132, 144, 160),
-            divider_hairline: Color32::from_rgba_premultiplied(28, 33, 41, 255),
-            track_off: Color32::from_rgb(56, 64, 76),
-            notch_tick: Color32::from_rgb(104, 114, 128),
+            backdrop_scrim: Color32::from_rgba_premultiplied(4, 7, 10, 184),
+            qam_panel_bg: Color32::from_rgb(0x23, 0x26, 0x2e),
+            qam_rail_bg: Color32::from_rgb(0x0e, 0x14, 0x1b),
+            qam_rail_divider: Color32::from_rgb(0x3d, 0x44, 0x50),
+            settings_bg: Color32::from_rgb(0x14, 0x1a, 0x21),
+            settings_rail_bg: Color32::from_rgb(0x17, 0x1d, 0x25),
+            focus_fill: Color32::from_rgb(0xff, 0xff, 0xff),
+            focus_text: Color32::from_rgb(0x0e, 0x14, 0x1b),
+            focus_subtext: Color32::from_rgb(0x3d, 0x44, 0x50),
+            accent_blue: Color32::from_rgb(0x1a, 0x9f, 0xff),
+            text_primary: Color32::from_rgb(0xff, 0xff, 0xff),
+            text_secondary: Color32::from_rgb(0x8b, 0x92, 0x9a),
+            text_section: Color32::from_rgb(0x67, 0x70, 0x7b),
+            divider_hairline: Color32::from_rgb(0x3d, 0x44, 0x50),
+            track_off: Color32::from_rgb(0x48, 0x50, 0x5e),
+            notch_tick: Color32::from_rgb(0x67, 0x70, 0x7b),
             knob_color: Color32::WHITE,
-            value_pill_bg: Color32::from_rgb(38, 45, 56),
-            value_pill_bg_focused: Color32::from_rgb(218, 224, 232),
-            active_rail_bg: Color32::from_rgb(36, 44, 56),
+            value_pill_bg: Color32::from_rgb(0x2d, 0x32, 0x3d),
+            value_pill_bg_focused: Color32::from_rgb(0xd6, 0xda, 0xe0),
+            active_rail_bg: Color32::from_rgb(0x17, 0x1d, 0x25),
         }
     }
 }
@@ -688,6 +691,134 @@ pub fn paint_qam_shell(
             hit.tab.icon(),
             w::font(20.0 * s),
             icon_color,
+        );
+    }
+}
+
+/// Hitbox & active-bar geometry for a single vertical icon button in the live
+/// 6-tab (`64px` per tab) Steam Game Mode QAM right icon rail.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QamLiveRailSlot {
+    pub rect: Rect,
+    /// `3px`-wide `#1a9fff` vertical active indicator bar flush with the right edge of `rect`.
+    pub indicator_rect: Rect,
+}
+
+/// Computes `tab_count` non-overlapping `64px`-tall vertical icon rail slots
+/// inside `rail_rect`, clamping gracefully on compact viewports.
+pub fn compute_qam_live_rail_slots(rail_rect: Rect, tab_count: usize, scale: f32) -> Vec<QamLiveRailSlot> {
+    if tab_count == 0 {
+        return Vec::new();
+    }
+    let s = sanitize_scale(scale);
+    let rail_w = rail_rect.width().max(0.0);
+    let rail_h = rail_rect.height().max(0.0);
+    let top_pad = (8.0 * s).min(rail_h * 0.05);
+    let usable_h = (rail_h - top_pad * 2.0).max(0.0);
+    let tab_h = (QAM_LIVE_TAB_HEIGHT * s).min(usable_h / tab_count as f32);
+    let indicator_w = (QAM_RAIL_INDICATOR_WIDTH * s).min(rail_w * 0.25);
+
+    (0..tab_count)
+        .map(|i| {
+            let y = rail_rect.top() + top_pad + i as f32 * tab_h;
+            let rect = Rect::from_min_size(pos2(rail_rect.left(), y), vec2(rail_w, tab_h));
+            let inset = (tab_h * 0.16).min(10.0 * s);
+            let indicator_rect = Rect::from_min_max(
+                pos2(rect.right() - indicator_w, rect.top() + inset),
+                pos2(rect.right(), rect.bottom() - inset),
+            );
+            QamLiveRailSlot { rect, indicator_rect }
+        })
+        .collect()
+}
+
+/// Paints a single live QAM right-edge vertical icon rail button (`#0e141b` base,
+/// `#1a9fff` `3px` right active bar, `#ffffff`/`#0e141b` focus fill).
+pub fn paint_qam_rail_slot(
+    painter: &Painter,
+    slot: &QamLiveRailSlot,
+    icon: &str,
+    active: bool,
+    focused: bool,
+    scale: f32,
+    palette: &SteamSkinPalette,
+) {
+    let s = sanitize_scale(scale);
+    if focused {
+        painter.rect_filled(slot.rect, 0.0, palette.focus_fill);
+    } else if active {
+        painter.rect_filled(slot.rect, 0.0, palette.active_rail_bg);
+    }
+    if active {
+        painter.rect_filled(slot.indicator_rect, paint::radius(1.5 * s), palette.accent_blue);
+    }
+    let icon_color = if focused {
+        palette.focus_text
+    } else if active {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    };
+    painter.text(
+        slot.rect.center(),
+        Align2::CENTER_CENTER,
+        icon,
+        w::font(21.0 * s),
+        icon_color,
+    );
+}
+
+/// Paints a Steam Game Mode QAM action/navigation row with crisp `#ffffff`/`#0e141b`
+/// focus inversion and subtle `#2d323d` idle surface.
+pub fn paint_qam_action_row(
+    painter: &Painter,
+    row_rect: Rect,
+    icon: &str,
+    label: &str,
+    value: &str,
+    focused: bool,
+    danger: bool,
+    scale: f32,
+    palette: &SteamSkinPalette,
+) {
+    let s = sanitize_scale(scale);
+    let bg = if focused { palette.focus_fill } else { palette.value_pill_bg };
+    painter.rect_filled(row_rect, paint::radius(4.0 * s), bg);
+    let pad_x = 12.0 * s;
+    let fg = if focused {
+        if danger { Color32::from_rgb(0xc6, 0x28, 0x28) } else { palette.focus_text }
+    } else if danger {
+        Color32::from_rgb(0xe9, 0x3d, 0x82)
+    } else {
+        palette.text_primary
+    };
+    let val_fg = if focused { palette.focus_subtext } else { palette.text_secondary };
+    painter.text(pos2(row_rect.left() + pad_x, row_rect.center().y), Align2::LEFT_CENTER, icon, w::font(19.0 * s), fg);
+    let value_w = if value.is_empty() {
+        0.0
+    } else {
+        paint::text_width(painter, value, w::font_medium(14.0 * s)).min(row_rect.width() * 0.42)
+    };
+    let text_x = row_rect.left() + pad_x + 28.0 * s;
+    let label_w = (row_rect.right() - pad_x - value_w - text_x - if value_w > 0.0 { 8.0 * s } else { 0.0 }).max(1.0);
+    paint::line(
+        painter,
+        pos2(text_x, row_rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        w::font_medium(15.0 * s),
+        fg,
+        label_w,
+    );
+    if !value.is_empty() {
+        paint::line(
+            painter,
+            pos2(row_rect.right() - pad_x, row_rect.center().y),
+            Align2::RIGHT_CENTER,
+            value,
+            w::font_medium(14.0 * s),
+            val_fg,
+            value_w,
         );
     }
 }
@@ -1357,5 +1488,49 @@ mod tests {
         let vol = compute_notch_slider_geometry(bounds, NotchSliderKind::Volume.default_notch_count(), 99, 1.5);
         assert_eq!(vol.selected_index, 10);
         assert_approx(vol.fraction, 1.0);
+    }
+
+    #[test]
+    fn steam_skin_palette_matches_exact_sp_css_neutral_grey_tokens() {
+        let p = SteamSkinPalette::steam_deck_dark();
+        assert_eq!(p.qam_rail_bg, Color32::from_rgb(0x0e, 0x14, 0x1b));
+        assert_eq!(p.qam_panel_bg, Color32::from_rgb(0x23, 0x26, 0x2e));
+        assert_eq!(p.qam_rail_divider, Color32::from_rgb(0x3d, 0x44, 0x50));
+        assert_eq!(p.divider_hairline, Color32::from_rgb(0x3d, 0x44, 0x50));
+        assert_eq!(p.accent_blue, Color32::from_rgb(0x1a, 0x9f, 0xff));
+        assert_eq!(p.focus_fill, Color32::from_rgb(0xff, 0xff, 0xff));
+        assert_eq!(p.focus_text, Color32::from_rgb(0x0e, 0x14, 0x1b));
+        assert_eq!(p.settings_bg, Color32::from_rgb(0x14, 0x1a, 0x21));
+        assert_eq!(p.settings_rail_bg, Color32::from_rgb(0x17, 0x1d, 0x25));
+    }
+
+    #[test]
+    fn live_6_tab_64px_qam_rail_slots_are_disjoint_and_contained() {
+        for (screen, scale) in [(screen_800p_100(), 1.0), (screen_1080p_150_phys(), 1.5)] {
+            let layout = compute_qam_layout(screen, scale);
+            let slots = compute_qam_live_rail_slots(layout.rail_rect, 6, scale);
+            assert_eq!(slots.len(), 6);
+            for slot in &slots {
+                assert_approx(slot.rect.width(), QAM_RAIL_WIDTH * scale);
+                assert_approx(slot.rect.height(), QAM_LIVE_TAB_HEIGHT * scale);
+                assert!(slot.rect.left() >= layout.rail_rect.left() - 0.01);
+                assert!(slot.rect.right() <= layout.rail_rect.right() + 0.01);
+                assert!(slot.rect.top() >= layout.rail_rect.top() - 0.01);
+                assert!(slot.rect.bottom() <= layout.rail_rect.bottom() + 0.01);
+                assert_approx(slot.indicator_rect.width(), QAM_RAIL_INDICATOR_WIDTH * scale);
+                assert_approx(slot.indicator_rect.right(), slot.rect.right());
+            }
+            for pair in slots.windows(2) {
+                assert!(!rects_strictly_overlap(pair[0].rect, pair[1].rect));
+            }
+        }
+        // Compact viewport clamps height smoothly without overlapping or overflowing.
+        let tiny = compute_qam_layout(Rect::from_min_size(pos2(0.0, 0.0), vec2(380.0, 240.0)), 1.0);
+        let slots = compute_qam_live_rail_slots(tiny.rail_rect, 6, 1.0);
+        assert_eq!(slots.len(), 6);
+        assert!(slots.last().unwrap().rect.bottom() <= tiny.rail_rect.bottom() + 0.01);
+        for pair in slots.windows(2) {
+            assert!(!rects_strictly_overlap(pair[0].rect, pair[1].rect));
+        }
     }
 }

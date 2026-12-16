@@ -1,5 +1,6 @@
+use super::super::nav_sound::Cue;
 use super::super::system::{Backlight, Output, RadioError};
-use super::{BigPicture, DrawerRows, Frame, Step, icons, level, qa_id, t};
+use super::{BigPicture, DrawerRows, Frame, Step, icons, level, play_sound, qa_id, t};
 use super::{paint, w};
 use egui::{Align2, pos2};
 
@@ -159,12 +160,12 @@ impl Panel {
     }
 
     // Hover can move focus while rows are being drawn. A pad activation
-    // belongs to the previous focus. A simultaneous click owns its own row.
+    // belongs to the previous focus. A simultaneous click or touch drag owns its own row.
     fn directed_at(rows: &DrawerRows<'_>, step: Step, key: &str) -> bool {
         let id = qa_id(key);
         let ctx = rows.ui.ctx();
-        if ctx.input(|i| i.pointer.primary_clicked()) {
-            ctx.read_response(id).is_some_and(|r| r.clicked())
+        if ctx.input(|i| i.pointer.primary_clicked() || i.pointer.primary_down()) {
+            ctx.read_response(id).is_some_and(|r| r.clicked() || r.hovered() || r.is_pointer_button_down_on())
         } else {
             step.item == Some(id) && rows.focus.current == Some(id)
         }
@@ -251,6 +252,7 @@ impl Panel {
                 && rows.focus.focused().is_some_and(|(rect, _)| rows.clip.contains(rect.center()))
                 && let Some(enable) = bt_action
             {
+                play_sound(bp, f, Cue::Confirm);
                 bp.system.set_bluetooth(enable, &ctx);
                 ctx.request_repaint();
             }
@@ -283,6 +285,7 @@ impl Panel {
             return;
         }
         if rows.button(qa_id("system-refresh"), icons::GEAR, t!("Refresh devices"), "", false) && rows.active {
+            play_sound(bp, f, Cue::Confirm);
             self.cancel();
             bp.system.refresh_now(Some(&ctx));
         }
@@ -331,6 +334,7 @@ impl Panel {
                         && Self::directed_at(rows, step, "system-output")
                         && let Some(next) = self.choose(output, &controls.outputs, delta, hit.activated)
                     {
+                        play_sound(bp, f, Cue::Confirm);
                         bp.system.switch_output(output, &next, &ctx);
                         ctx.request_repaint();
                     }
@@ -377,6 +381,7 @@ impl Panel {
                 && volume_ready
                 && Self::directed_at(rows, step, "volume")
             {
+                play_sound(bp, f, Cue::FocusMove);
                 bp.system.set_levels(output, Some(value.min(100)), false, &ctx);
                 ctx.request_repaint();
             }
@@ -392,6 +397,7 @@ impl Panel {
                 && rows.focus.focused().is_some_and(|(rect, _)| rows.clip.contains(rect.center()))
                 && let Some(toggle) = toggle
             {
+                play_sound(bp, f, Cue::Confirm);
                 match toggle {
                     MuteAction::Mute => bp.system.set_levels(output, None, true, &ctx),
                     MuteAction::Unmute(seen) => bp.system.unmute(output, seen, &ctx),
@@ -405,6 +411,7 @@ impl Panel {
             }
         }
         if let Some(key) = &controls.light {
+            let pointer_active = ctx.input(|i| i.pointer.primary_clicked() || i.pointer.primary_down());
             if let Some(value) = level(
                 rows,
                 step,
@@ -417,8 +424,9 @@ impl Panel {
             ) && same_light
                 && brightness_ready
                 && Self::directed_at(rows, step, "brightness")
-                && let Some(value) = key.level_target(brightness, value, ctx.input(|i| i.pointer.primary_clicked()))
+                && let Some(value) = key.level_target(brightness, value, pointer_active)
             {
+                play_sound(bp, f, Cue::FocusMove);
                 bp.system.set_light(key, value.clamp(5, 100), &ctx);
                 ctx.request_repaint();
             }
