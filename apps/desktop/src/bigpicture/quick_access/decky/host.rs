@@ -39,6 +39,12 @@ pub(super) struct Review {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReviewKind {
     Request,
+    // P09b.09 / P09b.10: Outbound diagnostic report/upload preview with
+    // mandatory redaction summary and explicit per-action confirmation
+    // defaulting to Cancel (never eligible for Always allow).
+    ReportPreview {
+        summary: super::redaction::RedactionSummary,
+    },
     // `disclosure` is an i18n key from the trusted declaration; `root` mirrors
     // the native plugin flag so root plugins still show the warning.
     LocalBridge {
@@ -507,7 +513,7 @@ impl Host {
     fn review_sheet(&mut self, rows: &mut DrawerRows<'_>, name: &str, version: &str, root: bool) -> Option<Navigation> {
         let (id, until, persistent, kind, text) = {
             let review = self.reviews.front()?;
-            let text = if matches!(review.kind, ReviewKind::Request) {
+            let text = if matches!(review.kind, ReviewKind::Request | ReviewKind::ReportPreview { .. }) {
                 format!("{}\n{}", review.method, review.args)
             } else {
                 String::new()
@@ -520,8 +526,11 @@ impl Host {
         let name = if displayable(name) { name } else { unknown };
         let version = if displayable(version) { version } else { unknown };
         let local = matches!(kind, ReviewKind::LocalBridge { .. });
+        let report_preview = matches!(kind, ReviewKind::ReportPreview { .. });
         rows.heading(if local {
             t!("Local read-only connection")
+        } else if report_preview {
+            t!("Diagnostic report preview")
         } else {
             t!("Plugin request")
         });
@@ -538,6 +547,22 @@ impl Host {
                 rows.note(t!(
                     "This connection only reads local backend status. Installation, removal, cancellation, update checks, backend restarts, Steam restarts and external links remain disabled."
                 ));
+            }
+            ReviewKind::ReportPreview { summary } => {
+                rows.note(t!(
+                    "Sensitive details (usernames, home paths, IPs, SteamIDs, and tokens) are redacted in this preview. Nothing is sent unless you explicitly confirm."
+                ));
+                rows.note(&summary.label());
+                let msg = paint::wrapped(
+                    rows.ui.painter(),
+                    pos2(rows.span.min + rows.s * 4., rows.y),
+                    &text,
+                    w::font_medium(rows.s * 17.5),
+                    rows.theme.text,
+                    rows.span.span() - 8. * rows.s,
+                    usize::MAX,
+                );
+                rows.y = msg.bottom() + 16. * rows.s;
             }
             ReviewKind::Request => {
                 rows.note(t!("This method may change settings. Check the method and its arguments."));
@@ -569,12 +594,24 @@ impl Host {
         let can_approve = Instant::now() < until && self.failure.is_none();
         let ready = can_approve && self.focused_review == Some(id);
         let can_activate = rows.active && !repeated;
-        let declined = rows.button(qa_id("decky-deny"), icons::BACK, t!("Deny"), "", false);
+        let declined = rows.button(
+            qa_id("decky-deny"),
+            icons::BACK,
+            if report_preview { t!("Cancel") } else { t!("Deny") },
+            "",
+            false,
+        );
         let allow = ready
             && rows.button(
                 qa_id("decky-allow").with(id),
                 icons::CHECK,
-                if local { t!("Allow this view") } else { t!("Allow once") },
+                if local {
+                    t!("Allow this view")
+                } else if report_preview {
+                    t!("Send redacted report")
+                } else {
+                    t!("Allow once")
+                },
                 if persistent && local {
                     t!("This view")
                 } else if persistent {
@@ -585,7 +622,7 @@ impl Host {
                 !persistent,
             )
             && can_activate;
-        let remember = if persistent && ready {
+        let remember = if persistent && !report_preview && ready {
             rows.note(if local {
                 t!("Always allow remembers this local read-only connection for this account, plugin version and verified content.")
             } else if root {
@@ -1264,5 +1301,52 @@ mod tests {
         assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
         h.remember();
         assert!(matches!(input.try_recv(), Ok(Action::Decide(2, false))));
+    }
+
+    #[test]
+    fn p09b_10_report_preview_defaults_to_cancel_and_never_allows_remember() {
+        let ctx = egui::Context::default();
+        let (mut h, events, mut input) = harness();
+        let review = Review {
+            id: 42,
+            method: "upload_diagnostic_report".into(),
+            args: r#"[{"path":"/home/[REDACTED_USER]/vela.log","ip":"[REDACTED_IP]"}]"#.into(),
+            until: Instant::now() + Duration::from_secs(30),
+            persistent: false,
+            kind: ReviewKind::ReportPreview {
+                summary: super::super::redaction::RedactionSummary {
+                    urls_and_secrets: 1,
+                    users_and_paths: 1,
+                    ip_addresses: 1,
+                    steam_ids: 1,
+                },
+            },
+        };
+        assert!(events.try_send(Notice::Ask(review)).is_ok());
+        // Default focus is always the Cancel/Deny button.
+        assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
+        // Pressing B immediately cancels without sending the report.
+        assert!(h.input(Press::B));
+        assert!(matches!(input.try_recv(), Ok(Action::Decide(42, false))));
+        assert!(h.reviews.is_empty());
+
+        // Even if remember() were invoked on a report preview, it always denies.
+        assert!(
+            events
+                .try_send(Notice::Ask(Review {
+                    id: 43,
+                    method: "send_diagnostics".into(),
+                    args: r#"["[REDACTED_STEAMID]"]"#.into(),
+                    until: Instant::now() + Duration::from_secs(30),
+                    persistent: false,
+                    kind: ReviewKind::ReportPreview {
+                        summary: super::super::redaction::RedactionSummary::default(),
+                    },
+                }))
+                .is_ok()
+        );
+        assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
+        h.remember();
+        assert!(matches!(input.try_recv(), Ok(Action::Decide(43, false))));
     }
 }

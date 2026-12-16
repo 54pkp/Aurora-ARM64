@@ -130,6 +130,20 @@ pub(in super::super) const fn classify_failure(failure: Failure, presence: Local
     }
 }
 
+/// P01a.08: Format a Loader failure and optional diagnostic detail with strict
+/// redaction of proxy URLs, subscription URLs, Bearer/secret tokens, WebDAV
+/// credentials, and Authorization headers.
+#[allow(dead_code)] // Used by diagnostic dumps and unit tests.
+pub(in super::super) fn format_loader_error(failure: Failure, detail: Option<&str>) -> String {
+    match detail {
+        Some(raw) if !raw.trim().is_empty() => format!(
+            "decky_loader failure={failure:?} detail={}",
+            super::super::redaction::redact_log_text(raw)
+        ),
+        _ => format!("decky_loader failure={failure:?}"),
+    }
+}
+
 fn check_open_backoff(now: StdInstant) -> Result<(), Failure> {
     check_connect_backoff(now)
 }
@@ -264,6 +278,8 @@ impl Session {
         if access == Access::Confirm
             && !plugin.root
             && args.is_empty()
+            && !super::super::redaction::is_outbound_report_method(method)
+            && !super::super::redaction::is_update_or_upgrade_method(method)
             && !matches!(plugin.name.as_str(), "LSFG-VK + SGSR" | "Armada Control")
             && self
                 .reads

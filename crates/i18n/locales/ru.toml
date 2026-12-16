@@ -4134,3 +4134,6 @@
 "Wireless toggle blocked while SSH is active." = "Переключение беспроводных модулей заблокировано при активном подключении SSH."
 "Partial controller support" = "Частичная поддержка контроллеров"
 "Official Steam Deck rating (separate from Odin 3 runtime)." = "Официальный рейтинг Steam Deck (не зависит от среды выполнения Odin 3)."
+"Diagnostic report preview" = "Предпросмотр диагностического отчёта"
+"Sensitive details (usernames, home paths, IPs, SteamIDs, and tokens) are redacted in this preview. Nothing is sent unless you explicitly confirm." = "Конфиденциальные данные (имена пользователей, домашние каталоги, IP-адреса, SteamID и токены) скрыты в этом предпросмотре. Ничего не будет отправлено без вашего явного подтверждения."
+"Send redacted report" = "Отправить обезличенный отчёт"

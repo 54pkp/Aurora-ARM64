@@ -10,6 +10,7 @@ mod inventory;
 mod loader;
 mod local_bridge;
 mod management;
+mod redaction;
 mod renderer;
 mod services;
 

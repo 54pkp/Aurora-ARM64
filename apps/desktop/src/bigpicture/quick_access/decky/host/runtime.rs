@@ -9,9 +9,10 @@ use super::super::{
         self,
         standard::{self, Access, Approval, Session},
     },
-    renderer, services,
+    redaction, renderer, services,
 };
 use super::{Action, Notice, Review, ReviewKind, shortcuts};
+use crate::bigpicture::system::process_guard;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -343,6 +344,52 @@ impl Queue {
         });
         Some(review)
     }
+    /// P09b.09 / P09b.10: Prepare a redacted diagnostic report preview and
+    /// replace the pending request arguments with the redacted payload. Always
+    /// non-persistent (never eligible for Always allow).
+    fn ask_report_preview(&mut self, mut req: Request, now: Instant) -> Option<Review> {
+        let (redacted_args, preview) = redaction::redact_report_args(&req.args)?;
+        req.args = redacted_args;
+        if self.pending.len() >= PENDING || self.is_denied(&req.method, &req.args) {
+            return None;
+        }
+        let until = match self.pending.last_key_value() {
+            None => now + REVIEW,
+            Some((_, prior)) => (now + REVIEW).max(prior.until + REVIEW_STEP).min(now + REVIEW_MAX),
+        };
+        let review = Review {
+            id: req.id,
+            method: req.method.clone(),
+            args: preview.preview_text,
+            until,
+            persistent: false,
+            kind: ReviewKind::ReportPreview {
+                summary: preview.summary,
+            },
+        };
+        self.pending.insert(req.id, Wait {
+            until,
+            persistent: false,
+            basis: None,
+            context_gen: self.context_gen,
+            req,
+        });
+        Some(review)
+    }
+    /// P01b.08: Remove all pending update/upgrade review requests when an
+    /// upgrade confirmation is cancelled so zero upgrade RPCs remain pending.
+    fn cancel_upgrade_pending(&mut self) -> Vec<u64> {
+        let ids: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, w)| redaction::is_update_or_upgrade_method(&w.req.method))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in &ids {
+            self.pending.remove(id);
+        }
+        ids
+    }
     fn cancel(&mut self, msg: &Value) -> R<u64> {
         let id = msg["id"]
             .as_u64()
@@ -490,6 +537,25 @@ impl Approvals {
         }
         found.into_iter().map(|(_, id)| id).collect()
     }
+    /// P01b.08: Cancel all queued update/upgrade approvals when an upgrade
+    /// confirmation is cancelled.
+    fn cancel_upgrade_pending(&mut self) -> Vec<u64> {
+        let found: Vec<(u64, u64)> = self
+            .slots
+            .iter()
+            .filter_map(|(seq, slot)| match slot {
+                ApprovalSlot::Ready(req, _, _) if redaction::is_update_or_upgrade_method(&req.method) => {
+                    Some((*seq, req.id))
+                }
+                _ => None,
+            })
+            .collect();
+        for (seq, id) in &found {
+            self.slots.insert(*seq, ApprovalSlot::Failed);
+            self.by_id.remove(id);
+        }
+        found.into_iter().map(|(_, id)| id).collect()
+    }
     fn cancel_all(&mut self) -> Vec<u64> {
         for slot in self.slots.values_mut() {
             if !matches!(slot, ApprovalSlot::Failed) {
@@ -592,13 +658,29 @@ fn run_shortcut_op<'a>(ctx: shortcuts::Context, id: u64, op: shortcuts::Operatio
     })
 }
 
+/// P01a.08: Format a Decky plugin RPC log or diagnostic dump with strict
+/// redaction of proxy URLs, subscription URLs, Bearer/secret tokens, WebDAV
+/// credentials, and Authorization headers.
+#[allow(dead_code)] // Used by diagnostic dumps and unit tests.
+pub(in super::super) fn format_rpc_log(plugin: &str, method: &str, args: &[Value], detail: Option<&str>) -> String {
+    redaction::format_rpc_diagnostic(plugin, method, args, detail)
+}
+
 fn can_dispatch_confirm(
     req: &Request,
     session: Option<&Session>,
     shortcut_ctx: Option<&shortcuts::Context>,
     npu_locked: bool,
 ) -> bool {
-    if npu_locked || grants::is_forbidden_npu_method(&req.method) {
+    if npu_locked
+        || grants::is_forbidden_npu_method(&req.method)
+        || process_guard::is_protected_termination_rpc(
+            &req.method,
+            &req.args,
+            &process_guard::ProcessContext::current(None),
+        )
+        .is_some()
+    {
         return false;
     }
     match &req.target {
@@ -1626,11 +1708,24 @@ async fn serve<'a>(
                             // Explicit denial suppresses identical requests in this
                             // view and cancels anything identical still waiting to
                             // dispatch (queued approvals, grant checks, saves).
-                            let duplicates=requests.deny(&req.method,&req.args);
+                            // P01b.08: Cancelling an update/upgrade confirmation
+                            // also cancels all pending/queued upgrade RPCs so zero
+                            // upgrade calls remain pending.
+                            let is_upgrade = redaction::is_update_or_upgrade_method(&req.method);
+                            let mut duplicates=requests.deny(&req.method,&req.args);
                             let mut reply_ids=approvals.cancel_matching(&req.method,&req.args);
+                            if is_upgrade {
+                                duplicates.extend(requests.cancel_upgrade_pending());
+                                duplicates.sort_unstable();
+                                duplicates.dedup();
+                                reply_ids.extend(approvals.cancel_upgrade_pending());
+                            }
                             let op_keys: Vec<u64>=grant_meta
                                 .iter()
-                                .filter(|(_,(m,a,_))| m==&req.method && a.as_slice()==req.args.as_slice())
+                                .filter(|(_,(m,a,_))| {
+                                    (m==&req.method && a.as_slice()==req.args.as_slice())
+                                        || (is_upgrade && redaction::is_update_or_upgrade_method(m))
+                                })
                                 .map(|(&op_id,_)| op_id)
                                 .collect();
                             for op_id in op_keys{
@@ -1640,6 +1735,14 @@ async fn serve<'a>(
                                 grant_ops.remove(&op_id);
                                 approvals.cancel_id(op_id);
                                 if !reply_ids.contains(&op_id){reply_ids.push(op_id);}
+                            }
+                            if is_upgrade {
+                                for &rid in &reply_ids {
+                                    if let Some(seq) = call_ids.remove(&rid) {
+                                        calls.remove(&seq);
+                                        call_gens.remove(&seq);
+                                    }
+                                }
                             }
                             reply_ids.sort_unstable();
                             reply_ids.dedup();
@@ -1917,13 +2020,21 @@ async fn serve<'a>(
                             continue;
                         }
                         let req=Request{id,method,args,target:RequestTarget::Loader};
+                        let active_game_pid = info
+                            .get("runtime")
+                            .and_then(|r| r.get("pid"))
+                            .and_then(Value::as_u64)
+                            .and_then(|pid| u32::try_from(pid).ok());
+                        let process_ctx = process_guard::ProcessContext::current(active_game_pid);
                         let access = if npu_locked {
                             if req.method == "get_npu_status" && req.args.is_empty() {
                                 Access::ReadOnly
                             } else {
                                 Access::Denied
                             }
-                        } else if grants::is_forbidden_npu_method(&req.method) {
+                        } else if grants::is_forbidden_npu_method(&req.method)
+                            || process_guard::is_protected_termination_rpc(&req.method, &req.args, &process_ctx).is_some()
+                        {
                             Access::Denied
                         } else {
                             s.access(&req.method, &req.args)
@@ -1937,6 +2048,26 @@ async fn serve<'a>(
                                 calls.insert(next_call,rpc(s,req,Approval::Automatic));
                             },
                             Access::Confirm=>{
+                                if redaction::is_outbound_report_method(&req.method) {
+                                    // P09b.09 / P09b.10: Outbound diagnostic report/upload
+                                    // methods always require a redacted preview and explicit
+                                    // per-action confirmation defaulting to Cancel (never
+                                    // auto-approved by saved or session grants).
+                                    if requests.pending.len()+grant_ops.len()+approvals.pending_len()>=PENDING{
+                                        reply(write,id,Err("Cannot review this request")).await?;
+                                        continue;
+                                    }
+                                    if let Some(review)=requests.ask_report_preview(req,Instant::now()){
+                                        if !mounted && !entry_waited {
+                                            start=Instant::now()+ENTRY_MAX;
+                                            entry_waited=true;
+                                        }
+                                        client.post(Notice::Ask(review))?;
+                                    }else{
+                                        reply(write,id,Err("Cannot review this request")).await?;
+                                    }
+                                    continue;
+                                }
                                 if requests.is_denied(&req.method,&req.args){
                                     reply(write,id,Err("Not approved")).await?;
                                     continue;
@@ -3071,5 +3202,139 @@ mod tests {
         let expired = q.on_context_change(2, false);
         assert_eq!(expired, vec![3, 4]);
         assert!(q.pending.is_empty());
+    }
+
+    #[test]
+    fn p01a_08_rpc_log_formatter_redacts_clash_secrets() {
+        let log = format_rpc_log(
+            "Decky Clash",
+            "apply_subscription",
+            &[json!({
+                "subscription_url": "https://sub.secret.example/api?token=abc",
+                "proxy": "socks5://u:p@192.168.10.2:7890",
+                "webdav_password": "dav-password-123",
+                "Authorization": "Bearer secret-jwt-token"
+            })],
+            Some("Proxy-Authorization: Basic Zm9vOmJhcg=="),
+        );
+        for leaked in [
+            "sub.secret.example",
+            "token=abc",
+            "u:p@192.168.10.2",
+            "dav-password-123",
+            "secret-jwt-token",
+            "Zm9vOmJhcg==",
+        ] {
+            assert!(!log.contains(leaked), "leaked {leaked} in {log}");
+        }
+    }
+
+    #[test]
+    fn p01b_08_cancelling_upgrade_confirmation_leaves_zero_pending_rpcs() {
+        let mut q = Queue::default();
+        let mut approvals = Approvals::default();
+        let now = Instant::now();
+        let mk = |id, method: &str| Request {
+            id,
+            method: method.into(),
+            args: vec![json!("1.2.3")],
+            target: RequestTarget::Loader,
+        };
+        assert!(q.ask(mk(1, "download_update"), now).is_some());
+        assert!(q.ask(mk(2, "upgrade_core"), now).is_some());
+        assert!(q.ask(mk(3, "apply_update"), now).is_some());
+        assert!(q.ask(mk(4, "get_proxies"), now).is_some());
+
+        // Simulate one upgrade call already queued in Approvals while another is pending review.
+        let (first, first_approval) = q.decide(1, true, now).unwrap();
+        let Approval::Confirmed(seq) = first_approval.unwrap() else { panic!() };
+        approvals.start(first.id, seq, first, Approval::Confirmed(seq));
+        assert_eq!(approvals.pending_len(), 1);
+
+        // User cancels/denies the upgrade confirmation (id=2).
+        let (denied_req, approval) = q.decide(2, false, now).unwrap();
+        assert!(approval.is_none());
+        assert!(redaction::is_update_or_upgrade_method(&denied_req.method));
+        let mut dropped_pending = q.deny(&denied_req.method, &denied_req.args);
+        dropped_pending.extend(q.cancel_upgrade_pending());
+        let dropped_approvals = approvals.cancel_upgrade_pending();
+
+        assert_eq!(dropped_pending, vec![3]);
+        assert_eq!(dropped_approvals, vec![1]);
+        assert_eq!(approvals.pending_len(), 0);
+        assert!(approvals.take_ready().is_none());
+        // Zero upgrade/update calls remain pending; unrelated call (id=4) is untouched.
+        assert!(!q.pending.values().any(|w| redaction::is_update_or_upgrade_method(&w.req.method)));
+        assert!(q.pending.contains_key(&4));
+    }
+
+    #[test]
+    fn p06c_04_protected_process_termination_rpc_is_denied_in_runtime() {
+        for (method, args) in [
+            ("kill_process", vec![json!("systemd")]),
+            ("terminate_process", vec![json!({"name": "sway"})]),
+            ("kill_pid", vec![json!(1)]),
+            ("cleanup_processes", vec![json!(["aurora", "vela-npu", "InputPlumber"])]),
+        ] {
+            let req = Request {
+                id: 10,
+                method: method.into(),
+                args,
+                target: RequestTarget::Loader,
+            };
+            assert!(
+                !can_dispatch_confirm(&req, None, None, false),
+                "protected termination RPC {method} must never be dispatchable"
+            );
+        }
+    }
+
+    #[test]
+    fn p09b_09_and_p09b_10_outbound_report_preview_redacts_and_requires_explicit_confirm() {
+        let mut q = Queue::default();
+        let now = Instant::now();
+        let raw_req = Request {
+            id: 77,
+            method: "upload_diagnostic_report".into(),
+            args: vec![json!({
+                "username": "deck",
+                "steamId": "76561198012345678",
+                "log_path": "/home/deck/.local/share/vela/diag.log",
+                "ip": "192.168.1.99",
+                "token": "vela-bearer-xyz"
+            })],
+            target: RequestTarget::Loader,
+        };
+        let review = q.ask_report_preview(raw_req, now).expect("report preview created");
+        assert!(!review.persistent, "outbound report must never offer Always allow");
+        assert!(matches!(review.kind, ReviewKind::ReportPreview { summary } if summary.total() >= 5));
+        for leaked in ["\"deck\"", "76561198012345678", "/home/deck/", "192.168.1.99", "vela-bearer-xyz"] {
+            assert!(!review.args.contains(leaked), "leaked {leaked} in preview: {}", review.args);
+        }
+
+        // Cancelling returns no approval so nothing is sent.
+        let (cancelled_req, approval) = q.decide(77, false, now).unwrap();
+        assert!(approval.is_none());
+        let cancelled_args = serde_json::to_string(&cancelled_req.args).unwrap();
+        assert!(!cancelled_args.contains("76561198012345678"));
+        assert!(!cancelled_args.contains("192.168.1.99"));
+        assert!(!cancelled_args.contains("vela-bearer-xyz"));
+
+        // Re-submitting with explicit confirmation produces a one-shot Confirmed approval
+        // carrying ONLY the redacted payload.
+        let raw_req2 = Request {
+            id: 78,
+            method: "send_diagnostics".into(),
+            args: vec![json!("path=/home/odin/vela.log ip=10.0.0.42 steam=76561198099999999 Bearer tok123")],
+            target: RequestTarget::Loader,
+        };
+        let review2 = q.ask_report_preview(raw_req2, now).expect("report preview 2");
+        assert!(!review2.persistent);
+        let (confirmed_req, approval2) = q.decide(78, true, now).unwrap();
+        assert!(matches!(approval2, Some(Approval::Confirmed(_))));
+        let confirmed_args = serde_json::to_string(&confirmed_req.args).unwrap();
+        for leaked in ["/home/odin/", "10.0.0.42", "76561198099999999", "tok123"] {
+            assert!(!confirmed_args.contains(leaked), "confirmed payload leaked {leaked}: {confirmed_args}");
+        }
     }
 }

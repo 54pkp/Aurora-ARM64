@@ -801,6 +801,8 @@ fn valid_method(method: &str) -> bool {
         && bytes.len() <= 96
         && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
         && !is_forbidden_npu_method(method)
+        && !super::redaction::is_outbound_report_method(method)
+        && !super::redaction::is_update_or_upgrade_method(method)
 }
 
 // Reject identifiers that could address the read-only NPU plugin or its
@@ -2420,5 +2422,38 @@ mod tests {
         };
         assert!(!session.approve_read_poll(&forged_npu, owner_a, &npu, &code_a(), "get_status", &[]));
         assert!(!session.approve_read_poll(&forged_npu, owner_a, &npu, &code_a(), "set_npu_profile", &[json!("high")]));
+    }
+
+    #[test]
+    fn p01b_08_and_p09b_10_upgrade_and_outbound_report_methods_cannot_be_persisted() {
+        let dir = TempDir::new();
+        let root = dir.path().to_path_buf();
+        let owner = 76561198000000777u64;
+        let vela = plugin("Vela", Some("0.25.1"), false);
+        let scope = scope_at(&root, owner, &vela, &code_a());
+        let basis = scope.epoch().expect("epoch");
+        let mut session = SessionGrants::new();
+
+        for method in [
+            "upgrade_core",
+            "apply_update",
+            "download_update",
+            "upload_diagnostic_report",
+            "send_diagnostics",
+            "submit_report",
+            "upload_logs",
+        ] {
+            assert!(!scope.bindable(method, &[]), "{method} must not be bindable");
+            assert!(
+                scope.remember(method, &[], basis, || true).is_err(),
+                "{method} must never be remembered permanently"
+            );
+            assert!(
+                !session.approve_read_poll(&scope, owner, &vela, &code_a(), method, &[]),
+                "{method} must never receive a session grant"
+            );
+        }
+        // Benign status polling remains allowed.
+        assert!(scope.bindable("update_state", &[]));
     }
 }

@@ -3995,3 +3995,6 @@
 "Wireless toggle blocked while SSH is active." = "SSH 连接期间已阻止切换无线状态。"
 "Partial controller support" = "部分支持控制器"
 "Official Steam Deck rating (separate from Odin 3 runtime)." = "Steam Deck 官方评级（独立于 Odin 3 运行环境）。"
+"Diagnostic report preview" = "诊断报告预览"
+"Sensitive details (usernames, home paths, IPs, SteamIDs, and tokens) are redacted in this preview. Nothing is sent unless you explicitly confirm." = "此预览已对敏感信息（用户名、主目录路径、IP 地址、SteamID 和令牌）进行脱敏处理。除非你明确确认，否则不会发送任何内容。"
+"Send redacted report" = "发送脱敏报告"

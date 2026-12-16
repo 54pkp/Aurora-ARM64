@@ -25,6 +25,8 @@ pub use controls::Target;
 /// capability/confirmation logic; the live bus is compiled on Linux only.
 pub(crate) mod power;
 pub(crate) use power::PowerMonitor;
+/// P06c.04: Strict system-process protection guard for task termination and cleanup.
+pub(crate) mod process_guard;
 
 impl SystemStatus {
     pub(crate) fn battery_display(&self, bolt: &str) -> Option<String> {

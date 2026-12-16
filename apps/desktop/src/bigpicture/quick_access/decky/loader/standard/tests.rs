@@ -724,3 +724,40 @@ async fn closing_a_stuck_worker_returns_only_after_release() {
     timeout(Duration::from_secs(2), session.close()).await.unwrap();
     assert!(lock.try_lock().is_ok());
 }
+
+#[test]
+fn p01a_08_loader_error_formatter_redacts_secrets_and_urls() {
+    let msg = format_loader_error(
+        Failure::Unreachable,
+        Some(
+            "failed proxy=socks5h://u:p@10.0.0.5:7890 sub_url=https://sub.example/clash?token=xyz Authorization: Bearer tok_999 webdav_pass=davsecret",
+        ),
+    );
+    for leaked in ["u:p", "10.0.0.5", "sub.example", "xyz", "tok_999", "davsecret"] {
+        assert!(!msg.contains(leaked), "loader diagnostic leaked {leaked}: {msg}");
+    }
+    assert!(msg.contains("Failure::Unreachable") || msg.contains("Unreachable"));
+}
+
+#[tokio::test]
+async fn p01b_08_and_p09b_10_upgrade_and_report_methods_never_become_readonly() {
+    let (commands, _calls) = mpsc::channel(1);
+    let (_tx, events) = mpsc::channel(1);
+    let mut session = Session {
+        identity: Arc::new(identity()),
+        reads: &[],
+        last_confirmation: AtomicU64::new(0),
+        commands,
+        events: Mutex::new(events),
+        worker: tokio::spawn(std::future::pending()),
+    };
+    session.set_reviewed_reads(&[
+        (NAME, VERSION, "upgrade_core"),
+        (NAME, VERSION, "upload_diagnostic_report"),
+        (NAME, VERSION, "update_state"),
+    ]);
+    assert_eq!(session.access("upgrade_core", &[]), Access::Confirm);
+    assert_eq!(session.access("upload_diagnostic_report", &[]), Access::Confirm);
+    assert_eq!(session.access("update_state", &[]), Access::ReadOnly);
+    session.close().await;
+}

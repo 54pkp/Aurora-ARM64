@@ -4025,3 +4025,6 @@
 "Wireless toggle blocked while SSH is active." = "Bascule sans fil bloquée pendant une session SSH active."
 "Partial controller support" = "Prise en charge partielle des manettes"
 "Official Steam Deck rating (separate from Odin 3 runtime)." = "Évaluation officielle Steam Deck (indépendante de l’environnement d’exécution Odin 3)."
+"Diagnostic report preview" = "Aperçu du rapport de diagnostic"
+"Sensitive details (usernames, home paths, IPs, SteamIDs, and tokens) are redacted in this preview. Nothing is sent unless you explicitly confirm." = "Les informations sensibles (noms d’utilisateur, chemins personnels, adresses IP, SteamID et jetons) sont masquées dans cet aperçu. Rien n’est envoyé sans votre confirmation explicite."
+"Send redacted report" = "Envoyer le rapport masqué"

@@ -1,0 +1,1115 @@
+//! Strict log, RPC diagnostic, and outbound report redaction for Decky plugins.
+//!
+//! - P01a.08: Scrub proxy URLs, subscription URLs, Bearer/secret tokens,
+//!   WebDAV credentials, and Authorization headers from any RPC logs, error
+//!   messages, or diagnostic dumps.
+//! - P01b.08: Identify update/upgrade RPCs so cancelling confirmation cancels
+//!   all pending upgrade work and never persists an Always-Allow grant.
+//! - P09b.09 / P09b.10: Identify outbound report/upload methods and produce
+//!   a redacted preview scrubbing usernames, home paths, IPs, SteamIDs, and
+//!   tokens before explicit per-action confirmation.
+
+use serde_json::Value;
+
+const REDACTED: &str = "[REDACTED]";
+const REDACTED_URL: &str = "[REDACTED_URL]";
+const REDACTED_USER: &str = "[REDACTED_USER]";
+const REDACTED_IP: &str = "[REDACTED_IP]";
+const REDACTED_STEAMID: &str = "[REDACTED_STEAMID]";
+const REDACTED_CRED: &str = "[REDACTED_CRED]";
+
+/// Maximum preview characters shown on the native confirmation sheet for an
+/// outbound diagnostic report.
+const MAX_REPORT_PREVIEW_CHARS: usize = 1024;
+
+const URL_SCHEMES: &[&str] = &[
+    "https://",
+    "http://",
+    "socks5h://",
+    "socks5://",
+    "socks4a://",
+    "socks4://",
+    "socks://",
+    "webdavs://",
+    "webdav://",
+    "davs://",
+    "dav://",
+    "wss://",
+    "ws://",
+    "ftps://",
+    "ftp://",
+    "vmess://",
+    "vless://",
+    "trojan://",
+    "hysteria2://",
+    "hysteria://",
+    "hy2://",
+    "tuic://",
+    "wireguard://",
+    "wg://",
+    "ssr://",
+    "ss://",
+];
+
+const SENSITIVE_LOG_KEYS: &[&str] = &[
+    "proxy-authorization",
+    "proxy_authorization",
+    "authorization",
+    "webdav_password",
+    "webdav_pass",
+    "webdav_username",
+    "webdav_user",
+    "webdav_url",
+    "webdav_secret",
+    "webdav_token",
+    "dav_password",
+    "dav_pass",
+    "dav_username",
+    "dav_user",
+    "subscription_url",
+    "subscribe_url",
+    "sub_url",
+    "clash_secret",
+    "controller_secret",
+    "external_controller",
+    "proxy_url",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "socks_proxy",
+    "access_token",
+    "refresh_token",
+    "auth_token",
+    "x-auth-token",
+    "x-api-key",
+    "api_key",
+    "apikey",
+    "secret_key",
+    "client_secret",
+    "set-cookie",
+    "cookie",
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "bearer",
+    "credential",
+    "credentials",
+];
+
+const REPORT_USER_KEYS: &[&str] = &[
+    "account_name",
+    "accountname",
+    "persona_name",
+    "personaname",
+    "username",
+    "user_name",
+    "user",
+    "login",
+];
+
+const REPORT_STEAMID_KEYS: &[&str] = &[
+    "steam_id",
+    "steamid",
+    "account_id",
+    "accountid",
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RedactionSummary {
+    pub urls_and_secrets: usize,
+    pub users_and_paths: usize,
+    pub ip_addresses: usize,
+    pub steam_ids: usize,
+}
+
+impl RedactionSummary {
+    pub(super) fn total(self) -> usize {
+        self.urls_and_secrets
+            .saturating_add(self.users_and_paths)
+            .saturating_add(self.ip_addresses)
+            .saturating_add(self.steam_ids)
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.urls_and_secrets = self.urls_and_secrets.saturating_add(other.urls_and_secrets);
+        self.users_and_paths = self.users_and_paths.saturating_add(other.users_and_paths);
+        self.ip_addresses = self.ip_addresses.saturating_add(other.ip_addresses);
+        self.steam_ids = self.steam_ids.saturating_add(other.steam_ids);
+    }
+
+    pub(super) fn label(self) -> String {
+        let total = self.total();
+        if total == 0 {
+            "Redaction preview: 0 sensitive items found".to_owned()
+        } else {
+            format!(
+                "Redacted {total} item(s): {} secret/URL, {} user/path, {} IP, {} SteamID",
+                self.urls_and_secrets, self.users_and_paths, self.ip_addresses, self.steam_ids
+            )
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RedactedReportPreview {
+    pub preview_text: String,
+    pub summary: RedactionSummary,
+}
+
+/// Split an ASCII identifier on `_`, `-`, `.`, and camelCase boundaries into
+/// lowercase tokens.
+fn identifier_tokens(method: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = method.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let split_camel = idx > 0
+            && ch.is_ascii_uppercase()
+            && chars[idx - 1].is_ascii_lowercase()
+            && !current.is_empty();
+        if split_camel {
+            tokens.push(std::mem::take(&mut current));
+        }
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Returns `true` for plugin RPC methods that perform an update or upgrade
+/// action (e.g., `upgrade_core`, `update_mihomo`, `apply_update`,
+/// `download_update`, `self_update`). Read-only status queries such as
+/// `update_state` or `get_update_status` return `false`.
+pub(super) fn is_update_or_upgrade_method(method: &str) -> bool {
+    let lower = method.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "update_state" {
+        return false;
+    }
+    let tokens = identifier_tokens(&lower);
+    if tokens.is_empty() {
+        return false;
+    }
+    if matches!(
+        tokens[0].as_str(),
+        "get" | "list" | "read" | "query" | "poll" | "is" | "has"
+    ) {
+        return false;
+    }
+    if tokens.iter().any(|t| matches!(t.as_str(), "upgrade" | "upgrades")) {
+        return true;
+    }
+    let has_update = tokens.iter().any(|t| matches!(t.as_str(), "update" | "updates"));
+    if !has_update {
+        return false;
+    }
+    tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "apply"
+                | "install"
+                | "download"
+                | "start"
+                | "run"
+                | "self"
+                | "trigger"
+                | "perform"
+                | "do"
+                | "core"
+                | "mihomo"
+                | "clash"
+                | "plugin"
+                | "binary"
+                | "kernel"
+                | "geoip"
+                | "geosite"
+                | "rules"
+                | "subscription"
+                | "sub"
+                | "check"
+        )
+    })
+}
+
+/// Returns `true` for plugin RPC methods that transmit, upload, submit, or
+/// export diagnostic reports, logs, crash dumps, or telemetry externally.
+pub(super) fn is_outbound_report_method(method: &str) -> bool {
+    let tokens = identifier_tokens(method.trim());
+    if tokens.is_empty() {
+        return false;
+    }
+    let has_outbound_verb = tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "upload" | "send" | "submit" | "publish" | "post" | "share" | "export"
+        )
+    });
+    let has_report_noun = tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "report"
+                | "reports"
+                | "diagnostic"
+                | "diagnostics"
+                | "diag"
+                | "log"
+                | "logs"
+                | "bundle"
+                | "dump"
+                | "crash"
+                | "telemetry"
+                | "feedback"
+                | "issue"
+                | "support"
+                | "bug"
+        )
+    });
+    if has_outbound_verb && has_report_noun {
+        return true;
+    }
+    // Also catch `report_issue` / `report_bug` / `report_crash`.
+    tokens.first().map(String::as_str) == Some("report")
+        && tokens
+            .iter()
+            .skip(1)
+            .any(|t| matches!(t.as_str(), "issue" | "bug" | "crash" | "error" | "diagnostic" | "diagnostics"))
+}
+
+fn contains_bidi_or_zero_width(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        )
+    })
+}
+
+fn is_url_delimiter(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'"' | b'\'' | b'\\' | b')' | b']' | b'}' | b',' | b';' | b'<' | b'>'
+        )
+}
+
+fn is_value_delimiter(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'"' | b'\'' | b'&' | b';' | b',' | b'}' | b']' | b')' | b'<' | b'>'
+        )
+}
+
+fn is_token_boundary_before(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || (!bytes[idx - 1].is_ascii_alphanumeric() && bytes[idx - 1] != b'_' && bytes[idx - 1] != b'-')
+}
+
+fn redact_urls(input: &str, count: &mut usize) -> String {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let matched = URL_SCHEMES
+            .iter()
+            .find(|scheme| lower_bytes[i..].starts_with(scheme.as_bytes()));
+        if let Some(scheme) = matched {
+            let mut end = i + scheme.len();
+            while end < bytes.len() && !is_url_delimiter(bytes[end]) {
+                end += 1;
+            }
+            out.push_str(REDACTED_URL);
+            *count = count.saturating_add(1);
+            i = end;
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn redact_auth_headers_and_schemes(input: &str, count: &mut usize) -> String {
+    let mut current = redact_header_lines(input, count);
+    current = redact_auth_schemes(&current, count);
+    current
+}
+
+fn redact_header_lines(input: &str, count: &mut usize) -> String {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let headers = ["proxy-authorization:", "authorization:"];
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let matched = if is_token_boundary_before(bytes, i) {
+            headers
+                .iter()
+                .find(|h| lower_bytes[i..].starts_with(h.as_bytes()))
+        } else {
+            None
+        };
+        if let Some(header) = matched {
+            out.push_str(&input[i..i + header.len()]);
+            i += header.len();
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            let quote = if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let q = bytes[i];
+                out.push(q as char);
+                i += 1;
+                Some(q)
+            } else {
+                None
+            };
+            while i < bytes.len() {
+                let b = bytes[i];
+                if let Some(q) = quote {
+                    if b == q {
+                        break;
+                    }
+                } else if matches!(b, b'\r' | b'\n' | b',' | b';' | b'}' | b']') {
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(REDACTED);
+            *count = count.saturating_add(1);
+            if let Some(q) = quote
+                && i < bytes.len()
+                && bytes[i] == q
+            {
+                out.push(q as char);
+                i += 1;
+            }
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn redact_auth_schemes(input: &str, count: &mut usize) -> String {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let schemes = ["bearer ", "basic ", "token "];
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let matched = if is_token_boundary_before(bytes, i) {
+            schemes
+                .iter()
+                .find(|s| lower_bytes[i..].starts_with(s.as_bytes()))
+        } else {
+            None
+        };
+        if let Some(scheme) = matched {
+            let val_start = i + scheme.len();
+            let mut end = val_start;
+            while end < bytes.len() && !is_value_delimiter(bytes[end]) {
+                end += 1;
+            }
+            let val = &input[val_start..end];
+            if !val.is_empty() && val != REDACTED {
+                out.push_str(&input[i..val_start]);
+                out.push_str(REDACTED);
+                *count = count.saturating_add(1);
+                i = end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_key_values(input: &str, keys: &[&str], placeholder: &str, count: &mut usize) -> String {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let matched = if is_token_boundary_before(bytes, i) {
+            keys.iter()
+                .find(|k| lower_bytes[i..].starts_with(k.as_bytes()))
+        } else {
+            None
+        };
+        if let Some(key) = matched {
+            let after_key = i + key.len();
+            let mut j = after_key;
+            // Allow optional closing quote around JSON key: "password": "secret"
+            if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                j += 1;
+            }
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j < bytes.len() && matches!(bytes[j], b'=' | b':') {
+                j += 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                let quote = if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                    let q = bytes[j];
+                    j += 1;
+                    Some(q)
+                } else {
+                    None
+                };
+                let val_start = j;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    if let Some(q) = quote {
+                        if b == q {
+                            break;
+                        }
+                    } else if is_value_delimiter(b) {
+                        break;
+                    }
+                    j += 1;
+                }
+                let val = &input[val_start..j];
+                if !val.is_empty() && !val.starts_with("[REDACTED") {
+                    out.push_str(&input[i..val_start]);
+                    out.push_str(placeholder);
+                    *count = count.saturating_add(1);
+                    if let Some(q) = quote
+                        && j < bytes.len()
+                        && bytes[j] == q
+                    {
+                        out.push(q as char);
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Scrub bare `user:pass@host` credentials that did not carry a URL scheme.
+fn redact_bare_userinfo(input: &str, count: &mut usize) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // Scan a non-whitespace token to see if it matches `user:pass@host`.
+        if is_value_delimiter(bytes[i]) {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !is_value_delimiter(bytes[i]) {
+            i += 1;
+        }
+        let token = &input[start..i];
+        if let Some((userinfo, host)) = token.split_once('@')
+            && let Some((user, pass)) = userinfo.split_once(':')
+            && !user.is_empty()
+            && !pass.is_empty()
+            && !host.is_empty()
+            && host.contains('.')
+            && !userinfo.starts_with("[REDACTED")
+        {
+            out.push_str(REDACTED_CRED);
+            out.push('@');
+            out.push_str(host);
+            *count = count.saturating_add(1);
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
+}
+
+fn redact_home_paths(input: &str, count: &mut usize) -> String {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let prefixes = [
+        "/var/home/",
+        "/home/",
+        "/users/",
+        "c:\\users\\",
+        "c:/users/",
+        "d:\\users\\",
+        "d:/users/",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let matched = prefixes
+            .iter()
+            .find(|p| lower_bytes[i..].starts_with(p.as_bytes()));
+        if let Some(prefix) = matched {
+            let user_start = i + prefix.len();
+            let mut end = user_start;
+            while end < bytes.len()
+                && !matches!(
+                    bytes[end],
+                    b'/' | b'\\' | b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b':' | b' ' | b'\t' | b'\r' | b'\n'
+                )
+            {
+                end += 1;
+            }
+            let user = &input[user_start..end];
+            if !user.is_empty() && !user.starts_with("[REDACTED") {
+                out.push_str(&input[i..user_start]);
+                out.push_str(REDACTED_USER);
+                *count = count.saturating_add(1);
+                i = end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_valid_ipv4(candidate: &str) -> bool {
+    let mut parts = candidate.split('.');
+    let mut count = 0;
+    for part in &mut parts {
+        if part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            return false;
+        }
+        if part.parse::<u8>().is_err() {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
+}
+
+fn redact_ipv4(input: &str, count: &mut usize) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let boundary = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'.');
+        if boundary && bytes[i].is_ascii_digit() {
+            let mut end = i;
+            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+                end += 1;
+            }
+            let end_boundary = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            let candidate = &input[i..end];
+            if end_boundary && is_valid_ipv4(candidate) {
+                out.push_str(REDACTED_IP);
+                *count = count.saturating_add(1);
+                i = end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_valid_ipv6(candidate: &str) -> bool {
+    if candidate.len() < 3 || !candidate.contains(':') {
+        return false;
+    }
+    // Must contain at least two colons (e.g. `::1`, `fe80::1`, `2001:db8::1`).
+    if candidate.bytes().filter(|&b| b == b':').count() < 2 {
+        return false;
+    }
+    if candidate.contains(":::") {
+        return false;
+    }
+    let has_double_colon = candidate.contains("::");
+    if has_double_colon && candidate.matches("::").count() > 1 {
+        return false;
+    }
+    let groups: Vec<&str> = candidate.split(':').collect();
+    if !has_double_colon && groups.len() != 8 {
+        return false;
+    }
+    if has_double_colon && groups.len() > 8 {
+        return false;
+    }
+    if has_double_colon
+        && !candidate.starts_with("::")
+        && candidate.bytes().filter(|&b| b == b':').count() < 3
+        && !candidate.bytes().any(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    groups
+        .iter()
+        .all(|g| g.len() <= 4 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn redact_ipv6(input: &str, count: &mut usize) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let boundary = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b':');
+        if boundary && (bytes[i].is_ascii_hexdigit() || bytes[i] == b':') {
+            let mut end = i;
+            while end < bytes.len() && (bytes[end].is_ascii_hexdigit() || bytes[end] == b':') {
+                end += 1;
+            }
+            let end_boundary = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            let candidate = &input[i..end];
+            if end_boundary && is_valid_ipv6(candidate) {
+                out.push_str(REDACTED_IP);
+                *count = count.saturating_add(1);
+                i = end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_steam_ids(input: &str, count: &mut usize) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // SteamID3: [U:1:12345678]
+        if bytes[i..].starts_with(b"[U:1:") {
+            let mut end = i + 5;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > i + 5 && end < bytes.len() && bytes[end] == b']' {
+                out.push_str(REDACTED_STEAMID);
+                *count = count.saturating_add(1);
+                i = end + 1;
+                continue;
+            }
+        }
+        // SteamID2: STEAM_0:1:12345678
+        if bytes[i..].starts_with(b"STEAM_") && i + 10 < bytes.len() {
+            let rest = &bytes[i + 6..];
+            if rest.len() >= 5
+                && matches!(rest[0], b'0'..=b'5')
+                && rest[1] == b':'
+                && matches!(rest[2], b'0' | b'1')
+                && rest[3] == b':'
+                && rest[4].is_ascii_digit()
+            {
+                let mut end = i + 10;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                out.push_str(REDACTED_STEAMID);
+                *count = count.saturating_add(1);
+                i = end;
+                continue;
+            }
+        }
+        // SteamID64: 17-digit number starting with 7656119
+        let boundary = i == 0 || !bytes[i - 1].is_ascii_digit();
+        if boundary && bytes[i..].starts_with(b"7656119") {
+            let mut end = i;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end - i == 17 {
+                out.push_str(REDACTED_STEAMID);
+                *count = count.saturating_add(1);
+                i = end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_sensitive_json_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    SENSITIVE_LOG_KEYS.iter().any(|k| lower == *k || lower.contains(k))
+}
+
+fn is_report_user_json_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    REPORT_USER_KEYS.iter().any(|k| lower == *k)
+}
+
+fn is_report_steamid_json_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    REPORT_STEAMID_KEYS.iter().any(|k| lower == *k)
+}
+
+/// P01a.08: Redact proxy URLs, subscription URLs, Bearer/secret tokens,
+/// WebDAV credentials, and Authorization headers from any Decky RPC log,
+/// error message, or diagnostic dump.
+pub(super) fn redact_log_text(input: &str) -> String {
+    let mut count = 0usize;
+    redact_log_text_counted(input, &mut count)
+}
+
+fn redact_log_text_counted(input: &str, count: &mut usize) -> String {
+    let step1 = redact_urls(input, count);
+    let step2 = redact_auth_headers_and_schemes(&step1, count);
+    let step3 = redact_key_values(&step2, SENSITIVE_LOG_KEYS, REDACTED, count);
+    redact_bare_userinfo(&step3, count)
+}
+
+/// P01a.08: Recursively redact sensitive keys and string values in JSON
+/// payloads for logs, errors, and diagnostics.
+pub(super) fn redact_json_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_sensitive_json_key(k) {
+                    out.insert(k.clone(), Value::String(REDACTED.to_owned()));
+                } else {
+                    out.insert(k.clone(), redact_json_value(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_json_value).collect()),
+        Value::String(s) => Value::String(redact_log_text(s)),
+        other => other.clone(),
+    }
+}
+
+/// P01a.08: Format a Decky plugin RPC log or diagnostic entry with strict
+/// redaction of all URLs, tokens, WebDAV credentials, and auth headers.
+#[allow(dead_code)] // Used by host/loader diagnostic formatting and unit tests.
+pub(super) fn format_rpc_diagnostic(plugin: &str, method: &str, args: &[Value], error: Option<&str>) -> String {
+    let safe_plugin = redact_log_text(plugin);
+    let safe_method = redact_log_text(method);
+    let safe_args: Vec<Value> = args.iter().map(redact_json_value).collect();
+    let args_str = serde_json::to_string(&safe_args).unwrap_or_else(|_| "[]".to_owned());
+    match error {
+        Some(err) => format!(
+            "decky_rpc plugin={safe_plugin} method={safe_method} args={args_str} error={}",
+            redact_log_text(err)
+        ),
+        None => format!("decky_rpc plugin={safe_plugin} method={safe_method} args={args_str}"),
+    }
+}
+
+/// P09b.09: Redact an outbound diagnostic report text, scrubbing proxy/sub
+/// URLs, tokens, Authorization headers, WebDAV credentials, usernames, home
+/// paths, IPv4/IPv6 addresses, and SteamIDs.
+pub(super) fn redact_diagnostic_report(input: &str) -> RedactedReportPreview {
+    let mut summary = RedactionSummary::default();
+    let step1 = redact_log_text_counted(input, &mut summary.urls_and_secrets);
+    let step2 = redact_home_paths(&step1, &mut summary.users_and_paths);
+    let step3 = redact_key_values(&step2, REPORT_USER_KEYS, REDACTED_USER, &mut summary.users_and_paths);
+    let step4 = redact_key_values(&step3, REPORT_STEAMID_KEYS, REDACTED_STEAMID, &mut summary.steam_ids);
+    let step5 = redact_steam_ids(&step4, &mut summary.steam_ids);
+    let step6 = redact_ipv4(&step5, &mut summary.ip_addresses);
+    let preview_text = redact_ipv6(&step6, &mut summary.ip_addresses);
+    RedactedReportPreview {
+        preview_text,
+        summary,
+    }
+}
+
+fn redact_report_json_value(value: &Value, summary: &mut RedactionSummary) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_sensitive_json_key(k) {
+                    summary.urls_and_secrets = summary.urls_and_secrets.saturating_add(1);
+                    out.insert(k.clone(), Value::String(REDACTED.to_owned()));
+                } else if is_report_user_json_key(k) {
+                    summary.users_and_paths = summary.users_and_paths.saturating_add(1);
+                    out.insert(k.clone(), Value::String(REDACTED_USER.to_owned()));
+                } else if is_report_steamid_json_key(k) {
+                    summary.steam_ids = summary.steam_ids.saturating_add(1);
+                    out.insert(k.clone(), Value::String(REDACTED_STEAMID.to_owned()));
+                } else {
+                    out.insert(k.clone(), redact_report_json_value(v, summary));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_report_json_value(item, summary))
+                .collect(),
+        ),
+        Value::String(s) => {
+            let redacted = redact_diagnostic_report(s);
+            summary.merge(redacted.summary);
+            Value::String(redacted.preview_text)
+        }
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64()
+                && (76_561_190_000_000_000..=76_561_199_999_999_999).contains(&u)
+            {
+                summary.steam_ids = summary.steam_ids.saturating_add(1);
+                Value::String(REDACTED_STEAMID.to_owned())
+            } else {
+                Value::Number(n.clone())
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+/// P09b.09: Build redacted outbound RPC arguments AND a bounded, bidi-safe
+/// native confirmation preview for an outbound diagnostic report/upload call.
+/// Returns `None` if the input contains bidi/zero-width spoofing characters.
+pub(super) fn redact_report_args(args: &[Value]) -> Option<(Vec<Value>, RedactedReportPreview)> {
+    let raw = serde_json::to_string(args).ok()?;
+    if contains_bidi_or_zero_width(&raw) {
+        return None;
+    }
+    let mut summary = RedactionSummary::default();
+    let redacted_args: Vec<Value> = args
+        .iter()
+        .map(|arg| redact_report_json_value(arg, &mut summary))
+        .collect();
+    let serialized = serde_json::to_string(&redacted_args).ok()?;
+    if contains_bidi_or_zero_width(&serialized) {
+        return None;
+    }
+    let preview_text = if serialized.chars().count() > MAX_REPORT_PREVIEW_CHARS {
+        let clipped: String = serialized.chars().take(MAX_REPORT_PREVIEW_CHARS).collect();
+        format!("{clipped}… [truncated]")
+    } else {
+        serialized
+    };
+    Some((
+        redacted_args,
+        RedactedReportPreview {
+            preview_text,
+            summary,
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn p01a_08_redacts_proxy_urls_subscriptions_tokens_webdav_and_auth_headers() {
+        let log = concat!(
+            "connect failed: proxy=socks5h://alice:s3cr3t@10.0.0.8:1080 ",
+            "sub_url=https://airport.example.com/api/v1/client/subscribe?token=abc123xyz ",
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig\n",
+            "Proxy-Authorization: Basic dXNlcjpwYXNz\n",
+            "webdav_url=https://dav.example.com/clash/ webdav_user=odin_dav webdav_pass=hunter2 ",
+            "clash_secret=my-top-secret-999"
+        );
+        let redacted = redact_log_text(log);
+        for leaked in [
+            "alice",
+            "s3cr3t",
+            "10.0.0.8",
+            "airport.example.com",
+            "abc123xyz",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "dXNlcjpwYXNz",
+            "dav.example.com",
+            "odin_dav",
+            "hunter2",
+            "my-top-secret-999",
+        ] {
+            assert!(!redacted.contains(leaked), "secret leaked in log: {leaked} -> {redacted}");
+        }
+        assert!(redacted.contains(REDACTED_URL));
+        assert!(redacted.contains(REDACTED));
+    }
+
+    #[test]
+    fn p01a_08_redacts_clash_node_schemes_and_json_rpc_diagnostics() {
+        let diag = format_rpc_diagnostic(
+            "Decky Clash",
+            "save_profile",
+            &[json!({
+                "subscription_url": "https://sub.provider.net/link/secret-token-42",
+                "proxy": "vmess://eyJhZGQiOiIxLjIuMy40In0=",
+                "trojan": "trojan://pass123@node.example.org:443#HK",
+                "webdav_username": "backup_user",
+                "webdav_password": "backup_password",
+                "headers": {
+                    "Authorization": "Bearer super-secret-jwt",
+                    "X-Custom": "safe-value"
+                },
+                "note": "bare cred user1:pass1@proxy.internal:7890"
+            })],
+            Some("upstream failed with Bearer raw-token-888 at http://127.0.0.1:9090/configs"),
+        );
+        for leaked in [
+            "sub.provider.net",
+            "secret-token-42",
+            "eyJhZGQiOiIxLjIuMy40In0=",
+            "pass123",
+            "node.example.org",
+            "backup_user",
+            "backup_password",
+            "super-secret-jwt",
+            "user1:pass1",
+            "raw-token-888",
+            "127.0.0.1:9090",
+        ] {
+            assert!(!diag.contains(leaked), "leaked {leaked} in diagnostic: {diag}");
+        }
+        assert!(diag.contains("safe-value"));
+        assert!(diag.contains("Decky Clash"));
+    }
+
+    #[test]
+    fn p01b_08_update_and_upgrade_method_classification() {
+        for method in [
+            "upgrade_core",
+            "upgrade_mihomo",
+            "upgradePlugin",
+            "update_core",
+            "apply_update",
+            "download_update",
+            "install_update",
+            "self_update",
+            "update_subscription",
+            "update_geoip",
+        ] {
+            assert!(is_update_or_upgrade_method(method), "expected upgrade/update method: {method}");
+        }
+        for safe in [
+            "update_state",
+            "get_update_status",
+            "get_upgrade_info",
+            "read_version",
+            "set_mode",
+            "get_proxies",
+        ] {
+            assert!(!is_update_or_upgrade_method(safe), "unexpected upgrade/update match: {safe}");
+        }
+    }
+
+    #[test]
+    fn p09b_09_diagnostic_report_redacts_users_home_paths_ips_steamids_and_tokens() {
+        let raw = concat!(
+            "User=/home/deck/.local/share/vela/log.txt ",
+            "Win=C:\\Users\\OdinPlayer\\AppData\\Local\\Vela\\diag.log ",
+            "username=odin_player ",
+            "local_ip=192.168.1.42 ipv6=fe80::1ff:fe23:4567:890a ",
+            "steam64=76561198012345678 steam2=STEAM_0:1:445566 steam3=[U:1:891133] ",
+            "Authorization: Bearer vela-secret-token-77 ",
+            "proxy=https://user:pass@proxy.example.net:8443/sub ",
+            "version=v3.3.1 plugin=0.25.1"
+        );
+        let preview = redact_diagnostic_report(raw);
+        for leaked in [
+            "/home/deck/",
+            "OdinPlayer",
+            "odin_player",
+            "192.168.1.42",
+            "fe80::1ff:fe23:4567:890a",
+            "76561198012345678",
+            "STEAM_0:1:445566",
+            "[U:1:891133]",
+            "vela-secret-token-77",
+            "proxy.example.net",
+        ] {
+            assert!(
+                !preview.preview_text.contains(leaked),
+                "PII/secret leaked in report preview: {leaked} -> {}",
+                preview.preview_text
+            );
+        }
+        // Benign version strings must stay readable.
+        assert!(preview.preview_text.contains("v3.3.1"));
+        assert!(preview.preview_text.contains("0.25.1"));
+        assert!(preview.summary.urls_and_secrets >= 2);
+        assert!(preview.summary.users_and_paths >= 3);
+        assert!(preview.summary.ip_addresses >= 2);
+        assert!(preview.summary.steam_ids >= 3);
+    }
+
+    #[test]
+    fn p09b_09_outbound_report_args_scrub_nested_json_and_reject_bidi() {
+        let args = vec![json!({
+            "username": "deck",
+            "steamId": 76561198000012345u64,
+            "path": "/home/deck/homebrew/logs/vela.log",
+            "ip": "10.20.30.40",
+            "token": "secret-abc",
+            "note": "ok"
+        })];
+        let (redacted_args, preview) = redact_report_args(&args).expect("valid report args");
+        let serialized = serde_json::to_string(&redacted_args).unwrap();
+        for leaked in ["\"deck\"", "76561198000012345", "/home/deck/", "10.20.30.40", "secret-abc"] {
+            assert!(!serialized.contains(leaked), "leaked {leaked} in {serialized}");
+            assert!(!preview.preview_text.contains(leaked), "leaked {leaked} in preview");
+        }
+        assert!(preview.summary.total() >= 5);
+
+        // Bidi spoofing in outbound report payload must be rejected.
+        assert!(redact_report_args(&[json!("\u{202e}fake")]).is_none());
+    }
+
+    #[test]
+    fn p09b_10_outbound_report_method_classification() {
+        for method in [
+            "upload_diagnostic_report",
+            "send_diagnostics",
+            "submit_report",
+            "upload_logs",
+            "export_diagnostics",
+            "send_telemetry",
+            "upload_crash_dump",
+            "report_issue",
+            "publishReport",
+        ] {
+            assert!(is_outbound_report_method(method), "expected outbound report method: {method}");
+        }
+        for local_only in [
+            "get_diagnostics",
+            "read_logs",
+            "list_reports",
+            "clear_cache",
+            "set_mode",
+        ] {
+            assert!(!is_outbound_report_method(local_only), "unexpected outbound report match: {local_only}");
+        }
+    }
+}
