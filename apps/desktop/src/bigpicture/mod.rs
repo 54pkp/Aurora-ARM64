@@ -37,6 +37,7 @@ mod profile;
 pub(crate) mod quick_access;
 mod screens;
 pub(crate) use screens::library_search::Query as LibraryQuery;
+pub(crate) mod search_rank;
 mod settings;
 mod shortcuts;
 pub(crate) mod system;
