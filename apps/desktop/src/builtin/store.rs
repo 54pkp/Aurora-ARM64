@@ -155,6 +155,10 @@ pub struct Store {
     tv_search: Option<(String, Shared<Vec<Item>>)>,
     /// Bumped on locale reset, account switch, or offline transition so stale HTTP replies drop silently.
     fetch_epoch: Arc<AtomicU64>,
+    /// Bumped when cart names, details, or content filters change.
+    cart_titles_rev: Arc<AtomicU64>,
+    /// Cached package-id → title map for the Cart page.
+    cart_titles_cache: Mutex<((u64, usize, usize, usize, usize), Arc<HashMap<u32, String>>)>,
     /// Tracks whether the Steam session is currently online (guards hover microtrailers).
     online: bool,
 }
@@ -239,6 +243,8 @@ impl Store {
             drawn_frame: 0,
             trailer_drawn: false,
             fetch_epoch: Arc::new(AtomicU64::new(1)),
+            cart_titles_rev: Arc::new(AtomicU64::new(1)),
+            cart_titles_cache: Mutex::new(((0, 0, 0, 0, 0), Arc::new(HashMap::new()))),
             online: true,
         }
     }
@@ -247,11 +253,16 @@ impl Store {
         self.fetch_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    pub(super) fn bump_cart_titles(&self) {
+        self.cart_titles_rev.fetch_add(1, Ordering::Release);
+    }
+
     fn fetch<T: Send + 'static>(&self, fut: impl Future<Output = store::Result<T>> + Send + 'static) -> Shared<T> {
         let slot = Arc::new(Mutex::new(Load::Loading));
         let out = Arc::downgrade(&slot);
         let epoch_ref = self.fetch_epoch.clone();
         let epoch = epoch_ref.load(Ordering::Acquire);
+        let cart_titles_rev = self.cart_titles_rev.clone();
         let ctx = self.egui.clone();
         self.rt.spawn(async move {
             let r = fut.await;
@@ -265,6 +276,7 @@ impl Store {
                 Ok(v) => Load::Ready(v),
                 Err(e) => Load::Failed(e.to_string()),
             };
+            cart_titles_rev.fetch_add(1, Ordering::Release);
             ctx.request_repaint();
         });
         slot
@@ -273,7 +285,9 @@ impl Store {
     /// Keep `id`'s page data; forget the game shown longest ago.
     fn touch(&mut self, id: AppId) {
         if let Some(old) = self.recent.touch(id) {
-            self.details.remove(&old);
+            if self.details.remove(&old).is_some() {
+                self.bump_cart_titles();
+            }
             self.browse.remove(&old);
             self.players.remove(&old);
             self.history.remove(&old);
@@ -290,6 +304,7 @@ impl Store {
             let api = self.api.clone();
             let slot = self.fetch(async move { api.details(id).await.map(Arc::new) });
             self.details.insert(id, slot);
+            self.bump_cart_titles();
         }
         match &*self.details[&id].lock().unwrap() {
             Load::Ready(d) if d.app_id == id => Some(Ok(d.clone())),
@@ -307,6 +322,7 @@ impl Store {
         let api = self.api.clone();
         let slot = self.fetch(async move { api.refresh_details(id).await.map(Arc::new) });
         self.details.insert(id, slot);
+        self.bump_cart_titles();
     }
 
     fn browse_info(&mut self, id: AppId) -> Option<Arc<BrowseInfo>> {
@@ -420,6 +436,7 @@ impl Store {
         self.history.clear();
         self.wish_items = None;
         self.cart_names = None;
+        self.bump_cart_titles();
         self.recs = None;
         self.stop_trailer();
         self.micro = Default::default();
@@ -500,6 +517,7 @@ impl Store {
             self.tags_asked = None;
         }
         self.details.retain(|_, s| !is_loading(s));
+        self.bump_cart_titles();
         self.browse.retain(|_, s| !is_loading(s));
         self.players.retain(|_, p| !is_loading(&p.slot));
         self.history.retain(|_, s| !is_loading(s));
@@ -741,7 +759,9 @@ impl Store {
     }
 
     pub(crate) fn allow_big_picture_page(&mut self, id: AppId) {
-        self.allowed.insert(id);
+        if self.allowed.insert(id) {
+            self.bump_cart_titles();
+        }
     }
 
     pub(crate) fn details_for(&mut self, ctx: &Ctx, id: AppId) -> Option<Arc<Details>> {
@@ -793,6 +813,7 @@ impl Extension for Store {
                 client::CartStatus::Ready(_) | client::CartStatus::Updating)) {
                 self.cart_popup = None;
                 self.cart_names = None;
+                self.bump_cart_titles();
             }
         }
         if matches!(event, client::Event::Link(_) | client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
@@ -822,6 +843,7 @@ impl Extension for Store {
             self.owned_source = None;
             self.owned.clear();
             self.allowed.clear();
+            self.bump_cart_titles();
             self.wish = Default::default();
             self.free_pending = None;
             // The review window retires itself on an account change.
@@ -1076,6 +1098,7 @@ impl Extension for Store {
                 } else {
                     self.hidden.insert(*id);
                 }
+                self.bump_cart_titles();
             }
         }
         ui.add_space(14.0);
@@ -1106,9 +1129,11 @@ impl Extension for Store {
             self.hidden = saved.hidden.into_iter().collect();
             self.itad_key = saved.itad_key;
             self.price_log = saved.price_log;
+            self.bump_cart_titles();
         } else if let Ok(h) = serde_json::from_str(data) {
             // Older format: just the hidden descriptors.
             self.hidden = h;
+            self.bump_cart_titles();
         }
     }
 }
@@ -1320,7 +1345,29 @@ impl Store {
             friends.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
             lists.push(("friends".into(), friends.into_iter().map(|(a, _)| a).collect()));
             let ids: Vec<AppId> = lists.iter().flat_map(|(_, l)| l.iter().copied()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-            let cards: HashMap<AppId, Item> = api.items(&ids).await?.into_iter().map(|q| (q.app_id, query_card(q))).collect();
+            let tag0 = picks.tags.first().cloned();
+            let tag1 = picks.tags.get(1).cloned();
+            let api0 = api.clone();
+            let api1 = api.clone();
+            let items_fut = api.items(&ids);
+            let tag0_fut = async move {
+                if let Some((tag, name)) = tag0 {
+                    let f = store::query::Filters { tags: vec![tag], sort: store::query::Sort::TopSellers, ..Default::default() };
+                    api0.query(&f, 0, 24).await.ok().map(|(items, _)| (tag, name, items))
+                } else {
+                    None
+                }
+            };
+            let tag1_fut = async move {
+                if let Some((tag, name)) = tag1 {
+                    let f = store::query::Filters { tags: vec![tag], sort: store::query::Sort::TopSellers, ..Default::default() };
+                    api1.query(&f, 0, 24).await.ok().map(|(items, _)| (tag, name, items))
+                } else {
+                    None
+                }
+            };
+            let (items_res, tag0_res, tag1_res) = tokio::join!(items_fut, tag0_fut, tag1_fut);
+            let cards: HashMap<AppId, Item> = items_res?.into_iter().map(|q| (q.app_id, query_card(q))).collect();
             let mut out = Vec::new();
             for (id, title) in &titles {
                 let Some((_, list)) = lists.iter().find(|(l, _)| l == id) else { continue };
@@ -1328,11 +1375,8 @@ impl Store {
                 out.push(Section { id: format!("you-{id}"), title: title.clone(), items });
             }
             // Your two favourite tags, best-selling first.
-            for (tag, name) in picks.tags.iter().take(2) {
-                let f = store::query::Filters { tags: vec![*tag], sort: store::query::Sort::TopSellers, ..Default::default() };
-                if let Ok((items, _)) = api.query(&f, 0, 24).await {
-                    out.push(Section { id: format!("you-tag-{tag}"), title: tag_title.replace("{tag}", name), items: items.into_iter().map(query_card).collect() });
-                }
+            for (tag, name, items) in [tag0_res, tag1_res].into_iter().flatten() {
+                out.push(Section { id: format!("you-tag-{tag}"), title: tag_title.replace("{tag}", &name), items: items.into_iter().map(query_card).collect() });
             }
             Ok(Arc::from(out))
         });
@@ -2351,7 +2395,9 @@ impl Store {
                         self.open(View::Home);
                     }
                     if w::button(ui, t, None, t!("View page"), w::Kind::Secondary, w::Size::Md).clicked() {
-                        self.allowed.insert(id);
+                        if self.allowed.insert(id) {
+                            self.bump_cart_titles();
+                        }
                     }
                 });
             });

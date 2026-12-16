@@ -884,23 +884,47 @@ impl Store {
     }
 
     // Use only already loaded public titles allowed by the store filters.
-    pub(crate) fn cart_titles(&self) -> std::collections::HashMap<u32, String> {
+    pub(crate) fn cart_titles_cached(&self) -> std::sync::Arc<std::collections::HashMap<u32, String>> {
+        let key = (
+            self.cart_titles_rev.load(std::sync::atomic::Ordering::Acquire),
+            self.cart_names.as_ref().map_or(0, |(_, slot)| std::sync::Arc::as_ptr(slot) as usize),
+            self.details.len(),
+            self.hidden.len(),
+            self.allowed.len(),
+        );
+        {
+            let cache = self.cart_titles_cache.lock().unwrap();
+            if cache.0 == key {
+                return cache.1.clone();
+            }
+        }
         let mut titles = std::collections::HashMap::new();
-        if let Some(Ok(items)) = self.cart_names.as_ref().and_then(|(_, slot)| snapshot(slot)) {
+        if let Some((_, slot)) = &self.cart_names
+            && let Load::Ready(items) = &*slot.lock().unwrap()
+        {
             for (pkg, name, _, id) in items {
-                if self.hidden.is_empty() || self.allowed.contains(&id) {
-                    titles.insert(pkg, name);
+                if self.hidden.is_empty() || self.allowed.contains(id) {
+                    titles.insert(*pkg, name.clone());
                 }
             }
         }
         for (id, slot) in &self.details {
-            if let Some(Ok(details)) = snapshot(slot)
+            if let Load::Ready(details) = &*slot.lock().unwrap()
                 && let Some(pkg) = details.package_id
-                && (self.allowed.contains(id) || !details.content_descriptors.iter().any(|d| self.hidden.contains(d))) {
+                && (self.allowed.contains(id) || !details.content_descriptors.iter().any(|d| self.hidden.contains(d)))
+            {
                 titles.insert(pkg, details.name.clone());
             }
         }
-        titles
+        let cached = std::sync::Arc::new(titles);
+        let mut cache = self.cart_titles_cache.lock().unwrap();
+        *cache = (key, cached.clone());
+        cached
+    }
+
+    // Use only already loaded public titles allowed by the store filters.
+    pub(crate) fn cart_titles(&self) -> std::collections::HashMap<u32, String> {
+        (*self.cart_titles_cached()).clone()
     }
 
     pub(crate) fn cart_label(line: &model::CartLine, titles: &std::collections::HashMap<u32, String>) -> String {
@@ -930,7 +954,7 @@ impl Store {
                 let note = if self.cart_pending { t!("Loading…") } else { Self::cart_note(ctx.state) };
                 ui.label(w::text(note, 14.0, t.text_dim));
             }
-            let titles = self.cart_titles();
+            let titles = self.cart_titles_cached();
             if let Some(lines) = &ctx.state.cart {
                 if lines.is_empty() && ctx.state.account == "demo" {
                     ui.label(w::text(t!("Your cart is empty"), 15.0, t.text));
@@ -963,6 +987,7 @@ impl Store {
             let (api, p2) = (self.api.clone(), pkgs.clone());
             let slot = self.fetch(async move { api.packages(&p2).await });
             self.cart_names = Some((pkgs.clone(), slot));
+            self.bump_cart_titles();
         }
         let names = self.cart_names.as_ref().and_then(|(_, s)| snapshot(s)).and_then(|r| r.ok()).unwrap_or_default();
         let mut acts = Vec::new();

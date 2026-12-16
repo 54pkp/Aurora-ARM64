@@ -507,6 +507,8 @@ pub struct Library {
     prefix_choice: Option<(SteamId, egui::Id)>,
     /// Steam's non-Steam games being picked for import (shortcut, ticked).
     importing: Option<(SteamId, Vec<(local::shortcuts::Shortcut, bool)>)>,
+    /// In-flight background read of Steam's `shortcuts.vdf`.
+    importing_rx: Option<(SteamId, std::sync::mpsc::Receiver<Vec<local::shortcuts::Shortcut>>)>,
     selected: Option<AppId>,
     search: String,
     filter: Filter,
@@ -534,6 +536,7 @@ pub struct Library {
     install_dialog: Option<InstallDialog>,
     /// Games to put on the desktop once their install finishes.
     collections: Vec<Collection>,
+    collections_rev: u64,
     hide_collections: bool,
     collapsed_groups: BTreeSet<String>,
     collections_view: Option<CollectionsView>,
@@ -691,6 +694,7 @@ impl Extension for Library {
                 self.retire_account_prompts();
                 self.reports.clear();
                 self.switch_collections(None);
+                self.bump_collections_rev();
                 self.account = None;
             }
         }
@@ -767,6 +771,7 @@ impl Extension for Library {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
                     self.switch_collections((ctx.state.account != "demo").then_some(*steam_id));
+                    self.bump_collections_rev();
                     self.collection_demo = ctx.state.account == "demo";
                 }
                 if self.account != Some(*steam_id) {
@@ -920,8 +925,7 @@ impl Extension for Library {
         {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
-        self.downloading = ctx.state.downloads.values().filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).map(|d| (d.app_id, d.paused)).collect();
-        self.queued = ctx.state.download_queue.iter().copied().collect();
+        self.sync_download_sets(ctx.state);
         if self.tile == 0.0 {
             self.tile = 160.0;
         }
@@ -960,7 +964,11 @@ impl Extension for Library {
         self.import_dialog(ui, &t, ctx);
         self.reader(ui, &t, ctx);
         self.install_window(ui, &t, ctx);
+        let hidden_len = self.hidden.len();
         self.properties_window(ui, &t, ctx);
+        if self.hidden.len() != hidden_len {
+            self.bump_collections_rev();
+        }
         self.run_pending(ctx);
         self.naming_dialog(ui, &t);
         if let Some(mut dlg) = self.storage_dialog.take()
@@ -993,7 +1001,10 @@ impl Extension for Library {
         let t = ctx.theme.clone();
         let mut show = !self.hide_collections;
         super::settings::switch(ui, &t, t!("Show collections"), t!("Collection groups and the new collection button in the library sidebar, and the Add to collection menu on games."), &mut show);
-        self.hide_collections = !show;
+        if self.hide_collections != !show {
+            self.hide_collections = !show;
+            self.bump_collections_rev();
+        }
         if let Some(flags) = &self.flags {
             let mut f = *flags.lock().unwrap();
             super::settings::switch(ui, &t, t!("Show What's new"), t!("Show recent news from the games you play on the library home."), &mut f.show_whats_new);
@@ -1009,7 +1020,7 @@ impl Extension for Library {
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if w::button(ui, &t, Some(icons::DOWNLOAD), t!("Import"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                        self.begin_shortcut_import(ctx);
+                        self.begin_shortcut_import(ctx, ui.ctx().clone());
                     }
                 });
             });
@@ -1086,6 +1097,7 @@ impl Extension for Library {
         self.editing_shortcut = None;
         self.custom_selected = None;
         self.importing = None;
+        self.importing_rx = None;
         self.collections = saved.collections;
         self.hide_collections = saved.hide_collections;
         self.collapsed_groups = saved.collapsed_groups;
@@ -1093,6 +1105,7 @@ impl Extension for Library {
         self.collections_base = saved.collections_base;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.restore_collection_profiles(saved.collection_owner, saved.parked_collections, saved.device_collections);
+        self.bump_collections_rev();
         self.through_steam = saved.through_steam;
         client::launch_through_steam(self.through_steam && !client::STANDALONE_ARM);
         self.sync_controller_overrides();
@@ -1231,6 +1244,7 @@ impl Library {
         self.collections_base = Some((account, remote));
         self.collections_loaded = true;
         self.collections_retry = None;
+        self.bump_collections_rev();
     }
 
     /// Send what changed here since Steam's copy (after the sign-in merge,
@@ -1294,6 +1308,7 @@ impl Library {
                     Some(i) => {
                         if let Some(c) = self.collections.get_mut(i) {
                             c.name = name;
+                            self.bump_collections_rev();
                         }
                     }
                     None => {
@@ -1301,6 +1316,7 @@ impl Library {
                         let col = Collection { name, games: game.into_iter().collect(), steam_id: Some(client::collections::new_id()) };
                         self.collapsed_groups.remove(&collection_key(&col));
                         self.collections.push(col);
+                        self.bump_collections_rev();
                         let new_idx = self.collections.len() - 1;
                         if matches!(self.filter, Filter::Collection(_)) {
                             self.filter = Filter::All;
@@ -1650,11 +1666,13 @@ impl Library {
                 if !self.favorites.remove(&id) {
                     self.favorites.insert(id);
                 }
+                self.bump_collections_rev();
             }
             MenuAct::Hide => {
                 if !self.hidden.remove(&id) {
                     self.hidden.insert(id);
                 }
+                self.bump_collections_rev();
             }
             MenuAct::Shortcut => {
                 if !music {
@@ -1727,6 +1745,7 @@ impl Library {
                         c.games.insert(id);
                         ctx.toast(t!("Added to {name}", name = c.name));
                     }
+                    self.bump_collections_rev();
                 }
             }
             MenuAct::NewCollection => self.naming = Some((None, String::new(), Some(id))),
@@ -2168,6 +2187,7 @@ impl Library {
             return;
         }
         let removed = self.collections.remove(index);
+        self.bump_collections_rev();
         self.collapsed_groups.remove(&collection_key(&removed));
         match self.filter {
             Filter::Collection(j) if j == index => self.filter = Filter::All,
@@ -2209,7 +2229,9 @@ impl Library {
     fn add_game_to_collection(&mut self, index: usize, app_id: AppId, ctx: &mut Ctx) {
         let Some(c) = self.collections.get_mut(index) else { return };
         if c.games.insert(app_id) {
-            ctx.toast(t!("Added to {name}", name = c.name));
+            let name = c.name.clone();
+            self.bump_collections_rev();
+            ctx.toast(t!("Added to {name}", name = name));
         }
     }
 
@@ -2632,18 +2654,33 @@ impl Library {
             self.editing_shortcut = None;
         } else if import {
             self.adding = None;
-            self.begin_shortcut_import(ctx);
+            self.begin_shortcut_import(ctx, ui.ctx().clone());
         }
     }
 
     /// Steam's non-Steam games for this account, each with whether it's
     /// new here (not in Aurora's list yet).
-    fn begin_shortcut_import(&mut self, ctx: &mut Ctx) {
+    fn begin_shortcut_import(&mut self, ctx: &mut Ctx, egui: egui::Context) {
         if !self.can_import_shortcuts(ctx) {
             ctx.toast(t!("Sign in to import your Steam shortcuts."));
             return;
         }
-        self.importing = Some((ctx.state.steam_id, Self::account_shortcuts(ctx).into_iter().map(|s| (s, false)).collect()));
+        self.importing = None;
+        let owner = ctx.state.steam_id;
+        let root = ctx.local.steam_root.clone();
+        let id = owner as u32;
+        if id == 0 || root.as_os_str().is_empty() {
+            self.importing_rx = None;
+            self.importing = Some((owner, Vec::new()));
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.importing_rx = Some((owner, rx));
+        std::thread::spawn(move || {
+            let list = Self::read_account_shortcuts(&root, id);
+            let _ = tx.send(list);
+            egui.request_repaint();
+        });
     }
 
     fn can_import_shortcuts(&self, ctx: &Ctx) -> bool {
@@ -2651,15 +2688,17 @@ impl Library {
         owner != 0 && (!client::STANDALONE_ARM || (self.account == Some(owner) && ctx.state.account != "demo"))
     }
 
-    fn account_shortcuts(ctx: &Ctx) -> Vec<local::shortcuts::Shortcut> {
-        let root = &ctx.local.steam_root;
-        let id = ctx.state.steam_id as u32;
+    fn read_account_shortcuts(root: &std::path::Path, id: u32) -> Vec<local::shortcuts::Shortcut> {
         // The generic local reader falls back to other accounts if this file is absent.
         if id == 0 || root.as_os_str().is_empty() {
             return Vec::new();
         }
         let file = root.join("userdata").join(id.to_string()).join("config/shortcuts.vdf");
         std::fs::read(file).map(|bytes| local::shortcuts::parse(&bytes)).unwrap_or_default()
+    }
+
+    fn account_shortcuts(ctx: &Ctx) -> Vec<local::shortcuts::Shortcut> {
+        Self::read_account_shortcuts(&ctx.local.steam_root, ctx.state.steam_id as u32)
     }
 
     pub(crate) fn steam_shortcuts(&self, ctx: &Ctx) -> Vec<(local::shortcuts::Shortcut, bool)> {
@@ -2696,6 +2735,39 @@ impl Library {
 
     /// Pick which of Steam's non-Steam games to bring in.
     fn import_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        if let Some((owner, rx)) = &self.importing_rx {
+            if *owner != ctx.state.steam_id {
+                self.importing_rx = None;
+            } else {
+                match rx.try_recv() {
+                    Ok(list) => {
+                        let owner = *owner;
+                        self.importing_rx = None;
+                        self.importing = Some((owner, list.into_iter().map(|s| (s, false)).collect()));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.importing_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        let mut close = false;
+                        ui::widgets::modal(ui.ctx(), egui::Id::unique("import-shortcuts")).show(ui.ctx(), |ui| {
+                            ui.set_width(520.0);
+                            ui.label(w::text_bold(t!("Import from Steam"), 20.0, t.text));
+                            ui.add_space(8.0);
+                            ui.label(w::text(t!("Loading…"), 13.5, t.text_dim));
+                            ui.add_space(10.0);
+                            if w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked() {
+                                close = true;
+                            }
+                        });
+                        if close || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.importing_rx = None;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         let Some((owner, list)) = &mut self.importing else { return };
         if *owner != ctx.state.steam_id {
             self.importing = None;
@@ -3046,8 +3118,8 @@ impl Library {
             self.add_game_to_collection(i, app_id, ctx);
         }
         if let Some(app_id) = remove_game {
-            if let Some(c) = self.collections.get_mut(i) {
-                c.games.remove(&app_id);
+            if let Some(c) = self.collections.get_mut(i) && c.games.remove(&app_id) {
+                self.bump_collections_rev();
             }
         }
         if back {
@@ -3084,6 +3156,7 @@ impl Library {
         self.adding = None;
         self.editing_shortcut = None;
         self.importing = None;
+        self.importing_rx = None;
     }
 
     fn matching_shortcuts(&self) -> Vec<usize> {
@@ -3629,8 +3702,11 @@ impl Library {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let fav = self.favorites.contains(&id);
                         let heart = w::icon_button(ui, t, icons::HEART, if fav { t!("Remove from favorites") } else { t!("Add to favorites") }, fav, 0);
-                        if heart.clicked() && !self.favorites.remove(&id) {
-                            self.favorites.insert(id);
+                        if heart.clicked() {
+                            if !self.favorites.remove(&id) {
+                                self.favorites.insert(id);
+                            }
+                            self.bump_collections_rev();
                         }
                         if w::icon_button(ui, t, icons::GEAR, t!("Properties…"), false, 0).clicked() {
                             self.props = Some(props::Props { app: id, tab: props::PropTab::General, ..Default::default() });
@@ -4460,7 +4536,9 @@ impl Library {
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if w::button(ui, t, Some(icons::EYE), t!("Unhide"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                        self.hidden.remove(&id);
+                                        if self.hidden.remove(&id) {
+                                            self.bump_collections_rev();
+                                        }
                                     }
                                     if w::button(ui, t, None, t!("Open"), w::Kind::Ghost, w::Size::Sm).clicked() {
                                         self.selected = Some(id);
@@ -7788,6 +7866,50 @@ impl Library {
         }
     }
 
+    fn bump_collections_rev(&mut self) {
+        self.collections_rev = self.collections_rev.wrapping_add(1);
+    }
+
+    fn sync_download_sets(&mut self, state: &client::State) {
+        let active_count = state
+            .downloads
+            .values()
+            .filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+            .count();
+        if self.downloading.len() != active_count
+            || !state
+                .downloads
+                .values()
+                .filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+                .all(|d| self.downloading.get(&d.app_id) == Some(&d.paused))
+        {
+            self.downloading.clear();
+            for d in state.downloads.values() {
+                if !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed) {
+                    self.downloading.insert(d.app_id, d.paused);
+                }
+            }
+        }
+        if self.queued.len() != state.download_queue.len()
+            || !state.download_queue.iter().all(|id| self.queued.contains(id))
+        {
+            self.queued.clear();
+            self.queued.extend(state.download_queue.iter().copied());
+        }
+    }
+
+    pub(crate) fn collections_rev(&self) -> u64 {
+        self.collections_rev
+    }
+
+    pub(crate) fn favorites(&self) -> &BTreeSet<AppId> {
+        &self.favorites
+    }
+
+    pub(crate) fn hidden(&self) -> &BTreeSet<AppId> {
+        &self.hidden
+    }
+
     pub(crate) fn is_favorite(&self, id: AppId) -> bool {
         self.favorites.contains(&id)
     }
@@ -7799,6 +7921,7 @@ impl Library {
             self.favorites.insert(id);
             true
         };
+        self.bump_collections_rev();
         self.sync_collections(ctx);
         added
     }
@@ -7810,6 +7933,7 @@ impl Library {
             self.hidden.insert(id);
             true
         };
+        self.bump_collections_rev();
         self.sync_collections(ctx);
         added
     }
@@ -8091,4 +8215,42 @@ fn uninstall_block_guards_all_active_operations() {
     assert!(uninstall_block(&state, false, 42).is_some());
     state.downloads.get_mut(&42).unwrap().phase = model::DownloadPhase::Done;
     assert!(uninstall_block(&state, false, 42).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn collections_rev_and_borrowed_getters_track_mutations() {
+    let mut lib = Library::default();
+    let r0 = lib.collections_rev();
+    assert!(lib.favorites().is_empty());
+    assert!(lib.hidden().is_empty());
+
+    let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+    let client = client::Client::from_sender(tx);
+    let state = client::State::default();
+    let local = local::LocalState::default();
+    let theme = Theme::default();
+    let mut registry = extensions::Registry::default();
+    let mut actions = Vec::new();
+    let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+
+    assert!(lib.toggle_favorite(&mut ctx, 100));
+    let r1 = lib.collections_rev();
+    assert_ne!(r1, r0);
+    assert_eq!(lib.favorites(), &lib.favorites_set());
+    assert!(lib.favorites().contains(&100));
+
+    assert!(lib.toggle_hidden(&mut ctx, 200));
+    let r2 = lib.collections_rev();
+    assert_ne!(r2, r1);
+    assert_eq!(lib.hidden(), &lib.hidden_set());
+    assert!(lib.hidden().contains(&200));
+
+    lib.collections.push(Collection {
+        name: "Test".into(),
+        games: [100].into_iter().collect(),
+        steam_id: None,
+    });
+    lib.delete_collection(0);
+    assert_ne!(lib.collections_rev(), r2);
 }

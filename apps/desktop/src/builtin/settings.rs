@@ -115,6 +115,92 @@ pub struct AppFlags {
 
 pub type SharedFlags = std::sync::Arc<std::sync::Mutex<AppFlags>>;
 
+enum ImageCacheReply {
+    Size(u64),
+    Cleared,
+}
+
+#[derive(Default)]
+struct ImageCacheState {
+    size: Option<u64>,
+    loading: bool,
+    clearing: bool,
+    generation: u64,
+    rx: Option<std::sync::mpsc::Receiver<(u64, ImageCacheReply)>>,
+}
+
+impl ImageCacheState {
+    fn poll(&mut self) {
+        let Some(rx) = &self.rx else { return };
+        let mut done = false;
+        loop {
+            match rx.try_recv() {
+                Ok((g, reply)) => {
+                    if g == self.generation {
+                        match reply {
+                            ImageCacheReply::Size(s) => {
+                                self.size = Some(s);
+                                self.loading = false;
+                            }
+                            ImageCacheReply::Cleared => {
+                                self.size = Some(0);
+                                self.clearing = false;
+                            }
+                        }
+                        done = true;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.loading = false;
+                    self.clearing = false;
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if done {
+            self.rx = None;
+        }
+    }
+
+    fn ensure_loaded(&mut self, egui: &egui::Context) {
+        if self.size.is_some() || self.loading || self.clearing {
+            return;
+        }
+        self.loading = true;
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.rx = Some(rx);
+        let ctx = egui.clone();
+        std::thread::spawn(move || {
+            let s = crate::image_cache::size();
+            let _ = tx.send((generation, ImageCacheReply::Size(s)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_clear(&mut self, egui: &egui::Context) {
+        if self.clearing {
+            return;
+        }
+        self.clearing = true;
+        self.loading = false;
+        self.size = Some(0);
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.rx = Some(rx);
+        let ctx = egui.clone();
+        std::thread::spawn(move || {
+            crate::image_cache::clear(&ctx);
+            let _ = tx.send((generation, ImageCacheReply::Cleared));
+            ctx.request_repaint();
+        });
+    }
+}
+
 pub struct Settings {
     section: Section,
     /// Account details, purchase history, licenses, family.
@@ -127,6 +213,7 @@ pub struct Settings {
     /// Cached "are we the steam:// handler?" (registry lookups are slow).
     handler: Option<bool>,
     restore: Option<super::storage_ui::StorageDialog>,
+    image_cache: ImageCacheState,
 }
 
 impl Settings {
@@ -158,6 +245,7 @@ impl Settings {
             option_hex_bufs: Default::default(),
             handler: None,
             restore: None,
+            image_cache: ImageCacheState::default(),
         }
     }
 }
@@ -279,7 +367,7 @@ impl Extension for Settings {
                     }
                     Section::Overlay => overlay(ui, &t, ctx, &self.flags),
                     Section::Controller => self.controller.show(ui, &t, ctx),
-                    Section::Folders => folders(ui, &t, ctx, &mut self.restore),
+                    Section::Folders => folders(ui, &t, ctx, &mut self.restore, &mut self.image_cache),
                     Section::About => about(ui, &t),
                 });
                 ui.add_space(40.0);
@@ -1239,26 +1327,31 @@ fn add_library_folder(ctx: &mut Ctx) {
     }
 }
 
-fn folders(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, restore: &mut Option<super::storage_ui::StorageDialog>) {
+fn folders(
+    ui: &mut Ui,
+    t: &Theme,
+    ctx: &mut Ctx,
+    restore: &mut Option<super::storage_ui::StorageDialog>,
+    image_cache: &mut ImageCacheState,
+) {
     // Saved pictures (store and library art), like Steam's web browser cache.
+    image_cache.poll();
+    image_cache.ensure_loaded(ui.ctx());
     w::card(t).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.label(w::text(icons::IMAGE, 22.0, t.accent));
             ui.vertical(|ui| {
                 ui.label(w::text_semibold(t!("Picture cache"), 15.0, t.text));
-                let size = ui.ctx().memory(|m| m.data.get_temp::<u64>(egui::Id::unique("image-cache-size")));
-                let size = size.unwrap_or_else(|| {
-                    let s = crate::image_cache::size();
-                    ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::unique("image-cache-size"), s));
-                    s
-                });
-                ui.label(w::text(t!("{size} of store and library pictures, kept so pages open instantly and work offline.", size = ui::bytes(size)), 12.5, t.text_dim));
+                if let Some(size) = image_cache.size {
+                    ui.label(w::text(t!("{size} of store and library pictures, kept so pages open instantly and work offline.", size = ui::bytes(size)), 12.5, t.text_dim));
+                } else {
+                    ui.label(w::text(t!("Loading…"), 12.5, t.text_dim));
+                }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if w::button(ui, t, Some(icons::TRASH), t!("Clear"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                    crate::image_cache::clear(ui.ctx());
-                    ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::unique("image-cache-size"), 0u64));
+                if ui.add_enabled_ui(!image_cache.clearing, |ui| w::button(ui, t, Some(icons::TRASH), t!("Clear"), w::Kind::Secondary, w::Size::Sm)).inner.clicked() {
+                    image_cache.start_clear(ui.ctx());
                 }
             });
         });

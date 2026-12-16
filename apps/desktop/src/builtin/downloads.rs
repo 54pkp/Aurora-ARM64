@@ -214,6 +214,13 @@ impl DesktopPlayGuard {
     }
 }
 
+#[derive(Default)]
+struct PageListCache {
+    fingerprint: Option<u64>,
+    queue_idx: Vec<usize>,
+    recent_idx: Vec<usize>,
+}
+
 pub struct Downloads {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     play: PlayPolicy,
@@ -237,6 +244,8 @@ pub struct Downloads {
     dragging: Option<model::AppId>,
     /// Order just sent to the engine, shown until the engine reports it.
     pending_order: Option<Vec<model::AppId>>,
+    /// Cached sorted indices for "Up next" and "Recently updated" on the Downloads page.
+    page_cache: PageListCache,
 }
 
 /// Seconds of speed history the graph shows.
@@ -543,7 +552,61 @@ impl Downloads {
             play: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             queue_revision: 0,
-            history: Default::default(), last_sample: None, dragging: None, pending_order: None }
+            history: Default::default(), last_sample: None, dragging: None, pending_order: None,
+            page_cache: PageListCache::default() }
+    }
+
+    fn sync_page_lists(&mut self, ctx: &Ctx) {
+        use std::hash::{Hash, Hasher};
+        let busy = |id: model::AppId| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if held_ui::worker_active(ctx.state, id) {
+                return true;
+            }
+            ctx.state.download_held(id)
+                || running(ctx.state).any(|d| d.app_id == id)
+                || ctx.state.download_queue.contains(&id)
+        };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        ctx.local.games.len().hash(&mut h);
+        for g in &ctx.local.games {
+            g.app_id.hash(&mut h);
+            (g.state as u8).hash(&mut h);
+            g.last_updated.hash(&mut h);
+            if matches!(g.state, InstallState::UpdateRequired | InstallState::Downloading) {
+                busy(g.app_id).hash(&mut h);
+                g.name.hash(&mut h);
+            }
+        }
+        let fp = h.finish();
+        let valid = self.page_cache.fingerprint == Some(fp)
+            && self
+                .page_cache
+                .queue_idx
+                .iter()
+                .chain(&self.page_cache.recent_idx)
+                .all(|&i| i < ctx.local.games.len());
+        if valid {
+            return;
+        }
+        self.page_cache.queue_idx.clear();
+        self.page_cache.recent_idx.clear();
+        for (i, g) in ctx.local.games.iter().enumerate() {
+            if matches!(g.state, InstallState::UpdateRequired | InstallState::Downloading) && !busy(g.app_id) {
+                self.page_cache.queue_idx.push(i);
+            }
+            if g.last_updated.is_some() {
+                self.page_cache.recent_idx.push(i);
+            }
+        }
+        self.page_cache
+            .queue_idx
+            .sort_by(|&a, &b| model::cmp_ignore_case(&ctx.local.games[a].name, &ctx.local.games[b].name));
+        self.page_cache
+            .recent_idx
+            .sort_by_key(|&i| std::cmp::Reverse(ctx.local.games[i].last_updated));
+        self.page_cache.recent_idx.truncate(12);
+        self.page_cache.fingerprint = Some(fp);
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -664,19 +727,13 @@ impl Extension for Downloads {
                 self.active(ui, &t, ctx);
 
                 // Games already downloading or queued are listed above, not here.
-                let busy = |id: model::AppId| {
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if held_ui::worker_active(ctx.state, id) { return true; }
-                    ctx.state.download_held(id) || running(ctx.state).any(|d| d.app_id == id) || ctx.state.download_queue.contains(&id)
-                };
-                let mut queue: Vec<_> = ctx.local.games.iter().filter(|g| matches!(g.state, InstallState::UpdateRequired | InstallState::Downloading) && !busy(g.app_id)).collect();
-                queue.sort_by(|a, b| model::cmp_ignore_case(&a.name, &b.name));
-                w::section(ui, &t, &t!("Up next ({n})", n = queue.len()), None);
+                self.sync_page_lists(ctx);
+                w::section(ui, &t, &t!("Up next ({n})", n = self.page_cache.queue_idx.len()), None);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let clear = held_ui::all_clear(ctx.state);
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let clear = true;
-                if queue.is_empty() && clear {
+                if self.page_cache.queue_idx.is_empty() && clear {
                     w::card(&t).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -688,7 +745,8 @@ impl Extension for Downloads {
                         });
                     });
                 }
-                for g in &queue {
+                for &i in &self.page_cache.queue_idx {
+                    let g = &ctx.local.games[i];
                     let label = if g.state == InstallState::Downloading {
                         // The active worker and queue are excluded above. A manifest
                         // flag alone does not establish an ongoing transfer.
@@ -701,13 +759,12 @@ impl Extension for Downloads {
                 }
                 ui.add_space(20.0);
 
-                let mut recent: Vec<_> = ctx.local.games.iter().filter(|g| g.last_updated.is_some()).collect();
-                recent.sort_by_key(|g| std::cmp::Reverse(g.last_updated));
                 w::section(ui, &t, t!("Recently updated"), None);
-                if recent.is_empty() {
+                if self.page_cache.recent_idx.is_empty() {
                     ui.label(w::text(t!("No games installed on this PC yet."), 13.5, t.text_faint));
                 }
-                for g in recent.iter().take(12) {
+                for &i in &self.page_cache.recent_idx {
+                    let g = &ctx.local.games[i];
                     let when = g.last_updated.map(ui::ago).unwrap_or_default();
                     let mut detail = t!("Updated {when}", when = when);
                     if let Some(b) = g.last_update_bytes {

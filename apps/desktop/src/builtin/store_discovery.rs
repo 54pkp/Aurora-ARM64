@@ -64,8 +64,9 @@ impl Store {
         }
         if self.discovery_wait {
             let asked = self.discovery_asked.get_or_insert_with(std::time::Instant::now);
-            if asked.elapsed() < QUEUE_WAIT {
-                self.egui.request_repaint_after(std::time::Duration::from_secs(1));
+            let elapsed = asked.elapsed();
+            if elapsed < QUEUE_WAIT {
+                self.egui.request_repaint_after(QUEUE_WAIT.saturating_sub(elapsed));
                 return None;
             }
             self.discovery_wait = false;
