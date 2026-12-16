@@ -10,7 +10,7 @@
 
 A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to use Aurora from sign-in through game launch, the in-game menu and resume. The interface uses Rust and egui. Games use native Wayland where possible, with Xwayland, FEX, Wine or Proton when needed.
 
-**Development preview · 16 Dec 2026, 09:21 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
+**Development preview · 16 Dec 2026, 09:38 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
 
 **VVVVVV, TUNIC, and Toukiden 2 (approved Steam handoff) all ran fullscreen on Odin 3 with zero Gamescope.** All 17 Round-1 physical-screen failures are now cleared (17/17 passed). Keep your current launcher available while end-to-end checklist regression continues.
 
@@ -32,7 +32,7 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 
 <!-- odin3-progress:begin -->
 
-**33/118 acceptance checks passed (28.0%).** 64 in development, 2 untested and 19 with known gaps.
+**34/118 acceptance checks passed (28.8%).** 63 in development, 2 untested and 19 with known gaps.
 
 | Module | Total | Verified | In development | Untested | Known gaps |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -45,8 +45,8 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 | System controls, performance and suspend | 9 | 2 | 7 | 0 | 0 |
 | Store, social features and community | 8 | 0 | 8 | 0 | 0 |
 | Decky Loader and plugin UI host | 6 | 3 | 3 | 0 | 0 |
-| Plugin features and interoperability | 21 | 0 | 5 | 0 | 16 |
-| **Total** | 118 | 33 | 64 | 2 | 19 |
+| Plugin features and interoperability | 21 | 1 | 4 | 0 | 16 |
+| **Total** | 118 | 34 | 63 | 2 | 19 |
 
 Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal weight. A row counts only when all its checks pass, including isolated device tests where specified. The 7 historical baselines and build records are excluded. This percentage measures verification coverage. It cannot predict the remaining work or the share of games that will run.
 
