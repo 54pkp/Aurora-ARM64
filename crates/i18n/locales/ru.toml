@@ -4148,3 +4148,6 @@
 "Unsupported cover image format. Choose a PNG, JPG, WebP, BMP, or GIF file." = "Неподдерживаемый формат изображения обложки. Выберите файл PNG, JPG, WebP, BMP или GIF."
 "Cover image path must point to an image file." = "Путь к изображению обложки должен указывать на файл изображения."
 "Cover image file not found." = "Файл изображения обложки не найден."
+"This permanently deletes the screenshot and its thumbnail from this device." = "Это навсегда удалит скриншот и его миниатюру с этого устройства."
+"Locate screenshot file" = "Найти файл скриншота"
+"Local file only (never auto-uploaded). Copy this exact path to the clipboard?" = "Только локальный файл (никогда не загружается автоматически). Скопировать этот точный путь в буфер обмена?"

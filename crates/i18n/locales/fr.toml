@@ -4039,3 +4039,6 @@
 "Unsupported cover image format. Choose a PNG, JPG, WebP, BMP, or GIF file." = "Format d’image de jaquette non pris en charge. Choisissez un fichier PNG, JPG, WebP, BMP ou GIF."
 "Cover image path must point to an image file." = "Le chemin de l’image de jaquette doit pointer vers un fichier image."
 "Cover image file not found." = "Fichier image de jaquette introuvable."
+"This permanently deletes the screenshot and its thumbnail from this device." = "Cette action supprime définitivement la capture d’écran et sa miniature de cet appareil."
+"Locate screenshot file" = "Localiser le fichier de capture"
+"Local file only (never auto-uploaded). Copy this exact path to the clipboard?" = "Fichier local uniquement (jamais envoyé automatiquement). Copier ce chemin exact dans le presse-papiers ?"

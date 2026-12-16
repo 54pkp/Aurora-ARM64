@@ -4009,3 +4009,6 @@
 "Unsupported cover image format. Choose a PNG, JPG, WebP, BMP, or GIF file." = "不支持的封面图片格式。请选择 PNG、JPG、WebP、BMP 或 GIF 文件。"
 "Cover image path must point to an image file." = "封面图片路径必须指向一个图片文件。"
 "Cover image file not found." = "未找到封面图片文件。"
+"This permanently deletes the screenshot and its thumbnail from this device." = "这会从此设备永久删除该截图及其缩略图。"
+"Locate screenshot file" = "定位截图文件"
+"Local file only (never auto-uploaded). Copy this exact path to the clipboard?" = "仅保存在本地（绝不自动上传）。要将此完整路径复制到剪贴板吗？"
