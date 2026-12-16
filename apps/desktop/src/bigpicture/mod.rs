@@ -14,6 +14,7 @@ pub(crate) mod handoff;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod collections;
 pub(crate) mod game_language;
+pub(crate) mod game_properties;
 mod identity;
 mod input;
 pub mod login;
