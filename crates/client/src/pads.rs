@@ -28,6 +28,7 @@ pub mod emulation;
 pub mod reorder;
 pub mod templates;
 pub mod chords;
+pub mod haptics;
 
 use model::AppId;
 use std::collections::BTreeMap;

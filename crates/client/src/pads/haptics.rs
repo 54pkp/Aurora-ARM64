@@ -1,0 +1,1276 @@
+//! Steam Game Mode controller ergonomics: rumble, UI haptics, thumbstick LED
+//! presets, dual-stage analog triggers, and joystick response curves.
+//!
+//! All types in this module are pure configuration and deterministic input
+//! evaluation models. In particular, [`ThumbstickLedPreset`] is strictly a
+//! data model and never performs automatic sysfs writes.
+
+use serde::{Deserialize, Serialize};
+
+/// Minimum allowed soft-pull threshold for dual-stage triggers.
+pub const SOFT_PULL_MIN: f32 = 0.05;
+/// Maximum allowed soft-pull threshold for dual-stage triggers.
+pub const SOFT_PULL_MAX: f32 = 0.90;
+/// Minimum allowed full-pull threshold for dual-stage triggers.
+pub const FULL_PULL_MIN: f32 = 0.50;
+/// Maximum allowed full-pull threshold for dual-stage triggers.
+pub const FULL_PULL_MAX: f32 = 1.00;
+/// Minimum allowed hair-trigger release/re-engage delta.
+pub const HAIR_TRIGGER_DELTA_MIN: f32 = 0.01;
+/// Maximum allowed hair-trigger release/re-engage delta.
+pub const HAIR_TRIGGER_DELTA_MAX: f32 = 0.50;
+
+/// Maximum allowed radial inner deadzone.
+pub const STICK_INNER_DEADZONE_MAX: f32 = 0.50;
+/// Minimum allowed radial outer deadzone.
+pub const STICK_OUTER_DEADZONE_MIN: f32 = 0.50;
+/// Minimum separation enforced between inner and outer deadzones.
+pub const STICK_DEADZONE_MIN_SPAN: f32 = 0.05;
+/// Maximum allowed radial anti-deadzone floor.
+pub const STICK_ANTI_DEADZONE_MAX: f32 = 0.50;
+
+fn finite_clamp(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
+const fn clamp_pct(pct: u8) -> u8 {
+    if pct > 100 { 100 } else { pct }
+}
+
+// ------------------------------------------------------------------ Haptics & Rumble
+
+/// UI navigation haptic feedback strength (Steam Game Mode Settings -> Controller).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HapticUiStrength {
+    Off,
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl HapticUiStrength {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Low, Self::Medium, Self::High];
+
+    /// Normalized gain in `0.0..=1.0` for UI haptic pulses.
+    pub const fn gain(self) -> f32 {
+        match self {
+            Self::Off => 0.0,
+            Self::Low => 0.35,
+            Self::Medium => 0.70,
+            Self::High => 1.0,
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+        }
+    }
+
+    pub const fn label_zh_cn(self) -> &'static str {
+        match self {
+            Self::Off => "关闭",
+            Self::Low => "低",
+            Self::Medium => "中",
+            Self::High => "高",
+        }
+    }
+
+    pub const fn label(self, zh_cn: bool) -> &'static str {
+        if zh_cn {
+            self.label_zh_cn()
+        } else {
+            self.label_en()
+        }
+    }
+}
+
+/// Global controller rumble and UI haptic feedback configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RumbleConfig {
+    pub enabled: bool,
+    /// Global rumble intensity percentage, clamped to `0..=100`.
+    pub intensity_pct: u8,
+    pub ui_haptics: HapticUiStrength,
+}
+
+impl Default for RumbleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            intensity_pct: 100,
+            ui_haptics: HapticUiStrength::Medium,
+        }
+    }
+}
+
+impl RumbleConfig {
+    pub const fn clamped(self) -> Self {
+        Self {
+            enabled: self.enabled,
+            intensity_pct: clamp_pct(self.intensity_pct),
+            ui_haptics: self.ui_haptics,
+        }
+    }
+
+    /// Effective game rumble multiplier in `0.0..=1.0`.
+    pub fn effective_rumble_scale(self) -> f32 {
+        if !self.enabled {
+            return 0.0;
+        }
+        f32::from(clamp_pct(self.intensity_pct)) / 100.0
+    }
+
+    /// Scale a 16-bit low/high-frequency motor value according to this config.
+    pub fn scale_motor(self, raw_motor: u16) -> u16 {
+        let scaled = (f32::from(raw_motor) * self.effective_rumble_scale()).round();
+        scaled.clamp(0.0, f32::from(u16::MAX)) as u16
+    }
+
+    /// Effective UI haptic pulse gain in `0.0..=1.0`.
+    pub const fn effective_ui_haptic_scale(self) -> f32 {
+        self.ui_haptics.gain()
+    }
+}
+
+// ------------------------------------------------------------------ Thumbstick LED Preset
+
+/// Pure configuration model for controller thumbstick/ring LEDs.
+///
+/// Strictly data-only: this type never writes to sysfs or HID LEDs automatically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ThumbstickLedPreset {
+    #[default]
+    Off,
+    StaticRgb {
+        r: u8,
+        g: u8,
+        b: u8,
+        /// Brightness percentage clamped to `0..=100`.
+        brightness_pct: u8,
+    },
+    BatteryIndicator,
+    FollowTheme,
+}
+
+impl ThumbstickLedPreset {
+    pub const fn clamped(self) -> Self {
+        match self {
+            Self::StaticRgb {
+                r,
+                g,
+                b,
+                brightness_pct,
+            } => Self::StaticRgb {
+                r,
+                g,
+                b,
+                brightness_pct: clamp_pct(brightness_pct),
+            },
+            other => other,
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::StaticRgb { .. } => "Static RGB",
+            Self::BatteryIndicator => "Battery Indicator",
+            Self::FollowTheme => "Follow Theme",
+        }
+    }
+
+    pub const fn label_zh_cn(self) -> &'static str {
+        match self {
+            Self::Off => "关闭",
+            Self::StaticRgb { .. } => "静态 RGB",
+            Self::BatteryIndicator => "电量指示",
+            Self::FollowTheme => "跟随主题",
+        }
+    }
+
+    pub const fn label(self, zh_cn: bool) -> &'static str {
+        if zh_cn {
+            self.label_zh_cn()
+        } else {
+            self.label_en()
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Dual-Stage Analog Triggers
+
+/// Steam Input dual-stage analog trigger response mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerResponseMode {
+    /// Independent threshold checks for soft and full pull.
+    #[default]
+    SimpleThreshold,
+    /// Dynamic peak/trough hysteresis enabling rapid release and re-trigger
+    /// without returning all the way below the initial threshold.
+    HairTrigger,
+    /// Soft pull and full pull are mutually exclusive: a fast pull straight to
+    /// full pull suppresses soft pull, and entering the soft zone first locks
+    /// out full pull until released below the soft threshold.
+    HipFireExclusive,
+    /// Fast pull straight to full pull skips soft pull, while a deliberate soft
+    /// pull can still upgrade immediately into full pull without releasing.
+    HipFireAggressive,
+}
+
+impl TriggerResponseMode {
+    pub const ALL: [Self; 4] = [
+        Self::SimpleThreshold,
+        Self::HairTrigger,
+        Self::HipFireExclusive,
+        Self::HipFireAggressive,
+    ];
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::SimpleThreshold => "Simple Threshold",
+            Self::HairTrigger => "Hair Trigger",
+            Self::HipFireExclusive => "Hip Fire (Exclusive)",
+            Self::HipFireAggressive => "Hip Fire (Aggressive)",
+        }
+    }
+
+    pub const fn label_zh_cn(self) -> &'static str {
+        match self {
+            Self::SimpleThreshold => "简单阈值",
+            Self::HairTrigger => "一触即发",
+            Self::HipFireExclusive => "腰射独占",
+            Self::HipFireAggressive => "腰射激进",
+        }
+    }
+
+    pub const fn label(self, zh_cn: bool) -> &'static str {
+        if zh_cn {
+            self.label_zh_cn()
+        } else {
+            self.label_en()
+        }
+    }
+}
+
+/// Configuration for a Steam Input dual-stage analog trigger (LT or RT).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DualStageTriggerConfig {
+    /// Soft-pull activation threshold in `0.05..=0.90`.
+    pub soft_pull_threshold: f32,
+    /// Full-pull activation threshold in `0.50..=1.00`.
+    pub full_pull_threshold: f32,
+    /// Hysteresis travel delta used by [`TriggerResponseMode::HairTrigger`].
+    pub hair_trigger_release_delta: f32,
+    pub mode: TriggerResponseMode,
+}
+
+impl Default for DualStageTriggerConfig {
+    fn default() -> Self {
+        Self {
+            soft_pull_threshold: 0.25,
+            full_pull_threshold: 0.90,
+            hair_trigger_release_delta: 0.08,
+            mode: TriggerResponseMode::SimpleThreshold,
+        }
+    }
+}
+
+impl DualStageTriggerConfig {
+    pub fn clamped(self) -> Self {
+        let full = finite_clamp(self.full_pull_threshold, FULL_PULL_MIN, FULL_PULL_MAX, 0.90);
+        let soft = finite_clamp(self.soft_pull_threshold, SOFT_PULL_MIN, SOFT_PULL_MAX, 0.25)
+            .min(full);
+        let delta = finite_clamp(
+            self.hair_trigger_release_delta,
+            HAIR_TRIGGER_DELTA_MIN,
+            HAIR_TRIGGER_DELTA_MAX,
+            0.08,
+        );
+        Self {
+            soft_pull_threshold: soft,
+            full_pull_threshold: full,
+            hair_trigger_release_delta: delta,
+            mode: self.mode,
+        }
+    }
+}
+
+/// Digital dual-stage output produced by [`DualStageTriggerState::evaluate`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TriggerOutput {
+    pub soft_active: bool,
+    pub full_active: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum HipFireLock {
+    #[default]
+    None,
+    SoftOnly,
+    FullSkippedSoft,
+}
+
+/// Deterministic state machine for evaluating a dual-stage analog trigger.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DualStageTriggerState {
+    config: DualStageTriggerConfig,
+    soft_active: bool,
+    full_active: bool,
+    soft_peak: f32,
+    soft_trough: f32,
+    soft_armed_hair: bool,
+    full_peak: f32,
+    hip_lock: HipFireLock,
+}
+
+impl Default for DualStageTriggerState {
+    fn default() -> Self {
+        Self::new(DualStageTriggerConfig::default())
+    }
+}
+
+impl DualStageTriggerState {
+    pub fn new(config: DualStageTriggerConfig) -> Self {
+        Self {
+            config: config.clamped(),
+            soft_active: false,
+            full_active: false,
+            soft_peak: 0.0,
+            soft_trough: 0.0,
+            soft_armed_hair: false,
+            full_peak: 0.0,
+            hip_lock: HipFireLock::None,
+        }
+    }
+
+    pub const fn config(&self) -> DualStageTriggerConfig {
+        self.config
+    }
+
+    pub fn set_config(&mut self, config: DualStageTriggerConfig) {
+        self.config = config.clamped();
+        self.reset();
+    }
+
+    pub fn reset(&mut self) {
+        self.soft_active = false;
+        self.full_active = false;
+        self.soft_peak = 0.0;
+        self.soft_trough = 0.0;
+        self.soft_armed_hair = false;
+        self.full_peak = 0.0;
+        self.hip_lock = HipFireLock::None;
+    }
+
+    /// Evaluate the next normalized analog trigger sample (`0.0..=1.0`).
+    /// Non-finite samples (`NaN`, `±Inf`) are treated safely as `0.0`.
+    pub fn evaluate(&mut self, analog: f32) -> TriggerOutput {
+        let a = if analog.is_finite() {
+            analog.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let cfg = self.config.clamped();
+
+        match cfg.mode {
+            TriggerResponseMode::SimpleThreshold => {
+                self.soft_active = a >= cfg.soft_pull_threshold;
+                self.full_active = a >= cfg.full_pull_threshold;
+            }
+            TriggerResponseMode::HairTrigger => {
+                self.eval_hair_trigger(a, cfg);
+            }
+            TriggerResponseMode::HipFireExclusive => {
+                self.eval_hip_fire(a, cfg, true);
+            }
+            TriggerResponseMode::HipFireAggressive => {
+                self.eval_hip_fire(a, cfg, false);
+            }
+        }
+
+        TriggerOutput {
+            soft_active: self.soft_active,
+            full_active: self.full_active,
+        }
+    }
+
+    fn eval_hair_trigger(&mut self, a: f32, cfg: DualStageTriggerConfig) {
+        let delta = cfg.hair_trigger_release_delta;
+
+        // Soft stage with peak-release / trough-retrigger hysteresis.
+        if self.soft_active {
+            if a > self.soft_peak {
+                self.soft_peak = a;
+            }
+            if a <= 0.0 || a <= (self.soft_peak - delta).max(0.0) {
+                self.soft_active = false;
+                self.soft_trough = a;
+                self.soft_armed_hair = a >= cfg.soft_pull_threshold;
+            }
+        } else {
+            if a < self.soft_trough {
+                self.soft_trough = a;
+            }
+            if a < cfg.soft_pull_threshold {
+                self.soft_armed_hair = false;
+            }
+            let engage = if self.soft_armed_hair {
+                a >= self.soft_trough + delta
+            } else {
+                a >= cfg.soft_pull_threshold
+            };
+            if engage {
+                self.soft_active = true;
+                self.soft_peak = a;
+                self.soft_armed_hair = false;
+            }
+        }
+
+        // Full stage with peak-release hysteresis.
+        if self.full_active {
+            if a > self.full_peak {
+                self.full_peak = a;
+            }
+            if a <= 0.0 || a <= (self.full_peak - delta).max(0.0) {
+                self.full_active = false;
+            }
+        } else if a >= cfg.full_pull_threshold {
+            self.full_active = true;
+            self.full_peak = a;
+        }
+    }
+
+    fn eval_hip_fire(&mut self, a: f32, cfg: DualStageTriggerConfig, exclusive: bool) {
+        if a < cfg.soft_pull_threshold {
+            self.hip_lock = HipFireLock::None;
+            self.soft_active = false;
+            self.full_active = false;
+            return;
+        }
+
+        match self.hip_lock {
+            HipFireLock::None => {
+                if a >= cfg.full_pull_threshold {
+                    // Direct jump from below soft threshold straight to full pull:
+                    // skip soft pull until the trigger returns below soft_pull_threshold.
+                    self.hip_lock = HipFireLock::FullSkippedSoft;
+                    self.soft_active = false;
+                    self.full_active = true;
+                } else {
+                    // Entered the soft zone first.
+                    self.hip_lock = HipFireLock::SoftOnly;
+                    self.soft_active = true;
+                    self.full_active = false;
+                }
+            }
+            HipFireLock::FullSkippedSoft => {
+                self.soft_active = false;
+                self.full_active = a >= cfg.full_pull_threshold;
+            }
+            HipFireLock::SoftOnly => {
+                self.soft_active = true;
+                self.full_active = if exclusive {
+                    false
+                } else {
+                    a >= cfg.full_pull_threshold
+                };
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Joystick Response Curves
+
+/// Steam Input joystick radial response curve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StickResponseCurve {
+    #[default]
+    Linear,
+    Relaxed,
+    Aggressive,
+    Wide,
+    ExtraWide,
+}
+
+impl StickResponseCurve {
+    pub const ALL: [Self; 5] = [
+        Self::Linear,
+        Self::Relaxed,
+        Self::Aggressive,
+        Self::Wide,
+        Self::ExtraWide,
+    ];
+
+    /// Exponent `p > 0` for `t^p` on `t in 0.0..=1.0`, guaranteeing strict
+    /// monotonicity and exact endpoints `0.0 -> 0.0`, `1.0 -> 1.0`.
+    pub const fn exponent(self) -> f32 {
+        match self {
+            Self::Linear => 1.0,
+            Self::Relaxed => 1.5,
+            Self::Aggressive => 0.65,
+            Self::Wide => 2.2,
+            Self::ExtraWide => 3.0,
+        }
+    }
+
+    /// Evaluate the normalized radial curve for `t` in `0.0..=1.0`.
+    pub fn evaluate(self, t: f32) -> f32 {
+        if !t.is_finite() || t <= 0.0 {
+            return 0.0;
+        }
+        let clamped = t.clamp(0.0, 1.0);
+        match self {
+            Self::Linear => clamped,
+            _ => clamped.powf(self.exponent()).clamp(0.0, 1.0),
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Linear => "Linear",
+            Self::Relaxed => "Relaxed",
+            Self::Aggressive => "Aggressive",
+            Self::Wide => "Wide",
+            Self::ExtraWide => "Extra Wide",
+        }
+    }
+
+    pub const fn label_zh_cn(self) -> &'static str {
+        match self {
+            Self::Linear => "线性",
+            Self::Relaxed => "舒缓",
+            Self::Aggressive => "激进",
+            Self::Wide => "宽域",
+            Self::ExtraWide => "超宽域",
+        }
+    }
+
+    pub const fn label(self, zh_cn: bool) -> &'static str {
+        if zh_cn {
+            self.label_zh_cn()
+        } else {
+            self.label_en()
+        }
+    }
+}
+
+/// Steam Input joystick deadzone, anti-deadzone, and response curve configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StickCurveConfig {
+    /// Radial inner deadzone in `0.0..=0.50`.
+    pub inner_deadzone: f32,
+    /// Radial outer deadzone in `0.50..=1.00`.
+    pub outer_deadzone: f32,
+    /// Radial anti-deadzone output floor in `0.0..=0.50`.
+    pub anti_deadzone: f32,
+    pub curve: StickResponseCurve,
+}
+
+impl Default for StickCurveConfig {
+    fn default() -> Self {
+        Self {
+            inner_deadzone: 0.12,
+            outer_deadzone: 0.95,
+            anti_deadzone: 0.0,
+            curve: StickResponseCurve::Linear,
+        }
+    }
+}
+
+impl StickCurveConfig {
+    pub fn clamped(self) -> Self {
+        let inner = finite_clamp(self.inner_deadzone, 0.0, STICK_INNER_DEADZONE_MAX, 0.12);
+        let min_outer = (inner + STICK_DEADZONE_MIN_SPAN).max(STICK_OUTER_DEADZONE_MIN);
+        let outer = finite_clamp(self.outer_deadzone, min_outer, 1.0, 0.95);
+        let anti = finite_clamp(self.anti_deadzone, 0.0, STICK_ANTI_DEADZONE_MAX, 0.0);
+        Self {
+            inner_deadzone: inner,
+            outer_deadzone: outer,
+            anti_deadzone: anti,
+            curve: self.curve,
+        }
+    }
+}
+
+/// Apply radial deadzone, response curve, and anti-deadzone to a raw stick vector `(x, y)`.
+///
+/// - Preserves input direction `(x / |v|, y / |v|)`.
+/// - Clamps output radial magnitude to `0.0..=1.0`.
+/// - Handles `NaN` / `±Inf` / overflow safely by returning `(0.0, 0.0)`.
+/// - Guarantees monotonic radial output across all 5 [`StickResponseCurve`] variants.
+pub fn apply_stick_curve(x: f32, y: f32, cfg: &StickCurveConfig) -> (f32, f32) {
+    if !x.is_finite() || !y.is_finite() {
+        return (0.0, 0.0);
+    }
+    let mag = x.hypot(y);
+    if !mag.is_finite() || mag <= 0.0 {
+        return (0.0, 0.0);
+    }
+
+    let c = cfg.clamped();
+    if mag <= c.inner_deadzone {
+        return (0.0, 0.0);
+    }
+
+    let clamped_mag = mag.min(c.outer_deadzone);
+    let span = (c.outer_deadzone - c.inner_deadzone).max(f32::EPSILON);
+    let normalized = ((clamped_mag - c.inner_deadzone) / span).clamp(0.0, 1.0);
+    let curved = c.curve.evaluate(normalized);
+    let out_mag = (c.anti_deadzone + (1.0 - c.anti_deadzone) * curved).clamp(0.0, 1.0);
+
+    let ux = x / mag;
+    let uy = y / mag;
+    let ox = ux * out_mag;
+    let oy = uy * out_mag;
+    if !ox.is_finite() || !oy.is_finite() {
+        return (0.0, 0.0);
+    }
+    // Guard against 1-ULP overshoot above unit radius.
+    let out_len = ox.hypot(oy);
+    if out_len > 1.0 {
+        (ox / out_len, oy / out_len)
+    } else {
+        (ox, oy)
+    }
+}
+
+// ------------------------------------------------------------------ Ergonomics Profile
+
+/// Complete controller ergonomics profile combining rumble, UI haptics,
+/// left/right joystick curves, left/right dual-stage triggers, and LED preset.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ControllerErgonomicsProfile {
+    pub rumble: RumbleConfig,
+    pub left_stick: StickCurveConfig,
+    pub right_stick: StickCurveConfig,
+    pub left_trigger: DualStageTriggerConfig,
+    pub right_trigger: DualStageTriggerConfig,
+    pub thumbstick_led: ThumbstickLedPreset,
+}
+
+impl ControllerErgonomicsProfile {
+    pub fn clamped(&self) -> Self {
+        Self {
+            rumble: self.rumble.clamped(),
+            left_stick: self.left_stick.clamped(),
+            right_stick: self.right_stick.clamped(),
+            left_trigger: self.left_trigger.clamped(),
+            right_trigger: self.right_trigger.clamped(),
+            thumbstick_led: self.thumbstick_led.clamped(),
+        }
+    }
+
+    /// Serialize this profile to a pretty JSON string after clamping all fields.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(&self.clamped())
+    }
+
+    /// Deserialize a profile from JSON and clamp all numeric fields to safe ranges.
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        let parsed: Self = serde_json::from_str(json)?;
+        Ok(parsed.clamped())
+    }
+
+    pub const fn section_title(zh_cn: bool) -> &'static str {
+        if zh_cn {
+            "控制器触觉与校准"
+        } else {
+            "Controller Haptics & Calibration"
+        }
+    }
+
+    pub const fn rumble_label(zh_cn: bool) -> &'static str {
+        if zh_cn { "震动反馈" } else { "Game Rumble" }
+    }
+
+    pub const fn ui_haptics_label(zh_cn: bool) -> &'static str {
+        if zh_cn {
+            "界面触觉反馈"
+        } else {
+            "UI Haptics"
+        }
+    }
+
+    pub const fn left_stick_label(zh_cn: bool) -> &'static str {
+        if zh_cn {
+            "左摇杆响应曲线"
+        } else {
+            "Left Stick Response Curve"
+        }
+    }
+
+    pub const fn right_stick_label(zh_cn: bool) -> &'static str {
+        if zh_cn {
+            "右摇杆响应曲线"
+        } else {
+            "Right Stick Response Curve"
+        }
+    }
+
+    pub const fn left_trigger_label(zh_cn: bool) -> &'static str {
+        if zh_cn {
+            "左扳机两段式响应"
+        } else {
+            "Left Dual-Stage Trigger"
+        }
+    }
+
+    pub const fn right_trigger_label(zh_cn: bool) -> &'static str {
+        if zh_cn {
+            "右扳机两段式响应"
+        } else {
+            "Right Dual-Stage Trigger"
+        }
+    }
+
+    pub const fn thumbstick_led_label(zh_cn: bool) -> &'static str {
+        if zh_cn {
+            "摇杆灯效预设"
+        } else {
+            "Thumbstick LED Preset"
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rumble_haptics_and_led_clamping() {
+        let cfg = RumbleConfig {
+            enabled: true,
+            intensity_pct: 180,
+            ui_haptics: HapticUiStrength::High,
+        }
+        .clamped();
+        assert_eq!(cfg.intensity_pct, 100);
+        assert!((cfg.effective_rumble_scale() - 1.0).abs() < 1e-6);
+        assert_eq!(cfg.scale_motor(u16::MAX), u16::MAX);
+
+        let half = RumbleConfig {
+            enabled: true,
+            intensity_pct: 50,
+            ui_haptics: HapticUiStrength::Low,
+        };
+        assert_eq!(half.scale_motor(20_000), 10_000);
+        assert!((half.effective_ui_haptic_scale() - 0.35).abs() < 1e-6);
+
+        let off = RumbleConfig {
+            enabled: false,
+            intensity_pct: 100,
+            ui_haptics: HapticUiStrength::Off,
+        };
+        assert_eq!(off.effective_rumble_scale(), 0.0);
+        assert_eq!(off.scale_motor(u16::MAX), 0);
+        assert_eq!(off.effective_ui_haptic_scale(), 0.0);
+
+        let mut prev_gain = -1.0f32;
+        for strength in HapticUiStrength::ALL {
+            assert!(strength.gain() > prev_gain);
+            prev_gain = strength.gain();
+        }
+
+        let led = ThumbstickLedPreset::StaticRgb {
+            r: 12,
+            g: 200,
+            b: 255,
+            brightness_pct: 220,
+        }
+        .clamped();
+        assert_eq!(
+            led,
+            ThumbstickLedPreset::StaticRgb {
+                r: 12,
+                g: 200,
+                b: 255,
+                brightness_pct: 100,
+            }
+        );
+    }
+
+    #[test]
+    fn dual_stage_simple_threshold_and_nan_safety() {
+        let cfg = DualStageTriggerConfig {
+            soft_pull_threshold: 0.25,
+            full_pull_threshold: 0.85,
+            hair_trigger_release_delta: 0.08,
+            mode: TriggerResponseMode::SimpleThreshold,
+        };
+        let mut st = DualStageTriggerState::new(cfg);
+
+        assert_eq!(
+            st.evaluate(0.0),
+            TriggerOutput {
+                soft_active: false,
+                full_active: false
+            }
+        );
+        assert_eq!(
+            st.evaluate(0.24),
+            TriggerOutput {
+                soft_active: false,
+                full_active: false
+            }
+        );
+        assert_eq!(
+            st.evaluate(0.25),
+            TriggerOutput {
+                soft_active: true,
+                full_active: false
+            }
+        );
+        assert_eq!(
+            st.evaluate(0.85),
+            TriggerOutput {
+                soft_active: true,
+                full_active: true
+            }
+        );
+        assert_eq!(
+            st.evaluate(0.60),
+            TriggerOutput {
+                soft_active: true,
+                full_active: false
+            }
+        );
+        assert_eq!(
+            st.evaluate(f32::NAN),
+            TriggerOutput {
+                soft_active: false,
+                full_active: false
+            }
+        );
+        assert_eq!(
+            st.evaluate(f32::INFINITY),
+            TriggerOutput {
+                soft_active: false,
+                full_active: false
+            }
+        );
+    }
+
+    #[test]
+    fn dual_stage_hair_trigger_hysteresis() {
+        let cfg = DualStageTriggerConfig {
+            soft_pull_threshold: 0.25,
+            full_pull_threshold: 0.90,
+            hair_trigger_release_delta: 0.10,
+            mode: TriggerResponseMode::HairTrigger,
+        };
+        let mut st = DualStageTriggerState::new(cfg);
+
+        // Below initial soft threshold -> inactive.
+        assert_eq!(
+            st.evaluate(0.20),
+            TriggerOutput {
+                soft_active: false,
+                full_active: false
+            }
+        );
+        // Cross soft threshold -> active; climb to 0.70.
+        assert_eq!(
+            st.evaluate(0.30),
+            TriggerOutput {
+                soft_active: true,
+                full_active: false
+            }
+        );
+        assert_eq!(
+            st.evaluate(0.70),
+            TriggerOutput {
+                soft_active: true,
+                full_active: false
+            }
+        );
+        // Pull back 0.05 (< 0.10 delta) -> hysteresis keeps soft active.
+        assert_eq!(
+            st.evaluate(0.65),
+            TriggerOutput {
+                soft_active: true,
+                full_active: false
+            }
+        );
+        // Pull back 0.11 (>= 0.10 delta from peak 0.70) -> releases while still > 0.25!
+        assert_eq!(
+            st.evaluate(0.59),
+            TriggerOutput {
+                soft_active: false,
+                full_active: false
+            }
+        );
+        // Small forward jitter (+0.04 < 0.10) stays released.
+        assert_eq!(
+            st.evaluate(0.63),
+            TriggerOutput {
+                soft_active: false,
+                full_active: false
+            }
+        );
+        // Pull forward by +0.11 from trough 0.59 -> rapid hair-trigger re-engage.
+        assert_eq!(
+            st.evaluate(0.70),
+            TriggerOutput {
+                soft_active: true,
+                full_active: false
+            }
+        );
+        // Reach full pull.
+        assert_eq!(
+            st.evaluate(0.95),
+            TriggerOutput {
+                soft_active: true,
+                full_active: true
+            }
+        );
+        // Pull back 0.05 from 0.95 -> both stay active.
+        assert_eq!(
+            st.evaluate(0.90),
+            TriggerOutput {
+                soft_active: true,
+                full_active: true
+            }
+        );
+        // Pull back 0.11 from 0.95 -> both release.
+        assert_eq!(
+            st.evaluate(0.84),
+            TriggerOutput {
+                soft_active: false,
+                full_active: false
+            }
+        );
+        // Return all the way to rest -> disarms hair re-trigger below soft threshold.
+        assert_eq!(
+            st.evaluate(0.0),
+            TriggerOutput {
+                soft_active: false,
+                full_active: false
+            }
+        );
+        assert_eq!(
+            st.evaluate(0.15),
+            TriggerOutput {
+                soft_active: false,
+                full_active: false
+            }
+        );
+    }
+
+    #[test]
+    fn dual_stage_hip_fire_exclusive_and_aggressive() {
+        let exclusive_cfg = DualStageTriggerConfig {
+            soft_pull_threshold: 0.25,
+            full_pull_threshold: 0.85,
+            hair_trigger_release_delta: 0.08,
+            mode: TriggerResponseMode::HipFireExclusive,
+        };
+        let mut ex = DualStageTriggerState::new(exclusive_cfg);
+
+        // Fast jump directly to full pull skips soft pull.
+        assert_eq!(
+            ex.evaluate(0.92),
+            TriggerOutput {
+                soft_active: false,
+                full_active: true
+            }
+        );
+        // Releasing into the soft zone keeps soft suppressed until below soft threshold.
+        assert_eq!(
+            ex.evaluate(0.50),
+            TriggerOutput {
+                soft_active: false,
+                full_active: false
+            }
+        );
+        // Release fully to reset lock.
+        assert_eq!(
+            ex.evaluate(0.10),
+            TriggerOutput {
+                soft_active: false,
+                full_active: false
+            }
+        );
+        // Enter soft zone first -> locks out full pull in exclusive mode.
+        assert_eq!(
+            ex.evaluate(0.40),
+            TriggerOutput {
+                soft_active: true,
+                full_active: false
+            }
+        );
+        assert_eq!(
+            ex.evaluate(0.98),
+            TriggerOutput {
+                soft_active: true,
+                full_active: false
+            }
+        );
+
+        let aggressive_cfg = DualStageTriggerConfig {
+            mode: TriggerResponseMode::HipFireAggressive,
+            ..exclusive_cfg
+        };
+        let mut agg = DualStageTriggerState::new(aggressive_cfg);
+
+        // Fast jump skips soft pull.
+        assert_eq!(
+            agg.evaluate(0.95),
+            TriggerOutput {
+                soft_active: false,
+                full_active: true
+            }
+        );
+        agg.evaluate(0.0);
+        // Soft pull can upgrade immediately to full pull in aggressive mode.
+        assert_eq!(
+            agg.evaluate(0.45),
+            TriggerOutput {
+                soft_active: true,
+                full_active: false
+            }
+        );
+        assert_eq!(
+            agg.evaluate(0.95),
+            TriggerOutput {
+                soft_active: true,
+                full_active: true
+            }
+        );
+    }
+
+    #[test]
+    fn all_five_stick_curves_monotonicity_direction_and_ordering() {
+        let angles = [0.0_f32, 0.785_398_2, 2.356_194_5, 4.712_389];
+        for curve in StickResponseCurve::ALL {
+            let cfg = StickCurveConfig {
+                inner_deadzone: 0.10,
+                outer_deadzone: 0.95,
+                anti_deadzone: 0.0,
+                curve,
+            };
+            for &angle in &angles {
+                let (dx, dy) = (angle.cos(), angle.sin());
+                let mut prev_mag = 0.0_f32;
+                for step in 0..=100 {
+                    let r = step as f32 / 100.0;
+                    let (ox, oy) = apply_stick_curve(dx * r, dy * r, &cfg);
+                    let mag = ox.hypot(oy);
+                    assert!(mag.is_finite(), "non-finite output for {curve:?} at r={r}");
+                    assert!(
+                        (0.0..=1.0 + 1e-6).contains(&mag),
+                        "magnitude {mag} out of bounds for {curve:?}"
+                    );
+                    assert!(
+                        mag + 1e-6 >= prev_mag,
+                        "non-monotonic output for {curve:?}: prev={prev_mag}, cur={mag} at r={r}"
+                    );
+                    if mag > 1e-4 {
+                        let dot = (ox / mag) * dx + (oy / mag) * dy;
+                        assert!(
+                            dot > 0.999_9,
+                            "direction drifted for {curve:?}: dot={dot}"
+                        );
+                    }
+                    prev_mag = mag;
+                }
+                assert!((prev_mag - 1.0).abs() < 1e-5, "{curve:?} should reach 1.0 at full deflection");
+            }
+        }
+
+        // Ordering at midpoint t = 0.5: ExtraWide < Wide < Relaxed < Linear < Aggressive.
+        let ew = StickResponseCurve::ExtraWide.evaluate(0.5);
+        let w = StickResponseCurve::Wide.evaluate(0.5);
+        let rel = StickResponseCurve::Relaxed.evaluate(0.5);
+        let lin = StickResponseCurve::Linear.evaluate(0.5);
+        let agg = StickResponseCurve::Aggressive.evaluate(0.5);
+        assert!(ew < w && w < rel && rel < lin && lin < agg);
+    }
+
+    #[test]
+    fn stick_curve_nan_inf_and_diagonal_clamp_safety() {
+        let cfg = StickCurveConfig::default();
+        for &(x, y) in &[
+            (f32::NAN, 0.5),
+            (0.5, f32::NAN),
+            (f32::INFINITY, 0.0),
+            (0.0, f32::NEG_INFINITY),
+            (f32::MAX, f32::MAX),
+            (0.0, 0.0),
+        ] {
+            let (ox, oy) = apply_stick_curve(x, y, &cfg);
+            assert_eq!((ox, oy), (0.0, 0.0));
+        }
+
+        // Diagonal corner (1.0, 1.0) clamps to unit circle while preserving 45-deg direction.
+        let (ox, oy) = apply_stick_curve(1.0, 1.0, &cfg);
+        assert!((ox.hypot(oy) - 1.0).abs() < 1e-5);
+        assert!((ox - oy).abs() < 1e-5);
+        assert!(ox > 0.0 && oy > 0.0);
+
+        // NaN/Inf config fields clamp to safe finite values.
+        let bad = StickCurveConfig {
+            inner_deadzone: f32::NAN,
+            outer_deadzone: f32::INFINITY,
+            anti_deadzone: f32::NEG_INFINITY,
+            curve: StickResponseCurve::Wide,
+        }
+        .clamped();
+        assert!(bad.inner_deadzone.is_finite());
+        assert!(bad.outer_deadzone > bad.inner_deadzone);
+        assert!(bad.anti_deadzone.is_finite());
+    }
+
+    #[test]
+    fn stick_anti_deadzone_floor() {
+        let cfg = StickCurveConfig {
+            inner_deadzone: 0.10,
+            outer_deadzone: 0.95,
+            anti_deadzone: 0.25,
+            curve: StickResponseCurve::Relaxed,
+        };
+
+        // Inside deadzone -> zero.
+        assert_eq!(apply_stick_curve(0.09, 0.0, &cfg), (0.0, 0.0));
+
+        // Immediately outside deadzone -> jumps cleanly to at least anti_deadzone floor.
+        let (ox, oy) = apply_stick_curve(0.105, 0.0, &cfg);
+        assert_eq!(oy, 0.0);
+        assert!(ox >= 0.25, "expected >= anti_deadzone 0.25, got {ox}");
+        assert!(ox < 0.30, "expected slightly above 0.25, got {ox}");
+
+        // Saturates cleanly to 1.0 at outer_deadzone.
+        let (fx, fy) = apply_stick_curve(0.95, 0.0, &cfg);
+        assert_eq!(fy, 0.0);
+        assert!((fx - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn profile_serde_json_round_trip_and_labels() {
+        let profile = ControllerErgonomicsProfile {
+            rumble: RumbleConfig {
+                enabled: true,
+                intensity_pct: 75,
+                ui_haptics: HapticUiStrength::Low,
+            },
+            left_stick: StickCurveConfig {
+                inner_deadzone: 0.15,
+                outer_deadzone: 0.92,
+                anti_deadzone: 0.10,
+                curve: StickResponseCurve::Wide,
+            },
+            right_stick: StickCurveConfig {
+                inner_deadzone: 0.08,
+                outer_deadzone: 0.98,
+                anti_deadzone: 0.05,
+                curve: StickResponseCurve::ExtraWide,
+            },
+            left_trigger: DualStageTriggerConfig {
+                soft_pull_threshold: 0.20,
+                full_pull_threshold: 0.85,
+                hair_trigger_release_delta: 0.06,
+                mode: TriggerResponseMode::HairTrigger,
+            },
+            right_trigger: DualStageTriggerConfig {
+                soft_pull_threshold: 0.30,
+                full_pull_threshold: 0.90,
+                hair_trigger_release_delta: 0.10,
+                mode: TriggerResponseMode::HipFireExclusive,
+            },
+            thumbstick_led: ThumbstickLedPreset::StaticRgb {
+                r: 255,
+                g: 64,
+                b: 128,
+                brightness_pct: 80,
+            },
+        };
+
+        let json = profile.to_json().expect("serialize profile");
+        let restored = ControllerErgonomicsProfile::from_json(&json).expect("deserialize profile");
+        assert_eq!(restored, profile);
+
+        // Empty JSON object falls back cleanly to defaults.
+        let defaults = ControllerErgonomicsProfile::from_json("{}").expect("default json");
+        assert_eq!(defaults, ControllerErgonomicsProfile::default());
+
+        // Labels exist and differ between en and zh-CN.
+        for s in HapticUiStrength::ALL {
+            assert!(!s.label(false).is_empty());
+            assert!(!s.label(true).is_empty());
+            assert_ne!(s.label(false), s.label(true));
+        }
+        for m in TriggerResponseMode::ALL {
+            assert!(!m.label(false).is_empty());
+            assert!(!m.label(true).is_empty());
+            assert_ne!(m.label(false), m.label(true));
+        }
+        for c in StickResponseCurve::ALL {
+            assert!(!c.label(false).is_empty());
+            assert!(!c.label(true).is_empty());
+            assert_ne!(c.label(false), c.label(true));
+        }
+        for led in [
+            ThumbstickLedPreset::Off,
+            ThumbstickLedPreset::StaticRgb {
+                r: 0,
+                g: 0,
+                b: 0,
+                brightness_pct: 50,
+            },
+            ThumbstickLedPreset::BatteryIndicator,
+            ThumbstickLedPreset::FollowTheme,
+        ] {
+            assert!(!led.label(false).is_empty());
+            assert!(!led.label(true).is_empty());
+            assert_ne!(led.label(false), led.label(true));
+        }
+        assert_ne!(
+            ControllerErgonomicsProfile::section_title(false),
+            ControllerErgonomicsProfile::section_title(true)
+        );
+        assert_ne!(
+            ControllerErgonomicsProfile::rumble_label(false),
+            ControllerErgonomicsProfile::rumble_label(true)
+        );
+        assert_ne!(
+            ControllerErgonomicsProfile::ui_haptics_label(false),
+            ControllerErgonomicsProfile::ui_haptics_label(true)
+        );
+        assert_ne!(
+            ControllerErgonomicsProfile::left_stick_label(false),
+            ControllerErgonomicsProfile::left_stick_label(true)
+        );
+        assert_ne!(
+            ControllerErgonomicsProfile::right_stick_label(false),
+            ControllerErgonomicsProfile::right_stick_label(true)
+        );
+        assert_ne!(
+            ControllerErgonomicsProfile::left_trigger_label(false),
+            ControllerErgonomicsProfile::left_trigger_label(true)
+        );
+        assert_ne!(
+            ControllerErgonomicsProfile::right_trigger_label(false),
+            ControllerErgonomicsProfile::right_trigger_label(true)
+        );
+        assert_ne!(
+            ControllerErgonomicsProfile::thumbstick_led_label(false),
+            ControllerErgonomicsProfile::thumbstick_led_label(true)
+        );
+    }
+}
