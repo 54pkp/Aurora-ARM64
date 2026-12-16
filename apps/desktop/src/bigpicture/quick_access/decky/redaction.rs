@@ -191,11 +191,11 @@ fn identifier_tokens(method: &str) -> Vec<String> {
 /// `download_update`, `self_update`). Read-only status queries such as
 /// `update_state` or `get_update_status` return `false`.
 pub(super) fn is_update_or_upgrade_method(method: &str) -> bool {
-    let lower = method.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower == "update_state" {
+    let trimmed = method.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("update_state") {
         return false;
     }
-    let tokens = identifier_tokens(&lower);
+    let tokens = identifier_tokens(trimmed);
     if tokens.is_empty() {
         return false;
     }

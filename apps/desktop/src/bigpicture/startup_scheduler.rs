@@ -644,7 +644,19 @@ impl StartupScheduler {
 
     fn update_interactive_milestone(&mut self, rel_now: u64) {
         if self.interactive_ready_at_ms.is_none() && self.is_interactive_ready() {
-            self.interactive_ready_at_ms = Some(rel_now);
+            let latest_phase1_ms = self
+                .tasks
+                .values()
+                .filter(|rec| rec.phase == StartupPhase::Phase1Interactive)
+                .filter_map(|rec| rec.finished_at_ms)
+                .max()
+                .unwrap_or(0);
+            let milestone_ms = self
+                .first_frame_painted_at_ms
+                .unwrap_or(0)
+                .max(latest_phase1_ms)
+                .max(rel_now);
+            self.interactive_ready_at_ms = Some(milestone_ms);
         }
     }
 }

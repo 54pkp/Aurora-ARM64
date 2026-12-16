@@ -2427,7 +2427,7 @@ mod tests {
     #[test]
     fn p01b_08_and_p09b_10_upgrade_and_outbound_report_methods_cannot_be_persisted() {
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let root = dir.path().to_path_buf();
+        let root = dir.path().join("config");
         let owner = 76561198000000777u64;
         let vela = plugin("Vela", Some("0.25.1"), false);
         let scope = scope_at(&root, owner, &vela, &code_a());

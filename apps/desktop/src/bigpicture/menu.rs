@@ -3101,18 +3101,34 @@ mod power_tests {
         assert!(m.cancelled && m.view == View::Power);
         assert!(!m.release_pad(Some(Duration::from_millis(20))));
 
-        // 5. Locking the session does not interrupt downloads, so it stays valid when a download starts.
+        // 5. Locking the session does not interrupt downloads, so its review snapshot
+        // does not bind to download state and stays valid when a download starts
+        // (once a verified lock handler reports Lock as Ready).
         let mut lock_menu = Menu::new(0.0);
         lock_menu.set_view(View::ConfirmSystem(PowerAction::Lock));
         let mut lock_state = client::State::default();
         lock_state.steam_id = 7;
-        let (before_lock, dl_lock0) = review_snapshot(View::ConfirmSystem(PowerAction::Lock), &lock_state, &power);
+        let (mut before_lock, dl_lock0) = review_snapshot(View::ConfirmSystem(PowerAction::Lock), &lock_state, &power);
         assert_eq!(dl_lock0, None);
+        assert_eq!(before_lock.active_download_count, 0);
+        assert_eq!(
+            before_lock.power.and_then(|p| p.availability),
+            Some(Availability::Blocked(Blocked::LockHandlerMissing))
+        );
+        before_lock.power = Some(PowerReview {
+            action: PowerAction::Lock,
+            availability: Some(Availability::Ready),
+        });
         assert!(!lock_menu.review(before_lock, false));
         assert!(lock_menu.review(before_lock, false));
         lock_state.download_queue.push(55);
-        let (after_lock, dl_lock1) = review_snapshot(View::ConfirmSystem(PowerAction::Lock), &lock_state, &power);
+        let (mut after_lock, dl_lock1) = review_snapshot(View::ConfirmSystem(PowerAction::Lock), &lock_state, &power);
         assert_eq!(dl_lock1, None);
+        assert_eq!(after_lock.active_download_count, 0);
+        after_lock.power = Some(PowerReview {
+            action: PowerAction::Lock,
+            availability: Some(Availability::Ready),
+        });
         assert!(lock_menu.review(after_lock, false));
     }
 

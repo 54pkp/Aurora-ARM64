@@ -2095,14 +2095,23 @@ fn draw_panel(
     let count = state.pinyin.candidates().len();
     let candidate = |i: usize| Id::unique(("bp-osk-pinyin", i));
     // At either end of the list the page arrow itself disappears.
-    // Focus::end keeps a still-visible arrow, otherwise use the nearest word.
-    let fallback = if count > 0 && state.focus.current == Some(candidate(1)) {
-        candidate(2)
+    // Keep a still-visible arrow, otherwise snap explicitly to the nearest
+    // surviving word before `Focus::end` can fall onto a number-row key.
+    let candidate_fallback = if count > 0 && state.focus.current == Some(candidate(1)) {
+        Some(candidate(2))
     } else if count > 0 && (count + 2..=7).any(|i| state.focus.current == Some(candidate(i))) {
-        candidate(count + 1)
+        Some(candidate(count + 1))
     } else {
-        home_id
+        None
     };
+    if let Some(target) = candidate_fallback
+        && state.focus.current.is_some_and(|c| !state.focus.exists(c))
+        && state.focus.exists(target)
+    {
+        state.focus.current = Some(target);
+        state.focus.by_pointer = false;
+    }
+    let fallback = candidate_fallback.unwrap_or(home_id);
     state.last_caps.clear();
     state.last_caps.extend(caps.iter().map(|c| (c.id, c.rect)));
     state.focus.end(&[fallback, home_id], home_id);

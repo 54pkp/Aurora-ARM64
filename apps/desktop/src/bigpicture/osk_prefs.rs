@@ -293,11 +293,12 @@ impl OskPreferences {
                 deduped.push(lang);
             }
         }
-        if deduped.is_empty() {
+        let reset_to_default = deduped.is_empty();
+        if reset_to_default {
             deduped = Self::default_enabled_languages();
         }
         self.enabled_languages = deduped;
-        if !self.enabled_languages.contains(&self.active_language) {
+        if reset_to_default || !self.enabled_languages.contains(&self.active_language) {
             self.active_language = self.enabled_languages[0];
         }
     }
