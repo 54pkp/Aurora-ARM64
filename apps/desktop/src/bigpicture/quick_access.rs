@@ -1146,7 +1146,7 @@ fn notification_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fra
     rows.heading(&t!("{n} unread", n = unread));
     rows.gap(4.0);
     if unread > 0 && !f.app.demo && f.app.state.notification_live() && rows.button(qa_id("mark-all"), icons::CHECK, t!("Mark all as read"), "", false) {
-        if let Some(cmd) = f.app.state.notification_read(None) { f.app.client.send(cmd); }
+        if let Some(cmd) = f.app.state.mark_notification_read(None) { f.app.client.send(cmd); }
     }
     let shared = f.app.shared_flags();
     let flags = *shared.lock().unwrap();
@@ -1169,6 +1169,17 @@ fn notification_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fra
         false,
     ) {
         shared.lock().unwrap().toast_messages = !flags.toast_messages;
+        f.app.refresh_popups();
+        rows.ui.ctx().request_repaint();
+    }
+    if rows.button(
+        qa_id("hide-chat-previews"),
+        icons::EYE_SLASH,
+        t!("Hide chat previews"),
+        toggle_value(flags.hide_chat_previews),
+        false,
+    ) {
+        shared.lock().unwrap().hide_chat_previews = !flags.hide_chat_previews;
         f.app.refresh_popups();
         rows.ui.ctx().request_repaint();
     }
@@ -1201,11 +1212,12 @@ fn notification_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fra
     rows.separator();
     if let Some(data) = data.filter(|n| !n.items.is_empty()) {
         let mut navigated = false;
+        let mut mark_read_id: Option<u64> = None;
         let s = rows.s;
-        for n in data.items.iter().take(15) {
+        for (idx, n) in data.items.iter().take(15).enumerate() {
             let (icon, text) = crate::shell::notification_text(&f.app.state, n);
             let rect = rows.next_rect(82.0);
-            let hit = rows.tile(Id::unique(("bp-qa-notification", n.id)), rect);
+            let hit = rows.tile(Id::unique(("bp-qa-notification", n.id, idx)), rect);
             if rect.intersects(rows.clip) {
                 let color = if n.read { f.t.text_dim } else { f.t.text };
                 let pic = Rect::from_center_size(rect.left_center() + vec2(38.0 * s, 0.0), vec2(50.0 * s, 50.0 * s));
@@ -1237,7 +1249,7 @@ fn notification_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fra
             }
             if hit.activated && !navigated {
                 if !n.read && !f.app.demo {
-                    if let Some(cmd) = f.app.state.notification_read(Some(n.id)) { f.app.client.send(cmd); }
+                    mark_read_id = Some(n.id);
                 }
                 let queued = f.actions.len();
                 navigated = crate::shell::open_notification(rows.ui.ctx(), &f.app.state, n, f.actions);
@@ -1245,6 +1257,11 @@ fn notification_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fra
                     f.actions.remove(queued);
                     bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
                 }
+            }
+        }
+        if let Some(id) = mark_read_id {
+            if let Some(cmd) = f.app.state.mark_notification_read(Some(id)) {
+                f.app.client.send(cmd);
             }
         }
         navigated
