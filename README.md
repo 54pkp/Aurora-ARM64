@@ -10,7 +10,7 @@
 
 A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to use Aurora from sign-in through game launch, the in-game menu and resume. The interface uses Rust and egui. Games use native Wayland where possible, with Xwayland, FEX, Wine or Proton when needed.
 
-**Development preview · 16 Dec 2026, 17:02 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
+**Development preview · 16 Dec 2026, 17:27 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
 
 **VVVVVV, TUNIC, and Toukiden 2 (approved Steam handoff) all ran fullscreen on Odin 3 with zero Gamescope.** All 17 Round-1 physical-screen failures are now cleared (17/17 passed). Keep your current launcher available while end-to-end checklist regression continues.
 
@@ -26,18 +26,18 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 
 **On-device tests.** Round 1 covered 86 scenarios. Of those, 58 passed, 17 failed, 8 were blocked and 3 were observations. All 17 failures passed their second-round retests. In [round 3](docs/odin3-game-mode.zh-CN.md#第三轮内屏回归), [build `300253b`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49795854604) ran VVVVVV at 1920 × 1080 on the 120 Hz internal display. Closing the game returned focus to its details page by the second 200 ms check after closing the window. After a display ownership error on reboot, restarting Steam Game Mode restored the display.
 
-**December 17 device checks.** [Build `c009c82`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49835015576) passed 2,115 automated tests with 3 ignored. On Odin 3, account and family information (C03) and community browsing (N06) passed. Three more checks passed in VVVVVV on Odin 3. They cover touch and controller handoff (W12), background load and menu toggling (W18), and in-game navigation (W19). Page checks included pointer and keyboard input. Direct scanout fell from 120/120 to 0/120 sampled frames after navigating several pages. The main menu button plus X did not open the keyboard. Wishlist details were missing for 389 items. Steam regained display control on its first attempt with no commit errors.
+**December 17 device checks.** [Build `c009c82`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49835015576) passed 2,115 automated tests with 3 ignored. On Odin 3, account and family information (C03) and community browsing (N06) passed. In VVVVVV, touch and controller handoff, menu toggling and navigation worked in the first session. A later run exposed intermittent game detection and a focus regression (W11). A pending attention flag kept Aurora hidden after exit. Clearing only that flag restored the launcher within about 80 ms. Scanout recovery, the keyboard shortcut and market listings remain open.
 
 **Current limitations.** A manifest download returned HTTP 403. The cause remains open. The full regression, in-game text entry, cloud conflict handling, physical suspend and resume, TUNIC Steamworks integration and direct scanout during gameplay still need verification.
 
 <!-- odin3-progress:begin -->
 
-**49/118 acceptance checks passed (41.5%).** 49 in development, 1 untested and 19 with known gaps.
+**48/118 acceptance checks passed (40.7%).** 50 in development, 1 untested and 19 with known gaps.
 
 | Module | Total | Verified | In development | Untested | Known gaps |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Builds, sessions and rollback | 7 | 4 | 2 | 0 | 1 |
-| Wayland, direct scanout and HDR | 23 | 15 | 7 | 0 | 1 |
+| Wayland, direct scanout and HDR | 23 | 14 | 8 | 0 | 1 |
 | Accounts, offline mode and Chinese support | 11 | 8 | 3 | 0 | 0 |
 | Home, library and installation | 11 | 7 | 4 | 0 | 0 |
 | Game launch, overlay and cloud saves | 17 | 5 | 10 | 1 | 1 |
@@ -46,7 +46,7 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 | Store, social features and community | 8 | 1 | 7 | 0 | 0 |
 | Decky Loader and plugin UI host | 6 | 4 | 2 | 0 | 0 |
 | Plugin features and interoperability | 21 | 1 | 4 | 0 | 16 |
-| **Total** | 118 | 49 | 49 | 1 | 19 |
+| **Total** | 118 | 48 | 50 | 1 | 19 |
 
 Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal weight. A row counts only when all its checks pass, including isolated device tests where specified. The 7 historical baselines and build records are excluded. This percentage measures verification coverage. It cannot predict the remaining work or the share of games that will run.
 
