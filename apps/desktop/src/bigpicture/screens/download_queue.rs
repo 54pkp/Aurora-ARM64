@@ -91,6 +91,110 @@ pub(super) fn review(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, queued:
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueVisualState {
+    Empty,
+    Queued,
+    Active,
+    Paused,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TransferMetrics {
+    fraction: f32,
+    bytes_line: String,
+    rate_eta_line: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ConfirmLayout {
+    card: egui::Rect,
+    title_pos: egui::Pos2,
+    badge_pos: egui::Pos2,
+    bar: Option<egui::Rect>,
+    bytes_pos: egui::Pos2,
+    rate_pos: egui::Pos2,
+    text_w: f32,
+    warning_top: f32,
+    button_min_w: f32,
+    button_step: f32,
+}
+
+fn display_title(id: AppId, name: Option<&str>) -> String {
+    match name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(n) => format!("{n}  ·  #{id}"),
+        None => format!("#{id}"),
+    }
+}
+
+fn transfer_state(target: Target, status: Option<&DownloadStatus>) -> QueueVisualState {
+    match target {
+        Target::Queued { .. } => QueueVisualState::Queued,
+        Target::Active { paused, .. } => {
+            if status.is_some_and(|d| d.phase == model::DownloadPhase::Failed || d.error.is_some()) {
+                QueueVisualState::Error
+            } else if paused || status.is_some_and(|d| d.paused) {
+                QueueVisualState::Paused
+            } else if status.is_some() {
+                QueueVisualState::Active
+            } else {
+                QueueVisualState::Empty
+            }
+        }
+    }
+}
+
+fn transfer_metrics(status: &DownloadStatus) -> TransferMetrics {
+    let (done, total) = status.shown();
+    let fraction = status.fraction().clamp(0.0, 1.0);
+    let percent = (fraction * 100.0).round().clamp(0.0, 100.0) as u8;
+    let bytes_line = if total > 0 {
+        format!("{percent}%  ·  {} / {}", ui::bytes(done), ui::bytes(total))
+    } else if done > 0 {
+        ui::bytes(done)
+    } else {
+        String::new()
+    };
+    let rate_eta_line = if status.paused {
+        t!("Paused").to_owned()
+    } else if status.speed > 0 {
+        let rate = format!("{}/s", ui::bytes(status.speed));
+        if status.download_total > status.downloaded {
+            let left_bytes = status.download_total.saturating_sub(status.downloaded);
+            let eta_mins = (left_bytes / status.speed / 60).saturating_add(1);
+            format!("{rate}  ·  {}", t!("{time} left", time = ui::playtime(eta_mins)))
+        } else {
+            rate
+        }
+    } else {
+        String::new()
+    };
+    TransferMetrics { fraction, bytes_line, rate_eta_line }
+}
+
+// Fixed card heights and reserved single-line metric slots prevent layout
+// jitter under the user's thumb/focus while transfer speed or ETA fluctuates.
+fn confirm_layout(left: f32, top: f32, width: f32, s: f32, state: QueueVisualState) -> ConfirmLayout {
+    let show_bar = matches!(state, QueueVisualState::Active | QueueVisualState::Paused);
+    let pad = 20.0 * s;
+    let text_w = (width - 2.0 * pad).max(120.0 * s);
+    let card_h = if show_bar { 148.0 * s } else { 96.0 * s };
+    let card = egui::Rect::from_min_size(pos2(left, top), egui::vec2(width, card_h));
+    ConfirmLayout {
+        card,
+        title_pos: pos2(left + pad, top + 16.0 * s),
+        badge_pos: pos2(left + pad, top + 52.0 * s),
+        bar: show_bar.then(|| egui::Rect::from_min_size(pos2(left + pad, top + 88.0 * s), egui::vec2(text_w, 12.0 * s))),
+        bytes_pos: pos2(left + pad, top + 112.0 * s),
+        rate_pos: pos2(card.right() - pad, top + 112.0 * s),
+        text_w,
+        warning_top: card.bottom() + 22.0 * s,
+        button_min_w: (260.0 * s).min(width),
+        button_step: 96.0 * s,
+    }
+}
+
 pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review: Review) -> f32 {
     let input = input(ui);
     if !available(bp, ui, f) || Review::current(&f.app.state, review.id, input.as_ref()) != Some(review) {
@@ -107,10 +211,54 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
         Target::Active { .. } => (t!("Cancel download"), t!("Canceling may delete partial files and stop automatic updates for this version.")),
     };
     heading(ui, f, &mut y, label);
-    let name = f.app.state.app_name(review.id).unwrap_or_default();
-    let title = format!("#{}  {name}", review.id);
-    y = paint::wrapped(ui.painter(), pos2(left, y), &title, w::font_bold(26.0 * s), f.t.text, width, 2).bottom() + 18.0 * s;
-    y = paint::wrapped(ui.painter(), pos2(left, y), warning, w::font(23.0 * s), f.t.away, width, 6).bottom() + 36.0 * s;
+
+    let status = f.app.state.downloads.get(&review.id);
+    let state = transfer_state(review.target, status);
+    let layout = confirm_layout(left, y, width, s, state);
+    let title = display_title(review.id, f.app.state.app_name(review.id));
+    let p = ui.painter();
+    p.rect_filled(layout.card, paint::radius(16.0 * s), egui::Color32::from_black_alpha(110));
+    paint::line(p, layout.title_pos, egui::Align2::LEFT_TOP, &title, w::font_bold(26.0 * s), f.t.text, layout.text_w);
+    let (badge, badge_color) = match state {
+        QueueVisualState::Queued => (t!("Queued").to_owned(), f.t.text_dim),
+        QueueVisualState::Paused => (t!("Paused").to_owned(), f.t.away),
+        QueueVisualState::Active => (
+            status.map(|d| i18n::tr_dyn(held_ui::activity(d))).unwrap_or_default(),
+            f.t.accent,
+        ),
+        QueueVisualState::Error => (t!("Failed").to_owned(), f.t.away),
+        QueueVisualState::Empty => (String::new(), f.t.text_dim),
+    };
+    if !badge.is_empty() {
+        paint::line(p, layout.badge_pos, egui::Align2::LEFT_TOP, &badge, w::font_medium(20.0 * s), badge_color, layout.text_w);
+    }
+    if let (Some(bar), Some(d)) = (layout.bar, status) {
+        let metrics = transfer_metrics(d);
+        paint::bar(ui, &f.t, bar, metrics.fraction, state == QueueVisualState::Active);
+        if !metrics.bytes_line.is_empty() {
+            paint::line(
+                p,
+                layout.bytes_pos,
+                egui::Align2::LEFT_TOP,
+                &metrics.bytes_line,
+                w::font(18.0 * s),
+                f.t.text_dim,
+                layout.text_w * 0.56,
+            );
+        }
+        if !metrics.rate_eta_line.is_empty() {
+            paint::line(
+                p,
+                layout.rate_pos,
+                egui::Align2::RIGHT_TOP,
+                &metrics.rate_eta_line,
+                w::font_medium(18.0 * s),
+                if state == QueueVisualState::Paused { f.t.away } else { f.t.text_dim },
+                layout.text_w * 0.42,
+            );
+        }
+    }
+    y = paint::wrapped(ui.painter(), pos2(left, layout.warning_top), warning, w::font(23.0 * s), f.t.away, width, 6).bottom() + 34.0 * s;
 
     let key = Id::unique(("bp-download-review", review.owner, review.id, bp.page_since.to_bits()));
     let back = key.with("back");
@@ -126,10 +274,15 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
         bp.focus.current = Some(back);
         ui.ctx().request_repaint();
     }
-    let (_, keep) = button(bp, ui, f, back, pos2(left, y), 220.0 * s, None, t!("Back"), Kind::Primary, None);
-    y += 94.0 * s;
+    let back_label = t!("Back");
+    let btn_w = paint::pill_width(ui, false, back_label, s)
+        .max(paint::pill_width(ui, true, label, s))
+        .max(layout.button_min_w)
+        .min(width);
+    let (_, keep) = button(bp, ui, f, back, pos2(left, y), btn_w, None, back_label, Kind::Primary, None);
+    y += layout.button_step;
     let focused = bp.focus.current == Some(accept);
-    let (_, cancel) = button(bp, ui, f, accept, pos2(left, y), 220.0 * s, Some(icons::TRASH), label, Kind::Danger, None);
+    let (_, cancel) = button(bp, ui, f, accept, pos2(left, y), btn_w, Some(icons::TRASH), label, Kind::Danger, None);
     let clicked = cancel.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
     if keep.activated {
         bp.back(f.now);
@@ -194,7 +347,7 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
     };
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
-    let rect = egui::Rect::from_min_size(pos2(left, *y), egui::vec2(width, 62.0 * f.s));
+    let rect = egui::Rect::from_min_size(pos2(left, *y), egui::vec2(width, 68.0 * f.s));
     let key = Id::unique(("bp-dl-done", state.steam_id, id, manage));
     if super::compact_row(bp, ui, f, key, rect, icon, &name, label).activated {
         // Management already checks ownership, installed copy, connectivity
@@ -205,11 +358,24 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
             super::open_game(bp, f, id);
         }
     }
-    *y = rect.bottom() + 8.0 * f.s;
+    *y = rect.bottom() + 10.0 * f.s;
     if result == Outcome::Failed {
         let reason = detail(d.error.as_deref().unwrap_or_default());
-        *y = paint::wrapped(ui.painter(), pos2(left + 16.0 * f.s, *y), &reason, w::font(20.0 * f.s),
-            f.t.away, width - 32.0 * f.s, 4).bottom() + 18.0 * f.s;
+        let text_rect = paint::wrapped(
+            ui.painter(),
+            pos2(left + 20.0 * f.s, *y),
+            &reason,
+            w::font(20.0 * f.s),
+            f.t.away,
+            (width - 36.0 * f.s).max(120.0 * f.s),
+            4,
+        );
+        let accent = egui::Rect::from_min_max(
+            pos2(left + 8.0 * f.s, text_rect.top() + 2.0 * f.s),
+            pos2(left + 11.0 * f.s, text_rect.bottom() - 2.0 * f.s),
+        );
+        ui.painter().rect_filled(accent, paint::radius(1.5 * f.s), f.t.away);
+        *y = text_rect.bottom() + 18.0 * f.s;
     }
 }
 
@@ -297,5 +463,59 @@ mod tests {
         assert_eq!(history.iter().map(|d| d.app_id).collect::<Vec<_>>(), [10, 11, 9, 1, 2, 3, 4, 5]);
         assert_eq!(outcome(history[2]), Outcome::Canceled);
         assert_eq!(detail(" "), t!("The last download did not finish."));
+    }
+
+    #[test]
+    fn confirm_layout_is_jitter_free_across_empty_queued_paused_and_active_states() {
+        assert_eq!(display_title(42, Some("Hades II")), "Hades II  ·  #42");
+        assert_eq!(display_title(42, Some("   ")), "#42");
+        assert_eq!(display_title(42, None), "#42");
+
+        let active_target = Target::Active { job: 1, paused: false };
+        let paused_target = Target::Active { job: 1, paused: true };
+        let queued_target = Target::Queued { revision: 3 };
+
+        assert_eq!(transfer_state(active_target, None), QueueVisualState::Empty);
+        assert_eq!(transfer_state(queued_target, None), QueueVisualState::Queued);
+
+        let mut d = DownloadStatus {
+            app_id: 42,
+            phase: Phase::Downloading,
+            downloaded: 500_000_000,
+            download_total: 1_000_000_000,
+            speed: 10_000_000,
+            ..Default::default()
+        };
+        assert_eq!(transfer_state(active_target, Some(&d)), QueueVisualState::Active);
+        let active_metrics = transfer_metrics(&d);
+        assert!((active_metrics.fraction - 0.5).abs() < 0.001);
+        assert!(active_metrics.bytes_line.starts_with("50%"));
+        assert!(!active_metrics.rate_eta_line.is_empty());
+
+        // Fluctuating speed (including 0 B/s stalls) never alters layout geometry.
+        d.speed = 0;
+        let stalled_metrics = transfer_metrics(&d);
+        assert!(stalled_metrics.rate_eta_line.is_empty());
+        let active_layout = confirm_layout(40.0, 100.0, 900.0, 1.0, QueueVisualState::Active);
+        let paused_layout = confirm_layout(40.0, 100.0, 900.0, 1.0, QueueVisualState::Paused);
+        assert_eq!(active_layout, paused_layout);
+        assert!(active_layout.bar.is_some());
+        assert_eq!(active_layout.button_min_w, 260.0);
+
+        d.paused = true;
+        assert_eq!(transfer_state(paused_target, Some(&d)), QueueVisualState::Paused);
+        assert_eq!(transfer_metrics(&d).rate_eta_line, t!("Paused"));
+
+        d.phase = Phase::Failed;
+        assert_eq!(transfer_state(active_target, Some(&d)), QueueVisualState::Error);
+
+        let queued_layout = confirm_layout(40.0, 100.0, 900.0, 1.0, QueueVisualState::Queued);
+        let empty_layout = confirm_layout(40.0, 100.0, 900.0, 1.0, QueueVisualState::Empty);
+        assert!(queued_layout.bar.is_none());
+        assert_eq!(queued_layout.card.height(), empty_layout.card.height());
+
+        // Narrow viewports clamp button minimum width so hit targets never overflow.
+        let narrow = confirm_layout(10.0, 50.0, 200.0, 1.0, QueueVisualState::Active);
+        assert_eq!(narrow.button_min_w, 200.0);
     }
 }

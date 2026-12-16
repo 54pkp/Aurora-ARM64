@@ -59,26 +59,74 @@ impl Query {
     /// Each term must match a single title, but different terms can come
     /// from different names for the same game (e.g. installed and owned).
     pub(crate) fn matches_any(&self, names: &[&str]) -> bool {
-        self.terms.iter().all(|term| names.iter().any(|name| term.matches(name)))
+        self.terms.iter().all(|term| {
+            names.iter().enumerate().any(|(i, &name)| {
+                !name.is_empty() && !names[..i].contains(&name) && term.matches(name)
+            })
+        })
     }
 }
 
-fn folded(text: &str) -> impl Iterator<Item = char> {
-    text.chars()
-        .map(|ch| match ch {
-            // Full-width ASCII, commonly used in localized titles.
-            '！'..='～' => char::from_u32(ch as u32 - 0xfee0).unwrap(),
-            _ => ch,
-        })
-        .flat_map(char::to_lowercase)
+#[inline]
+fn is_han(ch: char) -> bool {
+    matches!(ch, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{323af}')
 }
 
+#[inline]
+fn is_ascii_separator(b: u8) -> bool {
+    const MASK: u128 = (1 << b' ')
+        | (1 << b'\t')
+        | (1 << b'\n')
+        | (1 << 0x0b)
+        | (1 << 0x0c)
+        | (1 << b'\r')
+        | (1 << b'-')
+        | (1 << b'_')
+        | (1 << b':')
+        | (1 << b'.')
+        | (1 << b'\'')
+        | (1 << b'(')
+        | (1 << b')')
+        | (1 << b'[')
+        | (1 << b']');
+    b < 128 && (MASK & (1u128 << b)) != 0
+}
+
+#[inline]
+fn for_each_folded(text: &str, mut f: impl FnMut(char) -> bool) -> bool {
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            if f(ch.to_ascii_lowercase()) {
+                return true;
+            }
+        } else if ('！'..='～').contains(&ch) {
+            // Full-width ASCII, commonly used in localized titles.
+            let ascii = char::from_u32(ch as u32 - 0xfee0).unwrap();
+            if f(ascii.to_ascii_lowercase()) {
+                return true;
+            }
+        } else if is_han(ch) {
+            if f(ch) {
+                return true;
+            }
+        } else {
+            for lower in ch.to_lowercase() {
+                if f(lower) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[inline]
 fn separator(ch: char) -> bool {
+    if ch.is_ascii() {
+        return is_ascii_separator(ch as u8);
+    }
     ch.is_whitespace()
-        || matches!(
-            ch,
-            '-' | '_' | '–' | '—' | ':' | '.' | '·' | '・' | '\'' | '‘' | '’' | '(' | ')' | '[' | ']' | '【' | '】' | '®' | '™'
-        )
+        || matches!(ch, '–' | '—' | '·' | '・' | '‘' | '’' | '【' | '】' | '®' | '™')
 }
 
 struct Term {
@@ -88,14 +136,17 @@ struct Term {
     breaks: Vec<usize>,
     skip_separators: bool,
     has_latin: bool,
+    key_is_ascii: bool,
+    first_ascii: u8,
+    first_ascii_upper: u8,
 }
 
 impl Term {
     fn new(raw: &str) -> Self {
-        let mut key = String::new();
+        let mut key = String::with_capacity(raw.len());
         let mut breaks = Vec::new();
         let mut pending_break = false;
-        for ch in folded(raw) {
+        for_each_folded(raw, |ch| {
             if separator(ch) {
                 if !key.is_empty() {
                     pending_break = true;
@@ -107,19 +158,30 @@ impl Term {
                 }
                 key.push(ch);
             }
-        }
+            false
+        });
         // A punctuation-only query still searches for that punctuation.
         let skip_separators = !key.is_empty();
         if !skip_separators {
-            key = folded(raw).collect();
+            for_each_folded(raw, |ch| {
+                key.push(ch);
+                false
+            });
         } else if pending_break {
             breaks.push(key.len());
         }
         let has_latin = key.bytes().any(|b| b.is_ascii_lowercase());
-        Self { key, breaks, skip_separators, has_latin }
+        let key_is_ascii = key.is_ascii();
+        let first_ascii = if key_is_ascii && !key.is_empty() { key.as_bytes()[0] } else { 0 };
+        let first_ascii_upper = first_ascii.to_ascii_uppercase();
+        Self { key, breaks, skip_separators, has_latin, key_is_ascii, first_ascii, first_ascii_upper }
     }
 
+    #[inline]
     fn next_break(&self, at: usize) -> (usize, bool) {
+        if self.breaks.is_empty() {
+            return (self.key.len(), false);
+        }
         let idx = self.breaks.partition_point(|&b| b <= at);
         match self.breaks.get(idx) {
             Some(&b) => (b, true),
@@ -127,18 +189,109 @@ impl Term {
         }
     }
 
+    #[inline]
+    fn advance_at(&self, at: usize, ch: char, readings: &[Reading], mut push: impl FnMut(usize)) -> bool {
+        let rest = &self.key[at..];
+        if rest.starts_with(ch) {
+            let next_at = at + ch.len_utf8();
+            if next_at == self.key.len() {
+                return true;
+            }
+            push(next_at);
+        }
+        if readings.is_empty() {
+            return false;
+        }
+        let (limit, has_break) = self.next_break(at);
+        let seg = &self.key[at..limit];
+        let seg_bytes = seg.as_bytes();
+        let seg_first = seg_bytes[0];
+        for (_, code) in readings {
+            let code_bytes = code.as_bytes();
+            if seg_first != code_bytes[0] {
+                continue;
+            }
+            // Without a following separator, the last syllable may still be incomplete.
+            if !has_break && code.starts_with(seg) {
+                return true;
+            }
+            if at + 1 == self.key.len() {
+                return true;
+            }
+            push(at + 1); // ASCII initial
+            if matches!(code_bytes, [b'z' | b'c' | b's', b'h', ..])
+                && matches!(seg_bytes, [_, b'h', ..])
+            {
+                if at + 2 == self.key.len() {
+                    return true;
+                }
+                push(at + 2); // Digraph initial (zh/ch/sh)
+            }
+            if seg.starts_with(code.as_ref()) {
+                if at + code.len() == self.key.len() {
+                    return true;
+                }
+                push(at + code.len());
+            }
+        }
+        false
+    }
+
     fn matches(&self, name: &str) -> bool {
+        if self.key.is_empty() {
+            return true;
+        }
+        if name.is_empty() {
+            return false;
+        }
         if name.is_ascii() {
             // No title allocation or dictionary access for ASCII titles.
-            if !self.key.is_ascii() {
+            if !self.key_is_ascii {
                 return false;
             }
+            let hay = name.as_bytes();
             let key = self.key.as_bytes();
-            let mut bytes =
-                name.bytes().filter(|&b| !self.skip_separators || !separator(char::from(b))).map(|b| b.to_ascii_lowercase());
-            while let Some(b) = bytes.next() {
-                if b == key[0] && bytes.clone().take(key.len() - 1).eq(key[1..].iter().copied()) {
+            if hay.len() < key.len() {
+                return false;
+            }
+            let first = self.first_ascii;
+            let first_upper = self.first_ascii_upper;
+            let rest = &key[1..];
+            let max_start = hay.len() - key.len();
+            if !self.skip_separators {
+                for i in 0..=max_start {
+                    let b = hay[i];
+                    if (b == first || b == first_upper)
+                        && hay[i + 1..i + key.len()]
+                            .iter()
+                            .zip(rest.iter())
+                            .all(|(&h, &k)| h.to_ascii_lowercase() == k)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            for i in 0..=max_start {
+                let b = hay[i];
+                if b != first && b != first_upper {
+                    continue;
+                }
+                if rest.is_empty() {
                     return true;
+                }
+                let mut ki = 0;
+                for &h in &hay[i + 1..] {
+                    if is_ascii_separator(h) {
+                        continue;
+                    }
+                    if h.to_ascii_lowercase() != rest[ki] {
+                        break;
+                    }
+                    ki += 1;
+                    if ki == rest.len() {
+                        return true;
+                    }
                 }
             }
             return false;
@@ -151,68 +304,65 @@ impl Term {
 
         // Track matching byte offsets in the query, never combinations of
         // spellings for the title. Start a fresh match at every character.
+        // Fast stack bitset path avoids per-title heap allocation and sorting
+        // for all typical queries (<= 128 UTF-8 bytes).
+        if self.key.len() <= 128 {
+            let mut active: u128 = 0;
+            return for_each_folded(name, |ch| {
+                if self.skip_separators && separator(ch) {
+                    return false;
+                }
+                let readings = if self.has_latin { spellings(ch) } else { &[] };
+                let mut cur = active | 1u128;
+                let mut next: u128 = 0;
+                while cur != 0 {
+                    let at = cur.trailing_zeros() as usize;
+                    cur &= cur - 1;
+                    if self.advance_at(at, ch, readings, |pos| next |= 1u128 << pos) {
+                        return true;
+                    }
+                }
+                active = next;
+                false
+            });
+        }
+
         let (mut active, mut next) = (Vec::new(), Vec::new());
-        for ch in folded(name) {
+        for_each_folded(name, |ch| {
             if self.skip_separators && separator(ch) {
-                continue;
+                return false;
             }
             let readings = if self.has_latin { spellings(ch) } else { &[] };
             for at in std::iter::once(0).chain(active.drain(..)) {
-                let rest = &self.key[at..];
-                if rest.starts_with(ch) {
-                    if rest.len() == ch.len_utf8() {
-                        return true;
-                    }
-                    next.push(at + ch.len_utf8());
-                }
-                if readings.is_empty() {
-                    continue;
-                }
-                let (limit, has_break) = self.next_break(at);
-                let seg = &self.key[at..limit];
-                for (_, code) in readings {
-                    if seg.as_bytes()[0] != code.as_bytes()[0] {
-                        continue;
-                    }
-                    // Without a following separator, the last syllable may still be incomplete.
-                    if !has_break && code.starts_with(seg) {
-                        return true;
-                    }
-                    if at + 1 == self.key.len() {
-                        return true;
-                    }
-                    next.push(at + 1); // ASCII initial
-                    if matches!(code.as_bytes(), [b'z' | b'c' | b's', b'h', ..])
-                        && matches!(seg.as_bytes(), [_, b'h', ..])
-                    {
-                        if at + 2 == self.key.len() {
-                            return true;
-                        }
-                        next.push(at + 2); // Digraph initial (zh/ch/sh)
-                    }
-                    if seg.starts_with(code.as_ref()) {
-                        if at + code.len() == self.key.len() {
-                            return true;
-                        }
-                        next.push(at + code.len());
-                    }
+                if self.advance_at(at, ch, readings, |pos| next.push(pos)) {
+                    return true;
                 }
             }
             next.sort_unstable();
             next.dedup();
             std::mem::swap(&mut active, &mut next);
-        }
-        false
+            false
+        })
     }
 }
 
 type Reading = (char, Cow<'static, str>);
 
+struct SpellingIndex {
+    rows: Vec<Reading>,
+    // Direct O(1) (start, len) slice table for BMP CJK Unified Ideographs U+4E00..=U+9FFF.
+    bmp: Box<[(u32, u16)]>,
+}
+
+const BMP_START: u32 = 0x4E00;
+const BMP_END: u32 = 0x9FFF;
+const BMP_LEN: usize = (BMP_END - BMP_START + 1) as usize;
+
 fn spellings(ch: char) -> &'static [Reading] {
-    if !matches!(ch, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{323af}') {
+    if !is_han(ch) {
         return &[];
     }
-    static INDEX: OnceLock<Vec<Reading>> = OnceLock::new();
+    static INDEX: OnceLock<SpellingIndex> = OnceLock::new();
     let index = INDEX.get_or_init(|| {
         let mut rows = Vec::new();
         for line in include_str!("../pinyin/lexicon.txt").lines() {
@@ -232,10 +382,30 @@ fn spellings(ch: char) -> &'static [Reading] {
             }
         }
         rows.sort_unstable_by_key(|r| r.0);
-        rows
+        let mut bmp = vec![(0u32, 0u16); BMP_LEN].into_boxed_slice();
+        let mut i = 0;
+        while i < rows.len() {
+            let c = rows[i].0;
+            let start = i;
+            while i < rows.len() && rows[i].0 == c {
+                i += 1;
+            }
+            let code = c as u32;
+            if (BMP_START..=BMP_END).contains(&code) {
+                let len = (i - start).min(u16::MAX as usize) as u16;
+                bmp[(code - BMP_START) as usize] = (start as u32, len);
+            }
+        }
+        SpellingIndex { rows, bmp }
     });
-    let start = index.partition_point(|r| r.0 < ch);
-    let tail = &index[start..];
+    let code = ch as u32;
+    if (BMP_START..=BMP_END).contains(&code) {
+        let (start, len) = index.bmp[(code - BMP_START) as usize];
+        let start = start as usize;
+        return &index.rows[start..start + len as usize];
+    }
+    let start = index.rows.partition_point(|r| r.0 < ch);
+    let tail = &index.rows[start..];
     // Only a few readings per character. Avoid a second binary search.
     &tail[..tail.iter().take_while(|r| r.0 == ch).count()]
 }
@@ -471,5 +641,42 @@ mod tests {
         assert!(Query::new("Moon-").matches("Moon-Base: 2"));
         assert!(Query::new("Moon-").matches("Ｍｏｏｎ—ＢＡＳＥ：２"));
         assert!(Query::new("xi'an").matches("星河：xian"));
+    }
+
+    #[test]
+    fn ascii_separator_mask_matches_char_separator_for_all_ascii_bytes() {
+        for b in 0u8..128 {
+            let ch = char::from(b);
+            let expected = ch.is_whitespace()
+                || matches!(ch, '-' | '_' | ':' | '.' | '\'' | '(' | ')' | '[' | ']');
+            assert_eq!(is_ascii_separator(b), expected, "byte {b:#04x} ({ch:?})");
+            assert_eq!(separator(ch), expected, "char {b:#04x} ({ch:?})");
+        }
+    }
+
+    #[test]
+    fn fast_case_insensitive_ascii_and_cjk_matching_handles_trademarks_and_duplicates() {
+        let query = Query::new("elden ring");
+        assert!(query.matches("ELDEN RING"));
+        assert!(query.matches("ELDEN RING™"));
+        assert!(query.matches("Elden-Ring: Shadow of the Erdtree"));
+        assert!(!query.matches("Elden"));
+        assert!(query.matches_any(&["", "ELDEN RING™", "ELDEN RING™"]));
+        assert!(!query.matches_any(&["", "", "DOOM® Eternal"]));
+
+        // Single-char ASCII and punctuation-only queries on the fast path.
+        assert!(Query::new("e").matches("ELDEN"));
+        assert!(!Query::new("z").matches("ELDEN"));
+        assert!(Query::new(":").matches("Half-Life: Alyx"));
+        assert!(!Query::new(":").matches("Half-Life Alyx"));
+
+        // CJK + Pinyin BMP direct-table lookup and bitset boundary (128 vs 129 bytes).
+        assert!(Query::new("xh").matches("星河列车"));
+        assert!(Query::new("xinghe 2").matches("星河列车：2"));
+        let exact_128 = "a".repeat(128);
+        assert!(Query::new(&exact_128).matches(&format!("星{}", exact_128.to_uppercase())));
+        let over_128 = "a".repeat(129);
+        assert!(Query::new(&over_128).matches(&format!("星{}", over_128.to_uppercase())));
+        assert!(!Query::new(&over_128).matches(&format!("星{}", "A".repeat(128))));
     }
 }
