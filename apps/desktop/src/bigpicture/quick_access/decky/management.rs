@@ -2,6 +2,7 @@
 //! Plugin WebViews have no entry point into this state machine.
 
 mod controls;
+pub(crate) mod rollback_plan;
 mod staging;
 
 use super::grants;
