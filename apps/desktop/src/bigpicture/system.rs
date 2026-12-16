@@ -35,6 +35,7 @@ pub(crate) mod display_mode;
 pub(crate) mod color_adjust;
 pub(crate) mod display_ergonomics;
 pub(crate) mod net_diag;
+pub(crate) mod dock_profile;
 
 impl SystemStatus {
     pub(crate) fn battery_display(&self, bolt: &str) -> Option<String> {
