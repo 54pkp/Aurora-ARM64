@@ -32,6 +32,7 @@ pub(crate) mod process_guard;
 /// Hardware-reported display mode filtering and baseline exit/unplug restoration.
 pub(crate) mod display_mode;
 
+pub(crate) mod display_ergonomics;
 pub(crate) mod net_diag;
 
 impl SystemStatus {
