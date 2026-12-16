@@ -3,10 +3,13 @@
 
 use egui::epaint::Shadow;
 use egui::text::LayoutJob;
-use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Ui, UiBuilder, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 use ui::{Theme, widgets as w};
 
 use super::focus::Hit;
+
+/// Minimum comfortable logical hit-target dimension for handheld controls (Odin 3 1080p@150%).
+pub const MIN_HIT_TARGET_PX: f32 = 44.0;
 
 /// A child Ui over `rect` drawn at `opacity` (for fades).
 pub fn faded(ui: &mut Ui, rect: Rect, opacity: f32) -> Ui {
@@ -20,8 +23,83 @@ pub fn grow(rect: Rect, factor: f32) -> Rect {
     Rect::from_center_size(rect.center(), rect.size() * factor)
 }
 
+/// Expands `rect` around its center so both axes meet [`MIN_HIT_TARGET_PX`].
+pub fn hit_target_rect(rect: Rect) -> Rect {
+    let size = vec2(rect.width().max(MIN_HIT_TARGET_PX), rect.height().max(MIN_HIT_TARGET_PX));
+    Rect::from_center_size(rect.center(), size)
+}
+
+/// Scales a preferred interactive row height by `s`, never dropping below [`MIN_HIT_TARGET_PX`].
+pub fn row_height(preferred: f32, s: f32) -> f32 {
+    if !s.is_finite() || s <= 0.0 || !preferred.is_finite() {
+        return MIN_HIT_TARGET_PX;
+    }
+    (preferred * s).max(MIN_HIT_TARGET_PX)
+}
+
 pub fn radius(r: f32) -> CornerRadius {
-    CornerRadius::same(r.clamp(0.0, 255.0) as u8)
+    let clamped = if r.is_finite() { r.round().clamp(0.0, 255.0) as u8 } else { 0 };
+    CornerRadius::same(clamped)
+}
+
+/// Perceptual relative luminance (`0.0` = black, `1.0` = white) from sRGB channels.
+pub fn relative_luminance(c: Color32) -> f32 {
+    (0.2126 * f32::from(c.r()) + 0.7152 * f32::from(c.g()) + 0.0722 * f32::from(c.b())) / 255.0
+}
+
+/// Dual-contrast focus ring colors `(outer_halo, primary_stroke, inner_keyline)` at `glow` (`0..=1`).
+///
+/// The dark inner keyline separates bright/white cover art from the accent stroke,
+/// while the bright primary stroke separates dark cover art from dark chrome.
+pub fn focus_contrast_colors(t: &Theme, glow: f32) -> (Color32, Color32, Color32) {
+    let g = glow.clamp(0.0, 1.0);
+    if g <= 0.0 {
+        return (Color32::TRANSPARENT, Color32::TRANSPARENT, Color32::TRANSPARENT);
+    }
+    let outer_halo = if t.dark {
+        t.accent.gamma_multiply(0.28 * g)
+    } else {
+        Color32::from_black_alpha((72.0 * g).round() as u8)
+    };
+    let primary_base = if t.dark {
+        w::mix(t.accent, Color32::WHITE, 0.28 * g)
+    } else {
+        w::mix(t.accent, Color32::BLACK, 0.12 * g)
+    };
+    let primary_stroke = primary_base.gamma_multiply(g);
+    let inner_keyline = Color32::from_black_alpha((215.0 * g).round() as u8);
+    (outer_halo, primary_stroke, inner_keyline)
+}
+
+/// Crisp dual-contrast focus frame: outer halo + outer accent stroke + dark inner keyline
+/// so focus remains clearly visible on pure white, bright pastel, and dark cover art.
+pub fn focus_ring(p: &Painter, t: &Theme, rect: Rect, r: f32, s: f32, glow: f32) {
+    if glow <= 0.01 || !rect.is_positive() {
+        return;
+    }
+    let (outer_halo, primary_stroke, inner_keyline) = focus_contrast_colors(t, glow);
+    let r_corner = radius(r);
+    let inner_w = (1.75 * s).clamp(1.25, 3.0);
+    let primary_w = (2.25 * s).clamp(1.5, 4.0);
+    let halo_expand = (2.5 * s).max(2.0);
+    let halo_w = (3.0 * s).clamp(2.0, 5.0);
+
+    p.rect_stroke(
+        rect.expand(halo_expand),
+        radius(r + halo_expand),
+        Stroke::new(halo_w, outer_halo),
+        StrokeKind::Outside,
+    );
+    p.rect_stroke(rect, r_corner, Stroke::new(inner_w, inner_keyline), StrokeKind::Inside);
+    p.rect_stroke(rect, r_corner, Stroke::new(primary_w, primary_stroke), StrokeKind::Outside);
+}
+
+fn track_bg(t: &Theme) -> Color32 {
+    if t.dark {
+        Color32::from_white_alpha(28)
+    } else {
+        Color32::from_black_alpha(26)
+    }
 }
 
 /// One line of text, cut with "…" to fit `max_width`. Returns its rect.
@@ -48,6 +126,9 @@ pub fn wrapped(p: &Painter, pos: Pos2, text: &str, font: FontId, color: Color32,
 }
 
 pub fn text_width(p: &Painter, text: &str, font: FontId) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
     p.layout_no_wrap(text.to_string(), font, Color32::WHITE).size().x
 }
 
@@ -57,7 +138,7 @@ pub fn shadow(p: &Painter, rect: Rect, r: f32, s: f32, strength: f32, color: Col
 }
 
 fn draw_shadow(p: &Painter, rect: Rect, r: f32, s: f32, strength: f32, color: Color32, offset_y: f32) {
-    if strength <= 0.01 {
+    if strength <= 0.01 || !rect.is_positive() || color.a() == 0 {
         return;
     }
     let sh = Shadow {
@@ -71,16 +152,21 @@ fn draw_shadow(p: &Painter, rect: Rect, r: f32, s: f32, strength: f32, color: Co
 
 /// A light sheen that sweeps across `rect` once, `e` going 0→1.
 pub fn sheen(p: &Painter, rect: Rect, e: f32) {
-    if !(0.0..1.0).contains(&e) {
+    if !(0.0..1.0).contains(&e) || !rect.is_positive() {
+        return;
+    }
+    let alpha = ((std::f32::consts::PI * e).sin() * 0.16 * 255.0) as u8;
+    if alpha == 0 {
         return;
     }
     let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
     let w = rect.width().max(rect.height()) * 0.45;
     let x = rect.left() - w + (rect.width() + 2.0 * w) * e;
     let tilt = rect.height() * 0.5;
-    let a = (std::f32::consts::PI * e).sin() * 0.16;
-    let c = Color32::from_white_alpha((a * 255.0) as u8);
+    let c = Color32::from_white_alpha(alpha);
     let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(6);
+    mesh.indices.reserve(12);
     // A slanted band: clear edges, bright middle.
     let pts = [
         (pos2(x - w / 2.0 + tilt, rect.top()), Color32::TRANSPARENT),
@@ -102,16 +188,23 @@ pub fn sheen(p: &Painter, rect: Rect, e: f32) {
 
 /// A round glow: `color` in the middle fading to nothing at `r`.
 pub fn glow(p: &Painter, center: Pos2, r: f32, color: Color32) {
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(center, color);
-    let n = 40;
-    for i in 0..=n {
-        let a = i as f32 / n as f32 * std::f32::consts::TAU;
-        mesh.colored_vertex(center + vec2(a.cos(), a.sin()) * r, Color32::TRANSPARENT);
+    if !r.is_finite() || r <= 0.0 || color.a() == 0 {
+        return;
     }
-    for i in 1..=n as u32 {
+    const SEGMENTS: usize = 40;
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(SEGMENTS + 1);
+    mesh.indices.reserve(SEGMENTS * 3);
+    mesh.colored_vertex(center, color);
+    let step = std::f32::consts::TAU / SEGMENTS as f32;
+    for i in 0..SEGMENTS {
+        let (sin, cos) = (i as f32 * step).sin_cos();
+        mesh.colored_vertex(center + vec2(cos, sin) * r, Color32::TRANSPARENT);
+    }
+    for i in 1..SEGMENTS as u32 {
         mesh.add_triangle(0, i, i + 1);
     }
+    mesh.add_triangle(0, SEGMENTS as u32, 1);
     p.add(mesh);
 }
 
@@ -119,14 +212,22 @@ pub fn glow(p: &Painter, center: Pos2, r: f32, color: Color32) {
 /// `urls` in order of preference. Returns the drawn (grown) rect.
 pub fn art_tile(ui: &mut Ui, t: &Theme, rect: Rect, urls: &[&str], title: &str, hit: &Hit, s: f32, sheen_e: f32) -> Rect {
     let r = 10.0 * s;
+    let r_corner = radius(r);
     let shown = grow(rect, 1.0 + 0.07 * hit.glow);
     shadow(ui.painter(), shown, r, s, 0.35 + 0.65 * hit.glow, Color32::from_black_alpha(200));
-    if !w::paint_cover_first(ui, shown, urls, radius(r)) {
+    if !w::paint_cover_first(ui, shown, urls, r_corner) {
         // Loading, or no art at all: the name on a gradient (like the library's tiles).
         title_card(ui.painter(), t, shown, title, s);
     }
+    let p = ui.painter();
     if hit.focused {
-        sheen(ui.painter(), shown, sheen_e);
+        sheen(p, shown, sheen_e);
+    }
+    if hit.glow > 0.01 {
+        focus_ring(p, t, shown, r, s, hit.glow);
+    } else {
+        let edge = if t.dark { Color32::from_white_alpha(18) } else { Color32::from_black_alpha(24) };
+        p.rect_stroke(shown, r_corner, Stroke::new(s.clamp(0.75, 1.5), edge), StrokeKind::Inside);
     }
     shown
 }
@@ -136,7 +237,9 @@ pub fn title_card(p: &Painter, t: &Theme, rect: Rect, title: &str, s: f32) {
     let r = 10.0 * s;
     p.rect_filled(rect, radius(r), t.surface);
     let inner = rect.shrink(r);
-    w::gradient(&p.with_clip_rect(inner), inner, t.accent.gamma_multiply(0.25), t.accent_2.gamma_multiply(0.25), true);
+    if inner.is_positive() {
+        w::gradient(&p.with_clip_rect(inner), inner, t.accent.gamma_multiply(0.25), t.accent_2.gamma_multiply(0.25), true);
+    }
     wrapped(p, rect.min + vec2(16.0 * s, 16.0 * s), title, w::font_bold(22.0 * s), t.text, rect.width() - 32.0 * s, 4);
 }
 
@@ -155,6 +258,7 @@ pub fn pill(ui: &Ui, t: &Theme, rect: Rect, icon: Option<&str>, label: &str, kin
     let p = ui.painter();
     let shown = grow(rect, 1.0 + 0.04 * hit.glow);
     let r = shown.height() / 2.0;
+    let r_corner = radius(r);
     let (fill, text) = match kind {
         Kind::Play => (t.play, Color32::WHITE),
         Kind::Primary => (t.accent, t.on_accent),
@@ -168,37 +272,61 @@ pub fn pill(ui: &Ui, t: &Theme, rect: Rect, icon: Option<&str>, label: &str, kin
     } else {
         shadow(p, shown, r, s, 0.3 + 0.5 * hit.glow, Color32::from_black_alpha(160));
     }
-    p.rect_filled(shown, radius(r), fill);
+    p.rect_filled(shown, r_corner, fill);
     if let Some(f) = progress {
         let done = Rect::from_min_size(shown.min, vec2(shown.width() * f.clamp(0.0, 1.0), shown.height()));
-        p.with_clip_rect(done).rect_filled(shown, radius(r), w::mix(t.accent, Color32::WHITE, 0.1));
+        p.with_clip_rect(done).rect_filled(shown, r_corner, w::mix(t.accent, Color32::WHITE, 0.1));
     }
     // A sheen on the main buttons now and then, so they read as "press me".
     if matches!(kind, Kind::Play | Kind::Primary) {
         let time = ui.input(|i| i.time) as f32;
         sheen(p, shown, (time * 0.25).fract() * 2.5);
     }
+    if hit.glow > 0.01 {
+        let g = hit.glow.clamp(0.0, 1.0);
+        let keyline = if relative_luminance(fill) > 0.55 {
+            Color32::from_black_alpha((170.0 * g).round() as u8)
+        } else {
+            Color32::from_white_alpha((195.0 * g).round() as u8)
+        };
+        p.rect_stroke(shown, r_corner, Stroke::new((1.5 * s).clamp(1.0, 2.5), keyline), StrokeKind::Inside);
+    } else if matches!(kind, Kind::Secondary | Kind::Muted) {
+        let border = if t.dark { Color32::from_white_alpha(26) } else { Color32::from_black_alpha(28) };
+        p.rect_stroke(shown, r_corner, Stroke::new(s.clamp(1.0, 1.5), border), StrokeKind::Inside);
+    }
     let font = w::font_bold(24.0 * s);
-    let label_w = text_width(p, label, font.clone());
     let icon_w = if icon.is_some() { 30.0 * s } else { 0.0 };
+    let label_galley = (!label.is_empty()).then(|| {
+        let max_label_w = (shown.width() - icon_w - 20.0 * s).max(1.0);
+        let mut job = LayoutJob::simple(label.to_string(), font, text, max_label_w);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        p.layout_job(job)
+    });
+    let label_w = label_galley.as_ref().map_or(0.0, |g| g.size().x);
     let start = shown.center().x - (label_w + icon_w) / 2.0;
-    if let Some(i) = icon {
+    if let Some(i) = icon.filter(|i| !i.is_empty()) {
         p.text(pos2(start, shown.center().y), Align2::LEFT_CENTER, i, w::font(24.0 * s), text);
     }
-    p.text(pos2(start + icon_w, shown.center().y), Align2::LEFT_CENTER, label, font, text);
+    if let Some(galley) = label_galley {
+        let text_rect = Align2::LEFT_CENTER.anchor_size(pos2(start + icon_w, shown.center().y), galley.size());
+        p.galley(text_rect.min, galley, text);
+    }
     shown
 }
 
 /// Width a pill needs for this label.
 pub fn pill_width(ui: &Ui, icon: bool, label: &str, s: f32) -> f32 {
-    text_width(ui.painter(), label, w::font_bold(24.0 * s)) + if icon { 30.0 * s } else { 0.0 } + 72.0 * s
+    let label_w = text_width(ui.painter(), label, w::font_bold(24.0 * s));
+    (label_w + if icon { 30.0 * s } else { 0.0 } + 72.0 * s).max(MIN_HIT_TARGET_PX)
 }
 
 /// Thin progress bar with a subtle moving shine when `animate` is true.
 pub fn bar(ui: &Ui, t: &Theme, rect: Rect, value: f32, animate: bool) {
     let p = ui.painter();
     let r = rect.height() / 2.0;
-    p.rect_filled(rect, radius(r), Color32::from_white_alpha(28));
+    p.rect_filled(rect, radius(r), track_bg(t));
     let done = Rect::from_min_size(rect.min, vec2(rect.width() * value.clamp(0.0, 1.0), rect.height()));
     if done.width() > 0.5 {
         let c = p.with_clip_rect(done);
@@ -229,12 +357,18 @@ pub fn skeleton(ui: &Ui, t: &Theme, rect: Rect, r: CornerRadius) {
 /// A compact status badge/pill (for unread counts, running game, Deck telemetry).
 pub fn badge(p: &Painter, pos: Pos2, align: Align2, text: &str, s: f32, bg: Color32, fg: Color32) -> Rect {
     let font = w::font_bold(15.0 * s);
-    let tw = text_width(p, text, font.clone());
+    let galley = (!text.is_empty()).then(|| p.layout_no_wrap(text.to_string(), font, fg));
+    let tw = galley.as_ref().map_or(0.0, |g| g.size().x);
     let h = 28.0 * s;
     let wdt = (tw + 18.0 * s).max(h);
     let rect = align.anchor_size(pos, vec2(wdt, h));
-    p.rect_filled(rect, radius(h / 2.0), bg);
-    p.text(rect.center(), Align2::CENTER_CENTER, text, font, fg);
+    let r_corner = radius(h / 2.0);
+    p.rect_filled(rect, r_corner, bg);
+    p.rect_stroke(rect, r_corner, Stroke::new(s.clamp(0.75, 1.5), fg.gamma_multiply(0.22)), StrokeKind::Inside);
+    if let Some(g) = galley {
+        let text_rect = Align2::CENTER_CENTER.anchor_size(rect.center(), g.size());
+        p.galley(text_rect.min, g, fg);
+    }
     rect
 }
 
@@ -242,13 +376,17 @@ pub fn badge(p: &Painter, pos: Pos2, align: Align2, text: &str, s: f32, bg: Colo
 pub fn level_bar(p: &Painter, t: &Theme, rect: Rect, fraction: f32, active: bool) {
     let f = fraction.clamp(0.0, 1.0);
     let r = rect.height() / 2.0;
-    p.rect_filled(rect, radius(r), Color32::from_white_alpha(28));
+    let r_corner = radius(r);
+    p.rect_filled(rect, r_corner, track_bg(t));
     let filled = Rect::from_min_size(rect.min, vec2((rect.width() * f).max(rect.height()), rect.height()));
     if f > 0.005 {
-        p.rect_filled(filled, radius(r), if active { t.accent } else { t.text_dim });
+        p.rect_filled(filled, r_corner, if active { t.accent } else { t.text_dim });
     }
     let knob_x = rect.left() + r + (rect.width() - rect.height()).max(0.0) * f;
-    p.circle_filled(pos2(knob_x, rect.center().y), rect.height() * 0.72, Color32::WHITE);
+    let knob_center = pos2(knob_x, rect.center().y);
+    let knob_r = rect.height() * 0.72;
+    p.circle_filled(knob_center, knob_r, Color32::WHITE);
+    p.circle_stroke(knob_center, knob_r, Stroke::new(1.0, Color32::from_black_alpha(120)));
 }
 
 pub fn glyph_width(p: &Painter, label: &str, round: bool, s: f32) -> f32 {
@@ -263,21 +401,107 @@ pub fn glyph_width(p: &Painter, label: &str, round: bool, s: f32) -> f32 {
 /// A button glyph for the hints: a round "A", a pill "LB", or a key cap.
 pub fn glyph(p: &Painter, t: &Theme, left_center: Pos2, label: &str, round: bool, s: f32, flash: f32) -> Rect {
     let h = 34.0 * s;
-    let rect = Rect::from_min_size(
-        pos2(left_center.x, left_center.y - h / 2.0),
-        vec2(glyph_width(p, label, round, s), h),
-    );
     let fill = w::mix(Color32::from_gray(32), t.accent, flash);
     let fg = w::mix(Color32::WHITE, t.on_accent, flash);
-    let stroke = egui::Stroke::new(s.max(1.0), Color32::from_white_alpha(145));
+    let galley = (!label.is_empty()).then(|| p.layout_no_wrap(label.to_string(), w::font_bold(18.0 * s), fg));
+    let wdt = if round {
+        h
+    } else {
+        (galley.as_ref().map_or(0.0, |g| g.size().x) + 18.0 * s).max(h)
+    };
+    let rect = Rect::from_min_size(pos2(left_center.x, left_center.y - h / 2.0), vec2(wdt, h));
+    let stroke = Stroke::new(s.max(1.0), Color32::from_white_alpha(145));
     if round {
         p.circle_filled(rect.center(), h / 2.0, fill);
         p.circle_stroke(rect.center(), (h / 2.0 - stroke.width * 0.5).max(0.0), stroke);
     } else {
-        let radius = radius(8.0 * s);
-        p.rect_filled(rect, radius, fill);
-        p.rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
+        let r_corner = radius(8.0 * s);
+        p.rect_filled(rect, r_corner, fill);
+        p.rect_stroke(rect, r_corner, stroke, StrokeKind::Inside);
     }
-    p.text(rect.center(), Align2::CENTER_CENTER, label, w::font_bold(18.0 * s), fg);
+    if let Some(g) = galley {
+        let text_rect = Align2::CENTER_CENTER.anchor_size(rect.center(), g.size());
+        p.galley(text_rect.min, g, fg);
+    }
     rect
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_target_rect_enforces_handheld_minimum() {
+        let tiny = Rect::from_center_size(pos2(100.0, 50.0), vec2(24.0, 28.0));
+        let expanded = hit_target_rect(tiny);
+        assert_eq!(expanded.center(), tiny.center());
+        assert_eq!(expanded.width(), MIN_HIT_TARGET_PX);
+        assert_eq!(expanded.height(), MIN_HIT_TARGET_PX);
+
+        let wide_row = Rect::from_center_size(pos2(200.0, 80.0), vec2(160.0, 30.0));
+        let expanded_row = hit_target_rect(wide_row);
+        assert_eq!(expanded_row.center(), wide_row.center());
+        assert_eq!(expanded_row.width(), 160.0);
+        assert_eq!(expanded_row.height(), MIN_HIT_TARGET_PX);
+
+        let large = Rect::from_center_size(pos2(300.0, 120.0), vec2(120.0, 56.0));
+        assert_eq!(hit_target_rect(large), large);
+    }
+
+    #[test]
+    fn row_height_respects_handheld_floor() {
+        // Odin 3 1080p@150% logical scale (~0.67): compact 52px row clamps to 44px floor.
+        assert_eq!(row_height(52.0, 0.67), MIN_HIT_TARGET_PX);
+        assert!((row_height(72.0, 1.0) - 72.0).abs() < 1e-4);
+        assert_eq!(row_height(60.0, 0.0), MIN_HIT_TARGET_PX);
+        assert_eq!(row_height(60.0, -1.0), MIN_HIT_TARGET_PX);
+        assert_eq!(row_height(60.0, f32::NAN), MIN_HIT_TARGET_PX);
+        assert_eq!(row_height(f32::INFINITY, 1.0), MIN_HIT_TARGET_PX);
+    }
+
+    #[test]
+    fn focus_contrast_colors_visible_on_white_and_black_covers() {
+        for theme in [Theme::nevko(), Theme::daylight()] {
+            let (halo, primary, inner) = focus_contrast_colors(&theme, 1.0);
+            assert!(halo.a() > 0, "outer halo should be visible for {}", theme.name);
+            assert!(primary.a() >= 200, "primary stroke should be opaque for {}", theme.name);
+            assert!(
+                relative_luminance(primary) > 0.15,
+                "primary stroke must stand out against black cover art for {}",
+                theme.name
+            );
+            assert!(inner.a() >= 180, "inner keyline should be strongly visible for {}", theme.name);
+            assert!(
+                relative_luminance(inner) < 0.15,
+                "inner keyline must stay dark to contrast against white cover art for {}",
+                theme.name
+            );
+
+            let (h0, p0, i0) = focus_contrast_colors(&theme, 0.0);
+            assert_eq!((h0.a(), p0.a(), i0.a()), (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn grow_and_radius_geometry_bounds() {
+        let base = Rect::from_center_size(pos2(50.0, 60.0), vec2(100.0, 80.0));
+        let grown = grow(base, 1.07);
+        assert!((grown.center().x - 50.0).abs() < 1e-4);
+        assert!((grown.center().y - 60.0).abs() < 1e-4);
+        assert!((grown.width() - 107.0).abs() < 1e-4);
+        assert!((grown.height() - 85.6).abs() < 1e-4);
+
+        assert_eq!(radius(-4.0), CornerRadius::same(0));
+        assert_eq!(radius(f32::NAN), CornerRadius::same(0));
+        assert_eq!(radius(9.6), CornerRadius::same(10));
+        assert_eq!(radius(300.0), CornerRadius::same(255));
+    }
+
+    #[test]
+    fn relative_luminance_extremes() {
+        assert_eq!(relative_luminance(Color32::BLACK), 0.0);
+        assert!((relative_luminance(Color32::WHITE) - 1.0).abs() < 1e-5);
+        assert!(relative_luminance(Color32::GREEN) > relative_luminance(Color32::RED));
+        assert!(relative_luminance(Color32::RED) > relative_luminance(Color32::BLUE));
+    }
 }
