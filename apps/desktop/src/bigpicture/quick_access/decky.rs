@@ -5,6 +5,7 @@ mod bundle;
 mod collection_preview;
 mod context;
 mod grants;
+pub(crate) mod health_guard;
 mod host;
 mod inventory;
 mod loader;
