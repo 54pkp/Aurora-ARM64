@@ -6,6 +6,11 @@ const VERSION: &str = "0.0.1";
 type Result<T> = std::result::Result<T, &'static str>;
 mod inventory {
     include!(concat!(env!("OUT_DIR"), "/metadata.rs"));
+    #[derive(Default)]
+    pub(crate) struct Inventory {
+        pub loader_installed: bool,
+        pub plugins: Vec<Plugin>,
+    }
 }
 #[path = "../loader.rs"]
 mod loader;

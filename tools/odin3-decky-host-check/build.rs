@@ -94,7 +94,6 @@ fn main() {
             &[
                 ("enum", "Status"),
                 ("struct", "Plugin"),
-                ("struct", "Inventory"),
                 ("fn", "valid_label"),
                 ("fn", "displayable"),
             ],
