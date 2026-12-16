@@ -34,6 +34,7 @@ impl Tab {
 
 #[derive(Default)]
 pub struct Workshop {
+    owner: Option<model::SteamId>,
     app: Option<AppId>,
     tab: Tab,
     page: u32,
@@ -56,8 +57,24 @@ pub struct Workshop {
 }
 
 impl Workshop {
+    fn reset_session(&mut self, next_owner: Option<model::SteamId>) {
+        self.owner = next_owner;
+        self.request = self.request.wrapping_add(1);
+        self.loading = false;
+        self.items.clear();
+        self.total = 0;
+        self.page = 1;
+        self.categories = None;
+        self.tags_requested = None;
+        self.tag_search = Default::default();
+    }
+
     fn bind_language(&mut self, language: &'static str) -> bool {
         if self.language == language && self.tags_requested.is_some() { return false; }
+        if self.language != language {
+            self.request = self.request.wrapping_add(1);
+            self.loading = false;
+        }
         self.language = language;
         self.items.clear();
         self.total = 0;
@@ -68,8 +85,16 @@ impl Workshop {
         true
     }
 
+    fn accepts_results(&self, request_id: u64, current_language: &str) -> bool {
+        self.app.is_some() && request_id == self.request && self.language == current_language
+    }
+
     fn accepts_tags(&self, app: AppId, request: u64) -> bool {
         self.app == Some(app) && self.tags_requested == Some(request)
+    }
+
+    fn accepts_tags_for_language(&self, app: AppId, request: u64, current_language: &str) -> bool {
+        self.accepts_tags(app, request) && self.language == current_language
     }
 
     fn query(&mut self, ctx: &Ctx) {
@@ -110,14 +135,32 @@ impl Extension for Workshop {
 
     fn on_event(&mut self, event: &Event, ctx: &mut Ctx) {
         match event {
-            Event::WorkshopResults { request_id, total, items } if *request_id == self.request => {
+            Event::LoggedOut { .. }
+            | Event::LoginCancelled
+            | Event::ConnectionError { .. }
+            | Event::LoginFailed(_) => {
+                self.reset_session(None);
+                return;
+            }
+            Event::LoggedIn { steam_id, account } => {
+                let next = if account == "demo" || *steam_id == 0 { None } else { Some(*steam_id) };
+                if self.owner != next {
+                    self.reset_session(next);
+                }
+                return;
+            }
+            _ => {}
+        }
+        let current_language = i18n::language().steam_name();
+        match event {
+            Event::WorkshopResults { request_id, total, items } if self.accepts_results(*request_id, current_language) => {
                 self.items = items.clone();
                 self.total = *total;
 
                 self.loading = false;
             }
             // Downloads of subscribed items (after subscribing, or before a launch).
-            Event::WorkshopSync { result, .. } => match result {
+            Event::WorkshopSync { result, .. } if super::hub::active_workshop_owner(self.owner, ctx.state).is_some() => match result {
                 Ok(r) => {
                     match r.downloaded.as_slice() {
                         [] => {}
@@ -130,10 +173,10 @@ impl Extension for Workshop {
                 }
                 Err(e) => ctx.toast(t!("Couldn't check Workshop items: {e}", e = e)),
             },
-            Event::WorkshopTags { app_id, request_id, result } if self.accepts_tags(*app_id, *request_id) => {
+            Event::WorkshopTags { app_id, request_id, result } if self.accepts_tags_for_language(*app_id, *request_id, current_language) => {
                 self.categories = Some(result.clone());
             }
-            Event::WorkshopSubscribed { result, .. } => match result {
+            Event::WorkshopSubscribed { result, .. } if super::hub::active_workshop_owner(self.owner, ctx.state).is_some() => match result {
                 Ok(()) => {
                     ctx.toast(t!("Subscribed. Downloading it if the game is installed…"));
                 }
@@ -160,7 +203,9 @@ impl Extension for Workshop {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let full = ui.available_width();
             let (banner, _) = ui.allocate_exact_size(vec2(full, 180.0), Sense::hover());
-            if !w::paint_cover(ui, banner, &art::hero(app), CornerRadius::ZERO) {
+            let banner_urls = banner_art_candidates(app, self.language);
+            let banner_refs: Vec<&str> = banner_urls.iter().map(String::as_str).collect();
+            if !w::paint_cover_first(ui, banner, &banner_refs, CornerRadius::ZERO) {
                 w::gradient(ui.painter(), banner, t.accent.gamma_multiply(0.3), t.accent_2.gamma_multiply(0.2), true);
             }
             w::fade_down(ui, banner, t.bg, 0.0);
@@ -244,7 +289,7 @@ impl Extension for Workshop {
                 let card_w = 220.0;
                 let cols = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
                 let cw = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
-                let items: Vec<WorkshopEntry> = self.items.iter().filter(|i| !self.hide_subscribed || super::hub::subscribed(i.id) != Some(true)).cloned().collect();
+                let items: Vec<WorkshopEntry> = self.items.iter().filter(|i| !self.hide_subscribed || super::hub::subscribed_for(ctx.state.steam_id, i.id) != Some(true)).cloned().collect();
                 for row in items.chunks(cols) {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
@@ -283,9 +328,10 @@ impl Workshop {
             ui.set_width(width);
             let (img, resp) = ui.allocate_exact_size(vec2(width, width), Sense::click());
             if ui.is_rect_visible(img) {
-                match &it.preview {
-                    Some(u) => w::image_or_skeleton(ui, t, img, u, t.corner_small()),
-                    None => w::placeholder(ui, t, img, &it.title, t.corner_small()),
+                let candidates = item_art_candidates(app, it.preview.as_deref(), self.language);
+                let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+                if !w::paint_cover_first(ui, img, &refs, t.corner_small()) {
+                    w::placeholder(ui, t, img, &it.title, t.corner_small());
                 }
             }
             if resp.hovered() {
@@ -307,7 +353,7 @@ impl Workshop {
             ui.horizontal(|ui| {
                 ui.label(w::text(ui::bytes(it.size), 11.5, t.text_faint));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if super::hub::subscribed(it.id) == Some(true) {
+                    if super::hub::subscribed_for(ctx.state.steam_id, it.id) == Some(true) {
                         w::pill(ui, t!("Subscribed"), t.play, t.play.gamma_multiply(0.15));
                     } else if it.id != 0 && super::hub::workshop_ready(ctx.state, app)
                         && w::button(ui, t, Some(icons::PLUS), t!("Subscribe"), w::Kind::Primary, w::Size::Sm).clicked() {
@@ -450,6 +496,68 @@ fn small_chip(ui: &mut Ui, t: &Theme, label: &str) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("Remove"))
 }
 
+/// Strip a locale suffix (e.g. `_schinese.jpg` -> `.jpg`) so a missing localized
+/// image falls back cleanly to its default English/base artwork URL.
+fn strip_localized_art_suffix(url: &str, language: &str) -> Option<String> {
+    if language.is_empty() || language.eq_ignore_ascii_case("english") {
+        return None;
+    }
+    let (base, query) = match url.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (url, None),
+    };
+    let (prefix, ext) = base.rsplit_once('.')?;
+    let suffix = format!("_{language}");
+    if prefix.len() <= suffix.len() {
+        return None;
+    }
+    let split_at = prefix.len() - suffix.len();
+    if !prefix.is_char_boundary(split_at) || !prefix[split_at..].eq_ignore_ascii_case(&suffix) {
+        return None;
+    }
+    let fallback_base = format!("{}.{ext}", &prefix[..split_at]);
+    Some(match query {
+        Some(q) => format!("{fallback_base}?{q}"),
+        None => fallback_base,
+    })
+}
+
+fn push_unique_url(out: &mut Vec<String>, candidate: String) {
+    if !candidate.is_empty() && !out.contains(&candidate) {
+        out.push(candidate);
+    }
+}
+
+/// Ordered banner artwork candidates: localized/base hero -> base English hero -> header -> capsule.
+fn banner_art_candidates(app: AppId, language: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let hero = art::hero(app);
+    push_unique_url(&mut urls, hero.clone());
+    if let Some(base) = strip_localized_art_suffix(&hero, language) {
+        push_unique_url(&mut urls, base);
+    }
+    push_unique_url(&mut urls, art::header(app));
+    push_unique_url(&mut urls, art::capsule(app));
+    urls
+}
+
+/// Ordered Workshop card artwork candidates: item preview -> default English preview
+/// (if preview carried a locale suffix) -> base English capsule -> base English header.
+fn item_art_candidates(app: AppId, preview: Option<&str>, language: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    if let Some(u) = preview.map(str::trim).filter(|u| !u.is_empty()) {
+        push_unique_url(&mut urls, u.to_string());
+        if let Some(base) = strip_localized_art_suffix(u, language) {
+            push_unique_url(&mut urls, base);
+        }
+    }
+    if app != 0 {
+        push_unique_url(&mut urls, art::capsule(app));
+        push_unique_url(&mut urls, art::header(app));
+    }
+    urls
+}
+
 #[test]
 fn workshop_language_ignores_old_tags_and_does_not_poll_empty_pages() {
     let mut view = Workshop { app: Some(7), ..Default::default() };
@@ -467,4 +575,54 @@ fn workshop_language_ignores_old_tags_and_does_not_poll_empty_pages() {
     assert!(view.bind_language("french"));
     view.tags_requested = Some(3);
     assert!(!view.accepts_tags(7, 1));
+}
+
+#[test]
+fn workshop_language_switch_drops_stale_results_and_tags_before_page_redraw() {
+    let mut view = Workshop { app: Some(440), ..Default::default() };
+    assert!(view.bind_language("english"));
+    let req_en = view.request;
+    view.tags_requested = Some(req_en);
+
+    // While UI language is still english, matching request is accepted.
+    assert!(view.accepts_results(req_en, "english"));
+    assert!(view.accepts_tags_for_language(440, req_en, "english"));
+
+    // As soon as UI language switches to schinese (even before page() redraws),
+    // late English replies are rejected immediately.
+    assert!(!view.accepts_results(req_en, "schinese"));
+    assert!(!view.accepts_tags_for_language(440, req_en, "schinese"));
+
+    // Binding the new language bumps request_id and invalidates prior tags/results.
+    assert!(view.bind_language("schinese"));
+    assert_ne!(view.request, req_en);
+    let req_zh = view.request;
+    view.tags_requested = Some(req_zh);
+    assert!(!view.accepts_results(req_en, "schinese"));
+    assert!(view.accepts_results(req_zh, "schinese"));
+    assert!(!view.accepts_tags_for_language(440, req_en, "schinese"));
+    assert!(view.accepts_tags_for_language(440, req_zh, "schinese"));
+}
+
+#[test]
+fn workshop_missing_localized_artwork_falls_back_to_english_and_base_capsule() {
+    let localized = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/440/library_600x900_schinese.jpg?t=1";
+    let urls = item_art_candidates(440, Some(localized), "schinese");
+    assert_eq!(urls[0], localized);
+    assert_eq!(
+        urls[1],
+        "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/440/library_600x900.jpg?t=1"
+    );
+    assert_eq!(urls[2], art::capsule(440));
+    assert_eq!(urls[3], art::header(440));
+
+    // When preview is missing completely, fall back directly to base English capsule and header.
+    let no_preview = item_art_candidates(440, None, "schinese");
+    assert_eq!(no_preview, vec![art::capsule(440), art::header(440)]);
+
+    // Banner fallback chain includes hero, header, and base capsule.
+    let banner = banner_art_candidates(440, "schinese");
+    assert!(banner.contains(&art::hero(440)));
+    assert!(banner.contains(&art::header(440)));
+    assert!(banner.contains(&art::capsule(440)));
 }

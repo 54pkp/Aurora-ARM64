@@ -254,20 +254,58 @@ pub fn route(url: &str) -> Option<View> {
     }
 }
 
-/// Workshop subscriptions changed this session (the Workshop browser and the
-/// item page share them).
-static SUBSCRIBED: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
+/// Workshop subscriptions changed this session, strictly bound to the active
+/// account (`SteamId`) so replies or cached states never cross accounts.
+static SUBSCRIBED: Mutex<Option<(SteamId, HashMap<u64, bool>)>> = Mutex::new(None);
 
 pub(crate) fn workshop_ready(state: &State, app: AppId) -> bool {
     app != 0 && state.steam_id != 0 && state.online() && state.account != "demo"
 }
 
-pub fn set_subscribed(id: u64, on: bool) {
-    SUBSCRIBED.lock().unwrap().get_or_insert_with(Default::default).insert(id, on);
+pub(crate) fn active_workshop_owner(tracked: Option<SteamId>, state: &State) -> Option<SteamId> {
+    if state.steam_id != 0 && state.account != "demo" && state.online() && tracked == Some(state.steam_id) {
+        Some(state.steam_id)
+    } else {
+        None
+    }
+}
+
+pub fn clear_subscribed() {
+    *SUBSCRIBED.lock().unwrap() = None;
+}
+
+pub fn set_subscribed_for(owner: SteamId, id: u64, on: bool) {
+    if owner == 0 || id == 0 {
+        return;
+    }
+    let mut guard = SUBSCRIBED.lock().unwrap();
+    let map = match guard.as_mut() {
+        Some((cur, map)) if *cur == owner => map,
+        _ => {
+            *guard = Some((owner, HashMap::new()));
+            &mut guard.as_mut().unwrap().1
+        }
+    };
+    map.insert(id, on);
+}
+
+pub fn subscribed_for(owner: SteamId, id: u64) -> Option<bool> {
+    if owner == 0 || id == 0 {
+        return None;
+    }
+    SUBSCRIBED
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|(cur, _)| *cur == owner)
+        .and_then(|(_, m)| m.get(&id).copied())
 }
 
 pub fn subscribed(id: u64) -> Option<bool> {
-    SUBSCRIBED.lock().unwrap().as_ref().and_then(|m| m.get(&id).copied())
+    if id == 0 {
+        return None;
+    }
+    SUBSCRIBED.lock().unwrap().as_ref().and_then(|(_, m)| m.get(&id).copied())
 }
 
 /// What a view needs from the app while it draws; commands, actions and
@@ -652,21 +690,42 @@ impl Extension for Hub {
     }
 
     fn on_event(&mut self, event: &Event, ctx: &mut Ctx) {
-        if matches!(event, Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::ConnectionError { .. } | Event::LoginFailed(_)) {
-            *SUBSCRIBED.lock().unwrap() = None;
+        if matches!(
+            event,
+            Event::LoggedIn { .. }
+                | Event::LoggedOut { .. }
+                | Event::LoginCancelled
+                | Event::ConnectionError { .. }
+                | Event::LoginFailed(_)
+                | Event::Link(client::Link::Offline)
+        ) {
+            clear_subscribed();
+        }
+        if matches!(event, Event::LoginCancelled) || matches!(event, Event::LoggedIn { account, .. } if account == "demo") {
+            self.owner = None;
+            self.view = HubView::default();
+            return;
         }
         if super::community_home::viewer_changed(&mut self.owner, event) {
             self.view = HubView::default();
         }
         match event {
-            Event::WorkshopSubscribed { file_id, result: Ok(()) } => set_subscribed(*file_id, true),
-            Event::WorkshopUnsubscribed { file_id, result } => match result {
-                Ok(()) => {
-                    set_subscribed(*file_id, false);
-                    ctx.toast(t!("Unsubscribed. Local files were kept."));
+            Event::WorkshopSubscribed { file_id, result: Ok(()) } => {
+                if let Some(owner) = active_workshop_owner(self.owner, ctx.state) {
+                    set_subscribed_for(owner, *file_id, true);
                 }
-                Err(e) => ctx.toast(e.clone()),
-            },
+            }
+            Event::WorkshopUnsubscribed { file_id, result } => {
+                if let Some(owner) = active_workshop_owner(self.owner, ctx.state) {
+                    match result {
+                        Ok(()) => {
+                            set_subscribed_for(owner, *file_id, false);
+                            ctx.toast(t!("Unsubscribed. Local files were kept."));
+                        }
+                        Err(e) => ctx.toast(e.clone()),
+                    }
+                }
+            }
             Event::Hub(hub::Response::Voted { result: Err(e), .. }) => ctx.toast(t!("Couldn't save your rating: {error}", error = e)),
             Event::Hub(hub::Response::Favorited { add, result, .. }) => ctx.toast(match (result, add) {
                 (Ok(()), true) => t!("Added to your favorites").to_string(),
@@ -779,5 +838,35 @@ mod tests {
         assert_eq!(hv.lightbox, None);
         hv.follow(&mut io, rich::Click::Image("https://steamuserimages-a.akamaihd.net/x.png".into()));
         assert_eq!(hv.lightbox.as_deref(), Some("https://steamuserimages-a.akamaihd.net/x.png"));
+    }
+
+    #[test]
+    fn workshop_subscription_cache_is_strictly_bound_to_active_account() {
+        clear_subscribed();
+        set_subscribed_for(0, 100, true);
+        assert_eq!(subscribed_for(0, 100), None);
+        set_subscribed_for(41, 100, true);
+        assert_eq!(subscribed_for(41, 100), Some(true));
+        // Another account must not see account 41's subscription cache.
+        assert_eq!(subscribed_for(42, 100), None);
+        // Writing for account 42 replaces account 41's map cleanly.
+        set_subscribed_for(42, 100, false);
+        assert_eq!(subscribed_for(41, 100), None);
+        assert_eq!(subscribed_for(42, 100), Some(false));
+        clear_subscribed();
+        assert_eq!(subscribed_for(42, 100), None);
+
+        let mut st = State::default();
+        assert_eq!(active_workshop_owner(Some(41), &st), None);
+        st.steam_id = 41;
+        st.account = "alice".into();
+        st.link = client::Link::Online;
+        assert_eq!(active_workshop_owner(Some(41), &st), Some(41));
+        assert_eq!(active_workshop_owner(Some(42), &st), None);
+        st.link = client::Link::Offline;
+        assert_eq!(active_workshop_owner(Some(41), &st), None);
+        st.link = client::Link::Online;
+        st.account = "demo".into();
+        assert_eq!(active_workshop_owner(Some(41), &st), None);
     }
 }

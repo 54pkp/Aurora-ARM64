@@ -4043,3 +4043,7 @@
 "This permanently deletes the screenshot and its thumbnail from this device." = "Esto elimina permanentemente la captura de pantalla y su miniatura de este dispositivo."
 "Locate screenshot file" = "Localizar archivo de captura"
 "Local file only (never auto-uploaded). Copy this exact path to the clipboard?" = "Solo archivo local (nunca se sube automáticamente). ¿Copiar esta ruta exacta al portapapeles?"
+"Required items: {total} ({missing} missing or unconfirmed)." = "Artículos requeridos: {total} ({missing} faltantes o sin confirmar)."
+"Required items: {total} (all confirmed subscribed)." = "Artículos requeridos: {total} (todos confirmados como suscritos)."
+"{n} missing" = "{n} faltantes"
+"Not confirmed" = "Sin confirmar"

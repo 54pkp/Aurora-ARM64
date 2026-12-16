@@ -4013,3 +4013,7 @@
 "This permanently deletes the screenshot and its thumbnail from this device." = "这会从此设备永久删除该截图及其缩略图。"
 "Locate screenshot file" = "定位截图文件"
 "Local file only (never auto-uploaded). Copy this exact path to the clipboard?" = "仅保存在本地（绝不自动上传）。要将此完整路径复制到剪贴板吗？"
+"Required items: {total} ({missing} missing or unconfirmed)." = "必需物品：{total} 个（{missing} 个缺失或未确认）。"
+"Required items: {total} (all confirmed subscribed)." = "必需物品：{total} 个（均已确认订阅）。"
+"{n} missing" = "缺失 {n} 个"
+"Not confirmed" = "未确认"

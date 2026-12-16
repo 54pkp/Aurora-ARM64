@@ -735,6 +735,54 @@ fn change_notes(hv: &mut HubView, ui: &mut Ui, t: &Theme, it: &hub::Item) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DependencyStatus {
+    Subscribed,
+    Missing,
+    Unavailable,
+    Unconfirmed,
+}
+
+fn dependency_status(state: &client::State, dep: &FileEntry) -> DependencyStatus {
+    if dep.id == 0 {
+        return DependencyStatus::Unavailable;
+    }
+    if let Some(cached) = state.hub.items.get(&dep.id) {
+        match cached {
+            Err(_) => return DependencyStatus::Unavailable,
+            Ok(item) if item.banned => return DependencyStatus::Unavailable,
+            Ok(item) => {
+                return match super::subscribed_for(state.steam_id, dep.id).or(Some(item.subscribed)) {
+                    Some(true) => DependencyStatus::Subscribed,
+                    _ => DependencyStatus::Missing,
+                };
+            }
+        }
+    }
+    match super::subscribed_for(state.steam_id, dep.id) {
+        Some(true) => DependencyStatus::Subscribed,
+        Some(false) => DependencyStatus::Missing,
+        None => DependencyStatus::Unconfirmed,
+    }
+}
+
+fn missing_dependency_count(state: &client::State, required: &[FileEntry]) -> usize {
+    required.iter().filter(|dep| dependency_status(state, dep) != DependencyStatus::Subscribed).count()
+}
+
+fn dependency_art_fallbacks(parent_app: AppId, dep: &FileEntry) -> Vec<String> {
+    let mut urls = Vec::new();
+    if let Some(u) = dep.preview.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        urls.push(u.to_string());
+    }
+    let app = if dep.app_id != 0 { dep.app_id } else { parent_app };
+    if app != 0 {
+        urls.push(model::art::capsule(app));
+        urls.push(model::art::header(app));
+    }
+    urls
+}
+
 /// Subscribe, rate, favorite, stats, tags and required items.
 fn item_side(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::Item) {
     let e = &it.entry;
@@ -743,7 +791,7 @@ fn item_side(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::It
         ui.set_width(ui.available_width());
         if workshop {
             // A shared installation is not evidence about this account.
-            let on = super::subscribed(e.id).unwrap_or(it.subscribed);
+            let on = super::subscribed_for(io.state.steam_id, e.id).unwrap_or(it.subscribed);
             let ready = e.id != 0 && super::workshop_ready(io.state, e.app_id);
             if on {
                 ui.horizontal(|ui| {
@@ -810,22 +858,54 @@ fn item_side(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::It
     }
     if !it.required.is_empty() {
         ui.add_space(12.0);
-        ui.label(w::caption_text(&t, t!("REQUIRED ITEMS")));
+        let missing = missing_dependency_count(io.state, &it.required);
+        ui.horizontal(|ui| {
+            ui.label(w::caption_text(&t, t!("REQUIRED ITEMS")));
+            if missing > 0 {
+                w::pill(ui, &t!("{n} missing", n = missing), t.danger, t.danger.gamma_multiply(0.15));
+            }
+        });
         ui.label(w::text(t!("This item needs all of these to work."), 12.0, t.text_dim));
         ui.add_space(4.0);
         for r in &it.required {
-            let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+            let status = dependency_status(io.state, r);
+            let (badge_label, badge_color) = match status {
+                DependencyStatus::Subscribed => (t!("Subscribed"), t.play),
+                DependencyStatus::Missing => (t!("Missing"), t.danger),
+                DependencyStatus::Unavailable => (t!("Unavailable"), t.danger),
+                DependencyStatus::Unconfirmed => (t!("Not confirmed"), t.away),
+            };
+            let title_text = if r.title.trim().is_empty() {
+                format!("#{}", r.id)
+            } else {
+                r.title.clone()
+            };
+            let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
             if resp.hovered() {
                 ui.painter().rect_filled(row, t.corner_small(), t.surface_hover);
             }
-            let img = Rect::from_min_size(row.min + vec2(4.0, 4.0), vec2(38.0, 38.0));
-            match &r.preview {
-                Some(u) => w::image_or_skeleton(ui, t, img, u, CornerRadius::same(3)),
-                None => w::placeholder(ui, t, img, "", CornerRadius::same(3)),
+            let img = Rect::from_min_size(row.min + vec2(4.0, 6.0), vec2(38.0, 38.0));
+            let urls = dependency_art_fallbacks(e.app_id, r);
+            let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+            if !w::paint_cover_first(ui, img, &refs, CornerRadius::same(3)) {
+                w::placeholder(ui, t, img, "", CornerRadius::same(3));
             }
-            let galley = ui.painter().layout(r.title.clone(), w::font_medium(13.0), t.text, row.width() - 56.0);
+            let badge_galley = ui.painter().layout_no_wrap(badge_label.to_string(), w::font_medium(11.0), badge_color);
+            let badge_w = badge_galley.size().x + 12.0;
+            let badge_rect = Rect::from_min_size(
+                egui::pos2(row.right() - badge_w - 4.0, row.center().y - 10.0),
+                vec2(badge_w, 20.0),
+            );
+            ui.painter().rect_filled(badge_rect, CornerRadius::same(10), badge_color.gamma_multiply(0.15));
+            ui.painter().galley(
+                egui::pos2(badge_rect.left() + 6.0, badge_rect.center().y - badge_galley.size().y / 2.0),
+                badge_galley,
+                badge_color,
+            );
+            let title_max_w = (badge_rect.left() - img.right() - 14.0).max(40.0);
+            let galley = ui.painter().layout(title_text, w::font_medium(13.0), t.text, title_max_w);
             ui.painter().galley(egui::pos2(img.right() + 8.0, row.center().y - galley.size().y / 2.0), galley, t.text);
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            if r.id != 0 && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 io.go(View::Item(r.id));
             }
         }
@@ -1178,5 +1258,90 @@ pub(super) fn user_files(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, 
     let pages = (data.total.div_ceil(hub::USER_PAGE as u64) as u32).max(1);
     if let Some(p) = pager(ui, t, page, pages) {
         hv.pages.insert(page_key, p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn required_dependencies_report_subscribed_missing_unavailable_and_unconfirmed() {
+        super::super::clear_subscribed();
+        let mut state = client::State::default();
+        state.steam_id = 41;
+        state.account = "alice".into();
+
+        // Cached subscribed dependency
+        state.hub.items.insert(
+            101,
+            Ok(hub::Item {
+                entry: FileEntry { id: 101, app_id: 11, title: "Core Lib".into(), ..Default::default() },
+                subscribed: true,
+                ..Default::default()
+            }),
+        );
+        // Cached unsubscribed dependency
+        state.hub.items.insert(
+            102,
+            Ok(hub::Item {
+                entry: FileEntry { id: 102, app_id: 11, title: "Assets".into(), ..Default::default() },
+                subscribed: false,
+                ..Default::default()
+            }),
+        );
+        // Cached banned/unavailable dependency
+        state.hub.items.insert(
+            103,
+            Ok(hub::Item {
+                entry: FileEntry { id: 103, app_id: 11, title: "Removed".into(), ..Default::default() },
+                banned: true,
+                ..Default::default()
+            }),
+        );
+        // Failed lookup dependency
+        state.hub.items.insert(104, Err("not found".into()));
+
+        let deps = vec![
+            FileEntry { id: 101, app_id: 11, title: "Core Lib".into(), ..Default::default() },
+            FileEntry { id: 102, app_id: 11, title: "Assets".into(), ..Default::default() },
+            FileEntry { id: 103, app_id: 11, title: "Removed".into(), ..Default::default() },
+            FileEntry { id: 104, app_id: 11, title: "Broken".into(), ..Default::default() },
+            FileEntry { id: 105, app_id: 11, title: "Uncached".into(), ..Default::default() },
+            FileEntry { id: 0, app_id: 11, title: String::new(), ..Default::default() },
+        ];
+
+        assert_eq!(dependency_status(&state, &deps[0]), DependencyStatus::Subscribed);
+        assert_eq!(dependency_status(&state, &deps[1]), DependencyStatus::Missing);
+        assert_eq!(dependency_status(&state, &deps[2]), DependencyStatus::Unavailable);
+        assert_eq!(dependency_status(&state, &deps[3]), DependencyStatus::Unavailable);
+        assert_eq!(dependency_status(&state, &deps[4]), DependencyStatus::Unconfirmed);
+        assert_eq!(dependency_status(&state, &deps[5]), DependencyStatus::Unavailable);
+        assert_eq!(missing_dependency_count(&state, &deps), 5);
+
+        // Session subscribe for active account updates dependency 105 to Subscribed.
+        super::super::set_subscribed_for(41, 105, true);
+        assert_eq!(dependency_status(&state, &deps[4]), DependencyStatus::Subscribed);
+        assert_eq!(missing_dependency_count(&state, &deps), 4);
+
+        // Switching account ignores account 41's session subscription cache.
+        state.steam_id = 42;
+        assert_eq!(dependency_status(&state, &deps[4]), DependencyStatus::Unconfirmed);
+        super::super::clear_subscribed();
+    }
+
+    #[test]
+    fn dependency_art_fallbacks_include_base_capsule_and_header() {
+        let dep = FileEntry {
+            id: 101,
+            app_id: 0,
+            preview: Some("https://cdn.example/mod_schinese.jpg".into()),
+            ..Default::default()
+        };
+        let urls = dependency_art_fallbacks(440, &dep);
+        assert_eq!(urls.len(), 3);
+        assert_eq!(urls[0], "https://cdn.example/mod_schinese.jpg");
+        assert_eq!(urls[1], model::art::capsule(440));
+        assert_eq!(urls[2], model::art::header(440));
     }
 }

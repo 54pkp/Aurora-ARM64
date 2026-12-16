@@ -2123,6 +2123,80 @@ pub(super) fn request_reviewed_exit(app_id: AppId, owner: (u32, u64)) -> bool {
     steam_watch::still_idle(app_id, owner) && shutdown_steam(&exe).is_ok()
 }
 
+/// A game that exits within this many seconds of starting via an official Steam
+/// handoff is treated as an immediate crash so Aurora surfaces an actionable
+/// fallback notice instead of silently returning to the library.
+pub const HANDOFF_IMMEDIATE_CRASH_SECS: f64 = 5.0;
+
+/// Classification of an authorized one-shot official Steam handoff failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandoffFailureKind {
+    SteamUnavailable,
+    NotSignedIn,
+    LaunchFailed,
+    ImmediateCrash,
+}
+
+/// Classify whether an official Steam handoff failed to launch or crashed immediately.
+/// Returns `None` for a normal game session exit.
+pub fn classify_handoff_failure(
+    started_at: Option<f64>,
+    stopped_at: f64,
+    error: Option<&str>,
+) -> Option<HandoffFailureKind> {
+    if let Some(err) = error {
+        let lower = err.to_ascii_lowercase();
+        if lower.contains("isn't installed")
+            || lower.contains("couldn't start steam")
+            || lower.contains("steam didn't start.")
+        {
+            return Some(HandoffFailureKind::SteamUnavailable);
+        }
+        if lower.contains("not signed in") || lower.contains("offline") {
+            return Some(HandoffFailureKind::NotSignedIn);
+        }
+        return Some(HandoffFailureKind::LaunchFailed);
+    }
+    match started_at {
+        None => Some(HandoffFailureKind::LaunchFailed),
+        Some(t0) if (stopped_at - t0).max(0.0) < HANDOFF_IMMEDIATE_CRASH_SECS => {
+            Some(HandoffFailureKind::ImmediateCrash)
+        }
+        Some(_) => None,
+    }
+}
+
+/// Build an actionable Chinese failure notice for an official Steam handoff failure.
+/// Explicitly states that the one-shot grant was cleared, Aurora's default standalone
+/// boundary was restored, and retrying will prompt again cleanly.
+pub fn handoff_failure_notice_zh(
+    game: &str,
+    kind: HandoffFailureKind,
+    detail: Option<&str>,
+) -> (String, String) {
+    let title = format!("官方 Steam 启动失败：{game}");
+    let cause = match kind {
+        HandoffFailureKind::SteamUnavailable => {
+            "未能启动官方 Steam 客户端，请确认已正确安装 Steam 后重试。"
+        }
+        HandoffFailureKind::NotSignedIn => {
+            "官方 Steam 客户端未登录当前账号，请先在 Steam 窗口完成登录再重试。"
+        }
+        HandoffFailureKind::ImmediateCrash => {
+            "游戏通过官方 Steam 启动后立即闪退，请检查官方 Steam 客户端提示或游戏完整性。"
+        }
+        HandoffFailureKind::LaunchFailed => {
+            "官方 Steam 未能成功拉起游戏，请检查 Steam 客户端窗口中的报错信息。"
+        }
+    };
+    let tail = "已清除本次单次授权并恢复 Aurora 默认独立运行边界，再次点击开始游戏将重新弹出确认。";
+    let body = match detail.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => format!("{cause}（{raw}）{tail}"),
+        None => format!("{cause}{tail}"),
+    };
+    (title, body)
+}
+
 /// Run a game through the official client (started with `-silent` if it
 /// isn't running) and block until the game closes. `started` is called once
 /// Steam reports the game running. `steam_id` is the Aurora account:
@@ -6392,6 +6466,39 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
             diagnose_steam_api_init(true, true, true, true, false, true),
             SteamApiInitBoundary::AuroraSteamclientReady
         );
+    }
+
+    #[test]
+    fn official_steam_handoff_failure_classification_and_chinese_fallback_notice() {
+        assert_eq!(
+            classify_handoff_failure(None, 10.0, Some("Steam didn't start. Open Steam yourself, then press Play again.")),
+            Some(HandoffFailureKind::SteamUnavailable)
+        );
+        assert_eq!(
+            classify_handoff_failure(None, 10.0, Some("Steam is running but not signed in. Sign in to the Steam window, then press Play again.")),
+            Some(HandoffFailureKind::NotSignedIn)
+        );
+        assert_eq!(
+            classify_handoff_failure(None, 10.0, Some("Steam didn't start the game. Check the Steam window for a message.")),
+            Some(HandoffFailureKind::LaunchFailed)
+        );
+        assert_eq!(
+            classify_handoff_failure(None, 10.0, None),
+            Some(HandoffFailureKind::LaunchFailed)
+        );
+        assert_eq!(
+            classify_handoff_failure(Some(10.0), 12.5, None),
+            Some(HandoffFailureKind::ImmediateCrash)
+        );
+        assert_eq!(classify_handoff_failure(Some(10.0), 25.0, None), None);
+
+        let (title, body) = handoff_failure_notice_zh("TestGame", HandoffFailureKind::ImmediateCrash, None);
+        assert!(title.contains("官方 Steam 启动失败"));
+        assert!(title.contains("TestGame"));
+        assert!(body.contains("立即闪退"));
+        assert!(body.contains("已清除本次单次授权"));
+        assert!(body.contains("恢复 Aurora 默认独立运行边界"));
+        assert!(body.contains("重新弹出确认"));
     }
 }
 

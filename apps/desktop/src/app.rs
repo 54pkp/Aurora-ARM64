@@ -516,6 +516,60 @@ struct SteamHandoffNotice {
     by_preference: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct ActiveSteamHandoff {
+    owner: model::SteamId,
+    app_id: model::AppId,
+    started_at: Option<f64>,
+}
+
+#[derive(Default)]
+struct SteamHandoffTracker {
+    active: Option<ActiveSteamHandoff>,
+}
+
+impl SteamHandoffTracker {
+    fn grant(&mut self, owner: model::SteamId, app_id: model::AppId) {
+        self.active = Some(ActiveSteamHandoff { owner, app_id, started_at: None });
+    }
+
+    fn clear(&mut self) {
+        self.active = None;
+    }
+
+    fn clear_app(&mut self, app_id: model::AppId) {
+        if self.active.as_ref().is_some_and(|h| h.app_id == app_id) {
+            self.active = None;
+        }
+    }
+
+    fn on_started(&mut self, owner: model::SteamId, app_id: model::AppId, now: f64) {
+        if let Some(h) = self.active.as_mut().filter(|h| h.owner == owner && h.app_id == app_id) {
+            h.started_at = Some(now);
+        }
+    }
+
+    fn on_error(&mut self, owner: model::SteamId, now: f64, msg: &str) -> Option<(model::AppId, client::HandoffFailureKind)> {
+        let h = self.active.take()?;
+        if h.owner != owner {
+            return None;
+        }
+        let kind = client::classify_handoff_failure(h.started_at, now, Some(msg))?;
+        Some((h.app_id, kind))
+    }
+
+    fn on_stopped(&mut self, owner: model::SteamId, app_id: model::AppId, now: f64) -> Option<client::HandoffFailureKind> {
+        if !self.active.as_ref().is_some_and(|h| h.app_id == app_id) {
+            return None;
+        }
+        let h = self.active.take().unwrap();
+        if h.owner != owner {
+            return None;
+        }
+        client::classify_handoff_failure(h.started_at, now, None)
+    }
+}
+
 struct AntiCheatNotice {
     app_id: model::AppId,
     install_dir: PathBuf,
@@ -725,6 +779,7 @@ pub struct SteamApp {
     anti_cheat_notices: VecDeque<AntiCheatNotice>,
     steam_handoffs: VecDeque<SteamHandoffNotice>,
     pub(crate) web_fallback: Option<WebFallbackBanner>,
+    steam_handoff_tracker: SteamHandoffTracker,
     /// Links waiting for sign-in to finish.
     pending_links: Vec<String>,
     /// Main window is hidden in the tray.
@@ -1055,6 +1110,7 @@ impl SteamApp {
             anti_cheat_notices: VecDeque::new(),
             steam_handoffs: VecDeque::new(),
             web_fallback: None,
+            steam_handoff_tracker: SteamHandoffTracker::default(),
             pending_links: link.into_iter().collect(),
             hidden: false,
             tray_restore_retry_at: None,
@@ -1185,7 +1241,7 @@ impl SteamApp {
         if self.content_language != language {
             self.content_language = language;
             clear_localized_reads(&mut self.state);
-            self.bigpicture.reset_achievement_requests();
+            self.bigpicture.on_language_changed(language);
         }
         while let Ok(l) = self.local_rx.try_recv() {
             self.local = l;
@@ -1369,6 +1425,7 @@ impl SteamApp {
                     });
                 }
                 Event::SteamHandoffRequested { app_id, request_id, reason, by_preference } => {
+                    self.steam_handoff_tracker.clear_app(*app_id);
                     self.steam_handoffs.push_back(SteamHandoffNotice {
                         exit: false,
                         owner: self.state.steam_id, consent: Default::default(),
@@ -1388,6 +1445,7 @@ impl SteamApp {
                     }
                 }
                 Event::GameStarted { app_id } => {
+                    self.steam_handoff_tracker.on_started(self.state.steam_id, *app_id, now);
                     if let Some((previous, _)) = self.overlay.game.filter(|(id, _)| id != app_id) {
                         crate::overlay::retire_game(self, ctx, previous);
                     }
@@ -1397,6 +1455,17 @@ impl SteamApp {
                     }
                 }
                 Event::GameStopped { app_id } => {
+                    if let Some(kind) = self.steam_handoff_tracker.on_stopped(self.state.steam_id, *app_id, now) {
+                        if self.launch_popup.as_ref().is_some_and(|p| p.app_id == *app_id) {
+                            self.launch_popup = None;
+                        }
+                        let game = self.state.app_name(*app_id)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| format!("App {app_id}"));
+                        let (title, body) = client::handoff_failure_notice_zh(&game, kind, None);
+                        self.toast(now, title, body);
+                    }
                     // A hidden Wayland root may not paint again until after
                     // the next Run link has already checked launch_popup.
                     if client::STANDALONE_ARM && self.bigpicture.active
@@ -1439,19 +1508,31 @@ impl SteamApp {
                     }
                 }
                 Event::Error(msg) => {
-                    match self.launch_popup.as_mut().filter(|p| matches!(p.stage, crate::launch_popup::Stage::Launching)) {
-                        Some(p) => p.stage = crate::launch_popup::Stage::Failed(msg.clone()),
-                        None => {
-                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                            let suppress = self.suppress_resume_network_error(msg);
-                            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                            let suppress = false;
-                            if !suppress {
-                                self.toast(now, i18n::t!("Something went wrong"), i18n::tr_dyn(msg));
-                                if classify_web_failure(msg)
-                                    .is_some_and(|kind| !matches!(kind, WebFailureKind::RequestFailed(_)))
-                                {
-                                    self.record_web_failure(msg, true);
+                    if let Some((app_id, kind)) = self.steam_handoff_tracker.on_error(self.state.steam_id, now, msg) {
+                        if self.launch_popup.as_ref().is_some_and(|p| p.app_id == app_id) {
+                            self.launch_popup = None;
+                        }
+                        let game = self.state.app_name(app_id)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| format!("App {app_id}"));
+                        let (title, body) = client::handoff_failure_notice_zh(&game, kind, Some(msg));
+                        self.toast(now, title, body);
+                    } else {
+                        match self.launch_popup.as_mut().filter(|p| matches!(p.stage, crate::launch_popup::Stage::Launching)) {
+                            Some(p) => p.stage = crate::launch_popup::Stage::Failed(msg.clone()),
+                            None => {
+                                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                                let suppress = self.suppress_resume_network_error(msg);
+                                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                                let suppress = false;
+                                if !suppress {
+                                    self.toast(now, i18n::t!("Something went wrong"), i18n::tr_dyn(msg));
+                                    if classify_web_failure(msg)
+                                        .is_some_and(|kind| !matches!(kind, WebFailureKind::RequestFailed(_)))
+                                    {
+                                        self.record_web_failure(msg, true);
+                                    }
                                 }
                             }
                         }
@@ -1877,6 +1958,7 @@ impl SteamApp {
     }
 
     fn cancel_steam_handoffs(&mut self) {
+        self.steam_handoff_tracker.clear();
         while let Some(notice) = self.steam_handoffs.pop_front() {
             self.resolve_steam_handoff(notice, false);
         }
@@ -1943,14 +2025,19 @@ impl SteamApp {
         let allow = allow && !self.exiting && self.state.phase == Phase::LoggedIn && notice.owner == self.state.steam_id;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let allow = allow && !self.resume.as_ref().is_some_and(|m| m.preparing() || m.has_pending());
-        let SteamHandoffNotice { app_id, request_id, .. } = notice;
+        let SteamHandoffNotice { app_id, request_id, owner, .. } = notice;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if notice.exit {
             self.client.send(Command::ResolveSteamExit { app_id, request_id, allow });
             return;
         }
-        if !allow && self.launch_popup.as_ref().is_some_and(|popup| popup.app_id == app_id) {
-            self.launch_popup = None;
+        if allow {
+            self.steam_handoff_tracker.grant(owner, app_id);
+        } else {
+            self.steam_handoff_tracker.clear_app(app_id);
+            if self.launch_popup.as_ref().is_some_and(|popup| popup.app_id == app_id) {
+                self.launch_popup = None;
+            }
         }
         self.client.send(Command::ResolveSteamHandoff { app_id, request_id, allow });
     }
@@ -3662,5 +3749,55 @@ mod web_fallback_tests {
         assert!(req.detail.contains("本地游戏库"));
         assert!(!req.detail.contains("secretTok99"));
         assert!(req.detail.contains("[REDACTED]"));
+    }
+}
+
+#[cfg(test)]
+mod steam_handoff_fallback_tests {
+    use super::SteamHandoffTracker;
+
+    #[test]
+    fn handoff_launch_failure_clears_one_shot_grant_and_emits_chinese_notice() {
+        let mut tracker = SteamHandoffTracker::default();
+        tracker.grant(41, 477160);
+        assert!(tracker.active.is_some());
+
+        // Launch failure consumes the one-shot grant and produces a failure kind.
+        let err = "Steam didn't start the game. Check the Steam window for a message.";
+        let res = tracker.on_error(41, 10.0, err);
+        assert_eq!(res, Some((477160, client::HandoffFailureKind::LaunchFailed)));
+        assert!(tracker.active.is_none());
+
+        // Subsequent GameStopped after error does not double-fire or resurrect the grant.
+        assert_eq!(tracker.on_stopped(41, 477160, 10.5), None);
+        assert!(tracker.active.is_none());
+
+        // Chinese failure notice is actionable and confirms boundary restoration & re-prompt.
+        let (title, body) = client::handoff_failure_notice_zh("Human Fall Flat", client::HandoffFailureKind::LaunchFailed, Some(err));
+        assert!(title.contains("官方 Steam 启动失败"));
+        assert!(body.contains("已清除本次单次授权"));
+        assert!(body.contains("恢复 Aurora 默认独立运行边界"));
+    }
+
+    #[test]
+    fn handoff_immediate_crash_clears_grant_while_normal_exit_stays_silent() {
+        let mut tracker = SteamHandoffTracker::default();
+        tracker.grant(41, 477160);
+        tracker.on_started(41, 477160, 100.0);
+        // Immediate crash (< 5s) clears the grant and reports ImmediateCrash.
+        assert_eq!(tracker.on_stopped(41, 477160, 102.0), Some(client::HandoffFailureKind::ImmediateCrash));
+        assert!(tracker.active.is_none());
+
+        // Retry requires a fresh grant; normal session exit (>= 5s) clears silently.
+        tracker.grant(41, 477160);
+        tracker.on_started(41, 477160, 200.0);
+        assert_eq!(tracker.on_stopped(41, 477160, 260.0), None);
+        assert!(tracker.active.is_none());
+
+        // Logout / cancel clears any pending grant cleanly without error.
+        tracker.grant(41, 477160);
+        tracker.clear();
+        assert!(tracker.active.is_none());
+        assert_eq!(tracker.on_error(41, 300.0, "late error"), None);
     }
 }

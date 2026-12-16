@@ -4152,3 +4152,7 @@
 "This permanently deletes the screenshot and its thumbnail from this device." = "Это навсегда удалит скриншот и его миниатюру с этого устройства."
 "Locate screenshot file" = "Найти файл скриншота"
 "Local file only (never auto-uploaded). Copy this exact path to the clipboard?" = "Только локальный файл (никогда не загружается автоматически). Скопировать этот точный путь в буфер обмена?"
+"Required items: {total} ({missing} missing or unconfirmed)." = "Требуемые предметы: {total} ({missing} отсутствуют или не подтверждены)."
+"Required items: {total} (all confirmed subscribed)." = "Требуемые предметы: {total} (все подписки подтверждены)."
+"{n} missing" = "отсутствует: {n}"
+"Not confirmed" = "Не подтверждено"

@@ -550,6 +550,87 @@ impl Record {
     }
 }
 
+/// Policy for local files when unsubscribing from a Workshop item.
+/// Unsubscribing must NEVER auto-delete local user files without explicit separate confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalDeleteConfirmation {
+    /// Default safe behavior: keep local files and ACF record intact.
+    KeepLocalFiles,
+    /// Explicit separate user confirmation to delete local files for this item.
+    ConfirmedDelete,
+}
+
+/// Return the set of Workshop item IDs currently recorded and present on disk for `app`.
+pub fn installed_ids(library: &Path, app: AppId) -> std::collections::BTreeSet<u64> {
+    if app == 0 {
+        return std::collections::BTreeSet::new();
+    }
+    let ws = library.join("steamapps").join("workshop");
+    let record = Record::load(&ws, app);
+    record
+        .installed
+        .keys()
+        .copied()
+        .filter(|&id| {
+            id != 0
+                && depot::install::resolve_inside(&ws, &format!("content/{app}/{id}"))
+                    .is_ok_and(|p| p.is_dir())
+        })
+        .collect()
+}
+
+/// Identify required dependency IDs that are missing (not subscribed or not installed locally).
+pub fn missing_dependencies(
+    required: &[u64],
+    subscribed: &std::collections::BTreeSet<u64>,
+    installed: &std::collections::BTreeSet<u64>,
+) -> Vec<u64> {
+    let mut missing = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for &id in required {
+        if id == 0 || !seen.insert(id) {
+            continue;
+        }
+        if !subscribed.contains(&id) || !installed.contains(&id) {
+            missing.push(id);
+        }
+    }
+    missing
+}
+
+/// Apply the local-file policy after an unsubscribe.
+/// Returns `Ok(false)` when local files are preserved (the mandatory default),
+/// or `Ok(true)` only when `LocalDeleteConfirmation::ConfirmedDelete` is explicitly supplied.
+pub fn apply_unsubscribe_local_policy(
+    library: &Path,
+    app: AppId,
+    file_id: u64,
+    policy: LocalDeleteConfirmation,
+) -> Result<bool, String> {
+    if policy == LocalDeleteConfirmation::KeepLocalFiles {
+        return Ok(false);
+    }
+    if app == 0 || file_id == 0 {
+        return Err("invalid Workshop item identifier".into());
+    }
+    let ws = library.join("steamapps").join("workshop");
+    let dir = depot::install::resolve_inside(&ws, &format!("content/{app}/{file_id}"))
+        .map_err(|e| e.to_string())?;
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if is_symlink_or_reparse(&meta) {
+            return Err("refusing to delete symlink Workshop directory".into());
+        }
+        if meta.is_dir() {
+            std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+        }
+    }
+    let mut record = Record::load(&ws, app);
+    if record.installed.remove(&file_id).is_some() {
+        record.save(&ws, app).map_err(|e| e.to_string())?;
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,5 +698,42 @@ mod tests {
         let p_clamped = workshop_progress(128, 12_345);
         assert_eq!(p_clamped.concurrency.load(Ordering::Relaxed), 64);
         assert_eq!(p_clamped.limit_kbps.load(Ordering::Relaxed), 12_345);
+    }
+
+    #[test]
+    fn unsubscribe_never_auto_deletes_local_files_without_explicit_confirmation() {
+        let lib = std::env::temp_dir().join(format!("sir-ws-unsub-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lib);
+        let ws = lib.join("steamapps").join("workshop");
+        let item_dir = ws.join("content").join("477160").join("9001");
+        std::fs::create_dir_all(&item_dir).unwrap();
+        let user_file = item_dir.join("custom_mod.pak");
+        std::fs::write(&user_file, b"user-data").unwrap();
+
+        let mut rec = Record { installed: BTreeMap::new() };
+        rec.installed.insert(9001, Installed { size: 9, updated: 100, manifest: 55, subscribed_by: 77 });
+        rec.save(&ws, 477160).unwrap();
+
+        // Default unsubscribe policy MUST preserve local files and ACF record.
+        let deleted = apply_unsubscribe_local_policy(&lib, 477160, 9001, LocalDeleteConfirmation::KeepLocalFiles).unwrap();
+        assert!(!deleted);
+        assert!(user_file.is_file());
+        assert!(installed_ids(&lib, 477160).contains(&9001));
+
+        // Explicit separate confirmation removes local files and updates ACF record.
+        let deleted = apply_unsubscribe_local_policy(&lib, 477160, 9001, LocalDeleteConfirmation::ConfirmedDelete).unwrap();
+        assert!(deleted);
+        assert!(!item_dir.exists());
+        assert!(!installed_ids(&lib, 477160).contains(&9001));
+
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn missing_dependencies_reports_unsubscribed_and_uninstalled_items() {
+        let subscribed: std::collections::BTreeSet<u64> = [10, 20].into();
+        let installed: std::collections::BTreeSet<u64> = [10, 30].into();
+        let missing = missing_dependencies(&[0, 10, 20, 30, 40, 20, 40], &subscribed, &installed);
+        assert_eq!(missing, vec![20, 30, 40]);
     }
 }

@@ -89,6 +89,7 @@ struct DependencyLink {
 #[derive(Default)]
 pub(crate) struct History {
     owner: SteamId,
+    language: &'static str,
     disconnected: bool,
     items: ReadCache<u64, Record, 96>,
     errors: ReadCache<AppId, bool, 32>,
@@ -178,7 +179,20 @@ fn resolve_list_target(owner: SteamId, app: AppId, ids: &[u64], anchor: Option<L
 impl History {
     pub(crate) fn bind(&mut self, owner: SteamId) {
         if self.owner != owner {
-            *self = Self { owner, ..Default::default() };
+            *self = Self { owner, language: self.language, ..Default::default() };
+        }
+    }
+
+    pub(crate) fn set_language(&mut self, language: &'static str) {
+        if self.language == language {
+            return;
+        }
+        self.language = language;
+        for row in self.items.values_mut() {
+            row.title.clear();
+            for (_, name) in &mut row.related {
+                name.clear();
+            }
         }
     }
 
@@ -198,20 +212,20 @@ impl History {
             | Event::LoginFailed(_)
             | Event::ConnectionError { .. }
             | Event::LoginCancelled => {
-                *self = Self::default();
+                *self = Self { language: self.language, ..Default::default() };
                 return;
             }
             Event::LoggedIn { steam_id, account } => {
                 // Both account switches and same-account reconnects start a fresh
                 // session; prior Workshop records or errors may be stale.
                 let next = if account == "demo" { 0 } else { *steam_id };
-                *self = Self { owner: next, ..Default::default() };
+                *self = Self { owner: next, language: self.language, ..Default::default() };
                 return;
             }
             Event::Link(link) => {
                 if matches!(link, client::Link::Online) {
                     if self.disconnected {
-                        *self = Self { owner: self.owner, ..Default::default() };
+                        *self = Self { owner: self.owner, language: self.language, ..Default::default() };
                     }
                 } else {
                     self.disconnected = true;
@@ -222,7 +236,8 @@ impl History {
         }
         if self.owner == 0 { return; }
         match event {
-            Event::Hub(Response::Item { file_id, result: Ok(item), .. }) => {
+            Event::Hub(Response::Item { file_id, language, result: Ok(item) }) => {
+                if !self.language.is_empty() && language != self.language { return; }
                 let e = &item.entry;
                 if *file_id == 0 || *file_id != e.id || e.app_id == 0 || item.file_type != 0 { return; }
                 if item.banned || e.mature || e.spoiler {
@@ -265,7 +280,8 @@ impl History {
                 }
                 row.related = related;
             }
-            Event::Hub(Response::Item { file_id, result: Err(_), .. }) if *file_id != 0 => {
+            Event::Hub(Response::Item { file_id, language, result: Err(_) }) if *file_id != 0 => {
+                if !self.language.is_empty() && language != self.language { return; }
                 // Errors contain no AppId. Do not infer one from a parent or
                 // carry an unbound error into a future item or session.
                 if let Some(row) = self.items.get_mut(file_id).filter(|r| r.app != 0) {
@@ -383,6 +399,15 @@ impl History {
             })
             .collect()
     }
+
+    fn missing_dependency_count(&self, app: AppId, id: u64) -> usize {
+        self.visible_dependencies(app, id)
+            .filter(|&(child, _)| {
+                self.detail(app, child)
+                    .is_none_or(|r| r.detail_failed || r.subscription() != Some(true))
+            })
+            .count()
+    }
 }
 
 fn caption(ui: &Ui, f: &Frame, y: &mut f32, text: &str) {
@@ -474,12 +499,30 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             let change_err = item.change_error_notice();
             let download = (item.subscription() != Some(false)).then_some(item.download).flatten();
             let related = bp.workshop.related_rows(app, id);
+            let missing_deps = bp.workshop.missing_dependency_count(app, id);
             caption(ui, f, &mut y, &header);
             if let Some(err_notice) = change_err {
                 caption(ui, f, &mut y, err_notice);
             }
             if let Some(ok) = download {
                 caption(ui, f, &mut y, if ok { t!("Last download succeeded") } else { t!("Last download failed") });
+            }
+            if !related.is_empty() {
+                if missing_deps > 0 {
+                    caption(
+                        ui,
+                        f,
+                        &mut y,
+                        &t!("Required items: {total} ({missing} missing or unconfirmed).", total = related.len(), missing = missing_deps),
+                    );
+                } else {
+                    caption(
+                        ui,
+                        f,
+                        &mut y,
+                        &t!("Required items: {total} (all confirmed subscribed).", total = related.len()),
+                    );
+                }
             }
             caption(ui, f, &mut y, t!("Known related items only. Missing dependencies cannot be verified."));
             for (child, name, state) in related {
@@ -1071,5 +1114,76 @@ mod tests {
         assert_eq!(resolve_list_target(41, 11, &[], Some(anchor), back), back);
         // Foreign owner/app anchor is ignored.
         assert_eq!(resolve_list_target(42, 11, &[7, 9], Some(anchor), back), item_row_id(42, 11, 7));
+    }
+
+    #[test]
+    fn missing_dependency_count_tracks_uncached_unsubscribed_and_subscribed_children() {
+        let mut h = History::default();
+        h.bind(41);
+        h.event(&detail());
+        // Child 8 is listed as required by item 7, but not cached yet -> missing.
+        assert_eq!(h.missing_dependency_count(11, 7), 1);
+
+        // Caching child 8 as subscribed satisfies the dependency.
+        h.event(&Event::Hub(Response::Item {
+            language: "english".into(),
+            file_id: 8,
+            result: Ok(Item { entry: file(8, 11), subscribed: true, ..Default::default() }),
+        }));
+        assert_eq!(h.missing_dependency_count(11, 7), 0);
+
+        // Unsubscribing child 8 marks it missing again.
+        h.event(&Event::WorkshopUnsubscribed { file_id: 8, result: Ok(()) });
+        assert_eq!(h.missing_dependency_count(11, 7), 1);
+    }
+
+    #[test]
+    fn language_switch_clears_stale_titles_and_ignores_pre_switch_item_responses() {
+        let mut h = History::default();
+        h.bind(41);
+        h.set_language("english");
+        h.event(&Event::Hub(Response::Item {
+            language: "english".into(),
+            file_id: 7,
+            result: Ok(Item {
+                entry: FileEntry { title: "English Title".into(), ..file(7, 11) },
+                subscribed: true,
+                required: vec![FileEntry { title: "English Dep".into(), ..file(8, 11) }],
+                ..Default::default()
+            }),
+        }));
+        assert_eq!(h.detail(11, 7).unwrap().title, "English Title");
+        assert_eq!(h.related_rows(11, 7)[0].1, "English Dep");
+
+        // Switch UI language to schinese: stale localized titles are cleared.
+        h.set_language("schinese");
+        assert!(h.detail(11, 7).unwrap().title.is_empty());
+        assert!(h.related_rows(11, 7)[0].1.is_empty());
+
+        // Late pre-switch English reply is ignored.
+        h.event(&Event::Hub(Response::Item {
+            language: "english".into(),
+            file_id: 7,
+            result: Ok(Item {
+                entry: FileEntry { title: "Late English".into(), ..file(7, 11) },
+                subscribed: true,
+                ..Default::default()
+            }),
+        }));
+        assert!(h.detail(11, 7).unwrap().title.is_empty());
+
+        // Fresh schinese reply populates the localized title cleanly.
+        h.event(&Event::Hub(Response::Item {
+            language: "schinese".into(),
+            file_id: 7,
+            result: Ok(Item {
+                entry: FileEntry { title: "中文标题".into(), ..file(7, 11) },
+                subscribed: true,
+                required: vec![FileEntry { title: "中文依赖".into(), ..file(8, 11) }],
+                ..Default::default()
+            }),
+        }));
+        assert_eq!(h.detail(11, 7).unwrap().title, "中文标题");
+        assert_eq!(h.related_rows(11, 7)[0].1, "中文依赖");
     }
 }

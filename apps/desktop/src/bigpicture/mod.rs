@@ -612,6 +612,14 @@ impl BigPicture {
         self.asked.clear();
     }
 
+    pub(crate) fn on_language_changed(&mut self, language: &'static str) {
+        self.reset_achievement_requests();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.workshop.set_language(language);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = language;
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn is_game_running(&self) -> bool {
         self.playback != Playback::Idle
