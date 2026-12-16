@@ -13,6 +13,7 @@ pub(crate) mod color_pass;
 pub(crate) mod cover_prefetch;
 mod focus;
 pub(crate) mod frame_pacer;
+pub(crate) mod focus_arbitrator;
 pub(crate) mod handoff;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod collections;

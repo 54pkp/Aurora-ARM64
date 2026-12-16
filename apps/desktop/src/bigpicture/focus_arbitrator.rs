@@ -1,0 +1,617 @@
+//! Foreground window & InputPlumber focus-switch arbitrator for Big Picture.
+//!
+//! Maintains an explicit, deterministic foreground layer stack and derives the
+//! exact input routing target and InputPlumber intercept mode on every state
+//! transition. Guarantees:
+//! - While `InGameActive` is topmost: `RunningGame` + `Passthrough0`.
+//! - Opening QAM, Steam Menu, Modal, OSK, or InGameOverlay over a game:
+//!   `AuroraUi` / `OskCapture` + `InterceptUi2` (zero input leak to the game).
+//! - Closing the top overlay unwinds cleanly to the underlying layer.
+//! - `GameExited` / `GameCrashedSigkill` unconditionally strips stale `InGame*`
+//!   layers (and overlays stacked above them), forces `Passthrough0`, and emits
+//!   `refocus_launcher_window = true` (W14.03 / G06.03 invariant).
+//! - `ToastArrived` NEVER alters the active layer or steals focus (N05.09).
+//! - `SystemWakeFromSleep` clears transient modals/OSK and releases any in-game
+//!   intercept safely so `InterceptMode=2` can never be trapped across suspend.
+
+#![allow(dead_code)]
+
+/// Ordered foreground layer stack entry.
+///
+/// `LauncherBase` is always pinned at index 0 of [`FocusArbitratorState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ForegroundLayer {
+    LauncherBase,
+    LeftSteamMenu,
+    RightQam,
+    ModalDialog,
+    OnScreenKeyboard,
+    InGameActive { app_id: u32 },
+    InGameOverlay { app_id: u32 },
+}
+
+impl ForegroundLayer {
+    /// Returns `true` for layers representing an active or overlaid game session.
+    pub(crate) const fn is_in_game(self) -> bool {
+        matches!(self, Self::InGameActive { .. } | Self::InGameOverlay { .. })
+    }
+
+    /// Returns `true` for overlay layers that `CloseTopOverlay` may pop.
+    pub(crate) const fn is_overlay(self) -> bool {
+        matches!(
+            self,
+            Self::LeftSteamMenu
+                | Self::RightQam
+                | Self::ModalDialog
+                | Self::OnScreenKeyboard
+                | Self::InGameOverlay { .. }
+        )
+    }
+
+    /// Returns `true` for transient overlays cleared unconditionally on wake.
+    pub(crate) const fn is_transient(self) -> bool {
+        matches!(self, Self::ModalDialog | Self::OnScreenKeyboard)
+    }
+}
+
+/// Destination for controller / keyboard input events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum InputRoutingTarget {
+    AuroraUi,
+    RunningGame,
+    OskCapture,
+}
+
+/// Desired InputPlumber `InterceptMode` value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum InterceptDesired {
+    /// `InterceptMode = 0`: normal passthrough (game or foreground launcher).
+    Passthrough0,
+    /// `InterceptMode = 2`: capture controller input for Aurora overlay / OSK
+    /// so no events leak through to a running game underneath.
+    InterceptUi2,
+}
+
+impl InterceptDesired {
+    /// Numeric value matching InputPlumber's `InterceptMode` D-Bus property.
+    pub(crate) const fn as_mode_u32(self) -> u32 {
+        match self {
+            Self::Passthrough0 => 0,
+            Self::InterceptUi2 => 2,
+        }
+    }
+}
+
+/// Deterministic events handled by [`FocusArbitratorState::apply_event`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum FocusEvent {
+    OpenLeftMenu,
+    OpenRightQam,
+    OpenModal,
+    OpenOsk,
+    OpenInGameOverlay { app_id: u32 },
+    CloseTopOverlay,
+    GameStarted { app_id: u32 },
+    GameExited { app_id: u32 },
+    GameCrashedSigkill { app_id: u32 },
+    SystemWakeFromSleep,
+    /// Non-interactive notification toast. MUST NEVER alter active layer or steal focus (N05.09).
+    ToastArrived,
+}
+
+/// Resulting state and side-effect flags produced by a transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FocusTransitionEffect {
+    pub active_layer: ForegroundLayer,
+    pub routing_target: InputRoutingTarget,
+    pub intercept_desired: InterceptDesired,
+    pub layer_changed: bool,
+    pub routing_changed: bool,
+    pub intercept_changed: bool,
+    /// Set `true` on `GameExited` / `GameCrashedSigkill` (W14.03 / G06.03 invariant).
+    pub refocus_launcher_window: bool,
+}
+
+/// Explicit foreground layer stack and focus-switch state machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FocusArbitratorState {
+    stack: Vec<ForegroundLayer>,
+}
+
+impl Default for FocusArbitratorState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FocusArbitratorState {
+    /// Creates a new arbitrator rooted at [`ForegroundLayer::LauncherBase`].
+    pub(crate) fn new() -> Self {
+        Self {
+            stack: vec![ForegroundLayer::LauncherBase],
+        }
+    }
+
+    /// Returns the currently active (topmost) foreground layer.
+    pub(crate) fn active_layer(&self) -> ForegroundLayer {
+        self.stack
+            .last()
+            .copied()
+            .unwrap_or(ForegroundLayer::LauncherBase)
+    }
+
+    /// Returns the full bottom-to-top layer stack (`stack[0]` is always `LauncherBase`).
+    pub(crate) fn layer_stack(&self) -> &[ForegroundLayer] {
+        &self.stack
+    }
+
+    /// Returns `true` if any `InGameActive` layer is present in the stack.
+    pub(crate) fn has_running_game(&self) -> bool {
+        self.stack
+            .iter()
+            .any(|layer| matches!(layer, ForegroundLayer::InGameActive { .. }))
+    }
+
+    /// Returns the running game's `app_id`, if an `InGameActive` layer is present.
+    pub(crate) fn active_game_app_id(&self) -> Option<u32> {
+        self.stack.iter().rev().find_map(|layer| match *layer {
+            ForegroundLayer::InGameActive { app_id } => Some(app_id),
+            _ => None,
+        })
+    }
+
+    /// Returns `true` if any overlay layer is currently on top of the base/game layer.
+    pub(crate) fn is_overlay_open(&self) -> bool {
+        self.active_layer().is_overlay()
+    }
+
+    /// Derives the current [`InputRoutingTarget`] from the layer stack.
+    pub(crate) fn routing_target(&self) -> InputRoutingTarget {
+        match self.active_layer() {
+            ForegroundLayer::InGameActive { .. } => InputRoutingTarget::RunningGame,
+            ForegroundLayer::OnScreenKeyboard => InputRoutingTarget::OskCapture,
+            ForegroundLayer::LauncherBase
+            | ForegroundLayer::LeftSteamMenu
+            | ForegroundLayer::RightQam
+            | ForegroundLayer::ModalDialog
+            | ForegroundLayer::InGameOverlay { .. } => InputRoutingTarget::AuroraUi,
+        }
+    }
+
+    /// Derives the desired InputPlumber intercept mode from the layer stack.
+    ///
+    /// `InterceptUi2` is engaged whenever an overlay or OSK sits above a running
+    /// game (or an `InGameOverlay` is active) so controller events cannot leak
+    /// into the game. When no game is running, or when `InGameActive` is topmost,
+    /// `Passthrough0` is always used.
+    pub(crate) fn intercept_desired(&self) -> InterceptDesired {
+        match self.active_layer() {
+            ForegroundLayer::LauncherBase | ForegroundLayer::InGameActive { .. } => {
+                InterceptDesired::Passthrough0
+            }
+            ForegroundLayer::InGameOverlay { .. } => InterceptDesired::InterceptUi2,
+            ForegroundLayer::LeftSteamMenu
+            | ForegroundLayer::RightQam
+            | ForegroundLayer::ModalDialog
+            | ForegroundLayer::OnScreenKeyboard => {
+                if self.has_running_game() {
+                    InterceptDesired::InterceptUi2
+                } else {
+                    InterceptDesired::Passthrough0
+                }
+            }
+        }
+    }
+
+    /// Applies a [`FocusEvent`] deterministically and returns the resulting effect.
+    pub(crate) fn apply_event(&mut self, ev: FocusEvent) -> FocusTransitionEffect {
+        let prev_layer = self.active_layer();
+        let prev_routing = self.routing_target();
+        let prev_intercept = self.intercept_desired();
+        let mut refocus_launcher_window = false;
+
+        match ev {
+            FocusEvent::ToastArrived => {
+                // N05.09 invariant: toasts NEVER alter the layer stack, routing, or focus.
+            }
+            FocusEvent::OpenLeftMenu => {
+                self.open_side_drawer(ForegroundLayer::LeftSteamMenu, ForegroundLayer::RightQam);
+            }
+            FocusEvent::OpenRightQam => {
+                self.open_side_drawer(ForegroundLayer::RightQam, ForegroundLayer::LeftSteamMenu);
+            }
+            FocusEvent::OpenModal => {
+                if self.active_layer() != ForegroundLayer::ModalDialog {
+                    self.stack.push(ForegroundLayer::ModalDialog);
+                }
+            }
+            FocusEvent::OpenOsk => {
+                if self.active_layer() != ForegroundLayer::OnScreenKeyboard {
+                    self.stack.push(ForegroundLayer::OnScreenKeyboard);
+                }
+            }
+            FocusEvent::OpenInGameOverlay { app_id } => {
+                let target = ForegroundLayer::InGameOverlay { app_id };
+                if self.active_layer() != target {
+                    self.stack.push(target);
+                }
+            }
+            FocusEvent::CloseTopOverlay => {
+                if self.active_layer().is_overlay() && self.stack.len() > 1 {
+                    self.stack.pop();
+                }
+            }
+            FocusEvent::GameStarted { app_id } => {
+                // New foreground game starts cleanly on top of LauncherBase with no stale overlays.
+                self.stack.clear();
+                self.stack.push(ForegroundLayer::LauncherBase);
+                self.stack.push(ForegroundLayer::InGameActive { app_id });
+            }
+            FocusEvent::GameExited { app_id: _ } | FocusEvent::GameCrashedSigkill { app_id: _ } => {
+                // W14.03 / G06.03 invariant: unconditionally strip any stale InGame*
+                // layers and any overlays stacked on top of them, force Passthrough0,
+                // and request refocusing the launcher window.
+                if let Some(first_game_idx) = self.stack.iter().position(|l| l.is_in_game()) {
+                    self.stack.truncate(first_game_idx);
+                }
+                self.stack.retain(|l| !l.is_in_game());
+                self.ensure_base();
+                refocus_launcher_window = true;
+            }
+            FocusEvent::SystemWakeFromSleep => {
+                // Always clear transient modals and OSK.
+                self.stack.retain(|l| !l.is_transient());
+                // If a game is running, also drop in-game overlays above it so
+                // InputPlumber intercept can never remain trapped in InterceptUi2.
+                if let Some(game_idx) = self
+                    .stack
+                    .iter()
+                    .rposition(|l| matches!(l, ForegroundLayer::InGameActive { .. }))
+                {
+                    self.stack.truncate(game_idx + 1);
+                } else {
+                    self.stack
+                        .retain(|l| !matches!(l, ForegroundLayer::InGameOverlay { .. }));
+                }
+                self.ensure_base();
+            }
+        }
+
+        self.ensure_base();
+
+        let active_layer = self.active_layer();
+        let routing_target = self.routing_target();
+        let intercept_desired = self.intercept_desired();
+
+        FocusTransitionEffect {
+            active_layer,
+            routing_target,
+            intercept_desired,
+            layer_changed: active_layer != prev_layer,
+            routing_changed: routing_target != prev_routing,
+            intercept_changed: intercept_desired != prev_intercept,
+            refocus_launcher_window,
+        }
+    }
+
+    fn open_side_drawer(&mut self, desired: ForegroundLayer, opposite: ForegroundLayer) {
+        if self.active_layer() == desired {
+            return;
+        }
+        if self.active_layer() == opposite && self.stack.len() > 1 {
+            self.stack.pop();
+        }
+        // Keep at most one instance of the requested side drawer in the stack.
+        self.stack.retain(|&l| l != desired);
+        self.stack.push(desired);
+    }
+
+    fn ensure_base(&mut self) {
+        if self.stack.first() != Some(&ForegroundLayer::LauncherBase) {
+            self.stack.retain(|&l| l != ForegroundLayer::LauncherBase);
+            self.stack.insert(0, ForegroundLayer::LauncherBase);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_state_is_launcher_base_with_passthrough() {
+        let state = FocusArbitratorState::new();
+        assert_eq!(state.active_layer(), ForegroundLayer::LauncherBase);
+        assert_eq!(state.routing_target(), InputRoutingTarget::AuroraUi);
+        assert_eq!(state.intercept_desired(), InterceptDesired::Passthrough0);
+        assert_eq!(state.intercept_desired().as_mode_u32(), 0);
+        assert_eq!(state.layer_stack(), &[ForegroundLayer::LauncherBase]);
+        assert!(!state.has_running_game());
+        assert_eq!(state.active_game_app_id(), None);
+        assert!(!state.is_overlay_open());
+    }
+
+    #[test]
+    fn launcher_overlays_open_and_unwind_without_trapping_intercept() {
+        let mut state = FocusArbitratorState::new();
+
+        let eff = state.apply_event(FocusEvent::OpenLeftMenu);
+        assert_eq!(eff.active_layer, ForegroundLayer::LeftSteamMenu);
+        assert_eq!(eff.routing_target, InputRoutingTarget::AuroraUi);
+        assert_eq!(eff.intercept_desired, InterceptDesired::Passthrough0);
+        assert!(eff.layer_changed);
+        assert!(!eff.routing_changed);
+        assert!(!eff.intercept_changed);
+        assert!(!eff.refocus_launcher_window);
+
+        // Switching from LeftSteamMenu to RightQam replaces the side drawer cleanly.
+        let eff = state.apply_event(FocusEvent::OpenRightQam);
+        assert_eq!(eff.active_layer, ForegroundLayer::RightQam);
+        assert_eq!(
+            state.layer_stack(),
+            &[ForegroundLayer::LauncherBase, ForegroundLayer::RightQam]
+        );
+        assert_eq!(eff.intercept_desired, InterceptDesired::Passthrough0);
+
+        // Open modal then OSK on top of launcher QAM.
+        let eff = state.apply_event(FocusEvent::OpenModal);
+        assert_eq!(eff.active_layer, ForegroundLayer::ModalDialog);
+        assert_eq!(eff.routing_target, InputRoutingTarget::AuroraUi);
+        assert_eq!(eff.intercept_desired, InterceptDesired::Passthrough0);
+
+        let eff = state.apply_event(FocusEvent::OpenOsk);
+        assert_eq!(eff.active_layer, ForegroundLayer::OnScreenKeyboard);
+        assert_eq!(eff.routing_target, InputRoutingTarget::OskCapture);
+        assert_eq!(eff.intercept_desired, InterceptDesired::Passthrough0);
+        assert!(eff.routing_changed);
+
+        // Unwind step by step back to LauncherBase.
+        let eff = state.apply_event(FocusEvent::CloseTopOverlay);
+        assert_eq!(eff.active_layer, ForegroundLayer::ModalDialog);
+        assert_eq!(eff.routing_target, InputRoutingTarget::AuroraUi);
+
+        let eff = state.apply_event(FocusEvent::CloseTopOverlay);
+        assert_eq!(eff.active_layer, ForegroundLayer::RightQam);
+        assert_eq!(eff.routing_target, InputRoutingTarget::AuroraUi);
+
+        let eff = state.apply_event(FocusEvent::CloseTopOverlay);
+        assert_eq!(eff.active_layer, ForegroundLayer::LauncherBase);
+        assert_eq!(eff.routing_target, InputRoutingTarget::AuroraUi);
+        assert_eq!(eff.intercept_desired, InterceptDesired::Passthrough0);
+
+        // Extra CloseTopOverlay at LauncherBase is a safe no-op.
+        let eff = state.apply_event(FocusEvent::CloseTopOverlay);
+        assert_eq!(eff.active_layer, ForegroundLayer::LauncherBase);
+        assert!(!eff.layer_changed);
+        assert!(!eff.routing_changed);
+        assert!(!eff.intercept_changed);
+    }
+
+    #[test]
+    fn in_game_active_routes_to_game_with_passthrough_and_cannot_be_popped_by_close_overlay() {
+        let mut state = FocusArbitratorState::new();
+
+        let eff = state.apply_event(FocusEvent::GameStarted { app_id: 570 });
+        assert_eq!(eff.active_layer, ForegroundLayer::InGameActive { app_id: 570 });
+        assert_eq!(eff.routing_target, InputRoutingTarget::RunningGame);
+        assert_eq!(eff.intercept_desired, InterceptDesired::Passthrough0);
+        assert!(eff.layer_changed);
+        assert!(eff.routing_changed);
+        assert!(!eff.intercept_changed);
+        assert!(!eff.refocus_launcher_window);
+        assert!(state.has_running_game());
+        assert_eq!(state.active_game_app_id(), Some(570));
+
+        // CloseTopOverlay must never pop InGameActive.
+        let eff = state.apply_event(FocusEvent::CloseTopOverlay);
+        assert_eq!(eff.active_layer, ForegroundLayer::InGameActive { app_id: 570 });
+        assert_eq!(eff.routing_target, InputRoutingTarget::RunningGame);
+        assert_eq!(eff.intercept_desired, InterceptDesired::Passthrough0);
+        assert!(!eff.layer_changed);
+    }
+
+    #[test]
+    fn stacked_osk_over_qam_over_game_unwinds_cleanly() {
+        let mut state = FocusArbitratorState::new();
+
+        state.apply_event(FocusEvent::GameStarted { app_id: 730 });
+        assert_eq!(state.routing_target(), InputRoutingTarget::RunningGame);
+        assert_eq!(state.intercept_desired(), InterceptDesired::Passthrough0);
+
+        // Open Right QAM in-game -> AuroraUi + InterceptUi2 (zero input leak to game).
+        let eff = state.apply_event(FocusEvent::OpenRightQam);
+        assert_eq!(eff.active_layer, ForegroundLayer::RightQam);
+        assert_eq!(eff.routing_target, InputRoutingTarget::AuroraUi);
+        assert_eq!(eff.intercept_desired, InterceptDesired::InterceptUi2);
+        assert_eq!(eff.intercept_desired.as_mode_u32(), 2);
+        assert!(eff.layer_changed);
+        assert!(eff.routing_changed);
+        assert!(eff.intercept_changed);
+
+        // Open OSK over QAM over Game -> OskCapture + InterceptUi2.
+        let eff = state.apply_event(FocusEvent::OpenOsk);
+        assert_eq!(eff.active_layer, ForegroundLayer::OnScreenKeyboard);
+        assert_eq!(eff.routing_target, InputRoutingTarget::OskCapture);
+        assert_eq!(eff.intercept_desired, InterceptDesired::InterceptUi2);
+        assert!(eff.layer_changed);
+        assert!(eff.routing_changed);
+        assert!(!eff.intercept_changed);
+        assert_eq!(
+            state.layer_stack(),
+            &[
+                ForegroundLayer::LauncherBase,
+                ForegroundLayer::InGameActive { app_id: 730 },
+                ForegroundLayer::RightQam,
+                ForegroundLayer::OnScreenKeyboard,
+            ]
+        );
+
+        // Close OSK -> restores QAM with AuroraUi + InterceptUi2 still active.
+        let eff = state.apply_event(FocusEvent::CloseTopOverlay);
+        assert_eq!(eff.active_layer, ForegroundLayer::RightQam);
+        assert_eq!(eff.routing_target, InputRoutingTarget::AuroraUi);
+        assert_eq!(eff.intercept_desired, InterceptDesired::InterceptUi2);
+        assert!(eff.layer_changed);
+        assert!(eff.routing_changed);
+        assert!(!eff.intercept_changed);
+
+        // Close QAM -> restores InGameActive with RunningGame + Passthrough0.
+        let eff = state.apply_event(FocusEvent::CloseTopOverlay);
+        assert_eq!(eff.active_layer, ForegroundLayer::InGameActive { app_id: 730 });
+        assert_eq!(eff.routing_target, InputRoutingTarget::RunningGame);
+        assert_eq!(eff.intercept_desired, InterceptDesired::Passthrough0);
+        assert!(eff.layer_changed);
+        assert!(eff.routing_changed);
+        assert!(eff.intercept_changed);
+        assert!(!eff.refocus_launcher_window);
+    }
+
+    #[test]
+    fn sigkill_crash_rescue_while_overlays_open_strips_game_and_releases_intercept() {
+        let mut state = FocusArbitratorState::new();
+
+        state.apply_event(FocusEvent::GameStarted { app_id: 1091500 });
+        state.apply_event(FocusEvent::OpenInGameOverlay { app_id: 1091500 });
+        state.apply_event(FocusEvent::OpenLeftMenu);
+        state.apply_event(FocusEvent::OpenModal);
+        state.apply_event(FocusEvent::OpenOsk);
+        assert_eq!(state.routing_target(), InputRoutingTarget::OskCapture);
+        assert_eq!(state.intercept_desired(), InterceptDesired::InterceptUi2);
+
+        // Game dies abruptly with SIGKILL while deeply stacked overlays are open.
+        let eff = state.apply_event(FocusEvent::GameCrashedSigkill { app_id: 1091500 });
+        assert_eq!(eff.active_layer, ForegroundLayer::LauncherBase);
+        assert_eq!(eff.routing_target, InputRoutingTarget::AuroraUi);
+        assert_eq!(eff.intercept_desired, InterceptDesired::Passthrough0);
+        assert!(eff.layer_changed);
+        assert!(eff.routing_changed);
+        assert!(eff.intercept_changed);
+        assert!(eff.refocus_launcher_window);
+        assert_eq!(state.layer_stack(), &[ForegroundLayer::LauncherBase]);
+        assert!(!state.has_running_game());
+    }
+
+    #[test]
+    fn normal_game_exit_strips_in_game_layers_forces_passthrough_and_refocuses_launcher() {
+        let mut state = FocusArbitratorState::new();
+
+        state.apply_event(FocusEvent::GameStarted { app_id: 440 });
+        state.apply_event(FocusEvent::OpenRightQam);
+        assert_eq!(state.intercept_desired(), InterceptDesired::InterceptUi2);
+
+        let eff = state.apply_event(FocusEvent::GameExited { app_id: 440 });
+        assert_eq!(eff.active_layer, ForegroundLayer::LauncherBase);
+        assert_eq!(eff.routing_target, InputRoutingTarget::AuroraUi);
+        assert_eq!(eff.intercept_desired, InterceptDesired::Passthrough0);
+        assert!(eff.refocus_launcher_window);
+        assert_eq!(state.layer_stack(), &[ForegroundLayer::LauncherBase]);
+        assert!(!state.has_running_game());
+    }
+
+    #[test]
+    fn toast_arrived_never_alters_active_layer_or_steals_focus() {
+        let mut state = FocusArbitratorState::new();
+
+        // 1. Toast on LauncherBase
+        let eff = state.apply_event(FocusEvent::ToastArrived);
+        assert_eq!(eff.active_layer, ForegroundLayer::LauncherBase);
+        assert_eq!(eff.routing_target, InputRoutingTarget::AuroraUi);
+        assert_eq!(eff.intercept_desired, InterceptDesired::Passthrough0);
+        assert!(!eff.layer_changed);
+        assert!(!eff.routing_changed);
+        assert!(!eff.intercept_changed);
+        assert!(!eff.refocus_launcher_window);
+
+        // 2. Toast while InGameActive (must NOT interrupt game or enable intercept)
+        state.apply_event(FocusEvent::GameStarted { app_id: 620 });
+        let stack_before = state.layer_stack().to_vec();
+        let eff = state.apply_event(FocusEvent::ToastArrived);
+        assert_eq!(eff.active_layer, ForegroundLayer::InGameActive { app_id: 620 });
+        assert_eq!(eff.routing_target, InputRoutingTarget::RunningGame);
+        assert_eq!(eff.intercept_desired, InterceptDesired::Passthrough0);
+        assert!(!eff.layer_changed);
+        assert!(!eff.routing_changed);
+        assert!(!eff.intercept_changed);
+        assert!(!eff.refocus_launcher_window);
+        assert_eq!(state.layer_stack(), stack_before.as_slice());
+
+        // 3. Toast while OSK is open over QAM in-game (must NOT steal OSK capture)
+        state.apply_event(FocusEvent::OpenRightQam);
+        state.apply_event(FocusEvent::OpenOsk);
+        let stack_before = state.layer_stack().to_vec();
+        let eff = state.apply_event(FocusEvent::ToastArrived);
+        assert_eq!(eff.active_layer, ForegroundLayer::OnScreenKeyboard);
+        assert_eq!(eff.routing_target, InputRoutingTarget::OskCapture);
+        assert_eq!(eff.intercept_desired, InterceptDesired::InterceptUi2);
+        assert!(!eff.layer_changed);
+        assert!(!eff.routing_changed);
+        assert!(!eff.intercept_changed);
+        assert!(!eff.refocus_launcher_window);
+        assert_eq!(state.layer_stack(), stack_before.as_slice());
+    }
+
+    #[test]
+    fn wake_from_sleep_clears_transient_overlays_and_never_traps_intercept() {
+        // Case 1: In-game with QAM + Modal + OSK open before suspend.
+        let mut in_game = FocusArbitratorState::new();
+        in_game.apply_event(FocusEvent::GameStarted { app_id: 1245620 });
+        in_game.apply_event(FocusEvent::OpenRightQam);
+        in_game.apply_event(FocusEvent::OpenModal);
+        in_game.apply_event(FocusEvent::OpenOsk);
+        assert_eq!(in_game.intercept_desired(), InterceptDesired::InterceptUi2);
+
+        let eff = in_game.apply_event(FocusEvent::SystemWakeFromSleep);
+        assert_eq!(
+            eff.active_layer,
+            ForegroundLayer::InGameActive { app_id: 1245620 }
+        );
+        assert_eq!(eff.routing_target, InputRoutingTarget::RunningGame);
+        assert_eq!(eff.intercept_desired, InterceptDesired::Passthrough0);
+        assert!(eff.layer_changed);
+        assert!(eff.routing_changed);
+        assert!(eff.intercept_changed);
+        assert!(!eff.refocus_launcher_window);
+        assert_eq!(
+            in_game.layer_stack(),
+            &[
+                ForegroundLayer::LauncherBase,
+                ForegroundLayer::InGameActive { app_id: 1245620 },
+            ]
+        );
+
+        // Case 2: Launcher with Modal + OSK open before suspend.
+        let mut launcher = FocusArbitratorState::new();
+        launcher.apply_event(FocusEvent::OpenModal);
+        launcher.apply_event(FocusEvent::OpenOsk);
+        assert_eq!(launcher.routing_target(), InputRoutingTarget::OskCapture);
+
+        let eff = launcher.apply_event(FocusEvent::SystemWakeFromSleep);
+        assert_eq!(eff.active_layer, ForegroundLayer::LauncherBase);
+        assert_eq!(eff.routing_target, InputRoutingTarget::AuroraUi);
+        assert_eq!(eff.intercept_desired, InterceptDesired::Passthrough0);
+        assert!(eff.layer_changed);
+        assert!(eff.routing_changed);
+        assert!(!eff.intercept_changed);
+        assert_eq!(launcher.layer_stack(), &[ForegroundLayer::LauncherBase]);
+    }
+
+    #[test]
+    fn duplicate_open_events_are_idempotent() {
+        let mut state = FocusArbitratorState::new();
+        state.apply_event(FocusEvent::GameStarted { app_id: 500 });
+
+        let eff1 = state.apply_event(FocusEvent::OpenLeftMenu);
+        assert!(eff1.layer_changed);
+        let eff2 = state.apply_event(FocusEvent::OpenLeftMenu);
+        assert!(!eff2.layer_changed);
+        assert!(!eff2.routing_changed);
+        assert!(!eff2.intercept_changed);
+        assert_eq!(state.layer_stack().len(), 3);
+
+        let eff3 = state.apply_event(FocusEvent::OpenOsk);
+        assert!(eff3.layer_changed);
+        let eff4 = state.apply_event(FocusEvent::OpenOsk);
+        assert!(!eff4.layer_changed);
+        assert_eq!(state.layer_stack().len(), 4);
+    }
+}
