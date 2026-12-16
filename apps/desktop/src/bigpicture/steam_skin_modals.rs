@@ -1,13 +1,15 @@
 //! Stage-3 Steam Game Mode skin styling & layout helpers for:
-//! - SteamOS Confirmation & Power Modals (dimmed `#000000cc` backdrop, `#23262e`
-//!   card surface, full-width vertical button stack with default-Cancel safety
-//!   invariant and white-inverted focused pill).
-//! - SteamOS OSK Keyboard Palette (`OskSteamPalette`: `#1b1e25` deck, `#2d323e`
+//! - SteamOS Confirmation & Power Modals (dimmed `#060a0e` 72% scrim backdrop,
+//!   `#23262e` card surface, `1px` `#3d4450` border, `8px` radius, full-width
+//!   vertical button stack with default-Cancel safety invariant, `#ffffff`/`#0e141b`
+//!   white-inverted focused pill, `#1a9fff` accent, and `#d94126` destructive/warning
+//!   indicators).
+//! - SteamOS OSK Keyboard Palette (`OskSteamPalette`: `#23262e` deck, `#0e141b`
 //!   keycaps, `#ffffff`/`#0e141b` focused keycap, `#1a9fff` action key, `#3d4450`
-//!   modifier keys, and `#141820`/`#1a9fff` Pinyin candidate strip).
+//!   modifier keys, and `#0e141b`/`#1a9fff` Pinyin candidate strip).
 //! - Steam Deck Toast Notification Styling (`SteamToastStyle`: bottom-right
-//!   slide-in `#1b2838` card with `#67c1f5` standard / `#f0c451` achievement
-//!   left accent bar and strict `.interactable(false)` invariant).
+//!   slide-in `#23262e` card with `#1a9fff` standard / `#ffc53d` achievement
+//!   left accent bar, `#3d4450` border, and strict `.interactable(false)` invariant).
 
 #![allow(dead_code)]
 
@@ -101,49 +103,56 @@ pub(crate) fn contrast_ratio(a: Color32, b: Color32) -> f32 {
 // ============================================================================
 
 /// Visual palette for SteamOS Game Mode confirmation and power modals.
+/// Calibrated to verified `sp.css` neutral-grey tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SteamModalPalette {
-    /// Dimmed full-screen scrim (`#000000cc`).
+    /// Dimmed full-screen scrim (`#060a0e` @ 72% alpha = `0xb8`).
     pub backdrop: Color32,
-    /// Modal card surface (`#23262e`).
+    /// Modal card surface (`#23262e`, `--color-greyneutral-6`).
     pub card_surface: Color32,
-    /// Subtle hairline border around the modal card.
+    /// Hairline border around the modal card (`#3d4450`, `--color-greyneutral-8`).
     pub card_border: Color32,
     /// Crisp modal header title color (`#ffffff`).
     pub header_text: Color32,
-    /// Descriptive modal body copy color (`#b8bcbf`).
+    /// Descriptive modal body copy color (`#b8bcbf`, `--color-greyneutral-12`).
     pub body_text: Color32,
-    /// Standard unfocused button surface (`#2d323e`).
+    /// Standard unfocused button surface (`#2d323d`, `--color-greyneutral-7`).
     pub button_fill: Color32,
-    /// Standard unfocused button label color (`#dcdedf`).
+    /// Standard unfocused button label color (`#ffffff`).
     pub button_text: Color32,
     /// White-inverted focused button pill (`#ffffff`).
     pub button_focused_fill: Color32,
-    /// Dark label on white-inverted focused pill (`#0e141b`).
+    /// Dark label on white-inverted focused pill (`#0e141b`, `--color-greyneutral-2`).
     pub button_focused_text: Color32,
-    /// Subtle accent bar on unfocused destructive actions (`#d94126`).
+    /// Primary Steam accent blue (`#1a9fff`, `--color-blue-8`).
+    pub accent_blue: Color32,
+    /// Destructive action / download-warning accent (`#d94126`).
     pub destructive_accent: Color32,
-    /// Disabled button fill (`#1e2128`).
+    /// Recessed control / warning banner well (`#1d1f23`, `--color-greyneutral-5`).
+    pub warning_surface: Color32,
+    /// Disabled button fill (`#1d1f23`, `--color-greyneutral-5`).
     pub disabled_fill: Color32,
-    /// Disabled button text (`#6e7480`).
+    /// Disabled button text (`#67707b`, `--color-greyneutral-10`).
     pub disabled_text: Color32,
 }
 
 impl SteamModalPalette {
     pub(crate) fn steam_deck() -> Self {
         Self {
-            backdrop: Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0xcc),
+            backdrop: Color32::from_rgba_unmultiplied(0x06, 0x0a, 0x0e, 0xb8),
             card_surface: Color32::from_rgb(0x23, 0x26, 0x2e),
-            card_border: Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 0x1a),
+            card_border: Color32::from_rgb(0x3d, 0x44, 0x50),
             header_text: Color32::from_rgb(0xff, 0xff, 0xff),
             body_text: Color32::from_rgb(0xb8, 0xbc, 0xbf),
-            button_fill: Color32::from_rgb(0x2d, 0x32, 0x3e),
-            button_text: Color32::from_rgb(0xdc, 0xde, 0xdf),
+            button_fill: Color32::from_rgb(0x2d, 0x32, 0x3d),
+            button_text: Color32::from_rgb(0xff, 0xff, 0xff),
             button_focused_fill: Color32::from_rgb(0xff, 0xff, 0xff),
             button_focused_text: Color32::from_rgb(0x0e, 0x14, 0x1b),
+            accent_blue: Color32::from_rgb(0x1a, 0x9f, 0xff),
             destructive_accent: Color32::from_rgb(0xd9, 0x41, 0x26),
-            disabled_fill: Color32::from_rgb(0x1e, 0x21, 0x28),
-            disabled_text: Color32::from_rgb(0x6e, 0x74, 0x80),
+            warning_surface: Color32::from_rgb(0x1d, 0x1f, 0x23),
+            disabled_fill: Color32::from_rgb(0x1d, 0x1f, 0x23),
+            disabled_text: Color32::from_rgb(0x67, 0x70, 0x7b),
         }
     }
 
@@ -451,10 +460,68 @@ pub(crate) fn compute_modal_layout(screen: Rect, spec: &SteamModalSpec) -> Modal
         header_rect,
         body_rect,
         button_rects,
-        card_radius: 12.0 * s,
-        button_radius: effective_btn_h * 0.5,
+        card_radius: 8.0 * s,
+        button_radius: 4.0 * s,
         scale: s,
     }
+}
+
+/// Paint a centered `#23262e` SteamOS modal shell (`8px` radius, `1px` `#3d4450`
+/// border) over the dimmed `#060a0e` 72% scrim scaled by `extent` (`0.0..=1.0`).
+pub(crate) fn paint_modal_shell(
+    painter: &Painter,
+    screen: Rect,
+    card_rect: Rect,
+    scale: f32,
+    extent: f32,
+    palette: &SteamModalPalette,
+) {
+    let scrim = palette.backdrop.gamma_multiply(extent.clamp(0.0, 1.0));
+    painter.rect_filled(screen, CornerRadius::ZERO, scrim);
+    let card_r = corner_radius(8.0 * scale);
+    painter.rect_filled(card_rect, card_r, palette.card_surface);
+    painter.rect_stroke(
+        card_rect,
+        card_r,
+        Stroke::new(1.0 * scale, palette.card_border),
+        StrokeKind::Inside,
+    );
+}
+
+/// Paint a download-aware warning banner inside a SteamOS modal card.
+/// Returns the bounding rect occupied by the banner.
+pub(crate) fn paint_download_warning_banner(
+    painter: &Painter,
+    rect: Rect,
+    text: &str,
+    scale: f32,
+    palette: &SteamModalPalette,
+) -> Rect {
+    let r = corner_radius(4.0 * scale);
+    painter.rect_filled(rect, r, palette.warning_surface);
+    painter.rect_stroke(
+        rect,
+        r,
+        Stroke::new(1.0 * scale, palette.destructive_accent.gamma_multiply(0.65)),
+        StrokeKind::Inside,
+    );
+    let bar = Rect::from_min_max(
+        rect.min,
+        pos2(rect.left() + 3.0 * scale, rect.bottom()),
+    );
+    painter.rect_filled(bar, corner_radius(2.0 * scale), palette.destructive_accent);
+    let pad_x = 12.0 * scale;
+    let pad_y = 8.0 * scale;
+    let _ = paint_wrapped(
+        painter,
+        pos2(rect.left() + pad_x, rect.top() + pad_y),
+        text,
+        FontId::proportional(14.0 * scale),
+        palette.header_text,
+        (rect.width() - pad_x * 2.0).max(20.0),
+        3,
+    );
+    rect
 }
 
 /// Paint a SteamOS confirmation or power modal onto `painter`.
@@ -468,18 +535,8 @@ pub(crate) fn paint_steam_modal(
     let layout = compute_modal_layout(screen, spec);
     let s = layout.scale;
 
-    // 1. Dimmed #000000cc backdrop.
-    painter.rect_filled(layout.backdrop_rect, CornerRadius::ZERO, palette.backdrop);
-
-    // 2. Elevated #23262e card surface + subtle border.
-    let card_r = corner_radius(layout.card_radius);
-    painter.rect_filled(layout.card_rect, card_r, palette.card_surface);
-    painter.rect_stroke(
-        layout.card_rect,
-        card_r,
-        Stroke::new(1.0 * s, palette.card_border),
-        StrokeKind::Inside,
-    );
+    // 1. Dimmed #060a0e 72% scrim backdrop + #23262e card surface + #3d4450 border.
+    paint_modal_shell(painter, layout.backdrop_rect, layout.card_rect, s, 1.0, palette);
 
     // 3. Crisp header & descriptive body.
     paint_single_line(
@@ -551,13 +608,14 @@ pub(crate) enum OskKeyRole {
 }
 
 /// SteamOS / Steam Deck Game Mode on-screen keyboard color palette.
+/// Calibrated to `virtualkeyboard.css` & `sp.css` neutral-grey tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OskSteamPalette {
-    /// Keyboard deck backdrop (`#1b1e25`).
+    /// Keyboard deck backdrop (`#23262e`, `--color-greyneutral-6`).
     pub deck_bg: Color32,
-    /// Hairline top separator above the keyboard deck (`#2d323e`).
+    /// Hairline top separator above the keyboard deck (`#3d4450`, `--color-greyneutral-8`).
     pub deck_border: Color32,
-    /// Standard keycap fill (`#2d323e`).
+    /// Standard keycap fill (`#0e141b`, `--color-greyneutral-2`).
     pub keycap_bg: Color32,
     /// Standard keycap glyph (`#ffffff`).
     pub keycap_text: Color32,
@@ -569,13 +627,13 @@ pub(crate) struct OskSteamPalette {
     pub action_key_bg: Color32,
     /// Enter / Done action key glyph (`#0e141b` for WCAG AA+ contrast on `#1a9fff`).
     pub action_key_text: Color32,
-    /// Modifier key fill (`#3d4450`).
+    /// Modifier key fill (`#3d4450`, `--color-greyneutral-8`).
     pub modifier_key_bg: Color32,
     /// Modifier key glyph (`#ffffff`).
     pub modifier_key_text: Color32,
-    /// Pinyin candidate strip surface (`#141820`).
+    /// Pinyin candidate strip surface (`#0e141b`, `--color-greyneutral-2`).
     pub pinyin_strip_bg: Color32,
-    /// Unfocused Pinyin candidate glyph (`#dcdedf`).
+    /// Unfocused Pinyin candidate glyph (`#b8bcbf`, `--color-greyneutral-12`).
     pub pinyin_candidate_text: Color32,
     /// Active Pinyin candidate pill (`#1a9fff`).
     pub pinyin_active_bg: Color32,
@@ -586,9 +644,9 @@ pub(crate) struct OskSteamPalette {
 impl OskSteamPalette {
     pub(crate) fn steam_deck() -> Self {
         Self {
-            deck_bg: Color32::from_rgb(0x1b, 0x1e, 0x25),
-            deck_border: Color32::from_rgb(0x2d, 0x32, 0x3e),
-            keycap_bg: Color32::from_rgb(0x2d, 0x32, 0x3e),
+            deck_bg: Color32::from_rgb(0x23, 0x26, 0x2e),
+            deck_border: Color32::from_rgb(0x3d, 0x44, 0x50),
+            keycap_bg: Color32::from_rgb(0x0e, 0x14, 0x1b),
             keycap_text: Color32::from_rgb(0xff, 0xff, 0xff),
             keycap_focused_bg: Color32::from_rgb(0xff, 0xff, 0xff),
             keycap_focused_text: Color32::from_rgb(0x0e, 0x14, 0x1b),
@@ -596,8 +654,8 @@ impl OskSteamPalette {
             action_key_text: Color32::from_rgb(0x0e, 0x14, 0x1b),
             modifier_key_bg: Color32::from_rgb(0x3d, 0x44, 0x50),
             modifier_key_text: Color32::from_rgb(0xff, 0xff, 0xff),
-            pinyin_strip_bg: Color32::from_rgb(0x14, 0x18, 0x20),
-            pinyin_candidate_text: Color32::from_rgb(0xdc, 0xde, 0xdf),
+            pinyin_strip_bg: Color32::from_rgb(0x0e, 0x14, 0x1b),
+            pinyin_candidate_text: Color32::from_rgb(0xb8, 0xbc, 0xbf),
             pinyin_active_bg: Color32::from_rgb(0x1a, 0x9f, 0xff),
             pinyin_active_text: Color32::from_rgb(0x0e, 0x14, 0x1b),
         }
@@ -729,19 +787,20 @@ pub(crate) enum ToastKind {
 }
 
 /// Visual styling and interaction invariants for Steam Deck toast cards.
+/// Calibrated to `sp.css` neutral-grey tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SteamToastStyle {
-    /// Toast card background (`#1b2838`).
+    /// Toast card background (`#23262e`, `--color-greyneutral-6`).
     pub card_bg: Color32,
-    /// Left accent bar for standard notifications (`#67c1f5`).
+    /// Left accent bar for standard notifications (`#1a9fff`, `--color-blue-8`).
     pub accent_bar: Color32,
-    /// Left accent bar for achievement unlocks (`#f0c451`).
+    /// Left accent bar for achievement unlocks (`#ffc53d`, `--color-amber-9`).
     pub achievement_accent_bar: Color32,
     /// Toast title text (`#ffffff`).
     pub title_text: Color32,
-    /// Toast body text (`#c6d4df`).
+    /// Toast body text (`#b8bcbf`, `--color-greyneutral-12`).
     pub body_text: Color32,
-    /// Subtle border for standard toasts.
+    /// Subtle border for standard toasts (`#3d4450`, `--color-greyneutral-8`).
     pub border: Color32,
     /// Subtle border for achievement toasts.
     pub achievement_border: Color32,
@@ -755,13 +814,13 @@ impl SteamToastStyle {
 
     pub(crate) fn steam_deck() -> Self {
         Self {
-            card_bg: Color32::from_rgb(0x1b, 0x28, 0x38),
-            accent_bar: Color32::from_rgb(0x67, 0xc1, 0xf5),
-            achievement_accent_bar: Color32::from_rgb(0xf0, 0xc4, 0x51),
+            card_bg: Color32::from_rgb(0x23, 0x26, 0x2e),
+            accent_bar: Color32::from_rgb(0x1a, 0x9f, 0xff),
+            achievement_accent_bar: Color32::from_rgb(0xff, 0xc5, 0x3d),
             title_text: Color32::from_rgb(0xff, 0xff, 0xff),
-            body_text: Color32::from_rgb(0xc6, 0xd4, 0xdf),
-            border: Color32::from_rgba_unmultiplied(0x67, 0xc1, 0xf5, 0x33),
-            achievement_border: Color32::from_rgba_unmultiplied(0xf0, 0xc4, 0x51, 0x4d),
+            body_text: Color32::from_rgb(0xb8, 0xbc, 0xbf),
+            border: Color32::from_rgb(0x3d, 0x44, 0x50),
+            achievement_border: Color32::from_rgba_unmultiplied(0xff, 0xc5, 0x3d, 0x4d),
             interactable: Self::INTERACTABLE,
         }
     }
@@ -1012,11 +1071,14 @@ mod tests {
     #[test]
     fn modal_palette_matches_steamos_hex_spec() {
         let p = SteamModalPalette::steam_deck();
-        assert_eq!(p.backdrop, Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0xcc));
-        assert_eq!(p.backdrop.a(), 0xcc);
+        assert_eq!(p.backdrop, Color32::from_rgba_unmultiplied(0x06, 0x0a, 0x0e, 0xb8));
+        assert_eq!(p.backdrop.a(), 0xb8);
         assert_eq!(p.card_surface, Color32::from_rgb(0x23, 0x26, 0x2e));
+        assert_eq!(p.card_border, Color32::from_rgb(0x3d, 0x44, 0x50));
         assert_eq!(p.button_focused_fill, Color32::from_rgb(0xff, 0xff, 0xff));
         assert_eq!(p.button_focused_text, Color32::from_rgb(0x0e, 0x14, 0x1b));
+        assert_eq!(p.accent_blue, Color32::from_rgb(0x1a, 0x9f, 0xff));
+        assert_eq!(p.destructive_accent, Color32::from_rgb(0xd9, 0x41, 0x26));
 
         let (focused_bg, focused_fg) = p.button_colors(ModalButtonRole::Cancel, true, true);
         assert_eq!(focused_bg, Color32::WHITE);
@@ -1027,13 +1089,14 @@ mod tests {
     #[test]
     fn osk_palette_matches_steamos_hex_spec() {
         let p = OskSteamPalette::steam_deck();
-        assert_eq!(p.deck_bg, Color32::from_rgb(0x1b, 0x1e, 0x25));
-        assert_eq!(p.keycap_bg, Color32::from_rgb(0x2d, 0x32, 0x3e));
+        assert_eq!(p.deck_bg, Color32::from_rgb(0x23, 0x26, 0x2e));
+        assert_eq!(p.deck_border, Color32::from_rgb(0x3d, 0x44, 0x50));
+        assert_eq!(p.keycap_bg, Color32::from_rgb(0x0e, 0x14, 0x1b));
         assert_eq!(p.keycap_focused_bg, Color32::from_rgb(0xff, 0xff, 0xff));
         assert_eq!(p.keycap_focused_text, Color32::from_rgb(0x0e, 0x14, 0x1b));
         assert_eq!(p.action_key_bg, Color32::from_rgb(0x1a, 0x9f, 0xff));
         assert_eq!(p.modifier_key_bg, Color32::from_rgb(0x3d, 0x44, 0x50));
-        assert_eq!(p.pinyin_strip_bg, Color32::from_rgb(0x14, 0x18, 0x20));
+        assert_eq!(p.pinyin_strip_bg, Color32::from_rgb(0x0e, 0x14, 0x1b));
         assert_eq!(p.pinyin_active_bg, Color32::from_rgb(0x1a, 0x9f, 0xff));
     }
 
@@ -1162,9 +1225,10 @@ mod tests {
     #[test]
     fn toast_style_colors_and_non_interactable_invariant() {
         let style = SteamToastStyle::steam_deck();
-        assert_eq!(style.card_bg, Color32::from_rgb(0x1b, 0x28, 0x38));
-        assert_eq!(style.accent_color(ToastKind::Standard), Color32::from_rgb(0x67, 0xc1, 0xf5));
-        assert_eq!(style.accent_color(ToastKind::Achievement), Color32::from_rgb(0xf0, 0xc4, 0x51));
+        assert_eq!(style.card_bg, Color32::from_rgb(0x23, 0x26, 0x2e));
+        assert_eq!(style.border, Color32::from_rgb(0x3d, 0x44, 0x50));
+        assert_eq!(style.accent_color(ToastKind::Standard), Color32::from_rgb(0x1a, 0x9f, 0xff));
+        assert_eq!(style.accent_color(ToastKind::Achievement), Color32::from_rgb(0xff, 0xc5, 0x3d));
         assert!(!SteamToastStyle::INTERACTABLE);
         assert!(!style.interactable);
     }

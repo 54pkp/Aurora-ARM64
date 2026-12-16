@@ -2,18 +2,84 @@
 
 use super::focus::{Dir, Focus, Hit, Place, Scroller, ease};
 use super::input::Press;
+use super::steam_skin_modals::{self, SteamModalPalette};
+use super::steam_skin_switch::ActiveSkin;
 use super::system::power::{
     ACTIONS as POWER_ACTIONS, Availability, Blocked, Failure, Outcome as PowerOutcome, PowerAction, PowerStatus,
     effective_availability,
 };
 use super::{BigPicture, Frame, Page, Tab, paint, quick_access};
 use client::Command;
-use egui::{Align2, Color32, Id, Rangef, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Id, Rangef, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
 use model::{AppId, DownloadPhase, DownloadStatus, Persona, PersonaState, SteamId};
 use ui::{Theme, icons, widgets as w};
 
 const OPEN_SECS: f32 = 0.28;
+const STEAM_OPEN_SECS: f32 = 0.22;
+const STEAM_DRAWER_BASE_WIDTH: f32 = 320.0;
+const STEAM_ROW_HEIGHT: f32 = 48.0;
+const STEAM_ICON_SIZE: f32 = 20.0;
+const STEAM_FONT_SIZE: f32 = 18.0;
+
+// Verified sp.css neutral-grey palette tokens for the Left Steam Menu drawer.
+const STEAM_SCRIM_RGB: (u8, u8, u8) = (0x06, 0x0a, 0x0e);
+const STEAM_SCRIM_MAX_ALPHA: f32 = 184.0; // 72% opacity (#060a0eb8)
+const STEAM_DRAWER_BG: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+const STEAM_ELEVATED_BG: Color32 = Color32::from_rgb(0x17, 0x1d, 0x25);
+const STEAM_HOVER_BG: Color32 = Color32::from_rgb(0x2d, 0x32, 0x3d);
+const STEAM_DIVIDER: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
+const STEAM_TEXT_IDLE: Color32 = Color32::from_rgb(0xb8, 0xbc, 0xbf);
+const STEAM_TEXT_DIM: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
+const STEAM_FOCUS_BG: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+const STEAM_FOCUS_FG: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+const STEAM_ACCENT_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
+const STEAM_IN_GAME_GREEN: Color32 = Color32::from_rgb(0x59, 0xbf, 0x40);
+const STEAM_DANGER: Color32 = Color32::from_rgb(0xd9, 0x41, 0x26);
+
+/// Which viewport edge a slide-over drawer anchors to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DrawerEdge {
+    Left,
+    Right,
+}
+
+/// Returns `true` when `ActiveSkin::SteamGameMode` is active in `egui::Context`
+/// temp storage (published by `BigPicture::show`). Defaults to `false`
+/// (`ActiveSkin::AuroraDefault`) for zero regression.
+pub(super) fn is_steam_skin(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        if let Some(skin) = d.get_temp::<ActiveSkin>(Id::unique("aurora_active_skin")) {
+            return skin.is_steam_game_mode();
+        }
+        if let Some(skin) = d.get_temp::<ActiveSkin>(Id::NULL) {
+            return skin.is_steam_game_mode();
+        }
+        d.get_temp::<bool>(Id::unique("aurora_steam_skin_active")).unwrap_or(false)
+    })
+}
+
+fn steam_label(en: &'static str, zh_cn: &'static str) -> &'static str {
+    if i18n::language() == i18n::Lang::SimplifiedChinese {
+        zh_cn
+    } else {
+        en
+    }
+}
+
+pub(super) fn steam_drawer_width(screen: Rect, s: f32) -> f32 {
+    (STEAM_DRAWER_BASE_WIDTH * s).min(screen.width() * 0.92)
+}
+
+pub(super) fn steam_modal_card_rect(screen: Rect, s: f32, content_height: f32) -> Rect {
+    let margin = 24.0 * s;
+    let max_w = (screen.width() - margin * 2.0).max(240.0);
+    let card_w = (460.0 * s).min(max_w);
+    let max_h = (screen.height() - margin * 2.0).max(160.0);
+    let min_h = (220.0 * s).min(max_h);
+    let card_h = content_height.clamp(min_h, max_h);
+    Rect::from_center_size(screen.center(), vec2(card_w, card_h))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
@@ -132,6 +198,8 @@ pub struct Menu {
     key_requested: bool,
     reviewed: Option<Review>,
     cancelled: bool,
+    parent_focus: Option<Id>,
+    navigated: bool,
     view: View,
     focus: Focus,
     scroll: Scroller,
@@ -159,6 +227,8 @@ impl Menu {
             key_requested: false,
             reviewed: None,
             cancelled: false,
+            parent_focus: None,
+            navigated: false,
             focus,
             scroll: Scroller::default(),
             opened: now,
@@ -166,6 +236,20 @@ impl Menu {
             dir: None,
             press: false,
             stick: 0.0,
+        }
+    }
+
+    fn capture_parent_focus(&mut self, current: Option<Id>) {
+        if self.parent_focus.is_none() {
+            self.parent_focus = current;
+        }
+    }
+
+    fn restore_parent_focus(&self, target: &mut Option<Id>) {
+        if !self.navigated
+            && let Some(id) = self.parent_focus
+        {
+            *target = Some(id);
         }
     }
 
@@ -362,22 +446,30 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let Some(mut menu) = bp.menu.take() else {
         return;
     };
+    menu.capture_parent_focus(bp.focus.current);
+    let steam_skin = is_steam_skin(ui.ctx());
     let (t, s, now) = (f.t.clone(), f.s, f.now);
-    let Some((e, animating)) = drawer_position(now, menu.opened, menu.closing, OPEN_SECS, f.app.prefs.bigpicture_instant_menus) else {
+    let open_secs = if steam_skin { STEAM_OPEN_SECS } else { OPEN_SECS };
+    let Some((e, animating)) = drawer_position(now, menu.opened, menu.closing, open_secs, f.app.prefs.bigpicture_instant_menus) else {
+        menu.restore_parent_focus(&mut bp.focus.current);
         ui.ctx().request_repaint();
         return;
     };
     if animating {
         ui.ctx().request_repaint();
     }
-    let width = (560.0 * s).min(screen.width() * 0.92);
+    let width = if steam_skin {
+        steam_drawer_width(screen, s)
+    } else {
+        (560.0 * s).min(screen.width() * 0.92)
+    };
     if bp.surface == super::PictureSurface::Drawer
         && retracted(menu.closing.is_some(), e, width, ui.ctx().pixels_per_point())
     {
+        menu.restore_parent_focus(&mut bp.focus.current);
         ui.ctx().request_repaint();
         return;
     }
-    let (panel, outside) = drawer_panel(ui, &t, screen, width, s, e, "bp-menu");
 
     let focused = !bp.chat_input_blocked && ui.input(|i| {
         i.viewport().focused != Some(false) && !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))
@@ -385,13 +477,6 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if !focused {
         menu.blur();
     }
-    if focused && outside && menu.dismiss_outside(now) {
-        ui.ctx().request_repaint();
-    }
-    let pad = (28.0 * s).min(width * 0.12);
-    let header_height = (106.0 * s).min(panel.height() * 0.4);
-    let header = Rect::from_min_max(panel.min, pos2(panel.right(), panel.top() + header_height));
-    ui.painter().hline(header.x_range(), header.bottom(), Stroke::new(1.0, t.surface_hover));
 
     // Capability queries only run when this page is reachable; a snapshot is
     // read-only and never starts a bus operation by itself.
@@ -404,75 +489,94 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let ready = menu.review(review_state, bp.in_game());
     let cancelled = std::mem::take(&mut menu.cancelled);
     let active = !cancelled && focused && menu.closing.is_none();
-    let footer = menu_footer(panel, s, menu.view);
-    let viewport = Rect::from_min_max(pos2(panel.left(), header.bottom()), footer.right_top());
-    let body_clip = viewport.intersect(screen);
-    let body_ui = clipped_child(ui, viewport, body_clip);
-    let top = viewport.top() - menu.scroll.pos;
-    ui.input(|i| menu.keyboard(now, &i.raw.events));
-    let (dir, press) = menu.take_navigation(active);
-    let previous = menu.focus.current;
-    menu.focus.begin_drawer(ui, dir, press, |_| false, menu.view == View::Main);
-    let span = Rangef::new(panel.left() + pad, panel.right() - pad);
-    let header_clicked = user_header(bp, &mut menu.focus, ui, f, header.shrink2(vec2(pad, 0.0)), header.intersect(screen), active && menu.view.confirm_id().is_none());
-    let mut rows = DrawerRows {
-        ui: &body_ui,
-        theme: &t,
-        focus: &mut menu.focus,
-        clip: body_clip,
-        span,
-        y: top + 16.0 * s,
-        s,
-        active,
-        place: Place::Page,
-        open_style: false,
-    };
-    let mut action = match menu.view {
-        View::Main => main_rows(&mut rows, &f.app.state),
-        View::Power => power_rows(&mut rows, bp.is_windowed(), bp.in_game(), &power),
-        View::SystemPower => system_power_rows(&mut rows, &power),
-        view => confirm_rows(
-            &mut rows,
-            f,
-            view,
-            download,
-            ready && dir.is_none(),
-            press.then_some(previous).flatten(),
-            &power,
-        ),
-    };
-    if header_clicked && action.is_none() && f.app.state.steam_id != 0 {
-        action = Some(MenuAction::Page(Page::Profile(f.app.state.steam_id)));
-    }
-    let height = rows.y - top + 10.0 * s;
-    if menu.view == View::Main && footer.is_positive() {
-        let clip = footer.intersect(screen);
-        let footer_ui = clipped_child(ui, footer, clip);
-        footer_ui.painter().hline(footer.x_range(), footer.top(), Stroke::new(1.0, t.surface_hover));
-        let mut footer_rows = DrawerRows {
-            ui: &footer_ui, theme: &t, focus: &mut menu.focus, clip, span,
-            y: footer.top() + 12.0 * s, s, active, place: Place::Bar, open_style: false,
-        };
-        if footer_exit(&mut footer_rows, bp.in_game()) {
-            action = Some(if bp.in_game() {
-                MenuAction::Leave
-            } else {
-                MenuAction::View(View::ConfirmLeave { from_power: false })
-            });
+
+    let action = if steam_skin {
+        if menu.view == View::Main {
+            show_steam_drawer(bp, &mut menu, ui, f, screen, width, e, focused, active)
+        } else {
+            show_steam_modal(bp, &mut menu, ui, f, screen, e, focused, active, download, ready, &power)
         }
-    }
-    let default = menu.view.default_item();
-    menu.focus.end(&[default], default);
-    scroll_body(
-        &body_ui,
-        &menu.focus,
-        &mut menu.scroll,
-        viewport,
-        height,
-        std::mem::take(&mut menu.stick) * 44.0 * s,
-        active,
-    );
-    menu.focus.paint_ring(ui, &t, s, 10.0 * s, body_clip);
+    } else {
+        let (panel, outside) = drawer_panel_on_edge(ui, &t, screen, width, s, e, "bp-menu", DrawerEdge::Left);
+        if focused && outside && menu.dismiss_outside(now) {
+            ui.ctx().request_repaint();
+        }
+        let pad = (28.0 * s).min(width * 0.12);
+        let header_height = (106.0 * s).min(panel.height() * 0.4);
+        let header = Rect::from_min_max(panel.min, pos2(panel.right(), panel.top() + header_height));
+        ui.painter().hline(header.x_range(), header.bottom(), Stroke::new(1.0, t.surface_hover));
+
+        let footer = menu_footer(panel, s, menu.view);
+        let viewport = Rect::from_min_max(pos2(panel.left(), header.bottom()), footer.right_top());
+        let body_clip = viewport.intersect(screen);
+        let body_ui = clipped_child(ui, viewport, body_clip);
+        let top = viewport.top() - menu.scroll.pos;
+        ui.input(|i| menu.keyboard(now, &i.raw.events));
+        let (dir, press) = menu.take_navigation(active);
+        let previous = menu.focus.current;
+        menu.focus.begin_drawer(ui, dir, press, |_| false, menu.view == View::Main);
+        let span = Rangef::new(panel.left() + pad, panel.right() - pad);
+        let header_clicked = user_header(bp, &mut menu.focus, ui, f, header.shrink2(vec2(pad, 0.0)), header.intersect(screen), active && menu.view.confirm_id().is_none());
+        let mut rows = DrawerRows {
+            ui: &body_ui,
+            theme: &t,
+            focus: &mut menu.focus,
+            clip: body_clip,
+            span,
+            y: top + 16.0 * s,
+            s,
+            active,
+            place: Place::Page,
+            open_style: false,
+        };
+        let mut action = match menu.view {
+            View::Main => main_rows(&mut rows, &f.app.state),
+            View::Power => power_rows(&mut rows, bp.is_windowed(), bp.in_game(), &power),
+            View::SystemPower => system_power_rows(&mut rows, &power),
+            view => confirm_rows(
+                &mut rows,
+                f,
+                view,
+                download,
+                ready && dir.is_none(),
+                press.then_some(previous).flatten(),
+                &power,
+            ),
+        };
+        if header_clicked && action.is_none() && f.app.state.steam_id != 0 {
+            action = Some(MenuAction::Page(Page::Profile(f.app.state.steam_id)));
+        }
+        let height = rows.y - top + 10.0 * s;
+        if menu.view == View::Main && footer.is_positive() {
+            let clip = footer.intersect(screen);
+            let footer_ui = clipped_child(ui, footer, clip);
+            footer_ui.painter().hline(footer.x_range(), footer.top(), Stroke::new(1.0, t.surface_hover));
+            let mut footer_rows = DrawerRows {
+                ui: &footer_ui, theme: &t, focus: &mut menu.focus, clip, span,
+                y: footer.top() + 12.0 * s, s, active, place: Place::Bar, open_style: false,
+            };
+            if footer_exit(&mut footer_rows, bp.in_game()) {
+                action = Some(if bp.in_game() {
+                    MenuAction::Leave
+                } else {
+                    MenuAction::View(View::ConfirmLeave { from_power: false })
+                });
+            }
+        }
+        let default = menu.view.default_item();
+        menu.focus.end(&[default], default);
+        scroll_body(
+            &body_ui,
+            &menu.focus,
+            &mut menu.scroll,
+            viewport,
+            height,
+            std::mem::take(&mut menu.stick) * 44.0 * s,
+            active,
+        );
+        menu.focus.paint_ring(ui, &t, s, 10.0 * s, body_clip);
+        action
+    };
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if f.app.resume.as_ref().is_some_and(|m| m.preparing() || m.has_pending()) {
@@ -511,10 +615,12 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             ui.ctx().request_repaint();
         }
         Some(MenuAction::Tab(tab)) => {
+            menu.navigated = true;
             bp.switch_tab(tab, now, true);
             menu.closing = Some(now);
         }
         Some(MenuAction::Page(page)) => {
+            menu.navigated = true;
             bp.open(page, now);
             menu.closing = Some(now);
         }
@@ -554,12 +660,6 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     }
     if active && menu.closing.is_some() {
         ui.ctx().request_repaint();
-    }
-    if matches!(menu.view, View::SystemPower | View::ConfirmSystem(_))
-        && (power.loading || power.in_flight.is_some())
-    {
-        // The power worker cannot paint; poll only while a result is pending.
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
     }
     bp.menu = Some(menu);
 }
@@ -1068,21 +1168,887 @@ pub(super) fn retracted(closing: bool, extent: f32, width: f32, ppp: f32) -> boo
         && extent * width * ppp < 0.5
 }
 
-pub(super) fn drawer_panel(ui: &Ui, t: &Theme, screen: Rect, width: f32, s: f32, e: f32, key: &str) -> (Rect, bool) {
-    let panel = Rect::from_min_size(pos2(screen.right() - width * e, screen.top()), vec2(width, screen.height()));
-    let outside = Rect::from_min_max(screen.min, pos2(panel.left(), screen.bottom()));
+pub(super) fn drawer_panel_rects(screen: Rect, width: f32, extent: f32, edge: DrawerEdge) -> (Rect, Rect) {
+    let e = extent.clamp(0.0, 1.0);
+    match edge {
+        DrawerEdge::Left => {
+            let panel = Rect::from_min_size(
+                pos2(screen.left() - width * (1.0 - e), screen.top()),
+                vec2(width, screen.height()),
+            );
+            let outside = Rect::from_min_max(
+                pos2(panel.right().max(screen.left()), screen.top()),
+                screen.max,
+            );
+            (panel, outside)
+        }
+        DrawerEdge::Right => {
+            let panel = Rect::from_min_size(
+                pos2(screen.right() - width * e, screen.top()),
+                vec2(width, screen.height()),
+            );
+            let outside = Rect::from_min_max(
+                screen.min,
+                pos2(panel.left().min(screen.right()), screen.bottom()),
+            );
+            (panel, outside)
+        }
+    }
+}
+
+pub(super) fn drawer_panel_on_edge(
+    ui: &Ui,
+    t: &Theme,
+    screen: Rect,
+    width: f32,
+    s: f32,
+    e: f32,
+    key: &str,
+    edge: DrawerEdge,
+) -> (Rect, bool) {
+    let (panel, outside) = drawer_panel_rects(screen, width, e, edge);
     let p = ui.painter().with_clip_rect(screen);
     p.rect_filled(screen, 0.0, Color32::from_black_alpha((150.0 * e) as u8));
     paint::shadow(&p, panel, 0.0, s, e, Color32::from_black_alpha(200));
     p.rect_filled(panel, 0.0, t.chrome);
-    let edge = Rect::from_min_size(panel.min, vec2(3.0 * s, panel.height()));
-    w::gradient(&p, edge, t.accent, t.accent_2, false);
+    let accent_edge = match edge {
+        DrawerEdge::Left => Rect::from_min_size(pos2(panel.right() - 3.0 * s, panel.top()), vec2(3.0 * s, panel.height())),
+        DrawerEdge::Right => Rect::from_min_size(panel.min, vec2(3.0 * s, panel.height())),
+    };
+    w::gradient(&p, accent_edge, t.accent, t.accent_2, false);
     let visible = panel.intersect(screen);
     if visible.is_positive() {
         ui.interact(visible, Id::unique((key, "panel")), Sense::click());
     }
-    let clicked = ui.interact(outside, Id::unique((key, "outside")), Sense::click()).clicked();
+    let clicked = outside.is_positive()
+        && ui.interact(outside, Id::unique((key, "outside")), Sense::click()).clicked();
     (panel, clicked)
+}
+
+pub(super) fn drawer_panel(ui: &Ui, t: &Theme, screen: Rect, width: f32, s: f32, e: f32, key: &str) -> (Rect, bool) {
+    drawer_panel_on_edge(ui, t, screen, width, s, e, key, DrawerEdge::Right)
+}
+
+fn paint_steam_gradient_divider(painter: &egui::Painter, rect: Rect, s: f32) {
+    let x0 = rect.left() + rect.width() * 0.12;
+    let xm = rect.center().x;
+    let x1 = rect.left() + rect.width() * 0.88;
+    let h = (2.0 * s).max(1.0);
+    let top = rect.center().y - h * 0.5;
+    w::gradient(
+        painter,
+        Rect::from_min_max(pos2(x0, top), pos2(xm, top + h)),
+        Color32::TRANSPARENT,
+        STEAM_DIVIDER,
+        true,
+    );
+    w::gradient(
+        painter,
+        Rect::from_min_max(pos2(xm, top), pos2(x1, top + h)),
+        STEAM_DIVIDER,
+        Color32::TRANSPARENT,
+        true,
+    );
+}
+
+fn steam_left_drawer_panel(ui: &Ui, screen: Rect, width: f32, s: f32, e: f32, key: &str) -> (Rect, bool) {
+    let (panel, outside) = drawer_panel_rects(screen, width, e, DrawerEdge::Left);
+    let p = ui.painter().with_clip_rect(screen);
+    let scrim_alpha = (STEAM_SCRIM_MAX_ALPHA * e.clamp(0.0, 1.0)).round() as u8;
+    p.rect_filled(
+        screen,
+        CornerRadius::ZERO,
+        Color32::from_rgba_unmultiplied(STEAM_SCRIM_RGB.0, STEAM_SCRIM_RGB.1, STEAM_SCRIM_RGB.2, scrim_alpha),
+    );
+    p.rect_filled(panel, CornerRadius::ZERO, STEAM_DRAWER_BG);
+    p.vline(panel.right(), panel.y_range(), Stroke::new(1.0 * s, STEAM_DIVIDER));
+    let visible = panel.intersect(screen);
+    if visible.is_positive() {
+        ui.interact(visible, Id::unique((key, "steam-panel")), Sense::click());
+    }
+    let clicked = outside.is_positive()
+        && ui.interact(outside, Id::unique((key, "steam-outside")), Sense::click()).clicked();
+    (panel, clicked)
+}
+
+struct SteamDrawerRows<'a> {
+    ui: &'a Ui,
+    focus: &'a mut Focus,
+    clip: Rect,
+    span: Rangef,
+    y: f32,
+    s: f32,
+    active: bool,
+    place: Place,
+}
+
+impl SteamDrawerRows<'_> {
+    fn next_rect(&mut self, height: f32) -> Rect {
+        let rect = Rect::from_min_size(pos2(self.span.min, self.y), vec2(self.span.span(), height * self.s));
+        self.y = rect.bottom() + 2.0 * self.s;
+        rect
+    }
+
+    fn divider(&mut self) {
+        let rect = self.next_rect(14.0);
+        paint_steam_gradient_divider(self.ui.painter(), rect, self.s);
+    }
+
+    fn running_game(&mut self, state: &client::State, id: AppId) {
+        let s = self.s;
+        let rect = Rect::from_min_size(
+            pos2(self.span.min + 16.0 * s, self.y + 4.0 * s),
+            vec2((self.span.span() - 32.0 * s).max(40.0), 58.0 * s),
+        );
+        self.y = rect.bottom() + 8.0 * s;
+        let p = self.ui.painter();
+        p.rect_filled(rect, paint::radius(4.0 * s), STEAM_ELEVATED_BG);
+        p.rect_stroke(rect, paint::radius(4.0 * s), Stroke::new(1.0 * s, STEAM_DIVIDER), StrokeKind::Inside);
+        let x = rect.left() + 14.0 * s;
+        let w_max = (rect.width() - 28.0 * s).max(20.0);
+        paint::line(
+            p,
+            pos2(x, rect.top() + 10.0 * s),
+            Align2::LEFT_TOP,
+            t!("Running game"),
+            w::font_semibold(12.5 * s),
+            STEAM_IN_GAME_GREEN,
+            w_max,
+        );
+        paint::line(
+            p,
+            pos2(x, rect.bottom() - 10.0 * s),
+            Align2::LEFT_BOTTOM,
+            &game_name(state, id),
+            w::font_bold(17.0 * s),
+            STEAM_FOCUS_BG,
+            w_max,
+        );
+    }
+
+    fn item(&mut self, id: Id, icon: &str, label: &str, value: &str, danger: bool) -> bool {
+        let s = self.s;
+        let rect = self.next_rect(STEAM_ROW_HEIGHT);
+        let clip = if self.active { self.clip } else { Rect::NOTHING };
+        let hit = self.focus.item(self.ui, id, rect, clip, self.place);
+        let p = self.ui.painter();
+        let bg = if hit.focused {
+            STEAM_FOCUS_BG
+        } else if hit.glow > 0.0 {
+            STEAM_HOVER_BG.gamma_multiply(hit.glow)
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg != Color32::TRANSPARENT {
+            p.rect_filled(rect, paint::radius(2.0 * s), bg);
+        }
+        if hit.focused {
+            let bar = Rect::from_min_size(rect.min, vec2(3.0 * s, rect.height()));
+            p.rect_filled(bar, CornerRadius::ZERO, STEAM_ACCENT_BLUE);
+        }
+        let fg = if hit.focused {
+            STEAM_FOCUS_FG
+        } else if danger {
+            STEAM_DANGER
+        } else if hit.glow > 0.0 {
+            STEAM_FOCUS_BG
+        } else {
+            STEAM_TEXT_IDLE
+        };
+        let value_fg = if hit.focused { STEAM_FOCUS_FG } else { STEAM_TEXT_DIM };
+        let pad_left = 30.0 * s;
+        let pad_right = 24.0 * s;
+        p.text(
+            pos2(rect.left() + pad_left, rect.center().y),
+            Align2::LEFT_CENTER,
+            icon,
+            w::font(STEAM_ICON_SIZE * s),
+            fg,
+        );
+        let value_width = if value.is_empty() {
+            0.0
+        } else {
+            paint::text_width(p, value, w::font_medium(14.0 * s)).min(rect.width() * 0.30)
+        };
+        let label_x = rect.left() + pad_left + 32.0 * s;
+        let label_w = (rect.right() - pad_right - value_width - label_x - 8.0 * s).max(0.0);
+        paint::line(
+            p,
+            pos2(label_x, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            w::font_medium(STEAM_FONT_SIZE * s),
+            fg,
+            label_w,
+        );
+        if !value.is_empty() {
+            paint::line(
+                p,
+                pos2(rect.right() - pad_right, rect.center().y),
+                Align2::RIGHT_CENTER,
+                value,
+                w::font_medium(14.0 * s),
+                value_fg,
+                value_width,
+            );
+        }
+        hit.activated
+    }
+}
+
+fn steam_drawer_header(bp: &BigPicture, focus: &mut Focus, ui: &Ui, f: &Frame<'_>, rect: Rect, clip: Rect, active: bool) -> bool {
+    let s = f.s;
+    let me = f.app.state.me();
+    let presence = me.map_or(STEAM_TEXT_DIM, |p| {
+        if p.in_game() {
+            Color32::from_rgb(0x90, 0xba, 0x3c)
+        } else if friend_is_online(p) {
+            Color32::from_rgb(0x57, 0xcb, 0xde)
+        } else {
+            Color32::from_rgb(0x89, 0x89, 0x89)
+        }
+    });
+    let hit = (active && f.app.state.steam_id != 0).then(|| {
+        focus.item(ui, menu_id("user-header"), rect, if active { clip } else { Rect::NOTHING }, Place::Bar)
+    });
+    let focused = hit.as_ref().is_some_and(|h| h.focused);
+    if let Some(h) = &hit {
+        if h.focused {
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, STEAM_FOCUS_BG);
+            ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(3.0 * s, rect.height())), CornerRadius::ZERO, STEAM_ACCENT_BLUE);
+        } else if h.glow > 0.0 {
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, STEAM_HOVER_BG.gamma_multiply(h.glow));
+        }
+    }
+    let pad_left = 24.0 * s;
+    let av = Rect::from_center_size(pos2(rect.left() + pad_left + 18.0 * s, rect.center().y), vec2(36.0 * s, 36.0 * s));
+    avatar(ui, &f.t, av, me.and_then(|p| p.avatar_hash.as_deref()), presence, s);
+    let p = ui.painter();
+    let x = av.right() + 12.0 * s;
+    let name_fg = if focused { STEAM_FOCUS_FG } else { STEAM_FOCUS_BG };
+    let status_fg = if focused { STEAM_FOCUS_FG } else { presence };
+    let clock_fg = if focused { STEAM_FOCUS_FG } else { STEAM_TEXT_DIM };
+    let width = (rect.right() - 72.0 * s - x).max(0.0);
+    paint::line(
+        p,
+        pos2(x, av.center().y - 1.0 * s),
+        Align2::LEFT_BOTTOM,
+        &f.app.state.persona_name,
+        w::font_semibold(16.0 * s),
+        name_fg,
+        width,
+    );
+    if let Some(me) = me {
+        let status = crate::shell::status_text(&f.app.state, me);
+        paint::line(
+            p,
+            pos2(x, av.center().y + 2.0 * s),
+            Align2::LEFT_TOP,
+            &status,
+            w::font(13.0 * s),
+            status_fg,
+            width,
+        );
+    }
+    p.text(
+        pos2(rect.right() - 20.0 * s, av.center().y),
+        Align2::RIGHT_CENTER,
+        &bp.sys_status.clock,
+        w::font_medium(14.0 * s),
+        clock_fg,
+    );
+    hit.is_some_and(|h| {
+        if let Some(response) = h.response {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        h.activated
+    })
+}
+
+fn show_steam_drawer(
+    bp: &BigPicture,
+    menu: &mut Menu,
+    ui: &mut Ui,
+    f: &Frame<'_>,
+    screen: Rect,
+    width: f32,
+    e: f32,
+    focused: bool,
+    active: bool,
+) -> Option<MenuAction> {
+    let (s, now) = (f.s, f.now);
+    let (panel, outside) = steam_left_drawer_panel(ui, screen, width, s, e, "bp-menu");
+    if focused && outside && menu.dismiss_outside(now) {
+        ui.ctx().request_repaint();
+    }
+    let header_h = (72.0 * s).min(panel.height() * 0.25);
+    let header = Rect::from_min_max(panel.min, pos2(panel.right(), panel.top() + header_h));
+    let footer_h = (64.0 * s).min(panel.height() * 0.25);
+    let footer = Rect::from_min_max(pos2(panel.left(), panel.bottom() - footer_h), panel.max);
+    let viewport = Rect::from_min_max(pos2(panel.left(), header.bottom()), footer.right_top());
+    let body_clip = viewport.intersect(screen);
+    let body_ui = clipped_child(ui, viewport, body_clip);
+    let top = viewport.top() - menu.scroll.pos;
+
+    ui.input(|i| menu.keyboard(now, &i.raw.events));
+    let (dir, press) = menu.take_navigation(active);
+    menu.focus.begin_drawer(ui, dir, press, |_| false, true);
+
+    let header_clicked = steam_drawer_header(bp, &mut menu.focus, ui, f, header, header.intersect(screen), active);
+    paint_steam_gradient_divider(
+        ui.painter(),
+        Rect::from_min_max(pos2(panel.left(), header.bottom() - 2.0 * s), pos2(panel.right(), header.bottom() + 2.0 * s)),
+        s,
+    );
+
+    let span = Rangef::new(panel.left(), panel.right());
+    let mut rows = SteamDrawerRows {
+        ui: &body_ui,
+        focus: &mut menu.focus,
+        clip: body_clip,
+        span,
+        y: top + 10.0 * s,
+        s,
+        active,
+        place: Place::Page,
+    };
+
+    let mut action = steam_main_rows(&mut rows, &f.app.state, bp.in_game());
+    if header_clicked && action.is_none() && f.app.state.steam_id != 0 {
+        action = Some(MenuAction::Page(Page::Profile(f.app.state.steam_id)));
+    }
+    let height = rows.y - top + 10.0 * s;
+
+    if footer.is_positive() {
+        let clip = footer.intersect(screen);
+        let footer_ui = clipped_child(ui, footer, clip);
+        paint_steam_gradient_divider(
+            footer_ui.painter(),
+            Rect::from_min_max(pos2(footer.left(), footer.top()), pos2(footer.right(), footer.top() + 4.0 * s)),
+            s,
+        );
+        let mut footer_rows = SteamDrawerRows {
+            ui: &footer_ui,
+            focus: &mut menu.focus,
+            clip,
+            span,
+            y: footer.top() + 8.0 * s,
+            s,
+            active,
+            place: Place::Bar,
+        };
+        let (icon, label) = if bp.in_game() {
+            (icons::PLAY, t!("Return to game"))
+        } else {
+            (icons::DESKTOP, t!("Exit Big Picture"))
+        };
+        if footer_rows.item(menu_id("leave"), icon, label, "", false) {
+            action = Some(if bp.in_game() {
+                MenuAction::Leave
+            } else {
+                MenuAction::View(View::ConfirmLeave { from_power: false })
+            });
+        }
+    }
+
+    let default = menu.view.default_item();
+    menu.focus.end(&[default], default);
+    scroll_body(
+        &body_ui,
+        &menu.focus,
+        &mut menu.scroll,
+        viewport,
+        height,
+        std::mem::take(&mut menu.stick) * 44.0 * s,
+        active,
+    );
+    action
+}
+
+fn steam_main_rows(rows: &mut SteamDrawerRows<'_>, state: &client::State, in_game: bool) -> Option<MenuAction> {
+    let mut action = None;
+    if let Some(id) = state.playing {
+        rows.running_game(state, id);
+        let resume_label = if in_game {
+            steam_label("Resume", "继续游戏")
+        } else {
+            t!("Game details")
+        };
+        if rows.item(menu_id("game"), icons::PLAY, resume_label, "", false) {
+            action = Some(if in_game { MenuAction::Leave } else { MenuAction::Page(Page::Game(id)) });
+        }
+        if rows.item(
+            menu_id("controller"),
+            icons::CONTROLLER,
+            steam_label("Controller Settings", "控制器设置"),
+            "",
+            false,
+        ) {
+            action = Some(MenuAction::Page(Page::Controller(id)));
+        }
+        if rows.item(
+            menu_id("stop"),
+            icons::STOP,
+            steam_label("Exit Game", "退出游戏"),
+            "",
+            true,
+        ) {
+            action = Some(MenuAction::View(View::ConfirmStop(id)));
+        }
+        rows.divider();
+    }
+
+    let downloads = active_download_count(state);
+    let online = state
+        .friends
+        .iter()
+        .filter(|(id, relation)| {
+            **relation == model::Relationship::Friend && state.personas.get(id).is_some_and(friend_is_online)
+        })
+        .count();
+    let downloads = (downloads > 0).then(|| downloads.to_string()).unwrap_or_default();
+    let online = (online > 0).then(|| online.to_string()).unwrap_or_default();
+
+    // Exact Steam Game Mode menu order:
+    // Home · Library · Store · Friends & Chat · Media · Downloads · Settings · [divider] · Power
+    if rows.item(menu_id("home"), icons::HOUSE, Tab::Home.label(), "", false) {
+        action = Some(MenuAction::Tab(Tab::Home));
+    }
+    if rows.item(menu_id("library"), icons::BOOKS, Tab::Library.label(), "", false) {
+        action = Some(MenuAction::Tab(Tab::Library));
+    }
+    if rows.item(menu_id("store"), icons::STORE, Tab::Store.label(), "", false) {
+        action = Some(MenuAction::Tab(Tab::Store));
+    }
+    if rows.item(
+        menu_id("friends"),
+        icons::USERS,
+        steam_label("Friends & Chat", "好友与聊天"),
+        online.as_str(),
+        false,
+    ) {
+        action = Some(MenuAction::Tab(Tab::Friends));
+    }
+    if rows.item(menu_id("media"), icons::IMAGE, steam_label("Media", "媒体"), "", false) {
+        #[cfg(target_os = "linux")]
+        {
+            action = Some(MenuAction::Page(Page::Media(state.playing.unwrap_or(0))));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            action = Some(MenuAction::Tab(Tab::Library));
+        }
+    }
+    if rows.item(menu_id("downloads"), icons::DOWNLOAD, Tab::Downloads.label(), downloads.as_str(), false) {
+        action = Some(MenuAction::Tab(Tab::Downloads));
+    }
+    if rows.item(menu_id("settings"), icons::GEAR, t!("Settings"), "", false) {
+        action = Some(MenuAction::Page(Page::Settings));
+    }
+    rows.divider();
+    if rows.item(menu_id("power"), icons::POWER, t!("Power"), icons::CARET_RIGHT, false) {
+        action = Some(MenuAction::View(View::Power));
+    }
+    action
+}
+
+struct SteamModalRows<'a> {
+    ui: &'a Ui,
+    focus: &'a mut Focus,
+    palette: &'a SteamModalPalette,
+    clip: Rect,
+    span: Rangef,
+    y: f32,
+    s: f32,
+    active: bool,
+}
+
+impl SteamModalRows<'_> {
+    fn next_rect(&mut self, height: f32) -> Rect {
+        let rect = Rect::from_min_size(pos2(self.span.min, self.y), vec2(self.span.span(), height * self.s));
+        self.y = rect.bottom() + 8.0 * self.s;
+        rect
+    }
+
+    fn heading(&mut self, label: &str) {
+        let rect = self.next_rect(32.0);
+        paint::line(
+            self.ui.painter(),
+            pos2(rect.left(), rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            w::font_bold(22.0 * self.s),
+            self.palette.header_text,
+            rect.width(),
+        );
+    }
+
+    fn note(&mut self, text: &str) {
+        let r = paint::wrapped(
+            self.ui.painter(),
+            pos2(self.span.min, self.y),
+            text,
+            w::font(15.0 * self.s),
+            self.palette.body_text,
+            self.span.span().max(40.0),
+            4,
+        );
+        self.y = r.bottom() + 12.0 * self.s;
+    }
+
+    fn warning_banner(&mut self, text: &str) {
+        let s = self.s;
+        let est_h = (52.0 * s).max(40.0);
+        let rect = Rect::from_min_size(pos2(self.span.min, self.y), vec2(self.span.span(), est_h));
+        steam_skin_modals::paint_download_warning_banner(self.ui.painter(), rect, text, s, self.palette);
+        self.y = rect.bottom() + 12.0 * s;
+    }
+
+    fn separator(&mut self) {
+        let rect = self.next_rect(12.0);
+        paint_steam_gradient_divider(self.ui.painter(), rect, self.s);
+    }
+
+    fn tile(&mut self, id: Id, rect: Rect, danger: bool) -> Hit {
+        let clip = if self.active { self.clip } else { Rect::NOTHING };
+        let hit = self.focus.item(self.ui, id, rect, clip, Place::Page);
+        let p = self.ui.painter();
+        let bg = if hit.focused {
+            self.palette.button_focused_fill
+        } else if hit.glow > 0.0 {
+            w::mix(self.palette.button_fill, STEAM_DIVIDER, hit.glow)
+        } else {
+            self.palette.button_fill
+        };
+        let r = paint::radius(4.0 * self.s);
+        p.rect_filled(rect, r, bg);
+        if danger && !hit.focused {
+            let dot_r = 3.5 * self.s;
+            p.circle_filled(pos2(rect.left() + 14.0 * self.s, rect.center().y), dot_r, self.palette.destructive_accent);
+        }
+        hit
+    }
+
+    fn button_label(&self, rect: Rect, icon: &str, label: &str, value: &str, focused: bool, danger: bool) {
+        let s = self.s;
+        let p = self.ui.painter();
+        let fg = if focused {
+            self.palette.button_focused_text
+        } else if danger {
+            self.palette.destructive_accent
+        } else {
+            self.palette.button_text
+        };
+        let value_fg = if focused { self.palette.button_focused_text } else { self.palette.body_text };
+        let pad_x = if danger && !focused { 26.0 * s } else { 16.0 * s };
+        p.text(pos2(rect.left() + pad_x, rect.center().y), Align2::LEFT_CENTER, icon, w::font(18.0 * s), fg);
+        let value_w = if value.is_empty() {
+            0.0
+        } else {
+            paint::text_width(p, value, w::font_medium(15.0 * s)).min(rect.width() * 0.34)
+        };
+        let x = rect.left() + pad_x + 28.0 * s;
+        let max_w = (rect.right() - 16.0 * s - value_w - x).max(0.0);
+        paint::line(p, pos2(x, rect.center().y), Align2::LEFT_CENTER, label, w::font_semibold(16.5 * s), fg, max_w);
+        if !value.is_empty() {
+            paint::line(
+                p,
+                pos2(rect.right() - 16.0 * s, rect.center().y),
+                Align2::RIGHT_CENTER,
+                value,
+                w::font_medium(15.0 * s),
+                value_fg,
+                value_w,
+            );
+        }
+    }
+
+    fn button(&mut self, id: Id, icon: &str, label: &str, value: &str, danger: bool) -> bool {
+        let rect = self.next_rect(46.0);
+        let hit = self.tile(id, rect, danger);
+        self.button_label(rect, icon, label, value, hit.focused, danger);
+        hit.activated
+    }
+}
+
+fn estimated_steam_modal_height(view: View, s: f32, power: &PowerStatus, has_download: bool, in_game: bool) -> f32 {
+    match view {
+        View::Power => {
+            if in_game {
+                270.0 * s
+            } else if power.supported {
+                470.0 * s
+            } else {
+                400.0 * s
+            }
+        }
+        View::SystemPower => 440.0 * s,
+        _ => {
+            let base = 260.0 * s;
+            if has_download { base + 84.0 * s } else { base + 36.0 * s }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_steam_modal(
+    bp: &BigPicture,
+    menu: &mut Menu,
+    ui: &mut Ui,
+    f: &Frame<'_>,
+    screen: Rect,
+    e: f32,
+    focused: bool,
+    active: bool,
+    download: Option<AppId>,
+    ready: bool,
+    power: &PowerStatus,
+) -> Option<MenuAction> {
+    let (s, now) = (f.s, f.now);
+    let palette = SteamModalPalette::steam_deck();
+    let est_h = estimated_steam_modal_height(menu.view, s, power, download.is_some(), bp.in_game());
+    let card_rect = steam_modal_card_rect(screen, s, est_h);
+
+    let p = ui.painter().with_clip_rect(screen);
+    steam_skin_modals::paint_modal_shell(&p, screen, card_rect, s, e, &palette);
+
+    // Backdrop sits behind the card; clicking outside the card steps back one layer.
+    let backdrop_resp = ui.interact(screen, Id::unique("bp-steam-modal-backdrop"), Sense::click());
+    let card_resp = ui.interact(card_rect, Id::unique("bp-steam-modal-card"), Sense::click());
+    let outside = backdrop_resp.clicked() && !card_resp.clicked() && !ui.rect_contains_pointer(card_rect);
+    if focused && outside && menu.dismiss_outside(now) {
+        ui.ctx().request_repaint();
+    }
+
+    let pad = 24.0 * s;
+    let viewport = card_rect.shrink2(vec2(pad, pad));
+    let body_clip = viewport.intersect(screen);
+    let body_ui = clipped_child(ui, viewport, body_clip);
+    let top = viewport.top() - menu.scroll.pos;
+
+    ui.input(|i| menu.keyboard(now, &i.raw.events));
+    let (dir, press) = menu.take_navigation(active);
+    let previous = menu.focus.current;
+    menu.focus.begin_drawer(ui, dir, press, |_| false, false);
+
+    let mut rows = SteamModalRows {
+        ui: &body_ui,
+        focus: &mut menu.focus,
+        palette: &palette,
+        clip: body_clip,
+        span: viewport.x_range(),
+        y: top,
+        s,
+        active,
+    };
+
+    let action = match menu.view {
+        View::Power => steam_power_modal_rows(&mut rows, bp.is_windowed(), bp.in_game(), power),
+        View::SystemPower => steam_system_power_modal_rows(&mut rows, power),
+        view => steam_confirm_modal_rows(
+            &mut rows,
+            f,
+            view,
+            download,
+            ready && dir.is_none(),
+            press.then_some(previous).flatten(),
+            power,
+        ),
+    };
+
+    let height = rows.y - top + 6.0 * s;
+    let default = menu.view.default_item();
+    menu.focus.end(&[default], default);
+    scroll_body(
+        &body_ui,
+        &menu.focus,
+        &mut menu.scroll,
+        viewport,
+        height,
+        std::mem::take(&mut menu.stick) * 44.0 * s,
+        active,
+    );
+    action
+}
+
+fn steam_power_modal_rows(rows: &mut SteamModalRows<'_>, windowed: bool, in_game: bool, power: &PowerStatus) -> Option<MenuAction> {
+    rows.heading(t!("Power"));
+    if in_game {
+        rows.note(t!("Session and desktop controls are available from the launcher after the game closes."));
+        if rows.button(menu_id("leave"), icons::PLAY, t!("Return to game"), "", false) {
+            return Some(MenuAction::Leave);
+        }
+        return rows.button(menu_id("back"), icons::BACK, t!("Back"), "", false).then_some(MenuAction::View(View::Main));
+    }
+    let mut action = None;
+    let fullscreen = if windowed { t!("Off") } else { t!("On") };
+    for (key, icon, label, danger, result) in [
+        ("leave", icons::DESKTOP, t!("Exit Big Picture"), false, MenuAction::View(View::ConfirmLeave { from_power: true })),
+        ("fullscreen", icons::MONITOR, t!("Fullscreen"), false, MenuAction::Fullscreen),
+        ("signout", icons::SIGN_OUT, t!("Sign out of account"), true, MenuAction::View(View::ConfirmSignOut)),
+    ] {
+        let value = if key == "fullscreen" { fullscreen } else { "" };
+        if rows.button(menu_id(key), icon, label, value, danger) {
+            action = Some(result);
+        }
+    }
+    if power.supported {
+        rows.separator();
+        if power.indeterminate.is_some() {
+            rows.note(t!(
+                "The request was sent, but the system did not confirm whether it completed. It may still complete; do not repeat it. Restart Aurora before trying another system power action."
+            ));
+        } else if power.in_flight.is_some() {
+            rows.note(t!("The request may still be sent and complete even if you leave this page; do not send it again."));
+        }
+        if rows.button(menu_id("system"), icons::POWER, t!("System power"), icons::CARET_RIGHT, false) {
+            action = Some(MenuAction::View(View::SystemPower));
+        }
+    }
+    for (key, icon, label, danger, result) in [
+        ("quit", icons::POWER, t!("Quit Aurora"), true, MenuAction::View(View::ConfirmQuit)),
+        ("back", icons::BACK, t!("Back"), false, MenuAction::View(View::Main)),
+    ] {
+        if rows.button(menu_id(key), icon, label, "", danger) {
+            action = Some(result);
+        }
+    }
+    action
+}
+
+fn steam_system_power_modal_rows(rows: &mut SteamModalRows<'_>, power: &PowerStatus) -> Option<MenuAction> {
+    rows.heading(t!("System power"));
+    let mut action = None;
+    if rows.button(menu_id("back"), icons::BACK, t!("Back"), "", false) {
+        action = Some(MenuAction::Cancel);
+    }
+    if power.indeterminate.is_some() {
+        rows.note(t!(
+            "The request was sent, but the system did not confirm whether it completed. It may still complete; do not repeat it. Restart Aurora before trying another system power action."
+        ));
+        return action;
+    }
+    if power.in_flight.is_some() {
+        rows.note(t!("Waiting for the system…"));
+        rows.note(t!("The request may still be sent and complete even if you leave this page; do not send it again."));
+        for kind in POWER_ACTIONS {
+            if rows.focus.current == Some(power_row_id(kind)) {
+                let rect = rows.next_rect(46.0);
+                let _ = rows.tile(power_row_id(kind), rect, false);
+            }
+        }
+        return action;
+    } else if power.loading || power.capabilities.is_none() {
+        rows.note(t!("Checking what system power actions are available…"));
+    } else {
+        match power.outcome {
+            Some(PowerOutcome::Accepted(_)) => rows.note(t!("Request sent.")),
+            Some(PowerOutcome::Failed(_, failure)) => {
+                rows.note(&t!("The request was not completed: {reason}", reason = failure_reason(failure)));
+            }
+            Some(PowerOutcome::Unknown(_)) => rows.note(t!(
+                "The request was sent, but the system did not confirm whether it completed. It may still complete; do not repeat it. Restart Aurora before trying another system power action."
+            )),
+            None => {}
+        }
+    }
+    if power.loading {
+        return action;
+    }
+    let Some(capabilities) = &power.capabilities else { return action };
+    let values = POWER_ACTIONS.map(|kind| effective_availability(kind, capabilities.actions[kind.index()]));
+    let all_blocked_alike = values.first().copied().filter(|first| {
+        matches!(first, Availability::Blocked(_)) && values.iter().all(|value| value == first)
+    });
+    if let Some(Availability::Blocked(blocked)) = all_blocked_alike {
+        rows.note(blocked_reason(blocked));
+        return action;
+    }
+    for kind in POWER_ACTIONS {
+        if effective_availability(kind, capabilities.actions[kind.index()]).is_available()
+            && rows.button(power_row_id(kind), power_action_icon(kind), power_action_label(kind), "", matches!(kind, PowerAction::Restart | PowerAction::ShutDown))
+        {
+            action = Some(MenuAction::View(View::ConfirmSystem(kind)));
+        }
+    }
+    for kind in POWER_ACTIONS {
+        if let Availability::Blocked(blocked) = effective_availability(kind, capabilities.actions[kind.index()]) {
+            rows.note(&t!("{action} isn't available: {reason}", action = power_action_label(kind), reason = blocked_reason(blocked)));
+        }
+    }
+    action
+}
+
+fn steam_confirm_modal_rows(
+    rows: &mut SteamModalRows<'_>,
+    f: &Frame<'_>,
+    view: View,
+    download: Option<AppId>,
+    ready: bool,
+    pressed: Option<Id>,
+    power: &PowerStatus,
+) -> Option<MenuAction> {
+    let (title, label, icon, action) = match view {
+        View::ConfirmLeave { .. } => (t!("Exit Big Picture?"), t!("Exit Big Picture"), icons::DESKTOP, MenuAction::Leave),
+        View::ConfirmQuit if download.is_none() => (t!("Quit Aurora?"), t!("Quit Aurora"), icons::POWER, MenuAction::Quit),
+        View::ConfirmQuit => (t!("A download is in progress"), t!("Exit anyway"), icons::POWER, MenuAction::Quit),
+        View::ConfirmStop(id) => (t!("Stop game"), t!("Stop game"), icons::STOP, MenuAction::Stop(id)),
+        View::ConfirmSignOut => (t!("Sign out of account"), t!("Sign out"), icons::SIGN_OUT, MenuAction::SignOut),
+        View::ConfirmSystem(action) => {
+            (power_question(action), power_action_label(action), power_action_icon(action), MenuAction::System(action))
+        }
+        _ => unreachable!(),
+    };
+    rows.heading(title);
+    match (view, download) {
+        (View::ConfirmQuit, Some(id)) => {
+            let game = game_name(&f.app.state, id);
+            rows.warning_banner(&t!(
+                "{game} is still downloading. If you exit, it continues the next time you open Aurora.",
+                game = game
+            ));
+        }
+        (View::ConfirmStop(id), _) => rows.note(&game_name(&f.app.state, id)),
+        (View::ConfirmSignOut, _) => {
+            if !f.app.demo
+                && let Some(who) = super::identity::current(&f.app.state)
+            {
+                rows.note(&who);
+                rows.note(t!("To switch accounts, sign out and choose another account on the sign-in screen."));
+            }
+            if download.is_some() {
+                rows.warning_banner(t!("A download is in progress. It may be interrupted."));
+            }
+        }
+        (View::ConfirmSystem(action), _) => {
+            rows.note(power_consequence(action));
+            if power.confirm_availability(action) == Some(Availability::Challenge) {
+                rows.note(t!("The system may ask you to authorize this action."));
+            }
+            if download.is_some() && action != PowerAction::Lock {
+                rows.warning_banner(t!("A download is in progress. It may be interrupted."));
+            }
+            if matches!(action, PowerAction::Restart | PowerAction::ShutDown) && f.app.state.playing.is_some() {
+                rows.note(t!("A game is running. It will be closed."));
+            }
+            if action == PowerAction::Sleep && f.app.state.playing.is_some() {
+                rows.note(t!("A game is running. It will be suspended."));
+            }
+        }
+        _ => {}
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if view == View::ConfirmQuit {
+        rows.note(t!("Quitting Aurora may also end this game mode session."));
+    }
+    let cancel = rows.button(menu_id("cancel"), icons::BACK, t!("Cancel"), "", false);
+    let id = view.confirm_id()?;
+    let rect = rows.next_rect(46.0);
+    let hit = rows.tile(id, rect, true);
+    rows.button_label(rect, icon, label, "", hit.focused, true);
+    let tapped = hit.response.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let confirm = ready && hit.activated && (tapped || pressed == Some(id));
+    if cancel { Some(MenuAction::Cancel) } else { confirm.then_some(action) }
 }
 
 pub(super) fn clipped_child(ui: &mut Ui, bounds: Rect, clip: Rect) -> Ui {
@@ -1373,6 +2339,89 @@ mod tests {
         assert!(menu.closing.is_none());
         menu.input(&[(Press::B, false)], 2.0);
         assert!(menu.closing.is_some());
+    }
+
+    #[test]
+    fn left_drawer_slides_from_x_zero_and_right_drawer_stays_on_right_edge() {
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0, 1080.0));
+        let width = steam_drawer_width(screen, 1.0);
+        assert!((width - 320.0).abs() < 0.01);
+
+        let (closed_l, out_closed_l) = drawer_panel_rects(screen, width, 0.0, DrawerEdge::Left);
+        assert!((closed_l.right() - 0.0).abs() < 0.01);
+        assert!((closed_l.left() - -320.0).abs() < 0.01);
+        assert_eq!(out_closed_l, screen);
+
+        let (mid_l, out_mid_l) = drawer_panel_rects(screen, width, 0.5, DrawerEdge::Left);
+        assert!((mid_l.left() - -160.0).abs() < 0.01);
+        assert!((mid_l.right() - 160.0).abs() < 0.01);
+        assert!((out_mid_l.left() - 160.0).abs() < 0.01);
+
+        let (open_l, out_open_l) = drawer_panel_rects(screen, width, 1.0, DrawerEdge::Left);
+        assert!((open_l.left() - 0.0).abs() < 0.01);
+        assert!((open_l.right() - 320.0).abs() < 0.01);
+        assert!((out_open_l.left() - 320.0).abs() < 0.01);
+        assert!((out_open_l.right() - 1920.0).abs() < 0.01);
+
+        let (open_r, out_open_r) = drawer_panel_rects(screen, 380.0, 1.0, DrawerEdge::Right);
+        assert!((open_r.right() - 1920.0).abs() < 0.01);
+        assert!((open_r.left() - (1920.0 - 380.0)).abs() < 0.01);
+        assert!((out_open_r.right() - open_r.left()).abs() < 0.01);
+    }
+
+    #[test]
+    fn menu_captures_and_restores_parent_focus_unless_navigated() {
+        let origin = Id::unique("parent-tile");
+        let mut menu = Menu::new(0.0);
+        menu.capture_parent_focus(Some(origin));
+        // Subsequent frames must not overwrite the captured origin.
+        menu.capture_parent_focus(Some(Id::unique("other-tile")));
+        assert_eq!(menu.parent_focus, Some(origin));
+
+        let mut bp_focus = None;
+        menu.restore_parent_focus(&mut bp_focus);
+        assert_eq!(bp_focus, Some(origin));
+
+        // When the menu navigated to a new tab/page, closing must not clobber the new focus.
+        let new_target = Id::unique("new-page-focus");
+        let mut bp_focus_after_nav = Some(new_target);
+        menu.navigated = true;
+        menu.restore_parent_focus(&mut bp_focus_after_nav);
+        assert_eq!(bp_focus_after_nav, Some(new_target));
+    }
+
+    #[test]
+    fn steam_skin_detection_defaults_to_aurora_and_tracks_active_skin() {
+        let ctx = egui::Context::default();
+        assert!(!is_steam_skin(&ctx));
+
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        assert!(is_steam_skin(&ctx));
+
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::AuroraDefault));
+        assert!(!is_steam_skin(&ctx));
+    }
+
+    #[test]
+    fn steam_modal_card_is_centered_and_bounded_at_720p_and_1080p() {
+        for (w, h, s) in [(1280.0, 720.0, 1.0), (1920.0, 1080.0, 1.35)] {
+            let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(w, h));
+            let card = steam_modal_card_rect(screen, s, 400.0 * s);
+            assert!(screen.contains_rect(card));
+            assert!((card.center().x - screen.center().x).abs() < 0.5);
+            assert!((card.center().y - screen.center().y).abs() < 0.5);
+            assert!((card.width() - (460.0 * s).min(w - 48.0 * s)).abs() < 0.5);
+        }
+    }
+
+    #[test]
+    fn steam_drawer_width_scales_from_320px_and_clamps_narrow_viewports() {
+        let wide = Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0, 1080.0));
+        assert!((steam_drawer_width(wide, 1.0) - 320.0).abs() < 0.01);
+        assert!((steam_drawer_width(wide, 1.25) - 400.0).abs() < 0.01);
+
+        let narrow = Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 600.0));
+        assert!((steam_drawer_width(narrow, 1.0) - 300.0 * 0.92).abs() < 0.01);
     }
 }
 
