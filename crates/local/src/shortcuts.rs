@@ -116,21 +116,22 @@ fn normalize_shortcuts(items: Vec<Shortcut>) -> Vec<Shortcut> {
 fn command_end(s: &str) -> Result<Option<usize>, ()> {
     let mut quote = None;
     let mut word = String::new();
+    let mut found = None;
     for (at, c) in s.char_indices().chain(std::iter::once((s.len(), ' '))) {
         match quote {
             Some(q) if c == q => quote = None,
             Some(_) => word.push(c),
             None if c == '"' || c == '\'' => quote = Some(c),
             None if c.is_whitespace() => {
-                if word.eq_ignore_ascii_case("%command%") {
-                    return Ok(Some(at));
+                if found.is_none() && word.eq_ignore_ascii_case("%command%") {
+                    found = Some(at);
                 }
                 word.clear();
             }
             None => word.push(c),
         }
     }
-    if quote.is_some() { Err(()) } else { Ok(None) }
+    if quote.is_some() { Err(()) } else { Ok(found) }
 }
 
 fn merge_launch_options(inline: &str, options: &str) -> Option<String> {
@@ -531,5 +532,112 @@ mod tests {
         }
         assert_ne!(super::norm_dir("/games/path\\"), super::norm_dir("/games/path"));
         assert_ne!(super::norm_dir("C:/"), super::norm_dir("C:"));
+    }
+
+    #[test]
+    fn chinese_spaces_and_nested_quotes_preserve_exe_cwd_args_and_cover_without_mutating_vdf() {
+        use sha2::{Digest, Sha256};
+
+        let encode = |entries: &[(&str, &str, &str, &str, &str, i32)]| -> Vec<u8> {
+            let mut v = Vec::new();
+            let obj = |v: &mut Vec<u8>, k: &str| {
+                v.push(0x00);
+                v.extend_from_slice(k.as_bytes());
+                v.push(0);
+            };
+            let s = |v: &mut Vec<u8>, k: &str, val: &str| {
+                v.push(0x01);
+                v.extend_from_slice(k.as_bytes());
+                v.push(0);
+                v.extend_from_slice(val.as_bytes());
+                v.push(0);
+            };
+            let i = |v: &mut Vec<u8>, k: &str, val: i32| {
+                v.push(0x02);
+                v.extend_from_slice(k.as_bytes());
+                v.push(0);
+                v.extend_from_slice(&val.to_le_bytes());
+            };
+            obj(&mut v, "shortcuts");
+            for (idx, &(name, exe, start_dir, opts, icon, app_id)) in entries.iter().enumerate() {
+                obj(&mut v, &idx.to_string());
+                i(&mut v, "appid", app_id);
+                s(&mut v, "AppName", name);
+                s(&mut v, "Exe", exe);
+                s(&mut v, "StartDir", start_dir);
+                s(&mut v, "LaunchOptions", opts);
+                s(&mut v, "icon", icon);
+                i(&mut v, "IsHidden", 0);
+                v.push(0x08);
+            }
+            v.push(0x08);
+            v.push(0x08);
+            v
+        };
+
+        // Unclosed quote after %command% must be rejected fail-closed.
+        assert!(super::merge_launch_options("--inline", r#"ENV=1 %command% --title "unclosed"#).is_none());
+
+        let bytes_a = encode(&[(
+            "空之轨迹 'FC'",
+            r#""/games/我的 游戏/花生 'SP'/启动器.sh" --chapter "空之轨迹 '第一章'""#,
+            r#""/games/我的 游戏/花生 'SP'/工作 目录""#,
+            r#"LANG="zh_CN.UTF-8" %command% --save '存档 1'"#,
+            r#""/covers/我的 游戏/花生 '封面'.png""#,
+            5001,
+        )]);
+        let bytes_b = encode(&[(
+            "B 账号游戏",
+            r#""/games/b/run.sh""#,
+            r#""/games/b""#,
+            "--b-flag",
+            r#""/covers/b.png""#,
+            6002,
+        )]);
+
+        let root = std::env::temp_dir().join(format!("aurora-shortcuts-l05-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let vdf_a = root.join("userdata").join("101").join("config").join("shortcuts.vdf");
+        let vdf_b = root.join("userdata").join("202").join("config").join("shortcuts.vdf");
+        std::fs::create_dir_all(vdf_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(vdf_b.parent().unwrap()).unwrap();
+        std::fs::write(&vdf_a, &bytes_a).unwrap();
+        std::fs::write(&vdf_b, &bytes_b).unwrap();
+        let hash_a = Sha256::digest(&bytes_a).to_vec();
+        let hash_b = Sha256::digest(&bytes_b).to_vec();
+
+        let list_a = super::load(&root, Some(101));
+        assert_eq!(list_a.len(), 1);
+        assert_eq!(list_a[0].name, "空之轨迹 'FC'");
+        assert_eq!(list_a[0].exe, "/games/我的 游戏/花生 'SP'/启动器.sh");
+        assert_eq!(list_a[0].start_dir, "/games/我的 游戏/花生 'SP'/工作 目录");
+        assert_eq!(
+            list_a[0].launch_options,
+            r#"LANG="zh_CN.UTF-8" %command% --chapter "空之轨迹 '第一章'" --save '存档 1'"#
+        );
+        assert_eq!(list_a[0].icon, "/covers/我的 游戏/花生 '封面'.png");
+        assert_eq!(list_a[0].app_id, 5001);
+        assert_eq!(
+            super::app_id_for_exe(&root, Some(101), std::path::Path::new("/games/我的 游戏/花生 'SP'/启动器.sh")),
+            Some(5001)
+        );
+        assert_eq!(
+            super::app_id_for_exe(&root, Some(202), std::path::Path::new("/games/我的 游戏/花生 'SP'/启动器.sh")),
+            None
+        );
+
+        let list_b = super::load(&root, Some(202));
+        assert_eq!(list_b.len(), 1);
+        assert_eq!(list_b[0].name, "B 账号游戏");
+        assert!(super::load(&root, Some(0)).is_empty());
+
+        // Steam's original shortcuts.vdf files remain byte-identical and SHA-256 identical.
+        let disk_a = std::fs::read(&vdf_a).unwrap();
+        let disk_b = std::fs::read(&vdf_b).unwrap();
+        assert_eq!(disk_a, bytes_a);
+        assert_eq!(disk_b, bytes_b);
+        assert_eq!(Sha256::digest(&disk_a).as_slice(), hash_a.as_slice());
+        assert_eq!(Sha256::digest(&disk_b).as_slice(), hash_b.as_slice());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

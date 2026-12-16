@@ -15,7 +15,11 @@ use ui::icons;
 fn strip_outer_quotes(raw: &str) -> &str {
     let mut s = raw.trim();
     while let Some(inner) = s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
-        s = inner.trim();
+        let trimmed = inner.trim();
+        if trimmed.contains('"') && !(trimmed.starts_with('"') && trimmed.ends_with('"')) {
+            break;
+        }
+        s = trimmed;
     }
     s
 }
@@ -1081,5 +1085,138 @@ mod tests {
         assert!(!shortcut_error("Windows games need a Steam install for Proton").is_empty());
         assert!(!shortcut_error("No Proton is installed. Install one in Steam (Library → Tools → Proton).").is_empty());
         assert!(!shortcut_error("no data folder").is_empty());
+    }
+
+    #[test]
+    fn non_steam_shortcut_roundtrip_preserves_utf8_quotes_cwd_cover_and_isolates_accounts() {
+        use crate::builtin::library::Library;
+        use extensions::Extension as _;
+        use sha2::{Digest, Sha256};
+
+        // Multi-token quoted strings must not be stripped of their outer quotes; nested outer quotes still unwrap.
+        assert_eq!(strip_outer_quotes(r#""/games/a" --flag "b""#), r#""/games/a" --flag "b""#);
+        assert_eq!(strip_outer_quotes(r#"""/games/我的 游戏/花生 'SP'/run.sh"""#), "/games/我的 游戏/花生 'SP'/run.sh");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_root = tmp.path().join("steam");
+        let acct_a: u64 = model::account_to_steam_id(301);
+        let acct_b: u64 = model::account_to_steam_id(402);
+        let vdf_a = steam_root.join("userdata").join("301").join("config").join("shortcuts.vdf");
+        let vdf_b = steam_root.join("userdata").join("402").join("config").join("shortcuts.vdf");
+        std::fs::create_dir_all(vdf_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(vdf_b.parent().unwrap()).unwrap();
+
+        let bytes_a = encode_binary_vdf(&[(
+            "空之轨迹 'FC'",
+            r#""/games/我的 游戏/花生 'SP'/启动器.sh" --chapter "空之轨迹 '第一章'""#,
+            r#""/games/我的 游戏/花生 'SP'/工作 目录""#,
+            r#"LANG="zh_CN.UTF-8" WRAP_TAG='中文 包装' /usr/bin/env %command% --save '存档 1'"#,
+            r#""/covers/我的 游戏/空之轨迹 '高清' 封面.png""#,
+            7001,
+            0,
+        )]);
+        let bytes_b = encode_binary_vdf(&[(
+            "B 账号专属",
+            r#""/games/acct b/launch.sh""#,
+            r#""/games/acct b/cwd""#,
+            r#"--mode "B 'Solo'""#,
+            r#""/covers/b 'cover'.png""#,
+            8002,
+            0,
+        )]);
+        std::fs::write(&vdf_a, &bytes_a).unwrap();
+        std::fs::write(&vdf_b, &bytes_b).unwrap();
+        let hash_a = Sha256::digest(&bytes_a).to_vec();
+        let hash_b = Sha256::digest(&bytes_b).to_vec();
+
+        // Parse directly from Steam VDF and verify LaunchSpec arg/cwd/cover fidelity.
+        let parsed_a = local::shortcuts::load(&steam_root, Some(301));
+        assert_eq!(parsed_a.len(), 1);
+        let spec_a = LaunchSpec::from_shortcut(&parsed_a[0]).unwrap();
+        assert_eq!(spec_a.exe, PathBuf::from("/games/我的 游戏/花生 'SP'/启动器.sh"));
+        assert_eq!(spec_a.working_dir, PathBuf::from("/games/我的 游戏/花生 'SP'/工作 目录"));
+        assert_eq!(spec_a.env, vec![
+            ("LANG".into(), "zh_CN.UTF-8".into()),
+            ("WRAP_TAG".into(), "中文 包装".into()),
+        ]);
+        assert_eq!(spec_a.wrapper, vec!["/usr/bin/env".to_string()]);
+        assert_eq!(spec_a.args, vec![
+            "--chapter".to_string(),
+            "空之轨迹 '第一章'".to_string(),
+            "--save".to_string(),
+            "存档 1".to_string(),
+        ]);
+        assert_eq!(spec_a.artwork, Some(PathBuf::from("/covers/我的 游戏/空之轨迹 '高清' 封面.png")));
+
+        // Picker confirm accepts a valid custom cover refresh and rejects NUL-corrupted cover paths.
+        let mut picker = Picker::new(acct_a, vec![(parsed_a[0].clone(), true)], "prev-filter".into());
+        picker.entries[0].selected = true;
+        let mut updated_cover = parsed_a[0].clone();
+        updated_cover.icon = "/covers/我的 游戏/自定义 '新封面'.png".into();
+        let confirmed = picker.confirm(acct_a, &[(updated_cover.clone(), true)]).unwrap();
+        assert_eq!(confirmed.len(), 1);
+        assert_eq!(LaunchSpec::from_shortcut(&confirmed[0]).unwrap().artwork, Some(PathBuf::from("/covers/我的 游戏/自定义 '新封面'.png")));
+
+        let mut bad_cover = parsed_a[0].clone();
+        bad_cover.icon = "/covers/bad\0cover.png".into();
+        assert!(picker.confirm(acct_a, &[(bad_cover, true)]).is_none());
+        assert!(picker.confirm(acct_b, &[(updated_cover, true)]).is_none());
+
+        // Import into Aurora's Library, persist atomically, edit/delete locally, and switch accounts.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let local = local::LocalState { steam_root, ..Default::default() };
+        let theme = ui::Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let mut lib = Library::default();
+
+        let mut state_a = client::State::default();
+        let login_a = client::Event::LoggedIn { steam_id: acct_a, account: "acct_a".into() };
+        state_a.apply(&login_a);
+        {
+            let mut ctx = extensions::Ctx::new(&state_a, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.on_event(&login_a, &mut ctx);
+            assert_eq!(lib.import_shortcuts(confirmed), 1);
+            assert_eq!(lib.shortcut_count(), 1);
+        }
+
+        // Persist Aurora store atomically (tmp -> rename) and reload.
+        let store_path = tmp.path().join("aurora-shortcuts.json");
+        let tmp_path = tmp.path().join("aurora-shortcuts.json.tmp");
+        std::fs::write(&tmp_path, lib.save().unwrap()).unwrap();
+        std::fs::rename(&tmp_path, &store_path).unwrap();
+
+        let mut reloaded = Library::default();
+        reloaded.load(&std::fs::read_to_string(&store_path).unwrap());
+        assert_eq!(reloaded.shortcut_count(), 1);
+        let saved_json: serde_json::Value = serde_json::from_str(&reloaded.save().unwrap()).unwrap();
+        assert_eq!(saved_json["custom"][0]["name"], "空之轨迹 'FC'");
+        assert_eq!(saved_json["custom"][0]["start_dir"], "/games/我的 游戏/花生 'SP'/工作 目录");
+        assert_eq!(
+            saved_json["custom"][0]["args"],
+            r#"LANG="zh_CN.UTF-8" WRAP_TAG='中文 包装' /usr/bin/env %command% --chapter "空之轨迹 '第一章'" --save '存档 1'"#
+        );
+
+        // Switch to Account B: only Account B's shortcuts.vdf is read; Account A's never leak.
+        let mut state_b = client::State::default();
+        let login_b = client::Event::LoggedIn { steam_id: acct_b, account: "acct_b".into() };
+        state_b.apply(&login_b);
+        {
+            let mut ctx = extensions::Ctx::new(&state_b, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            reloaded.on_event(&login_b, &mut ctx);
+            let list_b = reloaded.steam_shortcuts(&ctx);
+            assert_eq!(list_b.len(), 1);
+            assert_eq!(list_b[0].0.name, "B 账号专属");
+            assert_eq!(LaunchSpec::from_shortcut(&list_b[0].0).unwrap().artwork, Some(PathBuf::from("/covers/b 'cover'.png")));
+        }
+
+        // Steam's original shortcuts.vdf files remain byte-for-byte & SHA-256 unchanged.
+        let disk_a = std::fs::read(&vdf_a).unwrap();
+        let disk_b = std::fs::read(&vdf_b).unwrap();
+        assert_eq!(disk_a, bytes_a);
+        assert_eq!(disk_b, bytes_b);
+        assert_eq!(Sha256::digest(&disk_a).as_slice(), hash_a.as_slice());
+        assert_eq!(Sha256::digest(&disk_b).as_slice(), hash_b.as_slice());
     }
 }
