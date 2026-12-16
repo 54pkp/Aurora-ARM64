@@ -6837,7 +6837,8 @@ mod inventory_focus_tests {
         let bar_rect = Rect::from_min_size(pos2(40.0, 16.0), vec2(180.0, 48.0));
         let area = Rect::from_min_max(pos2(24.0, 98.0), pos2(1256.0, 680.0));
         let theme = ui::Theme::default();
-        let mut focus = Focus { current: Some(bar_id), ..Default::default() };
+        let mut focus = Focus::default();
+        focus.current = Some(bar_id);
 
         let mut step = |dir: Option<Dir>, time: f64| {
             let mut out = ctx.run_ui(
