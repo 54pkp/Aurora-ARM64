@@ -10,14 +10,19 @@ mod pad_test;
 pub(super) use pad_test::input_test;
 
 use super::focus::{Dir, Place};
-use super::system::power::{
-    ConfirmContext, ConfirmFocus, ConfirmModal, DestructiveAction, active_download_id,
+use super::steam_skin_settings;
+use super::steam_skin_switch::{ActiveSkin, SkinPreferenceStore};
+use super::system::{
+    audio_mixer, color_adjust, display_ergonomics, dock_profile, family_pin, hardware_info,
+    net_diag,
+    power::{ConfirmContext, ConfirmFocus, ConfirmModal, DestructiveAction, active_download_id},
+    wifi_clock,
 };
 use super::{BigPicture, ButtonHintMode, Frame, Page, paint};
 use crate::builtin::downloads::{DownloadSettings, Downloads};
 use crate::builtin::settings::{AppFlags, FpsCorner};
 use client::Command;
-use egui::{Align2, Color32, Id, Rect, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
 use model::PersonaState;
@@ -71,6 +76,27 @@ pub struct SettingsState {
     choice_ids: std::collections::HashSet<Id>,
     /// Pending step delta (-1 or +1) for a focused Choice row this frame.
     pending_step: Option<(Id, i32)>,
+    /// Cached live skin preference store (loaded once from disk; persisted on toggle).
+    skin_store: SkinPreferenceStore,
+    skin_loaded: bool,
+    /// Stage 2: Display color adjustment (Vibrancy, Color Temp, Presets, HDR guard).
+    color_engine: color_adjust::DisplayColorEngine,
+    /// UI-selected color temperature in Kelvin (`2700..=9300 K`, default `6500 K`).
+    display_temp_k: Option<u32>,
+    /// Stage 2: Night Mode schedule and warmth configuration.
+    night_mode: display_ergonomics::NightModeConfig,
+    /// Stage 2: Docked / Handheld external display profile state machine.
+    dock_machine: Option<dock_profile::DockStateMachine>,
+    /// Stage 2: Cold-boot clock sync guard (`clock_anchor.json`).
+    clock_guard: Option<wifi_clock::ClockGuard>,
+    clock_guard_loaded: bool,
+    /// Stage 2: Audio mixer UI preferences & device selection state.
+    audio_prefs: audio_mixer::AudioUiPrefs,
+    audio_output_idx: usize,
+    audio_input_muted: bool,
+    audio_input_gain_pct: Option<u8>,
+    /// Stage 2: Family View / Lock Screen PIN controller.
+    pin_controller: Option<family_pin::PinLockController>,
 }
 
 impl SettingsState {
@@ -111,6 +137,148 @@ pub(super) const COMPATIBILITY: usize = 9;
 pub(super) const SYSTEM: usize = 10;
 #[cfg(not(target_os = "linux"))]
 pub(super) const SYSTEM: usize = 9;
+#[cfg(target_os = "linux")]
+pub(super) const DISPLAY: usize = 11;
+#[cfg(not(target_os = "linux"))]
+pub(super) const DISPLAY: usize = 10;
+#[cfg(target_os = "linux")]
+pub(super) const AUDIO: usize = 12;
+#[cfg(not(target_os = "linux"))]
+pub(super) const AUDIO: usize = 11;
+
+const ACTIVE_SKIN_CTX_KEY: &str = "aurora_active_skin";
+const SKIN_PREFERENCE_FILENAME: &str = "skin_preference.json";
+const DISPLAY_VIBRANCY_STEPS: [f32; 16] = [
+    0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0,
+];
+const DISPLAY_TEMP_STEPS_K: [u32; 14] = [
+    2700, 3500, 4000, 4500, 5000, 5500, 6000, 6500, 7000, 7500, 8000, 8500, 9000, 9300,
+];
+const NIGHT_MODE_TEMP_STEPS_K: [u16; 9] = [2700, 3000, 3400, 3800, 4200, 4800, 5400, 6000, 6500];
+const AUDIO_OUTPUT_KINDS: [audio_mixer::AudioDeviceKind; 5] = [
+    audio_mixer::AudioDeviceKind::BuiltInSpeakers,
+    audio_mixer::AudioDeviceKind::WiredHeadphones,
+    audio_mixer::AudioDeviceKind::HdmiDisplayPort,
+    audio_mixer::AudioDeviceKind::BluetoothA2dp,
+    audio_mixer::AudioDeviceKind::UsbAudio,
+];
+const AUDIO_GAIN_STEPS_PCT: [u8; 16] = [
+    0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150,
+];
+const SAFE_VOLUME_STEPS_PCT: [u8; 11] = [50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150];
+
+/// Minimum pointer/touch hit target width for Choice row step arrows (`>= 46.0 * s`).
+pub(crate) const CHOICE_ARROW_HIT_WIDTH: f32 = 48.0;
+
+/// Locale helper for new Stage 2 / Stage 3 labels without touching shared i18n TOML files.
+fn bi(en: &'static str, zh: &'static str) -> &'static str {
+    if i18n::language() == i18n::Lang::SimplifiedChinese { zh } else { en }
+}
+
+fn is_zh_cn() -> bool {
+    i18n::language() == i18n::Lang::SimplifiedChinese
+}
+
+fn skin_preference_path() -> Option<PathBuf> {
+    let dirs = directories::ProjectDirs::from("com", "aurora", "aurora")?;
+    let base = dirs.state_dir().unwrap_or_else(|| dirs.data_local_dir());
+    Some(base.join(SKIN_PREFERENCE_FILENAME))
+}
+
+/// Resolve the active skin from live egui context temp data (falling back to
+/// the lazily loaded [`SkinPreferenceStore`]). Defaults to [`ActiveSkin::AuroraDefault`].
+pub(crate) fn current_active_skin(ctx: &egui::Context, settings: &mut SettingsState) -> ActiveSkin {
+    if let Some(live) = ctx.data(|d| d.get_temp::<ActiveSkin>(Id::from(ACTIVE_SKIN_CTX_KEY))) {
+        settings.skin_store.set_active_skin(live);
+        settings.skin_loaded = true;
+        return live;
+    }
+    if !settings.skin_loaded {
+        settings.skin_loaded = true;
+        if let Some(path) = skin_preference_path()
+            && let Ok(loaded) = SkinPreferenceStore::load_from_path(&path)
+        {
+            settings.skin_store = loaded;
+        }
+    }
+    settings.skin_store.active_skin()
+}
+
+/// Persist the chosen skin via [`SkinPreferenceStore`] and immediately push it into
+/// `ctx.data_mut` so the entire Big Picture UI switches on the very next frame.
+pub(crate) fn apply_live_skin(
+    ctx: &egui::Context,
+    settings: &mut SettingsState,
+    next_skin: ActiveSkin,
+) {
+    let path = skin_preference_path();
+    apply_live_skin_with_path(ctx, settings, next_skin, path.as_deref());
+}
+
+pub(crate) fn apply_live_skin_with_path(
+    ctx: &egui::Context,
+    settings: &mut SettingsState,
+    next_skin: ActiveSkin,
+    path: Option<&std::path::Path>,
+) {
+    settings.skin_store.set_active_skin(next_skin);
+    settings.skin_loaded = true;
+    if let Some(path) = path {
+        let _ = settings.skin_store.save_to_path(path);
+    }
+    ctx.data_mut(|d| d.insert_temp(Id::from(ACTIVE_SKIN_CTX_KEY), next_skin));
+    ctx.request_repaint();
+}
+
+/// Compute symmetric `(left_arrow_x, value_right_x, right_arrow_x)` and
+/// non-overlapping `(left_hit, right_hit)` rects (`width >= 46.0 * s`) for a Choice row.
+pub(crate) fn choice_arrow_geometry(
+    right: f32,
+    center_y: f32,
+    row_h: f32,
+    val_w: f32,
+    s: f32,
+) -> (f32, f32, f32, Rect, Rect) {
+    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+    let arrow_gap = 18.0 * s;
+    let right_arrow_x = right - 10.0 * s;
+    let val_right_x = right_arrow_x - arrow_gap;
+    let val_left_x = val_right_x - val_w.max(0.0);
+    let left_arrow_x = val_left_x - arrow_gap;
+    let hit_w = CHOICE_ARROW_HIT_WIDTH * s;
+    let left_hit = Rect::from_center_size(pos2(left_arrow_x, center_y), vec2(hit_w, row_h));
+    let right_hit = Rect::from_center_size(pos2(right_arrow_x, center_y), vec2(hit_w, row_h));
+    if left_hit.right() > right_hit.left() {
+        let mid = (left_arrow_x + right_arrow_x) * 0.5;
+        let trimmed_left = Rect::from_min_max(pos2(mid - hit_w, left_hit.top()), pos2(mid, left_hit.bottom()));
+        let trimmed_right = Rect::from_min_max(pos2(mid, right_hit.top()), pos2(mid + hit_w, right_hit.bottom()));
+        return (left_arrow_x, val_right_x, right_arrow_x, trimmed_left, trimmed_right);
+    }
+    (left_arrow_x, val_right_x, right_arrow_x, left_hit, right_hit)
+}
+
+/// Explanatory toast copy when the user activates a disabled Toggle row.
+pub(crate) fn disabled_toggle_toast(note: &str) -> String {
+    let trimmed = note.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else {
+        bi(
+            "This setting is currently locked and cannot be changed.",
+            "此设置当前已锁定，无法更改。",
+        )
+        .to_string()
+    }
+}
+
+/// Steam Game Mode left category rail width (`sp.css` 280px, clamped cleanly on narrow screens).
+pub(crate) fn steam_rail_width(total_w: f32, s: f32) -> f32 {
+    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+    let total_w = if total_w.is_finite() && total_w > 0.0 { total_w } else { 0.0 };
+    let target = steam_skin_settings::RAIL_WIDTH * s;
+    let max_w = (total_w * 0.34).max(0.0);
+    target.min(max_w)
+}
 
 const SIZES: [f32; 5] = [0.85, 1.0, 1.15, 1.3, 1.5];
 const SCROLL_SPEEDS: [f32; 7] = [0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0];
@@ -430,6 +598,8 @@ fn sections() -> Vec<(&'static str, &'static str)> {
     #[cfg(target_os = "linux")]
     list.push((icons::WINDOWS, t!("Compatibility")));
     list.push((icons::INFO, t!("System")));
+    list.push((icons::MONITOR, t!("Display")));
+    list.push((icons::SPEAKER_HIGH, bi("Audio", "音频")));
     list
 }
 
@@ -1140,6 +1310,11 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             out
         }
         APPEARANCE => {
+            let active_skin = current_active_skin(ctx, &mut bp.settings);
+            let skin_idx = ActiveSkin::ALL
+                .iter()
+                .position(|skin| *skin == active_skin)
+                .unwrap_or(0);
             let themes_list = bp
                 .settings
                 .themes
@@ -1154,20 +1329,37 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 })
                 .clone();
 
-            let mut out: Vec<Row> = themes_list
-                .iter()
-                .map(|(id, name)| {
-                    let selected = id.clone();
-                    Row::Button {
-                        key: format!("theme-{}", id.as_deref().unwrap_or("default")),
-                        icon: icons::PAINT,
-                        label: name.clone(),
-                        danger: false,
-                        checked: *id == f.app.prefs.active_theme_id,
-                        act: act(move |_, f, _| f.actions.push(Action::ActivateTheme(selected))),
-                    }
-                })
-                .collect();
+            let mut out: Vec<Row> = vec![choice(
+                "appearance-interface-skin",
+                bi("Interface Skin", "界面皮肤"),
+                active_skin.description_for_lang(i18n::language()),
+                active_skin.label().to_string(),
+                skin_idx == 0,
+                skin_idx + 1 >= ActiveSkin::ALL.len(),
+                step_act(move |bp, f, ctx, delta| {
+                    let cur = current_active_skin(ctx, &mut bp.settings);
+                    let cur_idx = ActiveSkin::ALL.iter().position(|s| *s == cur).unwrap_or(0);
+                    let next_idx = step_index(ActiveSkin::ALL.len(), cur_idx, delta, delta > 1);
+                    let next_skin = ActiveSkin::ALL[next_idx];
+                    apply_live_skin(ctx, &mut bp.settings, next_skin);
+                    f.actions.push(Action::Toast(format!(
+                        "{}: {}",
+                        bi("Interface Skin", "界面皮肤"),
+                        next_skin.label()
+                    )));
+                }),
+            )];
+            out.extend(themes_list.iter().map(|(id, name)| {
+                let selected = id.clone();
+                Row::Button {
+                    key: format!("theme-{}", id.as_deref().unwrap_or("default")),
+                    icon: icons::PAINT,
+                    label: name.clone(),
+                    danger: false,
+                    checked: *id == f.app.prefs.active_theme_id,
+                    act: act(move |_, f, _| f.actions.push(Action::ActivateTheme(selected))),
+                }
+            }));
 
             // Active theme options (Bool, Select, Slider) right inside Big Picture!
             let active_options = {
@@ -1377,6 +1569,100 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     flags.close_to_tray,
                     flag(|x| &mut x.close_to_tray),
                 ),
+            ]);
+            // Stage 2: Family View / Lock Screen PIN settings (family_pin.rs).
+            let pin_ctrl = bp
+                .settings
+                .pin_controller
+                .get_or_insert_with(family_pin::PinLockController::unconfigured);
+            let pin_configured = pin_ctrl.is_configured();
+            let pin_state = pin_ctrl.state();
+            let pin_policy = pin_ctrl.policy();
+            let pin_status = match (pin_configured, pin_state) {
+                (false, _) => bi("Not configured", "未设置 PIN 码"),
+                (true, family_pin::PinLockState::Locked) => bi("PIN configured · Locked", "已设置 PIN 码 · 已锁定"),
+                (true, family_pin::PinLockState::Unlocked) => bi("PIN configured · Unlocked", "已设置 PIN 码 · 已解锁"),
+                (true, family_pin::PinLockState::CooldownUntil(_)) => {
+                    bi("PIN configured · Cooldown active", "已设置 PIN 码 · 冷却保护中")
+                }
+            };
+            out.extend([
+                Row::Info {
+                    label: bi("Family View & Lock Screen PIN", "家庭监护与锁屏 PIN 码").into(),
+                    value: pin_status.into(),
+                },
+                toggle(
+                    "acct-pin-wake",
+                    bi("Lock on wake from sleep", "休眠唤醒时锁定"),
+                    bi(
+                        "Require your Family View PIN after waking the handheld from sleep.",
+                        "从休眠唤醒掌机时需要输入锁屏 PIN 码。",
+                    ),
+                    pin_policy.lock_on_wake,
+                    act(|bp, _, _| {
+                        let ctrl = bp
+                            .settings
+                            .pin_controller
+                            .get_or_insert_with(family_pin::PinLockController::unconfigured);
+                        let mut pol = ctrl.policy();
+                        pol.lock_on_wake = !pol.lock_on_wake;
+                        ctrl.set_policy(pol);
+                    }),
+                ),
+                toggle(
+                    "acct-pin-login",
+                    bi("Lock on startup / sign-in", "开机与登录时锁定"),
+                    bi(
+                        "Require PIN before entering Big Picture on startup or sign-in.",
+                        "开机或登录进入游戏模式前要求验证 PIN 码。",
+                    ),
+                    pin_policy.lock_on_login,
+                    act(|bp, _, _| {
+                        let ctrl = bp
+                            .settings
+                            .pin_controller
+                            .get_or_insert_with(family_pin::PinLockController::unconfigured);
+                        let mut pol = ctrl.policy();
+                        pol.lock_on_login = !pol.lock_on_login;
+                        ctrl.set_policy(pol);
+                    }),
+                ),
+                toggle(
+                    "acct-pin-desktop",
+                    bi("Lock when switching to Desktop Mode", "切换至桌面模式时锁定"),
+                    bi(
+                        "Protect switching out of Game Mode with your Lock Screen PIN.",
+                        "离开游戏模式切换到桌面模式时需要验证 PIN 码。",
+                    ),
+                    pin_policy.lock_on_desktop_switch,
+                    act(|bp, _, _| {
+                        let ctrl = bp
+                            .settings
+                            .pin_controller
+                            .get_or_insert_with(family_pin::PinLockController::unconfigured);
+                        let mut pol = ctrl.policy();
+                        pol.lock_on_desktop_switch = !pol.lock_on_desktop_switch;
+                        ctrl.set_policy(pol);
+                    }),
+                ),
+                toggle(
+                    "acct-pin-restrict",
+                    bi("Restrict Store & Settings in Family View", "家庭监护限制商店与设置"),
+                    bi(
+                        "Require PIN unlock to access Store purchases and system settings.",
+                        "锁定状态下限制访问商店购买与系统设置页面。",
+                    ),
+                    pin_policy.restrict_store_and_settings,
+                    act(|bp, _, _| {
+                        let ctrl = bp
+                            .settings
+                            .pin_controller
+                            .get_or_insert_with(family_pin::PinLockController::unconfigured);
+                        let mut pol = ctrl.policy();
+                        pol.restrict_store_and_settings = !pol.restrict_store_and_settings;
+                        ctrl.set_policy(pol);
+                    }),
+                ),
                 Row::Button {
                     key: "acct-signout".into(),
                     icon: icons::SIGN_OUT,
@@ -1521,7 +1807,416 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 };
                 out.push(Row::Info { label: t!("Battery").into(), value: label });
             }
+            // Stage 2: Cold-Boot Clock Sync status & diagnostics (wifi_clock.rs + net_diag.rs).
+            if !bp.settings.clock_guard_loaded {
+                bp.settings.clock_guard_loaded = true;
+                bp.settings.clock_guard =
+                    wifi_clock::ClockGuard::default_anchor_path().map(wifi_clock::ClockGuard::new);
+            }
+            let now_unix = net_diag::current_unix_secs();
+            let anchor_secs = bp.settings.clock_guard.as_ref().and_then(|g| g.anchor_utc_secs());
+            let clock_diag = wifi_clock::diagnose_clock(now_unix.unwrap_or(0), anchor_secs, None);
+            let clock_report = net_diag::ClockSyncReport::evaluate(None, None, now_unix);
+            let clock_plan = clock_diag.recovery_plan();
+            let clock_status_val = if !clock_diag.is_healthy() {
+                if is_zh_cn() {
+                    clock_plan.message_zh_cn.to_string()
+                } else {
+                    clock_plan.message_en.to_string()
+                }
+            } else if clock_report.is_waiting_for_ntp() {
+                bi(
+                    "Waiting for NTP time sync (cold-boot RTC check)",
+                    "正在等待 NTP 网络时间同步（冷启动 RTC 校验）",
+                )
+                .to_string()
+            } else {
+                bi("Healthy · Cold-boot RTC guard active", "正常 · 冷启动时间保护已就绪").to_string()
+            };
+            out.push(Row::Info {
+                label: bi("Cold-Boot Clock Sync", "冷启动时钟同步状态").into(),
+                value: clock_status_val,
+            });
+            out.push(Row::Button {
+                key: "sys-clock-sync-check".into(),
+                icon: icons::REFRESH,
+                label: bi("Run Clock Sync Diagnostics", "执行网络时间同步诊断").into(),
+                danger: false,
+                checked: false,
+                act: act(|bp, f, _| {
+                    let now_secs = net_diag::current_unix_secs();
+                    let anchor = bp.settings.clock_guard.as_ref().and_then(|g| g.anchor_utc_secs());
+                    let diag = wifi_clock::diagnose_clock(now_secs.unwrap_or(0), anchor, None);
+                    let plan = diag.recovery_plan();
+                    if diag.is_healthy() {
+                        if let (Some(guard), Some(secs)) = (bp.settings.clock_guard.as_mut(), now_secs) {
+                            let _ = guard.record_known_good(secs);
+                        }
+                        f.actions.push(Action::Toast(
+                            if is_zh_cn() { plan.message_zh_cn } else { plan.message_en }.into(),
+                        ));
+                    } else {
+                        let hint = plan
+                            .commands
+                            .first()
+                            .map(|c| c.display_command())
+                            .unwrap_or_default();
+                        let msg = if is_zh_cn() {
+                            format!("{} ({})", plan.message_zh_cn, hint)
+                        } else {
+                            format!("{} ({})", plan.message_en, hint)
+                        };
+                        f.actions.push(Action::Toast(msg));
+                    }
+                }),
+            });
+            // Stage 2: Strictly read-only Hardware / NPU info (hardware_info.rs).
+            // Redline: Odin3 NPU Power 0.1.1 is strictly read-only; never writes to /run/vela-npu/power/.
+            let npu_summary = hardware_info::ReadOnlyNpuSummary::default();
+            debug_assert!(npu_summary.is_read_only());
+            out.push(Row::Info {
+                label: bi("Hardware / NPU Telemetry (Read-Only)", "硬件 / NPU 遥测（只读）").into(),
+                value: npu_summary.format_summary(hardware_info::DisplayLocale::current()),
+            });
             out
+        }
+        DISPLAY => {
+            let zh = is_zh_cn();
+            let color_settings = bp.settings.color_engine.settings;
+            let color_output = bp.settings.color_engine.evaluate();
+            let preset_idx = color_adjust::ColorPreset::ALL
+                .iter()
+                .position(|p| *p == color_settings.preset)
+                .unwrap_or(0);
+            let preset_label = if zh {
+                color_settings.preset.label_zh()
+            } else {
+                color_settings.preset.label_en()
+            };
+            let vib_idx = nearest_f32_index(&DISPLAY_VIBRANCY_STEPS, color_settings.vibrancy);
+            let temp_k = bp
+                .settings
+                .display_temp_k
+                .unwrap_or(color_settings.temperature_k);
+            let temp_idx = DISPLAY_TEMP_STEPS_K
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, &t)| t.abs_diff(temp_k))
+                .map(|(i, _)| i)
+                .unwrap_or(7);
+            let night_cfg = bp.settings.night_mode;
+            let night_temp_idx = NIGHT_MODE_TEMP_STEPS_K
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, &t)| t.abs_diff(night_cfg.color_temp_kelvin))
+                .map(|(i, _)| i)
+                .unwrap_or(2);
+            let hdr_guard_notice = if color_output.bypassed_for_hdr {
+                if zh {
+                    color_output.notice_zh.unwrap_or(display_ergonomics::HDR_NIGHT_MODE_BYPASS_NOTICE)
+                } else {
+                    color_output.notice_en.unwrap_or(
+                        "HDR is active; display color adjustment is paused to preserve hardware HDR LUTs.",
+                    )
+                }
+                .to_string()
+            } else {
+                bi(
+                    "SDR active · Hardware HDR / Auto-HDR LUTs are automatically protected when enabled.",
+                    "SDR 模式正常 · 启用 HDR / Auto-HDR 时将自动暂停软件调色以保护硬件 LUT。",
+                )
+                .to_string()
+            };
+            let dock = bp
+                .settings
+                .dock_machine
+                .get_or_insert_with(dock_profile::DockStateMachine::with_defaults);
+            let plan = dock.active_plan();
+            let dock_summary = match &plan.mode_state {
+                dock_profile::DockMode::Handheld => format!(
+                    "{} · {} ({}×{}@{}Hz) · {:?} · {}",
+                    bi("Handheld", "掌机模式"),
+                    plan.connector_id,
+                    plan.display_mode.width,
+                    plan.display_mode.height,
+                    plan.display_mode.refresh_hz,
+                    plan.scaling,
+                    if plan.auto_hdr_preserved { "Auto-HDR" } else { "SDR" },
+                ),
+                dock_profile::DockMode::Docked { connector_id, .. } => format!(
+                    "{} · {} ({}×{}@{}Hz) · {:?} · {}",
+                    bi("Docked External", "底座外接显示"),
+                    connector_id,
+                    plan.display_mode.width,
+                    plan.display_mode.height,
+                    plan.display_mode.refresh_hz,
+                    plan.scaling,
+                    plan.audio_sink,
+                ),
+            };
+            let mut out = vec![
+                choice(
+                    "disp-color-preset",
+                    bi("Color Gamut Preset", "显示色域预设"),
+                    bi(
+                        "Switch between Native panel gamut, calibrated sRGB, Boosted, or Custom.",
+                        "在原生色域、sRGB 标准、鲜艳与自定义调色之间切换。",
+                    ),
+                    preset_label.to_string(),
+                    preset_idx == 0,
+                    preset_idx + 1 >= color_adjust::ColorPreset::ALL.len(),
+                    step_act(|bp, _, _, delta| {
+                        let cur = bp.settings.color_engine.settings.preset;
+                        let idx = color_adjust::ColorPreset::ALL
+                            .iter()
+                            .position(|p| *p == cur)
+                            .unwrap_or(0);
+                        let next = color_adjust::ColorPreset::ALL
+                            [step_index(color_adjust::ColorPreset::ALL.len(), idx, delta, delta > 1)];
+                        bp.settings.color_engine.settings.apply_preset(next);
+                        bp.settings.display_temp_k = Some(bp.settings.color_engine.settings.temperature_k);
+                    }),
+                ),
+                choice(
+                    "disp-vibrancy",
+                    bi("Display Vibrancy", "显示鲜艳度"),
+                    bi(
+                        "Adjust Rec.709 luma-preserving saturation (0.50× to 2.00×).",
+                        "调节 Rec.709 保亮度饱和度（0.50× 至 2.00×）。",
+                    ),
+                    format!("{:.2}×", color_settings.vibrancy),
+                    vib_idx == 0,
+                    vib_idx + 1 >= DISPLAY_VIBRANCY_STEPS.len(),
+                    step_act(|bp, _, _, delta| {
+                        let next = step_f32(&DISPLAY_VIBRANCY_STEPS, bp.settings.color_engine.settings.vibrancy, delta);
+                        bp.settings.color_engine.settings.set_vibrancy(next);
+                    }),
+                ),
+                choice(
+                    "disp-color-temp",
+                    bi("Color Temperature", "显示色温"),
+                    bi(
+                        "Adjust white-point warmth from 2700K (warm) to 9300K (cool).",
+                        "调节屏幕白点色温（2700K 暖色至 9300K 冷色，默认 6500K）。",
+                    ),
+                    format!("{temp_k}K"),
+                    temp_idx == 0,
+                    temp_idx + 1 >= DISPLAY_TEMP_STEPS_K.len(),
+                    step_act(|bp, _, _, delta| {
+                        let cur = bp
+                            .settings
+                            .display_temp_k
+                            .unwrap_or(bp.settings.color_engine.settings.temperature_k);
+                        let idx = DISPLAY_TEMP_STEPS_K
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, &t)| t.abs_diff(cur))
+                            .map(|(i, _)| i)
+                            .unwrap_or(7);
+                        let next = DISPLAY_TEMP_STEPS_K
+                            [step_index(DISPLAY_TEMP_STEPS_K.len(), idx, delta, delta > 1)];
+                        bp.settings.display_temp_k = Some(next);
+                        bp.settings.color_engine.settings.set_temperature_k(next);
+                    }),
+                ),
+                toggle(
+                    "disp-night-mode",
+                    bi("Night Mode", "夜间模式"),
+                    &format!(
+                        "{} ({}, {}K)",
+                        bi("Reduce blue light with a warm tint", "降低蓝光并使用暖色调"),
+                        night_cfg.schedule.format_window(),
+                        night_cfg.color_temp_kelvin,
+                    ),
+                    night_cfg.enabled,
+                    act(|bp, _, _| {
+                        bp.settings.night_mode.enabled = !bp.settings.night_mode.enabled;
+                    }),
+                ),
+            ];
+            if night_cfg.enabled {
+                out.push(choice(
+                    "disp-night-temp",
+                    bi("Night Mode Warmth", "夜间模式色温"),
+                    bi(
+                        "Target Night Mode color temperature (2700K–6500K).",
+                        "夜间模式目标色温（2700K–6500K）。",
+                    ),
+                    format!("{}K", night_cfg.color_temp_kelvin),
+                    night_temp_idx == 0,
+                    night_temp_idx + 1 >= NIGHT_MODE_TEMP_STEPS_K.len(),
+                    step_act(|bp, _, _, delta| {
+                        let cur = bp.settings.night_mode.color_temp_kelvin;
+                        let idx = NIGHT_MODE_TEMP_STEPS_K
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, &t)| t.abs_diff(cur))
+                            .map(|(i, _)| i)
+                            .unwrap_or(2);
+                        let next = NIGHT_MODE_TEMP_STEPS_K
+                            [step_index(NIGHT_MODE_TEMP_STEPS_K.len(), idx, delta, delta > 1)];
+                        bp.settings.night_mode.color_temp_kelvin =
+                            display_ergonomics::clamp_color_temp_kelvin(next);
+                    }),
+                ));
+            }
+            out.extend([
+                Row::Info {
+                    label: bi("HDR Color Guard", "HDR 色彩保护").into(),
+                    value: hdr_guard_notice,
+                },
+                Row::Info {
+                    label: bi("Dock & External Display Profile", "底座与外接显示配置").into(),
+                    value: dock_summary,
+                },
+                Row::Button {
+                    key: "disp-color-reset".into(),
+                    icon: icons::RESTORE,
+                    label: bi("Reset Display Colors to Default", "重置显示颜色为默认值").into(),
+                    danger: false,
+                    checked: false,
+                    act: act(|bp, f, _| {
+                        bp.settings.color_engine.reset_to_default();
+                        bp.settings.display_temp_k = Some(color_adjust::DEFAULT_TEMPERATURE_K);
+                        f.actions.push(Action::Toast(
+                            bi("Display colors reset to Native (6500K).", "显示颜色已重置为原生色域（6500K）。")
+                                .into(),
+                        ));
+                    }),
+                },
+            ]);
+            out
+        }
+        AUDIO => {
+            let zh = is_zh_cn();
+            let out_idx = bp.settings.audio_output_idx.min(AUDIO_OUTPUT_KINDS.len() - 1);
+            let out_kind = AUDIO_OUTPUT_KINDS[out_idx];
+            let out_label = match bp.sys_status.volume_percent {
+                Some(pct) if bp.sys_status.volume_muted => {
+                    format!("{} ({} · {pct}%)", out_kind.display_name(zh), bi("Muted", "已静音"))
+                }
+                Some(pct) => format!("{} ({pct}%)", out_kind.display_name(zh)),
+                None => out_kind.display_name(zh).to_string(),
+            };
+            let mic_gain = bp
+                .settings
+                .audio_input_gain_pct
+                .unwrap_or(100)
+                .min(audio_mixer::MAX_VOLUME_PCT);
+            let mic_gain_idx = AUDIO_GAIN_STEPS_PCT
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, &g)| g.abs_diff(mic_gain))
+                .map(|(i, _)| i)
+                .unwrap_or(10);
+            let safe_ceil = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
+            let safe_ceil_idx = SAFE_VOLUME_STEPS_PCT
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, &v)| v.abs_diff(safe_ceil))
+                .map(|(i, _)| i)
+                .unwrap_or(5);
+            vec![
+                choice(
+                    "audio-output-device",
+                    bi("Output Device", "音频输出设备"),
+                    bi(
+                        "Select preferred PipeWire output sink (Speakers, Headphones, HDMI/DP, Bluetooth, USB).",
+                        "选择首选音频输出设备（内置扬声器、有线耳机、HDMI/DP、蓝牙或 USB）。",
+                    ),
+                    out_label,
+                    out_idx == 0,
+                    out_idx + 1 >= AUDIO_OUTPUT_KINDS.len(),
+                    step_act(|bp, _, _, delta| {
+                        let cur = bp.settings.audio_output_idx.min(AUDIO_OUTPUT_KINDS.len() - 1);
+                        bp.settings.audio_output_idx =
+                            step_index(AUDIO_OUTPUT_KINDS.len(), cur, delta, delta > 1);
+                    }),
+                ),
+                toggle(
+                    "audio-mic-mute",
+                    bi("Mute Microphone Input", "静音麦克风输入"),
+                    bi(
+                        "Mute the default capture microphone across games and voice chat.",
+                        "静音默认麦克风采集设备，适用于游戏与语音聊天。",
+                    ),
+                    bp.settings.audio_input_muted,
+                    act(|bp, _, _| {
+                        bp.settings.audio_input_muted = !bp.settings.audio_input_muted;
+                    }),
+                ),
+                choice(
+                    "audio-mic-gain",
+                    bi("Microphone Gain", "麦克风增益"),
+                    bi(
+                        "Adjust input capture gain (0% to 150%).",
+                        "调节麦克风输入增益（0% 至 150%）。",
+                    ),
+                    format!("{mic_gain}%"),
+                    mic_gain_idx == 0,
+                    mic_gain_idx + 1 >= AUDIO_GAIN_STEPS_PCT.len(),
+                    step_act(|bp, _, _, delta| {
+                        let cur = bp.settings.audio_input_gain_pct.unwrap_or(100);
+                        let idx = AUDIO_GAIN_STEPS_PCT
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, &g)| g.abs_diff(cur))
+                            .map(|(i, _)| i)
+                            .unwrap_or(10);
+                        let next = AUDIO_GAIN_STEPS_PCT
+                            [step_index(AUDIO_GAIN_STEPS_PCT.len(), idx, delta, delta > 1)];
+                        bp.settings.audio_input_gain_pct =
+                            Some(next.min(audio_mixer::MAX_VOLUME_PCT));
+                    }),
+                ),
+                toggle(
+                    "audio-unplug-mute",
+                    bi("Auto-Mute Speakers on Headphone Unplug", "拔出耳机时自动静音扬声器"),
+                    bi(
+                        "Automatically mute built-in speakers when wired or Bluetooth headphones disconnect.",
+                        "当有线或蓝牙耳机断开连接时自动静音内置扬声器，防止声音外放。",
+                    ),
+                    bp.settings.audio_prefs.auto_mute_on_unplug,
+                    act(|bp, _, _| {
+                        bp.settings.audio_prefs.auto_mute_on_unplug =
+                            !bp.settings.audio_prefs.auto_mute_on_unplug;
+                    }),
+                ),
+                choice(
+                    "audio-safe-ceiling",
+                    bi("Safe Volume Ceiling", "安全音量上限"),
+                    bi(
+                        "Limit maximum output volume (50%–150%).",
+                        "限制最大输出音量上限（50%–150%）。",
+                    ),
+                    format!("{safe_ceil}%"),
+                    safe_ceil_idx == 0,
+                    safe_ceil_idx + 1 >= SAFE_VOLUME_STEPS_PCT.len(),
+                    step_act(|bp, _, _, delta| {
+                        let cur = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
+                        let idx = SAFE_VOLUME_STEPS_PCT
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, &v)| v.abs_diff(cur))
+                            .map(|(i, _)| i)
+                            .unwrap_or(5);
+                        let next = SAFE_VOLUME_STEPS_PCT
+                            [step_index(SAFE_VOLUME_STEPS_PCT.len(), idx, delta, delta > 1)];
+                        bp.settings.audio_prefs.max_safe_volume_pct = next;
+                        bp.settings.audio_prefs = bp.settings.audio_prefs.sanitized();
+                    }),
+                ),
+                toggle(
+                    "audio-ui-sounds",
+                    t!("UI navigation sounds"),
+                    t!("Play subtle audio cues when moving focus, confirming, going back, or switching tabs."),
+                    f.app.prefs.ui_nav_sounds,
+                    act(|bp, f, _| {
+                        f.app.prefs.ui_nav_sounds = !f.app.prefs.ui_nav_sounds;
+                        bp.settings.audio_prefs.ui_sounds_enabled = f.app.prefs.ui_nav_sounds;
+                    }),
+                ),
+            ]
         }
         _ => {
             let lang = i18n::language();
@@ -1680,10 +2375,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         }
     }
     let s = f.s;
+    let steam_skin = current_active_skin(ui.ctx(), &mut bp.settings).is_steam_game_mode();
     let left = f.view.left() + f.pad;
     let top = f.view.top() + 8.0 * s - 88.0 * s * bp.bar_hide;
     let p = ui.painter().clone();
-    p.text(pos2(left, top), Align2::LEFT_TOP, t!("Settings"), w::font_bold(38.0 * s), f.t.text);
+    let title_color = if steam_skin { steam_skin_settings::COLOR_TEXT_PRIMARY } else { f.t.text };
+    p.text(pos2(left, top), Align2::LEFT_TOP, t!("Settings"), w::font_bold(38.0 * s), title_color);
     let body_top = top + 68.0 * s;
 
     let list = sections();
@@ -1727,15 +2424,46 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
 
     let reduced_motion = f.app.prefs.bigpicture_instant_menus;
 
-    // Responsive rail width so 1280×800 handheld screens keep plenty of room for values at 150%.
+    // Responsive rail width: Aurora default keeps exact baseline; Steam Game Mode uses sp.css 280px rail.
     let total_w = f.view.width() - 2.0 * f.pad;
-    let nav_w = nav_column_width(total_w, s);
-    let nav_h = 64.0 * s;
-    let nav_gap = 6.0 * s;
+    let nav_w = if steam_skin {
+        steam_rail_width(total_w, s)
+    } else {
+        nav_column_width(total_w, s)
+    };
+    let nav_h = if steam_skin { 52.0 * s } else { 64.0 * s };
+    let nav_gap = if steam_skin { 4.0 * s } else { 6.0 * s };
     let nav_area = Rect::from_min_max(
         pos2(left - 8.0 * s, body_top - 6.0 * s),
         pos2(left + nav_w + 8.0 * s, f.view.bottom() - 6.0 * s),
     );
+    let x = left + nav_w + 30.0 * s;
+    let max_right_w = if steam_skin {
+        steam_skin_settings::MAX_CONTENT_WIDTH * s
+    } else {
+        1120.0 * s
+    };
+    let width = (f.view.right() - f.pad - x).max(160.0).min(max_right_w);
+
+    if steam_skin {
+        let divider_x = left + nav_w + 14.0 * s;
+        let rail_bg = Rect::from_min_max(
+            pos2(f.view.left(), body_top - 10.0 * s),
+            pos2(divider_x, f.view.bottom()),
+        );
+        let divider_rect = Rect::from_min_max(
+            pos2(divider_x, body_top - 10.0 * s),
+            pos2(divider_x + 1.0, f.view.bottom()),
+        );
+        let pane_bg = Rect::from_min_max(
+            pos2(divider_x + 1.0, body_top - 10.0 * s),
+            pos2(f.view.right(), f.view.bottom()),
+        );
+        p.rect_filled(rail_bg, CornerRadius::ZERO, steam_skin_settings::COLOR_RAIL_BG);
+        p.rect_filled(divider_rect, CornerRadius::ZERO, steam_skin_settings::COLOR_DIVIDER);
+        p.rect_filled(pane_bg, CornerRadius::ZERO, steam_skin_settings::COLOR_CONTENT_BG);
+    }
+
     // A shortcut opens with no current ID. Focus::end assigns the preferred
     // section after painting, so position the rail before its first hit test.
     let opening = bp.focus.current.is_none();
@@ -1789,35 +2517,79 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             sc.target = 0.0;
         }
         let on = bp.settings.section == i;
-        let fill = if on {
-            f.t.accent.gamma_multiply(0.32 + 0.2 * hit.glow)
+        if steam_skin {
+            let rounding = CornerRadius::same(4);
+            if hit.focused {
+                np.rect_filled(r, rounding, steam_skin_settings::COLOR_FOCUS_PILL);
+                np.rect_stroke(
+                    r,
+                    rounding,
+                    Stroke::new(1.5, steam_skin_settings::COLOR_ACCENT),
+                    StrokeKind::Inside,
+                );
+            } else if on {
+                np.rect_filled(r, rounding, steam_skin_settings::COLOR_RAIL_ACTIVE_IDLE);
+                let bar = Rect::from_min_size(
+                    pos2(r.left() + 2.0, r.top() + 8.0 * s),
+                    vec2(3.0, (r.height() - 16.0 * s).max(0.0)),
+                );
+                if bar.height() > 0.0 {
+                    np.rect_filled(bar, CornerRadius::same(2), steam_skin_settings::COLOR_ACCENT);
+                }
+            }
+            let (icon_c, text_c) = if hit.focused {
+                (steam_skin_settings::COLOR_FOCUS_TEXT, steam_skin_settings::COLOR_FOCUS_TEXT)
+            } else if on {
+                (steam_skin_settings::COLOR_ACCENT, steam_skin_settings::COLOR_TEXT_PRIMARY)
+            } else {
+                (steam_skin_settings::COLOR_TEXT_SECONDARY, steam_skin_settings::COLOR_TEXT_PRIMARY)
+            };
+            np.text(pos2(r.left() + 26.0 * s, r.center().y), Align2::CENTER_CENTER, *icon, w::font(20.0 * s), icon_c);
+            paint::line(
+                &np,
+                pos2(r.left() + 50.0 * s, r.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                if hit.focused || on { w::font_semibold(18.0 * s) } else { w::font(18.0 * s) },
+                text_c,
+                (r.width() - 60.0 * s).max(40.0),
+            );
         } else {
-            w::mix(Color32::TRANSPARENT, Color32::from_white_alpha(22), hit.glow)
-        };
-        np.rect_filled(r, paint::radius(12.0 * s), fill);
-        let c = if on { f.t.text } else { f.t.text_dim };
-        np.text(pos2(r.left() + 34.0 * s, r.center().y), Align2::CENTER_CENTER, *icon, w::font(25.0 * s), c);
-        paint::line(
-            &np,
-            pos2(r.left() + 64.0 * s, r.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            w::font_semibold(21.0 * s),
-            c,
-            (r.width() - 74.0 * s).max(40.0),
-        );
-        if hit.focused {
-            bp.focus.ring_around_clipped(r, 12.0 * s, nav_clip);
+            let fill = if on {
+                f.t.accent.gamma_multiply(0.32 + 0.2 * hit.glow)
+            } else {
+                w::mix(Color32::TRANSPARENT, Color32::from_white_alpha(22), hit.glow)
+            };
+            np.rect_filled(r, paint::radius(12.0 * s), fill);
+            let c = if on { f.t.text } else { f.t.text_dim };
+            np.text(pos2(r.left() + 34.0 * s, r.center().y), Align2::CENTER_CENTER, *icon, w::font(25.0 * s), c);
+            paint::line(
+                &np,
+                pos2(r.left() + 64.0 * s, r.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                w::font_semibold(21.0 * s),
+                c,
+                (r.width() - 74.0 * s).max(40.0),
+            );
+            if hit.focused {
+                bp.focus.ring_around_clipped(r, 12.0 * s, nav_clip);
+            }
         }
         enter_rows |= hit.activated;
     }
     bp.preferred = Some(nav_id(bp.settings.section));
 
     // The rows on the right, scrolling on their own with semantic IDs & clipped focus ring.
-    let x = left + nav_w + 30.0 * s;
-    let width = (f.view.right() - f.pad - x).max(160.0).min(1120.0 * s);
+    let section_header_h = if steam_skin { 42.0 * s } else { 0.0 };
+    if steam_skin {
+        let header_rect = Rect::from_min_size(pos2(x, body_top - 2.0 * s), vec2(width, 34.0 * s));
+        let active_title = list.get(bp.settings.section).map(|(_, l)| *l).unwrap_or("");
+        steam_skin_settings::paint_settings_section_header(&p, header_rect, active_title, None);
+    }
+    let rows_top = body_top + section_header_h;
     let area = Rect::from_min_max(
-        pos2(x - 12.0 * s, body_top - 8.0 * s),
+        pos2(x - 12.0 * s, rows_top - 8.0 * s),
         pos2(x + width + 12.0 * s, f.view.bottom() - 6.0 * s),
     );
     let mut list_rows = rows(bp, f, ui.ctx());
@@ -1838,7 +2610,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let row_clip = area.intersect(ui.clip_rect());
     child.set_clip_rect(row_clip);
     let q = child.painter().clone();
-    let mut y = body_top - pos;
+    let mut y = rows_top - pos;
     let mut picked: Option<Act> = None;
     let mut picked_step: Option<(StepAct, i32)> = None;
     let mut first_row = None;
@@ -1849,6 +2621,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     bp.settings.choice_ids.clear();
     bp.settings.choice_can_step_left.clear();
 
+    let surface_col = f.t.surface;
+    let surface_hover_col = f.t.surface_hover;
     let register_row = |bp: &mut BigPicture,
                         rendered_rows: &mut Vec<(Id, f32, f32)>,
                         first_row: &mut Option<(Id, f32, f32)>,
@@ -1865,16 +2639,32 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             bp.settings.last_row_index = Some(row_idx);
             *reveal = Some(bounds);
         }
-        let shown = if reduced_motion { r } else { paint::grow(r, 1.0 + 0.01 * hit.glow) };
-        q.rect_filled(
-            shown,
-            paint::radius(14.0 * s),
-            w::mix(f.t.surface.gamma_multiply(0.85), f.t.surface_hover, hit.glow),
-        );
-        if hit.focused {
-            bp.focus.ring_around_clipped(shown, 14.0 * s, row_clip);
+        if steam_skin {
+            let rounding = CornerRadius::same(4);
+            if hit.focused {
+                q.rect_filled(r, rounding, steam_skin_settings::COLOR_FOCUS_PILL);
+                q.rect_stroke(
+                    r,
+                    rounding,
+                    Stroke::new(1.5, steam_skin_settings::COLOR_ACCENT),
+                    StrokeKind::Inside,
+                );
+            } else {
+                q.rect_filled(r, rounding, steam_skin_settings::COLOR_ROW_SURFACE);
+            }
+            (id, hit, r)
+        } else {
+            let shown = if reduced_motion { r } else { paint::grow(r, 1.0 + 0.01 * hit.glow) };
+            q.rect_filled(
+                shown,
+                paint::radius(14.0 * s),
+                w::mix(surface_col.gamma_multiply(0.85), surface_hover_col, hit.glow),
+            );
+            if hit.focused {
+                bp.focus.ring_around_clipped(shown, 14.0 * s, row_clip);
+            }
+            (id, hit, shown)
         }
-        (id, hit, shown)
     };
 
     for row in list_rows {
@@ -1885,24 +2675,73 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 if matches!(section, SYSTEM | LIBRARY | STORAGE) {
                     let storage_info = section == STORAGE;
                     let full = (width - 32.0 * s).max(40.0);
-                    let (h, status_galley) = if storage_info {
+                    let id = Id::unique(("bp-status", section, label.as_str()));
+                    let predicted_focus = steam_skin && bp.focus.current == Some(id);
+                    let (mut text_col, mut dim_col) = if steam_skin {
+                        if predicted_focus {
+                            (steam_skin_settings::COLOR_FOCUS_TEXT, steam_skin_settings::COLOR_FOCUS_SECONDARY_TEXT)
+                        } else {
+                            (steam_skin_settings::COLOR_TEXT_PRIMARY, steam_skin_settings::COLOR_TEXT_SECONDARY)
+                        }
+                    } else {
+                        (f.t.text, f.t.text_dim)
+                    };
+                    let (h, mut status_galley) = if storage_info {
                         (98.0 * s, None)
                     } else {
-                        let g = layout_wrapped(&q, &format!("{label} · {value}"), w::font(17.5 * s), f.t.text, full, 3);
+                        let g = layout_wrapped(&q, &format!("{label} · {value}"), w::font(17.5 * s), text_col, full, 3);
                         ((g.size().y + 20.0 * s).max(76.0 * s), Some(g))
                     };
                     let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                     y += h + 10.0 * s;
-                    let id = Id::unique(("bp-status", section, label.as_str()));
                     let bounds = (id, r.top() - row_top, r.bottom() - row_top);
                     let row_idx = rendered_rows.len();
                     rendered_rows.push(bounds);
                     first_row.get_or_insert(bounds);
                     let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
-                    q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.55));
+                    if steam_skin {
+                        let rounding = CornerRadius::same(4);
+                        if hit.focused {
+                            q.rect_filled(r, rounding, steam_skin_settings::COLOR_FOCUS_PILL);
+                            q.rect_stroke(
+                                r,
+                                rounding,
+                                Stroke::new(1.5, steam_skin_settings::COLOR_ACCENT),
+                                StrokeKind::Inside,
+                            );
+                        } else {
+                            q.rect_filled(r, rounding, steam_skin_settings::COLOR_ROW_SURFACE);
+                        }
+                        if hit.focused != predicted_focus {
+                            text_col = if hit.focused {
+                                steam_skin_settings::COLOR_FOCUS_TEXT
+                            } else {
+                                steam_skin_settings::COLOR_TEXT_PRIMARY
+                            };
+                            dim_col = if hit.focused {
+                                steam_skin_settings::COLOR_FOCUS_SECONDARY_TEXT
+                            } else {
+                                steam_skin_settings::COLOR_TEXT_SECONDARY
+                            };
+                            if !storage_info {
+                                status_galley = Some(layout_wrapped(
+                                    &q,
+                                    &format!("{label} · {value}"),
+                                    w::font(17.5 * s),
+                                    text_col,
+                                    full,
+                                    3,
+                                ));
+                            }
+                        }
+                    } else {
+                        q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.55));
+                    }
                     if hit.focused {
                         bp.settings.last_row_index = Some(row_idx);
-                        bp.focus.ring_around_clipped(r, 14.0 * s, row_clip);
+                        if !steam_skin {
+                            bp.focus.ring_around_clipped(r, 14.0 * s, row_clip);
+                        }
                         reveal = Some(bounds);
                     }
                     if storage_info {
@@ -1910,39 +2749,98 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                         // at 1080p in Chinese. Keep the amount on its own line.
                         let left_x = r.left() + 16.0 * s;
                         paint::line(&q, pos2(left_x, r.top() + 26.0 * s), Align2::LEFT_CENTER,
-                            &label, w::font_medium(18.0 * s), f.t.text_dim, full);
+                            &label, w::font_medium(18.0 * s), dim_col, full);
                         paint::line(&q, pos2(left_x, r.top() + 66.0 * s), Align2::LEFT_CENTER,
-                            &value, w::font_semibold(20.0 * s), f.t.text, full);
+                            &value, w::font_semibold(20.0 * s), text_col, full);
                     } else if let Some(g) = status_galley {
-                        q.galley(pos2(r.left() + 16.0 * s, r.center().y - g.size().y * 0.5), g, f.t.text);
+                        q.galley(pos2(r.left() + 16.0 * s, r.center().y - g.size().y * 0.5), g, text_col);
                     }
                     continue;
                 }
-                let label_g = layout_wrapped(&q, &label, w::font_semibold(21.0 * s), f.t.text_dim, (width * 0.54 - 24.0 * s).max(60.0), 2);
-                let val_g = layout_wrapped(&q, &value, w::font_medium(21.0 * s), f.t.text, (width * 0.42 - 24.0 * s).max(60.0), 2);
+                let (info_label_col, info_val_col, info_bg, info_rad) = if steam_skin {
+                    (
+                        steam_skin_settings::COLOR_TEXT_SECONDARY,
+                        steam_skin_settings::COLOR_TEXT_PRIMARY,
+                        steam_skin_settings::COLOR_ROW_SURFACE,
+                        CornerRadius::same(4),
+                    )
+                } else {
+                    (f.t.text_dim, f.t.text, f.t.surface.gamma_multiply(0.55), paint::radius(14.0 * s))
+                };
+                let label_g = layout_wrapped(&q, &label, w::font_semibold(21.0 * s), info_label_col, (width * 0.54 - 24.0 * s).max(60.0), 2);
+                let val_g = layout_wrapped(&q, &value, w::font_medium(21.0 * s), info_val_col, (width * 0.42 - 24.0 * s).max(60.0), 2);
                 let h = (label_g.size().y.max(val_g.size().y) + 32.0 * s).max(76.0 * s);
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + 10.0 * s;
-                q.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.55));
-                q.galley(pos2(r.left() + 24.0 * s, r.center().y - label_g.size().y * 0.5), label_g, f.t.text_dim);
+                q.rect_filled(r, info_rad, info_bg);
+                q.galley(pos2(r.left() + 24.0 * s, r.center().y - label_g.size().y * 0.5), label_g, info_label_col);
                 let vr = Align2::RIGHT_CENTER.anchor_size(pos2(r.right() - 24.0 * s, r.center().y), val_g.size());
-                q.galley(vr.min, val_g, f.t.text);
+                q.galley(vr.min, val_g, info_val_col);
             }
             Row::Toggle { key, label, note, on, enabled, act } => {
-                let label_col = if enabled { f.t.text } else { f.t.text_faint };
+                let predicted_focus =
+                    steam_skin && bp.focus.current == Some(Id::unique(("bp-set-row", section, key.as_str())));
+                let toggle_colors = |focused: bool| -> (Color32, Color32) {
+                    if steam_skin {
+                        if focused {
+                            (
+                                if enabled {
+                                    steam_skin_settings::COLOR_FOCUS_TEXT
+                                } else {
+                                    steam_skin_settings::COLOR_FOCUS_SECONDARY_TEXT
+                                },
+                                steam_skin_settings::COLOR_FOCUS_SECONDARY_TEXT,
+                            )
+                        } else {
+                            (
+                                if enabled {
+                                    steam_skin_settings::COLOR_TEXT_PRIMARY
+                                } else {
+                                    steam_skin_settings::COLOR_TEXT_SECONDARY
+                                },
+                                steam_skin_settings::COLOR_TEXT_SECONDARY,
+                            )
+                        }
+                    } else {
+                        (if enabled { f.t.text } else { f.t.text_faint }, f.t.text_dim)
+                    }
+                };
+                let (mut label_col, mut note_col) = toggle_colors(predicted_focus);
                 let room = (width - 48.0 * s - 68.0 * s - 18.0 * s).max(80.0);
-                let label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), label_col, room, 2);
-                let note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, w::font(17.5 * s), f.t.text_dim, room, 3));
+                let mut label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), label_col, room, 2);
+                let mut note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, w::font(17.5 * s), note_col, room, 3));
                 let h = compute_row_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some(), s);
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + 10.0 * s;
                 let (id, hit, shown) = register_row(bp, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
+                if steam_skin && hit.focused != predicted_focus {
+                    let (lc, nc) = toggle_colors(hit.focused);
+                    label_col = lc;
+                    note_col = nc;
+                    label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), label_col, room, 2);
+                    note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, w::font(17.5 * s), note_col, room, 3));
+                }
                 let text_x = shown.left() + 24.0 * s;
                 let right = shown.right() - 24.0 * s;
                 let switch_secs = if reduced_motion { 0.0 } else { 0.14 };
                 let k = child.ctx().animate_bool_with_time(id.with("switch"), on, switch_secs);
                 let track = Rect::from_center_size(pos2(right - 34.0 * s, shown.center().y), vec2(68.0 * s, 36.0 * s));
-                let fill = if enabled { w::mix(f.t.raised, f.t.accent, k) } else { f.t.raised.gamma_multiply(0.5) };
+                let fill = if steam_skin {
+                    let off_track = if hit.focused {
+                        steam_skin_settings::COLOR_DIVIDER
+                    } else {
+                        Color32::from_rgb(0x48, 0x50, 0x5e)
+                    };
+                    if enabled {
+                        w::mix(off_track, steam_skin_settings::COLOR_ACCENT, k)
+                    } else {
+                        off_track.gamma_multiply(0.5)
+                    }
+                } else if enabled {
+                    w::mix(f.t.raised, f.t.accent, k)
+                } else {
+                    f.t.raised.gamma_multiply(0.5)
+                };
                 q.rect_filled(track, paint::radius(18.0 * s), fill);
                 q.circle_filled(
                     pos2(track.left() + 18.0 * s + k * 32.0 * s, track.center().y),
@@ -1953,24 +2851,62 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let label_y = shown.center().y - total_h * 0.5;
                 q.galley(pos2(text_x, label_y), label_g, label_col);
                 if let Some(ng) = note_g {
-                    q.galley(pos2(text_x, label_y + total_h - ng.size().y), ng, f.t.text_dim);
+                    q.galley(pos2(text_x, label_y + total_h - ng.size().y), ng, note_col);
                 }
-                if hit.activated && enabled {
-                    picked = Some(act);
+                if hit.activated {
+                    if enabled {
+                        picked = Some(act);
+                    } else {
+                        f.actions.push(Action::Toast(disabled_toggle_toast(&note)));
+                    }
                 }
             }
             Row::Choice { key, label, note, value, at_start, at_end, step } => {
+                let predicted_focus =
+                    steam_skin && bp.focus.current == Some(Id::unique(("bp-set-row", section, key.as_str())));
+                let choice_colors = |focused: bool| -> (Color32, Color32, Color32, Color32) {
+                    if steam_skin {
+                        if focused {
+                            (
+                                steam_skin_settings::COLOR_FOCUS_TEXT,
+                                steam_skin_settings::COLOR_FOCUS_SECONDARY_TEXT,
+                                steam_skin_settings::COLOR_FOCUS_TEXT,
+                                steam_skin_settings::COLOR_TEXT_SECONDARY,
+                            )
+                        } else {
+                            (
+                                steam_skin_settings::COLOR_TEXT_PRIMARY,
+                                steam_skin_settings::COLOR_TEXT_SECONDARY,
+                                steam_skin_settings::COLOR_ACCENT,
+                                steam_skin_settings::COLOR_DIVIDER,
+                            )
+                        }
+                    } else {
+                        (f.t.text, f.t.text_dim, f.t.accent, f.t.text_faint)
+                    }
+                };
+                let (mut label_col, mut note_col, mut val_col, mut faint_col) = choice_colors(predicted_focus);
                 let val_max = choice_value_max_width(width, s);
-                let val_g = layout_wrapped(&q, &value, w::font_medium(22.0 * s), f.t.accent, val_max, 1);
+                let mut val_g = layout_wrapped(&q, &value, w::font_medium(22.0 * s), val_col, val_max, 1);
                 let val_w = val_g.size().x.min(val_max);
-                let controls_w = 26.0 * s + val_w + 16.0 * s + 24.0 * s;
+                let controls_w = 10.0 * s + 18.0 * s + val_w + 18.0 * s + 18.0 * s;
                 let room = (width - 48.0 * s - controls_w).max(100.0 * s);
-                let label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), f.t.text, room, 2);
-                let note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, w::font(17.5 * s), f.t.text_dim, room, 3));
+                let mut label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), label_col, room, 2);
+                let mut note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, w::font(17.5 * s), note_col, room, 3));
                 let h = compute_row_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some(), s);
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + 10.0 * s;
                 let (id, hit, shown) = register_row(bp, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
+                if steam_skin && hit.focused != predicted_focus {
+                    let (lc, nc, vc, fc) = choice_colors(hit.focused);
+                    label_col = lc;
+                    note_col = nc;
+                    val_col = vc;
+                    faint_col = fc;
+                    val_g = layout_wrapped(&q, &value, w::font_medium(22.0 * s), val_col, val_max, 1);
+                    label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), label_col, room, 2);
+                    note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, w::font(17.5 * s), note_col, room, 3));
+                }
                 let text_x = shown.left() + 24.0 * s;
                 let right = shown.right() - 24.0 * s;
 
@@ -1978,30 +2914,36 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 if !at_start {
                     bp.settings.choice_can_step_left.insert(id);
                 }
-                let right_arrow = pos2(right - 8.0 * s, shown.center().y);
-                let right_col = if at_end { f.t.text_faint } else { f.t.accent };
+                let (left_arrow_x, val_right_x, right_arrow_x, left_hit, right_hit) =
+                    choice_arrow_geometry(right, shown.center().y, shown.height(), val_g.size().x, s);
+                let right_arrow = pos2(right_arrow_x, shown.center().y);
+                let right_col = if at_end { faint_col } else { val_col };
                 q.text(right_arrow, Align2::CENTER_CENTER, icons::CARET_RIGHT, w::font(20.0 * s), right_col);
-                let vr = Align2::RIGHT_CENTER.anchor_size(pos2(right - 26.0 * s, shown.center().y), val_g.size());
-                q.galley(vr.min, val_g, f.t.accent);
-                let left_arrow = pos2(vr.left() - 16.0 * s, shown.center().y);
-                let left_col = if at_start { f.t.text_faint } else { f.t.accent };
+                let vr = Align2::RIGHT_CENTER.anchor_size(pos2(val_right_x, shown.center().y), val_g.size());
+                q.galley(vr.min, val_g, val_col);
+                let left_arrow = pos2(left_arrow_x, shown.center().y);
+                let left_col = if at_start { faint_col } else { val_col };
                 q.text(left_arrow, Align2::CENTER_CENTER, icons::CARET_LEFT, w::font(20.0 * s), left_col);
 
-                // Pointer clicks on the left arrow step backward directly.
-                let left_hit = Rect::from_center_size(left_arrow, vec2(34.0 * s, shown.height()));
+                // Pointer/touch clicks on the symmetric >= 46*s arrow targets step backward/forward directly.
                 let left_clicked = child
                     .interact(left_hit.intersect(row_clip), id.with("dec"), egui::Sense::click())
+                    .clicked();
+                let right_clicked = child
+                    .interact(right_hit.intersect(row_clip), id.with("inc"), egui::Sense::click())
                     .clicked();
 
                 let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| 6.0 * s + g.size().y);
                 let label_y = shown.center().y - total_h * 0.5;
-                q.galley(pos2(text_x, label_y), label_g, f.t.text);
+                q.galley(pos2(text_x, label_y), label_g, label_col);
                 if let Some(ng) = note_g {
-                    q.galley(pos2(text_x, label_y + total_h - ng.size().y), ng, f.t.text_dim);
+                    q.galley(pos2(text_x, label_y + total_h - ng.size().y), ng, note_col);
                 }
 
                 if left_clicked {
                     picked_step = Some((step, -1));
+                } else if right_clicked {
+                    picked_step = Some((step, 1));
                 } else if let Some((target_id, delta)) = bp.settings.pending_step
                     && target_id == id
                 {
@@ -2012,19 +2954,49 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 }
             }
             Row::Button { key, icon, label, danger, checked, act } => {
-                let c = if danger { f.t.danger } else { f.t.text };
+                let predicted_focus =
+                    steam_skin && bp.focus.current == Some(Id::unique(("bp-set-row", section, key.as_str())));
+                let btn_color = |focused: bool| -> Color32 {
+                    if steam_skin {
+                        if danger {
+                            Color32::from_rgb(0xd9, 0x41, 0x26)
+                        } else if focused {
+                            steam_skin_settings::COLOR_FOCUS_TEXT
+                        } else {
+                            steam_skin_settings::COLOR_TEXT_PRIMARY
+                        }
+                    } else if danger {
+                        f.t.danger
+                    } else {
+                        f.t.text
+                    }
+                };
+                let mut c = btn_color(predicted_focus);
                 let room = (width - 48.0 * s - 48.0 * s - if checked { 42.0 * s } else { 12.0 * s }).max(80.0);
-                let label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), c, room, 2);
+                let mut label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), c, room, 2);
                 let h = compute_row_height(label_g.size().y, 0.0, false, s);
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + 10.0 * s;
                 let (_, hit, shown) = register_row(bp, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
+                if steam_skin && hit.focused != predicted_focus {
+                    c = btn_color(hit.focused);
+                    label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), c, room, 2);
+                }
                 let text_x = shown.left() + 24.0 * s;
                 let right = shown.right() - 24.0 * s;
                 q.text(pos2(text_x + 14.0 * s, shown.center().y), Align2::CENTER_CENTER, icon, w::font(25.0 * s), c);
                 q.galley(pos2(text_x + 48.0 * s, shown.center().y - label_g.size().y * 0.5), label_g, c);
                 if checked {
-                    q.text(pos2(right - 14.0 * s, shown.center().y), Align2::CENTER_CENTER, icons::CHECK, w::font(25.0 * s), f.t.accent);
+                    let check_col = if steam_skin {
+                        if hit.focused {
+                            steam_skin_settings::COLOR_FOCUS_TEXT
+                        } else {
+                            steam_skin_settings::COLOR_ACCENT
+                        }
+                    } else {
+                        f.t.accent
+                    };
+                    q.text(pos2(right - 14.0 * s, shown.center().y), Align2::CENTER_CENTER, icons::CHECK, w::font(25.0 * s), check_col);
                 }
                 if hit.activated {
                     picked = Some(act);
@@ -2352,5 +3324,69 @@ mod tests {
         assert!(single_line_h >= 76.0 * s);
         assert!(wrapped_cjk_h > 98.0 * s);
         assert!(wrapped_cjk_h >= 16.0 * s + 64.0 * s + 6.0 * s + 72.0 * s + 16.0 * s);
+    }
+
+    #[test]
+    fn extended_sections_preserve_existing_indices_and_add_display_and_audio() {
+        let s = sections();
+        assert_eq!(s[DISPLAY].1, t!("Display"));
+        assert!(!s[AUDIO].1.is_empty());
+        assert!(s.len() > AUDIO);
+    }
+
+    #[test]
+    fn live_skin_switch_updates_ctx_temp_data_immediately_without_restart() {
+        let ctx = egui::Context::default();
+        let mut st = SettingsState::default();
+        // Default must be AuroraDefault (zero-regression invariant).
+        assert_eq!(st.skin_store.active_skin(), ActiveSkin::AuroraDefault);
+        assert!(!st.skin_store.requires_restart());
+
+        apply_live_skin_with_path(&ctx, &mut st, ActiveSkin::SteamGameMode, None);
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<ActiveSkin>(Id::from(ACTIVE_SKIN_CTX_KEY))),
+            Some(ActiveSkin::SteamGameMode)
+        );
+        assert_eq!(current_active_skin(&ctx, &mut st), ActiveSkin::SteamGameMode);
+
+        apply_live_skin_with_path(&ctx, &mut st, ActiveSkin::AuroraDefault, None);
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<ActiveSkin>(Id::from(ACTIVE_SKIN_CTX_KEY))),
+            Some(ActiveSkin::AuroraDefault)
+        );
+        assert_eq!(current_active_skin(&ctx, &mut st), ActiveSkin::AuroraDefault);
+    }
+
+    #[test]
+    fn choice_arrows_are_symmetric_and_at_least_46s_wide() {
+        for s in [1.0_f32, 1.25, 1.5] {
+            for val_w in [16.0 * s, 90.0 * s, 220.0 * s] {
+                let (left_x, val_right_x, right_x, left_hit, right_hit) =
+                    choice_arrow_geometry(1000.0, 120.0, 76.0 * s, val_w, s);
+                let val_left_x = val_right_x - val_w;
+                // Strictly symmetric distance from value edges to left/right arrow centers.
+                assert!(((val_left_x - left_x) - (right_x - val_right_x)).abs() <= 1e-3);
+                // Pointer/touch hit targets meet >= 46*s QoL invariant and never overlap.
+                assert!(left_hit.width() >= 46.0 * s);
+                assert!(right_hit.width() >= 46.0 * s);
+                assert!(left_hit.right() <= right_hit.left() + 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_toggle_toast_uses_explanatory_note_or_fallback() {
+        assert_eq!(
+            disabled_toggle_toast("Locked while Steam is running"),
+            "Locked while Steam is running"
+        );
+        assert!(!disabled_toggle_toast("   ").is_empty());
+    }
+
+    #[test]
+    fn steam_rail_width_uses_280px_and_clamps_on_narrow_viewports() {
+        assert_eq!(steam_rail_width(1280.0, 1.0), 280.0);
+        assert_eq!(steam_rail_width(1920.0, 1.0), 280.0);
+        assert!(steam_rail_width(600.0, 1.0) <= 600.0 * 0.34 + 1e-3);
     }
 }

@@ -3,9 +3,9 @@
 //! Provides the SteamOS / Steam Deck Game Mode dual-pane settings model,
 //! D-pad focus navigation state, responsive layout geometry, and `egui` 0.37
 //! painting helpers:
-//! - Left 260px category rail (`#161b22`) with 14 SteamOS categories in exact order
-//! - 1px vertical divider (`#2b323c`)
-//! - Right scrollable content pane (`#0e141b`) with 28px padding and 52px standard row height
+//! - Left 280px category rail (`#171d25`) with 14 SteamOS categories in exact order
+//! - 1px vertical divider (`#3d4450`)
+//! - Right scrollable content pane (`#141a21`, max content width 1100px) with 28px padding and 52px standard row height
 //! - White focus pills (`#ffffff`) with dark ink (`#0e141b`), Steam blue accents (`#1a9fff`),
 //!   and muted secondary descriptions (`#8b929a`).
 
@@ -21,31 +21,33 @@ use super::paint;
 // Exact SteamOS / Steam Deck Game Mode Visual Tokens
 // ---------------------------------------------------------------------------
 
-/// Left category rail background (`#161b22`).
-pub const COLOR_RAIL_BG: Color32 = Color32::from_rgb(0x16, 0x1b, 0x22);
-/// 1px divider between category rail and content pane (`#2b323c`).
-pub const COLOR_DIVIDER: Color32 = Color32::from_rgb(0x2b, 0x32, 0x3c);
-/// Right scrollable content pane background (`#0e141b`).
-pub const COLOR_CONTENT_BG: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
-/// Active D-pad focus pill background (`#ffffff`).
+/// Left category rail background (`#171d25`, `sp.css` `--color-greyneutral-4`).
+pub const COLOR_RAIL_BG: Color32 = Color32::from_rgb(0x17, 0x1d, 0x25);
+/// 1px divider between category rail and content pane (`#3d4450`, `sp.css` `--color-greyneutral-8`).
+pub const COLOR_DIVIDER: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
+/// Right scrollable content pane background (`#141a21`, `sp.css` `--color-greyneutral-3`).
+pub const COLOR_CONTENT_BG: Color32 = Color32::from_rgb(0x14, 0x1a, 0x21);
+/// Active D-pad focus pill background (`#ffffff`, `sp.css` `--color-accent-contrast`).
 pub const COLOR_FOCUS_PILL: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
-/// Primary text color on white focus pill (`#0e141b`).
+/// Primary text color on white focus pill (`#0e141b`, `sp.css` `--color-greyneutral-2`).
 pub const COLOR_FOCUS_TEXT: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
-/// Secondary description text on white focus pill.
-pub const COLOR_FOCUS_SECONDARY_TEXT: Color32 = Color32::from_rgb(0x3a, 0x45, 0x52);
-/// SteamOS signature blue accent (`#1a9fff`).
+/// Secondary description text on white focus pill (`#3d4450`).
+pub const COLOR_FOCUS_SECONDARY_TEXT: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
+/// SteamOS signature blue accent (`#1a9fff`, `sp.css` `--color-blue-8`).
 pub const COLOR_ACCENT: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
-/// Primary light text on dark surfaces.
+/// Primary light text on dark surfaces (`#f2f5f8`).
 pub const COLOR_TEXT_PRIMARY: Color32 = Color32::from_rgb(0xf2, 0xf5, 0xf8);
-/// Secondary / description text (`#8b929a`).
+/// Secondary / description text (`#8b929a`, `sp.css` `--color-greyneutral-11`).
 pub const COLOR_TEXT_SECONDARY: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
-/// Subtle surface fill for unfocused settings rows.
-pub const COLOR_ROW_SURFACE: Color32 = Color32::from_rgb(0x1b, 0x22, 0x2c);
-/// Highlight fill for the selected rail category while focus is in the content pane.
-pub const COLOR_RAIL_ACTIVE_IDLE: Color32 = Color32::from_rgb(0x23, 0x2c, 0x38);
+/// Subtle surface fill for unfocused settings rows (`#1d1f23`, `sp.css` `--color-greyneutral-5`).
+pub const COLOR_ROW_SURFACE: Color32 = Color32::from_rgb(0x1d, 0x1f, 0x23);
+/// Highlight fill for the selected rail category while focus is in the content pane (`#23262e`, `sp.css` `--color-greyneutral-6`).
+pub const COLOR_RAIL_ACTIVE_IDLE: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
 
-/// Exact SteamOS left category rail width in logical pixels.
-pub const RAIL_WIDTH: f32 = 260.0;
+/// Exact SteamOS left category rail width in logical pixels (`sp.css` 280px).
+pub const RAIL_WIDTH: f32 = 280.0;
+/// Maximum logical width of the right content column (`sp.css` 1100px).
+pub const MAX_CONTENT_WIDTH: f32 = 1100.0;
 /// Exact SteamOS divider thickness in logical pixels.
 pub const DIVIDER_WIDTH: f32 = 1.0;
 /// Exact SteamOS right content pane padding in logical pixels.
@@ -527,15 +529,15 @@ impl SteamSettingsNavState {
 pub struct SteamSettingsLayout {
     /// Clamped non-negative viewport rectangle.
     pub viewport: Rect,
-    /// Left 260px category rail rectangle (`#161b22`).
+    /// Left 280px category rail rectangle (`#171d25`).
     pub rail_rect: Rect,
     /// Padded inner area of the category rail for category rows.
     pub rail_inner_rect: Rect,
-    /// 1px vertical divider rectangle (`#2b323c`).
+    /// 1px vertical divider rectangle (`#3d4450`).
     pub divider_rect: Rect,
-    /// Right scrollable content pane rectangle (`#0e141b`).
+    /// Right scrollable content pane rectangle (`#141a21`).
     pub content_rect: Rect,
-    /// Padded inner area of the content pane (28px padding on normal viewports).
+    /// Padded inner area of the content pane (28px padding, capped at 1100px width).
     pub content_inner_rect: Rect,
     /// Effective padding applied around `content_inner_rect`.
     pub content_padding: f32,
@@ -566,10 +568,10 @@ impl SteamSettingsLayout {
     }
 }
 
-/// Split `viewport` into exact SteamOS proportions:
-/// - 260px left category rail (`#161b22`)
-/// - 1px vertical divider (`#2b323c`)
-/// - Right scrollable content pane (`#0e141b`) with 28px padding and 52px standard row height.
+/// Split `viewport` into exact SteamOS `sp.css` proportions:
+/// - 280px left category rail (`#171d25`)
+/// - 1px vertical divider (`#3d4450`)
+/// - Right scrollable content pane (`#141a21`, max inner width 1100px) with 28px padding and 52px standard row height.
 ///
 /// On very narrow or degenerate viewports, dimensions clamp gracefully so no
 /// rectangle ever has negative width/height or overlaps an adjacent pane.
@@ -614,13 +616,16 @@ pub fn compute_settings_layout(viewport: Rect) -> SteamSettingsLayout {
         .min(content_w * 0.5)
         .min(total_h * 0.5)
         .max(0.0);
+    let content_inner_w = (content_w - 2.0 * content_padding)
+        .max(0.0)
+        .min(MAX_CONTENT_WIDTH);
     let content_inner_rect = Rect::from_min_size(
         pos2(
             content_rect.left() + content_padding,
             content_rect.top() + content_padding,
         ),
         vec2(
-            (content_w - 2.0 * content_padding).max(0.0),
+            content_inner_w,
             (total_h - 2.0 * content_padding).max(0.0),
         ),
     );
@@ -642,8 +647,8 @@ pub fn compute_settings_layout(viewport: Rect) -> SteamSettingsLayout {
 // 4. SteamOS egui 0.37 Painting Helpers
 // ---------------------------------------------------------------------------
 
-/// Paint the dual-pane SteamOS background chrome: left rail (`#161b22`),
-/// 1px vertical divider (`#2b323c`), and right content pane (`#0e141b`).
+/// Paint the dual-pane SteamOS background chrome: left rail (`#171d25`),
+/// 1px vertical divider (`#3d4450`), and right content pane (`#141a21`).
 pub fn paint_settings_chrome(painter: &Painter, layout: &SteamSettingsLayout) {
     if layout.rail_rect.width() > 0.0 && layout.rail_rect.height() > 0.0 {
         painter.rect_filled(layout.rail_rect, CornerRadius::ZERO, COLOR_RAIL_BG);
@@ -675,7 +680,7 @@ pub fn paint_settings_rail_row(
         return;
     }
 
-    let rounding = CornerRadius::same(6);
+    let rounding = CornerRadius::same(4);
 
     if focused {
         painter.rect_filled(rect, rounding, COLOR_FOCUS_PILL);
@@ -808,7 +813,7 @@ pub fn paint_settings_value_row(
         return;
     }
 
-    let rounding = CornerRadius::same(6);
+    let rounding = CornerRadius::same(4);
     if focused {
         painter.rect_filled(rect, rounding, COLOR_FOCUS_PILL);
         painter.rect_stroke(
@@ -1136,12 +1141,12 @@ mod tests {
             vec2(1280.0, 720.0),
         ));
         assert_layout_invariants(&layout_1080p_150);
-        assert_eq!(layout_1080p_150.rail_rect.width(), 260.0);
+        assert_eq!(layout_1080p_150.rail_rect.width(), 280.0);
         assert_eq!(layout_1080p_150.divider_rect.width(), 1.0);
-        assert_eq!(layout_1080p_150.content_rect.width(), 1019.0);
+        assert_eq!(layout_1080p_150.content_rect.width(), 999.0);
         assert_eq!(layout_1080p_150.content_padding, 28.0);
         assert_eq!(layout_1080p_150.row_height, 52.0);
-        assert_eq!(layout_1080p_150.content_inner_rect.width(), 1019.0 - 56.0);
+        assert_eq!(layout_1080p_150.content_inner_rect.width(), 999.0 - 56.0);
         assert_eq!(layout_1080p_150.content_inner_rect.height(), 720.0 - 56.0);
 
         // 1280x800 @ 100% DPI (Steam Deck native 800p).
@@ -1150,12 +1155,23 @@ mod tests {
             vec2(1280.0, 800.0),
         ));
         assert_layout_invariants(&layout_800p_100);
-        assert_eq!(layout_800p_100.rail_rect.width(), 260.0);
+        assert_eq!(layout_800p_100.rail_rect.width(), 280.0);
         assert_eq!(layout_800p_100.divider_rect.width(), 1.0);
-        assert_eq!(layout_800p_100.content_rect.width(), 1019.0);
+        assert_eq!(layout_800p_100.content_rect.width(), 999.0);
         assert_eq!(layout_800p_100.content_padding, 28.0);
         assert_eq!(layout_800p_100.row_height, 52.0);
         assert_eq!(layout_800p_100.content_inner_rect.height(), 800.0 - 56.0);
+
+        // 1920x1080 @ 100% DPI caps right pane inner content width at 1100px.
+        let layout_1080p_100 = compute_settings_layout(Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(1920.0, 1080.0),
+        ));
+        assert_layout_invariants(&layout_1080p_100);
+        assert_eq!(layout_1080p_100.rail_rect.width(), 280.0);
+        assert_eq!(layout_1080p_100.divider_rect.width(), 1.0);
+        assert_eq!(layout_1080p_100.content_rect.width(), 1639.0);
+        assert_eq!(layout_1080p_100.content_inner_rect.width(), MAX_CONTENT_WIDTH);
     }
 
     #[test]
@@ -1180,12 +1196,16 @@ mod tests {
 
     #[test]
     fn steamos_color_palette_matches_exact_hex_spec() {
-        assert_eq!(COLOR_RAIL_BG, Color32::from_rgb(0x16, 0x1b, 0x22));
-        assert_eq!(COLOR_DIVIDER, Color32::from_rgb(0x2b, 0x32, 0x3c));
-        assert_eq!(COLOR_CONTENT_BG, Color32::from_rgb(0x0e, 0x14, 0x1b));
+        assert_eq!(COLOR_RAIL_BG, Color32::from_rgb(0x17, 0x1d, 0x25));
+        assert_eq!(COLOR_DIVIDER, Color32::from_rgb(0x3d, 0x44, 0x50));
+        assert_eq!(COLOR_CONTENT_BG, Color32::from_rgb(0x14, 0x1a, 0x21));
         assert_eq!(COLOR_FOCUS_PILL, Color32::from_rgb(0xff, 0xff, 0xff));
         assert_eq!(COLOR_FOCUS_TEXT, Color32::from_rgb(0x0e, 0x14, 0x1b));
         assert_eq!(COLOR_ACCENT, Color32::from_rgb(0x1a, 0x9f, 0xff));
         assert_eq!(COLOR_TEXT_SECONDARY, Color32::from_rgb(0x8b, 0x92, 0x9a));
+        assert_eq!(COLOR_ROW_SURFACE, Color32::from_rgb(0x1d, 0x1f, 0x23));
+        assert_eq!(COLOR_RAIL_ACTIVE_IDLE, Color32::from_rgb(0x23, 0x26, 0x2e));
+        assert_eq!(RAIL_WIDTH, 280.0);
+        assert_eq!(MAX_CONTENT_WIDTH, 1100.0);
     }
 }
