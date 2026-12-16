@@ -47,6 +47,7 @@ pub(crate) mod steam_skin;
 pub(crate) mod steam_skin_chrome;
 pub(crate) mod steam_skin_library;
 pub(crate) mod steam_skin_modals;
+pub(crate) mod steam_skin_panels;
 pub(crate) mod system;
 pub(crate) mod theme_tokens;
 
