@@ -146,7 +146,7 @@
 | W17.03 | 实际X11驱动生效 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | W17.04 | 沿用游戏设置选项 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | W17.05 | Proton驱动偏好重进保持 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
-| W17.06 | 重启后保留显示偏好 | 未测 | [W17](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W17.06 | 重启后保留显示偏好 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
 | W17.07 | 逐游戏偏好传入Proton进程 | 未测 | [W17](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W17.08 | 跨接口输入转译 | 未测 | [W17](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W17.09 | 交换链清理 | 失败 | [W17](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 记录过一次异常 |
@@ -446,15 +446,15 @@
 | G08.02 | 实体A键确认 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | G08.03 | 实体返回 | 通过 | [G10](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G08.04 | 右肩键切页 | 通过 | [G10](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G08.05 | 左肩键响应 | 未测 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G08.06 | 左摇杆全轴 | 未测 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G08.07 | 右摇杆全轴 | 未测 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G08.08 | 左扳机阈值 | 未测 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G08.09 | 右扳机阈值 | 未测 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G08.05 | 左肩键响应 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
+| G08.06 | 左摇杆全轴 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
+| G08.07 | 右摇杆全轴 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
+| G08.08 | 左扳机阈值 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
+| G08.09 | 右扳机阈值 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
 | G08.10 | 背键响应 | 未测 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G08.11 | 长按连发 | 未测 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G08.11 | 长按连发 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
 | G08.12 | 互换AB提示翻转 | 通过 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G08.13 | 互换AB实际操作 | 未测 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G08.13 | 互换AB实际操作 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
 | G08.14 | 触摸后恢复按键焦点 | 通过 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G08.15 | 输入测试页阈值展示 | 通过 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G09.01 | 全局Xbox开关还原 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
@@ -468,9 +468,9 @@
 | G09.09 | 关闭后恢复原始输入 | 未测 | [G09](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G10.01 | 主菜单键稳定唤起 | 失败 | [焦点](odin3-game-mode.zh-CN.md#2026-12-17-焦点回归和独立菜单) · 短暂全屏漏检 |
 | G10.02 | 快捷菜单键唤起 | 通过 | [G10](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G10.03 | Guide+A组合 | 未测 | [G10](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G10.03 | Guide+A组合 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
 | G10.04 | Guide+X唤起键盘 | 失败 | [G10](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 实际打开普通菜单 |
-| G10.05 | 连按去重 | 未测 | [G10](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G10.05 | 连按去重 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
 | G11.01 | 命名框调起键盘 | 受阻 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺游戏输入样本 |
 | G11.02 | 游戏内聊天框输入 | 受阻 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺游戏输入样本 |
 | G11.03 | 浮动键盘定位 | 未测 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
