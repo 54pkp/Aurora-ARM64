@@ -301,15 +301,64 @@ pub fn tune(swap_ab: bool, repeat: u8, stick: u8) {
     STICK_LEVEL.store(stick, Ordering::Release);
 }
 
-/// A held direction repeats like a held key: once, then after a pause,
-/// steadily. (First repeat, then every…) for slow, normal and fast.
+/// A held direction repeats like a held key: once immediately (<1 frame),
+/// then after a comfortable initial pause, smoothly accelerating down to a
+/// clamped fast-scroll cadence. (First repeat, base repeat) for slow, normal,
+/// and fast.
 fn repeat_times(level: u8) -> (Duration, Duration) {
     let (first, every) = match level {
-        0 => (500, 200),
-        2 => (280, 70),
-        _ => (380, 120),
+        0 => (480, 180),
+        2 => (260, 68),
+        _ => (350, 110),
     };
     (Duration::from_millis(first), Duration::from_millis(every))
+}
+
+/// Minimum repeat interval during sustained fast-scroll acceleration.
+/// Clamped so 60–120 Hz UI frames stay readable without runaway skips across
+/// large libraries (13,569+ games).
+const FAST_REPEAT_FLOOR: Duration = Duration::from_millis(32);
+
+/// Fastest repeat interval allowed for a given base `repeat` duration,
+/// preserving slow > normal > fast ordering and never exceeding `repeat`.
+fn repeat_floor(repeat: Duration) -> Duration {
+    let repeat_ms = repeat.as_millis().min(u64::MAX as u128) as u64;
+    let floor_ms = (repeat_ms / 3)
+        .max(FAST_REPEAT_FLOOR.as_millis() as u64)
+        .min(repeat_ms);
+    Duration::from_millis(floor_ms)
+}
+
+/// Compute the repeat interval after `repeats_fired` repeats in a continuous
+/// hold. Repeat 0 keeps the full base `repeat` cadence so short holds never
+/// double-skip; subsequent repeats smoothly accelerate (~12.5% faster per
+/// step) down to `repeat_floor(repeat)`.
+fn accelerated_repeat(repeat: Duration, repeats_fired: u16) -> Duration {
+    let floor = repeat_floor(repeat);
+    let mut ms = repeat.as_millis().min(u64::MAX as u128) as u64;
+    let floor_ms = floor.as_millis().min(u64::MAX as u128) as u64;
+    for _ in 0..repeats_fired.min(16) {
+        if ms <= floor_ms {
+            break;
+        }
+        ms = ((ms * 7) / 8).max(floor_ms);
+    }
+    Duration::from_millis(ms)
+}
+
+/// Presses that cross a screen, focus, or overlay boundary (confirm, back,
+/// Guide/Start menu, Quick Access, OSK) and must cancel any active repeat so
+/// no ghost repeat fires after closing QAM/Menu/OSK.
+fn is_repeat_boundary(press: Press) -> bool {
+    matches!(
+        press,
+        Press::A
+            | Press::B
+            | Press::Guide
+            | Press::Start
+            | Press::QuickAccess
+            | Press::ToggleOsk
+    )
 }
 
 /// How far the stick goes to start a move, and to end it (with a gap so a
@@ -366,9 +415,17 @@ struct HeldDirections {
     dpad: [bool; 4],
     stick: [bool; 4],
     next: [Option<Instant>; 4],
+    /// Number of repeats already emitted during the current continuous hold,
+    /// used to drive smooth fast-scroll acceleration per direction.
+    repeat_count: [u16; 4],
+    /// Directions cancelled by an overlay/focus switch that must return to
+    /// neutral before arming a fresh move or repeat.
+    suppressed_dirs: [bool; 4],
     /// Right stick Y scroll direction (-1 up, 0 neutral, 1 down) and repeat timer.
     scroll_dir: i8,
     next_scroll: Option<Instant>,
+    /// Right-stick scroll cancelled by an overlay/focus switch until neutral.
+    suppressed_scroll: bool,
     /// Analog trigger latching with hysteresis.
     lt_down: bool,
     rt_down: bool,
@@ -403,6 +460,7 @@ impl Navigation {
             // A D-pad press on a drifting axis still deserves a fresh
             // edge, but rolling the D-pad must not retrigger its old axis.
             pad.next = [None; 4];
+            pad.repeat_count = [0; 4];
         }
         let previous_scroll = pad.scroll_dir;
         pad.update_sample(sample, out);
@@ -452,22 +510,32 @@ impl Navigation {
     fn resolve(self, held: &mut HashMap<u32, HeldDirections>, presses: &[Press]) {
         // A repeat scheduled on the old screen must not move the target
         // of a confirm, or select a different row in a freshly opened menu.
-        let boundary = presses.iter().any(|p| matches!(p,
-            Press::A | Press::B | Press::Guide | Press::Start | Press::QuickAccess | Press::ToggleOsk
-        ));
+        let boundary = presses.iter().copied().any(is_repeat_boundary);
         if self.owner.is_none() && self.scroll.is_none() && !boundary {
             return;
         }
         for (&id, pad) in held {
-            if pad.scroll_dir != 0 && (boundary || self.scroll.is_some_and(|owner| owner != id))
-            {
+            if boundary {
+                if pad.scroll_dir != 0 {
+                    pad.blocked.ry = pad.last_raw.ry;
+                }
+                if pad.dpad.contains(&true) {
+                    pad.blocked.buttons |= pad.last_raw.buttons & DPAD_BITS;
+                }
+                if pad.stick.contains(&true) {
+                    pad.park_stick();
+                }
+                pad.cancel_repeats();
+                continue;
+            }
+            if pad.scroll_dir != 0 && self.scroll.is_some_and(|owner| owner != id) {
                 pad.blocked.ry = pad.last_raw.ry;
                 pad.scroll_dir = 0;
                 pad.next_scroll = None;
             }
             // The shell receives actions before due() emits a movement.
             // A new edge in that same sample must not move the next screen.
-            if !boundary && self.owner.is_none_or(|(_, owner)| owner.0 == id) {
+            if self.owner.is_none_or(|(_, owner)| owner.0 == id) {
                 continue;
             }
             if pad.dpad.contains(&true) {
@@ -478,6 +546,7 @@ impl Navigation {
                 pad.park_stick();
             }
             pad.next = [None; 4];
+            pad.repeat_count = [0; 4];
         }
     }
 }
@@ -567,6 +636,27 @@ impl HeldDirections {
         }
     }
 
+    /// Cancel all pending directional and scroll repeats (e.g. on focus or
+    /// overlay switch such as opening/closing QAM, Menu, or OSK). Any
+    /// currently held direction or scroll axis is latched as suppressed
+    /// until it returns to neutral so no ghost repeat fires on the new screen.
+    fn cancel_repeats(&mut self) {
+        for i in 0..4 {
+            if self.dpad[i] || self.stick[i] {
+                self.suppressed_dirs[i] = true;
+            }
+        }
+        if self.scroll_dir != 0 {
+            self.suppressed_scroll = true;
+        }
+        self.dpad = [false; 4];
+        self.stick = [false; 4];
+        self.next = [None; 4];
+        self.repeat_count = [0; 4];
+        self.scroll_dir = 0;
+        self.next_scroll = None;
+    }
+
     fn update_sample(&mut self, sample: &client::LauncherPadSample, out: &mut Vec<Press>) {
         self.update_sample_with_swap(sample, out, swapped_ab());
     }
@@ -598,28 +688,66 @@ impl HeldDirections {
         self.prev_misc = sample.misc;
 
         // D-pad.
-        self.dpad[0] = sample.buttons & BTN_DPAD_UP != 0;
-        self.dpad[1] = sample.buttons & BTN_DPAD_DOWN != 0;
-        self.dpad[2] = sample.buttons & BTN_DPAD_LEFT != 0;
-        self.dpad[3] = sample.buttons & BTN_DPAD_RIGHT != 0;
+        let raw_dpad = [
+            sample.buttons & BTN_DPAD_UP != 0,
+            sample.buttons & BTN_DPAD_DOWN != 0,
+            sample.buttons & BTN_DPAD_LEFT != 0,
+            sample.buttons & BTN_DPAD_RIGHT != 0,
+        ];
 
         // Left stick (+Y is up).
         let (on, off) = stick_edges(STICK_LEVEL.load(Ordering::Relaxed));
-        self.stick[0] = sample.ly > if self.stick[0] { off } else { on };
-        self.stick[1] = -sample.ly > if self.stick[1] { off } else { on };
-        self.stick[3] = sample.lx > if self.stick[3] { off } else { on };
-        self.stick[2] = -sample.lx > if self.stick[2] { off } else { on };
+        let raw_stick = [
+            sample.ly > if self.stick[0] || self.suppressed_dirs[0] { off } else { on },
+            -sample.ly > if self.stick[1] || self.suppressed_dirs[1] { off } else { on },
+            -sample.lx > if self.stick[2] || self.suppressed_dirs[2] { off } else { on },
+            sample.lx > if self.stick[3] || self.suppressed_dirs[3] { off } else { on },
+        ];
+
+        for i in 0..4 {
+            if self.suppressed_dirs[i] {
+                if !raw_dpad[i] && !raw_stick[i] {
+                    self.suppressed_dirs[i] = false;
+                } else {
+                    self.dpad[i] = false;
+                    self.stick[i] = false;
+                    self.next[i] = None;
+                    self.repeat_count[i] = 0;
+                    continue;
+                }
+            }
+            self.dpad[i] = raw_dpad[i];
+            self.stick[i] = raw_stick[i];
+            if !self.dpad[i] && !self.stick[i] {
+                self.next[i] = None;
+                self.repeat_count[i] = 0;
+            }
+        }
 
         // Right stick vertical scroll (+Y is up, negative scrolls down).
         let prev = self.scroll_dir;
         let (son, soff) = (0.45, 0.25);
-        self.scroll_dir = if sample.ry < -if prev == 1 { soff } else { son } {
+        let raw_scroll = if sample.ry < -if prev == 1 || self.suppressed_scroll { soff } else { son } {
             1
-        } else if sample.ry > if prev == -1 { soff } else { son } {
+        } else if sample.ry > if prev == -1 || self.suppressed_scroll { soff } else { son } {
             -1
         } else {
             0
         };
+        if self.suppressed_scroll {
+            if raw_scroll == 0 {
+                self.suppressed_scroll = false;
+            }
+            self.scroll_dir = 0;
+            self.next_scroll = None;
+        } else {
+            self.scroll_dir = raw_scroll;
+            if prev != self.scroll_dir {
+                // Clear repeat deadline on release or rapid reversal so the new
+                // direction responds immediately without inheriting the old timer.
+                self.next_scroll = None;
+            }
+        }
 
         // Analog triggers.
         let was_lt = self.lt_down;
@@ -675,11 +803,19 @@ impl HeldDirections {
         [Dir::Up, Dir::Down, Dir::Left, Dir::Right].into_iter().enumerate().filter_map(move |(i, dir)| {
             if !self.dpad[i] && !self.stick[i] {
                 self.next[i] = None;
+                self.repeat_count[i] = 0;
                 return None;
             }
             match self.next[i] {
-                None => self.next[i] = Some(now + first),
-                Some(at) if now >= at => self.next[i] = Some(now + repeat),
+                None => {
+                    self.repeat_count[i] = 0;
+                    self.next[i] = Some(now + first);
+                }
+                Some(at) if now >= at => {
+                    let interval = accelerated_repeat(repeat, self.repeat_count[i]);
+                    self.repeat_count[i] = self.repeat_count[i].saturating_add(1);
+                    self.next[i] = Some(now + interval);
+                }
                 Some(_) => return None,
             }
             Some(dir)
@@ -928,7 +1064,10 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                             // never arm a direction timer in a hidden window.
                             state.dpad = [false; 4];
                             state.stick = [false; 4];
+                            state.next = [None; 4];
+                            state.repeat_count = [0; 4];
                             state.scroll_dir = 0;
+                            state.next_scroll = None;
                         }
                     }
                     if !active {
@@ -950,6 +1089,12 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     let transition = confirm.update(&frame.pads, bit, &mut presses, Instant::now());
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     navigation.resolve(&mut held, &presses);
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    if presses.iter().copied().any(is_repeat_boundary) {
+                        for pad in held.values_mut() {
+                            pad.cancel_repeats();
+                        }
+                    }
                     for p in presses.drain(..) {
                         if !send(PadEvent::Press(p)) {
                             return;
@@ -1927,6 +2072,174 @@ mod tests {
             assert!(held.due(t3 + repeat, first, repeat).next().is_none());
             assert_eq!(held.due(t3 + first, first, repeat).collect::<Vec<_>>(), [Dir::Down]);
         }
+    }
+
+    #[test]
+    fn rapid_direction_reversal_fires_immediately_and_resets_acceleration() {
+        let (first, repeat) = repeat_times(1);
+        let mut held = HeldDirections::default();
+        let mut out = Vec::new();
+        let mut now = Instant::now();
+
+        // Hold stick Down long enough to enter fast-scroll acceleration.
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, ly: -0.9, ..Default::default() },
+            &mut out,
+            false,
+        );
+        assert_eq!(held.due(now, first, repeat).collect::<Vec<_>>(), [Dir::Down]);
+        now += first;
+        for _ in 0..10 {
+            assert_eq!(held.due(now, first, repeat).collect::<Vec<_>>(), [Dir::Down]);
+            let wait = held.next_deadline().unwrap().saturating_duration_since(now);
+            now += wait;
+        }
+        assert!(held.repeat_count[1] >= 10);
+
+        // Snap directly from Down (-0.9) to Up (+0.9) without a neutral sample.
+        // Up must fire on the very same frame (<1 frame) with zero ghost Down,
+        // and must start fresh with the full initial delay (no inherited acceleration).
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, ly: 0.9, ..Default::default() },
+            &mut out,
+            false,
+        );
+        assert_eq!(held.repeat_count[1], 0);
+        assert_eq!(held.due(now, first, repeat).collect::<Vec<_>>(), [Dir::Up]);
+        assert!(held.due(now + first - Duration::from_millis(1), first, repeat).next().is_none());
+        assert_eq!(held.due(now + first, first, repeat).collect::<Vec<_>>(), [Dir::Up]);
+        assert!(held.due(now + first + repeat - Duration::from_millis(1), first, repeat).next().is_none());
+        assert_eq!(held.due(now + first + repeat, first, repeat).collect::<Vec<_>>(), [Dir::Up]);
+
+        // Rapid D-pad Left -> Right reversal also fires immediately with no ghost Left.
+        let t_dpad = now + first + repeat + Duration::from_millis(5);
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, buttons: BTN_DPAD_LEFT, ..Default::default() },
+            &mut out,
+            false,
+        );
+        assert_eq!(held.due(t_dpad, first, repeat).collect::<Vec<_>>(), [Dir::Left]);
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, buttons: BTN_DPAD_RIGHT, ..Default::default() },
+            &mut out,
+            false,
+        );
+        assert_eq!(held.due(t_dpad + Duration::from_millis(8), first, repeat).collect::<Vec<_>>(), [Dir::Right]);
+
+        // Rapid right-stick scroll reversal skips neutral and fires immediately.
+        let t_scroll = t_dpad + Duration::from_millis(16);
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, ry: -0.9, ..Default::default() },
+            &mut out,
+            false,
+        );
+        assert_eq!(held.due_scroll(t_scroll), Some(1));
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, ry: 0.9, ..Default::default() },
+            &mut out,
+            false,
+        );
+        assert_eq!(held.due_scroll(t_scroll + Duration::from_millis(10)), Some(-1));
+    }
+
+    #[test]
+    fn repeat_acceleration_ramps_smoothly_and_clamps_at_floor() {
+        // Normal initial delay stays within the comfortable 320–380ms window.
+        let normal_first = repeat_times(1).0;
+        assert!(normal_first >= Duration::from_millis(320) && normal_first <= Duration::from_millis(380));
+
+        // Top-speed floors preserve slow > normal > fast ordering.
+        assert!(repeat_floor(repeat_times(0).1) > repeat_floor(repeat_times(1).1));
+        assert!(repeat_floor(repeat_times(1).1) > repeat_floor(repeat_times(2).1));
+
+        for level in [0u8, 1, 2] {
+            let (first, repeat) = repeat_times(level);
+            let floor = repeat_floor(repeat);
+            assert!(floor >= FAST_REPEAT_FLOOR.min(repeat));
+            assert!(floor < repeat);
+            assert_eq!(accelerated_repeat(repeat, 0), repeat);
+
+            let mut held = HeldDirections::default();
+            let mut out = Vec::new();
+            let mut now = Instant::now();
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: BTN_DPAD_DOWN, ..Default::default() },
+                &mut out,
+                false,
+            );
+            assert_eq!(held.due(now, first, repeat).collect::<Vec<_>>(), [Dir::Down]);
+
+            now += first;
+            let mut prev_interval = repeat;
+            let mut saw_faster_than_base = false;
+            for step in 0..24 {
+                assert_eq!(held.due(now, first, repeat).collect::<Vec<_>>(), [Dir::Down]);
+                let interval = held.next_deadline().unwrap().saturating_duration_since(now);
+                if step == 0 {
+                    assert_eq!(interval, repeat);
+                }
+                assert!(interval <= prev_interval, "level {level} step {step}: {interval:?} > {prev_interval:?}");
+                assert!(interval >= floor, "level {level} step {step}: {interval:?} < {floor:?}");
+                if interval < repeat {
+                    saw_faster_than_base = true;
+                }
+                prev_interval = interval;
+                now += interval;
+            }
+            assert!(saw_faster_than_base, "level {level} should accelerate below base repeat");
+            assert_eq!(prev_interval, floor, "level {level} should clamp cleanly at floor");
+        }
+    }
+
+    #[test]
+    fn ghost_repeat_cancelled_on_release_and_overlay_switch_until_neutral() {
+        for boundary in [Press::A, Press::B, Press::Guide, Press::Start, Press::QuickAccess, Press::ToggleOsk] {
+            assert!(is_repeat_boundary(boundary));
+        }
+        for non_boundary in [Press::X, Press::Y, Press::Screenshot, Press::Lb, Press::Rb] {
+            assert!(!is_repeat_boundary(non_boundary));
+        }
+
+        let (first, repeat) = repeat_times(1);
+        let mut held = HeldDirections::default();
+        let mut out = Vec::new();
+        let now = Instant::now();
+
+        // Arm both D-pad Down and right-stick scroll, then trigger an overlay switch
+        // (e.g. closing QAM/Menu/OSK via B / Guide / QuickAccess / ToggleOsk).
+        let held_sample = client::LauncherPadSample { id: 1, buttons: BTN_DPAD_DOWN, ry: -0.9, ..Default::default() };
+        held.update_sample_with_swap(&held_sample, &mut out, false);
+        assert_eq!(held.due(now, first, repeat).collect::<Vec<_>>(), [Dir::Down]);
+        assert_eq!(held.due_scroll(now), Some(1));
+
+        held.cancel_repeats();
+        assert_eq!(held.next_deadline(), None);
+
+        // Still holding Down and right-stick scroll after overlay close must emit zero ghost repeats.
+        held.update_sample_with_swap(&held_sample, &mut out, false);
+        assert!(held.due(now + first, first, repeat).next().is_none());
+        assert_eq!(held.due_scroll(now + first), None);
+        assert_eq!(held.next_deadline(), None);
+
+        // Pressing a fresh orthogonal direction works immediately while the old held direction stays suppressed.
+        let ortho = client::LauncherPadSample { id: 1, buttons: BTN_DPAD_DOWN | BTN_DPAD_RIGHT, ry: -0.9, ..Default::default() };
+        held.update_sample_with_swap(&ortho, &mut out, false);
+        assert_eq!(held.due(now + first, first, repeat).collect::<Vec<_>>(), [Dir::Right]);
+        assert_eq!(held.due_scroll(now + first), None);
+
+        // Returning to neutral clears suppression so subsequent fresh presses respond immediately.
+        held.update_sample_with_swap(&client::LauncherPadSample { id: 1, ..Default::default() }, &mut out, false);
+        assert_eq!(held.next_deadline(), None);
+        held.update_sample_with_swap(&held_sample, &mut out, false);
+        assert_eq!(held.due(now + first * 2, first, repeat).collect::<Vec<_>>(), [Dir::Down]);
+        assert_eq!(held.due_scroll(now + first * 2), Some(1));
+
+        // Releasing a stick to neutral cancels the pending deadline immediately (even before due() runs).
+        held.update_sample_with_swap(&client::LauncherPadSample { id: 1, ly: -0.9, ..Default::default() }, &mut out, false);
+        assert_eq!(held.due(now + first * 3, first, repeat).collect::<Vec<_>>(), [Dir::Down]);
+        assert!(held.next_deadline().is_some());
+        held.update_sample_with_swap(&client::LauncherPadSample { id: 1, ly: 0.0, ..Default::default() }, &mut out, false);
+        assert_eq!(held.next_deadline(), None);
     }
 }
 
