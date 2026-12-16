@@ -24,6 +24,7 @@ pub(crate) mod feedback;
 mod focus;
 #[path = "odin_sway/ipc.rs"]
 mod ipc;
+pub(crate) mod scanout_guard;
 pub(crate) mod text_target;
 mod plan;
 

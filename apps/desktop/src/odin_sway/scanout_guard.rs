@@ -1,0 +1,954 @@
+//! Sway/Vulkan compositor presentation watchdog and `msm_dpu` kernel log audit
+//! for Odin 3.
+//!
+//! Guarantees three Stage 5 robustness invariants:
+//! 1. **Zero swapchain recreate storms**: consecutive `OutOfDate` / `Suboptimal`
+//!    present outcomes are gated by bounded exponential backoff
+//!    (`50ms -> 150ms -> 400ms -> 1000ms` max) and reset immediately on the
+//!    next healthy present.
+//! 2. **Zero persistent black screens**: game-launch, game-exit, and display
+//!    mode transitions arm a recovery deadline (`<= 1500ms`) that emits
+//!    [`SwapchainRecoveryAction::RequestCompositorRepaint`] if the launcher
+//!    fails to present a frame in time (or immediately on
+//!    [`PresentOutcome::BlankFrameDetected`]).
+//! 3. **Strict `ZERO_PANEL_DPU_ERRORS` verification**: [`PanelDpuLogAudit`]
+//!    classifies real `msm_dpu` / MIPI DSI / DRM / vblank-timeout / underrun
+//!    kernel errors while ignoring benign initialization and status lines.
+
+#![allow(dead_code)]
+
+use std::collections::VecDeque;
+
+/// Bounded exponential backoff schedule (in milliseconds) for consecutive
+/// swapchain `OutOfDate` / `Suboptimal` events.
+pub(crate) const RECREATE_BACKOFF_SCHEDULE_MS: [u64; 4] = [50, 150, 400, 1000];
+
+/// Maximum allowed blank-frame recovery deadline (in milliseconds) after game
+/// launch, game exit, or display-mode transitions.
+pub(crate) const MAX_BLANK_FRAME_RECOVERY_DEADLINE_MS: u64 = 1500;
+
+/// Default rolling window size (in healthy frames) for presentation latency
+/// statistics.
+const DEFAULT_PRESENT_WINDOW: usize = 60;
+
+/// Consecutive `Timeout` outcomes before escalating to safe 60Hz refresh.
+const TIMEOUT_FALLBACK_THRESHOLD: u32 = 3;
+
+/// Consecutive `OutOfDate` / `Suboptimal` outcomes before escalating from max
+/// backoff to safe 60Hz refresh when running above 60Hz.
+const RECREATE_STORM_FALLBACK_THRESHOLD: u32 = 8;
+
+/// Outcome of a single compositor/Vulkan swapchain presentation attempt.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PresentOutcome {
+    /// Frame presented successfully with the measured presentation time in ms.
+    Ok { present_ms: f32 },
+    /// Swapchain is usable but no longer matches the surface properties exactly.
+    Suboptimal,
+    /// Swapchain is incompatible with the surface and must be recreated.
+    OutOfDate,
+    /// Presentation or acquire timed out waiting for the compositor / vblank.
+    Timeout,
+    /// Vulkan logical device was lost.
+    DeviceLost,
+    /// Compositor or capture probe detected a blank / unpresented frame.
+    BlankFrameDetected,
+}
+
+/// Recovery action recommended by [`ScanoutWatchdog`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SwapchainRecoveryAction {
+    /// Presentation is healthy or no immediate intervention is needed.
+    None,
+    /// Recreate the swapchain immediately.
+    RecreateNow,
+    /// Defer swapchain recreation by the specified backoff duration (ms).
+    BackoffMs(u64),
+    /// Request an explicit compositor repaint to clear a blank/stale frame.
+    RequestCompositorRepaint,
+    /// Fall back to the known-safe 60Hz panel refresh mode.
+    FallbackSafeRefresh60Hz,
+}
+
+/// Active lifecycle transition being monitored for blank-frame recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransitionKind {
+    GameLaunch,
+    GameExit,
+    DisplayModeChange,
+}
+
+/// Coarse presentation health classification derived from watchdog telemetry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentationHealth {
+    Healthy,
+    Degraded,
+    Critical,
+}
+
+/// Configuration parameters for [`ScanoutWatchdog`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WatchdogConfig {
+    /// Target panel refresh rate in Hz (e.g., 120 or 60).
+    pub target_refresh_hz: u16,
+    /// Deadline (ms) after a transition before requesting a compositor repaint.
+    /// Always clamped to [`MAX_BLANK_FRAME_RECOVERY_DEADLINE_MS`] (`<= 1500ms`).
+    pub blank_frame_deadline_ms: u64,
+    /// Present time (ms) above which an `Ok` frame counts as a dropped/janked
+    /// frame in the rolling drop streak.
+    pub slow_frame_threshold_ms: f32,
+    /// Maximum number of recent healthy frame timings retained for averages.
+    pub rolling_window: usize,
+}
+
+impl Default for WatchdogConfig {
+    fn default() -> Self {
+        Self {
+            target_refresh_hz: 120,
+            blank_frame_deadline_ms: MAX_BLANK_FRAME_RECOVERY_DEADLINE_MS,
+            // 1.5x of a 60Hz frame (25ms) avoids false drop streaks on 60Hz
+            // fallback while catching stalls on both 60Hz and 120Hz panels.
+            slow_frame_threshold_ms: 25.0,
+            rolling_window: DEFAULT_PRESENT_WINDOW,
+        }
+    }
+}
+
+/// Snapshot of rolling presentation health and recovery counters.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PresentationHealthSummary {
+    pub health: PresentationHealth,
+    pub total_presents: u64,
+    pub healthy_presents: u64,
+    pub dropped_frames: u64,
+    pub current_drop_streak: u32,
+    pub max_drop_streak: u32,
+    pub consecutive_recreate_events: u32,
+    pub total_recreate_events: u64,
+    pub consecutive_timeouts: u32,
+    pub blank_frame_recoveries: u64,
+    pub safe_refresh_60hz_active: bool,
+    pub avg_present_ms: Option<f32>,
+    pub max_present_ms: Option<f32>,
+    pub transition_pending: bool,
+}
+
+/// Stateful presentation and scanout watchdog for Sway/Vulkan on Odin 3.
+#[derive(Clone, Debug)]
+pub(crate) struct ScanoutWatchdog {
+    config: WatchdogConfig,
+    consecutive_recreate_events: u32,
+    consecutive_timeouts: u32,
+    current_drop_streak: u32,
+    max_drop_streak: u32,
+    total_presents: u64,
+    healthy_presents: u64,
+    dropped_frames: u64,
+    total_recreate_events: u64,
+    blank_frame_recoveries: u64,
+    safe_refresh_60hz_active: bool,
+    last_healthy_present_ms: Option<u64>,
+    active_transition: Option<(TransitionKind, u64)>,
+    transition_deadline_tripped: bool,
+    rolling_present_ms: VecDeque<f32>,
+}
+
+impl Default for ScanoutWatchdog {
+    fn default() -> Self {
+        Self::new(WatchdogConfig::default())
+    }
+}
+
+impl ScanoutWatchdog {
+    /// Creates a new watchdog with the supplied configuration, clamping
+    /// `blank_frame_deadline_ms` to [`MAX_BLANK_FRAME_RECOVERY_DEADLINE_MS`].
+    pub(crate) fn new(mut config: WatchdogConfig) -> Self {
+        if config.target_refresh_hz == 0 {
+            config.target_refresh_hz = 60;
+        }
+        config.blank_frame_deadline_ms = config
+            .blank_frame_deadline_ms
+            .clamp(1, MAX_BLANK_FRAME_RECOVERY_DEADLINE_MS);
+        if !config.slow_frame_threshold_ms.is_finite() || config.slow_frame_threshold_ms <= 0.0 {
+            config.slow_frame_threshold_ms = 25.0;
+        }
+        if config.rolling_window == 0 {
+            config.rolling_window = DEFAULT_PRESENT_WINDOW;
+        }
+        let capacity = config.rolling_window;
+        Self {
+            config,
+            consecutive_recreate_events: 0,
+            consecutive_timeouts: 0,
+            current_drop_streak: 0,
+            max_drop_streak: 0,
+            total_presents: 0,
+            healthy_presents: 0,
+            dropped_frames: 0,
+            total_recreate_events: 0,
+            blank_frame_recoveries: 0,
+            safe_refresh_60hz_active: config.target_refresh_hz <= 60,
+            last_healthy_present_ms: None,
+            active_transition: None,
+            transition_deadline_tripped: false,
+            rolling_present_ms: VecDeque::with_capacity(capacity),
+        }
+    }
+
+    /// Arms the blank-frame recovery deadline for a game launch transition.
+    pub(crate) fn begin_game_launch(&mut self, now_ms: u64) {
+        self.begin_transition(TransitionKind::GameLaunch, now_ms);
+    }
+
+    /// Arms the blank-frame recovery deadline for a game exit transition back
+    /// to the launcher.
+    pub(crate) fn begin_game_exit(&mut self, now_ms: u64) {
+        self.begin_transition(TransitionKind::GameExit, now_ms);
+    }
+
+    /// Arms the blank-frame recovery deadline for a display-mode or dock
+    /// transition.
+    pub(crate) fn begin_display_transition(&mut self, now_ms: u64) {
+        self.begin_transition(TransitionKind::DisplayModeChange, now_ms);
+    }
+
+    fn begin_transition(&mut self, kind: TransitionKind, now_ms: u64) {
+        self.active_transition = Some((kind, now_ms));
+        self.transition_deadline_tripped = false;
+    }
+
+    /// Checks whether an armed game-launch / game-exit / display transition has
+    /// exceeded the blank-frame recovery deadline without a healthy present.
+    pub(crate) fn poll_deadline(&mut self, now_ms: u64) -> SwapchainRecoveryAction {
+        let Some((kind, started_ms)) = self.active_transition else {
+            return SwapchainRecoveryAction::None;
+        };
+        let elapsed = now_ms.saturating_sub(started_ms);
+        if elapsed >= self.config.blank_frame_deadline_ms {
+            self.blank_frame_recoveries = self.blank_frame_recoveries.saturating_add(1);
+            self.transition_deadline_tripped = true;
+            // Re-arm from `now_ms` so repeated polls do not spam repaints every tick.
+            self.active_transition = Some((kind, now_ms));
+            return SwapchainRecoveryAction::RequestCompositorRepaint;
+        }
+        SwapchainRecoveryAction::None
+    }
+
+    /// Records a presentation outcome at monotonic timestamp `now_ms` and
+    /// returns the bounded recovery action to execute.
+    pub(crate) fn record_present(
+        &mut self,
+        outcome: PresentOutcome,
+        now_ms: u64,
+    ) -> SwapchainRecoveryAction {
+        self.total_presents = self.total_presents.saturating_add(1);
+
+        match outcome {
+            PresentOutcome::Ok { present_ms } => {
+                self.healthy_presents = self.healthy_presents.saturating_add(1);
+                self.consecutive_recreate_events = 0;
+                self.consecutive_timeouts = 0;
+                self.last_healthy_present_ms = Some(now_ms);
+                self.active_transition = None;
+                self.transition_deadline_tripped = false;
+
+                if present_ms.is_finite() && present_ms >= 0.0 {
+                    if self.rolling_present_ms.len() == self.config.rolling_window {
+                        self.rolling_present_ms.pop_front();
+                    }
+                    self.rolling_present_ms.push_back(present_ms);
+
+                    if present_ms > self.config.slow_frame_threshold_ms {
+                        self.record_drop();
+                    } else {
+                        self.current_drop_streak = 0;
+                    }
+                } else {
+                    self.record_drop();
+                }
+
+                SwapchainRecoveryAction::None
+            }
+            PresentOutcome::Suboptimal | PresentOutcome::OutOfDate => {
+                self.consecutive_recreate_events =
+                    self.consecutive_recreate_events.saturating_add(1);
+                self.total_recreate_events = self.total_recreate_events.saturating_add(1);
+                self.record_drop();
+
+                if self.consecutive_recreate_events == 1 {
+                    SwapchainRecoveryAction::RecreateNow
+                } else if !self.safe_refresh_60hz_active
+                    && self.consecutive_recreate_events >= RECREATE_STORM_FALLBACK_THRESHOLD
+                {
+                    self.safe_refresh_60hz_active = true;
+                    SwapchainRecoveryAction::FallbackSafeRefresh60Hz
+                } else {
+                    let step_idx = ((self.consecutive_recreate_events - 2) as usize)
+                        .min(RECREATE_BACKOFF_SCHEDULE_MS.len() - 1);
+                    SwapchainRecoveryAction::BackoffMs(RECREATE_BACKOFF_SCHEDULE_MS[step_idx])
+                }
+            }
+            PresentOutcome::Timeout => {
+                self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+                self.record_drop();
+
+                if !self.safe_refresh_60hz_active
+                    && self.consecutive_timeouts >= TIMEOUT_FALLBACK_THRESHOLD
+                {
+                    self.safe_refresh_60hz_active = true;
+                    SwapchainRecoveryAction::FallbackSafeRefresh60Hz
+                } else {
+                    let step_idx = ((self.consecutive_timeouts - 1) as usize)
+                        .min(RECREATE_BACKOFF_SCHEDULE_MS.len() - 1);
+                    SwapchainRecoveryAction::BackoffMs(RECREATE_BACKOFF_SCHEDULE_MS[step_idx])
+                }
+            }
+            PresentOutcome::DeviceLost => {
+                self.record_drop();
+                if !self.safe_refresh_60hz_active {
+                    self.safe_refresh_60hz_active = true;
+                    SwapchainRecoveryAction::FallbackSafeRefresh60Hz
+                } else {
+                    SwapchainRecoveryAction::RecreateNow
+                }
+            }
+            PresentOutcome::BlankFrameDetected => {
+                self.record_drop();
+                self.blank_frame_recoveries = self.blank_frame_recoveries.saturating_add(1);
+                SwapchainRecoveryAction::RequestCompositorRepaint
+            }
+        }
+    }
+
+    /// Returns a summary of rolling presentation health and recovery metrics.
+    pub(crate) fn health_summary(&self) -> PresentationHealthSummary {
+        let (avg_present_ms, max_present_ms) = if self.rolling_present_ms.is_empty() {
+            (None, None)
+        } else {
+            let mut sum = 0.0_f64;
+            let mut max_val = 0.0_f32;
+            for &ms in &self.rolling_present_ms {
+                sum += f64::from(ms);
+                if ms > max_val {
+                    max_val = ms;
+                }
+            }
+            let avg = (sum / self.rolling_present_ms.len() as f64) as f32;
+            (Some(avg), Some(max_val))
+        };
+
+        let health = if (self.safe_refresh_60hz_active && self.config.target_refresh_hz > 60)
+            || self.consecutive_recreate_events >= 4
+            || self.consecutive_timeouts >= TIMEOUT_FALLBACK_THRESHOLD
+            || self.current_drop_streak >= 10
+            || self.transition_deadline_tripped
+        {
+            PresentationHealth::Critical
+        } else if self.consecutive_recreate_events >= 1
+            || self.consecutive_timeouts >= 1
+            || self.current_drop_streak >= 3
+        {
+            PresentationHealth::Degraded
+        } else {
+            PresentationHealth::Healthy
+        };
+
+        PresentationHealthSummary {
+            health,
+            total_presents: self.total_presents,
+            healthy_presents: self.healthy_presents,
+            dropped_frames: self.dropped_frames,
+            current_drop_streak: self.current_drop_streak,
+            max_drop_streak: self.max_drop_streak,
+            consecutive_recreate_events: self.consecutive_recreate_events,
+            total_recreate_events: self.total_recreate_events,
+            consecutive_timeouts: self.consecutive_timeouts,
+            blank_frame_recoveries: self.blank_frame_recoveries,
+            safe_refresh_60hz_active: self.safe_refresh_60hz_active,
+            avg_present_ms,
+            max_present_ms,
+            transition_pending: self.active_transition.is_some(),
+        }
+    }
+
+    /// Clears the 60Hz safe-refresh latch after an explicit mode restoration.
+    pub(crate) fn clear_safe_refresh_fallback(&mut self) {
+        self.safe_refresh_60hz_active = self.config.target_refresh_hz <= 60;
+    }
+
+    fn record_drop(&mut self) {
+        self.dropped_frames = self.dropped_frames.saturating_add(1);
+        self.current_drop_streak = self.current_drop_streak.saturating_add(1);
+        if self.current_drop_streak > self.max_drop_streak {
+            self.max_drop_streak = self.current_drop_streak;
+        }
+    }
+}
+
+/// Classification of a real Odin 3 display / `msm_dpu` / MIPI DSI / DRM kernel
+/// error detected in `dmesg`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DpuFaultKind {
+    /// Display Pipeline Unit hardware underrun.
+    DpuUnderrun,
+    /// Vblank, `flip_done`, or `frame_done` wait timeout.
+    VblankTimeout,
+    /// MIPI DSI command, transfer, PHY, or PLL error.
+    DsiTransferError,
+    /// DRM atomic commit, CRTC, or mode-set error.
+    DrmAtomicError,
+    /// Panel ESD, tearing-effect, or power/reset failure.
+    PanelError,
+    /// General `msm_dpu` / MDP / display SMMU driver error.
+    DpuDriverError,
+}
+
+/// Single classified kernel log finding produced by [`PanelDpuLogAudit`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DpuLogFinding {
+    pub line_number: usize,
+    pub kind: DpuFaultKind,
+    pub line: String,
+}
+
+/// Aggregate result of auditing a kernel `dmesg` buffer against the
+/// `ZERO_PANEL_DPU_ERRORS` verification contract.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PanelDpuAuditReport {
+    pub lines_scanned: usize,
+    pub findings: Vec<DpuLogFinding>,
+}
+
+impl PanelDpuAuditReport {
+    /// Returns `true` iff zero real panel/DPU/DSI/DRM kernel errors were found.
+    pub(crate) fn zero_panel_dpu_errors(&self) -> bool {
+        self.findings.is_empty()
+    }
+}
+
+/// Kernel `dmesg` auditor enforcing the `ZERO_PANEL_DPU_ERRORS` verification
+/// contract on Odin 3 `msm_dpu`.
+pub(crate) struct PanelDpuLogAudit;
+
+impl PanelDpuLogAudit {
+    /// Classifies a single kernel `dmesg` line.
+    ///
+    /// Returns `Some(DpuFaultKind)` for real `msm_dpu` / MIPI DSI / DRM /
+    /// vblank-timeout / underrun errors and `None` for benign info/init lines
+    /// or unrelated kernel subsystems.
+    pub(crate) fn classify_kernel_dmesg_line(line: &str) -> Option<DpuFaultKind> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        if !is_display_subsystem_line(&lower) {
+            return None;
+        }
+
+        let has_drm_error_tag = lower.contains("*error*");
+        if !has_drm_error_tag && is_benign_zero_error_status(&lower) {
+            return None;
+        }
+
+        // 1. Vblank / flip_done / frame_done timeouts.
+        if is_vblank_timeout(&lower, has_drm_error_tag) {
+            return Some(DpuFaultKind::VblankTimeout);
+        }
+
+        // 2. DPU hardware underruns.
+        if is_dpu_underrun(&lower, has_drm_error_tag) {
+            return Some(DpuFaultKind::DpuUnderrun);
+        }
+
+        // 3. MIPI DSI transfer / PHY / PLL / ACK errors.
+        if is_dsi_error(&lower, has_drm_error_tag) {
+            return Some(DpuFaultKind::DsiTransferError);
+        }
+
+        // 4. Panel ESD / power / TE failures.
+        if is_panel_error(&lower, has_drm_error_tag) {
+            return Some(DpuFaultKind::PanelError);
+        }
+
+        // 5. DRM atomic commit / CRTC / mode-set errors.
+        if is_drm_atomic_error(&lower, has_drm_error_tag) {
+            return Some(DpuFaultKind::DrmAtomicError);
+        }
+
+        // 6. General msm_dpu / MDP / display SMMU errors.
+        if is_general_dpu_error(&lower, has_drm_error_tag) {
+            return Some(DpuFaultKind::DpuDriverError);
+        }
+
+        None
+    }
+
+    /// Audits an entire `dmesg` text payload line by line.
+    pub(crate) fn audit_dmesg(dmesg: &str) -> PanelDpuAuditReport {
+        Self::audit_lines(dmesg.lines())
+    }
+
+    /// Audits an iterator of kernel log lines.
+    pub(crate) fn audit_lines<'a, I>(lines: I) -> PanelDpuAuditReport
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        let mut report = PanelDpuAuditReport::default();
+        for (idx, line) in lines.into_iter().enumerate() {
+            report.lines_scanned += 1;
+            if let Some(kind) = Self::classify_kernel_dmesg_line(line) {
+                report.findings.push(DpuLogFinding {
+                    line_number: idx + 1,
+                    kind,
+                    line: line.trim().to_owned(),
+                });
+            }
+        }
+        report
+    }
+}
+
+/// Convenience wrapper for [`PanelDpuLogAudit::classify_kernel_dmesg_line`].
+pub(crate) fn classify_kernel_dmesg_line(line: &str) -> Option<DpuFaultKind> {
+    PanelDpuLogAudit::classify_kernel_dmesg_line(line)
+}
+
+fn is_display_subsystem_line(lower: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "msm_dpu",
+        "dpu_",
+        "mdp",
+        "msm_dsi",
+        "dsi_",
+        "dsi-",
+        "dsi:",
+        "mipi_dsi",
+        "[drm",
+        "drm_",
+        "drm:",
+        "vblank",
+        "flip_done",
+        "frame_done",
+        "commit_done",
+        "scanout",
+        "panel-",
+        "panel:",
+        "amoled",
+        "oled",
+    ];
+    if MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    contains_word(lower, "dsi")
+        || contains_word(lower, "dpu")
+        || contains_word(lower, "crtc")
+        || contains_word(lower, "kms")
+        || contains_word(lower, "panel")
+}
+
+fn is_benign_zero_error_status(lower: &str) -> bool {
+    const ZERO_STATUS: &[&str] = &[
+        "0 errors",
+        "errors: 0",
+        "error: 0",
+        "error=0",
+        "error_count=0",
+        "error count: 0",
+        "underrun_count=0",
+        "underrun count: 0",
+        "underruns: 0",
+        "no error",
+        "no errors",
+    ];
+    ZERO_STATUS.iter().any(|s| lower.contains(s))
+}
+
+fn has_timeout_indicator(lower: &str) -> bool {
+    lower.contains("timed out") || contains_word(lower, "timeout")
+}
+
+fn has_generic_fault_indicator(lower: &str, has_drm_error_tag: bool) -> bool {
+    has_drm_error_tag
+        || has_timeout_indicator(lower)
+        || contains_word(lower, "error")
+        || contains_word(lower, "err")
+        || contains_word(lower, "fail")
+        || contains_word(lower, "failed")
+        || contains_word(lower, "failure")
+        || contains_word(lower, "fault")
+        || contains_word(lower, "hang")
+        || contains_word(lower, "hung")
+        || contains_word(lower, "panic")
+        || contains_word(lower, "oops")
+        || lower.contains("bug:")
+        || lower.contains("warn_on")
+}
+
+fn is_vblank_timeout(lower: &str, has_drm_error_tag: bool) -> bool {
+    let is_vblank_related = lower.contains("vblank")
+        || lower.contains("flip_done")
+        || lower.contains("frame_done")
+        || lower.contains("commit_done")
+        || lower.contains("wait_for_vblank");
+    if !is_vblank_related {
+        return false;
+    }
+    has_timeout_indicator(lower)
+        || (has_drm_error_tag && (lower.contains("wait") || lower.contains("miss")))
+        || (lower.contains("vblank") && (contains_word(lower, "failed") || contains_word(lower, "error")))
+}
+
+fn is_dpu_underrun(lower: &str, has_drm_error_tag: bool) -> bool {
+    if !lower.contains("underrun") {
+        return false;
+    }
+    if !has_drm_error_tag
+        && (lower.contains("underrun_irq") || lower.contains("registering underrun"))
+        && !lower.contains("detected")
+        && !lower.contains("callback")
+    {
+        return false;
+    }
+    true
+}
+
+fn is_dsi_error(lower: &str, has_drm_error_tag: bool) -> bool {
+    let is_dsi = lower.contains("msm_dsi")
+        || lower.contains("dsi_")
+        || lower.contains("dsi-")
+        || lower.contains("dsi:")
+        || lower.contains("mipi_dsi")
+        || contains_word(lower, "dsi");
+    if !is_dsi {
+        return false;
+    }
+    has_generic_fault_indicator(lower, has_drm_error_tag)
+        || lower.contains("overflow")
+        || lower.contains("underflow")
+        || lower.contains("ack error")
+        || lower.contains("crc error")
+        || lower.contains("ecc error")
+        || contains_word(lower, "stall")
+        || contains_word(lower, "abort")
+        || contains_word(lower, "nack")
+        || contains_word(lower, "nak")
+}
+
+fn is_panel_error(lower: &str, has_drm_error_tag: bool) -> bool {
+    let is_panel = lower.contains("panel-")
+        || lower.contains("panel:")
+        || lower.contains("amoled")
+        || lower.contains("oled")
+        || contains_word(lower, "esd")
+        || lower.contains("te_irq")
+        || contains_word(lower, "panel");
+    if !is_panel {
+        return false;
+    }
+    has_generic_fault_indicator(lower, has_drm_error_tag)
+        || lower.contains("esd check")
+        || contains_word(lower, "dead")
+}
+
+fn is_drm_atomic_error(lower: &str, has_drm_error_tag: bool) -> bool {
+    let is_drm_atomic = lower.contains("[drm")
+        || lower.contains("drm_")
+        || lower.contains("drm:")
+        || lower.contains("atomic")
+        || contains_word(lower, "crtc")
+        || contains_word(lower, "kms");
+    if !is_drm_atomic {
+        return false;
+    }
+    let has_atomic_context = lower.contains("atomic")
+        || lower.contains("commit")
+        || lower.contains("mode")
+        || lower.contains("pageflip")
+        || lower.contains("page flip")
+        || contains_word(lower, "crtc")
+        || contains_word(lower, "plane");
+    has_atomic_context && has_generic_fault_indicator(lower, has_drm_error_tag)
+}
+
+fn is_general_dpu_error(lower: &str, has_drm_error_tag: bool) -> bool {
+    let is_dpu = lower.contains("msm_dpu")
+        || lower.contains("dpu_")
+        || lower.contains("mdp")
+        || lower.contains("[drm")
+        || lower.contains("drm_")
+        || lower.contains("drm:")
+        || lower.contains("scanout")
+        || contains_word(lower, "dpu");
+    if !is_dpu {
+        return false;
+    }
+    has_generic_fault_indicator(lower, has_drm_error_tag) || lower.contains("smmu")
+}
+
+/// Checks whether `word` occurs in `haystack` bounded by non-alphanumeric
+/// ASCII characters (or string edges), avoiding substring false positives like
+/// `"change"` matching `"hang"` or `"default"` matching `"fault"`.
+fn contains_word(haystack: &str, word: &str) -> bool {
+    if word.is_empty() || word.len() > haystack.len() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(word) {
+        let start = offset + pos;
+        let end = start + word.len();
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = start
+            + haystack[start..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swapchain_storm_backoff_schedule_and_healthy_reset() {
+        let mut wd = ScanoutWatchdog::default();
+
+        // 1st OutOfDate recreates immediately.
+        assert_eq!(
+            wd.record_present(PresentOutcome::OutOfDate, 100),
+            SwapchainRecoveryAction::RecreateNow
+        );
+        // Consecutive OutOfDate/Suboptimal follow 50 -> 150 -> 400 -> 1000ms max.
+        assert_eq!(
+            wd.record_present(PresentOutcome::Suboptimal, 116),
+            SwapchainRecoveryAction::BackoffMs(50)
+        );
+        assert_eq!(
+            wd.record_present(PresentOutcome::OutOfDate, 132),
+            SwapchainRecoveryAction::BackoffMs(150)
+        );
+        assert_eq!(
+            wd.record_present(PresentOutcome::Suboptimal, 148),
+            SwapchainRecoveryAction::BackoffMs(400)
+        );
+        assert_eq!(
+            wd.record_present(PresentOutcome::OutOfDate, 164),
+            SwapchainRecoveryAction::BackoffMs(1000)
+        );
+        // Capped at 1000ms.
+        assert_eq!(
+            wd.record_present(PresentOutcome::OutOfDate, 180),
+            SwapchainRecoveryAction::BackoffMs(1000)
+        );
+
+        let mid = wd.health_summary();
+        assert_eq!(mid.health, PresentationHealth::Critical);
+        assert_eq!(mid.consecutive_recreate_events, 6);
+        assert_eq!(mid.current_drop_streak, 6);
+
+        // Healthy present resets the storm backoff and drop streak.
+        assert_eq!(
+            wd.record_present(PresentOutcome::Ok { present_ms: 8.2 }, 500),
+            SwapchainRecoveryAction::None
+        );
+        let recovered = wd.health_summary();
+        assert_eq!(recovered.health, PresentationHealth::Healthy);
+        assert_eq!(recovered.consecutive_recreate_events, 0);
+        assert_eq!(recovered.current_drop_streak, 0);
+        assert_eq!(recovered.max_drop_streak, 6);
+        assert_eq!(recovered.healthy_presents, 1);
+
+        // Next OutOfDate starts fresh at RecreateNow.
+        assert_eq!(
+            wd.record_present(PresentOutcome::OutOfDate, 600),
+            SwapchainRecoveryAction::RecreateNow
+        );
+    }
+
+    #[test]
+    fn sustained_recreate_storm_and_timeouts_fallback_to_60hz() {
+        let mut wd = ScanoutWatchdog::default();
+        for i in 0..7 {
+            let action = wd.record_present(PresentOutcome::OutOfDate, 100 + i * 16);
+            assert_ne!(action, SwapchainRecoveryAction::FallbackSafeRefresh60Hz);
+        }
+        // 8th consecutive recreate event on 120Hz escalates to safe 60Hz.
+        assert_eq!(
+            wd.record_present(PresentOutcome::OutOfDate, 300),
+            SwapchainRecoveryAction::FallbackSafeRefresh60Hz
+        );
+        assert!(wd.health_summary().safe_refresh_60hz_active);
+
+        // Timeout streak on a fresh 120Hz watchdog also escalates after 3 timeouts.
+        let mut wd_timeout = ScanoutWatchdog::default();
+        assert_eq!(
+            wd_timeout.record_present(PresentOutcome::Timeout, 10),
+            SwapchainRecoveryAction::BackoffMs(50)
+        );
+        assert_eq!(
+            wd_timeout.record_present(PresentOutcome::Timeout, 60),
+            SwapchainRecoveryAction::BackoffMs(150)
+        );
+        assert_eq!(
+            wd_timeout.record_present(PresentOutcome::Timeout, 210),
+            SwapchainRecoveryAction::FallbackSafeRefresh60Hz
+        );
+
+        // DeviceLost on 120Hz falls back to 60Hz; on already-60Hz recreates immediately.
+        let mut wd_lost = ScanoutWatchdog::default();
+        assert_eq!(
+            wd_lost.record_present(PresentOutcome::DeviceLost, 50),
+            SwapchainRecoveryAction::FallbackSafeRefresh60Hz
+        );
+        assert_eq!(
+            wd_lost.record_present(PresentOutcome::DeviceLost, 100),
+            SwapchainRecoveryAction::RecreateNow
+        );
+    }
+
+    #[test]
+    fn blank_frame_recovery_deadline_after_game_exit() {
+        // Deadline configured above 1500ms must be clamped to <= 1500ms.
+        let mut wd = ScanoutWatchdog::new(WatchdogConfig {
+            blank_frame_deadline_ms: 5000,
+            ..WatchdogConfig::default()
+        });
+
+        wd.begin_game_exit(1000);
+        assert!(wd.health_summary().transition_pending);
+
+        // Before 1500ms elapses, no forced repaint yet.
+        assert_eq!(wd.poll_deadline(2499), SwapchainRecoveryAction::None);
+
+        // At 1500ms without launcher present, emits RequestCompositorRepaint.
+        assert_eq!(
+            wd.poll_deadline(2500),
+            SwapchainRecoveryAction::RequestCompositorRepaint
+        );
+        assert_eq!(wd.health_summary().blank_frame_recoveries, 1);
+        assert_eq!(wd.health_summary().health, PresentationHealth::Critical);
+
+        // Re-armed from 2500ms so immediate re-poll does not spam.
+        assert_eq!(wd.poll_deadline(2600), SwapchainRecoveryAction::None);
+
+        // Healthy launcher frame clears transition and restores healthy status.
+        assert_eq!(
+            wd.record_present(PresentOutcome::Ok { present_ms: 7.5 }, 2650),
+            SwapchainRecoveryAction::None
+        );
+        let summary = wd.health_summary();
+        assert!(!summary.transition_pending);
+        assert_eq!(summary.health, PresentationHealth::Healthy);
+        assert_eq!(wd.poll_deadline(5000), SwapchainRecoveryAction::None);
+    }
+
+    #[test]
+    fn explicit_blank_frame_outcome_requests_repaint_immediately() {
+        let mut wd = ScanoutWatchdog::default();
+        assert_eq!(
+            wd.record_present(PresentOutcome::BlankFrameDetected, 420),
+            SwapchainRecoveryAction::RequestCompositorRepaint
+        );
+        let summary = wd.health_summary();
+        assert_eq!(summary.blank_frame_recoveries, 1);
+        assert_eq!(summary.dropped_frames, 1);
+        assert_eq!(summary.current_drop_streak, 1);
+    }
+
+    #[test]
+    fn rolling_present_latency_and_slow_frame_drop_streak() {
+        let mut wd = ScanoutWatchdog::default();
+        wd.record_present(PresentOutcome::Ok { present_ms: 8.0 }, 10);
+        wd.record_present(PresentOutcome::Ok { present_ms: 10.0 }, 20);
+        wd.record_present(PresentOutcome::Ok { present_ms: 30.0 }, 50);
+        wd.record_present(PresentOutcome::Ok { present_ms: 32.0 }, 82);
+        wd.record_present(PresentOutcome::Ok { present_ms: 34.0 }, 116);
+
+        let summary = wd.health_summary();
+        assert_eq!(summary.health, PresentationHealth::Degraded);
+        assert_eq!(summary.current_drop_streak, 3);
+        assert_eq!(summary.max_drop_streak, 3);
+        assert_eq!(summary.max_present_ms, Some(34.0));
+        assert!(summary.avg_present_ms.is_some());
+    }
+
+    #[test]
+    fn dmesg_classifies_real_msm_dpu_dsi_drm_errors() {
+        assert_eq!(
+            PanelDpuLogAudit::classify_kernel_dmesg_line(
+                "[  124.512340] [drm:dpu_encoder_phys_vid_wait_for_vblank] *ERROR* vblank wait timed out"
+            ),
+            Some(DpuFaultKind::VblankTimeout)
+        );
+        assert_eq!(
+            PanelDpuLogAudit::classify_kernel_dmesg_line(
+                "[  125.100000] [drm:drm_atomic_helper_wait_for_flip_done] *ERROR* [CRTC:51:crtc-0] flip_done timed out"
+            ),
+            Some(DpuFaultKind::VblankTimeout)
+        );
+        assert_eq!(
+            PanelDpuLogAudit::classify_kernel_dmesg_line(
+                "[  126.000100] msm_dpu ae01000.display-controller: [drm:dpu_encoder_underrun_callback] *ERROR* underrun on intf 1"
+            ),
+            Some(DpuFaultKind::DpuUnderrun)
+        );
+        assert_eq!(
+            PanelDpuLogAudit::classify_kernel_dmesg_line(
+                "[  127.000200] msm_dsi ae94000.dsi: dsi_cmd_dma_tx: tx timed out"
+            ),
+            Some(DpuFaultKind::DsiTransferError)
+        );
+        assert_eq!(
+            PanelDpuLogAudit::classify_kernel_dmesg_line(
+                "[  127.000300] msm_dsi ae94000.dsi: [drm:dsi_ctrl_isr] *ERROR* dsi ack error 0x04"
+            ),
+            Some(DpuFaultKind::DsiTransferError)
+        );
+        assert_eq!(
+            PanelDpuLogAudit::classify_kernel_dmesg_line(
+                "[  128.000400] panel-odin3-amoled: esd check failed, scheduling reset"
+            ),
+            Some(DpuFaultKind::PanelError)
+        );
+        assert_eq!(
+            PanelDpuLogAudit::classify_kernel_dmesg_line(
+                "[  129.000500] [drm:dpu_kms_atomic_commit_tail] *ERROR* atomic commit failed (-110)"
+            ),
+            Some(DpuFaultKind::DrmAtomicError)
+        );
+        assert_eq!(
+            PanelDpuLogAudit::classify_kernel_dmesg_line(
+                "[  130.000600] msm_dpu ae01000.display-controller: SMMU context fault during scanout"
+            ),
+            Some(DpuFaultKind::DpuDriverError)
+        );
+    }
+
+    #[test]
+    fn dmesg_ignores_benign_info_and_unrelated_subsystems() {
+        let benign_log = "\
+[    1.234567] [drm] Initialized msm 1.12.0 for ae01000.display-controller on minor 0
+[    1.345678] msm_dpu ae01000.display-controller: bound ae94000.dsi (ops dsi_ops [msm])
+[    1.456789] msm_dsi ae94000.dsi: DSI-1 connected, mode 1080x1920@120Hz
+[    2.000000] [drm] Panel probed: odin3_amoled_120hz, backlight initialized
+[    3.100000] dpu_kms: mode change 60Hz -> 120Hz using default timings
+[    4.200000] drm_vblank: vblank enabled on crtc 0
+[    5.000000] msm_dpu: error_count=0, underrun_count=0
+[    5.100000] usb 1-1: device descriptor read/64, error -71
+[    5.200000] wlan0: beacon timeout, roaming
+";
+        let report = PanelDpuLogAudit::audit_dmesg(benign_log);
+        assert_eq!(report.lines_scanned, 9);
+        assert!(report.zero_panel_dpu_errors());
+        assert!(report.findings.is_empty());
+        assert_eq!(classify_kernel_dmesg_line("   "), None);
+    }
+}
