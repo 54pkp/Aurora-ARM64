@@ -316,6 +316,82 @@ pub async fn run(
         .map_err(|e| e.message)
 }
 
+/// Validate the explicitly requested install library without ever falling back
+/// to `req.steam_root` (internal storage) when an external / SD card target is
+/// unmounted, missing, read-only, or redirected.
+#[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+pub(crate) fn validate_install_library(req: &InstallRequest) -> Result<PathBuf, Failure> {
+    use std::path::Component;
+    if req.library.as_os_str().is_empty()
+        || !req.library.is_absolute()
+        || req.library.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!("Invalid install library path: {}", req.library.display()).into());
+    }
+    let meta = std::fs::metadata(&req.library).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Failure::from(format!(
+                "Selected install library is unavailable or unmounted: {} (will not fall back to internal storage)",
+                req.library.display()
+            ))
+        } else if e.kind() == std::io::ErrorKind::PermissionDenied {
+            Failure::from(format!(
+                "Permission denied for selected install library: {} (will not fall back to internal storage)",
+                req.library.display()
+            ))
+        } else {
+            Failure::from(format!(
+                "Selected install library is unavailable: {} ({e})",
+                req.library.display()
+            ))
+        }
+    })?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "Selected install library is not a directory: {} (will not fall back to internal storage)",
+            req.library.display()
+        )
+        .into());
+    }
+    if meta.permissions().readonly() {
+        return Err(format!(
+            "Selected install library is read-only: {} (will not fall back to internal storage)",
+            req.library.display()
+        )
+        .into());
+    }
+    if req.library != req.steam_root {
+        if let (Ok(canon_lib), Ok(canon_root)) = (std::fs::canonicalize(&req.library), std::fs::canonicalize(&req.steam_root)) {
+            if canon_lib == canon_root || canon_lib.starts_with(&canon_root) {
+                return Err(format!(
+                    "Selected install library {} resolves inside internal storage {}; refusing silent redirect",
+                    req.library.display(),
+                    req.steam_root.display()
+                )
+                .into());
+            }
+        }
+    }
+    let steamapps = req.library.join("steamapps");
+    if let Ok(apps_meta) = std::fs::metadata(&steamapps) {
+        if !apps_meta.is_dir() {
+            return Err(format!(
+                "Selected install library steamapps is not a directory: {}",
+                steamapps.display()
+            )
+            .into());
+        }
+        if apps_meta.permissions().readonly() {
+            return Err(format!(
+                "Selected install library is read-only: {} (will not fall back to internal storage)",
+                steamapps.display()
+            )
+            .into());
+        }
+    }
+    Ok(steamapps.join("common"))
+}
+
 /// Session-only entry point. Preserve typed storage failures until the job
 /// has been either removed or placed on hold.
 pub(crate) async fn run_tracked(
@@ -336,7 +412,7 @@ pub(crate) async fn run_tracked(
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let folder = install_folder_name(&app)?;
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let common = req.library.join("steamapps").join("common");
+    let common = validate_install_library(&req)?;
     let dir = depot::install::resolve_inside(&common, &folder).map_err(|e| e.to_string())?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let old = installed_manifests(&placement.apps, req.app_id);
@@ -1186,5 +1262,46 @@ mod cancel_tests {
         );
         let hosts: Vec<&str> = filtered.iter().map(|s| s.host.as_str()).collect();
         assert_eq!(hosts, ["match-app.example.com", "global.example.com"]);
+    }
+
+    #[test]
+    fn sd_card_target_fails_cleanly_without_falling_back_to_internal_storage() {
+        let base = std::env::temp_dir().join(format!("sir-sd-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let internal = base.join("internal-btrfs");
+        let missing_sd = base.join("unmounted-sdcard").join("SteamLibrary");
+        let mounted_sd = base.join("mounted-sdcard").join("SteamLibrary");
+        std::fs::create_dir_all(internal.join("steamapps")).unwrap();
+        std::fs::create_dir_all(mounted_sd.join("steamapps")).unwrap();
+
+        let mk_req = |library: PathBuf| InstallRequest {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            target: None,
+            app_id: 620,
+            library,
+            steam_root: internal.clone(),
+            branch: "public".into(),
+            language: "english".into(),
+            skip_dlc: vec![],
+            add_dlc: vec![],
+            platform: String::new(),
+        };
+
+        // 1. Unmounted / missing SD card fails cleanly and never redirects to internal storage.
+        let err = validate_install_library(&mk_req(missing_sd.clone())).unwrap_err();
+        assert!(err.message.contains("unmounted") || err.message.contains("unavailable"));
+        assert!(!missing_sd.exists(), "must not create missing SD card directory");
+
+        // 2. Non-directory file at SD card path fails cleanly.
+        let bad_sd = base.join("sd-file");
+        std::fs::write(&bad_sd, b"not-a-dir").unwrap();
+        assert!(validate_install_library(&mk_req(bad_sd)).is_err());
+
+        // 3. Valid mounted SD card resolves strictly to the SD card's steamapps/common.
+        let resolved = validate_install_library(&mk_req(mounted_sd.clone())).unwrap();
+        assert_eq!(resolved, mounted_sd.join("steamapps").join("common"));
+        assert!(!resolved.starts_with(&internal));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

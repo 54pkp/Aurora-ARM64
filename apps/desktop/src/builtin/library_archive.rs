@@ -34,10 +34,18 @@ impl DynamicCollection {
 
     pub(crate) fn limit_summary(&self) -> String {
         match self.rule_spec.as_deref().map(visible_name).filter(|s| !s.is_empty()) {
-            Some(rule) => format!("{} · {} ({}) · {rule}", self.title(), t!("Unsupported"), self.games.len()),
-            None => format!("{} · {} ({})", self.title(), t!("Unsupported"), self.games.len()),
+            Some(rule) => format!("{} · {} ({}) · 规则：{rule}", self.title(), t!("Unsupported"), self.games.len()),
+            None => format!("{} · {} ({}) · 规则受限（仅只读展示）", self.title(), t!("Unsupported"), self.games.len()),
         }
     }
+}
+
+/// Clear Simplified Chinese limitation notice for Steam dynamic collections
+/// so filter rules are explicitly disclosed instead of silently dropped.
+pub(crate) fn dynamic_collection_limitation_banner(count: usize) -> String {
+    format!(
+        "动态合集规则受限（{count} 个）：Steam 动态合集的筛选规则暂不支持在 Aurora 中编辑或自动同步，仅以只读方式保留并展示规则说明，不会静默丢弃或写回 Steam。"
+    )
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -298,10 +306,20 @@ impl Library {
         }
     }
 
+    /// Whether local collections have clear, active account ownership and may be edited.
+    /// Legacy or unowned collections without clear account ownership stay strictly read-only.
+    pub(crate) fn has_collection_ownership(&self) -> bool {
+        !self.collection_demo
+            && self.collection_owner.is_some_and(|id| id != 0 && self.account == Some(id))
+    }
+
     #[allow(dead_code)]
     pub(crate) fn create_local_collection(&mut self, raw_name: &str, games: &[AppId]) -> Result<usize, &'static str> {
         if self.collection_demo {
             return Err("demo");
+        }
+        if !self.has_collection_ownership() {
+            return Err("readonly");
         }
         if !valid_collection_name(raw_name) {
             return Err("invalid");
@@ -323,6 +341,9 @@ impl Library {
         if self.collection_demo {
             return Err("demo");
         }
+        if !self.has_collection_ownership() {
+            return Err("readonly");
+        }
         if index >= self.collections.len() {
             return Err("missing");
         }
@@ -339,7 +360,7 @@ impl Library {
 
     #[allow(dead_code)]
     pub(crate) fn delete_local_collection(&mut self, index: usize) -> bool {
-        if self.collection_demo || index >= self.collections.len() {
+        if !self.has_collection_ownership() || index >= self.collections.len() {
             return false;
         }
         self.delete_collection(index);
@@ -458,6 +479,8 @@ impl Library {
                 .collect::<Vec<_>>()
                 .join(" · ");
             summary.push('\n');
+            summary.push_str(&dynamic_collection_limitation_banner(dynamic.len()));
+            summary.push('\n');
             summary.push_str(&format!("{} ({}): {names}", t!("Unsupported"), dynamic.len()));
         }
         Some((groups, summary))
@@ -503,7 +526,11 @@ impl Library {
                     }
                     if !dynamic.is_empty() {
                         ui.add_space(12.0);
-                        ui.label(w::text_semibold(format!("{} ({})", t!("Unsupported"), dynamic.len()), 15.0, t.text_dim));
+                        ui.group(|ui| {
+                            ui.label(w::text_semibold(format!("{} ({})", t!("Unsupported"), dynamic.len()), 15.0, t.away));
+                            ui.add(egui::Label::new(w::text(dynamic_collection_limitation_banner(dynamic.len()), 13.5, t.away)).wrap());
+                        });
+                        ui.add_space(6.0);
                         for row in &dynamic {
                             ui.push_id(("device-dynamic", owner, row.id.as_str(), row.name.as_str()), |ui| {
                                 ui.add(egui::Label::new(w::text(row.limit_summary(), 14.0, t.text_dim)).wrap());
@@ -1000,5 +1027,53 @@ mod tests {
         assert_eq!(restored.account_dynamic_collections(&state_b).len(), 1);
         assert_eq!(restored.account_dynamic_collections(&state_b)[0].id, "uc-dyn-b");
         assert_eq!(restored.account_dynamic_collections(&state_b)[0].rule_spec.as_deref(), Some("installed:true"));
+    }
+
+    #[test]
+    fn unowned_legacy_collections_stay_strictly_readonly_and_dynamic_banner_is_chinese() {
+        let mut v = Library::default();
+        v.collections.push(named("历史合集", &[42]));
+        // Before ownership is established, mutations are strictly rejected.
+        assert!(!v.has_collection_ownership());
+        assert_eq!(v.create_local_collection("新建", &[1]), Err("readonly"));
+        assert_eq!(v.rename_local_collection(0, "改名"), Err("readonly"));
+        assert!(!v.delete_local_collection(0));
+        assert_eq!(v.collections.len(), 1);
+        assert_eq!(v.collections[0].name, "历史合集");
+
+        // Zero owner or mismatched account/collection_owner also stays strictly read-only.
+        v.collection_owner = Some(0);
+        v.account = Some(0);
+        assert!(!v.has_collection_ownership());
+        assert_eq!(v.create_local_collection("零账号", &[1]), Err("readonly"));
+
+        v.collection_owner = Some(7);
+        v.account = Some(8);
+        assert!(!v.has_collection_ownership());
+        assert_eq!(v.rename_local_collection(0, "越权改名"), Err("readonly"));
+        assert!(!v.delete_local_collection(0));
+
+        // Restoring an unowned legacy snapshot quarantines it into read-only device_collections.
+        v.collection_owner = None;
+        v.account = None;
+        v.restore_collection_profiles(None, Default::default(), Default::default());
+        assert!(v.collections.is_empty());
+        assert_eq!(v.device_collections.view.len(), 1);
+        assert_eq!(v.device_collections.view[0].games, [42]);
+
+        // Dynamic collection rules display a clear Simplified Chinese limitation banner.
+        login(&mut v, 7);
+        assert!(v.has_collection_ownership());
+        v.record_dynamic_rule(7, "uc-dyn-zh", "动作筛选", &[100, 200], Some("tag:Action && deck:verified"));
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        let (_groups, summary) = v.device_overview(&state, None).unwrap();
+        let banner = dynamic_collection_limitation_banner(1);
+        assert!(banner.contains("动态合集规则受限"));
+        assert!(banner.contains("只读"));
+        assert!(banner.contains("不会静默丢弃"));
+        assert!(summary.contains(&banner));
+        assert!(summary.contains("规则：tag:Action && deck:verified"));
     }
 }

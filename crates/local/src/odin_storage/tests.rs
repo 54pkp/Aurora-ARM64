@@ -247,3 +247,58 @@ fn btrfs_subvolumes_are_accepted_only_on_one_btrfs_mount() {
     let unknown = b"30 1 0:28 / / rw - btrfs /dev/nvme0n1p2\n";
     assert_eq!(mount::mount_entry(unknown, 30, mount::Access::Launch).map(|_| ()), Err(IdentityUnknown));
 }
+
+#[test]
+fn sd_card_install_never_silently_falls_back_to_internal_btrfs() {
+    let internal = path("home/odin/.local/share/Steam");
+    let sd_root = path("run/media/odin/SDCard/SteamLibrary");
+    let sd_mount = path("run/media/odin/SDCard");
+
+    // Unmounted SD card whose directory sits on internal `/`, `/run`, or the removable root itself fails cleanly.
+    for (candidate, parent) in [
+        ("/run/media/odin/SDCard/SteamLibrary", "/"),
+        ("/run/media/odin/SDCard/SteamLibrary", "/run"),
+        ("/run/media/odin/SDCard/SteamLibrary", "/run/media"),
+        ("/media/odin/SDCard/SteamLibrary", "/media"),
+        ("/mnt/sdcard/SteamLibrary", "/mnt"),
+    ] {
+        assert_eq!(
+            mount::check_location(Path::new(candidate), Path::new(parent), None),
+            Err(Unavailable),
+            "expected Unavailable for {candidate} when mount point is {parent}"
+        );
+    }
+
+    // Read-only SD card mount fails cleanly with ReadOnly (never silently falls back).
+    let ro_table = b"30 1 0:28 / / rw - btrfs /dev/nvme0n1p2 rw\n\
+                     41 30 179:1 / /run/media/odin/SDCard ro,nosuid - exfat /dev/mmcblk0p1 ro\n";
+    assert_eq!(mount::mount_point(ro_table, 41), Err(ReadOnly));
+
+    // ensure_no_fallback_target propagates Unavailable and ReadOnly without substituting internal storage.
+    assert_eq!(super::ensure_no_fallback_target(&sd_root, Err(Unavailable), &internal), Err(Unavailable));
+    assert_eq!(super::ensure_no_fallback_target(&sd_root, Err(ReadOnly), &internal), Err(ReadOnly));
+
+    // A symlink/alias redirecting the SD card path onto internal Btrfs storage is rejected.
+    let redirected = LibraryId {
+        root: sd_root.clone(),
+        canonical: internal.clone(),
+        mount_point: path(""),
+        ..card()
+    };
+    let space = Space { available: 100_000_000, allocation_unit: 4096 };
+    assert_eq!(
+        super::ensure_no_fallback_target(&sd_root, Ok((redirected, space)), &internal),
+        Err(LibraryChanged)
+    );
+
+    // A genuinely mounted, writable SD card passes and keeps its exact SD card root.
+    let valid_sd = LibraryId {
+        root: sd_root.clone(),
+        canonical: sd_root.clone(),
+        mount_point: sd_mount,
+        ..card()
+    };
+    let (resolved, _) = super::ensure_no_fallback_target(&sd_root, Ok((valid_sd, space)), &internal).unwrap();
+    assert_eq!(resolved.root(), sd_root.as_path());
+    assert_ne!(resolved.canonical_root(), internal.as_path());
+}

@@ -177,13 +177,16 @@ fn parse_mount(
 }
 
 /// A previously used removable path can still contain steamapps on the
-/// underlying disk. Do not treat a parent filesystem as a removable mount.
+/// underlying disk. Do not treat a parent filesystem (including `/`, `/run`,
+/// or a tmpfs mounted directly on `/run/media`, `/media`, or `/mnt`) as a
+/// removable SD card mount.
 pub(super) fn check_location(canonical: &Path, point: &Path, expected: Option<&Path>) -> Result<(), StorageError> {
     if !canonical.starts_with(point) || expected.is_some_and(|mount| mount != point) {
         return Err(StorageError::LibraryChanged);
     }
     for base in ["/run/media", "/media", "/mnt"] {
-        if canonical.starts_with(base) && !point.starts_with(base) {
+        let base_path = Path::new(base);
+        if canonical.starts_with(base_path) && (!point.starts_with(base_path) || point == base_path) {
             return Err(StorageError::Unavailable);
         }
     }

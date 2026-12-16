@@ -4548,3 +4548,522 @@ mod cached_read_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+/// Scoped per-game cleanup targets (never touches saves, shared runtimes, or other games).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupScope {
+    /// `<library>/steamapps/shadercache/<app_id>`
+    ShaderCache,
+    /// `<library>/steamapps/compatdata/<app_id>` (strictly preserving `pfx/drive_c/users`)
+    CompatPrefix,
+}
+
+impl CleanupScope {
+    fn bucket_name(self) -> &'static str {
+        match self {
+            Self::ShaderCache => "shadercache",
+            Self::CompatPrefix => "compatdata",
+        }
+    }
+}
+
+/// One exact path scheduled for scoped cleanup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupTarget {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub file_count: usize,
+    pub is_dir: bool,
+}
+
+/// Preview of a scoped per-game cleanup. Must be explicitly confirmed before any file is touched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupPlan {
+    pub app_id: AppId,
+    pub scope: CleanupScope,
+    pub root: PathBuf,
+    pub targets: Vec<CleanupTarget>,
+    pub total_bytes: u64,
+    pub total_files: usize,
+    pub preserved_paths: Vec<PathBuf>,
+}
+
+/// Result of executing (or cancelling) a [`CleanupPlan`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CleanupReport {
+    pub cancelled: bool,
+    pub removed_paths: Vec<PathBuf>,
+    pub freed_bytes: u64,
+    pub removed_files: usize,
+}
+
+fn measure_real_tree(path: &Path) -> Result<(u64, usize), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("could not inspect {}: {e}", path.display()))?;
+    if crate::is_symlink_or_reparse(&meta) {
+        return Ok((0, 1));
+    }
+    if meta.is_file() {
+        return Ok((meta.len(), 1));
+    }
+    if !meta.is_dir() {
+        return Ok((0, 0));
+    }
+    let mut bytes = 0u64;
+    let mut files = 0usize;
+    let entries = fs::read_dir(path)
+        .map_err(|e| format!("could not read directory {}: {e}", path.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("could not read entry in {}: {e}", path.display()))?;
+        let child = entry.path();
+        let (b, f) = measure_real_tree(&child)?;
+        bytes = bytes.saturating_add(b);
+        files = files.saturating_add(f);
+    }
+    Ok((bytes, files))
+}
+
+fn remove_real_tree(path: &Path) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("could not inspect {}: {e}", path.display())),
+    };
+    if crate::is_symlink_or_reparse(&meta) {
+        return crate::unlink_symlink_or_junction(path, &meta)
+            .map_err(|e| format!("could not unlink {}: {e}", path.display()));
+    }
+    if meta.is_file() {
+        return fs::remove_file(path)
+            .map_err(|e| format!("could not remove file {}: {e}", path.display()));
+    }
+    if meta.is_dir() {
+        let entries = fs::read_dir(path)
+            .map_err(|e| format!("could not read directory {}: {e}", path.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("could not read entry in {}: {e}", path.display()))?;
+            remove_real_tree(&entry.path())?;
+        }
+        fs::remove_dir(path)
+            .map_err(|e| format!("could not remove directory {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn is_compat_save_guard(root: &Path, candidate: &Path) -> bool {
+    let pfx = root.join("pfx");
+    let drive_c = pfx.join("drive_c");
+    let users = drive_c.join("users");
+    candidate == pfx
+        || candidate == drive_c
+        || candidate == users
+        || candidate.starts_with(&users)
+}
+
+fn validate_cleanup_root(root: &Path, scope: CleanupScope, app_id: AppId) -> Result<PathBuf, String> {
+    if app_id == 0 {
+        return Err("refusing cleanup: invalid app id 0".into());
+    }
+    ensure_safe_input_path(root, "cleanup root")?;
+    let expected_app = app_id.to_string();
+    let expected_bucket = scope.bucket_name();
+    let app_name = root.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let Some(bucket_dir) = root.parent() else {
+        return Err(format!("refusing cleanup: unexpected root {}", root.display()));
+    };
+    let bucket_name = bucket_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let Some(steamapps_dir) = bucket_dir.parent() else {
+        return Err(format!("refusing cleanup: unexpected bucket {}", bucket_dir.display()));
+    };
+    let steamapps_name = steamapps_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if app_name != expected_app || bucket_name != expected_bucket || steamapps_name != "steamapps" {
+        return Err(format!(
+            "refusing cleanup: {} is not under steamapps/{expected_bucket}/{expected_app}",
+            root.display()
+        ));
+    }
+    let canon_steamapps = ensure_real_dir(steamapps_dir, "steamapps")?;
+    let canon_bucket = ensure_real_dir(bucket_dir, expected_bucket)?;
+    if canon_bucket.parent() != Some(canon_steamapps.as_path()) {
+        return Err(format!("refusing cleanup: {expected_bucket} escapes steamapps"));
+    }
+    let canon_root = ensure_real_dir(root, "cleanup target")?;
+    if canon_root.parent() != Some(canon_bucket.as_path()) {
+        return Err(format!("refusing cleanup: {} escapes {expected_bucket}", root.display()));
+    }
+    Ok(canon_root)
+}
+
+fn collect_cleanup_target(path: &Path, canon_root: &Path) -> Result<CleanupTarget, String> {
+    ensure_safe_input_path(path, "cleanup entry")?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("could not inspect {}: {e}", path.display()))?;
+    if crate::is_symlink_or_reparse(&meta) {
+        return Err(format!("refusing cleanup: {} is a symlink", path.display()));
+    }
+    let canon = path.canonicalize()
+        .map_err(|e| format!("could not resolve {}: {e}", path.display()))?;
+    if canon == canon_root || !canon.starts_with(canon_root) {
+        return Err(format!("refusing cleanup: {} escapes {}", path.display(), canon_root.display()));
+    }
+    let (bytes, file_count) = measure_real_tree(path)?;
+    Ok(CleanupTarget {
+        path: path.to_path_buf(),
+        bytes,
+        file_count,
+        is_dir: meta.is_dir(),
+    })
+}
+
+/// Build a read-only preview plan for scoped shader-cache or compat-prefix cleanup.
+/// Touches zero files on disk.
+pub fn plan_cleanup(game: &InstalledGame, scope: CleanupScope) -> Result<CleanupPlan, String> {
+    if game.app_id == 0 {
+        return Err("refusing cleanup: invalid app id 0".into());
+    }
+    if game.state == InstallState::Downloading {
+        return Err("Wait for the download to finish before modifying this game.".into());
+    }
+    ensure_not_soundtrack(game, false, "cleanup")?;
+    ensure_safe_input_path(&game.library, "source library")?;
+    ensure_safe_input_path(&game.install_dir, "install folder")?;
+
+    let root = game
+        .library
+        .join("steamapps")
+        .join(scope.bucket_name())
+        .join(game.app_id.to_string());
+
+    let mut plan = CleanupPlan {
+        app_id: game.app_id,
+        scope,
+        root: root.clone(),
+        targets: Vec::new(),
+        total_bytes: 0,
+        total_files: 0,
+        preserved_paths: Vec::new(),
+    };
+
+    match fs::symlink_metadata(&root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(plan),
+        Err(e) => return Err(format!("could not inspect {}: {e}", root.display())),
+        Ok(_) => {}
+    }
+
+    let canon_root = validate_cleanup_root(&root, scope, game.app_id)?;
+    let entries = fs::read_dir(&root)
+        .map_err(|e| format!("could not read {}: {e}", root.display()))?;
+
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("could not read entry in {}: {e}", root.display()))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        if scope == CleanupScope::CompatPrefix && name == "pfx" {
+            let pfx_meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("could not inspect {}: {e}", path.display()))?;
+            if crate::is_symlink_or_reparse(&pfx_meta) || !pfx_meta.is_dir() {
+                return Err(format!("refusing cleanup: {} is not a real directory", path.display()));
+            }
+            for pfx_entry in fs::read_dir(&path)
+                .map_err(|e| format!("could not read {}: {e}", path.display()))?
+            {
+                let pfx_entry = pfx_entry.map_err(|e| format!("could not read entry in {}: {e}", path.display()))?;
+                let pfx_child = pfx_entry.path();
+                if pfx_entry.file_name() == "drive_c" {
+                    let dc_meta = fs::symlink_metadata(&pfx_child)
+                        .map_err(|e| format!("could not inspect {}: {e}", pfx_child.display()))?;
+                    if crate::is_symlink_or_reparse(&dc_meta) || !dc_meta.is_dir() {
+                        return Err(format!("refusing cleanup: {} is not a real directory", pfx_child.display()));
+                    }
+                    for dc_entry in fs::read_dir(&pfx_child)
+                        .map_err(|e| format!("could not read {}: {e}", pfx_child.display()))?
+                    {
+                        let dc_entry = dc_entry.map_err(|e| format!("could not read entry in {}: {e}", pfx_child.display()))?;
+                        let dc_child = dc_entry.path();
+                        if dc_entry.file_name().to_string_lossy().eq_ignore_ascii_case("users") {
+                            plan.preserved_paths.push(dc_child);
+                            continue;
+                        }
+                        plan.targets.push(collect_cleanup_target(&dc_child, &canon_root)?);
+                    }
+                    continue;
+                }
+                plan.targets.push(collect_cleanup_target(&pfx_child, &canon_root)?);
+            }
+            continue;
+        }
+        plan.targets.push(collect_cleanup_target(&path, &canon_root)?);
+    }
+
+    plan.targets.sort_by(|a, b| a.path.cmp(&b.path));
+    plan.preserved_paths.sort();
+    plan.total_bytes = plan.targets.iter().fold(0u64, |acc, t| acc.saturating_add(t.bytes));
+    plan.total_files = plan.targets.iter().fold(0usize, |acc, t| acc.saturating_add(t.file_count));
+    Ok(plan)
+}
+
+/// Execute a previously previewed [`CleanupPlan`].
+/// Passing `confirmed = false` cancels immediately and touches zero files.
+pub fn execute_cleanup(plan: &CleanupPlan, confirmed: bool) -> Result<CleanupReport, String> {
+    if !confirmed {
+        return Ok(CleanupReport {
+            cancelled: true,
+            ..Default::default()
+        });
+    }
+    if plan.targets.is_empty() {
+        return Ok(CleanupReport::default());
+    }
+
+    let canon_root = validate_cleanup_root(&plan.root, plan.scope, plan.app_id)?;
+    let mut report = CleanupReport::default();
+
+    for target in &plan.targets {
+        ensure_safe_input_path(&target.path, "cleanup target")?;
+        if target.path == plan.root || !target.path.starts_with(&plan.root) {
+            return Err(format!(
+                "refusing cleanup: {} is outside {}",
+                target.path.display(),
+                plan.root.display()
+            ));
+        }
+        if plan.scope == CleanupScope::CompatPrefix && is_compat_save_guard(&plan.root, &target.path) {
+            return Err(format!(
+                "refusing cleanup: {} is a protected prefix save path",
+                target.path.display()
+            ));
+        }
+        let meta = match fs::symlink_metadata(&target.path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("could not inspect {}: {e}", target.path.display())),
+        };
+        if crate::is_symlink_or_reparse(&meta) {
+            return Err(format!("refusing cleanup: {} is a symlink", target.path.display()));
+        }
+        let canon_target = target.path.canonicalize()
+            .map_err(|e| format!("could not resolve {}: {e}", target.path.display()))?;
+        if canon_target == canon_root || !canon_target.starts_with(&canon_root) {
+            return Err(format!(
+                "refusing cleanup: {} escapes {}",
+                target.path.display(),
+                plan.root.display()
+            ));
+        }
+        remove_real_tree(&target.path)?;
+        report.removed_paths.push(target.path.clone());
+        report.freed_bytes = report.freed_bytes.saturating_add(target.bytes);
+        report.removed_files = report.removed_files.saturating_add(target.file_count);
+    }
+
+    // Remove the empty app-scoped root directory only when nothing is preserved inside it.
+    if plan.preserved_paths.is_empty() {
+        if let Ok(mut entries) = fs::read_dir(&plan.root) {
+            if entries.next().is_none() {
+                let _ = fs::remove_dir(&plan.root);
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+#[cfg(test)]
+mod scoped_cleanup_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "sir-scoped-cleanup-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_game(lib: &Path, app_id: AppId) -> InstalledGame {
+        InstalledGame {
+            app_id,
+            name: "Sample Game".into(),
+            library: lib.to_path_buf(),
+            install_dir: lib.join("steamapps").join("common").join("Sample Game"),
+            size_on_disk: 1024,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: InstallState::Installed,
+        }
+    }
+
+    #[test]
+    fn shader_cache_cleanup_lists_exact_paths_defaults_to_cancel_and_isolates_others() {
+        let tmp = TestDir::new("shader");
+        let lib = tmp.path().join("SteamLibrary");
+        let apps = lib.join("steamapps");
+        let game = sample_game(&lib, 620);
+
+        let target_cache = apps.join("shadercache").join("620");
+        let other_cache = apps.join("shadercache").join("730");
+        let compat_save = apps.join("compatdata").join("620").join("pfx").join("drive_c").join("users").join("steamuser").join("save.sav");
+        let shared_proton = apps.join("common").join("Proton 11.0").join("proton");
+        let game_exe = game.install_dir.join("game.exe");
+        let userdata_save = lib.join("userdata").join("7").join("620").join("remote").join("slot1.sav");
+
+        fs::create_dir_all(target_cache.join("fozpipelinesv6")).unwrap();
+        fs::create_dir_all(&other_cache).unwrap();
+        fs::create_dir_all(compat_save.parent().unwrap()).unwrap();
+        fs::create_dir_all(shared_proton.parent().unwrap()).unwrap();
+        fs::create_dir_all(&game.install_dir).unwrap();
+        fs::create_dir_all(userdata_save.parent().unwrap()).unwrap();
+
+        fs::write(target_cache.join("fozpipelinesv6").join("cache.foz"), vec![1u8; 4096]).unwrap();
+        fs::write(target_cache.join("dxvk.cache"), vec![2u8; 512]).unwrap();
+        fs::write(other_cache.join("other.foz"), b"other-game-cache").unwrap();
+        fs::write(&compat_save, b"prefix-save").unwrap();
+        fs::write(&shared_proton, b"proton-runtime").unwrap();
+        fs::write(&game_exe, b"game-binary").unwrap();
+        fs::write(&userdata_save, b"cloud-save").unwrap();
+
+        let plan = plan_cleanup(&game, CleanupScope::ShaderCache).unwrap();
+        assert_eq!(plan.root, target_cache);
+        assert_eq!(plan.total_bytes, 4096 + 512);
+        assert_eq!(plan.total_files, 2);
+        assert_eq!(plan.targets.len(), 2);
+        assert!(plan.targets.iter().any(|t| t.path == target_cache.join("dxvk.cache") && t.bytes == 512));
+        assert!(plan.targets.iter().any(|t| t.path == target_cache.join("fozpipelinesv6") && t.bytes == 4096));
+
+        // Cancel touches zero files.
+        let cancelled = execute_cleanup(&plan, false).unwrap();
+        assert!(cancelled.cancelled);
+        assert!(cancelled.removed_paths.is_empty());
+        assert_eq!(cancelled.freed_bytes, 0);
+        assert!(target_cache.join("dxvk.cache").exists());
+        assert!(target_cache.join("fozpipelinesv6").join("cache.foz").exists());
+
+        // Confirmed cleanup removes only app 620's shader cache.
+        let done = execute_cleanup(&plan, true).unwrap();
+        assert!(!done.cancelled);
+        assert_eq!(done.freed_bytes, 4096 + 512);
+        assert_eq!(done.removed_files, 2);
+        assert!(!target_cache.exists());
+
+        // Saves, shared runtimes, game files, and other games are untouched.
+        assert_eq!(fs::read(other_cache.join("other.foz")).unwrap(), b"other-game-cache");
+        assert_eq!(fs::read(&compat_save).unwrap(), b"prefix-save");
+        assert_eq!(fs::read(&shared_proton).unwrap(), b"proton-runtime");
+        assert_eq!(fs::read(&game_exe).unwrap(), b"game-binary");
+        assert_eq!(fs::read(&userdata_save).unwrap(), b"cloud-save");
+    }
+
+    #[test]
+    fn compat_prefix_cleanup_preserves_user_saves_shared_runtimes_and_other_games() {
+        let tmp = TestDir::new("compat");
+        let lib = tmp.path().join("SteamLibrary");
+        let apps = lib.join("steamapps");
+        let game = sample_game(&lib, 620);
+
+        let prefix = apps.join("compatdata").join("620");
+        let users_dir = prefix.join("pfx").join("drive_c").join("users");
+        let save_file = users_dir.join("steamuser").join("Documents").join("save.dat");
+        let windows_dll = prefix.join("pfx").join("drive_c").join("windows").join("system32").join("fake.dll");
+        let system_reg = prefix.join("pfx").join("system.reg");
+        let version_file = prefix.join("version");
+        let other_prefix = apps.join("compatdata").join("730").join("pfx").join("system.reg");
+        let shared_runtime = apps.join("common").join("SteamLinuxRuntime_sniper").join("run");
+
+        fs::create_dir_all(save_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(windows_dll.parent().unwrap()).unwrap();
+        fs::create_dir_all(other_prefix.parent().unwrap()).unwrap();
+        fs::create_dir_all(shared_runtime.parent().unwrap()).unwrap();
+        fs::create_dir_all(&game.install_dir).unwrap();
+
+        fs::write(&save_file, b"precious-save").unwrap();
+        fs::write(&windows_dll, vec![3u8; 2048]).unwrap();
+        fs::write(&system_reg, vec![4u8; 256]).unwrap();
+        fs::write(&version_file, b"11.0-1").unwrap();
+        fs::write(&other_prefix, b"other-prefix").unwrap();
+        fs::write(&shared_runtime, b"sniper-runtime").unwrap();
+
+        let plan = plan_cleanup(&game, CleanupScope::CompatPrefix).unwrap();
+        assert_eq!(plan.root, prefix);
+        assert_eq!(plan.preserved_paths, vec![users_dir.clone()]);
+        assert_eq!(plan.total_bytes, 2048 + 256 + 6);
+        assert!(!plan.targets.iter().any(|t| t.path.starts_with(&users_dir)));
+
+        // Cancel leaves everything intact.
+        let cancelled = execute_cleanup(&plan, false).unwrap();
+        assert!(cancelled.cancelled);
+        assert!(system_reg.exists() && windows_dll.exists() && version_file.exists());
+
+        // Confirm cleans prefix state while preserving user saves, other games, and shared runtimes.
+        let done = execute_cleanup(&plan, true).unwrap();
+        assert!(!done.cancelled);
+        assert_eq!(done.freed_bytes, 2048 + 256 + 6);
+        assert!(!system_reg.exists());
+        assert!(!windows_dll.exists());
+        assert!(!version_file.exists());
+        assert_eq!(fs::read(&save_file).unwrap(), b"precious-save");
+        assert_eq!(fs::read(&other_prefix).unwrap(), b"other-prefix");
+        assert_eq!(fs::read(&shared_runtime).unwrap(), b"sniper-runtime");
+
+        // Defense in depth: a forged plan targeting pfx/drive_c/users is refused.
+        let forged = CleanupPlan {
+            app_id: 620,
+            scope: CleanupScope::CompatPrefix,
+            root: prefix.clone(),
+            targets: vec![CleanupTarget { path: users_dir, bytes: 13, file_count: 1, is_dir: true }],
+            total_bytes: 13,
+            total_files: 1,
+            preserved_paths: vec![],
+        };
+        assert!(execute_cleanup(&forged, true).is_err());
+        assert_eq!(fs::read(&save_file).unwrap(), b"precious-save");
+    }
+
+    #[test]
+    fn cleanup_rejects_downloading_state_zero_app_id_and_invalid_roots() {
+        let tmp = TestDir::new("reject");
+        let lib = tmp.path().join("SteamLibrary");
+        let mut game = sample_game(&lib, 620);
+        game.state = InstallState::Downloading;
+        assert!(plan_cleanup(&game, CleanupScope::ShaderCache).is_err());
+
+        let zero = sample_game(&lib, 0);
+        assert!(plan_cleanup(&zero, CleanupScope::CompatPrefix).is_err());
+
+        let forged = CleanupPlan {
+            app_id: 620,
+            scope: CleanupScope::ShaderCache,
+            root: lib.join("steamapps").join("common").join("620"),
+            targets: vec![CleanupTarget {
+                path: lib.join("steamapps").join("common").join("620").join("file"),
+                bytes: 1,
+                file_count: 1,
+                is_dir: false,
+            }],
+            total_bytes: 1,
+            total_files: 1,
+            preserved_paths: vec![],
+        };
+        assert!(execute_cleanup(&forged, true).is_err());
+    }
+}

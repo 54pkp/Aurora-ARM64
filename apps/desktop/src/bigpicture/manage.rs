@@ -15,9 +15,148 @@ use client::Command;
 use egui::{Align2, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
 use model::AppId;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use ui::{icons, widgets as w};
+
+fn zh_or_en(zh: &'static str, en: &'static str) -> &'static str {
+    if i18n::language() == i18n::Lang::SimplifiedChinese { zh } else { en }
+}
+
+/// Preview of a pending beta/version branch switch before touching any game files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BetaSwitchPreview {
+    pub app_id: AppId,
+    pub from_branch: String,
+    pub from_build: u64,
+    pub to_branch: String,
+    pub to_build: u64,
+    pub to_description: String,
+    pub target_path: PathBuf,
+    pub current_bytes: u64,
+    pub estimated_target_bytes: u64,
+}
+
+fn build_beta_switch_preview(
+    app_id: AppId,
+    owned: &model::OwnedApp,
+    installed_branch: &str,
+    installed_build: u64,
+    target_branch: &str,
+    installed: &model::InstalledGame,
+    installed_depots: &[local::manage::InstalledDepot],
+) -> Option<BetaSwitchPreview> {
+    if target_branch == installed_branch {
+        return None;
+    }
+    let branch = owned.branches.iter().find(|b| b.name == target_branch && !b.password)?;
+    let depot_sum: u64 = installed_depots.iter().fold(0u64, |acc, d| acc.saturating_add(d.size));
+    let current_bytes = if depot_sum > 0 { depot_sum } else { installed.size_on_disk };
+    let estimated_target_bytes: u64 = owned
+        .depots
+        .iter()
+        .filter(|d| !d.shared_install && !d.low_violence && d.is_global_realm())
+        .filter(|d| d.dlc_app.is_none() || installed_depots.iter().any(|x| x.dlc_app == d.dlc_app))
+        .filter_map(|d| d.manifest(target_branch).filter(|m| m.0 != 0).map(|m| m.1))
+        .fold(0u64, |acc, size| acc.saturating_add(size));
+    Some(BetaSwitchPreview {
+        app_id,
+        from_branch: installed_branch.to_owned(),
+        from_build: installed_build,
+        to_branch: branch.name.clone(),
+        to_build: branch.build_id,
+        to_description: branch.description.clone(),
+        target_path: installed.install_dir.clone(),
+        current_bytes,
+        estimated_target_bytes,
+    })
+}
+
+/// One DLC item scheduled to be installed or removed by a pending DLC plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DlcPlanItem {
+    pub dlc_id: AppId,
+    pub name: String,
+    pub bytes: u64,
+}
+
+/// Preview of pending DLC additions and removals before touching any game files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DlcChangePlan {
+    pub app_id: AppId,
+    pub target_path: PathBuf,
+    pub to_install: Vec<DlcPlanItem>,
+    pub to_remove: Vec<DlcPlanItem>,
+    pub add_bytes: u64,
+    pub remove_bytes: u64,
+}
+
+impl DlcChangePlan {
+    pub fn has_changes(&self) -> bool {
+        !self.to_install.is_empty() || !self.to_remove.is_empty()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dlc_change_plan(
+    app_id: AppId,
+    owned: Option<&model::OwnedApp>,
+    dlcs: &[(AppId, String)],
+    installed_depots: &[local::manage::InstalledDepot],
+    enabled_dlc: &BTreeSet<AppId>,
+    disabled_dlc: &BTreeSet<AppId>,
+    branch: &str,
+    installed: &model::InstalledGame,
+) -> DlcChangePlan {
+    let mut to_install = Vec::new();
+    let mut to_remove = Vec::new();
+    for (dlc_id, name) in dlcs {
+        let has_content = owned.is_some_and(|o| o.depots.iter().any(|x| x.dlc_app == Some(*dlc_id)));
+        let is_installed = installed_depots.iter().any(|x| x.dlc_app == Some(*dlc_id));
+        let want_on = if has_content {
+            (is_installed && !disabled_dlc.contains(dlc_id)) || enabled_dlc.contains(dlc_id)
+        } else {
+            !disabled_dlc.contains(dlc_id)
+        };
+        let manifest_bytes: u64 = owned
+            .map(|o| {
+                o.depots
+                    .iter()
+                    .filter(|x| x.dlc_app == Some(*dlc_id))
+                    .filter_map(|x| x.manifest(branch).filter(|m| m.0 != 0).map(|m| m.1))
+                    .fold(0u64, |acc, s| acc.saturating_add(s))
+            })
+            .unwrap_or(0);
+        let installed_bytes: u64 = installed_depots
+            .iter()
+            .filter(|x| x.dlc_app == Some(*dlc_id))
+            .fold(0u64, |acc, x| acc.saturating_add(x.size));
+        if want_on && !is_installed && has_content {
+            to_install.push(DlcPlanItem {
+                dlc_id: *dlc_id,
+                name: name.clone(),
+                bytes: manifest_bytes,
+            });
+        } else if !want_on && is_installed {
+            to_remove.push(DlcPlanItem {
+                dlc_id: *dlc_id,
+                name: name.clone(),
+                bytes: if installed_bytes > 0 { installed_bytes } else { manifest_bytes },
+            });
+        }
+    }
+    let add_bytes = to_install.iter().fold(0u64, |acc, item| acc.saturating_add(item.bytes));
+    let remove_bytes = to_remove.iter().fold(0u64, |acc, item| acc.saturating_add(item.bytes));
+    DlcChangePlan {
+        app_id,
+        target_path: installed.install_dir.clone(),
+        to_install,
+        to_remove,
+        add_bytes,
+        remove_bytes,
+    }
+}
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod move_ui;
@@ -131,6 +270,9 @@ pub struct ManageState {
     pub move_targets: Vec<(PathBuf, Option<u64>)>,
     pub confirm_uninstall: bool,
     uninstall_focus: Option<Id>,
+    pub beta_preview: Option<BetaSwitchPreview>,
+    pub dlc_plan: Option<DlcChangePlan>,
+    pub cleanup_plan: Option<local::manage::CleanupPlan>,
     pub cloud_checked: bool,
     family_details: Option<(model::SteamId, AppId)>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -171,6 +313,9 @@ impl ManageState {
             self.app_id = Some(app_id);
             self.confirm_uninstall = false;
             self.uninstall_focus = None;
+            self.beta_preview = None;
+            self.dlc_plan = None;
+            self.cleanup_plan = None;
             self.cloud_checked = false;
             self.family_details = None;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -201,6 +346,9 @@ impl ManageState {
             self.installed_language = None;
             self.installed_depots.clear();
             self.move_targets.clear();
+            self.beta_preview = None;
+            self.dlc_plan = None;
+            self.cleanup_plan = None;
         }
     }
 }
@@ -789,26 +937,159 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 y += row_step;
             }
             if let (Some(g), Some(switch)) = (&installed, switch) {
-                let (_, hit) = button(
-                    bp,
-                    ui,
-                    f,
-                    switch.with((&g.library, &g.install_dir)),
-                    pos2(left, y + 6.0 * s),
-                    0.0,
-                    Some(icons::DOWNLOAD),
-                    if defer_copy { t!("Busy") } else if offline_apply { t!("Go online to apply changes") } else { t!("Switch now") },
-                    Kind::Primary,
-                    None,
-                );
-                // Focus movement and selection must settle before switching.
-                if hit.activated && !defer_copy && !offline_apply && !picked
-                    && (!client::STANDALONE_ARM || (!bp.focus.moved && !bp.launch_dialog))
-                {
-                    let lib_path = g.library.clone();
-                    with_library(f.app, f.actions, |lib, cx| lib.apply_game_changes(cx, id, lib_path));
+                let preview_active = bp
+                    .manage
+                    .beta_preview
+                    .as_ref()
+                    .is_some_and(|p| p.app_id == id && p.to_branch == chosen && p.target_path == g.install_dir);
+                if preview_active {
+                    let preview = bp.manage.beta_preview.clone().unwrap();
+                    let panel = Rect::from_min_size(pos2(left, y + 6.0 * s), vec2(width, 232.0 * s));
+                    ui.painter().rect_filled(panel, paint::radius(14.0 * s), f.t.surface);
+                    ui.painter().rect_stroke(
+                        panel,
+                        paint::radius(14.0 * s),
+                        egui::Stroke::new(1.5 * s, f.t.accent.gamma_multiply(0.65)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let inner = panel.shrink(20.0 * s);
+                    ui.painter().text(
+                        inner.left_top(),
+                        Align2::LEFT_TOP,
+                        zh_or_en("确认切换测试分支（预览）", "Confirm branch switch (preview)"),
+                        w::font_bold(22.0 * s),
+                        f.t.text,
+                    );
+                    let transition = format!(
+                        "{} (#{}) → {} (#{})",
+                        preview.from_branch, preview.from_build, preview.to_branch, preview.to_build
+                    );
+                    paint::line(
+                        ui.painter(),
+                        inner.left_top() + vec2(0.0, 32.0 * s),
+                        Align2::LEFT_TOP,
+                        &transition,
+                        w::font_semibold(18.0 * s),
+                        f.t.text,
+                        inner.width(),
+                    );
+                    let path_line = format!(
+                        "{}: {}",
+                        zh_or_en("目标路径", "Target path"),
+                        preview.target_path.display()
+                    );
+                    paint::line(
+                        ui.painter(),
+                        inner.left_top() + vec2(0.0, 58.0 * s),
+                        Align2::LEFT_TOP,
+                        &path_line,
+                        w::font(17.0 * s),
+                        f.t.text_dim,
+                        inner.width(),
+                    );
+                    let size_line = format!(
+                        "{}: {} · {}: {}",
+                        zh_or_en("当前占用", "Current size"),
+                        ui::bytes(preview.current_bytes),
+                        zh_or_en("目标分支预计大小", "Estimated target size"),
+                        if preview.estimated_target_bytes > 0 {
+                            ui::bytes(preview.estimated_target_bytes)
+                        } else {
+                            "—".into()
+                        }
+                    );
+                    paint::line(
+                        ui.painter(),
+                        inner.left_top() + vec2(0.0, 84.0 * s),
+                        Align2::LEFT_TOP,
+                        &size_line,
+                        w::font(17.0 * s),
+                        f.t.text_dim,
+                        inner.width(),
+                    );
+                    paint::line(
+                        ui.painter(),
+                        inner.left_top() + vec2(0.0, 110.0 * s),
+                        Align2::LEFT_TOP,
+                        zh_or_en(
+                            "默认取消不修改任何文件；切换分支不会触碰游戏存档、共享运行时或其他游戏。",
+                            "Cancel touches zero files. Switching branches never touches saves, shared runtimes, or other games.",
+                        ),
+                        w::font(16.0 * s),
+                        f.t.text_faint,
+                        inner.width(),
+                    );
+                    let btn_y = inner.bottom() - 60.0 * s;
+                    let cancel_id = Id::unique(("bp-manage-beta-cancel", id));
+                    let (r, cancel) = button(
+                        bp,
+                        ui,
+                        f,
+                        cancel_id,
+                        pos2(inner.left(), btn_y),
+                        200.0 * s,
+                        Some(icons::X),
+                        t!("Cancel"),
+                        Kind::Secondary,
+                        None,
+                    );
+                    let (_, confirm) = button(
+                        bp,
+                        ui,
+                        f,
+                        switch.with((&g.library, &g.install_dir, "confirm")),
+                        pos2(r.right() + 18.0 * s, btn_y),
+                        240.0 * s,
+                        Some(icons::DOWNLOAD),
+                        if defer_copy { t!("Busy") } else if offline_apply { t!("Go online to apply changes") } else { t!("Switch now") },
+                        if defer_copy || offline_apply { Kind::Muted } else { Kind::Primary },
+                        None,
+                    );
+                    if cancel.activated {
+                        bp.manage.beta_preview = None;
+                    } else if confirm.activated
+                        && !defer_copy
+                        && !offline_apply
+                        && !picked
+                        && (!client::STANDALONE_ARM || (!bp.focus.moved && !bp.launch_dialog))
+                    {
+                        bp.manage.beta_preview = None;
+                        let lib_path = g.library.clone();
+                        with_library(f.app, f.actions, |lib, cx| lib.apply_game_changes(cx, id, lib_path));
+                    }
+                    y = panel.bottom() + 18.0 * s;
+                } else {
+                    let (_, hit) = button(
+                        bp,
+                        ui,
+                        f,
+                        switch.with((&g.library, &g.install_dir)),
+                        pos2(left, y + 6.0 * s),
+                        0.0,
+                        Some(icons::DOWNLOAD),
+                        if defer_copy { t!("Busy") } else if offline_apply { t!("Go online to apply changes") } else { t!("Switch now") },
+                        Kind::Primary,
+                        None,
+                    );
+                    // Focus movement and selection must settle before opening preview.
+                    if hit.activated && !defer_copy && !offline_apply && !picked
+                        && (!client::STANDALONE_ARM || (!bp.focus.moved && !bp.launch_dialog))
+                    {
+                        bp.manage.beta_preview = build_beta_switch_preview(
+                            id,
+                            o,
+                            &installed_branch,
+                            bp.manage.installed_build.0,
+                            &chosen,
+                            g,
+                            &bp.manage.installed_depots,
+                        );
+                        if bp.manage.beta_preview.is_some() {
+                            bp.focus.current = Some(Id::unique(("bp-manage-beta-cancel", id)));
+                        }
+                    }
+                    y += 92.0 * s;
                 }
-                y += 92.0 * s;
             }
         }
     }
@@ -818,7 +1099,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     if !dlcs.is_empty() {
         y += 14.0 * s;
         heading(ui, f, &mut y, &t!("DLC ({n})", n = dlcs.len()));
-        for (dlc_id, name) in dlcs {
+        for (dlc_id, name) in &dlcs {
+            let dlc_id = *dlc_id;
             let target = Id::unique(("bp-manage-dlc", id, dlc_id));
             let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
             // Keep controller navigation across the entire collection without probing offscreen depots.
@@ -859,33 +1141,177 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 target,
                 rect,
                 if on { icons::CHECK } else { icons::PACKAGE },
-                &name,
+                name,
                 &status,
             )
             .activated
             {
+                bp.manage.dlc_plan = None;
                 with_library(f.app, f.actions, |lib, _| lib.toggle_game_dlc(id, dlc_id, !on));
             }
             y += row_step;
         }
         if let Some(g) = &installed {
-            let (_, hit) = button(
-                bp,
-                ui,
-                f,
-                Id::unique(("bp-manage-dlc-apply", id)),
-                pos2(left, y + 6.0 * s),
-                0.0,
-                Some(icons::DOWNLOAD),
-                if defer_copy { t!("Busy") } else if offline_apply { t!("Go online to apply changes") } else { t!("Apply DLC changes") },
-                Kind::Primary,
-                None,
-            );
-            if hit.activated && !defer_copy && !offline_apply {
-                let lib_path = g.library.clone();
-                with_library(f.app, f.actions, |lib, cx| lib.apply_game_changes(cx, id, lib_path));
+            let dlc_plan_active = bp
+                .manage
+                .dlc_plan
+                .as_ref()
+                .is_some_and(|p| p.app_id == id && p.target_path == g.install_dir);
+            if dlc_plan_active {
+                let plan = bp.manage.dlc_plan.clone().unwrap();
+                let item_lines = (plan.to_install.len() + plan.to_remove.len()).min(6);
+                let panel_h = (212.0 + item_lines as f32 * 24.0) * s;
+                let panel = Rect::from_min_size(pos2(left, y + 6.0 * s), vec2(width, panel_h));
+                ui.painter().rect_filled(panel, paint::radius(14.0 * s), f.t.surface);
+                ui.painter().rect_stroke(
+                    panel,
+                    paint::radius(14.0 * s),
+                    egui::Stroke::new(1.5 * s, f.t.accent.gamma_multiply(0.65)),
+                    egui::StrokeKind::Inside,
+                );
+                let inner = panel.shrink(20.0 * s);
+                ui.painter().text(
+                    inner.left_top(),
+                    Align2::LEFT_TOP,
+                    zh_or_en("确认 DLC 变更计划", "Confirm DLC change plan"),
+                    w::font_bold(22.0 * s),
+                    f.t.text,
+                );
+                let mut py = inner.top() + 32.0 * s;
+                paint::line(
+                    ui.painter(),
+                    pos2(inner.left(), py),
+                    Align2::LEFT_TOP,
+                    &format!("{}: {}", zh_or_en("目标路径", "Target path"), plan.target_path.display()),
+                    w::font(17.0 * s),
+                    f.t.text_dim,
+                    inner.width(),
+                );
+                py += 26.0 * s;
+                let summary = format!(
+                    "{} {} ({}) · {} {} ({})",
+                    zh_or_en("新增安装", "Install"),
+                    plan.to_install.len(),
+                    ui::bytes(plan.add_bytes),
+                    zh_or_en("移除", "Remove"),
+                    plan.to_remove.len(),
+                    ui::bytes(plan.remove_bytes),
+                );
+                paint::line(
+                    ui.painter(),
+                    pos2(inner.left(), py),
+                    Align2::LEFT_TOP,
+                    &summary,
+                    w::font_semibold(17.5 * s),
+                    f.t.text,
+                    inner.width(),
+                );
+                py += 26.0 * s;
+                let mut shown = 0usize;
+                for item in &plan.to_install {
+                    if shown >= 6 { break; }
+                    paint::line(
+                        ui.painter(),
+                        pos2(inner.left(), py),
+                        Align2::LEFT_TOP,
+                        &format!("+ {} ({})", item.name, ui::bytes(item.bytes)),
+                        w::font(16.5 * s),
+                        f.t.play,
+                        inner.width(),
+                    );
+                    py += 24.0 * s;
+                    shown += 1;
+                }
+                for item in &plan.to_remove {
+                    if shown >= 6 { break; }
+                    paint::line(
+                        ui.painter(),
+                        pos2(inner.left(), py),
+                        Align2::LEFT_TOP,
+                        &format!("- {} ({})", item.name, ui::bytes(item.bytes)),
+                        w::font(16.5 * s),
+                        f.t.away,
+                        inner.width(),
+                    );
+                    py += 24.0 * s;
+                    shown += 1;
+                }
+                paint::line(
+                    ui.painter(),
+                    pos2(inner.left(), py + 4.0 * s),
+                    Align2::LEFT_TOP,
+                    zh_or_en(
+                        "默认取消不修改任何文件；仅变更所选 DLC，不会触碰存档、共享运行时或其他游戏。",
+                        "Cancel touches zero files. Only selected DLC changes; saves, shared runtimes, and other games are untouched.",
+                    ),
+                    w::font(16.0 * s),
+                    f.t.text_faint,
+                    inner.width(),
+                );
+                let btn_y = inner.bottom() - 60.0 * s;
+                let cancel_id = Id::unique(("bp-manage-dlc-cancel", id));
+                let (r, cancel) = button(
+                    bp,
+                    ui,
+                    f,
+                    cancel_id,
+                    pos2(inner.left(), btn_y),
+                    200.0 * s,
+                    Some(icons::X),
+                    t!("Cancel"),
+                    Kind::Secondary,
+                    None,
+                );
+                let (_, confirm) = button(
+                    bp,
+                    ui,
+                    f,
+                    Id::unique(("bp-manage-dlc-confirm", id)),
+                    pos2(r.right() + 18.0 * s, btn_y),
+                    240.0 * s,
+                    Some(icons::DOWNLOAD),
+                    if defer_copy { t!("Busy") } else if offline_apply { t!("Go online to apply changes") } else { t!("Apply DLC changes") },
+                    if defer_copy || offline_apply || !plan.has_changes() { Kind::Muted } else { Kind::Primary },
+                    None,
+                );
+                if cancel.activated {
+                    bp.manage.dlc_plan = None;
+                } else if confirm.activated && !defer_copy && !offline_apply && plan.has_changes() {
+                    bp.manage.dlc_plan = None;
+                    let lib_path = g.library.clone();
+                    with_library(f.app, f.actions, |lib, cx| lib.apply_game_changes(cx, id, lib_path));
+                }
+                y = panel.bottom() + 18.0 * s;
+            } else {
+                let (_, hit) = button(
+                    bp,
+                    ui,
+                    f,
+                    Id::unique(("bp-manage-dlc-apply", id)),
+                    pos2(left, y + 6.0 * s),
+                    0.0,
+                    Some(icons::DOWNLOAD),
+                    if defer_copy { t!("Busy") } else if offline_apply { t!("Go online to apply changes") } else { t!("Apply DLC changes") },
+                    Kind::Primary,
+                    None,
+                );
+                if hit.activated && !defer_copy && !offline_apply {
+                    let dlc_branch = crate::builtin::library::display_branch(&snap.branch, &bp.manage.installed_build.1);
+                    let plan = build_dlc_change_plan(
+                        id,
+                        owned.as_ref(),
+                        &dlcs,
+                        &bp.manage.installed_depots,
+                        &snap.enabled_dlc,
+                        &snap.disabled_dlc,
+                        dlc_branch,
+                        g,
+                    );
+                    bp.manage.dlc_plan = Some(plan);
+                    bp.focus.current = Some(Id::unique(("bp-manage-dlc-cancel", id)));
+                }
+                y += 92.0 * s;
             }
-            y += 92.0 * s;
         }
     }
 
@@ -959,6 +1385,198 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     f.actions.push(extensions::Action::Toast(t!("Moving game…").into()));
                 }
                 y += row_step;
+            }
+        }
+
+        // Scoped cache & compatibility prefix cleanup (Cancel focused by default).
+        if !secondary {
+            let cleanup_locked = op_busy || running || f.app.state.launching == Some(id);
+            if compact_row(
+                bp,
+                ui,
+                f,
+                Id::unique(("bp-manage-clean-shader", id)),
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                icons::TRASH,
+                zh_or_en("清理着色器缓存（仅本游戏）", "Clear shader cache (this game only)"),
+                if cleanup_locked { t!("Busy") } else { "" },
+            )
+            .activated
+                && !cleanup_locked
+            {
+                match local::manage::plan_cleanup(&g, local::manage::CleanupScope::ShaderCache) {
+                    Ok(plan) => {
+                        bp.manage.cleanup_plan = Some(plan);
+                        bp.focus.current = Some(Id::unique(("bp-manage-clean-cancel", id)));
+                    }
+                    Err(e) => f.actions.push(extensions::Action::Toast(e)),
+                }
+            }
+            y += row_step;
+
+            if compact_row(
+                bp,
+                ui,
+                f,
+                Id::unique(("bp-manage-clean-compat", id)),
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                icons::TRASH,
+                zh_or_en("清理兼容层前缀（保留用户存档）", "Clean compatibility prefix (preserves saves)"),
+                if cleanup_locked { t!("Busy") } else { "" },
+            )
+            .activated
+                && !cleanup_locked
+            {
+                match local::manage::plan_cleanup(&g, local::manage::CleanupScope::CompatPrefix) {
+                    Ok(plan) => {
+                        bp.manage.cleanup_plan = Some(plan);
+                        bp.focus.current = Some(Id::unique(("bp-manage-clean-cancel", id)));
+                    }
+                    Err(e) => f.actions.push(extensions::Action::Toast(e)),
+                }
+            }
+            y += row_step;
+
+            if let Some(plan) = bp.manage.cleanup_plan.clone().filter(|p| p.app_id == id) {
+                let shown_targets = plan.targets.len().min(6);
+                let extra_lines = shown_targets + usize::from(!plan.preserved_paths.is_empty());
+                let panel_h = (224.0 + extra_lines as f32 * 24.0) * s;
+                let panel = Rect::from_min_size(pos2(left, y + 6.0 * s), vec2(width, panel_h));
+                ui.painter().rect_filled(panel, paint::radius(14.0 * s), f.t.danger.gamma_multiply(0.10));
+                ui.painter().rect_stroke(
+                    panel,
+                    paint::radius(14.0 * s),
+                    egui::Stroke::new(1.5 * s, f.t.danger.gamma_multiply(0.55)),
+                    egui::StrokeKind::Inside,
+                );
+                let inner = panel.shrink(20.0 * s);
+                let title = match plan.scope {
+                    local::manage::CleanupScope::ShaderCache => zh_or_en("确认清理着色器缓存", "Confirm shader cache cleanup"),
+                    local::manage::CleanupScope::CompatPrefix => zh_or_en("确认清理兼容层前缀", "Confirm compatibility prefix cleanup"),
+                };
+                ui.painter().text(
+                    inner.left_top(),
+                    Align2::LEFT_TOP,
+                    title,
+                    w::font_bold(22.0 * s),
+                    f.t.text,
+                );
+                let mut py = inner.top() + 32.0 * s;
+                paint::line(
+                    ui.painter(),
+                    pos2(inner.left(), py),
+                    Align2::LEFT_TOP,
+                    &format!("{}: {}", zh_or_en("作用域目录", "Scoped root"), plan.root.display()),
+                    w::font(17.0 * s),
+                    f.t.text_dim,
+                    inner.width(),
+                );
+                py += 26.0 * s;
+                let totals = if plan.targets.is_empty() {
+                    zh_or_en("未发现可清理的目标文件。", "No cleanable files found in this scope.").to_owned()
+                } else {
+                    format!(
+                        "{}: {} ({} {})",
+                        zh_or_en("预计释放", "Will free"),
+                        ui::bytes(plan.total_bytes),
+                        plan.total_files,
+                        zh_or_en("个文件", "files"),
+                    )
+                };
+                paint::line(
+                    ui.painter(),
+                    pos2(inner.left(), py),
+                    Align2::LEFT_TOP,
+                    &totals,
+                    w::font_semibold(17.5 * s),
+                    f.t.text,
+                    inner.width(),
+                );
+                py += 26.0 * s;
+                for target in plan.targets.iter().take(6) {
+                    paint::line(
+                        ui.painter(),
+                        pos2(inner.left(), py),
+                        Align2::LEFT_TOP,
+                        &format!("• {} ({})", target.path.display(), ui::bytes(target.bytes)),
+                        w::font(16.0 * s),
+                        f.t.text_dim,
+                        inner.width(),
+                    );
+                    py += 24.0 * s;
+                }
+                if !plan.preserved_paths.is_empty() {
+                    paint::line(
+                        ui.painter(),
+                        pos2(inner.left(), py),
+                        Align2::LEFT_TOP,
+                        &format!(
+                            "{}: {}",
+                            zh_or_en("已保护存档目录", "Preserved save path"),
+                            plan.preserved_paths[0].display()
+                        ),
+                        w::font(16.0 * s),
+                        f.t.play,
+                        inner.width(),
+                    );
+                    py += 24.0 * s;
+                }
+                paint::line(
+                    ui.painter(),
+                    pos2(inner.left(), py + 4.0 * s),
+                    Align2::LEFT_TOP,
+                    zh_or_en(
+                        "默认取消不修改任何文件；绝不触碰存档、共享运行时或其他游戏目录。",
+                        "Cancel touches zero files. Never touches saves, shared runtimes, or other games.",
+                    ),
+                    w::font(16.0 * s),
+                    f.t.text_faint,
+                    inner.width(),
+                );
+                let btn_y = inner.bottom() - 60.0 * s;
+                let cancel_id = Id::unique(("bp-manage-clean-cancel", id));
+                let (r, cancel) = button(
+                    bp,
+                    ui,
+                    f,
+                    cancel_id,
+                    pos2(inner.left(), btn_y),
+                    200.0 * s,
+                    Some(icons::X),
+                    t!("Cancel"),
+                    Kind::Secondary,
+                    None,
+                );
+                let (_, confirm) = button(
+                    bp,
+                    ui,
+                    f,
+                    Id::unique(("bp-manage-clean-confirm", id)),
+                    pos2(r.right() + 18.0 * s, btn_y),
+                    240.0 * s,
+                    Some(icons::TRASH),
+                    zh_or_en("确认清理", "Confirm cleanup"),
+                    if cleanup_locked || plan.targets.is_empty() { Kind::Muted } else { Kind::Danger },
+                    None,
+                );
+                if cancel.activated {
+                    let _ = local::manage::execute_cleanup(&plan, false);
+                    bp.manage.cleanup_plan = None;
+                } else if confirm.activated && !cleanup_locked && !plan.targets.is_empty() {
+                    match local::manage::execute_cleanup(&plan, true) {
+                        Ok(report) => {
+                            let msg = format!(
+                                "{}: {}",
+                                zh_or_en("清理完成，已释放", "Cleanup complete, freed"),
+                                ui::bytes(report.freed_bytes)
+                            );
+                            f.actions.push(extensions::Action::Toast(msg));
+                        }
+                        Err(e) => f.actions.push(extensions::Action::Toast(e)),
+                    }
+                    bp.manage.cleanup_plan = None;
+                }
+                y = panel.bottom() + 18.0 * s;
             }
         }
 
@@ -1174,5 +1792,94 @@ mod dlc_tests {
             assert!(assigned);
             assert_eq!(focus.current, Some(uninst_id));
         });
+    }
+
+    #[test]
+    fn beta_switch_preview_and_dlc_plan_list_exact_paths_and_sizes() {
+        let install_dir = std::path::PathBuf::from("/mnt/sdcard/SteamLibrary/steamapps/common/SampleGame");
+        let installed = model::InstalledGame {
+            app_id: 100,
+            name: "SampleGame".into(),
+            library: std::path::PathBuf::from("/mnt/sdcard/SteamLibrary"),
+            install_dir: install_dir.clone(),
+            size_on_disk: 10_000,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+
+        let owned = model::OwnedApp {
+            app_id: 100,
+            name: "SampleGame".into(),
+            branches: vec![
+                model::Branch { name: "public".into(), description: String::new(), build_id: 1001, updated: 0, password: false },
+                model::Branch { name: "beta".into(), description: "Testing".into(), build_id: 1002, updated: 0, password: false },
+                model::Branch { name: "secret".into(), description: String::new(), build_id: 1003, updated: 0, password: true },
+            ],
+            depots: vec![
+                model::DepotInfo {
+                    id: 101,
+                    manifests: vec![("public".into(), 11, 10_000), ("beta".into(), 12, 12_500)],
+                    ..Default::default()
+                },
+                model::DepotInfo {
+                    id: 102,
+                    dlc_app: Some(201),
+                    manifests: vec![("public".into(), 21, 2_000), ("beta".into(), 22, 2_500)],
+                    ..Default::default()
+                },
+                model::DepotInfo {
+                    id: 103,
+                    dlc_app: Some(202),
+                    manifests: vec![("public".into(), 31, 4_000)],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let depots = vec![
+            local::manage::InstalledDepot { depot: 101, manifest: 11, size: 10_000, dlc_app: None },
+            local::manage::InstalledDepot { depot: 102, manifest: 21, size: 2_000, dlc_app: Some(201) },
+        ];
+
+        // Same branch or password-protected branch produces no preview.
+        assert!(super::build_beta_switch_preview(100, &owned, "public", 1001, "public", &installed, &depots).is_none());
+        assert!(super::build_beta_switch_preview(100, &owned, "public", 1001, "secret", &installed, &depots).is_none());
+
+        let preview = super::build_beta_switch_preview(100, &owned, "public", 1001, "beta", &installed, &depots).unwrap();
+        assert_eq!(preview.from_branch, "public");
+        assert_eq!(preview.from_build, 1001);
+        assert_eq!(preview.to_branch, "beta");
+        assert_eq!(preview.to_build, 1002);
+        assert_eq!(preview.target_path, install_dir);
+        assert_eq!(preview.current_bytes, 12_000);
+        assert_eq!(preview.estimated_target_bytes, 15_000);
+
+        // DLC toggle plan lists exact additions, removals, target path, and byte totals.
+        let dlcs = vec![(201, "Old Expansion".into()), (202, "New Expansion".into())];
+        let enabled: std::collections::BTreeSet<_> = [202].into_iter().collect();
+        let disabled: std::collections::BTreeSet<_> = [201].into_iter().collect();
+        let plan = super::build_dlc_change_plan(
+            100,
+            Some(&owned),
+            &dlcs,
+            &depots,
+            &enabled,
+            &disabled,
+            "public",
+            &installed,
+        );
+        assert!(plan.has_changes());
+        assert_eq!(plan.target_path, install_dir);
+        assert_eq!(plan.to_install.len(), 1);
+        assert_eq!(plan.to_install[0].dlc_id, 202);
+        assert_eq!(plan.to_install[0].bytes, 4_000);
+        assert_eq!(plan.to_remove.len(), 1);
+        assert_eq!(plan.to_remove[0].dlc_id, 201);
+        assert_eq!(plan.to_remove[0].bytes, 2_000);
+        assert_eq!(plan.add_bytes, 4_000);
+        assert_eq!(plan.remove_bytes, 2_000);
     }
 }

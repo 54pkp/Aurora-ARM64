@@ -73,6 +73,35 @@ fn valid_root(path: &Path) -> bool {
         && !path.components().any(|part| matches!(part, Component::ParentDir))
 }
 
+/// Whether `path` sits under a standard Linux removable media mount root
+/// (such as an SD card under `/run/media`, `/media`, or `/mnt`).
+pub fn is_removable_path(path: &Path) -> bool {
+    ["/run/media", "/media", "/mnt"].iter().any(|base| path.starts_with(base))
+}
+
+/// Guard install target resolution so choosing an unmounted, read-only, or
+/// redirected SD card / external library fails cleanly with its exact
+/// [`StorageError`] instead of silently falling back to internal Btrfs storage.
+pub fn ensure_no_fallback_target(
+    requested: &Path,
+    probe: Result<(LibraryId, Space), StorageError>,
+    internal_root: &Path,
+) -> Result<(LibraryId, Space), StorageError> {
+    if !valid_root(requested) {
+        return Err(StorageError::UnsafeDirectory);
+    }
+    let (id, space) = probe?;
+    if id.root() != requested {
+        return Err(StorageError::LibraryChanged);
+    }
+    if requested != internal_root
+        && (id.canonical_root() == internal_root || id.canonical_root().starts_with(internal_root))
+    {
+        return Err(StorageError::LibraryChanged);
+    }
+    Ok((id, space))
+}
+
 /// Captured while the user can see and confirm the actual target. Persist
 /// beside the request. A stale or missing identity requires a new confirmation.
 /// Mount IDs are local to a boot, not permanent identifiers of removable media.
