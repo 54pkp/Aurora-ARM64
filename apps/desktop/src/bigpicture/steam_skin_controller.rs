@@ -49,7 +49,7 @@ pub(crate) const SP_WARN_BG: Color32 = Color32::from_rgb(0x28, 0x23, 0x1b);
 // ---------------------------------------------------------------------------
 
 pub(crate) const HEADER_HEIGHT: f32 = 76.0;
-pub(crate) const ACTION_SET_BAR_HEIGHT: f32 = 38.0;
+pub(crate) const ACTION_SET_BAR_HEIGHT: f32 = 44.0;
 pub(crate) const SECTION_RAIL_WIDTH: f32 = 240.0;
 pub(crate) const BINDING_ROW_HEIGHT: f32 = 50.0;
 pub(crate) const GYRO_BANNER_HEIGHT: f32 = 44.0;
@@ -1030,9 +1030,10 @@ mod tests {
         // Steam Deck native 1280x800 @ 100%
         let vp = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let l = assert_layout_invariants(vp);
+        assert!(ACTION_SET_BAR_HEIGHT >= 44.0);
         assert_eq!(l.header.height(), 76.0);
-        assert_eq!(l.action_set_bar.height(), 38.0);
-        assert_eq!(l.body.height(), 800.0 - 76.0 - 38.0);
+        assert_eq!(l.action_set_bar.height(), 44.0);
+        assert_eq!(l.body.height(), 800.0 - 76.0 - 44.0);
         assert_eq!(l.section_rail.width(), 240.0);
         assert!(l.gyro_banner_rect(false).is_some());
         assert!(l.gyro_banner_rect(true).is_none());

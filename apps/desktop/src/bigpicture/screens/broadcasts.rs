@@ -2,6 +2,7 @@
 use super::*;
 use crate::builtin::community_home::{CommunityHome, PAGE};
 use client::feed::{ExploreQuery, Post, PostKind, Section};
+use egui::{Stroke, StrokeKind};
 use model::SteamId;
 
 const LOAD_TIMEOUT_MS: i64 = 15_000;
@@ -163,6 +164,76 @@ fn resolve_broadcast_focus(
 fn anchor_broadcast(bp: &mut BigPicture, owner: SteamId, id: u64) {
     bp.focus.current = Some(row_id(owner, id));
     bp.focus.by_pointer = false;
+}
+
+fn broadcast_row(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &Frame,
+    id: Id,
+    rect: Rect,
+    title: &str,
+    value: &str,
+) -> Hit {
+    if !f.is_steam_skin() {
+        return compact_row(bp, ui, f, id, rect, icons::MONITOR, title, value);
+    }
+    let s = f.s;
+    let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
+    let p = ui.painter();
+    let r = paint::radius(4.0 * s);
+    let (fill, ink, sub_ink, border) = if hit.focused {
+        (
+            Color32::WHITE,
+            Color32::from_rgb(0x0e, 0x14, 0x1b),
+            Color32::from_rgb(0x23, 0x26, 0x2e),
+            Color32::WHITE,
+        )
+    } else {
+        (
+            Color32::from_rgb(0x23, 0x26, 0x2e),
+            Color32::from_rgb(0xdc, 0xde, 0xdf),
+            Color32::from_rgb(0x8b, 0x92, 0x9a),
+            Color32::from_rgb(0x3d, 0x44, 0x50),
+        )
+    };
+    p.rect_filled(rect, r, fill);
+    p.rect_stroke(rect, r, Stroke::new(1.0, border), StrokeKind::Inside);
+    let cy = rect.center().y;
+    let icon_x = rect.left() + 18.0 * s;
+    p.text(
+        pos2(icon_x, cy),
+        Align2::LEFT_CENTER,
+        icons::MONITOR,
+        w::font(19.0 * s),
+        if hit.focused { ink } else { Color32::from_rgb(0x1a, 0x9f, 0xff) },
+    );
+    let val_w = if value.is_empty() {
+        0.0
+    } else {
+        let vw = paint::text_width(p, value, w::font_semibold(15.0 * s));
+        paint::line(
+            p,
+            pos2(rect.right() - 16.0 * s, cy),
+            Align2::RIGHT_CENTER,
+            value,
+            w::font_semibold(15.0 * s),
+            sub_ink,
+            (rect.width() * 0.35).max(1.0),
+        );
+        vw + 24.0 * s
+    };
+    let text_x = icon_x + 30.0 * s;
+    paint::line(
+        p,
+        pos2(text_x, cy),
+        Align2::LEFT_CENTER,
+        title,
+        w::font_semibold(18.0 * s),
+        ink,
+        (rect.right() - text_x - val_w - 16.0 * s).max(1.0),
+    );
+    hit
 }
 
 fn label(post: &Post) -> String {
@@ -332,9 +403,10 @@ pub(super) fn page(
                     ui.ctx().request_repaint_after(session.remaining_wait(now_ms));
                 }
                 let key = Id::unique(("loading-broadcasts", owner));
+                let row_h = (62.0 * f.s).max(44.0);
                 let rect =
-                    Rect::from_min_size(pos2(f.view.left() + f.pad, y), vec2(f.view.width() - 2.0 * f.pad, 62.0 * f.s));
-                compact_row(bp, ui, f, key, rect, icons::MONITOR, t!("Loading…"), "");
+                    Rect::from_min_size(pos2(f.view.left() + f.pad, y), vec2(f.view.width() - 2.0 * f.pad, row_h));
+                broadcast_row(bp, ui, f, key, rect, t!("Loading…"), "");
                 bp.preferred = Some(key);
             }
         }
@@ -376,13 +448,14 @@ pub(super) fn page(
             }
             let start = y;
             let width = f.view.width() - 2.0 * f.pad;
+            let row_h = (62.0 * f.s).max(44.0);
             for (id, post) in rows(&feed.posts) {
                 let key = row_id(owner, id);
                 if y == start && bp.preferred.is_none() {
                     bp.preferred = Some(key);
                 }
-                let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, y), vec2(width, 62.0 * f.s));
-                let hit = compact_row(bp, ui, f, key, rect, icons::MONITOR, &label(post), &format!("#{id}"));
+                let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, y), vec2(width, row_h));
+                let hit = broadcast_row(bp, ui, f, key, rect, &label(post), &format!("#{id}"));
                 if hit.focused {
                     session.row_anchor = Some((owner, id, adjacent_channel(&live_ids, id)));
                     if reveal_now && !f.view.contains_rect(rect) {
@@ -392,7 +465,7 @@ pub(super) fn page(
                 if hit.activated && active && !bp.focus.moved {
                     selected = Some((id, adjacent_channel(&live_ids, id)));
                 }
-                y += 72.0 * f.s;
+                y += row_h + (10.0 * f.s).max(6.0);
             }
             if y == start {
                 let title = empty_list_title(&feed.posts);

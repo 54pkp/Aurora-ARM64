@@ -710,10 +710,19 @@ pub(crate) fn show(
 
     let s = f.s;
     let t = &f.t;
+    let steam_skin = f.is_steam_skin();
     let p = ui.painter();
 
     // Dim full screen behind the review card.
-    p.rect_filled(screen, 0.0, Color32::from_black_alpha(204));
+    p.rect_filled(
+        screen,
+        0.0,
+        if steam_skin {
+            Color32::from_rgba_unmultiplied(0x06, 0x0a, 0x0e, 210)
+        } else {
+            Color32::from_black_alpha(204)
+        },
+    );
 
     let max_card_w = (screen.width() - 2.0 * f.pad).max(320.0 * s);
     let card_w = max_card_w.min(980.0 * s);
@@ -768,12 +777,24 @@ pub(crate) fn show(
         pos2(screen.center().x, screen.center().y - 16.0 * s),
         vec2(card_w, total_h),
     );
-    paint::shadow(p, card, 18.0 * s, s, 0.9, Color32::from_black_alpha(220));
-    p.rect_filled(card, paint::radius(18.0 * s), t.raised);
+    let card_r = paint::radius(if steam_skin { 4.0 * s } else { 18.0 * s });
+    paint::shadow(p, card, if steam_skin { 4.0 * s } else { 18.0 * s }, s, 0.9, Color32::from_black_alpha(220));
+    p.rect_filled(
+        card,
+        card_r,
+        if steam_skin { Color32::from_rgb(0x23, 0x26, 0x2e) } else { t.raised },
+    );
     p.rect_stroke(
         card,
-        paint::radius(18.0 * s),
-        Stroke::new(1.5 * s, t.away.gamma_multiply(0.65)),
+        card_r,
+        Stroke::new(
+            if steam_skin { 1.0 } else { 1.5 * s },
+            if steam_skin {
+                Color32::from_rgb(0x3d, 0x44, 0x50)
+            } else {
+                t.away.gamma_multiply(0.65)
+            },
+        ),
         StrokeKind::Inside,
     );
 
@@ -852,6 +873,7 @@ pub(crate) fn show(
         p,
         t,
         s,
+        steam_skin,
         local_rect,
         icons::DESKTOP,
         t!("Local saves"),
@@ -861,7 +883,7 @@ pub(crate) fn show(
             (t!("Total size"), ui::bytes(summary.local_total_bytes)),
             (t!("Drive location"), summary.drive.label().to_string()),
         ],
-        t.accent,
+        if steam_skin { Color32::from_rgb(0x1a, 0x9f, 0xff) } else { t.accent },
     );
 
     let cloud_files_val = if summary.cloud_file_count == 0 {
@@ -878,6 +900,7 @@ pub(crate) fn show(
         p,
         t,
         s,
+        steam_skin,
         cloud_rect,
         icons::CLOUD_CHECK,
         t!("Cloud saves"),
@@ -887,7 +910,11 @@ pub(crate) fn show(
             (t!("Total size"), cloud_size_val),
             (t!("Storage"), t!("Steam Cloud").to_string()),
         ],
-        if summary.can_use_cloud { t.accent_2 } else { t.away },
+        if summary.can_use_cloud {
+            if steam_skin { Color32::from_rgb(0x1a, 0x9f, 0xff) } else { t.accent_2 }
+        } else {
+            t.away
+        },
     );
     y = local_rect.bottom() + 14.0 * s;
 
@@ -908,7 +935,11 @@ pub(crate) fn show(
         let lp = p.with_clip_rect(list_clip);
         for c in session.report.conflicts.iter().take(shown_files) {
             let row = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), file_row_h - 4.0 * s));
-            lp.rect_filled(row, paint::radius(8.0 * s), t.surface);
+            lp.rect_filled(
+                row,
+                paint::radius(if steam_skin { 4.0 * s } else { 8.0 * s }),
+                if steam_skin { Color32::from_rgb(0x14, 0x1a, 0x21) } else { t.surface },
+            );
             let short = file_display_name(&c.name, 42);
             let name_w = (row.width() * 0.34).max(120.0 * s);
             paint::line(
@@ -1033,14 +1064,41 @@ pub(crate) fn show(
             glow: if is_focused { 1.0 } else if resp.hovered() { 0.45 } else { 0.0 },
             response: None,
         };
-        let drawn = paint::pill(ui, t, rect, Some(action.icon()), label, action.kind(), &hit, s * 0.88, None);
-        if is_focused {
-            ui.painter().rect_stroke(
-                drawn.expand(4.0 * s),
-                paint::radius(drawn.height() / 2.0 + 4.0 * s),
-                Stroke::new(3.0 * s, t.accent),
-                StrokeKind::Outside,
+        if steam_skin {
+            let r = paint::radius(4.0 * s);
+            let (fill, ink, border) = if is_focused {
+                (Color32::WHITE, Color32::from_rgb(0x0e, 0x14, 0x1b), Color32::WHITE)
+            } else if action == ConflictAction::KeepLocalUpload {
+                (Color32::from_rgb(0x1a, 0x9f, 0xff), Color32::WHITE, Color32::from_rgb(0x1a, 0x9f, 0xff))
+            } else {
+                (
+                    Color32::from_rgb(0x2d, 0x32, 0x3d),
+                    Color32::from_rgb(0xdc, 0xde, 0xdf),
+                    Color32::from_rgb(0x3d, 0x44, 0x50),
+                )
+            };
+            ui.painter().rect_filled(rect, r, fill);
+            ui.painter().rect_stroke(rect, r, Stroke::new(1.0, border), StrokeKind::Inside);
+            let text = format!("{}  {label}", action.icon());
+            paint::line(
+                ui.painter(),
+                rect.center(),
+                Align2::CENTER_CENTER,
+                &text,
+                w::font_semibold(16.0 * s),
+                ink,
+                (rect.width() - 16.0 * s).max(1.0),
             );
+        } else {
+            let drawn = paint::pill(ui, t, rect, Some(action.icon()), label, action.kind(), &hit, s * 0.88, None);
+            if is_focused {
+                ui.painter().rect_stroke(
+                    drawn.expand(4.0 * s),
+                    paint::radius(drawn.height() / 2.0 + 4.0 * s),
+                    Stroke::new(3.0 * s, t.accent),
+                    StrokeKind::Outside,
+                );
+            }
         }
         if resp.clicked() && window_focused && chosen.is_none() && (armed || action == ConflictAction::Cancel) {
             chosen = Some(action);
@@ -1111,17 +1169,30 @@ fn paint_meta_card(
     p: &egui::Painter,
     t: &ui::Theme,
     s: f32,
+    steam_skin: bool,
     rect: Rect,
     icon: &str,
     title: &str,
     rows: &[(&str, String)],
     accent: Color32,
 ) {
-    p.rect_filled(rect, paint::radius(12.0 * s), t.surface);
+    let r = paint::radius(if steam_skin { 4.0 * s } else { 12.0 * s });
+    p.rect_filled(
+        rect,
+        r,
+        if steam_skin { Color32::from_rgb(0x14, 0x1a, 0x21) } else { t.surface },
+    );
     p.rect_stroke(
         rect,
-        paint::radius(12.0 * s),
-        Stroke::new(1.0 * s, accent.gamma_multiply(0.45)),
+        r,
+        Stroke::new(
+            if steam_skin { 1.0 } else { 1.0 * s },
+            if steam_skin {
+                Color32::from_rgb(0x3d, 0x44, 0x50)
+            } else {
+                accent.gamma_multiply(0.45)
+            },
+        ),
         StrokeKind::Inside,
     );
     let inner = rect.shrink(14.0 * s);

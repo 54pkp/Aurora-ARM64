@@ -4,6 +4,9 @@ use crate::builtin::{is_soundtrack_app, is_soundtrack_entry};
 use crate::odin_resume::{Input, InputStamp};
 use client::odin_storage::Selection;
 use local::odin_storage::{LibraryId, StorageError};
+use local::storage_breakdown::{
+    self, MovePreflightError, MovePreflightReport, TargetLibraryProbe,
+};
 use std::path::Path;
 
 const MOVE_MIN_SAFETY_MARGIN: u64 = 64 * 1024 * 1024;
@@ -101,6 +104,36 @@ fn preflight_error_label(error: StorageError) -> String {
         ),
         other => install_storage::message(other).to_string(),
     }
+}
+
+fn run_move_preflight_with_probe(
+    game: &model::InstalledGame,
+    dest: &Path,
+    running_apps: &[AppId],
+    probe: TargetLibraryProbe,
+) -> Result<MovePreflightReport, String> {
+    storage_breakdown::preflight_move_game_with_probe(
+        game,
+        dest,
+        running_apps,
+        storage_breakdown::DEFAULT_MOVE_SAFETY_MARGIN_BYTES,
+        probe,
+    )
+    .map_err(|reason: MovePreflightError| {
+        t!("Move preflight check failed: {reason}", reason = reason)
+    })
+}
+
+fn run_move_preflight(
+    game: &model::InstalledGame,
+    dest: &Path,
+    running_apps: &[AppId],
+) -> Result<MovePreflightReport, String> {
+    storage_breakdown::preflight_move_game(game, dest, running_apps, None).map_err(
+        |reason: MovePreflightError| {
+            t!("Move preflight check failed: {reason}", reason = reason)
+        },
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -449,7 +482,9 @@ pub(super) fn show(
             .bottom()
                 + 10.0 * s;
         }
-        let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s));
+        let row_h = (58.0 * s).max(44.0);
+        let row_step = row_h + (8.0 * s).max(6.0);
+        let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         if next == Some(Id::unique(("move-cancel", id))) {
             bp.preferred = next;
             bp.focus.current = None;
@@ -465,7 +500,7 @@ pub(super) fn show(
             "",
         )
         .activated;
-        *y += 66.0 * s;
+        *y += row_step;
         let probe = r.space.observe(std::time::Instant::now(), |delay| {
             ui.ctx().request_repaint_after(delay);
         });
@@ -490,7 +525,7 @@ pub(super) fn show(
         if !confirm_hit.focused || confirm_hit.response.is_none() {
             r.confirming = None;
         }
-        *y += 66.0 * s;
+        *y += row_step;
         // Even the first probe can discover a replacement card before the
         // next library scan. Never offer an in-place retry for that identity.
         let rejected = match (r.confirming, probe) {
@@ -510,29 +545,42 @@ pub(super) fn show(
             ui.ctx().request_repaint();
         } else if r.confirming.is_some() && matches!(probe, Some(Ok(_))) {
             let back = Id::unique(("bp-manage-move", id, &r.destination));
-            let send = || {
-                f.app.client.send(Command::MoveGame {
-                    game: g.clone(),
-                    dest_library: r.destination,
-                    selection: Ok(r.selection),
-                })
-            };
-            let sent = match (input, visit.wake) {
-                (Some(input), Some(stamp)) => input.if_current(stamp, send).is_some(),
-                (None, None) => {
-                    send();
-                    true
-                }
-                _ => false,
-            };
-            if sent {
-                bp.focus.current = Some(Id::unique(("bp-manage-fav", id)));
-            } else {
+            let running_apps: Vec<AppId> = f
+                .app
+                .state
+                .playing
+                .into_iter()
+                .chain(f.app.state.launching)
+                .collect();
+            if let Err(preflight_msg) = run_move_preflight(g, &r.destination, &running_apps) {
                 bp.manage.next_focus = Some(back);
-                f.actions.push(extensions::Action::Toast(
-                    t!("Storage or session changed. Review the move again.").into(),
-                ));
+                f.actions.push(extensions::Action::Toast(preflight_msg));
                 ui.ctx().request_repaint();
+            } else {
+                let send = || {
+                    f.app.client.send(Command::MoveGame {
+                        game: g.clone(),
+                        dest_library: r.destination,
+                        selection: Ok(r.selection),
+                    })
+                };
+                let sent = match (input, visit.wake) {
+                    (Some(input), Some(stamp)) => input.if_current(stamp, send).is_some(),
+                    (None, None) => {
+                        send();
+                        true
+                    }
+                    _ => false,
+                };
+                if sent {
+                    bp.focus.current = Some(Id::unique(("bp-manage-fav", id)));
+                } else {
+                    bp.manage.next_focus = Some(back);
+                    f.actions.push(extensions::Action::Toast(
+                        t!("Storage or session changed. Review the move again.").into(),
+                    ));
+                    ui.ctx().request_repaint();
+                }
             }
         } else {
             // Capacity failures remain visible but withdraw consent.
@@ -612,12 +660,12 @@ pub(super) fn show(
             ui,
             f,
             Id::unique(("bp-manage-move", id, &dest)),
-            Rect::from_min_size(pos2(left, *y), vec2(width, 58.0 * s)),
+            Rect::from_min_size(pos2(left, *y), vec2(width, (58.0 * s).max(44.0))),
             icons::DRIVES,
             &t!("Move to {path}", path = dest.display()),
             &status,
         );
-        *y += 66.0 * s;
+        *y += (58.0 * s).max(44.0) + (8.0 * s).max(6.0);
         if hit.focused {
             focused_note = library_content_note(&f.app.state, &f.app.local.installations, &dest, root);
         }
@@ -945,4 +993,40 @@ fn move_soundtrack_and_active_title_guards_distinguish_media_storage() {
     assert!(mixed.contains("1"));
     let audio_only = library_content_note(&state, &[ost], sd, sd).expect("audio-only note");
     assert!(audio_only.contains("1"));
+}
+
+#[cfg(test)]
+#[test]
+fn move_preflight_blocks_insufficient_destination_space() {
+    let game = model::InstalledGame {
+        app_id: 420,
+        name: "Big Game".into(),
+        library: PathBuf::from("/mnt/internal"),
+        install_dir: PathBuf::from("/mnt/internal/steamapps/common/Big Game"),
+        size_on_disk: 4 * 1024 * 1024 * 1024,
+        last_updated: None,
+        last_update_bytes: None,
+        last_played: None,
+        playtime_minutes: None,
+        state: model::InstallState::Installed,
+    };
+    let dest = Path::new("/mnt/sdcard");
+    let low_space_probe = TargetLibraryProbe {
+        mounted: true,
+        writable: true,
+        free_space_bytes: Some(512 * 1024 * 1024),
+    };
+    let err = run_move_preflight_with_probe(&game, dest, &[], low_space_probe)
+        .expect_err("insufficient space must fail preflight before MoveGame");
+    assert!(!err.is_empty());
+
+    let ample_probe = TargetLibraryProbe {
+        mounted: true,
+        writable: true,
+        free_space_bytes: Some(10 * 1024 * 1024 * 1024),
+    };
+    let report = run_move_preflight_with_probe(&game, dest, &[], ample_probe)
+        .expect("ample space passes preflight");
+    assert_eq!(report.app_id, 420);
+    assert_eq!(report.target_library, dest);
 }

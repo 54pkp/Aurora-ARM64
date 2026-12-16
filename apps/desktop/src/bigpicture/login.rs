@@ -154,7 +154,20 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui) {
 
 fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
-    let t = app.prefs.theme.clone();
+    bp.sync_skin_with_ctx(&ctx);
+    let steam_skin = bp.is_steam_skin();
+    let mut t = app.prefs.theme.clone();
+    if steam_skin {
+        t.bg = Color32::from_rgb(0x0e, 0x14, 0x1b);
+        t.surface = Color32::from_rgb(0x14, 0x1a, 0x21);
+        t.surface_hover = Color32::from_rgb(0x2d, 0x32, 0x3d);
+        t.raised = Color32::from_rgb(0x23, 0x26, 0x2e);
+        t.border = Color32::from_rgb(0x3d, 0x44, 0x50);
+        t.accent = Color32::from_rgb(0x1a, 0x9f, 0xff);
+        t.text = Color32::WHITE;
+        t.text_dim = Color32::from_rgb(0xb8, 0xbc, 0xbf);
+        t.text_faint = Color32::from_rgb(0x8b, 0x92, 0x9a);
+    }
     let screen = ui.max_rect();
     let now = ctx.input(|i| i.time);
 
@@ -560,7 +573,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     if !f.app.login.bp_osk_open {
         let first: Vec<Id> = preferred.into_iter().collect();
         bp.focus.end(&first, exit_bp_id());
-        bp.focus.paint_ring(ui, &t, s, 12.0 * s, view);
+        bp.focus.paint_ring(ui, &t, s, if steam_skin { 4.0 * s } else { 12.0 * s }, view);
 
         let hints = build_hints(screen_kind, &f);
         let left_note = t!("Not affiliated with Valve.");
@@ -678,29 +691,46 @@ fn header_bar(bp: &mut BigPicture, ui: &mut Ui, t: &Theme, s: f32, bar: Rect, pa
     );
 
     // Right: Exit Big Picture button, clock, battery, controller icon.
+    let steam_skin = bp.is_steam_skin();
     let mut rx = bar.right() - pad;
     let exit_label = format!("{}  {}", icons::DESKTOP, t!("Exit Big Picture"));
     let exit_font = w::font_semibold(17.0 * s);
     let exit_w = paint::text_width(&p, &exit_label, exit_font.clone()) + 34.0 * s;
-    let exit_h = (42.0 * s).max(42.0);
+    let exit_h = (44.0 * s).max(44.0);
     let exit_r = Rect::from_min_size(pos2(rx - exit_w, bar.center().y - exit_h / 2.0), vec2(exit_w, exit_h));
     let exit_hit = bp.focus.item(ui, exit_bp_id(), exit_r, bar, Place::Bar);
-    let exit_shown = paint::grow(exit_r, 1.0 + 0.03 * exit_hit.glow);
-    let exit_fill = w::mix(
-        w::mix(t.raised, Color32::WHITE, 0.05),
-        t.accent.gamma_multiply(0.32),
-        exit_hit.glow,
-    );
-    p.rect_filled(exit_shown, paint::radius(exit_h / 2.0), exit_fill);
-    p.rect_stroke(
-        exit_shown,
-        paint::radius(exit_h / 2.0),
-        Stroke::new(1.0 * s, w::mix(t.border, t.accent, exit_hit.glow * 0.7)),
-        StrokeKind::Inside,
-    );
-    p.text(exit_shown.center(), Align2::CENTER_CENTER, exit_label, exit_font, t.text);
-    if exit_hit.focused {
-        bp.focus.ring_around(exit_shown, exit_h / 2.0);
+    if steam_skin {
+        let r = paint::radius(4.0 * s);
+        let (fill, ink, border) = if exit_hit.focused {
+            (Color32::WHITE, Color32::from_rgb(0x0e, 0x14, 0x1b), Color32::WHITE)
+        } else {
+            (
+                Color32::from_rgb(0x23, 0x26, 0x2e),
+                Color32::from_rgb(0xdc, 0xde, 0xdf),
+                Color32::from_rgb(0x3d, 0x44, 0x50),
+            )
+        };
+        p.rect_filled(exit_r, r, fill);
+        p.rect_stroke(exit_r, r, Stroke::new(1.0, border), StrokeKind::Inside);
+        p.text(exit_r.center(), Align2::CENTER_CENTER, exit_label, exit_font, ink);
+    } else {
+        let exit_shown = paint::grow(exit_r, 1.0 + 0.03 * exit_hit.glow);
+        let exit_fill = w::mix(
+            w::mix(t.raised, Color32::WHITE, 0.05),
+            t.accent.gamma_multiply(0.32),
+            exit_hit.glow,
+        );
+        p.rect_filled(exit_shown, paint::radius(exit_h / 2.0), exit_fill);
+        p.rect_stroke(
+            exit_shown,
+            paint::radius(exit_h / 2.0),
+            Stroke::new(1.0 * s, w::mix(t.border, t.accent, exit_hit.glow * 0.7)),
+            StrokeKind::Inside,
+        );
+        p.text(exit_shown.center(), Align2::CENTER_CENTER, exit_label, exit_font, t.text);
+        if exit_hit.focused {
+            bp.focus.ring_around(exit_shown, exit_h / 2.0);
+        }
     }
     rx = exit_r.left() - 20.0 * s;
 
