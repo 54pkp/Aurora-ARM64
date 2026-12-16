@@ -5,11 +5,25 @@ import {createApps} from "./services/apps.js";
 import {createCollections} from "./services/collections.js";
 import {createSettings} from "./services/settings.js";
 
+function parseAccount(raw) {
+  if (!raw || typeof raw !== "object") return undefined;
+  const name = Object.hasOwn(raw, "accountName") ? raw.accountName : undefined;
+  const steamId = Object.hasOwn(raw, "steamId") ? raw.steamId : undefined;
+  if (typeof name !== "string" || !name.trim() || name.length > 128 ||
+      /[\p{Cc}\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/u.test(name)) {
+    return undefined;
+  }
+  const cleanSteamId = typeof steamId === "string" && /^[1-9]\d{0,19}$/.test(steamId) ? steamId : undefined;
+  return Object.freeze({accountName: name.trim(), steamId: cleanSteamId});
+}
+
 export function installServices({context, router, send, on, off, toasts, changed, request}) {
   const bridge = createBridge({context, send, toasts, request});
   const apps = createApps(bridge), settings = createSettings(bridge, apps);
   const scope = Object.hasOwn(context, "accountScope") ? context.accountScope : undefined;
-  const collections = createCollections(bridge, apps, scope);
+  const initialAccount = Object.hasOwn(context, "account") ? parseAccount(context.account) : undefined;
+  let login = initialAccount;
+  const collections = createCollections(bridge, apps, scope, () => Boolean(login));
   let disposed = false, viewed, closePending = false;
   const undo = [];
   function expose(target, fields) {
@@ -92,20 +106,43 @@ export function installServices({context, router, send, on, off, toasts, changed
       SetShowConfirmSleepModal() { throw bridge.failure("SuspendResumeStore.SetShowConfirmSleepModal"); },
     }),
     collectionStore: collections.store,
-    loginStore: bridge.api("loginStore", {get m_strAccountName() { return collections.account; }}),
+    loginStore: bridge.api("loginStore", {
+      get m_strAccountName() { return collections.account ?? login?.accountName; },
+      get accountName() { return collections.account ?? login?.accountName; },
+      get strAccountName() { return collections.account ?? login?.accountName; },
+      get m_steamid() { return login?.steamId; },
+    }),
   });
+
+  function revokeSession() {
+    login = undefined;
+    bridge.dispose();
+    collections.dispose();
+    apps.reset();
+    settings.reset();
+    viewed = undefined;
+    changed?.();
+  }
 
   function update(data) {
     if (!bridge.live || !data || typeof data !== "object") return;
     if ("accountScope" in data && data.accountScope !== scope) {
       // Do not publish another account to cached handlers in this WebView.
-      bridge.dispose();
-      collections.dispose();
-      apps.reset();
-      settings.reset();
-      viewed = undefined;
-      changed?.();
+      revokeSession();
       return;
+    }
+    if ("account" in data) {
+      const next = parseAccount(data.account);
+      const same = Boolean(
+        initialAccount && next &&
+        next.accountName === initialAccount.accountName &&
+        next.steamId === initialAccount.steamId
+      );
+      if (!same) {
+        // Logout or account switch: clear loginStore and revoke cached state.
+        revokeSession();
+        return;
+      }
     }
     bridge.localize(data);
     if (data.readOnly === true) bridge.restrict();
@@ -123,6 +160,7 @@ export function installServices({context, router, send, on, off, toasts, changed
     dispose() {
       if (disposed) return;
       disposed = true;
+      login = undefined;
       bridge.dispose();
       collections.dispose();
       apps.reset();

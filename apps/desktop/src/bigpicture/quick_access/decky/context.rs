@@ -263,12 +263,51 @@ fn build(rows: Option<&Catalog<'_>>, playback: Playback, detail: Option<u32>, sc
     data
 }
 
+fn safe_account_name(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.len() > 128
+        || s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}'
+                )
+        })
+    {
+        return None;
+    }
+    Some(s)
+}
+
+/// Sanitized read-only login identity for the Decky `loginStore` shim.
+/// Populated only while an Aurora account is signed in; never contains tokens
+/// or credentials, and is omitted whenever logged out.
+pub(super) fn account_snapshot(state: &client::State) -> Option<Value> {
+    if state.steam_id == 0 || !matches!(state.phase, client::state::Phase::LoggedIn) {
+        return None;
+    }
+    let account_name = safe_account_name(&state.account)
+        .or_else(|| safe_account_name(&state.persona_name))
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("steam_{}", state.steam_id));
+    Some(json!({
+        "accountName": account_name,
+        "steamId": state.steam_id.to_string(),
+    }))
+}
+
 pub(super) fn snapshot(f: &mut Frame<'_>, playback: Playback, detail: Option<u32>) -> Value {
     let content = f.view.size();
     let scale = f.s;
+    let account = account_snapshot(&f.app.state);
     // with_library only provides mutable access. Pass immutable borrows on
     // and keep any extension action sink separate from the launcher's queue.
-    screens::with_library(f.app, &mut Vec::new(), |lib, ctx| {
+    let mut data = screens::with_library(f.app, &mut Vec::new(), |lib, ctx| {
         let rows = visible_catalog(lib, ctx.state, ctx.local);
         build(
             rows.as_ref(),
@@ -278,7 +317,11 @@ pub(super) fn snapshot(f: &mut Frame<'_>, playback: Playback, detail: Option<u32
             MAX_BYTES,
         )
     })
-    .unwrap_or_else(|| build(None, playback, detail, screen(content, scale, None), MAX_BYTES))
+    .unwrap_or_else(|| build(None, playback, detail, screen(content, scale, None), MAX_BYTES));
+    if let Some(account) = account {
+        data["account"] = account;
+    }
+    data
 }
 
 /// Read-only runtime classification of the currently running game.
@@ -395,7 +438,10 @@ impl GameScope {
         let snap_running = snapshot.get("runtime").and_then(|r| r.get("running")).and_then(Value::as_bool);
 
         if !self.logged_in {
-            return snap_game.is_none() && snap_viewed.is_none() && snapshot.get("apps").is_none();
+            return snap_game.is_none()
+                && snap_viewed.is_none()
+                && snapshot.get("apps").is_none()
+                && snapshot.get("account").is_none();
         }
         if let Some(game) = snap_game_obj
             && game.get("display_name").and_then(Value::as_str).and_then(title).is_none()
@@ -1148,5 +1194,54 @@ mod tests {
             "game": {"appid": 553420, "display_name": "TUNIC", "app_type": GAME}
         });
         assert_eq!(RunningGameContext::from_snapshot(&writable), None);
+    }
+
+    #[test]
+    fn account_snapshot_populates_for_logged_in_and_clears_on_logout() {
+        let mut state = client::State::default();
+        assert_eq!(account_snapshot(&state), None);
+
+        state.steam_id = 76561198000012345;
+        state.account = "odin_player".into();
+        state.persona_name = "Odin Player".into();
+        // LoggedOut must never expose account identity even if steam_id/account are populated.
+        state.phase = client::state::Phase::LoggedOut;
+        assert_eq!(account_snapshot(&state), None);
+
+        // LoggedIn exposes accountName and steamId.
+        state.phase = client::state::Phase::LoggedIn;
+        assert_eq!(
+            account_snapshot(&state),
+            Some(json!({
+                "accountName": "odin_player",
+                "steamId": "76561198000012345",
+            }))
+        );
+
+        // Fallback to persona_name when account is empty, and to steam_<id> when both are empty or unsafe.
+        state.account.clear();
+        assert_eq!(
+            account_snapshot(&state),
+            Some(json!({
+                "accountName": "Odin Player",
+                "steamId": "76561198000012345",
+            }))
+        );
+        state.persona_name = "bad\u{202e}name".into();
+        assert_eq!(
+            account_snapshot(&state),
+            Some(json!({
+                "accountName": "steam_76561198000012345",
+                "steamId": "76561198000012345",
+            }))
+        );
+
+        // Logged-out GameScope rejects any snapshot carrying an account object.
+        state.phase = client::state::Phase::LoggedOut;
+        let logged_out_scope = GameScope::from_state(Playback::Idle, None, &state);
+        assert!(!logged_out_scope.matches_snapshot(&json!({
+            "readOnly": true,
+            "account": {"accountName": "odin_player", "steamId": "76561198000012345"},
+        })));
     }
 }

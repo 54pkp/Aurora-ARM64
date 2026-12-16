@@ -357,6 +357,27 @@ impl Queue {
             (allow && now < wait.until && wait.context_gen == self.context_gen).then(|| self.next_approval().1);
         Some((wait.req, approval))
     }
+    fn approve_matching(&mut self, method: &str, args: &[Value], now: Instant) -> Vec<(Request, Option<Approval>)> {
+        let matching_ids: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, w)| {
+                matches!(w.req.target, RequestTarget::Loader)
+                    && w.req.method == method
+                    && w.req.args.as_slice() == args
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        let mut out = Vec::with_capacity(matching_ids.len());
+        for id in matching_ids {
+            if let Some(wait) = self.pending.remove(&id) {
+                let approval = (now < wait.until && wait.context_gen == self.context_gen)
+                    .then(|| self.next_approval().1);
+                out.push((wait.req, approval));
+            }
+        }
+        out
+    }
     fn take_remember(
         &mut self,
         id: u64,
@@ -718,6 +739,7 @@ fn check_grant(
     req: Request,
     pretty: String,
     expected_gen: u64,
+    session_allowed: bool,
     cancelled: Arc<AtomicBool>,
     events: mpsc::Sender<Notice>,
     generation: Arc<AtomicU64>,
@@ -735,9 +757,10 @@ fn check_grant(
             }
             let outcome = match grant.bundle.grant_fingerprint() {
                 Some(live_fp) if live_fp == grant.fingerprint => {
-                    if grant
-                        .scope
-                        .allowed_verified(grant.owner, &grant.plugin, &live_fp, &method, &args)
+                    if (session_allowed && grant.scope.matches_binding(grant.owner, &grant.plugin, &live_fp))
+                        || grant
+                            .scope
+                            .allowed_verified(grant.owner, &grant.plugin, &live_fp, &method, &args)
                     {
                         CheckOutcome::Allowed
                     } else {
@@ -1279,6 +1302,7 @@ fn teardown_view<'a>(
     approvals: &mut Approvals,
     grant_meta: &mut BTreeMap<u64, (String, Vec<Value>, Arc<AtomicBool>)>,
     grant_ops: &mut BTreeMap<u64, Pin<Box<dyn Future<Output = GrantOp> + Send>>>,
+    session_grants: &mut grants::SessionGrants,
     requests: &mut Queue,
     client: &Client,
 ) {
@@ -1292,6 +1316,7 @@ fn teardown_view<'a>(
         cancelled.store(true, Ordering::Release);
     }
     grant_ops.clear();
+    session_grants.clear();
     for rev_id in requests.clear_pending() {
         let _ = client.post(Notice::Expired(rev_id));
     }
@@ -1340,6 +1365,7 @@ async fn serve<'a>(
     let mut approvals = Approvals::default();
     let mut grant_ops: BTreeMap<u64, Pin<Box<dyn Future<Output = GrantOp> + Send>>> = BTreeMap::new();
     let mut grant_meta: BTreeMap<u64, (String, Vec<Value>, Arc<AtomicBool>)> = BTreeMap::new();
+    let mut session_grants = grants::SessionGrants::new();
     let mut requests = Queue::default();
     let mut start = Instant::now() + renderer::mount_timeout();
     let mut entry_waited = false;
@@ -1358,6 +1384,7 @@ async fn serve<'a>(
                 &mut approvals,
                 &mut grant_meta,
                 &mut grant_ops,
+                &mut session_grants,
                 &mut requests,
                 client,
             );
@@ -1413,6 +1440,7 @@ async fn serve<'a>(
                     &mut approvals,
                     &mut grant_meta,
                     &mut grant_ops,
+                    &mut session_grants,
                     &mut requests,
                     client,
                 );
@@ -1428,6 +1456,7 @@ async fn serve<'a>(
                     &mut approvals,
                     &mut grant_meta,
                     &mut grant_ops,
+                    &mut session_grants,
                     &mut requests,
                     client,
                 );
@@ -1452,6 +1481,7 @@ async fn serve<'a>(
                             &mut approvals,
                             &mut grant_meta,
                             &mut grant_ops,
+                            &mut session_grants,
                             &mut requests,
                             client,
                         );
@@ -1465,13 +1495,18 @@ async fn serve<'a>(
                             // grant ops, and in-flight RPC futures before
                             // forwarding the sanitized context update to the page.
                             view_gen.advance();
+                            session_grants.clear();
                             if transition.account_changed {
                                 invalidate_grants(&mut grants, &view_gen);
                                 if let Some(dst) = info.as_object_mut() {
                                     dst.remove("apps");
+                                    dst.remove("account");
                                     dst.insert("game".to_owned(), Value::Null);
                                     dst.insert("viewedAppId".to_owned(), Value::Null);
                                     dst.insert("runtime".to_owned(), json!({"running": false}));
+                                }
+                                if let Some(src) = value.get_mut("data").and_then(Value::as_object_mut) {
+                                    src.insert("account".to_owned(), Value::Null);
                                 }
                             }
                             if let (Some(dst), Some(src)) =
@@ -1539,7 +1574,43 @@ async fn serve<'a>(
                                         RequestTarget::Shortcut(_) => shortcut_ctx.is_some(),
                                     };
                                     if ready {
+                                        let read_poll = if matches!(req.target, RequestTarget::Loader)
+                                            && grants::is_read_poll_method(&req.method)
+                                        {
+                                            Some((req.method.clone(), req.args.clone()))
+                                        } else {
+                                            None
+                                        };
                                         approvals.start(req.id,seq,req,a);
+                                        if let (Some((method, args)), Some(grant)) = (read_poll, grants.as_ref())
+                                            && session_grants.approve_read_poll(
+                                                &grant.scope,
+                                                grant.owner,
+                                                &grant.plugin,
+                                                &grant.fingerprint,
+                                                &method,
+                                                &args,
+                                            )
+                                        {
+                                            for (dup_req, dup_approval) in
+                                                requests.approve_matching(&method, &args, Instant::now())
+                                            {
+                                                client.post(Notice::Expired(dup_req.id))?;
+                                                if let Some(da @ Approval::Confirmed(dseq)) = dup_approval {
+                                                    if session.is_some()
+                                                        && calls.len() + approvals.pending_len() < PENDING
+                                                    {
+                                                        approvals.start(dup_req.id, dseq, dup_req, da);
+                                                    } else {
+                                                        approvals.skip(dseq);
+                                                        reply(write, dup_req.id, Err("Too many outstanding calls"))
+                                                            .await?;
+                                                    }
+                                                } else {
+                                                    reply(write, dup_req.id, Err("Not approved")).await?;
+                                                }
+                                            }
+                                        }
                                     }else{
                                         approvals.skip(seq);
                                         reply(write,id,Err("Not approved")).await?;
@@ -1549,6 +1620,9 @@ async fn serve<'a>(
                                 }
                             }
                         } else if let Some((req,_))=requests.decide(id,false,Instant::now()){
+                            if let Some(grant) = grants.as_ref() {
+                                session_grants.revoke_method(&grant.scope, &req.method, &req.args);
+                            }
                             // Explicit denial suppresses identical requests in this
                             // view and cancels anything identical still waiting to
                             // dispatch (queued approvals, grant checks, saves).
@@ -1670,6 +1744,7 @@ async fn serve<'a>(
                         &mut approvals,
                         &mut grant_meta,
                         &mut grant_ops,
+                        &mut session_grants,
                         &mut requests,
                         client,
                     );
@@ -1696,6 +1771,7 @@ async fn serve<'a>(
                             &mut approvals,
                             &mut grant_meta,
                             &mut grant_ops,
+                            &mut session_grants,
                             &mut requests,
                             client,
                         );
@@ -1813,6 +1889,7 @@ async fn serve<'a>(
                                 req,
                                 pretty,
                                 view_gen.active(),
+                                false,
                                 cancelled,
                                 client.events.clone(),
                                 view_gen.shared(),
@@ -1874,6 +1951,14 @@ async fn serve<'a>(
                                 }
                                 let grantable=grants.as_ref().filter(|g| g.scope.bindable(&req.method,&req.args)).cloned();
                                 if let Some(grant)=grantable{
+                                    let session_allowed = session_grants.allowed_verified(
+                                        &grant.scope,
+                                        grant.owner,
+                                        &grant.plugin,
+                                        &grant.fingerprint,
+                                        &req.method,
+                                        &req.args,
+                                    );
                                     let cancelled=Arc::new(AtomicBool::new(false));
                                     grant_meta.insert(id,(req.method.clone(),req.args.clone(),Arc::clone(&cancelled)));
                                     grant_ops.insert(id,check_grant(
@@ -1881,6 +1966,7 @@ async fn serve<'a>(
                                         req,
                                         pretty,
                                         view_gen.active(),
+                                        session_allowed,
                                         cancelled,
                                         client.events.clone(),
                                         view_gen.shared(),
@@ -1909,6 +1995,7 @@ async fn serve<'a>(
                             &mut approvals,
                             &mut grant_meta,
                             &mut grant_ops,
+                            &mut session_grants,
                             &mut requests,
                             client,
                         );
@@ -1956,6 +2043,7 @@ async fn serve<'a>(
                             &mut approvals,
                             &mut grant_meta,
                             &mut grant_ops,
+                            &mut session_grants,
                             &mut requests,
                             client,
                         );
@@ -1992,10 +2080,25 @@ async fn serve<'a>(
                         }
                         if matches!(outcome,CheckOutcome::Invalidated){
                             invalidate_grants(&mut grants,&view_gen);
+                            session_grants.clear();
                         }
                         let fresh_gen=grants.is_some()&&generation==view_gen.active();
+                        let allowed_now = matches!(outcome, CheckOutcome::Allowed)
+                            || (matches!(outcome, CheckOutcome::Ask)
+                                && fresh_gen
+                                && matches!(req.target, RequestTarget::Loader)
+                                && grants.as_ref().is_some_and(|grant| {
+                                    session_grants.allowed_verified(
+                                        &grant.scope,
+                                        grant.owner,
+                                        &grant.plugin,
+                                        &grant.fingerprint,
+                                        &req.method,
+                                        &req.args,
+                                    )
+                                }));
                         match outcome{
-                            CheckOutcome::Allowed if fresh_gen=>{
+                            CheckOutcome::Allowed | CheckOutcome::Ask if fresh_gen && allowed_now=>{
                                 if can_dispatch_confirm(&req, session, shortcut_ctx.as_ref(), npu_locked){
                                     if calls.len()+approvals.pending_len()>=PENDING{
                                         reply(write,request_id,Err("Too many outstanding calls")).await?;
@@ -2027,6 +2130,7 @@ async fn serve<'a>(
                         let request_id=req.id;
                         if matches!(outcome,SaveOutcome::Invalidated){
                             invalidate_grants(&mut grants,&view_gen);
+                            session_grants.clear();
                         }
                         let fresh_gen=grants.is_some()&&generation==view_gen.active();
                         match outcome{
@@ -2051,7 +2155,34 @@ async fn serve<'a>(
                                     }
                                     reply(write,request_id,Err("Not approved")).await?;
                                 }else{
+                                    let read_poll = if matches!(req.target, RequestTarget::Loader)
+                                        && grants::is_read_poll_method(&req.method)
+                                    {
+                                        Some((req.method.clone(), req.args.clone()))
+                                    } else {
+                                        None
+                                    };
                                     approvals.complete(seq,req,approval);
+                                    if let Some((method, args)) = read_poll {
+                                        for (dup_req, dup_approval) in
+                                            requests.approve_matching(&method, &args, Instant::now())
+                                        {
+                                            client.post(Notice::Expired(dup_req.id))?;
+                                            if let Some(da @ Approval::Confirmed(dseq)) = dup_approval {
+                                                if session.is_some()
+                                                    && calls.len() + approvals.pending_len() < PENDING
+                                                {
+                                                    approvals.start(dup_req.id, dseq, dup_req, da);
+                                                } else {
+                                                    approvals.skip(dseq);
+                                                    reply(write, dup_req.id, Err("Too many outstanding calls"))
+                                                        .await?;
+                                                }
+                                            } else {
+                                                reply(write, dup_req.id, Err("Not approved")).await?;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             SaveOutcome::Failed|SaveOutcome::Stale|SaveOutcome::Invalidated=>{
@@ -2072,6 +2203,7 @@ async fn serve<'a>(
                                 // closed; never let a later check reuse it.
                                 approvals.cancel_id(request_id);
                                 invalidate_grants(&mut grants,&view_gen);
+                                session_grants.clear();
                                 if !client.events.is_closed(){
                                     let _=client.post(Notice::SaveFailed(request_id));
                                 }
@@ -2904,5 +3036,40 @@ mod tests {
             target: RequestTarget::Loader,
         };
         assert!(!can_dispatch_confirm(&benign_req, None, None, true));
+    }
+
+    #[test]
+    fn approve_matching_drains_duplicate_read_polls_and_preserves_distinct_requests() {
+        let mut q = Queue::default();
+        let now = Instant::now();
+        let poll = |id, method: &str, args: Vec<Value>| Request {
+            id,
+            method: method.into(),
+            args,
+            target: RequestTarget::Loader,
+        };
+        assert!(q.ask(poll(1, "get_panel_state", vec![json!(0)]), now).is_some());
+        assert!(q.ask(poll(2, "get_panel_state", vec![json!(0)]), now).is_some());
+        assert!(q.ask(poll(3, "get_panel_state", vec![json!(70300)]), now).is_some());
+        assert!(q.ask(poll(4, "update_settings", vec![json!({"fg": true})]), now).is_some());
+
+        // Approve request 1 (Allow once).
+        let (first, first_approval) = q.decide(1, true, now).unwrap();
+        assert_eq!(first.id, 1);
+        assert!(matches!(first_approval, Some(Approval::Confirmed(1))));
+
+        // Matching duplicate poll (id=2) is drained with a fresh confirmation sequence,
+        // while different args (id=3) and mutating call (id=4) remain untouched.
+        let drained = q.approve_matching("get_panel_state", &[json!(0)], now);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].0.id, 2);
+        assert!(matches!(drained[0].1, Some(Approval::Confirmed(2))));
+        assert!(q.pending.contains_key(&3));
+        assert!(q.pending.contains_key(&4));
+
+        // After a context change, any remaining pending calls are dropped.
+        let expired = q.on_context_change(2, false);
+        assert_eq!(expired, vec![3, 4]);
+        assert!(q.pending.is_empty());
     }
 }

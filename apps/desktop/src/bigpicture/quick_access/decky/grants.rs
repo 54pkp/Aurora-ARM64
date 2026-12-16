@@ -29,6 +29,7 @@ use tokio::sync::broadcast;
 
 const FORMAT_VERSION: u32 = 1;
 const MAX_RECORDS: usize = 256;
+const MAX_SESSION_RECORDS: usize = 64;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 const MAX_ARGS_BYTES: usize = 64 * 1024;
 const MAX_JSON_DEPTH: usize = 32;
@@ -692,6 +693,104 @@ pub(super) fn is_npu_plugin(name: &str) -> bool {
 
 pub(super) fn is_forbidden_npu_method(method: &str) -> bool {
     has_npu_token(method) || method.eq_ignore_ascii_case("set_vela_service_enabled")
+}
+
+/// Explicit allowlist of read/polling methods eligible for in-view session
+/// reuse after explicit user approval ("Allow once"). Default-deny: every
+/// write, save, apply, patch, install, restart, or NPU method stays strictly
+/// one-shot on "Allow once".
+pub(super) fn is_read_poll_method(method: &str) -> bool {
+    if !valid_method(method) {
+        return false;
+    }
+    method.starts_with("get_")
+        || method.starts_with("list_")
+        || method.starts_with("read_")
+        || method.starts_with("query_")
+        || method.starts_with("poll_")
+        || matches!(method, "game_state" | "update_state" | "dataset" | "status" | "state")
+}
+
+/// Ephemeral in-view approvals for read/poll methods. Never persisted to disk,
+/// cleared on panel close, context change, or explicit denial, and bound by
+/// the exact same cryptographic record id as persistent grants (account +
+/// plugin name + plugin version + api version + root + content digest + method
+/// + canonical JSON arguments).
+#[derive(Default)]
+pub(super) struct SessionGrants {
+    ids: BTreeSet<String>,
+}
+
+impl SessionGrants {
+    pub(super) fn new() -> Self {
+        Self { ids: BTreeSet::new() }
+    }
+
+    pub(super) fn approve_read_poll(
+        &mut self,
+        scope: &Scope,
+        owner: u64,
+        plugin: &Plugin,
+        code: &str,
+        method: &str,
+        args: &[serde_json::Value],
+    ) -> bool {
+        if !is_read_poll_method(method)
+            || scope.preview_blocked()
+            || is_owner_tainted(owner)
+            || !scope.matches_binding(owner, plugin, code)
+        {
+            return false;
+        }
+        let Some(id) = scope.record_id(method, args) else {
+            return false;
+        };
+        if self.ids.contains(&id) {
+            return true;
+        }
+        if self.ids.len() >= MAX_SESSION_RECORDS {
+            return false;
+        }
+        self.ids.insert(id)
+    }
+
+    pub(super) fn allowed_verified(
+        &self,
+        scope: &Scope,
+        owner: u64,
+        plugin: &Plugin,
+        code: &str,
+        method: &str,
+        args: &[serde_json::Value],
+    ) -> bool {
+        if !is_read_poll_method(method)
+            || scope.preview_blocked()
+            || is_owner_tainted(owner)
+            || !scope.matches_binding(owner, plugin, code)
+        {
+            return false;
+        }
+        let Some(id) = scope.record_id(method, args) else {
+            return false;
+        };
+        self.ids.contains(&id)
+    }
+
+    pub(super) fn revoke_method(&mut self, scope: &Scope, method: &str, args: &[serde_json::Value]) -> bool {
+        let Some(id) = scope.record_id(method, args) else {
+            return false;
+        };
+        self.ids.remove(&id)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.ids.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.ids.len()
+    }
 }
 
 // Only the exact method accepted by the Loader session may be bound: an ASCII
@@ -2219,5 +2318,107 @@ mod tests {
         assert_eq!(list_in(&root, owner).unwrap().len(), 1);
         // Pre-revoke basis can never resurrect the revoked entry.
         assert_eq!(s.remember("set_tdp", &[json!(10)], basis, || true), Err(RememberError::Stale));
+    }
+
+    #[test]
+    fn session_read_poll_grants_bind_strictly_and_block_mutations_and_npu() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("config");
+        let owner_a = 76561198000010011u64;
+        let owner_b = 76561198000010012u64;
+
+        // Read/poll classification: default-deny for all mutating or NPU methods.
+        for allowed in [
+            "get_status",
+            "get_catalog",
+            "get_initial_config",
+            "get_fans_state",
+            "get_panel_state",
+            "get_settings",
+            "game_state",
+            "update_state",
+            "dataset",
+            "list_tasks",
+            "read_status",
+            "query_state",
+            "poll_telemetry",
+        ] {
+            assert!(is_read_poll_method(allowed), "{allowed}");
+        }
+        for blocked in [
+            "set_tdp",
+            "save_compat_applied",
+            "update_settings",
+            "apply_model",
+            "apply_npu_fg",
+            "patch_tweaks",
+            "check_updates",
+            "check_update",
+            "delete_profile",
+            "remove_shortcut",
+            "restart_decky",
+            "reset_config",
+            "kill_process",
+            "set_npu_power_mode",
+            "set_npu_profile",
+            "set_vela_service_enabled",
+            "get_npu_status",
+            "npu_update_status",
+        ] {
+            assert!(!is_read_poll_method(blocked), "{blocked}");
+        }
+
+        let mut session = SessionGrants::new();
+
+        // Armada Control, Armada Store, Vela, LSFG-VK + SGSR read/poll methods succeed in-session.
+        let lsfg = plugin("LSFG-VK + SGSR", Some("1.0.4"), true);
+        let lsfg_scope = scope_at(&root, owner_a, &lsfg, &code_a());
+        assert!(!session.allowed_verified(&lsfg_scope, owner_a, &lsfg, &code_a(), "get_panel_state", &[json!(0)]));
+        assert!(session.approve_read_poll(&lsfg_scope, owner_a, &lsfg, &code_a(), "get_panel_state", &[json!(0)]));
+        assert!(session.allowed_verified(&lsfg_scope, owner_a, &lsfg, &code_a(), "get_panel_state", &[json!(0)]));
+
+        // Strict binding checks: different owner, version, digest, plugin, method, or args -> DENY.
+        assert!(!session.allowed_verified(&lsfg_scope, owner_b, &lsfg, &code_a(), "get_panel_state", &[json!(0)]));
+        let lsfg_v2 = plugin("LSFG-VK + SGSR", Some("1.0.5"), true);
+        assert!(!session.allowed_verified(&lsfg_scope, owner_a, &lsfg_v2, &code_a(), "get_panel_state", &[json!(0)]));
+        assert!(!session.allowed_verified(&lsfg_scope, owner_a, &lsfg, &code_b(), "get_panel_state", &[json!(0)]));
+        assert!(!session.allowed_verified(&lsfg_scope, owner_a, &lsfg, &code_a(), "get_panel_state", &[json!(70300)]));
+
+        // Mutating methods can NEVER be stored in SessionGrants.
+        assert!(!session.approve_read_poll(&lsfg_scope, owner_a, &lsfg, &code_a(), "update_settings", &[json!({})]));
+        assert!(!session.allowed_verified(&lsfg_scope, owner_a, &lsfg, &code_a(), "update_settings", &[json!({})]));
+
+        // Vela game_state bound to exact game args.
+        let vela = plugin("Vela", Some("0.25.1"), true);
+        let vela_scope = scope_at(&root, owner_a, &vela, &code_a());
+        let args_70300 = vec![json!("70300"), json!("Default"), json!("")];
+        let args_400 = vec![json!("400"), json!("Default"), json!("")];
+        assert!(session.approve_read_poll(&vela_scope, owner_a, &vela, &code_a(), "game_state", &args_70300));
+        assert!(session.allowed_verified(&vela_scope, owner_a, &vela, &code_a(), "game_state", &args_70300));
+        assert!(!session.allowed_verified(&vela_scope, owner_a, &vela, &code_a(), "game_state", &args_400));
+
+        // Revoking one method removes only that entry; clear() wipes all session grants.
+        assert_eq!(session.len(), 2);
+        assert!(session.revoke_method(&lsfg_scope, "get_panel_state", &[json!(0)]));
+        assert!(!session.allowed_verified(&lsfg_scope, owner_a, &lsfg, &code_a(), "get_panel_state", &[json!(0)]));
+        assert!(session.allowed_verified(&vela_scope, owner_a, &vela, &code_a(), "game_state", &args_70300));
+        session.clear();
+        assert_eq!(session.len(), 0);
+        assert!(!session.allowed_verified(&vela_scope, owner_a, &vela, &code_a(), "game_state", &args_70300));
+
+        // Odin3 NPU Power 0.1.1 is always rejected even with a forged Scope.
+        let npu = plugin("Odin3 NPU Power", Some("0.1.1"), true);
+        let forged_npu = Scope {
+            config_root: root.clone(),
+            check_preview: false,
+            owner: owner_a,
+            name: "Odin3 NPU Power".into(),
+            version: "0.1.1".into(),
+            api_version: 1,
+            root: true,
+            code: code_a(),
+        };
+        assert!(!session.approve_read_poll(&forged_npu, owner_a, &npu, &code_a(), "get_status", &[]));
+        assert!(!session.approve_read_poll(&forged_npu, owner_a, &npu, &code_a(), "set_npu_profile", &[json!("high")]));
     }
 }

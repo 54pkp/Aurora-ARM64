@@ -463,3 +463,56 @@ test("catalog supersession does not resurrect an older running projection", asyn
   assert.equal(router.MainRunningApp, undefined);
   await assert.rejects(Apps.GetResolutionOverrideForApp(11));
 });
+
+test("loginStore exposes logged-in Aurora account fields and clears on logout or account switch", t => {
+  const account = {accountName: "odin_player", steamId: "76561198000012345"};
+  const {services, loginStore, collectionStore} = setup(t, {account, apps: [game, shortcut]});
+  assert.equal(loginStore.m_strAccountName, "odin_player");
+  assert.equal(loginStore.accountName, "odin_player");
+  assert.equal(loginStore.strAccountName, "odin_player");
+  assert.equal(loginStore.m_steamid, "76561198000012345");
+  assert.deepEqual(collectionStore.allGamesCollection.allApps.map(a => a.appid), [game.appid, shortcut.appid]);
+
+  // Language-only update preserves loginStore.
+  services.update({language: "english"});
+  assert.equal(loginStore.m_strAccountName, "odin_player");
+  assert.equal(loginStore.m_steamid, "76561198000012345");
+
+  // Logout (account: null) clears loginStore and revokes collection preview immediately.
+  services.update({account: null});
+  assert.equal(loginStore.m_strAccountName, undefined);
+  assert.equal(loginStore.accountName, undefined);
+  assert.equal(loginStore.strAccountName, undefined);
+  assert.equal(loginStore.m_steamid, undefined);
+  assert.equal(collectionStore.allGamesCollection, undefined);
+});
+
+test("loginStore clears on account switch and rejects invalid or logged-out accounts", t => {
+  const accountA = {accountName: "player_a", steamId: "76561198000000001"};
+  const accountB = {accountName: "player_b", steamId: "76561198000000002"};
+  const {services, loginStore} = setup(t, {account: accountA, apps: [game]});
+  assert.equal(loginStore.m_strAccountName, "player_a");
+  assert.equal(loginStore.m_steamid, "76561198000000001");
+
+  // Switching to a different account revokes the mounted view rather than exposing account B.
+  services.update({account: accountB});
+  assert.equal(loginStore.m_strAccountName, undefined);
+  assert.equal(loginStore.accountName, undefined);
+  assert.equal(loginStore.strAccountName, undefined);
+  assert.equal(loginStore.m_steamid, undefined);
+  services.dispose();
+
+  for (const bad of [
+    undefined,
+    null,
+    {},
+    {accountName: "", steamId: "76561198000000001"},
+    {accountName: "   ", steamId: "76561198000000001"},
+    {accountName: "bad\u202ename", steamId: "76561198000000001"},
+  ]) {
+    const view = setup(t, {account: bad, apps: [game]});
+    assert.equal(view.loginStore.m_strAccountName, undefined);
+    assert.equal(view.loginStore.m_steamid, undefined);
+    view.services.dispose();
+  }
+});

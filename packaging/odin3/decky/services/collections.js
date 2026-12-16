@@ -32,7 +32,7 @@ function snapshot(data, scope) {
   return records;
 }
 
-export function createCollections(bridge, apps, scope) {
+export function createCollections(bridge, apps, scope, hasLogin = () => false) {
   let active = true, records;
   function ready() {
     if (!records) throw bridge.failure("collectionStore");
@@ -60,7 +60,9 @@ export function createCollections(bridge, apps, scope) {
   }
 
   const store = bridge.api("collectionStore", {
-    get allGamesCollection() { return records && apps.loaded ? {allApps: apps.all()} : undefined; },
+    get allGamesCollection() {
+      return (records || (scope === undefined && hasLogin())) && apps.loaded ? {allApps: apps.all()} : undefined;
+    },
     GetCollection(id) {
       const row = ready().get(id);
       return row && open(row);
