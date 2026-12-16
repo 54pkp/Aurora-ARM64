@@ -213,6 +213,9 @@ fn latest_at(state: &client::State, target: ChatTarget, now_unix: Option<u64>) -
         return None;
     }
     let (from, time, ordinal, invite) = raw_tail(state, target)?;
+    if matches!(state.friends.get(&from), Some(Relationship::Blocked | Relationship::Ignored)) {
+        return None;
+    }
     if now_unix.is_some_and(|now| is_expired(time, now)) {
         return None;
     }
@@ -792,5 +795,88 @@ mod tests {
         let rendered = body(&state, &huge, None);
         assert_eq!(rendered.chars().count(), super::super::chat_history::MAX_DISPLAY_CHARS + 1);
         assert!(rendered.ends_with('…'));
+    }
+
+    #[test]
+    fn blocked_and_ignored_senders_never_surface_invite_cards() {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = 1;
+        state.personas.insert(2, model::Persona {
+            steam_id: 2,
+            game_app_id: Some(42),
+            lobby: Some(5),
+            state: PersonaState::Online,
+            ..Default::default()
+        });
+        state.chats.get_or_default(2).push(model::ChatMessage {
+            friend: 2,
+            from: 2,
+            time: 100,
+            text: String::new(),
+            invite: Some(GameInvite { app_id: 42, connect: "+connect_lobby 5".into() }),
+            group_invite: None,
+            media: vec![],
+        });
+        let direct = ChatTarget::Friend(2);
+
+        for rel in [Relationship::Blocked, Relationship::Ignored] {
+            state.friends.insert(2, rel);
+            assert!(latest_at(&state, direct, Some(120)).is_none());
+        }
+
+        // Also blocked in group chats.
+        state.chat_groups.insert(3, model::ChatGroup {
+            id: 3,
+            rooms: vec![model::ChatRoomChannel {
+                id: 4,
+                time_last_message: 100,
+                accountid_last_message: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        state.group_messages.get_or_default((3, 4)).push(model::GroupMessage {
+            group_id: 3,
+            chat_id: 4,
+            from: 2,
+            text: String::new(),
+            time: 100,
+            ordinal: 1,
+            invite: Some(GameInvite { app_id: 42, connect: "+connect_lobby 5".into() }),
+            group_invite: None,
+            deleted: false,
+            server_msg: None,
+            reactions: vec![],
+            mentioned_me: false,
+            media: vec![],
+        });
+        let group = ChatTarget::Group(3, 4);
+        state.friends.insert(2, Relationship::Blocked);
+        assert!(latest_at(&state, group, Some(120)).is_none());
+
+        state.friends.insert(2, Relationship::Friend);
+        assert!(latest_at(&state, direct, Some(120)).is_some_and(|c| c.friend));
+        assert!(latest_at(&state, group, Some(120)).is_some_and(|c| c.friend));
+    }
+
+    #[test]
+    fn invite_consent_boundary_only_navigates_locally_never_auto_launches() {
+        let card = Card { from: 2, app: 42, time: 100, ordinal: 0, destination: 7, friend: true };
+        // Every invite status maps strictly to a local UI destination (Friend/Game/Store),
+        // requiring explicit user confirmation on the destination page before any launch.
+        for (access, expected_status, expected_target) in [
+            (GameAccess::Ready, InviteStatus::Joinable, InviteTarget::Friend(2)),
+            (GameAccess::NotInstalled, InviteStatus::NeedsInstall, InviteTarget::Game(42)),
+            (GameAccess::Unowned, InviteStatus::NotOwned, InviteTarget::Store(42)),
+        ] {
+            let status = invite_status(&card, access);
+            assert_eq!(status, expected_status);
+            assert_eq!(invite_destination(&card, status), expected_target);
+        }
+        let non_friend_card = Card { friend: false, ..card };
+        assert_eq!(invite_status(&non_friend_card, GameAccess::Ready), InviteStatus::ViewGame);
+        assert_eq!(invite_destination(&non_friend_card, InviteStatus::ViewGame), InviteTarget::Game(42));
     }
 }

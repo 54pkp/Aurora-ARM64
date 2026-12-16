@@ -36,6 +36,42 @@ pub enum GroupModal {
     ConfirmBan { group_id: GroupChatId, steam_id: SteamId, name: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupSendFeedback {
+    Offline,
+    Reconnecting,
+    Rejected,
+}
+
+impl GroupSendFeedback {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Offline => t!("You're offline"),
+            Self::Reconnecting => t!("Reconnecting…"),
+            Self::Rejected => t!("Not sent"),
+        }
+    }
+}
+
+fn check_group_send(
+    state: &State,
+    can_chat: bool,
+    is_text_channel: bool,
+    text: &str,
+) -> Result<(), Option<GroupSendFeedback>> {
+    if !can_chat || !is_text_channel || text.trim().is_empty() {
+        return Err(None);
+    }
+    if !group_online(state) {
+        return Err(Some(if matches!(state.link, client::Link::Reconnecting { .. }) {
+            GroupSendFeedback::Reconnecting
+        } else {
+            GroupSendFeedback::Offline
+        }));
+    }
+    Ok(())
+}
+
 pub struct GroupUiState {
     pub chat_id: Option<ChatRoomId>,
     input: super::community::ChatInputs<(GroupChatId, ChatRoomId)>,
@@ -46,6 +82,7 @@ pub struct GroupUiState {
     pub modal: Option<GroupModal>,
     member_scope: Option<(SteamId, GroupChatId)>,
     last_search: Option<String>,
+    send_feedback: Option<(SteamId, GroupChatId, ChatRoomId, GroupSendFeedback)>,
 }
 
 impl Default for GroupUiState {
@@ -60,6 +97,7 @@ impl Default for GroupUiState {
             modal: None,
             member_scope: None,
             last_search: None,
+            send_feedback: None,
         }
     }
 }
@@ -523,6 +561,8 @@ fn message_feed(
         .corner_radius(t.corner())
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
+            let active_chat = ui_state.chat_id;
+            let send_feedback = &mut ui_state.send_feedback;
             let input = ui_state.input.select(state.steam_id, (g.id, chat_id));
             // Inline @mention suggestions while typing "@..."
             mention_suggestions(ui, t, state, g, perms.can_mention_all, input);
@@ -538,6 +578,7 @@ fn message_feed(
             };
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(perms.can_chat, |ui| {
+                    let before_len = input.len();
                     let edit = ui
                         .add(
                             egui::TextEdit::singleline(input)
@@ -548,30 +589,51 @@ fn message_feed(
                                 .desired_width((ui.available_width() - 80.0).max(0.0)),
                         )
                         .with_edit_menu();
+                    if input.len() != before_len || input.trim().is_empty() {
+                        if send_feedback.is_some_and(|(o, gid, cid, _)| (o, gid, cid) == (state.steam_id, g.id, chat_id)) {
+                            *send_feedback = None;
+                        }
+                    }
                     let send = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     chat_attachment_menu(ui, t, client, ChatRecipient::Group { group_id: g.id, chat_id }, in_overlay);
                     let clicked = w::icon_button(ui, t, icons::SEND, t!("Send"), false, 0).clicked();
-                    if state.online() && perms.can_chat && ui_state.chat_id == Some(chat_id)
-                        && g.channel(chat_id).is_some_and(|ch| !ch.voice_allowed)
-                        && (send || clicked) && !input.trim().is_empty()
-                    {
-                        let member_names: Vec<(u32, String)> = g
-                            .members
-                            .iter()
-                            .filter_map(|m| {
-                                let p = state.persona(m.steam_id);
-                                (!p.name.is_empty()).then_some((m.account_id, p.name))
-                            })
-                            .collect();
-                        let refs: Vec<(u32, &str)> = member_names.iter().map(|(id, n)| (*id, n.as_str())).collect();
-                        let encoded = model::chat::encode_mentions(input.trim(), &refs);
-                        if client.queue_text(state.steam_id, Command::SendGroupMessage { group_id: g.id, chat_id, text: encoded }) {
-                            input.clear();
-                            edit.request_focus();
+                    if send || clicked {
+                        let is_text_channel = active_chat == Some(chat_id)
+                            && g.channel(chat_id).is_some_and(|ch| !ch.voice_allowed);
+                        match check_group_send(state, perms.can_chat, is_text_channel, input) {
+                            Ok(()) => {
+                                let member_names: Vec<(u32, String)> = g
+                                    .members
+                                    .iter()
+                                    .filter_map(|m| {
+                                        let p = state.persona(m.steam_id);
+                                        (!p.name.is_empty()).then_some((m.account_id, p.name))
+                                    })
+                                    .collect();
+                                let refs: Vec<(u32, &str)> = member_names.iter().map(|(id, n)| (*id, n.as_str())).collect();
+                                let encoded = model::chat::encode_mentions(input.trim(), &refs);
+                                if client.queue_text(state.steam_id, Command::SendGroupMessage { group_id: g.id, chat_id, text: encoded }) {
+                                    input.clear();
+                                    *send_feedback = None;
+                                    edit.request_focus();
+                                } else {
+                                    *send_feedback = Some((state.steam_id, g.id, chat_id, GroupSendFeedback::Rejected));
+                                }
+                            }
+                            Err(Some(fb)) => {
+                                *send_feedback = Some((state.steam_id, g.id, chat_id, fb));
+                            }
+                            Err(None) => {}
                         }
                     }
                 });
             });
+            if let Some((o, gid, cid, fb)) = *send_feedback {
+                if (o, gid, cid) == (state.steam_id, g.id, chat_id) {
+                    let color = if fb == GroupSendFeedback::Rejected { t.danger } else { t.away };
+                    ui.label(w::text(fb.label(), 12.0, color));
+                }
+            }
         });
     let measured = r.response.rect.height();
     if (measured - composer_h).abs() > 0.5 {
@@ -1650,5 +1712,51 @@ mod tests {
         }
         let last = heights[heights.len() - 1];
         assert!((last - heights[5]).abs() < 0.5, "group window grew: {:?}", &heights[..]);
+    }
+
+    #[test]
+    fn offline_and_reconnecting_group_sends_report_explicit_feedback_without_losing_draft() {
+        let mut state = State::default();
+        state.steam_id = 7;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Offline;
+
+        // Offline non-empty text reports Offline feedback instead of silently succeeding or hanging.
+        assert_eq!(check_group_send(&state, true, true, "hello"), Err(Some(GroupSendFeedback::Offline)));
+        assert_eq!(GroupSendFeedback::Offline.label(), t!("You're offline"));
+
+        // Reconnecting reports Reconnecting feedback.
+        state.link = client::Link::Reconnecting { attempt: 2, retry_in: 5 };
+        assert_eq!(check_group_send(&state, true, true, "hello"), Err(Some(GroupSendFeedback::Reconnecting)));
+        assert_eq!(GroupSendFeedback::Reconnecting.label(), t!("Reconnecting…"));
+        assert_eq!(GroupSendFeedback::Rejected.label(), t!("Not sent"));
+
+        // Empty/whitespace or voice-only or no-permission sends never produce spurious errors.
+        assert_eq!(check_group_send(&state, true, true, "   \n "), Err(None));
+        assert_eq!(check_group_send(&state, false, true, "hello"), Err(None));
+        assert_eq!(check_group_send(&state, true, false, "hello"), Err(None));
+
+        // Online + permitted + text channel allows dispatch.
+        state.link = client::Link::Online;
+        assert_eq!(check_group_send(&state, true, true, "hello"), Ok(()));
+    }
+
+    #[test]
+    fn muted_group_or_channel_suppresses_unread_badges() {
+        let mut g = ChatGroup {
+            id: 10,
+            rooms: vec![
+                model::ChatRoomChannel { id: 1, unread: 3, unread_muted: false, ..Default::default() },
+                model::ChatRoomChannel { id: 2, unread: 5, unread_muted: true, ..Default::default() },
+            ],
+            unread_muted: false,
+            ..Default::default()
+        };
+        assert_eq!(g.rooms[0].unread_badge(), 3);
+        assert_eq!(g.rooms[1].unread_badge(), 0);
+        assert_eq!(g.unread_count(), 3);
+
+        g.unread_muted = true;
+        assert_eq!(g.unread_count(), 0);
     }
 }

@@ -13,12 +13,14 @@ use ui::{Theme, icons, widgets as w};
 pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId, friend: Option<SteamId>) {
     let lang = io.lang();
     let have = io.state.achievement_list.contains_key(&app);
-    if hv.should_request(format!("ach{app}"), have) {
+    if io.state.online() && hv.should_request(format!("ach{app}"), have) {
         io.send(Command::LoadAchievements { app_id: app, language: lang.clone() });
     }
     if let Some(f) = friend {
         let have = io.state.hub.achievements.contains_key(&(f, app));
-        hv.ask(io, format!("ach{app}/{f}"), have, || Request::Achievements { steam_id: f, app_id: app, language: lang.clone() });
+        if io.state.online() {
+            hv.ask(io, format!("ach{app}/{f}"), have, || Request::Achievements { steam_id: f, app_id: app, language: lang.clone() });
+        }
     }
     let name = io.state.app_name(app).unwrap_or_default().to_string();
     ui.add_space(14.0);
@@ -45,16 +47,27 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             }
         });
     }
-    let mine = match io.state.achievement_list.get(&app) {
-        None => return w::loading(ui, t, &t!("Loading achievements…")),
-        Some(Err(e)) => {
-            if super::error(ui, t, &t!("Couldn't load achievements: {error}", error = e)) {
+    let mine = match resolve_achievement_view(io.state, app) {
+        AchievementView::Loading => return w::loading(ui, t, &t!("Loading achievements…")),
+        AchievementView::OfflineEmpty => return w::empty(ui, t, icons::TROPHY, t!("You're offline"), ""),
+        AchievementView::OfflineSummary { done, total } => {
+            w::card(t).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                summary(ui, t, &art::avatar(io.state.me().and_then(|m| m.avatar_hash.as_deref())), &t!("You"), done, total);
+                ui.add_space(6.0);
+                ui.label(w::text(t!("You're offline"), 12.5, t.text_dim));
+            });
+            return;
+        }
+        AchievementView::Error(e) => {
+            let e = e.to_string();
+            if super::error(ui, t, &t!("Couldn't load achievements: {error}", error = e)) && io.state.online() {
                 io.send(Command::LoadAchievements { app_id: app, language: lang });
             }
             return;
         }
-        Some(Ok(l)) if l.is_empty() => return w::empty(ui, t, icons::TROPHY, t!("No achievements"), t!("This game has no achievements.")),
-        Some(Ok(l)) => l.clone(),
+        AchievementView::Empty => return w::empty(ui, t, icons::TROPHY, t!("No achievements"), t!("This game has no achievements.")),
+        AchievementView::Loaded(l) => l.to_vec(),
     };
     let theirs: Option<Result<Vec<Achievement>, String>> = friend
         .and_then(|f| io.state.hub.achievements.get(&(f, app)))
@@ -141,7 +154,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         .collect();
     match hv.ach_sort {
         1 => list.sort_by(|(_, a), (_, b)| b.unlocked.cmp(&a.unlocked).then(b.unlock_time.cmp(&a.unlock_time))),
-        2 => list.sort_by(|(_, a), (_, b)| a.global_percent.total_cmp(&b.global_percent)),
+        2 => list.sort_by(|(_, a), (_, b)| safe_global_percent(a.global_percent).total_cmp(&safe_global_percent(b.global_percent))),
         _ => {}
     }
     if list.is_empty() {
@@ -188,8 +201,58 @@ fn match_friend_achievements<'a>(mine: &[Achievement], theirs: &'a [Achievement]
     }).collect()
 }
 
+#[derive(Debug)]
+enum AchievementView<'a> {
+    Loading,
+    OfflineEmpty,
+    OfflineSummary { done: usize, total: usize },
+    Empty,
+    Error(&'a str),
+    Loaded(&'a [Achievement]),
+}
+
+fn resolve_achievement_view(state: &client::State, app: AppId) -> AchievementView<'_> {
+    match state.achievement_list.get(&app) {
+        Some(Ok(list)) if list.is_empty() => AchievementView::Empty,
+        Some(Ok(list)) => AchievementView::Loaded(list),
+        Some(Err(err)) => AchievementView::Error(err.as_str()),
+        None if !state.online() => match state.achievements.get(&app).copied() {
+            Some((_, 0)) => AchievementView::Empty,
+            Some((done, total)) => AchievementView::OfflineSummary {
+                done: (done as usize).min(total as usize),
+                total: total as usize,
+            },
+            None => AchievementView::OfflineEmpty,
+        },
+        None => AchievementView::Loading,
+    }
+}
+
+fn completion_stats(done: usize, total: usize) -> (usize, usize, usize, f32) {
+    let clamped = done.min(total);
+    if total == 0 {
+        return (0, 0, 0, 0.0);
+    }
+    let pct = clamped.saturating_mul(100) / total;
+    let ratio = (clamped as f32 / total as f32).clamp(0.0, 1.0);
+    (clamped, total, pct, if ratio.is_finite() { ratio } else { 0.0 })
+}
+
+fn safe_global_percent(raw: f32) -> f32 {
+    if raw.is_finite() { raw.clamp(0.0, 100.0) } else { 0.0 }
+}
+
 fn is_hidden_for_viewer(mine: &Achievement, other: Option<&Achievement>) -> bool {
     !mine.unlocked && (mine.hidden || other.is_some_and(|o| o.hidden))
+}
+
+fn display_achievement_copy(mine: &Achievement, other: Option<&Achievement>, revealed: bool) -> (String, String, bool) {
+    let masked = is_hidden_for_viewer(mine, other) && !revealed;
+    if masked {
+        (t!("Hidden achievement").to_string(), t!("Details are revealed once unlocked.").to_string(), true)
+    } else {
+        (clean_single_line(&mine.name), clean_single_line(&mine.description), false)
+    }
 }
 
 fn clean_single_line(s: &str) -> String {
@@ -233,12 +296,11 @@ fn truncated_galley(ui: &Ui, text: String, font: egui::FontId, color: egui::Colo
 }
 
 fn summary(ui: &mut Ui, t: &Theme, avatar: &str, who: &str, done: usize, all: usize) {
-    let done = done.min(all);
+    let (done, all, pct, ratio) = completion_stats(done, all);
     ui.horizontal(|ui| {
         w::avatar(ui, t, avatar, 34.0, None);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 3.0;
-            let pct = if all == 0 { 0 } else { done * 100 / all };
             ui.horizontal(|ui| {
                 let name_w = (ui.available_width() - 130.0).max(80.0);
                 ui.allocate_ui_with_layout(vec2(name_w, 0.0), Layout::left_to_right(Align::Center), |ui| {
@@ -248,7 +310,7 @@ fn summary(ui: &mut Ui, t: &Theme, avatar: &str, who: &str, done: usize, all: us
                     ui.label(w::text(t!("{done} of {all} ({pct}%)", done = done, all = all, pct = pct), 12.5, t.text_dim));
                 });
             });
-            w::progress(ui, t, if all == 0 { 0.0 } else { done as f32 / all as f32 }, ui.available_width());
+            w::progress(ui, t, ratio, ui.available_width());
         });
     });
 }
@@ -260,15 +322,13 @@ fn row(ui: &mut Ui, t: &Theme, a: &Achievement, other: Option<&Achievement>, fri
     let (r, resp) = ui.allocate_exact_size(vec2(width, 72.0), Sense::hover());
     ui.painter().rect_filled(r, t.corner_small(), if resp.hovered() { t.surface_hover } else { t.surface });
     let icon_rect = Rect::from_min_size(r.min + vec2(8.0, 8.0), vec2(56.0, 56.0));
-    let secret = is_hidden_for_viewer(a, other);
+    let (name, desc, secret) = display_achievement_copy(a, other, false);
     if secret {
         ui.painter().text(icon_rect.center(), Align2::CENTER_CENTER, icons::LOCK_SIMPLE, w::font(22.0), t.text_faint);
     } else {
         let icon = if a.unlocked || a.icon_gray.is_empty() { &a.icon } else { &a.icon_gray };
         w::image_or_skeleton(ui, t, icon_rect, icon, CornerRadius::same(4));
     }
-    let name = if secret { t!("Hidden achievement").to_string() } else { clean_single_line(&a.name) };
-    let desc = if secret { t!("Details are revealed once unlocked.").to_string() } else { clean_single_line(&a.description) };
     if !secret && (!name.is_empty() || !desc.is_empty()) {
         let tip = if desc.is_empty() { name.clone() } else { format!("{name}\n{desc}") };
         resp.on_hover_text(tip);
@@ -282,7 +342,7 @@ fn row(ui: &mut Ui, t: &Theme, a: &Achievement, other: Option<&Achievement>, fri
     let desc_g = truncated_galley(ui, desc, w::font(12.0), t.text_faint, layout.text_w);
     clip.galley(egui::pos2(x, r.top() + 31.0), desc_g, t.text_faint);
     // Global rarity bar (bounded inside `text_w` so narrow screens never collide with status columns).
-    let global_pct = if a.global_percent.is_finite() { a.global_percent.clamp(0.0, 100.0) } else { 0.0 };
+    let global_pct = safe_global_percent(a.global_percent);
     let pct_label = t!("{pct}% of players", pct = format!("{:.1}", global_pct));
     let label_x = if layout.bar_w > 0.0 {
         let bar = Rect::from_min_size(egui::pos2(x, r.bottom() - 12.0), vec2(layout.bar_w, 4.0));
@@ -377,5 +437,85 @@ mod tests {
         let tiny = row_layout(340.0, true);
         assert_eq!(tiny.bar_w, 0.0);
         assert_eq!(clean_single_line("  Long\n\tTitle  Here "), "Long Title Here");
+    }
+
+    #[test]
+    fn hidden_achievements_mask_spoilers_until_unlocked_or_explicitly_revealed() {
+        let locked_hidden = ach("Final Boss", "boss.png", "boss_gray.png", false, true);
+        let friend_unlocked = ach("Final Boss", "boss.png", "boss_gray.png", true, true);
+
+        // Masked when locked & not revealed, even if a compared friend already unlocked it.
+        let (title, desc, masked) = display_achievement_copy(&locked_hidden, Some(&friend_unlocked), false);
+        assert!(masked);
+        assert_eq!(title, t!("Hidden achievement"));
+        assert_eq!(desc, t!("Details are revealed once unlocked."));
+        assert!(!title.contains("Final Boss") && !desc.contains("desc-Final Boss"));
+
+        // Explicit reveal unmasks title and spoiler description.
+        let (title, desc, masked) = display_achievement_copy(&locked_hidden, Some(&friend_unlocked), true);
+        assert!(!masked);
+        assert_eq!(title, "Final Boss");
+        assert_eq!(desc, "desc-Final Boss");
+
+        // Unlocked hidden achievement is always unmasked.
+        let unlocked_hidden = ach("Final Boss", "boss.png", "boss_gray.png", true, true);
+        let (title, desc, masked) = display_achievement_copy(&unlocked_hidden, None, false);
+        assert!(!masked);
+        assert_eq!(title, "Final Boss");
+        assert_eq!(desc, "desc-Final Boss");
+    }
+
+    #[test]
+    fn completion_stats_and_rarity_are_safe_for_zero_and_non_finite_values() {
+        // 0/0 must never divide by zero or produce NaN.
+        let (done, total, pct, ratio) = completion_stats(0, 0);
+        assert_eq!((done, total, pct), (0, 0, 0));
+        assert!(ratio.is_finite() && ratio == 0.0);
+
+        // Over-counted done clamps cleanly to total.
+        let (done, total, pct, ratio) = completion_stats(12, 10);
+        assert_eq!((done, total, pct), (10, 10, 100));
+        assert!((ratio - 1.0).abs() < 1e-6);
+
+        let (done, total, pct, ratio) = completion_stats(3, 8);
+        assert_eq!((done, total, pct), (3, 8, 37));
+        assert!((ratio - 0.375).abs() < 1e-6);
+
+        // Non-finite or out-of-range global rarity clamps safely.
+        assert_eq!(safe_global_percent(f32::NAN), 0.0);
+        assert_eq!(safe_global_percent(f32::INFINITY), 0.0);
+        assert_eq!(safe_global_percent(f32::NEG_INFINITY), 0.0);
+        assert_eq!(safe_global_percent(-5.0), 0.0);
+        assert_eq!(safe_global_percent(142.5), 100.0);
+        assert_eq!(safe_global_percent(12.5), 12.5);
+    }
+
+    #[test]
+    fn offline_cached_achievements_and_zero_achievement_games_render_cleanly() {
+        let mut state = client::State::default();
+        state.link = client::Link::Offline;
+
+        // Offline with nothing cached -> clean OfflineEmpty (no infinite spinner).
+        assert!(matches!(resolve_achievement_view(&state, 100), AchievementView::OfflineEmpty));
+
+        // Offline with cached 0/0 summary -> clean Empty state.
+        state.achievements.insert(101, (0, 0));
+        assert!(matches!(resolve_achievement_view(&state, 101), AchievementView::Empty));
+
+        // Offline with cached summary progress -> readable OfflineSummary.
+        state.achievements.insert(102, (4, 10));
+        assert!(matches!(resolve_achievement_view(&state, 102), AchievementView::OfflineSummary { done: 4, total: 10 }));
+
+        // Offline with full cached achievement list -> readable Loaded list.
+        let cached = vec![ach("Starter", "s.png", "", true, false)];
+        state.achievement_list.insert(103, Ok(cached));
+        assert!(matches!(resolve_achievement_view(&state, 103), AchievementView::Loaded(list) if list.len() == 1 && list[0].name == "Starter"));
+
+        // Zero-achievement game with empty cached list -> clean Empty state (both offline and online).
+        state.achievement_list.insert(104, Ok(Vec::new()));
+        assert!(matches!(resolve_achievement_view(&state, 104), AchievementView::Empty));
+        state.link = client::Link::Online;
+        assert!(matches!(resolve_achievement_view(&state, 104), AchievementView::Empty));
+        assert!(matches!(resolve_achievement_view(&state, 105), AchievementView::Loading));
     }
 }
