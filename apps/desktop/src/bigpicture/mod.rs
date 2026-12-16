@@ -25,6 +25,7 @@ pub(crate) fn needs_copy_picker(ctx: &egui::Context, app: &SteamApp, id: AppId) 
     slot::needs_picker(ctx, app, id)
 }
 mod menu;
+pub(crate) mod nav_sound;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod odin;
 mod osk;
@@ -1534,6 +1535,7 @@ impl BigPicture {
         } else {
             Vec::new()
         };
+        let nav_sounds = app.prefs.ui_nav_sounds;
         let mut dir = None;
         let mut press = false;
         let (mut x, mut y, mut lt, mut rt) = (false, false, false, false);
@@ -1542,11 +1544,28 @@ impl BigPicture {
         if let Some(m) = &mut self.menu {
             if presses.iter().any(|(p, _)| *p == Press::QuickAccess) {
                 self.open_quick_access(&ctx, quick_access::Section::System, now);
-            } else if m.input(&presses, now) == menu::Outcome::LeaveBigPicture {
-                // Guide is emitted on release, without a hold duration.
-                // A long press must not take the launcher out of Big Picture.
-                m.ask_leave();
-                ctx.request_repaint();
+                nav_sound::play(nav_sound::Cue::Confirm, nav_sounds);
+            } else {
+                for (p, _) in &presses {
+                    match p {
+                        Press::Move(_) => {
+                            nav_sound::play(nav_sound::Cue::FocusMove, nav_sounds);
+                        }
+                        Press::A => {
+                            nav_sound::play(nav_sound::Cue::Confirm, nav_sounds);
+                        }
+                        Press::B | Press::Start | Press::Guide => {
+                            nav_sound::play(nav_sound::Cue::Back, nav_sounds);
+                        }
+                        _ => {}
+                    }
+                }
+                if m.input(&presses, now) == menu::Outcome::LeaveBigPicture {
+                    // Guide is emitted on release, without a hold duration.
+                    // A long press must not take the launcher out of Big Picture.
+                    m.ask_leave();
+                    ctx.request_repaint();
+                }
             }
         } else if let Some(qa) = &mut self.quick_access {
             if presses.iter().any(|(p, _)| matches!(p, Press::Start | Press::Guide)) {
@@ -1578,20 +1597,35 @@ impl BigPicture {
                         if let Page::Chat(target) = page {
                             self.drafts.request(target);
                         }
+                        nav_sound::play(nav_sound::Cue::Confirm, nav_sounds);
                     }
-                    Press::A if typing && from_keys && lib_typing => self.library_search_open = false,
+                    Press::A if typing && from_keys && lib_typing => {
+                        self.library_search_open = false;
+                        nav_sound::play(nav_sound::Cue::Confirm, nav_sounds);
+                    }
                     Press::A if typing && from_keys && prof_typing => {
                         self.profile.close_osk(&page);
+                        nav_sound::play(nav_sound::Cue::Confirm, nav_sounds);
                     }
-                    Press::A if typing && from_keys && !chat && self.query.trim() != self.submitted => submit = true,
-                    Press::A => press = true,
+                    Press::A if typing && from_keys && !chat && self.query.trim() != self.submitted => {
+                        submit = true;
+                        nav_sound::play(nav_sound::Cue::Confirm, nav_sounds);
+                    }
+                    Press::A => {
+                        press = true;
+                        nav_sound::play(nav_sound::Cue::Confirm, nav_sounds);
+                    }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     Press::B if self.cancel_move_review() || self.cancel_family_review() || self.cancel_layout_review() => {
                         press = false;
                         dir = None;
+                        nav_sound::play(nav_sound::Cue::Back, nav_sounds);
                         break;
                     }
-                    Press::B => self.back(now),
+                    Press::B => {
+                        self.back(now);
+                        nav_sound::play(nav_sound::Cue::Back, nav_sounds);
+                    }
                     Press::X => x = true,
                     Press::Y => y = true,
                     Press::Lt => lt = true,
@@ -1604,10 +1638,22 @@ impl BigPicture {
                     }
                     Press::L3 | Press::R3 => {}
                     Press::Scroll(delta) => stick_scroll += delta as f32 * 110.0 * s,
-                    Press::Lb => self.switch_tab(TABS[(self.tab.index() + TABS.len() - 1) % TABS.len()], now, true),
-                    Press::Rb => self.switch_tab(TABS[(self.tab.index() + 1) % TABS.len()], now, true),
-                    Press::Start | Press::Guide => self.open_menu(now),
-                    Press::QuickAccess => self.open_quick_access(&ctx, quick_access::Section::System, now),
+                    Press::Lb => {
+                        self.switch_tab(TABS[(self.tab.index() + TABS.len() - 1) % TABS.len()], now, true);
+                        nav_sound::play(nav_sound::Cue::TabSwitch, nav_sounds);
+                    }
+                    Press::Rb => {
+                        self.switch_tab(TABS[(self.tab.index() + 1) % TABS.len()], now, true);
+                        nav_sound::play(nav_sound::Cue::TabSwitch, nav_sounds);
+                    }
+                    Press::Start | Press::Guide => {
+                        self.open_menu(now);
+                        nav_sound::play(nav_sound::Cue::Confirm, nav_sounds);
+                    }
+                    Press::QuickAccess => {
+                        self.open_quick_access(&ctx, quick_access::Section::System, now);
+                        nav_sound::play(nav_sound::Cue::Confirm, nav_sounds);
+                    }
                 }
             }
         }
@@ -1721,6 +1767,12 @@ impl BigPicture {
             // Moving sideways while already in the top bar moves freely to Bell, Quick Access, Avatar, Logo.
             if self.focus.moved && before.is_some_and(|b| !is_bar_id(b)) && self.focus.current.is_some_and(is_bar_id) {
                 self.focus.current = Some(tab_id(self.tab));
+            }
+            if self.focus.moved && self.focus.current != before {
+                let switching_tabs = before.is_some_and(is_tab_id) && self.focus.current.is_some_and(is_tab_id);
+                if !switching_tabs {
+                    nav_sound::play(nav_sound::Cue::FocusMove, nav_sounds);
+                }
             }
         }
 
@@ -2188,11 +2240,13 @@ impl BigPicture {
                 // Moving along the tabs (D-pad, keys) shows each one; the
                 // mouse only highlights a tab until it's clicked.
                 self.switch_tab(*tab, f.now, false);
+                nav_sound::play(nav_sound::Cue::TabSwitch, f.app.prefs.ui_nav_sounds);
             }
             if hit.activated {
                 if !self.stack.is_empty() || !selected {
                     // Clicking the current tab from a subpage returns to its root.
                     self.switch_tab(*tab, f.now, true);
+                    nav_sound::play(nav_sound::Cue::TabSwitch, f.app.prefs.ui_nav_sounds);
                 } else {
                     // A on the current tab goes into its page.
                     self.focus.current = self.memory.get(&Page::Tab(*tab).key()).copied().or(Some(Id::NULL));
@@ -2614,8 +2668,12 @@ fn top_avatar_id() -> Id {
     Id::unique("bp-top-avatar")
 }
 
-fn is_bar_id(id: Id) -> bool {
+fn is_tab_id(id: Id) -> bool {
     TABS.iter().any(|t| tab_id(*t) == id)
+}
+
+fn is_bar_id(id: Id) -> bool {
+    is_tab_id(id)
         || id == top_logo_id()
         || id == top_playing_id()
         || id == top_bell_id()
