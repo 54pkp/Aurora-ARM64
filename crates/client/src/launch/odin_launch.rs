@@ -29,8 +29,29 @@ const MISSING_MANIFEST: &str =
     "The game library manifest is missing or the library drive is unmounted. Reconnect the SD card or verify the game files.";
 const OFFLINE_UNAVAILABLE: &str =
     "Network services are unavailable while offline. Ordinary local launches do not switch to official Steam.";
-const EXTERNAL_URL_ERROR: &str =
+pub(super) const EXTERNAL_URL_ERROR: &str =
     "Could not open the requested external URL or non-DRM launch target. Check the launch target and try again.";
+
+pub(super) fn missing_tool_message(name: &str) -> String {
+    format!(
+        "The selected Proton version '{name}' is unavailable. Reconnect its library drive or select another version in Compatibility."
+    )
+}
+
+pub(super) fn missing_global_message(name: &str) -> String {
+    format!(
+        "The Proton version '{name}' selected in Settings is unavailable. Check Settings or choose a version for this game."
+    )
+}
+
+pub(super) fn is_external_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("steam://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("file://")
+}
 
 pub(super) fn library(app_id: u32, dir: &Path) -> Result<(), String> {
     // App 0 is not a game. In particular, never prepare compatdata/0 for it.
@@ -74,6 +95,9 @@ fn check_path(
 }
 
 pub(super) fn validate(option: &LaunchOption, dir: &Path) -> Result<(), String> {
+    if is_external_url(&option.executable) {
+        return Err(EXTERNAL_URL_ERROR.into());
+    }
     let exe = executable_path(dir, option).ok_or(GAME_FILE)?;
     check_path(exe.metadata().map(|m| m.is_file()), GAME_FILE, || dir.is_dir())?;
     let cwd = &option.working_dir;
@@ -143,13 +167,13 @@ pub(super) fn tool(
         if name.is_empty() || name.len() > 256 || raw.chars().any(char::is_control) {
             return Err(MISSING_TOOL.into());
         }
-        lookup(name).ok_or(MISSING_TOOL)?
+        lookup(name).ok_or_else(|| missing_tool_message(name))?
     } else if let Some(raw) = global {
         let name = raw.trim();
         if name.is_empty() || name.len() > 256 || raw.chars().any(char::is_control) {
             return Err(MISSING_GLOBAL.into());
         }
-        lookup(name).ok_or(MISSING_GLOBAL)?
+        lookup(name).ok_or_else(|| missing_global_message(name))?
     } else {
         automatic().ok_or(NO_PROTON)?
     };
@@ -458,6 +482,16 @@ pub(super) fn diagnose_launch_error(error: &str) -> super::runtime_config::Launc
             error,
             "Check the external URL or non-DRM launch target and try again.",
         ),
+        _ if error.starts_with("The selected Proton version '")
+            || error.starts_with("The Proton version '")
+            || error.starts_with("Selected compatibility tool '") =>
+        {
+            LaunchFailureDiagnostic::ordinary(
+                OrdinaryLaunchFault::MissingCompatTool,
+                error,
+                "Reconnect the library drive containing the compatibility tool or choose an installed Proton version in Compatibility.",
+            )
+        }
         _ => super::runtime_config::classify_launch_error_core(error),
     }
 }
@@ -573,11 +607,11 @@ mod tests {
         };
         assert_eq!(
             tool(Some("Removed"), Some("Installed"), tool_lookup, || panic!("fell back")).unwrap_err(),
-            MISSING_TOOL
+            missing_tool_message("Removed")
         );
         assert_eq!(
             tool(None, Some("Removed"), tool_lookup, || panic!("fell back")).unwrap_err(),
-            MISSING_GLOBAL
+            missing_global_message("Removed")
         );
         assert_eq!(
             tool(Some("Installed"), Some("Removed"), tool_lookup, || None).unwrap().name,
@@ -696,7 +730,7 @@ mod tests {
             ..Default::default()
         };
         let plan = |chosen: &str| plan_at(&app, &game, Some(root.path().to_path_buf()), Some(chosen.into()), None);
-        assert_eq!(plan("Missing-Odin-Fixture").err().unwrap(), MISSING_TOOL);
+        assert_eq!(plan("Missing-Odin-Fixture").err().unwrap(), missing_tool_message("Missing-Odin-Fixture"));
         assert_eq!(plan(tool).err().unwrap(), RUNTIME);
         let runtime = apps.join("common").join("SteamLinuxRuntime_4-arm64");
         fs::create_dir_all(&runtime).unwrap();
@@ -1065,7 +1099,18 @@ mod tests {
             })
         };
 
-        for bad_local in ["Deleted-Proton", "   ", "proton\0bad"] {
+        let deleted_err = tool(Some("Deleted-Proton"), Some("Installed"), lookup, || panic!("must not fall back"))
+            .unwrap_err();
+        assert_eq!(deleted_err, missing_tool_message("Deleted-Proton"));
+        assert!(deleted_err.contains("Deleted-Proton"));
+        let deleted_diag = diagnose_launch_error(&deleted_err);
+        assert_eq!(deleted_diag.fault, OrdinaryLaunchFault::MissingCompatTool);
+        assert!(!deleted_diag.should_request_steam_handoff);
+        assert!(!deleted_diag.may_start_steam_or_host);
+        assert!(!deleted_diag.mutates_steam_vdf);
+        assert!(!should_request_steam_handoff_for_mode(&Err(deleted_err)));
+
+        for bad_local in ["   ", "proton\0bad"] {
             let err = tool(Some(bad_local), Some("Installed"), lookup, || panic!("must not fall back"))
                 .unwrap_err();
             assert_eq!(err, MISSING_TOOL, "local: {bad_local:?}");
@@ -1079,7 +1124,8 @@ mod tests {
 
         let global_err = tool(None, Some("Removed-Global"), lookup, || panic!("must not fall back"))
             .unwrap_err();
-        assert_eq!(global_err, MISSING_GLOBAL);
+        assert_eq!(global_err, missing_global_message("Removed-Global"));
+        assert!(global_err.contains("Removed-Global"));
         let global_diag = diagnose_launch_error(&global_err);
         assert_eq!(global_diag.fault, OrdinaryLaunchFault::MissingCompatTool);
         assert!(!global_diag.should_request_steam_handoff);
@@ -1402,5 +1448,49 @@ mod tests {
         assert_eq!(load_from(&aurora_cfg, 1145360), cfg_b);
         assert_eq!(fs::read(&steam_cfg).unwrap(), steam_bytes);
         assert_eq!(fs::read(&local_cfg).unwrap(), local_bytes);
+    }
+
+    #[test]
+    fn g02a_external_url_launch_option_and_named_missing_tool_never_escalate() {
+        use super::super::runtime_config::{OrdinaryLaunchFault, should_request_steam_handoff_for_mode};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("steamapps/common/UrlGame");
+        fs::create_dir_all(&dir).unwrap();
+
+        for url in [
+            "https://example.invalid/launcher",
+            "http://example.invalid/start",
+            "steam://rungameid/553420",
+            "mailto:help@example.invalid",
+            "file:///tmp/game",
+        ] {
+            let err = validate(&native(url, ""), &dir).unwrap_err();
+            assert_eq!(err, EXTERNAL_URL_ERROR, "url: {url}");
+            let diag = diagnose_launch_error(&err);
+            assert_eq!(diag.fault, OrdinaryLaunchFault::ExternalUrlOrNonDrmError);
+            assert!(!diag.should_request_steam_handoff);
+            assert!(!diag.may_start_steam_or_host);
+            assert!(!diag.mutates_steam_vdf);
+            assert!(!should_request_steam_handoff_for_mode(&Err(err)));
+        }
+
+        // Custom Proton tool names containing keywords like "prefix" or "sd card"
+        // still classify as MissingCompatTool and name the missing tool.
+        for tricky_name in ["GE-Proton-prefix-test", "Custom-sd card-Proton"] {
+            let local_msg = missing_tool_message(tricky_name);
+            assert!(local_msg.contains(tricky_name));
+            let local_diag = diagnose_launch_error(&local_msg);
+            assert_eq!(local_diag.fault, OrdinaryLaunchFault::MissingCompatTool);
+            assert!(!local_diag.should_request_steam_handoff);
+            assert!(!local_diag.may_start_steam_or_host);
+            assert!(!local_diag.mutates_steam_vdf);
+
+            let global_msg = missing_global_message(tricky_name);
+            assert!(global_msg.contains(tricky_name));
+            let global_diag = diagnose_launch_error(&global_msg);
+            assert_eq!(global_diag.fault, OrdinaryLaunchFault::MissingCompatTool);
+            assert!(!global_diag.should_request_steam_handoff);
+        }
     }
 }

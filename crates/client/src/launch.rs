@@ -153,7 +153,7 @@ fn linux_non_host_mode(
     proton_client_env: Option<&std::ffi::OsStr>,
     resolve_dll: impl FnOnce(bool) -> Option<PathBuf>,
 ) -> Result<LaunchMode, String> {
-    if force_official {
+    if force_official && !standalone_arm {
         return Ok(LaunchMode::OfficialSteam { anti_cheat: "Steam for Linux".into() });
     }
     match plan {
@@ -1013,7 +1013,19 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
 /// batch files and programs that need admin rights start through the shell,
 /// which gives no process to wait for (`None`).
 pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>, start_dir: &str) -> Result<Option<Child>, String> {
-    let exe = PathBuf::from(exe.trim().trim_matches('"'));
+    let trimmed = exe.trim().trim_matches('"');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("steam://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("file://")
+    {
+        return Err(format!(
+            "Could not open external URL '{trimmed}' as a local game executable. Open external URLs in a browser instead."
+        ));
+    }
+    let exe = PathBuf::from(trimmed);
     if !exe.is_file() {
         return Err(format!("program file unavailable: {}", exe.display()));
     }
@@ -3714,20 +3726,23 @@ mod linux {
         if super::STANDALONE_ARM {
             odin_launch::library(app.app_id, install_dir)?;
         }
-        let choice = choice.as_deref().filter(|name| !name.is_empty());
-        let explicit = choice.filter(|&name| !matches!(name, super::NATIVE | super::DEFAULT_PROTON));
+        let raw_choice = choice.as_deref().filter(|name| !name.is_empty());
         let (native, windows) = builds(app, install_dir);
         let native_installed = native.is_some_and(|o| installed(install_dir, o));
         let windows_installed = windows.is_some_and(|o| installed(install_dir, o));
         if super::STANDALONE_ARM {
-            odin_launch::validate_choice(choice, native_installed, windows_installed)?;
+            odin_launch::validate_choice(raw_choice, native_installed, windows_installed)?;
         }
+        let choice = raw_choice.map(str::trim).filter(|name| !name.is_empty());
+        let is_native = choice.is_some_and(|name| name.eq_ignore_ascii_case(super::NATIVE));
+        let is_default_proton = choice.is_some_and(|name| name.eq_ignore_ascii_case(super::DEFAULT_PROTON));
+        let explicit = choice.filter(|_| !is_native && !is_default_proton);
         // On Odin an explicit choice is resolved once, below. Legacy desktop
         // builds still ignore a missing preferred tool and use automatic mode.
         let own = explicit.filter(|_| !super::STANDALONE_ARM)
             .and_then(|name| root.as_deref().and_then(|r| compat::named_tool(r, name)));
-        let forced = choice != Some(super::NATIVE) && (
-            choice == Some(super::DEFAULT_PROTON) || own.is_some() || (super::STANDALONE_ARM && explicit.is_some())
+        let forced = !is_native && (
+            is_default_proton || own.is_some() || (super::STANDALONE_ARM && explicit.is_some())
                 || root.as_deref().is_some_and(|r| compat::forced_tool(r, app.app_id))
         );
         if let Some(o) = native
@@ -6043,6 +6058,78 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
             Ok(LaunchMode::NoSteam { .. })
         ));
         assert!(linux::client_shim_arm_in(&root, &shim_dir, &pair).is_err());
+    }
+
+    #[test]
+    fn g02a_spawn_non_steam_rejects_external_urls_with_actionable_local_error() {
+        for url in [
+            "https://example.invalid/launch",
+            "http://example.invalid/game",
+            "steam://rungameid/553420",
+            "mailto:support@example.invalid",
+            "file:///tmp/game.exe",
+        ] {
+            let err = spawn_non_steam(url, "", None, "").unwrap_err();
+            assert!(err.contains(url), "error must name target URL: {err}");
+            let diag = runtime_config::classify_launch_error_message(&err);
+            assert_eq!(diag.fault, runtime_config::OrdinaryLaunchFault::ExternalUrlOrNonDrmError);
+            assert!(!diag.should_request_steam_handoff);
+            assert!(!diag.may_start_steam_or_host);
+            assert!(!diag.mutates_steam_vdf);
+            assert!(!runtime_config::should_request_steam_handoff_for_mode(&Err(err)));
+        }
+    }
+
+    #[test]
+    fn g05_user_options_isolate_per_game_args_and_env_without_bleed() {
+        let opts_a = UserOptions::parse(r#"DXVK_HUD=fps PROTON_LOG=1 %command% -windowed --lang "en-US""#);
+        let opts_b = UserOptions::parse(r#"MANGOHUD=1 %command% -novid"#);
+
+        let mut base_a = Command::new("game_a");
+        base_a.args(&opts_a.args);
+        let cmd_a = opts_a.wrap(base_a);
+
+        let mut base_b = Command::new("game_b");
+        base_b.args(&opts_b.args);
+        let cmd_b = opts_b.wrap(base_b);
+
+        let args_a: Vec<&std::ffi::OsStr> = cmd_a.get_args().collect();
+        let args_b: Vec<&std::ffi::OsStr> = cmd_b.get_args().collect();
+        assert_eq!(args_a, vec!["-windowed", "--lang", "en-US"]);
+        assert_eq!(args_b, vec!["-novid"]);
+
+        let env_a: std::collections::BTreeMap<_, _> = cmd_a
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        let env_b: std::collections::BTreeMap<_, _> = cmd_b
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+
+        assert_eq!(env_a.get("DXVK_HUD").map(String::as_str), Some("fps"));
+        assert_eq!(env_a.get("PROTON_LOG").map(String::as_str), Some("1"));
+        assert!(!env_a.contains_key("MANGOHUD"));
+
+        assert_eq!(env_b.get("MANGOHUD").map(String::as_str), Some("1"));
+        assert!(!env_b.contains_key("DXVK_HUD"));
+        assert!(!env_b.contains_key("PROTON_LOG"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn g02a_standalone_arm_linux_non_host_mode_never_escalates_on_force_official_or_plan_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let res = linux_non_host_mode(
+            Err("The selected Proton version 'GE-Proton9-Deleted' is unavailable.".into()),
+            tmp.path(),
+            true,
+            true,
+            None,
+            |_| None,
+        );
+        assert!(matches!(res, Err(ref e) if e.contains("GE-Proton9-Deleted")));
+        assert!(!runtime_config::should_request_steam_handoff_for_mode(&res));
     }
 }
 

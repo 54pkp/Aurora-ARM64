@@ -1039,8 +1039,14 @@ fn pick_auto_tool<'a>(
 ) -> Result<&'a DiscoveredTool, String> {
     if let Some(global) = global_proton.map(str::trim).filter(|s| !s.is_empty()) {
         return find_discovered(tools, global).ok_or_else(|| {
-            "The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game."
-                .to_owned()
+            if let Some(clean) = sanitize_tool_name(Some(global)).filter(|n| !is_reserved_tool_name(n)) {
+                format!(
+                    "The Proton version '{clean}' selected in Settings is unavailable. Check Settings or choose a version for this game."
+                )
+            } else {
+                "The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game."
+                    .to_owned()
+            }
         });
     }
     if let Some(mapped) = steam_default.map(str::trim).filter(|s| !s.is_empty())
@@ -1387,8 +1393,9 @@ pub fn resolve_runtime(input: &ResolveInput<'_>, prefer_arm64: bool) -> RuntimeR
                 } else {
                     (
                         EffectiveRuntime::Unavailable {
-                            reason: "The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility."
-                                .to_owned(),
+                            reason: format!(
+                                "The selected Proton version '{named}' is unavailable. Reconnect its library drive or select another version in Compatibility."
+                            ),
                         },
                         false,
                     )
@@ -1646,7 +1653,12 @@ pub fn diagnose_ordinary_fault(
 /// Always enforces `should_request_steam_handoff == false`.
 pub(super) fn classify_launch_error_core(error: &str) -> LaunchFailureDiagnostic {
     let lower = error.to_ascii_lowercase();
-    let fault = if lower.contains("appmanifest")
+    let fault = if lower.starts_with("the selected proton version '")
+        || lower.starts_with("the proton version '")
+        || lower.starts_with("selected compatibility tool '")
+    {
+        OrdinaryLaunchFault::MissingCompatTool
+    } else if lower.contains("appmanifest")
         || lower.contains("sd card")
         || lower.contains("/run/media/")
         || lower.contains("storage changed")
@@ -3643,5 +3655,103 @@ mod tests {
         assert_eq!(load_from(&aurora_cfg, 1145360), cfg_b);
         assert_eq!(std::fs::read(&steam_cfg).unwrap(), steam_vdf);
         assert_eq!(std::fs::read(&local_cfg).unwrap(), local_vdf);
+    }
+
+    #[test]
+    fn g02a_and_g05_missing_custom_and_global_proton_name_the_tool_and_never_escalate() {
+        let tools = sample_tools();
+
+        // Missing custom per-game Proton names the exact missing tool in resolve_runtime
+        // AND classifies as MissingCompatTool even when the tool name contains "prefix" or "sd card".
+        for missing_name in ["GE-Proton10-Deleted", "Custom-Proton-prefix-sd-card"] {
+            let cfg = AppRuntimeConfig {
+                schema: SCHEMA_VERSION,
+                compat_tool: Some(missing_name.into()),
+                arm_guest_steamclient: false,
+                prefer_wayland_proton: false,
+            };
+            let res = resolve_runtime(
+                &windows_input(BinaryKind::WindowsX64ViaProtonFex, &cfg, &tools),
+                true,
+            );
+            assert!(!res.selected_tool_valid);
+            let EffectiveRuntime::Unavailable { ref reason } = res.effective else {
+                panic!("expected Unavailable for missing tool {missing_name}");
+            };
+            assert!(reason.contains(missing_name), "reason must name missing tool: {reason}");
+            assert!(reason.contains("Compatibility"), "reason must include repair path: {reason}");
+
+            let diag = classify_launch_error_message(reason);
+            assert_eq!(diag.fault, OrdinaryLaunchFault::MissingCompatTool);
+            assert!(diag.message.contains(missing_name));
+            assert!(!diag.should_request_steam_handoff);
+            assert!(!diag.may_start_steam_or_host);
+            assert!(!diag.mutates_steam_vdf);
+            assert!(!should_request_steam_handoff_for_mode(&Err(diag.full_message())));
+        }
+
+        // Missing global Proton in Settings also names the missing tool without falling back.
+        let default_cfg = AppRuntimeConfig::default();
+        let mut global_input = windows_input(BinaryKind::WindowsX64ViaProtonFex, &default_cfg, &tools);
+        global_input.global_proton = Some("Proton-Global-Removed-9");
+        let global_res = resolve_runtime(&global_input, true);
+        let EffectiveRuntime::Unavailable { ref reason } = global_res.effective else {
+            panic!("expected Unavailable for missing global tool");
+        };
+        assert!(reason.contains("Proton-Global-Removed-9"), "reason: {reason}");
+        assert!(reason.contains("Settings"), "reason: {reason}");
+        let global_diag = classify_launch_error_message(reason);
+        assert_eq!(global_diag.fault, OrdinaryLaunchFault::MissingCompatTool);
+        assert!(!global_diag.should_request_steam_handoff);
+        assert!(!global_diag.may_start_steam_or_host);
+        assert!(!global_diag.mutates_steam_vdf);
+    }
+
+    #[test]
+    fn g02a_all_ordinary_failure_categories_return_repair_path_and_never_escalate_to_steam() {
+        let cases = [
+            (
+                "The game executable is missing. Verify the game files.",
+                OrdinaryLaunchFault::MissingExecutable,
+            ),
+            (
+                "The selected Proton version 'GE-Proton9-99' is unavailable. Reconnect its library drive or select another version in Compatibility.",
+                OrdinaryLaunchFault::MissingCompatTool,
+            ),
+            (
+                "Network services are unavailable while offline. Ordinary local launches do not switch to official Steam.",
+                OrdinaryLaunchFault::OfflineUnavailable,
+            ),
+            (
+                "The game folder is unavailable on /run/media/sd/SteamLibrary.",
+                OrdinaryLaunchFault::UnmountedLibraryOrManifest,
+            ),
+            (
+                "The saved compatibility preference is invalid or stale. Open Compatibility and choose a valid tool.",
+                OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions,
+            ),
+            (
+                "Could not open external URL 'https://example.invalid/launch' as a local game executable.",
+                OrdinaryLaunchFault::ExternalUrlOrNonDrmError,
+            ),
+            (
+                "Could not open external URL 'steam://rungameid/553420' as a local game executable.",
+                OrdinaryLaunchFault::ExternalUrlOrNonDrmError,
+            ),
+        ];
+
+        for (error_text, expected_fault) in cases {
+            let diag = classify_launch_error_message(error_text);
+            assert_eq!(diag.fault, expected_fault, "error: {error_text}");
+            assert!(!diag.message.trim().is_empty(), "error: {error_text}");
+            assert!(!diag.recovery.trim().is_empty(), "error: {error_text}");
+            assert!(!diag.should_request_steam_handoff, "error: {error_text}");
+            assert!(!diag.may_start_steam_or_host, "error: {error_text}");
+            assert!(!diag.mutates_steam_vdf, "error: {error_text}");
+            assert!(
+                !should_request_steam_handoff_for_mode(&Err(diag.full_message())),
+                "error: {error_text}"
+            );
+        }
     }
 }
