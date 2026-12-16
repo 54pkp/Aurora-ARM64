@@ -3,6 +3,7 @@
 //! implements `extensions::Extension` and register it below. For scripts that
 //! users install themselves, see the `plugins` crate.
 
+pub(crate) mod achievement_summary;
 pub mod community;
 pub mod community_home;
 mod chat_image_picker;
