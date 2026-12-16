@@ -4005,3 +4005,9 @@
 "Removing this task may stop automatic updates for this version." = "Retirer cette tâche peut empêcher la mise à jour automatique vers cette version."
 "Canceling may delete partial files and stop automatic updates for this version." = "L’annulation peut supprimer les fichiers partiels et empêcher la mise à jour automatique vers cette version."
 "Could not get the manifest request code from Steam. Try again later." = "Impossible d’obtenir le code de requête du manifeste auprès de Steam. Réessayez plus tard."
+
+"Download failed" = "Échec du téléchargement"
+"Download failed (paused)" = "Échec du téléchargement (en pause)"
+"Confirmation timed out" = "Délai de confirmation dépassé"
+"Plugin timed out. Check the result before retrying." = "Délai d’attente du plugin dépassé. Vérifiez le résultat avant de réessayer."
+"Plugin call failed" = "Échec de l’appel du plugin"

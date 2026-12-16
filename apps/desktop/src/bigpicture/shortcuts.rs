@@ -533,23 +533,7 @@ pub(super) fn matching_rows(bp: &BigPicture, f: &mut Frame) -> (Vec<crate::built
 }
 
 fn shortcut_error(error: &str) -> String {
-    if error.starts_with("program file unavailable: ") {
-        t!("Program not found. Reconnect the drive or edit the program path in Aurora’s desktop library.").into()
-    } else if error.starts_with("working directory not found: ") {
-        t!("Start folder not found. Reconnect the drive or edit the start folder in Aurora’s desktop library.").into()
-    } else if error.starts_with("couldn't start ") {
-        t!("Could not start the shortcut. Check its program, permissions and launch options.").into()
-    } else if error.starts_with("couldn't create the Proton prefix: ") {
-        t!("Could not create the Proton environment. Check free space and write access.").into()
-    } else if error == "Windows games need a Steam install for Proton" {
-        t!("The Steam library used for Proton is unavailable. Check the library folder.").into()
-    } else if error == "No Proton is installed. Install one in Steam (Library → Tools → Proton)." {
-        t!("No compatible Proton installation was found. Check the library drive and installed tools.").into()
-    } else if error == "no data folder" {
-        t!("Could not find Aurora’s data folder. Check access to your home folder.").into()
-    } else {
-        i18n::tr_dyn(error)
-    }
+    crate::builtin::library::format_shortcut_error(error)
 }
 
 pub(super) fn games(

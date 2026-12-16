@@ -4114,3 +4114,9 @@
 "Removing this task may stop automatic updates for this version." = "После удаления задачи автоматическое обновление до этой версии может быть пропущено."
 "Canceling may delete partial files and stop automatic updates for this version." = "При отмене могут быть удалены недокачанные файлы и пропущено автоматическое обновление до этой версии."
 "Could not get the manifest request code from Steam. Try again later." = "Не удалось получить от Steam код запроса манифеста. Повторите попытку позже."
+
+"Download failed" = "Ошибка загрузки"
+"Download failed (paused)" = "Ошибка загрузки (на паузе)"
+"Confirmation timed out" = "Время ожидания подтверждения истекло"
+"Plugin timed out. Check the result before retrying." = "Время ожидания плагина истекло. Проверьте результат перед повторной попыткой."
+"Plugin call failed" = "Ошибка вызова плагина"

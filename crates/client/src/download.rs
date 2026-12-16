@@ -111,7 +111,34 @@ fn dropped_depots(app: &OwnedApp, owned: &HashSet<AppId>, req: &InstallRequest, 
         .collect()
 }
 
+fn filter_content_servers(
+    servers: Vec<CContentServerDirectoryServerInfo>,
+    app_id: Option<AppId>,
+) -> Vec<depot::Server> {
+    servers
+        .into_iter()
+        .filter(|s| matches!(s.r#type(), "SteamCache" | "CDN"))
+        .filter(|s| !s.steam_china_only() && !s.use_as_proxy())
+        .filter(|s| s.allowed_app_ids.is_empty() || app_id.is_some_and(|id| s.allowed_app_ids.contains(&id)))
+        .map(|s| depot::Server {
+            host: if s.vhost().is_empty() { s.host().to_string() } else { s.vhost().to_string() },
+            https: s.https_support().eq_ignore_ascii_case("mandatory")
+                || s.https_support().eq_ignore_ascii_case("optional"),
+            load: s.weighted_load(),
+        })
+        .filter(|s| s.https && depot::cdn::valid_host(&s.host))
+        .collect()
+}
+
 pub async fn content_servers(conn: &Connection, cell_id: u32) -> Result<Vec<depot::Server>, String> {
+    content_servers_for_app(conn, cell_id, None).await
+}
+
+pub async fn content_servers_for_app(
+    conn: &Connection,
+    cell_id: u32,
+    app_id: Option<AppId>,
+) -> Result<Vec<depot::Server>, String> {
     let r: CContentServerDirectoryGetServersForSteamPipeResponse = conn
         .call(
             "ContentServerDirectory.GetServersForSteamPipe#1",
@@ -119,16 +146,46 @@ pub async fn content_servers(conn: &Connection, cell_id: u32) -> Result<Vec<depo
         )
         .await
         .map_err(|e| e.to_string())?;
-    Ok(r.servers
-        .into_iter()
-        .filter(|s| matches!(s.r#type(), "SteamCache" | "CDN"))
-        .map(|s| depot::Server {
-            host: if s.vhost().is_empty() { s.host().to_string() } else { s.vhost().to_string() },
-            https: !s.https_support().is_empty() && !s.https_support().eq_ignore_ascii_case("none"),
-            load: s.weighted_load(),
+    Ok(filter_content_servers(r.servers, app_id))
+}
+
+struct SteamCdnAuth {
+    conn: Connection,
+    app_id: AppId,
+}
+
+impl depot::cdn::AuthTokenProvider for SteamCdnAuth {
+    fn token(&self, depot: u32, host: &str) -> depot::cdn::TokenFuture {
+        let conn = self.conn.clone();
+        let app_id = self.app_id;
+        let host = host.to_string();
+        Box::pin(async move {
+            let reply: CContentServerDirectoryGetCdnAuthTokenResponse = conn
+                .call(
+                    "ContentServerDirectory.GetCDNAuthToken#1",
+                    &CContentServerDirectoryGetCdnAuthTokenRequest {
+                        depot_id: Some(depot),
+                        host_name: Some(host),
+                        app_id: Some(app_id),
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let token = reply.token().trim().to_string();
+            if token.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(depot::cdn::AuthToken {
+                    token,
+                    expiration_time: reply.expiration_time,
+                }))
+            }
         })
-        .filter(|s| s.https && depot::cdn::valid_host(&s.host))
-        .collect())
+    }
+}
+
+pub(crate) fn cdn_auth_provider(conn: Connection, app_id: AppId) -> Arc<dyn depot::cdn::AuthTokenProvider> {
+    Arc::new(SteamCdnAuth { conn, app_id })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -291,13 +348,13 @@ pub(crate) async fn run_tracked(
         let system = if platform_for(&app, &req, &on_disk) == "linux" { "Linux" } else { "Windows" };
         return Err(format!("{} has no downloadable content for {system}", app.name).into());
     }
-    let mut servers = content_servers(&conn, cell_id).await?;
+    let mut servers = content_servers_for_app(&conn, cell_id, Some(app.app_id)).await?;
     // A host the player picked goes first (the others stay as fallbacks).
     if let Some(host) = preferred_host.filter(|h| depot::cdn::valid_host(h)) {
         servers.retain(|s| s.host != host);
         servers.insert(0, depot::Server { host, https: true, load: 0.0 });
     }
-    let cdn = Arc::new(depot::Cdn::new(servers));
+    let cdn = Arc::new(depot::Cdn::new(servers).with_auth_provider(cdn_auth_provider(conn.clone(), app.app_id)));
     if cdn.server_count() == 0 {
         return Err("Steam returned no HTTPS content servers".into());
     }
@@ -1098,5 +1155,36 @@ mod cancel_tests {
         assert!(install_folder_name(&mk("", "NUL")).is_err());
         assert_eq!(install_folder_name(&mk("Half-Life 2", "HL2")).unwrap(), "Half-Life 2");
         assert_eq!(install_folder_name(&mk("", "Half-Life: Source")).unwrap(), "Half-Life_ Source");
+    }
+
+    #[test]
+    fn filters_content_servers_against_china_proxy_app_and_https_restrictions() {
+        let mk = |host: &str| CContentServerDirectoryServerInfo {
+            r#type: Some("SteamCache".into()),
+            host: Some(host.into()),
+            https_support: Some("optional".into()),
+            weighted_load: Some(10.0),
+            ..Default::default()
+        };
+        let mut china = mk("china.example.com");
+        china.steam_china_only = Some(true);
+        let mut proxy = mk("proxy.example.com");
+        proxy.use_as_proxy = Some(true);
+        let mut unavailable = mk("plain.example.com");
+        unavailable.https_support = Some("unavailable".into());
+        let mut other_app = mk("other-app.example.com");
+        other_app.allowed_app_ids = vec![999];
+        let mut matching_app = mk("match-app.example.com");
+        matching_app.allowed_app_ids = vec![360740];
+        let mut global_cdn = mk("global.example.com");
+        global_cdn.r#type = Some("CDN".into());
+        global_cdn.https_support = Some("mandatory".into());
+
+        let filtered = filter_content_servers(
+            vec![china, proxy, unavailable, other_app, matching_app, global_cdn],
+            Some(360740),
+        );
+        let hosts: Vec<&str> = filtered.iter().map(|s| s.host.as_str()).collect();
+        assert_eq!(hosts, ["match-app.example.com", "global.example.com"]);
     }
 }

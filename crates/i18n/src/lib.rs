@@ -333,4 +333,22 @@ mod tests {
         wrong.sort();
         assert!(wrong.is_empty(), "placeholders differ:\n{}", wrong.join("\n"));
     }
+
+    #[test]
+    fn zh_cn_localizes_shortcut_plugin_timeout_and_download_issue_strings() {
+        let zh = table(Lang::SimplifiedChinese).unwrap();
+        for key in [
+            "Download failed",
+            "Download failed (paused)",
+            "Confirmation timed out",
+            "Plugin timed out. Check the result before retrying.",
+            "Plugin call failed",
+            "Program not found. Reconnect the drive or edit the program path in Aurora’s desktop library.",
+            "Start folder not found. Reconnect the drive or edit the start folder in Aurora’s desktop library.",
+        ] {
+            let value = zh.get(key).copied().unwrap_or_else(|| panic!("missing zh-CN key: {key}"));
+            assert_ne!(value, key, "zh-CN value must not stay raw English for {key}");
+            assert!(!value.trim().is_empty());
+        }
+    }
 }

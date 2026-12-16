@@ -370,8 +370,39 @@ pub(crate) enum MainAction {
     Finishing,
     /// Downloading or verifying.
     Busy { fraction: f32, verifying: bool, paused: bool },
+    /// Download is on hold (paused / paused-failed) or failed in Downloads.
+    DownloadIssue { paused: bool, failed: bool },
     /// Not owned: only the store page.
     StorePage,
+}
+
+fn is_cancelled_download_error(error: Option<&str>) -> bool {
+    error.map(str::trim).is_some_and(|s| {
+        s.eq_ignore_ascii_case("cancelled")
+            || s.eq_ignore_ascii_case("canceled")
+            || s.eq_ignore_ascii_case("download canceled.")
+            || s.eq_ignore_ascii_case("download cancelled.")
+    })
+}
+
+pub(crate) fn format_shortcut_error(error: &str) -> String {
+    if error == "program file unavailable" || error.starts_with("program file unavailable: ") {
+        t!("Program not found. Reconnect the drive or edit the program path in Aurora’s desktop library.").into()
+    } else if error == "working directory not found" || error.starts_with("working directory not found: ") {
+        t!("Start folder not found. Reconnect the drive or edit the start folder in Aurora’s desktop library.").into()
+    } else if error.starts_with("couldn't start ") {
+        t!("Could not start the shortcut. Check its program, permissions and launch options.").into()
+    } else if error.starts_with("couldn't create the Proton prefix: ") {
+        t!("Could not create the Proton environment. Check free space and write access.").into()
+    } else if error == "Windows games need a Steam install for Proton" {
+        t!("The Steam library used for Proton is unavailable. Check the library folder.").into()
+    } else if error == "No Proton is installed. Install one in Steam (Library → Tools → Proton)." {
+        t!("No compatible Proton installation was found. Check the library drive and installed tools.").into()
+    } else if error == "no data folder" {
+        t!("Could not find Aurora’s data folder. Check access to your home folder.").into()
+    } else {
+        i18n::tr_dyn(error)
+    }
 }
 
 // Desktop shortcuts can reach launch_or_notice without passing the main button.
@@ -3138,7 +3169,7 @@ impl Library {
             && let Some(key) = self.take_prefix_choice(ctx.state.steam_id, proceed && !cancel)
             && let Err(error) = self.launch_shortcut(key, ui.ctx())
         {
-            ctx.toast(error);
+            ctx.toast(format_shortcut_error(&error));
         }
     }
 
@@ -3196,7 +3227,7 @@ impl Library {
                 if w::button(ui, t, Some(icons::PLAY), label, w::Kind::Play, w::Size::Lg).clicked()
                     && !running && let Err(e) = self.request_shortcut(g.key(), ui.ctx(), ctx)
                 {
-                    ctx.toast(e);
+                    ctx.toast(format_shortcut_error(&e));
                 }
                 if ui.add_enabled_ui(!running, |ui| w::button(ui, t, None, t!("Edit shortcut"), w::Kind::Secondary, w::Size::Lg)).inner.clicked() {
                     self.editing_shortcut = Some((i, g.key()));
@@ -4609,6 +4640,20 @@ impl Library {
         }
         if ctx.state.download_queue.contains(&id) {
             return MainAction::Queued;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(row) = ctx.state.held.rows.iter().find(|r| r.request.app_id == id) {
+            return match &row.reason {
+                client::download::held::Reason::Saved => MainAction::Queued,
+                client::download::held::Reason::Paused => MainAction::DownloadIssue { paused: true, failed: false },
+                client::download::held::Reason::PausedFailure(_) => MainAction::DownloadIssue { paused: true, failed: true },
+                _ => MainAction::DownloadIssue { paused: false, failed: true },
+            };
+        }
+        if let Some(d) = ctx.state.downloads.get(&id) {
+            if d.phase == model::DownloadPhase::Failed && !is_cancelled_download_error(d.error.as_deref()) {
+                return MainAction::DownloadIssue { paused: d.paused, failed: true };
+            }
         }
         let soundtrack = is_soundtrack_app(ctx, id);
         let installed = copy.cloned();
@@ -6845,6 +6890,46 @@ mod themed_library_tests {
             assert_eq!(library.action_for_copy(&ctx, 9000, None), MainAction::StorePage);
             // Ordinary game behavior is unchanged.
             assert_eq!(library.action_for_copy(&ctx, 9001, None), MainAction::Install);
+        }
+
+        // L08.06: failed and paused-failed downloads must not revert to Install.
+        {
+            let mut failed_state = state.clone();
+            failed_state.downloads.insert(
+                9001,
+                model::DownloadStatus {
+                    app_id: 9001,
+                    phase: model::DownloadPhase::Failed,
+                    paused: true,
+                    error: Some("HTTP 403".into()),
+                    ..Default::default()
+                },
+            );
+            let ctx = Ctx::new(&failed_state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert_eq!(
+                library.action_for_copy(&ctx, 9001, None),
+                MainAction::DownloadIssue { paused: true, failed: true }
+            );
+
+            failed_state.downloads.get_mut(&9001).unwrap().paused = false;
+            let ctx = Ctx::new(&failed_state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert_eq!(
+                library.action_for_copy(&ctx, 9001, None),
+                MainAction::DownloadIssue { paused: false, failed: true }
+            );
+
+            // Explicit user cancellation returns to Install.
+            failed_state.downloads.get_mut(&9001).unwrap().error = Some("Download canceled.".into());
+            let ctx = Ctx::new(&failed_state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            assert_eq!(library.action_for_copy(&ctx, 9001, None), MainAction::Install);
+        }
+
+        // C05.05: shortcut errors map raw English engine strings without leaking paths.
+        {
+            let prog = format_shortcut_error("program file unavailable: /secret/dir/app");
+            assert!(!prog.contains("program file unavailable") && !prog.contains("/secret/dir"), "{prog}");
+            let cwd = format_shortcut_error("working directory not found: /secret/cwd");
+            assert!(!cwd.contains("working directory not found") && !cwd.contains("/secret/cwd"), "{cwd}");
         }
 
         for action in ["install", "uninstall", "verify", "update"] {

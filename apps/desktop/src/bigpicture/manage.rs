@@ -130,6 +130,7 @@ pub struct ManageState {
     pub installed_depots: Vec<local::manage::InstalledDepot>,
     pub move_targets: Vec<(PathBuf, Option<u64>)>,
     pub confirm_uninstall: bool,
+    uninstall_focus: Option<Id>,
     pub cloud_checked: bool,
     family_details: Option<(model::SteamId, AppId)>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -169,6 +170,7 @@ impl ManageState {
             { self.review = None; self.next_focus = None; }
             self.app_id = Some(app_id);
             self.confirm_uninstall = false;
+            self.uninstall_focus = None;
             self.cloud_checked = false;
             self.family_details = None;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -962,7 +964,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
 
         // Uninstall with two-step confirmation (Cancel focused by default).
         y += 14.0 * s;
+        let cancel_id = Id::unique(("bp-manage-uninst-cancel", id));
+        let uninst_id = Id::unique(("bp-manage-uninst", id));
         if bp.manage.confirm_uninstall {
+            bp.preferred = Some(cancel_id);
+            apply_uninstall_focus(&mut bp.manage.uninstall_focus, cancel_id, &mut bp.preferred, &mut bp.focus.current);
             let panel = Rect::from_min_size(pos2(left, y), vec2(width, 192.0 * s));
             ui.painter().rect_filled(panel, paint::radius(14.0 * s), f.t.danger.gamma_multiply(0.14));
             ui.painter().rect_stroke(
@@ -998,7 +1004,6 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 inner.width(),
             );
             let btn_y = inner.bottom() - 64.0 * s;
-            let cancel_id = Id::unique(("bp-manage-uninst-cancel", id));
             let (r, cancel) = button(
                 bp,
                 ui,
@@ -1025,6 +1030,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             );
             if cancel.activated {
                 bp.manage.confirm_uninstall = false;
+                bp.manage.uninstall_focus = Some(uninst_id);
+                ui.ctx().request_repaint();
             } else if confirm.activated && !op_busy {
                 let ctx = ui.ctx().clone();
                 let started = with_library(f.app, f.actions, |lib, cx| {
@@ -1032,12 +1039,14 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 })
                 .unwrap_or(false);
                 bp.manage.confirm_uninstall = false;
+                bp.manage.uninstall_focus = None;
                 if started {
                     bp.back(f.now);
                 }
             }
             y = panel.bottom() + 20.0 * s;
         } else {
+            apply_uninstall_focus(&mut bp.manage.uninstall_focus, uninst_id, &mut bp.preferred, &mut bp.focus.current);
             let label = if running {
                 t!("Close the game first.")
             } else if snap.uninstalling {
@@ -1049,7 +1058,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 bp,
                 ui,
                 f,
-                Id::unique(("bp-manage-uninst", id)),
+                uninst_id,
                 pos2(left, y),
                 260.0 * s,
                 Some(icons::TRASH),
@@ -1059,11 +1068,13 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             );
             if hit.activated && !op_busy {
                 bp.manage.confirm_uninstall = true;
-                bp.focus.current = Some(Id::unique(("bp-manage-uninst-cancel", id)));
+                bp.manage.uninstall_focus = Some(cancel_id);
+                ui.ctx().request_repaint();
             }
             y += 90.0 * s;
         }
     } else {
+        bp.manage.uninstall_focus = None;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { bp.manage.review = None; bp.manage.next_focus = None; }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -1071,6 +1082,21 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     }
 
     y - top + 40.0 * s
+}
+
+/// Apply a deferred uninstall focus handoff on the frame where `target` is
+/// actually registered, so `Focus::end` never falls back to the top of the page.
+fn apply_uninstall_focus(
+    pending: &mut Option<Id>,
+    target: Id,
+    preferred: &mut Option<Id>,
+    current: &mut Option<Id>,
+) {
+    if *pending == Some(target) {
+        *pending = None;
+        *preferred = Some(target);
+        *current = None;
+    }
 }
 
 #[cfg(test)]
@@ -1089,5 +1115,64 @@ mod dlc_tests {
         let rows = super::dlc_rows(apps.iter(), 100);
         assert_eq!(rows.into_iter().map(|r| r.0).collect::<Vec<_>>(), (1..=62).collect::<Vec<_>>());
         assert_eq!(super::dlc_rows(apps.iter(), 200), [(64, "附加内容".into())]);
+    }
+
+    #[test]
+    fn uninstall_confirm_keeps_focus_and_scroll_without_jumping_to_top() {
+        use super::super::focus::{Focus, Place};
+        use egui::{Id, Rect, pos2, vec2};
+
+        let ctx = egui::Context::default();
+        let fav_id = Id::unique(("bp-manage-fav", 70300u32));
+        let uninst_id = Id::unique(("bp-manage-uninst", 70300u32));
+        let cancel_id = Id::unique(("bp-manage-uninst-cancel", 70300u32));
+        let go_id = Id::unique(("bp-manage-uninst-go", 70300u32));
+        let tab_id = Id::unique("tab-library");
+
+        let mut focus = Focus::default();
+        focus.current = Some(uninst_id);
+        let mut pending: Option<Id> = None;
+
+        // Frame 1: user activates Uninstall at the bottom of the page.
+        // Only fav_id and uninst_id are registered on this frame; pending is queued for Frame 2.
+        let mut preferred = Some(fav_id);
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, fav_id, Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 50.0)), Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0)), Place::Page);
+            focus.item(ui, uninst_id, Rect::from_min_size(pos2(0.0, 1400.0), vec2(260.0, 64.0)), Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0)), Place::Page);
+            // Activation schedules focus for next frame without clobbering focus.current yet.
+            pending = Some(cancel_id);
+            let assigned = focus.end(&[preferred.unwrap()], tab_id);
+            assert!(!assigned, "must not reassign focus to top-of-page preferred item on activation frame");
+            assert_eq!(focus.current, Some(uninst_id));
+        });
+
+        // Frame 2: inline uninstall confirmation renders cancel_id & go_id; deferred handoff focuses cancel_id.
+        preferred = Some(fav_id);
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, fav_id, Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 50.0)), Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0)), Place::Page);
+            preferred = Some(cancel_id);
+            super::apply_uninstall_focus(&mut pending, cancel_id, &mut preferred, &mut focus.current);
+            focus.item(ui, cancel_id, Rect::from_min_size(pos2(0.0, 1500.0), vec2(200.0, 64.0)), Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0)), Place::Page);
+            focus.item(ui, go_id, Rect::from_min_size(pos2(218.0, 1500.0), vec2(220.0, 64.0)), Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0)), Place::Page);
+            let assigned = focus.end(&[preferred.unwrap()], tab_id);
+            assert!(assigned, "assigning cancel_id triggers scroll reveal of inline confirmation");
+            assert_eq!(focus.current, Some(cancel_id));
+            assert!(pending.is_none());
+        });
+
+        // Frame 3 & 4: cancelling restores focus to uninst_id without jumping to fav_id.
+        pending = Some(uninst_id);
+        preferred = Some(fav_id);
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, fav_id, Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 50.0)), Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0)), Place::Page);
+            super::apply_uninstall_focus(&mut pending, uninst_id, &mut preferred, &mut focus.current);
+            focus.item(ui, uninst_id, Rect::from_min_size(pos2(0.0, 1400.0), vec2(260.0, 64.0)), Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0)), Place::Page);
+            let assigned = focus.end(&[preferred.unwrap()], tab_id);
+            assert!(assigned);
+            assert_eq!(focus.current, Some(uninst_id));
+        });
     }
 }

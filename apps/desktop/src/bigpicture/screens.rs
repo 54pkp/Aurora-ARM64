@@ -375,8 +375,44 @@ fn main_button(a: MainAction, target: GameButton, waiting_for_steam: bool) -> (S
             };
             (label, if paused { icons::PLAY } else { icons::DOWNLOAD }, Kind::Secondary, Some(fraction))
         }
+        MainAction::DownloadIssue { paused, failed } => {
+            let label = if paused && failed {
+                t!("Download failed (paused)")
+            } else if failed {
+                t!("Download failed")
+            } else {
+                t!("Paused")
+            };
+            (label.into(), icons::DOWNLOAD, Kind::Secondary, None)
+        }
         MainAction::StorePage => (t!("Store page").into(), icons::STORE, Kind::Primary, None),
     }
+}
+
+#[test]
+fn detail_main_button_reflects_failed_and_paused_download_issue() {
+    let (install_label, _, _, _) = main_button(MainAction::Install, GameButton::Normal, false);
+    let (paused_failed, _, kind_pf, _) = main_button(
+        MainAction::DownloadIssue { paused: true, failed: true },
+        GameButton::Normal,
+        false,
+    );
+    let (failed, _, kind_f, _) = main_button(
+        MainAction::DownloadIssue { paused: false, failed: true },
+        GameButton::Normal,
+        false,
+    );
+    let (paused, _, kind_p, _) = main_button(
+        MainAction::DownloadIssue { paused: true, failed: false },
+        GameButton::Normal,
+        false,
+    );
+    assert_ne!(paused_failed, install_label);
+    assert_ne!(failed, install_label);
+    assert_ne!(paused, install_label);
+    assert!(matches!(kind_pf, Kind::Secondary));
+    assert!(matches!(kind_f, Kind::Secondary));
+    assert!(matches!(kind_p, Kind::Secondary));
 }
 
 /// Recently played games merged across account history and local installs, newest first.
@@ -548,6 +584,9 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                     bp.leave(ui.ctx());
                 } else if target == GameButton::CurrentGameMenu {
                     bp.open_menu(f.now);
+                } else if matches!(action, MainAction::DownloadIssue { .. }) {
+                    bp.switch_tab(Tab::Downloads, f.now, true);
+                    return y - top + 482.0 * s;
                 } else if action == MainAction::StorePage {
                     bp.open(Page::StoreApp(id), f.now);
                 } else {
@@ -2126,6 +2165,9 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             bp.leave(ui.ctx());
         } else if target == GameButton::CurrentGameMenu {
             bp.open_menu(f.now);
+        } else if matches!(action, MainAction::DownloadIssue { .. }) {
+            bp.switch_tab(Tab::Downloads, f.now, true);
+            return y - top + 100.0 * s;
         } else if action == MainAction::StorePage {
             bp.open(Page::StoreApp(id), f.now);
         } else if action == MainAction::Install {

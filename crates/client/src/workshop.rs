@@ -152,12 +152,15 @@ pub async fn sync(
         }
         let result = if manifest != 0 {
             if cdn.is_none() {
-                let mut servers = crate::download::content_servers(conn, cell_id).await?;
+                let mut servers = crate::download::content_servers_for_app(conn, cell_id, Some(app)).await?;
                 if let Some(host) = options.preferred_host.clone().filter(|h| depot::cdn::valid_host(h)) {
                     servers.retain(|s| s.host != host);
                     servers.insert(0, depot::Server { host, https: true, load: 0.0 });
                 }
-                let c = Arc::new(depot::Cdn::new(servers));
+                let c = Arc::new(
+                    depot::Cdn::new(servers)
+                        .with_auth_provider(crate::download::cdn_auth_provider(conn.clone(), app)),
+                );
                 if c.server_count() == 0 {
                     report.failed.push((id, title, "Steam returned no HTTPS content servers".into()));
                     continue;

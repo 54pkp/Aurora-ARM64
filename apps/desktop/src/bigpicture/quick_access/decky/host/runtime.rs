@@ -1466,7 +1466,7 @@ async fn serve<'a>(
                 if let Some((id,_))=first{
                     requests.pending.remove(&id);
                     client.post(Notice::Expired(id))?;
-                    reply(write,id,Err("Confirmation timed out")).await?;
+                    reply(write,id,Err(i18n::t!("Confirmation timed out"))).await?;
                 }
             }
             action=actions.recv()=>{
@@ -2226,8 +2226,8 @@ async fn serve<'a>(
                 };
                 let result=match answer{
                     Ok(v)=>Ok(v),
-                    Err(CallError::Loader(loader::Failure::Timeout))=>Err("Plugin timed out. Check the result before retrying."),
-                    Err(CallError::Loader(_))=>Err("Plugin call failed"),
+                    Err(CallError::Loader(loader::Failure::Timeout))=>Err(i18n::t!("Plugin timed out. Check the result before retrying.")),
+                    Err(CallError::Loader(_))=>Err(i18n::t!("Plugin call failed")),
                     Err(CallError::Service(msg))=>Err(msg),
                 };
                 reply(write,id,result).await?;
