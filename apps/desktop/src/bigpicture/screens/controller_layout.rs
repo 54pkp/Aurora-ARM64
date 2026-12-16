@@ -7,6 +7,10 @@ use crate::bigpicture::{
     handoff,
     settings::game_input::{self, InputModeState, Item, SavedStatus, Selection, Visit},
 };
+use client::pads::action_layers::{
+    ActionBinding, ActionLayer, ActionLayerEngine, ActionSet, ActivatorKind,
+};
+use client::pads::templates::{self, ControllerTemplateId, GameControllerLayout};
 use client::{BindingChoice, LayoutDocument};
 use egui::{Id, Rect, Ui, pos2, vec2};
 use i18n::t;
@@ -14,12 +18,107 @@ use model::AppId;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use ui::{icons, widgets as w};
 
+fn is_zh() -> bool {
+    i18n::language() == i18n::Lang::SimplifiedChinese
+}
+
+fn zh(en: &'static str, zh_cn: &'static str) -> &'static str {
+    if is_zh() { zh_cn } else { en }
+}
+
+fn locale_code() -> &'static str {
+    if is_zh() { "zh-CN" } else { "en" }
+}
+
+fn build_action_layer_engine(layout: &GameControllerLayout) -> ActionLayerEngine {
+    let mut base = ActionSet::new("Default");
+    for binding in layout.effective_bindings() {
+        let input_id = format!("{:?}", binding.source).to_ascii_lowercase();
+        let action_id = format!("{:?}", binding.mode);
+        base.bind(input_id, ActionBinding::regular(action_id));
+    }
+    if layout.effective_gyro_enabled() {
+        let gyro_layer = ActionLayer::new("GyroAim").with_binding(
+            "gyro",
+            ActionBinding::new("GyroAim", ActivatorKind::LongPress { hold_ms: 150 }),
+        );
+        base.add_layer(gyro_layer);
+    }
+    if layout.effective_nintendo_face_swap() {
+        let nintendo_layer = ActionLayer::new("NintendoABXY").with_binding(
+            "facebuttons",
+            ActionBinding::regular("NintendoSwappedFaceButtons"),
+        );
+        base.add_layer(nintendo_layer);
+    }
+    let mut engine = ActionLayerEngine::new();
+    engine.register_action_set(base);
+    if layout.effective_gyro_enabled() {
+        let _ = engine.push_layer("GyroAim");
+    }
+    if layout.effective_nintendo_face_swap() {
+        let _ = engine.push_layer("NintendoABXY");
+    }
+    engine
+}
+
+fn action_layers_summary(layout: &GameControllerLayout) -> String {
+    let engine = build_action_layer_engine(layout);
+    let binding_count = engine
+        .active_action_set()
+        .map(|s| s.bindings.len())
+        .unwrap_or(0);
+    let layers = engine.layer_stack().as_slice();
+    let layer_list = if layers.is_empty() {
+        zh("None", "无").to_owned()
+    } else {
+        layers.join(" → ")
+    };
+    if is_zh() {
+        format!(
+            "动作集 Default · {binding_count} 项绑定 · 活动动作层: {layer_list} · 覆盖: {}",
+            layout.binding_overrides.len()
+        )
+    } else {
+        format!(
+            "Action Set Default · {binding_count} bindings · Active Layers: {layer_list} · Overrides: {}",
+            layout.binding_overrides.len()
+        )
+    }
+}
+
+fn apply_template_snapshot(
+    store: &mut templates::GameControllerLayoutStore,
+    app_id: AppId,
+    template_id: ControllerTemplateId,
+) -> Result<Option<GameControllerLayout>, templates::LayoutIoError> {
+    let previous = store.get(app_id).cloned();
+    store.select_template(app_id, template_id)?;
+    Ok(previous)
+}
+
+fn revert_template_snapshot(
+    store: &mut templates::GameControllerLayoutStore,
+    app_id: AppId,
+    previous: Option<GameControllerLayout>,
+) -> Result<(), templates::LayoutIoError> {
+    match previous {
+        Some(layout) => store.set_layout(layout),
+        None => {
+            store.remove_layout(app_id);
+            Ok(())
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum View {
     #[default]
     Closed,
     Loading,
     Browse,
+    Templates,
+    TemplatePreview(ControllerTemplateId),
     Preview,
     Confirm,
     Verified,
@@ -30,6 +129,8 @@ enum View {
 enum Notice {
     Saved,
     Kept,
+    TemplateApplied,
+    TemplateReverted,
 }
 
 enum Reply {
@@ -84,6 +185,7 @@ pub(in crate::bigpicture) struct Picker {
     root: PathBuf,
     seen: u64,
     wake: Option<InputStamp>,
+    template_undo: Option<(AppId, Option<GameControllerLayout>)>,
 }
 
 impl Picker {
@@ -147,6 +249,14 @@ impl Picker {
         }
         if self.view == View::Confirm {
             self.switch(View::Preview);
+            return true;
+        }
+        if matches!(self.view, View::TemplatePreview(_)) {
+            self.switch(View::Templates);
+            return true;
+        }
+        if self.view == View::Templates {
+            self.switch(View::Browse);
             return true;
         }
         let keep_request = match self.view {
@@ -600,7 +710,59 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     note(ui, f, &mut y, match notice {
                         Notice::Saved => t!("Local layout preference updated."),
                         Notice::Kept => t!("Current layout kept."),
+                        Notice::TemplateApplied => zh(
+                            "Built-in Steam Deck template snapshot saved to Aurora JSON.",
+                            "已将内置 Steam Deck 控制器模板快照保存至 Aurora 本地配置。",
+                        ),
+                        Notice::TemplateReverted => zh(
+                            "Reverted to previous controller template snapshot.",
+                            "已还原为上一个控制器模板快照。",
+                        ),
                     });
+                }
+                let stage2_key = |tag: &'static str| {
+                    Id::unique(("bp-stage2-ctrl", scope.owner, id, scope.opened, epoch, tag))
+                };
+                // Per-game virtual controller target selector (Aurora JSON only, never Steam VDF).
+                let active_target = game_input::virtual_target(id);
+                let target_value = if active_target.is_motion_capable() {
+                    format!("{} · {}", active_target.label_localized(is_zh()), zh("Gyro OK", "支持陀螺仪"))
+                } else {
+                    format!("{} · {}", active_target.label_localized(is_zh()), zh("No Gyro", "无陀螺仪"))
+                };
+                let target_hit = compact_row(
+                    bp,
+                    ui,
+                    f,
+                    stage2_key("virtual-target"),
+                    rect(y),
+                    icons::CONTROLLER,
+                    zh("Virtual controller target", "虚拟控制器目标"),
+                    &target_value,
+                );
+                y += step;
+                if ready && target_hit.activated {
+                    let _ = game_input::cycle_virtual_target(id, 1);
+                    ui.ctx().request_repaint();
+                }
+
+                // Built-in Steam Deck 7 templates browser + Action Layers summary.
+                let (tpl_store, _) = templates::load_store();
+                let active_tpl_layout = tpl_store.layout_for(id);
+                let tpl_hit = compact_row(
+                    bp,
+                    ui,
+                    f,
+                    stage2_key("builtin-templates"),
+                    rect(y),
+                    icons::SLIDERS,
+                    zh("Steam Deck templates (7)", "Steam Deck 内置模板（7 套）"),
+                    active_tpl_layout.template_id.name(locale_code()),
+                );
+                y += step;
+                note(ui, f, &mut y, &action_layers_summary(&active_tpl_layout));
+                if ready && tpl_hit.activated {
+                    picker.switch(View::Templates);
                 }
                 if let Some(text) = mode_note {
                     note(ui, f, &mut y, text);
@@ -716,6 +878,121 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             picker.switch(View::Confirm);
                         }
                     }
+                }
+            }
+            View::Templates => {
+                let (tpl_store, _) = templates::load_store();
+                let active_tpl = tpl_store.layout_for(id);
+                note(
+                    ui,
+                    f,
+                    &mut y,
+                    zh(
+                        "Built-in Steam Deck controller templates (stored in Aurora JSON; Steam VDF is never modified).",
+                        "Steam Deck 内置控制器模板（仅保存在 Aurora 本地 JSON，绝不修改 Steam VDF）。",
+                    ),
+                );
+                note(ui, f, &mut y, &action_layers_summary(&active_tpl));
+                let has_undo = picker
+                    .template_undo
+                    .as_ref()
+                    .is_some_and(|(undo_app, _)| *undo_app == id);
+                if has_undo {
+                    let revert_hit = compact_row(
+                        bp,
+                        ui,
+                        f,
+                        key(1),
+                        rect(y),
+                        icons::RESTORE,
+                        zh("Revert previous template snapshot", "还原上一个模板快照"),
+                        "",
+                    );
+                    y += step;
+                    if ready && revert_hit.activated
+                        && let Some((_, prev)) = picker.template_undo.take()
+                    {
+                        let (mut store, _) = templates::load_store();
+                        if revert_template_snapshot(&mut store, id, prev).is_ok()
+                            && templates::save_store(&store).is_ok()
+                        {
+                            picker.notice = Some(Notice::TemplateReverted);
+                            picker.switch(View::Browse);
+                        } else {
+                            picker.switch(View::Failed);
+                        }
+                    }
+                }
+                for (idx, tpl_id) in ControllerTemplateId::ALL.into_iter().enumerate() {
+                    let is_current = active_tpl.template_id == tpl_id;
+                    let icon = if is_current { icons::CHECK } else { icons::CONTROLLER };
+                    let value = if is_current { t!("Current") } else { "" };
+                    let hit = compact_row(
+                        bp,
+                        ui,
+                        f,
+                        key(idx + 2),
+                        rect(y),
+                        icon,
+                        tpl_id.name(locale_code()),
+                        value,
+                    );
+                    y += step;
+                    if ready && hit.activated {
+                        picker.switch(View::TemplatePreview(tpl_id));
+                    }
+                }
+            }
+            View::TemplatePreview(tpl_id) => {
+                let tpl = tpl_id.template();
+                let preview_layout = GameControllerLayout::for_app(id, tpl_id);
+                note(ui, f, &mut y, tpl.name(locale_code()));
+                note(ui, f, &mut y, tpl.description(locale_code()));
+                note(ui, f, &mut y, &action_layers_summary(&preview_layout));
+                let flags_text = if is_zh() {
+                    format!(
+                        "陀螺仪: {} · 任天堂 ABXY 互换: {}",
+                        if tpl.gyro_enabled { "开启" } else { "关闭" },
+                        if tpl.nintendo_face_swap { "开启" } else { "关闭" },
+                    )
+                } else {
+                    format!(
+                        "Gyro: {} · Nintendo ABXY Swap: {}",
+                        if tpl.gyro_enabled { "On" } else { "Off" },
+                        if tpl.nintendo_face_swap { "On" } else { "Off" },
+                    )
+                };
+                note(ui, f, &mut y, &flags_text);
+                let apply_hit = compact_row(
+                    bp,
+                    ui,
+                    f,
+                    key(1),
+                    rect(y),
+                    icons::CHECK,
+                    zh("Apply template snapshot", "应用模板快照"),
+                    "",
+                );
+                y += step;
+                if ready && apply_hit.activated {
+                    let (mut store, _) = templates::load_store();
+                    if let Ok(prev) = apply_template_snapshot(&mut store, id, tpl_id)
+                        && templates::save_store(&store).is_ok()
+                    {
+                        picker.template_undo = Some((id, prev));
+                        picker.notice = Some(Notice::TemplateApplied);
+                        picker.switch(View::Browse);
+                    } else {
+                        picker.switch(View::Failed);
+                    }
+                }
+                for binding in &tpl.bindings {
+                    let line = format!(
+                        "{}  →  {:?}",
+                        binding.source.label(locale_code()),
+                        binding.mode
+                    );
+                    note(ui, f, &mut y, &line);
                 }
             }
             View::Closed | View::Verified => {}
@@ -1083,5 +1360,56 @@ mod tests {
 
         let retired = Picker::retire_to_entry();
         assert!(retired.view == View::Closed && retired.return_to_entry);
+    }
+
+    #[test]
+    fn builtin_templates_snapshot_apply_revert_and_action_layers_summary() {
+        assert_eq!(ControllerTemplateId::ALL.len(), 7);
+        let mut store = templates::GameControllerLayoutStore::default();
+        let app_id: AppId = 1091500;
+
+        // Apply Mouse Trackpad (gyro enabled) -> verify action layers summary includes GyroAim.
+        let prev = apply_template_snapshot(
+            &mut store,
+            app_id,
+            ControllerTemplateId::GamepadWithMouseTrackpad,
+        )
+        .expect("apply mouse trackpad template");
+        assert!(prev.is_none());
+        let active = store.layout_for(app_id);
+        assert_eq!(active.template_id, ControllerTemplateId::GamepadWithMouseTrackpad);
+        let summary = action_layers_summary(&active);
+        assert!(summary.contains("Default"));
+        assert!(summary.contains("GyroAim"));
+
+        // Apply Nintendo Face Layout -> verify NintendoABXY layer appears and previous snapshot is captured.
+        let prev2 = apply_template_snapshot(
+            &mut store,
+            app_id,
+            ControllerTemplateId::NintendoFaceLayout,
+        )
+        .expect("apply nintendo template");
+        assert_eq!(
+            prev2.as_ref().map(|l| l.template_id),
+            Some(ControllerTemplateId::GamepadWithMouseTrackpad)
+        );
+        let nintendo_summary = action_layers_summary(&store.layout_for(app_id));
+        assert!(nintendo_summary.contains("NintendoABXY"));
+
+        // Revert back to previous snapshot.
+        revert_template_snapshot(&mut store, app_id, prev2).expect("revert snapshot");
+        assert_eq!(
+            store.layout_for(app_id).template_id,
+            ControllerTemplateId::GamepadWithMouseTrackpad
+        );
+
+        // Picker::back() navigates TemplatePreview -> Templates -> Browse -> Closed.
+        let mut picker = Picker {
+            view: View::TemplatePreview(ControllerTemplateId::WebBrowser),
+            ..Default::default()
+        };
+        assert!(picker.back() && picker.view == View::Templates);
+        assert!(picker.back() && picker.view == View::Browse);
+        assert!(picker.back() && picker.view == View::Closed);
     }
 }

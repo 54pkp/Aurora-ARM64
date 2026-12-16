@@ -5,15 +5,233 @@ mod display;
 #[cfg(test)]
 mod tests;
 
-use super::{BigPicture, CONTROLLER, Page, Row, act};
+use super::{BigPicture, CONTROLLER, Page, Row, act, choice, step_act, step_index};
 use crate::bigpicture::{Playback, input::Press};
 use super::pad_details::{addressable, controller_label, is_sysfs};
+use client::pads::emulation::EmulatedDevice;
+use client::pads::gyro::{
+    CalibrationState, GyroBehavior, GyroCalibrator, check_controller_imu,
+};
 use client::{DetectedController, DetectionSnapshot, LiveInput, PadCalibration};
 use egui::{Context, Id, Ui};
 use i18n::t;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use ui::{Theme, icons};
+
+fn zh(en: &'static str, zh_cn: &'static str) -> &'static str {
+    if i18n::language() == i18n::Lang::SimplifiedChinese { zh_cn } else { en }
+}
+
+const GYRO_BEHAVIORS: [GyroBehavior; 5] = [
+    GyroBehavior::Off,
+    GyroBehavior::AsRightStick,
+    GyroBehavior::AsLeftStick,
+    GyroBehavior::AsMouse,
+    GyroBehavior::AsDpad,
+];
+
+fn gyro_behavior_label(behavior: GyroBehavior) -> &'static str {
+    match behavior {
+        GyroBehavior::Off => zh("Off", "关闭"),
+        GyroBehavior::AsRightStick => zh("As Right Stick", "映射为右摇杆"),
+        GyroBehavior::AsLeftStick => zh("As Left Stick", "映射为左摇杆"),
+        GyroBehavior::AsMouse => zh("As Mouse", "映射为鼠标"),
+        GyroBehavior::AsDpad => zh("As D-Pad", "映射为方向键"),
+    }
+}
+
+/// Target-aware gyro calibration availability gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GyroCalibrationGate {
+    /// Active controller and virtual target support native IMU/gyro input.
+    Ready,
+    /// Active virtual controller target (`xb360` / `xbox-series`) lacks native gyro.
+    NoTargetMotion { target: EmulatedDevice },
+    /// Controller hardware or driver reports no IMU sensor.
+    NoHardwareImu,
+}
+
+fn infer_virtual_target(pad: &DetectedController) -> Option<EmulatedDevice> {
+    match (pad.vendor_id, pad.product_id) {
+        (0x28de, 0x1205) => return Some(EmulatedDevice::DeckUhid),
+        (0x045e, 0x0b12) => return Some(EmulatedDevice::XboxSeries),
+        (0x045e, 0x028e) => return Some(EmulatedDevice::Xbox360),
+        (0x054c, 0x0ce6) => return Some(EmulatedDevice::DualSense),
+        _ => {}
+    }
+    let lower = pad.name.to_ascii_lowercase();
+    if lower.contains("xbox series") || lower.contains("xbox-series") {
+        Some(EmulatedDevice::XboxSeries)
+    } else if lower.contains("xbox 360") || lower.contains("x-box 360") || lower.contains("xb360") {
+        Some(EmulatedDevice::Xbox360)
+    } else if lower.contains("dualsense") {
+        Some(EmulatedDevice::DualSense)
+    } else if lower.contains("steam deck") || lower.contains("neptune") {
+        Some(EmulatedDevice::DeckUhid)
+    } else {
+        None
+    }
+}
+
+/// Gate gyro calibration by real Odin 3 InputPlumber target motion capability
+/// (`deck-uhid` / `ds5` = motion-capable; `xb360` / `xbox-series` = no native gyro)
+/// and live controller IMU presence via [`check_controller_imu`].
+pub(super) fn gyro_calibration_gate(
+    pad: &DetectedController,
+    active_targets: Option<&[String]>,
+) -> GyroCalibrationGate {
+    if let Some(targets) = active_targets {
+        let mut non_motion_target = None;
+        let mut has_motion_target = false;
+        for raw in targets.iter().take(16) {
+            if let Some(dev) = EmulatedDevice::from_target_id(raw) {
+                if dev.is_motion_capable() {
+                    has_motion_target = true;
+                } else if non_motion_target.is_none() {
+                    non_motion_target = Some(dev);
+                }
+            }
+        }
+        if !has_motion_target
+            && let Some(target) = non_motion_target
+        {
+            return GyroCalibrationGate::NoTargetMotion { target };
+        }
+    }
+    if check_controller_imu(pad).is_ok() {
+        return GyroCalibrationGate::Ready;
+    }
+    if let Some(target) = infer_virtual_target(pad)
+        && !target.is_motion_capable()
+    {
+        return GyroCalibrationGate::NoTargetMotion { target };
+    }
+    GyroCalibrationGate::NoHardwareImu
+}
+
+pub(super) fn gyro_gate_warning(gate: GyroCalibrationGate) -> Option<String> {
+    match gate {
+        GyroCalibrationGate::Ready => None,
+        GyroCalibrationGate::NoTargetMotion { target } => Some(if i18n::language() == i18n::Lang::SimplifiedChinese {
+            format!(
+                "警告：当前虚拟控制器目标 {} ({}) 不支持原生陀螺仪。请切换为 Steam Deck (deck-uhid) 或 DualSense (ds5) 后再校准。",
+                target.label(),
+                target.inputplumber_target_id()
+            )
+        } else {
+            format!(
+                "Warning: {} ({}) virtual target lacks native gyro. Switch to Steam Deck (deck-uhid) or DualSense (ds5) to calibrate.",
+                target.label(),
+                target.inputplumber_target_id()
+            )
+        }),
+        GyroCalibrationGate::NoHardwareImu => Some(
+            zh(
+                "No IMU sensor detected on this controller; gyro calibration unavailable.",
+                "当前控制器未检测到陀螺仪传感器，无法进行陀螺仪校准。",
+            )
+            .to_owned(),
+        ),
+    }
+}
+
+struct GyroUiState {
+    behavior: GyroBehavior,
+    calibrator: GyroCalibrator,
+}
+
+impl Default for GyroUiState {
+    fn default() -> Self {
+        Self {
+            behavior: GyroBehavior::Off,
+            calibrator: GyroCalibrator::new(false),
+        }
+    }
+}
+
+fn gyro_ui_state() -> &'static Mutex<GyroUiState> {
+    static STATE: OnceLock<Mutex<GyroUiState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(GyroUiState::default()))
+}
+
+fn gyro_calibration_row(pad: &DetectedController, active_targets: Option<&[String]>) -> Row {
+    let gate = gyro_calibration_gate(pad, active_targets);
+    let label = zh("Gyro calibration", "陀螺仪校准");
+    if let Some(warning) = gyro_gate_warning(gate) {
+        if let Ok(mut st) = gyro_ui_state().lock() {
+            st.calibrator.set_has_imu(false);
+        }
+        return choice(
+            "ctrl-gyro-calibration",
+            label,
+            &warning,
+            zh("Unavailable (No Gyro)", "不可用（无陀螺仪）").to_owned(),
+            true,
+            true,
+            step_act(|_, _, _, _| {}),
+        );
+    }
+
+    let (idx, value, note) = {
+        let mut st = gyro_ui_state().lock().unwrap_or_else(|e| e.into_inner());
+        st.calibrator.set_has_imu(true);
+        let idx = GYRO_BEHAVIORS
+            .iter()
+            .position(|b| *b == st.behavior)
+            .unwrap_or(0);
+        let bias = st.calibrator.bias();
+        let cal_status = match st.calibrator.state() {
+            CalibrationState::Sampling { collected, target, .. } => {
+                if i18n::language() == i18n::Lang::SimplifiedChinese {
+                    format!("静止校准中 {collected}/{target}")
+                } else {
+                    format!("Calibrating {collected}/{target}")
+                }
+            }
+            CalibrationState::Completed if bias.calibrated => {
+                if i18n::language() == i18n::Lang::SimplifiedChinese {
+                    format!(
+                        "零偏已校准 ({:+.2}, {:+.2}, {:+.2}°/s)",
+                        bias.offset_deg_s[0], bias.offset_deg_s[1], bias.offset_deg_s[2]
+                    )
+                } else {
+                    format!(
+                        "Zero-drift calibrated ({:+.2}, {:+.2}, {:+.2} deg/s)",
+                        bias.offset_deg_s[0], bias.offset_deg_s[1], bias.offset_deg_s[2]
+                    )
+                }
+            }
+            _ => zh(
+                "Left/Right switches gyro mode; open input test to sample stationary zero-drift bias.",
+                "左右键切换陀螺仪模式；进入输入测试可执行静止零偏校准。",
+            )
+            .to_owned(),
+        };
+        (idx, gyro_behavior_label(st.behavior).to_owned(), cal_status)
+    };
+
+    choice(
+        "ctrl-gyro-calibration",
+        label,
+        &note,
+        value,
+        idx == 0,
+        idx + 1 >= GYRO_BEHAVIORS.len(),
+        step_act(|_, _, _, delta| {
+            let mut st = gyro_ui_state().lock().unwrap_or_else(|e| e.into_inner());
+            let cur = GYRO_BEHAVIORS
+                .iter()
+                .position(|b| *b == st.behavior)
+                .unwrap_or(0);
+            let next = step_index(GYRO_BEHAVIORS.len(), cur, delta, delta > 1);
+            st.behavior = GYRO_BEHAVIORS[next];
+            let mut cfg = client::controller_settings();
+            cfg.calibration.gyro_enabled = st.behavior.is_enabled();
+            client::set_controller_settings(cfg);
+        }),
+    )
+}
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl super::SettingsState {
@@ -402,6 +620,7 @@ pub(super) struct Test {
     leaving: bool,
     quiet_since: Option<Instant>,
     calibration: PadCalibration,
+    gyro_calibrator: GyroCalibrator,
 }
 
 impl Test {
@@ -447,6 +666,7 @@ impl Test {
                 wake.request_repaint_after_for(Duration::from_millis(16), egui::ViewportId::ROOT);
             }
         });
+        let has_gyro = pad.has_gyro;
         Self {
             pad,
             shared,
@@ -454,6 +674,7 @@ impl Test {
             leaving: false,
             quiet_since: None,
             calibration: client::controller_settings().calibration.clamped(),
+            gyro_calibrator: GyroCalibrator::new(has_gyro),
         }
     }
 
@@ -497,7 +718,7 @@ pub(super) fn rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
             value: t!("Available when no game is running").into(),
         }];
     }
-    devices
+    let mut out: Vec<Row> = devices
         .controllers
         .iter()
         .enumerate()
@@ -551,7 +772,15 @@ pub(super) fn rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
                 }),
             }
         })
-        .collect()
+        .collect();
+    if let Some(primary) = devices
+        .controllers
+        .iter()
+        .find(|pad| addressable(&devices.controllers, pad))
+    {
+        out.push(gyro_calibration_row(primary, None));
+    }
+    out
 }
 
 /// Called before Big Picture handles Guide, shoulders and confirm/back.
@@ -592,6 +821,16 @@ pub(in crate::bigpicture) fn input_test(
 
     let test = bp.settings.input_test.as_mut().unwrap();
     let view = test.shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(live) = &view.live {
+        if live.has_motion && test.pad.has_gyro {
+            test.gyro_calibrator.set_has_imu(true);
+            if matches!(test.gyro_calibrator.state(), CalibrationState::Sampling { .. }) {
+                let _ = test.gyro_calibrator.push_sample(live.gyro);
+            }
+        } else {
+            test.gyro_calibrator.set_has_imu(false);
+        }
+    }
     let now = Instant::now();
     let back_key = presses.iter().any(|(p, key)| *p == Press::B && *key);
     test.leaving |= view.exit || back_key;
@@ -707,6 +946,7 @@ fn example() -> Test {
             gyro_enabled: true,
             ..Default::default()
         },
+        gyro_calibrator: GyroCalibrator::new(true),
     }
 }
 
@@ -981,5 +1221,72 @@ mod selection_tests {
             classify_motion_reason(&sysfs_xb, Some(&alt)),
             MotionReason::HardwareUnavailable
         );
+    }
+
+    #[test]
+    fn gyro_calibration_gate_warns_for_xb360_and_xbox_series_and_allows_deck_or_ds5() {
+        let mut xb360 = detected("pad-xb360", "Microsoft X-Box 360 pad", "SDL3", 0);
+        xb360.vendor_id = 0x045e;
+        xb360.product_id = 0x028e;
+        xb360.has_gyro = false;
+        let xb360_gate = gyro_calibration_gate(&xb360, Some(&["xb360".into(), "keyboard".into()]));
+        assert_eq!(
+            xb360_gate,
+            GyroCalibrationGate::NoTargetMotion {
+                target: EmulatedDevice::Xbox360,
+            }
+        );
+        let xb360_warn = gyro_gate_warning(xb360_gate).expect("xb360 must emit warning");
+        assert!(xb360_warn.contains("xb360"));
+
+        let mut series = detected("pad-series", "Xbox Series Controller", "SDL3", 0);
+        series.vendor_id = 0x045e;
+        series.product_id = 0x0b12;
+        series.has_gyro = false;
+        let series_gate = gyro_calibration_gate(
+            &series,
+            Some(&["xbox-series".into(), "keyboard".into(), "mouse".into(), "touchpad".into()]),
+        );
+        assert_eq!(
+            series_gate,
+            GyroCalibrationGate::NoTargetMotion {
+                target: EmulatedDevice::XboxSeries,
+            }
+        );
+        let series_warn = gyro_gate_warning(series_gate).expect("xbox-series must emit warning");
+        assert!(series_warn.contains("xbox-series"));
+
+        let mut deck = detected("pad-deck", "Steam Deck", "SDL3", 0);
+        deck.vendor_id = 0x28de;
+        deck.product_id = 0x1205;
+        deck.has_gyro = true;
+        assert_eq!(
+            gyro_calibration_gate(&deck, Some(&["deck-uhid".into(), "keyboard".into(), "mouse".into()])),
+            GyroCalibrationGate::Ready
+        );
+        assert!(gyro_gate_warning(GyroCalibrationGate::Ready).is_none());
+
+        let mut ds5 = detected("pad-ds5", "DualSense Wireless Controller", "SDL3", 0);
+        ds5.vendor_id = 0x054c;
+        ds5.product_id = 0x0ce6;
+        ds5.has_gyro = true;
+        assert_eq!(
+            gyro_calibration_gate(&ds5, Some(&["ds5".into(), "keyboard".into(), "mouse".into()])),
+            GyroCalibrationGate::Ready
+        );
+
+        // Verify rows() emits the gated gyro calibration choice for an addressable pad.
+        let bp = BigPicture::default();
+        let snap = DetectionSnapshot {
+            backend: "SDL3",
+            controllers: vec![series],
+            note: None,
+        };
+        let items = rows(&bp, &snap);
+        let gyro_row = items.iter().find_map(|row| match row {
+            Row::Choice { key, note, .. } if key == "ctrl-gyro-calibration" => Some(note.as_str()),
+            _ => None,
+        });
+        assert!(gyro_row.is_some_and(|n| n.contains("xbox-series")));
     }
 }

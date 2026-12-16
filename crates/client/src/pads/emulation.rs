@@ -12,90 +12,145 @@ use std::fmt;
 use super::ControllerFamily;
 
 /// Virtual controller device exposed to games in Steam Game Mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// Aligned 100% with real Odin 3 InputPlumber v0.83.0 `ARMADA_IP_TARGETS`
+/// (`deck-uhid`, `xbox-series`, `xb360`, `ds5`). Nintendo/Switch ABXY label
+/// swapping is modeled orthogonally via [`FaceButtonLayout`], because
+/// InputPlumber v0.83.0 does not expose a `"switch-pro"` target device ID.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EmulatedDevice {
+    #[default]
+    #[serde(alias = "steam_deck")]
+    DeckUhid,
+    XboxSeries,
     Xbox360,
     DualSense,
-    SwitchPro,
-    SteamDeck,
 }
 
 impl EmulatedDevice {
-    pub const ALL: [Self; 4] = [Self::Xbox360, Self::DualSense, Self::SwitchPro, Self::SteamDeck];
+    /// Exact Odin 3 Armada InputPlumber v0.83.0 advertised target order.
+    pub const ARMADA_IP_TARGETS: [Self; 4] = [
+        Self::DeckUhid,
+        Self::XboxSeries,
+        Self::Xbox360,
+        Self::DualSense,
+    ];
+
+    pub const ALL: [Self; 4] = Self::ARMADA_IP_TARGETS;
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::DeckUhid => "Steam Deck",
+            Self::XboxSeries => "Xbox Series",
             Self::Xbox360 => "Xbox 360",
             Self::DualSense => "DualSense",
-            Self::SwitchPro => "Nintendo Switch Pro",
-            Self::SteamDeck => "Steam Deck",
         }
     }
 
-    /// Canonical InputPlumber virtual target device identifier.
-    pub fn inputplumber_target_id(self) -> &'static str {
+    pub const fn label_localized(self, zh_cn: bool) -> &'static str {
+        match (self, zh_cn) {
+            (Self::DeckUhid, true) => "Steam Deck (deck-uhid)",
+            (Self::DeckUhid, false) => "Steam Deck (deck-uhid)",
+            (Self::XboxSeries, true) => "Xbox Series (xbox-series)",
+            (Self::XboxSeries, false) => "Xbox Series (xbox-series)",
+            (Self::Xbox360, true) => "Xbox 360 (xb360)",
+            (Self::Xbox360, false) => "Xbox 360 (xb360)",
+            (Self::DualSense, true) => "DualSense (ds5)",
+            (Self::DualSense, false) => "DualSense (ds5)",
+        }
+    }
+
+    /// Canonical InputPlumber v0.83.0 virtual target device identifier.
+    pub const fn inputplumber_target_id(self) -> &'static str {
         match self {
+            Self::DeckUhid => "deck-uhid",
+            Self::XboxSeries => "xbox-series",
             Self::Xbox360 => "xb360",
             Self::DualSense => "ds5",
-            Self::SwitchPro => "switch-pro",
-            Self::SteamDeck => "deck-uhid",
+        }
+    }
+
+    /// Exact `SetTargetDevices` array sent by `/usr/libexec/armada/controller-type`
+    /// on Odin 3 Armada OS for this virtual controller target.
+    pub const fn armada_target_devices(self) -> &'static [&'static str] {
+        match self {
+            Self::DeckUhid => &["deck-uhid", "keyboard", "mouse"],
+            Self::XboxSeries => &["xbox-series", "keyboard", "mouse", "touchpad"],
+            Self::Xbox360 => &["xb360", "keyboard", "mouse", "touchpad"],
+            Self::DualSense => &["ds5", "keyboard", "mouse"],
+        }
+    }
+
+    /// Parse a real InputPlumber v0.83.0 target ID into an [`EmulatedDevice`].
+    ///
+    /// Invalid target IDs such as `"switch-pro"` return `None`.
+    pub fn from_target_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "deck-uhid" | "deck" => Some(Self::DeckUhid),
+            "xbox-series" => Some(Self::XboxSeries),
+            "xb360" | "xbox-360" | "xbox360" => Some(Self::Xbox360),
+            "ds5" => Some(Self::DualSense),
+            _ => None,
         }
     }
 
     /// Standard USB `(vendor_id, product_id)` for the emulated virtual pad.
-    pub fn usb_vid_pid(self) -> (u16, u16) {
+    pub const fn usb_vid_pid(self) -> (u16, u16) {
         match self {
+            Self::DeckUhid => (0x28de, 0x1205),
+            Self::XboxSeries => (0x045e, 0x0b12),
             Self::Xbox360 => (0x045e, 0x028e),
             Self::DualSense => (0x054c, 0x0ce6),
-            Self::SwitchPro => (0x057e, 0x2009),
-            Self::SteamDeck => (0x28de, 0x1205),
         }
     }
 
     /// Default Steam Input glyph set paired with this virtual target.
-    pub fn default_glyph_set(self) -> GlyphSet {
+    pub const fn default_glyph_set(self) -> GlyphSet {
         match self {
-            Self::Xbox360 => GlyphSet::Xbox,
+            Self::DeckUhid => GlyphSet::SteamDeck,
+            Self::XboxSeries | Self::Xbox360 => GlyphSet::Xbox,
             Self::DualSense => GlyphSet::PlayStation,
-            Self::SwitchPro => GlyphSet::Nintendo,
-            Self::SteamDeck => GlyphSet::SteamDeck,
         }
     }
 
     /// Default physical-to-logical face-button layout for this target.
-    pub fn default_face_layout(self) -> FaceButtonLayout {
-        match self {
-            Self::SwitchPro => FaceButtonLayout::NintendoABXY,
-            Self::Xbox360 | Self::DualSense | Self::SteamDeck => FaceButtonLayout::XboxABXY,
-        }
+    ///
+    /// Nintendo/Switch ABXY swapping is configured orthogonally via
+    /// [`FaceButtonLayout::NintendoABXY`].
+    pub const fn default_face_layout(self) -> FaceButtonLayout {
+        FaceButtonLayout::XboxABXY
     }
 
-    /// Whether the emulated virtual target exposes a native IMU/gyro sensor.
-    pub fn supports_native_gyro(self) -> bool {
-        match self {
-            Self::Xbox360 => false,
-            Self::DualSense | Self::SwitchPro | Self::SteamDeck => true,
-        }
+    /// Whether this virtual target exposes native IMU/gyro HID reports.
+    ///
+    /// On Odin 3 InputPlumber v0.83.0, `deck-uhid` and `ds5` support native
+    /// gyro while `xb360` and `xbox-series` do not.
+    pub const fn is_motion_capable(self) -> bool {
+        matches!(self, Self::DeckUhid | Self::DualSense)
     }
 
-    /// Whether the emulated virtual target exposes a touchpad.
-    pub fn supports_touchpad(self) -> bool {
-        matches!(self, Self::DualSense | Self::SteamDeck)
+    /// Alias for [`Self::is_motion_capable`].
+    pub const fn supports_native_gyro(self) -> bool {
+        self.is_motion_capable()
+    }
+
+    /// Whether the emulated virtual gamepad itself exposes a native touchpad.
+    pub const fn supports_touchpad(self) -> bool {
+        matches!(self, Self::DeckUhid | Self::DualSense)
     }
 
     /// Whether the emulated virtual target exposes rear grip paddles (L4/R4/L5/R5).
-    pub fn supports_back_paddles(self) -> bool {
-        matches!(self, Self::SteamDeck)
+    pub const fn supports_back_paddles(self) -> bool {
+        matches!(self, Self::DeckUhid)
     }
 
     /// Broad controller family used by Steam Input family toggles.
-    pub fn controller_family(self) -> ControllerFamily {
+    pub const fn controller_family(self) -> ControllerFamily {
         match self {
-            Self::Xbox360 => ControllerFamily::Xbox,
+            Self::DeckUhid => ControllerFamily::Generic,
+            Self::XboxSeries | Self::Xbox360 => ControllerFamily::Xbox,
             Self::DualSense => ControllerFamily::PlayStation,
-            Self::SwitchPro => ControllerFamily::SwitchPro,
-            Self::SteamDeck => ControllerFamily::Generic,
         }
     }
 }
@@ -374,7 +429,7 @@ pub struct EmulationProfile {
 
 impl Default for EmulationProfile {
     fn default() -> Self {
-        Self::for_device(EmulatedDevice::Xbox360)
+        Self::for_device(EmulatedDevice::DeckUhid)
     }
 }
 
@@ -387,7 +442,7 @@ impl EmulationProfile {
             glyph_override: None,
             face_layout: target.default_face_layout(),
             gyro: GyroConfig {
-                mode: if target.supports_native_gyro() {
+                mode: if target.is_motion_capable() {
                     GyroRoutingMode::NativePassthrough
                 } else {
                     GyroRoutingMode::Disabled
@@ -397,6 +452,21 @@ impl EmulationProfile {
             rumble_enabled: true,
             enable_back_paddles: target.supports_back_paddles(),
         }
+    }
+
+    /// Apply Nintendo/Switch ABXY face-button layout swap orthogonally to the
+    /// underlying InputPlumber virtual target device.
+    pub fn with_nintendo_face_swap(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.face_layout = FaceButtonLayout::NintendoABXY;
+            self.glyph_override = Some(GlyphSet::Nintendo);
+        } else {
+            self.face_layout = FaceButtonLayout::XboxABXY;
+            if self.glyph_override == Some(GlyphSet::Nintendo) {
+                self.glyph_override = None;
+            }
+        }
+        self
     }
 
     /// Resolve the active Steam Input glyph set for this profile.
@@ -543,6 +613,12 @@ impl EmulationProfile {
             schema_version: InputPlumberTargetDescriptor::SCHEMA_VERSION,
             profile_name: self.name.trim().to_owned(),
             target_device: self.target.inputplumber_target_id().to_owned(),
+            target_devices: self
+                .target
+                .armada_target_devices()
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
             usb_vendor_id,
             usb_product_id,
             glyph_set: self.effective_glyph_set().steam_input_key().to_owned(),
@@ -605,6 +681,7 @@ pub struct InputPlumberTargetDescriptor {
     pub schema_version: u32,
     pub profile_name: String,
     pub target_device: String,
+    pub target_devices: Vec<String>,
     pub usb_vendor_id: u16,
     pub usb_product_id: u16,
     pub glyph_set: String,
@@ -643,17 +720,58 @@ mod tests {
             assert!(vid_pids.insert(dev.usb_vid_pid()));
             assert!(!dev.label().is_empty());
         }
+        assert_eq!(EmulatedDevice::DeckUhid.default_glyph_set(), GlyphSet::SteamDeck);
+        assert_eq!(EmulatedDevice::XboxSeries.default_glyph_set(), GlyphSet::Xbox);
         assert_eq!(EmulatedDevice::Xbox360.default_glyph_set(), GlyphSet::Xbox);
         assert_eq!(EmulatedDevice::DualSense.default_glyph_set(), GlyphSet::PlayStation);
-        assert_eq!(EmulatedDevice::SwitchPro.default_glyph_set(), GlyphSet::Nintendo);
-        assert_eq!(EmulatedDevice::SteamDeck.default_glyph_set(), GlyphSet::SteamDeck);
 
-        assert!(!EmulatedDevice::Xbox360.supports_native_gyro());
-        assert!(EmulatedDevice::DualSense.supports_native_gyro());
-        assert!(EmulatedDevice::SwitchPro.supports_native_gyro());
-        assert!(EmulatedDevice::SteamDeck.supports_native_gyro());
-        assert!(EmulatedDevice::SteamDeck.supports_back_paddles());
+        assert!(EmulatedDevice::DeckUhid.is_motion_capable());
+        assert!(EmulatedDevice::DualSense.is_motion_capable());
+        assert!(!EmulatedDevice::XboxSeries.is_motion_capable());
+        assert!(!EmulatedDevice::Xbox360.is_motion_capable());
+        assert_eq!(EmulatedDevice::DeckUhid.supports_native_gyro(), true);
+        assert_eq!(EmulatedDevice::DualSense.supports_native_gyro(), true);
+        assert_eq!(EmulatedDevice::XboxSeries.supports_native_gyro(), false);
+        assert_eq!(EmulatedDevice::Xbox360.supports_native_gyro(), false);
+        assert!(EmulatedDevice::DeckUhid.supports_back_paddles());
         assert!(!EmulatedDevice::DualSense.supports_back_paddles());
+        assert!(!EmulatedDevice::XboxSeries.supports_back_paddles());
+    }
+
+    #[test]
+    fn armada_ip_targets_match_odin3_inputplumber_v0_83_contract() {
+        assert_eq!(
+            EmulatedDevice::ARMADA_IP_TARGETS,
+            [
+                EmulatedDevice::DeckUhid,
+                EmulatedDevice::XboxSeries,
+                EmulatedDevice::Xbox360,
+                EmulatedDevice::DualSense,
+            ]
+        );
+        assert_eq!(
+            EmulatedDevice::DeckUhid.armada_target_devices(),
+            &["deck-uhid", "keyboard", "mouse"]
+        );
+        assert_eq!(
+            EmulatedDevice::XboxSeries.armada_target_devices(),
+            &["xbox-series", "keyboard", "mouse", "touchpad"]
+        );
+        assert_eq!(
+            EmulatedDevice::Xbox360.armada_target_devices(),
+            &["xb360", "keyboard", "mouse", "touchpad"]
+        );
+        assert_eq!(
+            EmulatedDevice::DualSense.armada_target_devices(),
+            &["ds5", "keyboard", "mouse"]
+        );
+
+        assert_eq!(EmulatedDevice::from_target_id("deck-uhid"), Some(EmulatedDevice::DeckUhid));
+        assert_eq!(EmulatedDevice::from_target_id("xbox-series"), Some(EmulatedDevice::XboxSeries));
+        assert_eq!(EmulatedDevice::from_target_id("xb360"), Some(EmulatedDevice::Xbox360));
+        assert_eq!(EmulatedDevice::from_target_id("ds5"), Some(EmulatedDevice::DualSense));
+        // InputPlumber v0.83.0 on Odin 3 does NOT support a "switch-pro" target ID.
+        assert_eq!(EmulatedDevice::from_target_id("switch-pro"), None);
     }
 
     #[test]
@@ -741,11 +859,12 @@ mod tests {
     }
 
     #[test]
-    fn inputplumber_descriptor_generation_for_steam_deck_and_switch_pro() {
-        let deck = EmulationProfile::for_device(EmulatedDevice::SteamDeck);
-        let desc = deck.to_inputplumber_descriptor().expect("steam deck default should be valid");
+    fn inputplumber_descriptor_generation_for_deck_uhid_and_orthogonal_nintendo_swap() {
+        let deck = EmulationProfile::for_device(EmulatedDevice::DeckUhid);
+        let desc = deck.to_inputplumber_descriptor().expect("deck-uhid default should be valid");
         assert_eq!(desc.schema_version, InputPlumberTargetDescriptor::SCHEMA_VERSION);
         assert_eq!(desc.target_device, "deck-uhid");
+        assert_eq!(desc.target_devices, vec!["deck-uhid", "keyboard", "mouse"]);
         assert_eq!((desc.usb_vendor_id, desc.usb_product_id), (0x28de, 0x1205));
         assert_eq!(desc.glyph_set, "steamdeck");
         assert!(!desc.face_layout_swapped);
@@ -758,17 +877,31 @@ mod tests {
         let json = desc.to_pretty_json().expect("descriptor JSON serialization");
         assert!(json.contains("\"deck-uhid\""));
 
-        let mut switch_profile = EmulationProfile::for_device(EmulatedDevice::SwitchPro);
-        switch_profile.gyro.mode = GyroRoutingMode::RightStick;
-        switch_profile.gyro.activation = GyroActivation::LeftTrigger;
-        let sw_desc = switch_profile.to_inputplumber_descriptor().expect("switch pro should be valid");
-        assert_eq!(sw_desc.target_device, "switch-pro");
+        // Nintendo ABXY swap is orthogonal to the virtual target (never emits "switch-pro").
+        let mut nintendo_on_series = EmulationProfile::for_device(EmulatedDevice::XboxSeries)
+            .with_nintendo_face_swap(true);
+        nintendo_on_series.gyro.mode = GyroRoutingMode::RightStick;
+        nintendo_on_series.gyro.activation = GyroActivation::LeftTrigger;
+        let sw_desc = nintendo_on_series
+            .to_inputplumber_descriptor()
+            .expect("xbox-series with orthogonal Nintendo ABXY swap should be valid");
+        assert_eq!(sw_desc.target_device, "xbox-series");
+        assert_eq!(
+            sw_desc.target_devices,
+            vec!["xbox-series", "keyboard", "mouse", "touchpad"]
+        );
         assert_eq!(sw_desc.glyph_set, "nintendo");
         assert!(sw_desc.face_layout_swapped);
         assert_eq!(sw_desc.button_mappings.len(), 4);
         assert_eq!(sw_desc.gyro_routing, "right_stick");
         assert!(sw_desc.capabilities.contains(&"gyro_to_right_stick".to_owned()));
         assert!(sw_desc.warnings.is_empty());
+
+        // Xbox Series does not support native gyro passthrough.
+        let mut bad_series = EmulationProfile::for_device(EmulatedDevice::XboxSeries);
+        bad_series.gyro.mode = GyroRoutingMode::NativePassthrough;
+        let errs = bad_series.validate().expect_err("xbox-series lacks native gyro");
+        assert!(errs.iter().any(|i| i.code == ValidationCode::UnsupportedNativeGyro));
     }
 
     #[test]

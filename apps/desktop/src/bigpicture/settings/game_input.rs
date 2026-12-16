@@ -1,6 +1,195 @@
-//! Per-game layout preferences. Selecting a preview never writes a binding.
+//! Per-game layout preferences and Aurora-local virtual controller target
+//! overrides. Selecting a preview never writes a binding, and per-game virtual
+//! controller targets are persisted strictly in Aurora JSON (never Steam VDF).
+use client::pads::emulation::{EmulatedDevice, FaceButtonLayout};
 use client::{BindingChoice, BuiltInTemplate, FamilyToggles, TemplateChoice};
 use i18n::t;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+const VIRTUAL_TARGETS_FILENAME: &str = "game_virtual_controllers.json";
+const VIRTUAL_TARGETS_SCHEMA_VERSION: u32 = 1;
+const MAX_VIRTUAL_TARGETS_BYTES: usize = 256 * 1024;
+
+fn is_zh() -> bool {
+    i18n::language() == i18n::Lang::SimplifiedChinese
+}
+
+/// Per-game virtual controller target preference stored strictly in Aurora JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(in crate::bigpicture) struct VirtualControllerPref {
+    pub(in crate::bigpicture) target: EmulatedDevice,
+    pub(in crate::bigpicture) face_layout: FaceButtonLayout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(in crate::bigpicture) struct GameVirtualControllerStore {
+    pub(in crate::bigpicture) schema_version: u32,
+    pub(in crate::bigpicture) games: BTreeMap<model::AppId, VirtualControllerPref>,
+}
+
+impl Default for GameVirtualControllerStore {
+    fn default() -> Self {
+        Self {
+            schema_version: VIRTUAL_TARGETS_SCHEMA_VERSION,
+            games: BTreeMap::new(),
+        }
+    }
+}
+
+impl GameVirtualControllerStore {
+    pub(in crate::bigpicture) fn get(&self, app_id: model::AppId) -> VirtualControllerPref {
+        if app_id == 0 {
+            return VirtualControllerPref::default();
+        }
+        self.games.get(&app_id).copied().unwrap_or_default()
+    }
+
+    pub(in crate::bigpicture) fn set_target(&mut self, app_id: model::AppId, target: EmulatedDevice) -> bool {
+        if app_id == 0 {
+            return false;
+        }
+        let entry = self.games.entry(app_id).or_default();
+        entry.target = target;
+        true
+    }
+
+    pub(in crate::bigpicture) fn set_face_layout(
+        &mut self,
+        app_id: model::AppId,
+        face_layout: FaceButtonLayout,
+    ) -> bool {
+        if app_id == 0 {
+            return false;
+        }
+        let entry = self.games.entry(app_id).or_default();
+        entry.face_layout = face_layout;
+        true
+    }
+}
+
+fn virtual_targets_path() -> PathBuf {
+    client::store::config_dir().join(VIRTUAL_TARGETS_FILENAME)
+}
+
+fn load_virtual_store_from_path(path: &Path) -> GameVirtualControllerStore {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return GameVirtualControllerStore::default();
+    };
+    if !meta.file_type().is_file() || meta.len() as usize > MAX_VIRTUAL_TARGETS_BYTES {
+        return GameVirtualControllerStore::default();
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<GameVirtualControllerStore>(&raw).ok())
+        .filter(|s| s.schema_version == VIRTUAL_TARGETS_SCHEMA_VERSION)
+        .map(|mut s| {
+            s.games.remove(&0);
+            s
+        })
+        .unwrap_or_default()
+}
+
+fn save_virtual_store_to_path(
+    path: &Path,
+    store: &GameVirtualControllerStore,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(store)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn virtual_store() -> &'static Mutex<GameVirtualControllerStore> {
+    static STORE: OnceLock<Mutex<GameVirtualControllerStore>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(load_virtual_store_from_path(&virtual_targets_path())))
+}
+
+pub(in crate::bigpicture) fn virtual_target(app_id: model::AppId) -> EmulatedDevice {
+    virtual_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(app_id)
+        .target
+}
+
+pub(in crate::bigpicture) fn set_virtual_target(
+    app_id: model::AppId,
+    target: EmulatedDevice,
+) -> bool {
+    let mut guard = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.set_target(app_id, target) {
+        return false;
+    }
+    let snapshot = guard.clone();
+    drop(guard);
+    let _ = save_virtual_store_to_path(&virtual_targets_path(), &snapshot);
+    true
+}
+
+pub(in crate::bigpicture) fn cycle_virtual_target(
+    app_id: model::AppId,
+    delta: i32,
+) -> EmulatedDevice {
+    let current = virtual_target(app_id);
+    let list = EmulatedDevice::ARMADA_IP_TARGETS;
+    let idx = list.iter().position(|d| *d == current).unwrap_or(0);
+    let next_idx = if delta < 0 {
+        if idx == 0 { list.len() - 1 } else { idx - 1 }
+    } else {
+        (idx + 1) % list.len()
+    };
+    let next = list[next_idx];
+    let _ = set_virtual_target(app_id, next);
+    next
+}
+
+#[allow(dead_code)]
+pub(in crate::bigpicture) fn virtual_face_layout(app_id: model::AppId) -> FaceButtonLayout {
+    virtual_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(app_id)
+        .face_layout
+}
+
+#[allow(dead_code)]
+pub(in crate::bigpicture) fn set_virtual_face_layout(
+    app_id: model::AppId,
+    layout: FaceButtonLayout,
+) -> bool {
+    let mut guard = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.set_face_layout(app_id, layout) {
+        return false;
+    }
+    let snapshot = guard.clone();
+    drop(guard);
+    let _ = save_virtual_store_to_path(&virtual_targets_path(), &snapshot);
+    true
+}
+
+pub(in crate::bigpicture) fn virtual_target_summary(app_id: model::AppId) -> String {
+    let target = virtual_target(app_id);
+    let motion = if target.is_motion_capable() {
+        if is_zh() { "支持原生陀螺仪" } else { "Native gyro supported" }
+    } else if is_zh() {
+        "无原生陀螺仪"
+    } else {
+        "No native gyro"
+    };
+    if is_zh() {
+        format!("虚拟控制器目标 · {} · {motion}", target.label_localized(true))
+    } else {
+        format!("Virtual controller target · {} · {motion}", target.label_localized(false))
+    }
+}
 
 fn source(binding: &BindingChoice) -> &'static str {
     match binding {
@@ -100,7 +289,8 @@ fn describe(binding: &BindingChoice, mode: u8, families: &FamilyToggles) -> Stri
 }
 
 pub(in crate::bigpicture) fn description(id: model::AppId, mode: u8) -> String {
-    describe(&client::app_binding(id), mode, &client::controller_settings().families)
+    let base = describe(&client::app_binding(id), mode, &client::controller_settings().families);
+    format!("{base}\n{}", virtual_target_summary(id))
 }
 
 /// The game preference is shared by controllers. A device name or list
@@ -488,5 +678,32 @@ mod tests {
         let padded = format!("{}\n\u{202e}Odin 3 Layout\u{200f}   ", " ".repeat(90));
         assert_eq!(caption(&padded), "Odin 3 Layout");
         assert_eq!(caption(" \t\r\n\u{2066}\u{2069} "), "");
+    }
+
+    #[test]
+    fn per_game_virtual_controller_store_persists_in_aurora_json_and_isolates_games() {
+        let mut store = GameVirtualControllerStore::default();
+        assert_eq!(store.get(730).target, EmulatedDevice::DeckUhid);
+        assert!(!store.set_target(0, EmulatedDevice::XboxSeries));
+        assert!(store.set_target(730, EmulatedDevice::XboxSeries));
+        assert!(store.set_target(440, EmulatedDevice::DualSense));
+        assert!(store.set_face_layout(440, FaceButtonLayout::NintendoABXY));
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("aurora-vpad-test-{unique}"));
+        let path = dir.join(VIRTUAL_TARGETS_FILENAME);
+        save_virtual_store_to_path(&path, &store).expect("save aurora json");
+        let loaded = load_virtual_store_from_path(&path);
+        assert_eq!(loaded.get(730).target, EmulatedDevice::XboxSeries);
+        assert_eq!(loaded.get(730).target.armada_target_devices(), &["xbox-series", "keyboard", "mouse", "touchpad"]);
+        assert!(!loaded.get(730).target.is_motion_capable());
+        assert_eq!(loaded.get(440).target, EmulatedDevice::DualSense);
+        assert!(loaded.get(440).target.is_motion_capable());
+        assert_eq!(loaded.get(440).face_layout, FaceButtonLayout::NintendoABXY);
+        assert_eq!(loaded.get(999).target, EmulatedDevice::DeckUhid);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

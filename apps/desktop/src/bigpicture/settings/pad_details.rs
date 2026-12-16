@@ -1,8 +1,277 @@
-//! Read-only pages inside the existing controller settings list.
+//! Read-only pages and Stage-2 controller ergonomics/reorder helpers inside the
+//! existing controller settings list.
 use super::{Row, choice, step_act, step_index};
+use client::pads::haptics::{
+    ControllerErgonomicsProfile, StickResponseCurve,
+};
+use client::pads::reorder::{
+    ControllerSlotManager, DiscoveredDevice, InputSourceKind, PhysicalDeviceKey, SlotAssignment,
+    TransportKind,
+};
 use client::{ConnectionKind, ControllerFamily, DetectedController, FamilyToggles};
 use egui::{Context, Id};
 use i18n::t;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+const ERGONOMICS_FILENAME: &str = "controller_ergonomics.json";
+
+fn is_zh() -> bool {
+    i18n::language() == i18n::Lang::SimplifiedChinese
+}
+
+fn zh(en: &'static str, zh_cn: &'static str) -> &'static str {
+    if is_zh() { zh_cn } else { en }
+}
+
+fn ergonomics_path() -> PathBuf {
+    client::store::config_dir().join(ERGONOMICS_FILENAME)
+}
+
+fn load_ergonomics_from_path(path: &Path) -> ControllerErgonomicsProfile {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return ControllerErgonomicsProfile::default();
+    };
+    if !meta.file_type().is_file() || meta.len() > 128 * 1024 {
+        return ControllerErgonomicsProfile::default();
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| ControllerErgonomicsProfile::from_json(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_ergonomics_to_path(path: &Path, profile: &ControllerErgonomicsProfile) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = profile
+        .to_json()
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn ergonomics_store() -> &'static Mutex<ControllerErgonomicsProfile> {
+    static STORE: OnceLock<Mutex<ControllerErgonomicsProfile>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(load_ergonomics_from_path(&ergonomics_path())))
+}
+
+pub(super) fn ergonomics_profile() -> ControllerErgonomicsProfile {
+    ergonomics_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clamped()
+}
+
+pub(super) fn update_ergonomics(change: impl FnOnce(&mut ControllerErgonomicsProfile)) -> ControllerErgonomicsProfile {
+    let mut guard = ergonomics_store().lock().unwrap_or_else(|e| e.into_inner());
+    change(&mut guard);
+    *guard = guard.clamped();
+    let snapshot = guard.clone();
+    drop(guard);
+    let _ = save_ergonomics_to_path(&ergonomics_path(), &snapshot);
+    snapshot
+}
+
+fn slot_manager() -> &'static Mutex<ControllerSlotManager> {
+    static MGR: OnceLock<Mutex<ControllerSlotManager>> = OnceLock::new();
+    MGR.get_or_init(|| Mutex::new(ControllerSlotManager::default()))
+}
+
+fn detected_to_discovered(pads: &[DetectedController]) -> Vec<DiscoveredDevice> {
+    pads.iter()
+        .enumerate()
+        .filter(|(_, pad)| addressable(pads, pad))
+        .map(|(idx, pad)| {
+            let source = match pad.backend.trim().to_ascii_lowercase().as_str() {
+                "xinput" => InputSourceKind::XInput,
+                "evdev" => InputSourceKind::Evdev,
+                _ => InputSourceKind::Sdl3,
+            };
+            let physical_key = PhysicalDeviceKey::from_hardware(
+                pad.vendor_id,
+                pad.product_id,
+                Some(pad.id.as_str()),
+                &pad.name,
+            );
+            let transport = TransportKind::classify(&pad.name, Some(pad.id.as_str()), pad.connection);
+            DiscoveredDevice {
+                stream_id: (idx as u32) + 1,
+                physical_key,
+                name: controller_label(pad),
+                vendor_id: pad.vendor_id,
+                product_id: pad.product_id,
+                transport,
+                source,
+                device_path: Some(pad.id.clone()),
+            }
+        })
+        .collect()
+}
+
+pub(super) fn reconcile_controller_slots(pads: &[DetectedController]) -> Vec<SlotAssignment> {
+    let discovered = detected_to_discovered(pads);
+    let mut mgr = slot_manager().lock().unwrap_or_else(|e| e.into_inner());
+    mgr.reconcile(&discovered).slots
+}
+
+pub(super) fn reorder_controller_slot(from_slot: usize, to_slot: usize) -> bool {
+    let mut mgr = slot_manager().lock().unwrap_or_else(|e| e.into_inner());
+    mgr.reorder(from_slot, to_slot)
+}
+
+/// Interactive stick response curve selector (`Linear`/`Relaxed`/`Aggressive`/`Wide`/`ExtraWide`).
+#[allow(dead_code)]
+pub(super) fn stick_curve_row(left: bool) -> Row {
+    let profile = ergonomics_profile();
+    let current = if left { profile.left_stick.curve } else { profile.right_stick.curve };
+    let idx = StickResponseCurve::ALL
+        .iter()
+        .position(|c| *c == current)
+        .unwrap_or(0);
+    let label = if left {
+        ControllerErgonomicsProfile::left_stick_label(is_zh())
+    } else {
+        ControllerErgonomicsProfile::right_stick_label(is_zh())
+    };
+    let key = if left { "ctrl-curve-left" } else { "ctrl-curve-right" };
+    choice(
+        key,
+        label,
+        zh(
+            "Left/Right selects Steam Input stick response curve.",
+            "左右键切换摇杆响应曲线（线性/舒缓/激进/宽域/超宽域）。",
+        ),
+        current.label(is_zh()).to_owned(),
+        idx == 0,
+        idx + 1 >= StickResponseCurve::ALL.len(),
+        step_act(move |_, _, _, delta| {
+            update_ergonomics(|p| {
+                let target = if left { &mut p.left_stick.curve } else { &mut p.right_stick.curve };
+                let cur = StickResponseCurve::ALL
+                    .iter()
+                    .position(|c| *c == *target)
+                    .unwrap_or(0);
+                let next = step_index(StickResponseCurve::ALL.len(), cur, delta, delta > 1);
+                *target = StickResponseCurve::ALL[next];
+            });
+        }),
+    )
+}
+
+/// Interactive dual-stage trigger threshold selector (soft pull or full pull).
+#[allow(dead_code)]
+pub(super) fn trigger_threshold_row(full_pull: bool) -> Row {
+    const SOFT_STEPS: [u8; 8] = [10, 20, 25, 35, 45, 55, 70, 85];
+    const FULL_STEPS: [u8; 7] = [55, 65, 75, 85, 90, 95, 100];
+    let profile = ergonomics_profile();
+    let steps: &[u8] = if full_pull { &FULL_STEPS } else { &SOFT_STEPS };
+    let cur_pct = if full_pull {
+        (profile.left_trigger.full_pull_threshold * 100.0).round() as u8
+    } else {
+        (profile.left_trigger.soft_pull_threshold * 100.0).round() as u8
+    };
+    let idx = steps
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, v)| v.abs_diff(cur_pct))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let label = if full_pull {
+        zh("Dual-stage trigger full pull", "两段式扳机全按阈值")
+    } else {
+        zh("Dual-stage trigger soft pull", "两段式扳机轻按阈值")
+    };
+    let key = if full_pull { "ctrl-trig-full" } else { "ctrl-trig-soft" };
+    choice(
+        key,
+        label,
+        profile.left_trigger.mode.label(is_zh()),
+        format!("{}%", steps[idx]),
+        idx == 0,
+        idx + 1 >= steps.len(),
+        step_act(move |_, _, _, delta| {
+            let steps: &[u8] = if full_pull { &FULL_STEPS } else { &SOFT_STEPS };
+            update_ergonomics(|p| {
+                let raw = if full_pull {
+                    (p.left_trigger.full_pull_threshold * 100.0).round() as u8
+                } else {
+                    (p.left_trigger.soft_pull_threshold * 100.0).round() as u8
+                };
+                let cur = steps
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, v)| v.abs_diff(raw))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                let next = step_index(steps.len(), cur, delta, delta > 1);
+                let val = f32::from(steps[next]) / 100.0;
+                if full_pull {
+                    p.left_trigger.full_pull_threshold = val;
+                    p.right_trigger.full_pull_threshold = val;
+                } else {
+                    p.left_trigger.soft_pull_threshold = val;
+                    p.right_trigger.soft_pull_threshold = val;
+                }
+            });
+        }),
+    )
+}
+
+/// Interactive rumble intensity selector (`0%..=100%` in 10% steps).
+#[allow(dead_code)]
+pub(super) fn rumble_intensity_row() -> Row {
+    let profile = ergonomics_profile();
+    let step = (profile.rumble.intensity_pct / 10).min(10) as usize;
+    let note = format!(
+        "{}: {}",
+        ControllerErgonomicsProfile::ui_haptics_label(is_zh()),
+        profile.rumble.ui_haptics.label(is_zh())
+    );
+    choice(
+        "ctrl-rumble-intensity",
+        ControllerErgonomicsProfile::rumble_label(is_zh()),
+        &note,
+        format!("{}%", step * 10),
+        step == 0,
+        step >= 10,
+        step_act(|_, _, _, delta| {
+            update_ergonomics(|p| {
+                let cur = (p.rumble.intensity_pct / 10).min(10) as usize;
+                let next = step_index(11, cur, delta, delta > 1);
+                p.rumble.intensity_pct = (next as u8) * 10;
+                p.rumble.enabled = p.rumble.intensity_pct > 0;
+            });
+        }),
+    )
+}
+
+/// Interactive multi-pad P1–P4 reorder row for one slot in [`ControllerSlotManager`].
+#[allow(dead_code)]
+pub(super) fn controller_order_row(pads: &[DetectedController], slot_index: usize) -> Option<Row> {
+    let slots = reconcile_controller_slots(pads);
+    let slot = slots.get(slot_index)?;
+    let total = slots.len();
+    let label = format!("P{} · {}", slot.slot + 1, slot.name);
+    let note = zh(
+        "Left/Right reorders controller slot (P1–P4).",
+        "左右键调整多手柄顺序（P1–P4）。",
+    );
+    Some(choice(
+        format!("ctrl-order-{}", slot.physical_key.as_str()),
+        &label,
+        note,
+        format!("P{} / {total}", slot.slot + 1),
+        slot.slot == 0,
+        slot.slot + 1 >= total,
+        step_act(move |_, _, _, delta| {
+            let target = step_index(total, slot_index, delta, false);
+            reorder_controller_slot(slot_index, target);
+        }),
+    ))
+}
 
 pub(super) fn is_sysfs(backend: &str) -> bool {
     backend.trim().eq_ignore_ascii_case("sysfs")
@@ -155,11 +424,58 @@ pub(super) fn device(ctx: &Context, index: usize, pads: &[DetectedController], f
     let name = controller_label(pad);
     // Keep stable IDs across order changes. Ambiguous rows use a separate namespace.
     let key = if unique { format!("ctrl-detail-{}", pad.id.trim()) } else { format!("ctrl-info-{index}") };
+    let order_value = format!("#{}", index + 1);
+    if !unique {
+        return pages(ctx, key, &format!("#{} · {}", index + 1, name), &[
+            (connection, &transport),
+            (family, status),
+            (&caps_value, &caps_note),
+            (&order_value, t!("Detection order only. Game order unknown.")),
+        ]);
+    }
+
+    let slots = reconcile_controller_slots(pads);
+    let pad_key = PhysicalDeviceKey::from_hardware(
+        pad.vendor_id,
+        pad.product_id,
+        Some(pad.id.as_str()),
+        &pad.name,
+    );
+    let slot_text = slots
+        .iter()
+        .find(|s| s.physical_key == pad_key)
+        .map(|s| format!("P{} / {}", s.slot + 1, slots.len().max(1)))
+        .unwrap_or_else(|| order_value.clone());
+    let ergo = ergonomics_profile();
+    let curve_val = format!(
+        "{} / {}",
+        ergo.left_stick.curve.label(is_zh()),
+        ergo.right_stick.curve.label(is_zh()),
+    );
+    let curve_note = ControllerErgonomicsProfile::left_stick_label(is_zh());
+    let trig_val = format!(
+        "{}% / {}%",
+        (ergo.left_trigger.soft_pull_threshold * 100.0).round() as u32,
+        (ergo.left_trigger.full_pull_threshold * 100.0).round() as u32,
+    );
+    let trig_note = zh("Dual-stage trigger soft / full pull", "两段式扳机 轻按 / 全按阈值");
+    let rumble_val = format!(
+        "{}% · {}",
+        ergo.rumble.intensity_pct,
+        ergo.rumble.ui_haptics.label(is_zh()),
+    );
+    let rumble_note = ControllerErgonomicsProfile::rumble_label(is_zh());
+    let slot_note = zh("Multi-pad order (P1–P4)", "多手柄槽位顺序（P1–P4）");
+
     pages(ctx, key, &format!("#{} · {}", index + 1, name), &[
         (connection, &transport),
         (family, status),
         (&caps_value, &caps_note),
-        (&format!("#{}", index + 1), t!("Detection order only. Game order unknown.")),
+        (&order_value, t!("Detection order only. Game order unknown.")),
+        (&curve_val, curve_note),
+        (&trig_val, trig_note),
+        (&rumble_val, rumble_note),
+        (&slot_text, slot_note),
     ])
 }
 
@@ -323,5 +639,51 @@ mod tests {
         upper_sysfs.backend = " SYSFS ";
         assert!(!addressable(&[upper_sysfs.clone()], &upper_sysfs));
         assert_eq!(safe_transport(&upper_sysfs), t!("Input unavailable"));
+    }
+
+    #[test]
+    fn haptics_curves_dual_stage_triggers_rumble_and_multi_pad_reorder_work() {
+        // Ergonomics JSON roundtrip & clamping.
+        let mut profile = ControllerErgonomicsProfile::default();
+        profile.left_stick.curve = StickResponseCurve::Aggressive;
+        profile.right_stick.curve = StickResponseCurve::ExtraWide;
+        profile.left_trigger.soft_pull_threshold = 0.35;
+        profile.left_trigger.full_pull_threshold = 0.85;
+        profile.rumble.intensity_pct = 70;
+        let json = profile.to_json().expect("ergonomics json");
+        let parsed = ControllerErgonomicsProfile::from_json(&json).expect("parse ergonomics");
+        assert_eq!(parsed.left_stick.curve, StickResponseCurve::Aggressive);
+        assert_eq!(parsed.right_stick.curve, StickResponseCurve::ExtraWide);
+        assert_eq!(parsed.rumble.intensity_pct, 70);
+
+        // Stick curve, trigger threshold, and rumble rows are constructible.
+        assert!(matches!(stick_curve_row(true), Row::Choice { key, .. } if key == "ctrl-curve-left"));
+        assert!(matches!(stick_curve_row(false), Row::Choice { key, .. } if key == "ctrl-curve-right"));
+        assert!(matches!(trigger_threshold_row(false), Row::Choice { key, .. } if key == "ctrl-trig-soft"));
+        assert!(matches!(trigger_threshold_row(true), Row::Choice { key, .. } if key == "ctrl-trig-full"));
+        assert!(matches!(rumble_intensity_row(), Row::Choice { key, .. } if key == "ctrl-rumble-intensity"));
+
+        // Multi-pad P1–P4 deterministic reorder with sysfs shadow ignored.
+        let mut builtin = pad("odin-builtin");
+        builtin.name = "AYN Odin 3".into();
+        builtin.vendor_id = 0x28de;
+        builtin.product_id = 0x1205;
+        let mut bt = pad("bt-ds5");
+        bt.name = "DualSense Wireless".into();
+        bt.vendor_id = 0x054c;
+        bt.product_id = 0x0ce6;
+        let mut shadow = pad("bt-ds5");
+        shadow.backend = "sysfs";
+        let pads = [bt, builtin, shadow];
+
+        let slots = reconcile_controller_slots(&pads);
+        assert_eq!(slots.len(), 2);
+        let first_key = slots[0].physical_key.clone();
+        let second_key = slots[1].physical_key.clone();
+        assert!(reorder_controller_slot(0, 1));
+        let reordered = reconcile_controller_slots(&pads);
+        assert_eq!(reordered[0].physical_key, second_key);
+        assert_eq!(reordered[1].physical_key, first_key);
+        assert!(controller_order_row(&pads, 0).is_some());
     }
 }
