@@ -612,12 +612,30 @@ impl Management {
         self.parent.is_some()
     }
 
+    pub(super) fn default_focus(&self) -> Id {
+        if self.review.is_some() || self.stage_review.is_some() || self.grants.review.is_some() {
+            qa_id(CANCEL)
+        } else {
+            qa_id(BACK)
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn enter_grants_for_test(&mut self, owner: u64, section: &mut SectionState) {
+        self.grants.enter(Some(owner));
+        self.remember_list(section);
+        *section = SectionState::default();
+        section.focus.current = Some(qa_id(BACK));
+        section.focus.by_pointer = false;
+    }
+
     pub(super) fn open(&mut self, section: &mut SectionState) {
         if self.is_open() {
             return;
         }
         self.parent = Some(std::mem::take(section));
         section.focus.current = Some(qa_id(BACK));
+        section.focus.by_pointer = false;
         self.returned = false;
         self.catalog = None;
         self.stage_review = None;
@@ -649,6 +667,7 @@ impl Management {
         if self.review.take().is_some() || self.stage_review.take().is_some() {
             *section = SectionState::default();
             section.focus.current = Some(qa_id(BACK));
+            section.focus.by_pointer = false;
         } else if let Some(review) = self.grants.review.take() {
             *section = self.grants.saved_list.take().unwrap_or_default();
             section.focus.current = self
@@ -658,10 +677,12 @@ impl Management {
                 .and_then(|list| list.iter().find(|entry| entry.id == review.entry.id))
                 .map(|entry| controls::grant_id(&entry.id))
                 .or(Some(qa_id(BACK)));
+            section.focus.by_pointer = false;
         } else if self.grants.open {
             self.grants.close();
             *section = self.list.take().unwrap_or_default();
             section.focus.current = Some(qa_id(GRANTS_BTN));
+            section.focus.by_pointer = false;
         } else if let Some(selected) = self.selected.take() {
             *section = self.list.take().unwrap_or_default();
             section.focus.current = self
@@ -669,8 +690,17 @@ impl Management {
                 .as_ref()
                 .and_then(|c| selected.id(c))
                 .or(Some(qa_id(BACK)));
+            section.focus.by_pointer = false;
         } else {
             *section = self.parent.take().unwrap_or_default();
+            if section
+                .focus
+                .current
+                .is_none_or(|id| super::super::is_qa_tab(id) || id == qa_id("close"))
+            {
+                section.focus.current = Some(qa_id("decky-manage"));
+            }
+            section.focus.by_pointer = false;
             self.leave();
         }
         true
@@ -1094,7 +1124,9 @@ impl Management {
             }
             if loader_done || grants_done {
                 self.suppress = true;
-                return Some(Navigation::Focus(BACK));
+                rows.focus.current = Some(qa_id(BACK));
+                rows.focus.by_pointer = false;
+                ctx.request_repaint();
             }
         }
         if self.grants.open {
@@ -1431,6 +1463,27 @@ mod grants_tests {
         assert!(page.back(&mut section));
         assert!(!page.is_open());
         assert_eq!(section.focus.current, Some(parent));
+    }
+
+    #[test]
+    fn manage_open_and_back_never_leave_focus_on_qam_tab_bar() {
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        section.focus.current =
+            Some(super::super::super::qa_tab_id(super::super::super::Section::Decky));
+        section.focus.by_pointer = true;
+
+        page.open(&mut section);
+        assert!(page.is_open());
+        assert_eq!(section.focus.current, Some(qa_id(BACK)));
+        assert!(!section.focus.by_pointer);
+        assert_eq!(page.default_focus(), qa_id(BACK));
+
+        // Returning when parent focus had been on the top QAM tab bar restores Manage plugins button.
+        assert!(page.back(&mut section));
+        assert!(!page.is_open());
+        assert_eq!(section.focus.current, Some(qa_id("decky-manage")));
+        assert!(!section.focus.by_pointer);
     }
 
     #[tokio::test]

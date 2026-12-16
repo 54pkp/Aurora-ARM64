@@ -321,8 +321,25 @@ impl QuickAccess {
             return;
         }
         if self.protect_decky {
-            if presses.iter().any(|(p, _)| matches!(p, Press::B | Press::QuickAccess)) {
-                self.close(now);
+            for (p, _) in presses {
+                match p {
+                    Press::QuickAccess => {
+                        self.close(now);
+                        return;
+                    }
+                    #[cfg(target_os = "linux")]
+                    Press::B if self.section == Section::Decky && self.decky.back(&mut self.sections[self.section.index()]) => {
+                        self.pending = PendingInput { block_activate: true, ..Default::default() };
+                        self.stop.0 = None;
+                        self.protect_decky = true;
+                        return;
+                    }
+                    Press::B => {
+                        self.close(now);
+                        return;
+                    }
+                    _ => {}
+                }
             }
             return;
         }
@@ -440,6 +457,18 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let tabs = Rect::from_min_size(pos2(span.min, panel.top() + 68.0 * s), vec2(span.span(), 66.0 * s));
     let section = &mut drawer.sections[drawer.section.index()];
     let input = std::mem::take(&mut drawer.pending);
+    #[cfg(target_os = "linux")]
+    let decky_subpage = drawer.section == Section::Decky && drawer.decky.in_subpage();
+    #[cfg(not(target_os = "linux"))]
+    let decky_subpage = false;
+    #[cfg(target_os = "linux")]
+    if decky_subpage
+        && section.focus.current.is_none_or(|id| is_qa_tab(id) || id == qa_id("close"))
+        && let Some(target) = drawer.decky.subpage_default_focus()
+    {
+        section.focus.current = Some(target);
+        section.focus.by_pointer = false;
+    }
     let current = section.focus.current;
     let available_tab = current.filter(|id| is_qa_tab(*id)).unwrap_or_else(|| qa_tab_id(drawer.section));
     let (nav, horizontal) = match input.dir.filter(|_| active) {
@@ -451,7 +480,19 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         item: current.filter(|_| section.focus.current_place() == Some(Place::Page)),
         delta: horizontal,
     };
-    section.focus.begin_drawer(ui, nav, active && input.press, |id| is_qa_tab(id) && id != available_tab, false);
+    section.focus.begin_drawer(
+        ui,
+        nav,
+        active && input.press,
+        |id| {
+            if decky_subpage {
+                is_qa_tab(id) || id == qa_id("close")
+            } else {
+                is_qa_tab(id) && id != available_tab
+            }
+        },
+        false,
+    );
     let mut header_ui = clipped_child(ui, panel, panel.intersect(screen));
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
     let (header_close, tab_clicked) = draw_header(drawer.tabs, drawer.section, &mut section.focus, &mut header_ui, f, panel, tabs, active, pad_mode);
@@ -602,7 +643,19 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         drawer.perf_status.leave();
     }
     let height = rows.y - top + 16.0 * s;
-    section.focus.end(&[], Id::NULL);
+    #[cfg(target_os = "linux")]
+    let fallback_focus = if decky_subpage {
+        drawer.decky.subpage_default_focus()
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let fallback_focus: Option<Id> = None;
+    if let Some(target) = fallback_focus {
+        section.focus.end(&[target], target);
+    } else {
+        section.focus.end(&[], Id::NULL);
+    }
     if let Some((rect, Place::Page)) = section.focus.focused() {
         section.focus.ring_around_clipped(rect, 12.0 * s, body_clip);
     }
@@ -1382,6 +1435,51 @@ mod tests {
         assert_eq!(state.focus.current, Some(plugin));
         assert_eq!(state.scroll.pos, 145.0);
         drawer.input(&[(Press::B, false)], 3.0);
+        assert!(drawer.closing.is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn decky_manage_and_grants_back_steps_one_level_at_a_time_and_keeps_subpage_focus() {
+        let mut drawer = QuickAccess::new(0.0, Section::System);
+        drawer.tabs = SECTIONS;
+        drawer.input(&[(Press::Lb, false)], 1.0);
+        assert_eq!(drawer.section, Section::Decky);
+
+        // Enter Manage Plugins from Decky plugin list.
+        let state = &mut drawer.sections[Section::Decky.index()];
+        state.focus.current = Some(qa_id("decky-manage"));
+        drawer.decky.enter_manage_for_test(state);
+        assert!(drawer.decky.in_subpage());
+        assert_eq!(drawer.decky.subpage_default_focus(), Some(qa_id("decky-manage-back")));
+        assert_eq!(state.focus.current, Some(qa_id("decky-manage-back")));
+
+        // Enter Saved Permissions from Manage Plugins.
+        state.focus.current = Some(qa_id("decky-manage-grants"));
+        drawer.decky.enter_grants_for_test(7, state);
+        assert!(drawer.decky.in_subpage());
+        assert_eq!(state.focus.current, Some(qa_id("decky-manage-back")));
+
+        // First B: Saved Permissions -> Manage Plugins (must NOT close QAM).
+        drawer.input(&[(Press::B, false)], 2.0);
+        assert!(drawer.closing.is_none());
+        assert!(drawer.decky.in_subpage());
+        assert_eq!(
+            drawer.sections[Section::Decky.index()].focus.current,
+            Some(qa_id("decky-manage-grants"))
+        );
+
+        // Second B (even while protect_decky is still armed): Manage Plugins -> Decky plugin list.
+        drawer.input(&[(Press::B, false)], 2.1);
+        assert!(drawer.closing.is_none());
+        assert!(!drawer.decky.in_subpage());
+        assert_eq!(
+            drawer.sections[Section::Decky.index()].focus.current,
+            Some(qa_id("decky-manage"))
+        );
+
+        // Third B: Decky plugin list -> close QAM.
+        drawer.input(&[(Press::B, false)], 2.2);
         assert!(drawer.closing.is_some());
     }
 
