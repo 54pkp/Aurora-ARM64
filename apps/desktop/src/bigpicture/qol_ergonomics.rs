@@ -145,7 +145,7 @@ impl BigPictureScene {
 
     /// Derive a deterministic `egui::Id` for a `(scene, anchor)` pair.
     pub(crate) fn focus_id(self, anchor: FocusAnchor) -> Id {
-        Id::new(("bp_qol_focus", self.as_str(), anchor.as_str()))
+        Id::unique(("bp_qol_focus", self.as_str(), anchor.as_str()))
     }
 }
 
@@ -760,7 +760,7 @@ mod tests {
     #[test]
     fn confirm_modal_always_defaults_to_safe_cancel_across_destructive_dialogs() {
         let cancel_id = DefaultFocusPolicy::default_focus_id(BigPictureScene::ConfirmModal);
-        let destructive_id = Id::new("destructive_confirm_button");
+        let destructive_id = Id::unique("destructive_confirm_button");
 
         for kind in ConfirmDialogKind::ALL {
             assert_eq!(
@@ -787,10 +787,10 @@ mod tests {
         let mut stack = FocusBreadcrumbStack::new();
         assert!(stack.is_empty());
 
-        let home_card = Id::new(("home_recent", 42u32));
-        let lib_tile = Id::new(("lib_tile", 730u32));
-        let detail_manage = Id::new(("detail_btn", "manage"));
-        let props_uninstall = Id::new(("props_row", "uninstall"));
+        let home_card = Id::unique(("home_recent", 42u32));
+        let lib_tile = Id::unique(("lib_tile", 730u32));
+        let detail_manage = Id::unique(("detail_btn", "manage"));
+        let props_uninstall = Id::unique(("props_row", "uninstall"));
 
         stack.push(BigPictureScene::Home, home_card, 120.0);
         stack.push(BigPictureScene::Library, lib_tile, 640.5);
@@ -850,8 +850,8 @@ mod tests {
     #[test]
     fn stale_focus_id_falls_back_to_default_focus_policy() {
         let mut stack = FocusBreadcrumbStack::new();
-        let removed_download = Id::new(("download_row", 999u32));
-        let live_game_tile = Id::new(("lib_tile", 570u32));
+        let removed_download = Id::unique(("download_row", 999u32));
+        let live_game_tile = Id::unique(("lib_tile", 570u32));
 
         stack.push(BigPictureScene::Library, live_game_tile, 300.0);
         stack.push(BigPictureScene::Downloads, removed_download, 95.0);
@@ -885,7 +885,7 @@ mod tests {
         for i in 0..25usize {
             let scene = BigPictureScene::ALL[i % (BigPictureScene::ALL.len() - 1)];
             let scroll = if i == 24 { f32::NAN } else if i == 23 { -50.0 } else { i as f32 * 10.0 };
-            stack.push(scene, Id::new(("depth_item", i)), scroll);
+            stack.push(scene, Id::unique(("depth_item", i)), scroll);
             assert!(stack.len() <= MAX_BREADCRUMB_DEPTH);
         }
 
@@ -893,19 +893,19 @@ mod tests {
 
         // Topmost entry (i = 24) had NaN scroll -> sanitized to 0.0.
         let top = stack.pop_restored(|_, _| true).expect("top entry");
-        assert_eq!(top.focus_id, Id::new(("depth_item", 24usize)));
+        assert_eq!(top.focus_id, Id::unique(("depth_item", 24usize)));
         assert_eq!(top.scroll_offset, 0.0);
 
         // Next entry (i = 23) had negative scroll -> sanitized to 0.0.
         let second = stack.pop_restored(|_, _| true).expect("second entry");
-        assert_eq!(second.focus_id, Id::new(("depth_item", 23usize)));
+        assert_eq!(second.focus_id, Id::unique(("depth_item", 23usize)));
         assert_eq!(second.scroll_offset, 0.0);
 
         // Remaining 14 entries should be 22 down to 9 (0..9 were evicted).
         let mut popped_count = 2;
         let mut expected_idx = 22usize;
         while let Some(entry) = stack.pop_restored(|_, _| true) {
-            assert_eq!(entry.focus_id, Id::new(("depth_item", expected_idx)));
+            assert_eq!(entry.focus_id, Id::unique(("depth_item", expected_idx)));
             assert_eq!(entry.scroll_offset, expected_idx as f32 * 10.0);
             popped_count += 1;
             expected_idx = expected_idx.saturating_sub(1);
