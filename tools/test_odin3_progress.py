@@ -25,7 +25,63 @@ sample = (
 )
 
 
+sample = "## Evidence\n" + sample
+sample_features = "\n".join(
+    f"| {key}.01 | 示例 | 未测 | [记录](odin3-game-mode.zh-CN.md#evidence) |"
+    for key in re.findall(r"^\| ([AC-Z]\d+[a-z]?) ", sample, re.M)
+)
+
+
 class Progress(unittest.TestCase):
+    def test_feature_inventory_and_historical_exclusions(self):
+        source = progress["PLAN"].read_text(encoding="utf8")
+        ledger = progress["FEATURES"].read_text(encoding="utf8")
+        groups = progress["parse_features"](source, ledger)
+        parents = re.findall(r"^\| ([AC-Z]\d\d[a-z]?) \|", source, re.M)
+        self.assertEqual(len(parents), 118)
+        self.assertEqual(set(parents), set(re.findall(r"^\| (\w+)\.\d+ ", ledger, re.M)))
+        self.assertNotRegex(ledger, r"(?m)^\| B\d{2}\.")
+        self.assertEqual(sum(sum(group.values()) for group in groups.values()),
+                         len(re.findall(r"^\| \w+\.\d+ ", ledger, re.M)))
+        anchors = {re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-")
+                   for h in re.findall(r"^## (.+)$", ledger, re.M)}
+        for link in re.findall(r"\]\(#([^)]+)\)", ledger):
+            self.assertIn(link, anchors)
+
+    def test_feature_results_are_independent(self):
+        ledger = sample_features.replace("G07.01 | 示例 | 未测", "G07.01 | 示例 | 通过")
+        ledger += "\n| G07.02 | 另一操作 | 不支持 | [记录](odin3-game-mode.zh-CN.md#evidence) · 上游排除 |"
+        data = render(base, sample, "zh-CN", ledger)
+        self.assertIn("小功能验收通过 1/10（10.0%）", data)
+        self.assertIn("整体验收进度为 1/10（10.0%）", data)
+        self.assertIn("| 手柄与游戏内键盘 | 1 | 1 | 0 | 0 | 0 | 1 |", data)
+        self.assertIn("| 插件功能与跨插件配合 | 1 | 0 | 0 | 0 | 1 | 0 |", data)
+        self.assertEqual(data, render(data, sample, "zh-CN", ledger))
+        self.assertIn("0/10 (0.0%)", render(base, sample, "en", sample_features))
+
+    def test_feature_validation(self):
+        lines = sample_features.splitlines()
+        for bad in (lines[:-1], lines + lines[:1],
+                    lines + [lines[0].replace(".01", ".02")]):
+            with self.assertRaises(ValueError):
+                progress["parse_features"](sample, "\n".join(bad))
+        for old, new in (("A01.01", "B01.01"), ("A01.01", "A01.00"), ("A01.01", "A01.02"),
+                         ("A01.01", "A99.01"), ("未测", "未知"),
+                         ("未测", "失败"), ("未测", "受阻"), ("未测", "不支持"),
+                         ("#evidence", "#missing"), ("[记录]", "")):
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                progress["parse_features"](sample, sample_features.replace(old, new, 1))
+
+    def test_feature_rows_match_between_readmes(self):
+        source = progress["PLAN"].read_text(encoding="utf8")
+        ledger = progress["FEATURES"].read_text(encoding="utf8")
+        def numbers(locale):
+            data = render(base, source, locale, ledger)
+            return [line.split("|")[2:] for line in data.splitlines()
+                    if line.startswith("| ") and re.search(r"\| [0-9]+ \|", line)]
+        self.assertEqual(len(numbers("en")), 2 * (len(progress["MODULES"]) + 1))
+        self.assertEqual(numbers("en"), numbers("zh-CN"))
+
     def test_report_time_converts_both_headers_across_year_boundary(self):
         stamp = progress["stamp"]
         utc = progress["report_time"]("2026-12-31T16:02Z")
@@ -51,10 +107,12 @@ class Progress(unittest.TestCase):
             folder = Path(name)
             plan, en, zh = (folder / item for item in ("plan", "en", "zh"))
             plan.write_bytes(sample.encode())
+            features = folder / "features"
+            features.write_bytes(sample_features.encode())
             for path, title in ((en, "Development preview"), (zh, "开发预览")):
                 path.write_bytes((f"**{title} · old**\n" + base).encode())
             argv = ["progress", "--as-of", "2026-12-15T11:37Z"]
-            with (patch.dict(main.__globals__, README=en, README_ZH=zh, PLAN=plan),
+            with (patch.dict(main.__globals__, README=en, README_ZH=zh, PLAN=plan, FEATURES=features),
                   patch("sys.argv", argv), redirect_stdout(StringIO()),
                   redirect_stderr(StringIO())):
                 main()
@@ -129,12 +187,14 @@ class Progress(unittest.TestCase):
             folder = Path(name)
             plan = folder / "checklist.md"
             plan.write_bytes(sample.encode())
+            features = folder / "features"
+            features.write_bytes(sample_features.encode())
             main = progress["main"]
             en, zh = folder / "README.md", folder / "README.zh-CN.md"
-            with patch.dict(main.__globals__, README=en, README_ZH=zh, PLAN=plan):
+            with patch.dict(main.__globals__, README=en, README_ZH=zh, PLAN=plan, FEATURES=features):
                 for stale in (en, zh):
-                    en.write_bytes(render(base, sample).encode())
-                    zh.write_bytes(render(base, sample, "zh-CN").encode())
+                    en.write_bytes(render(base, sample, ledger=sample_features).encode())
+                    zh.write_bytes(render(base, sample, "zh-CN", sample_features).encode())
                     stale.write_bytes(base.encode())
                     before = (en.read_bytes(), zh.read_bytes())
                     with (self.subTest(stale=stale.name),
@@ -147,8 +207,8 @@ class Progress(unittest.TestCase):
                     self.assertEqual((en.read_bytes(), zh.read_bytes()), before)
                     with patch("sys.argv", ["progress"]), redirect_stdout(StringIO()):
                         main()
-                    self.assertEqual(en.read_bytes(), render(base, sample).encode())
-                    self.assertEqual(zh.read_bytes(), render(base, sample, "zh-CN").encode())
+                    self.assertEqual(en.read_bytes(), render(base, sample, ledger=sample_features).encode())
+                    self.assertEqual(zh.read_bytes(), render(base, sample, "zh-CN", sample_features).encode())
 
     def test_missing_marker_does_not_cause_a_partial_update(self):
         with TemporaryDirectory() as name:
@@ -157,8 +217,10 @@ class Progress(unittest.TestCase):
             en.write_bytes(base.encode())
             zh.write_bytes(b"unmarked")
             plan.write_bytes(sample.encode())
+            features = folder / "features"
+            features.write_bytes(sample_features.encode())
             main = progress["main"]
-            with (patch.dict(main.__globals__, README=en, README_ZH=zh, PLAN=plan),
+            with (patch.dict(main.__globals__, README=en, README_ZH=zh, PLAN=plan, FEATURES=features),
                   patch("sys.argv", ["progress"]), redirect_stdout(StringIO()),
                   self.assertRaises(ValueError)):
                 main()

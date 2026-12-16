@@ -10,7 +10,7 @@
 
 A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to use Aurora from sign-in through game launch, the in-game menu and resume. The interface uses Rust and egui. Games use native Wayland where possible, with Xwayland, FEX, Wine or Proton when needed.
 
-**Development preview · 16 Dec 2026, 18:36 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
+**Development preview · 16 Dec 2026, 18:44 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
 
 **VVVVVV, TUNIC, and Toukiden 2 (approved Steam handoff) all ran fullscreen on Odin 3 with zero Gamescope.** All 17 Round-1 physical-screen failures are now cleared (17/17 passed). Keep your current launcher available while end-to-end checklist regression continues.
 
@@ -32,6 +32,28 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 
 <!-- odin3-progress:begin -->
 
+### Feature acceptance
+
+**Feature checks passed: 418/842 (49.6%).** 30 failed, 182 blocked, 212 untested. 3 unsupported checks are excluded.
+
+| Module | In scope | Passed | Failed | Blocked | Untested | Excluded |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Builds, sessions and rollback | 41 | 30 | 2 | 3 | 6 | 0 |
+| Wayland, direct scanout and HDR | 108 | 74 | 4 | 3 | 27 | 0 |
+| Accounts, offline mode and Chinese support | 84 | 56 | 2 | 6 | 20 | 0 |
+| Home, library and installation | 97 | 64 | 4 | 14 | 15 | 0 |
+| Game launch, overlay and cloud saves | 112 | 45 | 3 | 27 | 37 | 3 |
+| Controllers and in-game keyboard | 40 | 12 | 2 | 7 | 19 | 0 |
+| System controls, performance and suspend | 82 | 45 | 2 | 9 | 26 | 0 |
+| Store, social features and community | 79 | 52 | 4 | 11 | 12 | 0 |
+| Decky Loader and plugin UI host | 40 | 22 | 1 | 5 | 12 | 0 |
+| Plugin features and interoperability | 159 | 18 | 6 | 97 | 38 | 0 |
+| **Total** | 842 | 418 | 30 | 182 | 212 | 3 |
+
+[Feature evidence](docs/odin3-features.zh-CN.md) tracks the latest documented result across builds. Each in-scope check counts once. A saved setting and its effect in a running game are separate checks. Scenario verdicts remain independent.
+
+### Scenario acceptance
+
 **48/118 acceptance checks passed (40.7%).** 50 in development, 1 untested and 19 with known gaps.
 
 | Module | Total | Verified | In development | Untested | Known gaps |
@@ -48,7 +70,7 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 | Plugin features and interoperability | 21 | 1 | 4 | 0 | 16 |
 | **Total** | 118 | 48 | 50 | 1 | 19 |
 
-Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal weight. A row counts only when all its checks pass, including isolated device tests where specified. The 7 historical baselines and build records are excluded. This percentage measures verification coverage. It cannot predict the remaining work or the share of games that will run.
+Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal weight. This retains the original verdict for each scenario, including isolated device tests where specified. The 7 historical baselines and build records are excluded. This percentage measures verification coverage. It cannot predict the remaining work or the share of games that will run.
 
 <!-- odin3-progress:end -->
 
@@ -73,7 +95,7 @@ The [development branch](https://github.com/54pkp/Aurora-ARM64/tree/codex/linux-
 | [Decky Loader](docs/odin3-decky-host.zh-CN.md) | Round 2 verified deny repeat-prompt suppression and single-Back exit (`K06`), plus default-deny, `Always allow` reuse on `LSFG-VK + SGSR`, and per-entry revocation in Saved Permissions (`K07`). `Odin3 NPU Power 0.1.1` remains read-only. | Verify plugin install/upgrade lifecycle and unknown third-party isolation |
 | [Plugin compatibility](docs/odin3-decky-compat.zh-CN.md) | Round 2 verified Wine Cellar 0.1.7 (`K09`): default-on verified local bridge prompts with default Deny and, after explicit grant, lists 4 live FEX backend tools (`GE-Proton11-7-aarch64`, `GE-Proton9-10`, `GE-Proton10-34`, `Armada Proton 11.0`) while keeping write actions disabled. NPU Power remains read-only and LSFG renders live `120.13 Hz`. | Verify remaining Armada plugins and third-party unknown plugin isolation |
 
-Run `python tools/odin3-progress.py` after editing the [checklist](docs/odin3-game-mode.zh-CN.md). Add `--check` to verify both README tables without modifying them.
+Update the [scenario checklist](docs/odin3-game-mode.zh-CN.md) and [feature ledger](docs/odin3-features.zh-CN.md) with the relevant evidence. Run `python tools/odin3-progress.py` to refresh both languages, or add `--check` for a read-only check.
 
 ## Linux ARM64 fork
 

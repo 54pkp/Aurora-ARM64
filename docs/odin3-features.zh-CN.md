@@ -1,0 +1,921 @@
+# Odin 3 小功能验收明细
+
+[中文进度](../README.zh-CN.md#整体进度) · [原始场景和测试记录](odin3-game-mode.zh-CN.md) · [待修复与复测](odin3-game-mode.zh-CN.md#待测清单与执行顺序)
+
+首版按截至 2026 年 12 月 17 日的记录回填，最近一轮构建为 `c009c82`。这是跨构建的最新已知结果，没有将旧证据视作新版复测。每个编号的前缀对应原清单中的一项，后缀标识可单独验证的结果。链接指向原场景所在章节或补测记录，按前缀查找对应场景。未测和受阻行的链接标明需求来源，不代表已执行。
+
+- **通过**要求记录明确支持该结果。构建、虚拟屏、演示和隔离用例只证明名称限定的行为。设置保存、运行参数、真实输出分别验收。
+- **失败**表示执行后没有达到预期，包含已复现的间歇性异常。新失败覆盖早期成功，修复后须有对应复测才能转回通过。
+- **受阻**表示有具体前置条件尚未满足。**未测**表示没有足够的独立验收记录，包括只有单测且要求实机的功能。
+- **不支持**仅用于已明确排除的范围，单列且不计入小功能分母。缺实现或缺硬件不会自动排除。
+- 小功能通过率 = 通过 ÷（通过 + 失败 + 受阻 + 未测）。每个功能只占一票。原 118 项仍按原始判定独立计数，七条历史基线均排除。两个比例不能相加，也不代表工时完成率。
+
+维护时先补原始记录，再更新对应行的状态和依据。新功能在所属场景下追加编号，保留已有编号。执行 `python tools/odin3-progress.py` 更新两份 README，执行 `python tools/odin3-progress.py --check` 检查同步情况。一个根因可影响多个功能，问题队列按复测场景合并，不能与失败行数直接比较。
+
+[构建](#构建会话与回退) · [显示](#wayland直出与-hdr) · [账号](#账号离线与中文) · [游戏库](#首页游戏库与安装) · [启动](#游戏启动与授权) · [手柄](#手柄与游戏内键盘) · [游戏内服务](#游戏内服务与云存档) · [系统](#系统性能与休眠) · [商店](#商店社交与社区) · [Decky](#decky-loader-与界面宿主) · [插件](#插件功能与跨插件配合)
+
+## 首次回填快照
+
+2026 年 12 月 17 日，118 个原场景共拆出 845 条。418 条通过、30 条失败、182 条受阻、212 条未测，另有 3 条上游明确不支持。小功能通过率为 **418/842（49.6%）**。同期完整场景为 **48/118（40.7%）**。这是双指标的起点，两个比例的差值不代表本轮新增进度。此快照保留历史值，最新统计见 README。
+
+例如 S07 在旧口径仍为开发中。首页和游戏唤醒均有内核记录，手柄回交和实际听感没有实测结论，下载中唤醒受 HTTP 403 阻断。L04 原场景通过的是预览与取消，新增的实际导入、重复导入等细项仍按证据分别记录。
+
+## 构建、会话与回退
+
+| 功能编号 | 可独立核验的结果 | 状态 | 依据或条件 |
+| --- | --- | --- | --- |
+| A01.01 | ARM64分支构建 | 通过 | [A01](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A01.02 | 简中演示启动 | 通过 | [A01](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A01.03 | 扩展测试执行 | 通过 | [A01](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A01.04 | 归档摘要匹配 | 通过 | [A01](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A01.05 | 归档包虚拟屏启动 | 通过 | [A01](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A02.01 | 主程序为AArch64 | 通过 | [A02](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A02.02 | Vulkan层架构匹配 | 通过 | [A02](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A02.03 | 网页桥接库架构匹配 | 通过 | [A02](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A02.04 | 网页助手架构匹配 | 通过 | [A02](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A02.05 | 直接动态依赖齐全 | 通过 | [A02](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A03.01 | 备用目录解包 | 通过 | [A03](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A03.02 | 解包程序与部署摘要一致 | 通过 | [A03](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A03.03 | 拒绝损坏更新包 | 通过 | [A03](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A03.04 | 拒绝后原程序保留 | 通过 | [A03](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A03.05 | 归档排除个人数据 | 通过 | [A03](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A03.06 | 回退包实际启动 | 未测 | [A03](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A04.01 | 官方游戏模式前台归属 | 通过 | [A04](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A04.02 | 官方会话输入映射 | 通过 | [A04](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A04.03 | 独立Sway前台归属 | 通过 | [A04](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A04.04 | Aurora持有虚拟手柄 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
+| A04.05 | 独立游戏菜单来源 | 通过 | [菜单](odin3-game-mode.zh-CN.md#2026-12-17-游戏内菜单与直出复测) |
+| A04.06 | 独立桌面窗口归属 | 受阻 | [A04](odin3-game-mode.zh-CN.md#构建会话和恢复) · 缺独立桌面对照 |
+| A04.07 | 独立桌面手柄持有者 | 受阻 | [A04](odin3-game-mode.zh-CN.md#构建会话和恢复) · 缺独立桌面对照 |
+| A05.01 | 冷启动进入独立会话 | 通过 | [菜单](odin3-game-mode.zh-CN.md#2026-12-17-游戏内菜单与直出复测) |
+| A05.02 | 注销重进正常亮屏 | 失败 | [A05](odin3-game-mode.zh-CN.md#构建会话和恢复) · 曾发生面板初始化失败 |
+| A05.03 | 移除一次性入口 | 通过 | [A05](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A05.04 | 首次启动失败自动回退 | 未测 | [A05](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A05.05 | 连续失败不循环重启 | 未测 | [A05](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A06.01 | 测试副本异常退出恢复原窗口 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
+| A06.02 | 异常退出释放手柄句柄 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
+| A06.03 | 异常退出清理临时预览 | 失败 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) · 遗留一个目录 |
+| A06.04 | 无网页库时浏览离线演示库 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
+| A06.05 | 网页请求失败后进入本地库 | 未测 | [A06](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A06.06 | 更新中断恢复 | 受阻 | [A06](odin3-game-mode.zh-CN.md#构建会话和恢复) · 缺可丢弃更新副本 |
+| A06.07 | 失败原因提示 | 未测 | [A06](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A07.01 | 客户端更新入口 | 通过 | [A07](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A07.02 | 系统更新入口 | 通过 | [A07](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A07.03 | 驱动更新入口 | 通过 | [A07](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A07.04 | 区分当前与待生效版本 | 通过 | [A07](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A07.05 | 更新页面无后台安装或重启 | 通过 | [A07](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A07.06 | 取消实际更新 | 未测 | [A07](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+
+## Wayland、直出与 HDR
+
+| 功能编号 | 可独立核验的结果 | 状态 | 依据或条件 |
+| --- | --- | --- | --- |
+| W01.01 | 无DISPLAY获取Wayland句柄 | 通过 | [W01](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W01.02 | 隔离用户目录启动 | 通过 | [W01](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W01.03 | 测试实例不接管手柄 | 通过 | [W01](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W02.01 | KWin虚拟输出持续映射 | 通过 | [W02](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W02.02 | 客户端终止后清理 | 通过 | [W02](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W02.03 | 合成器退出无残留 | 通过 | [W02](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W02.04 | 原会话焦点保持 | 通过 | [W02](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W03.01 | 独立Sway硬件加速 | 通过 | [W03](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W03.02 | 内屏横向1080p | 通过 | [W03](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W03.03 | 内屏120Hz输出 | 通过 | [W03](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W03.04 | 内屏60Hz输出 | 通过 | [W03](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W03.05 | 主界面硬件直出 | 通过 | [W03](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W04.01 | 启动器使用原生Wayland | 通过 | [W04](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W04.02 | 原生游戏窗口路径识别 | 通过 | [W04](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W04.03 | Xwayland窗口路径识别 | 通过 | [W04](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W04.04 | TUNIC原生Wine窗口识别 | 通过 | [W04](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W05.01 | 内屏扫描周期分位数 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| W05.02 | 扫描序号漏帧检查 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| W05.03 | 菜单开闭帧间隔对比 | 未测 | [W05](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W05.04 | 外屏帧间隔 | 受阻 | [W05](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 外屏未连接 |
+| W05.05 | 按键到显示延迟 | 受阻 | [W05](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 缺外部测量 |
+| W06.01 | 脱离Gamescope后超分输出 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W06.02 | 脱离Gamescope后补帧输出 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W06.03 | 独立限帧效果 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W06.04 | 色调映射输出 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W06.05 | HDR图层兼容 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W06.06 | 覆盖层按键坐标 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W06.07 | 特效睡眠恢复 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W06.08 | 特效不可用时回退提示 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W07.01 | 隔离GLES2旋转60Hz | 通过 | [W07](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W07.02 | 隔离GLES2旋转120Hz | 通过 | [W07](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W07.03 | 隔离Vulkan旋转60Hz | 通过 | [W07](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W07.04 | 隔离Vulkan旋转120Hz | 通过 | [W07](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W07.05 | 全尺寸DMA-BUF回调 | 通过 | [W07](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W07.06 | 隔离全屏焦点 | 通过 | [W07](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W08.01 | 普通横屏EGL硬件旋转直出 | 通过 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W08.02 | 预旋转EGL直出 | 通过 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W08.03 | 真实游戏旋转平面 | 通过 | [W03](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W08.04 | Xwayland逐帧直出 | 未测 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W08.05 | 呈现反馈与平面逐帧对齐 | 未测 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W08.06 | 无法直出时解释原因 | 未测 | [W08](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W09.01 | 各合成器同负载实体帧间隔 | 未测 | [W09](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W09.02 | 各合成器稳态游戏资源占用 | 未测 | [W09](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W09.03 | 不同合成器呈现反馈对齐 | 未测 | [W09](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W09.04 | 跨合成器功耗对比 | 受阻 | [W09](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 缺独立功耗计 |
+| W10.01 | 隔离Sway私有入口启动 | 通过 | [W10](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W10.02 | 隔离会话归属 | 通过 | [W10](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W10.03 | 隔离合成器异常退出 | 通过 | [W10](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W10.04 | 隔离客户端异常退出 | 通过 | [W10](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W10.05 | 隔离监护进程异常退出 | 通过 | [W10](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W11.01 | 全屏游戏取得焦点 | 通过 | [W11](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W11.02 | 从首页启动后退出自动回前台 | 失败 | [焦点](odin3-game-mode.zh-CN.md#2026-12-17-焦点回归和独立菜单) · 请求注意标记导致空工作区 |
+| W11.03 | 从详情启动后退出自动回前台 | 通过 | [W11](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W12.01 | 游戏上方菜单显示 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W12.02 | 触摸返回关闭菜单 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W12.03 | 归还手柄拦截权 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W12.04 | 游戏收到回交后的实体确认键 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W13.01 | 隐藏启动器事件唤醒 | 通过 | [W13](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W13.02 | 虚拟屏菜单呈现反馈 | 通过 | [W13](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W14.01 | 菜单打开时手柄接管 | 通过 | [菜单](odin3-game-mode.zh-CN.md#2026-12-17-游戏内菜单与直出复测) |
+| W14.02 | 热键异常中断后恢复 | 未测 | [W14](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W14.03 | 游戏崩溃释放手柄 | 未测 | [W14](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W14.04 | 菜单进程异常退出恢复输入 | 未测 | [W14](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W15.01 | 直出切换到菜单合成 | 通过 | [W15](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W15.02 | 首次关闭菜单恢复直出 | 通过 | [W15](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W15.03 | 跨页返回后稳定直出 | 失败 | [W15](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 实测0/120 |
+| W15.04 | 静置游戏持续直出 | 失败 | [W15](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 未打开菜单也出现合成 |
+| W16.01 | 隔离Linux样例经FEX启动 | 通过 | [W16](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W16.02 | 隔离Windows样例经Proton启动 | 通过 | [W16](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W16.03 | SDL原生窗口样例 | 通过 | [W16](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W16.04 | SDL兼容窗口样例 | 通过 | [W16](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W17.01 | 原生Wayland偏好设置 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| W17.02 | Xwayland偏好重进保持 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| W17.03 | 实际X11驱动生效 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| W17.04 | 沿用游戏设置选项 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| W17.05 | Proton驱动偏好重进保持 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
+| W17.06 | 重启后保留显示偏好 | 未测 | [W17](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W17.07 | 逐游戏偏好传入Proton进程 | 未测 | [W17](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W17.08 | 跨接口输入转译 | 未测 | [W17](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W17.09 | 交换链清理 | 失败 | [W17](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 记录过一次异常 |
+| W17.10 | 双接口HDR | 未测 | [W17](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W18.01 | 全屏遮挡后启动器空闲 | 通过 | [W18](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W18.02 | 菜单反复开关 | 通过 | [W18](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W18.03 | 游戏内即时菜单开关还原 | 通过 | [W18](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W19.01 | 游戏中访问主页 | 通过 | [W19](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W19.02 | 游戏中访问库 | 通过 | [W19](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W19.03 | 游戏中访问好友 | 通过 | [W19](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W19.04 | 游戏中访问下载 | 通过 | [W19](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W19.05 | 游戏中访问详情 | 通过 | [W19](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W19.06 | 游戏中访问设置 | 通过 | [W19](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W19.07 | 主菜单与快捷菜单互切 | 通过 | [W19](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W19.08 | 跨页返回原游戏 | 通过 | [W19](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W20.01 | KWin虚拟屏60Hz缓冲方向 | 通过 | [W20](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W20.02 | KWin虚拟屏120Hz缓冲方向 | 通过 | [W20](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W20.03 | 双时钟刷新周期匹配 | 通过 | [W20](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W21.01 | 只读查询色彩能力 | 通过 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W21.02 | XR30无特效直出 | 通过 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W21.03 | AR24无特效直出 | 通过 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W21.04 | 补帧与直出同时工作 | 未测 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W21.05 | 自动HDR与补帧同时工作 | 未测 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W21.06 | 组合开启后保留掌机控制 | 未测 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W22.01 | 能力回放简中提示 | 通过 | [W22](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W22.02 | 展开检测结果焦点跟随 | 通过 | [W22](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W22.03 | 底部按钮焦点框完整 | 通过 | [W22](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W23.01 | 性能页显示合成器 | 通过 | [W23](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W23.02 | 性能页显示主平面读数 | 通过 | [W23](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W23.03 | 虚拟输出状态标注 | 未测 | [W23](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W23.04 | 缺失反馈防误判 | 未测 | [W23](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+
+## 账号、离线与中文
+
+| 功能编号 | 可独立核验的结果 | 状态 | 依据或条件 |
+| --- | --- | --- | --- |
+| C01.01 | 中文登录表单显示 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| C01.02 | 登录页打开键盘 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| C01.03 | 关闭登录键盘 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| C01.04 | 新构建扫码登录 | 受阻 | [C01](odin3-game-mode.zh-CN.md#账号离线与中文体验) · 需本人确认 |
+| C01.05 | 令牌确认 | 受阻 | [C01](odin3-game-mode.zh-CN.md#账号离线与中文体验) · 需本人确认 |
+| C01.06 | 二维码过期刷新 | 未测 | [C01](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C01.07 | 取消登录返回 | 未测 | [C01](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C01.08 | 失败后重试 | 未测 | [C01](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C01.09 | 敏感内容遮蔽 | 未测 | [C01](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C02.01 | 取消勾选记住登录 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| C02.02 | 缓存账号恢复 | 通过 | [C04](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C02.03 | 完成登录后不保留凭据 | 未测 | [C02](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C02.04 | 切换账号 | 受阻 | [C02](odin3-game-mode.zh-CN.md#账号离线与中文体验) · 缺第二账号 |
+| C02.05 | 退出账号 | 未测 | [C02](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C02.06 | 移除测试账号 | 未测 | [C02](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C02.07 | 跨账号库隔离 | 受阻 | [C02](odin3-game-mode.zh-CN.md#账号离线与中文体验) · 缺第二账号 |
+| C02.08 | 聊天记录隔离 | 受阻 | [C02](odin3-game-mode.zh-CN.md#账号离线与中文体验) · 缺第二账号 |
+| C03.01 | 账号明细 | 通过 | [C03](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C03.02 | 安全设置 | 通过 | [C03](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C03.03 | 家庭成员角色 | 通过 | [C03](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C03.04 | 家庭本人标记 | 通过 | [C03](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C03.05 | 共享库检索 | 通过 | [C03](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C03.06 | 家庭权限边界说明 | 通过 | [C03](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C04.01 | 连接失败提供离线入口 | 通过 | [C04](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C04.02 | 缓存库离线访问 | 通过 | [C04](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C04.03 | 离线徽标 | 通过 | [C04](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C04.04 | 恢复在线连接 | 通过 | [C04](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C04.05 | 重连后时长不重复 | 通过 | [C04](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C04.06 | 无缓存时实机提示 | 未测 | [C04](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C05.01 | 切换简体中文 | 通过 | [C05](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C05.02 | 重开保留语言 | 通过 | [C05](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C05.03 | 标准手柄模板翻译 | 通过 | [C05](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C05.04 | 商店免费价格翻译 | 通过 | [C05](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C05.05 | 快捷方式错误中文化 | 失败 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · 两条英文报错 |
+| C05.06 | 插件超时中文化 | 失败 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · 英文提示 |
+| C05.07 | 游戏叠加层中文提示 | 未测 | [C05](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C06.01 | 150%缩放中英混排 | 通过 | [C06](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C06.02 | 游戏名显示 | 通过 | [C06](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C06.03 | 存储单位显示 | 通过 | [C06](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C06.04 | 快捷菜单系统页排版 | 通过 | [C06](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C06.05 | 性能页排版 | 通过 | [C06](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C06.06 | 切语言刷新缓存文字 | 通过 | [C06](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C07.01 | 离线搜索输入 | 通过 | [C07](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C07.02 | 个人资料整词提交 | 通过 | [C07](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C07.03 | 聊天中文草稿 | 通过 | [C07](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C07.04 | ü音节候选 | 通过 | [C07](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C07.05 | 分隔符消歧 | 通过 | [C07](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C07.06 | 选词保留剩余拼音 | 通过 | [C07](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C07.07 | 单字候选 | 通过 | [C07](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C07.08 | 多音字候选 | 未测 | [C07](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C07.09 | 非首词提交 | 未测 | [C07](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C08.01 | 首词选择 | 通过 | [C07](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C08.02 | 候选向前翻页 | 通过 | [C08](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C08.03 | 候选向后翻页 | 通过 | [C08](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C08.04 | 翻页保持光标 | 通过 | [C08](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C08.05 | 退格优先删除组合串 | 通过 | [C08](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C08.06 | 取消组合不提交 | 通过 | [C08](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C08.07 | 物理方向键不穿透 | 通过 | [C08](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C08.08 | 输入标点 | 通过 | [C08](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C08.09 | 剪贴板粘贴中文 | 通过 | [C08](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C08.10 | 切换键盘布局 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| C08.11 | 切字段清空组合 | 未测 | [C08](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C08.12 | 密码框禁用拼音 | 未测 | [C08](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C08.13 | 账号框禁用拼音 | 未测 | [C08](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C08.14 | 令牌框禁用拼音 | 未测 | [C08](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C09.01 | 离线词库可用 | 通过 | [C09](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C09.02 | 本地无输入历史 | 通过 | [C09](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C09.03 | 无学习文件 | 通过 | [C09](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C09.04 | 无候选日志 | 通过 | [C09](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C09.05 | 输入法无外发请求 | 未测 | [C09](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C10.01 | SD卡语言读回 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| C10.02 | 机身简中语言读回 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| C10.03 | 更换语言预览保留安装位置 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| C10.04 | 取消预览清单未改 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| C10.05 | 恢复沿用游戏语言 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| C10.06 | 切换界面语言后游戏独立选择保持 | 未测 | [C10](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C10.07 | 实装语言更新 | 受阻 | [C10](odin3-game-mode.zh-CN.md#账号离线与中文体验) · 下载403 |
+| C10.08 | 更新后标题语言 | 未测 | [C10](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C11.01 | 商店切换语言后封面刷新 | 通过 | [C11](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C11.02 | 隐藏成就提示本地化 | 通过 | [C11](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C11.03 | 新闻日期本地化 | 通过 | [C11](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C11.04 | 社区中文标题 | 通过 | [C11](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C11.05 | 工坊语言刷新 | 未测 | [C11](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C11.06 | 缺失译图回退 | 未测 | [C11](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+
+## 首页、游戏库与安装
+
+| 功能编号 | 可独立核验的结果 | 状态 | 依据或条件 |
+| --- | --- | --- | --- |
+| L01.01 | 最近游戏 | 通过 | [L01](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L01.02 | 首页栏目 | 通过 | [L01](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L01.03 | 已拥有游戏 | 通过 | [L01](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L01.04 | 双盘已安装识别 | 通过 | [L01](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L01.05 | 隐藏内容入口 | 通过 | [L01](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L01.06 | 原声音轨与游戏分离 | 通过 | [L01](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L01.07 | 非Steam列表 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| L01.08 | 后台分页完整 | 未测 | [L01](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L02.01 | 中文搜索 | 通过 | [L02](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L02.02 | 英文搜索 | 通过 | [L02](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L02.03 | 类型过滤 | 通过 | [L02](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L02.04 | 容量过滤 | 通过 | [L02](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L02.05 | 游玩时长过滤 | 通过 | [L02](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L02.06 | 清空搜索恢复 | 通过 | [L02](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L02.07 | 返回保留位置 | 通过 | [L02](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L02.08 | 认证与实机兼容标记区分 | 未测 | [L02](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L03.01 | 新建中文收藏夹 | 通过 | [L03](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L03.02 | 重命名收藏夹 | 通过 | [L03](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L03.03 | 删除确认默认取消 | 通过 | [L03](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L03.04 | 删除收藏夹保留游戏 | 通过 | [L03](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L03.05 | 切换收藏 | 通过 | [L03](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L03.06 | 隐藏与恢复游戏 | 通过 | [L03](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L03.07 | 本机更改不写回Steam | 通过 | [L03](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L03.08 | 无归属旧收藏只读 | 未测 | [L03](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L03.09 | 动态规则限制提示 | 未测 | [L03](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L04.01 | 快捷方式预览 | 通过 | [L04](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L04.02 | 初始零选中 | 通过 | [L04](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L04.03 | 移动焦点不勾选 | 通过 | [L04](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L04.04 | 取消导入无写入 | 通过 | [L04](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L04.05 | 只导入指定项 | 未测 | [L04](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L04.06 | 同程序不同参数区分 | 未测 | [L04](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L04.07 | 重复导入保留元数据 | 未测 | [L04](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L05.01 | 中文路径启动 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| L05.02 | 带空格工作目录 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| L05.03 | 引号参数边界 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| L05.04 | 修改快捷方式名称 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| L05.05 | 更新参数后启动 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| L05.06 | 删除本机条目 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| L05.07 | 原快捷方式文件未变 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| L05.08 | 自定义封面 | 未测 | [L05](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L05.09 | 换号隔离快捷方式 | 受阻 | [L05](odin3-game-mode.zh-CN.md#首页库安装与数据) · 缺第二账号 |
+| L06.01 | 游戏详情 | 通过 | [L06](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L06.02 | 查看游玩时长 | 通过 | [L06](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L06.03 | 游戏新闻入口 | 通过 | [L06](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L06.04 | 成就入口 | 通过 | [L06](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L06.05 | 截图库入口 | 通过 | [L06](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L06.06 | 控制器支持信息 | 通过 | [L06](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L06.07 | 游戏属性入口 | 通过 | [L06](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L06.08 | 新闻网络失败与空数据区分 | 通过 | [L06](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L07.01 | 机身安装位置预览 | 通过 | [L07](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L07.02 | SD卡安装位置预览 | 通过 | [L07](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L07.03 | 可用空间核对 | 通过 | [L07](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L07.04 | 取消安装无文件写入 | 通过 | [L07](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L07.05 | 实装不回落到机身 | 未测 | [L07](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L08.01 | 新任务进入队列 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| L08.02 | 机身下载开始传输 | 失败 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · HTTP403 |
+| L08.03 | SD卡下载开始传输 | 失败 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · HTTP403 |
+| L08.04 | 零进度暂停 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| L08.05 | 保留暂停失败任务 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| L08.06 | 失败后详情与队列一致 | 失败 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · 详情显示安装 |
+| L08.07 | 取消移除保留任务 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| L08.08 | 移除选定任务 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| L08.09 | 保留其他等待任务 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| L08.10 | 有效载荷续传 | 受阻 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) · 传输前403 |
+| L08.11 | 断网恢复下载 | 受阻 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) · 传输前403 |
+| L08.12 | 网络与磁盘速率区分 | 受阻 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) · 传输前403 |
+| L08.13 | 重开恢复队列 | 未测 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L08.14 | 退出提示取消 | 未测 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L09.01 | 切换下载地区 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L09.02 | 设置带宽上限 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L09.03 | 设置更新时段 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L09.04 | 游玩时下载开关 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L09.05 | 并行连接设置 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L09.06 | 逐游戏更新策略 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L09.07 | 逐游戏后台下载覆盖 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L09.08 | 实测限速约束 | 受阻 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) · 无有效传输 |
+| L09.09 | 游戏中实际暂停下载 | 受阻 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) · 无有效传输 |
+| L10.01 | DLC安装管理 | 未测 | [L10](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L10.02 | 版本分支列表 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| L10.03 | 切换分支 | 未测 | [L10](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L10.04 | 文件验证修复 | 受阻 | [L10](odin3-game-mode.zh-CN.md#首页库安装与数据) · 缺隔离安装 |
+| L10.05 | 跨库移动 | 受阻 | [L10](odin3-game-mode.zh-CN.md#首页库安装与数据) · 缺隔离安装 |
+| L10.06 | 卸载确认可见 | 失败 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · 确认区滚出视野 |
+| L10.07 | 取消卸载保留清单 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| L10.08 | 卸载后核对清单 | 受阻 | [L10](odin3-game-mode.zh-CN.md#首页库安装与数据) · 缺隔离安装 |
+| L10.09 | 缓存清理范围 | 未测 | [L10](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L10.10 | 兼容前缀管理 | 未测 | [L10](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L10.11 | 迁移保护存档 | 受阻 | [L10](odin3-game-mode.zh-CN.md#首页库安装与数据) · 缺测试存档 |
+| L11.01 | 工坊搜索 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| L11.02 | 作品详情预览 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| L11.03 | 作品标签 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| L11.04 | 更新历史 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| L11.05 | 订阅入口 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| L11.06 | 依赖完整性 | 受阻 | [L11](odin3-game-mode.zh-CN.md#首页库安装与数据) · 缺隔离样本 |
+| L11.07 | 实际订阅 | 受阻 | [L11](odin3-game-mode.zh-CN.md#首页库安装与数据) · 缺隔离样本 |
+| L11.08 | 实际更新 | 受阻 | [L11](odin3-game-mode.zh-CN.md#首页库安装与数据) · 缺隔离样本 |
+| L11.09 | 退订保留本地内容 | 受阻 | [L11](odin3-game-mode.zh-CN.md#首页库安装与数据) · 缺隔离样本 |
+
+## 游戏启动与授权
+
+| 功能编号 | 可独立核验的结果 | 状态 | 依据或条件 |
+| --- | --- | --- | --- |
+| G01.01 | 冷启动无官方前台 | 通过 | [G01](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G01.02 | 游戏退出后无官方后台残留 | 通过 | [G01](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G01.03 | 退出后游戏分组释放 | 通过 | [G01](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G01.04 | 识别TUNIC官方库来源 | 通过 | [G01](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G01.05 | TUNIC接口初始化 | 失败 | [G01](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · SteamAPI_Init失败 |
+| G01.06 | 组件仅在必要时加载 | 未测 | [G01](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G01a.01 | SD卡Linux游戏启动 | 通过 | [G01a](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G01a.02 | VVVVVV标题获焦 | 通过 | [G01a](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G01a.03 | VVVVVV实体手柄操作 | 通过 | [G01a](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G01a.04 | VVVVVV正常关闭 | 通过 | [G01a](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G01b.01 | 机身Proton游戏启动 | 通过 | [G01b](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G01b.02 | TUNIC标题获焦 | 通过 | [G01b](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G01b.03 | TUNIC实体方向键 | 通过 | [标题实测](odin3-game-mode.zh-CN.md#2026-12-15-实体屏复测) |
+| G01b.04 | TUNIC正常关闭 | 通过 | [G01b](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G01c.01 | 直连登录 | 通过 | [G01c](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G01c.02 | 在线库刷新 | 通过 | [G01c](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G01c.03 | 独立会话好友查询 | 通过 | [N03](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| G01c.04 | 独立会话成就查询 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| G01c.05 | 独立会话下载中保持在线 | 受阻 | [G01c](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 传输前403 |
+| G01c.06 | 独立云服务重连 | 受阻 | [G01c](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺可丢弃存档 |
+| G01c.07 | 重连后在线服务持续可用 | 未测 | [G01c](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G02.01 | 交接明确游戏名称 | 通过 | [G02](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G02.02 | 说明DRM依赖 | 通过 | [G02](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G02.03 | 提示官方窗口与云同步 | 通过 | [G02](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G02.04 | 标明仅本次有效 | 通过 | [G02](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G02.05 | 默认焦点取消 | 通过 | [G02](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G02a.01 | 缺失工作目录拦截 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| G02a.02 | 程序文件缺失拦截 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| G02a.03 | 普通参数错误不唤起官方客户端 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| G02a.04 | 断网启动提示 | 未测 | [G02a](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G02a.05 | SD卡缺失恢复 | 受阻 | [G02a](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 正在使用真实库 |
+| G02a.06 | 旧偏好失效提示 | 未测 | [G02a](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G02a.07 | 外部链接路由 | 未测 | [G02a](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G03.01 | 拒绝后不启动 | 通过 | [G03](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G03.02 | 返回取消交接 | 通过 | [G03](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G03.03 | 同游戏重试重新询问 | 通过 | [G03](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G03.04 | 迟到响应无效 | 未测 | [G03](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G03.05 | 重复响应无效 | 未测 | [G03](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G03.06 | 换号后旧授权失效 | 受阻 | [G03](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺第二账号 |
+| G04.01 | 授权游戏交接至官方客户端 | 通过 | [G04](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G04.02 | 讨鬼传2自动全屏进入开场 | 通过 | [G04](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G04.03 | 退出游戏恢复Aurora焦点 | 通过 | [G04](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G04.04 | 同步未知时默认保留客户端 | 通过 | [G04](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G04.05 | 确认退出官方客户端无残留 | 通过 | [G04](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G04.06 | 交接失败后回退 | 未测 | [G04](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G05.01 | 列出可用Proton版本 | 通过 | [G05](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G05.02 | 取消工具指定不改官方配置 | 通过 | [G05](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G05.03 | 实际进程使用指定工具 | 未测 | [G05](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G05.04 | 指定工具缺失时提示 | 未测 | [G05](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G05.05 | 传递自定义启动参数 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| G05.06 | 注入自定义环境变量 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| G05.07 | 清除变量后不残留 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| G05.08 | 不同游戏配置隔离 | 未测 | [G05](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G06.01 | Xwayland手动切回后响应方向键 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| G06.02 | 切回后保留音频流 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| G06.03 | 切回后恢复全屏 | 失败 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · 仍占半屏 |
+| G06.04 | 退出后回到原游戏详情 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| G06.05 | 多游戏间焦点切换 | 未测 | [G06](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+
+## 手柄与游戏内键盘
+
+| 功能编号 | 可独立核验的结果 | 状态 | 依据或条件 |
+| --- | --- | --- | --- |
+| G07.01 | 识别内置手柄 | 通过 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G07.02 | USB手柄热插拔 | 受阻 | [G07](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 未连接 |
+| G07.03 | 蓝牙手柄热插拔 | 受阻 | [G07](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 未连接 |
+| G07.04 | 双手柄重排 | 受阻 | [G07](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺第二手柄 |
+| G07.05 | 重连无重复输入 | 受阻 | [G07](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺外设 |
+| G08.01 | 启动器方向键移动焦点 | 通过 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G08.02 | 实体A键确认 | 通过 | [W12](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| G08.03 | 实体返回 | 通过 | [G10](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G08.04 | 右肩键切页 | 通过 | [G10](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G08.05 | 左肩键响应 | 未测 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G08.06 | 左摇杆全轴 | 未测 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G08.07 | 右摇杆全轴 | 未测 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G08.08 | 左扳机阈值 | 未测 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G08.09 | 右扳机阈值 | 未测 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G08.10 | 背键响应 | 未测 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G08.11 | 长按连发 | 未测 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G08.12 | 互换AB提示翻转 | 通过 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G08.13 | 互换AB实际操作 | 未测 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G08.14 | 触摸后恢复按键焦点 | 通过 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G08.15 | 输入测试页阈值展示 | 通过 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G09.01 | 全局Xbox开关还原 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| G09.02 | 逐游戏输入开关持久化 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| G09.03 | 本机布局映射预览 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| G09.04 | 游戏内切换输入 | 未测 | [G09](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G09.05 | 死区调节生效 | 未测 | [G09](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G09.06 | 自定义映射生效 | 未测 | [G09](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G09.07 | 震动到达目标设备 | 未测 | [G09](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G09.08 | 陀螺仪输出 | 受阻 | [G09](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 虚拟手柄无传感器 |
+| G09.09 | 关闭后恢复原始输入 | 未测 | [G09](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G10.01 | 主菜单键稳定唤起 | 失败 | [焦点](odin3-game-mode.zh-CN.md#2026-12-17-焦点回归和独立菜单) · 短暂全屏漏检 |
+| G10.02 | 快捷菜单键唤起 | 通过 | [G10](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G10.03 | Guide+A组合 | 未测 | [G10](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G10.04 | Guide+X唤起键盘 | 失败 | [G10](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 实际打开普通菜单 |
+| G10.05 | 连按去重 | 未测 | [G10](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G11.01 | 命名框调起键盘 | 受阻 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺游戏输入样本 |
+| G11.02 | 游戏内聊天框输入 | 受阻 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺游戏输入样本 |
+| G11.03 | 浮动键盘定位 | 未测 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G11.04 | 游戏接收中文候选 | 未测 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G11.05 | 完成事件回传 | 未测 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G11.06 | 取消保留原文 | 未测 | [G11](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+
+## 游戏内服务与云存档
+
+| 功能编号 | 可独立核验的结果 | 状态 | 依据或条件 |
+| --- | --- | --- | --- |
+| G12.01 | 原生Vulkan叠加 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G12.02 | Proton叠加 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G12.03 | 不支持叠加时提示 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G12.04 | 游戏内消息 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G12.05 | 游戏内成就面板 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G12.06 | 游戏内笔记 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G12.07 | 游戏内指南 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G12.08 | 游戏内好友 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G12.09 | 游戏概览 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G12.10 | 置顶 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G12.11 | 透明度调节 | 未测 | [G12](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G13.01 | 已有成就详情百分比 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| G13.02 | 新解锁同步 | 未测 | [G13](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G13.03 | 统计更新 | 未测 | [G13](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G13.04 | 排行榜更新 | 未测 | [G13](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G13.05 | DLC状态 | 未测 | [G13](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G13.06 | 游戏库存更新 | 未测 | [G13](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G13.07 | 好友游戏状态回传 | 未测 | [G13](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G14.01 | 大厅列表 | 受阻 | [G14](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺联机样本 |
+| G14.02 | 加入大厅 | 受阻 | [G14](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺联机样本 |
+| G14.03 | 邀请到达 | 受阻 | [G14](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺测试对端 |
+| G14.04 | 联机断线重连 | 受阻 | [G14](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺测试对端 |
+| G14.05 | 好友直连持续游玩 | 受阻 | [G14](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺测试对端 |
+| G14.06 | 陌生人中继 | 受阻 | [G14](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺测试对端 |
+| G14.07 | 专用服务器 | 受阻 | [G14](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺授权样本 |
+| G14.08 | 跨客户端联机 | 受阻 | [G14](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺测试对端 |
+| G15.01 | 全局云开关还原 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| G15.02 | 逐游戏同步开关还原 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| G15.03 | 支持云时列出文件 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| G15.04 | 不支持云时隐藏操作 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
+| G15.05 | 关闭后无误报 | 未测 | [G15](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G15.06 | 关闭后不上传 | 未测 | [G15](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G15.07 | 启动前下载 | 受阻 | [G15](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
+| G15.08 | 退出后上传 | 受阻 | [G15](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
+| G15.09 | 单一同步方 | 未测 | [G15](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G16.01 | 识别双端改动 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺冲突副本 |
+| G16.02 | 显示两端时间 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺冲突副本 |
+| G16.03 | 冲突取消 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺冲突副本 |
+| G16.04 | 覆盖前备份 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺冲突副本 |
+| G16.05 | 备份恢复 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
+| G16.06 | 断网后重试 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
+| G16.07 | 离线游玩后对账 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
+| G17.01 | SDL标题页F12截图回执 | 失败 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · 未见回执或新增截图 |
+| G17.02 | Vulkan截图写入 | 未测 | [G17](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G17.03 | 截图预览 | 未测 | [G17](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G17.04 | 定位文件 | 未测 | [G17](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G17.05 | 删除测试媒体 | 未测 | [G17](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G17.06 | 未经确认禁止上传 | 未测 | [G17](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G17.07 | 游戏录制 | 不支持 | [G17](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 上游未支持 |
+| G17.08 | 回放 | 不支持 | [G17](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 上游未支持 |
+| G17.09 | 剪辑 | 不支持 | [G17](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 上游未支持 |
+| G18.01 | 局域网发现 | 受阻 | [G18](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺串流对端 |
+| G18.02 | 配对 | 受阻 | [G18](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺串流对端 |
+| G18.03 | 画面接收 | 受阻 | [G18](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺串流对端 |
+| G18.04 | 声音接收 | 受阻 | [G18](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺串流对端 |
+| G18.05 | 远程手柄输入 | 受阻 | [G18](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺串流对端 |
+| G18.06 | 断开恢复本地控制 | 受阻 | [G18](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺串流对端 |
+
+## 系统、性能与休眠
+
+| 功能编号 | 可独立核验的结果 | 状态 | 依据或条件 |
+| --- | --- | --- | --- |
+| S01.01 | 音量调节还原 | 通过 | [S01](odin3-game-mode.zh-CN.md#系统与性能) |
+| S01.02 | 静音切换 | 通过 | [S01](odin3-game-mode.zh-CN.md#系统与性能) |
+| S01.03 | 音频输出枚举 | 通过 | [S01](odin3-game-mode.zh-CN.md#系统与性能) |
+| S01.04 | 背光调节还原 | 通过 | [S01](odin3-game-mode.zh-CN.md#系统与性能) |
+| S01.05 | 热插拔后输出恢复 | 受阻 | [S01](odin3-game-mode.zh-CN.md#系统与性能) · 缺外接音频设备 |
+| S02.01 | Wi-Fi状态 | 通过 | [S02](odin3-game-mode.zh-CN.md#系统与性能) |
+| S02.02 | 电量读数 | 通过 | [S02](odin3-game-mode.zh-CN.md#系统与性能) |
+| S02.03 | 充电状态 | 通过 | [S02](odin3-game-mode.zh-CN.md#系统与性能) |
+| S02.04 | 温度读数 | 通过 | [S02](odin3-game-mode.zh-CN.md#系统与性能) |
+| S02.05 | 时钟同步 | 通过 | [S02](odin3-game-mode.zh-CN.md#系统与性能) |
+| S02.06 | 外设图标 | 通过 | [S02](odin3-game-mode.zh-CN.md#系统与性能) |
+| S02.07 | 蓝牙状态实屏一致 | 未测 | [S02](odin3-game-mode.zh-CN.md#系统与性能) |
+| S02.08 | 飞行模式实屏一致 | 未测 | [S02](odin3-game-mode.zh-CN.md#系统与性能) |
+| S02.09 | 断线重连提示 | 未测 | [S02](odin3-game-mode.zh-CN.md#系统与性能) |
+| S03.01 | 内屏模式枚举 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| S03.02 | 内屏旋转读数 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| S03.03 | 内屏缩放读数 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| S03.04 | 内屏色彩能力 | 通过 | [S03](odin3-game-mode.zh-CN.md#系统与性能) |
+| S03.05 | 内屏HDR实际输出 | 未测 | [S03](odin3-game-mode.zh-CN.md#系统与性能) |
+| S03.06 | 自动HDR还原 | 未测 | [S03](odin3-game-mode.zh-CN.md#系统与性能) |
+| S03.07 | 可变刷新生效 | 未测 | [S03](odin3-game-mode.zh-CN.md#系统与性能) |
+| S03.08 | 外屏分辨率 | 受阻 | [S03](odin3-game-mode.zh-CN.md#系统与性能) · 未连接 |
+| S03.09 | 外屏刷新率 | 受阻 | [S03](odin3-game-mode.zh-CN.md#系统与性能) · 未连接 |
+| S03.10 | 外屏缩放与旋转 | 受阻 | [S03](odin3-game-mode.zh-CN.md#系统与性能) · 未连接 |
+| S03.11 | 外屏HDR | 受阻 | [S03](odin3-game-mode.zh-CN.md#系统与性能) · 未连接 |
+| S03.12 | 拔出恢复内屏 | 受阻 | [S03](odin3-game-mode.zh-CN.md#系统与性能) · 未连接 |
+| S04.01 | 全局性能档保存 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| S04.02 | 恢复性能默认值 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| S04.03 | 性能变量传入游戏 | 失败 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · 未见预期变量 |
+| S04.04 | 启用FPS浮层 | 失败 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · 未加载MangoHud |
+| S04.05 | 实际限帧 | 未测 | [S04](odin3-game-mode.zh-CN.md#系统与性能) |
+| S04.06 | 刷新率提示消费 | 未测 | [S04](odin3-game-mode.zh-CN.md#系统与性能) |
+| S04.07 | 允许撕裂生效 | 未测 | [S04](odin3-game-mode.zh-CN.md#系统与性能) |
+| S04.08 | 最近邻缩放输出 | 未测 | [S04](odin3-game-mode.zh-CN.md#系统与性能) |
+| S04.09 | 锐度调节 | 未测 | [S04](odin3-game-mode.zh-CN.md#系统与性能) |
+| S04.10 | 逐游戏覆盖 | 未测 | [S04](odin3-game-mode.zh-CN.md#系统与性能) |
+| S04.11 | 换游戏清除覆盖 | 未测 | [S04](odin3-game-mode.zh-CN.md#系统与性能) |
+| S05.01 | 同亮度首页空闲采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| S05.02 | 快捷菜单负载采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| S05.03 | 全屏游戏后台采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| S05.04 | GPU引擎时间采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| S05.05 | USB输入功率采样 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| S05.06 | 线程级负载 | 未测 | [S05](odin3-game-mode.zh-CN.md#系统与性能) |
+| S05.07 | 整机功耗 | 受阻 | [S05](odin3-game-mode.zh-CN.md#系统与性能) · 缺独立仪表 |
+| S05.08 | 游戏渲染帧时间 | 未测 | [S05](odin3-game-mode.zh-CN.md#系统与性能) |
+| S05.09 | 插帧输出计数 | 未测 | [S05](odin3-game-mode.zh-CN.md#系统与性能) |
+| S06.01 | 短时反复开关后资源释放 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| S06.02 | 长时游玩无卡死 | 未测 | [S06](odin3-game-mode.zh-CN.md#系统与性能) |
+| S06.03 | 持续内存增长检查 | 未测 | [S06](odin3-game-mode.zh-CN.md#系统与性能) |
+| S06.04 | 重连无忙等 | 未测 | [S06](odin3-game-mode.zh-CN.md#系统与性能) |
+| S06.05 | 着色器编译期间响应 | 未测 | [S06](odin3-game-mode.zh-CN.md#系统与性能) |
+| S06.06 | 长时游玩后返回首页 | 未测 | [S06](odin3-game-mode.zh-CN.md#系统与性能) |
+| S07.01 | 首页定时唤醒 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| S07.02 | 游戏标题定时唤醒 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| S07.03 | 唤醒后网络恢复 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| S07.04 | 原音频流活动 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| S07.05 | 游戏不重复启动 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| S07.06 | 恢复原游戏焦点 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| S07.07 | 唤醒后键盘响应 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| S07.08 | 实体手柄回交 | 未测 | [S07](odin3-game-mode.zh-CN.md#系统与性能) |
+| S07.09 | 扬声器听感 | 未测 | [S07](odin3-game-mode.zh-CN.md#系统与性能) |
+| S07.10 | 连续快速睡醒 | 未测 | [S07](odin3-game-mode.zh-CN.md#系统与性能) |
+| S07.11 | 下载中恢复 | 受阻 | [S07](odin3-game-mode.zh-CN.md#系统与性能) · 传输前403 |
+| S07.12 | 存档完整性 | 受阻 | [S07](odin3-game-mode.zh-CN.md#系统与性能) · 缺测试存档 |
+| S08.01 | 睡眠确认取消 | 通过 | [S08](odin3-game-mode.zh-CN.md#系统与性能) |
+| S08.02 | 重启确认取消 | 通过 | [S08](odin3-game-mode.zh-CN.md#系统与性能) |
+| S08.03 | 关机确认取消 | 通过 | [S08](odin3-game-mode.zh-CN.md#系统与性能) |
+| S08.04 | 退出客户端取消 | 通过 | [S08](odin3-game-mode.zh-CN.md#系统与性能) |
+| S08.05 | 退出账户取消 | 通过 | [S08](odin3-game-mode.zh-CN.md#系统与性能) |
+| S08.06 | 退出大屏取消 | 通过 | [S08](odin3-game-mode.zh-CN.md#系统与性能) |
+| S08.07 | 锁定不可用说明 | 通过 | [S08](odin3-game-mode.zh-CN.md#系统与性能) |
+| S08.08 | 下载开始后旧确认失效 | 未测 | [S08](odin3-game-mode.zh-CN.md#系统与性能) |
+| S09.01 | 界面缩放还原 | 通过 | [S09](odin3-game-mode.zh-CN.md#系统与性能) |
+| S09.02 | 滚动速度 | 通过 | [S09](odin3-game-mode.zh-CN.md#系统与性能) |
+| S09.03 | 平滑滚动开关 | 通过 | [S09](odin3-game-mode.zh-CN.md#系统与性能) |
+| S09.04 | 减弱菜单动效 | 通过 | [S09](odin3-game-mode.zh-CN.md#系统与性能) |
+| S09.05 | 控制器提示切换 | 通过 | [S09](odin3-game-mode.zh-CN.md#系统与性能) |
+| S09.06 | 主题切换还原 | 通过 | [S09](odin3-game-mode.zh-CN.md#系统与性能) |
+| S09.07 | 主题变体本地化 | 通过 | [S09](odin3-game-mode.zh-CN.md#系统与性能) |
+| S09.08 | 导航音效开关 | 通过 | [S09](odin3-game-mode.zh-CN.md#系统与性能) |
+| S09.09 | 导航音频播放 | 通过 | [S09](odin3-game-mode.zh-CN.md#系统与性能) |
+| S09.10 | 导航提示音实听 | 未测 | [S09](odin3-game-mode.zh-CN.md#系统与性能) |
+
+## 商店、社交与社区
+
+| 功能编号 | 可独立核验的结果 | 状态 | 依据或条件 |
+| --- | --- | --- | --- |
+| N01.01 | 商店首页栏目 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N01.02 | 搜索标注所有权 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N01.03 | 商品介绍 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N01.04 | 商品标签 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N01.05 | 商品地区价格 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N01.06 | 发现队列首项 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N01.07 | 队列逐项推进 | 未测 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N01.08 | 愿望单重新进入加载 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N01.09 | 愿望单详情完整 | 失败 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) · 389项未获取详情 |
+| N01.10 | 平台筛选及清除 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N01.11 | 预告片播放 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N01.12 | 视频暂停续播 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N01.13 | 快进 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N01.14 | 退出释放视频流 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| N01.15 | 商品兼容性说明 | 未测 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N02.01 | 购物车只读入口 | 通过 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N02.02 | 购物车返回取消 | 通过 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N02.03 | 激活框按钮关闭 | 通过 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N02.04 | 激活框返回键关闭 | 失败 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) · Esc未关闭 |
+| N02.05 | 钱包外部跳转并返回 | 通过 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N02.06 | 购买历史 | 通过 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N02.07 | 购买确认前取消 | 受阻 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺受控订单 |
+| N02.08 | 送礼取消 | 受阻 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺受控收件人 |
+| N02.09 | 退款确认前取消 | 受阻 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺测试订单 |
+| N02.10 | 地区限制提示 | 未测 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N03.01 | 好友在线状态 | 通过 | [N03](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N03.02 | 游戏中标记 | 通过 | [N03](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N03.03 | 好友代码 | 通过 | [N03](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N03.04 | 待处理邀请列表 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| N03.05 | 屏蔽列表 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| N03.06 | 添加好友入口 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| N03.07 | 最近玩家空状态 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| N03.08 | 隐身切换还原 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| N03.09 | 好友分组 | 未测 | [N03](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N03.10 | 好友资料 | 未测 | [N03](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N03.11 | 对端核对隐身 | 受阻 | [N03](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺第二账号 |
+| N03.12 | 实际邀请和撤销 | 受阻 | [N03](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺测试联系人 |
+| N03.13 | 屏蔽生效 | 受阻 | [N03](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺测试联系人 |
+| N04.01 | 单聊空历史 | 通过 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N04.02 | 中文输入不误发 | 通过 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N04.03 | 演示草稿重进保留 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
+| N04.04 | 群聊列表 | 通过 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N04.05 | 文字频道 | 通过 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N04.06 | 群聊历史 | 通过 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N04.07 | 成员栏 | 通过 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N04.08 | 表情渲染 | 失败 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) · 部分显示原文 |
+| N04.09 | 游戏邀请 | 受阻 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺测试对端 |
+| N04.10 | 消息送达 | 受阻 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺测试对端 |
+| N04.11 | 语音通话 | 受阻 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) · 仅有预告 |
+| N05.01 | 未读历史 | 通过 | [N05](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N05.02 | 全部已读入口 | 通过 | [N05](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N05.03 | 勿扰开关还原 | 通过 | [N05](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N05.04 | 隐藏预览开关 | 通过 | [N05](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N05.05 | 游戏内通知出现 | 未测 | [N05](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N05.06 | 去重 | 未测 | [N05](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N05.07 | 静音生效 | 未测 | [N05](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N05.08 | 隐私内容遮蔽 | 未测 | [N05](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N05.09 | 通知关闭后归还输入 | 未测 | [N05](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N06.01 | 个人资料浏览 | 通过 | [N06](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N06.02 | 徽章 | 通过 | [N06](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N06.03 | 评测浏览 | 通过 | [N06](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N06.04 | 新闻浏览 | 通过 | [N06](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N06.05 | 社区指南排序 | 通过 | [N06](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N06.06 | 切换工坊返回原焦点 | 通过 | [N06](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N07.01 | 库存加载 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N07.02 | 可出售筛选 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N07.03 | 交易报价交接取消 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N07.04 | 市场价格曲线 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N07.05 | 买卖报价 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N07.06 | 我的挂单加载 | 失败 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) · 重试仍失败 |
+| N07.07 | 费用未知时禁售 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N07.08 | 费用确认预览 | 受阻 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) · 费用不可用 |
+| N07.09 | 求购管理 | 未测 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N07.10 | 交易历史 | 未测 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N08.01 | 客服入口 | 通过 | [N08](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N08.02 | 安全入口 | 通过 | [N08](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N08.03 | 排障入口 | 通过 | [N08](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N08.04 | 家长控制网页边界 | 通过 | [N08](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N08.05 | 跨会话儿童限制 | 受阻 | [N08](odin3-game-mode.zh-CN.md#商店社交和社区) · 无儿童账号 |
+
+## Decky Loader 与界面宿主
+
+| 功能编号 | 可独立核验的结果 | 状态 | 依据或条件 |
+| --- | --- | --- | --- |
+| D01.01 | 识别Loader版本 | 通过 | [D01](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D01.02 | 已装插件数量 | 通过 | [D01](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D01.03 | 区分已加载与隐藏 | 通过 | [D01](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D01.04 | 按实际目录列出插件 | 通过 | [D01](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D02.01 | 列表读取后释放连接 | 通过 | [D02](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D02.02 | 关闭菜单无重连风暴 | 通过 | [D02](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D02.03 | 未启动提示 | 未测 | [D02](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D02.04 | 被占用提示 | 未测 | [D02](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D02.05 | 认证失败提示 | 未测 | [D02](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D02.06 | 请求超时提示 | 未测 | [D02](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D02.07 | 连接中断恢复 | 未测 | [D02](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D02.08 | 官方前端共存 | 未测 | [D02](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D03.01 | 首页无游戏目标 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| D03.02 | 详情游戏ID正确 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| D03.03 | 关闭插件释放WebKit进程 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| D03.04 | 单次许可后轮询可用 | 失败 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · 重复确认 |
+| D03.05 | 永久许可 | 未测 | [D03](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D03.06 | 撤销许可 | 未测 | [D03](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D03.07 | 运行中目标切换 | 未测 | [D03](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D03.08 | 非Steam目标传递 | 未测 | [D03](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D03.09 | 旧响应不串游戏 | 未测 | [D03](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D04.01 | 管理页版本显示 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| D04.02 | 查看已保存权限 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| D04.03 | 隐藏状态来回切换 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| D04.04 | 排序取消不写入 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
+| D04.05 | 禁用取消不写入 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
+| D04.06 | 重载取消不写入 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
+| D04.07 | 排序持久化 | 未测 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D04.08 | 真实启停 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺可丢弃插件 |
+| D04.09 | 真实重载 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺可丢弃插件 |
+| D04.10 | 升级 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试版本 |
+| D04.11 | 失败回滚 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试版本 |
+| D04.12 | 加载失败隔离 | 受阻 | [D04](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺故障样本 |
+| D05.01 | 隔离加载九份原版入口 | 通过 | [D05](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D05.02 | 虚拟按键后出帧 | 通过 | [D05](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D05.03 | 九个前端卸载 | 通过 | [D05](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D06.01 | 虚拟屏发现未硬编码插件 | 通过 | [D06](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D06.02 | 确认键改变控件 | 通过 | [D06](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D06.03 | 退出归还资源 | 通过 | [D06](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D06.04 | 样例补帧共存 | 通过 | [D06](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+
+## 插件功能与跨插件配合
+
+| 功能编号 | 可独立核验的结果 | 状态 | 依据或条件 |
+| --- | --- | --- | --- |
+| P01a.01 | Decky Clash ARM64 · 拒绝敏感读取 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| P01a.02 | Decky Clash ARM64 · 核心状态对照 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 未授予读取 |
+| P01a.03 | Decky Clash ARM64 · 配置读取 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 未授予读取 |
+| P01a.04 | Decky Clash ARM64 · 连接状态 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 未授予读取 |
+| P01a.05 | Decky Clash ARM64 · 切换配置 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离代理配置 |
+| P01a.06 | Decky Clash ARM64 · 操作仪表板 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 未授权 |
+| P01a.07 | Decky Clash ARM64 · 外部访问开关 | 受阻 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离网络 |
+| P01a.08 | Decky Clash ARM64 · 日志脱敏 | 未测 | [P01a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P01b.01 | Decky Clash ARM64 · 订阅导入 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 |
+| P01b.02 | Decky Clash ARM64 · 编辑订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 |
+| P01b.03 | Decky Clash ARM64 · 复制订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 |
+| P01b.04 | Decky Clash ARM64 · 排序订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 |
+| P01b.05 | Decky Clash ARM64 · 更新订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 |
+| P01b.06 | Decky Clash ARM64 · 删除订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 |
+| P01b.07 | Decky Clash ARM64 · 地理数据更新 | 未测 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P01b.08 | Decky Clash ARM64 · 升级取消 | 未测 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P01b.09 | Decky Clash ARM64 · WebDAV备份 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试端 |
+| P01b.10 | Decky Clash ARM64 · WebDAV恢复 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试端 |
+| P02a.01 | Armada Control · 全局电源配置 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02a.02 | Armada Control · 逐游戏电源配置 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02a.03 | Armada Control · 性能调整 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02a.04 | Armada Control · 风扇曲线 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02a.05 | Armada Control · 充电与散热 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02a.06 | Armada Control · 灯效 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02a.07 | Armada Control · 退出游戏还原 | 未测 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P02b.01 | Armada Control · 控制器类型切换 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02b.02 | Armada Control · 陀螺仪方向 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02b.03 | Armada Control · 手势 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02b.04 | Armada Control · 校准取消 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02b.05 | Armada Control · 屏幕刷新率 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02b.06 | Armada Control · 附屏检测 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 无附屏 |
+| P02c.01 | Armada Control · 持续读取控制面板 | 失败 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · 重复请求许可 |
+| P02c.02 | Armada Control · SSH状态控制 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02c.03 | Armada Control · MTP | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02c.04 | Armada Control · 桌面入口 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02c.05 | Armada Control · 插件休眠 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02c.06 | Armada Control · 日志查看 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02c.07 | Armada Control · 兼容映射 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P02c.08 | Armada Control · 游戏缓存取消清理 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P03a.01 | Armada Emulation · 模拟器目录 | 受阻 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · 调用涉及旧记录接管 |
+| P03a.02 | Armada Emulation · 安装状态 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 目录受阻 |
+| P03a.03 | Armada Emulation · 安装 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
+| P03a.04 | Armada Emulation · 替换 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
+| P03a.05 | Armada Emulation · 更新 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
+| P03a.06 | Armada Emulation · 任务取消 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 目录受阻 |
+| P03a.07 | Armada Emulation · 卸载 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
+| P03a.08 | Armada Emulation · 配置重置 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
+| P03b.01 | Armada Emulation · 创建模拟器快捷方式 | 受阻 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
+| P03b.02 | Armada Emulation · 启动模拟器 | 受阻 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
+| P03b.03 | Armada Emulation · 移除指定条目 | 受阻 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
+| P03b.04 | Armada Emulation · 重载入口 | 未测 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P03b.05 | Armada Emulation · 桌面入口 | 未测 | [P03b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P04a.01 | Armada Store · 商店持续读取 | 失败 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · 重复请求许可 |
+| P04a.02 | Armada Store · Android搜索 | 受阻 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P04a.03 | Armada Store · 手选导入 | 受阻 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P04a.04 | Armada Store · 应用安装 | 受阻 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试包 |
+| P04a.05 | Armada Store · 应用替换 | 受阻 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试包 |
+| P04a.06 | Armada Store · 批量更新 | 受阻 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试包 |
+| P04a.07 | Armada Store · 任务取消 | 受阻 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
+| P04a.08 | Armada Store · 失败重试不重复安装 | 未测 | [P04a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P04b.01 | Armada Store · 创建应用快捷方式 | 受阻 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试应用 |
+| P04b.02 | Armada Store · 启动指定应用 | 受阻 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试应用 |
+| P04b.03 | Armada Store · 应用退出 | 受阻 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试应用 |
+| P04b.04 | Armada Store · 移除后保留用户条目 | 受阻 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试应用 |
+| P04b.05 | Armada Store · 重载应用 | 未测 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P04b.06 | Armada Store · 切换应用 | 未测 | [P04b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P05a.01 | Wine Cellar · WineCellar原界面显示 | 通过 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P05a.02 | Wine Cellar · 工具管理服务连接 | 失败 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 状态不可用 |
+| P05a.03 | Wine Cellar · 读取设置 | 受阻 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
+| P05a.04 | Wine Cellar · 保存设置 | 受阻 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
+| P05a.05 | Wine Cellar · 可用版本列表 | 受阻 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
+| P05a.06 | Wine Cellar · 后端恢复 | 未测 | [P05a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P05b.01 | Wine Cellar · 指定Wine版本 | 受阻 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
+| P05b.02 | Wine Cellar · 指定Proton版本 | 受阻 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
+| P05b.03 | Wine Cellar · 安装工具 | 受阻 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
+| P05b.04 | Wine Cellar · 移除工具 | 受阻 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
+| P05b.05 | Wine Cellar · 使用中工具保护 | 未测 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P05b.06 | Wine Cellar · 默认工具检测 | 未测 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P05b.07 | Wine Cellar · 失效选择提示 | 未测 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P06a.01 | LSFG-VK + SGSR · 全局超分 | 受阻 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 面板停在连接 |
+| P06a.02 | LSFG-VK + SGSR · 逐游戏超分 | 受阻 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 面板停在连接 |
+| P06a.03 | LSFG-VK + SGSR · 全局补帧 | 受阻 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 面板停在连接 |
+| P06a.04 | LSFG-VK + SGSR · 逐游戏补帧 | 受阻 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 面板停在连接 |
+| P06a.05 | LSFG-VK + SGSR · 帧数优化 | 受阻 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 面板停在连接 |
+| P06a.06 | LSFG-VK + SGSR · 分区覆盖 | 未测 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P06a.07 | LSFG-VK + SGSR · 配置重置 | 未测 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P06a.08 | LSFG-VK + SGSR · 界面语言 | 未测 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P06a.09 | LSFG-VK + SGSR · DLL重扫 | 未测 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P06d.01 | LSFG-VK + SGSR · 读取层最新上报 | 失败 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · 面板停在连接 |
+| P06d.02 | LSFG-VK + SGSR · 识别游戏目标 | 受阻 | [P06d](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
+| P06d.03 | LSFG-VK + SGSR · 全局状态 | 受阻 | [P06d](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
+| P06d.04 | LSFG-VK + SGSR · 逐游戏状态 | 受阻 | [P06d](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
+| P06d.05 | LSFG-VK + SGSR · 原生与输出帧区分 | 受阻 | [P06d](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
+| P06d.06 | LSFG-VK + SGSR · 过期上报处理 | 未测 | [P06d](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P06d.07 | LSFG-VK + SGSR · 读取未改写Vela配置 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
+| P06e.01 | LSFG-VK + SGSR · 补帧编辑 | 受阻 | [P06e](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
+| P06e.02 | LSFG-VK + SGSR · 超分编辑 | 受阻 | [P06e](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
+| P06e.03 | LSFG-VK + SGSR · 取消改动 | 受阻 | [P06e](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
+| P06e.04 | LSFG-VK + SGSR · 确认保存 | 受阻 | [P06e](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
+| P06e.05 | LSFG-VK + SGSR · 恢复原值 | 受阻 | [P06e](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
+| P06b.01 | LSFG-VK + SGSR · 帧数优化页显示 | 通过 | [P06b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P06b.02 | LSFG-VK + SGSR · Turnip动态选择 | 受阻 | [P06b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 跨插件写入未通 |
+| P06b.03 | LSFG-VK + SGSR · sysmem生效 | 受阻 | [P06b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 跨插件写入未通 |
+| P06b.04 | LSFG-VK + SGSR · GMEM生效 | 受阻 | [P06b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 跨插件写入未通 |
+| P06b.05 | LSFG-VK + SGSR · 刷新率联动 | 受阻 | [P06b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 跨插件写入未通 |
+| P06b.06 | LSFG-VK + SGSR · 校准还原 | 受阻 | [P06b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 跨插件写入未通 |
+| P06c.01 | LSFG-VK + SGSR · 任务列表 | 受阻 | [P06c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
+| P06c.02 | LSFG-VK + SGSR · 结束指定测试进程 | 受阻 | [P06c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
+| P06c.03 | LSFG-VK + SGSR · 清理资源取消 | 受阻 | [P06c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
+| P06c.04 | LSFG-VK + SGSR · 系统进程保护 | 未测 | [P06c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P07.01 | Odin3 NPU Power · 只读标记 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P07.02 | Odin3 NPU Power · NPU活动状态 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P07.03 | Odin3 NPU Power · 温度传感器 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P07.04 | Odin3 NPU Power · 功耗状态 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P07.05 | Odin3 NPU Power · 档位参数 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P07.06 | Odin3 NPU Power · 核心电压上限 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P07.07 | Odin3 NPU Power · 总线电压上限 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P07.08 | Odin3 NPU Power · 深眠设置显示 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P07.09 | Odin3 NPU Power · Vela服务状态 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P07.10 | Odin3 NPU Power · 无写入操作 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P08.01 | Tech Collections · 已登录账号预览匹配项 | 失败 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · Steam账号未就绪 |
+| P08.02 | Tech Collections · 筛选匹配项 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
+| P08.03 | Tech Collections · 手选生成收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
+| P08.04 | Tech Collections · 修改收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
+| P08.05 | Tech Collections · 重复导入幂等 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
+| P08.06 | Tech Collections · 删除测试收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
+| P08.07 | Tech Collections · 重开保留 | 未测 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P08.08 | Tech Collections · 禁止写回Steam | 未测 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P09a.01 | Vela · 详情目标名称 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| P09a.02 | Vela · 模型选项展示 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| P09a.03 | Vela · 状态持续刷新 | 失败 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · 单次许可后未批准 |
+| P09a.04 | Vela · 实际切换模型 | 受阻 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 刷新受阻 |
+| P09a.05 | Vela · 分辨率生效 | 受阻 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 刷新受阻 |
+| P09a.06 | Vela · 快速网格 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P09a.07 | Vela · 精确模式 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P09a.08 | Vela · 实际NPU超分 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P09a.09 | Vela · 实际补帧 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P09a.10 | Vela · 全局暂停恢复 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P09a.11 | Vela · 重置 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P09a.12 | Vela · 仅修复目标窗口 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P09b.01 | Vela · NPU就绪状态 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| P09b.02 | Vela · 自动功耗模式显示 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
+| P09b.03 | Vela · 功耗切换联动 | 未测 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P09b.04 | Vela · 冲突提示 | 未测 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P09b.05 | Vela · 更新准备 | 受阻 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离副本 |
+| P09b.06 | Vela · 迁移 | 受阻 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离副本 |
+| P09b.07 | Vela · 取消更新 | 受阻 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离副本 |
+| P09b.08 | Vela · 回滚 | 受阻 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离副本 |
+| P09b.09 | Vela · 报告脱敏预览 | 未测 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P09b.10 | Vela · 未确认不发送 | 未测 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P10.01 | 跨插件 · Steam游戏组合 | 受阻 | [P10](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 插件写入未通 |
+| P10.02 | 跨插件 · 非Steam组合 | 受阻 | [P10](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 插件写入未通 |
+| P10.03 | 跨插件 · 跨游戏切换 | 受阻 | [P10](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 插件写入未通 |
+| P10.04 | 跨插件 · 包装器只注入一次 | 未测 | [P10](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P10.05 | 跨插件 · 保留启动参数 | 未测 | [P10](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P10.06 | 跨插件 · 环境变量继承 | 未测 | [P10](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P10.07 | 跨插件 · 保留HDR | 未测 | [P10](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P10.08 | 跨插件 · 冲突提示 | 未测 | [P10](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P10.09 | 跨插件 · 退出还原 | 未测 | [P10](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |

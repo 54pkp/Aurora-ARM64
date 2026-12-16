@@ -41,6 +41,85 @@ EN_MODULES = {
 EN_STATES = dict(zip(STATES, ("Verified", "In development", "Untested", "Known gaps", "Unsupported")))
 
 
+FEATURES = ROOT / "docs/odin3-features.zh-CN.md"
+FEATURE_STATES = ("通过", "失败", "受阻", "未测", "不支持")
+
+
+def module_for(key):
+    return "I" if key[0] == "G" and 7 <= int(key[1:3]) <= 11 else key[0]
+
+
+def parse_features(source, ledger):
+    parents = set(re.findall(r"^\s*\|\s*([AC-Z]\d{2}[a-z]?)\s*\|", source, re.M))
+    anchors = {re.sub(r"[^\w -]", "", s.lower()).replace(" ", "-")
+               for s in re.findall(r"^## (.+)$", source, re.M)}
+    groups = {key: Counter() for key in MODULES}
+    seen, labels, covered = set(), set(), Counter()
+    for number, line in enumerate(ledger.splitlines(), 1):
+        line = line.strip()
+        if not line.startswith("|") or line.startswith(("| 功能编号 |", "| --- |")):
+            continue
+        fields = [x.strip() for x in line.strip("|").split("|")]
+        if len(fields) != 4 or not line.endswith("|"):
+            raise ValueError(f"Malformed feature row at line {number}")
+        key, label, status, reference = fields
+        parent, _, suffix = key.partition(".")
+        if (parent not in parents or not re.fullmatch(r"[0-9]{2,}", suffix)
+                or suffix != f"{int(suffix):02d}" or not int(suffix)
+                or key in seen or not label or (parent, label) in labels
+                or status not in FEATURE_STATES):
+            raise ValueError(f"Invalid or duplicate feature at line {number}: {key}")
+        link = re.fullmatch(r"\[[^\]]+\]\(odin3-game-mode\.zh-CN\.md#([^)]+)\)(?: · (.+))?", reference)
+        if not link or link[1] not in anchors or (
+                status in ("失败", "受阻", "不支持") and not link[2]):
+            raise ValueError(f"Invalid feature evidence or missing reason: {key}")
+        seen.add(key)
+        labels.add((parent, label))
+        covered[parent] += 1
+        groups[module_for(parent)][status] += 1
+    if parents != set(covered):
+        raise ValueError(f"Missing feature breakdown: {sorted(parents - set(covered))}")
+    for parent, count in covered.items():
+        if any(f"{parent}.{i:02d}" not in seen for i in range(1, count + 1)):
+            raise ValueError(f"Gap in feature numbering: {parent}")
+    return groups
+
+
+def feature_summary(source, ledger, locale):
+    groups = parse_features(source, ledger)
+    totals = sum(groups.values(), Counter())
+    passed, failed, blocked, pending, excluded = (totals[k] for k in FEATURE_STATES)
+    scope = passed + failed + blocked + pending
+    if not scope:
+        raise ValueError("No in-scope features")
+    en = locale == "en"
+    names = EN_MODULES if en else MODULES
+    headings = (["Module", "In scope", "Passed", "Failed", "Blocked", "Untested", "Excluded"]
+                if en else ["模块", "计入范围", "通过", "失败", "受阻", "未测", "排除"])
+    if en:
+        intro = (f"**Feature checks passed: {passed}/{scope} ({passed / scope:.1%}).** "
+                 f"{failed} failed, {blocked} blocked, {pending} untested. "
+                 f"{excluded} unsupported checks are excluded.")
+        note = ("[Feature evidence](docs/odin3-features.zh-CN.md) tracks the latest documented "
+                "result across builds. Each in-scope check counts once. A saved setting and "
+                "its effect in a running game are separate checks. Scenario verdicts remain independent.")
+    else:
+        intro = (f"**小功能验收通过 {passed}/{scope}（{passed / scope:.1%}）。** "
+                 f"{failed} 项失败，{blocked} 项受阻，{pending} 项未测。另有 {excluded} 项明确不支持，单独列出。")
+        note = ("[逐项证据](docs/odin3-features.zh-CN.md)按历次构建的最新已知结果回填。"
+                "范围内每项等权，设置保存与游戏内生效分别计数。原场景结论独立保留。")
+
+    def row(label, counts):
+        values = [counts[k] for k in FEATURE_STATES]
+        return "| " + label + " | " + " | ".join(map(str, [sum(values[:-1]), *values])) + " |"
+
+    lines = [("### Feature acceptance" if en else "### 小功能验收"), "", intro, "", "| " + " | ".join(headings) + " |", "| --- |" + " ---: |" * 6]
+    lines.extend(row(names[key], groups[key]) for key in MODULES)
+    lines.extend([row("**Total**" if en else "**合计**", totals), "", note, "",
+                  "### Scenario acceptance" if en else "### 完整场景验收", ""])
+    return lines
+
+
 def parse(source):
     counts = {key: Counter() for key in (*MODULES, "B")}
     seen = set()
@@ -65,14 +144,14 @@ def parse(source):
             )
         seen.add(key)
         # The controller block has its own row within the G section.
-        module = "I" if key[0] == "G" and 7 <= int(key[1:3]) <= 11 else key[0]
+        module = module_for(key)
         counts[module][status] += 1
     if any(not count for count in counts.values()):
         raise ValueError("An entire module is missing from the checklist")
     return counts
 
 
-def summary(source, locale="en"):
+def summary(source, locale="en", ledger=None):
     if locale not in ("en", "zh-CN"):
         raise ValueError(f"Unsupported README language {locale}")
     groups = parse(source)
@@ -93,7 +172,7 @@ def summary(source, locale="en"):
         names = EN_MODULES
         note = (
             "Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) "
-            "has equal weight. A row counts only when all its checks pass, including "
+            "has equal weight. This retains the original verdict for each scenario, including "
             "isolated device tests where specified. "
             f"The {baselines} historical baselines and build records are excluded. "
             "This percentage measures verification coverage. It cannot predict the "
@@ -110,7 +189,7 @@ def summary(source, locale="en"):
         names = MODULES
         note = (
             "按[游戏模式验收清单](docs/odin3-game-mode.zh-CN.md)逐行等权统计。"
-            "只有整行通过才计入分子，含明确标注的掌机隔离测试。"
+            "按原场景的验收范围和状态计数，含明确标注的掌机隔离测试。"
             f"另列的 {baselines} 条历史基线与构建记录不参与计算。"
             "该比例衡量验证覆盖率，无法推算剩余工时或可玩游戏比例。"
         )
@@ -122,6 +201,7 @@ def summary(source, locale="en"):
     lines = [
         BEGIN,
         "",
+        *(feature_summary(source, ledger, locale) if ledger is not None else []),
         intro,
         "",
         "| " + " | ".join(labels) + " |",
@@ -132,12 +212,12 @@ def summary(source, locale="en"):
     return "\n".join(lines)
 
 
-def render(original, source, locale="en"):
+def render(original, source, locale="en", ledger=None):
     if original.count(BEGIN) != 1 or original.count(END) != 1:
         raise ValueError("Expected one README summary block")
     before, tail = original.split(BEGIN)
     _, after = tail.split(END)
-    return before + summary(source, locale) + after
+    return before + summary(source, locale, ledger) + after
 
 
 # Use English month names independently of the publisher's system locale.
@@ -171,16 +251,19 @@ def main():
                         help="publish or check the same UTC minute in both page headers")
     args = parser.parse_args()
     source = PLAN.read_text(encoding="utf8")
+    ledger = FEATURES.read_text(encoding="utf8")
     changes = {}
     # Validate both blocks before modifying either file.
     for locale, path in (("en", README), ("zh-CN", README_ZH)):
         text = path.read_text(encoding="utf8")
-        refreshed = render(text, source, locale)
+        refreshed = render(text, source, locale, ledger)
         if args.as_of is not None:
             refreshed = stamp(refreshed, locale, args.as_of)
         if refreshed != text:
             changes[path] = refreshed
-        print(path.name, refreshed.split(BEGIN)[1].strip().splitlines()[0])
+        for line in refreshed.split(BEGIN)[1].split(END)[0].splitlines():
+            if line.startswith("**"):
+                print(path.name, line)
     if args.check and changes:
         stale = ", ".join(path.name for path in changes)
         option = f" --as-of {args.as_of:%Y-%m-%dT%H:%MZ}" if args.as_of else ""
