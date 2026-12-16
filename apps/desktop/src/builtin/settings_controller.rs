@@ -5,8 +5,8 @@
 use super::settings::switch;
 use client::{
     BindingChoice, BindingOrigin, BuiltInTemplate, Command, CommunityCursor, CommunityLayout, ConnectionKind, Control,
-    ControllerFamily, ControllerSettings, DetectedController, InputConfigReport, LayoutDocument, LayoutRequest, Output,
-    PadCalibration, TemplateChoice,
+    ControllerFamily, ControllerSettings, DetectedController, FamilyToggles, InputConfigReport, LayoutDocument,
+    LayoutRequest, Output, PadCalibration, SteamInputDecision, TemplateChoice,
 };
 use egui::{Align, Align2, CornerRadius, Layout, Margin, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use extensions::{Action, Ctx};
@@ -33,7 +33,8 @@ struct ControllerSelection {
 
 impl ControllerSelection {
     fn unique<'a>(id: &str, ids: impl Iterator<Item = &'a str>) -> bool {
-        !id.trim().is_empty() && ids.filter(|entry| *entry == id).take(2).count() == 1
+        let trimmed = id.trim();
+        !trimmed.is_empty() && ids.filter(|entry| entry.trim() == trimmed).take(2).count() == 1
     }
 
     fn pick(&mut self, id: &str) {
@@ -60,6 +61,282 @@ impl ControllerSelection {
             self.id = ids.clone().next().filter(|id| Self::unique(id, ids)).map(str::to_owned);
         }
     }
+}
+
+/// Per-game Steam Input override matching `client::app_controller` (`0` default,
+/// `1` force enable, `2` force disable to hand raw controller input to the game).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SteamInputOverride {
+    #[default]
+    Default,
+    Enable,
+    Disable,
+}
+
+impl SteamInputOverride {
+    const ALL: [Self; 3] = [Self::Default, Self::Enable, Self::Disable];
+
+    const fn from_raw(raw: u8) -> Self {
+        match raw {
+            1 => Self::Enable,
+            2 => Self::Disable,
+            _ => Self::Default,
+        }
+    }
+
+    const fn to_raw(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::Enable => 1,
+            Self::Disable => 2,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Default => t!("Use the default settings"),
+            Self::Enable => t!("Enable Steam Input"),
+            Self::Disable => t!("Disable Steam Input"),
+        }
+    }
+}
+
+fn resolve_game_steam_input(
+    override_mode: SteamInputOverride,
+    families: &FamilyToggles,
+) -> SteamInputDecision {
+    client::resolve_steam_input(override_mode.to_raw(), families)
+}
+
+fn game_steam_input_status(
+    override_mode: SteamInputOverride,
+    families: &FamilyToggles,
+) -> String {
+    let decision = resolve_game_steam_input(override_mode, families);
+    if !decision.enabled && override_mode == SteamInputOverride::Disable {
+        t!("Aurora Steam Input and non-Xbox controller bridging are disabled for this game.").to_string()
+    } else if !decision.enabled {
+        t!("All controller families are currently turned off in global Controller settings.").to_string()
+    } else {
+        let mut active = Vec::new();
+        if families.xbox {
+            active.push(t!("Xbox"));
+        }
+        if families.playstation {
+            active.push(t!("PlayStation"));
+        }
+        if families.switch_pro {
+            active.push(t!("Switch Pro"));
+        }
+        if families.generic {
+            active.push(t!("Generic"));
+        }
+        t!("Enabled for: {list}", list = active.join(", "))
+    }
+}
+
+const BTN_A: u16 = 0x1000;
+const BTN_B: u16 = 0x2000;
+const BTN_X: u16 = 0x4000;
+const BTN_Y: u16 = 0x8000;
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaceAction {
+    Confirm,
+    Cancel,
+    WestAction,
+    NorthAction,
+}
+
+/// Synchronized face-button glyph hints and logical action mapping for Xbox
+/// vs Nintendo A/B & X/Y layouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FaceLayout {
+    nintendo: bool,
+    south_glyph: &'static str,
+    east_glyph: &'static str,
+    west_glyph: &'static str,
+    north_glyph: &'static str,
+    south_logical_bit: u16,
+    east_logical_bit: u16,
+    west_logical_bit: u16,
+    north_logical_bit: u16,
+}
+
+impl FaceLayout {
+    const fn for_nintendo(nintendo: bool) -> Self {
+        if nintendo {
+            Self {
+                nintendo: true,
+                south_glyph: "B",
+                east_glyph: "A",
+                west_glyph: "Y",
+                north_glyph: "X",
+                south_logical_bit: BTN_B,
+                east_logical_bit: BTN_A,
+                west_logical_bit: BTN_Y,
+                north_logical_bit: BTN_X,
+            }
+        } else {
+            Self {
+                nintendo: false,
+                south_glyph: "A",
+                east_glyph: "B",
+                west_glyph: "X",
+                north_glyph: "Y",
+                south_logical_bit: BTN_A,
+                east_logical_bit: BTN_B,
+                west_logical_bit: BTN_X,
+                north_logical_bit: BTN_Y,
+            }
+        }
+    }
+
+    /// Physical diamond `((south), (east), (west), (north))` synced to
+    /// calibrated `live.buttons` (which already applies `swap_nintendo_buttons`
+    /// when `nintendo_layout` is on).
+    fn diamond_state(
+        self,
+        calibrated_buttons: u16,
+    ) -> ((&'static str, bool), (&'static str, bool), (&'static str, bool), (&'static str, bool)) {
+        (
+            (self.south_glyph, calibrated_buttons & self.south_logical_bit != 0),
+            (self.east_glyph, calibrated_buttons & self.east_logical_bit != 0),
+            (self.west_glyph, calibrated_buttons & self.west_logical_bit != 0),
+            (self.north_glyph, calibrated_buttons & self.north_logical_bit != 0),
+        )
+    }
+
+    /// Confirm glyph and physical diamond position (`"south"` on Xbox, `"east"` on Nintendo).
+    #[cfg_attr(not(test), allow(dead_code))]
+    const fn confirm_hint(self) -> (&'static str, &'static str) {
+        if self.nintendo { ("A", "east") } else { ("A", "south") }
+    }
+
+    /// Cancel glyph and physical diamond position (`"east"` on Xbox, `"south"` on Nintendo).
+    #[cfg_attr(not(test), allow(dead_code))]
+    const fn cancel_hint(self) -> (&'static str, &'static str) {
+        if self.nintendo { ("B", "south") } else { ("B", "east") }
+    }
+
+    /// Map a raw physical face button bit (`0x1000` South, `0x2000` East,
+    /// `0x4000` West, `0x8000` North) to its synchronized logical action and glyph.
+    #[cfg_attr(not(test), allow(dead_code))]
+    const fn resolve_raw_button(self, raw_bit: u16) -> Option<(FaceAction, &'static str)> {
+        match (self.nintendo, raw_bit) {
+            (false, BTN_A) => Some((FaceAction::Confirm, self.south_glyph)),
+            (false, BTN_B) => Some((FaceAction::Cancel, self.east_glyph)),
+            (false, BTN_X) => Some((FaceAction::WestAction, self.west_glyph)),
+            (false, BTN_Y) => Some((FaceAction::NorthAction, self.north_glyph)),
+            (true, BTN_A) => Some((FaceAction::Cancel, self.south_glyph)),
+            (true, BTN_B) => Some((FaceAction::Confirm, self.east_glyph)),
+            (true, BTN_X) => Some((FaceAction::NorthAction, self.west_glyph)),
+            (true, BTN_Y) => Some((FaceAction::WestAction, self.north_glyph)),
+            _ => None,
+        }
+    }
+}
+
+fn is_sysfs_backend(backend: &str) -> bool {
+    backend.trim().eq_ignore_ascii_case("sysfs")
+}
+
+fn is_xbox360_virtual_pad(c: &DetectedController) -> bool {
+    if c.vendor_id == 0x045e && c.product_id == 0x028e {
+        return true;
+    }
+    if c.vendor_id == 0 && c.product_id == 0 {
+        let lower = c.name.to_ascii_lowercase();
+        return lower.contains("xbox 360") || lower.contains("x-box 360") || lower.contains("xb360");
+    }
+    false
+}
+
+/// Honest read-only motion sensor capability of the currently active controller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GyroAvailability {
+    Available,
+    UnavailableXbox360Virtual,
+    UnavailableHardware,
+    NoActiveController,
+}
+
+impl GyroAvailability {
+    fn from_controller(active: Option<&DetectedController>) -> Self {
+        let Some(pad) = active else {
+            return Self::NoActiveController;
+        };
+        if is_sysfs_backend(pad.backend) {
+            return Self::UnavailableHardware;
+        }
+        if pad.has_gyro {
+            Self::Available
+        } else if is_xbox360_virtual_pad(pad) {
+            Self::UnavailableXbox360Virtual
+        } else {
+            Self::UnavailableHardware
+        }
+    }
+
+    const fn is_available(self) -> bool {
+        matches!(self, Self::Available)
+    }
+
+    fn unavailable_note(self) -> Option<&'static str> {
+        match self {
+            Self::Available => None,
+            Self::UnavailableXbox360Virtual => Some(t!("Virtual target (Xbox 360) has no motion sensor")),
+            Self::UnavailableHardware => Some(t!("Hardware motion sensor unavailable")),
+            Self::NoActiveController => Some(t!("Motion sensors (gyro / accelerometer): not available on this controller.")),
+        }
+    }
+}
+
+fn is_addressable_controller(controllers: &[DetectedController], target: &DetectedController) -> bool {
+    let id = target.id.trim();
+    !is_sysfs_backend(target.backend)
+        && !target.backend.trim().is_empty()
+        && !id.is_empty()
+        && controllers
+            .iter()
+            .filter(|other| !is_sysfs_backend(other.backend) && other.id.trim() == id)
+            .take(2)
+            .count()
+            == 1
+}
+
+fn selected_controller<'a>(
+    selection: &ControllerSelection,
+    controllers: &'a [DetectedController],
+) -> Option<(usize, &'a DetectedController)> {
+    let id = selection.id.as_deref()?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let mut matches = controllers.iter().enumerate().filter(|(_, c)| c.id.trim() == id);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn resolve_rumble_target<'a>(
+    selection: &ControllerSelection,
+    controllers: &'a [DetectedController],
+    rumble_enabled: bool,
+) -> Option<&'a str> {
+    if !rumble_enabled {
+        return None;
+    }
+    let (_, pad) = selected_controller(selection, controllers)?;
+    (pad.has_rumble && is_addressable_controller(controllers, pad)).then_some(pad.id.as_str())
+}
+
+fn sanitize_calibration(cal: PadCalibration) -> PadCalibration {
+    cal.clamped()
+}
+
+fn sanitize_unit(v: f32, min: f32, max: f32) -> f32 {
+    if v.is_finite() { v.clamp(min, max) } else { 0.0 }
 }
 
 #[test]
@@ -533,18 +810,21 @@ impl ControllerPage {
 
         self.detected_controllers_ui(ui, t, &snapshot, &cfg);
         ui.add_space(12.0);
-        self.test_inputs_ui(ui, t, &snapshot, &cfg.calibration);
+        let active_pad = selected_controller(&self.selected_controller, &snapshot.controllers).map(|(_, c)| c);
+        let gyro_availability = GyroAvailability::from_controller(active_pad);
+        self.test_inputs_ui(ui, t, &snapshot, &cfg.calibration, gyro_availability);
         ui.add_space(12.0);
         steam_input_families_ui(ui, t, &mut cfg);
         ui.add_space(12.0);
-        calibration_ui(ui, t, &mut cfg.calibration);
+        calibration_ui(ui, t, &mut cfg.calibration, gyro_availability);
 
         if cfg != before {
-            client::set_controller_settings(cfg);
+            cfg.calibration = sanitize_calibration(cfg.calibration);
+            client::set_controller_settings(cfg.clone());
         }
 
         ui.add_space(12.0);
-        self.bindings_inspector_ui(ui, t, ctx);
+        self.bindings_inspector_ui(ui, t, ctx, &cfg.families);
     }
 
     fn detected_controllers_ui(
@@ -639,7 +919,10 @@ impl ControllerPage {
                             if !unique {
                                 w::pill(ui, t!("Controller identity unavailable"), t.away, t.away.gamma_multiply(0.14));
                             } else {
-                                if c.has_rumble && cfg.calibration.rumble_enabled {
+                                if c.has_rumble
+                                    && cfg.calibration.rumble_enabled
+                                    && is_addressable_controller(&snapshot.controllers, c)
+                                {
                                     let btn = ui.push_id(("controller-rumble", &c.id), |ui| {
                                         w::button(ui, t, None, t!("Vibrate"), w::Kind::Secondary, w::Size::Sm)
                                     }).inner;
@@ -692,12 +975,14 @@ impl ControllerPage {
         t: &Theme,
         snapshot: &client::DetectionSnapshot,
         cal: &PadCalibration,
+        gyro_availability: GyroAvailability,
     ) {
-        let selected = self.selected_controller.id.as_deref().and_then(|id| {
-            let mut matches = snapshot.controllers.iter().enumerate().filter(|(_, c)| c.id == id);
-            let first = matches.next()?;
-            matches.next().is_none().then_some(first)
-        });
+        let selected = selected_controller(&self.selected_controller, &snapshot.controllers);
+        let rumble_target = resolve_rumble_target(
+            &self.selected_controller,
+            &snapshot.controllers,
+            cal.rumble_enabled,
+        );
 
         w::card(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -705,6 +990,13 @@ impl ControllerPage {
                 ui.label(w::text_semibold(t!("Test Device Inputs"), 16.0, t.text));
                 if let Some((index, c)) = selected {
                     ui.label(w::text(format!("·  #{} · {}", index + 1, c.name), 13.0, t.text_dim));
+                }
+                if let Some(target_id) = rumble_target {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if w::button(ui, t, None, t!("Vibrate"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                            client::trigger_test_rumble(target_id);
+                        }
+                    });
                 }
             });
             ui.add_space(6.0);
@@ -759,12 +1051,9 @@ impl ControllerPage {
                         button_pill(ui, t, "Menu", b(0x0010));
                     });
                     ui.add_space(10.0);
-                    let (south, east, west, north) = if nintendo {
-                        ("B", "A", "Y", "X")
-                    } else {
-                        ("A", "B", "X", "Y")
-                    };
-                    face_diamond(ui, t, (south, b(0x1000)), (east, b(0x2000)), (west, b(0x4000)), (north, b(0x8000)));
+                    let (south, east, west, north) =
+                        FaceLayout::for_nintendo(nintendo).diamond_state(live.buttons);
+                    face_diamond(ui, t, south, east, west, north);
                     if live.misc || live.touchpad || live.paddles.iter().any(|p| *p) {
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
@@ -806,10 +1095,15 @@ impl ControllerPage {
             ui.add_space(10.0);
             w::panel(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if !c.has_gyro {
-                    ui.label(w::text(t!("Motion sensors (gyro / accelerometer): not available on this controller."), 12.5, t.text_dim));
+                if !gyro_availability.is_available() {
+                    let msg = gyro_availability
+                        .unavailable_note()
+                        .unwrap_or_else(|| t!("Motion sensors (gyro / accelerometer): not available on this controller."));
+                    ui.add(egui::Label::new(w::text(msg, 12.5, t.text_dim)).wrap());
                 } else if !cal.gyro_enabled {
                     ui.label(w::text(t!("Motion sensors are disabled in Calibration & Deadzones below."), 12.5, t.away));
+                } else if !live.has_motion {
+                    ui.label(w::text(t!("Waiting for motion data…"), 12.5, t.text_dim));
                 } else {
                     ui.label(w::text_medium(t!("Motion sensors"), 13.0, t.text));
                     ui.add_space(4.0);
@@ -834,7 +1128,7 @@ impl ControllerPage {
         });
     }
 
-    fn bindings_inspector_ui(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+    fn bindings_inspector_ui(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, families: &FamilyToggles) {
         let games = available_games(ctx);
         w::card(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -910,6 +1204,25 @@ impl ControllerPage {
             if self.selected_app != Some(app_id) {
                 return;
             }
+            ui.add_space(8.0);
+            let current_override = SteamInputOverride::from_raw(client::app_controller(app_id));
+            let override_decision = resolve_game_steam_input(current_override, families);
+            w::panel(t).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    ui.label(w::text_semibold(t!("Steam Input"), 13.0, t.text));
+                    for mode in SteamInputOverride::ALL {
+                        if w::chip(ui, t, mode.label(), current_override == mode).clicked() && current_override != mode {
+                            client::set_app_controller(app_id, mode.to_raw());
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                let status = game_steam_input_status(current_override, families);
+                let color = if override_decision.enabled { t.text_dim } else { t.away };
+                ui.add(egui::Label::new(w::text(status, 12.0, color)).wrap());
+            });
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
@@ -1636,7 +1949,8 @@ fn steam_input_families_ui(ui: &mut Ui, t: &Theme, cfg: &mut ControllerSettings)
     });
 }
 
-fn calibration_ui(ui: &mut Ui, t: &Theme, cal: &mut PadCalibration) {
+fn calibration_ui(ui: &mut Ui, t: &Theme, cal: &mut PadCalibration, gyro: GyroAvailability) {
+    let gyro_available = gyro.is_available();
     w::card(t).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -1679,7 +1993,7 @@ fn calibration_ui(ui: &mut Ui, t: &Theme, cal: &mut PadCalibration) {
 
                 ui.label(w::text_medium(t!("Gyro sensitivity"), 13.5, t.text));
                 ui.add_enabled(
-                    cal.gyro_enabled,
+                    gyro_available && cal.gyro_enabled,
                     egui::Slider::new(&mut cal.gyro_sensitivity, 0.1..=4.0)
                         .step_by(0.05)
                         .custom_formatter(|v, _| format!("{v:.2}×")),
@@ -1688,13 +2002,25 @@ fn calibration_ui(ui: &mut Ui, t: &Theme, cal: &mut PadCalibration) {
             });
 
         ui.add_space(10.0);
-        switch(
-            ui,
-            t,
-            t!("Enable gyroscope & motion sensors"),
-            t!("Forward controller gyro and accelerometer data to games that request motion."),
-            &mut cal.gyro_enabled,
-        );
+        if gyro_available {
+            switch(
+                ui,
+                t,
+                t!("Enable gyroscope & motion sensors"),
+                t!("Forward controller gyro and accelerometer data to games that request motion."),
+                &mut cal.gyro_enabled,
+            );
+        } else {
+            // Keep gyro visibly reported as unavailable without mutating the
+            // user's saved preference for motion-capable controllers.
+            let note = gyro
+                .unavailable_note()
+                .unwrap_or_else(|| t!("Motion sensors (gyro / accelerometer): not available on this controller."));
+            ui.add_enabled_ui(false, |ui| {
+                let mut shown = false;
+                switch(ui, t, t!("Enable gyroscope & motion sensors"), note, &mut shown);
+            });
+        }
         switch(
             ui,
             t,
@@ -2251,16 +2577,20 @@ fn stick_pad(ui: &mut Ui, t: &Theme, label: &str, raw_x: f32, raw_y: f32, cal_x:
     p.line_segment([pos2(c.x - radius, c.y), pos2(c.x + radius, c.y)], Stroke::new(1.0, t.border));
     p.line_segment([pos2(c.x, c.y - radius), pos2(c.x, c.y + radius)], Stroke::new(1.0, t.border));
     // Deadzone ring
-    let dz_r = radius * deadzone.clamp(0.0, 0.95);
+    let dz_r = radius * sanitize_unit(deadzone, 0.0, 0.50);
     if dz_r > 1.0 {
         p.circle_filled(c, dz_r, t.accent.gamma_multiply(0.10));
         p.circle_stroke(c, dz_r, Stroke::new(1.0, t.accent.gamma_multiply(0.55)));
     }
     // Raw stick dot (subtle)
-    let raw_pos = pos2(c.x + raw_x.clamp(-1.0, 1.0) * radius, c.y - raw_y.clamp(-1.0, 1.0) * radius);
+    let raw_x = sanitize_unit(raw_x, -1.0, 1.0);
+    let raw_y = sanitize_unit(raw_y, -1.0, 1.0);
+    let cal_x = sanitize_unit(cal_x, -1.0, 1.0);
+    let cal_y = sanitize_unit(cal_y, -1.0, 1.0);
+    let raw_pos = pos2(c.x + raw_x * radius, c.y - raw_y * radius);
     p.circle_filled(raw_pos, 3.5, t.text_faint);
     // Calibrated stick dot
-    let cal_pos = pos2(c.x + cal_x.clamp(-1.0, 1.0) * radius, c.y - cal_y.clamp(-1.0, 1.0) * radius);
+    let cal_pos = pos2(c.x + cal_x * radius, c.y - cal_y * radius);
     p.circle_filled(cal_pos, 6.0, if clicked { t.play } else { t.accent });
 
     ui.label(w::text(format!("{cal_x:+.2}, {cal_y:+.2}"), 11.5, t.text_dim).monospace());
@@ -2268,6 +2598,9 @@ fn stick_pad(ui: &mut Ui, t: &Theme, label: &str, raw_x: f32, raw_y: f32, cal_x:
 }
 
 fn trigger_bar(ui: &mut Ui, t: &Theme, label: &str, raw: f32, cal: f32, threshold: f32) {
+    let raw = sanitize_unit(raw, 0.0, 1.0);
+    let cal = sanitize_unit(cal, 0.0, 1.0);
+    let threshold = sanitize_unit(threshold, 0.0, 0.50);
     ui.horizontal(|ui| {
         ui.label(w::text_medium(label, 12.0, t.text_dim));
         let (rect, _) = ui.allocate_exact_size(vec2(110.0, 14.0), Sense::hover());
@@ -2275,14 +2608,14 @@ fn trigger_bar(ui: &mut Ui, t: &Theme, label: &str, raw: f32, cal: f32, threshol
         let r = CornerRadius::same(4);
         p.rect_filled(rect, r, t.raised);
         if raw > 0.0 {
-            let w_raw = rect.width() * raw.clamp(0.0, 1.0);
+            let w_raw = rect.width() * raw;
             p.rect_filled(Rect::from_min_size(rect.min, vec2(w_raw, rect.height())), r, t.text_faint.gamma_multiply(0.35));
         }
         if cal > 0.0 {
-            let w_cal = rect.width() * cal.clamp(0.0, 1.0);
+            let w_cal = rect.width() * cal;
             p.rect_filled(Rect::from_min_size(rect.min, vec2(w_cal, rect.height())), r, t.accent);
         }
-        let th_x = rect.left() + rect.width() * threshold.clamp(0.0, 0.95);
+        let th_x = rect.left() + rect.width() * threshold;
         p.line_segment([pos2(th_x, rect.top()), pos2(th_x, rect.bottom())], Stroke::new(1.5, t.away));
         p.rect_stroke(rect, r, Stroke::new(1.0, t.border), StrokeKind::Inside);
         ui.label(w::text(format!("{:.0}%", cal * 100.0), 11.5, t.text_dim).monospace());
@@ -2349,14 +2682,16 @@ fn paint_key_box(p: &egui::Painter, t: &Theme, rect: Rect, label: &str, active: 
 
 fn motion_axis_group(ui: &mut Ui, t: &Theme, title: &str, vals: [f32; 3], scale: f32) {
     ui.label(w::text_medium(title, 12.0, t.text_dim));
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     for (name, val) in [("X", vals[0]), ("Y", vals[1]), ("Z", vals[2])] {
+        let val = if val.is_finite() { val } else { 0.0 };
         ui.horizontal(|ui| {
             ui.label(w::text(name, 11.5, t.text_faint).monospace());
             let (rect, _) = ui.allocate_exact_size(vec2(140.0, 10.0), Sense::hover());
             let p = ui.painter();
             let r = CornerRadius::same(3);
             p.rect_filled(rect, r, t.surface);
-            let norm = (val / scale).clamp(-1.0, 1.0);
+            let norm = sanitize_unit(val / safe_scale, -1.0, 1.0);
             let mid = rect.center().x;
             let bar = if norm >= 0.0 {
                 Rect::from_min_max(pos2(mid, rect.top()), pos2(mid + rect.width() * 0.5 * norm, rect.bottom()))
@@ -2367,5 +2702,266 @@ fn motion_axis_group(ui: &mut Ui, t: &Theme, title: &str, vals: [f32; 3], scale:
             p.line_segment([pos2(mid, rect.top()), pos2(mid, rect.bottom())], Stroke::new(1.0, t.border));
             ui.label(w::text(format!("{val:+.2}"), 11.5, t.text_dim).monospace());
         });
+    }
+}
+
+#[cfg(test)]
+mod controller_hardening_tests {
+    use super::*;
+
+    fn make_pad(id: &str, name: &str, vid: u16, pid: u16, backend: &'static str, has_rumble: bool, has_gyro: bool) -> DetectedController {
+        DetectedController {
+            id: id.into(),
+            name: name.into(),
+            family: ControllerFamily::classify(0, vid, name),
+            vendor_id: vid,
+            product_id: pid,
+            connection: ConnectionKind::Wired,
+            slot: Some(0),
+            battery_percent: None,
+            backend,
+            has_rumble,
+            has_gyro,
+            live: Default::default(),
+        }
+    }
+
+    struct AppControllerGuard(Vec<AppId>);
+    impl Drop for AppControllerGuard {
+        fn drop(&mut self) {
+            for id in &self.0 {
+                client::set_app_controller(*id, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn global_vs_per_game_steam_input_isolation_and_raw_handback() {
+        let all_on = FamilyToggles::default();
+        let xbox_only = FamilyToggles {
+            xbox: true,
+            playstation: false,
+            switch_pro: false,
+            generic: false,
+        };
+        let all_off = FamilyToggles {
+            xbox: false,
+            playstation: false,
+            switch_pro: false,
+            generic: false,
+        };
+
+        // Turning off Steam Input for a game hands raw controller input back unconditionally.
+        let disabled = resolve_game_steam_input(SteamInputOverride::Disable, &all_on);
+        assert_eq!(
+            disabled,
+            SteamInputDecision {
+                enabled: false,
+                families_mask: 0,
+                use_shm_bridge: false,
+            }
+        );
+        assert_eq!(
+            game_steam_input_status(SteamInputOverride::Disable, &all_on),
+            t!("Aurora Steam Input and non-Xbox controller bridging are disabled for this game.")
+        );
+
+        // Default & Enable honor global family toggles.
+        assert!(resolve_game_steam_input(SteamInputOverride::Default, &xbox_only).enabled);
+        assert!(resolve_game_steam_input(SteamInputOverride::Enable, &xbox_only).enabled);
+        assert!(!resolve_game_steam_input(SteamInputOverride::Default, &all_off).enabled);
+        assert!(!resolve_game_steam_input(SteamInputOverride::Enable, &all_off).enabled);
+        assert_eq!(
+            game_steam_input_status(SteamInputOverride::Default, &all_off),
+            t!("All controller families are currently turned off in global Controller settings.")
+        );
+
+        // Out-of-range raw values normalize safely to Default.
+        assert_eq!(SteamInputOverride::from_raw(0), SteamInputOverride::Default);
+        assert_eq!(SteamInputOverride::from_raw(1), SteamInputOverride::Enable);
+        assert_eq!(SteamInputOverride::from_raw(2), SteamInputOverride::Disable);
+        assert_eq!(SteamInputOverride::from_raw(99), SteamInputOverride::Default);
+
+        // Per-game persistence across re-entering settings never mutates unrelated games.
+        const GAME_A: AppId = 990_701;
+        const GAME_B: AppId = 990_702;
+        const GAME_C: AppId = 990_703;
+        let _cleanup = AppControllerGuard(vec![GAME_A, GAME_B, GAME_C]);
+
+        client::set_app_controller(GAME_A, SteamInputOverride::Disable.to_raw());
+        client::set_app_controller(GAME_B, SteamInputOverride::Enable.to_raw());
+        client::set_app_controller(GAME_C, SteamInputOverride::Default.to_raw());
+
+        let mut page = ControllerPage::default();
+        page.open_arg(&format!("controller:{GAME_A}"));
+        assert_eq!(page.selected_app, Some(GAME_A));
+        assert_eq!(SteamInputOverride::from_raw(client::app_controller(GAME_A)), SteamInputOverride::Disable);
+        assert_eq!(client::effective_controller_override(GAME_A, 0), 2);
+
+        // Re-enter settings on GAME_B and back to GAME_A: saved overrides stay isolated.
+        page.open_arg(&format!("controller:{GAME_B}"));
+        assert_eq!(SteamInputOverride::from_raw(client::app_controller(GAME_B)), SteamInputOverride::Enable);
+        assert_eq!(SteamInputOverride::from_raw(client::app_controller(GAME_A)), SteamInputOverride::Disable);
+        assert_eq!(SteamInputOverride::from_raw(client::app_controller(GAME_C)), SteamInputOverride::Default);
+
+        page.open_arg(&format!("controller:{GAME_A}"));
+        assert_eq!(SteamInputOverride::from_raw(client::app_controller(GAME_A)), SteamInputOverride::Disable);
+        assert_eq!(SteamInputOverride::from_raw(client::app_controller(GAME_B)), SteamInputOverride::Enable);
+    }
+
+    #[test]
+    fn nintendo_and_xbox_ab_swap_synchronizes_glyph_hints_and_action_semantics() {
+        let xbox = FaceLayout::for_nintendo(false);
+        assert_eq!(xbox.confirm_hint(), ("A", "south"));
+        assert_eq!(xbox.cancel_hint(), ("B", "east"));
+        assert_eq!(xbox.resolve_raw_button(BTN_A), Some((FaceAction::Confirm, "A")));
+        assert_eq!(xbox.resolve_raw_button(BTN_B), Some((FaceAction::Cancel, "B")));
+        assert_eq!(xbox.resolve_raw_button(BTN_X), Some((FaceAction::WestAction, "X")));
+        assert_eq!(xbox.resolve_raw_button(BTN_Y), Some((FaceAction::NorthAction, "Y")));
+
+        // Xbox: pressing physical South (calibrated BTN_A) lights up bottom "A".
+        let (south, east, west, north) = xbox.diamond_state(BTN_A);
+        assert_eq!(south, ("A", true));
+        assert_eq!(east, ("B", false));
+        assert_eq!(west, ("X", false));
+        assert_eq!(north, ("Y", false));
+
+        let nintendo = FaceLayout::for_nintendo(true);
+        assert_eq!(nintendo.confirm_hint(), ("A", "east"));
+        assert_eq!(nintendo.cancel_hint(), ("B", "south"));
+        // Physical East (0x2000) is Nintendo "A" (Confirm); physical South (0x1000) is Nintendo "B" (Cancel).
+        assert_eq!(nintendo.resolve_raw_button(BTN_B), Some((FaceAction::Confirm, "A")));
+        assert_eq!(nintendo.resolve_raw_button(BTN_A), Some((FaceAction::Cancel, "B")));
+        assert_eq!(nintendo.resolve_raw_button(BTN_Y), Some((FaceAction::WestAction, "X")));
+        assert_eq!(nintendo.resolve_raw_button(BTN_X), Some((FaceAction::NorthAction, "Y")));
+
+        // On Nintendo layout, client::pads already swapped physical East -> calibrated BTN_A (Confirm).
+        // The visual diamond must light up the RIGHT ("A") dot, NEVER double-swapping to bottom ("B").
+        let (south, east, west, north) = nintendo.diamond_state(BTN_A);
+        assert_eq!(south, ("B", false));
+        assert_eq!(east, ("A", true));
+        assert_eq!(west, ("Y", false));
+        assert_eq!(north, ("X", false));
+
+        // Pressing physical South -> calibrated BTN_B (Cancel) lights up bottom ("B").
+        let (south, east, _, _) = nintendo.diamond_state(BTN_B);
+        assert_eq!(south, ("B", true));
+        assert_eq!(east, ("A", false));
+    }
+
+    #[test]
+    fn deadzone_and_calibration_clamping_rejects_out_of_range_and_non_finite_values() {
+        let clamped = sanitize_calibration(PadCalibration {
+            left_deadzone: -0.25,
+            right_deadzone: 0.99,
+            trigger_threshold: f32::NAN,
+            gyro_enabled: true,
+            gyro_sensitivity: f32::INFINITY,
+            rumble_enabled: true,
+            nintendo_layout: false,
+        });
+        assert_eq!(clamped.left_deadzone, 0.0);
+        assert_eq!(clamped.right_deadzone, 0.50);
+        assert_eq!(clamped.trigger_threshold, PadCalibration::default().trigger_threshold);
+        assert_eq!(clamped.gyro_sensitivity, PadCalibration::default().gyro_sensitivity);
+
+        let clamped_low = sanitize_calibration(PadCalibration {
+            left_deadzone: f32::NEG_INFINITY,
+            right_deadzone: 0.25,
+            trigger_threshold: 1.5,
+            gyro_enabled: false,
+            gyro_sensitivity: 0.01,
+            rumble_enabled: false,
+            nintendo_layout: true,
+        });
+        assert_eq!(clamped_low.left_deadzone, PadCalibration::default().left_deadzone);
+        assert_eq!(clamped_low.right_deadzone, 0.25);
+        assert_eq!(clamped_low.trigger_threshold, 0.50);
+        assert_eq!(clamped_low.gyro_sensitivity, 0.1);
+
+        assert_eq!(sanitize_unit(f32::NAN, 0.0, 0.50), 0.0);
+        assert_eq!(sanitize_unit(f32::INFINITY, -1.0, 1.0), 0.0);
+        assert_eq!(sanitize_unit(0.85, 0.0, 0.50), 0.50);
+        assert_eq!(sanitize_unit(-2.0, -1.0, 1.0), -1.0);
+    }
+
+    #[test]
+    fn rumble_target_routes_strictly_to_selected_addressable_device() {
+        let odin_xb = make_pad("odin-xb360", "Microsoft X-Box 360 pad", 0x045e, 0x028e, "SDL3", true, false);
+        let usb_ds5 = make_pad("usb-ds5", "DualSense Wireless Controller", 0x054c, 0x0ce6, "SDL3", true, true);
+        let no_rumble = make_pad("bt-lite", "Lite Pad", 0x1234, 0x5678, "SDL3", false, false);
+        let sysfs_only = make_pad("sysfs-pad", "Readonly Pad", 0x045e, 0x028e, "sysfs", true, false);
+        let pads = vec![odin_xb.clone(), usb_ds5.clone(), no_rumble.clone(), sysfs_only.clone()];
+
+        let mut selection = ControllerSelection::default();
+        selection.refresh(pads.iter().map(|p| p.id.as_str()));
+        assert_eq!(resolve_rumble_target(&selection, &pads, true), Some("odin-xb360"));
+        assert_eq!(resolve_rumble_target(&selection, &pads, false), None);
+
+        // Explicit pick routes rumble to USB DualSense, never to Odin pad.
+        selection.pick("usb-ds5");
+        assert_eq!(resolve_rumble_target(&selection, &pads, true), Some("usb-ds5"));
+
+        // Selecting a device without rumble returns None.
+        selection.pick("bt-lite");
+        assert_eq!(resolve_rumble_target(&selection, &pads, true), None);
+
+        // Selecting a read-only sysfs row never attempts rumble.
+        selection.pick("sysfs-pad");
+        assert_eq!(resolve_rumble_target(&selection, &pads, true), None);
+
+        // Disconnecting the explicitly selected pad never redirects rumble to another controller.
+        selection.pick("usb-ds5");
+        let after_unplug = vec![odin_xb.clone()];
+        selection.refresh(after_unplug.iter().map(|p| p.id.as_str()));
+        assert!(selection.disconnected);
+        assert_eq!(resolve_rumble_target(&selection, &after_unplug, true), None);
+
+        // Whitespace-colliding duplicate IDs are rejected as non-addressable.
+        let dup_a = make_pad("pad-1", "Pad A", 0x045e, 0x028e, "SDL3", true, false);
+        let dup_b = make_pad(" pad-1 ", "Pad B", 0x045e, 0x028e, "SDL3", true, false);
+        let dup_pads = vec![dup_a, dup_b];
+        selection.pick("pad-1");
+        assert_eq!(resolve_rumble_target(&selection, &dup_pads, true), None);
+    }
+
+    #[test]
+    fn gyro_availability_honestly_reports_unavailability_on_odin_xbox360_virtual_target() {
+        let odin_xb360 = make_pad("odin-xb", "Microsoft X-Box 360 pad", 0x045e, 0x028e, "SDL3", true, false);
+        let xb360_name_only = make_pad("xb-name", "InputPlumber Xbox 360 Controller", 0, 0, "SDL3", true, false);
+        let dualsense = make_pad("ds5", "DualSense Wireless Controller", 0x054c, 0x0ce6, "SDL3", true, true);
+        let generic_no_gyro = make_pad("gen", "Generic USB Gamepad", 0x1234, 0x0001, "SDL3", false, false);
+        let sysfs_ds5 = make_pad("sysfs-ds5", "DualSense Wireless Controller", 0x054c, 0x0ce6, "sysfs", true, true);
+
+        let odin_avail = GyroAvailability::from_controller(Some(&odin_xb360));
+        assert_eq!(odin_avail, GyroAvailability::UnavailableXbox360Virtual);
+        assert!(!odin_avail.is_available());
+        assert_eq!(
+            odin_avail.unavailable_note(),
+            Some(t!("Virtual target (Xbox 360) has no motion sensor"))
+        );
+
+        assert_eq!(
+            GyroAvailability::from_controller(Some(&xb360_name_only)),
+            GyroAvailability::UnavailableXbox360Virtual
+        );
+
+        let ds5_avail = GyroAvailability::from_controller(Some(&dualsense));
+        assert_eq!(ds5_avail, GyroAvailability::Available);
+        assert!(ds5_avail.is_available());
+        assert_eq!(ds5_avail.unavailable_note(), None);
+
+        assert_eq!(
+            GyroAvailability::from_controller(Some(&generic_no_gyro)),
+            GyroAvailability::UnavailableHardware
+        );
+        assert_eq!(
+            GyroAvailability::from_controller(Some(&sysfs_ds5)),
+            GyroAvailability::UnavailableHardware
+        );
+        assert_eq!(
+            GyroAvailability::from_controller(None),
+            GyroAvailability::NoActiveController
+        );
     }
 }

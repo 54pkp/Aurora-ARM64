@@ -61,6 +61,10 @@ impl Key {
     }
 }
 
+/// Minimum interval between repeated `Back` (`ui_back`) activations within an
+/// open overlay to reject microswitch bounce without delaying intentional taps.
+const BACK_BOUNCE_GUARD: Duration = Duration::from_millis(80);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Step {
     Ignore,
@@ -84,6 +88,7 @@ pub(super) struct Gate {
     escape: Option<Instant>,
     awaiting: Option<Instant>,
     repeat: Option<(Key, Instant)>,
+    last_back: Option<Instant>,
 }
 
 impl Gate {
@@ -149,6 +154,9 @@ impl Gate {
         }
         if down {
             self.held |= mask;
+            if matches!(key, Key::Guide | Key::Quick | Key::East) {
+                self.repeat = None;
+            }
         } else {
             self.held &= !mask;
             if self.repeat.is_some_and(|(held, _)| held == key) {
@@ -202,6 +210,11 @@ impl Gate {
         }
         if matches!(key, Key::Up | Key::Down | Key::Left | Key::Right) {
             self.repeat = Some((key, now + Duration::from_millis(380)));
+        } else if key == Key::East {
+            if self.last_back.is_some_and(|prev| now.saturating_duration_since(prev) < BACK_BOUNCE_GUARD) {
+                return Step::Ignore;
+            }
+            self.last_back = Some(now);
         }
         self.send(key, now)
     }
@@ -269,6 +282,61 @@ impl Gate {
         self.draining
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_captured(&self) -> bool {
+        self.captured
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn held_mask(&self) -> u32 {
+        self.held
+    }
+
+    /// Immediately release grab on abnormal overlay exit or compositor fault.
+    /// Any buttons still physically held are moved to `blocked` so their later
+    /// release never triggers a stale chord or re-acquires capture.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn force_release(&mut self) -> Step {
+        if !self.captured {
+            self.blocked |= self.held;
+            self.held = 0;
+            self.repeat = None;
+            return Step::Ignore;
+        }
+        let blocked = self.blocked | self.held;
+        let debouncer = self.debouncer;
+        *self = Self {
+            blocked,
+            debouncer,
+            ..Self::default()
+        };
+        Step::Release
+    }
+
+    /// Clear held keys belonging to a controller that disconnected mid-press.
+    /// Unlike normal key-up, unplugging a held `Guide` or `Quick` button never
+    /// synthesizes an open tap, and immediately releases grab if draining or
+    /// still waiting on an unmapped transient capture.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn cancel_held_keys(&mut self, released_mask: u32) -> Step {
+        if released_mask == 0 {
+            return Step::Ignore;
+        }
+        self.held &= !released_mask;
+        self.blocked &= !released_mask;
+        if released_mask & Key::Guide.mask() != 0 {
+            self.escape = None;
+            self.guide_chord = false;
+        }
+        if self.repeat.is_some_and(|(held, _)| released_mask & held.mask() != 0) {
+            self.repeat = None;
+        }
+        if self.captured && self.held == 0 && (self.draining || (!self.visible && !self.open_sent)) {
+            return self.release();
+        }
+        Step::Ignore
+    }
+
     fn release(&mut self) -> Step {
         *self = Self {
             blocked: self.blocked,
@@ -304,6 +372,238 @@ impl Gate {
             return self.send(key, now);
         }
         Step::Ignore
+    }
+}
+
+/// Physical controller stream descriptor for multi-controller hotplug routing.
+/// Multiple InputPlumber virtual targets (for example `deck-uhid` + `xb360`
+/// backed by the same `CompositeDevice0`) share one `physical_id` so only one
+/// active stream emits actions per physical pad.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PadStream {
+    pub stream_id: String,
+    pub physical_id: String,
+    pub target_kind: String,
+    pub builtin: bool,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn canonical_physical_id(composite_path: Option<&str>, transport_id: &str) -> String {
+    if let Some(composite) = composite_path.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("composite:{composite}")
+    } else {
+        format!("device:{}", transport_id.trim())
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn stream_priority(target_kind: &str) -> u8 {
+    match target_kind.trim().to_ascii_lowercase().as_str() {
+        "deck-uhid" | "deck" => 3,
+        "native" | "usb" | "bt" | "bluetooth" | "ds5" | "ds5-edge" | "ds4" | "switch-pro" => 2,
+        "xb360" | "xbox-360" | "xbox360" => 1,
+        _ => 0,
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+struct PhysicalPad {
+    physical_id: String,
+    builtin: bool,
+    streams: Vec<PadStream>,
+    active_stream_id: String,
+    held: u32,
+}
+
+impl PhysicalPad {
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn best_stream_id(&self) -> Option<&str> {
+        self.streams
+            .iter()
+            .enumerate()
+            .max_by(|(idx_a, a), (idx_b, b)| {
+                stream_priority(&a.target_kind)
+                    .cmp(&stream_priority(&b.target_kind))
+                    .then_with(|| idx_b.cmp(idx_a))
+            })
+            .map(|(_, s)| s.stream_id.as_str())
+    }
+}
+
+/// Multi-controller hotplug coordinator wrapping [`Gate`].
+///
+/// Guarantees:
+/// - Physical device deduplication: when InputPlumber exposes both `deck-uhid`
+///   and `xb360` for the same composite pad, only the highest-priority stream
+///   drives the gate (zero double input).
+/// - Clean unplug recovery: disconnecting a pad clears all of its held buttons
+///   immediately (zero stuck keys or runaway repeats) and releases grab if the
+///   gate was draining on those buttons.
+/// - Stable controller ordering: built-in pad stays slot 0 when connected and
+///   external USB/BT pads retain relative connection order across hotplugs.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Default, Debug)]
+pub(super) struct MultiPadRouter {
+    pads: Vec<PhysicalPad>,
+    gate: Gate,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl MultiPadRouter {
+    pub fn connect(&mut self, stream: PadStream) -> bool {
+        let stream_id = stream.stream_id.trim();
+        let physical_id = stream.physical_id.trim();
+        if stream_id.is_empty() || physical_id.is_empty() {
+            return false;
+        }
+        let normalized = PadStream {
+            stream_id: stream_id.to_owned(),
+            physical_id: physical_id.to_owned(),
+            target_kind: stream.target_kind.trim().to_owned(),
+            builtin: stream.builtin,
+        };
+        if let Some(pad) = self.pads.iter_mut().find(|p| p.physical_id == normalized.physical_id) {
+            if pad.streams.iter().any(|s| s.stream_id == normalized.stream_id) {
+                return false;
+            }
+            pad.builtin |= normalized.builtin;
+            pad.streams.push(normalized);
+            // Only switch the primary stream while idle so a hot-added mirror
+            // never splits a held button press and its release across streams.
+            if pad.held == 0
+                && let Some(best) = pad.best_stream_id()
+            {
+                pad.active_stream_id = best.to_owned();
+            }
+            return true;
+        }
+        let active_stream_id = normalized.stream_id.clone();
+        let builtin = normalized.builtin;
+        let entry = PhysicalPad {
+            physical_id: normalized.physical_id.clone(),
+            builtin,
+            streams: vec![normalized],
+            active_stream_id,
+            held: 0,
+        };
+        if builtin && self.pads.first().is_none_or(|first| !first.builtin) {
+            self.pads.insert(0, entry);
+        } else {
+            self.pads.push(entry);
+        }
+        true
+    }
+
+    pub fn disconnect(&mut self, stream_id: &str) -> Step {
+        let stream_id = stream_id.trim();
+        let Some(pad_idx) = self
+            .pads
+            .iter()
+            .position(|p| p.streams.iter().any(|s| s.stream_id == stream_id))
+        else {
+            return Step::Ignore;
+        };
+        let was_active = self.pads[pad_idx].active_stream_id == stream_id;
+        self.pads[pad_idx].streams.retain(|s| s.stream_id != stream_id);
+
+        let mut step = Step::Ignore;
+        if was_active {
+            let dropped = std::mem::take(&mut self.pads[pad_idx].held);
+            let still_held_elsewhere = self.other_pads_held_mask(pad_idx);
+            let cleared = dropped & !still_held_elsewhere;
+            if cleared != 0 {
+                step = self.gate.cancel_held_keys(cleared);
+            }
+            if let Some(next_primary) = self.pads[pad_idx].best_stream_id() {
+                self.pads[pad_idx].active_stream_id = next_primary.to_owned();
+            }
+        }
+        if self.pads[pad_idx].streams.is_empty() {
+            self.pads.remove(pad_idx);
+        }
+        step
+    }
+
+    pub fn event(&mut self, stream_id: &str, action: &str, value: f64, now: Instant) -> Step {
+        let stream_id = stream_id.trim();
+        let Some(pad_idx) = self.pads.iter().position(|p| p.active_stream_id == stream_id) else {
+            return Step::Ignore;
+        };
+        let Some(key) = Key::from_action(action) else {
+            return Step::Ignore;
+        };
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Step::Ignore;
+        }
+        let down = value >= 0.5;
+        let mask = key.mask();
+        let other_held = self.other_pads_held_mask(pad_idx);
+
+        if down {
+            if self.pads[pad_idx].held & mask != 0 {
+                return Step::Ignore;
+            }
+            self.pads[pad_idx].held |= mask;
+            if other_held & mask != 0 {
+                return Step::Ignore;
+            }
+            self.gate.event(action, value, now)
+        } else {
+            let had_bit = self.pads[pad_idx].held & mask != 0;
+            self.pads[pad_idx].held &= !mask;
+            // Re-elect the highest-priority stream once this pad returns to idle
+            // (for example if `deck-uhid` attached while `xb360` had a button held).
+            if self.pads[pad_idx].held == 0
+                && let Some(best) = self.pads[pad_idx].best_stream_id()
+                && best != self.pads[pad_idx].active_stream_id
+            {
+                self.pads[pad_idx].active_stream_id = best.to_owned();
+            }
+            if !had_bit || other_held & mask != 0 {
+                return Step::Ignore;
+            }
+            self.gate.event(action, value, now)
+        }
+    }
+
+    fn other_pads_held_mask(&self, skip_idx: usize) -> u32 {
+        self.pads
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx != skip_idx)
+            .fold(0, |acc, (_, pad)| acc | pad.held)
+    }
+
+    pub fn ordered_pads(&self) -> Vec<&str> {
+        self.pads.iter().map(|p| p.physical_id.as_str()).collect()
+    }
+
+    pub fn active_stream(&self, physical_id: &str) -> Option<&str> {
+        self.pads
+            .iter()
+            .find(|p| p.physical_id == physical_id)
+            .map(|p| p.active_stream_id.as_str())
+    }
+
+    pub fn pad_held_mask(&self, physical_id: &str) -> u32 {
+        self.pads
+            .iter()
+            .find(|p| p.physical_id == physical_id)
+            .map_or(0, |p| p.held)
+    }
+
+    pub fn total_held_mask(&self) -> u32 {
+        self.pads.iter().fold(0, |acc, pad| acc | pad.held)
+    }
+
+    pub fn gate(&self) -> &Gate {
+        &self.gate
+    }
+
+    pub fn gate_mut(&mut self) -> &mut Gate {
+        &mut self.gate
     }
 }
 
@@ -497,5 +797,256 @@ mod tests {
         assert_eq!(g.event("ui_guide", 1.0, t_guide + Duration::from_millis(40)), Step::Acquire);
         assert_eq!(g.event("ui_guide", 0.0, t_guide + Duration::from_millis(45)), Step::Release);
         assert_eq!(g.deadline(), None);
+    }
+
+    #[test]
+    fn guide_chords_rapid_repeat_back_bounce_and_no_leaked_face_buttons() {
+        use crate::bigpicture::quick_access::chord_bridge::CHORD_DEBOUNCE;
+        let mut g = Gate::default();
+        let t0 = Instant::now();
+
+        // 1. Guide+A opens QAM once; repeated A or X during the same Guide hold never double-triggers.
+        assert_eq!(g.event("ui_guide", 1.0, t0), Step::Acquire);
+        assert_eq!(g.event("ui_accept", 1.0, t0), Step::Key(Key::Quick));
+        assert_eq!(g.event("ui_accept", 0.0, t0 + Duration::from_millis(10)), Step::Ignore);
+        assert_eq!(g.event("ui_accept", 1.0, t0 + Duration::from_millis(15)), Step::Ignore);
+        assert_eq!(g.event("ui_action", 1.0, t0 + Duration::from_millis(20)), Step::Ignore);
+        g.mapped();
+        assert_eq!(g.event("ui_action", 0.0, t0 + Duration::from_millis(25)), Step::Ignore);
+        assert_eq!(g.event("ui_accept", 0.0, t0 + Duration::from_millis(30)), Step::Ignore);
+        assert_eq!(g.event("ui_guide", 0.0, t0 + Duration::from_millis(35)), Step::Ignore);
+
+        // 2. Back microswitch bounce (< 80ms) never double-triggers, and pressing Back stops held D-pad repeat.
+        let t_nav = t0 + Duration::from_millis(50);
+        assert_eq!(g.event("ui_down", 1.0, t_nav), Step::Key(Key::Down));
+        g.ack();
+        assert_eq!(g.event("ui_back", 1.0, t_nav + Duration::from_millis(10)), Step::Key(Key::East));
+        g.ack();
+        // Repeat for held Down was cancelled by Back press.
+        assert_eq!(g.due(t_nav + Duration::from_millis(500)), Step::Ignore);
+        assert_eq!(g.event("ui_down", 0.0, t_nav + Duration::from_millis(15)), Step::Ignore);
+        assert_eq!(g.event("ui_back", 0.0, t_nav + Duration::from_millis(20)), Step::Ignore);
+        // Rapid bounce 25ms after first Back is suppressed.
+        assert_eq!(g.event("ui_back", 1.0, t_nav + Duration::from_millis(35)), Step::Ignore);
+        assert_eq!(g.event("ui_back", 0.0, t_nav + Duration::from_millis(40)), Step::Ignore);
+        // Intentional Back at >= BACK_BOUNCE_GUARD succeeds.
+        let t_back2 = t_nav + Duration::from_millis(10) + BACK_BOUNCE_GUARD;
+        assert_eq!(g.event("ui_back", 1.0, t_back2), Step::Key(Key::East));
+        assert_eq!(g.closed(t_back2), Step::Ignore);
+        assert_eq!(g.event("ui_back", 0.0, t_back2 + Duration::from_millis(5)), Step::Release);
+        assert!(!g.is_captured());
+
+        // 3. Rapid Guide+A retry inside CHORD_DEBOUNCE drains cleanly without leaking A to the game.
+        let t_bounce = t0 + Duration::from_millis(120);
+        assert_eq!(g.event("ui_guide", 1.0, t_bounce), Step::Acquire);
+        assert_eq!(g.event("ui_accept", 1.0, t_bounce), Step::Ignore);
+        assert!(g.draining());
+        assert_eq!(g.event("ui_guide", 0.0, t_bounce + Duration::from_millis(5)), Step::Ignore);
+        assert_eq!(g.event("ui_accept", 0.0, t_bounce + Duration::from_millis(10)), Step::Release);
+        assert!(!g.is_captured());
+
+        // 4. Guide+X opens OSK once, and a rapid Guide+X bounce drains cleanly without leaking X.
+        let t_osk = t0 + CHORD_DEBOUNCE + Duration::from_millis(50);
+        assert_eq!(g.event("ui_guide", 1.0, t_osk), Step::Acquire);
+        assert_eq!(g.event("ui_action", 1.0, t_osk), Step::Key(Key::Keyboard));
+        g.mapped();
+        assert_eq!(g.closed(t_osk + Duration::from_millis(10)), Step::Ignore);
+        assert_eq!(g.event("ui_guide", 0.0, t_osk + Duration::from_millis(15)), Step::Ignore);
+        assert_eq!(g.event("ui_action", 0.0, t_osk + Duration::from_millis(20)), Step::Release);
+
+        let t_osk_bounce = t_osk + Duration::from_millis(60);
+        assert_eq!(g.event("ui_guide", 1.0, t_osk_bounce), Step::Acquire);
+        assert_eq!(g.event("ui_action", 1.0, t_osk_bounce), Step::Ignore);
+        assert!(g.draining());
+        assert_eq!(g.event("ui_action", 0.0, t_osk_bounce + Duration::from_millis(5)), Step::Ignore);
+        assert_eq!(g.event("ui_guide", 0.0, t_osk_bounce + Duration::from_millis(10)), Step::Release);
+        assert_eq!(g.deadline(), None);
+    }
+
+    #[test]
+    fn abnormal_overlay_exit_immediately_releases_grab_and_blocks_held_chord_releases() {
+        use crate::bigpicture::quick_access::chord_bridge::CHORD_DEBOUNCE;
+        let mut g = Gate::default();
+        let t = Instant::now();
+
+        // Idle force_release is a no-op.
+        assert_eq!(g.force_release(), Step::Ignore);
+
+        // Open via Guide+A, then simulate abnormal overlay crash while Guide & A are still held.
+        assert_eq!(g.event("ui_guide", 1.0, t), Step::Acquire);
+        assert_eq!(g.event("ui_accept", 1.0, t), Step::Key(Key::Quick));
+        assert!(g.is_captured());
+        assert_eq!(g.force_release(), Step::Release);
+        assert!(!g.is_captured());
+        assert!(!g.draining());
+        assert_eq!(g.held_mask(), 0);
+        assert_eq!(g.deadline(), None);
+
+        // Releasing the still-held Guide and A after fault never triggers a Guide tap or leaks.
+        assert_eq!(g.event("ui_guide", 0.0, t + Duration::from_millis(10)), Step::Ignore);
+        assert_eq!(g.event("ui_accept", 0.0, t + Duration::from_millis(15)), Step::Ignore);
+        assert!(!g.is_captured());
+
+        // After debounce, a fresh Guide tap works cleanly again.
+        let t_next = t + CHORD_DEBOUNCE + Duration::from_millis(10);
+        assert_eq!(g.event("ui_guide", 1.0, t_next), Step::Acquire);
+        assert_eq!(g.event("ui_guide", 0.0, t_next + Duration::from_millis(5)), Step::Key(Key::Guide));
+        g.mapped();
+        assert_eq!(g.closed(t_next + Duration::from_millis(10)), Step::Release);
+    }
+
+    #[test]
+    fn multi_controller_deduplicates_inputplumber_deck_and_xb360_targets() {
+        let mut router = MultiPadRouter::default();
+        let t = Instant::now();
+        let composite = canonical_physical_id(Some("/org/shadowblip/InputPlumber/CompositeDevice0"), "ev0");
+
+        // Built-in Odin 3 pad exposes deck-uhid and xb360 from the same CompositeDevice0.
+        assert!(router.connect(PadStream {
+            stream_id: "ip:CompositeDevice0:deck-uhid".into(),
+            physical_id: composite.clone(),
+            target_kind: "deck-uhid".into(),
+            builtin: true,
+        }));
+        assert!(router.connect(PadStream {
+            stream_id: "ip:CompositeDevice0:xb360".into(),
+            physical_id: composite.clone(),
+            target_kind: "xb360".into(),
+            builtin: true,
+        }));
+        // Duplicate connect of the same stream is idempotent.
+        assert!(!router.connect(PadStream {
+            stream_id: "ip:CompositeDevice0:xb360".into(),
+            physical_id: composite.clone(),
+            target_kind: "xb360".into(),
+            builtin: true,
+        }));
+
+        assert_eq!(router.ordered_pads(), vec![composite.as_str()]);
+        assert_eq!(router.active_stream(&composite), Some("ip:CompositeDevice0:deck-uhid"));
+
+        // Pressing Guide+A on both mirrored streams yields exactly ONE Acquire and ONE Key::Quick.
+        assert_eq!(router.event("ip:CompositeDevice0:deck-uhid", "ui_guide", 1.0, t), Step::Acquire);
+        assert_eq!(router.event("ip:CompositeDevice0:xb360", "ui_guide", 1.0, t), Step::Ignore);
+        assert_eq!(router.event("ip:CompositeDevice0:deck-uhid", "ui_accept", 1.0, t), Step::Key(Key::Quick));
+        assert_eq!(router.event("ip:CompositeDevice0:xb360", "ui_accept", 1.0, t), Step::Ignore);
+        router.gate_mut().mapped();
+        assert_eq!(router.event("ip:CompositeDevice0:deck-uhid", "ui_accept", 0.0, t), Step::Ignore);
+        assert_eq!(router.event("ip:CompositeDevice0:xb360", "ui_accept", 0.0, t), Step::Ignore);
+        assert_eq!(router.event("ip:CompositeDevice0:deck-uhid", "ui_guide", 0.0, t), Step::Ignore);
+        assert_eq!(router.event("ip:CompositeDevice0:xb360", "ui_guide", 0.0, t), Step::Ignore);
+
+        // D-pad Down duplicated across deck-uhid + xb360 produces only ONE Down press.
+        assert_eq!(router.event("ip:CompositeDevice0:deck-uhid", "ui_down", 1.0, t), Step::Key(Key::Down));
+        assert_eq!(router.event("ip:CompositeDevice0:xb360", "ui_down", 1.0, t), Step::Ignore);
+        router.gate_mut().ack();
+
+        // If deck-uhid disconnects while Down is held, held state clears (zero stuck keys)
+        // and xb360 seamlessly takes over without changing controller order.
+        assert_eq!(router.disconnect("ip:CompositeDevice0:deck-uhid"), Step::Ignore);
+        assert_eq!(router.ordered_pads(), vec![composite.as_str()]);
+        assert_eq!(router.active_stream(&composite), Some("ip:CompositeDevice0:xb360"));
+        assert_eq!(router.pad_held_mask(&composite), 0);
+        assert_eq!(router.gate().held_mask(), 0);
+        assert_eq!(router.gate().deadline(), None);
+
+        // Now xb360 drives Back and closes cleanly.
+        assert_eq!(router.event("ip:CompositeDevice0:xb360", "ui_back", 1.0, t), Step::Key(Key::East));
+        assert_eq!(router.gate_mut().closed(t), Step::Ignore);
+        assert_eq!(router.event("ip:CompositeDevice0:xb360", "ui_back", 0.0, t), Step::Release);
+
+        // Reattaching deck-uhid while idle promotes it back to primary with no duplicate slot.
+        assert!(router.connect(PadStream {
+            stream_id: "ip:CompositeDevice0:deck-uhid".into(),
+            physical_id: composite.clone(),
+            target_kind: "deck-uhid".into(),
+            builtin: true,
+        }));
+        assert_eq!(router.ordered_pads(), vec![composite.as_str()]);
+        assert_eq!(router.active_stream(&composite), Some("ip:CompositeDevice0:deck-uhid"));
+    }
+
+    #[test]
+    fn multi_controller_hotplug_disconnect_reconnect_clears_stuck_keys_and_preserves_order() {
+        let mut router = MultiPadRouter::default();
+        let t = Instant::now();
+        let odin = canonical_physical_id(Some("CompositeDevice0"), "builtin");
+        let usb = canonical_physical_id(None, "usb-1-2.1");
+        let bt = canonical_physical_id(None, "bt-aa:bb:cc:dd:ee:ff");
+
+        assert!(router.connect(PadStream {
+            stream_id: "odin-deck".into(),
+            physical_id: odin.clone(),
+            target_kind: "deck-uhid".into(),
+            builtin: true,
+        }));
+        assert!(router.connect(PadStream {
+            stream_id: "usb-ds5".into(),
+            physical_id: usb.clone(),
+            target_kind: "ds5".into(),
+            builtin: false,
+        }));
+        assert!(router.connect(PadStream {
+            stream_id: "bt-switch".into(),
+            physical_id: bt.clone(),
+            target_kind: "switch-pro".into(),
+            builtin: false,
+        }));
+        assert_eq!(router.ordered_pads(), vec![odin.as_str(), usb.as_str(), bt.as_str()]);
+
+        // Open overlay from Odin pad, then hold Down on USB pad and yank USB mid-hold.
+        assert_eq!(router.event("odin-deck", "ui_guide", 1.0, t), Step::Acquire);
+        assert_eq!(router.event("odin-deck", "ui_guide", 0.0, t), Step::Key(Key::Guide));
+        router.gate_mut().mapped();
+        assert_eq!(router.event("usb-ds5", "ui_down", 1.0, t), Step::Key(Key::Down));
+        router.gate_mut().ack();
+        assert_ne!(router.gate().deadline(), None);
+
+        assert_eq!(router.disconnect("usb-ds5"), Step::Ignore);
+        assert_eq!(router.ordered_pads(), vec![odin.as_str(), bt.as_str()]);
+        assert_eq!(router.total_held_mask(), 0);
+        assert_eq!(router.gate().held_mask(), 0);
+        assert_eq!(router.gate().deadline(), None);
+
+        // Close overlay while BT pad holds Back; unplugging BT immediately releases grab to game!
+        assert_eq!(router.event("bt-switch", "ui_back", 1.0, t), Step::Key(Key::East));
+        assert_eq!(router.gate_mut().closed(t), Step::Ignore);
+        assert!(router.gate().draining());
+        assert_eq!(router.disconnect("bt-switch"), Step::Release);
+        assert!(!router.gate().is_captured());
+        assert_eq!(router.ordered_pads(), vec![odin.as_str()]);
+
+        // Reconnect USB, hold Guide on USB (transient capture before tap), and unplug USB:
+        // must release grab immediately WITHOUT emitting a spurious Key::Guide tap!
+        assert!(router.connect(PadStream {
+            stream_id: "usb-ds5".into(),
+            physical_id: usb.clone(),
+            target_kind: "ds5".into(),
+            builtin: false,
+        }));
+        assert_eq!(router.ordered_pads(), vec![odin.as_str(), usb.as_str()]);
+        let t2 = t + Duration::from_millis(250);
+        assert_eq!(router.event("usb-ds5", "ui_guide", 1.0, t2), Step::Acquire);
+        assert_eq!(router.disconnect("usb-ds5"), Step::Release);
+        assert!(!router.gate().is_captured());
+        assert_eq!(router.total_held_mask(), 0);
+
+        // Reconnect USB, then unplug and reconnect Odin 3 built-in pad:
+        // built-in pad cleanly returns to slot 0 while USB remains intact.
+        assert!(router.connect(PadStream {
+            stream_id: "usb-ds5".into(),
+            physical_id: usb.clone(),
+            target_kind: "ds5".into(),
+            builtin: false,
+        }));
+        assert_eq!(router.disconnect("odin-deck"), Step::Ignore);
+        assert_eq!(router.ordered_pads(), vec![usb.as_str()]);
+        assert!(router.connect(PadStream {
+            stream_id: "odin-deck".into(),
+            physical_id: odin.clone(),
+            target_kind: "deck-uhid".into(),
+            builtin: true,
+        }));
+        assert_eq!(router.ordered_pads(), vec![odin.as_str(), usb.as_str()]);
     }
 }

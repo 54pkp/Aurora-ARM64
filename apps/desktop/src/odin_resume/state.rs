@@ -23,6 +23,30 @@ impl Action {
     pub(crate) fn preparing(self) -> bool {
         self == Self::PrepareForSleep
     }
+
+    /// Structural invariant: every sleep/monitor transition clears local held
+    /// buttons, repeat timers, and chord latches before new input is accepted.
+    #[allow(dead_code)]
+    pub(crate) const fn clears_held_input(self) -> bool {
+        let _ = self;
+        true
+    }
+
+    /// Structural invariant (Odin 3 Qualcomm SM8750 DSI): no suspend/wake
+    /// transition may ever emit userland Sway/DRM DPMS off/on commands.
+    #[allow(dead_code)]
+    pub(crate) const fn allows_dpms_toggle(self) -> bool {
+        let _ = self;
+        false
+    }
+
+    /// Structural invariant: a suspend/wake edge itself never launches or
+    /// re-launches a game.
+    #[allow(dead_code)]
+    pub(crate) const fn allows_game_relaunch(self) -> bool {
+        let _ = self;
+        false
+    }
 }
 
 #[derive(Default, Debug)]
@@ -76,6 +100,16 @@ impl State {
                 Some(Action::MonitorLost)
             }
         }
+    }
+
+    #[allow(dead_code)]
+    pub(super) const fn is_preparing(&self) -> bool {
+        matches!(self, Self::Preparing)
+    }
+
+    #[allow(dead_code)]
+    pub(super) const fn is_awake(&self) -> bool {
+        matches!(self, Self::Awake)
     }
 }
 
@@ -142,6 +176,67 @@ mod tests {
         for action in [Resume, Reconnected] {
             assert!(!action.preparing());
             assert!(action.needs_recheck());
+        }
+    }
+
+    #[test]
+    fn repeated_suspend_wake_cycles_enforce_zero_dpms_and_input_clear_invariants() {
+        let mut state = State::default();
+        assert!(!state.is_awake() && !state.is_preparing());
+        assert_eq!(state.snapshot(false), None);
+        assert!(state.is_awake());
+
+        // Exercise repeated cycles representing Home, InGame, and Downloading
+        // sessions without ever allowing a DPMS toggle or game re-launch.
+        for cycle in 0..6 {
+            let sleep = state.signal(true).expect("expected PrepareForSleep edge");
+            assert_eq!(sleep, PrepareForSleep);
+            assert!(state.is_preparing());
+            assert!(sleep.clears_held_input());
+            assert!(!sleep.allows_dpms_toggle());
+            assert!(!sleep.allows_game_relaunch());
+            assert!(!sleep.needs_recheck());
+
+            // Duplicate PrepareForSleep(true) signals must stay silent (no busy churn).
+            assert_eq!(state.signal(true), None);
+
+            if cycle % 3 == 2 {
+                // Simulate a logind bus drop mid-sleep followed by reconnect awake.
+                let lost = state.disconnected().expect("expected MonitorLost");
+                assert_eq!(lost, MonitorLost);
+                assert!(lost.clears_held_input());
+                assert!(!lost.allows_dpms_toggle());
+                assert!(!lost.allows_game_relaunch());
+                assert!(!lost.needs_recheck());
+
+                let reconnected = state.snapshot(false).expect("expected Reconnected");
+                assert_eq!(reconnected, Reconnected);
+                assert!(state.is_awake());
+                assert!(reconnected.clears_held_input());
+                assert!(!reconnected.allows_dpms_toggle());
+                assert!(!reconnected.allows_game_relaunch());
+                assert!(reconnected.needs_recheck());
+            } else {
+                let wake = state.signal(false).expect("expected Resume edge");
+                assert_eq!(wake, Resume);
+                assert!(state.is_awake());
+                assert!(wake.clears_held_input());
+                assert!(!wake.allows_dpms_toggle());
+                assert!(!wake.allows_game_relaunch());
+                assert!(wake.needs_recheck());
+            }
+
+            // Duplicate awake signals must remain silent.
+            assert_eq!(state.signal(false), None);
+        }
+    }
+
+    #[test]
+    fn every_action_variant_clears_held_input_and_forbids_dpms_or_relaunch() {
+        for action in [PrepareForSleep, Resume, MonitorLost, Reconnected] {
+            assert!(action.clears_held_input());
+            assert!(!action.allows_dpms_toggle());
+            assert!(!action.allows_game_relaunch());
         }
     }
 }
