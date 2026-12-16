@@ -10,7 +10,7 @@
 
 A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to use Aurora from sign-in through game launch, the in-game menu and resume. The interface uses Rust and egui. Games use native Wayland where possible, with Xwayland, FEX, Wine or Proton when needed.
 
-**Development preview · 16 Dec 2026, 17:27 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
+**Development preview · 16 Dec 2026, 18:27 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
 
 **VVVVVV, TUNIC, and Toukiden 2 (approved Steam handoff) all ran fullscreen on Odin 3 with zero Gamescope.** All 17 Round-1 physical-screen failures are now cleared (17/17 passed). Keep your current launcher available while end-to-end checklist regression continues.
 
@@ -26,7 +26,7 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 
 **On-device tests.** Round 1 covered 86 scenarios. Of those, 58 passed, 17 failed, 8 were blocked and 3 were observations. All 17 failures passed their second-round retests. In [round 3](docs/odin3-game-mode.zh-CN.md#第三轮内屏回归), [build `300253b`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49795854604) ran VVVVVV at 1920 × 1080 on the 120 Hz internal display. Closing the game returned focus to its details page by the second 200 ms check after closing the window. After a display ownership error on reboot, restarting Steam Game Mode restored the display.
 
-**December 17 device checks.** [Build `c009c82`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49835015576) passed 2,115 automated tests with 3 ignored. On Odin 3, account and family information (C03) and community browsing (N06) passed. In VVVVVV, touch and controller handoff, menu toggling and navigation worked in the first session. A later run exposed intermittent game detection and a focus regression (W11). A pending attention flag kept Aurora hidden after exit. Clearing only that flag restored the launcher within about 80 ms. Scanout recovery, the keyboard shortcut and market listings remain open.
+**December 17 device checks.** [Build `c009c82`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49835015576) passed 2,115 automated tests with 3 ignored. Odin 3 resumed from sleep at Home and in VVVVVV, retaining game focus and the audio stream. The trailer played and the Tech Collections visibility change was reversed. Collection preview failed, three downloads returned HTTP 403, and five saved performance settings had no corresponding variables in the game process. Focus recovery and direct scanout remain open. [Device evidence and retest queue](docs/odin3-game-mode.zh-CN.md)
 
 **Current limitations.** A manifest download returned HTTP 403. The cause remains open. The full regression, in-game text entry, cloud conflict handling, physical suspend and resume, TUNIC Steamworks integration and direct scanout during gameplay still need verification.
 
