@@ -44,6 +44,7 @@ pub(crate) mod wifi_clock;
 pub(crate) mod personalization;
 pub(crate) mod notif_rules;
 pub(crate) mod accessibility;
+pub(crate) mod armada_power;
 
 impl SystemStatus {
     pub(crate) fn battery_display(&self, bolt: &str) -> Option<String> {
