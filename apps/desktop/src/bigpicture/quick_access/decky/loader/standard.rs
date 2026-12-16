@@ -2,15 +2,15 @@
 //! plugin. JavaScript supplies only a method and positional JSON arguments.
 //! See upstream frontend/src/plugin-loader.tsx and backend/decky_loader/{loader,wsrouter}.py.
 
-use super::super::inventory::{Plugin, Status, displayable};
+use super::super::inventory::{Inventory, Plugin, Status, displayable};
 use super::{
-    CONNECTION, Failure, LIMIT, Socket, acknowledge, check_session, connect, decode_inventory, inventory_call, request_id,
-    valid_label,
+    CONNECTION, Failure, LIMIT, Socket, acknowledge, check_connect_backoff, check_session, connect, decode_inventory,
+    inventory_call, record_connect_outcome, request_id, valid_label,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::sync::{
-    Arc, Mutex as StdMutex,
+    Arc,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant as StdInstant};
@@ -23,28 +23,47 @@ use tracing::instrument::WithSubscriber;
 const OPEN_TIME: Duration = Duration::from_secs(3);
 const CALL_TIME: Duration = Duration::from_secs(10);
 const CLOSE_TIME: Duration = Duration::from_millis(300);
-const BACKOFF_BASE: Duration = Duration::from_millis(500);
-const BACKOFF_MAX: Duration = Duration::from_secs(30);
-const BACKOFF_MAX_SHIFT: u32 = 8;
 const NPU: &str = "Odin3 NPU Power";
-
-static OPEN_BACKOFF: StdMutex<ReconnectBackoff> = StdMutex::new(ReconnectBackoff::new());
 
 /// Passive local installation facts observed without network, process, or
 /// socket side-effect probes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Consumed by host diagnostics and D02 resilience tests.
 pub(in super::super) struct LocalPresence {
     pub loader_installed: bool,
     pub plugins_dir_present: bool,
 }
 
+impl LocalPresence {
+    #[allow(dead_code)] // Used by D02 passive detection diagnostics and unit tests.
+    pub(in super::super) fn detect_at(home: &std::path::Path) -> Self {
+        let homebrew = home.join("homebrew");
+        let services = homebrew.join("services");
+        let loader_installed = std::fs::symlink_metadata(services.join("PluginLoader"))
+            .is_ok_and(|m| m.is_file())
+            || std::fs::symlink_metadata(services.join(".loader.version"))
+                .is_ok_and(|m| m.is_file());
+        let plugins_dir_present = std::fs::symlink_metadata(homebrew.join("plugins"))
+            .is_ok_and(|m| m.is_dir());
+        Self {
+            loader_installed,
+            plugins_dir_present,
+        }
+    }
+
+    pub(in super::super) fn from_inventory(local: &Inventory) -> Self {
+        Self {
+            loader_installed: local.loader_installed || local.version.is_some(),
+            plugins_dir_present: !local.unavailable,
+        }
+    }
+}
+
 /// Side-effect-free D02 classification of Decky Loader runtime state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Consumed by host diagnostics and D02 resilience tests.
 pub(in super::super) enum LoaderCondition {
     NotInstalled,
     Stopped,
+    Unreachable,
     Busy,
     AuthFailed,
     Timeout,
@@ -63,13 +82,17 @@ impl LoaderCondition {
 
     #[allow(dead_code)]
     pub(in super::super) const fn is_transient(self) -> bool {
-        matches!(self, Self::Stopped | Self::Busy | Self::Timeout | Self::Disconnected)
+        matches!(
+            self,
+            Self::Stopped | Self::Unreachable | Self::Busy | Self::Timeout | Self::Disconnected
+        )
     }
 
     #[allow(dead_code)]
     pub(in super::super) const fn to_failure(self) -> Failure {
         match self {
             Self::NotInstalled | Self::Stopped => Failure::NoLoader,
+            Self::Unreachable => Failure::Unreachable,
             Self::Busy => Failure::Busy,
             Self::AuthFailed => Failure::Auth,
             Self::Timeout => Failure::Timeout,
@@ -82,13 +105,19 @@ impl LoaderCondition {
 
 /// Classify a Loader failure using only passive local presence metadata
 /// (never performs network, process, or socket probes).
-#[allow(dead_code)]
 pub(in super::super) const fn classify_failure(failure: Failure, presence: LocalPresence) -> LoaderCondition {
     match failure {
         Failure::Steam => LoaderCondition::OfficialSteamRunning,
-        Failure::NoLoader | Failure::Unreachable => {
+        Failure::NoLoader => {
             if presence.loader_installed {
                 LoaderCondition::Stopped
+            } else {
+                LoaderCondition::NotInstalled
+            }
+        }
+        Failure::Unreachable => {
+            if presence.loader_installed {
+                LoaderCondition::Unreachable
             } else {
                 LoaderCondition::NotInstalled
             }
@@ -101,100 +130,12 @@ pub(in super::super) const fn classify_failure(failure: Failure, presence: Local
     }
 }
 
-/// Bounded exponential backoff preventing reconnect storms and avoiding
-/// repeated probes while Loader is unavailable or official Steam is running.
-#[derive(Clone, Copy, Debug)]
-struct ReconnectBackoff {
-    failures: u32,
-    blocked_until: Option<StdInstant>,
-    last_failure: Option<Failure>,
-}
-
-impl ReconnectBackoff {
-    const fn new() -> Self {
-        Self {
-            failures: 0,
-            blocked_until: None,
-            last_failure: None,
-        }
-    }
-
-    fn delay_for(failures: u32) -> Duration {
-        if failures == 0 {
-            return Duration::ZERO;
-        }
-        let shift = failures.saturating_sub(1).min(BACKOFF_MAX_SHIFT);
-        let factor = 1u32 << shift;
-        BACKOFF_BASE.saturating_mul(factor).min(BACKOFF_MAX)
-    }
-
-    fn check(&self, now: StdInstant) -> Result<(), Failure> {
-        if self.blocked_until.is_some_and(|until| now < until) {
-            return Err(match self.last_failure {
-                Some(Failure::Steam) => Failure::Steam,
-                _ => Failure::Busy,
-            });
-        }
-        Ok(())
-    }
-
-    fn should_backoff(failure: Failure) -> bool {
-        matches!(
-            failure,
-            Failure::Steam
-                | Failure::NoLoader
-                | Failure::Unreachable
-                | Failure::Busy
-                | Failure::Auth
-                | Failure::Timeout
-                | Failure::Interrupted
-                | Failure::Session
-        )
-    }
-
-    fn record_failure(&mut self, failure: Failure, now: StdInstant) -> Duration {
-        if !Self::should_backoff(failure) {
-            return Duration::ZERO;
-        }
-        self.failures = self.failures.saturating_add(1);
-        let delay = Self::delay_for(self.failures);
-        self.blocked_until = now.checked_add(delay);
-        self.last_failure = Some(failure);
-        delay
-    }
-
-    fn record_success(&mut self) {
-        self.failures = 0;
-        self.blocked_until = None;
-        self.last_failure = None;
-    }
-
-    #[cfg(test)]
-    fn remaining(&self, now: StdInstant) -> Duration {
-        self.blocked_until
-            .map_or(Duration::ZERO, |until| until.saturating_duration_since(now))
-    }
-}
-
 fn check_open_backoff(now: StdInstant) -> Result<(), Failure> {
-    match OPEN_BACKOFF.lock() {
-        Ok(guard) => guard.check(now),
-        Err(_) => Err(Failure::Busy),
-    }
+    check_connect_backoff(now)
 }
 
 fn finish_open_attempt(result: &Result<Session, Failure>, view_closed: bool, now: StdInstant) {
-    let mut guard = match OPEN_BACKOFF.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    match result {
-        Ok(_) => guard.record_success(),
-        Err(failure) if !view_closed => {
-            let _ = guard.record_failure(*failure, now);
-        }
-        Err(_) => {}
-    }
+    record_connect_outcome(result, view_closed, now);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -647,6 +588,7 @@ mod tests;
 
 #[cfg(test)]
 mod resilience_tests {
+    use super::super::{BACKOFF_BASE, BACKOFF_MAX, ReconnectBackoff};
     use super::*;
 
     #[test]
@@ -668,7 +610,10 @@ mod resilience_tests {
         assert_eq!(classify_failure(Failure::NoLoader, plugins_only), LoaderCondition::NotInstalled);
         assert_eq!(classify_failure(Failure::Unreachable, absent), LoaderCondition::NotInstalled);
         assert_eq!(classify_failure(Failure::NoLoader, installed), LoaderCondition::Stopped);
-        assert_eq!(classify_failure(Failure::Unreachable, installed), LoaderCondition::Stopped);
+        assert_eq!(
+            classify_failure(Failure::Unreachable, installed),
+            LoaderCondition::Unreachable
+        );
         assert_eq!(classify_failure(Failure::Busy, installed), LoaderCondition::Busy);
         assert_eq!(classify_failure(Failure::Auth, installed), LoaderCondition::AuthFailed);
         assert_eq!(classify_failure(Failure::Timeout, installed), LoaderCondition::Timeout);
@@ -689,14 +634,58 @@ mod resilience_tests {
         assert!(!LoaderCondition::OfficialSteamRunning.may_connect());
         assert!(!LoaderCondition::NotInstalled.may_connect());
         assert!(LoaderCondition::Stopped.may_connect());
+        assert!(LoaderCondition::Unreachable.may_connect());
         assert!(LoaderCondition::Busy.may_connect());
+        assert!(LoaderCondition::Unreachable.is_transient());
         assert!(LoaderCondition::Timeout.is_transient());
         assert!(LoaderCondition::Disconnected.is_transient());
         assert!(!LoaderCondition::AuthFailed.is_transient());
         assert!(!LoaderCondition::OfficialSteamRunning.is_transient());
         assert_eq!(LoaderCondition::OfficialSteamRunning.to_failure(), Failure::Steam);
+        assert_eq!(LoaderCondition::Unreachable.to_failure(), Failure::Unreachable);
         assert_eq!(LoaderCondition::AuthFailed.to_failure(), Failure::Auth);
         assert_eq!(LoaderCondition::Disconnected.to_failure(), Failure::Interrupted);
+    }
+
+    #[test]
+    fn passive_local_presence_detects_installed_loader_and_plugins_dir() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            LocalPresence::detect_at(home.path()),
+            LocalPresence {
+                loader_installed: false,
+                plugins_dir_present: false,
+            }
+        );
+
+        std::fs::create_dir_all(home.path().join("homebrew/plugins")).unwrap();
+        assert_eq!(
+            LocalPresence::detect_at(home.path()),
+            LocalPresence {
+                loader_installed: false,
+                plugins_dir_present: true,
+            }
+        );
+
+        let services = home.path().join("homebrew/services");
+        std::fs::create_dir_all(&services).unwrap();
+        std::fs::write(services.join("PluginLoader"), b"").unwrap();
+        assert_eq!(
+            LocalPresence::detect_at(home.path()),
+            LocalPresence {
+                loader_installed: true,
+                plugins_dir_present: true,
+            }
+        );
+
+        let inv = Inventory::scan_at(home.path());
+        assert_eq!(
+            LocalPresence::from_inventory(&inv),
+            LocalPresence {
+                loader_installed: true,
+                plugins_dir_present: true,
+            }
+        );
     }
 
     #[test]
@@ -734,7 +723,7 @@ mod resilience_tests {
 
         // A single successful connection clears all accumulated backoff.
         backoff.record_success();
-        assert_eq!(backoff.failures, 0);
+        assert_eq!(backoff.failures(), 0);
         assert_eq!(backoff.check(now), Ok(()));
         assert_eq!(backoff.remaining(now), Duration::ZERO);
     }

@@ -380,7 +380,8 @@ impl Target {
 
 pub(in super::super) async fn inspect() -> Result<Snapshot, Failure> {
     protected(async {
-        timeout(READ_TIMEOUT, async {
+        super::check_connect_backoff(std::time::Instant::now())?;
+        let result = timeout(READ_TIMEOUT, async {
             let mut socket = connect().await?;
             let result = Wire {
                 socket: &mut socket,
@@ -393,7 +394,10 @@ pub(in super::super) async fn inspect() -> Result<Snapshot, Failure> {
             result
         })
         .await
-        .map_err(|_| Failure::Timeout)?
+        .map_err(|_| Failure::Timeout)
+        .and_then(|inner| inner);
+        super::record_connect_outcome(&result, false, std::time::Instant::now());
+        result
     })
     .await
 }
@@ -421,26 +425,40 @@ enum Request<'a> {
 }
 
 impl Request<'_> {
-    fn message(self, id: u64) -> Value {
-        let (route, args) = match self {
-            Self::Version => ("updater/get_version_info", json!([])),
-            Self::Plugins => return inventory_call(id),
-            Self::Order => ("utilities/settings/get", json!(["pluginOrder", []])),
-            Self::Hidden => ("utilities/settings/get", json!(["hiddenPlugins", []])),
-            Self::Disabled => ("utilities/settings/get", json!(["disabled_plugins", []])),
-            Self::Alphabetical => ("utilities/settings/get", json!(["sortPlugins", false])),
+    fn is_read_only(&self) -> bool {
+        !matches!(self, Self::Write(_))
+    }
+
+    fn route(&self) -> &'static str {
+        match self {
+            Self::Version => "updater/get_version_info",
+            Self::Plugins => "loader/get_plugins",
+            Self::Order | Self::Hidden | Self::Disabled | Self::Alphabetical => "utilities/settings/get",
             Self::Write(change) => match change {
-                Change::Order(names) => ("utilities/settings/set", json!(["pluginOrder", names])),
-                Change::Hidden(names) => ("utilities/settings/set", json!(["hiddenPlugins", names])),
-                Change::Alphabetical(enabled) => ("utilities/settings/set", json!(["sortPlugins", enabled])),
-                Change::Lifecycle(target) => {
-                    let route = match target.operation {
-                        Operation::Enable => "utilities/enable_plugin",
-                        Operation::Disable => "utilities/disable_plugin",
-                        Operation::Reload => "loader/reload_plugin",
-                    };
-                    (route, json!([target.name]))
-                }
+                Change::Order(_) | Change::Hidden(_) | Change::Alphabetical(_) => "utilities/settings/set",
+                Change::Lifecycle(target) => match target.operation {
+                    Operation::Enable => "utilities/enable_plugin",
+                    Operation::Disable => "utilities/disable_plugin",
+                    Operation::Reload => "loader/reload_plugin",
+                },
+            },
+        }
+    }
+
+    fn message(self, id: u64) -> Value {
+        let route = self.route();
+        let args = match self {
+            Self::Version => json!([]),
+            Self::Plugins => return inventory_call(id),
+            Self::Order => json!(["pluginOrder", []]),
+            Self::Hidden => json!(["hiddenPlugins", []]),
+            Self::Disabled => json!(["disabled_plugins", []]),
+            Self::Alphabetical => json!(["sortPlugins", false]),
+            Self::Write(change) => match change {
+                Change::Order(names) => json!(["pluginOrder", names]),
+                Change::Hidden(names) => json!(["hiddenPlugins", names]),
+                Change::Alphabetical(enabled) => json!(["sortPlugins", enabled]),
+                Change::Lifecycle(target) => json!([target.name]),
             },
         };
         json!({"type":0, "id":id, "route":route, "args":args})
@@ -464,21 +482,25 @@ struct Wire<'a> {
 
 impl Wire<'_> {
     async fn snapshot(&mut self) -> Result<Snapshot, Failure> {
-        let info = self.call(Request::Version).await?;
+        let info = self.call_read_only(Request::Version).await?;
         let version = info["current"]
             .as_str()
             .filter(|s| valid_label(s))
             .ok_or(Failure::Version)?
             .to_owned();
-        let loaded = decode_inventory(self.call(Request::Plugins).await?)?;
+        let loaded = decode_inventory(self.call_read_only(Request::Plugins).await?)?;
         if loaded.len() > MAX_PLUGINS {
             return Err(Failure::Invalid);
         }
         let settings = Settings {
-            order: names(self.call(Request::Order).await?)?,
-            hidden: names(self.call(Request::Hidden).await?)?,
-            disabled: names(self.call(Request::Disabled).await?)?,
-            alphabetical: self.call(Request::Alphabetical).await?.as_bool().ok_or(Failure::Invalid)?,
+            order: names(self.call_read_only(Request::Order).await?)?,
+            hidden: names(self.call_read_only(Request::Hidden).await?)?,
+            disabled: names(self.call_read_only(Request::Disabled).await?)?,
+            alphabetical: self
+                .call_read_only(Request::Alphabetical)
+                .await?
+                .as_bool()
+                .ok_or(Failure::Invalid)?,
         };
         let mut plugins: Vec<_> = loaded
             .into_iter()
@@ -501,6 +523,13 @@ impl Wire<'_> {
             plugins,
             settings,
         })
+    }
+
+    async fn call_read_only(&mut self, request: Request<'_>) -> Result<Value, Failure> {
+        if !request.is_read_only() || !super::is_read_only_probe_route(request.route()) {
+            return Err(Failure::Rejected);
+        }
+        self.call(request).await
     }
 
     async fn call(&mut self, request: Request<'_>) -> Result<Value, Failure> {

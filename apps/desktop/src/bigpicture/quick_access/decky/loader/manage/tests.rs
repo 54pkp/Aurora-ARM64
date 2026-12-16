@@ -457,3 +457,86 @@ async fn disabled_npu_remains_read_only_and_visibility_only_changes_loader_setti
     })
     .await;
 }
+
+#[tokio::test]
+async fn snapshot_probe_sends_only_read_only_routes_and_never_calls_plugin_methods() {
+    run(async {
+        let values = data();
+        let (mut client, mut peer) = sockets().await;
+        let mut wire = Wire {
+            socket: &mut client,
+            expected: None,
+            observed: false,
+        };
+        let server = async {
+            let mut routes = Vec::new();
+            let responses = [
+                ("updater/get_version_info", &values["version"]),
+                ("loader/get_plugins", &values["plugins"]),
+                ("utilities/settings/get", &values["pluginOrder"]),
+                ("utilities/settings/get", &values["hiddenPlugins"]),
+                ("utilities/settings/get", &values["disabled_plugins"]),
+                ("utilities/settings/get", &values["sortPlugins"]),
+            ];
+            for (expected_route, answer) in responses {
+                let msg = peer.receive().await;
+                let id = msg["id"].as_u64().unwrap();
+                let route = msg["route"].as_str().unwrap().to_owned();
+                assert_eq!(msg["type"], json!(0));
+                assert_eq!(route, expected_route);
+                assert!(
+                    super::super::is_read_only_probe_route(&route),
+                    "probe sent non-read-only route {route}"
+                );
+                assert_ne!(route, "loader/call_plugin_method");
+                routes.push(route);
+                peer.answer(id, answer).await;
+            }
+            routes
+        };
+        let (snapshot, routes) = tokio::join!(wire.snapshot(), server);
+        assert!(snapshot.is_ok());
+        assert_eq!(routes.len(), 6);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn call_read_only_rejects_write_requests_without_touching_wire() {
+    run(async {
+        let (mut client, mut peer) = sockets().await;
+        let mut wire = Wire {
+            socket: &mut client,
+            expected: None,
+            observed: false,
+        };
+        let change = Change::Alphabetical(true);
+        let result = wire.call_read_only(Request::Write(&change)).await;
+        assert_eq!(result, Err(Failure::Rejected));
+        drop(client);
+        peer.closed().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn snapshot_returns_interrupted_on_mid_probe_connection_drop() {
+    run(async {
+        let values = data();
+        let (mut client, mut peer) = sockets().await;
+        let mut wire = Wire {
+            socket: &mut client,
+            expected: None,
+            observed: false,
+        };
+        let server = async {
+            let id = peer.expect("updater/get_version_info", json!([])).await;
+            peer.answer(id, &values["version"]).await;
+            let _ = peer.expect("loader/get_plugins", json!([])).await;
+            drop(peer);
+        };
+        let (result, ()) = tokio::join!(wire.snapshot(), server);
+        assert_eq!(result, Err(Failure::Interrupted));
+    })
+    .await;
+}

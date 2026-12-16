@@ -9,8 +9,9 @@ use super::inventory::valid_label;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 #[cfg(test)]
 use tokio::time::timeout;
@@ -21,7 +22,11 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::instrument::WithSubscriber;
 
 const LIMIT: usize = 256 * 1024;
+pub(super) const BACKOFF_BASE: Duration = Duration::from_millis(500);
+pub(super) const BACKOFF_MAX: Duration = Duration::from_secs(30);
+const BACKOFF_MAX_SHIFT: u32 = 8;
 static CONNECTION: Mutex<()> = Mutex::const_new(());
+static CONNECT_BACKOFF: StdMutex<ReconnectBackoff> = StdMutex::new(ReconnectBackoff::new());
 
 #[derive(Deserialize, Debug, PartialEq)]
 pub(super) struct Loaded {
@@ -46,11 +51,123 @@ pub(super) enum Failure {
     Unavailable,
 }
 
+/// Bounded exponential backoff shared across Decky Loader inspection and
+/// plugin sessions. Prevents tight-loop reconnect storms and preserves
+/// `Failure::Steam` during cooldown so Aurora never fights an active official
+/// Steam Decky frontend.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReconnectBackoff {
+    failures: u32,
+    blocked_until: Option<StdInstant>,
+    last_failure: Option<Failure>,
+}
+
+impl ReconnectBackoff {
+    pub(super) const fn new() -> Self {
+        Self {
+            failures: 0,
+            blocked_until: None,
+            last_failure: None,
+        }
+    }
+
+    pub(super) fn delay_for(failures: u32) -> Duration {
+        if failures == 0 {
+            return Duration::ZERO;
+        }
+        let shift = failures.saturating_sub(1).min(BACKOFF_MAX_SHIFT);
+        let factor = 1u32 << shift;
+        BACKOFF_BASE.saturating_mul(factor).min(BACKOFF_MAX)
+    }
+
+    pub(super) fn check(&self, now: StdInstant) -> Result<(), Failure> {
+        if self.blocked_until.is_some_and(|until| now < until) {
+            return Err(match self.last_failure {
+                Some(Failure::Steam) => Failure::Steam,
+                _ => Failure::Busy,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn should_backoff(failure: Failure) -> bool {
+        matches!(
+            failure,
+            Failure::Steam
+                | Failure::NoLoader
+                | Failure::Unreachable
+                | Failure::Busy
+                | Failure::Auth
+                | Failure::Timeout
+                | Failure::Interrupted
+                | Failure::Session
+        )
+    }
+
+    pub(super) fn record_failure(&mut self, failure: Failure, now: StdInstant) -> Duration {
+        if !Self::should_backoff(failure) {
+            return Duration::ZERO;
+        }
+        self.failures = self.failures.saturating_add(1);
+        let delay = Self::delay_for(self.failures);
+        self.blocked_until = now.checked_add(delay);
+        self.last_failure = Some(failure);
+        delay
+    }
+
+    pub(super) fn record_success(&mut self) {
+        self.failures = 0;
+        self.blocked_until = None;
+        self.last_failure = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn failures(&self) -> u32 {
+        self.failures
+    }
+
+    #[cfg(test)]
+    pub(super) fn remaining(&self, now: StdInstant) -> Duration {
+        self.blocked_until
+            .map_or(Duration::ZERO, |until| until.saturating_duration_since(now))
+    }
+}
+
+pub(super) fn check_connect_backoff(now: StdInstant) -> Result<(), Failure> {
+    match CONNECT_BACKOFF.lock() {
+        Ok(guard) => guard.check(now),
+        Err(_) => Err(Failure::Busy),
+    }
+}
+
+pub(super) fn record_connect_outcome<T>(result: &Result<T, Failure>, cancelled: bool, now: StdInstant) {
+    let mut guard = match CONNECT_BACKOFF.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    match result {
+        Ok(_) => guard.record_success(),
+        Err(failure) if !cancelled => {
+            let _ = guard.record_failure(*failure, now);
+        }
+        Err(_) => {}
+    }
+}
+
+pub(super) fn is_read_only_probe_route(route: &str) -> bool {
+    matches!(
+        route,
+        "loader/get_plugins" | "updater/get_version_info" | "utilities/settings/get"
+    )
+}
+
 fn process_gate<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), Failure> {
     let mut found = false;
     for name in names {
         match name.trim() {
-            "steam" | "steam.sh" | "steamwebhelper" | "steamhost" => return Err(Failure::Steam),
+            "steam" | "steam.sh" | "steamwebhelper" | "steamhost" | "steam-jupiter" => {
+                return Err(Failure::Steam);
+            }
             "PluginLoader" => found = true,
             other if other.starts_with("Decky Loader") => found = true,
             _ => {}
@@ -92,6 +209,38 @@ fn valid_auth(value: &str) -> bool {
         })
 }
 
+fn classify_auth_transport_error(is_timeout: bool) -> Failure {
+    if is_timeout {
+        Failure::Timeout
+    } else {
+        Failure::Unreachable
+    }
+}
+
+fn classify_auth_body_error(is_timeout: bool) -> Failure {
+    if is_timeout {
+        Failure::Timeout
+    } else {
+        Failure::Interrupted
+    }
+}
+
+fn classify_auth_status(status: reqwest::StatusCode) -> Result<(), Failure> {
+    if status == reqwest::StatusCode::OK {
+        Ok(())
+    } else {
+        Err(Failure::Auth)
+    }
+}
+
+fn classify_ws_handshake_error(err: tokio_tungstenite::tungstenite::Error) -> Failure {
+    use tokio_tungstenite::tungstenite::Error;
+    match err {
+        Error::ConnectionClosed | Error::AlreadyClosed | Error::Io(_) => Failure::Interrupted,
+        _ => Failure::Auth,
+    }
+}
+
 async fn authentication() -> Result<String, Failure> {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -104,12 +253,14 @@ async fn authentication() -> Result<String, Failure> {
         .header(reqwest::header::CONNECTION, "close")
         .send()
         .await
-        .map_err(|_| Failure::Unreachable)?;
-    if response.status() != reqwest::StatusCode::OK {
-        return Err(Failure::Auth);
-    }
+        .map_err(|e| classify_auth_transport_error(e.is_timeout()))?;
+    classify_auth_status(response.status())?;
     let mut data = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| Failure::Auth)? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| classify_auth_body_error(e.is_timeout()))?
+    {
         if data.len() + chunk.len() > 36 {
             return Err(Failure::Auth);
         }
@@ -233,7 +384,7 @@ async fn connect() -> Result<Socket, Failure> {
     drop(auth);
     let (ws, _) = tokio_tungstenite::client_async_with_config(url.as_str(), stream, Some(config))
         .await
-        .map_err(|_| Failure::Auth)?;
+        .map_err(classify_ws_handshake_error)?;
     Ok(ws)
 }
 
@@ -285,11 +436,95 @@ mod tests {
 
     #[test]
     fn never_use_steam_frontend_slot() {
-        for name in ["steam", "steamwebhelper", "steam.sh", "steamhost"] {
+        for name in ["steam", "steamwebhelper", "steam.sh", "steamhost", "steam-jupiter"] {
             assert_eq!(process_gate(["PluginLoader", name].into_iter()), Err(Failure::Steam));
+            assert_eq!(process_gate([name, "PluginLoader"].into_iter()), Err(Failure::Steam));
+            assert_eq!(process_gate([name].into_iter()), Err(Failure::Steam));
         }
         assert_eq!(process_gate(["aurora"].into_iter()), Err(Failure::NoLoader));
         assert_eq!(process_gate(["aurora", "PluginLoader\n"].into_iter()), Ok(()));
+        assert_eq!(process_gate(["Decky Loader 3.3.1\n"].into_iter()), Ok(()));
+    }
+
+    #[test]
+    fn auth_and_handshake_errors_classify_timeout_unreachable_drop_and_auth() {
+        assert_eq!(classify_auth_transport_error(true), Failure::Timeout);
+        assert_eq!(classify_auth_transport_error(false), Failure::Unreachable);
+        assert_eq!(classify_auth_body_error(true), Failure::Timeout);
+        assert_eq!(classify_auth_body_error(false), Failure::Interrupted);
+        assert_eq!(classify_auth_status(reqwest::StatusCode::OK), Ok(()));
+        for rejected in [
+            reqwest::StatusCode::UNAUTHORIZED,
+            reqwest::StatusCode::FORBIDDEN,
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            reqwest::StatusCode::NOT_FOUND,
+        ] {
+            assert_eq!(classify_auth_status(rejected), Err(Failure::Auth));
+        }
+        assert_eq!(
+            classify_ws_handshake_error(tokio_tungstenite::tungstenite::Error::ConnectionClosed),
+            Failure::Interrupted
+        );
+        assert_eq!(
+            classify_ws_handshake_error(tokio_tungstenite::tungstenite::Error::AlreadyClosed),
+            Failure::Interrupted
+        );
+        assert_eq!(
+            classify_ws_handshake_error(tokio_tungstenite::tungstenite::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset"
+            ))),
+            Failure::Interrupted
+        );
+        assert_eq!(
+            classify_ws_handshake_error(tokio_tungstenite::tungstenite::Error::Protocol(
+                tokio_tungstenite::tungstenite::error::ProtocolError::HandshakeIncomplete
+            )),
+            Failure::Auth
+        );
+    }
+
+    #[test]
+    fn probe_routes_are_strictly_read_only() {
+        for route in [
+            "loader/get_plugins",
+            "updater/get_version_info",
+            "utilities/settings/get",
+        ] {
+            assert!(is_read_only_probe_route(route), "expected {route} to be read-only");
+        }
+        for side_effecting in [
+            "loader/call_plugin_method",
+            "loader/reload_plugin",
+            "loader/unload_plugin",
+            "utilities/settings/set",
+            "utilities/enable_plugin",
+            "utilities/disable_plugin",
+            "updater/do_update",
+        ] {
+            assert!(
+                !is_read_only_probe_route(side_effecting),
+                "side-effecting route {side_effecting} must never be allowed during probe"
+            );
+        }
+    }
+
+    #[test]
+    fn frontend_slot_guard_blocks_foreign_and_syn_recv_connections() {
+        let header = "sl local_address rem_address st\n";
+        // Foreign SYN-RECV (state 03) on port 1337 (0x0539) must be rejected as Busy.
+        let syn_recv = format!("{header}0: 0100007F:0539 0100007F:9999 03\n");
+        assert_eq!(check_frontend_slot(&syn_recv, 0x8135), Err(Failure::Busy));
+        // Duplicate established own connection must be rejected as Busy.
+        let dup = format!(
+            "{header}0: 0100007F:0539 0100007F:8135 01\n1: 0100007F:0539 0100007F:8135 01\n"
+        );
+        assert_eq!(check_frontend_slot(&dup, 0x8135), Err(Failure::Busy));
+        // Unrelated port does not interfere with our own pair.
+        let unrelated = format!(
+            "{header}0: 0100007F:1234 0100007F:9999 01\n1: 0100007F:0539 0100007F:8135 01\n"
+        );
+        assert_eq!(check_frontend_slot(&unrelated, 0x8135), Ok(true));
     }
 
     #[test]
