@@ -185,8 +185,8 @@ fn worker(rx: &Mutex<Receiver<Job>>, entries: &Mutex<HashMap<String, Entry>>) {
         let result = decode_with(&job.bytes, job.cover, job.w, job.h, &mut resizer).map(|mut image| {
             match job.blur {
                 Blur::None => {}
-                Blur::Bottom => blur_bottom(&mut image),
-                Blur::All => blur_all(&mut image),
+                Blur::Bottom => blur_bottom_with(&mut image, &mut resizer),
+                Blur::All => blur_all_with(&mut image, &mut resizer),
             }
             image
         });
@@ -206,6 +206,113 @@ fn worker(rx: &Mutex<Receiver<Job>>, entries: &Mutex<HashMap<String, Entry>>) {
     }
 }
 
+/// Fast O(1) RIFF/VP8X header check for animated WebP (RFC 9649).
+/// Animated WebP files always begin with `RIFF....WEBPVP8X` (chunk size >= 10)
+/// with the Animation flag (bit 1, `0x02`) set at byte offset 20.
+fn is_animated_webp(bytes: &[u8]) -> bool {
+    if bytes.len() < 30 {
+        return false;
+    }
+    &bytes[0..4] == b"RIFF"
+        && &bytes[8..12] == b"WEBP"
+        && &bytes[12..16] == b"VP8X"
+        && u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) >= 10
+        && (bytes[20] & 0x02) != 0
+}
+
+/// Fast header check for animated GIF, APNG, or WebP without instantiating a full decoder.
+fn is_animated_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"GIF8")
+        || is_animated_webp(bytes)
+        || (bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+            && bytes.get(..1024).unwrap_or(bytes).windows(4).any(|w| w == b"acTL"))
+}
+
+/// Resize an RGBA8 buffer using `fast_image_resize`, falling back to `imageops::resize` only on error.
+fn resize_rgba(
+    src_buf: &[u8],
+    sw: u32,
+    sh: u32,
+    dw: u32,
+    dh: u32,
+    resizer: &mut fast_image_resize::Resizer,
+) -> Vec<u8> {
+    use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, images::{Image, ImageRef}};
+    if let Ok(src) = ImageRef::new(sw, sh, src_buf, PixelType::U8x4) {
+        let mut dst = Image::new(dw, dh, PixelType::U8x4);
+        let opts = ResizeOptions::new()
+            .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+            .use_alpha(false);
+        if resizer.resize(&src, &mut dst, &opts).is_ok() {
+            return dst.buffer().to_vec();
+        }
+    }
+    if let Some(rgba) = image::RgbaImage::from_raw(sw, sh, src_buf.to_vec()) {
+        return image::imageops::resize(&rgba, dw, dh, image::imageops::FilterType::Triangle).into_raw();
+    }
+    src_buf.to_vec()
+}
+
+/// Fast O(w*h) 3-pass separable box blur on an RGBA8 buffer (approximates Gaussian blur).
+fn box_blur_rgba(buf: &mut [u8], w: usize, h: usize, radius: usize) {
+    if w == 0 || h == 0 || radius == 0 || buf.len() != w * h * 4 {
+        return;
+    }
+    let mut tmp = vec![0u8; buf.len()];
+    let window = (radius * 2 + 1) as u32;
+    for _ in 0..3 {
+        // Horizontal pass: buf -> tmp
+        for y in 0..h {
+            let row = y * w;
+            let mut sum = [0u32; 4];
+            for dx in -(radius as isize)..=(radius as isize) {
+                let sx = dx.clamp(0, (w - 1) as isize) as usize;
+                let off = (row + sx) * 4;
+                for c in 0..4 {
+                    sum[c] += u32::from(buf[off + c]);
+                }
+            }
+            for x in 0..w {
+                let dst = (row + x) * 4;
+                for c in 0..4 {
+                    tmp[dst + c] = (sum[c] / window) as u8;
+                }
+                let out_x = (x as isize - radius as isize).clamp(0, (w - 1) as isize) as usize;
+                let in_x = (x as isize + radius as isize + 1).clamp(0, (w - 1) as isize) as usize;
+                let out_off = (row + out_x) * 4;
+                let in_off = (row + in_x) * 4;
+                for c in 0..4 {
+                    sum[c] = sum[c] + u32::from(buf[in_off + c]) - u32::from(buf[out_off + c]);
+                }
+            }
+        }
+        // Vertical pass: tmp -> buf
+        for x in 0..w {
+            let mut sum = [0u32; 4];
+            for dy in -(radius as isize)..=(radius as isize) {
+                let sy = dy.clamp(0, (h - 1) as isize) as usize;
+                let off = (sy * w + x) * 4;
+                for c in 0..4 {
+                    sum[c] += u32::from(tmp[off + c]);
+                }
+            }
+            for y in 0..h {
+                let dst = (y * w + x) * 4;
+                for c in 0..4 {
+                    buf[dst + c] = (sum[c] / window) as u8;
+                }
+                let out_y = (y as isize - radius as isize).clamp(0, (h - 1) as isize) as usize;
+                let in_y = (y as isize + radius as isize + 1).clamp(0, (h - 1) as isize) as usize;
+                let out_off = (out_y * w + x) * 4;
+                let in_off = (in_y * w + x) * 4;
+                for c in 0..4 {
+                    sum[c] = sum[c] + u32::from(tmp[in_off + c]) - u32::from(tmp[out_off + c]);
+                }
+            }
+        }
+    }
+}
+
 /// Decode, then shrink so the picture still covers (or fits in) `w`×`h`.
 #[cfg(test)]
 fn decode(bytes: &[u8], cover: bool, w: u32, h: u32) -> Result<ColorImage, String> {
@@ -220,16 +327,12 @@ fn decode_with(
     h: u32,
     resizer: &mut fast_image_resize::Resizer,
 ) -> Result<ColorImage, String> {
-    use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, images::{Image, ImageRef}};
-
+    if is_animated_webp(bytes) {
+        return Err(ui::widgets::USE_ORIGINAL_IMAGE.into());
+    }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
-    if reader.format() == Some(image::ImageFormat::WebP)
-        && image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes)).is_ok_and(|d| d.has_animation())
-    {
-        return Err(ui::widgets::USE_ORIGINAL_IMAGE.into());
-    }
     reader.limits(image_limits());
     let img = reader.decode().map_err(|e| e.to_string())?;
     let (iw, ih) = (img.width().max(1), img.height().max(1));
@@ -238,33 +341,41 @@ fn decode_with(
     let rgba = img.into_rgba8();
     if scale < 0.9 {
         let (nw, nh) = (((iw as f32 * scale).ceil() as u32).max(1), ((ih as f32 * scale).ceil() as u32).max(1));
-        if let Ok(src) = ImageRef::new(iw, ih, rgba.as_raw(), PixelType::U8x4) {
-            let mut dst = Image::new(nw, nh, PixelType::U8x4);
-            let opts = ResizeOptions::new()
-                .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
-                .use_alpha(false);
-            if resizer.resize(&src, &mut dst, &opts).is_ok() {
-                return Ok(ColorImage::from_rgba_unmultiplied([nw as usize, nh as usize], dst.buffer()));
-            }
-        }
-        let fallback = image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::Triangle);
-        return Ok(ColorImage::from_rgba_unmultiplied([nw as usize, nh as usize], fallback.as_raw()));
+        let resized = resize_rgba(rgba.as_raw(), iw, ih, nw, nh, resizer);
+        return Ok(ColorImage::from_rgba_unmultiplied([nw as usize, nh as usize], &resized));
     }
     Ok(ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
 }
 
-/// Bake a smooth vertical blur into the existing artwork. Only the small
-/// copy needs a Gaussian pass, and both samples use the same coordinates.
-fn blur_bottom(image: &mut ColorImage) {
-    use egui::Color32;
-    use image::imageops::{self, FilterType};
+fn blur_quarter_scale(image: &ColorImage, radius: usize, resizer: &mut fast_image_resize::Resizer) -> Vec<u8> {
     let [w, h] = image.size;
-    let rgba = image::RgbaImage::from_fn(w as u32, h as u32, |x, y| {
-        image::Rgba(image.pixels[y as usize * w + x as usize].to_array())
-    });
-    let small = imageops::resize(&rgba, (w as u32 / 4).max(1), (h as u32 / 4).max(1), FilterType::Triangle);
-    let soft = imageops::resize(&imageops::blur(&small, 3.5), w as u32, h as u32, FilterType::Triangle);
-    for (y, (sharp, blurred)) in image.pixels.chunks_exact_mut(w).zip(soft.as_raw().chunks_exact(w * 4)).enumerate() {
+    let mut raw = Vec::with_capacity(w * h * 4);
+    for p in &image.pixels {
+        raw.extend_from_slice(&p.to_array());
+    }
+    let sw = (w as u32 / 4).max(1);
+    let sh = (h as u32 / 4).max(1);
+    let mut small = resize_rgba(&raw, w as u32, h as u32, sw, sh, resizer);
+    box_blur_rgba(&mut small, sw as usize, sh as usize, radius);
+    resize_rgba(&small, sw, sh, w as u32, h as u32, resizer)
+}
+
+/// Bake a smooth vertical blur into the existing artwork. Only the small
+/// copy needs a blur pass, and both samples use the same coordinates.
+#[cfg(test)]
+fn blur_bottom(image: &mut ColorImage) {
+    let mut resizer = fast_image_resize::Resizer::new();
+    blur_bottom_with(image, &mut resizer);
+}
+
+fn blur_bottom_with(image: &mut ColorImage, resizer: &mut fast_image_resize::Resizer) {
+    use egui::Color32;
+    let [w, h] = image.size;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let soft = blur_quarter_scale(image, 3, resizer);
+    for (y, (sharp, blurred)) in image.pixels.chunks_exact_mut(w).zip(soft.chunks_exact(w * 4)).enumerate() {
         let k = ((y as f32 / h as f32 - 0.34) / 0.60).clamp(0.0, 1.0);
         let weight = (256.0 * k * k * (3.0 - 2.0 * k)).round() as u16;
         if weight == 0 {
@@ -280,13 +391,13 @@ fn blur_bottom(image: &mut ColorImage) {
 
 /// Blur the whole picture strongly (Steam's `backdrop-filter: blur`), on a
 /// quarter-size copy scaled back up.
-fn blur_all(image: &mut ColorImage) {
-    use image::imageops::{self, FilterType};
+fn blur_all_with(image: &mut ColorImage, resizer: &mut fast_image_resize::Resizer) {
     let [w, h] = image.size;
-    let rgba = image::RgbaImage::from_fn(w as u32, h as u32, |x, y| image::Rgba(image.pixels[y as usize * w + x as usize].to_array()));
-    let small = imageops::resize(&rgba, (w as u32 / 4).max(1), (h as u32 / 4).max(1), FilterType::Triangle);
-    let soft = imageops::resize(&imageops::blur(&small, 6.0), w as u32, h as u32, FilterType::Triangle);
-    for (pixel, other) in image.pixels.iter_mut().zip(soft.as_raw().chunks_exact(4)) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let soft = blur_quarter_scale(image, 5, resizer);
+    for (pixel, other) in image.pixels.iter_mut().zip(soft.chunks_exact(4)) {
         *pixel = egui::Color32::from_rgba_premultiplied(other[0], other[1], other[2], other[3]);
     }
 }
@@ -329,17 +440,15 @@ impl ImageLoader for SizedLoader {
         }
         match ctx.try_load_bytes(url) {
             Ok(BytesPoll::Ready { bytes, .. }) => {
-                let is_anim_webp = bytes.starts_with(b"GIF8") || bytes.windows(4).take(1024).any(|w| w == b"acTL") || bytes.get(8..12) == Some(b"WEBP")
-                    && image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes[..]))
-                        .is_ok_and(|d| d.has_animation());
+                let is_anim = is_animated_image(&bytes);
                 let job = Job { uri: uri.to_string(), bytes: bytes.clone(), cover, blur, w, h, ctx: ctx.clone() };
                 self.entries.lock().unwrap().insert(uri.to_string(), Entry::Pending);
                 match self.jobs.lock().unwrap().try_send(job) {
                     Ok(()) => {
                         // The decoder has its own copy now; the disk cache has the file.
-                        // Keep raw bytes in the bytes loader only for animated WebP so the
+                        // Keep raw bytes in the bytes loader only for animated images so the
                         // fallback animated loader does not have to re-read from disk.
-                        if !is_anim_webp {
+                        if !is_anim {
                             for loader in ctx.loaders().bytes.lock().iter() {
                                 loader.forget(url);
                             }
@@ -537,5 +646,45 @@ mod tests {
         assert!(!map.contains_key("expired-fail"), "expired failed entry must be evicted");
         assert!(map.len() <= 3, "failed entries must be capped to <= max/2, got {}", map.len());
         assert!(map.contains_key("fail-9"));
+    }
+
+    #[test]
+    fn webp_anim_header_detection_handles_animated_static_and_truncated() {
+        // Minimal valid 30-byte RIFF/VP8X header with ANIM bit (0x02) set.
+        let mut vp8x_anim = [0u8; 30];
+        vp8x_anim[0..4].copy_from_slice(b"RIFF");
+        vp8x_anim[8..12].copy_from_slice(b"WEBP");
+        vp8x_anim[12..16].copy_from_slice(b"VP8X");
+        vp8x_anim[16..20].copy_from_slice(&10u32.to_le_bytes());
+        vp8x_anim[20] = 0x02;
+        assert!(is_animated_webp(&vp8x_anim));
+        assert!(is_animated_image(&vp8x_anim));
+
+        // Truncated header (< 30 bytes) must safely return false.
+        assert!(!is_animated_webp(&vp8x_anim[..29]));
+        assert!(!is_animated_webp(&[]));
+
+        // VP8X without ANIM bit (e.g. alpha + ICC flags 0x30) is static.
+        let mut vp8x_static = vp8x_anim;
+        vp8x_static[20] = 0x30;
+        assert!(!is_animated_webp(&vp8x_static));
+        assert!(!is_animated_image(&vp8x_static));
+
+        // VP8X with invalid chunk size (< 10) is rejected.
+        let mut vp8x_short_chunk = vp8x_anim;
+        vp8x_short_chunk[16..20].copy_from_slice(&9u32.to_le_bytes());
+        assert!(!is_animated_webp(&vp8x_short_chunk));
+
+        // Simple static WebP (VP8 / VP8L) returns false.
+        let mut vp8_simple = vp8x_anim;
+        vp8_simple[12..16].copy_from_slice(b"VP8 ");
+        assert!(!is_animated_webp(&vp8_simple));
+
+        // GIF and APNG are detected by is_animated_image, plain PNG is not.
+        assert!(is_animated_image(b"GIF89a\x01\x00\x01\x00"));
+        let mut apng = b"\x89PNG\r\n\x1a\n".to_vec();
+        apng.extend_from_slice(b"0000acTL0000");
+        assert!(is_animated_image(&apng));
+        assert!(!is_animated_image(b"\x89PNG\r\n\x1a\n0000IHDR0000"));
     }
 }

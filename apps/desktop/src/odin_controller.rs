@@ -20,6 +20,12 @@ const COMPOSITE: &str = "org.shadowblip.Input.CompositeDevice";
 const TARGET: &str = "org.shadowblip.Input.Target";
 const ORIGINAL: [&str; 3] = ["deck-uhid", "keyboard", "mouse"];
 const AUGMENTED: [&str; 4] = ["deck-uhid", "keyboard", "mouse", "xb360"];
+/// Short bounded backoff when waiting for the parent shell to finish `exec`ing Aurora.
+const PARENT_READY_BACKOFF_MS: &[i32] = &[25, 50, 50, 100, 150, 200, 200, 200];
+/// Short bounded backoff when InputPlumber is still registering on D-Bus at boot.
+const READ_READY_BACKOFF_MS: &[u64] = &[50, 100, 150, 200];
+/// Immediate t=0 confirmation check followed by short bounded backoff while targets settle.
+const CONFIRM_BACKOFF_MS: &[u64] = &[0, 50, 100, 150, 250, 250, 250, 250, 250, 250];
 
 pub fn run() {
     if std::env::var_os("AURORA_ODIN_SESSION").as_deref() != Some(std::ffi::OsStr::new("1")) {
@@ -36,14 +42,30 @@ fn guard() -> Result<()> {
         return Ok(());
     }
     let watch = Watch::new(pid)?;
-    // Allow the shell to exec Aurora and its SDL reader to open the Deck pad.
+    // Wait with short bounded backoff only if the parent shell hasn't finished
+    // exec'ing Aurora yet; return immediately when ready or if a pad is already open.
     let parent = Path::new("/proc").join(pid.to_string());
-    if watch.stopped(2000)? || !same_parent(pid, &parent)? || has_pad(&parent)? {
+    if !wait_for_parent_ready(
+        PARENT_READY_BACKOFF_MS,
+        |ms| watch.stopped(ms),
+        || same_parent(pid, &parent),
+    )? || has_pad(&parent)?
+    {
         return Ok(());
     }
     let rt = Builder::new_current_thread().enable_all().build()?;
-    let original = rt.block_on(async { timeout(Duration::from_secs(3), Controller::read()).await })
-        .map_err(|_| "controller snapshot timed out")??;
+    let Some(original) = rt
+        .block_on(async {
+            timeout(
+                Duration::from_secs(3),
+                Controller::read_when_ready(READ_READY_BACKOFF_MS, || watch.stopped(0), Controller::read),
+            )
+            .await
+        })
+        .map_err(|_| "controller snapshot timed out")??
+    else {
+        return Ok(());
+    };
     if !original.matches(&ORIGINAL) || !same_parent(pid, &parent)? || has_pad(&parent)? || watch.stopped(0)? {
         return Ok(());
     }
@@ -52,7 +74,7 @@ fn guard() -> Result<()> {
     let mut session = Session { rt: &rt, original, activation: Activation::Pending };
     rt.block_on(async { timeout(Duration::from_secs(5), session.original.add_xbox()).await })
         .map_err(|_| "temporary controller request timed out")??;
-    if !watch.stopped(1000)? {
+    if !watch.stopped(0)? {
         session.activation = rt.block_on(async { timeout(Duration::from_secs(3), session.original.confirm(&watch)).await })
             .map_err(|_| "temporary controller confirmation timed out")??;
         match &session.activation {
@@ -64,6 +86,30 @@ fn guard() -> Result<()> {
         watch.stopped(-1)?;
     }
     Ok(())
+}
+
+/// Poll for the parent shell to finish `exec`ing Aurora without an unconditional sleep.
+/// Returns `Ok(true)` immediately once `is_ready()` succeeds, or `Ok(false)` on stop/timeout.
+fn wait_for_parent_ready(
+    backoff_ms: &[i32],
+    mut stopped: impl FnMut(i32) -> io::Result<bool>,
+    mut is_ready: impl FnMut() -> io::Result<bool>,
+) -> io::Result<bool> {
+    if stopped(0)? {
+        return Ok(false);
+    }
+    if is_ready()? {
+        return Ok(true);
+    }
+    for &delay_ms in backoff_ms {
+        if stopped(delay_ms)? {
+            return Ok(false);
+        }
+        if is_ready()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn same_parent(pid: u32, parent: &Path) -> io::Result<bool> {
@@ -175,18 +221,66 @@ impl Controller {
             })
     }
 
-    // Target creation may still be in flight after the first second.
-    // Observe only, within the caller's existing timeout. Never add twice.
-    async fn confirm(&self, watch: &Watch) -> Result<Activation> {
-        for attempt in 0..5 {
-            if attempt != 0 {
-                sleep(Duration::from_millis(300)).await;
+    // Retry transient D-Bus startup failures with short bounded backoff,
+    // returning immediately on first success or stop signal.
+    async fn read_when_ready<S, R, Fut>(
+        backoff_ms: &[u64],
+        mut stopped: S,
+        mut read: R,
+    ) -> Result<Option<Self>>
+    where
+        S: FnMut() -> io::Result<bool>,
+        R: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<Self>>,
+    {
+        let mut last_err = None;
+        for (attempt, &delay_ms) in std::iter::once(&0u64).chain(backoff_ms.iter()).enumerate() {
+            if delay_ms != 0 {
+                sleep(Duration::from_millis(delay_ms)).await;
             }
-            if watch.stopped(0)? {
+            if stopped()? {
+                return Ok(None);
+            }
+            match read().await {
+                Ok(controller) => return Ok(Some(controller)),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt == backoff_ms.len() {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| "controller snapshot failed".into()))
+    }
+
+    // Target creation may still be in flight right after `add_xbox()`.
+    // Probe immediately at t=0, then back off within the caller's existing timeout. Never add twice.
+    async fn confirm(&self, watch: &Watch) -> Result<Activation> {
+        self.confirm_with(CONFIRM_BACKOFF_MS, || watch.stopped(0), Self::read).await
+    }
+
+    async fn confirm_with<S, R, Fut>(
+        &self,
+        backoff_ms: &[u64],
+        mut stopped: S,
+        mut read: R,
+    ) -> Result<Activation>
+    where
+        S: FnMut() -> io::Result<bool>,
+        R: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<Self>>,
+    {
+        let last = backoff_ms.len().saturating_sub(1);
+        for (attempt, &delay_ms) in backoff_ms.iter().enumerate() {
+            if delay_ms != 0 {
+                sleep(Duration::from_millis(delay_ms)).await;
+            }
+            if stopped()? {
                 return Ok(Activation::Pending);
             }
-            let current = match Self::read().await {
-                Err(_) if attempt < 4 => continue,
+            let current = match read().await {
+                Err(_) if attempt < last => continue,
                 other => other?,
             };
             if self.owns(&current) {
@@ -489,5 +583,140 @@ mod tests {
             if exit { drop(parent) } else { drop(signal) }
             assert!(watch.stopped(200).unwrap());
         }
+    }
+
+    #[test]
+    fn parent_readiness_returns_immediately_when_ready_and_backs_off_bounded() {
+        // Immediate readiness performs zero delay polls.
+        let mut sleeps = Vec::new();
+        let ready = wait_for_parent_ready(
+            &[25, 50, 100],
+            |ms| {
+                sleeps.push(ms);
+                Ok(false)
+            },
+            || Ok(true),
+        )
+        .unwrap();
+        assert!(ready);
+        assert_eq!(sleeps, vec![0]);
+
+        // Delayed readiness backs off only until ready.
+        sleeps.clear();
+        let mut checks = 0usize;
+        let ready = wait_for_parent_ready(
+            &[25, 50, 100],
+            |ms| {
+                sleeps.push(ms);
+                Ok(false)
+            },
+            || {
+                checks += 1;
+                Ok(checks >= 3)
+            },
+        )
+        .unwrap();
+        assert!(ready);
+        assert_eq!(sleeps, vec![0, 25, 50]);
+
+        // Stop signal aborts bounded polling early.
+        sleeps.clear();
+        let ready = wait_for_parent_ready(
+            &[25, 50, 100],
+            |ms| {
+                sleeps.push(ms);
+                Ok(ms == 25)
+            },
+            || Ok(false),
+        )
+        .unwrap();
+        assert!(!ready);
+        assert_eq!(sleeps, vec![0, 25]);
+
+        // Exhausting the bounded schedule returns false without hanging.
+        sleeps.clear();
+        let ready = wait_for_parent_ready(
+            &[25, 50],
+            |ms| {
+                sleeps.push(ms);
+                Ok(false)
+            },
+            || Ok(false),
+        )
+        .unwrap();
+        assert!(!ready);
+        assert_eq!(sleeps, vec![0, 25, 50]);
+    }
+
+    #[test]
+    fn read_when_ready_and_confirm_return_immediately_or_retry_bounded() {
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let original = odin(&ORIGINAL);
+
+        // read_when_ready retries transient startup error and succeeds on attempt 2.
+        let attempts = std::cell::Cell::new(0usize);
+        let found = rt
+            .block_on(Controller::read_when_ready(
+                &[1, 1],
+                || Ok(false),
+                || {
+                    let n = attempts.get();
+                    attempts.set(n + 1);
+                    async move {
+                        if n == 0 {
+                            Err("not registered yet".into())
+                        } else {
+                            Ok(odin(&ORIGINAL))
+                        }
+                    }
+                },
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(attempts.get(), 2);
+        assert!(found.matches(&ORIGINAL));
+
+        // confirm_with confirms immediately on attempt 0 when targets are already active.
+        let confirm_calls = std::cell::Cell::new(0usize);
+        let act = rt
+            .block_on(original.confirm_with(
+                &[0, 1, 1],
+                || Ok(false),
+                || {
+                    confirm_calls.set(confirm_calls.get() + 1);
+                    async { Ok(odin(&AUGMENTED)) }
+                },
+            ))
+            .unwrap();
+        assert_eq!(confirm_calls.get(), 1);
+        assert!(matches!(act, Activation::Confirmed(_)));
+
+        // confirm_with retries while settling and confirms once AUGMENTED appears.
+        let settle_calls = std::cell::Cell::new(0usize);
+        let act = rt
+            .block_on(original.confirm_with(
+                &[0, 1, 1],
+                || Ok(false),
+                || {
+                    let n = settle_calls.get();
+                    settle_calls.set(n + 1);
+                    async move {
+                        if n == 0 {
+                            Ok(odin(&ORIGINAL))
+                        } else {
+                            Ok(odin(&AUGMENTED))
+                        }
+                    }
+                },
+            ))
+            .unwrap();
+        assert_eq!(settle_calls.get(), 2);
+        assert!(matches!(act, Activation::Confirmed(_)));
+
+        // confirm_with returns Pending immediately if watch reports stopped.
+        let act = rt
+            .block_on(original.confirm_with(&[0, 1], || Ok(true), || async { Ok(odin(&AUGMENTED)) }))
+            .unwrap();
+        assert!(matches!(act, Activation::Pending));
     }
 }

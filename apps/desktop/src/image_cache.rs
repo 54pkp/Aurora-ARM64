@@ -28,12 +28,20 @@ const FRESH_FOR: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// Downloads at once (Steam's CDN drops connections when flooded).
 const PARALLEL: usize = 8;
-/// Textures not drawn (or prefetched) for this long are unloaded.
+/// High watermark for simultaneously retained GPU texture bytes (96 MiB).
 const MAX_TEXTURE_BYTES: usize = 96 * 1024 * 1024;
+/// Low watermark target when trimming over [`MAX_TEXTURE_BYTES`] (72 MiB)
+/// so eviction does not thrash right at the high-watermark edge.
+const TARGET_TEXTURE_BYTES: usize = 72 * 1024 * 1024;
 /// Cap on simultaneously retained GPU texture handles so rapid browsing /
 /// repeated menu open-close sessions cannot accumulate unbounded texture handles.
 const MAX_TEXTURE_ENTRIES: usize = 384;
-const UNUSED_FOR: Duration = Duration::from_secs(5);
+/// Low watermark target when trimming over [`MAX_TEXTURE_ENTRIES`].
+const TARGET_TEXTURE_ENTRIES: usize = 288;
+/// Textures not drawn (or prefetched) for this long are unloaded.
+/// 90 seconds keeps library covers warm across QAM/Menu/Detail visits (>5s)
+/// while bounded LRU watermarks and [`trim_for_game_launch`] cap GPU memory.
+const UNUSED_FOR: Duration = Duration::from_secs(90);
 /// Failed in-memory entries expire after this TTL so transient errors can retry,
 /// and the failed-entry set is capped to avoid unbounded growth in long sessions.
 const FAILED_TTL: Duration = Duration::from_secs(120);
@@ -105,6 +113,14 @@ pub fn clear(ctx: &egui::Context) {
     ctx.forget_all_images();
 }
 
+/// Release in-memory GPU textures, decoded images, and cached bytes before
+/// launching a game so VRAM/RAM is handed back to the game without touching
+/// the on-disk cache.
+#[allow(dead_code)]
+pub fn trim_for_game_launch(ctx: &egui::Context) {
+    ctx.forget_all_images();
+}
+
 // A terminal error also stops lower-priority loaders from trying the network.
 // Leave embedded assets and in-memory image URIs to the regular loaders.
 struct PreviewImages;
@@ -161,6 +177,12 @@ impl ImageCache {
         ctx.add_texture_loader(Arc::new(UnloadUnused::default()));
         // Still pictures decoded at the size they're drawn at (sized_images.rs).
         crate::sized_images::SizedLoader::install(ctx);
+    }
+
+    /// Release in-memory textures and decoded images on game launch while preserving disk cache.
+    #[allow(dead_code)]
+    pub fn trim_for_game_launch(ctx: &egui::Context) {
+        trim_for_game_launch(ctx);
     }
 
     fn key(uri: &str) -> String {
@@ -596,8 +618,8 @@ impl egui::load::TextureLoader for UnloadUnused {
         if over_entries || self.inner.byte_size() > MAX_TEXTURE_BYTES {
             let candidates = self.lru.lock().unwrap().lru_candidates(active_pass);
             for uri in candidates {
-                let over_cap = self.lru.lock().unwrap().len() > MAX_TEXTURE_ENTRIES
-                    || self.inner.byte_size() > MAX_TEXTURE_BYTES;
+                let over_cap = self.lru.lock().unwrap().len() > TARGET_TEXTURE_ENTRIES
+                    || self.inner.byte_size() > TARGET_TEXTURE_BYTES;
                 if !over_cap {
                     break;
                 }
@@ -1149,5 +1171,45 @@ mod tests {
         assert!(lru.remove("cover-b"));
         assert!(!lru.remove("cover-b"));
         assert_eq!(lru.len(), 0);
+    }
+
+    #[test]
+    fn texture_lru_survives_qam_open_beyond_5s_and_expires_after_90s() {
+        assert_eq!(UNUSED_FOR, Duration::from_secs(90));
+        assert!(MAX_TEXTURE_BYTES >= 64 * 1024 * 1024 && MAX_TEXTURE_BYTES <= 96 * 1024 * 1024);
+        assert!(TARGET_TEXTURE_BYTES < MAX_TEXTURE_BYTES);
+        assert!(TARGET_TEXTURE_ENTRIES < MAX_TEXTURE_ENTRIES);
+
+        let base = std::time::Instant::now();
+        let mut lru = TextureLru::default();
+        lru.touch("cover-1", base);
+        lru.touch("cover-2", base + Duration::from_millis(10));
+        let (_, stale0) = lru.finish_pass_and_take_expired(base + Duration::from_millis(16), 0, UNUSED_FOR);
+        assert!(stale0.is_empty());
+
+        // Simulating QAM / Menu open for 10s, 30s, 60s, and 89s: no cover eviction thrash.
+        for (pass, secs) in [(1, 10), (2, 30), (3, 60), (4, 89)] {
+            let (_, stale) = lru.finish_pass_and_take_expired(base + Duration::from_secs(secs), pass, UNUSED_FOR);
+            assert!(stale.is_empty(), "covers must not be evicted after {secs}s idle");
+            assert_eq!(lru.len(), 2);
+        }
+
+        // After 91s (> UNUSED_FOR), idle covers expire cleanly.
+        let (_, stale_after) = lru.finish_pass_and_take_expired(base + Duration::from_secs(91), 5, UNUSED_FOR);
+        assert_eq!(stale_after.len(), 2);
+        assert_eq!(lru.len(), 0);
+    }
+
+    #[test]
+    fn trim_for_game_launch_clears_texture_lru_loader() {
+        let ctx = egui::Context::default();
+        let loader = Arc::new(UnloadUnused::default());
+        loader.lru.lock().unwrap().touch("cover-a", std::time::Instant::now());
+        loader.lru.lock().unwrap().touch("cover-b", std::time::Instant::now());
+        assert_eq!(loader.lru.lock().unwrap().len(), 2);
+
+        ctx.add_texture_loader(loader.clone());
+        ImageCache::trim_for_game_launch(&ctx);
+        assert_eq!(loader.lru.lock().unwrap().len(), 0);
     }
 }

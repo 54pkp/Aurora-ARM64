@@ -543,12 +543,244 @@ mod linux_fonts {
     pub fn discover() -> &'static [DiscoveredFont] {
         static FONTS: std::sync::OnceLock<Vec<DiscoveredFont>> = std::sync::OnceLock::new();
         FONTS.get_or_init(|| {
-            let mut fonts = dedup_and_cap(query_fc_match(), MAX_FALLBACK_FONTS);
-            if fonts.len() < MAX_FALLBACK_FONTS {
-                fonts.extend(discover_fonts_in_dirs(&standard_font_dirs(), MAX_FALLBACK_FONTS));
+            let dirs = standard_font_dirs();
+            let fp = font_dirs_fingerprint(&dirs);
+            let cache_path = font_cache_path();
+            if let Some(ref path) = cache_path
+                && let Some(cached) = load_font_cache(path, &fp)
+            {
+                return cached;
             }
-            dedup_and_cap(fonts, MAX_FALLBACK_FONTS)
+
+            // Fast O(1) direct-path probe first: avoids 12x `fc-match` forks and
+            // recursive `/usr/share/fonts` walks on standard Linux / OdinOS layouts.
+            let (probed, has_cjk) = probe_known_font_paths_in(&dirs);
+            let mut fonts = dedup_and_cap(probed, MAX_FALLBACK_FONTS);
+            if !(has_cjk && fonts.len() >= 2) {
+                let fc = dedup_and_cap(query_fc_match(), MAX_FALLBACK_FONTS);
+                if !fc.is_empty() {
+                    fonts = fc;
+                }
+            }
+            // Only fall back to a recursive directory walk when both direct probing
+            // and `fc-match` produced nothing (previously `< MAX_FALLBACK_FONTS`
+            // always triggered a full 4-level scan after CJK deduplication).
+            if fonts.is_empty() {
+                fonts = discover_fonts_in_dirs(&dirs, MAX_FALLBACK_FONTS);
+            }
+            let fonts = dedup_and_cap(fonts, MAX_FALLBACK_FONTS);
+            if let Some(ref path) = cache_path
+                && !fonts.is_empty()
+            {
+                save_font_cache(path, &fp, &fonts);
+            }
+            fonts
         })
+    }
+
+    fn font_cache_path() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".cache"))
+            })?;
+        Some(base.join("aurora").join("linux-fonts-v1.tsv"))
+    }
+
+    pub fn font_dirs_fingerprint(dirs: &[PathBuf]) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for path in dirs.iter().map(PathBuf::as_path).chain(std::iter::once(Path::new("/etc/fonts/fonts.conf"))) {
+            let stamp = std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()));
+            match stamp {
+                Some((s, ns)) => {
+                    let _ = write!(out, "{}={s}.{ns};", path.display());
+                }
+                None => {
+                    let _ = write!(out, "{}=none;", path.display());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn load_font_cache(cache_path: &Path, expected_fp: &str) -> Option<Vec<DiscoveredFont>> {
+        let text = std::fs::read_to_string(cache_path).ok()?;
+        let mut lines = text.lines();
+        let header = lines.next()?;
+        if header.strip_prefix("fp\t") != Some(expected_fp) {
+            return None;
+        }
+        let mut fonts = Vec::new();
+        for line in lines {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let mut parts = line.splitn(3, '\t');
+            let index: u32 = parts.next()?.parse().ok()?;
+            let is_emoji = match parts.next()? {
+                "1" => true,
+                "0" => false,
+                _ => return None,
+            };
+            let path_str = parts.next()?;
+            if path_str.is_empty() || !is_font_ext(Path::new(path_str)) {
+                return None;
+            }
+            fonts.push(DiscoveredFont {
+                path: PathBuf::from(path_str),
+                index,
+                is_emoji,
+            });
+        }
+        let verified = dedup_and_cap(fonts, MAX_FALLBACK_FONTS);
+        if verified.is_empty() { None } else { Some(verified) }
+    }
+
+    pub fn save_font_cache(cache_path: &Path, fp: &str, fonts: &[DiscoveredFont]) {
+        use std::fmt::Write as _;
+        let mut buf = format!("fp\t{fp}\n");
+        for f in fonts {
+            let Some(path_str) = f.path.to_str() else {
+                return;
+            };
+            if path_str.contains('\t') || path_str.contains('\n') || path_str.contains('\r') {
+                return;
+            }
+            let _ = writeln!(buf, "{}\t{}\t{}", f.index, u8::from(f.is_emoji), path_str);
+        }
+        if let Some(parent) = cache_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = cache_path.with_extension(format!("tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, buf).is_ok() {
+            let _ = std::fs::rename(&tmp, cache_path);
+        }
+    }
+
+    /// Direct O(1) `stat` probe for standard Linux CJK/script/symbol/emoji font paths.
+    /// Returns `(discovered, has_cjk)` with zero subprocesses and zero directory walks.
+    pub fn probe_known_font_paths_in(roots: &[PathBuf]) -> (Vec<DiscoveredFont>, bool) {
+        // Each slot picks the first existing non-empty font across `roots`.
+        const SLOTS: &[(&[&str], bool, bool)] = &[
+            // CJK (first slot; sets `has_cjk`)
+            (
+                &[
+                    "noto-cjk/NotoSansCJK-Regular.ttc",
+                    "opentype/noto/NotoSansCJK-Regular.ttc",
+                    "google-noto-cjk/NotoSansCJK-Regular.ttc",
+                    "google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+                    "noto-cjk/NotoSansCJKsc-Regular.otf",
+                    "wenquanyi/wqy-microhei/wqy-microhei.ttc",
+                    "truetype/wqy/wqy-microhei.ttc",
+                ],
+                false,
+                true,
+            ),
+            // Arabic
+            (
+                &[
+                    "noto/NotoSansArabic-Regular.ttf",
+                    "truetype/noto/NotoSansArabic-Regular.ttf",
+                ],
+                false,
+                false,
+            ),
+            // Thai
+            (
+                &[
+                    "noto/NotoSansThai-Regular.ttf",
+                    "truetype/noto/NotoSansThai-Regular.ttf",
+                ],
+                false,
+                false,
+            ),
+            // Devanagari
+            (
+                &[
+                    "noto/NotoSansDevanagari-Regular.ttf",
+                    "truetype/noto/NotoSansDevanagari-Regular.ttf",
+                ],
+                false,
+                false,
+            ),
+            // Hebrew
+            (
+                &[
+                    "noto/NotoSansHebrew-Regular.ttf",
+                    "truetype/noto/NotoSansHebrew-Regular.ttf",
+                ],
+                false,
+                false,
+            ),
+            // DejaVu Sans (broad Latin/Greek/Cyrillic/math fallback)
+            (
+                &[
+                    "TTF/DejaVuSans.ttf",
+                    "truetype/dejavu/DejaVuSans.ttf",
+                    "dejavu-sans-fonts/DejaVuSans.ttf",
+                ],
+                false,
+                false,
+            ),
+            // Noto Sans Symbols
+            (
+                &[
+                    "noto/NotoSansSymbols-Regular.ttf",
+                    "truetype/noto/NotoSansSymbols-Regular.ttf",
+                ],
+                false,
+                false,
+            ),
+            // Noto Sans Symbols 2
+            (
+                &[
+                    "noto/NotoSansSymbols2-Regular.ttf",
+                    "truetype/noto/NotoSansSymbols2-Regular.ttf",
+                ],
+                false,
+                false,
+            ),
+            // Noto Color Emoji
+            (
+                &[
+                    "noto/NotoColorEmoji.ttf",
+                    "truetype/noto/NotoColorEmoji.ttf",
+                    "google-noto-emoji-fonts/NotoColorEmoji.ttf",
+                ],
+                true,
+                false,
+            ),
+        ];
+
+        let mut out = Vec::new();
+        let mut has_cjk = false;
+        for &(rel_paths, is_emoji, is_cjk) in SLOTS {
+            'slot: for rel in rel_paths {
+                for root in roots {
+                    let candidate = root.join(rel);
+                    if std::fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                        if is_cjk {
+                            has_cjk = true;
+                        }
+                        out.push(DiscoveredFont {
+                            path: candidate,
+                            index: 0,
+                            is_emoji,
+                        });
+                        break 'slot;
+                    }
+                }
+            }
+        }
+        (out, has_cjk)
     }
 
     pub fn standard_font_dirs() -> Vec<PathBuf> {
@@ -1124,6 +1356,50 @@ mod tests {
         // Emoji stays last so it never shadows symbol/text fonts.
         assert!(discovered.last().unwrap().is_emoji);
         assert!(discovered.last().unwrap().path.ends_with("NotoColorEmoji.ttf"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fast_direct_probe_and_disk_cache_round_trip() {
+        let tmp = std::env::temp_dir().join(format!("aurora-font-probe-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("noto-cjk")).unwrap();
+        std::fs::create_dir_all(tmp.join("TTF")).unwrap();
+        std::fs::create_dir_all(tmp.join("noto")).unwrap();
+
+        let dummy_ttf = b"\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00";
+        let cjk = tmp.join("noto-cjk/NotoSansCJK-Regular.ttc");
+        let dejavu = tmp.join("TTF/DejaVuSans.ttf");
+        let emoji = tmp.join("noto/NotoColorEmoji.ttf");
+        std::fs::write(&cjk, dummy_ttf).unwrap();
+        std::fs::write(&dejavu, dummy_ttf).unwrap();
+        std::fs::write(&emoji, dummy_ttf).unwrap();
+
+        let (probed, has_cjk) = linux_fonts::probe_known_font_paths_in(&[tmp.clone()]);
+        assert!(has_cjk);
+        let deduped = linux_fonts::dedup_and_cap(probed, linux_fonts::MAX_FALLBACK_FONTS);
+        assert_eq!(deduped.len(), 3);
+        assert!(deduped[0].path.ends_with("NotoSansCJK-Regular.ttc"));
+        assert!(deduped.last().unwrap().is_emoji);
+
+        let cache_file = tmp.join("cache/linux-fonts-v1.tsv");
+        let fp = linux_fonts::font_dirs_fingerprint(&[tmp.clone()]);
+        linux_fonts::save_font_cache(&cache_file, &fp, &deduped);
+
+        // Matching fingerprint hits cache.
+        let loaded = linux_fonts::load_font_cache(&cache_file, &fp).unwrap();
+        assert_eq!(loaded, deduped);
+
+        // Changed fingerprint invalidates cache.
+        assert!(linux_fonts::load_font_cache(&cache_file, "stale-fp").is_none());
+
+        // Deleting all cached font files invalidates cache.
+        std::fs::remove_file(&cjk).unwrap();
+        std::fs::remove_file(&dejavu).unwrap();
+        std::fs::remove_file(&emoji).unwrap();
+        assert!(linux_fonts::load_font_cache(&cache_file, &fp).is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
