@@ -17,6 +17,7 @@ pub(super) struct Input {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     keyboard_focus: Option<bool>,
     pointer: Option<wl_pointer::WlPointer>,
+    pointer_enter_serial: Option<u32>,
     touch: Option<wl_touch::WlTouch>,
     position: Option<Pos2>,
     finger: Option<(i32, Pos2)>,
@@ -31,6 +32,42 @@ impl Input {
             return None;
         }
         Some(next.map_or(Event::PointerGone, Event::PointerMoved))
+    }
+
+    fn on_pointer_enter(&mut self, serial: u32) -> bool {
+        self.pointer_enter_serial = Some(serial);
+        self.finger.is_some()
+    }
+
+    fn on_pointer_leave(&mut self) {
+        self.pointer_enter_serial = None;
+    }
+
+    /// Clear any cursor image attached to this layer surface so Sway does not
+    /// keep a software cursor plane active over a fullscreen game after menu
+    /// hide (which blocks hardware rotated direct scanout on Odin 3).
+    pub(super) fn clear_cursor(&self) {
+        if let (Some(pointer), Some(serial)) = (&self.pointer, self.pointer_enter_serial) {
+            pointer.set_cursor(serial, None, 0, 0);
+        }
+    }
+
+    /// Clear cursor and release all bound seat input objects before unmapping
+    /// and destroying the layer-shell surface.
+    pub(super) fn release_on_close(&mut self) {
+        self.clear_cursor();
+        self.pointer_enter_serial = None;
+        self.position = None;
+        self.finger = None;
+        if let Some(obj) = self.pointer.take() {
+            obj.release();
+        }
+        if let Some(obj) = self.keyboard.take() {
+            obj.release();
+        }
+        if let Some(obj) = self.touch.take() {
+            obj.release();
+        }
     }
 }
 
@@ -101,6 +138,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
         if caps.contains(Caps::Pointer) {
             s.seat.pointer.get_or_insert_with(|| seat.get_pointer(q, ()));
         } else if let Some(obj) = s.seat.pointer.take() {
+            s.seat.pointer_enter_serial = None;
             obj.release();
             s.seat.position = None;
             s.input(Event::PointerGone);
@@ -158,6 +196,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for State {
             Down { id, x, y, .. } if s.seat.finger.is_none() => {
                 let p = pos(x, y);
                 s.seat.finger = Some((id, p));
+                s.seat.clear_cursor();
                 s.input(Event::PointerMoved(p));
                 s.input(click(p, PointerButton::Primary, true));
             }
@@ -178,15 +217,23 @@ impl Dispatch<wl_touch::WlTouch, ()> for State {
 }
 
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
-    fn event(s: &mut Self, _: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(s: &mut Self, pointer: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         use wl_pointer::Event::*;
         match event {
             Enter {
+                serial,
                 surface_x: x,
                 surface_y: y,
                 ..
+            } => {
+                if s.seat.on_pointer_enter(serial) {
+                    pointer.set_cursor(serial, None, 0, 0);
+                }
+                if let Some(event) = s.seat.pointer_position(Some(pos(x, y))) {
+                    s.input(event);
+                }
             }
-            | Motion {
+            Motion {
                 surface_x: x,
                 surface_y: y,
                 ..
@@ -196,6 +243,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 }
             }
             Leave { .. } => {
+                s.seat.on_pointer_leave();
                 if let Some(event) = s.seat.pointer_position(None) {
                     s.input(event);
                 }
@@ -264,5 +312,29 @@ mod tests {
         assert_eq!(nav(96), Some(Key::Enter));
         assert_eq!(nav(30), None);
         assert_eq!(nav(116), None);
+    }
+
+    #[test]
+    fn pointer_enter_serial_tracks_cursor_clear_on_touch_and_close() {
+        let mut seat = Input::default();
+        assert_eq!(seat.pointer_enter_serial, None);
+        assert!(!seat.on_pointer_enter(42));
+        assert_eq!(seat.pointer_enter_serial, Some(42));
+
+        // When touch is active, pointer enter signals an immediate cursor hide.
+        seat.finger = Some((1, pos(10.0, 20.0)));
+        assert!(seat.on_pointer_enter(43));
+        assert_eq!(seat.pointer_enter_serial, Some(43));
+
+        // Closing clears tracked serial, position, and active touch state.
+        seat.release_on_close();
+        assert_eq!(seat.pointer_enter_serial, None);
+        assert_eq!(seat.position, None);
+        assert_eq!(seat.finger, None);
+
+        // Leave also clears the enter serial.
+        assert!(!seat.on_pointer_enter(55));
+        seat.on_pointer_leave();
+        assert_eq!(seat.pointer_enter_serial, None);
     }
 }

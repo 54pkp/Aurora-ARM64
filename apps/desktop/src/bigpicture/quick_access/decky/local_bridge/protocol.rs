@@ -402,7 +402,7 @@ pub(super) fn client_frame(data: &str) -> Result<ClientFrame, ClientError> {
     }
 }
 
-fn tool_name_ok(name: &str) -> bool {
+pub(super) fn tool_name_ok(name: &str) -> bool {
     name.len() <= 96
         && !name.contains("..")
         && name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)

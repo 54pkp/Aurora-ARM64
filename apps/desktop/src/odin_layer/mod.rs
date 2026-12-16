@@ -17,7 +17,7 @@ use std::{
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_callback, wl_compositor, wl_registry, wl_surface},
+    protocol::{wl_callback, wl_compositor, wl_region, wl_registry, wl_surface},
 };
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols_wlr::layer_shell::v1::client::{
@@ -164,6 +164,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     }
 }
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
+delegate_noop!(State: ignore wl_region::WlRegion);
 delegate_noop!(State: ignore wl_surface::WlSurface);
 delegate_noop!(State: ignore ZwlrLayerShellV1);
 
@@ -386,15 +387,38 @@ fn worker(state: &mut State, mut wake: UnixStream, frames: Receiver<Work>, keybo
             has_buffer = true;
         }
     }
+    // Release cursor and seat bindings before unmapping so Sway never keeps a
+    // software cursor or exclusive keyboard grab over the fullscreen game
+    // after multi-page menu return (W15.03/W15.04).
+    state.seat.release_on_close();
+    if let Some(seat) = seat {
+        seat.release();
+    }
+    let teardown = TeardownPlan::for_surface(has_buffer, state.closed);
     // Remove the full-output layer before blocking in EGL teardown. A
-    // null-buffer commit unmaps a layer surface without destroying the
-    // native window that EGL still owns. The controller gate still waits
-    // for Message::Closed after EGL and the connection have been released.
-    if has_buffer && !state.closed {
+    // null-buffer commit with cleared keyboard interactivity and input/opaque
+    // regions unmaps a layer surface cleanly without destroying the native
+    // window that EGL still owns. The controller gate still waits for
+    // Message::Closed after EGL and the connection have been released.
+    if teardown.release_interactivity_and_regions {
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        let empty = compositor.create_region(&q, ());
+        surface.set_input_region(Some(&empty));
+        surface.set_opaque_region(None);
+        empty.destroy();
+    }
+    if teardown.unmap_null_buffer {
         surface.attach(None, 0, 0);
+        if surface.version() >= 4 {
+            surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        } else {
+            surface.damage(0, 0, i32::MAX, i32::MAX);
+        }
+    }
+    if teardown.commit_before_egl_drop {
         surface.commit();
         conn.flush()?;
-        if presentation.is_some() {
+        if teardown.unmap_null_buffer && presentation.is_some() {
             mark_teardown("unmap");
         }
     }
@@ -411,6 +435,31 @@ fn worker(state: &mut State, mut wake: UnixStream, frames: Receiver<Work>, keybo
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TeardownPlan {
+    release_interactivity_and_regions: bool,
+    unmap_null_buffer: bool,
+    commit_before_egl_drop: bool,
+}
+
+impl TeardownPlan {
+    fn for_surface(has_buffer: bool, compositor_closed: bool) -> Self {
+        if compositor_closed {
+            Self {
+                release_interactivity_and_regions: false,
+                unmap_null_buffer: false,
+                commit_before_egl_drop: false,
+            }
+        } else {
+            Self {
+                release_interactivity_and_regions: true,
+                unmap_null_buffer: has_buffer,
+                commit_before_egl_drop: true,
+            }
+        }
+    }
+}
+
 // A probe label is available only on disposable, signed-out test surfaces.
 // These timestamps bound client work. They do not imply KMS completion.
 fn mark_teardown(stage: &str) {
@@ -419,5 +468,40 @@ fn mark_teardown(stage: &str) {
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
         let ns = i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec);
         eprintln!("aurora-layer-release: {stage} {ns}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TeardownPlan;
+
+    #[test]
+    fn teardown_plan_unmaps_mapped_layers_and_releases_regions_for_scanout_recovery() {
+        assert_eq!(
+            TeardownPlan::for_surface(true, false),
+            TeardownPlan {
+                release_interactivity_and_regions: true,
+                unmap_null_buffer: true,
+                commit_before_egl_drop: true,
+            }
+        );
+        // Even if closed before first buffer swap, release interactivity/regions and commit.
+        assert_eq!(
+            TeardownPlan::for_surface(false, false),
+            TeardownPlan {
+                release_interactivity_and_regions: true,
+                unmap_null_buffer: false,
+                commit_before_egl_drop: true,
+            }
+        );
+        // If compositor already closed the layer surface, skip pre-destroy commits.
+        assert_eq!(
+            TeardownPlan::for_surface(true, true),
+            TeardownPlan {
+                release_interactivity_and_regions: false,
+                unmap_null_buffer: false,
+                commit_before_egl_drop: false,
+            }
+        );
     }
 }

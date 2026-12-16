@@ -176,7 +176,8 @@ impl Settings {
                  focus_on_window_activation focus\n\
                  for_window [tiling] fullscreen enable\n\
                  {xwayland_rules}\
-                 seat * hide_cursor 3000\n\
+                 seat * hide_cursor 500\n\
+                 seat * hide_cursor when-typing enable\n\
                  output {panel} mode 1080x1920@{}Hz transform {} scale 1\n\
                  exec exec \"$AURORA_SWAY_EXECUTABLE\" --odin-sway-ready\n",
             self.hz, self.transform
@@ -582,5 +583,15 @@ mod tests {
 
         let headless = Settings::parse(&["--virtual"]).unwrap().config();
         assert!(!headless.contains("for_window [shell=\"xwayland\"] border none"));
+    }
+
+    #[test]
+    fn sway_config_hides_cursor_promptly_for_direct_scanout_recovery() {
+        for args in [vec!["--drm"], vec!["--drm", "--vulkan", "--lab-on"], vec!["--virtual"]] {
+            let cfg = Settings::parse(&args).unwrap().config();
+            assert!(cfg.contains("seat * hide_cursor 500\n"), "{cfg}");
+            assert!(cfg.contains("seat * hide_cursor when-typing enable\n"), "{cfg}");
+            assert!(!command_toggles_dpms(&cfg));
+        }
     }
 }

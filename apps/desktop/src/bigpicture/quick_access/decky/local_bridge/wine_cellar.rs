@@ -37,17 +37,13 @@ pub(super) const WRITE_ENV: &str = "AURORA_DECKY_WINE_CELLAR_WRITE";
 #[allow(dead_code)]
 pub(super) const BACKEND_ADDR: &str = "127.0.0.1:8887";
 /// Initial reconnect backoff when the local Wine Cellar FEX backend is restarting.
-#[allow(dead_code)]
 pub(super) const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 /// Upper bound on automatic reconnect backoff so retries stay responsive without spinning.
-#[allow(dead_code)]
 pub(super) const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 /// Hard cap on consecutive automatic reconnect attempts so offline backends never loop infinitely.
-#[allow(dead_code)]
 pub(super) const MAX_AUTO_RETRIES: u8 = 4;
 
 /// Cause of a Wine Cellar local bridge disconnection or failure.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BackendDisconnectReason {
     /// Loopback listener on `127.0.0.1:8887` is unreachable or FEX backend is restarting.
@@ -64,7 +60,6 @@ pub(super) enum BackendDisconnectReason {
     ProtocolError,
 }
 
-#[allow(dead_code)]
 impl BackendDisconnectReason {
     /// Classify a `BridgeStatus` into a disconnect reason when it indicates a
     /// transport/session failure. Non-disconnect notices (e.g. `ReadOnlyRejected`)
@@ -96,7 +91,6 @@ impl BackendDisconnectReason {
 }
 
 /// Non-blocking, bounded lifecycle state for the Wine Cellar FEX backend (`127.0.0.1:8887`).
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum BackendConnectionState {
     #[default]
@@ -121,7 +115,6 @@ pub(super) enum BackendConnectionState {
 }
 
 /// Deterministic tracker for Wine Cellar backend disconnect/recovery transitions.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub(super) struct BackendHealthTracker {
     state: BackendConnectionState,
@@ -746,6 +739,51 @@ pub(super) fn installed_tools(
         }
     }
     entries
+}
+
+/// Build a read-only `compatTools` JSON array for `RequestState` by combining
+/// verified `<steam_root>/compatibilitytools.d` discovery with any host
+/// snapshot entries, without ever mutating Steam config files.
+///
+/// Fails closed (`None`) when `snapshot_tools` is malformed or when neither a
+/// verified snapshot array nor a verified Steam root is available.
+pub(super) fn compat_tools_snapshot(
+    snapshot_tools: Option<&Value>,
+    steam_root: Option<&Path>,
+) -> Option<Value> {
+    if let Some(raw) = snapshot_tools
+        && !raw.is_array()
+    {
+        return None;
+    }
+    let snapshot_verified = snapshot_tools.is_some_and(Value::is_array);
+    let root_verified = steam_root.is_some_and(|root| {
+        verified_compat_tools_dir(root).is_ok() || root.join("steamapps").is_dir()
+    });
+    if !snapshot_verified && !root_verified {
+        return None;
+    }
+    let discovered = installed_tools(snapshot_tools, steam_root);
+    let mut rows = Vec::with_capacity(discovered.len().min(protocol::MAX_TOOLS));
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for entry in discovered {
+        if rows.len() >= protocol::MAX_TOOLS {
+            break;
+        }
+        if !protocol::tool_name_ok(&entry.name)
+            || entry.display.trim().is_empty()
+            || !protocol::inert_text(&entry.display, protocol::MAX_DISPLAY_CHARS, false)
+        {
+            continue;
+        }
+        if seen.insert(entry.name.to_ascii_lowercase()) {
+            rows.push(json!({
+                "strToolName": entry.name,
+                "strDisplayName": entry.display,
+            }));
+        }
+    }
+    Some(Value::Array(rows))
 }
 
 /// Derive active-tool protection state from the host's trusted snapshot `info`.
@@ -1831,5 +1869,47 @@ mod tests {
         assert_eq!(fs::read(&tool_vdf_path).unwrap(), original_tool_vdf);
         assert!(compat.join("GE-Proton10-34").is_dir());
         assert!(unused_dir.is_dir());
+    }
+
+    #[test]
+    fn compat_tools_snapshot_discovers_compatibilitytools_d_read_only_and_fails_closed() {
+        let (_tmp, root, _compat) = setup_root();
+        let cfg_dir = root.join("config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.vdf");
+        let original_cfg = br#""InstallConfigStore" { "Software" { "Valve" { "Steam" {} } } }"#;
+        fs::write(&cfg_path, original_cfg).unwrap();
+
+        // Missing snapshot_tools still discovers verified compatibilitytools.d tools read-only.
+        let discovered = compat_tools_snapshot(None, Some(&root))
+            .expect("verified compatibilitytools.d should produce a RequestState tool list");
+        let rows = discovered.as_array().unwrap();
+        assert!(rows.iter().any(|row| row["strToolName"] == "GE-Proton10-34"));
+        let frame = protocol::build_request_state(&discovered)
+            .expect("discovered tools must serialize into a valid RequestState frame");
+        assert!(frame.contains("GE-Proton10-34"));
+
+        // Merging snapshot entries deduplicates case-insensitively and preserves extra valid tools.
+        let snapshot = json!([
+            {"strToolName": "ge-proton10-34", "strDisplayName": "Duplicate"},
+            {"strToolName": "Luxtorpeda", "strDisplayName": "Luxtorpeda"}
+        ]);
+        let merged = compat_tools_snapshot(Some(&snapshot), Some(&root)).unwrap();
+        let merged_rows = merged.as_array().unwrap();
+        assert_eq!(
+            merged_rows
+                .iter()
+                .filter(|r| r["strToolName"].as_str().unwrap().eq_ignore_ascii_case("GE-Proton10-34"))
+                .count(),
+            1
+        );
+        assert!(merged_rows.iter().any(|r| r["strToolName"] == "Luxtorpeda"));
+
+        // Missing both snapshot and verified root, or malformed snapshot, fails closed.
+        assert!(compat_tools_snapshot(None, None).is_none());
+        assert!(compat_tools_snapshot(Some(&json!("not-an-array")), Some(&root)).is_none());
+
+        // Steam config.vdf is never mutated.
+        assert_eq!(fs::read(&cfg_path).unwrap(), original_cfg);
     }
 }

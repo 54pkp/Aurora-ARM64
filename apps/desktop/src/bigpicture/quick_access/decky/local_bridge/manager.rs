@@ -47,6 +47,9 @@ const MAX_ID: u64 = (1 << 53) - 1;
 // repeated open/close into unbounded proc scans and review prompts.
 const OPEN_LIMIT: u32 = 16;
 const OPEN_WINDOW: Duration = Duration::from_secs(30);
+/// Brief bounded retry delay when the FEX Wine Cellar backend is still binding
+/// `127.0.0.1:8887` during startup or plugin restart.
+const STARTUP_RETRY_DELAY: Duration = Duration::from_millis(200);
 const FRAME_LIMIT_FRAMES: u32 = 32;
 const FRAME_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 const NOTIFY_LIMIT_FRAMES: u32 = 10;
@@ -135,6 +138,7 @@ pub(in super::super) struct ManagerConfig {
     backend_path: PathBuf,
     backend_sha256: Option<String>,
     bundle: Option<Arc<Bundle>>,
+    steam_root: Option<PathBuf>,
     tools: Option<Value>,
     grant: Option<BridgeGrant>,
     persistent: bool,
@@ -232,14 +236,16 @@ fn prepare_for(
         args: vec![declaration::capability_args(declaration)],
     });
     let persistent = declaration::persistent_allowed(declaration, backend.as_deref()) && grant.is_some();
-    let tools = snapshot_tools(info);
+    let steam_root = local::find_steam_root();
+    let raw_tools = snapshot_tools(info);
+    let tools = wine_cellar::compat_tools_snapshot(raw_tools.as_ref(), steam_root.as_deref())
+        .or(raw_tools);
     let write_policy = wine_cellar::write_policy(
         gate.fixture,
         gate.bridge_ok,
         std::env::var(wine_cellar::WRITE_ENV).ok().as_deref(),
     );
     let write_context = (write_policy == WritePolicy::PermissionGated).then(|| {
-        let steam_root = local::find_steam_root();
         let per_app = client::app_protons();
         let global_default = client::proton_override();
         let installed = wine_cellar::installed_tools(tools.as_ref(), steam_root.as_deref());
@@ -251,7 +257,7 @@ fn prepare_for(
         );
         CompatWriteContext {
             policy: write_policy,
-            steam_root,
+            steam_root: steam_root.clone(),
             installed,
             global_default,
             per_app,
@@ -264,6 +270,7 @@ fn prepare_for(
         backend_path,
         backend_sha256: backend,
         bundle: Some(Arc::clone(bundle)),
+        steam_root,
         tools,
         grant,
         persistent,
@@ -348,6 +355,7 @@ struct Manager {
     auth: Auth,
     review: Option<PendingReview>,
     last_identity: Option<BackendIdentity>,
+    health: wine_cellar::BackendHealthTracker,
     conn_tx: mpsc::Sender<ConnEvent>,
     output: mpsc::Sender<BridgeOutput>,
     events: mpsc::Sender<Notice>,
@@ -372,6 +380,7 @@ pub(in super::super) fn start(
         auth: Auth::Unknown,
         review: None,
         last_identity: None,
+        health: wine_cellar::BackendHealthTracker::new(),
         conn_tx,
         output,
         events,
@@ -439,7 +448,14 @@ impl Manager {
                     opened = true;
                 }
                 if opened {
+                    let status = if self.auth == Auth::Saved {
+                        BridgeStatus::AuthorizedSaved
+                    } else {
+                        BridgeStatus::AuthorizedOnce
+                    };
+                    let _ = self.health.on_connected(Instant::now());
                     let _ = self.output.send(BridgeOutput::Page(page_open(id))).await;
+                    let _ = self.output.send(BridgeOutput::Status(status)).await;
                 } else if let Some(tx) = self.senders.remove(&id) {
                     let _ = tx.try_send(ConnCommand::Close);
                 }
@@ -459,6 +475,13 @@ impl Manager {
                         HandleState::Connecting => BridgeStatus::BackendUnavailable,
                         HandleState::Open { .. } | HandleState::AwaitingReview => BridgeStatus::Disconnected,
                     };
+                    self.health.on_bridge_status(status, Instant::now());
+                    if self.handles.is_empty() {
+                        // Allow a legitimately restarted Loader-owned FEX backend
+                        // (new PID/inode, same verified on-disk hashes) to reconnect
+                        // cleanly instead of failing closed as BackendChanged.
+                        self.last_identity = None;
+                    }
                     let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
                     let _ = self.output.send(BridgeOutput::Status(status)).await;
                 }
@@ -475,9 +498,22 @@ impl Manager {
             let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ProtocolError)).await;
             return;
         }
-        if matches!(self.auth, Auth::Denied | Auth::Revoked) {
+        if matches!(self.auth, Auth::Denied | Auth::Revoked)
+            || matches!(
+                self.health.state(),
+                wine_cellar::BackendConnectionState::HaltedUnrecoverable { .. }
+            )
+        {
             let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
             return;
+        }
+        if self.handles.is_empty()
+            && matches!(
+                self.health.state(),
+                wine_cellar::BackendConnectionState::RetryExhausted { .. }
+            )
+        {
+            let _ = self.health.reset_for_manual_retry();
         }
         if self.auth == Auth::Saved && !self.config.grant.as_ref().is_some_and(BridgeGrant::allowed) {
             let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
@@ -500,7 +536,21 @@ impl Manager {
             return;
         }
         self.opens += 1;
-        let identity = match verify_backend(&self.config, self.last_identity.as_ref()).await {
+        let expected_identity = if self.handles.is_empty() {
+            None
+        } else {
+            self.last_identity.as_ref()
+        };
+        let verified = match verify_backend(&self.config, expected_identity).await {
+            Err(VerifyError::NotRunning) if self.handles.is_empty() => {
+                // FEX Wine Cellar backend may still be binding 127.0.0.1:8887
+                // right as the plugin view opens or restarts; retry once briefly.
+                tokio::time::sleep(STARTUP_RETRY_DELAY).await;
+                verify_backend(&self.config, None).await
+            }
+            other => other,
+        };
+        let identity = match verified {
             Ok(identity) => {
                 self.last_identity = Some(identity.clone());
                 identity
@@ -511,6 +561,11 @@ impl Manager {
                 return;
             }
             Err(_) => {
+                if self.handles.is_empty() {
+                    self.last_identity = None;
+                }
+                self.health
+                    .on_bridge_status(BridgeStatus::BackendUnavailable, Instant::now());
                 let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
                 let _ = self.output.send(BridgeOutput::Status(BridgeStatus::BackendUnavailable)).await;
                 return;
@@ -597,7 +652,19 @@ impl Manager {
                 if !allowed {
                     return;
                 }
-                let Some(text) = request_state_payload(self.config.tools.as_ref()) else {
+                let tools = if let Some(root) = self.config.steam_root.clone() {
+                    let snapshot = self.config.tools.clone();
+                    tokio::task::spawn_blocking(move || {
+                        wine_cellar::compat_tools_snapshot(snapshot.as_ref(), Some(&root))
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                    .or_else(|| self.config.tools.clone())
+                } else {
+                    self.config.tools.clone()
+                };
+                let Some(text) = request_state_payload(tools.as_ref()) else {
                     let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
                     return;
                 };
@@ -1063,6 +1130,7 @@ impl Manager {
 
     async fn abort_view(&mut self, status: BridgeStatus, auth: Auth) {
         self.auth = auth;
+        self.health.on_bridge_status(status, Instant::now());
         if self.review.take().is_some() {
             let _ = self.output.send(BridgeOutput::Expired(REVIEW_ID)).await;
         }
@@ -1316,6 +1384,7 @@ mod tests {
             backend_path: PathBuf::from("/tmp/wine-cellar-test/bin/backend"),
             backend_sha256: None,
             bundle: None,
+            steam_root: None,
             tools: Some(json!([{"strToolName": "GE-Proton10-34", "strDisplayName": "GE-Proton 10-34"}])),
             grant: None,
             persistent: false,
@@ -1344,6 +1413,7 @@ mod tests {
             auth: Auth::Once,
             review: None,
             last_identity: None,
+            health: wine_cellar::BackendHealthTracker::new(),
             conn_tx,
             output: out_tx,
             events: events_tx,
@@ -1664,5 +1734,47 @@ mod tests {
             Some(BridgeOutput::Status(BridgeStatus::MessageRejected))
         ));
         assert!(tool_dir.is_dir(), "active tool must remain intact");
+    }
+
+    #[tokio::test]
+    async fn disconnect_clears_last_identity_for_backend_restart_and_reconnect_restores_status() {
+        use super::{BackendIdentity, ConnEvent};
+
+        let (mut manager, mut out) = test_manager(WritePolicy::ReadOnly, None);
+        manager.last_identity = Some(BackendIdentity { pid: 2000, inode: 4242 });
+
+        // Last open handle closes (e.g. FEX Wine Cellar backend restarted).
+        manager.event(ConnEvent::Closed(1)).await;
+        assert!(manager.handles.is_empty());
+        assert!(
+            manager.last_identity.is_none(),
+            "last_identity must clear when all handles close so a restarted backend can reconnect"
+        );
+        assert!(manager.health.is_retryable());
+        assert!(matches!(out.recv().await, Some(BridgeOutput::Page(p)) if p["event"] == "close"));
+        assert!(matches!(
+            out.recv().await,
+            Some(BridgeOutput::Status(BridgeStatus::Disconnected))
+        ));
+
+        // Reconnect succeeds on a new handle -> health transitions to Connected and emits AuthorizedOnce.
+        manager.handles.insert(2, Handle { state: HandleState::Connecting });
+        manager.event(ConnEvent::Opened(2)).await;
+        assert!(manager.health.is_connected());
+        assert!(matches!(out.recv().await, Some(BridgeOutput::Page(p)) if p["event"] == "open" && p["id"] == 2));
+        assert!(matches!(
+            out.recv().await,
+            Some(BridgeOutput::Status(BridgeStatus::AuthorizedOnce))
+        ));
+
+        // Security fault (PeerChanged) still fails closed and halts unrecoverably.
+        manager.event(ConnEvent::PeerChanged(2)).await;
+        assert_eq!(manager.auth, Auth::Denied);
+        assert!(matches!(
+            manager.health.state(),
+            wine_cellar::BackendConnectionState::HaltedUnrecoverable {
+                reason: wine_cellar::BackendDisconnectReason::BackendChanged
+            }
+        ));
     }
 }
