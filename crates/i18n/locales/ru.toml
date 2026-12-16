@@ -4156,3 +4156,16 @@
 "Required items: {total} (all confirmed subscribed)." = "Требуемые предметы: {total} (все подписки подтверждены)."
 "{n} missing" = "отсутствует: {n}"
 "Not confirmed" = "Не подтверждено"
+
+# L02.08 / D02.03-D02.08 / C03 (r7-agy1)
+"Steam Deck official rating" = "Официальный рейтинг Steam Deck"
+"Steam Deck official ratings do not confirm compatibility on Odin 3 ARM64." = "Официальные рейтинги Steam Deck не подтверждают совместимость на Odin 3 ARM64."
+"Odin 3 ARM64 runtime note" = "Примечание среды запуска Odin 3 ARM64"
+"Decky Loader is not installed. Showing local plugin folders only." = "Decky Loader не установлен. Показаны только локальные папки плагинов."
+"Adult · can manage invites and members; parental controls are set on Steam's website." = "Взрослый · может управлять приглашениями и участниками; родительский контроль настраивается на сайте Steam."
+"Child · play limits and purchase requests are read-only here and managed on Steam's website." = "Ребёнок · ограничения времени и запросы на покупку здесь только для чтения и управляются на сайте Steam."
+"Member role not confirmed by Steam yet." = "Steam ещё не подтвердил роль участника."
+"Parental controls, playtime limits, and purchase requests are read-only in Aurora and require Steam's official website." = "Родительский контроль, лимиты времени игры и запросы на покупку в Aurora доступны только для чтения; управляйте ими на официальном сайте Steam."
+"Parental controls, child restrictions, and purchase approvals cannot be changed locally in Aurora. Open Steam's official website to manage them." = "Родительский контроль, детские ограничения и подтверждение покупок нельзя изменить локально в Aurora. Откройте официальный сайт Steam для управления."
+"Family library copy (owner unknown)" = "Копия из семейной библиотеки (владелец неизвестен)"
+"Owned by {names} ({n} copies)" = "Принадлежит: {names} ({n} копий)"

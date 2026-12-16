@@ -92,6 +92,75 @@ fn can_accept_invite(inv: &model::FamilyInvite) -> bool {
     !inv.awaiting_2fa && inv.inviter != 0 && inv.family_id != 0 && inv.role != FamilyRole::Unknown
 }
 
+fn family_role_label(role: FamilyRole) -> &'static str {
+    match role {
+        FamilyRole::Adult => t!("Adult"),
+        FamilyRole::Child => t!("Child"),
+        FamilyRole::Unknown => t!("Member"),
+    }
+}
+
+fn family_role_summary(role: FamilyRole) -> &'static str {
+    match role {
+        FamilyRole::Adult => {
+            t!("Adult · can manage invites and members; parental controls are set on Steam's website.")
+        }
+        FamilyRole::Child => {
+            t!("Child · play limits and purchase requests are read-only here and managed on Steam's website.")
+        }
+        FamilyRole::Unknown => t!("Member role not confirmed by Steam yet."),
+    }
+}
+
+fn parental_controls_boundary_notice(role: FamilyRole) -> &'static str {
+    match role {
+        FamilyRole::Child => {
+            t!("Parental controls, playtime limits, and purchase requests are read-only in Aurora and require Steam's official website.")
+        }
+        FamilyRole::Adult | FamilyRole::Unknown => {
+            t!("Parental controls, child restrictions, and purchase approvals cannot be changed locally in Aurora. Open Steam's official website to manage them.")
+        }
+    }
+}
+
+fn shared_game_ownership_label(
+    owners: &[SteamId],
+    me: SteamId,
+    excluded: bool,
+    mut resolve_name: impl FnMut(SteamId) -> String,
+) -> String {
+    let resolved: Vec<String> = owners
+        .iter()
+        .map(|o| {
+            if *o == me {
+                t!("you").to_string()
+            } else {
+                let name = resolve_name(*o);
+                if name.trim().is_empty() {
+                    o.to_string()
+                } else {
+                    name
+                }
+            }
+        })
+        .collect();
+    let mut line = if resolved.is_empty() {
+        t!("Family library copy (owner unknown)").to_string()
+    } else if resolved.len() > 1 {
+        t!(
+            "Owned by {names} ({n} copies)",
+            names = resolved.join(", "),
+            n = resolved.len()
+        )
+    } else {
+        t!("Owned by {names}", names = resolved.join(", "))
+    };
+    if excluded {
+        line.push_str(&format!("  ·  {}", t!("can't be shared")));
+    }
+    line
+}
+
 fn family_matches(me: SteamId, status: &model::FamilyStatus) -> bool {
     if me == 0 || status.invites.iter().any(|i| i.family_id == 0 || i.inviter == me) {
         return false;
@@ -751,11 +820,7 @@ impl AccountPages {
                 }
             });
             ui.add_space(4.0);
-            let role_note = if self.family_invite_role == FamilyRole::Child {
-                t!("Children can play shared games with parental controls set by adults.")
-            } else {
-                t!("Adults can manage invites, remove members and set parental controls.")
-            };
+            let role_note = family_role_summary(self.family_invite_role);
             wrapped(ui, w::text(role_note, 12.0, t.text_dim));
             ui.add_space(10.0);
             w::search(ui, t, &mut self.family_invite_query, t!("Search friends or enter a SteamID64"), ui.available_width());
@@ -849,13 +914,13 @@ impl AccountPages {
         }
     }
 
-    fn family_web_parental_card(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+    fn family_web_parental_card(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, role: FamilyRole) {
         section(ui, t, t!("Parental controls and purchase requests"));
         w::panel(t).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    wrapped(ui, w::text(t!("Parental controls and purchase requests open on Steam's site"), 13.0, t.text_dim));
+                    wrapped(ui, w::text(parental_controls_boundary_notice(role), 13.0, t.text_dim));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if w::button(ui, t, Some(icons::GEAR), t!("Open on Steam"), w::Kind::Secondary, w::Size::Sm).clicked() {
@@ -921,10 +986,11 @@ impl AccountPages {
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(w::text_semibold(t!("{name} invited you to their family.", name = &inviter_name), 14.0, t.text));
-                                    let (label, color) = match inv.role {
-                                        FamilyRole::Adult => (t!("Adult"), t.accent),
-                                        FamilyRole::Child => (t!("Child"), t.away),
-                                        FamilyRole::Unknown => (t!("Member"), t.text_dim),
+                                    let label = family_role_label(inv.role);
+                                    let color = match inv.role {
+                                        FamilyRole::Adult => t.accent,
+                                        FamilyRole::Child => t.away,
+                                        FamilyRole::Unknown => t.text_dim,
                                     };
                                     w::pill(ui, label, color, color.gamma_multiply(0.15));
                                 });
@@ -976,7 +1042,7 @@ impl AccountPages {
                     });
                 });
             });
-            self.family_web_parental_card(ui, t, ctx);
+            self.family_web_parental_card(ui, t, ctx, status.role);
             if editable && !self.family_busy { self.family_confirm_modal(ui, t, ctx); }
             return;
         };
@@ -1059,10 +1125,11 @@ impl AccountPages {
                             if m.steam_id == me {
                                 ui.label(w::text(t!("(you)"), 12.5, t.text_faint));
                             }
-                            let (label, color) = match m.role {
-                                FamilyRole::Adult => (t!("Adult"), t.accent),
-                                FamilyRole::Child => (t!("Child"), t.away),
-                                FamilyRole::Unknown => (t!("Member"), t.text_dim),
+                            let label = family_role_label(m.role);
+                            let color = match m.role {
+                                FamilyRole::Adult => t.accent,
+                                FamilyRole::Child => t.away,
+                                FamilyRole::Unknown => t.text_dim,
                             };
                             w::pill(ui, label, color, color.gamma_multiply(0.15));
                         });
@@ -1071,6 +1138,9 @@ impl AccountPages {
                             line.push_str(&format!("  ·  {}", t!("can join another family in {days} days", days = m.cooldown.div_ceil(86_400))));
                         }
                         ui.label(w::text(line, 12.5, t.text_dim));
+                        if m.role == FamilyRole::Child {
+                            wrapped(ui, w::text(family_role_summary(m.role), 11.5, t.text_faint));
+                        }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -1105,10 +1175,11 @@ impl AccountPages {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 ui.label(w::text_semibold(&name, 14.0, t.text));
-                                let (label, color) = match role {
-                                    FamilyRole::Adult => (t!("Adult"), t.accent),
-                                    FamilyRole::Child => (t!("Child"), t.away),
-                                    FamilyRole::Unknown => (t!("Member"), t.text_dim),
+                                let label = family_role_label(*role);
+                                let color = match role {
+                                    FamilyRole::Adult => t.accent,
+                                    FamilyRole::Child => t.away,
+                                    FamilyRole::Unknown => t.text_dim,
                                 };
                                 w::pill(ui, label, color, color.gamma_multiply(0.15));
                             });
@@ -1165,11 +1236,7 @@ impl AccountPages {
                     ui.vertical(|ui| {
                         ui.add_space(4.0);
                         ui.label(w::text_medium(&a.name, 13.5, if a.excluded { t.text_faint } else { t.text }));
-                        let owners: Vec<String> = a.owners.iter().map(|o| if *o == me { t!("you").to_string() } else { ctx.state.persona(*o).display_name() }).collect();
-                        let mut line = t!("Owned by {names}", names = owners.join(", ")).to_string();
-                        if a.excluded {
-                            line.push_str(&format!("  ·  {}", t!("can't be shared")));
-                        }
+                        let line = shared_game_ownership_label(&a.owners, me, a.excluded, |o| ctx.state.persona(o).display_name());
                         ui.label(w::text(line, 12.0, t.text_dim));
                     });
                 });
@@ -1179,7 +1246,7 @@ impl AccountPages {
             }
         }
 
-        self.family_web_parental_card(ui, t, ctx);
+        self.family_web_parental_card(ui, t, ctx, status.role);
 
         if is_adult && !self.family_busy && family.free_spots > 0 {
             self.family_invite_modal(ui, t, ctx, family);
@@ -1406,5 +1473,48 @@ mod family_access_tests {
         page.family_event(&Event::FamilyAction(Ok(FamilyActionDone::Renamed)), &state);
         assert!(!page.family_busy && page.family_pending && !page.family_fresh && page.family_cache.is_none());
         assert!(page.family_notice.as_ref().is_some_and(|(is_err, _)| !is_err));
+    }
+
+    #[test]
+    fn family_roles_and_parental_controls_state_web_boundary_in_zh_cn() {
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            assert_eq!(family_role_label(FamilyRole::Adult), "成人");
+            assert_eq!(family_role_label(FamilyRole::Child), "儿童");
+            assert_eq!(family_role_label(FamilyRole::Unknown), "成员");
+
+            let adult_summary = family_role_summary(FamilyRole::Adult);
+            let child_summary = family_role_summary(FamilyRole::Child);
+            assert!(adult_summary.contains("成人") && adult_summary.contains("Steam 网站"));
+            assert!(child_summary.contains("儿童") && child_summary.contains("只读") && child_summary.contains("Steam 网站"));
+
+            let adult_boundary = parental_controls_boundary_notice(FamilyRole::Adult);
+            let child_boundary = parental_controls_boundary_notice(FamilyRole::Child);
+            assert!(adult_boundary.contains("Steam 官方网站") && adult_boundary.contains("无法在本地"));
+            assert!(child_boundary.contains("Steam 官方网站") && child_boundary.contains("只读"));
+        });
+    }
+
+    #[test]
+    fn shared_game_ownership_label_handles_self_other_multi_copy_and_excluded() {
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let own = shared_game_ownership_label(&[7], 7, false, |_| String::new());
+            assert_eq!(own, "由 你 拥有");
+
+            let borrowed = shared_game_ownership_label(&[9], 7, false, |id| {
+                if id == 9 { "Alice".into() } else { String::new() }
+            });
+            assert_eq!(borrowed, "由 Alice 拥有");
+
+            let multi = shared_game_ownership_label(&[7, 9], 7, false, |id| {
+                if id == 9 { "Alice".into() } else { String::new() }
+            });
+            assert_eq!(multi, "由 你, Alice 拥有（共 2 份）");
+
+            let blank_name = shared_game_ownership_label(&[99], 7, true, |_| "   ".into());
+            assert_eq!(blank_name, "由 99 拥有  ·  无法共享");
+
+            let unknown = shared_game_ownership_label(&[], 7, false, |_| String::new());
+            assert_eq!(unknown, "家庭游戏库副本（所有者未知）");
+        });
     }
 }

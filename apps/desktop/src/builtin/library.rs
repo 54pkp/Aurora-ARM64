@@ -6,6 +6,8 @@ use super::{Entry, entries};
 
 #[path = "library_launch_hint.rs"]
 pub(crate) mod launch_hint;
+#[path = "library_compat_label.rs"]
+pub(crate) mod compat_label;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[path = "download_builds.rs"]
 mod download_builds;
@@ -1972,7 +1974,7 @@ impl Library {
                     f.features.insert(c);
                 }
             }
-            group(ui, t!("Steam Deck"));
+            group(ui, compat_label::steam_deck_filter_heading());
             let deck = [(3u8, t!("Verified")), (2, t!("Playable")), (1, t!("Unsupported")), (0, t!("Unknown"))];
             if let Some(i) = check_grid(ui, t, "f-deck", 4, deck.iter().map(|(v, l)| (f.deck.contains(v), l.to_string()))) {
                 let v = deck[i].0;
@@ -1980,6 +1982,7 @@ impl Library {
                     f.deck.insert(v);
                 }
             }
+            ui.label(w::text(compat_label::odin3_compatibility_disclaimer(), 11.5, t.text_dim));
         }
     }
 

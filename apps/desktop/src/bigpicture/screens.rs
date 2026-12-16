@@ -1563,14 +1563,18 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
             if control("type", kind, filters.kind.is_some()) {
                 filters.kind = next;
             }
-            let (rating, next) = match filters.deck {
-                None => (t!("All"), Some(3)),
-                Some(3) => (t!("Verified"), Some(2)),
-                Some(2) => (t!("Playable"), Some(1)),
-                Some(1) => (t!("Unsupported"), Some(0)),
-                _ => (t!("Unknown"), None),
+            let next = match filters.deck {
+                None => Some(3),
+                Some(3) => Some(2),
+                Some(2) => Some(1),
+                Some(1) => Some(0),
+                _ => None,
             };
-            if control("deck", &format!("{} · {rating}", t!("Steam Deck")), filters.deck.is_some()) {
+            if control(
+                "deck",
+                &crate::builtin::library::compat_label::steam_deck_filter_chip(filters.deck),
+                filters.deck.is_some(),
+            ) {
                 filters.deck = next;
             }
             if control("controller", t!("Full controller support"), filters.controller) {
@@ -1617,7 +1621,7 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
             ui.painter(),
             pos2(left, y),
             Align2::LEFT_TOP,
-            t!("OS and Steam Deck ratings do not confirm compatibility on this device."),
+            crate::builtin::library::compat_label::odin3_compatibility_disclaimer(),
             w::font_medium(19.0 * s),
             f.t.text_dim,
             right - left,

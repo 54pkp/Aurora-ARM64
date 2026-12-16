@@ -80,12 +80,15 @@ impl Panel {
             .is_some_and(|s| matches!(s.runtime, Err(Failure::Steam)))
     }
 
-    #[allow(dead_code)]
     fn loader_condition(&self) -> Option<loader::standard::LoaderCondition> {
         let snapshot = self.snapshot.as_ref()?;
         let err = snapshot.runtime.err()?;
         let presence = loader::standard::LocalPresence::from_inventory(&snapshot.local);
         Some(loader::standard::classify_failure(err, presence))
+    }
+
+    fn status_notice(&self) -> Option<&'static str> {
+        self.loader_condition().map(condition_error_text)
     }
 
     pub(super) fn plugin_counts(&self) -> super::perf_status::DeckyPluginsStatus {
@@ -291,8 +294,8 @@ impl Panel {
         } else {
             rows.heading("Decky Loader");
         }
-        if let Err(reason) = snapshot.runtime {
-            rows.note(error_text(reason));
+        if let Some(notice) = self.status_notice() {
+            rows.note(notice);
         }
         if installed.unavailable {
             if snapshot.runtime.is_ok() {
@@ -468,6 +471,23 @@ impl Panel {
         } else {
             false
         }
+    }
+}
+
+fn condition_error_text(condition: loader::standard::LoaderCondition) -> &'static str {
+    use loader::standard::LoaderCondition;
+    match condition {
+        LoaderCondition::NotInstalled => {
+            t!("Decky Loader is not installed. Showing local plugin folders only.")
+        }
+        LoaderCondition::Stopped => error_text(Failure::NoLoader),
+        LoaderCondition::Unreachable => error_text(Failure::Unreachable),
+        LoaderCondition::Busy => error_text(Failure::Busy),
+        LoaderCondition::AuthFailed => error_text(Failure::Auth),
+        LoaderCondition::Timeout => error_text(Failure::Timeout),
+        LoaderCondition::Disconnected => error_text(Failure::Interrupted),
+        LoaderCondition::OfficialSteamRunning => error_text(Failure::Steam),
+        LoaderCondition::Other(failure) => error_text(failure),
     }
 }
 
@@ -709,5 +729,56 @@ mod tests {
             Some(LoaderCondition::OfficialSteamRunning)
         );
         assert_eq!(check(true, Ok(())), None);
+    }
+
+    #[test]
+    fn all_six_d02_fault_banners_are_distinct_and_actionable_in_zh_cn() {
+        use std::collections::HashSet;
+
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let faults = [
+                Failure::NoLoader,
+                Failure::Busy,
+                Failure::Auth,
+                Failure::Timeout,
+                Failure::Interrupted,
+                Failure::Steam,
+            ];
+            let texts: Vec<&'static str> = faults.into_iter().map(error_text).collect();
+            let unique: HashSet<&'static str> = texts.iter().copied().collect();
+            assert_eq!(unique.len(), faults.len());
+
+            let no_loader = error_text(Failure::NoLoader);
+            let busy = error_text(Failure::Busy);
+            let auth = error_text(Failure::Auth);
+            let timeout = error_text(Failure::Timeout);
+            let interrupted = error_text(Failure::Interrupted);
+            let steam = error_text(Failure::Steam);
+
+            assert!(no_loader.contains("Decky Loader") && no_loader.contains("刷新"));
+            assert!(busy.contains("占用") && busy.contains("刷新"));
+            assert!(auth.contains("身份验证") && auth.contains("刷新"));
+            assert!(timeout.contains("超时") && timeout.contains("手动"));
+            assert!(interrupted.contains("中断") && interrupted.contains("刷新"));
+            assert!(steam.contains("Steam") && steam.contains("抢占") && steam.contains("刷新"));
+
+            // Passive panel snapshot distinguishes uninstalled vs stopped Loader and
+            // retains the fault snapshot without spawning background retries.
+            let mut not_installed = Panel::default();
+            not_installed.snapshot = Some(Snapshot {
+                local: Inventory { loader_installed: false, ..Default::default() },
+                runtime: Err(Failure::NoLoader),
+            });
+            let mut stopped = Panel::default();
+            stopped.snapshot = Some(Snapshot {
+                local: Inventory { loader_installed: true, ..Default::default() },
+                runtime: Err(Failure::NoLoader),
+            });
+            let not_installed_notice = not_installed.status_notice().unwrap();
+            let stopped_notice = stopped.status_notice().unwrap();
+            assert_ne!(not_installed_notice, stopped_notice);
+            assert!(not_installed_notice.contains("Decky Loader") && not_installed_notice.contains("安装"));
+            assert!(not_installed.pending.is_none() && stopped.pending.is_none());
+        });
     }
 }
