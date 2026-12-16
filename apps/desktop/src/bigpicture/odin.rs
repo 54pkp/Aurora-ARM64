@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc};
 use std::time::{Duration, Instant};
 mod bridge;
 pub(crate) use bridge::guard;
+pub(crate) mod controller_target;
 mod damage;
 mod gate;
 mod game_keyboard;
