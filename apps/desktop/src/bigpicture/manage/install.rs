@@ -2,9 +2,150 @@
 //! copy or a failed download as an invitation to choose a new destination.
 use super::*;
 use crate::builtin::library::MainAction;
-use model::DownloadPhase;
 use crate::builtin::library::install_storage::{self, Picker, Probe};
+use crate::builtin::{is_soundtrack_app, is_soundtrack_entry};
+use local::odin_storage::{Space, StorageError};
+use model::DownloadPhase;
+use std::path::Path;
 use std::sync::{Arc, OnceLock, Weak};
+
+const INSTALL_MIN_SAFETY_MARGIN: u64 = 64 * 1024 * 1024;
+const INSTALL_MAX_SAFETY_MARGIN: u64 = 512 * 1024 * 1024;
+
+fn install_safety_margin(estimated_bytes: u64) -> u64 {
+    (estimated_bytes / 20).clamp(INSTALL_MIN_SAFETY_MARGIN, INSTALL_MAX_SAFETY_MARGIN)
+}
+
+fn install_required_bytes(estimated_bytes: u64) -> Result<u64, StorageError> {
+    if estimated_bytes == 0 {
+        return Ok(INSTALL_MIN_SAFETY_MARGIN);
+    }
+    estimated_bytes
+        .checked_add(install_safety_margin(estimated_bytes))
+        .ok_or(StorageError::SizeOverflow)
+}
+
+fn preflight_space(space: Space, estimated_bytes: u64) -> Result<u64, StorageError> {
+    let required = install_required_bytes(estimated_bytes)?;
+    space.require_peak(Some(required))?;
+    Ok(space.available)
+}
+
+fn preflight_target_status(incomplete: bool, probe: &Probe, estimated_bytes: u64) -> (bool, String) {
+    if incomplete {
+        return (false, t!("Scan incomplete").to_string());
+    }
+    match probe {
+        Err(error) => (false, install_storage::message(*error).to_string()),
+        Ok((_, space)) => match preflight_space(*space, estimated_bytes) {
+            Ok(free) => (true, t!("{free} free", free = ui::bytes(free))),
+            Err(StorageError::Insufficient {
+                required,
+                available,
+            }) => (
+                false,
+                t!(
+                    "Not enough space: need {need}, {free} free",
+                    need = ui::bytes(required),
+                    free = ui::bytes(available)
+                ),
+            ),
+            Err(error) => (false, install_storage::message(error).to_string()),
+        },
+    }
+}
+
+fn estimated_install_bytes(bp: &BigPicture, state: &client::State, id: AppId, platform: &str) -> u64 {
+    if let Some((cid, cplat, plan)) = &bp.install_plan_cache
+        && *cid == id
+        && *cplat == platform
+    {
+        return plan.size;
+    }
+    state
+        .apps
+        .as_ref()
+        .and_then(|apps| apps.get(&id))
+        .map(|o| {
+            o.depots
+                .iter()
+                .filter(|d| {
+                    d.dlc_app.is_none()
+                        && !d.shared_install
+                        && (d.os.is_empty() || d.os.split(',').any(|x| x.trim() == platform))
+                })
+                .filter_map(|d| d.manifest("public").map(|m| m.1))
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+fn library_storage_breakdown(
+    state: &client::State,
+    installations: &[model::InstalledGame],
+    path: &Path,
+    canonical: Option<&Path>,
+) -> Option<String> {
+    let summary = local::summarize_installed_with(
+        installations
+            .iter()
+            .filter(|g| g.library == path || canonical.is_some_and(|root| g.library == root)),
+        |g| {
+            let owned = state.apps.as_ref().and_then(|apps| apps.get(&g.app_id));
+            is_soundtrack_entry(owned, Some(g))
+        },
+    );
+    if summary.soundtracks == 0 {
+        return None;
+    }
+    if summary.games > 0 {
+        Some(t!(
+            "{n} games · {m} soundtracks · {size}",
+            n = summary.games,
+            m = summary.soundtracks,
+            size = ui::bytes(summary.bytes())
+        ))
+    } else {
+        Some(t!(
+            "{n} soundtracks · {size}",
+            n = summary.soundtracks,
+            size = ui::bytes(summary.soundtrack_bytes)
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EntryCheck {
+    demo: bool,
+    exiting: bool,
+    steam_id: model::SteamId,
+    logged_in: bool,
+    title_active: bool,
+    soundtrack: bool,
+    incomplete_scans: bool,
+    slot_active: bool,
+    transfer_active: bool,
+    failed_download: bool,
+    installable_app: bool,
+    already_installed: bool,
+}
+
+impl EntryCheck {
+    fn allows(&self) -> bool {
+        !self.demo
+            && !self.exiting
+            && self.steam_id != 0
+            && self.logged_in
+            && !self.title_active
+            && !self.soundtrack
+            && !self.incomplete_scans
+            && !self.slot_active
+            && !self.transfer_active
+            && !self.failed_download
+            && self.installable_app
+            && !self.already_installed
+    }
+}
 
 fn accepts(bp: &BigPicture, ui: &Ui) -> bool {
     ui.is_enabled() && super::super::handoff::focused(ui.ctx())
@@ -13,13 +154,30 @@ fn accepts(bp: &BigPicture, ui: &Ui) -> bool {
 
 pub(super) fn entry(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, y: &mut f32, width: f32) -> bool {
     let st = &f.app.state;
-    if f.app.demo || f.app.exiting || st.steam_id == 0 || st.phase != client::state::Phase::LoggedIn
-        || st.playing == Some(id) || !f.app.local.incomplete_scans.is_empty()
-        || st.launching == Some(id) || bp.slot.active(id) || super::progress::worker_active(st, id)
-        || st.downloads.get(&id).is_some_and(|d| d.phase == DownloadPhase::Failed)
-        || st.apps.as_ref().and_then(|a| a.get(&id)).is_none_or(|a| a.is_dlc())
-        || f.app.local.installations.iter().any(|g| g.app_id == id)
-    {
+    let check = EntryCheck {
+        demo: f.app.demo,
+        exiting: f.app.exiting,
+        steam_id: st.steam_id,
+        logged_in: st.phase == client::state::Phase::LoggedIn,
+        title_active: st.playing == Some(id) || st.launching == Some(id),
+        soundtrack: is_soundtrack_app(st, &f.app.local, id),
+        incomplete_scans: !f.app.local.incomplete_scans.is_empty(),
+        slot_active: bp.slot.active(id),
+        transfer_active: super::progress::worker_active(st, id)
+            || st.moving.contains_key(&id)
+            || st.backing_up.contains_key(&id)
+            || st.restoring.as_ref().is_some_and(|r| r.app_id == id)
+            || st.download_queue.contains(&id)
+            || st.download_held(id),
+        failed_download: st.downloads.get(&id).is_some_and(|d| d.phase == DownloadPhase::Failed),
+        installable_app: st
+            .apps
+            .as_ref()
+            .and_then(|a| a.get(&id))
+            .is_some_and(|a| !a.is_dlc() && !local::is_music_kind(&a.kind)),
+        already_installed: f.app.local.installations.iter().any(|g| g.app_id == id),
+    };
+    if !check.allows() {
         return false;
     }
     let key = Id::unique(("bp-manage-install", st.steam_id, id));
@@ -102,6 +260,7 @@ impl Targets {
 struct Detail {
     title: String,
     status: String,
+    media: Option<String>,
     usable: bool,
 }
 
@@ -114,10 +273,19 @@ struct Details {
 }
 
 impl Details {
-    fn observe(&mut self, title: &str, status: &str, usable: bool, chosen: bool, focused: bool) {
+    fn observe(
+        &mut self,
+        title: &str,
+        status: &str,
+        media: Option<String>,
+        usable: bool,
+        chosen: bool,
+        focused: bool,
+    ) {
         let make = || Detail {
             title: title.to_owned(),
             status: status.to_owned(),
+            media: media.clone(),
             usable,
         };
         if focused {
@@ -174,15 +342,49 @@ fn confirmation(selected: Option<Id>, ready: bool, shortcut: bool, platform: &st
 
 pub(crate) fn locations(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId,
-    y: &mut f32, picker: &mut Picker, chosen: &std::path::Path,
+    y: &mut f32, picker: &mut Picker, chosen: &Path,
 ) -> Location {
     let s = f.s;
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).min(960.0 * s);
+    if is_soundtrack_app(&f.app.state, &f.app.local, id) {
+        *y = paint::wrapped(
+            ui.painter(),
+            pos2(left, *y),
+            t!("Soundtracks are downloaded in Steam. Aurora only browses their files."),
+            w::font(18.0 * s),
+            f.t.text_dim,
+            width,
+            usize::MAX,
+        )
+        .bottom()
+            + 14.0 * s;
+        return Location::Review;
+    }
+    if f.app.state.playing == Some(id) || f.app.state.launching == Some(id) {
+        *y = paint::wrapped(
+            ui.painter(),
+            pos2(left, *y),
+            t!("Close the game first."),
+            w::font(18.0 * s),
+            f.t.away,
+            width,
+            usize::MAX,
+        )
+        .bottom()
+            + 14.0 * s;
+        return Location::Review;
+    }
     let refresh = Id::unique(("bp-install-refresh", id));
     let owner = f.app.state.steam_id;
     let active = owner != 0 && !f.app.demo && !f.app.exiting
         && f.app.state.phase == client::state::Phase::LoggedIn && f.app.state.online() && accepts(bp, ui);
+    let platform = bp
+        .install
+        .as_ref()
+        .filter(|(app, ..)| *app == id)
+        .map_or("windows", |(_, _, _, os)| *os);
+    let estimated_bytes = estimated_install_bytes(bp, &f.app.state, id, platform);
     let rows = picker.rows.clone();
     let ready = rows.get();
     let frame = ui.ctx().cumulative_frame_nr();
@@ -210,7 +412,7 @@ pub(crate) fn locations(
             // A release can arrive several frames after a card swap.
             let key = Id::unique(("bp-install-lib", owner, id, first, path));
             let incomplete = f.app.local.incomplete_scans.contains(path);
-            let usable = !incomplete && probe.as_ref().is_ok_and(|(_, space)| space.require_peak(Some(0)).is_ok());
+            let (usable, status) = preflight_target_status(incomplete, probe, estimated_bytes);
             let matches = picker.marks_selected(chosen, path, probe);
             let is_chosen = matches || (path == chosen && !usable);
             // A replacement at the same path must not inherit preferred focus.
@@ -218,10 +420,11 @@ pub(crate) fn locations(
             let selected = usable && matches;
             let folder = install_storage::destination(path, &f.app.local.steam_root, probe);
             let title = format!("{} · {folder}", index + 1);
-            let status = if incomplete { t!("Scan incomplete").to_string() } else { install_storage::label(probe) };
+            let canonical = probe.as_ref().ok().map(|(lib_id, _)| lib_id.canonical_root());
+            let media = library_storage_breakdown(&f.app.state, &f.app.local.installations, path, canonical);
             let hit = compact_row(bp, ui, f, key, Rect::from_min_size(pos2(left, *y), vec2(width, 62.0 * s)),
                 if selected { icons::CHECK } else { icons::DRIVES }, &title, &status);
-            details.observe(&title, &status, usable, is_chosen, hit.focused);
+            details.observe(&title, &status, media, usable, is_chosen, hit.focused);
             if shown && !changed && !bp.focus.moved && hit.activated && let Some(choice) = bp.install.as_mut() {
                 if !incomplete {
                     picker.select(&mut choice.1, path, probe);
@@ -254,9 +457,13 @@ pub(crate) fn locations(
                 f.t.text_dim, width, usize::MAX).bottom() + 4.0 * s;
             if let Some(note) = status_detail(detail.usable, &detail.status) {
                 *y = paint::wrapped(ui.painter(), pos2(left, *y), &note, w::font(18.0 * s),
-                    f.t.text_dim, width, usize::MAX).bottom() + 14.0 * s;
+                    f.t.text_dim, width, usize::MAX).bottom() + 6.0 * s;
+            }
+            if let Some(media) = detail.media {
+                *y = paint::wrapped(ui.painter(), pos2(left, *y), &media, w::font(17.0 * s),
+                    f.t.text_dim, width, usize::MAX).bottom() + 10.0 * s;
             } else {
-                *y += 10.0 * s;
+                *y += 8.0 * s;
             }
         }
         if targets.usable.is_none() && active && shown && !changed
@@ -352,13 +559,13 @@ mod tests {
     fn install_target_detail_surfaces_status_and_respects_missing_choice() {
         // Missing chosen drive must not silently fall back to internal storage detail.
         let mut missing = Details::default();
-        missing.observe("1 · Internal", "64.0 GB free", true, false, false);
+        missing.observe("1 · Internal", "64.0 GB free", None, true, false, false);
         assert_eq!(missing.resolve(true), None);
 
         // Focused target wins over chosen target and exposes its failure status.
         let mut focused_failed = Details::default();
-        focused_failed.observe("1 · Internal", "64.0 GB free", true, true, false);
-        focused_failed.observe("2 · SD Card", "Read-only folder", false, false, true);
+        focused_failed.observe("1 · Internal", "64.0 GB free", None, true, true, false);
+        focused_failed.observe("2 · SD Card", "Read-only folder", None, false, false, true);
         let detail = focused_failed.resolve(true).expect("focused target");
         assert_eq!(detail.title, "2 · SD Card");
         assert!(!detail.usable);
@@ -369,20 +576,132 @@ mod tests {
 
         // Chosen failed drive stays visible when unfocused instead of falling back to another usable drive.
         let mut chosen_failed = Details::default();
-        chosen_failed.observe("1 · Internal", "64.0 GB free", true, false, false);
-        chosen_failed.observe("2 · SD Card", "Scan incomplete", false, true, false);
+        chosen_failed.observe("1 · Internal", "64.0 GB free", None, true, false, false);
+        chosen_failed.observe("2 · SD Card", "Scan incomplete", None, false, true, false);
         let detail = chosen_failed.resolve(true).expect("chosen failed target");
         assert_eq!(detail.title, "2 · SD Card");
         assert_eq!(detail.status, "Scan incomplete");
 
         // Without an existing choice, resolve prefers usable over unusable, then first.
         let mut no_choice = Details::default();
-        no_choice.observe("1 · Locked", "No permission", false, false, false);
-        no_choice.observe("2 · Internal", " 42.5 GB free ", true, false, false);
+        no_choice.observe("1 · Locked", "No permission", None, false, false, false);
+        no_choice.observe("2 · Internal", " 42.5 GB free ", Some("1 soundtracks · 1.0 KB".into()), true, false, false);
         let detail = no_choice.resolve(false).expect("first usable target");
         assert_eq!(detail.title, "2 · Internal");
+        assert_eq!(detail.media.as_deref(), Some("1 soundtracks · 1.0 KB"));
         assert_eq!(status_detail(detail.usable, &detail.status), Some("42.5 GB free".into()));
         assert_eq!(status_detail(true, "   "), None);
         assert_eq!(status_detail(false, "   "), Some(t!("Target unavailable").to_string()));
+    }
+
+    #[test]
+    fn install_preflight_enforces_required_bytes_safety_margin_and_mount_errors() {
+        let gib = 1024 * 1024 * 1024u64;
+        // Unknown (0) size still requires the minimum safety margin.
+        assert_eq!(install_required_bytes(0), Ok(INSTALL_MIN_SAFETY_MARGIN));
+        assert_eq!(install_safety_margin(gib), INSTALL_MIN_SAFETY_MARGIN);
+        assert_eq!(install_safety_margin(40 * gib), INSTALL_MAX_SAFETY_MARGIN);
+        assert_eq!(install_required_bytes(u64::MAX), Err(StorageError::SizeOverflow));
+
+        let need = install_required_bytes(2 * gib).unwrap();
+        let tight = Space { available: need - 1, allocation_unit: 4096 };
+        let exact = Space { available: need, allocation_unit: 4096 };
+        let full = Space { available: 0, allocation_unit: 4096 };
+        let unknown_unit = Space { available: 10 * gib, allocation_unit: 0 };
+
+        assert_eq!(
+            preflight_space(tight, 2 * gib),
+            Err(StorageError::Insufficient {
+                required: need,
+                available: need - 1,
+            })
+        );
+        assert_eq!(preflight_space(exact, 2 * gib), Ok(need));
+        assert_eq!(preflight_space(full, 2 * gib), Err(StorageError::Full));
+        assert_eq!(preflight_space(unknown_unit, 2 * gib), Err(StorageError::SpaceUnknown));
+
+        // Mount errors (removed SD / read-only / incomplete scan) fail closed with localized status.
+        for error in [StorageError::Unavailable, StorageError::ReadOnly, StorageError::PermissionDenied] {
+            let probe: Probe = Err(error);
+            let (usable, status) = preflight_target_status(false, &probe, 2 * gib);
+            assert!(!usable);
+            assert_eq!(status, install_storage::message(error));
+        }
+        let scan_probe: Probe = Err(StorageError::Unavailable);
+        let (usable, status) = preflight_target_status(true, &scan_probe, 2 * gib);
+        assert!(!usable);
+        assert_eq!(status, t!("Scan incomplete"));
+    }
+
+    #[test]
+    fn install_entry_rejects_soundtracks_active_titles_and_busy_transfers() {
+        let base = EntryCheck {
+            demo: false,
+            exiting: false,
+            steam_id: 77,
+            logged_in: true,
+            title_active: false,
+            soundtrack: false,
+            incomplete_scans: false,
+            slot_active: false,
+            transfer_active: false,
+            failed_download: false,
+            installable_app: true,
+            already_installed: false,
+        };
+        assert!(base.allows());
+        assert!(!EntryCheck { soundtrack: true, ..base }.allows());
+        assert!(!EntryCheck { title_active: true, ..base }.allows());
+        assert!(!EntryCheck { transfer_active: true, ..base }.allows());
+        assert!(!EntryCheck { incomplete_scans: true, ..base }.allows());
+        assert!(!EntryCheck { installable_app: false, ..base }.allows());
+        assert!(!EntryCheck { already_installed: true, ..base }.allows());
+        assert!(!EntryCheck { failed_download: true, ..base }.allows());
+        assert!(!EntryCheck { steam_id: 0, ..base }.allows());
+    }
+
+    #[test]
+    fn install_storage_breakdown_preserves_soundtrack_media_distinction() {
+        let sd = Path::new("/run/media/sd");
+        let internal = Path::new("/internal");
+        let mut state = client::State::default();
+        state.apps = Some(
+            [
+                (1, model::OwnedApp { app_id: 1, kind: "game".into(), ..Default::default() }),
+                (2, model::OwnedApp { app_id: 2, kind: "music".into(), ..Default::default() }),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let game = model::InstalledGame {
+            app_id: 1,
+            name: "Game".into(),
+            library: sd.into(),
+            install_dir: sd.join("steamapps/common/Game"),
+            size_on_disk: 4096,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        let ost = model::InstalledGame {
+            app_id: 2,
+            name: "OST".into(),
+            library: sd.into(),
+            install_dir: sd.join("steamapps/music/OST"),
+            size_on_disk: 2048,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        assert!(library_storage_breakdown(&state, &[game.clone()], sd, None).is_none());
+        assert!(library_storage_breakdown(&state, &[game.clone(), ost.clone()], internal, None).is_none());
+        let both = library_storage_breakdown(&state, &[game, ost.clone()], sd, None).expect("mixed breakdown");
+        assert!(both.contains("1"));
+        let only_ost = library_storage_breakdown(&state, &[ost], Path::new("/card"), Some(sd)).expect("canonical match");
+        assert!(only_ost.contains("1"));
     }
 }

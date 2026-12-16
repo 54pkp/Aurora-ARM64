@@ -23,7 +23,7 @@ use super::super::grants;
 use super::super::inventory::{MAX_METADATA, MAX_PLUGINS, displayable};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -57,6 +57,21 @@ const RENAME_EXCHANGE: libc::c_uint = 2;
 
 static STAGE_LOCK: Mutex<()> = Mutex::new(());
 static TX_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn arm_save_failure() {
+    FAIL_NEXT_SAVE.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+fn take_save_failure() -> bool {
+    FAIL_NEXT_SAVE.with(|flag| flag.replace(false))
+}
 
 /// Fail-closed read-only lock for `Odin3 NPU Power` and any NPU-targeting
 /// plugin identifier. Mirrors `grants.rs`'s token boundary rule so ordinary
@@ -276,13 +291,24 @@ impl StagedPlan {
         }
 
         let live_dir = self.plugins_root.join(&self.preview.dir_name);
-        let mut superseded_backup_id: Option<String> = None;
-        let mut created_backup: Option<BackupRecord> = None;
-
-        match self.preview.operation {
+        let superseded_backup_id = state
+            .plugins
+            .get(&self.preview.plugin_name)
+            .and_then(|record| record.backup.as_ref())
+            .map(|record| record.backup_id.clone());
+        // Tracks how to restore the live plugin tree if persisting state fails
+        // after the directory swap/rename already mutated the plugins root.
+        enum Undo {
+            RemoveLive,
+            SwapBackup(PathBuf),
+            SwapDisplaced(PathBuf),
+        }
+        let (undo, displaced_dir, created_backup) = match self.preview.operation {
             Operation::Install => {
-                if fs::symlink_metadata(&live_dir).is_ok() {
-                    return Err(StageError::AlreadyInstalled);
+                match fs::symlink_metadata(&live_dir) {
+                    Ok(_) => return Err(StageError::AlreadyInstalled),
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(io_err(err)),
                 }
                 ensure_no_duplicate_name(&self.plugins_root, &staged_identity.name, None)?;
                 let staged_owned = self.staged_dir.take().ok_or(StageError::PreconditionChanged)?;
@@ -291,6 +317,7 @@ impl StagedPlan {
                     io_err(err)
                 })?;
                 sync_dir_best_effort(&self.plugins_root);
+                (Undo::RemoveLive, None, None)
             }
             Operation::Upgrade => {
                 let expected_current = self
@@ -323,24 +350,24 @@ impl StagedPlan {
                 }
                 // `staged_owned` now holds the displaced previous live plugin.
                 if let Err(err) = fs::rename(&staged_owned, &backup_dir) {
-                    let _ = atomic_swap_dirs(&staged_owned, &live_dir, &fallback_tmp);
-                    let _ = fs::remove_dir_all(&staged_owned);
+                    // Restore the previous live plugin in place. Only delete the
+                    // staged copy once the displaced tree is safely moved back.
+                    if atomic_swap_dirs(&staged_owned, &live_dir, &fallback_tmp).is_ok() {
+                        let _ = fs::remove_dir_all(&staged_owned);
+                        sync_dir_best_effort(&self.plugins_root);
+                    }
                     return Err(io_err(err));
                 }
                 sync_dir_best_effort(&self.plugins_root);
                 sync_dir_best_effort(&self.staging_root.join(BACKUPS_DIR));
 
-                superseded_backup_id = state
-                    .plugins
-                    .get(&self.preview.plugin_name)
-                    .and_then(|record| record.backup.as_ref())
-                    .map(|record| record.backup_id.clone());
-                created_backup = Some(BackupRecord {
+                let created = BackupRecord {
                     backup_id: new_backup_id,
                     dir_name: self.preview.dir_name.clone(),
                     identity: live_identity,
                     created_unix_secs: now_unix_secs(),
-                });
+                };
+                (Undo::SwapBackup(backup_dir), None, Some(created))
             }
             Operation::Rollback => {
                 let expected_current = self
@@ -380,12 +407,13 @@ impl StagedPlan {
                     let _ = fs::remove_dir_all(&staged_owned);
                     return Err(err);
                 }
-                // `staged_owned` now holds the displaced version being rolled back from.
-                let _ = fs::remove_dir_all(&staged_owned);
+                // `staged_owned` now holds the displaced version being rolled
+                // back from; retain it until the new state is durable.
                 sync_dir_best_effort(&self.plugins_root);
-                superseded_backup_id = Some(expected_backup_id.to_owned());
+                let undo = Undo::SwapDisplaced(staged_owned.clone());
+                (undo, Some(staged_owned), None)
             }
-        }
+        };
 
         let prev_record = state.plugins.get(&self.preview.plugin_name);
         let transition_count = prev_record.map_or(0, |r| r.transition_count).saturating_add(1);
@@ -428,21 +456,42 @@ impl StagedPlan {
             .insert(self.preview.plugin_name.clone(), updated_record);
 
         if let Err(err) = save_state_locked(&locked.dir, &state) {
-            // Best-effort compensating rollback if persisting state failed after
-            // an upgrade swap so the live installation matches persisted state.
-            if let Some(backup) = &created_backup {
-                let backup_dir = self.staging_root.join(BACKUPS_DIR).join(&backup.backup_id);
-                let fallback_tmp = self.staging_root.join(WORK_DIR).join(unique_token("undo"));
-                if atomic_swap_dirs(&backup_dir, &live_dir, &fallback_tmp).is_ok() {
-                    let _ = fs::remove_dir_all(&backup_dir);
+            // Best-effort compensating rollback so the live tree matches the
+            // state that remains persisted on disk.
+            match undo {
+                Undo::RemoveLive => {
+                    let _ = fs::remove_dir_all(&live_dir);
+                    sync_dir_best_effort(&self.plugins_root);
+                }
+                Undo::SwapBackup(backup_dir) => {
+                    let fallback_tmp = self.staging_root.join(WORK_DIR).join(unique_token("undo"));
+                    if atomic_swap_dirs(&backup_dir, &live_dir, &fallback_tmp).is_ok() {
+                        let _ = fs::remove_dir_all(&backup_dir);
+                        sync_dir_best_effort(&self.plugins_root);
+                    }
+                }
+                Undo::SwapDisplaced(displaced) => {
+                    let fallback_tmp = self.staging_root.join(WORK_DIR).join(unique_token("undo"));
+                    if atomic_swap_dirs(&displaced, &live_dir, &fallback_tmp).is_ok() {
+                        let _ = fs::remove_dir_all(&displaced);
+                        sync_dir_best_effort(&self.plugins_root);
+                    }
                 }
             }
             return Err(err);
         }
 
+        if let Some(displaced) = displaced_dir {
+            let _ = fs::remove_dir_all(displaced);
+        }
         if let Some(old_id) = superseded_backup_id {
-            let old_backup = self.staging_root.join(BACKUPS_DIR).join(old_id);
-            let _ = fs::remove_dir_all(old_backup);
+            let keep_new = created_backup
+                .as_ref()
+                .is_some_and(|backup| backup.backup_id == old_id);
+            if !keep_new {
+                let old_backup = self.staging_root.join(BACKUPS_DIR).join(old_id);
+                let _ = fs::remove_dir_all(old_backup);
+            }
         }
 
         Ok(CommitOutcome {
@@ -573,8 +622,10 @@ impl PluginLifecycle {
         verify_plugins_root(&self.plugins_root)?;
 
         let live_dir = self.plugins_root.join(dir_name);
-        if fs::symlink_metadata(&live_dir).is_ok() {
-            return Err(StageError::AlreadyInstalled);
+        match fs::symlink_metadata(&live_dir) {
+            Ok(_) => return Err(StageError::AlreadyInstalled),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(io_err(err)),
         }
 
         let source_identity = inspect_package_dir(source_dir)?;
@@ -721,6 +772,7 @@ impl PluginLifecycle {
         let locked = open_locked_staging_dir(&self.staging_root, false, true)?
             .ok_or(StageError::NoRollbackBackup)?;
         ensure_private_subdir(&self.staging_root, WORK_DIR)?;
+        ensure_private_subdir(&self.staging_root, BACKUPS_DIR)?;
         verify_plugins_root(&self.plugins_root)?;
 
         let state = load_state_locked(&locked.dir)?;
@@ -1294,7 +1346,10 @@ fn join_rel_bytes(parts: &[OsString]) -> Vec<u8> {
 
 fn unique_token(prefix: &str) -> String {
     let seq = TX_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}-{}-{seq}", std::process::id())
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{prefix}-{}-{nanos:x}-{seq}", std::process::id())
 }
 
 fn now_unix_secs() -> u64 {
@@ -1537,30 +1592,41 @@ fn validate_state(state: &StagingState) -> Result<(), StageError> {
     if state.format != STATE_FORMAT_VERSION || state.plugins.len() > MAX_PLUGINS {
         return Err(StageError::StateCorrupt);
     }
+    let mut dir_names = BTreeSet::new();
+    let mut backup_ids = BTreeSet::new();
     for (key, record) in &state.plugins {
         if is_npu_locked(key)
             || is_npu_locked(&record.plugin_name)
             || is_npu_locked(&record.dir_name)
+            || record.backup.as_ref().is_some_and(|backup| {
+                is_npu_locked(&backup.backup_id)
+                    || is_npu_locked(&backup.dir_name)
+                    || is_npu_locked(&backup.identity.name)
+            })
         {
             return Err(StageError::ReadOnlyLocked);
         }
         if key != &record.plugin_name
             || !valid_dir_name(&record.dir_name)
+            || !dir_names.insert(record.dir_name.as_str())
             || record.active.name != record.plugin_name
+            || record.grant_epoch == u64::MAX
             || record.cleared_owner_epochs.len() > MAX_CLEARED_OWNERS
         {
             return Err(StageError::StateCorrupt);
         }
         validate_identity(&record.active)?;
-        for owner_hash in record.cleared_owner_epochs.keys() {
-            if !valid_hex64(owner_hash) {
+        for (owner_hash, epoch) in &record.cleared_owner_epochs {
+            if !valid_hex64(owner_hash) || *epoch > record.grant_epoch {
                 return Err(StageError::StateCorrupt);
             }
         }
         if let Some(backup) = &record.backup {
             if !valid_dir_name(&backup.backup_id)
+                || !backup_ids.insert(backup.backup_id.as_str())
                 || backup.dir_name != record.dir_name
                 || backup.identity.name != record.plugin_name
+                || backup.identity == record.active
             {
                 return Err(StageError::StateCorrupt);
             }
@@ -1608,6 +1674,10 @@ fn load_state_locked(dir_fd: &OwnedFd) -> Result<StagingState, StageError> {
 }
 
 fn save_state_locked(dir_fd: &OwnedFd, state: &StagingState) -> Result<(), StageError> {
+    #[cfg(test)]
+    if take_save_failure() {
+        return Err(StageError::Io("injected state save failure".to_owned()));
+    }
     validate_state(state)?;
     let bytes = serde_json::to_vec(state).map_err(|_| StageError::StateCorrupt)?;
     if bytes.len() as u64 > MAX_STATE_BYTES {
@@ -2194,5 +2264,517 @@ mod tests {
             GrantInvalidation::NotRequired
         );
         assert_eq!(store.count_for(owner_a, "CSS Loader"), 1);
+    }
+
+    fn fixture_identity(name: &str, version: &str, sha: &str) -> PackageIdentity {
+        PackageIdentity {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            api_version: 1,
+            root: false,
+            author: None,
+            sha256: sha.to_owned(),
+            file_count: 3,
+            total_bytes: 128,
+        }
+    }
+
+    fn fixture_record(
+        plugin_name: &str,
+        dir_name: &str,
+        sha: &str,
+        backup: Option<BackupRecord>,
+    ) -> PluginRecord {
+        PluginRecord {
+            plugin_name: plugin_name.to_owned(),
+            dir_name: dir_name.to_owned(),
+            active: fixture_identity(plugin_name, "1.0.0", sha),
+            backup,
+            transition_count: 1,
+            grant_epoch: 1,
+            pending_grant_invalidation: false,
+            cleared_owner_epochs: BTreeMap::new(),
+            updated_unix_secs: 1,
+        }
+    }
+
+    fn write_private_state(root: &Path, state: &StagingState) {
+        let stage_dir = root.join(".aurora-stage");
+        if !stage_dir.exists() {
+            DirBuilder::new().mode(0o700).create(&stage_dir).unwrap();
+            fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = stage_dir.join(STATE_FILE);
+        fs::write(&path, serde_json::to_vec(state).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn assert_state_load_error(state: StagingState, expected: StageError) {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("plugins")).unwrap();
+        write_private_state(tmp.path(), &state);
+        let lifecycle = PluginLifecycle::for_homebrew(tmp.path());
+        assert_eq!(lifecycle.load_state().err(), Some(expected));
+    }
+
+    #[test]
+    fn symlink_and_path_traversal_inputs_are_rejected_at_every_boundary() {
+        let (tmp, lifecycle) = setup_homebrew();
+        let src = tmp.path().join("src");
+        write_plugin_fixture(&src, "PowerTools", "1.0.0", false, "export default 1;");
+        let digest = compute_package_digest(&src).unwrap();
+
+        let too_long = "a".repeat(129);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            ".hidden",
+            "bad name",
+            "bad\u{0000}name",
+            "bad\nname",
+            too_long.as_str(),
+        ] {
+            assert_eq!(
+                lifecycle.preview_install(&src, bad, &digest).err(),
+                Some(StageError::InvalidDirName),
+                "install dir_name={bad:?}"
+            );
+            assert_eq!(
+                lifecycle.preview_upgrade(&src, bad, &digest).err(),
+                Some(StageError::InvalidDirName),
+                "upgrade dir_name={bad:?}"
+            );
+        }
+
+        // A symlinked source package root is rejected as unsafe.
+        let src_link = tmp.path().join("src-link");
+        symlink(&src, &src_link).unwrap();
+        assert!(matches!(
+            compute_package_digest(&src_link),
+            Err(StageError::UnsafeFileType(_))
+        ));
+        assert!(matches!(
+            lifecycle.preview_install(&src_link, "powertools", &digest),
+            Err(StageError::UnsafeFileType(_))
+        ));
+
+        // A symlinked staging root is rejected before any state or work dir.
+        let tmp_stage = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp_stage.path().join("plugins")).unwrap();
+        let real_stage = tmp_stage.path().join("real-stage");
+        DirBuilder::new().mode(0o700).create(&real_stage).unwrap();
+        symlink(&real_stage, tmp_stage.path().join(".aurora-stage")).unwrap();
+        let stage_lifecycle = PluginLifecycle::for_homebrew(tmp_stage.path());
+        let src_stage = tmp_stage.path().join("src");
+        write_plugin_fixture(&src_stage, "Tool", "1.0.0", false, "export default 1;");
+        let digest_stage = compute_package_digest(&src_stage).unwrap();
+        assert!(matches!(
+            stage_lifecycle.preview_install(&src_stage, "tool", &digest_stage),
+            Err(StageError::UnsafeFileType(_))
+        ));
+        assert_eq!(fs::read_dir(&real_stage).unwrap().count(), 0);
+
+        // A symlinked work subdirectory is never traversed or replaced.
+        let tmp_work = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp_work.path().join("plugins")).unwrap();
+        let stage_root = tmp_work.path().join(".aurora-stage");
+        DirBuilder::new().mode(0o700).create(&stage_root).unwrap();
+        fs::set_permissions(&stage_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let outside_work = tmp_work.path().join("outside-work");
+        DirBuilder::new().mode(0o700).create(&outside_work).unwrap();
+        symlink(&outside_work, stage_root.join("work")).unwrap();
+        let work_lifecycle = PluginLifecycle::for_homebrew(tmp_work.path());
+        let src_work = tmp_work.path().join("src");
+        write_plugin_fixture(&src_work, "Tool", "1.0.0", false, "export default 1;");
+        let digest_work = compute_package_digest(&src_work).unwrap();
+        assert!(matches!(
+            work_lifecycle.preview_install(&src_work, "tool", &digest_work),
+            Err(StageError::UnsafeFileType(_))
+        ));
+        assert_eq!(fs::read_dir(&outside_work).unwrap().count(), 0);
+
+        // A symlinked live plugin directory is rejected for upgrade.
+        let tmp_live = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp_live.path().join("plugins")).unwrap();
+        let live_lifecycle = PluginLifecycle::for_homebrew(tmp_live.path());
+        let live_src = tmp_live.path().join("src");
+        write_plugin_fixture(&live_src, "Tool", "1.0.0", false, "export default 1;");
+        let live_digest = compute_package_digest(&live_src).unwrap();
+        symlink(&live_src, tmp_live.path().join("plugins/tool")).unwrap();
+        assert!(matches!(
+            live_lifecycle.preview_upgrade(&live_src, "tool", &live_digest),
+            Err(StageError::UnsafeFileType(_))
+        ));
+    }
+
+    #[test]
+    fn rollback_rejects_symlinked_backups_root_and_symlinked_state_file() {
+        let (tmp, lifecycle) = setup_homebrew();
+        let store = MockGrantStore::new();
+
+        let v1 = tmp.path().join("src-v1");
+        write_plugin_fixture(&v1, "PowerTools", "1.0.0", false, "export default 'v1';");
+        let digest_v1 = compute_package_digest(&v1).unwrap();
+        lifecycle
+            .preview_install(&v1, "powertools", &digest_v1)
+            .unwrap()
+            .commit_with_grants(Some(5), &store)
+            .unwrap();
+        let v2 = tmp.path().join("src-v2");
+        write_plugin_fixture(&v2, "PowerTools", "2.0.0", false, "export default 'v2';");
+        let digest_v2 = compute_package_digest(&v2).unwrap();
+        lifecycle
+            .preview_upgrade(&v2, "powertools", &digest_v2)
+            .unwrap()
+            .commit_with_grants(Some(5), &store)
+            .unwrap();
+
+        let backups = tmp.path().join(".aurora-stage").join(BACKUPS_DIR);
+        let moved = tmp.path().join("moved-backups");
+        fs::rename(&backups, &moved).unwrap();
+        symlink(&moved, &backups).unwrap();
+        assert!(matches!(
+            lifecycle.preview_rollback("PowerTools"),
+            Err(StageError::UnsafeFileType(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("plugins/powertools/dist/index.js")).unwrap(),
+            "export default 'v2';"
+        );
+
+        // A symlinked state.json is never followed.
+        let tmp_state = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp_state.path().join("plugins")).unwrap();
+        let state_lifecycle = PluginLifecycle::for_homebrew(tmp_state.path());
+        let stage_dir = tmp_state.path().join(".aurora-stage");
+        DirBuilder::new().mode(0o700).create(&stage_dir).unwrap();
+        fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let outside = tmp_state.path().join("outside-state.json");
+        fs::write(&outside, serde_json::to_vec(&StagingState::empty()).unwrap()).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&outside, stage_dir.join(STATE_FILE)).unwrap();
+        assert_eq!(state_lifecycle.load_state().err(), Some(StageError::StateCorrupt));
+    }
+
+    #[test]
+    fn npu_lock_covers_token_variants_and_blocks_odin3_011_everywhere() {
+        for locked in [
+            "Odin3 NPU Power",
+            "odin3 npu power",
+            "ODIN3-NPU-POWER",
+            "Odin3_NPU_Power",
+            "Odin3  NPU  Power",
+            "Odin3NPUPower",
+            "npu",
+            "NPU",
+            "Npu",
+            "iNpu",
+            "Power.NPU",
+            "set_npu_power_mode",
+            "setNPUClock",
+            "GPUNpuMode",
+        ] {
+            assert!(is_npu_locked(locked), "expected NPU lock for {locked:?}");
+        }
+        for allowed in [
+            "InputPlumber",
+            "unpublish",
+            "runPublic",
+            "input",
+            "inputs",
+            "set_input_mode",
+            "PowerTools",
+        ] {
+            assert!(!is_npu_locked(allowed), "expected ordinary name for {allowed:?}");
+        }
+
+        let (tmp, lifecycle) = setup_homebrew();
+        let npu_src = tmp.path().join("src-npu-011");
+        write_plugin_fixture(&npu_src, ODIN3_NPU_POWER, "0.1.1", false, "export default 'locked';");
+        assert_eq!(
+            compute_package_digest(&npu_src).err(),
+            Some(StageError::ReadOnlyLocked)
+        );
+        assert_eq!(
+            lifecycle
+                .preview_install(&npu_src, "power-slot", &"a".repeat(64))
+                .err(),
+            Some(StageError::ReadOnlyLocked)
+        );
+
+        let live_npu = tmp.path().join("plugins/power-slot");
+        write_plugin_fixture(&live_npu, ODIN3_NPU_POWER, "0.1.1", false, "export default 'locked';");
+        let normal_src = tmp.path().join("src-normal");
+        write_plugin_fixture(&normal_src, "PowerTools", "9.9.9", false, "export default 'new';");
+        let normal_digest = compute_package_digest(&normal_src).unwrap();
+        assert_eq!(
+            lifecycle
+                .preview_upgrade(&normal_src, "power-slot", &normal_digest)
+                .err(),
+            Some(StageError::ReadOnlyLocked)
+        );
+        assert_eq!(
+            lifecycle
+                .preview_upgrade(&normal_src, "odin3-npu-power", &normal_digest)
+                .err(),
+            Some(StageError::ReadOnlyLocked)
+        );
+        assert_eq!(
+            lifecycle.preview_rollback(ODIN3_NPU_POWER).err(),
+            Some(StageError::ReadOnlyLocked)
+        );
+        assert_eq!(
+            lifecycle.preview_rollback(" odin3 npu power ").err(),
+            Some(StageError::ReadOnlyLocked)
+        );
+        assert_eq!(
+            fs::read_to_string(live_npu.join("dist/index.js")).unwrap(),
+            "export default 'locked';"
+        );
+    }
+
+    #[test]
+    fn tampered_state_rejects_unsafe_or_inconsistent_records() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let sha_c = "c".repeat(64);
+
+        // Two plugin records may not share a live directory path.
+        let mut state = StagingState::empty();
+        state.plugins.insert(
+            "Alpha".to_owned(),
+            fixture_record("Alpha", "shared-dir", &sha_a, None),
+        );
+        state.plugins.insert(
+            "Beta".to_owned(),
+            fixture_record("Beta", "shared-dir", &sha_b, None),
+        );
+        assert_state_load_error(state, StageError::StateCorrupt);
+
+        // Two backup records may not share the same backup directory id.
+        let backup = |name: &str, sha: &str| BackupRecord {
+            backup_id: "bak-shared".to_owned(),
+            dir_name: "dir-a".to_owned(),
+            identity: fixture_identity(name, "0.9.0", sha),
+            created_unix_secs: 1,
+        };
+        let mut state = StagingState::empty();
+        let mut alpha = fixture_record("Alpha", "dir-a", &sha_a, Some(backup("Alpha", &sha_b)));
+        alpha.grant_epoch = 2;
+        state.plugins.insert("Alpha".to_owned(), alpha);
+        let mut beta = fixture_record("Beta", "dir-b", &sha_b, Some(backup("Beta", &sha_c)));
+        beta.backup.as_mut().unwrap().dir_name = "dir-b".to_owned();
+        state.plugins.insert("Beta".to_owned(), beta);
+        assert_state_load_error(state, StageError::StateCorrupt);
+
+        // Cleared owner epochs cannot exceed the current grant epoch.
+        let mut state = StagingState::empty();
+        let mut record = fixture_record("Alpha", "dir-a", &sha_a, None);
+        record.cleared_owner_epochs.insert(sha_b.clone(), 2);
+        state.plugins.insert("Alpha".to_owned(), record);
+        assert_state_load_error(state, StageError::StateCorrupt);
+
+        // A saturated grant epoch could freeze future revocations.
+        let mut state = StagingState::empty();
+        let mut record = fixture_record("Alpha", "dir-a", &sha_a, None);
+        record.grant_epoch = u64::MAX;
+        state.plugins.insert("Alpha".to_owned(), record);
+        assert_state_load_error(state, StageError::StateCorrupt);
+
+        // Backup identity must differ from active identity and never inherit NPU names.
+        let same = fixture_record("Alpha", "dir-a", &sha_a, None);
+        let mut state = StagingState::empty();
+        let mut record = same.clone();
+        record.backup = Some(BackupRecord {
+            backup_id: "bak-1".to_owned(),
+            dir_name: "dir-a".to_owned(),
+            identity: same.active.clone(),
+            created_unix_secs: 1,
+        });
+        state.plugins.insert("Alpha".to_owned(), record);
+        assert_state_load_error(state, StageError::StateCorrupt);
+
+        let mut state = StagingState::empty();
+        let mut record = fixture_record("Alpha", "dir-a", &sha_a, None);
+        record.backup = Some(BackupRecord {
+            backup_id: "odin3-npu-power".to_owned(),
+            dir_name: "dir-a".to_owned(),
+            identity: fixture_identity("Alpha", "0.9.0", &sha_b),
+            created_unix_secs: 1,
+        });
+        state.plugins.insert("Alpha".to_owned(), record);
+        assert_state_load_error(state, StageError::ReadOnlyLocked);
+    }
+
+    #[test]
+    fn state_save_failure_compensates_install_upgrade_and_rollback() {
+        let (tmp, lifecycle) = setup_homebrew();
+        let store = MockGrantStore::new();
+
+        let src_v1 = tmp.path().join("src-v1");
+        write_plugin_fixture(&src_v1, "PowerTools", "1.0.0", false, "export default 'v1';");
+        let digest_v1 = compute_package_digest(&src_v1).unwrap();
+        let install_plan = lifecycle
+            .preview_install(&src_v1, "powertools", &digest_v1)
+            .unwrap();
+        arm_save_failure();
+        assert!(matches!(
+            install_plan.commit_with_grants(Some(7), &store),
+            Err(StageError::Io(_))
+        ));
+        assert!(!tmp.path().join("plugins/powertools").exists());
+        assert!(lifecycle.load_state().unwrap().plugins.is_empty());
+
+        lifecycle
+            .preview_install(&src_v1, "powertools", &digest_v1)
+            .unwrap()
+            .commit_with_grants(Some(7), &store)
+            .unwrap();
+
+        let src_v2 = tmp.path().join("src-v2");
+        write_plugin_fixture(&src_v2, "PowerTools", "2.0.0", false, "export default 'v2';");
+        let digest_v2 = compute_package_digest(&src_v2).unwrap();
+        let upgrade_plan = lifecycle
+            .preview_upgrade(&src_v2, "powertools", &digest_v2)
+            .unwrap();
+        arm_save_failure();
+        assert!(matches!(
+            upgrade_plan.commit_with_grants(Some(7), &store),
+            Err(StageError::Io(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("plugins/powertools/dist/index.js")).unwrap(),
+            "export default 'v1';"
+        );
+        let state = lifecycle.load_state().unwrap();
+        let record = state.plugins.get("PowerTools").unwrap();
+        assert_eq!(record.active.version, "1.0.0");
+        assert_eq!(record.active.sha256, digest_v1);
+        assert!(record.backup.is_none());
+        assert_eq!(record.transition_count, 1);
+        let backups_dir = tmp.path().join(".aurora-stage").join(BACKUPS_DIR);
+        assert_eq!(fs::read_dir(&backups_dir).unwrap().count(), 0);
+        assert_eq!(
+            lifecycle.preview_rollback("PowerTools").err(),
+            Some(StageError::NoRollbackBackup)
+        );
+
+        let upgraded = lifecycle
+            .preview_upgrade(&src_v2, "powertools", &digest_v2)
+            .unwrap()
+            .commit_with_grants(Some(7), &store)
+            .unwrap();
+        let backup_id = upgraded.backup.unwrap().backup_id;
+        let backup_dir = backups_dir.join(&backup_id);
+
+        let rollback_plan = lifecycle.preview_rollback("PowerTools").unwrap();
+        arm_save_failure();
+        assert!(matches!(
+            rollback_plan.commit_with_grants(Some(7), &store),
+            Err(StageError::Io(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("plugins/powertools/dist/index.js")).unwrap(),
+            "export default 'v2';"
+        );
+        let state = lifecycle.load_state().unwrap();
+        let record = state.plugins.get("PowerTools").unwrap();
+        assert_eq!(record.active.version, "2.0.0");
+        let backup = record.backup.as_ref().unwrap();
+        assert_eq!(backup.backup_id, backup_id);
+        assert_eq!(backup.identity.version, "1.0.0");
+        assert_eq!(
+            fs::read_to_string(backup_dir.join("dist/index.js")).unwrap(),
+            "export default 'v1';"
+        );
+
+        let rolled = lifecycle
+            .preview_rollback("PowerTools")
+            .unwrap()
+            .commit_with_grants(Some(7), &store)
+            .unwrap();
+        assert_eq!(rolled.active.version, "1.0.0");
+        assert!(rolled.backup.is_none());
+        assert!(!backup_dir.exists());
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("plugins/powertools/dist/index.js")).unwrap(),
+            "export default 'v1';"
+        );
+        assert_eq!(
+            fs::read_dir(tmp.path().join(".aurora-stage").join(WORK_DIR))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn ownerless_changes_defer_grant_revocation_until_reconcile() {
+        let (tmp, lifecycle) = setup_homebrew();
+        let store = MockGrantStore::new();
+
+        let src = tmp.path().join("src");
+        write_plugin_fixture(&src, "PowerTools", "1.0.0", false, "export default 'v1';");
+        let digest = compute_package_digest(&src).unwrap();
+        store.insert(31, "PowerTools", "0.9.0", "set_tdp", &"a".repeat(64));
+        store.insert(47, "PowerTools", "0.9.0", "set_tdp", &"b".repeat(64));
+        store.insert(31, "Other", "1.0.0", "apply", &"c".repeat(64));
+
+        let outcome = lifecycle
+            .preview_install(&src, "powertools", &digest)
+            .unwrap()
+            .commit_with_grants(None, &store)
+            .unwrap();
+        assert_eq!(outcome.grants, GrantInvalidation::DeferredNoOwner);
+        assert_eq!(store.count_for(31, "PowerTools"), 1);
+        assert_eq!(store.count_for(47, "PowerTools"), 1);
+        let state = lifecycle.load_state().unwrap();
+        let record = state.plugins.get("PowerTools").unwrap();
+        assert!(record.pending_grant_invalidation);
+        assert!(record.cleared_owner_epochs.is_empty());
+
+        assert_eq!(
+            lifecycle.reconcile_pending_grants(0, &store).unwrap(),
+            GrantInvalidation::DeferredNoOwner
+        );
+        assert_eq!(
+            lifecycle.reconcile_pending_grants(31, &store).unwrap(),
+            GrantInvalidation::Cleared { revoked: 1 }
+        );
+        assert_eq!(store.count_for(31, "PowerTools"), 0);
+        assert_eq!(store.count_for(31, "Other"), 1);
+        assert_eq!(store.count_for(47, "PowerTools"), 1);
+        let state = lifecycle.load_state().unwrap();
+        let record = state.plugins.get("PowerTools").unwrap();
+        assert!(!record.pending_grant_invalidation);
+        assert_eq!(
+            record.cleared_owner_epochs.get(&owner_tag(31)).copied(),
+            Some(record.grant_epoch)
+        );
+
+        // A second owner is still cleaned on its next reconcile via epoch mismatch.
+        assert_eq!(
+            lifecycle.reconcile_pending_grants(47, &store).unwrap(),
+            GrantInvalidation::Cleared { revoked: 1 }
+        );
+        assert_eq!(store.count_for(47, "PowerTools"), 0);
+        assert_eq!(
+            lifecycle.reconcile_pending_grants(47, &store).unwrap(),
+            GrantInvalidation::NotRequired
+        );
+
+        // Reconciling a fresh homebrew root never creates staging directories.
+        let absent = tempfile::tempdir().unwrap();
+        fs::create_dir_all(absent.path().join("plugins")).unwrap();
+        let absent_lifecycle = PluginLifecycle::for_homebrew(absent.path());
+        assert_eq!(
+            absent_lifecycle.reconcile_pending_grants(31, &store).unwrap(),
+            GrantInvalidation::NotRequired
+        );
+        assert!(!absent.path().join(".aurora-stage").exists());
     }
 }

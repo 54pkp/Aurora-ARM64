@@ -1,7 +1,9 @@
 //! Offline Simplified Chinese composition for the on-screen keyboard.
 //!
 //! The sorted dictionary is borrowed directly from the executable. Only the
-//! current composition is kept, with no user dictionary, history or I/O.
+//! current composition is kept, with no user dictionary, history, preferences,
+//! filesystem, network or other I/O. Dropping or clearing the value discards
+//! all per-session state.
 
 use std::cmp::Ordering;
 
@@ -35,6 +37,9 @@ fn lookup(key: &str) -> Option<&'static str> {
 /// readings, allowing multiple syllables per group but never crossing a mark.
 /// For example, the same dictionary row holds both fan'gan and fang'an.
 fn matches_syllables(raw: &str, word: &str) -> bool {
+    if !raw.is_ascii() {
+        return false;
+    }
     let Some(ch) = word.chars().next() else {
         return raw.is_empty();
     };
@@ -93,8 +98,17 @@ impl Pinyin {
 
     #[cfg(target_os = "linux")]
     pub(super) fn restore(&mut self, spelling: Spelling) {
+        let len = spelling.len.min(MAX_INPUT);
         self.raw.clear();
-        self.raw.extend(spelling.bytes[..spelling.len].iter().copied().map(char::from));
+        for &byte in &spelling.bytes[..len] {
+            match byte {
+                b'a'..=b'z' => self.raw.push(byte as char),
+                b'\'' if !self.raw.is_empty() && !self.raw.ends_with('\'') => {
+                    self.raw.push('\'');
+                }
+                _ => {}
+            }
+        }
         self.refresh();
         self.page = spelling.page.min(self.page_count().saturating_sub(1));
     }
@@ -145,7 +159,11 @@ impl Pinyin {
 
     /// One-based page number for display. No candidates means 0 of 0.
     pub(super) fn page(&self) -> usize {
-        if self.words.is_empty() { 0 } else { self.page + 1 }
+        if self.words.is_empty() {
+            0
+        } else {
+            self.page.min(self.page_count() - 1) + 1
+        }
     }
 
     pub(super) fn page_count(&self) -> usize {
@@ -153,30 +171,39 @@ impl Pinyin {
     }
 
     pub(super) fn next_page(&mut self) -> bool {
-        if self.page + 1 >= self.page_count() {
+        let Some(next) = self.page.checked_add(1) else {
+            return false;
+        };
+        if next >= self.page_count() {
             return false;
         }
-        self.page += 1;
+        self.page = next;
         true
     }
 
     pub(super) fn prev_page(&mut self) -> bool {
-        if self.page == 0 {
+        let count = self.page_count();
+        if self.page == 0 || count == 0 {
             return false;
         }
-        self.page -= 1;
+        self.page = (self.page - 1).min(count - 1);
         true
     }
 
     pub(super) fn candidates(&self) -> &[&'static str] {
-        let start = self.page * PAGE_SIZE;
-        &self.words[start..(start + PAGE_SIZE).min(self.words.len())]
+        let start = self.page.saturating_mul(PAGE_SIZE).min(self.words.len());
+        let end = start.saturating_add(PAGE_SIZE).min(self.words.len());
+        &self.words[start..end]
     }
 
     /// Select by zero-based index within the current page.
     pub(super) fn commit(&mut self, index: usize) -> Option<&'static str> {
         let word = *self.candidates().get(index)?;
-        let end = self.consumed[self.page * PAGE_SIZE + index] as usize;
+        let offset = self.page.saturating_mul(PAGE_SIZE).checked_add(index)?;
+        let end = (*self.consumed.get(offset)? as usize).min(self.raw.len());
+        if !self.raw.is_char_boundary(end) {
+            return None;
+        }
         self.raw.drain(..end);
         self.refresh();
         Some(word)
@@ -250,14 +277,15 @@ impl Pinyin {
     // Keep all alternatives and their offsets together. Move only the
     // longest prefix group whose remainder can still be typed in full.
     fn prefer_complete_tail(&mut self, spelling: &str) {
-        let Some(&first) = self.consumed.first() else { return };
-        if first as usize == self.raw.len() || self.consumed.last() == Some(&first) {
+        let Some(&first_byte) = self.consumed.first() else { return };
+        let first = first_byte as usize;
+        if first >= self.raw.len() || self.consumed.last() == Some(&first_byte) {
             return;
         }
         // A word may span several explicit groups. Only reconsider splits
         // inside the group containing its last syllable. An apostrophe
         // immediately after the word is an explicit choice of boundary.
-        let prefix = &self.raw[..first as usize];
+        let prefix = &self.raw[..first];
         if prefix.ends_with('\'') {
             return;
         }
@@ -280,11 +308,13 @@ impl Pinyin {
                 let part = &spelling[i - skipped..j - skipped];
                 part.bytes().any(|b| b"aeiouv".contains(&b)) && lookup(part).is_some()
             });
-            if i == first as usize && complete[i] {
+            if i == first && complete[i] {
                 return;
             }
         }
-        if let Some(start) = self.consumed.iter().position(|&n| complete[n as usize]) {
+        if let Some(start) = self.consumed.iter().position(|&n| {
+            complete.get(n as usize).copied().unwrap_or(false)
+        }) {
             let end = self.consumed[start];
             let count = self.consumed[start..].iter().take_while(|&&n| n == end).count();
             self.words[..start + count].rotate_right(count);
@@ -571,6 +601,226 @@ mod tests {
         }
         assert_eq!(ime.candidates(), baseline.as_slice());
         assert_eq!(ime.page(), 1);
+    }
+
+    #[test]
+    fn empty_and_oversized_composition_buffers_are_bounded() {
+        let mut ime = Pinyin::default();
+        assert!(ime.is_empty());
+        assert!(!ime.at_capacity());
+        assert_eq!(ime.preedit(), "");
+        assert_eq!((ime.page(), ime.page_count()), (0, 0));
+        assert!(ime.candidates().is_empty());
+        assert!(!ime.backspace());
+        assert!(!ime.next_page());
+        assert!(!ime.prev_page());
+        assert_eq!(ime.commit(0), None);
+        assert_eq!(ime.commit(usize::MAX), None);
+
+        for ch in "shi'".repeat(MAX_INPUT / 4).chars() {
+            assert!(ime.push(ch));
+        }
+        assert_eq!(ime.preedit().len(), MAX_INPUT);
+        assert!(ime.at_capacity());
+        for ch in ['a', 'z', '\'', '’', 'ü', 'Ü', '1', ' ', '好'] {
+            assert!(!ime.push(ch), "{ch:?}");
+        }
+        assert_eq!(ime.preedit().len(), MAX_INPUT);
+        assert!(ime.backspace());
+        assert!(!ime.at_capacity());
+        assert!(ime.push('a'));
+        assert!(ime.at_capacity());
+        assert!(!ime.push('b'));
+        while ime.backspace() {}
+        assert!(ime.is_empty());
+        assert_eq!(ime.preedit(), "");
+        assert!(ime.candidates().is_empty());
+        assert_eq!((ime.page(), ime.page_count()), (0, 0));
+        ime.clear();
+        assert!(!ime.at_capacity());
+    }
+
+    #[test]
+    fn v_umlaut_initial_mapping_and_typed_preedit() {
+        for (raw, preedit, word) in [
+            ("jv", "jv", "据"),
+            ("qv", "qv", "去"),
+            ("xv", "xv", "需"),
+            ("yv", "yv", "与"),
+            ("jve", "jve", "决"),
+            ("qve", "qve", "却"),
+            ("xve", "xve", "学"),
+            ("yve", "yve", "余额"),
+            ("nve", "nve", "虐"),
+            ("lve", "lve", "略"),
+            ("nü", "nv", "女"),
+            ("lü", "lv", "率"),
+            ("NÜ", "nv", "女"),
+        ] {
+            let mut ime = compose(raw);
+            assert_eq!(ime.preedit(), preedit, "{raw}");
+            assert_eq!(ime.commit(0), Some(word), "{raw}");
+            assert!(ime.is_empty());
+        }
+    }
+
+    #[test]
+    fn apostrophe_rules_and_trailing_separator_consumption() {
+        let mut ime = Pinyin::default();
+        assert!(!ime.push('\''));
+        assert!(!ime.push('’'));
+        assert!(ime.push('n'));
+        assert!(ime.push('’'));
+        assert_eq!(ime.preedit(), "n'");
+        assert!(!ime.push('\''));
+        assert!(!ime.push('’'));
+        assert!(!ime.push(' '));
+        assert_eq!(ime.preedit(), "n'");
+        assert!(ime.push('i'));
+        assert_eq!(ime.preedit(), "n'i");
+        assert!(ime.backspace());
+        assert_eq!(ime.preedit(), "n'");
+        assert!(ime.backspace());
+        assert_eq!(ime.preedit(), "n");
+
+        let mut ime = compose("xi'an'");
+        assert_eq!(ime.preedit(), "xi'an'");
+        assert_eq!(ime.commit(0), Some("西安"));
+        assert!(ime.is_empty());
+        assert_eq!(ime.page(), 0);
+
+        let mut ime = compose("fa'");
+        assert!(!ime.words.contains(&"方案"));
+        assert_eq!(ime.commit(0), Some("发"));
+        assert!(ime.is_empty());
+    }
+
+    #[test]
+    fn rejected_non_ascii_and_punctuation_preserve_composition() {
+        let mut ime = compose("fa");
+        assert!(ime.next_page());
+        let page = ime.page();
+        let preedit = ime.preedit().to_owned();
+        let candidates = ime.candidates().to_vec();
+        for ch in [
+            ' ', '\t', '\n', '0', '9', '!', '-', '.', '/', '\\', '好', 'é', '中', '😀', '　', '‘',
+            '`', '"',
+        ] {
+            assert!(!ime.push(ch), "{ch:?}");
+            assert_eq!(ime.preedit(), preedit, "{ch:?}");
+            assert_eq!(ime.page(), page, "{ch:?}");
+            assert_eq!(ime.candidates(), candidates.as_slice(), "{ch:?}");
+        }
+    }
+
+    #[test]
+    fn page_navigation_clamps_at_both_ends_without_wrapping() {
+        let mut ime = compose("shi");
+        let total = ime.page_count();
+        assert!(total > 2);
+        assert_eq!(ime.page(), 1);
+        assert!(!ime.prev_page());
+        assert_eq!(ime.page(), 1);
+        let mut seen = 1;
+        while ime.next_page() {
+            seen += 1;
+            assert!(ime.page() >= 1 && ime.page() <= total);
+        }
+        assert_eq!(seen, total);
+        assert_eq!(ime.page(), total);
+        assert!(!ime.next_page());
+        assert_eq!(ime.page(), total);
+        let last = ime.candidates().to_vec();
+        assert!(!last.is_empty() && last.len() <= PAGE_SIZE);
+        assert_eq!(ime.commit(last.len()), None);
+        assert_eq!(ime.commit(usize::MAX), None);
+        assert_eq!(ime.page(), total);
+        assert_eq!(ime.preedit(), "shi");
+        assert_eq!(ime.commit(last.len() - 1), Some(last[last.len() - 1]));
+        assert!(ime.is_empty());
+        assert!(ime.candidates().is_empty());
+
+        let mut ime = compose("yi");
+        while ime.next_page() {}
+        while ime.prev_page() {}
+        assert_eq!(ime.page(), 1);
+        assert!(!ime.prev_page());
+        assert_eq!(ime.page(), 1);
+    }
+
+    #[test]
+    fn chained_multi_word_segmentation_with_and_without_separators() {
+        let mut ime = compose("zhong'guo'ren'min");
+        assert_eq!(ime.commit(0), Some("中国"));
+        assert_eq!(ime.preedit(), "ren'min");
+        assert_eq!(ime.commit(0), Some("人民"));
+        assert!(ime.is_empty());
+
+        let mut ime = compose("zhongguorenmin");
+        assert_eq!(ime.commit(0), Some("中国"));
+        assert_eq!(ime.preedit(), "renmin");
+        assert_eq!(ime.commit(0), Some("人民"));
+        assert!(ime.is_empty());
+
+        let mut ime = compose("ni'hao'zhong'guo");
+        assert_eq!(ime.commit(0), Some("你好"));
+        assert_eq!(ime.preedit(), "zhong'guo");
+        assert_eq!(ime.commit(0), Some("中国"));
+        assert!(ime.is_empty());
+    }
+
+    #[test]
+    fn composition_is_private_and_has_no_shared_history() {
+        let baseline = compose("shi").words.clone();
+        let mut first = compose("shi");
+        assert!(first.next_page());
+        assert!(first.commit(0).is_some());
+        assert!(first.is_empty());
+        let second = compose("shi");
+        assert_eq!(second.words, baseline);
+        assert_eq!(second.page(), 1);
+
+        let mut live = compose("ni");
+        let snapshot = live.preedit().to_owned();
+        let cloned = live.clone();
+        live.clear();
+        assert!(live.preedit().is_empty());
+        assert!(live.words.is_empty());
+        assert!(live.consumed.is_empty());
+        assert_eq!(live.page(), 0);
+        assert_eq!(cloned.preedit(), snapshot);
+        assert!(!cloned.words.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spelling_snapshot_roundtrips_and_clamps_oversized_input() {
+        let mut ime = compose("shi");
+        assert!(ime.next_page());
+        let spelling = ime.spelling().expect("composition has spelling");
+        let mut restored = Pinyin::default();
+        restored.restore(spelling);
+        assert_eq!(restored.preedit(), ime.preedit());
+        assert_eq!(restored.page(), ime.page());
+        assert_eq!(restored.candidates(), ime.candidates());
+
+        let mut bytes = [0u8; MAX_INPUT];
+        bytes[..4].copy_from_slice(b"shi'");
+        let mut restored = Pinyin::default();
+        restored.restore(Spelling { bytes, len: MAX_INPUT + 7, page: usize::MAX });
+        assert_eq!(restored.preedit(), "shi'");
+        assert_eq!(restored.page(), restored.page_count());
+        assert!(!restored.is_empty());
+
+        let mut bytes = [b'a'; MAX_INPUT];
+        bytes[MAX_INPUT - 1] = b'\'';
+        let mut restored = Pinyin::default();
+        restored.restore(Spelling { bytes, len: MAX_INPUT + 1, page: 99 });
+        assert_eq!(restored.preedit().len(), MAX_INPUT);
+        assert!(restored.at_capacity());
+        assert!(restored.page() >= 1 && restored.page() <= restored.page_count());
+
+        assert!(Pinyin::default().spelling().is_none());
     }
 
     #[test]

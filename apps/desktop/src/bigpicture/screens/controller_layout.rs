@@ -2,7 +2,11 @@
 use super::{BigPicture, Frame, Page, compact_row, heading, paint};
 use crate::odin_resume::{Input, InputStamp};
 use std::path::{Path, PathBuf};
-use crate::bigpicture::{focus::Place, handoff, settings::game_input::{self, Item, Selection, Visit}};
+use crate::bigpicture::{
+    focus::Place,
+    handoff,
+    settings::game_input::{self, InputModeState, Item, SavedStatus, Selection, Visit},
+};
 use client::{BindingChoice, LayoutDocument};
 use egui::{Id, Rect, Ui, pos2, vec2};
 use i18n::t;
@@ -167,6 +171,23 @@ impl Picker {
         true
     }
 
+    fn retire_to_entry() -> Self {
+        Self { return_to_entry: true, ..Self::default() }
+    }
+
+    fn reload_catalog(&mut self, ctx: &egui::Context, root: &Path, scope: Visit) {
+        self.selection.preview = None;
+        self.document = None;
+        self.notice = None;
+        self.return_choice = None;
+        self.return_from_undo = false;
+        self.return_keep = None;
+        let root = root.to_path_buf();
+        self.load(ctx, move || Reply::Items(game_input::catalog(
+            client::managed_options(&root, model::account_id(scope.owner), scope.game),
+        )));
+    }
+
     // Each request has a private receiver. Closing or replacing the picker
     // drops that receiver, even for the same app and a same-named layout.
     fn load(&mut self, ctx: &egui::Context, read: impl FnOnce() -> Reply + Send + 'static) {
@@ -186,16 +207,23 @@ impl Picker {
     fn poll(&mut self) {
         let Some(receiver) = self.pending.as_ref() else { return };
         match receiver.try_recv() {
-            Ok(Reply::Items(items)) => {
+            Ok(Reply::Items(items)) if !self.verifying => {
                 self.selection.items = items;
                 self.switch(View::Browse);
             }
-            Ok(Reply::Document(Some(doc))) => {
+            Ok(Reply::Document(Some(doc))) if !self.verifying => {
                 self.document = Some(doc);
                 self.switch(View::Preview);
             }
             Ok(Reply::Checked(matched)) => self.switch(if self.verifying && matched { View::Verified } else { View::Failed }),
-            Ok(Reply::Document(None)) | Err(TryRecvError::Disconnected) => self.switch(View::Failed),
+            Ok(Reply::Document(None)) => {
+                if self.return_from_undo {
+                    self.selection.undo = None;
+                    self.return_from_undo = false;
+                }
+                self.switch(View::Failed);
+            }
+            Ok(_) | Err(TryRecvError::Disconnected) => self.switch(View::Failed),
             Err(TryRecvError::Empty) => {}
         }
     }
@@ -293,6 +321,15 @@ fn describe_entry(selection: &Selection, choice: &BindingChoice) -> String {
         label
     } else {
         selection.describe_choice(choice)
+    }
+}
+
+fn describe_saved(selection: &Selection, saved: &BindingChoice) -> String {
+    let base = describe_entry(selection, saved);
+    if selection.saved_status(saved) == SavedStatus::Missing {
+        format!("{base} · {}", t!("Unavailable"))
+    } else {
+        base
     }
 }
 
@@ -481,6 +518,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         || !picker.continuous(&f.app.local.steam_root, ui.ctx().cumulative_frame_nr(), wake)
         || input.as_ref().zip(wake).is_some_and(|(source, stamp)| !source.accepts(stamp))
     {
+        bp.settings.layout = Picker::retire_to_entry();
         ui.ctx().request_repaint();
         return Some(0.0);
     }
@@ -508,6 +546,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     heading(ui, f, &mut y, t!("Local layouts"));
     bp.bg_want = Some(id);
     bp.preferred = Some(key(0));
+    let mode_note = InputModeState::resolve(
+        client::app_controller(id),
+        &client::controller_settings().families,
+    )
+    .layout_inactive_note();
     let cancel = compact_row(bp, ui, f, key(0), rect(y), icons::CARET_LEFT, t!("Back"), "");
     y += step;
     if cancel.activated {
@@ -515,9 +558,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     } else {
         match picker.view {
             View::Loading => note(ui, f, &mut y, t!("Loading…")),
-            View::Failed => note(ui, f, &mut y, t!("Layout unavailable. Reopen the list to refresh.")),
+            View::Failed => {
+                note(ui, f, &mut y, t!("Layout unavailable. Reopen the list to refresh."));
+                let refresh = compact_row(bp, ui, f, key(1), rect(y), icons::REFRESH, t!("Refresh"), "");
+                y += step;
+                let can_reset = saved != BindingChoice::Auto
+                    && picker.selection.items.iter().any(|item| item.choice == BindingChoice::Auto);
+                let reset = can_reset && {
+                    let hit = compact_row(bp, ui, f, key(2), rect(y), icons::RESTORE, t!("Reset to defaults"), "");
+                    y += step;
+                    hit.activated
+                };
+                if ready && refresh.activated {
+                    picker.reload_catalog(ui.ctx(), &f.app.local.steam_root, scope);
+                } else if ready && reset && picker.selection.select_default() {
+                    picker.return_from_undo = false;
+                    picker.preview(ui, f, scope);
+                }
+            }
             View::Keep(request) => {
-                note(ui, f, &mut y, &describe_entry(&picker.selection, &saved));
+                note(ui, f, &mut y, &describe_saved(&picker.selection, &saved));
                 note(ui, f, &mut y, t!("The download can finish without changing this game's layout."));
                 let confirm = compact_row(bp, ui, f, key(1), rect(y), icons::CHECK, t!("Keep current layout"), "");
                 y += step;
@@ -541,6 +601,24 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         Notice::Saved => t!("Local layout preference updated."),
                         Notice::Kept => t!("Current layout kept."),
                     });
+                }
+                if let Some(text) = mode_note {
+                    note(ui, f, &mut y, text);
+                }
+                match picker.selection.saved_status(&saved) {
+                    SavedStatus::Missing => note(
+                        ui,
+                        f,
+                        &mut y,
+                        t!("The saved layout is unavailable. Choose Automatic (default) or another layout to replace it."),
+                    ),
+                    SavedStatus::External => note(
+                        ui,
+                        f,
+                        &mut y,
+                        &t!("Layout preference · {layout}", layout = describe_entry(&picker.selection, &saved)),
+                    ),
+                    SavedStatus::Listed => {}
                 }
                 let request = with_settings(f, scope, |settings| settings.pending_auto_apply(scope.owner, id)).flatten();
                 let keep_row_id = request.map(|req| Id::unique((key(usize::MAX), req.request_id)));
@@ -609,8 +687,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     if item.choice == saved {
                         note(ui, f, &mut y, &format!("{target} · {}", t!("Current")));
                     } else {
-                        let current = describe_entry(selection, &saved);
+                        let current = describe_saved(selection, &saved);
                         note(ui, f, &mut y, &format!("{current}  →  {target}"));
+                    }
+                    if let Some(text) = mode_note {
+                        note(ui, f, &mut y, text);
                     }
                     note(ui, f, &mut y, t!("Shared by local accounts and controllers for this game."));
                     note(ui, f, &mut y, t!("In-game layout support depends on the game and launch method."));
@@ -956,5 +1037,51 @@ mod tests {
         assert_eq!(picker.return_keep, Some(request));
         assert!(picker.back() && picker.view == View::Closed);
         assert!(picker.return_to_entry && picker.return_keep.is_none() && !picker.return_from_undo);
+    }
+
+    #[test]
+    fn failed_undo_clears_stale_undo_and_unexpected_verify_reply_fails() {
+        let (tx, rx) = mpsc::channel();
+        let mut picker = Picker {
+            view: View::Loading,
+            pending: Some(rx),
+            return_from_undo: true,
+            ..Default::default()
+        };
+        picker.selection.items = game_input::catalog(Vec::new());
+        picker.selection.undo = Some(BindingChoice::Community(55));
+        tx.send(Reply::Document(None)).unwrap();
+        picker.poll();
+        assert!(picker.view == View::Failed);
+        assert!(picker.selection.undo.is_none());
+        assert!(!picker.return_from_undo);
+
+        // An unexpected Items reply while verifying must never bypass confirmation.
+        let (tx2, rx2) = mpsc::channel();
+        picker.view = View::Loading;
+        picker.verifying = true;
+        picker.pending = Some(rx2);
+        tx2.send(Reply::Items(game_input::catalog(Vec::new()))).unwrap();
+        picker.poll();
+        assert!(picker.view == View::Failed && !picker.verifying);
+    }
+
+    #[test]
+    fn failed_view_back_and_retire_to_entry_avoid_focus_dead_ends() {
+        let mut empty_failed = Picker { view: View::Failed, ..Default::default() };
+        assert!(empty_failed.back());
+        assert!(empty_failed.view == View::Closed && empty_failed.return_to_entry);
+
+        let missing = BindingChoice::Template(client::TemplateChoice::Installed(
+            String::from("missing.vdf").try_into().unwrap(),
+        ));
+        let mut selection = Selection::default();
+        selection.items = game_input::catalog(Vec::new());
+        let saved_text = describe_saved(&selection, &missing);
+        assert!(saved_text.contains(t!("Unavailable")) && !saved_text.contains("missing.vdf"));
+        assert!(!describe_saved(&selection, &BindingChoice::Auto).contains(t!("Unavailable")));
+
+        let retired = Picker::retire_to_entry();
+        assert!(retired.view == View::Closed && retired.return_to_entry);
     }
 }

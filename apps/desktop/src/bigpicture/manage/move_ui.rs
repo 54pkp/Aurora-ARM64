@@ -1,7 +1,14 @@
 use super::*;
 use crate::builtin::library::install_storage;
+use crate::builtin::{is_soundtrack_app, is_soundtrack_entry};
 use crate::odin_resume::{Input, InputStamp};
 use client::odin_storage::Selection;
+use local::odin_storage::{LibraryId, StorageError};
+use std::path::Path;
+
+const MOVE_MIN_SAFETY_MARGIN: u64 = 64 * 1024 * 1024;
+const MOVE_MAX_SAFETY_MARGIN: u64 = 512 * 1024 * 1024;
+const SAME_MOUNT_MARGIN: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Visit {
@@ -20,10 +27,181 @@ impl Visit {
     }
 }
 
-type SpaceResult = Result<u64, local::odin_storage::StorageError>;
+type SpaceResult = Result<u64, StorageError>;
 type SpaceSlot = std::sync::Arc<std::sync::OnceLock<SpaceResult>>;
 
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn move_safety_margin(game_bytes: u64) -> u64 {
+    (game_bytes / 20).clamp(MOVE_MIN_SAFETY_MARGIN, MOVE_MAX_SAFETY_MARGIN)
+}
+
+fn move_required_bytes(game_bytes: u64, same_mount: bool) -> Result<u64, StorageError> {
+    if same_mount {
+        return Ok(SAME_MOUNT_MARGIN);
+    }
+    game_bytes
+        .checked_add(move_safety_margin(game_bytes))
+        .ok_or(StorageError::SizeOverflow)
+}
+
+fn validate_move_space(available: u64, game_bytes: u64, same_mount: bool) -> SpaceResult {
+    if available == 0 {
+        return Err(StorageError::Full);
+    }
+    let required = move_required_bytes(game_bytes, same_mount)?;
+    if available < required {
+        return Err(StorageError::Insufficient {
+            required,
+            available,
+        });
+    }
+    Ok(available)
+}
+
+fn same_drive(
+    source: &Path,
+    dest: &Path,
+    source_canonical: Option<&Path>,
+    dest_canonical: Option<&Path>,
+) -> bool {
+    source == dest
+        || source_canonical
+            .zip(dest_canonical)
+            .is_some_and(|(a, b)| a == b)
+        || source_canonical.is_some_and(|a| a == dest)
+        || dest_canonical.is_some_and(|b| b == source)
+}
+
+fn targets_same_mount(source_mount: Option<&Path>, dest_mount: Option<&Path>) -> bool {
+    source_mount.zip(dest_mount).is_some_and(|(a, b)| a == b)
+}
+
+fn is_title_active(state: &client::State, id: AppId) -> bool {
+    state.playing == Some(id) || state.launching == Some(id)
+}
+
+fn is_soundtrack_target(
+    state: &client::State,
+    local_state: &local::LocalState,
+    game: &model::InstalledGame,
+) -> bool {
+    is_soundtrack_app(state, local_state, game.app_id) || local::is_soundtrack(game)
+}
+
+fn preflight_error_label(error: StorageError) -> String {
+    match error {
+        StorageError::Insufficient {
+            required,
+            available,
+        } => t!(
+            "Not enough space: need {need}, {free} free",
+            need = ui::bytes(required),
+            free = ui::bytes(available)
+        ),
+        other => install_storage::message(other).to_string(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MoveTargetState {
+    Ready,
+    SameDrive,
+    TitleRunning,
+    Occupied,
+    ScanIncomplete,
+    Busy,
+    Storage(StorageError),
+}
+
+fn evaluate_move_target(
+    is_same: bool,
+    occupied: bool,
+    scanned: bool,
+    title_active: bool,
+    busy: bool,
+    capture: Result<(), StorageError>,
+) -> MoveTargetState {
+    if is_same {
+        return MoveTargetState::SameDrive;
+    }
+    if title_active {
+        return MoveTargetState::TitleRunning;
+    }
+    if let Err(error) = capture {
+        return MoveTargetState::Storage(error);
+    }
+    if occupied {
+        return MoveTargetState::Occupied;
+    }
+    if !scanned {
+        return MoveTargetState::ScanIncomplete;
+    }
+    if busy {
+        return MoveTargetState::Busy;
+    }
+    MoveTargetState::Ready
+}
+
+fn move_target_status(state: MoveTargetState) -> String {
+    match state {
+        MoveTargetState::Ready => t!("Review move").to_string(),
+        MoveTargetState::SameDrive => t!("Already on this drive").to_string(),
+        MoveTargetState::TitleRunning => t!("Close the game first.").to_string(),
+        MoveTargetState::Occupied => t!("Installed").to_string(),
+        MoveTargetState::ScanIncomplete => t!("Scan incomplete").to_string(),
+        MoveTargetState::Busy => t!("Busy").to_string(),
+        MoveTargetState::Storage(error) => preflight_error_label(error),
+    }
+}
+
+fn move_refusal_toast(state: MoveTargetState) -> Option<String> {
+    match state {
+        MoveTargetState::Ready => None,
+        MoveTargetState::SameDrive => Some(t!("This game is already on this drive.").to_string()),
+        MoveTargetState::TitleRunning => Some(t!("Close the game first.").to_string()),
+        MoveTargetState::Occupied => Some(install_storage::message(StorageError::Occupied).to_string()),
+        MoveTargetState::ScanIncomplete => Some(
+            t!("Some library files could not be read. Check the drive and rescan.").to_string(),
+        ),
+        MoveTargetState::Busy => Some(t!("Busy").to_string()),
+        MoveTargetState::Storage(error) => Some(preflight_error_label(error)),
+    }
+}
+
+fn library_content_note(
+    state: &client::State,
+    installations: &[model::InstalledGame],
+    root: &Path,
+    canonical: &Path,
+) -> Option<String> {
+    let summary = local::summarize_installed_with(
+        installations
+            .iter()
+            .filter(|g| g.library == root || g.library == canonical),
+        |g| {
+            let owned = state.apps.as_ref().and_then(|apps| apps.get(&g.app_id));
+            is_soundtrack_entry(owned, Some(g))
+        },
+    );
+    if summary.soundtracks == 0 {
+        return None;
+    }
+    if summary.games > 0 {
+        Some(t!(
+            "{n} games · {m} soundtracks · {size}",
+            n = summary.games,
+            m = summary.soundtracks,
+            size = ui::bytes(summary.bytes())
+        ))
+    } else {
+        Some(t!(
+            "{n} soundtracks · {size}",
+            n = summary.soundtracks,
+            size = ui::bytes(summary.soundtrack_bytes)
+        ))
+    }
+}
 
 enum SpaceProbe {
     Checking { slot: SpaceSlot, deadline: std::time::Instant },
@@ -39,7 +217,7 @@ impl SpaceProbe {
             Self::Checking { slot, deadline } => (slot, *deadline),
         };
         let result = if now >= deadline {
-            Err(local::odin_storage::StorageError::SpaceUnknown)
+            Err(StorageError::SpaceUnknown)
         } else if let Some(result) = slot.get() {
             *result
         } else {
@@ -71,9 +249,15 @@ impl Drop for ProbePermit {
     }
 }
 
-fn probe_space(selection: &Selection, dest: &std::path::Path, g: &model::InstalledGame, ctx: &egui::Context) -> SpaceProbe {
+fn probe_space(
+    selection: &Selection,
+    dest: &Path,
+    g: &model::InstalledGame,
+    same_mount: bool,
+    ctx: &egui::Context,
+) -> SpaceProbe {
     static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let unavailable = SpaceProbe::Ready(Err(local::odin_storage::StorageError::SpaceUnknown));
+    let unavailable = SpaceProbe::Ready(Err(StorageError::SpaceUnknown));
     let Some(permit) = ProbePermit::acquire(&ACTIVE) else { return unavailable };
     let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
     let slot = SpaceSlot::default();
@@ -89,7 +273,9 @@ fn probe_space(selection: &Selection, dest: &std::path::Path, g: &model::Install
             if pending.strong_count() == 0 {
                 return;
             }
-            let result = copy.available(&game, &path);
+            let result = copy
+                .available(&game, &path)
+                .and_then(|free| validate_move_space(free, game.size_on_disk, same_mount));
             drop(permit);
             if let Some(slot) = pending.upgrade() {
                 let _ = slot.set(result);
@@ -105,8 +291,8 @@ fn probe_space(selection: &Selection, dest: &std::path::Path, g: &model::Install
 
 // A failed capacity check invalidates consent, not the selected paths.
 // Identity or occupancy errors, however, require a fresh selection.
-fn retry_probe(error: local::odin_storage::StorageError) -> bool {
-    use local::odin_storage::StorageError::*;
+fn retry_probe(error: StorageError) -> bool {
+    use StorageError::*;
     matches!(error, DownloadBusy | ReadOnly | PermissionDenied | SpaceUnknown | Full | Insufficient { .. })
 }
 
@@ -120,6 +306,7 @@ pub(super) struct Review {
     updated: Option<u64>,
     destination: PathBuf,
     selection: Selection,
+    same_mount: bool,
     space: SpaceProbe,
     confirming: Option<u64>,
     size: u64,
@@ -140,8 +327,9 @@ impl BigPicture {
     }
 }
 
-fn contains_copy(rows: &[model::InstalledGame], id: AppId, root: &std::path::Path, canonical: &std::path::Path) -> bool {
-    rows.iter().any(|row| row.app_id == id && (row.library == root || row.library == canonical))
+fn contains_copy(rows: &[model::InstalledGame], id: AppId, root: &Path, canonical: &Path) -> bool {
+    rows.iter()
+        .any(|row| row.app_id == id && !local::is_soundtrack(row) && (row.library == root || row.library == canonical))
 }
 
 fn fresh_confirmation(activated: bool, moved: bool, frame: u64, previous: u64) -> bool {
@@ -150,7 +338,7 @@ fn fresh_confirmation(activated: bool, moved: bool, frame: u64, previous: u64) -
 
 // Discovery can retain visible game rows even if other manifests on the
 // volume failed to parse. A cached LibraryId alone cannot prove ownership.
-fn complete_pair(incomplete: &[PathBuf], from: &std::path::Path, to: &std::path::Path) -> bool {
+fn complete_pair(incomplete: &[PathBuf], from: &Path, to: &Path) -> bool {
     !incomplete.iter().any(|root| root == from || root == to)
 }
 
@@ -166,6 +354,16 @@ pub(super) fn show(
 ) {
     let id = g.app_id;
     let s = f.s;
+    let title_active = is_title_active(&f.app.state, id);
+    let soundtrack = is_soundtrack_target(&f.app.state, &f.app.local, g);
+    if title_active || soundtrack {
+        // Refuse uninstalling or moving while the title is running/launching or for audio-only content.
+        bp.manage.confirm_uninstall = false;
+    }
+    if soundtrack {
+        bp.manage.review = None;
+        return;
+    }
     let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
     let visit = Visit {
         account: f.app.state.steam_id,
@@ -173,29 +371,38 @@ pub(super) fn show(
         frame: ui.ctx().cumulative_frame_nr(),
         wake: input.as_ref().map(Input::stamp),
     };
-    // A game can begin launching while the live storage check is pending.
-    let busy = busy || f.app.state.launching == Some(id) || f.app.exiting || f.app.demo
+    // A game can begin launching or running while the live storage check is pending.
+    let busy = busy || title_active || f.app.exiting || f.app.demo
         || super::progress::worker_active(&f.app.state, id);
-    let enabled = !busy
-        && ui.is_enabled()
+    let interactable = ui.is_enabled()
         && !bp.manage.confirm_uninstall
         && bp.menu.is_none()
         && bp.quick_access.is_none()
         && !bp.launch_dialog
         && super::super::handoff::focused(ui.ctx());
+    let enabled = !busy && interactable;
     // The picker shows the configured path. The scanner may report the
     // same destination by its canonical root instead. No I/O in this loop.
-    let complete = |dest: &std::path::Path, root: &std::path::Path| {
+    let complete = |dest: &Path, root: &Path| {
         let incomplete = &f.app.local.incomplete_scans;
         complete_pair(incomplete, &g.library, dest) && complete_pair(incomplete, &g.library, root)
     };
     let source_present = f.app.local.libraries.contains(&g.library);
+    let source_lib = source_present
+        .then(|| local::odin_storage::scanned_library(&g.library).ok())
+        .flatten();
     let scan_failed = bp.manage.review.as_ref().is_some_and(|r| !complete(&r.destination, r.selection.destination()));
     let had_review = bp.manage.review.is_some();
     let next = bp.manage.next_focus.take();
     let mut review = bp.manage.review.take().filter(|r| {
         enabled
             && !scan_failed
+            && !same_drive(
+                &g.library,
+                &r.destination,
+                source_lib.as_ref().map(LibraryId::canonical_root),
+                Some(r.selection.destination()),
+            )
             && visit.follows(r.visit)
             && r.game == g.install_dir
             && r.updated == g.last_updated
@@ -226,6 +433,22 @@ pub(super) fn show(
             .bottom()
                 + 10.0 * s;
         }
+        if !r.same_mount && g.size_on_disk > 0
+            && let Ok(need) = move_required_bytes(g.size_on_disk, false)
+        {
+            let req = t!("Space required: {size}", size = ui::bytes(need));
+            *y = paint::wrapped(
+                ui.painter(),
+                pos2(left, *y),
+                &req,
+                w::font(18.0 * s),
+                f.t.text_dim,
+                width,
+                usize::MAX,
+            )
+            .bottom()
+                + 10.0 * s;
+        }
         let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s));
         if next == Some(Id::unique(("move-cancel", id))) {
             bp.preferred = next;
@@ -249,7 +472,7 @@ pub(super) fn show(
         let probe = probe.as_ref();
         let status = match probe {
             None => t!("Checking storage…").to_string(),
-            Some(Err(e)) => install_storage::message(*e).to_string(),
+            Some(Err(e)) => preflight_error_label(*e),
             Some(Ok(bytes)) => t!("{free} free", free = ui::bytes(*bytes)),
         };
         let confirm_hit = compact_row(
@@ -271,9 +494,9 @@ pub(super) fn show(
         // Even the first probe can discover a replacement card before the
         // next library scan. Never offer an in-place retry for that identity.
         let rejected = match (r.confirming, probe) {
-            (_, Some(Err(error))) if !retry_probe(*error) => Some(install_storage::message(*error)),
+            (_, Some(Err(error))) if !retry_probe(*error) => Some(preflight_error_label(*error)),
             (Some(expected), Some(Ok(actual))) if !still_confirmed(expected, Some(*actual)) => {
-                Some(t!("Storage or session changed. Review the move again."))
+                Some(t!("Storage or session changed. Review the move again.").to_string())
             }
             _ => None,
         };
@@ -282,7 +505,7 @@ pub(super) fn show(
             bp.cancel_move_review();
             ui.ctx().request_repaint();
         } else if let Some(message) = rejected {
-            f.actions.push(extensions::Action::Toast(message.into()));
+            f.actions.push(extensions::Action::Toast(message));
             bp.manage.next_focus = Some(Id::unique(("bp-manage-move", id, &r.destination)));
             ui.ctx().request_repaint();
         } else if r.confirming.is_some() && matches!(probe, Some(Ok(_))) {
@@ -324,7 +547,7 @@ pub(super) fn show(
                 // A failed initial probe only offers a new check. Even if that
                 // succeeds, the newly visible capacity still needs confirmation.
                 r.confirming = result.as_ref().ok().copied();
-                r.space = probe_space(&r.selection, &r.destination, g, ui.ctx());
+                r.space = probe_space(&r.selection, &r.destination, g, r.same_mount, ui.ctx());
                 ui.ctx().request_repaint();
             }
             r.visit = visit;
@@ -333,20 +556,37 @@ pub(super) fn show(
         return;
     }
 
-    if had_review && enabled {
-        let message = if scan_failed {
-            t!("Some library files could not be read. Check the drive and rescan.")
-        } else {
-            t!("Storage or session changed. Review the move again.")
-        };
-        f.actions.push(extensions::Action::Toast(message.into()));
+    if had_review {
+        if title_active {
+            f.actions.push(extensions::Action::Toast(t!("Close the game first.").into()));
+        } else if enabled {
+            let message = if scan_failed {
+                t!("Some library files could not be read. Check the drive and rescan.")
+            } else {
+                t!("Storage or session changed. Review the move again.")
+            };
+            f.actions.push(extensions::Action::Toast(message.into()));
+        }
     }
     let mut seen = std::collections::HashSet::new();
+    let mut focused_note: Option<String> = None;
     for (dest, _) in bp.manage.move_targets.clone() {
-        let choice = if source_present && f.app.local.libraries.contains(&dest) {
+        let dest_present = f.app.local.libraries.contains(&dest);
+        let dest_lib = dest_present
+            .then(|| local::odin_storage::scanned_library(&dest).ok())
+            .flatten();
+        let is_same = same_drive(
+            &g.library,
+            &dest,
+            source_lib.as_ref().map(LibraryId::canonical_root),
+            dest_lib.as_ref().map(LibraryId::canonical_root),
+        );
+        let choice = if is_same {
+            Err(StorageError::Occupied)
+        } else if source_present && dest_present {
             Selection::capture(&g.library, &dest)
         } else {
-            Err(local::odin_storage::StorageError::Unavailable)
+            Err(StorageError::Unavailable)
         };
         let root = choice.as_ref().map_or(dest.as_path(), Selection::destination);
         if !seen.insert(root.to_owned()) {
@@ -354,13 +594,15 @@ pub(super) fn show(
         }
         let occupied = contains_copy(&f.app.local.installations, id, &dest, root);
         let scanned = complete(&dest, root);
-        let status = match &choice {
-            Ok(_) if occupied => t!("Installed"),
-            Err(e) => install_storage::message(*e),
-            Ok(_) if !scanned => t!("Scan incomplete"),
-            Ok(_) if busy => t!("Busy"),
-            Ok(_) => t!("Review move"),
-        };
+        let state = evaluate_move_target(
+            is_same,
+            occupied,
+            scanned,
+            title_active,
+            busy,
+            choice.as_ref().map(|_| ()).map_err(|e| *e),
+        );
+        let status = move_target_status(state);
         if next == Some(Id::unique(("bp-manage-move", id, &dest))) {
             bp.preferred = next;
             bp.focus.current = None;
@@ -373,38 +615,56 @@ pub(super) fn show(
             Rect::from_min_size(pos2(left, *y), vec2(width, 58.0 * s)),
             icons::DRIVES,
             &t!("Move to {path}", path = dest.display()),
-            status,
+            &status,
         );
         *y += 66.0 * s;
-        if hit.activated
-            && !had_review
-            && !occupied
-            && enabled
-            && let Ok(selection) = choice
-        {
-            if !scanned {
-                f.actions.push(extensions::Action::Toast(
-                    t!("Some library files could not be read. Check the drive and rescan.").into(),
-                ));
+        if hit.focused {
+            focused_note = library_content_note(&f.app.state, &f.app.local.installations, &dest, root);
+        }
+        if hit.activated && !had_review && interactable {
+            if state != MoveTargetState::Ready {
+                if let Some(message) = move_refusal_toast(state) {
+                    f.actions.push(extensions::Action::Toast(message));
+                }
                 continue;
             }
-            // A probe cannot dispatch a move, even if
-            // the page or owner changes while the mount probe is outstanding.
-            let space = probe_space(&selection, &dest, g, ui.ctx());
-            bp.manage.review = Some(Review {
-                space,
-                confirming: None,
-                size: g.size_on_disk,
-                state: g.state,
-                visit,
-                game: g.install_dir.clone(),
-                updated: g.last_updated,
-                destination: dest,
-                selection,
-            });
-            bp.manage.next_focus = Some(Id::unique(("move-cancel", id)));
-            ui.ctx().request_repaint();
+            if let Ok(selection) = choice {
+                let same_mount = targets_same_mount(
+                    source_lib.as_ref().map(LibraryId::mount_point),
+                    dest_lib.as_ref().map(LibraryId::mount_point),
+                );
+                // A probe cannot dispatch a move, even if
+                // the page or owner changes while the mount probe is outstanding.
+                let space = probe_space(&selection, &dest, g, same_mount, ui.ctx());
+                bp.manage.review = Some(Review {
+                    space,
+                    confirming: None,
+                    size: g.size_on_disk,
+                    state: g.state,
+                    visit,
+                    game: g.install_dir.clone(),
+                    updated: g.last_updated,
+                    destination: dest,
+                    selection,
+                    same_mount,
+                });
+                bp.manage.next_focus = Some(Id::unique(("move-cancel", id)));
+                ui.ctx().request_repaint();
+            }
         }
+    }
+    if let Some(note) = focused_note {
+        *y = paint::wrapped(
+            ui.painter(),
+            pos2(left, *y),
+            &note,
+            w::font(17.0 * s),
+            f.t.text_dim,
+            width,
+            usize::MAX,
+        )
+        .bottom()
+            + 10.0 * s;
     }
 }
 
@@ -513,4 +773,176 @@ fn move_review_requires_complete_scans_of_both_libraries() {
     };
     assert!(contains_copy(std::slice::from_ref(&copy), 42, card, canonical_card));
     assert!(!contains_copy(std::slice::from_ref(&copy), 99, card, canonical_card));
+}
+
+#[cfg(test)]
+#[test]
+fn move_space_preflight_enforces_safety_margin_and_same_mount_headroom() {
+    let gib = 1024 * 1024 * 1024u64;
+    // 1 GiB game -> 5% is ~51.2 MiB, clamped up to 64 MiB floor.
+    assert_eq!(move_safety_margin(gib), MOVE_MIN_SAFETY_MARGIN);
+    let need_1g = move_required_bytes(gib, false).unwrap();
+    assert_eq!(need_1g, gib + MOVE_MIN_SAFETY_MARGIN);
+    assert_eq!(validate_move_space(0, gib, false), Err(StorageError::Full));
+    assert_eq!(
+        validate_move_space(need_1g - 1, gib, false),
+        Err(StorageError::Insufficient {
+            required: need_1g,
+            available: need_1g - 1,
+        })
+    );
+    assert_eq!(validate_move_space(need_1g, gib, false), Ok(need_1g));
+
+    // Large 40 GiB game -> 5% (2 GiB) is capped at 512 MiB safety margin.
+    assert_eq!(move_safety_margin(40 * gib), MOVE_MAX_SAFETY_MARGIN);
+    assert_eq!(
+        move_required_bytes(u64::MAX, false),
+        Err(StorageError::SizeOverflow)
+    );
+
+    // Same-mount rename only needs metadata headroom, never a full duplicate copy,
+    // yet still refuses a completely full filesystem.
+    assert_eq!(move_required_bytes(40 * gib, true), Ok(SAME_MOUNT_MARGIN));
+    assert_eq!(validate_move_space(0, 40 * gib, true), Err(StorageError::Full));
+    assert_eq!(
+        validate_move_space(SAME_MOUNT_MARGIN - 1, 40 * gib, true),
+        Err(StorageError::Insufficient {
+            required: SAME_MOUNT_MARGIN,
+            available: SAME_MOUNT_MARGIN - 1,
+        })
+    );
+    assert_eq!(validate_move_space(SAME_MOUNT_MARGIN, 40 * gib, true), Ok(SAME_MOUNT_MARGIN));
+}
+
+#[cfg(test)]
+#[test]
+fn move_same_drive_and_mount_detection_fails_closed() {
+    let internal = Path::new("/home/odin/.local/share/Steam");
+    let sd = Path::new("/run/media/mmcblk0p1/SteamLibrary");
+    let alias = Path::new("/mnt/card");
+
+    assert!(same_drive(internal, internal, None, None));
+    assert!(same_drive(Path::new("/sd"), Path::new("/sd/"), None, None));
+    assert!(same_drive(sd, alias, Some(sd), Some(sd)));
+    assert!(same_drive(sd, alias, None, Some(sd)));
+    assert!(!same_drive(internal, sd, Some(internal), Some(sd)));
+
+    // Unknown mount fails closed to cross-mount (false).
+    assert!(!targets_same_mount(None, Some(Path::new("/"))));
+    assert!(!targets_same_mount(Some(Path::new("/")), None));
+    assert!(!targets_same_mount(Some(Path::new("/")), Some(Path::new("/run/media/sd"))));
+    assert!(targets_same_mount(Some(Path::new("/")), Some(Path::new("/"))));
+}
+
+#[cfg(test)]
+#[test]
+fn move_target_evaluation_blocks_running_same_drive_readonly_and_removed_sd() {
+    assert_eq!(
+        evaluate_move_target(true, false, true, false, false, Ok(())),
+        MoveTargetState::SameDrive
+    );
+    assert_eq!(
+        evaluate_move_target(false, false, true, true, false, Ok(())),
+        MoveTargetState::TitleRunning
+    );
+    assert_eq!(
+        evaluate_move_target(false, false, true, false, false, Err(StorageError::Unavailable)),
+        MoveTargetState::Storage(StorageError::Unavailable)
+    );
+    assert_eq!(
+        evaluate_move_target(false, false, true, false, false, Err(StorageError::ReadOnly)),
+        MoveTargetState::Storage(StorageError::ReadOnly)
+    );
+    assert_eq!(
+        evaluate_move_target(false, true, true, false, false, Ok(())),
+        MoveTargetState::Occupied
+    );
+    assert_eq!(
+        evaluate_move_target(false, false, false, false, false, Ok(())),
+        MoveTargetState::ScanIncomplete
+    );
+    assert_eq!(
+        evaluate_move_target(false, false, true, false, true, Ok(())),
+        MoveTargetState::Busy
+    );
+    assert_eq!(
+        evaluate_move_target(false, false, true, false, false, Ok(())),
+        MoveTargetState::Ready
+    );
+
+    assert_eq!(move_refusal_toast(MoveTargetState::Ready), None);
+    assert!(move_refusal_toast(MoveTargetState::SameDrive).is_some());
+    assert!(move_refusal_toast(MoveTargetState::TitleRunning).is_some());
+    assert!(move_refusal_toast(MoveTargetState::Storage(StorageError::ReadOnly)).is_some());
+    let insuf = preflight_error_label(StorageError::Insufficient {
+        required: 2 * 1024 * 1024 * 1024,
+        available: 512 * 1024 * 1024,
+    });
+    assert!(!insuf.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn move_soundtrack_and_active_title_guards_distinguish_media_storage() {
+    let sd = Path::new("/run/media/sd");
+    let mut state = client::State::default();
+    state.apps = Some(
+        [
+            (10, model::OwnedApp { app_id: 10, kind: "game".into(), ..Default::default() }),
+            (20, model::OwnedApp { app_id: 20, kind: "music".into(), ..Default::default() }),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let game = model::InstalledGame {
+        app_id: 10,
+        name: "Game".into(),
+        library: sd.into(),
+        install_dir: sd.join("steamapps/common/Game"),
+        size_on_disk: 4096,
+        last_updated: None,
+        last_update_bytes: None,
+        last_played: None,
+        playtime_minutes: None,
+        state: model::InstallState::Installed,
+    };
+    let ost = model::InstalledGame {
+        app_id: 20,
+        name: "OST".into(),
+        library: sd.into(),
+        install_dir: sd.join("steamapps/music/OST"),
+        size_on_disk: 1024,
+        last_updated: None,
+        last_update_bytes: None,
+        last_played: None,
+        playtime_minutes: None,
+        state: model::InstallState::Installed,
+    };
+    let local_state = local::LocalState {
+        games: vec![game.clone(), ost.clone()],
+        installations: vec![game.clone(), ost.clone()],
+        ..Default::default()
+    };
+
+    assert!(!is_soundtrack_target(&state, &local_state, &game));
+    assert!(is_soundtrack_target(&state, &local_state, &ost));
+    // Soundtrack copy in steamapps/music never collides with game copy occupancy check.
+    assert!(!contains_copy(std::slice::from_ref(&ost), 20, sd, sd));
+    assert!(contains_copy(std::slice::from_ref(&game), 10, sd, sd));
+
+    // Active title covers both running and launching states.
+    assert!(!is_title_active(&state, 10));
+    state.launching = Some(10);
+    assert!(is_title_active(&state, 10));
+    state.launching = None;
+    state.playing = Some(10);
+    assert!(is_title_active(&state, 10));
+    assert!(!is_title_active(&state, 99));
+
+    // Media storage summary distinguishes games and soundtracks cleanly.
+    assert!(library_content_note(&state, &[game.clone()], sd, sd).is_none());
+    let mixed = library_content_note(&state, &[game, ost.clone()], sd, sd).expect("mixed note");
+    assert!(mixed.contains("1"));
+    let audio_only = library_content_note(&state, &[ost], sd, sd).expect("audio-only note");
+    assert!(audio_only.contains("1"));
 }

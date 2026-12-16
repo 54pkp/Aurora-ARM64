@@ -2,6 +2,177 @@
 use client::download::held::Reason;
 use model::{DownloadPhase, DownloadStatus};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum TransferLifecycle {
+    #[default]
+    Idle,
+    Queued,
+    Active,
+    Paused,
+    Finishing,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransferEvent {
+    Enqueue,
+    Start,
+    Pause,
+    Resume,
+    BeginFinishing,
+    Complete,
+    Cancel,
+    Fail,
+    Clear,
+}
+
+impl TransferLifecycle {
+    fn transition(self, event: TransferEvent) -> Self {
+        match (self, event) {
+            (_, TransferEvent::Clear) => Self::Idle,
+            (Self::Idle | Self::Completed | Self::Cancelled | Self::Failed, TransferEvent::Enqueue) => Self::Queued,
+            (Self::Idle | Self::Queued | Self::Completed | Self::Cancelled | Self::Failed, TransferEvent::Start) => Self::Active,
+            (Self::Active, TransferEvent::Pause) => Self::Paused,
+            (Self::Paused, TransferEvent::Resume) => Self::Active,
+            (Self::Active, TransferEvent::BeginFinishing) => Self::Finishing,
+            (Self::Active | Self::Finishing, TransferEvent::Complete) => Self::Completed,
+            (Self::Queued | Self::Active | Self::Paused, TransferEvent::Cancel) => Self::Cancelled,
+            (Self::Active | Self::Paused | Self::Finishing, TransferEvent::Fail) => Self::Failed,
+            // Finishing cannot be paused or cancelled; invalid transitions keep current state.
+            (state, _) => state,
+        }
+    }
+
+    fn shows_progress_bar(self) -> bool {
+        matches!(self, Self::Active | Self::Paused | Self::Finishing)
+    }
+}
+
+pub(super) fn is_cancelled_error(error: Option<&str>) -> bool {
+    error.map(str::trim).is_some_and(|s| {
+        s.eq_ignore_ascii_case("cancelled")
+            || s.eq_ignore_ascii_case("canceled")
+            || s.eq_ignore_ascii_case("download canceled.")
+            || s.eq_ignore_ascii_case("download cancelled.")
+    })
+}
+
+fn is_active_download(d: &DownloadStatus) -> bool {
+    !matches!(
+        d.phase,
+        DownloadPhase::Queued | DownloadPhase::Done | DownloadPhase::Failed
+    )
+}
+
+pub(super) fn lifecycle_from_status(
+    download: Option<&DownloadStatus>,
+    queued: bool,
+    worker: bool,
+) -> TransferLifecycle {
+    if let Some(d) = download {
+        return match d.phase {
+            DownloadPhase::Verifying => TransferLifecycle::Active,
+            DownloadPhase::Finishing => TransferLifecycle::Finishing,
+            DownloadPhase::Preparing | DownloadPhase::Checking | DownloadPhase::Downloading => {
+                if d.paused {
+                    TransferLifecycle::Paused
+                } else {
+                    TransferLifecycle::Active
+                }
+            }
+            DownloadPhase::Queued => {
+                if worker {
+                    TransferLifecycle::Active
+                } else if queued {
+                    TransferLifecycle::Queued
+                } else if is_cancelled_error(d.error.as_deref()) {
+                    TransferLifecycle::Cancelled
+                } else if d.error.is_some() {
+                    TransferLifecycle::Failed
+                } else {
+                    TransferLifecycle::Idle
+                }
+            }
+            DownloadPhase::Done => {
+                if d.error.is_none() {
+                    TransferLifecycle::Completed
+                } else if is_cancelled_error(d.error.as_deref()) {
+                    TransferLifecycle::Cancelled
+                } else {
+                    TransferLifecycle::Failed
+                }
+            }
+            DownloadPhase::Failed => {
+                if is_cancelled_error(d.error.as_deref()) {
+                    TransferLifecycle::Cancelled
+                } else {
+                    TransferLifecycle::Failed
+                }
+            }
+        };
+    }
+    if worker {
+        TransferLifecycle::Active
+    } else if queued {
+        TransferLifecycle::Queued
+    } else {
+        TransferLifecycle::Idle
+    }
+}
+
+fn reconcile_lifecycle(previous: TransferLifecycle, observed: TransferLifecycle) -> TransferLifecycle {
+    if previous == observed {
+        return previous;
+    }
+    let event = match observed {
+        TransferLifecycle::Idle => TransferEvent::Clear,
+        TransferLifecycle::Queued => TransferEvent::Enqueue,
+        TransferLifecycle::Active => {
+            if previous == TransferLifecycle::Paused {
+                TransferEvent::Resume
+            } else {
+                TransferEvent::Start
+            }
+        }
+        TransferLifecycle::Paused => TransferEvent::Pause,
+        TransferLifecycle::Finishing => TransferEvent::BeginFinishing,
+        TransferLifecycle::Completed => TransferEvent::Complete,
+        TransferLifecycle::Cancelled => TransferEvent::Cancel,
+        TransferLifecycle::Failed => TransferEvent::Fail,
+    };
+    let stepped = previous.transition(event);
+    if stepped == observed {
+        stepped
+    } else {
+        // Engine snapshot is authoritative when the page opens mid-transfer or skips intermediate phases.
+        observed
+    }
+}
+
+fn observe_lifecycle(
+    ctx: &egui::Context,
+    owner: model::SteamId,
+    id: model::AppId,
+    download: Option<&DownloadStatus>,
+    queued: bool,
+    worker: bool,
+) -> TransferLifecycle {
+    let observed = lifecycle_from_status(download, queued, worker);
+    let key = egui::Id::unique(("bp-manage-progress-lifecycle", owner, id));
+    ctx.data_mut(|data| {
+        let previous = data.get_temp::<TransferLifecycle>(key).unwrap_or_default();
+        let next = reconcile_lifecycle(previous, observed);
+        if next == TransferLifecycle::Idle {
+            data.remove::<TransferLifecycle>(key);
+        } else {
+            data.insert_temp(key, next);
+        }
+        next
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Summary {
     Moving((u64, u64)),
@@ -38,7 +209,7 @@ impl Summary {
         if storage.is_some() {
             return storage;
         }
-        if let Some(d) = download.filter(|d| !matches!(d.phase, DownloadPhase::Done | DownloadPhase::Failed)) {
+        if let Some(d) = download.filter(|d| is_active_download(d)) {
             return Some(Self::Transfer(crate::builtin::downloads::held_ui::activity(d), d.shown()));
         }
         // A saved/queued request supersedes the previous session result.
@@ -68,6 +239,12 @@ impl Summary {
             | Self::Restoring((done, total)) | Self::Transfer(_, (done, total)) if total > 0 => Some((done.min(total), total)),
             _ => None,
         }
+    }
+
+    fn progress_fraction(self) -> Option<f32> {
+        let (done, total) = self.bytes()?;
+        let frac = (done as f64 / total as f64) as f32;
+        Some(if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 })
     }
 
     fn opens_downloads(self) -> bool {
@@ -152,12 +329,16 @@ pub(super) fn show(
     let state = &f.app.state;
     let download = state.downloads.get(&id);
     let held = state.held.rows.iter().find(|row| row.request.app_id == id);
+    let storage = Summary::storage(state, id);
+    let queue_index = state.download_queue.iter().position(|app| *app == id);
+    let worker = worker_active(state, id);
+    let lifecycle = observe_lifecycle(ui.ctx(), state.steam_id, id, download, queue_index.is_some(), worker);
     let Some(summary) = Summary::read(
-        Summary::storage(state, id),
+        storage,
         download,
         held.map(|row| (&row.reason, row.request.target.is_some())),
-        state.download_queue.iter().position(|app| *app == id),
-    ).or_else(|| worker_active(state, id).then_some(Summary::Transfer("Preparing…", (0, 0)))) else {
+        queue_index,
+    ).or_else(|| worker.then_some(Summary::Transfer("Preparing…", (0, 0)))) else {
         return false;
     };
 
@@ -195,7 +376,9 @@ pub(super) fn show(
     }
     let s = f.s;
     let left = f.view.left() + f.pad;
-    let bytes = summary.bytes();
+    let show_bar = storage.is_some() || lifecycle.shows_progress_bar();
+    let bytes = show_bar.then(|| summary.bytes()).flatten();
+    let fraction = show_bar.then(|| summary.progress_fraction()).flatten();
     if let Some((done, total)) = bytes {
         text.push_str(&format!("  ·  {} / {}", ui::bytes(done), ui::bytes(total)));
     }
@@ -210,9 +393,9 @@ pub(super) fn show(
     )
     .bottom()
         + 12.0 * s;
-    if let Some((done, total)) = bytes {
+    if let Some(frac) = fraction {
         let bar = Rect::from_min_size(pos2(left, *y), vec2(width, 9.0 * s));
-        paint::bar(ui, &f.t, bar, done as f32 / total as f32, false);
+        paint::bar(ui, &f.t, bar, frac, false);
         *y = bar.bottom() + 12.0 * s;
     }
     if !summary.opens_downloads() {
@@ -432,4 +615,118 @@ fn local_storage_progress_supersedes_previous_download_failure() {
     assert_eq!(current(2), Summary::Restoring((4, 7)));
     assert!(!current(2).opens_downloads());
     assert_eq!(current(3), Summary::Incomplete);
+}
+
+#[cfg(test)]
+#[test]
+fn queued_phase_shows_queue_position_without_stale_progress_bar() {
+    let queued = DownloadStatus {
+        app_id: 77,
+        phase: DownloadPhase::Queued,
+        downloaded: 500,
+        download_total: 1000,
+        ..Default::default()
+    };
+    let summary = Summary::read(None, Some(&queued), None, Some(1)).expect("queued summary");
+    assert_eq!(summary, Summary::Queued(2));
+    assert_eq!(summary.bytes(), None);
+    assert_eq!(summary.progress_fraction(), None);
+
+    // A dequeued/cancelled Queued status with no error leaves nothing stale behind.
+    assert_eq!(Summary::read(None, Some(&queued), None, None), None);
+    assert_eq!(lifecycle_from_status(Some(&queued), true, false), TransferLifecycle::Queued);
+    assert!(!TransferLifecycle::Queued.shows_progress_bar());
+    assert_eq!(lifecycle_from_status(Some(&queued), false, false), TransferLifecycle::Idle);
+}
+
+#[cfg(test)]
+#[test]
+fn cancel_resume_and_completion_transitions_leave_zero_stale_bars() {
+    // Pause -> Resume -> Finishing -> Completed lifecycle.
+    let mut state = TransferLifecycle::Idle;
+    state = state.transition(TransferEvent::Enqueue);
+    assert_eq!(state, TransferLifecycle::Queued);
+    assert!(!state.shows_progress_bar());
+
+    state = state.transition(TransferEvent::Start);
+    assert_eq!(state, TransferLifecycle::Active);
+    assert!(state.shows_progress_bar());
+
+    state = state.transition(TransferEvent::Pause);
+    assert_eq!(state, TransferLifecycle::Paused);
+    assert!(state.shows_progress_bar());
+
+    state = state.transition(TransferEvent::Resume);
+    assert_eq!(state, TransferLifecycle::Active);
+    assert!(state.shows_progress_bar());
+
+    state = state.transition(TransferEvent::BeginFinishing);
+    assert_eq!(state, TransferLifecycle::Finishing);
+    assert!(state.shows_progress_bar());
+    // Finishing refuses pause and cancel transitions.
+    assert_eq!(state.transition(TransferEvent::Pause), TransferLifecycle::Finishing);
+    assert_eq!(state.transition(TransferEvent::Cancel), TransferLifecycle::Finishing);
+
+    state = state.transition(TransferEvent::Complete);
+    assert_eq!(state, TransferLifecycle::Completed);
+    assert!(!state.shows_progress_bar());
+
+    // Active -> Cancel leaves zero progress bar, and can cleanly restart later.
+    let cancelled = TransferLifecycle::Active.transition(TransferEvent::Cancel);
+    assert_eq!(cancelled, TransferLifecycle::Cancelled);
+    assert!(!cancelled.shows_progress_bar());
+    assert_eq!(cancelled.transition(TransferEvent::Enqueue), TransferLifecycle::Queued);
+    assert_eq!(cancelled.transition(TransferEvent::Start), TransferLifecycle::Active);
+
+    // Paused -> Cancel also transitions cleanly to Cancelled.
+    assert_eq!(
+        TransferLifecycle::Paused.transition(TransferEvent::Cancel),
+        TransferLifecycle::Cancelled
+    );
+
+    // Reconciling live status snapshots tracks cancellation and completion cleanly.
+    let active_dl = DownloadStatus {
+        phase: DownloadPhase::Downloading,
+        downloaded: 40,
+        download_total: 100,
+        ..Default::default()
+    };
+    let paused_dl = DownloadStatus { paused: true, ..active_dl.clone() };
+    let cancelled_dl = DownloadStatus {
+        phase: DownloadPhase::Failed,
+        error: Some("cancelled".into()),
+        downloaded: 40,
+        download_total: 100,
+        ..Default::default()
+    };
+    let done_dl = DownloadStatus {
+        phase: DownloadPhase::Done,
+        downloaded: 100,
+        download_total: 100,
+        ..Default::default()
+    };
+
+    let s1 = reconcile_lifecycle(TransferLifecycle::Idle, lifecycle_from_status(Some(&active_dl), false, true));
+    assert_eq!(s1, TransferLifecycle::Active);
+    let s2 = reconcile_lifecycle(s1, lifecycle_from_status(Some(&paused_dl), false, true));
+    assert_eq!(s2, TransferLifecycle::Paused);
+    let s3 = reconcile_lifecycle(s2, lifecycle_from_status(Some(&active_dl), false, true));
+    assert_eq!(s3, TransferLifecycle::Active);
+    let s4 = reconcile_lifecycle(s3, lifecycle_from_status(Some(&cancelled_dl), false, false));
+    assert_eq!(s4, TransferLifecycle::Cancelled);
+    assert!(!s4.shows_progress_bar());
+    let s5 = reconcile_lifecycle(TransferLifecycle::Finishing, lifecycle_from_status(Some(&done_dl), false, false));
+    assert_eq!(s5, TransferLifecycle::Completed);
+    assert!(!s5.shows_progress_bar());
+}
+
+#[cfg(test)]
+#[test]
+fn progress_fraction_clamps_and_handles_large_transfers() {
+    let huge = 64 * 1024 * 1024 * 1024u64;
+    assert_eq!(Summary::Moving((huge / 2, huge)).progress_fraction(), Some(0.5));
+    assert_eq!(Summary::Moving((huge + 50, huge)).progress_fraction(), Some(1.0));
+    assert_eq!(Summary::Moving((0, 0)).progress_fraction(), None);
+    assert_eq!(Summary::Incomplete.progress_fraction(), None);
+    assert_eq!(Summary::Queued(1).progress_fraction(), None);
 }

@@ -4,11 +4,15 @@ use client::{ConnectionKind, ControllerFamily, DetectedController, FamilyToggles
 use egui::{Context, Id};
 use i18n::t;
 
+pub(super) fn is_sysfs(backend: &str) -> bool {
+    backend.trim().eq_ignore_ascii_case("sysfs")
+}
+
 // A sysfs row describes hardware, not an independent input stream.
 pub(super) fn addressable(pads: &[DetectedController], pad: &DetectedController) -> bool {
     let id = pad.id.trim();
-    pad.backend != "sysfs" && !pad.backend.trim().is_empty() && !id.is_empty()
-        && pads.iter().filter(|other| other.backend != "sysfs" && other.id.trim() == id).count() == 1
+    !is_sysfs(pad.backend) && !pad.backend.trim().is_empty() && !id.is_empty()
+        && pads.iter().filter(|other| !is_sysfs(other.backend) && other.id.trim() == id).count() == 1
 }
 
 fn family_label(pad: &DetectedController) -> &'static str {
@@ -20,18 +24,27 @@ fn family_label(pad: &DetectedController) -> &'static str {
 
 pub(super) fn controller_label(pad: &DetectedController) -> String {
     let raw = &pad.name;
-    let clean = raw
+    let clean: String = raw
         .chars()
+        .filter(|c| !matches!(
+            c,
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}'
+        ))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ");
+        .join(" ")
+        .chars()
+        .take(80)
+        .collect::<String>()
+        .trim_end()
+        .to_owned();
     if clean.is_empty() { family_label(pad).to_owned() } else { clean }
 }
 
 fn safe_transport(pad: &DetectedController) -> String {
-    if pad.backend == "sysfs" {
+    if is_sysfs(pad.backend) {
         return t!("Input unavailable").to_owned();
     }
     let backend = pad.backend.trim();
@@ -43,8 +56,35 @@ fn safe_transport(pad: &DetectedController) -> String {
     }
 }
 
+fn capabilities_page(pad: &DetectedController, unique: bool) -> (String, String) {
+    if !unique {
+        return (t!("Input unavailable").to_owned(), t!("Read only").to_owned());
+    }
+    let value = match (pad.has_gyro, pad.has_rumble) {
+        (true, true) => format!("{} · {}", t!("Gyro"), t!("Rumble")),
+        (true, false) => t!("Gyro").to_owned(),
+        (false, true) => t!("Rumble").to_owned(),
+        (false, false) => t!("Standard input").to_owned(),
+    };
+    let motion_note = if pad.has_gyro {
+        t!("Motion sensor reported")
+    } else if pad.vendor_id == 0x045e && pad.product_id == 0x028e {
+        t!("No gyro (Xbox 360 profile)")
+    } else {
+        t!("No motion sensor detected")
+    };
+    let note = if pad.vendor_id != 0 || pad.product_id != 0 {
+        format!("{:04X}:{:04X} · {motion_note}", pad.vendor_id, pad.product_id)
+    } else {
+        motion_note.to_owned()
+    };
+    (value, note)
+}
+
 fn current_page(ctx: &Context, id: Id, count: usize) -> usize {
-    ctx.data(|data| data.get_temp::<usize>(id)).unwrap_or(0).min(count - 1)
+    ctx.data(|data| data.get_temp::<usize>(id))
+        .unwrap_or(0)
+        .min(count.saturating_sub(1))
 }
 
 fn store_page(ctx: &Context, id: Id, current: usize, next: usize) -> bool {
@@ -90,7 +130,12 @@ pub(super) fn shortcuts(ctx: &Context, swap: bool) -> Row {
 }
 
 pub(super) fn device(ctx: &Context, index: usize, pads: &[DetectedController], families: &FamilyToggles) -> Row {
-    let pad = &pads[index];
+    let Some(pad) = pads.get(index) else {
+        return Row::Info {
+            label: format!("#{}", index + 1),
+            value: t!("Input unavailable").to_owned(),
+        };
+    };
     let family = family_label(pad);
     let unique = addressable(pads, pad);
     let connection = match pad.connection {
@@ -106,12 +151,14 @@ pub(super) fn device(ctx: &Context, index: usize, pads: &[DetectedController], f
         t!("Steam Input off for this type")
     };
     let transport = safe_transport(pad);
+    let (caps_value, caps_note) = capabilities_page(pad, unique);
     let name = controller_label(pad);
     // Keep stable IDs across order changes. Ambiguous rows use a separate namespace.
-    let key = if unique { format!("ctrl-detail-{}", pad.id) } else { format!("ctrl-info-{index}") };
+    let key = if unique { format!("ctrl-detail-{}", pad.id.trim()) } else { format!("ctrl-info-{index}") };
     pages(ctx, key, &format!("#{} · {}", index + 1, name), &[
         (connection, &transport),
         (family, status),
+        (&caps_value, &caps_note),
         (&format!("#{}", index + 1), t!("Detection order only. Game order unknown.")),
     ])
 }
@@ -218,5 +265,63 @@ mod tests {
         assert!(!store_page(&ctx, id, 2, step_index(3, 2, 1, false)));
         assert!(store_page(&ctx, id, 2, step_index(3, 2, -1, false)));
         assert_eq!(current_page(&ctx, id, 3), 1);
+        assert_eq!(current_page(&ctx, id, 0), 0);
+    }
+
+    #[test]
+    fn empty_device_list_and_out_of_bounds_index_never_panic() {
+        let ctx = Context::default();
+        let cfg = FamilyToggles::default();
+        let empty: [DetectedController; 0] = [];
+        let Row::Info { label, value } = device(&ctx, 0, &empty, &cfg) else { panic!() };
+        assert_eq!(label, "#1");
+        assert_eq!(value, t!("Input unavailable"));
+
+        let one = [pad("only")];
+        let Row::Info { label, value } = device(&ctx, 3, &one, &cfg) else { panic!() };
+        assert_eq!(label, "#4");
+        assert_eq!(value, t!("Input unavailable"));
+    }
+
+    #[test]
+    fn out_of_range_battery_bidi_names_and_read_only_capabilities_are_sanitized() {
+        let ctx = Context::default();
+        let cfg = FamilyToggles::default();
+
+        let mut xb360 = pad("  xb-1  ");
+        xb360.name = format!("\u{202e}Odin\tPad {}", "X".repeat(120));
+        xb360.vendor_id = 0x045e;
+        xb360.product_id = 0x028e;
+        xb360.battery_percent = Some(150);
+        xb360.has_rumble = true;
+        xb360.has_gyro = false;
+
+        let Row::Choice { key, label, note, .. } = device(&ctx, 0, &[xb360.clone()], &cfg) else { panic!() };
+        assert_eq!(key, "ctrl-detail-xb-1");
+        assert!(!label.contains('\u{202e}'));
+        assert!(controller_label(&xb360).chars().count() <= 80);
+        assert_eq!(note, "SDL3");
+
+        let id = Id::unique(("bp-controller-detail", &key));
+        ctx.data_mut(|d| d.insert_temp(id, 2usize));
+        let Row::Choice { value: cap_val, note: cap_note, .. } = device(&ctx, 0, &[xb360], &cfg) else { panic!() };
+        assert_eq!(cap_val, t!("Rumble"));
+        assert_eq!(cap_note, format!("045E:028E · {}", t!("No gyro (Xbox 360 profile)")));
+
+        let mut gyro_pad = pad("ds-1");
+        gyro_pad.vendor_id = 0x054c;
+        gyro_pad.product_id = 0x0ce6;
+        gyro_pad.has_gyro = true;
+        gyro_pad.has_rumble = true;
+        let gyro_id = Id::unique(("bp-controller-detail", "ctrl-detail-ds-1"));
+        ctx.data_mut(|d| d.insert_temp(gyro_id, 2usize));
+        let Row::Choice { value: g_val, note: g_note, .. } = device(&ctx, 0, &[gyro_pad], &cfg) else { panic!() };
+        assert_eq!(g_val, format!("{} · {}", t!("Gyro"), t!("Rumble")));
+        assert_eq!(g_note, format!("054C:0CE6 · {}", t!("Motion sensor reported")));
+
+        let mut upper_sysfs = pad("s1");
+        upper_sysfs.backend = " SYSFS ";
+        assert!(!addressable(&[upper_sysfs.clone()], &upper_sysfs));
+        assert_eq!(safe_transport(&upper_sysfs), t!("Input unavailable"));
     }
 }

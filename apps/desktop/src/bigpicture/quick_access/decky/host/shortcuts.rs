@@ -33,6 +33,7 @@ const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_NAME_BYTES: usize = 256;
 const MAX_PATH_BYTES: usize = 1024;
 const MAX_ARGS_BYTES: usize = 1024;
+const MAX_ARGS_TOKENS: usize = 64;
 const NPU: &str = "Odin3 NPU Power";
 
 const SHORTCUTS_DIR: &CStr = c"decky-shortcuts";
@@ -42,10 +43,19 @@ const APPID_DOMAIN: &[u8] = b"aurora.decky.shortcuts.appid.v1\0";
 const FORBIDDEN_ROOTS: &[&str] = &["/proc", "/sys", "/dev", "/etc", "/boot", "/root"];
 const FORBIDDEN_BINARIES: &[&str] = &[
     "/bin/su",
+    "/bin/sh",
+    "/bin/bash",
+    "/bin/dash",
+    "/bin/zsh",
     "/usr/bin/su",
     "/usr/bin/sudo",
     "/usr/bin/pkexec",
     "/usr/bin/doas",
+    "/usr/bin/env",
+    "/usr/bin/sh",
+    "/usr/bin/bash",
+    "/usr/bin/dash",
+    "/usr/bin/zsh",
 ];
 const ALLOWED_ICON_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "ico"];
 
@@ -165,19 +175,20 @@ impl Operation {
                 launch_options,
                 icon,
             } => {
-                let mut map = Map::new();
-                map.insert("name".into(), json!(name));
-                map.insert("exe".into(), json!(exe));
+                let mut entries = vec![
+                    ("name", json!(name)),
+                    ("exe", json!(exe)),
+                ];
                 if !start_dir.is_empty() {
-                    map.insert("start_dir".into(), json!(start_dir));
+                    entries.push(("start_dir", json!(start_dir)));
                 }
                 if !launch_options.is_empty() {
-                    map.insert("launch_options".into(), json!(launch_options));
+                    entries.push(("launch_options", json!(launch_options)));
                 }
                 if !icon.is_empty() {
-                    map.insert("icon".into(), json!(icon));
+                    entries.push(("icon", json!(icon)));
                 }
-                vec![Value::Object(map)]
+                vec![canonical_object(entries)]
             }
             Self::Update {
                 appid,
@@ -187,35 +198,56 @@ impl Operation {
                 launch_options,
                 icon,
             } => {
-                let mut map = Map::new();
-                map.insert("appid".into(), json!(appid));
+                let mut entries = vec![("appid", json!(appid))];
                 if let Some(name) = name {
-                    map.insert("name".into(), json!(name));
+                    entries.push(("name", json!(name)));
                 }
                 if let Some(exe) = exe {
-                    map.insert("exe".into(), json!(exe));
+                    entries.push(("exe", json!(exe)));
                 }
                 if let Some(start_dir) = start_dir {
-                    map.insert("start_dir".into(), json!(start_dir));
+                    entries.push(("start_dir", json!(start_dir)));
                 }
                 if let Some(launch_options) = launch_options {
-                    map.insert("launch_options".into(), json!(launch_options));
+                    entries.push(("launch_options", json!(launch_options)));
                 }
                 if let Some(icon) = icon {
-                    map.insert("icon".into(), json!(icon));
+                    entries.push(("icon", json!(icon)));
                 }
-                vec![Value::Object(map)]
+                vec![canonical_object(entries)]
             }
-            Self::SetName { appid, name } => vec![json!({"appid": appid, "name": name})],
-            Self::SetExe { appid, exe } => vec![json!({"appid": appid, "exe": exe})],
-            Self::SetStartDir { appid, start_dir } => vec![json!({"appid": appid, "start_dir": start_dir})],
-            Self::SetIcon { appid, icon } => vec![json!({"appid": appid, "icon": icon})],
+            Self::SetName { appid, name } => {
+                vec![canonical_object(vec![("appid", json!(appid)), ("name", json!(name))])]
+            }
+            Self::SetExe { appid, exe } => {
+                vec![canonical_object(vec![("appid", json!(appid)), ("exe", json!(exe))])]
+            }
+            Self::SetStartDir { appid, start_dir } => {
+                vec![canonical_object(vec![("appid", json!(appid)), ("start_dir", json!(start_dir))])]
+            }
+            Self::SetIcon { appid, icon } => {
+                vec![canonical_object(vec![("appid", json!(appid)), ("icon", json!(icon))])]
+            }
             Self::SetLaunchOptions { appid, launch_options } => {
-                vec![json!({"appid": appid, "launch_options": launch_options})]
+                vec![canonical_object(vec![
+                    ("appid", json!(appid)),
+                    ("launch_options", json!(launch_options)),
+                ])]
             }
-            Self::Remove { appid } => vec![json!({"appid": appid})],
+            Self::Remove { appid } => vec![canonical_object(vec![("appid", json!(appid))])],
         }
     }
+}
+
+/// Build a JSON object with keys inserted in lexicographic order, independent
+/// of the map implementation or the order operations were constructed in.
+fn canonical_object(mut entries: Vec<(&str, Value)>) -> Value {
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let mut map = Map::new();
+    for (key, value) in entries {
+        map.insert(key.to_owned(), value);
+    }
+    Value::Object(map)
 }
 
 #[derive(Clone, Debug)]
@@ -265,6 +297,11 @@ impl Context {
     pub(super) fn execute(&self, op: Operation) -> Result<Value, Error> {
         if self.preview_blocked() || self.owner == 0 || !displayable(&self.plugin_name) || self.plugin_name == NPU {
             return Err(Error::Unavailable);
+        }
+        // Defense in depth: callers are expected to pass operations through
+        // parse_request, but direct construction must never bypass validation.
+        if !operation_is_valid(&op) {
+            return Err(Error::Invalid);
         }
         let _guard = STORE_LOCK.lock().map_err(|_| Error::Storage)?;
         match op {
@@ -557,15 +594,88 @@ fn keys_allowed(obj: &Map<String, Value>, allowed: &[&str]) -> bool {
 
 fn parse_shortcut_appid(value: &Value) -> Option<u32> {
     let id = u32::try_from(value.as_u64()?).ok()?;
-    (id > SHORTCUT_ID_BIT).then_some(id)
+    valid_shortcut_id(id).then_some(id)
+}
+
+fn valid_shortcut_id(appid: u32) -> bool {
+    appid > SHORTCUT_ID_BIT
+}
+
+fn canonical_matches(value: &str, validate: fn(&str) -> Option<String>) -> bool {
+    validate(value).as_deref() == Some(value)
+}
+
+fn optional_canonical(value: &Option<String>, validate: fn(&str) -> Option<String>) -> bool {
+    match value {
+        None => true,
+        Some(value) => canonical_matches(value, validate),
+    }
+}
+
+fn operation_is_valid(op: &Operation) -> bool {
+    match op {
+        Operation::List => true,
+        Operation::Add {
+            name,
+            exe,
+            start_dir,
+            launch_options,
+            icon,
+        } => {
+            canonical_matches(name, validate_name)
+                && canonical_matches(exe, validate_exe)
+                && canonical_matches(start_dir, validate_start_dir)
+                && canonical_matches(launch_options, validate_launch_options)
+                && canonical_matches(icon, validate_icon)
+        }
+        Operation::Update {
+            appid,
+            name,
+            exe,
+            start_dir,
+            launch_options,
+            icon,
+        } => {
+            valid_shortcut_id(*appid)
+                && (name.is_some()
+                    || exe.is_some()
+                    || start_dir.is_some()
+                    || launch_options.is_some()
+                    || icon.is_some())
+                && optional_canonical(name, validate_name)
+                && optional_canonical(exe, validate_exe)
+                && optional_canonical(start_dir, validate_start_dir)
+                && optional_canonical(launch_options, validate_launch_options)
+                && optional_canonical(icon, validate_icon)
+        }
+        Operation::SetName { appid, name } => {
+            valid_shortcut_id(*appid) && canonical_matches(name, validate_name)
+        }
+        Operation::SetExe { appid, exe } => {
+            valid_shortcut_id(*appid) && canonical_matches(exe, validate_exe)
+        }
+        Operation::SetStartDir { appid, start_dir } => {
+            valid_shortcut_id(*appid) && canonical_matches(start_dir, validate_start_dir)
+        }
+        Operation::SetIcon { appid, icon } => {
+            valid_shortcut_id(*appid) && canonical_matches(icon, validate_icon)
+        }
+        Operation::SetLaunchOptions { appid, launch_options } => {
+            valid_shortcut_id(*appid) && canonical_matches(launch_options, validate_launch_options)
+        }
+        Operation::Remove { appid } => valid_shortcut_id(*appid),
+    }
 }
 
 fn has_invisible(s: &str) -> bool {
     s.chars().any(|c| {
         c.is_control()
+            || (c.is_whitespace() && c != ' ')
             || matches!(
                 c,
-                '\u{061c}'
+                '\u{00ad}'
+                    | '\u{061c}'
+                    | '\u{180e}'
                     | '\u{200b}'..='\u{200f}'
                     | '\u{2028}'..='\u{202e}'
                     | '\u{2060}'..='\u{206f}'
@@ -575,23 +685,37 @@ fn has_invisible(s: &str) -> bool {
 }
 
 fn validate_name(raw: &str) -> Option<String> {
-    if raw.len() > MAX_NAME_BYTES || has_invisible(raw) {
+    if raw.is_empty() || raw.len() > MAX_NAME_BYTES || raw.contains('\0') || has_invisible(raw) {
         return None;
     }
     let clean = title(raw)?;
-    if clean.len() > MAX_NAME_BYTES || clean.contains("..") {
+    if clean.len() > MAX_NAME_BYTES
+        || clean.contains("..")
+        || clean.contains("&&")
+        || clean.chars().any(|c| matches!(c, ';' | '|' | '`' | '$'))
+    {
         return None;
     }
     Some(clean.to_owned())
 }
 
 fn validate_posix_path(raw: &str, allow_trailing_slash: bool) -> Option<String> {
-    if raw.is_empty() || raw.len() > MAX_PATH_BYTES || raw.trim() != raw || has_invisible(raw) {
+    if raw.is_empty()
+        || raw.len() > MAX_PATH_BYTES
+        || raw.contains('\0')
+        || raw.trim() != raw
+        || has_invisible(raw)
+    {
         return None;
     }
     if raw
         .chars()
-        .any(|c| matches!(c, '\\' | '"' | '\'' | '`' | ';' | '|' | '&' | '$' | '<' | '>' | '*' | '?'))
+        .any(|c| {
+            matches!(
+                c,
+                '\\' | '"' | '\'' | '`' | ';' | '|' | '&' | '$' | '<' | '>' | '*' | '?' | '%' | '{' | '}' | '!' | '#'
+            )
+        })
     {
         return None;
     }
@@ -658,11 +782,11 @@ fn has_traversal_segment(s: &str) -> bool {
 }
 
 fn valid_launch_token(token: &str) -> bool {
-    if token.eq_ignore_ascii_case("%command%") || has_traversal_segment(token) {
+    if token.to_ascii_lowercase().contains("%command%") || has_traversal_segment(token) {
         return false;
     }
-    if let Some((_, val)) = token.split_once('=')
-        && has_traversal_segment(val)
+    if let Some((key, val)) = token.split_once('=')
+        && (has_traversal_segment(key) || has_traversal_segment(val))
     {
         return false;
     }
@@ -670,18 +794,23 @@ fn valid_launch_token(token: &str) -> bool {
 }
 
 fn validate_launch_options(raw: &str) -> Option<String> {
-    if raw.len() > MAX_ARGS_BYTES || has_invisible(raw) {
+    if raw.len() > MAX_ARGS_BYTES || raw.contains('\0') || has_invisible(raw) {
         return None;
     }
     if raw.is_empty() {
         return Some(String::new());
     }
-    if raw.contains('`') || raw.contains("$(") || raw.contains("${") {
+    if raw.contains('`')
+        || raw.contains('$')
+        || raw.contains('\\')
+        || raw.to_ascii_lowercase().contains("%command%")
+    {
         return None;
     }
     let mut quote: Option<char> = None;
     let mut token = String::new();
     let mut has_token = false;
+    let mut tokens = 0usize;
     for c in raw.chars().chain(std::iter::once(' ')) {
         match quote {
             Some(q) if c == q => {
@@ -696,10 +825,18 @@ fn validate_launch_options(raw: &str) -> Option<String> {
                 quote = Some(c);
                 has_token = true;
             }
-            None if matches!(c, ';' | '|' | '&' | '<' | '>') => return None,
+            None
+                if matches!(
+                    c,
+                    ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | '[' | ']' | '!' | '#' | '*' | '?' | '~'
+                ) =>
+            {
+                return None;
+            }
             None if c.is_whitespace() => {
                 if has_token {
-                    if !valid_launch_token(&token) {
+                    tokens += 1;
+                    if tokens > MAX_ARGS_TOKENS || !valid_launch_token(&token) {
                         return None;
                     }
                     token.clear();
@@ -773,7 +910,7 @@ fn validate_file(file: &StoredFile, owner: u64) -> Result<(), ()> {
     let mut ids = HashSet::with_capacity(file.records.len());
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for r in &file.records {
-        if r.appid <= SHORTCUT_ID_BIT
+        if !valid_shortcut_id(r.appid)
             || !ids.insert(r.appid)
             || !displayable(&r.plugin)
             || r.plugin == NPU
@@ -1397,5 +1534,436 @@ mod tests {
         fs::write(&target, b"{}").unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(ctx.execute(Operation::List), Err(Error::Storage));
+    }
+
+    #[test]
+    fn canonical_args_are_deterministic_sorted_and_stable_for_permission_matching() {
+        let add = parse_request(
+            "add_shortcut",
+            &json!({
+                "icon": "/home/deck/icons/game.png",
+                "launch_options": "--fullscreen --rom /home/deck/roms/game.sfc",
+                "exe": "/usr/bin/flatpak",
+                "name": "Game",
+                "start_dir": "/home/deck/Emulation/"
+            }),
+        )
+        .unwrap();
+        assert_eq!(add.canonical_args(), add.canonical_args());
+        assert_eq!(
+            serde_json::to_string(&add.canonical_args()).unwrap(),
+            r#"[{"exe":"/usr/bin/flatpak","icon":"/home/deck/icons/game.png","launch_options":"--fullscreen --rom /home/deck/roms/game.sfc","name":"Game","start_dir":"/home/deck/Emulation"}]"#
+        );
+
+        let minimal = parse_request(
+            "add_shortcut",
+            &json!({"name": "Game", "exe": "/usr/bin/flatpak", "start_dir": "", "icon": ""}),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_string(&minimal.canonical_args()).unwrap(),
+            r#"[{"exe":"/usr/bin/flatpak","name":"Game"}]"#
+        );
+        let equivalent = parse_request(
+            "add_shortcut",
+            &json!({
+                "name": "Game",
+                "exe": "/usr/bin/flatpak",
+                "start_dir": "",
+                "launch_options": "",
+                "icon": ""
+            }),
+        )
+        .unwrap();
+        assert_eq!(minimal.canonical_args(), equivalent.canonical_args());
+        assert!(Operation::List.canonical_args().is_empty());
+
+        let update = parse_request(
+            "update_shortcut",
+            &json!({
+                "name": "Renamed",
+                "exe": "/usr/bin/retroarch",
+                "appid": 0x8000_0001u32,
+                "icon": ""
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_string(&update.canonical_args()).unwrap(),
+            r#"[{"appid":2147483649,"exe":"/usr/bin/retroarch","icon":"","name":"Renamed"}]"#
+        );
+
+        let ops = [
+            parse_request("set_shortcut_name", &json!({"appid": 0x8000_0001u32, "name": "N"}))
+                .unwrap(),
+            parse_request(
+                "set_shortcut_exe",
+                &json!({"appid": 0x8000_0001u32, "exe": "/usr/bin/flatpak"}),
+            )
+            .unwrap(),
+            parse_request(
+                "set_shortcut_start_dir",
+                &json!({"appid": 0x8000_0001u32, "start_dir": "/home/deck"}),
+            )
+            .unwrap(),
+            parse_request(
+                "set_shortcut_icon",
+                &json!({"appid": 0x8000_0001u32, "icon": "/home/deck/i.png"}),
+            )
+            .unwrap(),
+            parse_request(
+                "set_launch_options",
+                &json!({
+                    "appid": 0x8000_0001u32,
+                    "launch_options": "--fullscreen",
+                    "shortcut": true
+                }),
+            )
+            .unwrap(),
+            parse_request("remove_shortcut", &json!({"appid": 0x8000_0001u32})).unwrap(),
+        ];
+        for op in &ops {
+            let first = serde_json::to_string(&op.canonical_args()).unwrap();
+            assert_eq!(first, serde_json::to_string(&op.canonical_args()).unwrap());
+            let args = op.canonical_args();
+            let Value::Object(map) = &args[0] else {
+                panic!("canonical args must be one object");
+            };
+            let keys: Vec<&String> = map.keys().collect();
+            let mut sorted = keys.clone();
+            sorted.sort();
+            assert_eq!(keys, sorted);
+        }
+    }
+
+    #[test]
+    fn validation_rejects_controls_nul_metacharacters_command_injection_and_oversized_inputs() {
+        let long_name = "A".repeat(MAX_NAME_BYTES + 1);
+        let bad_names = [
+            "Evil\0Name".to_owned(),
+            "Evil\tName".to_owned(),
+            "Evil\rName".to_owned(),
+            "Evil\u{0007}Name".to_owned(),
+            "Evil;id".to_owned(),
+            "Evil|cat".to_owned(),
+            "Evil`id`".to_owned(),
+            "Evil$(id)".to_owned(),
+            "Evil && id".to_owned(),
+            "Evil\u{00a0}Name".to_owned(),
+            long_name,
+        ];
+        for bad in &bad_names {
+            assert!(validate_name(bad).is_none(), "expected reject name: {bad:?}");
+        }
+        assert_eq!(validate_name("Sonic & Knuckles").as_deref(), Some("Sonic & Knuckles"));
+
+        let mut bad_exes: Vec<String> = [
+            "relative/exe",
+            "~//evil",
+            "/home/deck/exe\0",
+            "/home/deck/exe\n",
+            "/home/deck/exe\t",
+            "/home/deck/%command%",
+            "/home/deck/{a,b}",
+            "/home/deck/exe!id",
+            "/home/deck/exe#comment",
+            "/home/deck/$(id)",
+            "/bin/sh",
+            "/usr/bin/bash",
+            "/usr/bin/env",
+            "/home/deck/exe ",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        bad_exes.push(format!("/home/deck/{}", "a".repeat(MAX_PATH_BYTES + 1)));
+        for bad in &bad_exes {
+            assert!(validate_exe(bad).is_none(), "expected reject exe: {bad:?}");
+        }
+        for good in [
+            "/usr/bin/flatpak",
+            "/home/deck/Emulation/My Emulator (ARM64).AppImage",
+            "/home/deck/Games/ゲーム/launch.sh",
+        ] {
+            assert_eq!(validate_exe(good).as_deref(), Some(good));
+        }
+
+        for bad_dir in [
+            "relative/dir",
+            "/home/deck/dir\0",
+            "/home/deck/dir\n",
+            "/home/deck/%command%",
+            "/home/deck/dir#x",
+            "/home/deck/../etc",
+        ] {
+            assert!(validate_start_dir(bad_dir).is_none(), "expected reject dir: {bad_dir:?}");
+        }
+        let long_dir = format!("/home/deck/{}", "a".repeat(MAX_PATH_BYTES + 1));
+        assert!(validate_start_dir(&long_dir).is_none());
+        assert_eq!(
+            validate_start_dir("/home/deck/Emulation/").as_deref(),
+            Some("/home/deck/Emulation")
+        );
+
+        for bad_icon in [
+            "icon.png",
+            "/home/deck/icon.png\0",
+            "/home/deck/%command%.png",
+            "/home/deck/../icon.png",
+            "/home/deck/icon.svg",
+            "/home/deck/icon.png ",
+        ] {
+            assert!(validate_icon(bad_icon).is_none(), "expected reject icon: {bad_icon:?}");
+        }
+        assert_eq!(
+            validate_icon("/home/deck/icons/Cover.JPEG").as_deref(),
+            Some("/home/deck/icons/Cover.JPEG")
+        );
+
+        for bad_args in [
+            "flag\0value",
+            "flag\tvalue",
+            "flag\rvalue",
+            "$HOME",
+            "${HOME}",
+            "--flag $1",
+            "--flag \\; id",
+            "--flag *",
+            "--flag ?",
+            "--flag ~/secret",
+            "--flag (id)",
+            "--flag {a,b}",
+            "--flag [a]",
+            "--flag !",
+            "--flag #comment",
+            "--opt=%command%",
+            "foo%COMMAND%bar",
+            "\"pre%command%post\"",
+            "--rom=..",
+            "..=value",
+            "unterminated \"quote",
+        ] {
+            assert!(
+                validate_launch_options(bad_args).is_none(),
+                "expected reject args: {bad_args:?}"
+            );
+        }
+        assert_eq!(
+            validate_launch_options("--fullscreen -L /home/deck/cores/snes.so").as_deref(),
+            Some("--fullscreen -L /home/deck/cores/snes.so")
+        );
+        assert_eq!(
+            validate_launch_options("'single quoted ; | &'").as_deref(),
+            Some("'single quoted ; | &'")
+        );
+
+        let at_limit = "a".repeat(MAX_ARGS_BYTES);
+        assert_eq!(validate_launch_options(&at_limit).as_deref(), Some(at_limit.as_str()));
+        let over_limit = "a".repeat(MAX_ARGS_BYTES + 1);
+        assert!(validate_launch_options(&over_limit).is_none());
+
+        let max_tokens = (0..MAX_ARGS_TOKENS)
+            .map(|i| format!("-a{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(validate_launch_options(&max_tokens).is_some());
+        let over_tokens = (0..=MAX_ARGS_TOKENS)
+            .map(|i| format!("-a{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(validate_launch_options(&over_tokens).is_none());
+    }
+
+    #[test]
+    fn parse_request_and_execute_fail_closed_on_invalid_inputs() {
+        assert_eq!(parse_request("list_plugin_shortcuts", &json!([])), Err(Error::Invalid));
+        assert_eq!(
+            parse_request("remove_shortcut", &json!({"appid": 0x8000_0000u32})),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            parse_request("remove_shortcut", &json!({"appid": 0x8000_0001u32})),
+            Ok(Operation::Remove { appid: 0x8000_0001 })
+        );
+        assert_eq!(
+            parse_request(
+                "add_shortcut",
+                &json!({"name": "Game", "exe": "relative/bin"})
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            parse_request(
+                "add_shortcut",
+                &json!({"name": "Game\0", "exe": "/usr/bin/flatpak"})
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            parse_request(
+                "add_shortcut",
+                &json!({"name": "Game", "exe": "/usr/bin/flatpak", "launch_options": "%command%"})
+            ),
+            Err(Error::Invalid)
+        );
+        let oversized = format!("--flag {}", "x".repeat(MAX_ARGS_BYTES + 1));
+        assert_eq!(
+            parse_request(
+                "add_shortcut",
+                &json!({"name": "Game", "exe": "/usr/bin/flatpak", "launch_options": oversized})
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            parse_request(
+                "update_shortcut",
+                &json!({"appid": 0x8000_0001u32, "exe": "/bin/sh"})
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            parse_request(
+                "set_launch_options",
+                &json!({"appid": 0x8000_0001u32, "launch_options": "--fullscreen"})
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            parse_request(
+                "set_shortcut_icon",
+                &json!({"appid": 0x8000_0001u32, "icon": "/home/deck/icon.svg"})
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            parse_request(
+                "add_shortcut",
+                &json!({"name": "Game", "exe": "/usr/bin/flatpak", "start_dir": 5})
+            ),
+            Err(Error::Invalid)
+        );
+
+        let tmp = private_root();
+        let ctx = test_ctx(tmp.path(), 42, "Armada Emulation");
+        assert_eq!(
+            ctx.execute(Operation::Add {
+                name: "Game".into(),
+                exe: "../relative".into(),
+                start_dir: String::new(),
+                launch_options: String::new(),
+                icon: String::new(),
+            }),
+            Err(Error::Invalid)
+        );
+        assert!(!tmp.path().join("decky-shortcuts").exists());
+        assert_eq!(
+            ctx.execute(Operation::SetName { appid: 1, name: "X".into() }),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            ctx.execute(Operation::SetLaunchOptions {
+                appid: 0x8000_0001,
+                launch_options: "%command%".into(),
+            }),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            ctx.execute(Operation::Add {
+                name: "Game".into(),
+                exe: "/usr/bin/flatpak".into(),
+                start_dir: "/home/deck/Emulation/".into(),
+                launch_options: " --fullscreen".into(),
+                icon: String::new(),
+            }),
+            Err(Error::Invalid)
+        );
+    }
+
+    #[test]
+    fn steam_shortcuts_vdf_is_never_read_modified_or_created() {
+        let tmp = private_root();
+        let root_vdf = tmp.path().join("shortcuts.vdf");
+        let root_bytes = b"\x00shortcuts-root-sentinel\xff";
+        fs::write(&root_vdf, root_bytes).unwrap();
+
+        let userdata = tmp.path().join("userdata/123/config");
+        fs::create_dir_all(&userdata).unwrap();
+        let steam_vdf = userdata.join("shortcuts.vdf");
+        let steam_bytes = b"steam-userdata-shortcuts-sentinel";
+        fs::write(&steam_vdf, steam_bytes).unwrap();
+
+        let ctx = test_ctx(tmp.path(), 42, "Armada Emulation");
+        assert_eq!(ctx.execute(Operation::List), Ok(json!([])));
+        let add = parse_request(
+            "add_shortcut",
+            &json!({
+                "name": "Game",
+                "exe": "/usr/bin/flatpak",
+                "launch_options": "run org.libretro.RetroArch"
+            }),
+        )
+        .unwrap();
+        let id = ctx.execute(add).unwrap().as_u64().unwrap() as u32;
+        assert_eq!(
+            ctx.execute(Operation::SetName { appid: id, name: "Renamed".into() }),
+            Ok(Value::Bool(true))
+        );
+        assert_eq!(
+            ctx.execute(Operation::SetLaunchOptions {
+                appid: id,
+                launch_options: "--fullscreen".into(),
+            }),
+            Ok(Value::Bool(true))
+        );
+        assert_eq!(ctx.execute(Operation::List).unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(ctx.execute(Operation::Remove { appid: id }), Ok(Value::Bool(true)));
+        assert_eq!(ctx.execute(Operation::List), Ok(json!([])));
+
+        assert_eq!(fs::read(&root_vdf).unwrap(), root_bytes.to_vec());
+        assert_eq!(fs::read(&steam_vdf).unwrap(), steam_bytes.to_vec());
+        assert!(!tmp.path().join("decky-shortcuts/shortcuts.vdf").exists());
+        let entries: Vec<_> = fs::read_dir(tmp.path().join("decky-shortcuts"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].to_str().unwrap(),
+            format!("{}.json", owner_hash(42))
+        );
+    }
+
+    #[test]
+    fn stored_store_rejects_tampered_or_noncanonical_records() {
+        let tmp = private_root();
+        let ctx = test_ctx(tmp.path(), 99, "Armada Emulation");
+        let add = parse_request(
+            "add_shortcut",
+            &json!({"name": "Game", "exe": "/usr/bin/flatpak"}),
+        )
+        .unwrap();
+        let id = ctx.execute(add).unwrap().as_u64().unwrap() as u32;
+        let store_file = tmp
+            .path()
+            .join("decky-shortcuts")
+            .join(format!("{}.json", owner_hash(99)));
+        let mut value: Value = serde_json::from_slice(&fs::read(&store_file).unwrap()).unwrap();
+
+        value["records"][0]["launch_options"] = json!("%command%");
+        fs::write(&store_file, serde_json::to_vec(&value).unwrap()).unwrap();
+        fs::set_permissions(&store_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(ctx.execute(Operation::List), Err(Error::Storage));
+
+        value["records"][0]["launch_options"] = json!("");
+        value["records"][0]["exe"] = json!("relative/bin");
+        fs::write(&store_file, serde_json::to_vec(&value).unwrap()).unwrap();
+        fs::set_permissions(&store_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(ctx.execute(Operation::List), Err(Error::Storage));
+
+        value["records"][0]["exe"] = json!("/usr/bin/flatpak");
+        fs::write(&store_file, serde_json::to_vec(&value).unwrap()).unwrap();
+        fs::set_permissions(&store_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let listed = ctx.execute(Operation::List).unwrap();
+        assert_eq!(listed[0]["appid"], id);
     }
 }

@@ -146,7 +146,18 @@ impl ActiveSession {
             self.add_active_tool_name(leaf);
         }
         let stored = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if let Some(leaf) = stored.file_name().and_then(|n| n.to_str()) {
+            self.add_active_tool_name(leaf);
+        }
         self.active_dirs.insert(stored);
+    }
+
+    fn add_installed_entry(&mut self, entry: &CompatToolEntry) {
+        self.add_active_tool_name(&entry.name);
+        self.add_active_tool_name(&safe_display_label(entry));
+        if let Some(dir) = &entry.dir {
+            self.add_active_tool_dir(dir);
+        }
     }
 
     pub fn is_ambiguous(&self) -> bool {
@@ -216,19 +227,24 @@ impl ActiveSession {
             if pinned == Some(crate::NATIVE) {
                 continue;
             }
-            let effective = pinned
-                .filter(|name| *name != crate::DEFAULT_PROTON)
-                .or(global_default.filter(|name| !name.is_empty()))
-                .or_else(|| pick_fallback_tool(installed, None).map(|t| t.name.as_str()));
-            if let Some(name) = effective {
-                session.add_active_tool_name(name);
-                if let Some(entry) = find_installed_tool(installed, name) {
-                    session.add_active_tool_name(&entry.name);
-                    session.add_active_tool_name(&entry.display);
-                    if let Some(dir) = &entry.dir {
-                        session.add_active_tool_dir(dir);
+            let pinned_request = pinned.filter(|name| *name != crate::DEFAULT_PROTON);
+            let effective = if let Some(name) = pinned_request {
+                find_installed_tool(installed, name)
+                    .or_else(|| pick_fallback_tool(installed, Some(name)))
+            } else {
+                match global_default
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty() && *name != crate::NATIVE)
+                {
+                    Some(global) if global != crate::DEFAULT_PROTON => {
+                        find_installed_tool(installed, global)
+                            .or_else(|| pick_fallback_tool(installed, Some(global)))
                     }
+                    _ => pick_fallback_tool(installed, None),
                 }
+            };
+            if let Some(entry) = effective {
+                session.add_installed_entry(entry);
             } else {
                 // Active session exists but we cannot identify which tool it uses.
                 session.mark_ambiguous();
@@ -479,19 +495,37 @@ pub struct ConfinedTarget {
     pub exists: bool,
 }
 
+fn is_unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}'
+                | '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+        )
+}
+
 fn has_unsafe_unicode(text: &str) -> bool {
-    text.chars().any(|c| {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{00ad}'
-                    | '\u{061c}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}'
-                    | '\u{feff}'
-            )
-    })
+    text.chars().any(is_unsafe_char)
+}
+
+fn sanitize_display_text(text: &str) -> String {
+    text.chars().filter(|c| !is_unsafe_char(*c)).collect()
+}
+
+fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let bytes = upper.as_bytes();
+    bytes.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && bytes[3].is_ascii_digit()
 }
 
 /// Validate a Steam compatibility tool internal identifier.
@@ -499,6 +533,9 @@ pub fn is_valid_tool_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_TOOL_NAME_BYTES
         && !name.contains("..")
+        && !name.ends_with('.')
+        && !is_reserved_device_name(name)
+        && !is_malformed_proton_version_name(name)
         && name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && name
             .bytes()
@@ -507,7 +544,7 @@ pub fn is_valid_tool_name(name: &str) -> bool {
 
 /// Validate a single directory leaf name inside `compatibilitytools.d`.
 /// Rejects path traversal, separators, null bytes, leading dots/dashes,
-/// control/bidi characters, and reserved names.
+/// trailing dots/whitespace, control/bidi characters, and reserved names.
 pub fn is_valid_dir_name(name: &str) -> bool {
     if name.is_empty()
         || name.len() > MAX_TOOL_NAME_BYTES
@@ -515,9 +552,13 @@ pub fn is_valid_dir_name(name: &str) -> bool {
         || name == ".."
         || name.starts_with('.')
         || name.starts_with('-')
+        || name.ends_with('.')
+        || name.chars().next().is_some_and(char::is_whitespace)
+        || name.chars().last().is_some_and(char::is_whitespace)
         || name.contains(['/', '\\', '\0', ':'])
         || name.contains("..")
         || has_unsafe_unicode(name)
+        || is_reserved_device_name(name)
     {
         return false;
     }
@@ -526,6 +567,52 @@ pub fn is_valid_dir_name(name: &str) -> bool {
         (components.next(), components.next()),
         (Some(Component::Normal(_)), None)
     )
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_once(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hi = hex_value(*bytes.get(index + 1)?)?;
+            let lo = hex_value(*bytes.get(index + 2)?)?;
+            out.push((hi << 4) | lo);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn url_segment_is_unsafe(segment: &str) -> bool {
+    let mut current = segment.to_owned();
+    for _ in 0..2 {
+        if current == "." || current == ".." || current.contains(['/', '\\', '\0']) {
+            return true;
+        }
+        match percent_decode_once(&current) {
+            Some(decoded) => {
+                if decoded == current {
+                    break;
+                }
+                current = decoded;
+            }
+            None => return true,
+        }
+    }
+    current == "." || current == ".." || current.contains(['/', '\\', '\0'])
 }
 
 /// Validate an allowlisted HTTPS GitHub release/asset URL for Wine Cellar installs.
@@ -568,9 +655,144 @@ pub fn is_valid_release_url(value: &str) -> bool {
     }
     let path = &rest[end..];
     let path = path.split('?').next().unwrap_or(path);
-    !path.split('/').any(|segment| {
-        segment == "." || segment == ".." || segment.eq_ignore_ascii_case("%2e%2e")
-    })
+    !path.split('/').any(url_segment_is_unsafe)
+}
+
+fn is_malformed_proton_version_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let stripped = lower
+        .strip_suffix("-arm64")
+        .or_else(|| lower.strip_suffix("_arm64"))
+        .unwrap_or(&lower);
+    let Some(rest) = stripped.strip_prefix("proton_") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    if rest == "experimental" || rest == "hotfix" {
+        return false;
+    }
+    match rest.parse::<u32>() {
+        Ok(major) => major == 0,
+        Err(_) => {
+            rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                || rest.starts_with('-')
+                || rest.starts_with('+')
+        }
+    }
+}
+
+fn is_safe_tool_dir(dir: &Path) -> bool {
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
+    if dir
+        .components()
+        .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+    {
+        return false;
+    }
+    if dir
+        .components()
+        .all(|component| matches!(component, Component::RootDir | Component::Prefix(_)))
+    {
+        return false;
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => !meta.file_type().is_symlink() && meta.is_dir(),
+        Err(err) if err.kind() == ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn is_well_formed_tool_entry(tool: &CompatToolEntry) -> bool {
+    is_valid_tool_name(&tool.name)
+        && !tool.display.trim().is_empty()
+        && !has_unsafe_unicode(&tool.display)
+        && !is_malformed_proton_version_name(&tool.name)
+        && tool.dir.as_deref().is_none_or(is_safe_tool_dir)
+}
+
+fn safe_display_label(tool: &CompatToolEntry) -> String {
+    let display = tool.display.trim();
+    if display.is_empty() || has_unsafe_unicode(display) {
+        tool.name.clone()
+    } else {
+        display.to_owned()
+    }
+}
+
+fn dedup_name_key(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.starts_with("proton") {
+        lower.replace('-', "_")
+    } else {
+        lower
+    }
+}
+
+fn normalized_dir_key(dir: &Path) -> PathBuf {
+    fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+fn unique_installed_tools<'a>(installed: &'a [CompatToolEntry]) -> Vec<&'a CompatToolEntry> {
+    let mut seen_names = BTreeSet::new();
+    let mut seen_dirs = BTreeSet::new();
+    let mut unique = Vec::new();
+    for tool in installed
+        .iter()
+        .filter(|tool| is_well_formed_tool_entry(tool))
+    {
+        let name_key = dedup_name_key(&tool.name);
+        if seen_names.contains(&name_key) {
+            continue;
+        }
+        let dir_key = tool.dir.as_deref().map(normalized_dir_key);
+        if let Some(key) = &dir_key
+            && seen_dirs.contains(key)
+        {
+            continue;
+        }
+        seen_names.insert(name_key);
+        if let Some(key) = dir_key {
+            seen_dirs.insert(key);
+        }
+        unique.push(tool);
+    }
+    unique
+}
+
+fn fallback_rank(tool: &CompatToolEntry) -> (u8, u8, u32) {
+    let lower = tool.name.to_ascii_lowercase();
+    let display_lower = tool.display.to_ascii_lowercase();
+    let arm = u8::from(
+        lower.contains("arm64")
+            || lower.contains("aarch64")
+            || display_lower.contains("arm64")
+            || display_lower.contains("aarch64"),
+    );
+    if matches!(
+        lower.as_str(),
+        "proton_experimental"
+            | "proton-experimental-arm64"
+            | "proton_experimental_arm64"
+            | "proton-experimental"
+    ) {
+        return (arm, 3, 0);
+    }
+    let stripped = lower
+        .strip_suffix("-arm64")
+        .or_else(|| lower.strip_suffix("_arm64"))
+        .unwrap_or(&lower);
+    if let Some(major) = stripped
+        .strip_prefix("proton_")
+        .and_then(|version| version.parse::<u32>().ok())
+        .filter(|major| *major > 0)
+    {
+        return (arm, 2, major);
+    }
+    (arm, u8::from(tool.valve_managed), 0)
 }
 
 /// Verify and return the canonical `<steam_root>/compatibilitytools.d` directory.
@@ -685,7 +907,7 @@ pub fn find_installed_tool<'a>(
 ) -> Option<&'a CompatToolEntry> {
     installed
         .iter()
-        .find(|tool| tool.name.eq_ignore_ascii_case(name))
+        .find(|tool| is_well_formed_tool_entry(tool) && tool.name.eq_ignore_ascii_case(name))
 }
 
 /// Pick the best available fallback compatibility tool from `installed`,
@@ -694,35 +916,28 @@ pub fn pick_fallback_tool<'a>(
     installed: &'a [CompatToolEntry],
     exclude_name: Option<&str>,
 ) -> Option<&'a CompatToolEntry> {
-    let rank = |tool: &CompatToolEntry| -> (u8, u8, u32) {
-        let lower = tool.name.to_ascii_lowercase();
-        let arm = u8::from(
-            lower.contains("arm64")
-                || lower.contains("aarch64")
-                || tool.display.to_ascii_lowercase().contains("arm64"),
-        );
-        if matches!(
-            lower.as_str(),
-            "proton_experimental" | "proton-experimental-arm64"
-        ) {
-            return (arm, 3, 0);
-        }
-        let stripped = lower.strip_suffix("-arm64").unwrap_or(&lower);
-        if let Some(major) = stripped
-            .strip_prefix("proton_")
-            .and_then(|v| v.parse::<u32>().ok())
-        {
-            return (arm, 2, major);
-        }
-        (arm, u8::from(tool.valve_managed), 0)
-    };
-    installed
+    let excluded: Vec<&str> = exclude_name.into_iter().collect();
+    pick_fallback_tool_excluding(installed, &excluded)
+}
+
+fn pick_fallback_tool_excluding<'a>(
+    installed: &'a [CompatToolEntry],
+    excluded: &[&str],
+) -> Option<&'a CompatToolEntry> {
+    let excluded_keys: BTreeSet<String> = excluded
         .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .flat_map(|name| [name.to_ascii_lowercase(), dedup_name_key(name)])
+        .collect();
+    unique_installed_tools(installed)
+        .into_iter()
         .filter(|tool| {
-            is_valid_tool_name(&tool.name)
-                && exclude_name.is_none_or(|ex| !tool.name.eq_ignore_ascii_case(ex))
+            let lower = tool.name.trim().to_ascii_lowercase();
+            let dedup = dedup_name_key(&tool.name);
+            !excluded_keys.contains(&lower) && !excluded_keys.contains(&dedup)
         })
-        .max_by_key(|tool| rank(tool))
+        .max_by_key(|tool| fallback_rank(*tool))
 }
 
 fn build_fallback_notice(
@@ -733,21 +948,21 @@ fn build_fallback_notice(
     reason: &str,
 ) -> FallbackNotice {
     let (fallback_tool, fallback_display, suffix) = match fallback {
-        Some(tool) => (
-            Some(tool.name.clone()),
-            Some(tool.display.clone()),
-            format!(
-                "Falling back to '{}' ({}).",
-                tool.display, tool.name
-            ),
-        ),
+        Some(tool) => {
+            let display = safe_display_label(tool);
+            (
+                Some(tool.name.clone()),
+                Some(display.clone()),
+                format!("Falling back to '{display}' ({}).", tool.name),
+            )
+        }
         None => (
             None,
             None,
             "No fallback Proton/Wine compatibility tool is installed; install a compatibility tool before launching.".to_owned(),
         ),
     };
-    let message = format!("{reason} {suffix}");
+    let message = format!("{} {suffix}", sanitize_display_text(reason));
     FallbackNotice {
         missing_tool: missing_tool.to_owned(),
         fallback_tool,
@@ -778,7 +993,7 @@ pub fn inspect_tool_selection(
     if let Some(found) = find_installed_tool(installed, requested) {
         ToolHealth::Available {
             canonical_name: found.name.clone(),
-            display_name: found.display.clone(),
+            display_name: safe_display_label(found),
         }
     } else {
         let notice = build_fallback_notice(
@@ -855,6 +1070,163 @@ pub fn detect_missing_configured_tools(
             )
         })
         .collect()
+}
+
+fn path_equivalent(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn path_leaf_matches(path: &Path, name: &str) -> bool {
+    path.file_name()
+        .and_then(|leaf| leaf.to_str())
+        .is_some_and(|leaf| leaf.eq_ignore_ascii_case(name))
+}
+
+fn installed_entry_matches_target(
+    entry: &CompatToolEntry,
+    tool_name: &str,
+    dir_name: Option<&str>,
+    dir_path: Option<&Path>,
+) -> bool {
+    if entry.name.eq_ignore_ascii_case(tool_name) {
+        return true;
+    }
+    if let Some(dir_name) = dir_name
+        && entry.name.eq_ignore_ascii_case(dir_name)
+    {
+        return true;
+    }
+    let Some(entry_dir) = entry.dir.as_deref() else {
+        return false;
+    };
+    if let Some(dir_name) = dir_name
+        && path_leaf_matches(entry_dir, dir_name)
+    {
+        return true;
+    }
+    dir_path.is_some_and(|target| path_equivalent(entry_dir, target))
+}
+
+fn protected_valve_tool(
+    installed: &[CompatToolEntry],
+    tool_name: &str,
+    dir_name: Option<&str>,
+    dir_path: Option<&Path>,
+) -> Option<String> {
+    installed
+        .iter()
+        .find(|entry| {
+            entry.valve_managed
+                && (entry.name.eq_ignore_ascii_case(tool_name)
+                    || dir_name.is_some_and(|dir| entry.name.eq_ignore_ascii_case(dir))
+                    || dir_path.is_some_and(|target| {
+                        entry
+                            .dir
+                            .as_deref()
+                            .is_some_and(|dir| path_equivalent(dir, target))
+                    })
+                    || dir_name.is_some_and(|dir| {
+                        entry
+                            .dir
+                            .as_deref()
+                            .is_some_and(|path| path_leaf_matches(path, dir))
+                    }))
+        })
+        .map(|entry| entry.name.clone())
+}
+
+fn active_conflict_tool(
+    ctx: &CompatWriteContext,
+    tool_name: &str,
+    dir_name: Option<&str>,
+    dir_path: Option<&Path>,
+) -> Option<String> {
+    if ctx.active.is_tool_active(tool_name, dir_name, dir_path) {
+        if let Some(entry) = ctx.installed.iter().find(|entry| {
+            installed_entry_matches_target(entry, tool_name, dir_name, dir_path)
+        }) && ctx
+            .active
+            .is_tool_active(&entry.name, dir_name, entry.dir.as_deref())
+        {
+            return Some(entry.name.clone());
+        }
+        return Some(tool_name.to_owned());
+    }
+    for entry in &ctx.installed {
+        if installed_entry_matches_target(entry, tool_name, dir_name, dir_path)
+            && ctx
+                .active
+                .is_tool_active(&entry.name, dir_name, entry.dir.as_deref())
+        {
+            return Some(entry.name.clone());
+        }
+    }
+    // Derive each active app's effective tool from saved pins/global default so
+    // uninstall/overwrite cannot race a game that is already using the tool.
+    for &app_id in &ctx.active.active_apps {
+        if app_id == 0 {
+            continue;
+        }
+        let pinned = ctx
+            .per_app
+            .get(&app_id)
+            .map(String::as_str)
+            .filter(|name| !name.is_empty());
+        if pinned == Some(crate::NATIVE) {
+            continue;
+        }
+        let requested = pinned.filter(|name| *name != crate::DEFAULT_PROTON);
+        let effective_name = if let Some(name) = requested {
+            find_installed_tool(&ctx.installed, name)
+                .map(|entry| entry.name.clone())
+                .or_else(|| {
+                    pick_fallback_tool(&ctx.installed, Some(name))
+                        .map(|entry| entry.name.clone())
+                })
+        } else {
+            match ctx
+                .global_default
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty() && *name != crate::NATIVE)
+            {
+                Some(global) if global != crate::DEFAULT_PROTON => {
+                    find_installed_tool(&ctx.installed, global)
+                        .map(|entry| entry.name.clone())
+                        .or_else(|| {
+                            pick_fallback_tool(&ctx.installed, Some(global))
+                                .map(|entry| entry.name.clone())
+                        })
+                }
+                _ => pick_fallback_tool(&ctx.installed, None)
+                    .map(|entry| entry.name.clone()),
+            }
+        };
+        let Some(effective_name) = effective_name else {
+            // An active app exists but its tool cannot be determined: fail closed.
+            return Some(tool_name.to_owned());
+        };
+        if effective_name.eq_ignore_ascii_case(tool_name) {
+            return Some(effective_name);
+        }
+        if let Some(dir_name) = dir_name
+            && effective_name.eq_ignore_ascii_case(dir_name)
+        {
+            return Some(effective_name);
+        }
+        if let Some(entry) = find_installed_tool(&ctx.installed, &effective_name)
+            && installed_entry_matches_target(entry, tool_name, dir_name, dir_path)
+        {
+            return Some(entry.name.clone());
+        }
+    }
+    None
 }
 
 /// Validate a Wine Cellar compatibility tool write action and produce an
@@ -948,6 +1320,9 @@ pub fn plan_compat_write(
             if !is_valid_release_url(&release_url) {
                 return Err(CompatWriteError::InvalidReleaseUrl);
             }
+            if !is_valid_dir_name(&dir_name) {
+                return Err(CompatWriteError::PathOutsideCompatDir);
+            }
             let steam_root = ctx
                 .steam_root
                 .as_deref()
@@ -956,32 +1331,31 @@ pub fn plan_compat_write(
             if target.exists && !overwrite {
                 return Err(CompatWriteError::ToolAlreadyExists(dir_name));
             }
-            if target.exists || ctx.active.is_ambiguous() {
-                if ctx
-                    .active
-                    .is_tool_active(&tag, Some(&dir_name), Some(&target.path))
-                {
-                    return Err(CompatWriteError::ActiveToolInUse {
-                        tool: tag,
-                        reason: "tool is active in a running game or launch session".to_owned(),
-                    });
-                }
-                for entry in &ctx.installed {
-                    let same_dir = entry
-                        .dir
-                        .as_deref()
-                        .is_some_and(|d| d == target.path || fs::canonicalize(d).ok().as_deref() == Some(target.path.as_path()));
-                    if same_dir
-                        && ctx
-                            .active
-                            .is_tool_active(&entry.name, Some(&dir_name), entry.dir.as_deref())
-                    {
-                        return Err(CompatWriteError::ActiveToolInUse {
-                            tool: entry.name.clone(),
-                            reason: "target directory belongs to a tool in active use".to_owned(),
-                        });
-                    }
-                }
+            // Deduplicate Proton/custom tools by internal name: installing a
+            // second copy of an already-installed tool into another directory
+            // would create ambiguous duplicate registrations.
+            if let Some(existing) = ctx.installed.iter().find(|entry| {
+                is_well_formed_tool_entry(entry)
+                    && entry.name.eq_ignore_ascii_case(&tag)
+                    && entry.dir.as_deref().is_none_or(|dir| {
+                        dir != target.path.as_path() && !path_equivalent(dir, &target.path)
+                    })
+            }) {
+                return Err(CompatWriteError::ToolAlreadyExists(existing.name.clone()));
+            }
+            if let Some(protected) =
+                protected_valve_tool(&ctx.installed, &tag, Some(&dir_name), Some(&target.path))
+            {
+                return Err(CompatWriteError::ProtectedSystemTool(protected));
+            }
+            if let Some(tool) =
+                active_conflict_tool(ctx, &tag, Some(&dir_name), Some(&target.path))
+            {
+                return Err(CompatWriteError::ActiveToolInUse {
+                    tool,
+                    reason: "tool or target directory is active in a running game or launch session"
+                        .to_owned(),
+                });
             }
             Ok(CompatWritePlan {
                 action: CompatWriteAction::InstallTool {
@@ -1002,10 +1376,13 @@ pub fn plan_compat_write(
             if !is_valid_tool_name(&tool_name) {
                 return Err(CompatWriteError::InvalidToolName(tool_name));
             }
-            if let Some(entry) = find_installed_tool(&ctx.installed, &tool_name)
-                && entry.valve_managed
+            if !is_valid_dir_name(&dir_name) {
+                return Err(CompatWriteError::PathOutsideCompatDir);
+            }
+            if let Some(protected) =
+                protected_valve_tool(&ctx.installed, &tool_name, None, None)
             {
-                return Err(CompatWriteError::ProtectedSystemTool(entry.name.clone()));
+                return Err(CompatWriteError::ProtectedSystemTool(protected));
             }
             let steam_root = ctx
                 .steam_root
@@ -1025,56 +1402,100 @@ pub fn plan_compat_write(
                 );
                 return Err(CompatWriteError::MissingTool(notice));
             }
-            let canonical_name = find_installed_tool(&ctx.installed, &tool_name)
+            let target_entries: Vec<&CompatToolEntry> = ctx
+                .installed
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .dir
+                        .as_deref()
+                        .is_some_and(|dir| {
+                            dir == target.path
+                                || path_equivalent(dir, &target.path)
+                                || path_leaf_matches(dir, &dir_name)
+                        })
+                        || entry.name.eq_ignore_ascii_case(&dir_name)
+                })
+                .collect();
+            let requested_canonical = find_installed_tool(&ctx.installed, &tool_name)
                 .map(|entry| entry.name.clone())
                 .unwrap_or_else(|| tool_name.clone());
+            let removed_name = find_installed_tool(&ctx.installed, &tool_name)
+                .filter(|entry| {
+                    entry.dir.as_deref().is_none_or(|dir| {
+                        dir == target.path || path_equivalent(dir, &target.path)
+                    })
+                })
+                .map(|entry| entry.name.clone())
+                .or_else(|| {
+                    target_entries
+                        .iter()
+                        .copied()
+                        .find(|entry| is_well_formed_tool_entry(entry))
+                        .map(|entry| entry.name.clone())
+                })
+                .unwrap_or_else(|| requested_canonical.clone());
             // Refuse deleting a Valve or system-managed tool even if a crafted
-            // request supplied another directory name.
-            for entry in &ctx.installed {
-                if entry.valve_managed && entry.name.eq_ignore_ascii_case(&canonical_name) {
-                    return Err(CompatWriteError::ProtectedSystemTool(entry.name.clone()));
-                }
+            // request supplied another tool name or directory.
+            if let Some(protected) = protected_valve_tool(
+                &ctx.installed,
+                &removed_name,
+                Some(&dir_name),
+                Some(&target.path),
+            ) {
+                return Err(CompatWriteError::ProtectedSystemTool(protected));
             }
-            if ctx
-                .active
-                .is_tool_active(&canonical_name, Some(&dir_name), Some(&target.path))
+            if let Some(tool) =
+                active_conflict_tool(ctx, &removed_name, Some(&dir_name), Some(&target.path))
             {
                 return Err(CompatWriteError::ActiveToolInUse {
-                    tool: canonical_name,
+                    tool,
                     reason: "tool is currently in use by a running game or active launch session"
                         .to_owned(),
                 });
             }
             // Check whether saved global default or non-running games pin this tool
             // so we surface an explicit fallback notice before removal.
+            let mut identities: BTreeSet<String> = BTreeSet::new();
+            identities.insert(removed_name.clone());
+            identities.insert(requested_canonical);
+            identities.insert(tool_name.clone());
+            identities.insert(dir_name.clone());
+            for entry in &target_entries {
+                identities.insert(entry.name.clone());
+            }
+            let identity_matches = |value: &str| {
+                identities
+                    .iter()
+                    .any(|identity| identity.eq_ignore_ascii_case(value))
+            };
             let affects_global = ctx
                 .global_default
                 .as_deref()
-                .is_some_and(|g| g.eq_ignore_ascii_case(&canonical_name) || g.eq_ignore_ascii_case(&dir_name));
+                .is_some_and(identity_matches);
             let affected_apps: Vec<AppId> = ctx
                 .per_app
                 .iter()
-                .filter(|(_, pinned)| {
-                    pinned.eq_ignore_ascii_case(&canonical_name)
-                        || pinned.eq_ignore_ascii_case(&dir_name)
-                })
+                .filter(|(_, pinned)| identity_matches(pinned))
                 .map(|(&app_id, _)| app_id)
                 .collect();
             let fallback_notice = if affects_global || !affected_apps.is_empty() {
-                let fallback = pick_fallback_tool(&ctx.installed, Some(&canonical_name));
+                let excluded: Vec<&str> =
+                    identities.iter().map(String::as_str).collect();
+                let fallback = pick_fallback_tool_excluding(&ctx.installed, &excluded);
                 Some(build_fallback_notice(
-                    &canonical_name,
+                    &removed_name,
                     fallback,
                     affected_apps,
                     affects_global,
-                    &format!("Removing '{canonical_name}' affects saved compatibility selections."),
+                    &format!("Removing '{removed_name}' affects saved compatibility selections."),
                 ))
             } else {
                 None
             };
             Ok(CompatWritePlan {
                 action: CompatWriteAction::RemoveTool {
-                    tool_name: canonical_name,
+                    tool_name: removed_name,
                     dir_name,
                 },
                 confined_path: Some(target.path),
@@ -1122,12 +1543,22 @@ pub fn apply_local_selection(
                 ToolChoice::Default => None,
                 ToolChoice::Native => Some(crate::NATIVE.to_owned()),
                 ToolChoice::DefaultProton => Some(crate::DEFAULT_PROTON.to_owned()),
-                ToolChoice::Named(name) => Some(name.clone()),
+                ToolChoice::Named(name) => {
+                    if !is_valid_tool_name(name) {
+                        return Err(CompatWriteError::InvalidToolName(name.clone()));
+                    }
+                    Some(name.clone())
+                }
             };
             crate::set_app_proton(*app_id, value);
             Ok(())
         }
         CompatWriteAction::SetGlobalDefault { tool } => {
+            if let Some(name) = tool
+                && !is_valid_tool_name(name)
+            {
+                return Err(CompatWriteError::InvalidToolName(name.clone()));
+            }
             crate::set_proton_override(tool.clone());
             Ok(())
         }
@@ -1176,6 +1607,16 @@ pub fn execute_confined_remove(
         return Err(CompatWriteError::ActiveToolInUse {
             tool: tool_name.clone(),
             reason: "tool became active before removal".to_owned(),
+        });
+    }
+    if !active.active_apps.is_empty()
+        && active.active_tools.is_empty()
+        && active.active_dirs.is_empty()
+    {
+        return Err(CompatWriteError::ActiveToolInUse {
+            tool: tool_name.clone(),
+            reason: "active game session exists but its compatibility tool could not be determined"
+                .to_owned(),
         });
     }
     fs::remove_dir_all(&target.path).map_err(|e| CompatWriteError::IoFailed(e.to_string()))?;
@@ -1557,5 +1998,525 @@ mod tests {
         assert!(!session.is_app_active(56));
         assert!(session.is_tool_active("GE-Proton10-34", None, None));
         assert!(!session.is_tool_active("proton-experimental-arm64", None, None));
+    }
+
+    #[test]
+    fn tool_dir_and_url_validation_rejects_traversal_and_malformed_versions() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil",
+            "a/b",
+            "a\\b",
+            "C:evil",
+            ".hidden",
+            "-flag",
+            "tool\0name",
+            "bad\u{202e}name",
+            "CON",
+            "nul.txt",
+            "COM1",
+            "LPT9",
+            "tool.",
+            "proton_",
+            "proton_0",
+            "proton_-1",
+            "proton_999999999999999999999",
+        ] {
+            assert!(!is_valid_tool_name(bad), "tool name {bad:?}");
+        }
+        let too_long = "a".repeat(MAX_TOOL_NAME_BYTES + 1);
+        assert!(!is_valid_tool_name(&too_long));
+        for good in [
+            "proton_11",
+            "proton_11-arm64",
+            "proton_experimental_arm64",
+            "proton-experimental-arm64",
+            "GE-Proton10-34",
+            "proton-cachyos-11.0-arm64",
+            "tool_1+2",
+        ] {
+            assert!(is_valid_tool_name(good), "tool name {good:?}");
+        }
+
+        for bad_dir in [
+            "",
+            ".",
+            "..",
+            "../steamapps",
+            "a/b",
+            "a\\b",
+            ".hidden",
+            "-flag",
+            "tool\0name",
+            "bad\u{202e}name",
+            "CON",
+            "nul.txt",
+            "COM1",
+            "trailing.",
+            "trailing ",
+            " leading",
+            "a..b",
+        ] {
+            assert!(!is_valid_dir_name(bad_dir), "dir name {bad_dir:?}");
+        }
+        let too_long_dir = "b".repeat(MAX_TOOL_NAME_BYTES + 1);
+        assert!(!is_valid_dir_name(&too_long_dir));
+        for good_dir in [
+            "GE-Proton10-34",
+            "Proton10.0",
+            "tool_1+2",
+            "Wine Cellar Tool",
+        ] {
+            assert!(is_valid_dir_name(good_dir), "dir name {good_dir:?}");
+        }
+
+        for bad_url in [
+            "http://github.com/a/b",
+            "https://github.com.evil.example/a",
+            "https://user@github.com/a",
+            "https://github.com:8443/a",
+            "https://github.com/a/../b",
+            "https://github.com/%2e%2e/b",
+            "https://github.com/%2E./b",
+            "https://github.com/a%2fb",
+            "https://github.com/%zz",
+            "https://github.com/a#fragment",
+            "https://github.com/bad\npath",
+        ] {
+            assert!(!is_valid_release_url(bad_url), "url {bad_url:?}");
+        }
+        for good_url in [
+            "https://github.com/GloriousEggroll/proton-ge-custom/releases/tag/GE-Proton10-35",
+            "https://github.com/org/repo/releases/download/v1/tool%20name.tar.gz?x=1",
+            "https://objects.githubusercontent.com/release/asset.zip",
+        ] {
+            assert!(is_valid_release_url(good_url), "url {good_url:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_entries_are_ignored_and_duplicate_proton_tools_are_deduped() {
+        let (_tmp, _root, compat) = setup_steam_root();
+        let not_a_dir = compat.join("NotADir");
+        fs::write(&not_a_dir, b"not a directory").unwrap();
+        assert_eq!(
+            confine_compat_tool_path(_root.as_path(), "NotADir"),
+            Err(CompatWriteError::PathOutsideCompatDir)
+        );
+
+        let valid_ge = CompatToolEntry {
+            name: "GE-Proton10-34".into(),
+            display: "GE-Proton 10-34".into(),
+            dir: Some(compat.join("GE-Proton10-34")),
+            valve_managed: false,
+        };
+        let duplicate_ge = CompatToolEntry {
+            name: "ge-proton10-34".into(),
+            display: "Duplicate GE".into(),
+            dir: Some(compat.join("GE-Elsewhere")),
+            valve_managed: true,
+        };
+        let malformed = vec![
+            CompatToolEntry {
+                name: "Escape-Proton".into(),
+                display: "Escape".into(),
+                dir: Some(PathBuf::from("..").join("outside")),
+                valve_managed: false,
+            },
+            CompatToolEntry {
+                name: "proton_999999999999999999999".into(),
+                display: "Overflow Proton".into(),
+                dir: Some(compat.join("GE-Proton10-34")),
+                valve_managed: true,
+            },
+            CompatToolEntry {
+                name: "GE-Proton10-35".into(),
+                display: "   ".into(),
+                dir: Some(compat.join("GE-Proton10-34")),
+                valve_managed: false,
+            },
+            CompatToolEntry {
+                name: "GE-Proton10-36".into(),
+                display: "bad\u{202e}label".into(),
+                dir: Some(compat.join("GE-Proton10-34")),
+                valve_managed: false,
+            },
+            CompatToolEntry {
+                name: "File-Tool".into(),
+                display: "File Tool".into(),
+                dir: Some(not_a_dir.clone()),
+                valve_managed: false,
+            },
+        ];
+
+        let mut installed = malformed.clone();
+        installed.push(valid_ge.clone());
+        installed.push(duplicate_ge);
+
+        assert_eq!(find_installed_tool(&installed, "Escape-Proton"), None);
+        assert_eq!(find_installed_tool(&installed, "File-Tool"), None);
+        assert_eq!(find_installed_tool(&installed, "GE-Proton10-35"), None);
+        assert_eq!(
+            find_installed_tool(&installed, "GE-Proton10-36").is_none(),
+            true
+        );
+        let selected = find_installed_tool(&installed, "GE-Proton10-34").unwrap();
+        assert_eq!(selected.display, "GE-Proton 10-34");
+
+        let fallback = pick_fallback_tool(&installed, None).unwrap();
+        assert_eq!(fallback.name, "GE-Proton10-34");
+        assert_eq!(fallback.display, "GE-Proton 10-34");
+
+        let notice = inspect_tool_selection("Escape-Proton", &installed);
+        assert!(matches!(notice, ToolHealth::MissingOrInvalid(_)));
+        let notice = inspect_tool_selection("proton_999999999999999999999", &installed);
+        assert!(matches!(notice, ToolHealth::MissingOrInvalid(_)));
+
+        let duplicate_only = vec![
+            valid_ge.clone(),
+            CompatToolEntry {
+                name: "GE-Proton10-34".into(),
+                display: "Second Copy".into(),
+                dir: Some(compat.join("GE-Other")),
+                valve_managed: true,
+            },
+        ];
+        assert_eq!(
+            pick_fallback_tool(&duplicate_only, None).unwrap().display,
+            "GE-Proton 10-34"
+        );
+
+        let notices = detect_missing_configured_tools(
+            &installed,
+            Some("proton_999999999999999999999"),
+            &BTreeMap::new(),
+        );
+        assert_eq!(notices.len(), 1);
+        assert_eq!(
+            notices[0].fallback_tool.as_deref(),
+            Some("GE-Proton10-34")
+        );
+    }
+
+    #[test]
+    fn active_game_pins_block_remove_and_overwrite_without_active_session_helpers() {
+        let (_tmp, root, compat) = setup_steam_root();
+        let valve_dir = compat.join("ValveProton");
+        fs::create_dir_all(&valve_dir).unwrap();
+        let installed = vec![
+            CompatToolEntry {
+                name: "GE-Proton10-34".into(),
+                display: "GE-Proton 10-34".into(),
+                dir: Some(compat.join("GE-Proton10-34")),
+                valve_managed: false,
+            },
+            CompatToolEntry {
+                name: "proton_11".into(),
+                display: "Proton 11".into(),
+                dir: Some(valve_dir.clone()),
+                valve_managed: true,
+            },
+        ];
+
+        let mut active = ActiveSession::idle();
+        active.add_active_app(100);
+        let ctx = CompatWriteContext {
+            policy: WritePolicy::PermissionGated,
+            steam_root: Some(root.clone()),
+            installed: installed.clone(),
+            global_default: None,
+            per_app: BTreeMap::from([(100, "GE-Proton10-34".into())]),
+            active,
+        };
+        assert!(matches!(
+            plan_compat_write(
+                &ctx,
+                CompatWriteAction::RemoveTool {
+                    tool_name: "GE-Proton10-34".into(),
+                    dir_name: "GE-Proton10-34".into(),
+                }
+            ),
+            Err(CompatWriteError::ActiveToolInUse { .. })
+        ));
+        assert!(matches!(
+            plan_compat_write(
+                &ctx,
+                CompatWriteAction::InstallTool {
+                    flavor: "ProtonGE".into(),
+                    tag: "GE-Proton10-34".into(),
+                    dir_name: "GE-Proton10-34".into(),
+                    release_url: "https://github.com/GloriousEggroll/proton-ge-custom/releases/tag/GE-Proton10-34".into(),
+                    overwrite: true,
+                }
+            ),
+            Err(CompatWriteError::ActiveToolInUse { .. })
+        ));
+
+        let mut active_global = ActiveSession::idle();
+        active_global.add_active_app(101);
+        let global_ctx = CompatWriteContext {
+            policy: WritePolicy::PermissionGated,
+            steam_root: Some(root.clone()),
+            installed: installed.clone(),
+            global_default: Some("GE-Proton10-34".into()),
+            per_app: BTreeMap::new(),
+            active: active_global,
+        };
+        assert!(matches!(
+            plan_compat_write(
+                &global_ctx,
+                CompatWriteAction::RemoveTool {
+                    tool_name: "GE-Proton10-34".into(),
+                    dir_name: "GE-Proton10-34".into(),
+                }
+            ),
+            Err(CompatWriteError::ActiveToolInUse { .. })
+        ));
+
+        let mut active_missing_pin = ActiveSession::idle();
+        active_missing_pin.add_active_app(102);
+        let fallback_ctx = CompatWriteContext {
+            policy: WritePolicy::PermissionGated,
+            steam_root: Some(root.clone()),
+            installed: vec![installed[0].clone()],
+            global_default: None,
+            per_app: BTreeMap::from([(102, "Removed-Proton".into())]),
+            active: active_missing_pin,
+        };
+        assert!(matches!(
+            plan_compat_write(
+                &fallback_ctx,
+                CompatWriteAction::RemoveTool {
+                    tool_name: "GE-Proton10-34".into(),
+                    dir_name: "GE-Proton10-34".into(),
+                }
+            ),
+            Err(CompatWriteError::ActiveToolInUse { .. })
+        ));
+
+        let idle_ctx = CompatWriteContext {
+            policy: WritePolicy::PermissionGated,
+            steam_root: Some(root.clone()),
+            installed,
+            global_default: None,
+            per_app: BTreeMap::new(),
+            active: ActiveSession::idle(),
+        };
+        // A crafted tool name cannot delete a Valve-managed directory via another folder name.
+        assert_eq!(
+            plan_compat_write(
+                &idle_ctx,
+                CompatWriteAction::RemoveTool {
+                    tool_name: "GE-Proton10-34".into(),
+                    dir_name: "ValveProton".into(),
+                }
+            ),
+            Err(CompatWriteError::ProtectedSystemTool("proton_11".into()))
+        );
+        // Overwriting a Valve-managed directory inside compatibilitytools.d is refused.
+        assert_eq!(
+            plan_compat_write(
+                &idle_ctx,
+                CompatWriteAction::InstallTool {
+                    flavor: "ProtonGE".into(),
+                    tag: "proton_11".into(),
+                    dir_name: "ValveProton".into(),
+                    release_url: "https://github.com/GloriousEggroll/proton-ge-custom/releases/tag/GE-Proton10-35".into(),
+                    overwrite: true,
+                }
+            ),
+            Err(CompatWriteError::ProtectedSystemTool("proton_11".into()))
+        );
+        // Duplicate installs of the same Proton/custom tool into another folder are refused.
+        assert_eq!(
+            plan_compat_write(
+                &idle_ctx,
+                CompatWriteAction::InstallTool {
+                    flavor: "ProtonGE".into(),
+                    tag: "GE-Proton10-34".into(),
+                    dir_name: "GE-Proton10-35".into(),
+                    release_url: "https://github.com/GloriousEggroll/proton-ge-custom/releases/tag/GE-Proton10-34".into(),
+                    overwrite: false,
+                }
+            ),
+            Err(CompatWriteError::ToolAlreadyExists("GE-Proton10-34".into()))
+        );
+    }
+
+    #[test]
+    fn from_client_state_handles_missing_invalid_and_native_pins() {
+        let (_tmp, _root, compat) = setup_steam_root();
+        let tools = sample_tools(&compat);
+        let mut state = crate::State::default();
+        state.playing = Some(7);
+
+        let invalid_pins = BTreeMap::from([(7, "../evil".into())]);
+        let session = ActiveSession::from_client_state(&state, &tools, None, &invalid_pins);
+        assert!(session.is_app_active(7));
+        assert!(session.is_tool_active("proton-experimental-arm64", None, None));
+        assert!(!session.is_tool_active("GE-Proton10-34", None, None));
+
+        let missing_pins = BTreeMap::from([(7, "GE-Proton9-99".into())]);
+        let session = ActiveSession::from_client_state(&state, &tools, None, &missing_pins);
+        assert!(session.is_tool_active("proton-experimental-arm64", None, None));
+        assert!(!session.is_tool_active("GE-Proton10-34", None, None));
+
+        let session = ActiveSession::from_client_state(
+            &state,
+            &tools,
+            Some("Gone-Proton"),
+            &BTreeMap::new(),
+        );
+        assert!(session.is_tool_active("proton-experimental-arm64", None, None));
+
+        let empty: Vec<CompatToolEntry> = Vec::new();
+        let session = ActiveSession::from_client_state(
+            &state,
+            &empty,
+            None,
+            &BTreeMap::new(),
+        );
+        assert!(session.is_ambiguous());
+        assert!(session.is_tool_active("anything", None, None));
+
+        let native_pins = BTreeMap::from([(7, crate::NATIVE.to_owned())]);
+        let session =
+            ActiveSession::from_client_state(&state, &empty, None, &native_pins);
+        assert!(!session.is_ambiguous());
+        assert!(!session.is_tool_active("anything", None, None));
+    }
+
+    #[test]
+    fn read_only_default_and_invalid_inputs_fail_closed_before_mutation() {
+        assert_eq!(WritePolicy::default(), WritePolicy::ReadOnly);
+        assert_eq!(WriteApproval::default(), WriteApproval::Denied);
+        let default_ctx = CompatWriteContext::default();
+        assert_eq!(default_ctx.policy, WritePolicy::ReadOnly);
+        assert!(default_ctx.steam_root.is_none());
+        assert!(default_ctx.installed.is_empty());
+        assert!(default_ctx.active.is_ambiguous() == false);
+
+        for action in [
+            CompatWriteAction::SelectAppTool {
+                app_id: 42,
+                choice: ToolChoice::Named("../evil".into()),
+            },
+            CompatWriteAction::SetGlobalDefault {
+                tool: Some("GE-Proton10-34".into()),
+            },
+            CompatWriteAction::InstallTool {
+                flavor: "ProtonGE".into(),
+                tag: "GE-Proton10-35".into(),
+                dir_name: "../escape".into(),
+                release_url: "http://evil.example/tool".into(),
+                overwrite: true,
+            },
+            CompatWriteAction::RemoveTool {
+                tool_name: "GE-Proton10-34".into(),
+                dir_name: "../escape".into(),
+            },
+        ] {
+            assert_eq!(
+                plan_compat_write(&default_ctx, action),
+                Err(CompatWriteError::ReadOnlyRejected)
+            );
+        }
+
+        let gated_ctx = CompatWriteContext {
+            policy: WritePolicy::PermissionGated,
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_compat_write(
+                &gated_ctx,
+                CompatWriteAction::RemoveTool {
+                    tool_name: "GE-Proton10-34".into(),
+                    dir_name: "../escape".into(),
+                }
+            ),
+            Err(CompatWriteError::PathOutsideCompatDir)
+        );
+        assert_eq!(
+            plan_compat_write(
+                &gated_ctx,
+                CompatWriteAction::InstallTool {
+                    flavor: "ProtonGE".into(),
+                    tag: "GE-Proton10-35".into(),
+                    dir_name: "..".into(),
+                    release_url: "https://github.com/GloriousEggroll/proton-ge-custom/releases/tag/GE-Proton10-35".into(),
+                    overwrite: false,
+                }
+            ),
+            Err(CompatWriteError::PathOutsideCompatDir)
+        );
+        assert!(matches!(
+            plan_compat_write(
+                &gated_ctx,
+                CompatWriteAction::InstallTool {
+                    flavor: "UnknownFlavor".into(),
+                    tag: "GE-Proton10-35".into(),
+                    dir_name: "GE-Proton10-35".into(),
+                    release_url: "https://github.com/GloriousEggroll/proton-ge-custom/releases/tag/GE-Proton10-35".into(),
+                    overwrite: false,
+                }
+            ),
+            Err(CompatWriteError::InvalidFlavor(_))
+        ));
+        assert_eq!(
+            plan_compat_write(
+                &gated_ctx,
+                CompatWriteAction::InstallTool {
+                    flavor: "ProtonGE".into(),
+                    tag: "GE-Proton10-35".into(),
+                    dir_name: "GE-Proton10-35".into(),
+                    release_url: "https://github.com/a/%2e%2e/b".into(),
+                    overwrite: false,
+                }
+            ),
+            Err(CompatWriteError::InvalidReleaseUrl)
+        );
+
+        let invalid_app_plan = CompatWritePlan {
+            action: CompatWriteAction::SelectAppTool {
+                app_id: 42,
+                choice: ToolChoice::Named("../evil".into()),
+            },
+            confined_path: None,
+            fallback_notice: None,
+        };
+        let approval = WriteApproval::for_plan(&invalid_app_plan);
+        assert_eq!(
+            apply_local_selection(&invalid_app_plan, &approval, &ActiveSession::idle()),
+            Err(CompatWriteError::InvalidToolName("../evil".into()))
+        );
+        let invalid_global_plan = CompatWritePlan {
+            action: CompatWriteAction::SetGlobalDefault {
+                tool: Some("..".into()),
+            },
+            confined_path: None,
+            fallback_notice: None,
+        };
+        let approval = WriteApproval::for_plan(&invalid_global_plan);
+        assert_eq!(
+            apply_local_selection(&invalid_global_plan, &approval, &ActiveSession::idle()),
+            Err(CompatWriteError::InvalidToolName("..".into()))
+        );
+        let active_plan = CompatWritePlan {
+            action: CompatWriteAction::SelectAppTool {
+                app_id: 42,
+                choice: ToolChoice::Default,
+            },
+            confined_path: None,
+            fallback_notice: None,
+        };
+        let approval = WriteApproval::for_plan(&active_plan);
+        let mut active = ActiveSession::idle();
+        active.add_active_app(42);
+        assert!(matches!(
+            apply_local_selection(&active_plan, &approval, &active),
+            Err(CompatWriteError::ActiveToolInUse { .. })
+        ));
     }
 }

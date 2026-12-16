@@ -216,11 +216,24 @@ fn detect_compositor(env: &CompositorEnv<'_>) -> CompositorKind {
             .any(|v| v.to_ascii_lowercase().contains(needle))
     };
 
-    if non_empty(env.gamescope_display).is_some() || desktop_has("gamescope") {
+    if non_empty(env.gamescope_display).is_some() {
         return CompositorKind::Gamescope;
     }
 
-    if non_empty(env.swaysock).is_some() || non_empty(env.aurora_sway_pid).is_some() || desktop_has("sway") {
+    if non_empty(env.swaysock).is_some() || non_empty(env.aurora_sway_pid).is_some() {
+        let renderer = non_empty(env.aurora_sway_renderer).or_else(|| non_empty(env.wlr_renderer));
+        return match renderer.map(str::to_ascii_lowercase).as_deref() {
+            Some("vulkan") => CompositorKind::SwayVulkan,
+            Some("gles2") => CompositorKind::SwayGles2,
+            _ => CompositorKind::SwayWayland,
+        };
+    }
+
+    if desktop_has("gamescope") {
+        return CompositorKind::Gamescope;
+    }
+
+    if desktop_has("sway") {
         let renderer = non_empty(env.aurora_sway_renderer).or_else(|| non_empty(env.wlr_renderer));
         return match renderer.map(str::to_ascii_lowercase).as_deref() {
             Some("vulkan") => CompositorKind::SwayVulkan,
@@ -327,22 +340,42 @@ fn parse_battery_percent(uevent: &str) -> Option<u8> {
 
 #[cfg(any(test, target_os = "linux"))]
 fn parse_power_mw(uevent: &str) -> Option<u32> {
+    let vi_mw = (|| {
+        let uv = uevent_field(uevent, "VOLTAGE_NOW")?
+            .parse::<i64>()
+            .ok()?
+            .unsigned_abs();
+        if uv == 0 {
+            return None;
+        }
+        let ua = ["CURRENT_NOW", "CURRENT_AVG"].into_iter().find_map(|key| {
+            uevent_field(uevent, key)?
+                .parse::<i64>()
+                .ok()
+                .map(i64::unsigned_abs)
+                .filter(|&ua| ua > 0)
+        })?;
+        let mw = (u128::from(uv) * u128::from(ua)) / 1_000_000_000;
+        (50..=150_000).contains(&mw).then_some(mw as u32)
+    })();
+
     for key in ["POWER_NOW", "POWER_AVG"] {
         if let Some(uw) = uevent_field(uevent, key).and_then(|v| v.parse::<i64>().ok()) {
             let mw = uw.unsigned_abs() / 1000;
             if (50..=150_000).contains(&mw) {
-                return Some(mw as u32);
+                let mw = mw as u32;
+                // Guard against qcom-battmgr unsigned 16-bit wrap (~65.5 W while V*I is ~1 W).
+                if let Some(real_vi) = vi_mw
+                    && mw > 20_000
+                    && mw > real_vi.saturating_mul(4)
+                {
+                    return Some(real_vi);
+                }
+                return Some(mw);
             }
         }
     }
-    let uv = uevent_field(uevent, "VOLTAGE_NOW")?.parse::<i64>().ok()?.unsigned_abs();
-    let ua = uevent_field(uevent, "CURRENT_NOW")
-        .or_else(|| uevent_field(uevent, "CURRENT_AVG"))?
-        .parse::<i64>()
-        .ok()?
-        .unsigned_abs();
-    let mw = (u128::from(uv) * u128::from(ua)) / 1_000_000_000;
-    (50..=150_000).contains(&mw).then_some(mw as u32)
+    vi_mw
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -367,11 +400,13 @@ fn parse_remaining_secs(uevent: &str, state: ChargeState, power_mw: Option<u32>)
     }
 
     // Prefer µWh / µW when available, otherwise µAh / µA.
-    let power_uw = uevent_field(uevent, "POWER_NOW")
-        .or_else(|| uevent_field(uevent, "POWER_AVG"))
-        .and_then(|v| v.parse::<i64>().ok())
-        .map(i64::unsigned_abs)
-        .filter(|&uw| uw >= 100_000);
+    let power_uw = ["POWER_NOW", "POWER_AVG"].into_iter().find_map(|key| {
+        uevent_field(uevent, key)?
+            .parse::<i64>()
+            .ok()
+            .map(i64::unsigned_abs)
+            .filter(|&uw| uw >= 100_000)
+    });
     if let Some(uw) = power_uw {
         let energy_now = uevent_field(uevent, "ENERGY_NOW").and_then(|v| v.parse::<u64>().ok());
         let energy_full = uevent_field(uevent, "ENERGY_FULL").and_then(|v| v.parse::<u64>().ok());
@@ -388,11 +423,13 @@ fn parse_remaining_secs(uevent: &str, state: ChargeState, power_mw: Option<u32>)
         }
     }
 
-    let current_ua = uevent_field(uevent, "CURRENT_NOW")
-        .or_else(|| uevent_field(uevent, "CURRENT_AVG"))
-        .and_then(|v| v.parse::<i64>().ok())
-        .map(i64::unsigned_abs)
-        .filter(|&ua| ua >= 20_000);
+    let current_ua = ["CURRENT_NOW", "CURRENT_AVG"].into_iter().find_map(|key| {
+        uevent_field(uevent, key)?
+            .parse::<i64>()
+            .ok()
+            .map(i64::unsigned_abs)
+            .filter(|&ua| ua >= 20_000)
+    });
     if let Some(ua) = current_ua {
         let charge_now = uevent_field(uevent, "CHARGE_NOW").and_then(|v| v.parse::<u64>().ok());
         let charge_full = uevent_field(uevent, "CHARGE_FULL").and_then(|v| v.parse::<u64>().ok());
@@ -445,6 +482,7 @@ fn parse_system_battery_candidate(uevent: &str) -> Option<((bool, bool, bool, bo
     let fault = matches!(
         uevent_field(uevent, "HEALTH").unwrap_or_default().to_ascii_lowercase().as_str(),
         "overheat"
+            | "hot"
             | "cold"
             | "dead"
             | "over voltage"
@@ -582,12 +620,18 @@ fn short_drm_connector_name(sysfs_name: &str) -> Option<String> {
 
 #[cfg(any(test, target_os = "linux"))]
 fn classify_drm_connectors<'a>(connectors: impl IntoIterator<Item = DrmConnector<'a>>) -> DisplayTopology {
-    let mut active_internal = false;
-    let mut active_external: Option<String> = None;
-    let mut connected_internal = false;
-    let mut connected_external: Option<String> = None;
+    let mut list: Vec<DrmConnector<'a>> = connectors.into_iter().collect();
+    // sysfs read_dir order is arbitrary; sort so connector selection is deterministic.
+    list.sort_by(|a, b| a.name.cmp(b.name));
 
-    for conn in connectors {
+    let mut active_internal = false;
+    let mut active_external = false;
+    let mut active_external_label: Option<String> = None;
+    let mut connected_internal = false;
+    let mut connected_external = false;
+    let mut connected_external_label: Option<String> = None;
+
+    for conn in list {
         if !conn.connected || conn.name.contains("-Writeback-") {
             continue;
         }
@@ -604,31 +648,35 @@ fn classify_drm_connectors<'a>(connectors: impl IntoIterator<Item = DrmConnector
             connected_internal = true;
             active_internal |= active;
         } else {
+            connected_external = true;
             let label = short_drm_connector_name(conn.name);
-            if connected_external.is_none() {
-                connected_external = label.clone();
+            if connected_external_label.is_none() {
+                connected_external_label = label.clone();
             }
-            if active && active_external.is_none() {
-                active_external = label;
+            if active {
+                active_external = true;
+                if active_external_label.is_none() {
+                    active_external_label = label;
+                }
             }
         }
     }
 
     match (active_internal, active_external) {
-        (true, Some(_)) => DisplayTopology::Dual { refresh_mhz: None },
-        (true, None) => DisplayTopology::Internal { refresh_mhz: None },
-        (false, Some(connector)) => DisplayTopology::DockedExternal {
-            connector: Some(connector),
+        (true, true) => DisplayTopology::Dual { refresh_mhz: None },
+        (true, false) => DisplayTopology::Internal { refresh_mhz: None },
+        (false, true) => DisplayTopology::DockedExternal {
+            connector: active_external_label,
             refresh_mhz: None,
         },
-        (false, None) => match (connected_internal, connected_external) {
-            (true, Some(_)) => DisplayTopology::Dual { refresh_mhz: None },
-            (true, None) => DisplayTopology::Internal { refresh_mhz: None },
-            (false, Some(connector)) => DisplayTopology::DockedExternal {
-                connector: Some(connector),
+        (false, false) => match (connected_internal, connected_external) {
+            (true, true) => DisplayTopology::Dual { refresh_mhz: None },
+            (true, false) => DisplayTopology::Internal { refresh_mhz: None },
+            (false, true) => DisplayTopology::DockedExternal {
+                connector: connected_external_label,
                 refresh_mhz: None,
             },
-            (false, None) => DisplayTopology::Unknown,
+            (false, false) => DisplayTopology::Unknown,
         },
     }
 }
@@ -685,11 +733,18 @@ fn merge_sway_display(
     refresh_mhz: Option<u32>,
     hdr: Option<bool>,
 ) -> DisplayTelemetry {
+    let clean_connector = active_connector.and_then(|raw| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()
+            && trimmed.len() <= 32
+            && trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+        .then(|| trimmed.to_owned())
+    });
     if internal_active && external_active {
         display.topology = DisplayTopology::Dual { refresh_mhz };
     } else if external_active {
         display.topology = DisplayTopology::DockedExternal {
-            connector: active_connector.map(str::to_owned),
+            connector: clean_connector,
             refresh_mhz,
         };
     } else if internal_active {
@@ -727,7 +782,7 @@ pub(super) fn format_duration_compact(secs: u32) -> String {
     if secs < 60 {
         return t!("< 1m").to_owned();
     }
-    let total_mins = (secs + 30) / 60;
+    let total_mins = (u64::from(secs) + 30) / 60;
     let hours = total_mins / 60;
     let mins = total_mins % 60;
     if hours == 0 {
@@ -755,6 +810,8 @@ pub(super) fn format_battery_summary(battery: &BatteryTelemetry) -> String {
     if battery.percent.is_none()
         && battery.state == ChargeState::Unknown
         && battery.power_mw.is_none()
+        && battery.remaining_secs.is_none()
+        && battery.temp_tenths_c.is_none()
         && !battery.fault
     {
         return t!("Unavailable").to_owned();
@@ -822,7 +879,7 @@ pub(super) fn format_display_summary(display: &DisplayTelemetry) -> String {
             }
         }
         DisplayTopology::DockedExternal { connector, refresh_mhz } => {
-            let label = match connector.as_deref() {
+            let label = match connector.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
                 Some(name) => t!("Docked ({name})", name = name),
                 None => t!("Docked external").to_owned(),
             };
@@ -938,13 +995,19 @@ fn collect_linux_battery() -> BatteryTelemetry {
     let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else {
         return BatteryTelemetry::default();
     };
-    let mut rows = Vec::new();
+    let mut names: Vec<String> = Vec::new();
     for entry in entries.flatten().take(MAX_POWER_SUPPLIES) {
         let name = entry.file_name();
-        let Some(name) = name.to_str().filter(|n| sane_sysfs_name(n)) else {
-            continue;
-        };
-        let path = entry.path().join("uevent");
+        if let Some(name) = name.to_str().filter(|n| sane_sysfs_name(n)) {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    let mut rows = Vec::new();
+    for name in names {
+        let path = std::path::Path::new("/sys/class/power_supply")
+            .join(&name)
+            .join("uevent");
         if let Some(content) = read_sysfs_readonly(&path, MAX_SYSFS_BYTES) {
             rows.push(format!("POWER_SUPPLY_NAME={name}\n{content}"));
         }
@@ -1561,5 +1624,584 @@ POWER_SUPPLY_TIME_TO_FULL_AVG=2880";
         assert_eq!(format_refresh_hz(0), None);
         assert_eq!(format_refresh_hz(120_000).as_deref(), Some("120 Hz"));
         assert_eq!(format_refresh_hz(59_940).as_deref(), Some("59.94 Hz"));
+    }
+
+    #[test]
+    fn uevent_field_rejects_conflicting_duplicates_and_trims_values() {
+        let uevent = "\
+POWER_SUPPLY_NAME=odin
+POWER_SUPPLY_CAPACITY= 50 
+POWER_SUPPLY_CAPACITY=50
+POWER_SUPPLY_STATUS=Charging
+POWER_SUPPLY_STATUS=Discharging
+OTHER_FIELD=1";
+        assert_eq!(uevent_field(uevent, "NAME"), Some("odin"));
+        assert_eq!(uevent_field(uevent, "CAPACITY"), Some("50"));
+        assert_eq!(uevent_field(uevent, "STATUS"), None);
+        assert_eq!(uevent_field(uevent, "MISSING"), None);
+    }
+
+    #[test]
+    fn battery_percent_falls_back_to_energy_or_charge_and_survives_corrupt_values() {
+        let invalid_capacity = "\
+POWER_SUPPLY_CAPACITY=101
+POWER_SUPPLY_ENERGY_EMPTY=0
+POWER_SUPPLY_ENERGY_NOW=1500
+POWER_SUPPLY_ENERGY_FULL=2000";
+        assert_eq!(parse_battery_percent(invalid_capacity), Some(75));
+
+        let charge_fallback = "\
+POWER_SUPPLY_CAPACITY=not-a-number
+POWER_SUPPLY_CHARGE_EMPTY=100
+POWER_SUPPLY_CHARGE_NOW=1100
+POWER_SUPPLY_CHARGE_FULL=2100";
+        assert_eq!(parse_battery_percent(charge_fallback), Some(50));
+
+        let conflicting_capacity = "\
+POWER_SUPPLY_CAPACITY=50
+POWER_SUPPLY_CAPACITY=60
+POWER_SUPPLY_ENERGY_EMPTY=0
+POWER_SUPPLY_ENERGY_NOW=100
+POWER_SUPPLY_ENERGY_FULL=200";
+        assert_eq!(parse_battery_percent(conflicting_capacity), Some(50));
+
+        let zero_span = "\
+POWER_SUPPLY_CAPACITY=200
+POWER_SUPPLY_ENERGY_EMPTY=500
+POWER_SUPPLY_ENERGY_NOW=500
+POWER_SUPPLY_ENERGY_FULL=500";
+        assert_eq!(parse_battery_percent(zero_span), None);
+        assert_eq!(parse_battery_percent("POWER_SUPPLY_ENERGY_NOW=1\nPOWER_SUPPLY_ENERGY_FULL=0"), None);
+        assert_eq!(parse_battery_percent("POWER_SUPPLY_CAPACITY=-5"), None);
+        assert_eq!(parse_battery_percent("garbage"), None);
+
+        let huge = format!(
+            "POWER_SUPPLY_ENERGY_EMPTY=0\nPOWER_SUPPLY_ENERGY_NOW={}\nPOWER_SUPPLY_ENERGY_FULL={}",
+            u64::MAX - 1,
+            u64::MAX
+        );
+        assert_eq!(parse_battery_percent(&huge), Some(100));
+    }
+
+    #[test]
+    fn power_parser_handles_zero_negative_huge_and_fallback_keys() {
+        assert_eq!(parse_power_mw("POWER_SUPPLY_POWER_NOW=0\nPOWER_SUPPLY_POWER_AVG=5000000"), Some(5000));
+        assert_eq!(parse_power_mw("POWER_SUPPLY_POWER_NOW=-8385000"), Some(8385));
+        assert_eq!(parse_power_mw("POWER_SUPPLY_POWER_NOW=49999"), None);
+        assert_eq!(parse_power_mw("POWER_SUPPLY_POWER_NOW=not-a-number"), None);
+        assert_eq!(
+            parse_power_mw(&format!("POWER_SUPPLY_POWER_NOW={}", i64::MIN)),
+            None
+        );
+        assert_eq!(
+            parse_power_mw(
+                "POWER_SUPPLY_POWER_NOW=151000000\nPOWER_SUPPLY_POWER_AVG=25000000"
+            ),
+            Some(25000)
+        );
+
+        let current_fallback = "\
+POWER_SUPPLY_VOLTAGE_NOW=3900000
+POWER_SUPPLY_CURRENT_NOW=0
+POWER_SUPPLY_CURRENT_AVG=-2000000";
+        assert_eq!(parse_power_mw(current_fallback), Some(7800));
+
+        let malformed_current = "\
+POWER_SUPPLY_VOLTAGE_NOW=3900000
+POWER_SUPPLY_CURRENT_NOW=oops
+POWER_SUPPLY_CURRENT_AVG=2000000";
+        assert_eq!(parse_power_mw(malformed_current), Some(7800));
+
+        assert_eq!(
+            parse_power_mw("POWER_SUPPLY_VOLTAGE_NOW=0\nPOWER_SUPPLY_CURRENT_NOW=2000000"),
+            None
+        );
+        assert_eq!(
+            parse_power_mw(
+                "POWER_SUPPLY_VOLTAGE_NOW=9223372036854775807\nPOWER_SUPPLY_CURRENT_NOW=9223372036854775807"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn remaining_time_parser_honors_sentinels_power_gate_and_avg_fallbacks() {
+        let sentinel = "\
+POWER_SUPPLY_TIME_TO_EMPTY_AVG=65535
+POWER_SUPPLY_TIME_TO_EMPTY_NOW=3600";
+        assert_eq!(parse_remaining_secs(sentinel, ChargeState::Discharging, None), Some(3600));
+        assert_eq!(
+            parse_remaining_secs(
+                "POWER_SUPPLY_TIME_TO_EMPTY_AVG=0\nPOWER_SUPPLY_TIME_TO_EMPTY_NOW=700000",
+                ChargeState::Discharging,
+                None
+            ),
+            None
+        );
+        assert_eq!(parse_remaining_secs(sentinel, ChargeState::Unknown, None), None);
+
+        let power_fallback = "\
+POWER_SUPPLY_POWER_NOW=0
+POWER_SUPPLY_POWER_AVG=-10000000
+POWER_SUPPLY_ENERGY_NOW=20000000
+POWER_SUPPLY_ENERGY_FULL=60000000";
+        assert_eq!(
+            parse_remaining_secs(power_fallback, ChargeState::Discharging, Some(10_000)),
+            Some(7200)
+        );
+        assert_eq!(
+            parse_remaining_secs(power_fallback, ChargeState::Discharging, Some(80)),
+            None
+        );
+
+        let charging = "\
+POWER_SUPPLY_POWER_NOW=10000000
+POWER_SUPPLY_ENERGY_NOW=10000000
+POWER_SUPPLY_ENERGY_FULL=30000000";
+        assert_eq!(
+            parse_remaining_secs(charging, ChargeState::Charging, Some(10_000)),
+            Some(7200)
+        );
+
+        let current_fallback = "\
+POWER_SUPPLY_CURRENT_NOW=0
+POWER_SUPPLY_CURRENT_AVG=-2000000
+POWER_SUPPLY_CHARGE_NOW=4000000
+POWER_SUPPLY_CHARGE_FULL=8000000";
+        assert_eq!(
+            parse_remaining_secs(current_fallback, ChargeState::Discharging, None),
+            Some(7200)
+        );
+        assert_eq!(
+            parse_remaining_secs(current_fallback, ChargeState::Charging, None),
+            Some(7200)
+        );
+
+        let too_long = "\
+POWER_SUPPLY_POWER_NOW=1000000
+POWER_SUPPLY_ENERGY_NOW=1000000000000";
+        assert_eq!(
+            parse_remaining_secs(too_long, ChargeState::Discharging, None),
+            None
+        );
+    }
+
+    #[test]
+    fn battery_candidate_validation_scope_fault_and_temperature_filtering() {
+        assert!(parse_system_battery_candidate("").is_none());
+        assert!(
+            parse_system_battery_candidate(
+                "POWER_SUPPLY_TYPE=UPS\nPOWER_SUPPLY_SCOPE=System\nPOWER_SUPPLY_CAPACITY=50"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_system_battery_candidate(
+                "POWER_SUPPLY_NAME=battery\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_SCOPE=Device\nPOWER_SUPPLY_CAPACITY=50"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_system_battery_candidate(
+                "POWER_SUPPLY_NAME=battery\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_SCOPE=System\nPOWER_SUPPLY_PRESENT=0\nPOWER_SUPPLY_CAPACITY=50"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_system_battery_candidate(
+                "POWER_SUPPLY_NAME=battery\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_SCOPE=System\nPOWER_SUPPLY_PRESENT=garbage\nPOWER_SUPPLY_CAPACITY=50"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_system_battery_candidate(
+                "POWER_SUPPLY_NAME=battery\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_SCOPE=weird\nPOWER_SUPPLY_CAPACITY=50"
+            )
+            .is_none()
+        );
+
+        let unknown_scope_bat1 = "\
+POWER_SUPPLY_NAME=bat1
+POWER_SUPPLY_TYPE=Battery
+POWER_SUPPLY_SCOPE=Unknown
+POWER_SUPPLY_CAPACITY=44";
+        assert_eq!(select_system_battery([unknown_scope_bat1]).percent, Some(44));
+
+        let unknown_scope_external = "\
+POWER_SUPPLY_NAME=external-pack
+POWER_SUPPLY_TYPE=Battery
+POWER_SUPPLY_SCOPE=Unknown
+POWER_SUPPLY_CAPACITY=44";
+        assert!(parse_system_battery_candidate(unknown_scope_external).is_none());
+
+        let hot = "\
+POWER_SUPPLY_NAME=battery
+POWER_SUPPLY_TYPE=Battery
+POWER_SUPPLY_SCOPE=System
+POWER_SUPPLY_PRESENT=1
+POWER_SUPPLY_CAPACITY=55
+POWER_SUPPLY_STATUS=Charging
+POWER_SUPPLY_TIME_TO_FULL_AVG=1800
+POWER_SUPPLY_TEMP=1600
+POWER_SUPPLY_HEALTH=Hot";
+        let telemetry = select_system_battery([hot]);
+        assert!(telemetry.fault);
+        assert_eq!(telemetry.percent, Some(55));
+        assert_eq!(telemetry.state, ChargeState::Charging);
+        assert_eq!(telemetry.remaining_secs, None);
+        assert_eq!(telemetry.temp_tenths_c, None);
+
+        let cold = "\
+POWER_SUPPLY_NAME=battery
+POWER_SUPPLY_TYPE=Battery
+POWER_SUPPLY_SCOPE=System
+POWER_SUPPLY_CAPACITY=20
+POWER_SUPPLY_TEMP=-50
+POWER_SUPPLY_HEALTH=Good";
+        let telemetry = select_system_battery([cold]);
+        assert!(!telemetry.fault);
+        assert_eq!(telemetry.temp_tenths_c, Some(-50));
+    }
+
+    #[test]
+    fn thermal_parsers_filter_sentinels_and_classify_domains() {
+        assert_eq!(parse_thermal_millic("999"), None);
+        assert_eq!(parse_thermal_millic("1000"), Some(10));
+        assert_eq!(parse_thermal_millic("  42050\n"), Some(421));
+        assert_eq!(parse_thermal_millic("150000"), Some(1500));
+        assert_eq!(parse_thermal_millic("150001"), None);
+        assert_eq!(parse_thermal_millic("-40000"), None);
+        assert_eq!(parse_thermal_millic("-273000"), None);
+        assert_eq!(parse_thermal_millic("not-a-number"), None);
+
+        assert_eq!(classify_thermal_zone("cpuss-0"), Some(ThermalDomain::Cpu));
+        assert_eq!(classify_thermal_zone("  CPU-THERMAL "), Some(ThermalDomain::Cpu));
+        assert_eq!(classify_thermal_zone("x86_pkg_temp"), Some(ThermalDomain::Cpu));
+        assert_eq!(classify_thermal_zone("gpuss-1"), Some(ThermalDomain::Gpu));
+        assert_eq!(classify_thermal_zone("adreno-thermal"), Some(ThermalDomain::Gpu));
+        assert_eq!(classify_thermal_zone("battery"), None);
+        assert_eq!(classify_thermal_zone("nsp-0"), None);
+        assert_eq!(classify_thermal_zone("display-thermal"), None);
+        assert_eq!(classify_thermal_zone(""), None);
+        assert_eq!(classify_thermal_zone("mystery-zone"), None);
+
+        let readings = [
+            ("cpuss-0", "bad"),
+            ("cpuss-1", "44000"),
+            ("gpuss-0", "55000"),
+        ];
+        let thermals = parse_thermal_readings(readings);
+        assert_eq!(thermals.cpu_tenths_c, Some(440));
+        assert_eq!(thermals.gpu_tenths_c, Some(550));
+        assert_eq!(parse_thermal_readings([("cpu-thermal", "bad")]), ThermalTelemetry::default());
+    }
+
+    #[test]
+    fn drm_connector_validation_sorting_and_merge_ordering() {
+        assert_eq!(short_drm_connector_name("card1-DP-1").as_deref(), Some("DP-1"));
+        assert_eq!(short_drm_connector_name("card1-"), None);
+        assert_eq!(short_drm_connector_name("card1-DP-1/../../etc"), None);
+        assert_eq!(
+            short_drm_connector_name("card1-DP-123456789012345678901234567890123"),
+            None
+        );
+
+        let dual = classify_drm_connectors([
+            DrmConnector { name: "card1-eDP-1", connected: true, enabled: Some(true) },
+            DrmConnector { name: "card1-DP-1", connected: true, enabled: Some(true) },
+        ]);
+        assert_eq!(dual, DisplayTopology::Dual { refresh_mhz: None });
+
+        let disabled_but_connected = classify_drm_connectors([
+            DrmConnector { name: "card1-DSI-1", connected: true, enabled: Some(false) },
+            DrmConnector { name: "card1-DP-1", connected: true, enabled: Some(false) },
+        ]);
+        assert_eq!(disabled_but_connected, DisplayTopology::Dual { refresh_mhz: None });
+
+        let unknown = classify_drm_connectors([
+            DrmConnector { name: "card1-DP-1", connected: false, enabled: Some(true) },
+            DrmConnector { name: "card1-Writeback-1", connected: true, enabled: Some(true) },
+        ]);
+        assert_eq!(unknown, DisplayTopology::Unknown);
+
+        let multi_external = classify_drm_connectors([
+            DrmConnector { name: "card1-HDMI-A-1", connected: true, enabled: Some(true) },
+            DrmConnector { name: "card1-DP-1", connected: true, enabled: Some(true) },
+        ]);
+        assert_eq!(
+            multi_external,
+            DisplayTopology::DockedExternal {
+                connector: Some("DP-1".into()),
+                refresh_mhz: None,
+            }
+        );
+
+        let bad_label = classify_drm_connectors([DrmConnector {
+            name: "card1-DP-123456789012345678901234567890123",
+            connected: true,
+            enabled: Some(true),
+        }]);
+        assert_eq!(
+            bad_label,
+            DisplayTopology::DockedExternal {
+                connector: None,
+                refresh_mhz: None,
+            }
+        );
+
+        let virtual_only = merge_sway_display(
+            DisplayTelemetry::default(),
+            false,
+            false,
+            true,
+            None,
+            Some(60_000),
+            Some(false),
+        );
+        assert_eq!(virtual_only.topology, DisplayTopology::Virtual);
+        assert_eq!(virtual_only.hdr, HdrStatus::Off);
+        let text = format_display_summary(&virtual_only);
+        assert!(text.contains(t!("Virtual display")), "{text}");
+        assert!(text.contains(t!("SDR")), "{text}");
+
+        let dual_sway = merge_sway_display(
+            DisplayTelemetry::default(),
+            true,
+            true,
+            false,
+            Some("DP-1"),
+            Some(165_000),
+            None,
+        );
+        let text = format_display_summary(&dual_sway);
+        assert!(text.contains(t!("Internal + External")), "{text}");
+        assert!(text.contains("165 Hz"), "{text}");
+
+        let sanitized = merge_sway_display(
+            DisplayTelemetry::default(),
+            false,
+            true,
+            false,
+            Some("  DP 1\nhack "),
+            None,
+            None,
+        );
+        assert_eq!(
+            sanitized.topology,
+            DisplayTopology::DockedExternal {
+                connector: None,
+                refresh_mhz: None,
+            }
+        );
+        let text = format_display_summary(&sanitized);
+        assert!(text.contains(t!("Docked external")), "{text}");
+        assert!(!text.contains("hack"), "{text}");
+
+        let off = merge_hdr_capability(virtual_only, true);
+        assert_eq!(off.hdr, HdrStatus::Off);
+        assert_eq!(
+            merge_hdr_capability(DisplayTelemetry::default(), true).hdr,
+            HdrStatus::CapableUnknown
+        );
+        assert_eq!(
+            merge_hdr_capability(DisplayTelemetry::default(), false).hdr,
+            HdrStatus::NotDetected
+        );
+    }
+
+    #[test]
+    fn compositor_detection_precedence_and_fallback_markers() {
+        let gamescope = detect_compositor(&CompositorEnv {
+            xdg_current_desktop: Some("sway"),
+            swaysock: Some("/run/user/1000/sway.sock"),
+            gamescope_display: Some("gamescope-0"),
+            ..Default::default()
+        });
+        assert_eq!(gamescope, CompositorKind::Gamescope);
+
+        let sway_gles = detect_compositor(&CompositorEnv {
+            swaysock: Some("/run/user/1000/sway.sock"),
+            aurora_sway_renderer: Some(" VULKAN "),
+            wlr_renderer: Some("gles2"),
+            ..Default::default()
+        });
+        assert_eq!(sway_gles, CompositorKind::SwayVulkan);
+
+        let sway_gles2 = detect_compositor(&CompositorEnv {
+            swaysock: Some("sway.sock"),
+            wlr_renderer: Some("gles2"),
+            ..Default::default()
+        });
+        assert_eq!(sway_gles2, CompositorKind::SwayGles2);
+
+        let sway_default = detect_compositor(&CompositorEnv {
+            aurora_sway_pid: Some("1234"),
+            ..Default::default()
+        });
+        assert_eq!(sway_default, CompositorKind::SwayWayland);
+
+        let kwin = detect_compositor(&CompositorEnv {
+            wayland_display: Some("wayland-0"),
+            kde_full_session: Some("true"),
+            ..Default::default()
+        });
+        assert_eq!(kwin, CompositorKind::KwinWayland);
+
+        let hyprland = detect_compositor(&CompositorEnv {
+            wayland_display: Some("wayland-1"),
+            hyprland_sig: Some("abc"),
+            ..Default::default()
+        });
+        assert_eq!(hyprland, CompositorKind::Hyprland);
+
+        let wayland = detect_compositor(&CompositorEnv {
+            wayland_display: Some("wayland-1"),
+            xdg_current_desktop: Some("  "),
+            ..Default::default()
+        });
+        assert_eq!(wayland, CompositorKind::Wayland);
+
+        assert_eq!(
+            detect_compositor(&CompositorEnv { x11_display: Some(":0"), ..Default::default() }),
+            CompositorKind::X11
+        );
+        assert_eq!(
+            detect_compositor(&CompositorEnv { is_windows: true, ..Default::default() }),
+            CompositorKind::Windows
+        );
+        assert_eq!(
+            detect_compositor(&CompositorEnv { is_macos: true, ..Default::default() }),
+            CompositorKind::MacOs
+        );
+        assert_eq!(detect_compositor(&CompositorEnv::default()), CompositorKind::Unknown);
+    }
+
+    #[test]
+    fn formatter_edge_cases_do_not_overflow_and_include_partial_telemetry() {
+        assert_eq!(format_watts(0), "0.0 W");
+        assert_eq!(format_watts(u32::MAX), "4294967.3 W");
+        assert_eq!(format_duration_compact(0), t!("< 1m"));
+        assert_eq!(format_duration_compact(u32::MAX), "1193046h 28m");
+        assert_eq!(format_refresh_hz(1).as_deref(), Some("0.001 Hz"));
+        assert_eq!(format_refresh_hz(60_050).as_deref(), Some("60.05 Hz"));
+        assert_eq!(format_refresh_hz(60_500).as_deref(), Some("60.5 Hz"));
+        assert_eq!(format_refresh_hz(u32::MAX).as_deref(), Some("4294967.295 Hz"));
+        assert_eq!(format_temp_tenths(0), "0.0 °C");
+        assert_eq!(format_temp_tenths(-55), "-5.5 °C");
+        assert_eq!(format_temp_tenths(-1), "-0.1 °C");
+        assert_eq!(format_temp_tenths(1500), "150.0 °C");
+
+        let temp_only = BatteryTelemetry { temp_tenths_c: Some(342), ..Default::default() };
+        let text = format_battery_summary(&temp_only);
+        assert!(text.contains("34.2 °C"), "{text}");
+
+        let eta_only = BatteryTelemetry { remaining_secs: Some(3600), ..Default::default() };
+        assert!(format_battery_summary(&eta_only).contains("1h"));
+
+        let power_and_temp = BatteryTelemetry {
+            power_mw: Some(5000),
+            temp_tenths_c: Some(342),
+            ..Default::default()
+        };
+        let text = format_battery_summary(&power_and_temp);
+        assert!(text.contains("5.0 W"), "{text}");
+        assert!(!text.contains("34.2"), "{text}");
+
+        let faulted = BatteryTelemetry {
+            fault: true,
+            temp_tenths_c: Some(450),
+            ..Default::default()
+        };
+        let text = format_battery_summary(&faulted);
+        assert!(text.contains(t!("Battery fault")), "{text}");
+        assert!(text.contains("45.0 °C"), "{text}");
+
+        let empty_connector = DisplayTelemetry {
+            topology: DisplayTopology::DockedExternal {
+                connector: Some("   ".into()),
+                refresh_mhz: Some(0),
+            },
+            hdr: HdrStatus::Unknown,
+        };
+        assert_eq!(format_display_summary(&empty_connector), t!("Docked external"));
+
+        let hdr_off = DisplayTelemetry {
+            topology: DisplayTopology::Unknown,
+            hdr: HdrStatus::Off,
+        };
+        let text = format_display_summary(&hdr_off);
+        assert!(text.contains(t!("Unknown")), "{text}");
+        assert!(text.contains(t!("SDR")), "{text}");
+
+        let partial = format_compositor_summary(
+            CompositorKind::Hyprland,
+            DirectScanoutStatus::Partial { confirmed: 30, frames: 60 },
+        );
+        assert!(partial.contains("Hyprland"), "{partial}");
+        assert!(partial.contains("30/60"), "{partial}");
+        assert_eq!(
+            format_decky_summary(DeckyPluginsStatus::Unavailable),
+            t!("Unavailable")
+        );
+        assert!(format_decky_summary(DeckyPluginsStatus::InstalledLocal { installed: 0 }).contains('0'));
+    }
+
+    #[test]
+    fn scanout_counts_clamp_and_sys_battery_merge_preserves_live_values() {
+        assert_eq!(
+            scanout_from_counts(10, 20),
+            DirectScanoutStatus::Active { confirmed: 10, frames: 10 }
+        );
+        assert_eq!(
+            scanout_from_counts(10, 5),
+            DirectScanoutStatus::Partial { confirmed: 5, frames: 10 }
+        );
+        assert_eq!(scanout_from_counts(0, 5), DirectScanoutStatus::NoRecentFrames);
+
+        let merged = merge_sys_battery(BatteryTelemetry::default(), Some(55), true);
+        assert_eq!(merged.percent, Some(55));
+        assert_eq!(merged.state, ChargeState::Charging);
+
+        let existing = BatteryTelemetry {
+            percent: Some(70),
+            state: ChargeState::Discharging,
+            ..Default::default()
+        };
+        let merged = merge_sys_battery(existing, Some(55), true);
+        assert_eq!(merged.percent, Some(70));
+        assert_eq!(merged.state, ChargeState::Discharging);
+
+        let no_fallback = merge_sys_battery(BatteryTelemetry::default(), None, true);
+        assert_eq!(no_fallback.percent, None);
+        assert_eq!(no_fallback.state, ChargeState::Unknown);
+    }
+
+    #[test]
+    fn panel_repaint_delay_clamps_to_minimum_before_and_after_ttl() {
+        let now = Instant::now();
+        let mut panel = Panel::default();
+        panel.snapshot = Some(TelemetrySnapshot::default());
+        panel.last_updated = Some(now);
+        panel.lifecycle = Lifecycle::Ready;
+
+        let just_before_ttl = now + REFRESH_INTERVAL - Duration::from_millis(10);
+        assert_eq!(
+            panel.next_repaint_delay(just_before_ttl, false, false, true),
+            Some(MIN_REPAINT_DELAY)
+        );
+        let far_future = now + Duration::from_secs(1_000_000);
+        assert_eq!(
+            panel.next_repaint_delay(far_future, false, false, true),
+            Some(MIN_REPAINT_DELAY)
+        );
+        assert!(panel.should_start_refresh(far_future, false, false));
+        assert_eq!(
+            panel.next_repaint_delay(now, true, false, true),
+            None
+        );
+        assert_eq!(
+            panel.next_repaint_delay(now, false, true, true),
+            None
+        );
     }
 }

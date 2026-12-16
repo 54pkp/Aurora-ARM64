@@ -5,10 +5,14 @@
 //! - Always opens with focus on `Cancel` (safe, non-destructive default).
 //! - Requires an explicit move off `Cancel` and a fresh confirmation press
 //!   (never accepts a stale press on the opening frame).
+//! - Latches each accepted confirmation until focus explicitly moves, so
+//!   rapid controller button spam cannot activate two actions in a row.
 //! - Presents clear local vs cloud metadata (file count, latest modified
 //!   timestamp, total size, and drive location: Internal vs SD card).
 //! - Disables `Use cloud & back up local first` whenever any conflicting file
 //!   has no remote cloud copy (`offline_ui::can_restore_cloud`).
+//! - Re-validates destructive choices against the live report before applying
+//!   them, and never auto-resolves a conflict on open or receipt change.
 
 use super::{BigPicture, Dir, Frame, Press, focus::Hit, handoff, paint, screens};
 use crate::app::SteamApp;
@@ -199,6 +203,68 @@ pub(crate) fn timestamp_label(unix: u64) -> String {
     }
 }
 
+/// Split a bounded conflict-file preview into visible rows and overflow rows.
+pub(crate) fn preview_conflicts(total: usize, max_rows: usize) -> (usize, usize) {
+    let shown = total.min(max_rows);
+    (shown, total - shown)
+}
+
+/// Format the overflow row for a truncated conflict-file list.
+pub(crate) fn extra_files_label(extra: usize) -> Option<String> {
+    if extra == 0 {
+        None
+    } else {
+        Some(t!("and {n} more files", n = extra))
+    }
+}
+
+/// Human-friendly, length-bounded file name for the narrow preview rows.
+/// Empty names, trailing separators and control characters are handled
+/// without panicking or leaving a blank row.
+pub(crate) fn file_display_name(name: &str, max_chars: usize) -> String {
+    let base = name.rsplit(['/', '\\', '%']).find(|part| !part.is_empty()).unwrap_or("");
+    let cleaned: String = base.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let cleaned = cleaned.trim();
+    let text = if cleaned.is_empty() { "—" } else { cleaned };
+    let limit = max_chars.max(1);
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    if limit == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = text.chars().take(limit - 1).collect();
+    out.push('…');
+    out
+}
+
+fn report_ready(report: &CloudReport) -> bool {
+    !report.conflicts.is_empty() && report.errors.is_empty() && report.review.is_some()
+}
+
+/// Whether an explicit action can safely be applied to this report right now.
+/// Destructive overwrite paths are re-checked at confirmation time so a stale
+/// session can never resolve a partial or changed conflict set.
+pub(crate) fn action_allowed(action: ConflictAction, report: &CloudReport, held_launch: bool) -> bool {
+    match action {
+        ConflictAction::Cancel => true,
+        ConflictAction::KeepLocalUpload => report_ready(report) && report.conflicts.iter().all(|c| !c.name.is_empty()),
+        ConflictAction::UseCloudWithBackup => report_ready(report) && crate::offline_ui::can_restore_cloud(report),
+        ConflictAction::PlayWithoutSyncing => held_launch && report_ready(report),
+    }
+}
+
+/// Unique, non-empty conflict names in a stable order.
+pub(crate) fn conflict_names(report: &CloudReport) -> Vec<String> {
+    let mut names = Vec::with_capacity(report.conflicts.len());
+    for conflict in &report.conflicts {
+        if !conflict.name.is_empty() && !names.contains(&conflict.name) {
+            names.push(conflict.name.clone());
+        }
+    }
+    names
+}
+
 /// Active conflict review state for a single observed cloud receipt.
 #[derive(Clone)]
 pub(crate) struct ReviewSession {
@@ -210,6 +276,8 @@ pub(crate) struct ReviewSession {
     pub drive: DriveLocation,
     pub focused: ConflictAction,
     opened_frame: u64,
+    confirm_latched: bool,
+    last_confirm_frame: Option<u64>,
 }
 
 impl ReviewSession {
@@ -232,6 +300,8 @@ impl ReviewSession {
             // Safe non-destructive default focus.
             focused: ConflictAction::Cancel,
             opened_frame: frame,
+            confirm_latched: false,
+            last_confirm_frame: None,
         }
     }
 
@@ -249,20 +319,51 @@ impl ReviewSession {
     }
 
     pub(crate) fn actions(&self) -> Vec<ConflictAction> {
-        available_actions(
+        let held = self.held_launch.is_some();
+        let mut out: Vec<ConflictAction> = available_actions(
             crate::offline_ui::can_restore_cloud(&self.report),
-            self.held_launch.is_some(),
+            held,
         )
+        .into_iter()
+        .filter(|action| action_allowed(*action, &self.report, held))
+        .collect();
+        if !out.contains(&ConflictAction::Cancel) {
+            out.insert(0, ConflictAction::Cancel);
+        }
+        out
     }
 
     pub(crate) fn armed(&self, frame: u64) -> bool {
         frame > self.opened_frame
     }
 
+    /// Whether an explicit action may be applied without silently dropping or
+    /// auto-resolving any conflict.
+    pub(crate) fn can_apply(&self, action: ConflictAction) -> bool {
+        self.actions().contains(&action)
+            && action_allowed(action, &self.report, self.held_launch.is_some())
+    }
+
+    /// Mouse/pointer hover may move focus only after the opening-frame guard,
+    /// so the safe default focus never jumps to a destructive action.
+    pub(crate) fn focus_pointer(&mut self, action: ConflictAction, armed: bool) {
+        if !armed || !self.actions().contains(&action) {
+            return;
+        }
+        if self.focused != action {
+            self.focused = action;
+            self.confirm_latched = false;
+        }
+    }
+
     pub(crate) fn move_focus(&mut self, dir: Dir) {
         let actions = self.actions();
+        let before = self.focused;
         let Some(pos) = actions.iter().position(|a| *a == self.focused) else {
             self.focused = ConflictAction::Cancel;
+            if self.focused != before {
+                self.confirm_latched = false;
+            }
             return;
         };
         let next = match dir {
@@ -271,6 +372,9 @@ impl ReviewSession {
             Dir::Right | Dir::Down => (pos + 1).min(actions.len().saturating_sub(1)),
         };
         self.focused = actions[next];
+        if self.focused != before {
+            self.confirm_latched = false;
+        }
     }
 
     pub(crate) fn handle_press(&mut self, press: Press, frame: u64) -> Option<ConflictAction> {
@@ -285,11 +389,22 @@ impl ReviewSession {
                 if !self.armed(frame) {
                     return None;
                 }
+                // Debounce button spam: one accepted confirmation per explicit
+                // focus choice and never two in the same frame.
+                if self.confirm_latched || self.last_confirm_frame == Some(frame) {
+                    return None;
+                }
                 let actions = self.actions();
                 if !actions.contains(&self.focused) {
                     self.focused = ConflictAction::Cancel;
                     return None;
                 }
+                if !action_allowed(self.focused, &self.report, self.held_launch.is_some()) {
+                    self.focused = ConflictAction::Cancel;
+                    return None;
+                }
+                self.confirm_latched = true;
+                self.last_confirm_frame = Some(frame);
                 Some(self.focused)
             }
             _ => None,
@@ -331,11 +446,7 @@ impl ReviewModal {
         drive: DriveLocation,
         frame: u64,
     ) {
-        if owner == 0
-            || report.conflicts.is_empty()
-            || !report.errors.is_empty()
-            || report.review.is_none()
-        {
+        if owner == 0 || !report_ready(&report) {
             return;
         }
         if self.session.as_ref().is_some_and(|s| {
@@ -363,11 +474,7 @@ impl ReviewModal {
     ) {
         match hold {
             Some((app_id, install_dir, report, args, drive)) => {
-                if owner == 0
-                    || report.conflicts.is_empty()
-                    || !report.errors.is_empty()
-                    || report.review.is_none()
-                {
+                if owner == 0 || !report_ready(&report) {
                     if self.session.as_ref().is_some_and(|s| s.held_launch.is_some()) {
                         self.session = None;
                     }
@@ -420,11 +527,13 @@ impl ReviewModal {
             self.session = None;
             return;
         }
+        if !report_ready(&session.report) {
+            self.session = None;
+            return;
+        }
         if session.held_launch.is_none() {
             let valid = latest_report(session.app_id).is_some_and(|rep| {
-                !rep.conflicts.is_empty()
-                    && rep.errors.is_empty()
-                    && session.same_receipt(owner, session.app_id, rep)
+                report_ready(rep) && session.same_receipt(owner, session.app_id, rep)
             });
             if !valid {
                 self.session = None;
@@ -544,8 +653,12 @@ pub(crate) fn show(
     if !armed {
         ui.ctx().request_repaint();
     }
-    let summary = session.summary();
     let actions = session.actions();
+    if !actions.contains(&session.focused) {
+        session.focused = ConflictAction::Cancel;
+        session.confirm_latched = false;
+    }
+    let summary = session.summary();
     let app_id = session.app_id;
     let game_name = f
         .app
@@ -572,8 +685,7 @@ pub(crate) fn show(
     let max_card_w = (screen.width() - 2.0 * f.pad).max(320.0 * s);
     let card_w = max_card_w.min(980.0 * s);
     let max_files = if screen.height() >= 840.0 * s { 4 } else { 3 };
-    let shown_files = session.report.conflicts.len().min(max_files);
-    let extra_files = session.report.conflicts.len().saturating_sub(shown_files);
+    let (shown_files, extra_files) = preview_conflicts(session.report.conflicts.len(), max_files);
 
     // Compute card layout height cleanly for Deck (1280x800) and desktop monitors.
     let inner_pad = 28.0 * s;
@@ -729,13 +841,13 @@ pub(crate) fn show(
         for c in session.report.conflicts.iter().take(shown_files) {
             let row = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), file_row_h - 4.0 * s));
             p.rect_filled(row, paint::radius(8.0 * s), t.surface);
-            let short = c.name.rsplit(['/', '%']).next().unwrap_or(&c.name);
+            let short = file_display_name(&c.name, 42);
             let name_w = (row.width() * 0.34).max(120.0 * s);
             paint::line(
                 p,
                 pos2(row.left() + 12.0 * s, row.center().y),
                 Align2::LEFT_CENTER,
-                short,
+                &short,
                 w::font_semibold(15.5 * s),
                 t.text,
                 name_w,
@@ -769,12 +881,12 @@ pub(crate) fn show(
             );
             y += file_row_h;
         }
-        if extra_files > 0 {
+        if let Some(extra_label) = extra_files_label(extra_files) {
             paint::line(
                 p,
                 pos2(inner.left() + 4.0 * s, y),
                 Align2::LEFT_TOP,
-                &t!("and {n} more files", n = extra_files),
+                &extra_label,
                 w::font(15.0 * s),
                 t.text_faint,
                 inner.width(),
@@ -844,8 +956,8 @@ pub(crate) fn show(
         }
         let rect = Rect::from_min_size(pos2(bx, by), vec2(bw, btn_h));
         let resp = ui.interact(rect, Id::unique(("bp-cloud-conflict-btn", app_id, action as u8)), Sense::click());
-        if resp.hovered() && ui.input(|i| i.pointer.delta().length_sq() > 0.0) {
-            session.focused = action;
+        if armed && resp.hovered() && ui.input(|i| i.pointer.delta().length_sq() > 0.0) {
+            session.focus_pointer(action, armed);
         }
         let is_focused = session.focused == action;
         let hit = Hit {
@@ -863,13 +975,21 @@ pub(crate) fn show(
                 StrokeKind::Outside,
             );
         }
-        if resp.clicked() && window_focused && (armed || action == ConflictAction::Cancel) {
+        if resp.clicked() && window_focused && chosen.is_none() && (armed || action == ConflictAction::Cancel) {
             chosen = Some(action);
         }
         bx = rect.right() + btn_gap;
     }
 
     if let Some(action) = chosen {
+        if !bp.cloud_conflict.session.as_ref().is_some_and(|s| s.can_apply(action)) {
+            if let Some(session) = bp.cloud_conflict.session.as_mut() {
+                session.focused = ConflictAction::Cancel;
+                session.confirm_latched = false;
+            }
+            ui.ctx().request_repaint();
+            return;
+        }
         let Some(session) = bp.cloud_conflict.take() else { return };
         if session.held_launch.is_some() {
             screens::with_library(f.app, f.actions, |lib, _| lib.clear_cloud_hold(session.app_id));
@@ -877,7 +997,7 @@ pub(crate) fn show(
         match action {
             ConflictAction::Cancel => {}
             ConflictAction::KeepLocalUpload => {
-                let names: Vec<String> = session.report.conflicts.iter().map(|c| c.name.clone()).collect();
+                let names = conflict_names(&session.report);
                 f.app.client.resolve_cloud(
                     &session.report,
                     session.install_dir,
@@ -888,7 +1008,7 @@ pub(crate) fn show(
             }
             ConflictAction::UseCloudWithBackup => {
                 if crate::offline_ui::can_restore_cloud(&session.report) {
-                    let names: Vec<String> = session.report.conflicts.iter().map(|c| c.name.clone()).collect();
+                    let names = conflict_names(&session.report);
                     f.app.client.resolve_cloud(
                         &session.report,
                         session.install_dir,
@@ -1197,5 +1317,365 @@ mod tests {
         let newer = sample_report(true);
         modal.revalidate(owner, true, |_| false, None, None, |_| Some(&newer));
         assert!(!modal.is_open());
+    }
+
+    #[test]
+    fn file_preview_formatting_handles_empty_trailing_control_and_long_names() {
+        assert_eq!(preview_conflicts(0, 4), (0, 0));
+        assert_eq!(preview_conflicts(3, 4), (3, 0));
+        assert_eq!(preview_conflicts(9, 3), (3, 6));
+        assert_eq!(preview_conflicts(5, 0), (0, 5));
+
+        assert_eq!(file_display_name("", 12), "—");
+        assert_eq!(file_display_name("///", 12), "—");
+        assert_eq!(file_display_name("saves/slot1.sav", 32), "slot1.sav");
+        assert_eq!(file_display_name("%WinMyDocuments%My Games/X/save1.sav", 32), "save1.sav");
+        assert_eq!(file_display_name("saves/subdir/", 32), "subdir");
+        assert_eq!(file_display_name("C:\\Users\\me\\save.dat", 32), "save.dat");
+        assert_eq!(file_display_name("line\nbreak\u{0007}.sav", 32), "line break .sav");
+
+        let long = "abcdefghijklmnopqrstuvwxyz0123456789.sav";
+        let shown = file_display_name(long, 10);
+        assert_eq!(shown.chars().count(), 10);
+        assert!(shown.ends_with('…'));
+        assert!(!shown.contains("0123456789"));
+
+        let unicode = file_display_name("保存文件保存文件保存文件.sav", 8);
+        assert_eq!(unicode.chars().count(), 8);
+        assert!(unicode.ends_with('…'));
+        assert_eq!(file_display_name("save.sav", 0), "…");
+        assert_eq!(file_display_name("", 0), "—");
+
+        assert!(file_count_label(0).contains('0'));
+        assert!(file_count_label(1).contains('1'));
+        assert!(file_count_label(usize::MAX).contains(&usize::MAX.to_string()));
+        let extra = extra_files_label(3).expect("overflow label");
+        assert!(extra.contains('3'));
+        assert!(extra_files_label(0).is_none());
+    }
+
+    #[test]
+    fn summary_handles_empty_reports_and_saturating_totals() {
+        let empty = CloudReport::default();
+        let summary = ConflictSummary::from_report(&empty, DriveLocation::Internal);
+        assert_eq!(summary.local_file_count, 0);
+        assert_eq!(summary.local_latest_time, 0);
+        assert_eq!(summary.local_total_bytes, 0);
+        assert_eq!(summary.cloud_file_count, 0);
+        assert_eq!(summary.cloud_latest_time, 0);
+        assert_eq!(summary.cloud_total_bytes, 0);
+        assert!(!summary.can_use_cloud);
+        assert_eq!(timestamp_label(0), "—");
+        assert!(!timestamp_label(1_767_225_600).is_empty());
+
+        let huge = u64::MAX;
+        let report = CloudReport {
+            app_id: 440,
+            conflicts: vec![
+                CloudConflict {
+                    name: "a.sav".into(),
+                    local_time: 10,
+                    cloud_time: 5,
+                    local_size: huge,
+                    cloud_size: huge,
+                },
+                CloudConflict {
+                    name: "b.sav".into(),
+                    local_time: 20,
+                    cloud_time: 15,
+                    local_size: huge,
+                    cloud_size: 10,
+                },
+            ],
+            files: vec![
+                CloudFile { raw: "a.sav".into(), name: "a.sav".into(), size: huge, time: 5 },
+                CloudFile { raw: "b.sav".into(), name: "b.sav".into(), size: 10, time: 15 },
+            ],
+            review: Some(Arc::new(())),
+            ..Default::default()
+        };
+        let summary = ConflictSummary::from_report(&report, DriveLocation::SdCard);
+        assert_eq!(summary.local_total_bytes, u64::MAX);
+        assert_eq!(summary.cloud_total_bytes, u64::MAX);
+        assert_eq!(summary.local_latest_time, 20);
+        assert_eq!(summary.cloud_latest_time, 15);
+        assert!(summary.can_use_cloud);
+
+        let mut duplicated = CloudReport {
+            conflicts: vec![
+                CloudConflict { name: "a.sav".into(), ..Default::default() },
+                CloudConflict { name: String::new(), ..Default::default() },
+                CloudConflict { name: "a.sav".into(), ..Default::default() },
+                CloudConflict { name: "b.sav".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        duplicated.files.push(CloudFile { raw: "a.sav".into(), name: "a.sav".into(), size: 1, time: 1 });
+        assert_eq!(conflict_names(&duplicated), vec!["a.sav".to_string(), "b.sav".to_string()]);
+        assert!(!action_allowed(ConflictAction::KeepLocalUpload, &duplicated, false));
+    }
+
+    #[test]
+    fn rapid_confirm_spam_requires_explicit_move_between_presses() {
+        let mut modal = ReviewModal::default();
+        modal.open_manual(
+            76561198000000002,
+            440,
+            PathBuf::from("/home/deck/Game"),
+            sample_report(true),
+            DriveLocation::Internal,
+            1,
+        );
+        modal.handle_press(Press::Move(Dir::Right), 2);
+        modal.handle_press(Press::Move(Dir::Right), 2);
+        assert_eq!(modal.focused(), Some(ConflictAction::UseCloudWithBackup));
+
+        assert_eq!(modal.handle_press(Press::A, 3), Some(ConflictAction::UseCloudWithBackup));
+        // Spam on the same frame or later frames without moving is ignored.
+        assert_eq!(modal.handle_press(Press::A, 3), None);
+        assert_eq!(modal.handle_press(Press::A, 4), None);
+        assert_eq!(modal.handle_press(Press::A, 100), None);
+
+        // Back/Escape remains an immediate safe cancellation.
+        assert_eq!(modal.handle_press(Press::B, 101), Some(ConflictAction::Cancel));
+
+        // A real focus move re-arms one fresh confirmation.
+        assert_eq!(modal.handle_press(Press::Move(Dir::Left), 102), None);
+        assert_eq!(modal.focused(), Some(ConflictAction::KeepLocalUpload));
+        assert_eq!(modal.handle_press(Press::A, 102), Some(ConflictAction::KeepLocalUpload));
+        assert_eq!(modal.handle_press(Press::A, 102), None);
+    }
+
+    #[test]
+    fn stale_or_partial_reports_can_only_cancel() {
+        let partial = sample_report(false);
+        assert!(!action_allowed(ConflictAction::UseCloudWithBackup, &partial, false));
+        assert!(action_allowed(ConflictAction::KeepLocalUpload, &partial, false));
+        assert!(!action_allowed(ConflictAction::PlayWithoutSyncing, &partial, false));
+        assert!(action_allowed(ConflictAction::Cancel, &partial, false));
+
+        let mut empty_name = sample_report(true);
+        empty_name.conflicts[0].name.clear();
+        assert!(!action_allowed(ConflictAction::KeepLocalUpload, &empty_name, false));
+        assert!(!action_allowed(ConflictAction::UseCloudWithBackup, &empty_name, false));
+
+        let mut errored = sample_report(true);
+        errored.errors.push(("x".into(), "failed".into()));
+        assert!(!action_allowed(ConflictAction::KeepLocalUpload, &errored, false));
+        assert!(!action_allowed(ConflictAction::UseCloudWithBackup, &errored, false));
+        assert!(action_allowed(ConflictAction::Cancel, &errored, false));
+
+        let empty = CloudReport::default();
+        assert!(!action_allowed(ConflictAction::KeepLocalUpload, &empty, true));
+        assert!(!action_allowed(ConflictAction::PlayWithoutSyncing, &empty, true));
+        assert!(action_allowed(ConflictAction::Cancel, &empty, true));
+
+        let owner = 76561198000000002;
+        let dir = PathBuf::from("/home/deck/Game");
+        let partial_session =
+            ReviewSession::open(owner, 440, dir.clone(), sample_report(false), None, DriveLocation::Internal, 1);
+        assert_eq!(partial_session.actions(), vec![ConflictAction::Cancel, ConflictAction::KeepLocalUpload]);
+        assert!(!partial_session.can_apply(ConflictAction::UseCloudWithBackup));
+        assert!(partial_session.can_apply(ConflictAction::Cancel));
+
+        let mut modal = ReviewModal::default();
+        modal.open_manual(owner, 440, dir, sample_report(true), DriveLocation::Internal, 1);
+        modal.handle_press(Press::Move(Dir::Right), 2);
+        modal.handle_press(Press::Move(Dir::Right), 2);
+        assert_eq!(modal.focused(), Some(ConflictAction::UseCloudWithBackup));
+        modal
+            .session
+            .as_mut()
+            .expect("open session")
+            .report
+            .errors
+            .push(("x".into(), "failed".into()));
+
+        // The stale action cannot apply; focus safely falls back to Cancel.
+        assert_eq!(modal.handle_press(Press::A, 3), None);
+        assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
+        assert_eq!(modal.handle_press(Press::A, 4), Some(ConflictAction::Cancel));
+    }
+
+    #[test]
+    fn revalidate_closes_on_offline_syncing_playing_launching_and_report_drift() {
+        let owner = 76561198000000003;
+        let dir = PathBuf::from("/home/deck/Game");
+        let report = sample_report(true);
+        let make = || {
+            let mut modal = ReviewModal::default();
+            modal.open_manual(
+                owner,
+                440,
+                dir.clone(),
+                report.clone(),
+                DriveLocation::Internal,
+                1,
+            );
+            assert!(modal.is_open());
+            modal
+        };
+
+        let mut modal = make();
+        modal.revalidate(owner + 1, true, |_| false, None, None, |_| Some(&report));
+        assert!(!modal.is_open());
+
+        let mut modal = make();
+        modal.revalidate(0, true, |_| false, None, None, |_| Some(&report));
+        assert!(!modal.is_open());
+
+        let mut modal = make();
+        modal.revalidate(owner, false, |_| false, None, None, |_| Some(&report));
+        assert!(!modal.is_open());
+
+        let mut modal = make();
+        modal.revalidate(owner, true, |id| id == 440, None, None, |_| Some(&report));
+        assert!(!modal.is_open());
+
+        let mut modal = make();
+        modal.revalidate(owner, true, |_| false, Some(440), None, |_| Some(&report));
+        assert!(!modal.is_open());
+
+        let mut modal = make();
+        modal.revalidate(owner, true, |_| false, None, Some(440), |_| Some(&report));
+        assert!(!modal.is_open());
+
+        let mut modal = make();
+        modal.revalidate(owner, true, |_| false, None, None, |_| None);
+        assert!(!modal.is_open());
+
+        let newer = sample_report(true);
+        let empty = CloudReport::default();
+        let mut errored = sample_report(true);
+        errored.errors.push(("a".into(), "failed".into()));
+        for bad in [&newer, &empty, &errored] {
+            let mut modal = make();
+            modal.revalidate(owner, true, |_| false, None, None, |_| Some(bad));
+            assert!(!modal.is_open());
+        }
+
+        // The unchanged receipt stays open.
+        let mut modal = make();
+        modal.revalidate(owner, true, |_| false, None, None, |_| Some(&report));
+        assert!(modal.is_open());
+
+        // Invalid reports never open a manual review.
+        let mut invalid = ReviewModal::default();
+        invalid.open_manual(0, 440, dir.clone(), report.clone(), DriveLocation::Internal, 1);
+        assert!(!invalid.is_open());
+        invalid.open_manual(owner, 440, dir.clone(), CloudReport::default(), DriveLocation::Internal, 1);
+        assert!(!invalid.is_open());
+        let mut no_receipt = sample_report(true);
+        no_receipt.review = None;
+        invalid.open_manual(owner, 440, dir.clone(), no_receipt, DriveLocation::Internal, 1);
+        assert!(!invalid.is_open());
+        invalid.open_manual(
+            owner,
+            440,
+            dir.clone(),
+            sample_report(true),
+            DriveLocation::Internal,
+            1,
+        );
+        assert!(invalid.is_open());
+    }
+
+    #[test]
+    fn launch_hold_receipt_change_resets_focus_and_rejects_same_frame_confirm() {
+        let owner = 76561198000000004;
+        let dir = PathBuf::from("/run/media/sd0/SteamLibrary/steamapps/common/Game");
+        let report = sample_report(true);
+        let args = client::LaunchArgs::user(String::new());
+        let mut modal = ReviewModal::default();
+        modal.sync_launch_hold(
+            owner,
+            Some((440, dir.clone(), report.clone(), args.clone(), DriveLocation::SdCard)),
+            10,
+        );
+        assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
+        modal.handle_press(Press::Move(Dir::Right), 11);
+        modal.handle_press(Press::Move(Dir::Right), 11);
+        modal.handle_press(Press::Move(Dir::Right), 11);
+        assert_eq!(modal.focused(), Some(ConflictAction::PlayWithoutSyncing));
+
+        // Same receipt preserves the focused action.
+        modal.sync_launch_hold(
+            owner,
+            Some((440, dir.clone(), report.clone(), args.clone(), DriveLocation::SdCard)),
+            12,
+        );
+        assert_eq!(modal.focused(), Some(ConflictAction::PlayWithoutSyncing));
+
+        // A refreshed receipt reopens on Cancel and ignores a same-frame press.
+        let newer = sample_report(true);
+        modal.sync_launch_hold(
+            owner,
+            Some((440, dir.clone(), newer.clone(), args.clone(), DriveLocation::SdCard)),
+            20,
+        );
+        assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
+        assert_eq!(modal.handle_press(Press::A, 20), None);
+        assert_eq!(modal.handle_press(Press::A, 21), Some(ConflictAction::Cancel));
+
+        // Dropping the hold closes the modal.
+        modal.sync_launch_hold(owner, None, 22);
+        assert!(!modal.is_open());
+
+        // Invalid reports never open.
+        let mut invalid = sample_report(true);
+        invalid.errors.push(("a".into(), "failed".into()));
+        modal.sync_launch_hold(
+            owner,
+            Some((440, dir, invalid, args, DriveLocation::SdCard)),
+            30,
+        );
+        assert!(!modal.is_open());
+    }
+
+    #[test]
+    fn pointer_focus_cannot_land_on_destructive_action_before_arming() {
+        let mut session = ReviewSession::open(
+            76561198000000005,
+            440,
+            PathBuf::from("/home/deck/Game"),
+            sample_report(true),
+            None,
+            DriveLocation::Internal,
+            50,
+        );
+        session.focus_pointer(ConflictAction::UseCloudWithBackup, false);
+        assert_eq!(session.focused, ConflictAction::Cancel);
+        session.focus_pointer(ConflictAction::UseCloudWithBackup, true);
+        assert_eq!(session.focused, ConflictAction::UseCloudWithBackup);
+        assert!(session.can_apply(ConflictAction::UseCloudWithBackup));
+        assert_eq!(session.handle_press(Press::A, 50), None);
+        assert_eq!(session.focused, ConflictAction::UseCloudWithBackup);
+        assert_eq!(session.handle_press(Press::Move(Dir::Left), 51), None);
+        assert_eq!(session.focused, ConflictAction::KeepLocalUpload);
+    }
+
+    #[test]
+    fn drive_classification_handles_case_and_custom_mounts() {
+        let root = Path::new("/home/deck/.local/share/Steam");
+        assert_eq!(
+            DriveLocation::classify(Path::new("/RUN/MEDIA/SD0/steamapps/common/Game"), root, None),
+            DriveLocation::SdCard
+        );
+        assert_eq!(
+            DriveLocation::classify(Path::new("/mnt/mmcblk0p1/steamapps/common/Game"), root, None),
+            DriveLocation::SdCard
+        );
+        assert_eq!(
+            DriveLocation::classify(Path::new("/mnt/external/steamapps/common/Game"), root, None),
+            DriveLocation::SdCard
+        );
+        assert_eq!(
+            DriveLocation::classify(Path::new("/mnt/data/steamapps/common/Game"), root, None),
+            DriveLocation::Internal
+        );
+        assert_eq!(
+            DriveLocation::classify(Path::new("/mnt/sdcard/steamapps/common/Game"), root, None),
+            DriveLocation::SdCard
+        );
     }
 }

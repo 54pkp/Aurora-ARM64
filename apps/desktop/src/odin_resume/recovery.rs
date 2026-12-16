@@ -288,14 +288,10 @@ pub(crate) enum ReconnectTick {
     },
 }
 
-/// Transient network / DNS error classification reusing the same discipline as
-/// `client::session::is_transient_dns_or_network_message`.
-///
-/// Auth rejections, credential errors, and local file/game errors return `false`
-/// so they are never silently swallowed.
-pub(crate) fn is_transient_network_error(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    if [
+/// Auth rejections, credential errors, and local file/game errors are never
+/// treated as transient, even inside the boot / post-wake grace windows.
+fn is_non_transient_error(lower: &str) -> bool {
+    [
         "access denied",
         "invalid password",
         "steam guard",
@@ -303,14 +299,62 @@ pub(crate) fn is_transient_network_error(msg: &str) -> bool {
         "permission denied",
         "no saved sign-in",
         "no saved login",
+        "revoked",
         "close the game",
         "already running",
         "not enough",
     ]
     .into_iter()
     .any(|non_transient| lower.contains(non_transient))
-    {
+}
+
+/// TLS certificate time-validity / verification failures caused by a stale
+/// pre-NTP RTC on cold boot or shortly after wake. Certificate validation stays
+/// strict; callers only retry the whole connection inside their bounded grace.
+fn is_tls_clock_skew_lower(lower: &str) -> bool {
+    if !(lower.contains("tls") || lower.contains("certificate")) {
         return false;
+    }
+    [
+        "tlsfailure",
+        "tls failure",
+        "tls error: certificate",
+        "certificate verify failed",
+        "certificate is not valid",
+        "certificate not valid",
+        "certificate has expired",
+        "certificate expired",
+        "certificate is not yet valid",
+        "certificate not yet valid",
+        "invalid peer certificate: expired",
+        "invalid peer certificate: notvalidyet",
+        "notvalidyet",
+        "not yet valid",
+    ]
+    .into_iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// True only for TLS certificate clock-skew / verify failures (never auth or
+/// credential errors), so callers may retry them inside their bounded grace.
+pub(crate) fn is_transient_tls_clock_skew_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    !is_non_transient_error(&lower) && is_tls_clock_skew_lower(&lower)
+}
+
+/// Transient network / DNS error classification reusing the same discipline as
+/// `client::session::is_transient_dns_or_network_message`, plus bounded
+/// cold-boot / post-wake TLS certificate clock-skew failures.
+///
+/// Auth rejections, credential errors, and local file/game errors return `false`
+/// so they are never silently swallowed.
+pub(crate) fn is_transient_network_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if is_non_transient_error(&lower) {
+        return false;
+    }
+    if is_tls_clock_skew_lower(&lower) {
+        return true;
     }
     [
         "failed to lookup address information",
@@ -1198,5 +1242,90 @@ mod tests {
         assert_eq!(wake2.reconciliation, GameReconciliation::BigPictureActive);
         assert_eq!(wake2.pad_refresh, PadRefreshAction::FullRescan);
         assert_eq!(recovery.dpms_toggles(), 0);
+    }
+
+    #[test]
+    fn tls_cert_clock_skew_errors_are_transient_only_inside_grace_and_never_auth() {
+        for msg in [
+            "TLS error: certificate verify failed",
+            "websocket: TLS error: invalid peer certificate: Expired",
+            "certificate is not valid",
+            "TlsFailure",
+        ] {
+            assert!(is_transient_network_error(msg), "expected transient: {msg:?}");
+            assert!(is_transient_tls_clock_skew_error(msg), "expected tls clock skew: {msg:?}");
+        }
+        for msg in [
+            "Access denied (saved login may have been revoked)",
+            "Invalid password",
+            "Steam Guard code required",
+            "Account logon denied",
+            "permission denied",
+        ] {
+            assert!(!is_transient_network_error(msg), "expected non-transient: {msg:?}");
+            assert!(!is_transient_tls_clock_skew_error(msg), "expected non-tls/non-transient: {msg:?}");
+        }
+
+        // Awake (outside the bounded post-wake grace) must never suppress/defer.
+        let mut awake = Recovery::default();
+        let msg = "TLS error: certificate verify failed";
+        assert!(!awake.should_suppress_network_error(msg));
+        assert!(!awake.defer_connection_error("alice".into(), msg.into(), true));
+        assert!(awake.deferred_account().is_none());
+    }
+
+    #[test]
+    fn tls_cert_clock_skew_retries_inside_grace_and_exhaustion_surfaces_real_error() {
+        let start = Instant::now();
+        let mut recovery = Recovery::default();
+        let before = big_picture_state(None, true);
+        recovery.on_prepare_for_sleep(before.as_snapshot());
+        let mut after = before;
+        after.is_online = false;
+        after.is_reconnecting = true;
+        let wake = recovery.on_wake(start, after, false);
+        assert!(wake.reconnect_grace_started);
+
+        let msg = "TLS error: certificate verify failed";
+        assert!(recovery.defer_connection_error("alice".into(), msg.into(), true));
+        assert_eq!(recovery.deferred_account(), Some("alice"));
+        // Auth failures inside the same grace window must not be deferred.
+        assert!(!recovery.defer_connection_error(
+            "alice".into(),
+            "Access denied (saved login may have been revoked)".into(),
+            true,
+        ));
+        assert_eq!(recovery.deferred_account(), Some("alice"));
+
+        let mut t = start;
+        let mut triggers = Vec::new();
+        let mut final_tick = None;
+        for _ in 0..32 {
+            match recovery.tick_reconnect(t, || true, false, true, false) {
+                Some(ReconnectTick::Wait(d)) => t += d.max(Duration::from_millis(1)),
+                Some(ReconnectTick::TriggerReconnect { attempt, next_wait }) => {
+                    triggers.push(attempt);
+                    t += next_wait.max(Duration::from_millis(1));
+                }
+                Some(tick @ ReconnectTick::Exhausted { .. }) => {
+                    final_tick = Some(tick);
+                    break;
+                }
+                other => panic!("unexpected tick: {other:?}"),
+            }
+        }
+        assert!(!triggers.is_empty());
+        assert!(t.saturating_duration_since(start) <= RECONNECT_GRACE_BUDGET);
+        assert!(!recovery.network_popups_paused());
+        assert_eq!(
+            final_tick,
+            Some(ReconnectTick::Exhausted {
+                deferred_connection_error: Some(DeferredConnectionError {
+                    account: "alice".into(),
+                    message: msg.into(),
+                    offline_ready: true,
+                }),
+            })
+        );
     }
 }

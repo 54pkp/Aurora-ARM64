@@ -343,6 +343,15 @@ impl QamOverlayLifecycle {
     pub(crate) fn on_event(&mut self, event: LifecycleEvent) -> LifecycleAction {
         match event {
             LifecycleEvent::GameEnteredFullscreen { game_window } => {
+                if self.active_game != Some(game_window) {
+                    // A fresh game gets a clean debounce window and cannot inherit
+                    // a stale held-button drain from a previous game.
+                    self.debouncer.reset();
+                    if self.phase == OverlayPhase::Closed {
+                        self.pad_captured = false;
+                        self.pad_draining = false;
+                    }
+                }
                 self.active_game = Some(game_window);
                 self.launcher_deferred = true;
                 LifecycleAction::None
@@ -352,6 +361,15 @@ impl QamOverlayLifecycle {
                     return LifecycleAction::None;
                 }
                 self.active_game = None;
+                self.debouncer.reset();
+                // Game exit / focus loss clears held-button capture. While an
+                // overlay is actively visible it still owns the pad until it is
+                // dismissed; once teardown has begun there is no game left to
+                // drain stale held inputs back to.
+                if !matches!(self.phase, OverlayPhase::Opening | OverlayPhase::Visible) {
+                    self.pad_captured = false;
+                    self.pad_draining = false;
+                }
                 if self.phase == OverlayPhase::Closed && self.launcher_deferred {
                     self.launcher_deferred = false;
                     return LifecycleAction::RestoreLauncherFullscreen;
@@ -376,6 +394,9 @@ impl QamOverlayLifecycle {
                     OverlayPhase::Opening => {
                         // Suppress duplicate triggers before the first frame maps
                         // so a switch bounce cannot dismiss QAM before it appears.
+                        // Still record the accepted timing so a bounce right after
+                        // map cannot slip through against the original open press.
+                        let _ = self.debouncer.try_accept(trigger, now);
                         LifecycleAction::None
                     }
                     OverlayPhase::Visible => {
@@ -392,6 +413,9 @@ impl QamOverlayLifecycle {
                     }
                     OverlayPhase::Closing => {
                         // Never accept new chord input until teardown finishes.
+                        // Update the per-trigger window so post-teardown bounce
+                        // cannot immediately reopen the overlay.
+                        let _ = self.debouncer.try_accept(trigger, now);
                         LifecycleAction::None
                     }
                 }
@@ -416,9 +440,7 @@ impl QamOverlayLifecycle {
                 self.active_overlay = None;
                 self.egl_alive = false;
                 self.repaint_timer_active = false;
-                if self.pad_captured {
-                    self.pad_draining = true;
-                }
+                self.pad_draining = self.pad_captured;
                 if let Some(game_window) = self.active_game {
                     LifecycleAction::RestoreGameFocus { game_window }
                 } else if self.launcher_deferred {
@@ -429,8 +451,12 @@ impl QamOverlayLifecycle {
                 }
             }
             LifecycleEvent::PadReleased => {
-                self.pad_captured = false;
-                self.pad_draining = false;
+                // Ignore stale release-drain notifications from a previous
+                // overlay generation while a new overlay is opening/visible.
+                if matches!(self.phase, OverlayPhase::Closing | OverlayPhase::Closed) {
+                    self.pad_captured = false;
+                    self.pad_draining = false;
+                }
                 LifecycleAction::None
             }
             LifecycleEvent::StrayLauncherFocus => {
@@ -442,19 +468,41 @@ impl QamOverlayLifecycle {
                 }
                 if self.phase == OverlayPhase::Closed {
                     self.launcher_deferred = false;
+                    // Focus fell back to the launcher with no game left:
+                    // release any stale drain-held capture and debounce state.
+                    self.pad_captured = false;
+                    self.pad_draining = false;
+                    self.debouncer.reset();
                 }
                 LifecycleAction::None
             }
             LifecycleEvent::SessionInvalidated => {
                 self.debouncer.reset();
-                if self.phase != OverlayPhase::Closed {
-                    self.phase = OverlayPhase::Closing;
-                    self.active_overlay = None;
-                    self.repaint_timer_active = false;
-                    self.pad_draining = self.pad_captured;
-                    return LifecycleAction::CloseLayer;
+                match self.phase {
+                    OverlayPhase::Closed => {
+                        // Session boundary must not leave a pad capture/drain
+                        // orphaned in the closed state.
+                        self.pad_captured = false;
+                        self.pad_draining = false;
+                        self.egl_alive = false;
+                        self.repaint_timer_active = false;
+                        LifecycleAction::None
+                    }
+                    OverlayPhase::Opening | OverlayPhase::Visible => {
+                        self.phase = OverlayPhase::Closing;
+                        self.active_overlay = None;
+                        self.repaint_timer_active = false;
+                        self.pad_draining = self.pad_captured;
+                        LifecycleAction::CloseLayer
+                    }
+                    OverlayPhase::Closing => {
+                        // Teardown already in flight; never emit a duplicate CloseLayer.
+                        self.active_overlay = None;
+                        self.repaint_timer_active = false;
+                        self.pad_draining = self.pad_captured;
+                        LifecycleAction::None
+                    }
                 }
-                LifecycleAction::None
             }
         }
     }
@@ -761,5 +809,529 @@ mod tests {
             hardware: 213,
         };
         assert!(!verify_direct_scanout_recovery_contract(full, menu, regressed));
+    }
+
+    #[test]
+    fn debounce_boundary_is_inclusive_and_rejected_calls_do_not_extend_window() {
+        let mut debouncer = ChordDebouncer::new();
+        let t0 = Instant::now();
+
+        assert!(debouncer.can_accept(ChordTrigger::Guide, t0));
+        assert!(debouncer.try_accept(ChordTrigger::Guide, t0));
+        // Just under the boundary is rejected.
+        let just_before = t0 + CHORD_DEBOUNCE - Duration::from_nanos(1);
+        assert!(!debouncer.can_accept(ChordTrigger::Guide, just_before));
+        // Rejected bounces must not push the deadline forward.
+        assert!(!debouncer.try_accept(ChordTrigger::Guide, t0 + Duration::from_millis(170)));
+        assert!(!debouncer.try_accept(ChordTrigger::Guide, just_before));
+        assert!(debouncer.can_accept(ChordTrigger::Guide, t0 + CHORD_DEBOUNCE));
+
+        // Exactly at CHORD_DEBOUNCE is accepted and starts a fresh window.
+        let accepted = t0 + CHORD_DEBOUNCE;
+        assert!(debouncer.try_accept(ChordTrigger::Guide, accepted));
+        assert!(!debouncer.try_accept(
+            ChordTrigger::Guide,
+            accepted + CHORD_DEBOUNCE - Duration::from_millis(1)
+        ));
+        // Out-of-order / stale timestamps are rejected and cannot regress the slot.
+        assert!(!debouncer.try_accept(ChordTrigger::Guide, t0));
+        assert!(debouncer.try_accept(ChordTrigger::Guide, accepted + CHORD_DEBOUNCE));
+    }
+
+    #[test]
+    fn game_exit_during_pad_drain_clears_held_state_and_restores_launcher() {
+        for backend in [
+            CompositorBackend::SwayVulkan,
+            CompositorBackend::SwayGles,
+            CompositorBackend::KwinWayland,
+        ] {
+            let mut lc = QamOverlayLifecycle::new(backend);
+            let t0 = Instant::now();
+
+            lc.on_event(LifecycleEvent::GameEnteredFullscreen { game_window: 42 });
+            assert_eq!(
+                lc.on_event(LifecycleEvent::ChordTriggered {
+                    trigger: ChordTrigger::QuickAccess,
+                    now: t0,
+                }),
+                LifecycleAction::OpenLayer {
+                    kind: OverlayKind::QuickAccess,
+                }
+            );
+            lc.on_event(LifecycleEvent::LayerMapped);
+            assert_eq!(
+                lc.on_event(LifecycleEvent::DismissRequested),
+                LifecycleAction::CloseLayer
+            );
+            assert_eq!(
+                lc.on_event(LifecycleEvent::LayerDestroyed),
+                LifecycleAction::RestoreGameFocus { game_window: 42 }
+            );
+            // Layer is gone, but the pad is still draining held chord buttons.
+            assert!(lc.overhead().pad_captured);
+            assert!(lc.overhead().direct_scanout_eligible);
+            assert!(!lc.has_zero_background_overhead());
+
+            // Game exits mid-drain: no game is left to receive the held buttons.
+            assert_eq!(
+                lc.on_event(LifecycleEvent::GameExited { game_window: 42 }),
+                LifecycleAction::RestoreLauncherFullscreen
+            );
+            assert_eq!(lc.focus_owner(), FocusOwner::Launcher);
+            assert!(!lc.launcher_deferred());
+            assert!(!lc.overhead().pad_captured);
+            assert!(!lc.overhead().direct_scanout_eligible);
+            assert!(lc.has_zero_background_overhead());
+        }
+    }
+
+    #[test]
+    fn game_exit_during_closing_clears_drain_and_never_restores_departed_game() {
+        let mut lc = QamOverlayLifecycle::new(CompositorBackend::SwayVulkan);
+        let t0 = Instant::now();
+
+        lc.on_event(LifecycleEvent::GameEnteredFullscreen { game_window: 9 });
+        lc.on_event(LifecycleEvent::ChordTriggered {
+            trigger: ChordTrigger::Guide,
+            now: t0,
+        });
+        lc.on_event(LifecycleEvent::LayerMapped);
+        assert_eq!(
+            lc.on_event(LifecycleEvent::DismissRequested),
+            LifecycleAction::CloseLayer
+        );
+        assert_eq!(lc.phase(), OverlayPhase::Closing);
+
+        // Game exits while the layer surface is still being unmapped.
+        assert_eq!(
+            lc.on_event(LifecycleEvent::GameExited { game_window: 9 }),
+            LifecycleAction::None
+        );
+        assert_eq!(lc.focus_owner(), FocusOwner::Launcher);
+        assert!(!lc.overhead().pad_captured);
+
+        assert_eq!(
+            lc.on_event(LifecycleEvent::LayerDestroyed),
+            LifecycleAction::RestoreLauncherFullscreen
+        );
+        assert!(!lc.launcher_deferred());
+        // No PadReleased needed: held state was cleared when the game exited.
+        assert!(lc.has_zero_background_overhead());
+        assert_eq!(lc.focus_owner(), FocusOwner::Launcher);
+    }
+
+    #[test]
+    fn session_invalidation_clears_closed_drain_and_preserves_direct_scanout() {
+        let mut lc = QamOverlayLifecycle::new(CompositorBackend::KwinWayland);
+        let t0 = Instant::now();
+
+        lc.on_event(LifecycleEvent::GameEnteredFullscreen { game_window: 11 });
+        lc.on_event(LifecycleEvent::ChordTriggered {
+            trigger: ChordTrigger::QuickAccess,
+            now: t0,
+        });
+        lc.on_event(LifecycleEvent::LayerMapped);
+        lc.on_event(LifecycleEvent::DismissRequested);
+        assert_eq!(
+            lc.on_event(LifecycleEvent::LayerDestroyed),
+            LifecycleAction::RestoreGameFocus { game_window: 11 }
+        );
+        assert!(lc.overhead().pad_captured);
+        assert!(!lc.has_zero_background_overhead());
+
+        assert_eq!(
+            lc.on_event(LifecycleEvent::SessionInvalidated),
+            LifecycleAction::None
+        );
+        assert!(lc.has_zero_background_overhead());
+        assert!(!lc.overhead().pad_captured);
+        assert!(lc.overhead().direct_scanout_eligible);
+        assert_eq!(lc.focus_owner(), FocusOwner::Game(11));
+        assert!(lc.launcher_deferred());
+
+        // Session invalidation reset the debouncer: the next game chord is
+        // accepted immediately even though it is within CHORD_DEBOUNCE of t0.
+        assert_eq!(
+            lc.on_event(LifecycleEvent::ChordTriggered {
+                trigger: ChordTrigger::QuickAccess,
+                now: t0 + Duration::from_millis(1),
+            }),
+            LifecycleAction::OpenLayer {
+                kind: OverlayKind::QuickAccess,
+            }
+        );
+    }
+
+    #[test]
+    fn session_invalidation_emits_single_close_and_teardown_still_finishes() {
+        let mut lc = QamOverlayLifecycle::new(CompositorBackend::SwayVulkan);
+        let t0 = Instant::now();
+
+        lc.on_event(LifecycleEvent::GameEnteredFullscreen { game_window: 5 });
+        lc.on_event(LifecycleEvent::ChordTriggered {
+            trigger: ChordTrigger::Guide,
+            now: t0,
+        });
+        lc.on_event(LifecycleEvent::LayerMapped);
+
+        assert_eq!(
+            lc.on_event(LifecycleEvent::SessionInvalidated),
+            LifecycleAction::CloseLayer
+        );
+        assert_eq!(lc.phase(), OverlayPhase::Closing);
+        assert_eq!(lc.active_overlay(), None);
+        assert!(!lc.overhead().repaint_timer_active);
+        assert!(lc.overhead().pad_captured);
+
+        // Repeated invalidation during teardown must not emit a second CloseLayer.
+        assert_eq!(
+            lc.on_event(LifecycleEvent::SessionInvalidated),
+            LifecycleAction::None
+        );
+        assert_eq!(lc.phase(), OverlayPhase::Closing);
+        // Late mapped/chord notifications cannot resurrect the closing overlay.
+        assert_eq!(lc.on_event(LifecycleEvent::LayerMapped), LifecycleAction::None);
+        assert_eq!(
+            lc.on_event(LifecycleEvent::ChordTriggered {
+                trigger: ChordTrigger::Guide,
+                now: t0 + CHORD_DEBOUNCE,
+            }),
+            LifecycleAction::None
+        );
+        assert_eq!(lc.phase(), OverlayPhase::Closing);
+
+        assert_eq!(
+            lc.on_event(LifecycleEvent::LayerDestroyed),
+            LifecycleAction::RestoreGameFocus { game_window: 5 }
+        );
+        assert!(!lc.has_zero_background_overhead());
+        assert_eq!(lc.on_event(LifecycleEvent::PadReleased), LifecycleAction::None);
+        assert!(lc.has_zero_background_overhead());
+        assert!(lc.overhead().direct_scanout_eligible);
+        // Duplicate destroy is a no-op and must not re-emit focus restoration.
+        assert_eq!(
+            lc.on_event(LifecycleEvent::LayerDestroyed),
+            LifecycleAction::None
+        );
+    }
+
+    #[test]
+    fn stale_pad_released_cannot_uncapture_active_or_reopened_overlay() {
+        let mut lc = QamOverlayLifecycle::new(CompositorBackend::SwayVulkan);
+        let t0 = Instant::now();
+
+        lc.on_event(LifecycleEvent::GameEnteredFullscreen { game_window: 42 });
+        assert_eq!(
+            lc.on_event(LifecycleEvent::ChordTriggered {
+                trigger: ChordTrigger::QuickAccess,
+                now: t0,
+            }),
+            LifecycleAction::OpenLayer {
+                kind: OverlayKind::QuickAccess,
+            }
+        );
+        // A late PadReleased from a previous generation must not strip capture
+        // while the new overlay is opening or visible.
+        assert_eq!(lc.on_event(LifecycleEvent::PadReleased), LifecycleAction::None);
+        assert!(lc.overhead().pad_captured);
+        lc.on_event(LifecycleEvent::LayerMapped);
+        assert_eq!(lc.on_event(LifecycleEvent::PadReleased), LifecycleAction::None);
+        assert!(lc.overhead().pad_captured);
+        assert!(lc.overhead().layer_surface_mapped);
+
+        lc.on_event(LifecycleEvent::DismissRequested);
+        assert_eq!(
+            lc.on_event(LifecycleEvent::LayerDestroyed),
+            LifecycleAction::RestoreGameFocus { game_window: 42 }
+        );
+        assert!(lc.overhead().pad_captured);
+
+        // Rapid reopen while the previous drain is still pending reuses capture.
+        assert_eq!(
+            lc.on_event(LifecycleEvent::ChordTriggered {
+                trigger: ChordTrigger::QuickAccess,
+                now: t0 + CHORD_DEBOUNCE,
+            }),
+            LifecycleAction::OpenLayer {
+                kind: OverlayKind::QuickAccess,
+            }
+        );
+        assert!(lc.overhead().pad_captured);
+        assert_eq!(lc.on_event(LifecycleEvent::PadReleased), LifecycleAction::None);
+        assert!(lc.overhead().pad_captured);
+        lc.on_event(LifecycleEvent::LayerMapped);
+        lc.on_event(LifecycleEvent::DismissRequested);
+        assert_eq!(
+            lc.on_event(LifecycleEvent::LayerDestroyed),
+            LifecycleAction::RestoreGameFocus { game_window: 42 }
+        );
+        lc.on_event(LifecycleEvent::PadReleased);
+        assert!(lc.has_zero_background_overhead());
+    }
+
+    #[test]
+    fn chord_storm_while_opening_or_closing_is_debounced_and_suppressed() {
+        let mut lc = QamOverlayLifecycle::new(CompositorBackend::KwinWayland);
+        let t0 = Instant::now();
+
+        lc.on_event(LifecycleEvent::GameEnteredFullscreen { game_window: 8 });
+        assert_eq!(
+            lc.on_event(LifecycleEvent::ChordTriggered {
+                trigger: ChordTrigger::Guide,
+                now: t0,
+            }),
+            LifecycleAction::OpenLayer {
+                kind: OverlayKind::GuideMenu,
+            }
+        );
+        // Fast duplicate/cross chatter before map never queues close/switch.
+        for (ms, trigger) in [
+            (10, ChordTrigger::Guide),
+            (20, ChordTrigger::QuickAccess),
+            (40, ChordTrigger::Keyboard),
+        ] {
+            assert_eq!(
+                lc.on_event(LifecycleEvent::ChordTriggered {
+                    trigger,
+                    now: t0 + Duration::from_millis(ms),
+                }),
+                LifecycleAction::None
+            );
+            assert_eq!(lc.phase(), OverlayPhase::Opening);
+        }
+        lc.on_event(LifecycleEvent::LayerMapped);
+
+        // The chatter timestamps recorded during Opening still debounce repeats
+        // immediately after the first frame maps.
+        assert_eq!(
+            lc.on_event(LifecycleEvent::ChordTriggered {
+                trigger: ChordTrigger::QuickAccess,
+                now: t0 + Duration::from_millis(60),
+            }),
+            LifecycleAction::None
+        );
+        assert_eq!(lc.phase(), OverlayPhase::Visible);
+        // Cross-trigger switch is allowed once that trigger's window expires.
+        assert_eq!(
+            lc.on_event(LifecycleEvent::ChordTriggered {
+                trigger: ChordTrigger::QuickAccess,
+                now: t0 + Duration::from_millis(20) + CHORD_DEBOUNCE,
+            }),
+            LifecycleAction::SwitchOverlay {
+                kind: OverlayKind::QuickAccess,
+            }
+        );
+
+        assert_eq!(
+            lc.on_event(LifecycleEvent::DismissRequested),
+            LifecycleAction::CloseLayer
+        );
+        // A press during Closing is ignored, but refreshes the debounce window
+        // so a post-teardown bounce cannot reopen the overlay.
+        let closing_press = t0 + Duration::from_millis(20) + CHORD_DEBOUNCE * 2;
+        assert_eq!(
+            lc.on_event(LifecycleEvent::ChordTriggered {
+                trigger: ChordTrigger::QuickAccess,
+                now: closing_press,
+            }),
+            LifecycleAction::None
+        );
+        assert_eq!(lc.phase(), OverlayPhase::Closing);
+        assert_eq!(
+            lc.on_event(LifecycleEvent::LayerDestroyed),
+            LifecycleAction::RestoreGameFocus { game_window: 8 }
+        );
+        assert_eq!(
+            lc.on_event(LifecycleEvent::ChordTriggered {
+                trigger: ChordTrigger::QuickAccess,
+                now: closing_press + CHORD_DEBOUNCE - Duration::from_millis(1),
+            }),
+            LifecycleAction::None
+        );
+        assert_eq!(lc.phase(), OverlayPhase::Closed);
+        assert!(lc.overhead().direct_scanout_eligible);
+        assert_eq!(
+            lc.on_event(LifecycleEvent::ChordTriggered {
+                trigger: ChordTrigger::QuickAccess,
+                now: closing_press + CHORD_DEBOUNCE,
+            }),
+            LifecycleAction::OpenLayer {
+                kind: OverlayKind::QuickAccess,
+            }
+        );
+    }
+
+    #[test]
+    fn game_switch_resets_debounce_and_drops_stale_drain() {
+        let mut lc = QamOverlayLifecycle::new(CompositorBackend::KwinWayland);
+        let t0 = Instant::now();
+
+        lc.on_event(LifecycleEvent::GameEnteredFullscreen { game_window: 1 });
+        assert_eq!(
+            lc.on_event(LifecycleEvent::ChordTriggered {
+                trigger: ChordTrigger::QuickAccess,
+                now: t0,
+            }),
+            LifecycleAction::OpenLayer {
+                kind: OverlayKind::QuickAccess,
+            }
+        );
+        lc.on_event(LifecycleEvent::LayerMapped);
+        lc.on_event(LifecycleEvent::DismissRequested);
+        assert_eq!(
+            lc.on_event(LifecycleEvent::LayerDestroyed),
+            LifecycleAction::RestoreGameFocus { game_window: 1 }
+        );
+        assert!(lc.overhead().pad_captured);
+
+        // A different game takes over without a clean GameExited for the old one.
+        assert_eq!(
+            lc.on_event(LifecycleEvent::GameEnteredFullscreen { game_window: 2 }),
+            LifecycleAction::None
+        );
+        assert_eq!(lc.focus_owner(), FocusOwner::Game(2));
+        assert!(lc.launcher_deferred());
+        assert!(lc.has_zero_background_overhead());
+        assert!(lc.overhead().direct_scanout_eligible);
+
+        // Stale exit from the old window cannot un-defer or restore focus.
+        assert_eq!(
+            lc.on_event(LifecycleEvent::GameExited { game_window: 1 }),
+            LifecycleAction::None
+        );
+        // Debounce was reset for the new game: chord within 180ms of t0 opens.
+        assert_eq!(
+            lc.on_event(LifecycleEvent::ChordTriggered {
+                trigger: ChordTrigger::QuickAccess,
+                now: t0 + Duration::from_millis(10),
+            }),
+            LifecycleAction::OpenLayer {
+                kind: OverlayKind::QuickAccess,
+            }
+        );
+        lc.on_event(LifecycleEvent::LayerMapped);
+        lc.on_event(LifecycleEvent::DismissRequested);
+        assert_eq!(
+            lc.on_event(LifecycleEvent::LayerDestroyed),
+            LifecycleAction::RestoreGameFocus { game_window: 2 }
+        );
+        lc.on_event(LifecycleEvent::PadReleased);
+        assert!(lc.has_zero_background_overhead());
+    }
+
+    #[test]
+    fn stray_focus_preserves_game_capture_but_clears_closed_launcher_drain() {
+        // Active game + closed overlay draining pad: stray focus must be ignored.
+        let mut game_lc = QamOverlayLifecycle::new(CompositorBackend::SwayVulkan);
+        let t0 = Instant::now();
+        game_lc.on_event(LifecycleEvent::GameEnteredFullscreen { game_window: 3 });
+        game_lc.on_event(LifecycleEvent::ChordTriggered {
+            trigger: ChordTrigger::Guide,
+            now: t0,
+        });
+        game_lc.on_event(LifecycleEvent::LayerMapped);
+        game_lc.on_event(LifecycleEvent::DismissRequested);
+        assert_eq!(
+            game_lc.on_event(LifecycleEvent::LayerDestroyed),
+            LifecycleAction::RestoreGameFocus { game_window: 3 }
+        );
+        assert_eq!(
+            game_lc.on_event(LifecycleEvent::StrayLauncherFocus),
+            LifecycleAction::None
+        );
+        assert!(game_lc.launcher_deferred());
+        assert_eq!(game_lc.focus_owner(), FocusOwner::Game(3));
+        assert!(game_lc.overhead().pad_captured);
+        assert!(game_lc.overhead().direct_scanout_eligible);
+        assert_eq!(
+            game_lc.on_event(LifecycleEvent::GameExited { game_window: 3 }),
+            LifecycleAction::RestoreLauncherFullscreen
+        );
+        assert!(game_lc.has_zero_background_overhead());
+
+        // Game exited while overlay visible: overlay keeps pad until dismissed,
+        // then launcher focus with no game clears the remaining drain.
+        let mut launcher_lc = QamOverlayLifecycle::new(CompositorBackend::SwayVulkan);
+        launcher_lc.on_event(LifecycleEvent::GameEnteredFullscreen { game_window: 4 });
+        launcher_lc.on_event(LifecycleEvent::ChordTriggered {
+            trigger: ChordTrigger::Guide,
+            now: t0,
+        });
+        launcher_lc.on_event(LifecycleEvent::LayerMapped);
+        assert_eq!(
+            launcher_lc.on_event(LifecycleEvent::GameExited { game_window: 4 }),
+            LifecycleAction::None
+        );
+        assert_eq!(
+            launcher_lc.focus_owner(),
+            FocusOwner::Overlay(OverlayKind::GuideMenu)
+        );
+        assert!(launcher_lc.overhead().pad_captured);
+        assert!(launcher_lc.launcher_deferred());
+        assert_eq!(
+            launcher_lc.on_event(LifecycleEvent::StrayLauncherFocus),
+            LifecycleAction::None
+        );
+        assert!(launcher_lc.launcher_deferred());
+        launcher_lc.on_event(LifecycleEvent::DismissRequested);
+        assert_eq!(
+            launcher_lc.on_event(LifecycleEvent::LayerDestroyed),
+            LifecycleAction::RestoreLauncherFullscreen
+        );
+        assert!(!launcher_lc.launcher_deferred());
+        assert!(launcher_lc.overhead().pad_captured);
+        assert_eq!(
+            launcher_lc.on_event(LifecycleEvent::StrayLauncherFocus),
+            LifecycleAction::None
+        );
+        assert!(launcher_lc.has_zero_background_overhead());
+        assert!(!launcher_lc.overhead().pad_captured);
+    }
+
+    #[test]
+    fn scanout_contract_rejects_degenerate_and_partial_scanout_samples() {
+        let zero = ScanoutPhaseCounts {
+            presented: 0,
+            zero_copy: 0,
+            hardware: 0,
+        };
+        assert!(!zero.is_full_direct_scanout());
+        assert!(!zero.is_composited_menu());
+
+        let partial_hw = ScanoutPhaseCounts {
+            presented: 10,
+            zero_copy: 10,
+            hardware: 9,
+        };
+        assert!(!partial_hw.is_full_direct_scanout());
+
+        let composited = ScanoutPhaseCounts {
+            presented: 3,
+            zero_copy: 0,
+            hardware: 3,
+        };
+        assert!(composited.is_composited_menu());
+        assert!(!composited.is_full_direct_scanout());
+        assert!(!verify_direct_scanout_recovery_contract(
+            partial_hw,
+            composited,
+            partial_hw
+        ));
+
+        assert!(should_suppress_repeat_fullscreen(
+            None,
+            Some(OsStr::new("kwin")),
+            false
+        ));
+        assert!(should_suppress_repeat_fullscreen(
+            Some(OsStr::new("0")),
+            None,
+            true
+        ));
+        assert!(!should_suppress_repeat_fullscreen(
+            None,
+            Some(OsStr::new("sway-vk")),
+            true
+        ));
     }
 }

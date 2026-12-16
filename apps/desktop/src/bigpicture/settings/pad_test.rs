@@ -7,7 +7,7 @@ mod tests;
 
 use super::{BigPicture, CONTROLLER, Page, Row, act};
 use crate::bigpicture::{Playback, input::Press};
-use super::pad_details::{addressable, controller_label};
+use super::pad_details::{addressable, controller_label, is_sysfs};
 use client::{DetectedController, DetectionSnapshot, LiveInput, PadCalibration};
 use egui::{Context, Id, Ui};
 use i18n::t;
@@ -57,7 +57,8 @@ impl Device {
 
     /// The slot may change when a different controller disconnects.
     fn matches(&self, pad: &DetectedController) -> bool {
-        pad.backend != "sysfs"
+        !is_sysfs(pad.backend)
+            && !self.id.trim().is_empty()
             && self.id == pad.id
             && self.backend == pad.backend
             && self.name == pad.name
@@ -92,32 +93,48 @@ fn is_xbox360_pad(pad: &Device) -> bool {
 }
 
 #[cfg(any(test, target_os = "linux"))]
+fn sanitize_target_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(
+                    ch,
+                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}'
+                )
+        })
+        .skip_while(|ch| ch.is_whitespace())
+        .take(32)
+        .collect::<String>()
+        .trim_end()
+        .to_ascii_lowercase()
+}
+
+#[cfg(any(test, target_os = "linux"))]
 fn is_xbox360_target_name(kind: &str) -> bool {
-    let kind = kind.trim();
-    kind.eq_ignore_ascii_case("xb360") || kind.eq_ignore_ascii_case("xbox-360")
+    let kind = sanitize_target_token(kind);
+    matches!(kind.as_str(), "xb360" | "xbox-360" | "xbox360")
 }
 
 #[cfg(any(test, target_os = "linux"))]
 fn classify_motion_reason(pad: &Device, active_targets: Option<&[String]>) -> MotionReason {
-    if pad.has_gyro || !is_xbox360_pad(pad) {
+    if pad.has_gyro || is_sysfs(pad.backend) || !is_xbox360_pad(pad) {
         return MotionReason::HardwareUnavailable;
     }
     let Some(targets) = active_targets else {
         return MotionReason::HardwareUnavailable;
     };
-    if !targets.iter().any(|t| is_xbox360_target_name(t)) {
+    let clean_targets: Vec<String> = targets
+        .iter()
+        .take(16)
+        .map(|s| sanitize_target_token(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !clean_targets.iter().any(|t| is_xbox360_target_name(t)) {
         return MotionReason::HardwareUnavailable;
     }
-    let mut pads: Vec<String> = targets
-        .iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| {
-            !s.is_empty()
-                && !matches!(
-                    s.to_ascii_lowercase().as_str(),
-                    "keyboard" | "mouse" | "dbus" | "touchpad" | "touchscreen"
-                )
-        })
+    let mut pads: Vec<String> = clean_targets
+        .into_iter()
+        .filter(|s| !matches!(s.as_str(), "keyboard" | "mouse" | "dbus" | "touchpad" | "touchscreen"))
         .collect();
     pads.sort_unstable();
     pads.dedup();
@@ -297,8 +314,16 @@ impl View {
     fn ingest_pads(&mut self, chosen: &Device, pads: &[DetectedController], swap: bool, now: Instant) -> bool {
         let previous = self.clone();
         let back = if swap { 0x1000 } else { 0x2000 };
-        let match_count = pads.iter().filter(|p| p.backend != "sysfs" && p.id.trim() == chosen.id.trim()).count();
+        let chosen_id = chosen.id.trim();
+        let match_count = if chosen_id.is_empty() {
+            0
+        } else {
+            pads.iter()
+                .filter(|p| !is_sysfs(p.backend) && p.id.trim() == chosen_id)
+                .count()
+        };
         if !self.disconnected
+            && !chosen_id.is_empty()
             && match_count == 1
             && let Some(pad) = pads.iter().find(|p| chosen.matches(p) && addressable(pads, p))
         {
@@ -310,7 +335,12 @@ impl View {
             self.seen.0 |= pressed.0 & !pending.0;
             self.live = Some(visible(&pad.live));
             self.stale = false;
-        } else if match_count == 0 && !self.stale && self.live.is_none() && !self.disconnected {
+        } else if !chosen_id.is_empty()
+            && match_count == 0
+            && !self.stale
+            && self.live.is_none()
+            && !self.disconnected
+        {
             // An inspection can start halfway through a host enumeration.
             // One empty publication at that boundary is inconclusive.
             self.stale = true;
@@ -322,6 +352,7 @@ impl View {
             self.seen = Buttons::default();
             self.opening = None;
             self.stale = false;
+            self.motion_reason = MotionReason::HardwareUnavailable;
         }
         // Only a release on this connection authorizes its next Back hold.
         // Forget missing, ambiguous and chorded sources independently.
@@ -397,7 +428,7 @@ impl Test {
                 let reason = classify_motion_reason(&probe_pad, targets.as_deref());
                 if let Some(view_lock) = weak.upgrade() {
                     let mut view = view_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if view.motion_reason != reason {
+                    if !view.disconnected && view.motion_reason != reason {
                         view.motion_reason = reason;
                         drop(view);
                         probe_wake.request_repaint_of(egui::ViewportId::ROOT);
@@ -475,10 +506,10 @@ pub(super) fn rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
             if !addressable(&devices.controllers, item) {
                 return Row::Info {
                     label: display_name,
-                    value: (if item.backend == "sysfs" { t!("No permissions") } else { t!("Input unavailable") }).into(),
+                    value: (if is_sysfs(item.backend) { t!("No permissions") } else { t!("Input unavailable") }).into(),
                 };
             }
-            let key = format!("ctrl-test-{}", item.id);
+            let key = format!("ctrl-test-{}", item.id.trim());
             let pad = Device::from(item);
             Row::Button {
                 key,
@@ -857,5 +888,98 @@ mod selection_tests {
         assert!(view.opening.is_none() && view.held.is_none() && !view.exit);
         assert_eq!(view.armed.len(), 1);
         assert_eq!(view.armed[0].id, "pad-2");
+    }
+
+    #[test]
+    fn empty_inventory_and_blank_chosen_id_handle_transitions_safely() {
+        let bp = BigPicture::default();
+        let empty_snap = DetectionSnapshot { backend: "SDL3", controllers: Vec::new(), note: None };
+        assert!(rows(&bp, &empty_snap).is_empty());
+
+        let t0 = Instant::now();
+        let blank_chosen = Device::from(&detected("   ", "Blank", "SDL3", 0));
+        let mut view = View::default();
+        assert!(view.ingest_pads(&blank_chosen, &[], false, t0));
+        assert!(view.disconnected && !view.stale && view.live.is_none());
+    }
+
+    #[test]
+    fn multi_controller_hotplug_clears_motion_reason_and_requires_neutral_before_exit() {
+        let t0 = Instant::now();
+        let chosen = Device::from(&detected("pad-1", "Xbox", "SDL3", 0));
+        let mut view = View {
+            motion_reason: MotionReason::VirtualXbox360 { target_profile: "xb360".into() },
+            ..Default::default()
+        };
+
+        // Two pads connected: pad-1 live, pad-2 neutral -> both armed.
+        assert!(view.ingest_pads(
+            &chosen,
+            &[detected("pad-1", "Xbox", "SDL3", 0), detected("pad-2", "DualSense", "SDL3", 0)],
+            false,
+            t0,
+        ));
+        assert!(view.live.is_some());
+        assert_eq!(view.armed.len(), 2);
+
+        // pad-1 unplugs while pad-3 hotplugs with Back already held; pad-2 stays neutral.
+        assert!(view.ingest_pads(
+            &chosen,
+            &[detected("pad-3", "Switch", "SDL3", 0x2000), detected("pad-2", "DualSense", "SDL3", 0)],
+            false,
+            t0 + Duration::from_millis(50),
+        ));
+        assert!(view.disconnected && view.live.is_none());
+        assert_eq!(view.motion_reason, MotionReason::HardwareUnavailable);
+        assert_eq!(view.armed.len(), 1);
+        assert_eq!(view.armed[0].id, "pad-2");
+
+        // pad-3 keeping Back held cannot trigger exit because it never reported neutral.
+        assert!(!view.ingest_pads(
+            &chosen,
+            &[detected("pad-3", "Switch", "SDL3", 0x2000), detected("pad-2", "DualSense", "SDL3", 0)],
+            false,
+            t0 + Duration::from_millis(50) + HOLD,
+        ));
+        assert!(!view.exit);
+    }
+
+    #[test]
+    fn inputplumber_target_classification_sanitizes_and_deduplicates_read_only_tokens() {
+        let mut xb360 = Device::from(&detected("sdl-1", "Microsoft X-Box 360 pad", "SDL3", 0));
+        xb360.vendor = 0x045e;
+        xb360.product = 0x028e;
+        xb360.has_gyro = false;
+
+        let messy = vec![
+            "  XB360\n".into(),
+            "xb360".into(),
+            "\u{202e}Deck-UHID\t".into(),
+            "KEYBOARD".into(),
+            "Mouse".into(),
+            "   ".into(),
+        ];
+        assert_eq!(
+            classify_motion_reason(&xb360, Some(&messy)),
+            MotionReason::VirtualXbox360 {
+                target_profile: "deck-uhid, xb360".into(),
+            }
+        );
+
+        let alt = vec!["Xbox360".into()];
+        assert_eq!(
+            classify_motion_reason(&xb360, Some(&alt)),
+            MotionReason::VirtualXbox360 {
+                target_profile: "xbox360".into(),
+            }
+        );
+
+        // A sysfs row is never classified as a live virtual Xbox 360 stream.
+        let mut sysfs_xb = xb360.clone();
+        sysfs_xb.backend = "sysfs";
+        assert_eq!(
+            classify_motion_reason(&sysfs_xb, Some(&alt)),
+            MotionReason::HardwareUnavailable
+        );
     }
 }

@@ -19,6 +19,45 @@ fn source(binding: &BindingChoice) -> &'static str {
     }
 }
 
+/// Effective Steam Input mode for a game, separating active Steam Input
+/// translation from direct/native controller input and conflicting states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum InputModeState {
+    SteamInputActive,
+    DisabledForGame,
+    ConflictAllFamiliesOff,
+    AllFamiliesOff,
+}
+
+impl InputModeState {
+    pub(in crate::bigpicture) fn resolve(mode: u8, families: &FamilyToggles) -> Self {
+        if mode == 2 {
+            Self::DisabledForGame
+        } else if client::resolve_steam_input(mode, families).enabled {
+            Self::SteamInputActive
+        } else if mode == 1 {
+            Self::ConflictAllFamiliesOff
+        } else {
+            Self::AllFamiliesOff
+        }
+    }
+
+    pub(in crate::bigpicture) fn layout_inactive_note(self) -> Option<&'static str> {
+        match self {
+            Self::SteamInputActive => None,
+            Self::DisabledForGame => Some(t!(
+                "Steam Input is off for this game. Direct controller input is used instead of saved layouts."
+            )),
+            Self::ConflictAllFamiliesOff => Some(t!(
+                "Steam Input is enabled for this game, but all controller types are off in Controller settings."
+            )),
+            Self::AllFamiliesOff => Some(t!(
+                "All controller types are off in Controller settings. Saved layouts are inactive."
+            )),
+        }
+    }
+}
+
 fn policy(mode: u8, families: &FamilyToggles) -> String {
     if mode == 2 {
         return t!("Steam Input is disabled for this game.").into();
@@ -43,7 +82,21 @@ fn describe(binding: &BindingChoice, mode: u8, families: &FamilyToggles) -> Stri
     // Do not infer game support from the saved layout.
     // This is a preference, not a receipt from the game.
     let gap = t!("In-game layout support depends on the game and launch method.");
-    format!("{saved}\n{policy}\n{gap}")
+    let mode_state = InputModeState::resolve(mode, families);
+    let extra = match mode_state {
+        InputModeState::ConflictAllFamiliesOff => mode_state.layout_inactive_note(),
+        InputModeState::DisabledForGame | InputModeState::AllFamiliesOff
+            if *binding != BindingChoice::Auto =>
+        {
+            mode_state.layout_inactive_note()
+        }
+        _ => None,
+    };
+    if let Some(extra) = extra {
+        format!("{saved}\n{policy}\n{extra}\n{gap}")
+    } else {
+        format!("{saved}\n{policy}\n{gap}")
+    }
 }
 
 pub(in crate::bigpicture) fn description(id: model::AppId, mode: u8) -> String {
@@ -67,9 +120,19 @@ pub(in crate::bigpicture) struct Item {
 }
 
 fn caption(raw: &str) -> String {
-    raw.chars().filter(|ch| !ch.is_control() && !matches!(
-        ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-    )).take(80).collect::<String>().trim().to_owned()
+    raw.chars()
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(
+                    ch,
+                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}'
+                )
+        })
+        .skip_while(|ch| ch.is_whitespace())
+        .take(80)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
 }
 
 pub(in crate::bigpicture) fn catalog(options: Vec<client::BindingOption>) -> Vec<Item> {
@@ -111,6 +174,16 @@ impl Item {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum SavedStatus {
+    /// The saved binding is present in the local catalog (including Automatic).
+    Listed,
+    /// Managed outside the local picker (external .vdf path or Workshop ID).
+    External,
+    /// A managed template, custom, or community binding whose local file is missing or invalid.
+    Missing,
+}
+
 #[derive(Default)]
 pub(in crate::bigpicture) struct Selection {
     visit: Option<Visit>,
@@ -127,6 +200,25 @@ impl Selection {
         }
         *self = Self { visit: Some(visit), saved: saved.clone(), ..Self::default() };
         true
+    }
+
+    pub(in crate::bigpicture) fn saved_status(&self, saved: &BindingChoice) -> SavedStatus {
+        if self.items.iter().any(|item| &item.choice == saved) {
+            SavedStatus::Listed
+        } else if matches!(saved, BindingChoice::LocalFile(_) | BindingChoice::Workshop(_)) {
+            SavedStatus::External
+        } else if *saved == BindingChoice::Auto {
+            SavedStatus::Listed
+        } else {
+            SavedStatus::Missing
+        }
+    }
+
+    pub(in crate::bigpicture) fn select_default(&mut self) -> bool {
+        let Some(index) = self.items.iter().position(|item| item.choice == BindingChoice::Auto) else {
+            return false;
+        };
+        self.select(index)
     }
 
     // Keep the catalog number visible all the way through confirmation.
@@ -326,5 +418,75 @@ mod tests {
         let global_off = describe(&BindingChoice::Auto, 0, &none);
         assert!(global_off.contains(t!("All controller types are off in Controller settings.")));
         assert!(!global_off.contains("PlayStation"));
+    }
+
+    #[test]
+    fn input_mode_state_detects_conflicts_and_disabled_games_cleanly() {
+        let off = FamilyToggles { xbox: false, playstation: false, switch_pro: false, generic: false };
+        let xbox = FamilyToggles { xbox: true, playstation: false, switch_pro: false, generic: false };
+
+        assert_eq!(InputModeState::resolve(0, &xbox), InputModeState::SteamInputActive);
+        assert_eq!(InputModeState::resolve(1, &xbox), InputModeState::SteamInputActive);
+        assert_eq!(InputModeState::resolve(99, &xbox), InputModeState::SteamInputActive);
+        assert!(InputModeState::SteamInputActive.layout_inactive_note().is_none());
+
+        assert_eq!(InputModeState::resolve(2, &xbox), InputModeState::DisabledForGame);
+        assert_eq!(InputModeState::resolve(2, &off), InputModeState::DisabledForGame);
+        assert!(InputModeState::DisabledForGame.layout_inactive_note().is_some());
+
+        assert_eq!(InputModeState::resolve(1, &off), InputModeState::ConflictAllFamiliesOff);
+        assert_eq!(InputModeState::resolve(0, &off), InputModeState::AllFamiliesOff);
+        assert_ne!(
+            InputModeState::ConflictAllFamiliesOff.layout_inactive_note(),
+            InputModeState::DisabledForGame.layout_inactive_note(),
+        );
+
+        let conflict_desc = describe(&BindingChoice::Auto, 1, &off);
+        assert!(conflict_desc.contains(InputModeState::ConflictAllFamiliesOff.layout_inactive_note().unwrap()));
+
+        let inactive_template = describe(
+            &BindingChoice::Template(TemplateChoice::BuiltIn(BuiltInTemplate::Gamepad)),
+            2,
+            &xbox,
+        );
+        assert!(inactive_template.contains(InputModeState::DisabledForGame.layout_inactive_note().unwrap()));
+    }
+
+    #[test]
+    fn missing_template_status_and_deterministic_per_app_reset_to_default() {
+        let missing = BindingChoice::Template(TemplateChoice::Installed(
+            String::from("deleted_template.vdf").try_into().unwrap(),
+        ));
+        let visit_a = Visit { owner: 1, game: 420, opened: 10 };
+        let visit_b = Visit { owner: 1, game: 730, opened: 10 };
+        let mut state = Selection::default();
+        state.bind(visit_a, &missing);
+        state.items = catalog(Vec::new());
+
+        assert_eq!(state.saved_status(&missing), SavedStatus::Missing);
+        assert_eq!(state.saved_status(&BindingChoice::Auto), SavedStatus::Listed);
+        assert_eq!(state.saved_status(&BindingChoice::LocalFile("x.vdf".into())), SavedStatus::External);
+        assert_eq!(state.saved_status(&BindingChoice::Workshop(99)), SavedStatus::External);
+
+        assert!(state.select_default());
+        assert_eq!(state.preview.as_ref().map(|item| &item.choice), Some(&BindingChoice::Auto));
+        // Wrong AppID must be rejected deterministically.
+        assert!(!state.commit(visit_b, &missing, |_| panic!("must not write another app")));
+        // Matching AppID resets cleanly to Automatic (default).
+        let mut written = None;
+        assert!(state.commit(visit_a, &missing, |choice| {
+            written = Some(choice.clone());
+            true
+        }));
+        assert_eq!(written, Some(BindingChoice::Auto));
+        assert_eq!(state.saved, BindingChoice::Auto);
+        assert_eq!(state.saved_status(&state.saved), SavedStatus::Listed);
+    }
+
+    #[test]
+    fn caption_strips_leading_padding_control_and_bidi_characters() {
+        let padded = format!("{}\n\u{202e}Odin 3 Layout\u{200f}   ", " ".repeat(90));
+        assert_eq!(caption(&padded), "Odin 3 Layout");
+        assert_eq!(caption(" \t\r\n\u{2066}\u{2069} "), "");
     }
 }

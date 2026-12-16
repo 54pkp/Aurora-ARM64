@@ -11,7 +11,7 @@
 
 use client::runtime_config::{
     BinaryKind, CompatToolOrigin, DiscoveredTool, EffectiveRuntime, GameRuntimeSnapshot,
-    GuestSteamclientState,
+    GuestSteamclientState, tool_name_matches,
 };
 use i18n::t;
 
@@ -122,7 +122,14 @@ pub(super) fn runtime_summary(effective: &EffectiveRuntime) -> (String, bool) {
         EffectiveRuntime::LinuxViaFex { is_64bit: true } => (t!("Linux x86-64 via FEX").to_owned(), false),
         EffectiveRuntime::LinuxViaFex { is_64bit: false } => (t!("Linux x86 via FEX").to_owned(), false),
         EffectiveRuntime::LinuxScript => (t!("Linux script launcher").to_owned(), false),
-        EffectiveRuntime::WindowsViaProton { tool_display, .. } => (clean_label(tool_display), false),
+        EffectiveRuntime::WindowsViaProton { tool_name, tool_display, .. } => {
+            let display = clean_label(tool_display);
+            if display.trim().is_empty() {
+                (clean_label(tool_name), false)
+            } else {
+                (display, false)
+            }
+        }
         EffectiveRuntime::Unavailable { reason } => (i18n::tr_dyn(reason), true),
     }
 }
@@ -164,22 +171,40 @@ pub(super) fn tool_choices(
         if !has_windows_build {
             return out;
         }
-        if let Some(tool) = default_tool_display {
+        if let Some(tool) = default_tool_display.map(clean_label).filter(|tool| !tool.trim().is_empty()) {
             out.push(ToolOption {
                 value: Some(client::DEFAULT_PROTON.to_owned()),
-                label: t!("Default Proton ({tool})", tool = clean_label(tool)),
+                label: t!("Default Proton ({tool})", tool = tool),
                 badge: "",
             });
         }
+    } else if !has_windows_build {
+        return out;
     }
+    let reserved = |name: &str| {
+        let name = name.trim();
+        name.is_empty()
+            || name.eq_ignore_ascii_case(client::NATIVE)
+            || name.eq_ignore_ascii_case(client::DEFAULT_PROTON)
+    };
+    let mut seen = std::collections::BTreeSet::new();
     for tool in tools {
+        if reserved(&tool.name) || !seen.insert(tool.name.trim().to_ascii_lowercase()) {
+            continue;
+        }
         let badge = match tool.origin {
             CompatToolOrigin::WineCellar => t!("Wine Cellar"),
             CompatToolOrigin::ValveProton | CompatToolOrigin::CustomCompatTool => "",
         };
+        let label = clean_label(&tool.display);
+        let label = if label.trim().is_empty() {
+            clean_label(&tool.name)
+        } else {
+            label
+        };
         out.push(ToolOption {
-            value: Some(tool.name.clone()),
-            label: clean_label(&tool.display),
+            value: Some(tool.name.trim().to_owned()),
+            label,
             badge,
         });
     }
@@ -190,17 +215,31 @@ pub(super) fn tool_choices(
 pub(super) fn current_tool_summary(snap: &GameRuntimeSnapshot) -> String {
     match snap.config.compat_tool.as_deref() {
         None => t!("Automatic").to_owned(),
-        Some(client::NATIVE) => t!("Native (Linux)").to_owned(),
-        Some(client::DEFAULT_PROTON) => match snap.default_tool_display.as_deref() {
-            Some(tool) => t!("Default Proton ({tool})", tool = clean_label(tool)),
+        Some(saved) if saved.eq_ignore_ascii_case(client::NATIVE) => t!("Native (Linux)").to_owned(),
+        Some(saved) if saved.eq_ignore_ascii_case(client::DEFAULT_PROTON) => match snap
+            .default_tool_display
+            .as_deref()
+            .map(clean_label)
+            .filter(|tool| !tool.trim().is_empty())
+        {
+            Some(tool) => t!("Default Proton ({tool})", tool = tool),
             None => t!("Default Proton").to_owned(),
         },
-        Some(saved) => snap
-            .tools
-            .iter()
-            .find(|t| t.name.eq_ignore_ascii_case(saved))
-            .map(|t| clean_label(&t.display))
-            .unwrap_or_else(|| clean_label(saved)),
+        Some(saved) => {
+            let saved = saved.trim();
+            snap.tools
+                .iter()
+                .find(|t| tool_name_matches(saved, &t.name))
+                .map(|t| {
+                    let display = clean_label(&t.display);
+                    if display.trim().is_empty() {
+                        clean_label(&t.name)
+                    } else {
+                        display
+                    }
+                })
+                .unwrap_or_else(|| clean_label(saved))
+        }
     }
 }
 
@@ -250,7 +289,7 @@ pub(super) fn guest_status_notice(state: &GuestSteamclientState) -> Option<Strin
 fn choice_matches(saved: Option<&str>, option: Option<&str>) -> bool {
     match (saved, option) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (Some(a), Some(b)) => tool_name_matches(a, b),
         _ => false,
     }
 }
@@ -325,7 +364,12 @@ pub(super) fn show(
     *y = card.bottom() + 12.0 * s;
 
     // 2. Per-game Compatibility Tool selector (Automatic / Proton / Wine Cellar).
-    let tool_icon = if snap.config.compat_tool.as_deref() == Some(client::NATIVE) {
+    let tool_icon = if snap
+        .config
+        .compat_tool
+        .as_deref()
+        .is_some_and(|tool| tool.trim().eq_ignore_ascii_case(client::NATIVE))
+    {
         icons::LINUX
     } else {
         icons::WINDOWS
@@ -537,6 +581,7 @@ pub(super) fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use client::runtime_config::{AppRuntimeConfig, RuntimeResolution, SCHEMA_VERSION};
 
     fn sample_tools() -> Vec<DiscoveredTool> {
         vec![
@@ -553,6 +598,36 @@ mod tests {
                 arm64: true,
             },
         ]
+    }
+
+    fn config_with_tool(tool: Option<&str>) -> AppRuntimeConfig {
+        AppRuntimeConfig {
+            schema: SCHEMA_VERSION,
+            compat_tool: tool.map(str::to_owned),
+            arm_guest_steamclient: false,
+        }
+    }
+
+    fn snapshot_with(
+        config: AppRuntimeConfig,
+        tools: Vec<DiscoveredTool>,
+        default_tool_display: Option<&str>,
+        effective: EffectiveRuntime,
+        binary: BinaryKind,
+    ) -> GameRuntimeSnapshot {
+        GameRuntimeSnapshot {
+            config,
+            tools,
+            default_tool_display: default_tool_display.map(str::to_owned),
+            has_native_build: true,
+            has_windows_build: true,
+            resolution: RuntimeResolution {
+                binary,
+                effective,
+                guest_steamclient: GuestSteamclientState::Off,
+                selected_tool_valid: true,
+            },
+        }
     }
 
     #[test]
@@ -603,5 +678,224 @@ mod tests {
         );
         assert!(guest_status_notice(&GuestSteamclientState::MissingVerifiedPair).is_some());
         assert!(guest_status_notice(&GuestSteamclientState::Off).is_none());
+    }
+
+    #[test]
+    fn runtime_summary_handles_every_runtime_and_sanitizes_labels() {
+        assert_eq!(
+            runtime_summary(&EffectiveRuntime::NativeArm64),
+            (t!("Native ARM64").to_owned(), false)
+        );
+        assert_eq!(
+            runtime_summary(&EffectiveRuntime::LinuxViaFex { is_64bit: true }),
+            (t!("Linux x86-64 via FEX").to_owned(), false)
+        );
+        assert_eq!(
+            runtime_summary(&EffectiveRuntime::LinuxViaFex { is_64bit: false }),
+            (t!("Linux x86 via FEX").to_owned(), false)
+        );
+        assert_eq!(
+            runtime_summary(&EffectiveRuntime::LinuxScript),
+            (t!("Linux script launcher").to_owned(), false)
+        );
+
+        let long = format!("Proton\x07\x1b 11 {}", "x".repeat(140));
+        let (label, warn) = runtime_summary(&EffectiveRuntime::WindowsViaProton {
+            tool_name: "proton_11".into(),
+            tool_display: long,
+            is_64bit: Some(true),
+        });
+        assert!(!warn);
+        assert!(!label.chars().any(char::is_control));
+        assert_eq!(label.chars().count(), 96);
+        assert_eq!(
+            runtime_summary(&EffectiveRuntime::WindowsViaProton {
+                tool_name: "\x01proton_11".into(),
+                tool_display: "\x02".into(),
+                is_64bit: None,
+            }),
+            ("proton_11".to_owned(), false)
+        );
+
+        let (reason, warn) = runtime_summary(&EffectiveRuntime::Unavailable {
+            reason: "No installed Proton".into(),
+        });
+        assert!(warn);
+        assert!(!reason.is_empty());
+    }
+
+    #[test]
+    fn tool_choices_filter_reserved_duplicates_and_platformless_installs() {
+        let tools = vec![
+            DiscoveredTool {
+                name: " custom-tool ".into(),
+                display: "My\x07 Tool".into(),
+                origin: CompatToolOrigin::CustomCompatTool,
+                arm64: false,
+            },
+            DiscoveredTool {
+                name: "custom-tool".into(),
+                display: "Duplicate".into(),
+                origin: CompatToolOrigin::ValveProton,
+                arm64: true,
+            },
+            DiscoveredTool {
+                name: client::NATIVE.into(),
+                display: "Reserved".into(),
+                origin: CompatToolOrigin::ValveProton,
+                arm64: false,
+            },
+            DiscoveredTool {
+                name: "@PROTON".into(),
+                display: "Reserved too".into(),
+                origin: CompatToolOrigin::ValveProton,
+                arm64: false,
+            },
+            DiscoveredTool {
+                name: "empty-display".into(),
+                display: " \x01 ".into(),
+                origin: CompatToolOrigin::WineCellar,
+                arm64: true,
+            },
+            DiscoveredTool {
+                name: "wc".into(),
+                display: "Wine Cellar Proton 10".into(),
+                origin: CompatToolOrigin::WineCellar,
+                arm64: true,
+            },
+        ];
+
+        let both = tool_choices(true, true, Some("Proton\x07 11"), &tools);
+        assert_eq!(both.len(), 6);
+        assert_eq!(both[0].value, None);
+        assert_eq!(both[1].value.as_deref(), Some(client::NATIVE));
+        assert_eq!(both[2].value.as_deref(), Some(client::DEFAULT_PROTON));
+        assert_eq!(both[2].label, t!("Default Proton ({tool})", tool = "Proton 11"));
+        assert_eq!(both[3].value.as_deref(), Some("custom-tool"));
+        assert_eq!(both[3].label, "My Tool");
+        assert_eq!(both[4].value.as_deref(), Some("empty-display"));
+        assert_eq!(both[4].label, "empty-display");
+        assert_eq!(both[4].badge, t!("Wine Cellar"));
+        assert_eq!(both[5].value.as_deref(), Some("wc"));
+
+        let linux_only = tool_choices(true, false, Some("Proton 11"), &tools);
+        assert_eq!(linux_only.len(), 2);
+        assert_eq!(linux_only[1].value.as_deref(), Some(client::NATIVE));
+
+        let no_builds = tool_choices(false, false, Some("Proton 11"), &tools);
+        assert_eq!(no_builds.len(), 1);
+        assert_eq!(no_builds[0].value, None);
+
+        let win_only = tool_choices(false, true, None, &tools);
+        assert_eq!(win_only.len(), 4);
+        assert_eq!(win_only[1].value.as_deref(), Some("custom-tool"));
+        assert!(win_only.iter().all(|opt| opt.value.as_deref() != Some(client::DEFAULT_PROTON)));
+
+        let no_default_label = tool_choices(true, true, None, &tools);
+        assert!(no_default_label.iter().all(|opt| opt.value.as_deref() != Some(client::DEFAULT_PROTON)));
+        let blank_default = tool_choices(true, true, Some(" \x01 "), &tools);
+        assert!(blank_default.iter().all(|opt| opt.value.as_deref() != Some(client::DEFAULT_PROTON)));
+    }
+
+    #[test]
+    fn current_tool_summary_resolves_sentinels_aliases_and_stale_names() {
+        let tools = sample_tools();
+        let snap = |tool: Option<&str>, default: Option<&str>| {
+            snapshot_with(
+                config_with_tool(tool),
+                tools.clone(),
+                default,
+                EffectiveRuntime::NativeArm64,
+                BinaryKind::NativeArm64,
+            )
+        };
+
+        assert_eq!(current_tool_summary(&snap(None, Some("Proton 11.0 (ARM64)"))), t!("Automatic"));
+        assert_eq!(
+            current_tool_summary(&snap(Some(client::NATIVE), None)),
+            t!("Native (Linux)")
+        );
+        assert_eq!(current_tool_summary(&snap(Some("@NATIVE"), None)), t!("Native (Linux)"));
+        assert_eq!(
+            current_tool_summary(&snap(Some("@proton"), Some("Proton\x07 11.0 (ARM64)"))),
+            t!("Default Proton ({tool})", tool = "Proton 11.0 (ARM64)")
+        );
+        assert_eq!(
+            current_tool_summary(&snap(Some(client::DEFAULT_PROTON), None)),
+            t!("Default Proton")
+        );
+        assert_eq!(
+            current_tool_summary(&snap(Some(client::DEFAULT_PROTON), Some("  "))),
+            t!("Default Proton")
+        );
+        assert_eq!(
+            current_tool_summary(&snap(Some("PROTON11_ARM64"), None)),
+            "Proton 11.0 (ARM64)"
+        );
+        assert_eq!(
+            current_tool_summary(&snap(Some("wc-proton-10"), None)),
+            "Wine Cellar Proton 10"
+        );
+        assert_eq!(
+            current_tool_summary(&snap(Some("Removed\x07-Proton"), None)),
+            "Removed-Proton"
+        );
+    }
+
+    #[test]
+    fn choice_matches_handles_aliases_case_and_platform_mismatches() {
+        assert!(choice_matches(None, None));
+        assert!(!choice_matches(Some("x"), None));
+        assert!(!choice_matches(None, Some("x")));
+        assert!(!choice_matches(Some("x"), Some("y")));
+        assert!(choice_matches(Some("proton11_arm64"), Some("proton_11-arm64")));
+        assert!(choice_matches(Some("PROTON_11_ARM64"), Some("proton-11-arm64")));
+        assert!(choice_matches(Some("proton_experimental_arm64"), Some("proton-experimental-arm64")));
+        assert!(choice_matches(Some("4628740"), Some("proton_11-arm64")));
+        assert!(!choice_matches(Some("proton_11"), Some("proton_11-arm64")));
+        assert!(!choice_matches(Some("proton_11-arm64"), Some("proton_11")));
+    }
+
+    #[test]
+    fn guest_status_helpers_cover_every_state_and_clean_notices() {
+        assert_eq!(guest_toggle_status(false, &GuestSteamclientState::Off), t!("Off"));
+        assert_eq!(guest_toggle_status(true, &GuestSteamclientState::Off), t!("On"));
+        assert_eq!(guest_toggle_status(false, &GuestSteamclientState::Active), t!("On"));
+        assert_eq!(
+            guest_toggle_status(false, &GuestSteamclientState::MissingVerifiedPair),
+            t!("On (DLL pair not found)")
+        );
+        assert_eq!(
+            guest_toggle_status(false, &GuestSteamclientState::BlockedDrm),
+            t!("Blocked (Steam DRM)")
+        );
+        assert_eq!(
+            guest_toggle_status(false, &GuestSteamclientState::BlockedAntiCheat("EAC".into())),
+            t!("Blocked (Anti-Cheat)")
+        );
+        assert_eq!(
+            guest_toggle_status(false, &GuestSteamclientState::NotApplicable),
+            t!("Windows games only")
+        );
+
+        assert!(can_toggle_guest_layer(false, &GuestSteamclientState::Off));
+        assert!(can_toggle_guest_layer(false, &GuestSteamclientState::Active));
+        assert!(can_toggle_guest_layer(false, &GuestSteamclientState::MissingVerifiedPair));
+        assert!(!can_toggle_guest_layer(false, &GuestSteamclientState::NotApplicable));
+
+        assert!(guest_status_notice(&GuestSteamclientState::Active).is_none());
+        assert!(guest_status_notice(&GuestSteamclientState::Off).is_none());
+        assert!(guest_status_notice(&GuestSteamclientState::MissingVerifiedPair).is_some());
+        let notice =
+            guest_status_notice(&GuestSteamclientState::BlockedAntiCheat("EA\x07C".into())).unwrap();
+        assert!(notice.contains("EAC"));
+    }
+
+    #[test]
+    fn binary_labels_cover_every_detected_kind() {
+        assert_eq!(binary_label(BinaryKind::LinuxX86ViaFex), t!("Linux x86 via FEX"));
+        assert_eq!(binary_label(BinaryKind::WindowsX86ViaProtonFex), t!("Windows x86 via Proton + FEX"));
+        assert_eq!(binary_label(BinaryKind::WindowsArm64ViaProton), t!("Windows ARM64 via Proton"));
+        assert_eq!(binary_label(BinaryKind::LinuxScript), t!("Linux script launcher"));
     }
 }

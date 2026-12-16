@@ -212,19 +212,24 @@ impl TimingMetrics {
     }
 
     fn effective_latency(&self, use_physical: bool) -> Option<f64> {
-        if use_physical {
+        let raw = if use_physical {
             self.input_to_photon_ms
         } else {
             self.submit_to_present_p95_ms.or(self.ready_ui_ms)
-        }
+        };
+        raw.filter(|v| v.is_finite())
     }
 
     fn has_any_timing(&self) -> bool {
-        self.frametime_p95_ms.is_some()
-            || self.frametime_p99_ms.is_some()
-            || self.input_to_photon_ms.is_some()
-            || self.submit_to_present_p95_ms.is_some()
-            || self.ready_ui_ms.is_some()
+        [
+            self.frametime_p95_ms,
+            self.frametime_p99_ms,
+            self.input_to_photon_ms,
+            self.submit_to_present_p95_ms,
+            self.ready_ui_ms,
+        ]
+        .into_iter()
+        .any(|v| v.is_some_and(|x| x.is_finite()))
     }
 }
 
@@ -243,7 +248,7 @@ impl PowerMetrics {
         if require_verified && !self.verified_whole_system {
             None
         } else {
-            self.average_w
+            self.average_w.filter(|v| v.is_finite())
         }
     }
 
@@ -251,7 +256,7 @@ impl PowerMetrics {
         if require_verified && !self.verified_whole_system {
             None
         } else {
-            self.joules_per_frame
+            self.joules_per_frame.filter(|v| v.is_finite())
         }
     }
 }
@@ -426,8 +431,7 @@ pub(crate) fn parse_and_summarize(
 
     for (idx, raw) in inputs.iter().enumerate() {
         let source = idx + 1;
-        let doc = json::parse(raw)?;
-        ingest_document(&doc, source, &mut records, &mut failures, &mut warnings)?;
+        ingest_raw_input(raw, source, &mut records, &mut failures, &mut warnings)?;
     }
 
     if records.is_empty() && failures.is_empty() {
@@ -663,6 +667,117 @@ fn ingest_document(
     Ok(())
 }
 
+fn ingest_raw_input(
+    raw: &str,
+    source: usize,
+    out: &mut Vec<RawRecord>,
+    failures: &mut Vec<FailedRun>,
+    warnings: &mut Vec<String>,
+) -> Result<(), ReportError> {
+    match json::parse(raw) {
+        Ok(doc) => ingest_document(&doc, source, out, failures, warnings),
+        Err(single_err) => {
+            let rows = parse_ndjson_rows(raw).map_err(|nd_err| {
+                ReportError::new(format!(
+                    "invalid JSON ({single_err}); invalid NDJSON ({nd_err})"
+                ))
+            })?;
+            ingest_ndjson_rows(&rows, source, out, failures, warnings)
+        }
+    }
+}
+
+fn parse_ndjson_rows(raw: &str) -> Result<Vec<json::Json>, ReportError> {
+    if raw.len() > MAX_INPUT_BYTES {
+        return Err(ReportError::new("JSON input exceeds maximum size"));
+    }
+    let mut rows = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match json::parse(trimmed) {
+            Ok(value) => rows.push(value),
+            Err(err) => {
+                return Err(ReportError::new(format!("line {}: {err}", idx + 1)));
+            }
+        }
+    }
+    if rows.is_empty() {
+        return Err(ReportError::new("empty NDJSON input"));
+    }
+    Ok(rows)
+}
+
+fn ingest_ndjson_rows(
+    rows: &[json::Json],
+    source: usize,
+    out: &mut Vec<RawRecord>,
+    failures: &mut Vec<FailedRun>,
+    warnings: &mut Vec<String>,
+) -> Result<(), ReportError> {
+    let first_obj = rows.first().and_then(json::Json::as_object);
+    let last_obj = rows.last().and_then(json::Json::as_object);
+    let wrapped = rows.len() >= 2
+        && first_obj
+            .and_then(|o| o.get("start"))
+            .and_then(json::Json::as_bool)
+            == Some(true)
+        && last_obj
+            .and_then(|o| o.get("end"))
+            .and_then(json::Json::as_bool)
+            == Some(true);
+    let body: &[json::Json] = if wrapped {
+        if let (Some(a), Some(b)) = (
+            first_obj.and_then(|o| o.get("brightness")),
+            last_obj.and_then(|o| o.get("brightness")),
+        ) {
+            let differs = match (a.as_f64(), b.as_f64()) {
+                (Some(x), Some(y)) => x != y,
+                _ => a != b,
+            };
+            if differs {
+                warnings.push(format!(
+                    "source {source}: NDJSON start/end brightness differs; restoration not confirmed"
+                ));
+            }
+        }
+        &rows[1..rows.len() - 1]
+    } else {
+        rows
+    };
+
+    for row in body {
+        let obj = row
+            .as_object()
+            .ok_or_else(|| ReportError::new("NDJSON row must be a JSON object"))?;
+        if let Some(trial) = obj.get("trial") {
+            ingest_document(trial, source, out, failures, warnings)?;
+        } else if obj.contains_key("error") && obj.contains_key("opt") {
+            let compositor = obj
+                .get("opt")
+                .and_then(json::Json::as_str)
+                .map(|s| s.split_whitespace().next().unwrap_or("unknown"))
+                .unwrap_or("unknown")
+                .to_owned();
+            let exit_code = obj
+                .get("error")
+                .and_then(json::Json::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            failures.push(FailedRun {
+                source,
+                compositor,
+                exit_code,
+                reason: "NDJSON log recorded failed run".to_owned(),
+            });
+        } else {
+            ingest_document(row, source, out, failures, warnings)?;
+        }
+    }
+    Ok(())
+}
+
 fn ingest_compare_summary(
     obj: &BTreeMap<String, json::Json>,
     source: usize,
@@ -831,18 +946,19 @@ fn ingest_compare_summary(
             let pacing = ro.get("pacing").and_then(json::Json::as_object);
             let phase_stats = summarize_phases(phases, pacing);
 
-            let recovered_runs = opt_u32(ro.get("recovered_runs")).unwrap_or(0);
-            let full_consistent = phases
+            let recovered_ok = opt_u32(ro.get("recovered_runs")).map_or(true, |v| v == runs);
+            let full_phase = phases
                 .and_then(|p| p.get("full"))
-                .and_then(json::Json::as_object)
-                .and_then(|f| opt_u32(f.get("consistent_runs")))
-                .unwrap_or(0);
-            let has_resumed = phases.is_some_and(|p| p.contains_key("resumed"));
-            let resumed_consistent = phases
+                .and_then(json::Json::as_object);
+            let resumed_phase = phases
                 .and_then(|p| p.get("resumed"))
-                .and_then(json::Json::as_object)
-                .and_then(|f| opt_u32(f.get("consistent_runs")))
-                .unwrap_or(0);
+                .and_then(json::Json::as_object);
+            let has_menu = phases.is_some_and(|p| p.contains_key("menu"));
+            let has_resumed = phases.is_some_and(|p| p.contains_key("resumed"));
+            let requires_recovery = has_menu || has_resumed;
+            let full_verified = full_phase.is_some_and(|p| compare_phase_verified_direct(p, runs));
+            let resumed_verified =
+                resumed_phase.is_some_and(|p| compare_phase_verified_direct(p, runs));
 
             let atomic_fault = timed_out > 0
                 || row_warnings.iter().any(|w| w.contains("原子提交失败"))
@@ -861,12 +977,12 @@ fn ingest_compare_summary(
                 && !atomic_fault
                 && !framegen
                 && zero_copy > 0
-                && (recovered_runs == runs
-                    || (full_consistent == runs && (!has_resumed || resumed_consistent == runs)));
+                && full_verified
+                && (!requires_recovery || (resumed_verified && recovered_ok));
 
-            let menu_recovery_ok = if has_resumed {
+            let menu_recovery_ok = if requires_recovery {
                 if verified_direct_scanout {
-                    recovered_runs == runs
+                    resumed_verified && recovered_ok
                 } else {
                     !fatal && timed_out == 0 && phase_stats.resumed_presented > 0
                 }
@@ -1217,7 +1333,9 @@ fn ingest_panel_archive(
             .and_then(|p| p.get("resumed"))
             .and_then(json::Json::as_object)
             .is_some_and(phase_is_verified_direct);
+        let has_menu = phases.is_some_and(|p| p.contains_key("menu"));
         let has_resumed = phases.is_some_and(|p| p.contains_key("resumed"));
+        let requires_recovery = has_menu || has_resumed;
 
         let verified_direct_scanout = scope == Scope::Panel
             && !fatal
@@ -1225,9 +1343,9 @@ fn ingest_panel_archive(
             && !atomic_fault
             && !framegen
             && full_verified
-            && (!has_resumed || resumed_verified);
+            && (!requires_recovery || resumed_verified);
 
-        let menu_recovery_ok = if has_resumed {
+        let menu_recovery_ok = if requires_recovery {
             if verified_direct_scanout {
                 resumed_verified
             } else {
@@ -1452,7 +1570,9 @@ fn ingest_scanout_trial(
                     .and_then(json::Json::as_object),
             )
         });
+    let has_menu = phases.is_some_and(|p| p.contains_key("menu"));
     let has_resumed = phases.is_some_and(|p| p.contains_key("resumed"));
+    let requires_recovery = has_menu || has_resumed;
 
     let verified_direct_scanout = scope == Scope::Panel
         && !fatal
@@ -1460,9 +1580,9 @@ fn ingest_scanout_trial(
         && !atomic_fault
         && !framegen
         && full_verified
-        && (!has_resumed || resumed_verified);
+        && (!requires_recovery || resumed_verified);
 
-    let menu_recovery_ok = if has_resumed {
+    let menu_recovery_ok = if requires_recovery {
         if verified_direct_scanout {
             resumed_verified
         } else {
@@ -1652,6 +1772,7 @@ fn ingest_matrix_row(
         let pss_mib = ro
             .get("pss_kib")
             .and_then(json::Json::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
             .map(|kib| kib / 1024.0);
         let proto_flags = extract_protocol_flags(ro.get("flags"));
         let path = if framegen {
@@ -1724,6 +1845,7 @@ fn ingest_matrix_row(
     let pss_mib = ro
         .get("pss")
         .and_then(json::Json::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
         .map(|kib| kib / 1024.0);
     let cpu_pct = ro.get("cpu").and_then(json::Json::as_f64);
     let fatal = !status_ok || !gpu_ok || !unexpected_empty || presented == 0;
@@ -1817,7 +1939,9 @@ fn aggregate_records(records: Vec<RawRecord>) -> Vec<CandidateSummary> {
 
     let mut out = Vec::with_capacity(grouped.len());
     for (key, list) in grouped {
-        let runs: u32 = list.iter().map(|r| r.runs).sum();
+        let runs: u32 = list
+            .iter()
+            .fold(0u32, |acc, r| acc.saturating_add(r.runs));
         let compositor_version = list
             .iter()
             .find_map(|r| r.compositor_version.clone());
@@ -1862,13 +1986,27 @@ fn aggregate_records(records: Vec<RawRecord>) -> Vec<CandidateSummary> {
         let timing = TimingMetrics {
             output_hz: key.output_hz,
             fps: list.iter().find_map(|r| r.fps),
-            submitted: list.iter().map(|r| r.submitted).sum(),
-            presented: list.iter().map(|r| r.presented).sum(),
-            discarded: list.iter().map(|r| r.discarded).sum(),
-            timed_out: list.iter().map(|r| r.timed_out).sum(),
-            missed_slots: list.iter().map(|r| r.missed_slots).sum(),
-            zero_copy: list.iter().map(|r| r.zero_copy).sum(),
-            long_intervals: list.iter().map(|r| r.long_intervals).sum(),
+            submitted: list
+                .iter()
+                .fold(0u64, |acc, r| acc.saturating_add(r.submitted)),
+            presented: list
+                .iter()
+                .fold(0u64, |acc, r| acc.saturating_add(r.presented)),
+            discarded: list
+                .iter()
+                .fold(0u64, |acc, r| acc.saturating_add(r.discarded)),
+            timed_out: list
+                .iter()
+                .fold(0u64, |acc, r| acc.saturating_add(r.timed_out)),
+            missed_slots: list
+                .iter()
+                .fold(0u64, |acc, r| acc.saturating_add(r.missed_slots)),
+            zero_copy: list
+                .iter()
+                .fold(0u64, |acc, r| acc.saturating_add(r.zero_copy)),
+            long_intervals: list
+                .iter()
+                .fold(0u64, |acc, r| acc.saturating_add(r.long_intervals)),
             frametime_p50_ms: median_opt(list.iter().filter_map(|r| r.p50_ms)),
             frametime_p95_ms: median_opt(list.iter().filter_map(|r| r.p95_ms)),
             frametime_p99_ms: median_opt(list.iter().filter_map(|r| r.p99_ms)),
@@ -2033,8 +2171,21 @@ fn merge_protocols(list: &[RawRecord]) -> (u8, u8, String) {
 // ============================================================================
 
 /// Wrapper enabling total ordering for optional finite floats (smaller is better; `Some` beats `None`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Non-finite values are normalized to `None` so NaN/Inf can never leak into ranking.
+#[derive(Debug, Clone, Copy)]
 struct AscOptF64(Option<f64>);
+
+impl AscOptF64 {
+    fn sanitized(self) -> Option<f64> {
+        self.0.filter(|v| v.is_finite())
+    }
+}
+
+impl PartialEq for AscOptF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
 
 impl Eq for AscOptF64 {}
 
@@ -2046,7 +2197,7 @@ impl PartialOrd for AscOptF64 {
 
 impl Ord for AscOptF64 {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        match (self.0, other.0) {
+        match (self.sanitized(), other.sanitized()) {
             (Some(a), Some(b)) => a.total_cmp(&b),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
@@ -2128,11 +2279,11 @@ fn rank_candidates(candidates: Vec<CandidateSummary>, config: RankConfig) -> Vec
             .min();
         let min_p95 = group
             .iter()
-            .filter_map(|c| c.timing.frametime_p95_ms)
+            .filter_map(|c| c.timing.frametime_p95_ms.filter(|v| v.is_finite()))
             .min_by(f64::total_cmp);
         let min_p99 = group
             .iter()
-            .filter_map(|c| c.timing.frametime_p99_ms)
+            .filter_map(|c| c.timing.frametime_p99_ms.filter(|v| v.is_finite()))
             .min_by(f64::total_cmp);
         let min_lat = group
             .iter()
@@ -2149,17 +2300,17 @@ fn rank_candidates(candidates: Vec<CandidateSummary>, config: RankConfig) -> Vec
                     let stutter_ok = min_stutter
                         .is_some_and(|m| c.timing.stutter_and_loss_count() == m);
                     let p95_ok = match (c.timing.frametime_p95_ms, min_p95) {
-                        (Some(v), Some(m)) => v <= m + margin,
+                        (Some(v), Some(m)) if v.is_finite() => v <= m + margin,
                         (None, None) => true,
                         _ => false,
                     };
                     let p99_ok = match (c.timing.frametime_p99_ms, min_p99) {
-                        (Some(v), Some(m)) => v <= m + margin,
+                        (Some(v), Some(m)) if v.is_finite() => v <= m + margin,
                         (None, None) => true,
                         _ => false,
                     };
                     let lat_ok = match (c.timing.effective_latency(use_physical_latency), min_lat) {
-                        (Some(v), Some(m)) => v <= m + margin,
+                        (Some(v), Some(m)) if v.is_finite() => v <= m + margin,
                         (None, None) => true,
                         _ => false,
                     };
@@ -2417,9 +2568,18 @@ pub(crate) fn render_markdown(summary: &AbReportSummary, lang: ReportLanguage) -
         ),
     });
 
-    let total_submitted: u64 = summary.overall.iter().map(|r| r.candidate.timing.submitted).sum();
-    let total_presented: u64 = summary.overall.iter().map(|r| r.candidate.timing.presented).sum();
-    let total_zero_copy: u64 = summary.overall.iter().map(|r| r.candidate.timing.zero_copy).sum();
+    let total_submitted: u64 = summary
+        .overall
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.candidate.timing.submitted));
+    let total_presented: u64 = summary
+        .overall
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.candidate.timing.presented));
+    let total_zero_copy: u64 = summary
+        .overall
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.candidate.timing.zero_copy));
     if total_submitted > 0 {
         lines.push(match lang {
             ReportLanguage::ZhCn => format!(
@@ -2721,21 +2881,23 @@ fn fmt_functional(f: &FunctionalCompleteness, lang: ReportLanguage) -> String {
 }
 
 fn fmt_frametime(t: &TimingMetrics) -> String {
-    match (t.frametime_p95_ms, t.frametime_p99_ms) {
-        (Some(p95), Some(p99)) => {
-            let mut s = format!("{} / {}", fmt_num(p95), fmt_num(p99));
-            let drops = t.dropped_or_missed();
-            if t.long_intervals > 0 || drops > 0 {
-                s.push_str(&format!(" ({}L/{}D)", t.long_intervals, drops));
-            }
-            s
-        }
-        _ => "—".to_owned(),
+    let p95 = t.frametime_p95_ms.filter(|v| v.is_finite());
+    let p99 = t.frametime_p99_ms.filter(|v| v.is_finite());
+    if p95.is_none() && p99.is_none() {
+        return "—".to_owned();
     }
+    let p95_s = p95.map(fmt_num).unwrap_or_else(|| "—".to_owned());
+    let p99_s = p99.map(fmt_num).unwrap_or_else(|| "—".to_owned());
+    let mut s = format!("{p95_s} / {p99_s}");
+    let drops = t.dropped_or_missed();
+    if t.long_intervals > 0 || drops > 0 {
+        s.push_str(&format!(" ({}L/{}D)", t.long_intervals, drops));
+    }
+    s
 }
 
 fn fmt_latency(t: &TimingMetrics, lang: ReportLanguage) -> String {
-    if let Some(v) = t.input_to_photon_ms {
+    if let Some(v) = t.input_to_photon_ms.filter(|v| v.is_finite()) {
         let tag = match lang {
             ReportLanguage::ZhCn => "实测",
             ReportLanguage::En => "phys",
@@ -2743,7 +2905,7 @@ fn fmt_latency(t: &TimingMetrics, lang: ReportLanguage) -> String {
         };
         return format!("{} ({tag})", fmt_num(v));
     }
-    if let Some(v) = t.submit_to_present_p95_ms {
+    if let Some(v) = t.submit_to_present_p95_ms.filter(|v| v.is_finite()) {
         let tag = match lang {
             ReportLanguage::ZhCn => "提交",
             ReportLanguage::En => "sub",
@@ -2751,28 +2913,42 @@ fn fmt_latency(t: &TimingMetrics, lang: ReportLanguage) -> String {
         };
         return format!("{} ({tag})", fmt_num(v));
     }
-    if let Some(v) = t.ready_ui_ms {
+    if let Some(v) = t.ready_ui_ms.filter(|v| v.is_finite()) {
         return format!("{} (UI)", fmt_num(v));
     }
     "—".to_owned()
 }
 
 fn fmt_power(p: &PowerMetrics) -> String {
-    match (p.average_w, p.joules_per_frame) {
+    let w = p.average_w.filter(|v| v.is_finite());
+    let jpf = p.joules_per_frame.filter(|v| v.is_finite());
+    let fmt_jpf = |jpf: f64, mark: &str| {
+        let mj = jpf * 1000.0;
+        if mj.is_finite() {
+            format!("{:.1} mJ/f{}", mj, mark)
+        } else {
+            format!("{jpf:.3e} J/f{}", mark)
+        }
+    };
+    match (w, jpf) {
         (Some(w), Some(jpf)) => {
             let mark = if p.verified_whole_system { "" } else { "*" };
-            format!("{:.2} W{} ({:.1} mJ/f)", w, mark, jpf * 1000.0)
+            format!("{:.2} W{} ({})", w, mark, fmt_jpf(jpf, ""))
         }
         (Some(w), None) => {
             let mark = if p.verified_whole_system { "" } else { "*" };
             format!("{:.2} W{}", w, mark)
+        }
+        (None, Some(jpf)) => {
+            let mark = if p.verified_whole_system { "" } else { "*" };
+            fmt_jpf(jpf, mark)
         }
         _ => "—".to_owned(),
     }
 }
 
 fn fmt_pss(r: &ResourceMetrics) -> String {
-    match r.pss_mib {
+    match r.pss_mib.filter(|v| v.is_finite()) {
         Some(mib) => format!("{:.1} MiB", mib),
         None => "—".to_owned(),
     }
@@ -2799,6 +2975,9 @@ fn fmt_tier(tier: DecisionTier, lang: ReportLanguage) -> &'static str {
 }
 
 fn fmt_num(v: f64) -> String {
+    if !v.is_finite() {
+        return "—".to_owned();
+    }
     let s = format!("{v:.3}");
     s.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
@@ -2855,7 +3034,11 @@ fn summarize_phases(
             if let Some(v) = iv[2] {
                 p99s.push(v);
             }
-            if let Some(v) = po.get("max_interval_ms").and_then(json::Json::as_f64) {
+            if let Some(v) = po
+                .get("max_interval_ms")
+                .and_then(json::Json::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+            {
                 maxes.push(v);
             }
             let lat = parse_triplet(po.get("latency_ms"));
@@ -2874,7 +3057,8 @@ fn summarize_phases(
     let pacing_long = pacing.and_then(|p| p.get("long")).and_then(json::Json::as_u64);
     let pacing_max = pacing
         .and_then(|p| p.get("max_interval_ms"))
-        .and_then(json::Json::as_f64);
+        .and_then(json::Json::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0);
 
     // Prefer whole-run pacing quantiles when present; otherwise use worst-case phase P95/P99
     // so a menu/resume stutter is never masked by averaging across phases.
@@ -2888,6 +3072,66 @@ fn summarize_phases(
         submit_p99_ms: max_opt(lat_p99s.into_iter()),
         resumed_presented,
     }
+}
+
+/// Compare-summary rows only carry aggregate phase counters. A phase counts as
+/// verified direct scanout only when frames were actually presented zero-copy
+/// and the phase did not report a timeout / regression.
+fn compare_phase_verified_direct(
+    phase: &BTreeMap<String, json::Json>,
+    runs: u32,
+) -> bool {
+    if let Some(verdict) = phase.get("verdict").and_then(json::Json::as_str) {
+        if verdict != "primary-consistent" {
+            return false;
+        }
+    }
+    let presented = phase
+        .get("presented")
+        .and_then(json::Json::as_u64)
+        .unwrap_or(0);
+    let zero = phase.get("zero").and_then(json::Json::as_u64).unwrap_or(0);
+    if presented == 0 || zero != presented {
+        return false;
+    }
+    if let Some(hardware) = phase.get("hardware") {
+        if hardware.as_u64() != Some(presented) {
+            return false;
+        }
+    }
+    if phase
+        .get("timed_out")
+        .and_then(json::Json::as_u64)
+        .unwrap_or(0)
+        > 0
+    {
+        return false;
+    }
+    if let Some(flips) = phase.get("flips").and_then(json::Json::as_object) {
+        if flips.get("state").and_then(json::Json::as_str) != Some("aligned") {
+            return false;
+        }
+        if flips
+            .get("duplicate")
+            .and_then(json::Json::as_u64)
+            .unwrap_or(1)
+            != 0
+        {
+            return false;
+        }
+        if flips.get("matched").and_then(json::Json::as_u64) != Some(presented) {
+            return false;
+        }
+    }
+    if let Some(consistent) = phase
+        .get("consistent_runs")
+        .and_then(json::Json::as_u64)
+    {
+        if consistent != u64::from(runs) {
+            return false;
+        }
+    }
+    true
 }
 
 fn phase_is_verified_direct(phase: &BTreeMap<String, json::Json>) -> bool {
@@ -3125,7 +3369,7 @@ fn extract_selection_evidence(
             {
                 s.get("input_to_photon_ms")
                     .and_then(json::Json::as_f64)
-                    .filter(|v| *v > 0.0)
+                    .filter(|v| v.is_finite() && *v > 0.0)
             } else {
                 None
             }
@@ -3138,7 +3382,7 @@ fn extract_selection_evidence(
             {
                 row.get("input_to_photon_ms")
                     .and_then(json::Json::as_f64)
-                    .filter(|v| *v > 0.0)
+                    .filter(|v| v.is_finite() && *v > 0.0)
             } else {
                 None
             }
@@ -3151,41 +3395,36 @@ fn extract_power(
     row: &BTreeMap<String, json::Json>,
     selection: Option<&BTreeMap<String, json::Json>>,
 ) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>, bool) {
+    fn positive(val: Option<&json::Json>) -> Option<f64> {
+        val.and_then(json::Json::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+    }
+
+    fn ratio(num: Option<f64>, denom: Option<f64>) -> Option<f64> {
+        match (num, denom) {
+            (Some(n), Some(d)) if n.is_finite() && d.is_finite() && d > 0.0 => {
+                let v = n / d;
+                v.is_finite().then_some(v)
+            }
+            _ => None,
+        }
+    }
+
     // 1. Prefer `selection.energy` (strict `ranking.py` schema)
     if let Some(e) = selection
         .and_then(|s| s.get("energy"))
         .or_else(|| row.get("energy"))
         .and_then(json::Json::as_object)
     {
-        let joules = e
-            .get("joules")
-            .or_else(|| e.get("energy_j"))
-            .and_then(json::Json::as_f64)
-            .filter(|v| *v > 0.0);
-        let seconds = e
-            .get("seconds")
-            .and_then(json::Json::as_f64)
-            .filter(|v| *v > 0.0);
+        let joules = positive(e.get("joules").or_else(|| e.get("energy_j")));
+        let seconds = positive(e.get("seconds"));
         let presented = e
             .get("presented")
             .and_then(json::Json::as_u64)
             .filter(|v| *v > 0);
-        let avg_w = e
-            .get("average_w")
-            .and_then(json::Json::as_f64)
-            .filter(|v| *v > 0.0)
-            .or_else(|| match (joules, seconds) {
-                (Some(j), Some(s)) => Some(j / s),
-                _ => None,
-            });
-        let jpf = e
-            .get("joules_per_frame")
-            .and_then(json::Json::as_f64)
-            .filter(|v| *v > 0.0)
-            .or_else(|| match (joules, presented) {
-                (Some(j), Some(p)) => Some(j / (p as f64)),
-                _ => None,
-            });
+        let avg_w = positive(e.get("average_w")).or_else(|| ratio(joules, seconds));
+        let jpf = positive(e.get("joules_per_frame"))
+            .or_else(|| ratio(joules, presented.map(|p| p as f64)));
         let verified = e.get("scope").and_then(json::Json::as_str) == Some("whole_system")
             && e.get("window").and_then(json::Json::as_str) == Some("independent_steady")
             && e.get("matched_window").and_then(json::Json::as_bool) == Some(true)
@@ -3200,36 +3439,16 @@ fn extract_power(
 
     // 2. `power` object (e.g. `odin3_compare/power.py` output)
     if let Some(p) = row.get("power").and_then(json::Json::as_object) {
-        let joules = p
-            .get("energy_j")
-            .or_else(|| p.get("joules"))
-            .and_then(json::Json::as_f64)
-            .filter(|v| *v > 0.0);
-        let seconds = p
-            .get("seconds")
-            .and_then(json::Json::as_f64)
-            .filter(|v| *v > 0.0);
+        let joules = positive(p.get("energy_j").or_else(|| p.get("joules")));
+        let seconds = positive(p.get("seconds"));
         let presented = p
             .get("presented")
             .and_then(json::Json::as_u64)
             .filter(|v| *v > 0);
-        let avg_w = p
-            .get("average_w")
-            .or_else(|| p.get("power_w"))
-            .and_then(json::Json::as_f64)
-            .filter(|v| *v > 0.0)
-            .or_else(|| match (joules, seconds) {
-                (Some(j), Some(s)) => Some(j / s),
-                _ => None,
-            });
-        let jpf = p
-            .get("joules_per_frame")
-            .and_then(json::Json::as_f64)
-            .filter(|v| *v > 0.0)
-            .or_else(|| match (joules, presented) {
-                (Some(j), Some(pr)) => Some(j / (pr as f64)),
-                _ => None,
-            });
+        let avg_w =
+            positive(p.get("average_w").or_else(|| p.get("power_w"))).or_else(|| ratio(joules, seconds));
+        let jpf = positive(p.get("joules_per_frame"))
+            .or_else(|| ratio(joules, presented.map(|pr| pr as f64)));
         let verified = p.get("scope").and_then(json::Json::as_str) == Some("whole_system")
             && p.get("controls_verified").and_then(json::Json::as_bool) == Some(true);
         if avg_w.is_some() || jpf.is_some() {
@@ -3238,16 +3457,8 @@ fn extract_power(
     }
 
     // 3. Flat shorthand fields on a run/row
-    let avg_w = row
-        .get("power_w")
-        .or_else(|| row.get("average_w"))
-        .and_then(json::Json::as_f64)
-        .filter(|v| *v > 0.0);
-    let jpf = row
-        .get("joules_per_frame")
-        .or_else(|| row.get("j_per_frame"))
-        .and_then(json::Json::as_f64)
-        .filter(|v| *v > 0.0);
+    let avg_w = positive(row.get("power_w").or_else(|| row.get("average_w")));
+    let jpf = positive(row.get("joules_per_frame").or_else(|| row.get("j_per_frame")));
     (avg_w, jpf, None, None, false)
 }
 
@@ -3266,6 +3477,7 @@ fn extract_scanout_resources(
             .and_then(json::Json::as_object)
             .and_then(|o| o.get("pss_kb"))
             .and_then(json::Json::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
         {
             pss_vals.push(kb / 1024.0);
         }
@@ -3293,7 +3505,8 @@ fn extract_scanout_resources(
         }
         let elapsed = (t1 - t0) as f64;
         let delta = (k1 - k0) as f64;
-        Some(delta * 1e11 / ((tick_hz as f64) * elapsed))
+        let pct = delta * 1e11 / ((tick_hz as f64) * elapsed);
+        pct.is_finite().then_some(pct)
     })();
 
     (cpu_pct, pss_mib)
@@ -3310,7 +3523,7 @@ fn parse_three_point_pss_mib(
     let mut vals = Vec::with_capacity(3);
     for item in arr {
         match item.as_f64() {
-            Some(kb) if kb >= 0.0 => vals.push(kb / 1024.0),
+            Some(kb) if kb.is_finite() && kb >= 0.0 => vals.push(kb / 1024.0),
             _ => {
                 warnings.push(
                     "PSS missing in one or more phases; kept as N/A without zero-fill".to_owned(),
@@ -3347,9 +3560,9 @@ fn parse_triplet(val: Option<&json::Json>) -> [Option<f64>; 3] {
         return [None, None, None];
     }
     [
-        arr[0].as_f64().filter(|v| *v >= 0.0),
-        arr[1].as_f64().filter(|v| *v >= 0.0),
-        arr[2].as_f64().filter(|v| *v >= 0.0),
+        arr[0].as_f64().filter(|v| v.is_finite() && *v >= 0.0),
+        arr[1].as_f64().filter(|v| v.is_finite() && *v >= 0.0),
+        arr[2].as_f64().filter(|v| v.is_finite() && *v >= 0.0),
     ]
 }
 
@@ -3388,7 +3601,8 @@ fn median_opt(iter: impl Iterator<Item = f64>) -> Option<f64> {
     if vals.len() % 2 == 1 {
         Some(vals[mid])
     } else {
-        Some((vals[mid - 1] + vals[mid]) * 0.5)
+        let mid_val = vals[mid - 1] * 0.5 + vals[mid] * 0.5;
+        mid_val.is_finite().then_some(mid_val)
     }
 }
 
@@ -3659,11 +3873,19 @@ mod json {
             if self.pos + 4 > self.bytes.len() {
                 return Err(ReportError::new("truncated \\uXXXX escape"));
             }
-            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                .map_err(|_| ReportError::new("invalid hex escape"))?;
+            let hex_bytes = &self.bytes[self.pos..self.pos + 4];
+            let mut value: u16 = 0;
+            for &b in hex_bytes {
+                let digit = match b {
+                    b'0'..=b'9' => b - b'0',
+                    b'a'..=b'f' => b - b'a' + 10,
+                    b'A'..=b'F' => b - b'A' + 10,
+                    _ => return Err(ReportError::new("invalid hex digits in \\uXXXX escape")),
+                };
+                value = (value << 4) | u16::from(digit);
+            }
             self.pos += 4;
-            u16::from_str_radix(hex, 16)
-                .map_err(|_| ReportError::new("invalid hex digits in \\uXXXX escape"))
+            Ok(value)
         }
 
         fn parse_number(&mut self) -> Result<Json, ReportError> {
@@ -4415,5 +4637,245 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("shorter than ~60 s")));
+    }
+
+    #[test]
+    fn missing_timing_and_power_fields_are_not_fabricated() {
+        let base = scanout_trial_json("panel", "sway-vk", "on", true, 8.10, 9.10, 2.5, "");
+        assert!(base.contains("[8.32, 8.1, 9.1]"));
+
+        let missing_p99 = base.replace("[8.32, 8.1, 9.1]", "[8.32, 8.1, null]");
+        let summary = parse_and_summarize(&[&missing_p99], RankConfig::default()).unwrap();
+        let c = &summary.overall[0].candidate;
+        assert_eq!(c.timing.frametime_p95_ms, Some(8.1));
+        assert_eq!(c.timing.frametime_p99_ms, None);
+        assert_eq!(c.timing.max_interval_ms, Some(9.1));
+        assert!(c.power.average_w.is_none());
+        assert!(c.power.joules_per_frame.is_none());
+        let md = render_markdown(&summary, ReportLanguage::En);
+        assert!(md.contains("8.1 / —"));
+        assert!(!md.contains("NaN"));
+        assert!(!md.contains("inf"));
+        assert!(!md.contains("0.00 W"));
+
+        let missing_p95 = base.replace("[8.32, 8.1, 9.1]", "[8.32, null, 9.1]");
+        let s2 = parse_and_summarize(&[&missing_p95], RankConfig::default()).unwrap();
+        let c2 = &s2.overall[0].candidate;
+        assert_eq!(c2.timing.frametime_p95_ms, None);
+        assert_eq!(c2.timing.frametime_p99_ms, Some(9.1));
+        let md2 = render_markdown(&s2, ReportLanguage::En);
+        assert!(md2.contains("— / 9.1"));
+    }
+
+    #[test]
+    fn missing_metrics_and_power_cannot_outrank_complete_candidates() {
+        let complete = scanout_trial_json(
+            "panel",
+            "sway-vk",
+            "on",
+            true,
+            8.10,
+            8.20,
+            2.5,
+            r#""power":{"average_w":5.0}"#,
+        );
+        let missing_timing = scanout_trial_json(
+            "panel",
+            "kwin",
+            "stock",
+            true,
+            8.10,
+            8.20,
+            2.5,
+            r#""renderer":"gl""#,
+        )
+        .replace("[8.32, 8.1, 8.2]", "[8.32, null, null]");
+        let summary =
+            parse_and_summarize(&[&complete, &missing_timing], RankConfig::default()).unwrap();
+        assert_eq!(
+            summary.overall[0].candidate.compositor_kind,
+            CompositorKind::Sway
+        );
+        assert_eq!(
+            summary.overall[0].decided_by,
+            DecisionTier::FrametimeAndLatency
+        );
+
+        let no_power = scanout_trial_json("panel", "sway-vk", "on", true, 8.10, 8.20, 2.5, "");
+        let with_power = scanout_trial_json(
+            "panel",
+            "kwin",
+            "stock",
+            true,
+            8.10,
+            8.20,
+            2.5,
+            r#""renderer":"gl","power":{"average_w":4.0}"#,
+        );
+        let power_summary =
+            parse_and_summarize(&[&no_power, &with_power], RankConfig::default()).unwrap();
+        assert!(power_summary.overall[0].in_timing_parity_band);
+        assert!(power_summary.overall[1].in_timing_parity_band);
+        assert_eq!(
+            power_summary.overall[0].candidate.compositor_kind,
+            CompositorKind::KWin
+        );
+        assert_eq!(power_summary.overall[0].decided_by, DecisionTier::PowerDraw);
+    }
+
+    #[test]
+    fn direct_scanout_regression_from_full_through_menu_to_resumed_downgrades() {
+        // Scanout trial: phase counters regress in "resumed" even though the
+        // physical evidence verdict still claims primary-consistent.
+        let direct = scanout_trial_json("panel", "sway-vk", "on", true, 8.10, 8.20, 2.5, "");
+        let regressed = direct.replace("\"zero\": 214", "\"zero\": 0");
+        assert_ne!(regressed, direct);
+        let summary = parse_and_summarize(&[&regressed], RankConfig::default()).unwrap();
+        assert!(summary.buckets.verified_direct_scanout.is_empty());
+        assert_eq!(summary.buckets.gpu_composite.len(), 1);
+        assert!(!summary.overall[0].candidate.functional.verified_direct_scanout);
+
+        // Compare summary: full is zero-copy verified, resumed regresses back to
+        // zero=0 while lying about recovered_runs / consistent_runs.
+        let compare_regressed = r#"{
+            "groups": [{
+                "conditions": {"scope": "panel", "workload": "guide", "output_hz": 120, "wl_transform": 0},
+                "rows": [{
+                    "compositor": "sway-vk", "variant": "on", "runs": 3,
+                    "submitted": 1800, "presented": 1800, "zero_copy": 1200,
+                    "recovered_runs": 3,
+                    "pacing": {"interval_ms": [8.32, 8.33, 8.34], "max_interval_ms": 8.40, "long": 0},
+                    "phases": {
+                        "full": {"submitted": 444, "presented": 444, "zero": 444, "consistent_runs": 3, "interval_ms": [8.32, 8.33, 8.34], "latency_ms": [2.0, 2.5, 2.8]},
+                        "menu": {"submitted": 318, "presented": 318, "zero": 0, "consistent_runs": 0, "interval_ms": [8.32, 8.33, 8.34], "latency_ms": [1.5, 2.0, 2.2]},
+                        "resumed": {"submitted": 642, "presented": 642, "zero": 0, "consistent_runs": 3, "interval_ms": [8.32, 8.33, 8.34], "latency_ms": [2.0, 2.6, 2.9]}
+                    }
+                }]
+            }],
+            "failures": [],
+            "warnings": []
+        }"#;
+        let c_summary =
+            parse_and_summarize(&[compare_regressed], RankConfig::default()).unwrap();
+        assert!(c_summary.buckets.verified_direct_scanout.is_empty());
+        assert_eq!(c_summary.buckets.gpu_composite.len(), 1);
+
+        let compare_ok = compare_regressed.replace(
+            "\"zero\": 0, \"consistent_runs\": 3",
+            "\"zero\": 642, \"consistent_runs\": 3",
+        );
+        assert_ne!(compare_ok, compare_regressed);
+        let ok_summary = parse_and_summarize(&[&compare_ok], RankConfig::default()).unwrap();
+        assert_eq!(ok_summary.buckets.verified_direct_scanout.len(), 1);
+
+        // Panel archive: full verified, resumed regressed -> never verified scanout.
+        let panel_regressed = r#"{
+            "brightness_restored": true,
+            "runs": [{
+                "compositor": "sway", "variant": "stock", "output_hz": 120,
+                "totals": {"submitted": 600, "presented": 600, "zero_copy": 400},
+                "phases": {
+                    "full": {"presented": 148, "zero": 148, "hardware": 148, "verdict": "primary-consistent"},
+                    "menu": {"presented": 106, "zero": 0, "hardware": 106, "verdict": "no-zero-copy"},
+                    "resumed": {"presented": 214, "zero": 0, "hardware": 214, "verdict": "primary-consistent"}
+                }
+            }]
+        }"#;
+        let p_summary =
+            parse_and_summarize(&[panel_regressed], RankConfig::default()).unwrap();
+        assert!(p_summary.buckets.verified_direct_scanout.is_empty());
+        assert_eq!(p_summary.buckets.gpu_composite.len(), 1);
+    }
+
+    #[test]
+    fn malformed_json_and_ndjson_fail_closed() {
+        for bad in [
+            "",
+            "{",
+            r#"{"groups":[],"failures":[]"#,
+            r#"{"a":NaN}"#,
+            r#"{"a":Infinity}"#,
+            r#"{"a":"\u+123"}"#,
+            r#"{"a":1,"a":2}"#,
+            "{}\n{",
+        ] {
+            assert!(
+                parse_and_summarize(&[bad], RankConfig::default()).is_err(),
+                "expected fail-closed error for {bad:?}"
+            );
+        }
+
+        let sway = scanout_trial_json("panel", "sway-vk", "on", true, 8.10, 8.20, 2.5, "");
+        let kwin = scanout_trial_json(
+            "panel",
+            "kwin",
+            "stock",
+            false,
+            8.10,
+            8.20,
+            2.5,
+            r#""renderer":"gl""#,
+        );
+        let sway_line = sway.replace('\n', " ");
+        let kwin_line = kwin.replace('\n', " ");
+
+        // Valid NDJSON (one document per line, blank lines ignored).
+        let ndjson = format!("{sway_line}\n\n{kwin_line}\n");
+        let summary = parse_and_summarize(&[&ndjson], RankConfig::default()).unwrap();
+        assert_eq!(summary.overall.len(), 2);
+        assert_eq!(summary.buckets.verified_direct_scanout.len(), 1);
+
+        // One malformed line in the middle fails closed instead of skipping.
+        let broken = format!("{sway_line}\n{{not valid json}}\n{kwin_line}\n");
+        assert!(parse_and_summarize(&[&broken], RankConfig::default()).is_err());
+        let non_object = format!("{sway_line}\n[1,2]\n");
+        assert!(parse_and_summarize(&[&non_object], RankConfig::default()).is_err());
+
+        // Start/end envelope, wrapped trial rows, error rows and brightness mismatch.
+        let wrapped = format!(
+            "{{\"start\":true,\"brightness\":80}}\n{{\"trial\":{sway_line}}}\n{{\"error\":7,\"opt\":\"kwin --wayland\"}}\n{{\"end\":true,\"brightness\":20}}\n"
+        );
+        let wrapped_summary =
+            parse_and_summarize(&[&wrapped], RankConfig::default()).unwrap();
+        assert_eq!(wrapped_summary.overall.len(), 1);
+        assert_eq!(wrapped_summary.failures.len(), 1);
+        assert_eq!(wrapped_summary.failures[0].compositor, "kwin");
+        assert_eq!(wrapped_summary.failures[0].exit_code, Some(7));
+        assert!(wrapped_summary
+            .warnings
+            .iter()
+            .any(|w| w.contains("brightness differs")));
+    }
+
+    #[test]
+    fn nan_and_infinity_are_sanitized_from_metrics_and_rendering() {
+        assert_eq!(fmt_num(f64::NAN), "—");
+        assert_eq!(fmt_num(f64::INFINITY), "—");
+        assert_eq!(median_opt([1e308, 1e308].into_iter()), Some(1e308));
+        assert_eq!(
+            max_opt([f64::NAN, f64::INFINITY, 2.0].into_iter()),
+            Some(2.0)
+        );
+        assert_eq!(AscOptF64(Some(f64::NAN)), AscOptF64(None));
+        assert_eq!(AscOptF64(Some(f64::INFINITY)), AscOptF64(None));
+
+        // Extreme but finite JSON energy must never derive Infinity/NaN power.
+        let extreme = scanout_trial_json(
+            "panel",
+            "sway-vk",
+            "on",
+            true,
+            8.10,
+            8.20,
+            2.5,
+            r#""selection":{"energy":{"scope":"whole_system","window":"independent_steady","matched_window":true,"controls_verified":true,"joules":1e308,"seconds":1e-200,"presented":1}}"#,
+        );
+        let summary = parse_and_summarize(&[&extreme], RankConfig::default()).unwrap();
+        let power = &summary.overall[0].candidate.power;
+        assert!(power.average_w.is_none());
+        assert!(power.joules_per_frame.is_some_and(|v| v.is_finite()));
+        let md = render_markdown(&summary, ReportLanguage::En);
+        assert!(!md.contains("NaN"));
+        assert!(!md.contains("inf"));
     }
 }

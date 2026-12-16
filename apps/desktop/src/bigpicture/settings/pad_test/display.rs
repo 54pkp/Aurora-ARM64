@@ -1,9 +1,86 @@
 use super::{Buttons, Device, MotionReason, View};
 use crate::bigpicture::paint;
 use client::{LiveInput, PadCalibration};
-use egui::{Align2, Color32, Id, Painter, Pos2, Rect, Sense, Stroke, Ui, vec2};
+use egui::{Align2, Color32, Id, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2, vec2};
 use i18n::t;
 use ui::{Theme, widgets as w};
+
+fn sanitize_axis(v: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let r = (v.clamp(-1.0, 1.0) * 100.0).round() / 100.0;
+    if r == 0.0 { 0.0 } else { r }
+}
+
+fn sanitize_trigger(v: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let r = (v.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+    if r == 0.0 { 0.0 } else { r }
+}
+
+fn sanitize_calibration_fraction(v: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let clamped = v.clamp(0.0, 0.50);
+    if clamped == 0.0 { 0.0 } else { clamped }
+}
+
+fn sanitize_motion(v: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let r = (v.clamp(-999.0, 999.0) * 10.0).round() / 10.0;
+    if r == 0.0 { 0.0 } else { r }
+}
+
+fn stick_offset(xy: [f32; 2]) -> Vec2 {
+    let v = vec2(sanitize_axis(xy[0]), -sanitize_axis(xy[1]));
+    let len = v.length();
+    if len.is_finite() && len > 1.0 {
+        v / len
+    } else if len.is_finite() {
+        v
+    } else {
+        Vec2::ZERO
+    }
+}
+
+fn format_stick_axes(xy: [f32; 2]) -> String {
+    format!("X {:+.2}    Y {:+.2}", sanitize_axis(xy[0]), sanitize_axis(xy[1]))
+}
+
+fn format_trigger_pair(raw: f32, cal: f32) -> String {
+    format!(
+        "{}%  →  {}%",
+        (sanitize_trigger(raw) * 100.0).round() as u32,
+        (sanitize_trigger(cal) * 100.0).round() as u32,
+    )
+}
+
+fn format_motion_axis(v: f32) -> String {
+    format!("{:+.1}", sanitize_motion(v))
+}
+
+fn format_device_subtitle(pad: &Device) -> String {
+    let backend = pad.backend.trim();
+    let id = match (backend.is_empty(), pad.vendor == 0 && pad.product == 0) {
+        (false, true) => backend.to_string(),
+        (false, false) => format!("{backend}  ·  {:04X}:{:04X}", pad.vendor, pad.product),
+        (true, false) => format!("{:04X}:{:04X}", pad.vendor, pad.product),
+        (true, true) => String::new(),
+    };
+    let name = pad.name.trim();
+    match (name.is_empty(), id.is_empty()) {
+        (false, false) => format!("{name}     {id}"),
+        (false, true) => name.to_string(),
+        (true, false) => id,
+        (true, true) => t!("Unknown").to_string(),
+    }
+}
 
 /// A fixed aspect ratio keeps both analog readouts comparable and avoids
 /// scrolling the test with the same sticks that are being inspected.
@@ -94,6 +171,10 @@ impl Canvas<'_> {
                 c.right_deadzone,
             )
         };
+        let deadzone = sanitize_calibration_fraction(deadzone);
+        let threshold = sanitize_calibration_fraction(c.trigger_threshold);
+        let rz = sanitize_trigger(rz);
+        let cal = sanitize_trigger(cal);
         self.text(cx - 149., 156., 162., Align2::LEFT_CENTER, label, t.text, 23.);
         self.text(
             cx + 149.,
@@ -107,7 +188,9 @@ impl Canvas<'_> {
         let radius = 99. * self.s;
         let center = self.point(cx, 292.);
         self.p.circle_filled(center, radius, t.bg);
-        self.p.circle_filled(center, radius * deadzone, w::mix(t.bg, t.away, 0.32));
+        if deadzone > 0.0 {
+            self.p.circle_filled(center, radius * deadzone, w::mix(t.bg, t.away, 0.32));
+        }
         self.p.circle_stroke(center, radius, Stroke::new(1.6 * self.s, t.border));
         for unit in [vec2(1., 0.), vec2(0., 1.)] {
             self.p.line_segment(
@@ -115,28 +198,24 @@ impl Canvas<'_> {
                 Stroke::new(self.s, t.border),
             );
         }
-        let marker = |values: [f32; 2]| {
-            let v = vec2(values[0], -values[1]);
-            center + v / v.length().max(1.0) * radius
-        };
+        let marker = |values: [f32; 2]| center + stick_offset(values) * radius;
         let active = marker(stick);
         self.p.line_segment([center, active], Stroke::new(3. * self.s, t.accent));
         self.p.circle_filled(active, 7.5 * self.s, t.accent);
         self.p
             .circle_stroke(marker(raw), 12. * self.s, Stroke::new(2.4 * self.s, t.text));
-        let values = |xy: [f32; 2]| format!("X {:+.2}    Y {:+.2}", xy[0], xy[1]);
         self.p
             .circle_stroke(self.point(cx - 135., 427.), 6. * self.s, Stroke::new(2. * self.s, t.text));
         self.p.circle_filled(self.point(cx - 135., 455.), 6. * self.s, t.accent);
-        self.center(cx + 5., 427., 250., &values(raw), t.text_dim, 18.);
-        self.center(cx + 5., 455., 250., &values(stick), t.text, 19.);
+        self.center(cx + 5., 427., 250., &format_stick_axes(raw), t.text_dim, 18.);
+        self.center(cx + 5., 455., 250., &format_stick_axes(stick), t.text, 19.);
         self.text(cx - 149., 501., 54., Align2::LEFT_CENTER, trigger, t.text, 22.);
         self.text(
             cx + 149.,
             501.,
             235.,
             Align2::RIGHT_CENTER,
-            &format!("{}%  →  {}%", (rz * 100.).round() as i32, (cal * 100.).round() as i32),
+            &format_trigger_pair(rz, cal),
             t.text,
             20.,
         );
@@ -157,7 +236,7 @@ impl Canvas<'_> {
                 t.accent,
             );
         }
-        let line = track.left() + c.trigger_threshold * track.width();
+        let line = track.left() + threshold * track.width();
         self.p.vline(
             line,
             track.top() - 4. * self.s..=track.bottom() + 4. * self.s,
@@ -167,7 +246,7 @@ impl Canvas<'_> {
             cx,
             575.,
             306.,
-            &t!("Threshold {pct}%", pct = (c.trigger_threshold * 100.).round() as u32),
+            &t!("Threshold {pct}%", pct = (threshold * 100.).round() as u32),
             t.text_dim,
             17.,
         );
@@ -210,7 +289,7 @@ impl Canvas<'_> {
             ] {
                 self.text(455., y, 176., Align2::LEFT_CENTER, label, t.text_dim, 16.);
                 for (i, val) in values.into_iter().enumerate() {
-                    self.center(668. + i as f32 * 62., y, 60., &format!("{val:+.1}"), t.text, 16.);
+                    self.center(668. + i as f32 * 62., y, 60., &format_motion_axis(val), t.text, 16.);
                 }
             }
         } else if !pad.has_gyro {
@@ -264,28 +343,31 @@ pub(super) fn draw(
     leaving: bool,
     swap: bool,
 ) -> bool {
+    let c = c.clamped();
     let screen = ui.max_rect();
-    let s = (screen.width() / 1280.0).min(screen.height() / 720.0).max(0.01);
+    let safe_w = if screen.width().is_finite() { screen.width().max(0.0) } else { 0.0 };
+    let safe_h = if screen.height().is_finite() { screen.height().max(0.0) } else { 0.0 };
+    let s = (safe_w / 1280.0).min(safe_h / 720.0).max(0.01);
+    let text_scale = if user_scale.is_finite() {
+        user_scale.clamp(0.94 * s, 1.08 * s)
+    } else {
+        s
+    };
     let d = Canvas {
         p: ui.painter(),
         t,
         at: screen.center() - vec2(640., 360.) * s,
         s,
-        text_scale: user_scale.clamp(0.94 * s, 1.08 * s),
+        text_scale,
     };
     d.p.rect_filled(screen, 0, t.bg);
     d.text(44., 43., 660., Align2::LEFT_CENTER, t!("Controller input test"), t.text, 34.);
-    let id = if pad.vendor == 0 && pad.product == 0 {
-        pad.backend.to_string()
-    } else {
-        format!("{}  ·  {:04X}:{:04X}", pad.backend, pad.vendor, pad.product)
-    };
     d.text(
         44.,
         88.,
         840.,
         Align2::LEFT_CENTER,
-        &format!("{}     {id}", pad.name),
+        &format_device_subtitle(pad),
         t.text_dim,
         19.,
     );
@@ -339,4 +421,134 @@ pub(super) fn draw(
         21.,
     );
     hit.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, FontDefinitions, FontFamily, RawInput};
+
+    fn test_context() -> Context {
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        let fallback = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(ui::widgets::font_semibold(14.).family, fallback);
+        ctx.set_fonts(fonts);
+        ctx
+    }
+
+    #[test]
+    fn stick_trigger_deadzone_and_motion_helpers_handle_nan_and_out_of_range() {
+        assert_eq!(format_stick_axes([f32::NAN, f32::INFINITY]), "X +0.00    Y +0.00");
+        assert_eq!(format_stick_axes([-0.0, -0.004]), "X +0.00    Y +0.00");
+        assert_eq!(format_stick_axes([2.5, -3.0]), "X +1.00    Y -1.00");
+
+        let diag = stick_offset([5.0, 5.0]);
+        assert!(diag.length() <= 1.0001);
+        assert_eq!(stick_offset([f32::NAN, f32::NEG_INFINITY]), Vec2::ZERO);
+
+        assert_eq!(format_trigger_pair(f32::NAN, f32::INFINITY), "0%  →  0%");
+        assert_eq!(format_trigger_pair(-0.4, 2.5), "0%  →  100%");
+        assert_eq!(format_trigger_pair(0.456, 0.324), "46%  →  32%");
+
+        assert_eq!(sanitize_calibration_fraction(f32::NAN), 0.0);
+        assert_eq!(sanitize_calibration_fraction(-0.2), 0.0);
+        assert_eq!(sanitize_calibration_fraction(0.95), 0.50);
+
+        assert_eq!(format_motion_axis(f32::NAN), "+0.0");
+        assert_eq!(format_motion_axis(f32::INFINITY), "+0.0");
+        assert_eq!(format_motion_axis(-0.04), "+0.0");
+        assert_eq!(format_motion_axis(-5000.0), "-999.0");
+        assert_eq!(format_motion_axis(5000.0), "+999.0");
+    }
+
+    #[test]
+    fn device_subtitle_omits_empty_backend_and_zero_vid_pid() {
+        let base = Device {
+            id: "1".into(),
+            name: "Odin 3".into(),
+            backend: "SDL3",
+            vendor: 0x045e,
+            product: 0x028e,
+            has_gyro: false,
+        };
+        assert_eq!(format_device_subtitle(&base), "Odin 3     SDL3  ·  045E:028E");
+
+        let no_vid = Device { vendor: 0, product: 0, ..base.clone() };
+        assert_eq!(format_device_subtitle(&no_vid), "Odin 3     SDL3");
+
+        let no_backend = Device { backend: "  ", ..base.clone() };
+        assert_eq!(format_device_subtitle(&no_backend), "Odin 3     045E:028E");
+
+        let minimal = Device { name: "  ".into(), backend: "", vendor: 0, product: 0, ..base };
+        assert_eq!(format_device_subtitle(&minimal), t!("Unknown"));
+    }
+
+    #[test]
+    fn draw_stays_finite_and_in_bounds_with_nan_and_out_of_range_inputs() {
+        let ctx = test_context();
+        let pad = Device {
+            id: "bad".into(),
+            name: "Odin 3".into(),
+            backend: "SDL3",
+            vendor: 0x045e,
+            product: 0x02ea,
+            has_gyro: true,
+        };
+        let live = LiveInput {
+            raw_lx: f32::NAN,
+            raw_ly: f32::INFINITY,
+            lx: 4.0,
+            ly: -4.0,
+            raw_rx: f32::NEG_INFINITY,
+            raw_ry: -0.0,
+            rx: -2.0,
+            ry: 2.0,
+            raw_lt: f32::INFINITY,
+            lt: 2.5,
+            raw_rt: -1.0,
+            rt: f32::NAN,
+            has_motion: true,
+            gyro: [f32::NAN, 9999.0, -9999.0],
+            accel: [f32::INFINITY, f32::NEG_INFINITY, -0.04],
+            ..Default::default()
+        };
+        let view = View {
+            live: Some(live),
+            ..Default::default()
+        };
+        let bad_cal = PadCalibration {
+            left_deadzone: f32::NAN,
+            right_deadzone: 3.0,
+            trigger_threshold: -2.0,
+            gyro_enabled: true,
+            gyro_sensitivity: f32::INFINITY,
+            rumble_enabled: true,
+            nintendo_layout: false,
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                assert!(!draw(ui, &Theme::default(), f32::NAN, &pad, &view, bad_cal, false, false));
+            },
+        );
+        assert!(output.shapes.len() > 40);
+        for shape in &output.shapes {
+            let bounds = shape.shape.visual_bounding_rect();
+            assert!(
+                !bounds.is_positive()
+                    || (bounds.min.x.is_finite()
+                        && bounds.min.y.is_finite()
+                        && bounds.max.x.is_finite()
+                        && bounds.max.y.is_finite()
+                        && screen.expand(2.0).contains_rect(bounds)),
+                "{bounds:?} invalid or outside {screen:?}"
+            );
+        }
+        output.textures_delta.clear();
+    }
 }

@@ -1,12 +1,230 @@
 //! Create a new, visible choice. A Failed phase can also mean cancellation.
+use super::progress::{TransferLifecycle, is_cancelled_error, lifecycle_from_status};
 use super::*;
+use crate::builtin::is_soundtrack_app;
 use model::{DownloadPhase, InstallState, InstalledGame};
+
+const MAX_BACKOFF_SECS: u64 = 30;
 
 #[derive(Debug, PartialEq)]
 enum Choice {
     InstallOptions,
     Update,
     CheckLocation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureKind {
+    Cancelled,
+    TransientNetwork,
+    TransientDisk,
+    StorageFatal,
+    Other,
+}
+
+fn classify_failure(error: Option<&str>) -> FailureKind {
+    if is_cancelled_error(error) {
+        return FailureKind::Cancelled;
+    }
+    let Some(raw) = error.map(str::trim).filter(|s| !s.is_empty()) else {
+        return FailureKind::Other;
+    };
+    let lower = raw.to_ascii_lowercase();
+
+    // Check storage/mount/capacity failures first so disk errors on a full,
+    // read-only, or removed SD card never look like transient retryable errors.
+    const STORAGE_FATAL: &[&str] = &[
+        "insufficient space",
+        "no space",
+        "enospc",
+        "disk full",
+        "drive is full",
+        "read-only",
+        "read only",
+        "erofs",
+        "permission denied",
+        "eacces",
+        "access denied",
+        "selected library is unavailable",
+        "library is offline",
+        "library or mount changed",
+        "storage changed",
+        "staging or destination changed",
+        "original game folder is unavailable",
+        "game folder is unavailable",
+        "unsafe or redirected",
+        "library folder is unsafe",
+        "cannot identify",
+        "cannot determine available space",
+        "required space is too large",
+        "size overflow",
+        "confirm the installation location",
+        "no such device",
+        "enodev",
+        "stale file handle",
+        "estale",
+    ];
+    if STORAGE_FATAL.iter().any(|needle| lower.contains(needle)) {
+        return FailureKind::StorageFatal;
+    }
+
+    const TRANSIENT_DISK: &[&str] = &[
+        "a download is in progress",
+        "download busy",
+        "resource busy",
+        "device or resource busy",
+        "ebusy",
+        "text file busy",
+        "etxtbsy",
+        "would block",
+        "ewouldblock",
+        "eagain",
+        "interrupted",
+        "eintr",
+        "temporarily unavailable",
+        "sharing violation",
+    ];
+    if TRANSIENT_DISK.iter().any(|needle| lower.contains(needle)) {
+        return FailureKind::TransientDisk;
+    }
+
+    const TRANSIENT_NETWORK: &[&str] = &[
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection refused",
+        "connection closed",
+        "connection aborted",
+        "broken pipe",
+        "unexpected eof",
+        "early eof",
+        "dns",
+        "resolve",
+        "network",
+        "unreachable",
+        "offline",
+        "no steam servers available",
+        "http:",
+        "websocket:",
+        "tls",
+        "502",
+        "503",
+        "504",
+        "429",
+        "too many requests",
+        "rate limit",
+        "temporary",
+        "transient",
+    ];
+    if TRANSIENT_NETWORK.iter().any(|needle| lower.contains(needle)) {
+        return FailureKind::TransientNetwork;
+    }
+
+    FailureKind::Other
+}
+
+fn backoff_seconds(kind: FailureKind, attempt: u32) -> Option<u64> {
+    if attempt == 0 {
+        return None;
+    }
+    let base = match kind {
+        FailureKind::TransientNetwork => 2u64,
+        FailureKind::TransientDisk => 3u64,
+        FailureKind::Cancelled | FailureKind::StorageFatal | FailureKind::Other => return None,
+    };
+    let shift = attempt.saturating_sub(1).min(5);
+    Some(base.saturating_mul(1u64 << shift).min(MAX_BACKOFF_SECS))
+}
+
+fn transient_notice(kind: FailureKind) -> Option<&'static str> {
+    match kind {
+        FailureKind::TransientNetwork => Some(t!("Temporary network error. You can retry shortly.")),
+        FailureKind::TransientDisk => Some(t!("Storage was temporarily busy. You can retry shortly.")),
+        FailureKind::Cancelled | FailureKind::StorageFatal | FailureKind::Other => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct RetryTracker {
+    owner: model::SteamId,
+    attempts: u32,
+    last_kind: Option<FailureKind>,
+    cooldown_until: Option<f64>,
+    in_failure: bool,
+}
+
+impl RetryTracker {
+    fn reset(&mut self, owner: model::SteamId) {
+        *self = Self {
+            owner,
+            ..Self::default()
+        };
+    }
+
+    fn observe(
+        &mut self,
+        owner: model::SteamId,
+        lifecycle: TransferLifecycle,
+        failure: Option<FailureKind>,
+        now: f64,
+    ) {
+        if self.owner != owner {
+            self.reset(owner);
+        }
+        match lifecycle {
+            TransferLifecycle::Idle
+            | TransferLifecycle::Completed
+            | TransferLifecycle::Cancelled => {
+                self.reset(owner);
+            }
+            TransferLifecycle::Queued
+            | TransferLifecycle::Active
+            | TransferLifecycle::Paused
+            | TransferLifecycle::Finishing => {
+                self.cooldown_until = None;
+                self.in_failure = false;
+            }
+            TransferLifecycle::Failed => {
+                if !self.in_failure {
+                    self.in_failure = true;
+                    match failure {
+                        Some(kind @ (FailureKind::TransientNetwork | FailureKind::TransientDisk)) => {
+                            if self.last_kind == Some(kind) {
+                                self.attempts = self.attempts.saturating_add(1);
+                            } else {
+                                self.attempts = 1;
+                                self.last_kind = Some(kind);
+                            }
+                            self.cooldown_until = backoff_seconds(kind, self.attempts)
+                                .filter(|_| now.is_finite())
+                                .map(|secs| now + secs as f64);
+                        }
+                        other => {
+                            self.attempts = 0;
+                            self.last_kind = other;
+                            self.cooldown_until = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn remaining_cooldown(&self, now: f64) -> u64 {
+        let Some(until) = self.cooldown_until else {
+            return 0;
+        };
+        if !now.is_finite() || !until.is_finite() || now >= until {
+            0
+        } else {
+            (until - now).ceil() as u64
+        }
+    }
+
+    fn note_retry_dispatched(&mut self) {
+        self.cooldown_until = None;
+        self.in_failure = false;
+    }
 }
 
 fn offline_retry(online: bool, failed: bool, unhealthy: bool) -> bool {
@@ -38,6 +256,19 @@ fn checked_choice(
         return Choice::CheckLocation;
     }
     choice
+}
+
+fn route_choice(
+    choice: Choice,
+    destination: Option<&std::path::Path>,
+    libraries: &[std::path::PathBuf],
+    incomplete: &[std::path::PathBuf],
+    failure: Option<FailureKind>,
+) -> Choice {
+    if failure == Some(FailureKind::StorageFatal) {
+        return Choice::CheckLocation;
+    }
+    checked_choice(choice, destination, libraries, incomplete)
 }
 
 fn choose(
@@ -83,12 +314,24 @@ pub(super) fn show(
     width: f32,
 ) -> bool {
     let st = &f.app.state;
-    let busy = busy || st.launching == Some(id) || f.app.exiting || f.app.demo
-        || super::progress::worker_active(st, id);
-    let failed = st
-        .downloads
-        .get(&id)
-        .filter(|d| d.phase == DownloadPhase::Failed);
+    let download = st.downloads.get(&id);
+    let queued = st.download_queue.contains(&id);
+    let worker = super::progress::worker_active(st, id);
+    let lifecycle = lifecycle_from_status(download, queued, worker);
+    let failed = download.filter(|d| d.phase == DownloadPhase::Failed);
+    let failure_kind = failed.map(|d| classify_failure(d.error.as_deref()));
+
+    let tracker_key = Id::unique(("bp-manage-retry-tracker", st.steam_id, id));
+    let mut tracker = ui.ctx().data_mut(|data| {
+        let mut state = data.get_temp::<RetryTracker>(tracker_key).unwrap_or_default();
+        state.observe(st.steam_id, lifecycle, failure_kind, f.now);
+        data.insert_temp(tracker_key, state);
+        state
+    });
+
+    let title_active = st.playing == Some(id) || st.launching == Some(id);
+    let soundtrack = is_soundtrack_app(st, &f.app.local, id);
+    let busy = busy || title_active || soundtrack || f.app.exiting || f.app.demo || worker;
     if !busy && st.phase == client::state::Phase::LoggedIn && st.steam_id != 0
         && offline_retry(st.online(), failed.is_some(), reviewed)
     {
@@ -136,11 +379,12 @@ pub(super) fn show(
     let action = if bp.slot.active(id) && path.is_none() {
         Choice::CheckLocation
     } else {
-        checked_choice(
+        route_choice(
             action,
             failed.map_or_else(|| path.map(|g| g.install_dir.as_path()), |d| d.install_dir.as_deref()),
             &f.app.local.libraries,
             &f.app.local.incomplete_scans,
+            failure_kind,
         )
     };
     let label = match action {
@@ -175,6 +419,28 @@ pub(super) fn show(
             t!("Update this installation with current settings")
         }
     };
+    if let Some(hint) = failure_kind.and_then(transient_notice) {
+        *y = paint::wrapped(
+            ui.painter(),
+            pos2(left, *y),
+            hint,
+            w::font(18.0 * s),
+            f.t.away,
+            width,
+            usize::MAX,
+        )
+        .bottom()
+            + 10.0 * s;
+    }
+    let cooldown = tracker.remaining_cooldown(f.now);
+    if cooldown > 0 {
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
+    let row_status = if cooldown > 0 {
+        t!("Retry available in {s} s", s = cooldown)
+    } else {
+        String::new()
+    };
     let selected = path.map(|g| g.library.clone());
     let hit = compact_row(
         bp,
@@ -184,7 +450,7 @@ pub(super) fn show(
         Rect::from_min_size(pos2(left, *y), vec2(width, 58.0 * s)),
         icons::DOWNLOAD,
         label,
-        "",
+        &row_status,
     );
     *y += 66.0 * s;
     if !hit.activated
@@ -196,6 +462,12 @@ pub(super) fn show(
     {
         return false;
     }
+    if cooldown > 0 {
+        f.actions.push(extensions::Action::Toast(t!("Retry available in {s} s", s = cooldown)));
+        return false;
+    }
+    tracker.note_retry_dispatched();
+    ui.ctx().data_mut(|data| data.insert_temp(tracker_key, tracker));
     bp.focus.pause_frame();
     if let Some(library) = selected {
         // Match the detail page's last live check before queuing an update.
@@ -328,4 +600,132 @@ fn missing_sd_is_not_a_fresh_internal_install() {
     assert!(missing_library(Some(dir), &["/internal".into()]));
     assert!(!missing_library(Some(dir), &["/internal".into(), "/sd".into()]));
     assert!(!missing_library(None, &["/internal".into()]));
+}
+
+#[cfg(test)]
+#[test]
+fn failure_classification_separates_cancelled_transient_and_fatal_storage() {
+    for raw in ["cancelled", "CANCELED", "Download canceled."] {
+        assert_eq!(classify_failure(Some(raw)), FailureKind::Cancelled);
+    }
+    for raw in [
+        "disk error: Insufficient space: need 100 bytes, 10 available",
+        "The filesystem is read-only",
+        "Permission denied for the selected directory",
+        "The selected library is unavailable",
+        "The selected library or mount changed. Select it again",
+        "No space available on the selected drive",
+        "EROFS: read-only filesystem",
+    ] {
+        assert_eq!(classify_failure(Some(raw)), FailureKind::StorageFatal, "{raw}");
+    }
+    for raw in [
+        "Device or resource busy",
+        "A download is in progress",
+        "EBUSY writing temp file",
+        "Operation interrupted (EINTR)",
+    ] {
+        assert_eq!(classify_failure(Some(raw)), FailureKind::TransientDisk, "{raw}");
+    }
+    for raw in [
+        "http: connection reset by peer",
+        "request timed out",
+        "503 Service Unavailable",
+        "no Steam servers available",
+        "websocket: unexpected EOF",
+    ] {
+        assert_eq!(classify_failure(Some(raw)), FailureKind::TransientNetwork, "{raw}");
+    }
+    for raw in [None, Some(""), Some("   "), Some("Depot manifest identity mismatch")] {
+        assert_eq!(classify_failure(raw), FailureKind::Other);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn deterministic_backoff_scales_and_caps_by_failure_kind() {
+    assert_eq!(backoff_seconds(FailureKind::TransientNetwork, 0), None);
+    assert_eq!(backoff_seconds(FailureKind::TransientNetwork, 1), Some(2));
+    assert_eq!(backoff_seconds(FailureKind::TransientNetwork, 2), Some(4));
+    assert_eq!(backoff_seconds(FailureKind::TransientNetwork, 3), Some(8));
+    assert_eq!(backoff_seconds(FailureKind::TransientNetwork, 4), Some(16));
+    assert_eq!(backoff_seconds(FailureKind::TransientNetwork, 5), Some(MAX_BACKOFF_SECS));
+    assert_eq!(backoff_seconds(FailureKind::TransientNetwork, u32::MAX), Some(MAX_BACKOFF_SECS));
+
+    assert_eq!(backoff_seconds(FailureKind::TransientDisk, 0), None);
+    assert_eq!(backoff_seconds(FailureKind::TransientDisk, 1), Some(3));
+    assert_eq!(backoff_seconds(FailureKind::TransientDisk, 2), Some(6));
+    assert_eq!(backoff_seconds(FailureKind::TransientDisk, 3), Some(12));
+    assert_eq!(backoff_seconds(FailureKind::TransientDisk, 4), Some(24));
+    assert_eq!(backoff_seconds(FailureKind::TransientDisk, 5), Some(MAX_BACKOFF_SECS));
+
+    for kind in [FailureKind::Cancelled, FailureKind::StorageFatal, FailureKind::Other] {
+        assert_eq!(backoff_seconds(kind, 1), None);
+        assert_eq!(transient_notice(kind), None);
+    }
+    assert!(transient_notice(FailureKind::TransientNetwork).is_some());
+    assert!(transient_notice(FailureKind::TransientDisk).is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn retry_tracker_backs_off_and_resets_cleanly_on_cancel_completion_or_account_switch() {
+    let mut tracker = RetryTracker::default();
+
+    // First transient network failure starts a 2s cooldown; re-observing on later frames does not escalate.
+    tracker.observe(7, TransferLifecycle::Failed, Some(FailureKind::TransientNetwork), 10.0);
+    assert_eq!(tracker.attempts, 1);
+    assert_eq!(tracker.remaining_cooldown(10.0), 2);
+    tracker.observe(7, TransferLifecycle::Failed, Some(FailureKind::TransientNetwork), 11.0);
+    assert_eq!(tracker.attempts, 1);
+    assert_eq!(tracker.remaining_cooldown(11.0), 1);
+    assert_eq!(tracker.remaining_cooldown(12.0), 0);
+
+    // Retry dispatched -> Active -> second failure escalates to 4s.
+    tracker.note_retry_dispatched();
+    assert_eq!(tracker.remaining_cooldown(12.0), 0);
+    tracker.observe(7, TransferLifecycle::Active, None, 12.5);
+    tracker.observe(7, TransferLifecycle::Failed, Some(FailureKind::TransientNetwork), 15.0);
+    assert_eq!(tracker.attempts, 2);
+    assert_eq!(tracker.remaining_cooldown(15.0), 4);
+
+    // Cancel clears attempts and cooldown cleanly.
+    tracker.observe(7, TransferLifecycle::Cancelled, Some(FailureKind::Cancelled), 16.0);
+    assert_eq!(tracker.attempts, 0);
+    assert_eq!(tracker.remaining_cooldown(16.0), 0);
+
+    // Transient disk failure starts a 3s cooldown; completion resets everything.
+    tracker.observe(7, TransferLifecycle::Failed, Some(FailureKind::TransientDisk), 20.0);
+    assert_eq!(tracker.attempts, 1);
+    assert_eq!(tracker.remaining_cooldown(20.0), 3);
+    tracker.observe(7, TransferLifecycle::Completed, None, 25.0);
+    assert_eq!(tracker.attempts, 0);
+    assert_eq!(tracker.remaining_cooldown(25.0), 0);
+
+    // Account switch resets prior account's retry state.
+    tracker.observe(7, TransferLifecycle::Failed, Some(FailureKind::TransientNetwork), 30.0);
+    assert_eq!(tracker.attempts, 1);
+    tracker.observe(9, TransferLifecycle::Idle, None, 31.0);
+    assert_eq!(tracker.owner, 9);
+    assert_eq!(tracker.attempts, 0);
+    assert_eq!(tracker.remaining_cooldown(31.0), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn storage_fatal_error_routes_to_check_location() {
+    let dir = std::path::Path::new("/sd/steamapps/common/Game");
+    let libs = [std::path::PathBuf::from("/sd")];
+    assert_eq!(
+        route_choice(Choice::Update, Some(dir), &libs, &[], Some(FailureKind::StorageFatal)),
+        Choice::CheckLocation
+    );
+    assert_eq!(
+        route_choice(Choice::Update, Some(dir), &libs, &[], Some(FailureKind::TransientNetwork)),
+        Choice::Update
+    );
+    assert_eq!(
+        route_choice(Choice::InstallOptions, Some(dir), &libs, &[], Some(FailureKind::StorageFatal)),
+        Choice::CheckLocation
+    );
 }

@@ -126,7 +126,55 @@ fn sanitize_tool_name(name: Option<&str>) -> Option<String> {
     if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
         return None;
     }
+    // Canonicalize the two per-game sentinel values so hand-edited or legacy
+    // configs with different casing still select the same native/default mode.
+    if trimmed.eq_ignore_ascii_case(super::NATIVE) {
+        return Some(super::NATIVE.to_owned());
+    }
+    if trimmed.eq_ignore_ascii_case(super::DEFAULT_PROTON) {
+        return Some(super::DEFAULT_PROTON.to_owned());
+    }
     Some(trimmed.to_owned())
+}
+
+/// Steam / Armada Control compatibility-tool aliases, including the legacy
+/// `proton11_arm64` spelling and numeric Steam app IDs for Valve's Proton apps.
+fn canonical_tool_alias(name: &str) -> Option<&'static str> {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "proton11_arm64" | "proton_11_arm64" | "proton-11-arm64" | "proton_11-arm64" => Some("proton_11-arm64"),
+        "proton_experimental_arm64"
+        | "proton_experimental-arm64"
+        | "proton-experimental-arm64"
+        | "protonexperimental_arm64" => Some("proton-experimental-arm64"),
+        // Never collapse x86 keys onto ARM64; only explicit aliases/ids map.
+        "1493710" => Some("proton_experimental"),
+        "4427310" => Some("proton-experimental-arm64"),
+        "4628710" => Some("proton_11"),
+        "4628740" => Some("proton_11-arm64"),
+        _ => None,
+    }
+}
+
+/// Whether a saved per-game compatibility tool name refers to `candidate`.
+/// Matches case-insensitively and across legacy/Steam aliases, but never
+/// collapses x86 Proton keys onto ARM64 tools.
+pub fn tool_name_matches(saved: &str, candidate: &str) -> bool {
+    let saved = saved.trim();
+    let candidate = candidate.trim();
+    if saved.is_empty() || candidate.is_empty() {
+        return false;
+    }
+    if saved.eq_ignore_ascii_case(candidate) {
+        return true;
+    }
+    let canonical = |name: &str| {
+        canonical_tool_alias(name)
+            .map(str::to_owned)
+            .unwrap_or_else(|| name.to_owned())
+            .to_ascii_lowercase()
+    };
+    canonical(saved) == canonical(candidate)
 }
 
 /// Where a compatibility tool was discovered.
@@ -360,6 +408,10 @@ pub fn detect_game_binary(
 
 static CACHE: Mutex<BTreeMap<AppId, AppRuntimeConfig>> = Mutex::new(BTreeMap::new());
 
+fn cache_lock() -> std::sync::MutexGuard<'static, BTreeMap<AppId, AppRuntimeConfig>> {
+    CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Path to Aurora's local per-app runtime config file under `base_dir`.
 pub fn config_path_in(base_dir: &Path, app_id: AppId) -> PathBuf {
     base_dir.join("app-config").join(format!("{app_id}.json"))
@@ -380,7 +432,14 @@ pub fn load_from(base_dir: &Path, app_id: AppId) -> AppRuntimeConfig {
     let Ok(bytes) = std::fs::read(&path) else {
         return AppRuntimeConfig::default();
     };
-    serde_json::from_slice::<AppRuntimeConfig>(&bytes)
+    // Tolerate a UTF-8 BOM from external editors, then fail safe to defaults
+    // on any malformed, truncated, or wrong-typed JSON.
+    let payload = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &bytes[3..]
+    } else {
+        bytes.as_slice()
+    };
+    serde_json::from_slice::<AppRuntimeConfig>(payload)
         .map(AppRuntimeConfig::sanitized)
         .unwrap_or_default()
 }
@@ -421,14 +480,14 @@ pub fn get(app_id: AppId) -> AppRuntimeConfig {
     if app_id == 0 {
         return AppRuntimeConfig::default();
     }
-    if let Some(cached) = CACHE.lock().unwrap().get(&app_id).cloned() {
+    if let Some(cached) = cache_lock().get(&app_id).cloned() {
         return cached;
     }
     let mut loaded = load_from(&crate::store::config_dir(), app_id);
     if loaded.compat_tool.is_none() {
-        loaded.compat_tool = super::app_proton_in_memory(app_id);
+        loaded.compat_tool = sanitize_tool_name(super::app_proton_in_memory(app_id).as_deref());
     }
-    let mut guard = CACHE.lock().unwrap();
+    let mut guard = cache_lock();
     guard.entry(app_id).or_insert_with(|| loaded).clone()
 }
 
@@ -437,12 +496,12 @@ pub(super) fn saved_compat_tool(app_id: AppId) -> Option<String> {
     if app_id == 0 {
         return None;
     }
-    if let Some(cached) = CACHE.lock().unwrap().get(&app_id) {
+    if let Some(cached) = cache_lock().get(&app_id) {
         return cached.compat_tool.clone();
     }
     let loaded = load_from(&crate::store::config_dir(), app_id);
     let tool = loaded.compat_tool.clone();
-    CACHE.lock().unwrap().insert(app_id, loaded);
+    cache_lock().insert(app_id, loaded);
     tool
 }
 
@@ -452,7 +511,7 @@ pub(super) fn sync_cached_compat_tool(app_id: AppId, tool: Option<String>) {
         return;
     }
     let sanitized = sanitize_tool_name(tool.as_deref());
-    let mut cache = CACHE.lock().unwrap();
+    let mut cache = cache_lock();
     if let Some(entry) = cache.get_mut(&app_id) {
         entry.compat_tool = sanitized;
     } else {
@@ -467,7 +526,7 @@ pub(super) fn sync_cached_compat_tool(app_id: AppId, tool: Option<String>) {
 pub fn save(app_id: AppId, cfg: AppRuntimeConfig) -> std::io::Result<AppRuntimeConfig> {
     let normalized = cfg.sanitized();
     save_to(&crate::store::config_dir(), app_id, &normalized)?;
-    CACHE.lock().unwrap().insert(app_id, normalized.clone());
+    cache_lock().insert(app_id, normalized.clone());
     super::set_app_proton(app_id, normalized.compat_tool.clone());
     *super::MODE_CACHE.lock().unwrap() = None;
     crate::preferences_changed();
@@ -560,7 +619,15 @@ fn verify_guest_dll_file(path: &Path, bits: u8) -> bool {
     let Ok(Some(mut file)) = open_regular_readonly(path) else {
         return false;
     };
-    let cap = (meta.len() as usize).min(MAX_PE_HEAD);
+    // Re-check the opened handle so a file truncated or swapped after the
+    // path metadata check cannot be validated against stale sizes.
+    let Ok(live) = file.metadata() else {
+        return false;
+    };
+    if !live.is_file() || live.len() == 0 || live.len() > MAX_GUEST_DLL {
+        return false;
+    }
+    let cap = (live.len() as usize).min(MAX_PE_HEAD);
     let mut head = vec![0u8; cap];
     let mut read = 0usize;
     while read < cap {
@@ -571,7 +638,7 @@ fn verify_guest_dll_file(path: &Path, bits: u8) -> bool {
         }
     }
     head.truncate(read);
-    validate_guest_pe_prefix(&head, meta.len(), bits)
+    validate_guest_pe_prefix(&head, live.len(), bits)
 }
 
 /// Check `dir` for an offline-verified 32/64-bit guest DLL pair (`steamclient32.dll` + `steamclient64.dll`).
@@ -627,18 +694,80 @@ pub(super) fn arm_guest_dll_for_launch(
 
 // ------------------------------------------------------------ tool discovery & resolution
 
+fn origin_rank(origin: CompatToolOrigin) -> u8 {
+    match origin {
+        CompatToolOrigin::ValveProton => 0,
+        CompatToolOrigin::CustomCompatTool => 1,
+        CompatToolOrigin::WineCellar => 2,
+    }
+}
+
+fn is_reserved_tool_name(name: &str) -> bool {
+    let name = name.trim();
+    name.is_empty()
+        || name.eq_ignore_ascii_case(super::NATIVE)
+        || name.eq_ignore_ascii_case(super::DEFAULT_PROTON)
+}
+
+fn clean_discovered_display(display: &str, fallback: &str) -> String {
+    let cleaned: String = display.chars().filter(|c| !c.is_control()).take(96).collect();
+    if cleaned.trim().is_empty() {
+        fallback.chars().filter(|c| !c.is_control()).take(96).collect()
+    } else {
+        cleaned
+    }
+}
+
+/// Normalize, deduplicate, and deterministically order discovered tools:
+/// Valve Proton tools first, then custom compatibility tools, then Wine Cellar,
+/// each group sorted by internal name case-insensitively.
+fn order_discovered_tools(raw: impl IntoIterator<Item = DiscoveredTool>) -> Vec<DiscoveredTool> {
+    let mut by_name: BTreeMap<String, DiscoveredTool> = BTreeMap::new();
+    for mut tool in raw {
+        let Some(name) = sanitize_tool_name(Some(&tool.name)) else { continue };
+        if is_reserved_tool_name(&name) {
+            continue;
+        }
+        tool.name = name;
+        tool.display = clean_discovered_display(&tool.display, &tool.name);
+        let key = tool.name.to_ascii_lowercase();
+        let better = match by_name.get(&key) {
+            None => true,
+            Some(existing) => {
+                let preference = |t: &DiscoveredTool| {
+                    (
+                        origin_rank(t.origin),
+                        u8::from(!t.arm64),
+                        t.display.to_ascii_lowercase(),
+                        t.name.to_ascii_lowercase(),
+                    )
+                };
+                preference(&tool) < preference(existing)
+            }
+        };
+        if better {
+            by_name.insert(key, tool);
+        }
+    }
+    let mut out: Vec<DiscoveredTool> = by_name.into_values().collect();
+    out.sort_by(|a, b| {
+        origin_rank(a.origin)
+            .cmp(&origin_rank(b.origin))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.display.cmp(&b.display))
+    });
+    out
+}
+
 /// Discover installed Proton and Wine Cellar compatibility tools (deduplicated).
 pub fn discovered_tools() -> Vec<DiscoveredTool> {
     let Some(root) = local::find_steam_root() else {
         return Vec::new();
     };
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
+    let mut raw = Vec::new();
     for tool in local::compat::compat_tools(&root) {
-        if matches!(tool.name.as_str(), "" | super::NATIVE | super::DEFAULT_PROTON) {
-            continue;
-        }
-        if !seen.insert(tool.name.to_ascii_lowercase()) {
+        if is_reserved_tool_name(&tool.name) {
             continue;
         }
         let origin = if tool.app_id.is_some() {
@@ -649,24 +778,36 @@ pub fn discovered_tools() -> Vec<DiscoveredTool> {
             CompatToolOrigin::CustomCompatTool
         };
         let arm64 = tool.is_arm64();
-        out.push(DiscoveredTool {
+        raw.push(DiscoveredTool {
             name: tool.name,
             display: tool.display,
             origin,
             arm64,
         });
     }
-    out
+    order_discovered_tools(raw)
 }
 
 fn find_discovered<'a>(tools: &'a [DiscoveredTool], name: &str) -> Option<&'a DiscoveredTool> {
-    tools.iter().find(|t| t.name.eq_ignore_ascii_case(name)).or_else(|| {
-        if name.eq_ignore_ascii_case("proton11_arm64") {
-            tools.iter().find(|t| t.name.eq_ignore_ascii_case("proton_11-arm64"))
-        } else {
-            None
-        }
-    })
+    let name = name.trim();
+    if name.is_empty() || is_reserved_tool_name(name) {
+        return None;
+    }
+    // Exact registration wins first, then documented Steam/Armada aliases.
+    tools
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(name))
+        .or_else(|| tools.iter().find(|t| tool_name_matches(name, &t.name)))
+}
+
+fn tool_rank(t: &DiscoveredTool, prefer_arm64: bool) -> (bool, u8, u32) {
+    let arch_match = t.arm64 == prefer_arm64;
+    if matches!(t.name.as_str(), "proton_experimental" | "proton-experimental-arm64") {
+        return (arch_match, 2u8, 0u32);
+    }
+    let base = t.name.strip_suffix("-arm64").unwrap_or(&t.name);
+    let version: u32 = base.strip_prefix("proton_").and_then(|v| v.parse().ok()).unwrap_or(0);
+    (arch_match, u8::from(version > 0), version)
 }
 
 fn pick_auto_tool<'a>(
@@ -686,16 +827,28 @@ fn pick_auto_tool<'a>(
     {
         return Ok(found);
     }
-    let rank = |t: &&DiscoveredTool| {
-        let arch_match = t.arm64 == prefer_arm64;
-        if matches!(t.name.as_str(), "proton_experimental" | "proton-experimental-arm64") {
-            return (arch_match, 2u8, 0u32);
+    let tie_key = |t: &DiscoveredTool| (t.name.to_ascii_lowercase(), t.display.to_ascii_lowercase());
+    let mut best: Option<&DiscoveredTool> = None;
+    for tool in tools {
+        if is_reserved_tool_name(&tool.name) {
+            continue;
         }
-        let base = t.name.strip_suffix("-arm64").unwrap_or(&t.name);
-        let version: u32 = base.strip_prefix("proton_").and_then(|v| v.parse().ok()).unwrap_or(0);
-        (arch_match, u8::from(version > 0), version)
-    };
-    tools.iter().max_by_key(rank).ok_or_else(|| {
+        let better = match best {
+            None => true,
+            Some(current) => {
+                let rank = tool_rank(tool, prefer_arm64);
+                let best_rank = tool_rank(current, prefer_arm64);
+                // Equal-ranked tools (e.g. several Wine Cellar builds with
+                // non-numeric names) choose deterministically by name/display,
+                // independent of filesystem discovery order.
+                rank > best_rank || (rank == best_rank && tie_key(tool) < tie_key(current))
+            }
+        };
+        if better {
+            best = Some(tool);
+        }
+    }
+    best.ok_or_else(|| {
         "No compatible Proton installation was found. Check the library drive and installed tools."
             .to_owned()
     })
@@ -835,12 +988,19 @@ pub fn resolve_runtime(input: &ResolveInput<'_>, prefer_arm64: bool) -> RuntimeR
         }
     };
 
+    let anti_cheat = input
+        .anti_cheat
+        .map(str::trim)
+        .filter(|system| !system.is_empty())
+        .map(|system| system.chars().filter(|c| !c.is_control()).collect::<String>());
+    let anti_cheat = anti_cheat.filter(|system| !system.trim().is_empty());
+
     // Guest Steamworks DLL safety: DRM and anti-cheat ALWAYS block unconditionally,
     // regardless of the per-game opt-in state.
     let guest_steamclient = if input.has_steam_drm {
         GuestSteamclientState::BlockedDrm
-    } else if let Some(ac) = input.anti_cheat {
-        GuestSteamclientState::BlockedAntiCheat(ac.to_owned())
+    } else if let Some(ac) = anti_cheat {
+        GuestSteamclientState::BlockedAntiCheat(ac)
     } else if !matches!(
         effective,
         EffectiveRuntime::WindowsViaProton { is_64bit: Some(_), .. }
@@ -884,8 +1044,20 @@ pub fn inspect_game(app: Option<&OwnedApp>, app_id: AppId, install_dir: &Path) -
         .is_some_and(|r| local::compat::forced_tool(r, app_id));
     let steam_default = root
         .as_deref()
-        .and_then(|r| local::compat::tool_for(r, app_id))
-        .map(|t| t.name);
+        .and_then(|r| local::compat::mapped_tool(r, app_id))
+        .map(|(name, _)| {
+            // Keep local resolution for numeric IDs and legacy aliases; a stale
+            // mapping resolves to None so pick_auto_tool falls back deterministically.
+            if find_discovered(&tools, &name).is_some() {
+                name
+            } else {
+                root.as_deref()
+                    .and_then(|r| local::compat::named_tool(r, &name))
+                    .map(|tool| tool.name)
+                    .unwrap_or(name)
+            }
+        })
+        .filter(|name| find_discovered(&tools, name).is_some());
     let global_proton = super::proton_override();
     let (binary, has_native_build, has_windows_build, chosen_exe) =
         detect_game_binary(app, install_dir, config.compat_tool.as_deref(), steam_forced);
@@ -934,7 +1106,37 @@ pub fn inspect_game(app: Option<&OwnedApp>, app_id: AppId, install_dir: &Path) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::{DEFAULT_PROTON, NATIVE};
     use std::io::Cursor;
+
+    fn tool(name: &str, display: &str, origin: CompatToolOrigin, arm64: bool) -> DiscoveredTool {
+        DiscoveredTool {
+            name: name.into(),
+            display: display.into(),
+            origin,
+            arm64,
+        }
+    }
+
+    fn windows_input<'a>(
+        binary: BinaryKind,
+        config: &'a AppRuntimeConfig,
+        tools: &'a [DiscoveredTool],
+    ) -> ResolveInput<'a> {
+        ResolveInput {
+            binary,
+            has_native_build: false,
+            has_windows_build: true,
+            config,
+            global_proton: None,
+            discovered_tools: tools,
+            steam_default_tool: None,
+            steam_forced_tool: false,
+            has_steam_drm: false,
+            anti_cheat: None,
+            verified_guest_pair_present: false,
+        }
+    }
 
     fn sample_elf(class: u8, machine: u16) -> Vec<u8> {
         let mut buf = vec![0u8; 64];
@@ -1405,5 +1607,502 @@ mod tests {
             alias_res.effective,
             EffectiveRuntime::WindowsViaProton { ref tool_name, .. } if tool_name == "proton_11-arm64"
         ));
+    }
+
+    #[test]
+    fn corrupt_oversized_and_wrong_typed_configs_fail_safe_without_affecting_other_apps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let path_a = config_path_in(base, 730);
+        std::fs::create_dir_all(path_a.parent().unwrap()).unwrap();
+
+        let neighbor = AppRuntimeConfig {
+            schema: SCHEMA_VERSION,
+            compat_tool: Some("proton_11-arm64".into()),
+            arm_guest_steamclient: true,
+        };
+        save_to(base, 570, &neighbor).unwrap();
+        assert_eq!(load_from(base, 570), neighbor);
+
+        let mut invalid_cases: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", Vec::new()),
+            ("whitespace", b"  \n\t ".to_vec()),
+            ("truncated", b"{\"compat_tool\":\"proton_11-arm64\"".to_vec()),
+            (
+                "wrong field type",
+                b"{\"compat_tool\":123,\"arm_guest_steamclient\":true}".to_vec(),
+            ),
+            ("array root", b"[1,2,3]".to_vec()),
+            ("null root", b"null".to_vec()),
+            ("trailing garbage", b"{\"compat_tool\":\"proton_11-arm64\"} trailing".to_vec()),
+            ("invalid utf-8", vec![0xff, 0xfe, 0x00, 0x7b]),
+            ("oversized", vec![b' '; MAX_CONFIG_BYTES as usize + 1]),
+        ];
+        for (label, bytes) in invalid_cases.drain(..) {
+            std::fs::write(&path_a, &bytes).unwrap();
+            assert_eq!(load_from(base, 730), AppRuntimeConfig::default(), "case: {label}");
+        }
+
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(br#"{"schema":999,"compat_tool":" @NATIVE ","arm_guest_steamclient":true}"#);
+        std::fs::write(&path_a, &bom).unwrap();
+        let loaded = load_from(base, 730);
+        assert_eq!(loaded.schema, SCHEMA_VERSION);
+        assert_eq!(loaded.compat_tool.as_deref(), Some(NATIVE));
+        assert!(loaded.arm_guest_steamclient);
+
+        // A directory where the JSON file should be also fails safe.
+        let dir_path = config_path_in(base, 731);
+        std::fs::create_dir_all(&dir_path).unwrap();
+        assert_eq!(load_from(base, 731), AppRuntimeConfig::default());
+
+        // App 0 never reads or writes a per-app file; the valid neighbor is untouched.
+        assert_eq!(load_from(base, 0), AppRuntimeConfig::default());
+        assert!(save_to(base, 0, &neighbor).is_err());
+        assert_eq!(load_from(base, 570), neighbor);
+    }
+
+    #[test]
+    fn tool_name_sanitization_and_alias_matching_handle_edge_cases() {
+        assert_eq!(sanitize_tool_name(None), None);
+        assert_eq!(sanitize_tool_name(Some("   ")), None);
+        assert_eq!(sanitize_tool_name(Some("proton\0bad")), None);
+        assert_eq!(sanitize_tool_name(Some(&"x".repeat(257))), None);
+        assert_eq!(
+            sanitize_tool_name(Some(&format!("  {}  ", "x".repeat(256)))).map(|s| s.len()),
+            Some(256)
+        );
+        assert_eq!(sanitize_tool_name(Some(" @NATIVE ")).as_deref(), Some(NATIVE));
+        assert_eq!(sanitize_tool_name(Some("@Proton")).as_deref(), Some(DEFAULT_PROTON));
+        assert_eq!(
+            sanitize_tool_name(Some("  WC-Proton-10  ")).as_deref(),
+            Some("WC-Proton-10")
+        );
+
+        let clean = AppRuntimeConfig {
+            schema: 42,
+            compat_tool: Some("@NATIVE".into()),
+            arm_guest_steamclient: true,
+        }
+        .sanitized();
+        assert_eq!(clean.schema, SCHEMA_VERSION);
+        assert_eq!(clean.compat_tool.as_deref(), Some(NATIVE));
+        assert!(clean.arm_guest_steamclient);
+        assert!(!clean.is_default());
+        assert!(AppRuntimeConfig::default().sanitized().is_default());
+
+        assert!(tool_name_matches("proton11_arm64", "proton_11-arm64"));
+        assert!(tool_name_matches(" PROTON_11_ARM64 ", "proton-11-arm64"));
+        assert!(tool_name_matches("proton_experimental_arm64", "proton-experimental-arm64"));
+        assert!(tool_name_matches("4628740", "proton_11-arm64"));
+        assert!(tool_name_matches("4628710", "proton_11"));
+        assert!(tool_name_matches("1493710", "proton_experimental"));
+        assert!(tool_name_matches("4427310", "proton-experimental-arm64"));
+        assert!(!tool_name_matches("proton_11", "proton_11-arm64"));
+        assert!(!tool_name_matches("proton_11-arm64", "proton_11"));
+        assert!(!tool_name_matches("", "proton_11"));
+        assert!(!tool_name_matches("proton_11", "  "));
+    }
+
+    #[test]
+    fn discovery_ordering_is_deterministic_and_wine_cellar_entries_sorted() {
+        let raw = vec![
+            tool("wc-b", "Wine Cellar 10", CompatToolOrigin::WineCellar, true),
+            tool("proton_11", "Proton 11", CompatToolOrigin::ValveProton, false),
+            tool("custom-a", "Custom A", CompatToolOrigin::CustomCompatTool, false),
+            tool("wc-a", "Wine Cellar 9", CompatToolOrigin::WineCellar, true),
+            tool(" @native ", "reserved", CompatToolOrigin::ValveProton, true),
+            tool("bad\x07name", "control char", CompatToolOrigin::CustomCompatTool, true),
+            tool("wc-a", "Wine Cellar 9 duplicate", CompatToolOrigin::WineCellar, true),
+            tool("proton_11", "Proton 11 ARM64", CompatToolOrigin::ValveProton, true),
+            tool("wc-empty", " \x01 ", CompatToolOrigin::WineCellar, true),
+        ];
+        let ordered = order_discovered_tools(raw.clone());
+        assert_eq!(
+            ordered.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["proton_11", "custom-a", "wc-a", "wc-b", "wc-empty"]
+        );
+        assert_eq!(ordered[0].display, "Proton 11 ARM64");
+        assert_eq!(ordered[2].display, "Wine Cellar 9");
+        assert_eq!(ordered[4].display, "wc-empty");
+        assert!(ordered.iter().all(|t| !t.name.contains('\x07') && t.name.as_str() != NATIVE));
+
+        let mut reversed = raw;
+        reversed.reverse();
+        assert_eq!(order_discovered_tools(reversed), ordered);
+        assert!(order_discovered_tools(Vec::<DiscoveredTool>::new()).is_empty());
+
+        let tools = vec![
+            tool("proton_11-arm64", "Proton 11 ARM64", CompatToolOrigin::ValveProton, true),
+            tool("proton-experimental-arm64", "Proton Exp ARM64", CompatToolOrigin::ValveProton, true),
+            tool("proton_11", "Proton 11", CompatToolOrigin::ValveProton, false),
+            tool("proton_experimental", "Proton Exp", CompatToolOrigin::ValveProton, false),
+        ];
+        for alias in ["proton11_arm64", "proton_11_arm64", "proton-11-arm64", "proton_11-arm64", "4628740"] {
+            assert_eq!(
+                find_discovered(&tools, alias).map(|t| t.name.as_str()),
+                Some("proton_11-arm64"),
+                "alias: {alias}"
+            );
+        }
+        for alias in [
+            "proton_experimental_arm64",
+            "proton_experimental-arm64",
+            "proton-experimental-arm64",
+            "protonexperimental_arm64",
+            "4427310",
+        ] {
+            assert_eq!(
+                find_discovered(&tools, alias).map(|t| t.name.as_str()),
+                Some("proton-experimental-arm64"),
+                "alias: {alias}"
+            );
+        }
+        assert_eq!(find_discovered(&tools, "4628710").map(|t| t.name.as_str()), Some("proton_11"));
+        assert_eq!(
+            find_discovered(&tools, "1493710").map(|t| t.name.as_str()),
+            Some("proton_experimental")
+        );
+        assert_eq!(find_discovered(&tools, "proton_11").map(|t| t.name.as_str()), Some("proton_11"));
+        assert_eq!(find_discovered(&tools, "@native"), None);
+        assert_eq!(find_discovered(&tools, "  "), None);
+    }
+
+    #[test]
+    fn auto_tool_selection_is_order_independent_and_handles_stale_mappings() {
+        let cfg = AppRuntimeConfig::default();
+        let wc_only = vec![
+            tool("WC-Proton-9", "Wine Cellar 9", CompatToolOrigin::WineCellar, true),
+            tool("WC-Proton-10", "Wine Cellar 10", CompatToolOrigin::WineCellar, true),
+        ];
+        let binary = BinaryKind::WindowsX64ViaProtonFex;
+        let forward = resolve_runtime(&windows_input(binary, &cfg, &wc_only), true);
+        let reversed_tools = [wc_only[1].clone(), wc_only[0].clone()];
+        let reversed = resolve_runtime(&windows_input(binary, &cfg, &reversed_tools), true);
+        assert_eq!(forward, reversed);
+        assert!(matches!(
+            forward.effective,
+            EffectiveRuntime::WindowsViaProton { ref tool_name, .. } if tool_name == "WC-Proton-10"
+        ));
+        assert!(forward.selected_tool_valid);
+
+        // A stale Steam mapping falls back to the deterministic installed-tool choice.
+        let mut stale_mapping = windows_input(binary, &cfg, &wc_only);
+        stale_mapping.steam_default_tool = Some("Deleted-Proton");
+        let res = resolve_runtime(&stale_mapping, true);
+        assert!(matches!(
+            res.effective,
+            EffectiveRuntime::WindowsViaProton { ref tool_name, .. } if tool_name == "WC-Proton-10"
+        ));
+        assert!(res.selected_tool_valid);
+
+        // A stale global Settings choice is reported as unavailable, not silently ignored.
+        let mut stale_global = windows_input(binary, &cfg, &wc_only);
+        stale_global.global_proton = Some("Deleted-Proton");
+        let res = resolve_runtime(&stale_global, true);
+        assert!(matches!(
+            res.effective,
+            EffectiveRuntime::Unavailable { ref reason } if reason.contains("Settings")
+        ));
+        assert!(res.selected_tool_valid);
+
+        // A stale explicit per-game pin never falls back to another installed tool.
+        let stale_pin = AppRuntimeConfig {
+            compat_tool: Some("Removed-Proton".into()),
+            ..AppRuntimeConfig::default()
+        };
+        let res = resolve_runtime(&windows_input(binary, &stale_pin, &wc_only), true);
+        assert!(matches!(res.effective, EffectiveRuntime::Unavailable { .. }));
+        assert!(!res.selected_tool_valid);
+
+        // Every documented ARM64 alias resolves to the canonical tool without rewriting config.
+        let tools = sample_tools();
+        for alias in ["proton11_arm64", "proton_11_arm64", "proton-11-arm64"] {
+            let alias_cfg = AppRuntimeConfig {
+                compat_tool: Some(alias.into()),
+                ..AppRuntimeConfig::default()
+            };
+            let res = resolve_runtime(&windows_input(binary, &alias_cfg, &tools), true);
+            assert!(
+                matches!(res.effective, EffectiveRuntime::WindowsViaProton { ref tool_name, .. } if tool_name == "proton_11-arm64"),
+                "alias: {alias}"
+            );
+            assert!(res.selected_tool_valid);
+        }
+
+        // Hand-edited sentinel casing still selects the native build.
+        let native_cfg = AppRuntimeConfig {
+            compat_tool: Some("@NATIVE".into()),
+            arm_guest_steamclient: true,
+            ..AppRuntimeConfig::default()
+        };
+        let native_input = ResolveInput {
+            binary: BinaryKind::NativeArm64,
+            has_native_build: true,
+            has_windows_build: true,
+            config: &native_cfg,
+            global_proton: Some("Deleted-Proton"),
+            discovered_tools: &tools,
+            steam_default_tool: None,
+            steam_forced_tool: false,
+            has_steam_drm: false,
+            anti_cheat: None,
+            verified_guest_pair_present: true,
+        };
+        let res = resolve_runtime(&native_input, true);
+        assert_eq!(res.effective, EffectiveRuntime::NativeArm64);
+        assert!(res.selected_tool_valid);
+        assert_eq!(res.guest_steamclient, GuestSteamclientState::NotApplicable);
+    }
+
+    #[test]
+    fn detect_binary_rejects_truncated_malformed_and_non_file_inputs() {
+        assert_eq!(detect_binary_from_reader(Cursor::new(Vec::<u8>::new())), BinaryKind::Unknown);
+        let elf = sample_elf(2, 183);
+        assert_eq!(
+            detect_binary_from_reader(Cursor::new(elf[..19].to_vec())),
+            BinaryKind::Unknown
+        );
+        let mut big_endian = sample_elf(2, 183);
+        big_endian[5] = 2;
+        assert_eq!(detect_binary_from_reader(Cursor::new(big_endian)), BinaryKind::Unknown);
+        assert_eq!(
+            detect_binary_from_reader(Cursor::new(sample_elf(2, 40))),
+            BinaryKind::Unknown
+        );
+        assert_eq!(
+            detect_binary_from_reader(Cursor::new(sample_pe_dll(64, false, true)[..63].to_vec())),
+            BinaryKind::Unknown
+        );
+        let mut bad_pe = sample_pe_dll(64, false, true);
+        bad_pe[60..64].copy_from_slice(&16u32.to_le_bytes());
+        assert_eq!(detect_binary_from_reader(Cursor::new(bad_pe)), BinaryKind::Unknown);
+        let mut huge_pe = vec![0u8; 64];
+        huge_pe[..2].copy_from_slice(b"MZ");
+        huge_pe[60..64].copy_from_slice(&(16u32 * 1024 * 1024 + 1).to_le_bytes());
+        assert_eq!(detect_binary_from_reader(Cursor::new(huge_pe)), BinaryKind::Unknown);
+        let mut bad_sig = sample_pe_dll(64, false, true);
+        bad_sig[64..68].copy_from_slice(b"PX\0\0");
+        assert_eq!(detect_binary_from_reader(Cursor::new(bad_sig)), BinaryKind::Unknown);
+        let mut arm = sample_pe_dll(64, false, true);
+        arm[68..70].copy_from_slice(&0xaa64u16.to_le_bytes());
+        assert_eq!(
+            detect_binary_from_reader(Cursor::new(arm)),
+            BinaryKind::WindowsArm64ViaProton
+        );
+        assert_eq!(
+            detect_binary_from_reader(Cursor::new(b"#!".to_vec())),
+            BinaryKind::LinuxScript
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(detect_binary(&tmp.path().join("missing")), BinaryKind::Unknown);
+        assert_eq!(detect_binary(tmp.path()), BinaryKind::Unknown);
+        let exe = tmp.path().join("game");
+        std::fs::write(&exe, sample_elf(2, 183)).unwrap();
+        assert_eq!(detect_binary(&exe), BinaryKind::NativeArm64);
+    }
+
+    #[test]
+    fn guest_pe_validation_covers_bounds_bits_and_section_edges() {
+        let valid64 = sample_pe_dll(64, true, true);
+        let len64 = valid64.len() as u64;
+        let pe = 64usize;
+        let opt_size = 240usize;
+        let table_start = pe + 24 + opt_size;
+        let table_end = table_start + 40;
+        assert!(validate_guest_pe_prefix(&valid64, len64, 64));
+        assert!(!validate_guest_pe_prefix(&valid64, len64, 32));
+        assert!(!validate_guest_pe_prefix(&valid64, len64, 16));
+        assert!(!validate_guest_pe_prefix(&valid64, 0, 64));
+        assert!(!validate_guest_pe_prefix(&valid64, MAX_GUEST_DLL + 1, 64));
+        assert!(!validate_guest_pe_prefix(&valid64[..63], len64, 64));
+        assert!(!validate_guest_pe_prefix(b"short", len64, 64));
+        assert!(!validate_guest_pe_prefix(&valid64, len64 - 1, 64));
+
+        let mut wrong_sig = valid64.clone();
+        wrong_sig[pe..pe + 4].copy_from_slice(b"PX\0\0");
+        assert!(!validate_guest_pe_prefix(&wrong_sig, len64, 64));
+        let mut small_opt = valid64.clone();
+        small_opt[pe + 20..pe + 22].copy_from_slice(&(96u16).to_le_bytes());
+        assert!(!validate_guest_pe_prefix(&small_opt, len64, 64));
+        let mut zero_sections = valid64.clone();
+        zero_sections[pe + 6..pe + 8].copy_from_slice(&0u16.to_le_bytes());
+        assert!(!validate_guest_pe_prefix(&zero_sections, len64, 64));
+        let mut too_many_sections = valid64.clone();
+        too_many_sections[pe + 6..pe + 8].copy_from_slice(&97u16.to_le_bytes());
+        assert!(!validate_guest_pe_prefix(&too_many_sections, len64, 64));
+        let mut wrong_magic = valid64.clone();
+        wrong_magic[pe + 24..pe + 26].copy_from_slice(&0x010bu16.to_le_bytes());
+        assert!(!validate_guest_pe_prefix(&wrong_magic, len64, 64));
+        let mut bad_offset = valid64.clone();
+        bad_offset[60..64].copy_from_slice(&(valid64.len() as u32).to_le_bytes());
+        assert!(!validate_guest_pe_prefix(&bad_offset, len64, 64));
+
+        let non_dll = sample_pe_dll(64, false, true);
+        assert!(!validate_guest_pe_prefix(&non_dll, non_dll.len() as u64, 64));
+        let no_exec = sample_pe_dll(64, true, false);
+        assert!(!validate_guest_pe_prefix(&no_exec, no_exec.len() as u64, 64));
+
+        let mut start_before_table = valid64.clone();
+        start_before_table[table_start + 20..table_start + 24]
+            .copy_from_slice(&((table_end as u32) - 1).to_le_bytes());
+        assert!(!validate_guest_pe_prefix(&start_before_table, len64, 64));
+        let mut end_past_file = valid64.clone();
+        end_past_file[table_start + 16..table_start + 20].copy_from_slice(&1000u32.to_le_bytes());
+        assert!(!validate_guest_pe_prefix(&end_past_file, len64, 64));
+
+        let valid32 = sample_pe_dll(32, true, true);
+        let len32 = valid32.len() as u64;
+        assert!(validate_guest_pe_prefix(&valid32, len32, 32));
+        assert!(!validate_guest_pe_prefix(&valid32, len32, 64));
+    }
+
+    #[test]
+    fn guest_pair_rejects_directories_and_launch_gate_stays_sealed_for_app_zero() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(GUEST_DLL_NAMES[0])).unwrap();
+        std::fs::create_dir(tmp.path().join(GUEST_DLL_NAMES[1])).unwrap();
+        assert!(verified_guest_pair_in(tmp.path()).is_none());
+
+        let exe = tmp.path().join("game.exe");
+        std::fs::write(&exe, sample_pe_dll(64, false, true)).unwrap();
+        assert_eq!(arm_guest_dll_for_launch(0, &exe, true, false, false), None);
+        assert_eq!(arm_guest_dll_for_launch(0, &exe, false, false, false), None);
+        assert_eq!(arm_guest_dll_for_launch(0, &exe, true, true, false), None);
+        assert_eq!(arm_guest_dll_for_launch(0, &exe, true, false, true), None);
+        assert_eq!(
+            arm_guest_dll_for_launch(0, &tmp.path().join("missing.exe"), true, false, false),
+            None
+        );
+        assert_eq!(verified_arm_guest_dll(0, true), None);
+        assert_eq!(verified_arm_guest_dll(0, false), None);
+    }
+
+    #[test]
+    fn per_app_configs_isolate_neighbors_and_high_shortcut_like_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let cfg_a = AppRuntimeConfig {
+            schema: SCHEMA_VERSION,
+            compat_tool: Some(NATIVE.into()),
+            arm_guest_steamclient: false,
+        };
+        let cfg_b = AppRuntimeConfig {
+            schema: SCHEMA_VERSION,
+            compat_tool: None,
+            arm_guest_steamclient: true,
+        };
+        let shortcut_like = 0x8000_0010u32;
+        save_to(base, 730, &cfg_a).unwrap();
+        save_to(base, 731, &cfg_b).unwrap();
+        save_to(base, shortcut_like, &cfg_a).unwrap();
+
+        assert_eq!(load_from(base, 730), cfg_a);
+        assert_eq!(load_from(base, 731), cfg_b);
+        assert_eq!(load_from(base, shortcut_like), cfg_a);
+        assert_eq!(load_from(base, 1145360), AppRuntimeConfig::default());
+        assert_ne!(config_path_in(base, 730), config_path_in(base, shortcut_like));
+
+        // Removing one app's config leaves its neighbors untouched.
+        save_to(base, 730, &AppRuntimeConfig::default()).unwrap();
+        assert!(!config_path_in(base, 730).exists());
+        assert_eq!(load_from(base, 731), cfg_b);
+        assert_eq!(load_from(base, shortcut_like), cfg_a);
+        save_to(base, shortcut_like, &AppRuntimeConfig::default()).unwrap();
+        assert_eq!(load_from(base, shortcut_like), AppRuntimeConfig::default());
+        assert_eq!(load_from(base, 731), cfg_b);
+    }
+
+    #[test]
+    fn runtime_resolution_handles_guest_edges_and_block_precedence() {
+        let tools = sample_tools();
+        let binary = BinaryKind::WindowsX64ViaProtonFex;
+        let opted_in = AppRuntimeConfig {
+            compat_tool: None,
+            arm_guest_steamclient: true,
+            ..AppRuntimeConfig::default()
+        };
+
+        // Empty/control-only anti-cheat markers are not treated as a detection.
+        let mut input = windows_input(binary, &opted_in, &tools);
+        input.anti_cheat = Some("  \x07  ");
+        input.verified_guest_pair_present = true;
+        let res = resolve_runtime(&input, true);
+        assert_eq!(res.guest_steamclient, GuestSteamclientState::Active);
+
+        // Detected anti-cheat is cleaned and still blocks opt-in.
+        input.anti_cheat = Some(" Easy\x07 Anti-Cheat ");
+        let res = resolve_runtime(&input, true);
+        assert_eq!(
+            res.guest_steamclient,
+            GuestSteamclientState::BlockedAntiCheat("Easy Anti-Cheat".into())
+        );
+
+        // DRM takes precedence over anti-cheat and blocks unconditionally.
+        input.has_steam_drm = true;
+        input.anti_cheat = Some("VAC");
+        let res = resolve_runtime(&input, true);
+        assert_eq!(res.guest_steamclient, GuestSteamclientState::BlockedDrm);
+
+        // 32-bit Windows executables can use the verified 32-bit half of the pair.
+        let mut input32 = windows_input(BinaryKind::WindowsX86ViaProtonFex, &opted_in, &tools);
+        input32.verified_guest_pair_present = true;
+        let res = resolve_runtime(&input32, true);
+        assert_eq!(res.guest_steamclient, GuestSteamclientState::Active);
+        assert!(matches!(
+            res.effective,
+            EffectiveRuntime::WindowsViaProton { is_64bit: Some(false), .. }
+        ));
+
+        // Windows ARM64 binaries are not covered by the guest x86/x64 DLL pair.
+        let mut arm_input = windows_input(BinaryKind::WindowsArm64ViaProton, &opted_in, &tools);
+        arm_input.verified_guest_pair_present = true;
+        let res = resolve_runtime(&arm_input, true);
+        assert_eq!(res.guest_steamclient, GuestSteamclientState::NotApplicable);
+        assert!(matches!(
+            res.effective,
+            EffectiveRuntime::WindowsViaProton { is_64bit: None, .. }
+        ));
+
+        // Empty tool lists report unavailable; only Automatic remains a valid choice.
+        let no_tools: Vec<DiscoveredTool> = Vec::new();
+        let res = resolve_runtime(&windows_input(binary, &AppRuntimeConfig::default(), &no_tools), true);
+        assert!(matches!(res.effective, EffectiveRuntime::Unavailable { .. }));
+        assert!(res.selected_tool_valid);
+        let default_proton_cfg = AppRuntimeConfig {
+            compat_tool: Some(DEFAULT_PROTON.into()),
+            ..AppRuntimeConfig::default()
+        };
+        let res = resolve_runtime(&windows_input(binary, &default_proton_cfg, &no_tools), true);
+        assert!(matches!(res.effective, EffectiveRuntime::Unavailable { .. }));
+        assert!(!res.selected_tool_valid);
+
+        // Steam-forced tool selection prefers the Windows build when both exist.
+        let both_cfg = AppRuntimeConfig::default();
+        let mut forced = ResolveInput {
+            binary,
+            has_native_build: true,
+            has_windows_build: true,
+            config: &both_cfg,
+            global_proton: None,
+            discovered_tools: &tools,
+            steam_default_tool: None,
+            steam_forced_tool: true,
+            has_steam_drm: false,
+            anti_cheat: None,
+            verified_guest_pair_present: false,
+        };
+        let res = resolve_runtime(&forced, true);
+        assert!(matches!(
+            res.effective,
+            EffectiveRuntime::WindowsViaProton { ref tool_name, .. } if tool_name == "proton_11-arm64"
+        ));
+        assert!(res.selected_tool_valid);
+        forced.steam_forced_tool = false;
+        forced.binary = BinaryKind::LinuxScript;
+        let res = resolve_runtime(&forced, true);
+        assert_eq!(res.effective, EffectiveRuntime::LinuxScript);
+        assert!(res.selected_tool_valid);
     }
 }

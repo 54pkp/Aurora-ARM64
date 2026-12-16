@@ -3,6 +3,45 @@ use super::{BigPicture, DrawerRows, Frame, Step, icons, level, qa_id, t};
 use super::{paint, w};
 use egui::{Align2, pos2};
 
+// A malformed snapshot must never drive a slider or a write past 100%.
+fn clamp_percent(percent: u8) -> u8 {
+    percent.min(100)
+}
+
+// Two entries with the same routing target are indistinguishable to the
+// switch worker and would trap cycling on one physical destination.
+fn unique_targets(outputs: &[Output]) -> bool {
+    outputs.iter().enumerate().all(|(i, a)| !outputs[..i].iter().any(|b| b.target == a.target))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MuteAction {
+    Mute,
+    // Unmute is a separate verified write and carries the raw level the user
+    // saw, so a changed mixer cannot be unmuted at an unseen level.
+    Unmute(u16),
+}
+
+fn mute_action(muted: bool, raw_volume: Option<u16>, pending_audio: bool, can_set_volume: bool) -> Option<MuteAction> {
+    if !can_set_volume {
+        return None;
+    }
+    if muted {
+        if pending_audio {
+            return None;
+        }
+        raw_volume.map(MuteAction::Unmute)
+    } else {
+        Some(MuteAction::Mute)
+    }
+}
+
+// A volume step entered while muted must not become audible if an external
+// unmute is observed on the following frame.
+fn crossed_unmute(last_mute: Option<(bool, Option<u16>, bool)>, muted: bool) -> bool {
+    last_mute.is_some_and(|(was_muted, _, _)| was_muted && !muted)
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     preview: Option<(Output, Output)>,
@@ -52,7 +91,14 @@ impl Panel {
     // One step previews a stable identity. Only a separate confirmation
     // commits it. Never reinterpret an old list position after hotplug.
     fn choose(&mut self, current: &Output, outputs: &[Output], step: i32, confirm: bool) -> Option<Output> {
-        if self.preview.as_ref().is_some_and(|(from, to)| current != from || !outputs.contains(to)) {
+        if !unique_targets(outputs) {
+            self.cancel();
+            return None;
+        }
+        let valid = self.preview.as_ref().is_some_and(|(from, to)| {
+            current == from && to.target != from.target && outputs.contains(to)
+        });
+        if self.preview.is_some() && !valid {
             self.cancel();
             return None;
         }
@@ -60,7 +106,7 @@ impl Panel {
             && confirm
             && let Some((_, to)) = self.preview.take()
         {
-            return Some(to);
+            return (to.target != current.target).then_some(to);
         }
         if outputs.len() < 2 || (step == 0 && !confirm) {
             return None;
@@ -69,7 +115,7 @@ impl Panel {
         let index = outputs.iter().position(|o| o == selected)?;
         let next = if step < 0 { (index + outputs.len() - 1) % outputs.len() } else { (index + 1) % outputs.len() };
         let to = &outputs[next];
-        self.preview = (to != current).then(|| (current.clone(), to.clone()));
+        self.preview = (to.target != current.target).then(|| (current.clone(), to.clone()));
         None
     }
 
@@ -77,7 +123,7 @@ impl Panel {
     // own pending steps, but not a jump on a corrected device readback.
     fn level_ready(last: &mut Option<u8>, shown: Option<u8>, pending: bool, writable: bool) -> bool {
         // A read-only row was not a focus target on the preceding frame.
-        let shown = shown.filter(|_| writable);
+        let shown = shown.filter(|_| writable).map(clamp_percent);
         let previous = std::mem::replace(last, shown);
         shown.is_some() && previous.is_some() && (pending || previous == shown)
     }
@@ -85,7 +131,7 @@ impl Panel {
     fn volume_ready(&mut self, sys: &super::super::system::SystemStatus) -> bool {
         // The worker checks mute from snapshot to write. Also cover the
         // preceding frame: a step entered while muted must not become audible.
-        let unmuted = self.last_mute.is_some_and(|(muted, _, _)| muted && !sys.volume_muted);
+        let unmuted = crossed_unmute(self.last_mute, sys.volume_muted);
         Self::level_ready(&mut self.last_volume, sys.volume_percent, sys.controls.pending_audio, sys.can_set_volume)
             && !unmuted
     }
@@ -109,7 +155,10 @@ impl Panel {
         let current_mute = (sys.volume_muted, controls.raw_volume, controls.pending_audio);
         // Validate even when the row is clipped and choose() is not called.
         let lost = self.preview.as_ref().is_some_and(|(from, to)| {
-            controls.current.as_ref() != Some(from) || !controls.outputs.contains(to)
+            controls.current.as_ref() != Some(from)
+                || to.target == from.target
+                || !unique_targets(&controls.outputs)
+                || !controls.outputs.contains(to)
         });
         if lost {
             self.cancel();
@@ -127,10 +176,12 @@ impl Panel {
         let sys = &bp.sys_status;
         let controls = &sys.controls;
         let ctx = rows.ui.ctx().clone();
+        let volume = sys.volume_percent.map(clamp_percent);
+        let brightness = sys.brightness_percent.map(clamp_percent);
         let volume_ready = self.volume_ready(sys);
         let brightness_ready = Self::level_ready(
             &mut self.last_brightness,
-            sys.brightness_percent,
+            brightness,
             controls.pending_light,
             sys.can_set_brightness,
         );
@@ -249,32 +300,29 @@ impl Panel {
             }
             let icon = if sys.volume_muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH };
             if let Some(value) =
-                level(rows, step, "volume", icon, t!("Volume"), sys.volume_percent, 0, sys.can_set_volume)
+                level(rows, step, "volume", icon, t!("Volume"), volume, 0, sys.can_set_volume)
                 && same_output
                 && volume_ready
                 && Self::directed_at(rows, step, "volume")
             {
-                bp.system.set_levels(output, Some(value), false, &ctx);
+                bp.system.set_levels(output, Some(value.min(100)), false, &ctx);
                 ctx.request_repaint();
             }
             let action = if sys.volume_muted { t!("Unmute") } else { t!("Mute") };
+            let toggle = mute_action(sys.volume_muted, controls.raw_volume, controls.pending_audio, sys.can_set_volume);
             if (sys.can_set_volume || controls.pending_audio)
                 && rows.button(qa_id("mute"), icon, action, "", false)
-                && sys.can_set_volume
-                && (!sys.volume_muted || !controls.pending_audio)
                 && rows.active
                 && same_mute
                 && Self::directed_at(rows, step, "mute")
                 // A sliver of the tile can remain interactive after a status
                 // note shifts the action text beyond the viewport.
                 && rows.focus.focused().is_some_and(|(rect, _)| rows.clip.contains(rect.center()))
+                && let Some(toggle) = toggle
             {
-                if sys.volume_muted {
-                    if let Some(seen) = controls.raw_volume {
-                        bp.system.unmute(output, seen, &ctx);
-                    }
-                } else {
-                    bp.system.set_levels(output, None, true, &ctx);
+                match toggle {
+                    MuteAction::Mute => bp.system.set_levels(output, None, true, &ctx),
+                    MuteAction::Unmute(seen) => bp.system.unmute(output, seen, &ctx),
                 }
                 ctx.request_repaint();
             }
@@ -291,15 +339,15 @@ impl Panel {
                 "brightness",
                 icons::SPARKLE,
                 t!("Brightness"),
-                sys.brightness_percent,
+                brightness,
                 5,
                 sys.can_set_brightness,
             ) && same_light
                 && brightness_ready
                 && Self::directed_at(rows, step, "brightness")
-                && let Some(value) = key.level_target(sys.brightness_percent, value, ctx.input(|i| i.pointer.primary_clicked()))
+                && let Some(value) = key.level_target(brightness, value, ctx.input(|i| i.pointer.primary_clicked()))
             {
-                bp.system.set_light(key, value, &ctx);
+                bp.system.set_light(key, value.clamp(5, 100), &ctx);
                 ctx.request_repaint();
             }
             if !sys.can_set_brightness {
@@ -396,7 +444,173 @@ mod tests {
         assert_eq!(p.choose(&a, &choices, 0, true), None);
         assert!(p.cancel());
         assert_eq!(p.choose(&a, &choices, -1, false), None);
-        assert_eq!(p.choose(&a, &choices, 0, true), Some(b));
+        assert_eq!(p.choose(&a, &choices, 0, true), Some(b.clone()));
         assert!(!p.cancel());
+    }
+
+    #[test]
+    fn malformed_percentages_are_clamped_before_display_and_step_baseline() {
+        assert_eq!(clamp_percent(0), 0);
+        assert_eq!(clamp_percent(100), 100);
+        assert_eq!(clamp_percent(255), 100);
+
+        let mut last = None;
+        // First observation only records the baseline; out-of-range values clamp to 100.
+        assert!(!Panel::level_ready(&mut last, Some(250), false, true));
+        assert_eq!(last, Some(100));
+        assert!(Panel::level_ready(&mut last, Some(120), false, true));
+        assert_eq!(last, Some(100));
+        // A real readback change requires a fresh baseline before another step.
+        assert!(!Panel::level_ready(&mut last, Some(95), false, true));
+        assert_eq!(last, Some(95));
+        // Coalescing our own pending step stays allowed.
+        assert!(Panel::level_ready(&mut last, Some(90), true, true));
+        assert_eq!(last, Some(90));
+        // Read-only rows drop the baseline instead of writing queued steps.
+        assert!(!Panel::level_ready(&mut last, Some(90), true, false));
+        assert_eq!(last, None);
+        assert!(!Panel::level_ready(&mut last, Some(90), true, false));
+        assert_eq!(last, None);
+        assert!(!Panel::level_ready(&mut last, Some(90), false, true));
+        assert_eq!(last, Some(90));
+        assert!(!Panel::level_ready(&mut last, None, false, true));
+        assert_eq!(last, None);
+    }
+
+    #[test]
+    fn volume_ready_clamps_malformed_readings_and_blocks_external_unmute() {
+        let mut p = Panel::default();
+        let mut sys = super::super::super::system::SystemStatus::default();
+        sys.controls.current = Some(output(1));
+        sys.controls.raw_volume = Some(40);
+        sys.can_set_volume = true;
+        sys.volume_muted = true;
+        sys.volume_percent = Some(250);
+        assert!(!p.volume_ready(&sys));
+        assert_eq!(p.last_volume, Some(100));
+        // The clamped reading is stable, so a volume step is allowed only after
+        // observing the mute state as well.
+        assert!(p.volume_ready(&sys));
+        p.last_mute = Some((true, Some(40), false));
+        sys.volume_muted = false;
+        assert!(!p.volume_ready(&sys));
+        p.observe(&sys);
+        assert!(p.volume_ready(&sys));
+    }
+
+    #[test]
+    fn mute_toggle_invariants_preserve_seen_raw_volume_and_pending_guards() {
+        assert_eq!(mute_action(false, None, false, true), Some(MuteAction::Mute));
+        assert_eq!(mute_action(false, None, true, true), Some(MuteAction::Mute));
+        assert_eq!(mute_action(true, Some(97), false, true), Some(MuteAction::Unmute(97)));
+        assert_eq!(mute_action(true, Some(125), false, true), Some(MuteAction::Unmute(125)));
+        assert_eq!(mute_action(true, None, false, true), None);
+        assert_eq!(mute_action(true, Some(97), true, true), None);
+        assert_eq!(mute_action(false, Some(97), false, false), None);
+        assert_eq!(mute_action(true, Some(97), false, false), None);
+
+        assert!(crossed_unmute(Some((true, Some(40), false)), false));
+        assert!(!crossed_unmute(Some((true, Some(40), false)), true));
+        assert!(!crossed_unmute(Some((false, Some(40), false)), false));
+        assert!(!crossed_unmute(Some((false, Some(40), false)), true));
+        assert!(!crossed_unmute(None, false));
+    }
+
+    #[test]
+    fn preview_rejects_same_target_aliases_and_corrupted_pairs() {
+        let mut p = Panel::default();
+        let a = output(1);
+        let b = output(2);
+        let mut alias = b.clone();
+        alias.label = "Speakers".into();
+        let duplicated = [a.clone(), b.clone(), alias];
+        assert!(!unique_targets(&duplicated));
+        assert!(unique_targets(&[a.clone(), b.clone()]));
+        p.preview = Some((a.clone(), b.clone()));
+        assert_eq!(p.choose(&a, &duplicated, 0, true), None);
+        assert!(p.preview.is_none());
+
+        p.preview = Some((a.clone(), a.clone()));
+        assert_eq!(p.choose(&a, &[a.clone(), b.clone()], 0, true), None);
+        assert!(p.preview.is_none());
+
+        p.preview = Some((output(3), b.clone()));
+        assert_eq!(p.choose(&a, &[a.clone(), b.clone()], 0, true), None);
+        assert!(p.preview.is_none());
+    }
+
+    #[test]
+    fn output_cycling_wraps_once_per_step_and_confirms_only_a_preview() {
+        let mut p = Panel::default();
+        let a = output(1);
+        let b = output(2);
+        let c = output(3);
+        let choices = [a.clone(), b.clone(), c.clone()];
+        // A large delta still moves one slot rather than skipping a destination.
+        assert_eq!(p.choose(&a, &choices, 100, false), None);
+        assert_eq!(p.preview, Some((a.clone(), b.clone())));
+        assert_eq!(p.choose(&a, &choices, 1, false), None);
+        assert_eq!(p.preview, Some((a.clone(), c.clone())));
+        assert_eq!(p.choose(&a, &choices, 1, false), None);
+        assert!(p.preview.is_none());
+        assert_eq!(p.choose(&a, &choices, -7, false), None);
+        assert_eq!(p.preview, Some((a.clone(), c.clone())));
+        // Confirmation without a preview arms a preview first, never switches directly.
+        assert_eq!(p.choose(&a, &choices, 0, true), Some(c.clone()));
+        assert!(p.preview.is_none());
+        assert_eq!(p.choose(&a, &choices, 0, true), None);
+        assert_eq!(p.preview, Some((a.clone(), b.clone())));
+        assert_eq!(p.choose(&a, &choices, 0, true), Some(b.clone()));
+        assert!(p.preview.is_none());
+        // Confirmation cannot survive the displayed output changing.
+        assert_eq!(p.choose(&a, &choices, 1, false), None);
+        assert_eq!(p.choose(&b, &choices, 0, true), None);
+        assert!(p.preview.is_none());
+        // A vanished target or current output cancels instead of reinterpreting a slot.
+        assert_eq!(p.choose(&a, &choices, 1, false), None);
+        assert_eq!(p.choose(&a, &[a.clone(), c.clone()], 0, true), None);
+        assert!(p.preview.is_none());
+        assert_eq!(p.choose(&c, &[a.clone(), b.clone()], 1, false), None);
+        assert!(p.preview.is_none());
+    }
+
+    #[test]
+    fn aliasing_inventory_revokes_preview_and_blocks_switching() {
+        let mut p = Panel::default();
+        let mut sys = super::super::super::system::SystemStatus::default();
+        let a = output(1);
+        let b = output(2);
+        sys.controls.current = Some(a.clone());
+        sys.controls.outputs = vec![a.clone(), b.clone()];
+        assert_eq!(p.observe(&sys), (false, false, true));
+        assert_eq!(p.choose(&a, &sys.controls.outputs, 1, false), None);
+        assert!(p.preview.is_some());
+        let mut alias = b.clone();
+        alias.label = "Speakers".into();
+        sys.controls.outputs.push(alias);
+        assert_eq!(p.observe(&sys), (false, false, true));
+        assert!(p.preview.is_none());
+    }
+
+    #[test]
+    fn focus_transitions_resettle_once_without_resetting_stable_focus() {
+        let ctx = egui::Context::default();
+        let mut p = Panel::default();
+        p.focus(false);
+        assert!(!p.ready(&ctx));
+        p.focus(true);
+        assert!(!p.ready(&ctx));
+        assert!(p.ready(&ctx));
+        // Repeated focus(true) frames must not re-arm the settle guard.
+        p.focus(true);
+        assert!(p.ready(&ctx));
+        p.focus(false);
+        assert!(!p.ready(&ctx));
+        assert!(!p.ready(&ctx));
+        p.focus(false);
+        assert!(!p.ready(&ctx));
+        p.focus(true);
+        assert!(!p.ready(&ctx));
+        assert!(p.ready(&ctx));
     }
 }
