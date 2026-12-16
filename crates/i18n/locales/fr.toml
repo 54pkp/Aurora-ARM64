@@ -4070,3 +4070,4 @@
 "No market history yet" = "Aucun historique du marché pour le moment"
 "Couldn't load your market history" = "Impossible de charger votre historique du marché"
 "Read-only market view in Big Picture. Active buy orders and transaction history are displayed here without automatic trades or cancellations." = "Vue du marché en lecture seule en mode Big Picture. Les demandes d'achat actives et l'historique des transactions s'affichent ici sans échange ni annulation automatique."
+"Missing" = "Manquant"

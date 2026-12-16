@@ -4040,3 +4040,4 @@
 "No market history yet" = "暂无市场交易历史"
 "Couldn't load your market history" = "无法加载你的市场交易历史"
 "Read-only market view in Big Picture. Active buy orders and transaction history are displayed here without automatic trades or cancellations." = "大屏幕模式下仅提供社区市场只读浏览。此处展示当前求购与交易历史，不会自动触发交易或取消操作。"
+"Missing" = "缺失"
