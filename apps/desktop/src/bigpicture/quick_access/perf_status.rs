@@ -709,7 +709,7 @@ fn parse_thermal_millic(raw: &str) -> Option<i16> {
     Some(((mc + 50) / 100) as i16)
 }
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(test)]
 fn parse_thermal_readings<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) -> ThermalTelemetry {
     let mut cpu: Option<i16> = None;
     let mut gpu: Option<i16> = None;
@@ -1410,9 +1410,9 @@ fn read_sysfs_readonly(path: &std::path::Path, max_bytes: usize) -> Option<Strin
 }
 
 #[cfg(target_os = "linux")]
-fn collect_linux_battery() -> BatteryTelemetry {
+fn scan_linux_battery_uevents() -> Vec<(String, std::path::PathBuf)> {
     let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else {
-        return BatteryTelemetry::default();
+        return Vec::new();
     };
     let mut names: Vec<String> = Vec::new();
     for entry in entries.flatten().take(MAX_POWER_SUPPLIES) {
@@ -1422,12 +1422,35 @@ fn collect_linux_battery() -> BatteryTelemetry {
         }
     }
     names.sort();
-    let mut rows = Vec::new();
-    for name in names {
-        let path = std::path::Path::new("/sys/class/power_supply")
-            .join(&name)
-            .join("uevent");
-        if let Some(content) = read_sysfs_readonly(&path, MAX_SYSFS_BYTES) {
+    names
+        .into_iter()
+        .map(|name| {
+            let path = std::path::Path::new("/sys/class/power_supply")
+                .join(&name)
+                .join("uevent");
+            (name, path)
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_battery() -> BatteryTelemetry {
+    static BATTERY_UEVENTS: std::sync::OnceLock<Vec<(String, std::path::PathBuf)>> =
+        std::sync::OnceLock::new();
+    let cached = BATTERY_UEVENTS.get();
+    let owned;
+    let paths: &[(String, std::path::PathBuf)] = if let Some(list) = cached {
+        list.as_slice()
+    } else {
+        owned = scan_linux_battery_uevents();
+        if !owned.is_empty() {
+            let _ = BATTERY_UEVENTS.set(owned.clone());
+        }
+        owned.as_slice()
+    };
+    let mut rows = Vec::with_capacity(paths.len());
+    for (name, path) in paths {
+        if let Some(content) = read_sysfs_readonly(path, MAX_SYSFS_BYTES) {
             rows.push(format!("POWER_SUPPLY_NAME={name}\n{content}"));
         }
     }
@@ -1435,8 +1458,16 @@ fn collect_linux_battery() -> BatteryTelemetry {
 }
 
 #[cfg(target_os = "linux")]
-fn collect_linux_thermals() -> ThermalTelemetry {
-    let mut pairs: Vec<(String, String)> = Vec::new();
+struct ThermalSensorPath {
+    domain: ThermalDomain,
+    path: std::path::PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+fn discover_linux_thermal_sensors() -> Vec<ThermalSensorPath> {
+    let mut sensors = Vec::new();
+    let mut has_cpu = false;
+    let mut has_gpu = false;
     if let Ok(entries) = std::fs::read_dir("/sys/class/thermal") {
         for entry in entries.flatten().take(MAX_THERMAL_ZONES) {
             let name = entry.file_name();
@@ -1445,21 +1476,27 @@ fn collect_linux_thermals() -> ThermalTelemetry {
                 continue;
             }
             let dir = entry.path();
-            if let (Some(kind), Some(temp)) = (
-                read_sysfs_readonly(&dir.join("type"), 128),
-                read_sysfs_readonly(&dir.join("temp"), 64),
-            ) {
-                pairs.push((kind, temp));
+            let Some(kind) = read_sysfs_readonly(&dir.join("type"), 128) else {
+                continue;
+            };
+            let Some(domain) = classify_thermal_zone(&kind) else {
+                continue;
+            };
+            let temp_path = dir.join("temp");
+            if read_sysfs_readonly(&temp_path, 64).is_some() {
+                match domain {
+                    ThermalDomain::Cpu => has_cpu = true,
+                    ThermalDomain::Gpu => has_gpu = true,
+                }
+                sensors.push(ThermalSensorPath { domain, path: temp_path });
             }
         }
     }
-    let mut result = parse_thermal_readings(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-    if result.cpu_tenths_c.is_some() && result.gpu_tenths_c.is_some() {
-        return result;
+    if has_cpu && has_gpu {
+        return sensors;
     }
 
     // Fallback to hwmon for platforms where CPU/GPU sensors are exposed under hwmon.
-    let mut hwmon_pairs: Vec<(String, String)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/sys/class/hwmon") {
         for entry in entries.flatten().take(MAX_HWMON_DEVS) {
             let dir = entry.path();
@@ -1469,26 +1506,93 @@ fn collect_linux_thermals() -> ThermalTelemetry {
             let dev_name = dev_name.trim().to_owned();
             for idx in 1..=8 {
                 let input = dir.join(format!("temp{idx}_input"));
-                let Some(temp) = read_sysfs_readonly(&input, 64) else {
+                if read_sysfs_readonly(&input, 64).is_none() {
                     continue;
-                };
+                }
                 let label = read_sysfs_readonly(&dir.join(format!("temp{idx}_label")), 128)
                     .map(|l| l.trim().to_owned())
-                    .filter(|l| !l.is_empty())
-                    .unwrap_or_else(|| dev_name.clone());
-                let key = if classify_thermal_zone(&label).is_some() {
-                    label
-                } else {
-                    dev_name.clone()
+                    .filter(|l| !l.is_empty());
+                let domain = label
+                    .as_deref()
+                    .and_then(classify_thermal_zone)
+                    .or_else(|| classify_thermal_zone(&dev_name));
+                let Some(domain) = domain else {
+                    continue;
                 };
-                hwmon_pairs.push((key, temp));
+                if (domain == ThermalDomain::Cpu && !has_cpu)
+                    || (domain == ThermalDomain::Gpu && !has_gpu)
+                {
+                    sensors.push(ThermalSensorPath { domain, path: input });
+                }
             }
         }
     }
-    let fallback = parse_thermal_readings(hwmon_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-    result.cpu_tenths_c = result.cpu_tenths_c.or(fallback.cpu_tenths_c);
-    result.gpu_tenths_c = result.gpu_tenths_c.or(fallback.gpu_tenths_c);
-    result
+    sensors
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_thermals() -> ThermalTelemetry {
+    static THERMAL_SENSORS: std::sync::OnceLock<Vec<ThermalSensorPath>> =
+        std::sync::OnceLock::new();
+    let sensors = THERMAL_SENSORS.get_or_init(discover_linux_thermal_sensors);
+    let mut cpu: Option<i16> = None;
+    let mut gpu: Option<i16> = None;
+    for sensor in sensors {
+        let Some(raw) = read_sysfs_readonly(&sensor.path, 64) else {
+            continue;
+        };
+        let Some(tenths) = parse_thermal_millic(&raw) else {
+            continue;
+        };
+        match sensor.domain {
+            ThermalDomain::Cpu => cpu = Some(cpu.map_or(tenths, |prev| prev.max(tenths))),
+            ThermalDomain::Gpu => gpu = Some(gpu.map_or(tenths, |prev| prev.max(tenths))),
+        }
+    }
+    ThermalTelemetry {
+        cpu_tenths_c: cpu,
+        gpu_tenths_c: gpu,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cached_local_decky_count() -> DeckyPluginsStatus {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+
+    struct DeckyCountCache {
+        plugins_dir: std::path::PathBuf,
+        mtime: Option<SystemTime>,
+        status: DeckyPluginsStatus,
+    }
+
+    static CACHE: OnceLock<Mutex<Option<DeckyCountCache>>> = OnceLock::new();
+    let plugins_dir = directories::BaseDirs::new()
+        .map(|b| b.home_dir().join("homebrew").join("plugins"));
+    let current_mtime = plugins_dir
+        .as_deref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok());
+
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock()
+        && let Some(cached) = guard.as_ref()
+        && plugins_dir.as_deref() == Some(cached.plugins_dir.as_path())
+        && cached.mtime.is_some()
+        && cached.mtime == current_mtime
+    {
+        return cached.status;
+    }
+
+    let status = super::decky::scan_local_plugin_count();
+    if let (Some(dir), Ok(mut guard)) = (plugins_dir, lock.lock()) {
+        *guard = Some(DeckyCountCache {
+            plugins_dir: dir,
+            mtime: current_mtime,
+            status,
+        });
+    }
+    status
 }
 
 #[cfg(target_os = "linux")]
@@ -1559,7 +1663,7 @@ fn collect_snapshot_blocking(isolated: bool) -> TelemetrySnapshot {
             compositor,
             scanout,
             framegen,
-            decky: super::decky::scan_local_plugin_count(),
+            decky: cached_local_decky_count(),
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -1598,6 +1702,15 @@ pub(super) struct LiveContext<'a> {
     pub _marker: std::marker::PhantomData<&'a ()>,
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn should_probe_planes(
+    force: bool,
+    last_topology: Option<&DisplayTopology>,
+    current_topology: &DisplayTopology,
+) -> bool {
+    force || last_topology.is_none_or(|prev| prev != current_topology)
+}
+
 // ---- Lifecycle-managed Panel ----
 
 #[derive(Default)]
@@ -1606,6 +1719,8 @@ pub(super) struct Panel {
     snapshot: Option<TelemetrySnapshot>,
     pending: Option<(oneshot::Receiver<TelemetrySnapshot>, JoinHandle<()>)>,
     last_updated: Option<Instant>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    last_planes_topology: Option<DisplayTopology>,
 }
 
 impl Drop for Panel {
@@ -1625,6 +1740,10 @@ impl Panel {
     /// Immediately cancels in-flight work so zero overhead remains when closed.
     pub(super) fn leave(&mut self) {
         self.abort_pending();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            self.last_planes_topology = None;
+        }
         self.lifecycle = Lifecycle::Dormant;
     }
 
@@ -1633,6 +1752,10 @@ impl Panel {
         self.abort_pending();
         self.snapshot = None;
         self.last_updated = None;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            self.last_planes_topology = None;
+        }
         self.lifecycle = Lifecycle::Dormant;
     }
 
@@ -1665,6 +1788,10 @@ impl Panel {
         };
         match rx.try_recv() {
             Ok(snapshot) => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    self.last_planes_topology = Some(snapshot.display.topology.clone());
+                }
                 self.snapshot = Some(snapshot);
                 self.last_updated = Some(now);
                 self.pending = None;
@@ -1679,8 +1806,14 @@ impl Panel {
         }
     }
 
-    fn start_refresh(&mut self, frame: &Frame<'_>, ctx: egui::Context, isolated: bool) {
+    fn start_refresh(&mut self, frame: &Frame<'_>, ctx: egui::Context, isolated: bool, force_planes: bool) {
         self.abort_pending();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let last_planes_topology = self.last_planes_topology.clone();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let prev_scanout = self.snapshot.as_ref().map(|s| s.scanout);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = force_planes;
         let (tx, rx) = oneshot::channel();
         let task = frame.app._rt.spawn(async move {
             #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(unused_mut))]
@@ -1689,9 +1822,13 @@ impl Panel {
                 .unwrap_or_default();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if !isolated {
-                let virtual_hint = matches!(snap.display.topology, DisplayTopology::Virtual);
-                let probe = crate::odin_sway::drm_probe::probe_live_planes_snapshot(virtual_hint).await;
-                snap.scanout = classify_live_planes_probe(&probe);
+                if should_probe_planes(force_planes, last_planes_topology.as_ref(), &snap.display.topology) {
+                    let virtual_hint = matches!(snap.display.topology, DisplayTopology::Virtual);
+                    let probe = crate::odin_sway::drm_probe::probe_live_planes_snapshot(virtual_hint).await;
+                    snap.scanout = classify_live_planes_probe(&probe);
+                } else if let Some(prev) = prev_scanout {
+                    snap.scanout = prev;
+                }
             }
             if tx.send(snap).is_ok() {
                 ctx.request_repaint();
@@ -1722,7 +1859,7 @@ impl Panel {
             }
             self.lifecycle = Lifecycle::Ready;
         } else if rows.active && self.should_start_refresh(now, demo, isolated) {
-            self.start_refresh(f, rows.ui.ctx().clone(), isolated);
+            self.start_refresh(f, rows.ui.ctx().clone(), isolated, false);
         }
 
         let mut view = self.snapshot.clone().unwrap_or_else(|| TelemetrySnapshot {
@@ -1811,7 +1948,7 @@ impl Panel {
             && !demo
             && self.pending.is_none()
         {
-            self.start_refresh(f, rows.ui.ctx().clone(), isolated);
+            self.start_refresh(f, rows.ui.ctx().clone(), isolated, true);
             rows.ui.ctx().request_repaint();
         }
         rows.note(t!("Read-only hardware status. Power and NPU settings are not modified."));
@@ -3046,5 +3183,22 @@ POWER_SUPPLY_POWER_NOW=72433729";
         );
         assert!(en.contains("unknown") && en.contains("no feedback"), "{en}");
         assert!(!en.to_ascii_lowercase().contains("direct scanout"), "{en}");
+    }
+
+    #[test]
+    fn odin3_planes_runs_only_on_open_topology_change_or_explicit_refresh() {
+        let internal = DisplayTopology::Internal { refresh_mhz: None };
+        let docked = DisplayTopology::DockedExternal {
+            connector: Some("DP-1".into()),
+            refresh_mhz: None,
+        };
+        // First open (no previous topology) probes once.
+        assert!(should_probe_planes(false, None, &internal));
+        // Routine 3-second refresh with unchanged topology skips odin3-planes.
+        assert!(!should_probe_planes(false, Some(&internal), &internal));
+        // Topology change (e.g. dock plug/unplug) triggers a fresh probe.
+        assert!(should_probe_planes(false, Some(&internal), &docked));
+        // Explicit user refresh button forces a probe even when topology is unchanged.
+        assert!(should_probe_planes(true, Some(&internal), &internal));
     }
 }

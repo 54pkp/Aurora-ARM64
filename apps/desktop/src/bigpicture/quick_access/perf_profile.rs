@@ -25,9 +25,16 @@ use egui::{Align2, Id, pos2, vec2};
 use i18n::t;
 use model::AppId;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 use ui::{icons, widgets as w};
 
 const SHARPNESS_LEVELS: [u8; 6] = [0, 1, 2, 3, 4, 5];
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(150);
+#[allow(dead_code)]
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn fps_limit_label(limit: FpsLimit) -> &'static str {
     match limit {
@@ -66,23 +73,222 @@ fn scaling_filter_label(filter: ScalingFilter) -> &'static str {
     }
 }
 
+// ---- Async debounced atomic persistence worker ----
+
+#[derive(Default)]
+struct SaverState {
+    pending: Option<(PathBuf, ProfileStore, u64)>,
+    deadline: Option<Instant>,
+    flush_now: bool,
+    shutdown: bool,
+    flushed_gen: u64,
+    last_error: Option<u64>,
+    last_ok: Option<u64>,
+    wake_ctx: Option<egui::Context>,
+}
+
+struct AsyncSaver {
+    shared: Arc<(Mutex<SaverState>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    next_gen: u64,
+}
+
+impl Default for AsyncSaver {
+    fn default() -> Self {
+        Self {
+            shared: Arc::new((Mutex::new(SaverState::default()), Condvar::new())),
+            worker: None,
+            next_gen: 0,
+        }
+    }
+}
+
+impl Drop for AsyncSaver {
+    fn drop(&mut self) {
+        if let Some(handle) = self.worker.take() {
+            {
+                let mut st = self.shared.0.lock().unwrap();
+                st.flush_now = true;
+                st.shutdown = true;
+                st.wake_ctx = None;
+                self.shared.1.notify_all();
+            }
+            let _ = handle.join();
+        }
+    }
+}
+
+fn saver_worker(shared: Arc<(Mutex<SaverState>, Condvar)>) {
+    let (lock, cv) = &*shared;
+    loop {
+        let task = {
+            let mut st = lock.lock().unwrap();
+            loop {
+                if st.pending.is_none() {
+                    if st.shutdown {
+                        return;
+                    }
+                    st = cv.wait(st).unwrap();
+                    continue;
+                }
+                if st.flush_now || st.shutdown {
+                    break;
+                }
+                let now = Instant::now();
+                if let Some(deadline) = st.deadline
+                    && deadline > now
+                {
+                    let (guard, _) = cv
+                        .wait_timeout(st, deadline.saturating_duration_since(now))
+                        .unwrap();
+                    st = guard;
+                    continue;
+                }
+                break;
+            }
+            st.deadline = None;
+            st.flush_now = false;
+            st.pending.take()
+        };
+        let Some((path, store, seq)) = task else {
+            continue;
+        };
+        let result = save_to_path(&path, &store);
+        let wake = {
+            let mut st = lock.lock().unwrap();
+            st.flushed_gen = st.flushed_gen.max(seq);
+            match result {
+                Ok(()) => {
+                    st.last_ok = Some(seq);
+                }
+                Err(err) => {
+                    tracing::warn!("could not save performance profiles to {}: {err}", path.display());
+                    st.last_error = Some(seq);
+                }
+            }
+            cv.notify_all();
+            if st.pending.is_none() {
+                st.wake_ctx.take()
+            } else {
+                st.wake_ctx.clone()
+            }
+        };
+        if let Some(ctx) = wake {
+            ctx.request_repaint();
+        }
+    }
+}
+
+impl AsyncSaver {
+    fn ensure_worker(&mut self) -> bool {
+        if self.worker.is_some() {
+            return true;
+        }
+        let shared = Arc::clone(&self.shared);
+        match std::thread::Builder::new()
+            .name("perf-profile-io".into())
+            .spawn(move || saver_worker(shared))
+        {
+            Ok(handle) => {
+                self.worker = Some(handle);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn enqueue(
+        &mut self,
+        path: PathBuf,
+        store: ProfileStore,
+        ctx: Option<egui::Context>,
+    ) -> Result<u64, String> {
+        if !self.ensure_worker() {
+            save_to_path(&path, &store).map_err(|e| e.to_string())?;
+            return Ok(self.next_gen);
+        }
+        self.next_gen = self.next_gen.saturating_add(1);
+        let seq = self.next_gen;
+        let mut st = self.shared.0.lock().unwrap();
+        st.pending = Some((path, store, seq));
+        st.deadline = Some(Instant::now() + SAVE_DEBOUNCE);
+        if let Some(ctx) = ctx {
+            st.wake_ctx = Some(ctx);
+        }
+        self.shared.1.notify_all();
+        Ok(seq)
+    }
+
+    fn request_flush_async(&self) {
+        if self.worker.is_none() {
+            return;
+        }
+        let mut st = self.shared.0.lock().unwrap();
+        if st.pending.is_some() {
+            st.flush_now = true;
+            self.shared.1.notify_all();
+        }
+    }
+
+    #[allow(dead_code)]
+    fn flush(&self) {
+        if self.worker.is_none() {
+            return;
+        }
+        let target = self.next_gen;
+        let mut st = self.shared.0.lock().unwrap();
+        if st.pending.is_none() && st.flushed_gen >= target {
+            return;
+        }
+        st.flush_now = true;
+        self.shared.1.notify_all();
+        let deadline = Instant::now() + FLUSH_TIMEOUT;
+        while st.pending.is_some() || st.flushed_gen < target {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, timeout) = self.shared.1.wait_timeout(st, rem).unwrap();
+            st = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+    }
+
+    fn poll_status(&self) -> (bool, bool) {
+        if self.worker.is_none() {
+            return (false, false);
+        }
+        let st = self.shared.0.lock().unwrap();
+        let failed = st.last_error.is_some_and(|e| st.last_ok.is_none_or(|ok| e > ok));
+        let succeeded = st.last_ok.is_some();
+        (failed, succeeded)
+    }
+}
+
 // ---- QAM Performance tab controller ----
 
 #[derive(Default)]
 pub(super) struct Panel {
     loaded: bool,
+    dirty: bool,
+    pending_load: Option<oneshot::Receiver<(ProfileStore, LoadStatus)>>,
     store: ProfileStore,
     last_app: Option<AppId>,
     #[allow(dead_code)]
     active_override_app: Option<AppId>,
     corrupt_fallback: bool,
     save_error: bool,
+    saver: AsyncSaver,
 }
 
 impl Panel {
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(super) fn invalidate(&mut self) {
+        self.saver.flush();
         self.loaded = false;
+        self.dirty = false;
+        self.pending_load = None;
         self.last_app = None;
         self.active_override_app = None;
         self.save_error = false;
@@ -101,6 +307,7 @@ impl Panel {
     pub(super) fn observe_app(&mut self, active_app: Option<AppId>) -> bool {
         let normalized = active_app.filter(|&id| id != 0);
         if self.last_app != normalized {
+            self.saver.request_flush_async();
             self.last_app = normalized;
             self.save_error = false;
             self.sync_active_override(normalized);
@@ -111,7 +318,32 @@ impl Panel {
         }
     }
 
-    fn ensure_loaded(&mut self, isolated: bool) {
+    fn poll_background(&mut self) {
+        if let Some(rx) = self.pending_load.as_mut() {
+            match rx.try_recv() {
+                Ok((store, status)) => {
+                    if !self.dirty {
+                        self.store = store;
+                        self.corrupt_fallback = status == LoadStatus::CorruptFallback;
+                    }
+                    self.pending_load = None;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.pending_load = None;
+                }
+            }
+        }
+        let (failed, succeeded) = self.saver.poll_status();
+        if failed {
+            self.save_error = true;
+        } else if succeeded {
+            self.save_error = false;
+            self.corrupt_fallback = false;
+        }
+    }
+
+    fn ensure_loaded(&mut self, isolated: bool, frame: &Frame<'_>, ctx: egui::Context) {
         if self.loaded {
             return;
         }
@@ -121,20 +353,27 @@ impl Panel {
             self.corrupt_fallback = false;
             return;
         }
-        let path = default_profiles_path();
-        let (store, status) = load_from_path(&path);
-        self.store = store;
-        self.corrupt_fallback = status == LoadStatus::CorruptFallback;
+        let (tx, rx) = oneshot::channel();
+        self.pending_load = Some(rx);
+        frame.app._rt.spawn(async move {
+            let path = default_profiles_path();
+            let loaded = tokio::task::spawn_blocking(move || load_from_path(&path))
+                .await
+                .unwrap_or_else(|_| (ProfileStore::default(), LoadStatus::Missing));
+            if tx.send(loaded).is_ok() {
+                ctx.request_repaint();
+            }
+        });
     }
 
-    fn persist(&mut self, isolated: bool) {
+    fn persist(&mut self, isolated: bool, ctx: Option<egui::Context>) {
         if isolated {
             self.save_error = false;
             return;
         }
         let path = default_profiles_path();
-        match save_to_path(&path, &self.store) {
-            Ok(()) => {
+        match self.saver.enqueue(path.clone(), self.store.clone(), ctx) {
+            Ok(_) => {
                 self.save_error = false;
                 self.corrupt_fallback = false;
             }
@@ -153,7 +392,8 @@ impl Panel {
         step: Step,
     ) {
         let isolated = f.app.demo || std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1");
-        self.ensure_loaded(isolated);
+        self.poll_background();
+        self.ensure_loaded(isolated, f, rows.ui.ctx().clone());
 
         let active_app = playing.filter(|&id| id != 0);
         self.observe_app(active_app);
@@ -278,7 +518,8 @@ impl Panel {
         self.sync_active_override(active_app);
 
         if changed {
-            self.persist(isolated);
+            self.dirty = true;
+            self.persist(isolated, Some(rows.ui.ctx().clone()));
             rows.ui.ctx().request_repaint();
         }
 
@@ -852,5 +1093,39 @@ mod tests {
         assert!(panel.store.set_use_per_game_profile(1001, false));
         assert!(!panel.store.use_per_game_profile(Some(1001)));
         assert_eq!(panel.store.active_profile(Some(1001)), panel.store.global);
+    }
+
+    #[test]
+    fn async_saver_coalesces_rapid_edits_and_flushes_atomically_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(PROFILES_FILENAME);
+
+        {
+            let mut saver = AsyncSaver::default();
+            for fps in [FpsLimit::Fps30, FpsLimit::Fps40, FpsLimit::Fps60, FpsLimit::Fps90] {
+                let mut store = ProfileStore::default();
+                store.global.fps_limit = fps;
+                saver.enqueue(path.clone(), store, None).unwrap();
+            }
+            // Drop must flush the final coalesced state atomically before returning.
+        }
+
+        let (loaded, status) = load_from_path(&path);
+        assert_eq!(status, LoadStatus::Loaded);
+        assert_eq!(loaded.global.fps_limit, FpsLimit::Fps90);
+
+        // Explicit flush also persists immediately without waiting for the debounce window.
+        let mut saver = AsyncSaver::default();
+        let mut store = ProfileStore::default();
+        store.global.fps_limit = FpsLimit::Fps120;
+        store.global.allow_tearing = true;
+        saver.enqueue(path.clone(), store, None).unwrap();
+        saver.flush();
+        let (reloaded, status) = load_from_path(&path);
+        assert_eq!(status, LoadStatus::Loaded);
+        assert_eq!(reloaded.global.fps_limit, FpsLimit::Fps120);
+        assert!(reloaded.global.allow_tearing);
+        let (failed, succeeded) = saver.poll_status();
+        assert!(!failed && succeeded);
     }
 }

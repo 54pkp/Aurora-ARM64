@@ -516,6 +516,9 @@ struct State {
     resume: Option<(crate::odin_resume::Input, crate::odin_resume::InputStamp)>,
     queued: Job,
     active: Job,
+    active_fast: Job,
+    audio_gen: u64,
+    light_gen: u64,
     report: Report,
     audio_at: Option<Instant>,
     audio_retry: Option<Instant>,
@@ -538,6 +541,21 @@ impl State {
         !self.shutdown && !self.active.empty() && self.current()
     }
 
+    fn running_fast(&self) -> bool {
+        !self.shutdown && !self.active_fast.empty() && self.current()
+    }
+
+    fn has_fast_work(&self) -> bool {
+        self.queued.read_clock || self.queued.light.is_some() || self.queued.audio.is_some()
+    }
+
+    fn has_slow_work(&self) -> bool {
+        self.queued.read_sysfs
+            || self.queued.read_audio
+            || self.queued.read_radios
+            || self.queued.radio.is_some()
+    }
+
     fn next(&mut self) -> Job {
         // Publish a changed minute before any potentially slow I/O.
         // The remaining job keeps its original age and its repaint subscribers.
@@ -549,12 +567,72 @@ impl State {
         self.active.clone()
     }
 
+    fn next_fast(&mut self) -> Job {
+        self.active_fast = if std::mem::take(&mut self.queued.read_clock) {
+            Job { read_clock: true, ..Job::default() }
+        } else {
+            let job = Job {
+                audio: self.queued.audio.take(),
+                light: self.queued.light.take(),
+                require_muted: std::mem::take(&mut self.queued.require_muted),
+                audio_queued_at: self.queued.audio_queued_at.take(),
+                light_queued_at: self.queued.light_queued_at.take(),
+                queued_at: self.queued.queued_at,
+                ..Job::default()
+            };
+            if self.queued.empty() {
+                self.queued.queued_at = None;
+            }
+            job
+        };
+        self.active_fast.clone()
+    }
+
+    fn next_slow(&mut self) -> (Job, u64, u64) {
+        let job = Job {
+            radio: self.queued.radio.take(),
+            read_audio: std::mem::take(&mut self.queued.read_audio),
+            read_radios: std::mem::take(&mut self.queued.read_radios),
+            radio_queued_at: self.queued.radio_queued_at.take(),
+            read_sysfs: std::mem::take(&mut self.queued.read_sysfs),
+            queued_at: self.queued.queued_at,
+            ..Job::default()
+        };
+        if self.queued.empty() {
+            self.queued.queued_at = None;
+        }
+        self.active = job;
+        (self.active.clone(), self.audio_gen, self.light_gen)
+    }
+
     fn complete(&mut self, report: Report) {
         let job = std::mem::take(&mut self.active);
+        self.complete_job(job, report, None);
+    }
+
+    fn complete_fast(&mut self, report: Report) {
+        let job = std::mem::take(&mut self.active_fast);
+        if job.audio.is_some() {
+            self.audio_gen = self.audio_gen.wrapping_add(1);
+        }
+        if job.light.is_some() {
+            self.light_gen = self.light_gen.wrapping_add(1);
+        }
+        self.complete_job(job, report, None);
+    }
+
+    fn complete_slow(&mut self, report: Report, started_audio_gen: u64, started_light_gen: u64) {
+        let job = std::mem::take(&mut self.active);
+        self.complete_job(job, report, Some((started_audio_gen, started_light_gen)));
+    }
+
+    fn complete_job(&mut self, job: Job, report: Report, started_gens: Option<(u64, u64)>) {
         if !self.current() {
             return;
         }
-        if job.read_audio || job.audio.is_some() {
+        let stale_audio = started_gens.is_some_and(|(ag, _)| ag != self.audio_gen);
+        let stale_light = started_gens.is_some_and(|(_, lg)| lg != self.light_gen);
+        if (job.read_audio || job.audio.is_some()) && !stale_audio {
             let had_audio = self.report.audio.is_some();
             let had_outputs = self.report.audio.as_ref().is_some_and(|a| !a.outputs.is_empty());
             // A held step can be queued against an optimistic level while
@@ -602,7 +680,7 @@ impl State {
                 None
             };
         }
-        if job.read_sysfs || job.light.is_some() {
+        if (job.read_sysfs || job.light.is_some()) && !stale_light {
             let had_light = self.report.light.is_some();
             // Compare physical levels: a successful 50% request can read
             // back as 57% on a seven-step panel.
@@ -667,7 +745,9 @@ impl State {
     }
 
     fn switching(&self) -> bool {
-        [&self.queued, &self.active].iter().any(|j| matches!(j.audio, Some(Request::Switch { .. })))
+        [&self.queued, &self.active, &self.active_fast]
+            .iter()
+            .any(|j| matches!(j.audio, Some(Request::Switch { .. })))
     }
 
     fn cached(&self) -> SystemStatus {
@@ -700,7 +780,7 @@ impl State {
         }
         // Overlay only requests for the same device. Coalescing can replace
         // a queued step while the previous write is still being verified.
-        for job in [&self.active, &self.queued] {
+        for job in [&self.active, &self.active_fast, &self.queued] {
             if matches!(job.audio, Some(Request::Unmute { .. })) {
                 state.pending_audio = true;
                 status.can_set_volume = false;
@@ -754,6 +834,70 @@ fn run(shared: Shared, mut host: impl Backend) {
     }
 }
 
+fn run_fast(shared: Shared, mut host: impl Backend) {
+    let (lock, cv) = &*shared;
+    loop {
+        let job = {
+            let mut state = lock.lock().unwrap();
+            while !state.shutdown && (!state.has_fast_work() || !state.current()) {
+                state = cv.wait(state).unwrap();
+            }
+            if state.shutdown {
+                return;
+            }
+            state.next_fast()
+        };
+        let result = execute(&mut host, &job, || lock.lock().unwrap().running_fast());
+        let ctx = {
+            let mut state = lock.lock().unwrap();
+            if state.shutdown {
+                return;
+            }
+            state.complete_fast(result);
+            if state.queued.empty() && state.active.empty() && state.active_fast.empty() {
+                std::mem::take(&mut state.wake)
+            } else {
+                state.wake.clone()
+            }
+        };
+        for c in ctx {
+            c.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+}
+
+fn run_slow(shared: Shared, mut host: impl Backend) {
+    let (lock, cv) = &*shared;
+    loop {
+        let (job, audio_gen, light_gen) = {
+            let mut state = lock.lock().unwrap();
+            while !state.shutdown && (!state.has_slow_work() || !state.current()) {
+                state = cv.wait(state).unwrap();
+            }
+            if state.shutdown {
+                return;
+            }
+            state.next_slow()
+        };
+        let result = execute(&mut host, &job, || lock.lock().unwrap().running());
+        let ctx = {
+            let mut state = lock.lock().unwrap();
+            if state.shutdown {
+                return;
+            }
+            state.complete_slow(result, audio_gen, light_gen);
+            if state.queued.empty() && state.active.empty() && state.active_fast.empty() {
+                std::mem::take(&mut state.wake)
+            } else {
+                state.wake.clone()
+            }
+        };
+        for c in ctx {
+            c.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+}
+
 pub struct SystemMonitor {
     shared: Shared,
     started: bool,
@@ -773,8 +917,9 @@ impl Drop for SystemMonitor {
         let mut state = self.shared.0.lock().unwrap();
         state.shutdown = true;
         state.queued = Job::default();
+        state.active_fast = Job::default();
         state.wake.clear();
-        self.shared.1.notify_one();
+        self.shared.1.notify_all();
     }
 }
 
@@ -803,30 +948,53 @@ impl SystemMonitor {
             return;
         }
         self.started = true;
-        let shared = Arc::clone(&self.shared);
-        let failed = std::env::args_os().any(|a| a == "--demo")
+        let probe_or_demo = std::env::args_os().any(|a| a == "--demo")
             || ["AURORA_ISOLATED_PROBE", "AURORA_WAYLAND_PROBE", "AURORA_MENU_PROBE"]
                 .iter()
-                .any(|k| std::env::var_os(k).is_some())
-            || std::thread::Builder::new()
-                .name("bp-sys-ctrl".into())
-                .spawn(move || {
-                    host_hardware_info();
-                    if let Some(host) = host::Live::new() {
-                        run(shared, host);
+                .any(|k| std::env::var_os(k).is_some());
+        if probe_or_demo {
+            self.shared.0.lock().unwrap().unavailable = true;
+            return;
+        }
+        // Defer DMI/input/EDID hardware discovery onto a one-shot async thread so
+        // it never delays the first battery/audio/backlight snapshot (P-P1-1).
+        if super::HARDWARE.get().is_none() {
+            let _ = std::thread::Builder::new()
+                .name("bp-sys-hwinfo".into())
+                .spawn(|| {
+                    let _ = host_hardware_info();
+                });
+        }
+        let shared = Arc::clone(&self.shared);
+        let failed = std::thread::Builder::new()
+            .name("bp-sys-ctrl".into())
+            .spawn(move || {
+                if let Some(host) = host::Live::new() {
+                    let fast_started = host::Live::new().is_some_and(|fast_host| {
+                        let fast_shared = Arc::clone(&shared);
+                        std::thread::Builder::new()
+                            .name("bp-sys-fast".into())
+                            .spawn(move || run_fast(fast_shared, fast_host))
+                            .is_ok()
+                    });
+                    if fast_started {
+                        run_slow(shared, host);
                     } else {
-                        let ctx = {
-                            let mut s = shared.0.lock().unwrap();
-                            s.unavailable = true;
-                            s.queued = Job::default();
-                            std::mem::take(&mut s.wake)
-                        };
-                        for c in ctx {
-                            c.request_repaint_of(egui::ViewportId::ROOT);
-                        }
+                        run(shared, host);
                     }
-                })
-                .is_err();
+                } else {
+                    let ctx = {
+                        let mut s = shared.0.lock().unwrap();
+                        s.unavailable = true;
+                        s.queued = Job::default();
+                        std::mem::take(&mut s.wake)
+                    };
+                    for c in ctx {
+                        c.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                }
+            })
+            .is_err();
         if failed {
             self.shared.0.lock().unwrap().unavailable = true;
         }
@@ -839,6 +1007,8 @@ impl SystemMonitor {
             return;
         }
         let was_idle = s.queued.empty();
+        let had_fast = s.has_fast_work();
+        let had_slow = s.has_slow_work();
         let first_audio = s.queued.audio.is_none();
         let first_light = s.queued.light.is_none();
         let first_radio = s.queued.radio.is_none();
@@ -853,7 +1023,7 @@ impl SystemMonitor {
         if first_radio && s.queued.radio.is_some() {
             s.queued.radio_queued_at = Some(Instant::now());
         }
-        if !s.queued.empty() || !s.active.empty() {
+        if !s.queued.empty() || !s.active.empty() || !s.active_fast.empty() {
             if let Some(ctx) = ctx
                 && !s.wake.contains(ctx)
             {
@@ -861,7 +1031,9 @@ impl SystemMonitor {
             }
             if was_idle && !s.queued.empty() {
                 s.queued.queued_at = Some(Instant::now());
-                self.shared.1.notify_one();
+            }
+            if (!had_fast && s.has_fast_work()) || (!had_slow && s.has_slow_work()) {
+                self.shared.1.notify_all();
             }
         }
     }
@@ -870,7 +1042,10 @@ impl SystemMonitor {
         let now = Instant::now();
         let wall = minute();
         self.update(ctx, |s| {
-            if !s.active.read_clock && wall.is_some_and(|(m, _)| s.report.clock.as_ref().is_none_or(|c| m != c.0)) {
+            if !s.active.read_clock
+                && !s.active_fast.read_clock
+                && wall.is_some_and(|(m, _)| s.report.clock.as_ref().is_none_or(|c| m != c.0))
+            {
                 s.queued.read_clock = true;
             }
             if !s.active.read_sysfs && (s.refresh.due(now) || s.light_retry.is_some_and(|at| now >= at)) {
@@ -880,6 +1055,7 @@ impl SystemMonitor {
             if want_audio
                 && !s.active.read_audio
                 && s.active.audio.is_none()
+                && s.active_fast.audio.is_none()
                 && (s.audio_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
                     || s.audio_retry.is_some_and(|at| now >= at))
             {
@@ -931,10 +1107,13 @@ impl SystemMonitor {
     /// next visible snapshot will request a fresh read without opening UI.
     pub fn invalidate_status(&self) {
         let mut state = self.shared.0.lock().unwrap();
-        // A single worker owns active until complete(). Once emptied,
-        // the old job cannot publish data or initiate another queued write.
+        // Workers own active/active_fast until complete(). Once emptied,
+        // old jobs cannot publish data or initiate another queued write.
         state.active = Job::default();
+        state.active_fast = Job::default();
         state.queued = Job::default();
+        state.audio_gen = state.audio_gen.wrapping_add(1);
+        state.light_gen = state.light_gen.wrapping_add(1);
         state.audio_at = None;
         state.audio_retry = None;
         state.light_retry = None;
@@ -958,6 +1137,7 @@ impl SystemMonitor {
     pub fn unmute(&mut self, output: &Output, seen: u16, ctx: &egui::Context) {
         self.update(Some(ctx), |s| {
             if s.active.audio.is_none()
+                && s.active_fast.audio.is_none()
                 && s.queued.audio.is_none()
                 && s.report.audio.as_ref().is_some_and(|a| a.current == *output && a.muted && a.volume == seen)
             {
@@ -978,6 +1158,7 @@ impl SystemMonitor {
             if !s.switching()
                 && !matches!(s.queued.audio, Some(Request::Unmute { .. }))
                 && !matches!(s.active.audio, Some(Request::Unmute { .. }))
+                && !matches!(s.active_fast.audio, Some(Request::Unmute { .. }))
                 && s.report.audio.as_ref().is_some_and(|a| a.current.target == output.target)
             {
                 // A read may finish between drawing the slider and enqueue.
@@ -989,7 +1170,8 @@ impl SystemMonitor {
                 // A volume step made while muted must never become an audible
                 // step if the mute fails or an external mixer unmutes first.
                 s.queued.require_muted |= shown_muted || s.report.audio.as_ref().is_some_and(|a| a.muted)
-                    || matches!(s.active.audio, Some(Request::Levels { mute: true, .. }));
+                    || matches!(s.active.audio, Some(Request::Levels { mute: true, .. }))
+                    || matches!(s.active_fast.audio, Some(Request::Levels { mute: true, .. }));
                 s.queued.levels(&output.target, volume.map(|v| v.min(100)), mute);
             } else {
                 s.report.audio_error = true;
@@ -1000,6 +1182,7 @@ impl SystemMonitor {
     pub fn switch_output(&mut self, current: &Output, next: &Output, ctx: &egui::Context) {
         self.update(Some(ctx), |s| {
             if s.active.audio.is_none()
+                && s.active_fast.audio.is_none()
                 && s.queued.audio.is_none()
                 && s.report.audio.as_ref().is_some_and(|a| a.current == *current && a.outputs.contains(next))
                 && current.target != next.target
@@ -1365,4 +1548,72 @@ fn s03_controls_invalidate_status_resets_cached_and_pending_state_on_wake() {
     assert!(s.audio_retry.is_none());
     assert!(s.light_retry.is_none());
     assert!(s.wake.is_empty());
+}
+
+#[test]
+fn fast_write_lane_bypasses_slow_telemetry_and_blocks_stale_readback() {
+    let target = Target::Pulse { name: "speakers".into(), index: 1 };
+    let panel = Backlight { path: "panel".into(), max: 100 };
+    let mut state = State::default();
+    state.report.audio = Some(Audio {
+        current: Output { target: target.clone(), label: "Speakers".into() },
+        outputs: vec![Output { target: target.clone(), label: "Speakers".into() }],
+        volume: 50,
+        muted: false,
+    });
+    state.report.light = Some(Light { id: panel.clone(), raw: 40, writable: true });
+
+    // Queue a slow telemetry/audio/radio refresh and start it on the slow lane.
+    state.queued.read_sysfs = true;
+    state.queued.read_audio = true;
+    state.queued.read_radios = true;
+    assert!(state.has_slow_work() && !state.has_fast_work());
+    let (slow_job, slow_audio_gen, slow_light_gen) = state.next_slow();
+    assert!(slow_job.read_sysfs && slow_job.read_audio && slow_job.read_radios);
+
+    // While the slow poll is in flight, interactive slider drags arrive on the fast lane.
+    state.queued.levels(&target, Some(75), false);
+    state.queued.light = Some((panel.clone(), 80));
+    assert!(state.has_fast_work());
+    let fast_job = state.next_fast();
+    assert!(fast_job.audio.is_some() && fast_job.light.is_some());
+    assert!(!fast_job.read_sysfs && !fast_job.read_radios);
+
+    // Fast lane completes first with the user's new volume (75%) and brightness (80%).
+    state.complete_fast(Report {
+        audio: Some(Audio {
+            current: Output { target: target.clone(), label: "Speakers".into() },
+            outputs: vec![Output { target: target.clone(), label: "Speakers".into() }],
+            volume: 75,
+            muted: false,
+        }),
+        light: Some(Light { id: panel.clone(), raw: 80, writable: true }),
+        ..Default::default()
+    });
+    assert_eq!(state.cached().volume_percent, Some(75));
+    assert_eq!(state.cached().brightness_percent, Some(80));
+
+    // Slow telemetry finishes later with stale pre-drag volume (50%) and brightness (40%).
+    // Health updates, but stale audio/light must NOT overwrite the newer fast-lane writes.
+    state.complete_slow(
+        Report {
+            audio: Some(Audio {
+                current: Output { target: target.clone(), label: "Speakers".into() },
+                outputs: vec![Output { target, label: "Speakers".into() }],
+                volume: 50,
+                muted: false,
+            }),
+            light: Some(Light { id: panel, raw: 40, writable: true }),
+            health: Health { wifi: super::telemetry::Wifi::Connected, ..Default::default() },
+            ..Default::default()
+        },
+        slow_audio_gen,
+        slow_light_gen,
+    );
+    let cached = state.cached();
+    assert_eq!(cached.volume_percent, Some(75));
+    assert_eq!(cached.brightness_percent, Some(80));
+    assert_eq!(cached.health.wifi, super::telemetry::Wifi::Connected);
+    assert!(!cached.controls.audio_error);
+    assert!(!cached.controls.light_error);
 }

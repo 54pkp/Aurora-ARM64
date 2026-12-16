@@ -1,15 +1,117 @@
 use super::{Audio, Backend, Backlight, Light, Output, RadioRequest, RadioState, Radios, Target};
 use super::super::telemetry::{self, Health};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 const DEFAULT: &str = "@DEFAULT_AUDIO_SINK@";
 const LIMIT: u64 = 512 * 1024;
+const SYSFS_LIMIT: usize = 8 * 1024;
+const PROC_NET_LIMIT: usize = 512 * 1024;
+const PROBE_CACHE_TTL: Duration = Duration::from_millis(1500);
+const ODIN3_BACKLIGHT_PATH: &str = "/sys/class/backlight/ae94000.dsi.0";
+
+fn sane_sysfs_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() <= 128
+        && !name.contains('/')
+        && !name.chars().any(char::is_control)
+}
+
+fn read_sysfs_bounded(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::fs::OpenOptions;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let mut buf = Vec::with_capacity(max_bytes.min(256));
+    file.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn scan_power_supplies() -> Option<Vec<String>> {
+    let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        if names.len() >= 32 {
+            return None;
+        }
+        names.push(name);
+    }
+    names.sort();
+    Some(names)
+}
+
+fn cached_power_supplies() -> Option<Vec<String>> {
+    static CACHE: OnceLock<Vec<String>> = OnceLock::new();
+    if let Some(names) = CACHE.get() {
+        return Some(names.clone());
+    }
+    let names = scan_power_supplies()?;
+    if !names.is_empty() {
+        let _ = CACHE.set(names.clone());
+    }
+    Some(names)
+}
+
+fn brightnessctl_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| super::super::command_exists("brightnessctl"))
+}
+
+fn resolve_tool_path(tool: &str) -> &str {
+    fn cached(slot: &'static OnceLock<String>, name: &str, usr_bin: &str) -> &'static str {
+        slot.get_or_init(|| {
+            if Path::new(usr_bin).is_file() {
+                usr_bin.to_owned()
+            } else {
+                name.to_owned()
+            }
+        })
+        .as_str()
+    }
+    static PACTL: OnceLock<String> = OnceLock::new();
+    static WPCTL: OnceLock<String> = OnceLock::new();
+    static RFKILL: OnceLock<String> = OnceLock::new();
+    static BLUETOOTHCTL: OnceLock<String> = OnceLock::new();
+    static BRIGHTNESSCTL: OnceLock<String> = OnceLock::new();
+    match tool {
+        "pactl" => cached(&PACTL, "pactl", "/usr/bin/pactl"),
+        "wpctl" => cached(&WPCTL, "wpctl", "/usr/bin/wpctl"),
+        "rfkill" => cached(&RFKILL, "rfkill", "/usr/bin/rfkill"),
+        "bluetoothctl" => cached(&BLUETOOTHCTL, "bluetoothctl", "/usr/bin/bluetoothctl"),
+        "brightnessctl" => cached(&BRIGHTNESSCTL, "brightnessctl", "/usr/bin/brightnessctl"),
+        other => other,
+    }
+}
 
 pub(super) trait Executor {
-    fn begin(&mut self, _deadline: std::time::Instant) {}
+    fn begin(&mut self, _deadline: Instant) {}
     fn command(&mut self, tool: &str, args: &[&str]) -> Option<String>;
     fn ssh_env_active(&self) -> bool {
         false
+    }
+    fn read_proc_net_tcp(&mut self, path: &str) -> Option<String> {
+        self.command("/usr/bin/cat", &[path])
+    }
+    fn list_power_supplies(&mut self) -> Option<Vec<String>> {
+        self.command("/usr/bin/ls", &["-1", "--", "/sys/class/power_supply"])
+            .map(|s| s.lines().take(33).map(str::to_owned).collect::<Vec<_>>())
+            .filter(|names| names.len() <= 32)
+    }
+    fn read_power_supply_field(&mut self, name: &str, field: &str) -> Option<String> {
+        self.command("/usr/bin/cat", &[&format!("/sys/class/power_supply/{name}/{field}")])
     }
 }
 
@@ -21,26 +123,22 @@ pub(super) fn ssh_env_present(
     [connection, client, tty].into_iter().flatten().any(|v| !v.is_empty())
 }
 
-pub(super) struct Timed(tokio::runtime::Runtime, std::time::Instant);
+pub(super) struct Timed {
+    runtime: tokio::runtime::Runtime,
+    deadline: Instant,
+    rfkill_cache: Option<(Instant, Option<String>)>,
+    bt_show_cache: Option<(Instant, Option<String>)>,
+}
 
-impl Executor for Timed {
-    fn begin(&mut self, deadline: std::time::Instant) {
-        self.1 = deadline;
-    }
-    fn ssh_env_active(&self) -> bool {
-        ssh_env_present(
-            std::env::var_os("SSH_CONNECTION").as_deref(),
-            std::env::var_os("SSH_CLIENT").as_deref(),
-            std::env::var_os("SSH_TTY").as_deref(),
-        )
-    }
-    fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
-        use std::{process::Stdio, time::Duration};
+impl Timed {
+    fn exec_command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
+        use std::process::Stdio;
         use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
-        let remaining = self.1.checked_duration_since(std::time::Instant::now())?;
-        self.0.block_on(async {
-            let mut child = Command::new(tool)
+        let remaining = self.deadline.checked_duration_since(Instant::now())?;
+        let resolved = resolve_tool_path(tool);
+        self.runtime.block_on(async {
+            let mut child = Command::new(resolved)
                 .args(args)
                 .env("LC_ALL", "C")
                 .stdin(Stdio::null())
@@ -70,6 +168,68 @@ impl Executor for Timed {
     }
 }
 
+impl Executor for Timed {
+    fn begin(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+    }
+    fn ssh_env_active(&self) -> bool {
+        ssh_env_present(
+            std::env::var_os("SSH_CONNECTION").as_deref(),
+            std::env::var_os("SSH_CLIENT").as_deref(),
+            std::env::var_os("SSH_TTY").as_deref(),
+        )
+    }
+    fn read_proc_net_tcp(&mut self, path: &str) -> Option<String> {
+        if !matches!(path, "/proc/net/tcp" | "/proc/net/tcp6") {
+            return None;
+        }
+        read_sysfs_bounded(Path::new(path), PROC_NET_LIMIT)
+    }
+    fn list_power_supplies(&mut self) -> Option<Vec<String>> {
+        cached_power_supplies()
+    }
+    fn read_power_supply_field(&mut self, name: &str, field: &str) -> Option<String> {
+        if !sane_sysfs_name(name) || !sane_sysfs_name(field) {
+            return None;
+        }
+        let path = Path::new("/sys/class/power_supply").join(name).join(field);
+        read_sysfs_bounded(&path, SYSFS_LIMIT)
+    }
+    fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
+        // Deduplicate read-only rfkill & bluetoothctl probes shared between
+        // read_radios() and telemetry::collect() within the same poll window.
+        if tool == "rfkill" && args == ["-n", "-o", "TYPE,SOFT,HARD"] {
+            if let Some((at, ref cached)) = self.rfkill_cache
+                && at.elapsed() < PROBE_CACHE_TTL
+            {
+                return cached.clone();
+            }
+            let out = self.exec_command(tool, args);
+            self.rfkill_cache = Some((Instant::now(), out.clone()));
+            return out;
+        }
+        if tool == "bluetoothctl" && args == ["show"] {
+            if let Some((at, ref cached)) = self.bt_show_cache
+                && at.elapsed() < PROBE_CACHE_TTL
+            {
+                return cached.clone();
+            }
+            let out = self.exec_command(tool, args);
+            self.bt_show_cache = Some((Instant::now(), out.clone()));
+            return out;
+        }
+        // Any radio mutation invalidates cached read-only probes so post-write
+        // readback always observes fresh hardware state.
+        if matches!(tool, "rfkill" | "bluetoothctl")
+            || (tool == "/usr/bin/nmcli" && args.contains(&"radio") && (args.contains(&"on") || args.contains(&"off")))
+        {
+            self.rfkill_cache = None;
+            self.bt_show_cache = None;
+        }
+        self.exec_command(tool, args)
+    }
+}
+
 pub(super) struct Host<E> {
     pub(super) exec: E,
 }
@@ -78,7 +238,14 @@ pub(super) type Live = Host<Timed>;
 impl Live {
     pub(super) fn new() -> Option<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
-        Some(Self { exec: Timed(runtime, std::time::Instant::now()) })
+        Some(Self {
+            exec: Timed {
+                runtime,
+                deadline: Instant::now(),
+                rfkill_cache: None,
+                bt_show_cache: None,
+            },
+        })
     }
 }
 
@@ -392,7 +559,7 @@ impl<E: Executor> Host<E> {
         for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
             if self
                 .exec
-                .command("/usr/bin/cat", &[path])
+                .read_proc_net_tcp(path)
                 .is_some_and(|text| proc_net_has_established_ssh(&text))
             {
                 return true;
@@ -625,7 +792,7 @@ pub(super) fn proc_net_has_established_ssh(text: &str) -> bool {
 }
 
 fn read_number(path: &Path) -> Option<u32> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    read_sysfs_bounded(path, 64)?.trim().parse().ok()
 }
 
 fn read_panel(path: &Path) -> Option<Light> {
@@ -635,13 +802,33 @@ fn read_panel(path: &Path) -> Option<Light> {
         return None;
     }
     let writable = std::fs::OpenOptions::new().write(true).open(path.join("brightness")).is_ok()
-        || (sane_name(path.file_name()?.to_str()?) && super::super::command_exists("brightnessctl"));
+        || (sane_name(path.file_name()?.to_str()?) && brightnessctl_available());
     Some(Light { id: Backlight { path: path.to_owned(), max }, raw, writable })
 }
 
-pub(super) fn choose_panel(mut paths: Vec<std::path::PathBuf>, read: impl Fn(&Path) -> Option<Light>) -> Option<Light> {
+pub(super) fn choose_panel(mut paths: Vec<PathBuf>, read: impl Fn(&Path) -> Option<Light>) -> Option<Light> {
     paths.sort();
     paths.into_iter().filter_map(|p| read(&p)).max_by_key(|p| p.writable)
+}
+
+fn cached_light() -> Option<Light> {
+    static BACKLIGHT_PATH: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(cached) = BACKLIGHT_PATH.get()
+        && let Some(light) = read_panel(cached)
+    {
+        return Some(light);
+    }
+    let odin_path = Path::new(ODIN3_BACKLIGHT_PATH);
+    if let Some(light) = read_panel(odin_path)
+        && light.writable
+    {
+        let _ = BACKLIGHT_PATH.set(light.id.path.clone());
+        return Some(light);
+    }
+    let paths = std::fs::read_dir("/sys/class/backlight").ok()?.flatten().map(|e| e.path()).collect();
+    let light = choose_panel(paths, read_panel)?;
+    let _ = BACKLIGHT_PATH.set(light.id.path.clone());
+    Some(light)
 }
 
 impl<E: Executor> Backend for Host<E> {
@@ -671,8 +858,7 @@ impl<E: Executor> Backend for Host<E> {
         }
     }
     fn light(&mut self) -> Option<Light> {
-        let paths = std::fs::read_dir("/sys/class/backlight").ok()?.flatten().map(|e| e.path()).collect();
-        choose_panel(paths, read_panel)
+        cached_light()
     }
     fn set_light(&mut self, light: &Backlight, raw: u32) -> bool {
         use std::io::Write;
@@ -705,7 +891,7 @@ impl<E: Executor> Backend for Host<E> {
 // for the whole uevent when a single property is temporarily unavailable.
 // Keep fallback reads to a fixed set of single-line sysfs attributes.
 fn read_supply<E: Executor>(exec: &mut E, name: &str) -> Option<String> {
-    let mut read = |field: &str| exec.command("/usr/bin/cat", &[&format!("/sys/class/power_supply/{name}/{field}")]);
+    let mut read = |field: &str| exec.read_power_supply_field(name, field);
     if let Some(row) = read("uevent")
         && row.lines().any(|l| l.starts_with("POWER_SUPPLY_TYPE="))
     {
@@ -738,20 +924,11 @@ fn read_supply<E: Executor>(exec: &mut E, name: &str) -> Option<String> {
 /// `bp-sys-ctrl`. Never scans Wi-Fi, never writes sysfs/radios, and never cuts
 /// or reconfigures any active network interface.
 pub(super) fn collect<E: Executor>(exec: &mut E) -> Health {
-    let names = exec
-        .command("/usr/bin/ls", &["-1", "--", "/sys/class/power_supply"])
-        .map(|s| s.lines().take(33).map(str::to_owned).collect::<Vec<_>>())
-        .filter(|names| names.len() <= 32);
+    let names = exec.list_power_supplies();
     let mut samples = Vec::new();
     if let Some(names) = names {
         for name in names {
-            if name.is_empty()
-                || name == "."
-                || name == ".."
-                || name.contains('/')
-                || name.chars().any(char::is_control)
-                || name.len() > 128
-            {
+            if !sane_sysfs_name(&name) {
                 samples.push(None);
                 continue;
             }
