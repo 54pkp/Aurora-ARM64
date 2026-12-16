@@ -8,24 +8,26 @@ use egui::text::LayoutJob;
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use ui::{icons, widgets as w};
 
-/// SteamOS Game Mode exact palette tokens for the detail header.
+/// SteamOS Game Mode exact `sp.css` neutral-grey palette tokens for the detail header.
 pub const STEAM_PLAY_GREEN: Color32 = Color32::from_rgb(0x59, 0xbf, 0x40);
 pub const STEAM_ACTION_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
-pub const STEAM_UPDATE_BLUE: Color32 = Color32::from_rgb(0x2d, 0x73, 0xff);
-pub const STEAM_RESUME_BLUE: Color32 = Color32::from_rgb(0x3b, 0x82, 0xf6);
+pub const STEAM_UPDATE_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
+pub const STEAM_RESUME_BLUE: Color32 = Color32::from_rgb(0x3b, 0x9e, 0xff);
 pub const STEAM_UNAVAILABLE_BG: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
 
-pub const STEAM_STRIP_BG: Color32 = Color32::from_rgb(0x17, 0x1a, 0x21);
-pub const STEAM_CARD_BG: Color32 = Color32::from_rgb(0x1b, 0x28, 0x38);
-pub const STEAM_ICON_BTN_BG: Color32 = Color32::from_rgb(0x2a, 0x30, 0x3c);
-pub const STEAM_ICON_BTN_FOCUS_BG: Color32 = Color32::from_rgb(0x3d, 0x46, 0x57);
+pub const STEAM_VIEWPORT_BG: Color32 = Color32::from_rgb(0x14, 0x1a, 0x21);
+pub const STEAM_STRIP_BG: Color32 = Color32::from_rgb(0x14, 0x1a, 0x21);
+pub const STEAM_CARD_BG: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
+pub const STEAM_BORDER: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
+pub const STEAM_ICON_BTN_BG: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
+pub const STEAM_ICON_BTN_FOCUS_BG: Color32 = Color32::from_rgb(0x2d, 0x32, 0x3d);
 pub const STEAM_TEXT_PRIMARY: Color32 = Color32::WHITE;
 pub const STEAM_TEXT_MUTED: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
 pub const STEAM_TEXT_DIM: Color32 = Color32::from_rgb(0x67, 0x70, 0x7b);
-pub const STEAM_FAVORITE_GOLD: Color32 = Color32::from_rgb(0xf5, 0xc5, 0x42);
-pub const STEAM_WARNING_AMBER: Color32 = Color32::from_rgb(0xf5, 0x9e, 0x0b);
-pub const STEAM_ERROR_RED: Color32 = Color32::from_rgb(0xef, 0x44, 0x44);
-pub const STEAM_PROTON_CYAN: Color32 = Color32::from_rgb(0x38, 0xbd, 0xf8);
+pub const STEAM_FAVORITE_GOLD: Color32 = Color32::from_rgb(0xff, 0xc5, 0x3d);
+pub const STEAM_WARNING_AMBER: Color32 = Color32::from_rgb(0xff, 0xc5, 0x3d);
+pub const STEAM_ERROR_RED: Color32 = Color32::from_rgb(0xd9, 0x41, 0x26);
+pub const STEAM_PROTON_CYAN: Color32 = Color32::from_rgb(0x57, 0xcb, 0xde);
 
 /// Layout constants matching SteamOS Game Mode proportions.
 pub const HERO_HEIGHT_RATIO: f32 = 0.38;
@@ -537,7 +539,7 @@ pub fn paint_detail_action_bar(
         pos2(strip.left(), (strip.bottom() - 1.0).max(strip.top())),
         strip.max,
     );
-    painter.rect_filled(hairline, CornerRadius::ZERO, Color32::from_white_alpha(18));
+    painter.rect_filled(hairline, CornerRadius::ZERO, STEAM_BORDER);
 
     // Primary action button (#59bf40 green Play, #1a9fff blue Install/Running, etc.).
     let btn = layout.primary_button;
@@ -679,7 +681,7 @@ pub fn paint_detail_subtabs(
         pos2(bar.left(), (bar.bottom() - 1.0).max(bar.top())),
         bar.max,
     );
-    painter.rect_filled(divider, CornerRadius::ZERO, Color32::from_white_alpha(24));
+    painter.rect_filled(divider, CornerRadius::ZERO, STEAM_BORDER);
 
     let font_size = (bar.height() * 0.36).clamp(10.0, 15.0);
     let underline_h = 3.0_f32.min(bar.height());
@@ -741,7 +743,7 @@ pub fn paint_achievement_progress_card(
     painter.rect_stroke(
         rect,
         r,
-        Stroke::new(1.0, Color32::from_white_alpha(22)),
+        Stroke::new(1.0, STEAM_BORDER),
         StrokeKind::Inside,
     );
 
@@ -816,6 +818,114 @@ pub fn paint_achievement_progress_card(
             STEAM_TEXT_MUTED,
             inner.width(),
         );
+    }
+}
+
+/// Paint a SteamOS Game Notes summary card inside `rect`.
+pub fn paint_game_notes_card(
+    painter: &Painter,
+    rect: Rect,
+    notes: &[(&str, &str, bool)],
+    zh_cn: bool,
+) {
+    if rect.width() < 24.0 || rect.height() < 24.0 {
+        return;
+    }
+    let r = corner_radius(6.0);
+    painter.rect_filled(rect, r, STEAM_CARD_BG);
+    painter.rect_stroke(
+        rect,
+        r,
+        Stroke::new(1.0, STEAM_BORDER),
+        StrokeKind::Inside,
+    );
+
+    let pad = 14.0_f32.min(rect.width() * 0.08).min(rect.height() * 0.18);
+    let inner = rect.shrink(pad);
+    if inner.width() < 8.0 || inner.height() < 8.0 {
+        return;
+    }
+
+    let title = if zh_cn {
+        format!("{} 游戏笔记", icons::NOTE)
+    } else {
+        format!("{} Game Notes", icons::NOTE)
+    };
+    let count_label = if notes.is_empty() {
+        if zh_cn { "暂无笔记".to_string() } else { "No notes yet".to_string() }
+    } else if zh_cn {
+        format!("{} 条笔记", notes.len())
+    } else {
+        format!("{} notes", notes.len())
+    };
+
+    let header_y = inner.top() + 9.0_f32.min(inner.height() * 0.25);
+    paint_clipped_line(
+        painter,
+        pos2(inner.left(), header_y),
+        Align2::LEFT_CENTER,
+        &title,
+        w::font_bold(14.0),
+        STEAM_TEXT_PRIMARY,
+        inner.width() * 0.60,
+    );
+    paint_clipped_line(
+        painter,
+        pos2(inner.right(), header_y),
+        Align2::RIGHT_CENTER,
+        &count_label,
+        w::font_semibold(12.5),
+        STEAM_TEXT_MUTED,
+        inner.width() * 0.38,
+    );
+
+    let mut line_y = header_y + 22.0;
+    if notes.is_empty() {
+        let hint = if zh_cn {
+            "本地保存的游戏笔记会显示在这里。"
+        } else {
+            "Local notes saved for this game appear here."
+        };
+        if line_y + 8.0 <= inner.bottom() {
+            paint_clipped_line(
+                painter,
+                pos2(inner.left(), line_y),
+                Align2::LEFT_CENTER,
+                hint,
+                w::font(12.5),
+                STEAM_TEXT_MUTED,
+                inner.width(),
+            );
+        }
+        return;
+    }
+
+    for (note_title, note_body, pinned) in notes.iter().take(3) {
+        if line_y + 8.0 > inner.bottom() {
+            break;
+        }
+        let prefix = if *pinned { "★ " } else { "• " };
+        let preview = if note_title.trim().is_empty() {
+            format!("{prefix}{}", note_body.lines().next().unwrap_or(""))
+        } else if note_body.trim().is_empty() {
+            format!("{prefix}{}", note_title.trim())
+        } else {
+            format!(
+                "{prefix}{} — {}",
+                note_title.trim(),
+                note_body.lines().next().unwrap_or("").trim()
+            )
+        };
+        paint_clipped_line(
+            painter,
+            pos2(inner.left(), line_y),
+            Align2::LEFT_CENTER,
+            &preview,
+            w::font(12.5),
+            STEAM_TEXT_PRIMARY,
+            inner.width(),
+        );
+        line_y += 20.0;
     }
 }
 
@@ -1033,5 +1143,17 @@ mod tests {
         let overflow = AchievementProgressSpec { unlocked: 99, total: 50, recent_names: vec![] };
         assert_eq!(overflow.fraction(), 1.0);
         assert_eq!(overflow.percent(), 100);
+    }
+
+    #[test]
+    fn detail_palette_matches_sp_css_neutral_grey_spec() {
+        assert_eq!(STEAM_VIEWPORT_BG, Color32::from_rgb(0x14, 0x1a, 0x21));
+        assert_eq!(STEAM_STRIP_BG, Color32::from_rgb(0x14, 0x1a, 0x21));
+        assert_eq!(STEAM_CARD_BG, Color32::from_rgb(0x23, 0x26, 0x2e));
+        assert_eq!(STEAM_ICON_BTN_BG, Color32::from_rgb(0x23, 0x26, 0x2e));
+        assert_eq!(STEAM_BORDER, Color32::from_rgb(0x3d, 0x44, 0x50));
+        assert_eq!(STEAM_PLAY_GREEN, Color32::from_rgb(0x59, 0xbf, 0x40));
+        assert_eq!(STEAM_ACTION_BLUE, Color32::from_rgb(0x1a, 0x9f, 0xff));
+        assert_eq!(STEAM_TEXT_PRIMARY, Color32::WHITE);
     }
 }

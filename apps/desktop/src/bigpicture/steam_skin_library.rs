@@ -31,32 +31,38 @@ use super::paint::{line, radius, text_width};
 // SteamOS / Steam Deck Game Mode Palette & Geometry Constants
 // ---------------------------------------------------------------------------
 
-/// Deep Steam Deck canvas background (`#0e141b`).
-pub const STEAM_BG_DARK: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
-/// Card / capsule placeholder surface (`#1b2838`).
-pub const STEAM_SURFACE: Color32 = Color32::from_rgb(0x1b, 0x28, 0x38);
-/// Elevated pill / icon-button surface (`#232c39`).
-pub const STEAM_ELEVATED: Color32 = Color32::from_rgb(0x23, 0x2c, 0x39);
-/// Focused pill / icon-button surface (`#313e4f`).
-pub const STEAM_ELEVATED_FOCUSED: Color32 = Color32::from_rgb(0x31, 0x3e, 0x4f);
+/// Deep SteamOS chrome / menu surface (`#0e141b`, `--color-greyneutral-2`).
+pub const STEAM_CHROME_DARK: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+/// Primary Steam Game Mode viewport canvas (`#141a21`, `--color-greyneutral-3`).
+pub const STEAM_VIEWPORT_BG: Color32 = Color32::from_rgb(0x14, 0x1a, 0x21);
+/// Primary Steam Deck canvas background (`#141a21`, `--color-greyneutral-3`).
+pub const STEAM_BG_DARK: Color32 = STEAM_VIEWPORT_BG;
+/// Card / capsule / pill neutral-grey surface (`#23262e`, `--color-greyneutral-6`).
+pub const STEAM_SURFACE: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
+/// Elevated pill / icon-button surface (`#23262e`, `--color-greyneutral-6`).
+pub const STEAM_ELEVATED: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
+/// Focused / hover pill / icon-button surface (`#2d323d`, `--color-greyneutral-7`).
+pub const STEAM_ELEVATED_FOCUSED: Color32 = Color32::from_rgb(0x2d, 0x32, 0x3d);
+/// Subtle border / divider neutral grey (`#3d4450`, `--color-greyneutral-8`).
+pub const STEAM_BORDER: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
 /// Bright green primary Play CTA (`#59bf40`).
 pub const STEAM_PLAY_GREEN: Color32 = Color32::from_rgb(0x59, 0xbf, 0x40);
 /// Steam blue primary Install / Update CTA (`#1a9fff`).
 pub const STEAM_INSTALL_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
-/// Primary crisp white text.
+/// Primary crisp white text & focus border (`#ffffff`).
 pub const STEAM_TEXT_PRIMARY: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
-/// Secondary muted label text (`#b8bcbf`).
+/// Secondary muted label text (`#b8bcbf`, `--color-greyneutral-12`).
 pub const STEAM_TEXT_SECONDARY: Color32 = Color32::from_rgb(0xb8, 0xbc, 0xbf);
-/// Subtle metadata label text (`#8b929a`).
+/// Subtle metadata label text (`#8b929a`, `--color-greyneutral-11`).
 pub const STEAM_TEXT_MUTED: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
 /// Deck Verified green badge (`#59bf40`).
 pub const STEAM_DECK_VERIFIED: Color32 = Color32::from_rgb(0x59, 0xbf, 0x40);
-/// Deck Playable amber badge (`#ffc82c`).
-pub const STEAM_DECK_PLAYABLE: Color32 = Color32::from_rgb(0xff, 0xc8, 0x2c);
+/// Deck Playable amber badge (`#ffc53d`, `--color-amber-9`).
+pub const STEAM_DECK_PLAYABLE: Color32 = Color32::from_rgb(0xff, 0xc5, 0x3d);
 /// Deck Unsupported muted badge (`#8b929a`).
 pub const STEAM_DECK_UNSUPPORTED: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
-/// Favorite star active tint (`#ffc82c`).
-pub const STEAM_FAVORITE_GOLD: Color32 = Color32::from_rgb(0xff, 0xc8, 0x2c);
+/// Favorite star active tint (`#ffc53d`).
+pub const STEAM_FAVORITE_GOLD: Color32 = Color32::from_rgb(0xff, 0xc5, 0x3d);
 
 /// Standard Steam vertical capsule aspect ratio (`2:3`).
 pub const CAPSULE_PORTRAIT_RATIO: f32 = 2.0 / 3.0;
@@ -66,8 +72,8 @@ pub const HERO_CAPSULE_16_9_RATIO: f32 = 16.0 / 9.0;
 pub const HERO_CAPSULE_215_RATIO: f32 = 2.15;
 /// Library grid focus zoom multiplier (`1.06x`).
 pub const GRID_FOCUS_ZOOM: f32 = 1.06;
-/// SteamOS focus ring stroke thickness in logical pixels (`2.5px`).
-pub const FOCUS_RING_WIDTH: f32 = 2.5;
+/// SteamOS crisp white focus border thickness in logical pixels (`2.0px`).
+pub const FOCUS_RING_WIDTH: f32 = 2.0;
 /// Game Detail hero height as a fraction of viewport height (`38%`).
 pub const DETAIL_HERO_HEIGHT_FRACTION: f32 = 0.38;
 
@@ -212,15 +218,15 @@ pub fn paint_blurred_scrim_backdrop(
     painter.rect_filled(
         rect,
         CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(14, 20, 27, 138),
+        Color32::from_rgba_unmultiplied(20, 26, 33, 138),
     );
 
-    // Top subtle vignette and strong bottom fade into `#0e141b`.
+    // Top subtle vignette and strong bottom fade into `#141a21`.
     let top_band = Rect::from_min_size(rect.min, vec2(rect.width(), rect.height() * 0.28));
     paint_vertical_gradient(
         painter,
         top_band,
-        Color32::from_rgba_unmultiplied(14, 20, 27, 170),
+        Color32::from_rgba_unmultiplied(20, 26, 33, 170),
         Color32::TRANSPARENT,
     );
 
@@ -229,8 +235,8 @@ pub fn paint_blurred_scrim_backdrop(
     paint_vertical_gradient(
         painter,
         bottom_band,
-        Color32::from_rgba_unmultiplied(14, 20, 27, 40),
-        STEAM_BG_DARK,
+        Color32::from_rgba_unmultiplied(20, 26, 33, 40),
+        STEAM_VIEWPORT_BG,
     );
 }
 
@@ -829,7 +835,7 @@ pub fn paint_library_tab_bar(
         pos2(layout.tab_bar_rect.left(), layout.tab_bar_rect.bottom() - 1.0),
         vec2(layout.tab_bar_rect.width(), 1.0),
     );
-    painter.rect_filled(rule, CornerRadius::ZERO, Color32::from_white_alpha(24));
+    painter.rect_filled(rule, CornerRadius::ZERO, STEAM_BORDER);
 
     for tab in &layout.tabs {
         let is_focused = focused_tab == Some(tab.category);
@@ -1234,8 +1240,8 @@ pub fn paint_game_detail_hero(
         paint_vertical_gradient(
             painter,
             layout.hero_rect,
-            Color32::from_rgb(0x1e, 0x32, 0x48),
-            STEAM_BG_DARK,
+            STEAM_SURFACE,
+            STEAM_VIEWPORT_BG,
         );
     }
 
@@ -1566,7 +1572,14 @@ mod tests {
 
     #[test]
     fn steam_palette_and_cta_colors_match_exact_hex_spec() {
-        assert_eq!(STEAM_BG_DARK, Color32::from_rgb(0x0e, 0x14, 0x1b));
+        assert_eq!(STEAM_CHROME_DARK, Color32::from_rgb(0x0e, 0x14, 0x1b));
+        assert_eq!(STEAM_VIEWPORT_BG, Color32::from_rgb(0x14, 0x1a, 0x21));
+        assert_eq!(STEAM_BG_DARK, Color32::from_rgb(0x14, 0x1a, 0x21));
+        assert_eq!(STEAM_SURFACE, Color32::from_rgb(0x23, 0x26, 0x2e));
+        assert_eq!(STEAM_ELEVATED, Color32::from_rgb(0x23, 0x26, 0x2e));
+        assert_eq!(STEAM_BORDER, Color32::from_rgb(0x3d, 0x44, 0x50));
+        assert_eq!(STEAM_TEXT_PRIMARY, Color32::from_rgb(0xff, 0xff, 0xff));
+        assert_eq!(FOCUS_RING_WIDTH, 2.0);
         assert_eq!(PrimaryCtaKind::Play.fill_color(), Color32::from_rgb(0x59, 0xbf, 0x40));
         assert_eq!(PrimaryCtaKind::Install.fill_color(), Color32::from_rgb(0x1a, 0x9f, 0xff));
     }
