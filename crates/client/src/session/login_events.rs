@@ -116,6 +116,7 @@ fn account_event(event: &Event) -> bool {
             | LicenseList(_)
             | AccountSecurity(_)
             | Family { .. }
+            | FamilyRunningApps { .. }
             | FamilyAction(_)
             | PreferredCopyChanged { .. }
             // Visibility, votes, feeds and mutation receipts belong to this viewer.
@@ -499,8 +500,11 @@ fn detached_family_workers_cannot_publish_after_reconnect() {
     let live = LoginEvents::new(&output);
     worker(Event::FamilyAction(Ok(model::FamilyActionDone::Left)));
     worker(Event::Family { steam_id: 7, result: Ok(Default::default()) });
+    worker(Event::FamilyRunningApps { steam_id: 7, family_id: 1, apps: Vec::new() });
     (live.events)(Event::FamilyAction(Ok(model::FamilyActionDone::Created)));
     assert!(matches!(rx.try_recv(), Ok(Event::FamilyAction(Ok(model::FamilyActionDone::Created)))));
+    (live.events)(Event::FamilyRunningApps { steam_id: 7, family_id: 1, apps: Vec::new() });
+    assert!(matches!(rx.try_recv(), Ok(Event::FamilyRunningApps { steam_id: 7, family_id: 1, .. })));
     assert!(rx.try_recv().is_err());
 }
 

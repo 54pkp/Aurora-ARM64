@@ -44,6 +44,45 @@ fn row_id(owner: SteamId, id: u64) -> Id {
     Id::unique(("watch-broadcast", owner, id))
 }
 
+fn session_key() -> Id {
+    Id::unique("bp-broadcast-session")
+}
+
+/// Tracks account and connection transitions so cached live directories from
+/// before a disconnect or account switch cannot survive as stale "Live" rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SessionState {
+    owner: SteamId,
+    online: bool,
+}
+
+impl SessionState {
+    fn observe(&mut self, owner: SteamId, online: bool) -> bool {
+        let stale = !online
+            || (self.owner != 0 && self.owner != owner)
+            || (self.owner == owner && !self.online && online);
+        self.owner = owner;
+        self.online = online;
+        stale
+    }
+}
+
+fn empty_list_title(posts: &[Post]) -> &'static str {
+    let has_unparsed_live = posts.iter().any(|p| p.kind == PostKind::Broadcast && p.live && channel(p).is_none());
+    if has_unparsed_live {
+        t!("Couldn't load broadcasts")
+    } else {
+        t!("No one is broadcasting right now")
+    }
+}
+
+fn offline_title(link: &client::Link) -> &'static str {
+    match link {
+        client::Link::Reconnecting { .. } => t!("Reconnecting…"),
+        _ => t!("Steam offline"),
+    }
+}
+
 fn anchor_broadcast(bp: &mut BigPicture, owner: SteamId, id: u64) {
     bp.focus.current = Some(row_id(owner, id));
     bp.focus.by_pointer = false;
@@ -79,12 +118,34 @@ pub(super) fn page(
     owner: SteamId,
     watch: Option<u64>,
 ) -> f32 {
-    if f.app.demo || f.app.exiting || bp.in_game() || super::super::identity::viewer(&f.app.state) != Some(owner) {
+    if f.app.demo
+        || f.app.exiting
+        || bp.in_game()
+        || f.app.state.playing.is_some()
+        || super::super::identity::viewer(&f.app.state) != Some(owner)
+    {
+        with_home(f, |home, _| home.close_broadcast());
+        bp.broadcast_press = false;
+        ui.ctx().data_mut(|d| d.remove_temp::<SessionState>(session_key()));
         bp.back(f.now);
         return 0.0;
     }
+    let query = ExploreQuery {
+        section: Section::Broadcasts,
+        page: 1,
+        language: i18n::language().steam_name().to_owned(),
+        ..Default::default()
+    };
+    let query_key = query.key();
+    let online = f.app.state.online();
+    let mut session = ui.ctx().data(|d| d.get_temp::<SessionState>(session_key())).unwrap_or_default();
+    if session.observe(owner, online) {
+        f.app.state.hub.explore.retain(|k, _| k != &query_key);
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
     let height = f.view.height();
     let active = bp.active
+        && ui.ctx().current_pass_index() == 0
         && !bp.launch_dialog
         && ui.is_enabled()
         && bp.menu.is_none()
@@ -95,35 +156,55 @@ pub(super) fn page(
         let pause = active && bp.broadcast_press;
         let mute = active && f.x;
         let retry = active && f.y;
-        if f.app.state.online()
+        if online
             && with_home(f, |home, _| home.pad_show(ui, &theme, (owner, id), pause, mute, retry)) == Some(true)
         {
+            bp.focus.hide_ring();
             return height;
         }
+        // Tear down playback immediately on offline/stream drop or modal close so
+        // no stale Live player or audio survives behind the list.
+        with_home(f, |home, _| home.close_broadcast());
+        bp.broadcast_press = false;
         // The modal can close during paint (pointer, minimized, lost player).
         // Register the restored row before focus.end falls back to the tab bar.
         bp.back(f.now);
         if bp.page() != Page::Broadcasts(owner, None) {
             return height;
         }
+    } else {
+        // Leaving watch mode via B pops straight to the list before page() runs;
+        // ensure any active broadcast player is closed on this frame.
+        with_home(f, |home, _| home.close_broadcast());
+        bp.broadcast_press = false;
     }
     let active = active && watch.is_none();
     let top = if watch.is_some() { f.view.top() - bp.scroller("page").pos } else { top };
     let mut y = top + 20.0 * f.s;
     heading(ui, f, &mut y, t!("Broadcasts"));
-    if !f.app.state.online() {
-        empty(bp, ui, f, y, icons::MONITOR, t!("Steam offline"), t!("Check back later."), None);
+    if !online {
+        let title = offline_title(&f.app.state.link);
+        bp.preferred = Some(Id::unique(("bp-empty", title)));
+        if empty(
+            bp,
+            ui,
+            f,
+            y,
+            icons::MONITOR,
+            title,
+            t!("Check back later."),
+            Some((icons::CARET_LEFT, t!("Back"))),
+        ) == Some(true)
+            && active
+            && !bp.focus.moved
+        {
+            bp.back(f.now);
+        }
         return height;
     }
-    let query = ExploreQuery {
-        section: Section::Broadcasts,
-        page: 1,
-        language: i18n::language().steam_name().to_owned(),
-        ..Default::default()
-    };
     let mut selected = None;
     let mut fetch = false;
-    match f.app.state.hub.explore.get(&query.key()) {
+    match f.app.state.hub.explore.get(&query_key) {
         None => {
             // Keep A off the tab bar while the feed is loading. A distinct ID
             // prevents a press on the placeholder from opening the first stream.
@@ -135,13 +216,15 @@ pub(super) fn page(
             fetch = active;
         }
         Some(Err(_)) => {
+            let title = t!("Couldn't load broadcasts");
+            bp.preferred = Some(Id::unique(("bp-empty", title)));
             fetch = empty(
                 bp,
                 ui,
                 f,
                 y,
                 icons::MONITOR,
-                t!("Couldn't load broadcasts"),
+                title,
                 "",
                 Some((icons::REFRESH, t!("Retry"))),
             ) == Some(true)
@@ -164,11 +247,8 @@ pub(super) fn page(
                 y += 72.0 * f.s;
             }
             if y == start {
-                let title = if feed.posts.is_empty() {
-                    t!("No one is broadcasting right now")
-                } else {
-                    t!("Couldn't load broadcasts")
-                };
+                let title = empty_list_title(&feed.posts);
+                bp.preferred = Some(Id::unique(("bp-empty", title)));
                 fetch = empty(
                     bp,
                     ui,
@@ -188,6 +268,7 @@ pub(super) fn page(
     // and route it through the same per-query gate as desktop.
     if fetch || (active && f.y && !bp.focus.moved) {
         if with_home(f, |home, ctx| home.pad_feed(ctx, query)).is_none() {
+            with_home(f, |home, _| home.close_broadcast());
             f.actions.push(Action::Toast(t!("This page isn't available").into()));
             bp.back(f.now);
         }
@@ -196,6 +277,7 @@ pub(super) fn page(
             anchor_broadcast(bp, owner, id);
             bp.open(Page::Broadcasts(owner, Some(id)), f.now);
         } else {
+            with_home(f, |home, _| home.close_broadcast());
             f.actions.push(Action::Toast(t!("Couldn't play broadcast").into()));
         }
     }
@@ -275,5 +357,45 @@ mod tests {
             Post { kind: PostKind::Video, ..post("99") },
         ];
         assert_eq!(rows(&items).map(|(id, _)| id).collect::<Vec<_>>(), [17, 3]);
+    }
+
+    #[test]
+    fn broadcast_session_purges_cached_live_feed_on_disconnect_reconnect_and_account_switch() {
+        let mut session = SessionState::default();
+        assert!(!session.observe(7, true));
+        assert!(!session.observe(7, true));
+        // Going offline invalidates the cached live directory immediately.
+        assert!(session.observe(7, false));
+        // Reconnecting under the same account also requires a fresh directory.
+        assert!(session.observe(7, true));
+        assert!(!session.observe(7, true));
+        // Switching accounts invalidates the previous account's directory.
+        assert!(session.observe(8, true));
+        assert!(!session.observe(8, true));
+    }
+
+    #[test]
+    fn broadcast_empty_and_offline_states_distinguish_ended_streams_from_parse_errors() {
+        let ended = [Post {
+            kind: PostKind::Broadcast,
+            live: false,
+            url: "https://steamcommunity.com/broadcast/watch/17".into(),
+            ..Default::default()
+        }];
+        assert_eq!(empty_list_title(&[]), t!("No one is broadcasting right now"));
+        assert_eq!(empty_list_title(&ended), t!("No one is broadcasting right now"));
+
+        let malformed_live = [Post {
+            kind: PostKind::Broadcast,
+            live: true,
+            url: "https://steamcommunity.com/broadcast/watch/invalid".into(),
+            ..Default::default()
+        }];
+        assert_eq!(empty_list_title(&malformed_live), t!("Couldn't load broadcasts"));
+        assert_eq!(offline_title(&client::Link::Offline), t!("Steam offline"));
+        assert_eq!(
+            offline_title(&client::Link::Reconnecting { attempt: 1, retry_in: 5 }),
+            t!("Reconnecting…")
+        );
     }
 }

@@ -25,6 +25,74 @@ fn advice(state: Option<InstallState>, found: Option<bool>) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryKind {
+    Local,
+    ExternalWeb,
+}
+
+impl EntryKind {
+    fn icon(self, local_icon: &'static str) -> &'static str {
+        match self {
+            Self::Local => local_icon,
+            Self::ExternalWeb => icons::EXTERNAL,
+        }
+    }
+
+    fn badge(self, local_badge: &'static str) -> &'static str {
+        match self {
+            Self::Local => local_badge,
+            Self::ExternalWeb => t!("Opens in your browser"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalAction {
+    Downloads,
+    Manage(AppId),
+}
+
+fn local_game_action(
+    app: AppId,
+    install: Option<InstallState>,
+    found: Option<bool>,
+    soundtrack: bool,
+    in_game: bool,
+) -> Option<LocalAction> {
+    if app == 0 || in_game {
+        return None;
+    }
+    match install {
+        Some(InstallState::Downloading | InstallState::UpdateRequired) => Some(LocalAction::Downloads),
+        Some(InstallState::Installed) if !soundtrack && found != Some(false) => Some(LocalAction::Manage(app)),
+        _ => None,
+    }
+}
+
+fn open_local_action(bp: &mut BigPicture, action: LocalAction, now: f64) {
+    match action {
+        LocalAction::Downloads => bp.switch_tab(Tab::Downloads, now, true),
+        LocalAction::Manage(id) => {
+            let manage = Page::GameManage(id);
+            if bp.stack.len() >= 2 && bp.stack[bp.stack.len() - 2] == manage {
+                bp.back(now);
+            } else {
+                bp.open(manage, now);
+            }
+        }
+    }
+}
+
+fn support_key(scope: (SteamId, Option<AppId>), tag: &'static str) -> Id {
+    Id::unique(("support", scope, tag))
+}
+
+fn restore_focus_after_consent(bp: &mut BigPicture, scope: (SteamId, Option<AppId>)) {
+    bp.focus.current = Some(support_key(scope, "request"));
+    bp.focus.by_pointer = false;
+}
+
 fn visibility(value: Visibility) -> &'static str {
     match value {
         Visibility::Public => t!("Public"),
@@ -36,25 +104,20 @@ fn visibility(value: Visibility) -> &'static str {
 
 pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner: SteamId, app: Option<AppId>) -> f32 {
     let state = &f.app.state;
-    if owner == 0 || f.app.demo || state.account == "demo" || state.steam_id != owner || state.phase != client::state::Phase::LoggedIn || app == Some(0) {
+    if f.app.demo || super::super::identity::viewer(state) != Some(owner) || app == Some(0) {
         bp.support_pending = None;
         bp.back(f.now);
         return 0.0;
     }
     let online = state.online();
-    let allow = online
-        && !f.app.exiting
-        && !bp.in_game()
+    let page_active = !f.app.exiting
         && bp.active
         && ui.is_enabled()
         && !bp.launch_dialog
         && bp.menu.is_none()
         && bp.quick_access.is_none()
-        && ui.ctx().input(|i| {
-            i.viewport().focused.unwrap_or(i.raw.focused)
-                && i.viewport().minimized != Some(true)
-                && !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))
-        });
+        && super::super::handoff::focused(ui.ctx());
+    let allow = online && !bp.in_game() && page_active;
     let scope = (owner, app);
     let frame = ui.ctx().cumulative_frame_nr();
     if !allow || !matches!(bp.support_pending, Some((target, first)) if target == scope && first <= frame) {
@@ -71,7 +134,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         let r = paint::wrapped(ui.painter(), pos2(left, *y), text, w::font(21.0 * s), f.t.text, width, usize::MAX);
         *y = r.bottom() + 14.0 * s;
     };
-    let key = |tag: &'static str| Id::unique(("support", scope, tag));
+    let key = |tag: &'static str| support_key(scope, tag);
     if let Some((_, first)) = bp.support_pending {
         // Different IDs and a fresh frame separate the request from consent.
         heading(ui, f, &mut y, t!("Open in browser"));
@@ -81,17 +144,52 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
                 "This opens Steam Support in your external browser. Check which account is signed in there. Aurora will not submit a request."
             ),
         );
-        let Some(url) = destination(app) else { return 0.0 };
+        let Some(url) = destination(app) else {
+            bp.support_pending = None;
+            return 0.0;
+        };
         line(&mut y, topic.as_deref().unwrap_or_else(|| t!("Privacy and security")));
         line(&mut y, &url);
         bp.preferred = Some(key("cancel"));
-        let cancel = compact_row(bp, ui, f, key("cancel"), row(y), icons::CARET_LEFT, t!("Cancel"), "").activated;
+        let cancel = compact_row(
+            bp,
+            ui,
+            f,
+            key("cancel"),
+            row(y),
+            EntryKind::Local.icon(icons::CARET_LEFT),
+            t!("Cancel"),
+            EntryKind::Local.badge(t!("Aurora")),
+        )
+        .activated;
         y += 74.0 * s;
-        let open = compact_row(bp, ui, f, key("open"), row(y), icons::INFO, t!("Open in browser"), "").activated;
+        let open = compact_row(
+            bp,
+            ui,
+            f,
+            key("open"),
+            row(y),
+            EntryKind::ExternalWeb.icon(icons::INFO),
+            t!("Open in browser"),
+            EntryKind::ExternalWeb.badge(""),
+        )
+        .activated;
         y += 74.0 * s;
-        let copy = compact_row(bp, ui, f, key("copy"), row(y), icons::COPY, t!("Copy link"), "").activated;
-        if cancel || ((open || copy) && frame > first && !bp.focus.moved && ui.ctx().current_pass_index() == 0) {
+        let copy = compact_row(
+            bp,
+            ui,
+            f,
+            key("copy"),
+            row(y),
+            EntryKind::Local.icon(icons::COPY),
+            t!("Copy link"),
+            EntryKind::Local.badge(t!("Aurora")),
+        )
+        .activated;
+        let settled = !bp.focus.moved && ui.ctx().current_pass_index() == 0;
+        if (cancel || ((open || copy) && frame > first)) && settled {
             bp.support_pending = None;
+            restore_focus_after_consent(bp, scope);
             if !cancel && open && !copy {
                 crate::links::open_support(ui.ctx(), &url);
             } else if !cancel && copy && !open {
@@ -112,11 +210,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             t!("Privacy and security")
         },
     );
-    if compact_row(bp, ui, f, key("back"), row(y), icons::CARET_LEFT, t!("Back"), t!("Read only")).activated {
+    bp.preferred = Some(key("back"));
+    let can_act = page_active && !bp.focus.moved && ui.ctx().current_pass_index() == 0;
+    if compact_row(
+        bp,
+        ui,
+        f,
+        key("back"),
+        row(y),
+        EntryKind::Local.icon(icons::CARET_LEFT),
+        t!("Back"),
+        EntryKind::Local.badge(t!("Read only")),
+    )
+    .activated
+        && can_act
+    {
         bp.back(f.now);
         return 0.0;
     }
     y += 76.0 * s;
+    let mut local_action = None;
     if let Some(id) = app {
         let mut games = f.app.local.games.iter().filter(|g| g.app_id == id);
         let game = games.next().filter(|_| games.next().is_none());
@@ -140,6 +253,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             line(&mut y, t!("Launching…"));
         } else {
             line(&mut y, advice(install, found));
+            let soundtrack = is_soundtrack_app(state, &f.app.local, id);
+            local_action = local_game_action(id, install, found, soundtrack, bp.in_game());
         }
     } else {
         line(&mut y, t!("Last known settings. Unknown does not mean disabled."));
@@ -162,6 +277,27 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             line(&mut y, &format!("{} · {guard}", t!("Steam Guard")));
         }
     }
+    if let Some(action) = local_action {
+        let (tag, icon, label) = match action {
+            LocalAction::Downloads => ("local-downloads", icons::DOWNLOAD, t!("Open Downloads")),
+            LocalAction::Manage(_) => ("local-manage", icons::GEAR, t!("Manage")),
+        };
+        let hit = compact_row(
+            bp,
+            ui,
+            f,
+            key(tag),
+            row(y),
+            EntryKind::Local.icon(icon),
+            label,
+            EntryKind::Local.badge(t!("Aurora")),
+        );
+        if hit.activated && can_act {
+            open_local_action(bp, action, f.now);
+            return 0.0;
+        }
+        y += 76.0 * s;
+    }
     if !online {
         line(&mut y, t!("You're offline"));
     } else if bp.in_game() {
@@ -173,9 +309,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             f,
             key("request"),
             row(y),
-            icons::INFO,
+            EntryKind::ExternalWeb.icon(icons::INFO),
             t!("Steam Support"),
-            t!("Opens in your browser"),
+            EntryKind::ExternalWeb.badge(""),
         );
         if request.activated && allow && !bp.focus.moved && ui.ctx().current_pass_index() == 0 {
             bp.support_pending = Some((scope, frame));
@@ -224,5 +360,60 @@ mod tests {
         assert_ne!(advice(Some(InstallState::Installed), Some(false)), ok);
         assert_eq!(advice(None, None), advice(Some(InstallState::Unknown), None));
         assert_eq!(visibility(Visibility::Unknown), t!("Unknown"));
+    }
+
+    #[test]
+    fn support_entries_distinguish_local_actions_from_external_web_handoff() {
+        assert_eq!(EntryKind::ExternalWeb.icon(icons::INFO), icons::EXTERNAL);
+        assert_eq!(EntryKind::ExternalWeb.badge(t!("Aurora")), t!("Opens in your browser"));
+        assert_eq!(EntryKind::Local.icon(icons::GEAR), icons::GEAR);
+        assert_eq!(EntryKind::Local.badge(t!("Aurora")), t!("Aurora"));
+
+        assert_eq!(
+            local_game_action(42, Some(InstallState::Downloading), None, false, false),
+            Some(LocalAction::Downloads)
+        );
+        assert_eq!(
+            local_game_action(42, Some(InstallState::UpdateRequired), Some(true), false, false),
+            Some(LocalAction::Downloads)
+        );
+        assert_eq!(
+            local_game_action(42, Some(InstallState::Installed), Some(true), false, false),
+            Some(LocalAction::Manage(42))
+        );
+        // Missing folder, soundtracks, unconfirmed installs, and in-game overlay suppress local Manage.
+        assert_eq!(local_game_action(42, Some(InstallState::Installed), Some(false), false, false), None);
+        assert_eq!(local_game_action(42, Some(InstallState::Installed), Some(true), true, false), None);
+        assert_eq!(local_game_action(42, Some(InstallState::Installed), Some(true), false, true), None);
+        assert_eq!(local_game_action(42, None, None, false, false), None);
+        assert_eq!(local_game_action(0, Some(InstallState::Installed), Some(true), false, false), None);
+    }
+
+    #[test]
+    fn local_support_navigation_and_consent_dismissal_keep_stack_and_focus_clean() {
+        let mut bp = BigPicture::default();
+        bp.open(Page::GameManage(42), 1.0);
+        bp.open(Page::Support(7, Some(42)), 2.0);
+        // Already came from GameManage(42): pop back instead of stacking a duplicate Manage page.
+        open_local_action(&mut bp, LocalAction::Manage(42), 3.0);
+        assert_eq!(bp.page(), Page::GameManage(42));
+        assert_eq!(bp.stack.len(), 1);
+
+        // From Game(42) -> Support -> Manage opens Manage cleanly.
+        let mut bp = BigPicture::default();
+        bp.open(Page::Game(42), 1.0);
+        bp.open(Page::Support(7, Some(42)), 2.0);
+        open_local_action(&mut bp, LocalAction::Manage(42), 3.0);
+        assert_eq!(bp.page(), Page::GameManage(42));
+
+        // Downloads local action switches directly to the Downloads tab.
+        open_local_action(&mut bp, LocalAction::Downloads, 4.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Downloads));
+
+        // Dismissing browser consent restores controller focus to the Steam Support entry.
+        bp.focus.by_pointer = true;
+        restore_focus_after_consent(&mut bp, (7, Some(42)));
+        assert_eq!(bp.focus.current, Some(support_key((7, Some(42)), "request")));
+        assert!(!bp.focus.by_pointer);
     }
 }

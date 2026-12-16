@@ -95,22 +95,86 @@ impl std::fmt::Display for Failure {
     }
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn parse_proc_stat_ids(stat: &str) -> Option<(bool, u32, u32)> {
+    let close = stat.rfind(')')?;
+    let rest = stat.get(close + 1..)?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?;
+    let _ppid = fields.next()?;
+    let pgrp = fields.next()?.parse::<u32>().ok()?;
+    let sid = fields.next()?.parse::<u32>().ok()?;
+    let live = !matches!(state, "Z" | "X" | "x");
+    Some((live, pgrp, sid))
+}
+
 #[cfg(all(target_os = "linux", any(test, target_arch = "aarch64")))]
 mod isolated {
-    use super::Failure;
+    use super::{Failure, parse_proc_stat_ids};
     use std::io;
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
+    /// Live (non-zombie) processes other than `leader` belonging to the
+    /// helper's private `setsid` session (`sid == leader` or `pgrp == leader`).
+    fn session_other_live(leader: u32) -> Vec<u32> {
+        let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+        let mut out = Vec::new();
+        for entry in dir.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
+            if pid == leader || pid <= 1 {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else { continue };
+            if let Some((live, pgrp, sid)) = parse_proc_stat_ids(&stat)
+                && live
+                && (sid == leader || pgrp == leader)
+            {
+                out.push(pid);
+            }
+        }
+        out
+    }
+
+    /// Observe whether `pid` has exited without reaping it (`WNOWAIT`), so the
+    /// zombie keeps its PID reserved while we drain and stop any residual
+    /// `wineserver` / `wineboot` / FEX workers in its private session.
+    fn child_exited_nowait(pid: u32) -> io::Result<bool> {
+        if pid == 0 {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is valid writable memory; `WNOWAIT | WNOHANG` checks
+        // child exit status without blocking or reaping.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(info.si_signo != 0);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        Err(err)
+    }
+
     /// Keep the child unreaped until the last signal. A zombie still reserves
     /// its PID, so the kernel cannot recycle the group leader's ID underneath
     /// us. Never cache or accept a PID from the caller.
-    fn signal_private_group(child: &Child, signal: libc::c_int) -> io::Result<()> {
+    fn signal_private_session(child: &Child, signal: libc::c_int) -> io::Result<()> {
         let pid = libc::pid_t::try_from(child.id()).map_err(|_| io::ErrorKind::InvalidInput)?;
         // SAFETY: these syscalls only take integers. A session created with
         // setsid starts with this process alone. Unrelated games and existing
-        // wineservers cannot join it. Check ownership before both signals.
+        // wineservers cannot join it. Check ownership before every signal.
         unsafe {
             if pid <= 1 || libc::getpgrp() == pid || libc::getsid(pid) != pid || libc::getpgid(pid) != pid {
                 return Err(io::Error::other("the prefix helper does not own a private session"));
@@ -121,6 +185,52 @@ mod isolated {
                     return Err(error);
                 }
             }
+            // A descendant inside the private session (e.g. bwrap or wineserver)
+            // may have entered a child process group while keeping sid == pid.
+            // Re-verify getsid(member) == pid immediately before signaling it.
+            let self_pid = std::process::id();
+            for member in session_other_live(child.id()) {
+                let Ok(mpid) = libc::pid_t::try_from(member) else { continue };
+                if mpid <= 1 || member == self_pid || libc::getsid(mpid) != pid || libc::getpgid(mpid) == pid {
+                    continue;
+                }
+                if libc::kill(mpid, signal) != 0 {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::ESRCH) {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait briefly for healthy `wineserver`/FEX workers in this private
+    /// session to flush and exit after the leader exits, then terminate any
+    /// remaining session members (TERM -> KILL) before the leader is reaped.
+    fn drain_and_cleanup_private_session(child: &Child, flush_grace: Duration) -> io::Result<()> {
+        let leader = child.id();
+        if session_other_live(leader).is_empty() {
+            return Ok(());
+        }
+        let flush_deadline = Instant::now() + flush_grace;
+        while !session_other_live(leader).is_empty() && Instant::now() < flush_deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if session_other_live(leader).is_empty() {
+            return Ok(());
+        }
+        signal_private_session(child, libc::SIGTERM)?;
+        let term_deadline = Instant::now() + Duration::from_millis(500);
+        while !session_other_live(leader).is_empty() && Instant::now() < term_deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !session_other_live(leader).is_empty() {
+            signal_private_session(child, libc::SIGKILL)?;
+            let kill_deadline = Instant::now() + Duration::from_millis(200);
+            while !session_other_live(leader).is_empty() && Instant::now() < kill_deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
         Ok(())
     }
@@ -128,9 +238,9 @@ mod isolated {
     fn expire(child: &mut Child) -> Result<(), Failure> {
         // No wait/try_wait between TERM and KILL, even if the leader exits
         // immediately and its workers ignore the first signal.
-        let cleanup = signal_private_group(child, libc::SIGTERM).and_then(|_| {
+        let cleanup = signal_private_session(child, libc::SIGTERM).and_then(|_| {
             std::thread::sleep(Duration::from_millis(500));
-            signal_private_group(child, libc::SIGKILL)
+            signal_private_session(child, libc::SIGKILL)
         });
         if cleanup.is_err() {
             // No broad fallback on failure. Only the direct child is ours
@@ -160,14 +270,34 @@ mod isolated {
             .map_err(Failure::Start)?;
         let start = Instant::now();
         loop {
-            match child.try_wait().map_err(|e| Failure::Cleanup(e.to_string()))? {
-                Some(s) if s.success() => return Ok(()),
-                Some(s) => return Err(Failure::Command(format!("exited with {s}"))),
-                None if start.elapsed() >= limit => {
-                    expire(&mut child)?;
-                    return Err(Failure::Timeout(limit.as_secs()));
+            match child_exited_nowait(child.id()) {
+                Ok(true) => {
+                    let flush_grace = Duration::from_millis(500).min(limit.saturating_sub(start.elapsed()));
+                    let cleanup = drain_and_cleanup_private_session(&child, flush_grace);
+                    let status = child.wait().map_err(|e| Failure::Cleanup(e.to_string()))?;
+                    cleanup.map_err(|e| Failure::Cleanup(e.to_string()))?;
+                    return if status.success() {
+                        Ok(())
+                    } else {
+                        Err(Failure::Command(format!("exited with {status}")))
+                    };
                 }
-                None => std::thread::sleep(Duration::from_millis(200).min(limit.saturating_sub(start.elapsed()))),
+                Ok(false) => {
+                    if start.elapsed() >= limit {
+                        expire(&mut child)?;
+                        return Err(Failure::Timeout(limit.as_secs()));
+                    }
+                    std::thread::sleep(Duration::from_millis(200).min(limit.saturating_sub(start.elapsed())));
+                }
+                Err(_) => match child.try_wait().map_err(|e| Failure::Cleanup(e.to_string()))? {
+                    Some(s) if s.success() => return Ok(()),
+                    Some(s) => return Err(Failure::Command(format!("exited with {s}"))),
+                    None if start.elapsed() >= limit => {
+                        expire(&mut child)?;
+                        return Err(Failure::Timeout(limit.as_secs()));
+                    }
+                    None => std::thread::sleep(Duration::from_millis(200).min(limit.saturating_sub(start.elapsed()))),
+                },
             }
         }
     }
@@ -298,5 +428,74 @@ mod tests {
         }
         assert!(!std::path::Path::new(&format!("/proc/{leader}")).exists());
         assert!(!live(worker));
+    }
+
+    #[test]
+    fn parse_proc_stat_ids_handles_spaces_and_parentheses_in_comm() {
+        assert_eq!(
+            parse_proc_stat_ids("1234 (wineserver) S 1 1000 1000 0 -1"),
+            Some((true, 1000, 1000))
+        );
+        assert_eq!(
+            parse_proc_stat_ids("4321 (wineboot (1).exe) R 1234 2000 1000 0 -1"),
+            Some((true, 2000, 1000))
+        );
+        assert_eq!(
+            parse_proc_stat_ids("4322 (FEXServer) Z 1234 1000 1000 0 -1"),
+            Some((false, 1000, 1000))
+        );
+        assert_eq!(parse_proc_stat_ids("malformed"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launch_host_policy_setup_reaps_residual_workers_on_normal_exit() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        let temp = tempfile::tempdir().unwrap();
+        let mut unrelated = Command::new("/bin/sleep")
+            .arg("8")
+            .current_dir(temp.path())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut helper = Command::new("/bin/sh");
+        helper.current_dir(temp.path()).args([
+            "-c",
+            r#"
+            echo "$$" > leader
+            (trap '' TERM; exec /bin/sleep 8) &
+            echo "$!" > worker
+            exit 0
+        "#,
+        ]);
+        run(&mut helper, Duration::from_secs(5)).unwrap();
+        let preserved = unrelated.try_wait().unwrap().is_none();
+        let _ = unrelated.kill();
+        unrelated.wait().unwrap();
+        assert!(preserved, "unrelated sibling process must stay untouched");
+
+        let pid = |name: &str| -> u32 {
+            std::fs::read_to_string(temp.path().join(name))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let leader = pid("leader");
+        let worker = pid("worker");
+        assert_ne!(worker, leader);
+        let live = |pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|s| parse_proc_stat_ids(&s))
+                .is_some_and(|(is_live, _, _)| is_live)
+        };
+        let until = Instant::now() + Duration::from_secs(2);
+        while live(worker) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!std::path::Path::new(&format!("/proc/{leader}")).exists());
+        assert!(!live(worker), "residual session worker must not outlive prefix setup");
     }
 }

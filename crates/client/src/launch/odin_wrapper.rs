@@ -2,6 +2,9 @@
 //! command Aurora assembles, not what a game or a third-party tool may do
 //! after launch. Never edit the stored options or retry via official Steam.
 use super::{UserOptions, is_env_name};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::process::Command;
 
 const INVALID_TEXT: &str = "Launch Options contain a null character. Retype the options for this game and try again. Your settings were kept.";
 const STEAM: &str = "Steam cannot run as a launch wrapper. Review Launch Options. Your settings were kept.";
@@ -11,12 +14,626 @@ const VARIABLE: &str =
     "A launch variable could redirect the game. Check Launch Options and the session environment. Your settings were kept.";
 const UNAVAILABLE: &str = "A system launch wrapper is missing or untrusted. Check Launch Options. Your settings were kept.";
 const TARGET: &str = "The env wrapper cannot safely pass this executable path. Check Launch Options. Your settings were kept.";
+const CONFLICT: &str =
+    "Conflicting frame-generation or launch wrappers were requested. Review Launch Options and plugin settings. Your settings were kept.";
+const GAMESCOPE_WSI: &str = "ENABLE_GAMESCOPE_WSI";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WrapperKind {
+    Armada,
+    GameMode,
+    LsfgVk,
+    Vela,
+    MangoHud,
+}
+
+/// Frame generation / upscaling plugin wrapper requested alongside a launch.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FrameGenPlugin {
+    #[default]
+    None,
+    LsfgVk,
+    Vela,
+}
+
+/// Cross-plugin wrapper and default-environment requests (Armada Control,
+/// GameMode, LSFG-VK/SGSR, Vela, MangoHud) merged with a game's Launch Options.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PluginLaunchSpec {
+    pub armada_control: bool,
+    pub gamemode: bool,
+    pub framegen: FrameGenPlugin,
+    pub mangohud: bool,
+    pub mangohud_dlsym: bool,
+    /// Plugin-provided default variables. Explicit per-game user variables take precedence.
+    pub env: Vec<(String, String)>,
+}
+
+/// Conflicting wrapper or frame-generation combination surfaced to callers
+/// instead of silently overwriting user settings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WrapperConflict {
+    /// Both LSFG-VK/SGSR and Vela frame generation / upscaling were enabled.
+    ConflictingFrameGen,
+    /// A requested wrapper/plugin contradicts an explicit user environment override.
+    ContradictsUserOverride(&'static str),
+}
+
+/// Failure when composing plugin wrappers with user Launch Options.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WrapperComposeError {
+    Policy(&'static str),
+    Conflict(WrapperConflict),
+}
+
+impl fmt::Display for WrapperComposeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Policy(msg) => f.write_str(msg),
+            Self::Conflict(WrapperConflict::ConflictingFrameGen) => f.write_str(CONFLICT),
+            Self::Conflict(WrapperConflict::ContradictsUserOverride(key)) => {
+                write!(f, "Plugin wrapper conflicts with explicit {key} setting. Your settings were kept.")
+            }
+        }
+    }
+}
+
+impl std::error::Error for WrapperComposeError {}
+
+/// Canonical, idempotent launch options produced by combining cross-plugin
+/// wrappers with a game's or non-Steam shortcut's saved Launch Options.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ComposedLaunch {
+    pub env: Vec<(String, String)>,
+    pub wrapper: Vec<String>,
+    pub args: Vec<String>,
+}
+
+impl ComposedLaunch {
+    /// Render back into a shell-quoted Launch Options string that round-trips
+    /// losslessly through `UserOptions::parse`, preserving spaces and quotes.
+    pub fn to_launch_options(&self) -> String {
+        format_options(&self.env, &self.wrapper, &self.args)
+    }
+
+    /// Apply composed environment variables and canonical wrapper chain onto `cmd`.
+    pub fn wrap(&self, cmd: Command) -> Command {
+        UserOptions {
+            env: self.env.clone(),
+            wrapper: self.wrapper.clone(),
+            args: self.args.clone(),
+        }
+        .wrap(cmd)
+    }
+}
+
+/// Tracks a clean baseline environment across game launches so per-game
+/// overrides (display driver, Auto HDR, framegen, Armada Control, wrappers)
+/// never leak between games or remain active after game exit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LaunchEnvState {
+    baseline: BTreeMap<String, String>,
+    current: BTreeMap<String, String>,
+    active_game: Option<String>,
+}
+
+impl LaunchEnvState {
+    pub fn new(baseline: BTreeMap<String, String>) -> Self {
+        Self {
+            current: baseline.clone(),
+            baseline,
+            active_game: None,
+        }
+    }
+
+    pub fn active_game(&self) -> Option<&str> {
+        self.active_game.as_deref()
+    }
+
+    pub fn baseline_env(&self) -> &BTreeMap<String, String> {
+        &self.baseline
+    }
+
+    pub fn current_env(&self) -> &BTreeMap<String, String> {
+        &self.current
+    }
+
+    /// Enter a game (restoring the clean baseline first if switching from another game).
+    pub fn enter_game(&mut self, game_key: impl Into<String>, composed: &ComposedLaunch, dedicated_wayland: bool) {
+        self.current = self.baseline.clone();
+        if dedicated_wayland
+            && self
+                .current
+                .get(GAMESCOPE_WSI)
+                .is_some_and(|value| value == "1")
+        {
+            self.current.remove(GAMESCOPE_WSI);
+        }
+        for (key, value) in &composed.env {
+            if key == "AURORA_ODIN_SESSION" || (dedicated_wayland && key == GAMESCOPE_WSI && value == "1") {
+                continue;
+            }
+            self.current.insert(key.clone(), value.clone());
+        }
+        self.active_game = Some(game_key.into());
+    }
+
+    /// Apply a launch-scoped override (e.g. display routing) without mutating the baseline.
+    pub fn apply_override(&mut self, key: impl Into<String>, value: Option<String>) {
+        let key = key.into();
+        match value {
+            Some(v) => {
+                self.current.insert(key, v);
+            }
+            None => {
+                self.current.remove(&key);
+            }
+        }
+    }
+
+    /// Restore the exact clean default baseline environment on game exit.
+    pub fn exit_game(&mut self) {
+        self.current = self.baseline.clone();
+        self.active_game = None;
+    }
+
+    /// Apply the active game's environment delta relative to the baseline onto `cmd`.
+    pub fn apply_to_command(&self, cmd: &mut Command) {
+        for key in self.baseline.keys() {
+            if !self.current.contains_key(key) {
+                cmd.env_remove(key);
+            }
+        }
+        for (key, value) in &self.current {
+            if self.baseline.get(key) != Some(value) {
+                cmd.env(key, value);
+            }
+        }
+    }
+}
+
+fn is_env_wrapper(word: &str) -> bool {
+    matches!(word, "env" | "/usr/bin/env" | "/bin/env")
+}
+
+fn known_wrapper(word: &str) -> Option<(WrapperKind, &'static str)> {
+    match word {
+        "armada-run" | "/usr/bin/armada-run" | "/bin/armada-run" => {
+            Some((WrapperKind::Armada, "/usr/bin/armada-run"))
+        }
+        "gamemoderun" | "/usr/bin/gamemoderun" | "/bin/gamemoderun" => {
+            Some((WrapperKind::GameMode, "/usr/bin/gamemoderun"))
+        }
+        "lsfg-vk" | "/usr/bin/lsfg-vk" | "/bin/lsfg-vk" => Some((WrapperKind::LsfgVk, "/usr/bin/lsfg-vk")),
+        "vela" | "/usr/bin/vela" | "/bin/vela" => Some((WrapperKind::Vela, "/usr/bin/vela")),
+        "vela-run" | "/usr/bin/vela-run" | "/bin/vela-run" => Some((WrapperKind::Vela, "/usr/bin/vela-run")),
+        "mangohud" | "/usr/bin/mangohud" | "/bin/mangohud" => {
+            Some((WrapperKind::MangoHud, "/usr/bin/mangohud"))
+        }
+        _ => None,
+    }
+}
+
+fn is_truthy(value: &str) -> bool {
+    value == "1"
+        || value.eq_ignore_ascii_case("true")
+        || value.eq_ignore_ascii_case("on")
+        || value.eq_ignore_ascii_case("yes")
+}
+
+fn is_falsy(value: &str) -> bool {
+    value == "0"
+        || value.eq_ignore_ascii_case("false")
+        || value.eq_ignore_ascii_case("off")
+        || value.eq_ignore_ascii_case("no")
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FrameGenSignals {
+    lsfg_on: bool,
+    lsfg_off: bool,
+    vela_on: bool,
+    vela_off: bool,
+    mangohud_on: bool,
+    mangohud_off: bool,
+}
+
+fn signals_from_env<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> FrameGenSignals {
+    let mut effective = BTreeMap::new();
+    for (key, value) in pairs {
+        effective.insert(key, value);
+    }
+    let mut sig = FrameGenSignals::default();
+    for (key, value) in effective {
+        match key {
+            "DISABLE_LSFG_SGSR" | "DISABLE_LSFG_VK" => {
+                if value == "0" {
+                    sig.lsfg_on = true;
+                } else if value == "1" {
+                    sig.lsfg_off = true;
+                }
+            }
+            "ENABLE_LSFG_VK" | "ENABLE_LSFG" => {
+                if is_truthy(value) {
+                    sig.lsfg_on = true;
+                } else if is_falsy(value) {
+                    sig.lsfg_off = true;
+                }
+            }
+            "LSFG_PROCESS" => {
+                if !value.is_empty() {
+                    sig.lsfg_on = true;
+                }
+            }
+            "LSFG_MULTIPLIER" => {
+                if !value.is_empty() && value != "0" && value != "1" {
+                    sig.lsfg_on = true;
+                }
+            }
+            "ENABLE_VELA" | "VELA_ENABLED" | "VELA_FRAMEGEN" => {
+                if is_truthy(value) {
+                    sig.vela_on = true;
+                } else if is_falsy(value) {
+                    sig.vela_off = true;
+                }
+            }
+            "DISABLE_VELA" => {
+                if value == "0" {
+                    sig.vela_on = true;
+                } else if value == "1" {
+                    sig.vela_off = true;
+                }
+            }
+            "VELA_MODE" => {
+                if value.is_empty() {
+                    continue;
+                }
+                if is_falsy(value) || value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("disabled") {
+                    sig.vela_off = true;
+                } else {
+                    sig.vela_on = true;
+                }
+            }
+            "MANGOHUD" => {
+                if is_truthy(value) {
+                    sig.mangohud_on = true;
+                } else if is_falsy(value) {
+                    sig.mangohud_off = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    sig
+}
+
+fn check_internal_signals(sig: FrameGenSignals) -> Result<(), WrapperConflict> {
+    if sig.lsfg_on && sig.vela_on {
+        return Err(WrapperConflict::ConflictingFrameGen);
+    }
+    if sig.lsfg_on && sig.lsfg_off {
+        return Err(WrapperConflict::ContradictsUserOverride("DISABLE_LSFG_SGSR"));
+    }
+    if sig.vela_on && sig.vela_off {
+        return Err(WrapperConflict::ContradictsUserOverride("ENABLE_VELA"));
+    }
+    Ok(())
+}
+
+fn detect_user_conflict(env: &[(String, String)], wrapper: &[String]) -> Result<(), WrapperConflict> {
+    let pairs = env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .chain(wrapper.iter().filter_map(|w| w.split_once('=')).filter(|(k, _)| is_env_name(k)));
+    let mut sig = signals_from_env(pairs);
+    for word in wrapper {
+        if let Some((kind, _)) = known_wrapper(word) {
+            match kind {
+                WrapperKind::LsfgVk => sig.lsfg_on = true,
+                WrapperKind::Vela => sig.vela_on = true,
+                WrapperKind::MangoHud => sig.mangohud_on = true,
+                WrapperKind::Armada | WrapperKind::GameMode => {}
+            }
+        }
+    }
+    check_internal_signals(sig)
+}
+
+fn quote_word(word: &str) -> String {
+    if word.is_empty() {
+        return "\"\"".into();
+    }
+    if !word.chars().any(|c| c.is_whitespace() || c == '\'' || c == '"') {
+        return word.to_string();
+    }
+    if !word.contains('\'') {
+        return format!("'{word}'");
+    }
+    if !word.contains('"') {
+        return format!("\"{word}\"");
+    }
+    let mut out = String::with_capacity(word.len() + 8);
+    for (idx, part) in word.split('\'').enumerate() {
+        if idx > 0 {
+            out.push_str("\"'\"");
+        }
+        if !part.is_empty() {
+            out.push('\'');
+            out.push_str(part);
+            out.push('\'');
+        }
+    }
+    out
+}
+
+/// Format launch options back into a shell-quoted string compatible with
+/// `UserOptions::parse`, preserving spaces and quotes in paths and arguments.
+pub fn format_options(env: &[(String, String)], wrapper: &[String], args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(env.len() + wrapper.len() + args.len() + 1);
+    for (key, value) in env {
+        if value.is_empty() {
+            parts.push(format!("{key}="));
+        } else {
+            parts.push(format!("{key}={}", quote_word(value)));
+        }
+    }
+    for word in wrapper {
+        if let Some((key, value)) = word.split_once('=').filter(|(k, _)| is_env_name(k)) {
+            if value.is_empty() {
+                parts.push(format!("{key}="));
+            } else {
+                parts.push(format!("{key}={}", quote_word(value)));
+            }
+        } else {
+            parts.push(quote_word(word));
+        }
+    }
+    if !env.is_empty() || !wrapper.is_empty() {
+        parts.push("%command%".into());
+    }
+    for arg in args {
+        parts.push(quote_word(arg));
+    }
+    parts.join(" ")
+}
+
+/// Combine cross-plugin wrappers (Armada Control, GameMode, LSFG-VK/SGSR,
+/// Vela, MangoHud) with a Steam game's saved Launch Options.
+pub fn compose_steam_launch(
+    user_options: &str,
+    plugins: &PluginLaunchSpec,
+    dedicated_wayland: bool,
+) -> Result<ComposedLaunch, WrapperComposeError> {
+    compose_launch_inner(user_options, plugins, dedicated_wayland, true)
+}
+
+/// Combine cross-plugin wrappers with a non-Steam shortcut's Launch Options,
+/// preserving custom wrapper paths and arguments containing spaces or quotes.
+pub fn compose_shortcut_launch(
+    user_options: &str,
+    plugins: &PluginLaunchSpec,
+    dedicated_wayland: bool,
+) -> Result<ComposedLaunch, WrapperComposeError> {
+    compose_launch_inner(user_options, plugins, dedicated_wayland, false)
+}
+
+fn compose_launch_inner(
+    user_options: &str,
+    plugins: &PluginLaunchSpec,
+    dedicated_wayland: bool,
+    strict_steam: bool,
+) -> Result<ComposedLaunch, WrapperComposeError> {
+    let parsed = UserOptions::parse(user_options);
+    if parsed.args.iter().chain(&parsed.wrapper).any(|word| word.contains('\0'))
+        || parsed.env.iter().any(|(_, value)| value.contains('\0'))
+        || plugins.env.iter().any(|(key, value)| key.contains('\0') || value.contains('\0'))
+    {
+        return Err(WrapperComposeError::Policy(INVALID_TEXT));
+    }
+    for (key, value) in &plugins.env {
+        if !is_env_name(key) {
+            return Err(WrapperComposeError::Policy(UNKNOWN));
+        }
+        if strict_steam {
+            variable(key, value).map_err(WrapperComposeError::Policy)?;
+        }
+    }
+    if strict_steam {
+        for (key, value) in &parsed.env {
+            variable(key, value).map_err(WrapperComposeError::Policy)?;
+        }
+    }
+
+    let mut env_segments: Vec<Vec<String>> = Vec::new();
+    let mut inline_env_pairs: Vec<(String, String)> = Vec::new();
+    let mut has_armada = false;
+    let mut has_gamemode = false;
+    let mut has_lsfg = false;
+    let mut vela_path: Option<&'static str> = None;
+    let mut has_mangohud = false;
+    let mut has_mangohud_dlsym = false;
+    let mut custom_tail: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < parsed.wrapper.len() {
+        let word = &parsed.wrapper[i];
+        if is_env_wrapper(word) {
+            i += 1;
+            let mut seg = vec!["/usr/bin/env".to_string()];
+            let has_dash = parsed.wrapper.get(i).is_some_and(|s| s == "--");
+            if has_dash {
+                seg.push("--".into());
+                i += 1;
+            }
+            let mut kept_assignments = 0usize;
+            while let Some((key, value)) = parsed.wrapper.get(i).and_then(|s| s.split_once('=')) {
+                if !is_env_name(key) {
+                    if strict_steam {
+                        return Err(WrapperComposeError::Policy(UNKNOWN));
+                    }
+                    break;
+                }
+                if strict_steam {
+                    variable(key, value).map_err(WrapperComposeError::Policy)?;
+                }
+                let strip = key == "AURORA_ODIN_SESSION" || (dedicated_wayland && key == GAMESCOPE_WSI && value == "1");
+                if !strip {
+                    seg.push(parsed.wrapper[i].clone());
+                    inline_env_pairs.push((key.to_string(), value.to_string()));
+                    kept_assignments += 1;
+                }
+                i += 1;
+            }
+            if kept_assignments > 0 {
+                env_segments.push(seg);
+            }
+            continue;
+        }
+        if let Some((kind, path)) = known_wrapper(word) {
+            i += 1;
+            match kind {
+                WrapperKind::Armada => has_armada = true,
+                WrapperKind::GameMode => has_gamemode = true,
+                WrapperKind::LsfgVk => has_lsfg = true,
+                WrapperKind::Vela => {
+                    vela_path.get_or_insert(path);
+                }
+                WrapperKind::MangoHud => {
+                    has_mangohud = true;
+                    if parsed.wrapper.get(i).is_some_and(|s| s == "--dlsym") {
+                        has_mangohud_dlsym = true;
+                        i += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        if strict_steam {
+            let name = word
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            return Err(WrapperComposeError::Policy(match name.as_str() {
+                "steam" | "steam.exe" | "steam.sh" | "steamwebhelper" | "steamhost" => STEAM,
+                _ => UNKNOWN,
+            }));
+        }
+        custom_tail.extend_from_slice(&parsed.wrapper[i..]);
+        break;
+    }
+
+    let user_env_pairs = parsed
+        .env
+        .iter()
+        .chain(inline_env_pairs.iter())
+        .map(|(k, v)| (k.as_str(), v.as_str()));
+    let mut user_sig = signals_from_env(user_env_pairs);
+    if has_lsfg {
+        user_sig.lsfg_on = true;
+    }
+    if vela_path.is_some() {
+        user_sig.vela_on = true;
+    }
+    if has_mangohud {
+        user_sig.mangohud_on = true;
+    }
+    check_internal_signals(user_sig).map_err(WrapperComposeError::Conflict)?;
+
+    let mut plugin_sig = signals_from_env(plugins.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    match plugins.framegen {
+        FrameGenPlugin::None => {}
+        FrameGenPlugin::LsfgVk => plugin_sig.lsfg_on = true,
+        FrameGenPlugin::Vela => plugin_sig.vela_on = true,
+    }
+    if plugins.mangohud {
+        plugin_sig.mangohud_on = true;
+    }
+    check_internal_signals(plugin_sig).map_err(WrapperComposeError::Conflict)?;
+
+    if (user_sig.lsfg_on || plugin_sig.lsfg_on) && (user_sig.vela_on || plugin_sig.vela_on) {
+        return Err(WrapperComposeError::Conflict(WrapperConflict::ConflictingFrameGen));
+    }
+    if plugin_sig.lsfg_on && user_sig.lsfg_off {
+        return Err(WrapperComposeError::Conflict(
+            WrapperConflict::ContradictsUserOverride("DISABLE_LSFG_SGSR"),
+        ));
+    }
+    if plugin_sig.vela_on && user_sig.vela_off {
+        return Err(WrapperComposeError::Conflict(
+            WrapperConflict::ContradictsUserOverride("ENABLE_VELA"),
+        ));
+    }
+    if plugin_sig.mangohud_on && user_sig.mangohud_off {
+        return Err(WrapperComposeError::Conflict(
+            WrapperConflict::ContradictsUserOverride("MANGOHUD"),
+        ));
+    }
+
+    let user_keys: BTreeSet<&str> = parsed
+        .env
+        .iter()
+        .chain(inline_env_pairs.iter())
+        .map(|(k, _)| k.as_str())
+        .collect();
+
+    // Keep the final value for each plugin-supplied default variable while preserving
+    // declaration order and never overwriting explicit user per-game settings.
+    let mut merged_env: Vec<(String, String)> = Vec::new();
+    for (idx, (key, value)) in plugins.env.iter().enumerate() {
+        if plugins.env[idx + 1..].iter().any(|(later, _)| later == key) {
+            continue;
+        }
+        if key == "AURORA_ODIN_SESSION"
+            || user_keys.contains(key.as_str())
+            || (dedicated_wayland && key == GAMESCOPE_WSI && value == "1")
+        {
+            continue;
+        }
+        merged_env.push((key.clone(), value.clone()));
+    }
+    for (key, value) in parsed.env {
+        if dedicated_wayland && key == GAMESCOPE_WSI && value == "1" {
+            continue;
+        }
+        merged_env.push((key, value));
+    }
+
+    let mut wrapper = Vec::new();
+    for seg in env_segments {
+        wrapper.extend(seg);
+    }
+    if plugins.armada_control || has_armada {
+        wrapper.push("/usr/bin/armada-run".into());
+    }
+    if plugins.gamemode || has_gamemode {
+        wrapper.push("/usr/bin/gamemoderun".into());
+    }
+    if plugins.framegen == FrameGenPlugin::LsfgVk || has_lsfg {
+        wrapper.push("/usr/bin/lsfg-vk".into());
+    } else if plugins.framegen == FrameGenPlugin::Vela || vela_path.is_some() {
+        wrapper.push(vela_path.unwrap_or("/usr/bin/vela").into());
+    }
+    if plugins.mangohud || has_mangohud {
+        wrapper.push("/usr/bin/mangohud".into());
+        if plugins.mangohud_dlsym || has_mangohud_dlsym {
+            wrapper.push("--dlsym".into());
+        }
+    }
+    wrapper.extend(custom_tail);
+
+    Ok(ComposedLaunch {
+        env: merged_env,
+        wrapper,
+        args: parsed.args,
+    })
+}
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn prepare(options: UserOptions) -> Result<UserOptions, String> {
     use std::{os::unix::fs::MetadataExt, path::Path};
 
-    check(
+    check_for_session(
         options,
         |program| {
             // Pin the distro-installed entry itself. A matching basename in
@@ -28,17 +645,28 @@ pub(super) fn prepare(options: UserOptions) -> Result<UserOptions, String> {
                     .is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0 && m.mode() & 0o001 != 0)
         },
         || std::env::var_os("GAMEMODERUNEXEC").is_some_and(|v| !v.is_empty()),
+        super::odin_display::is_dedicated_wayland_session(),
     )
     .map_err(String::from)
+}
+
+#[cfg(test)]
+fn check(
+    options: UserOptions,
+    trusted: impl Fn(&str) -> bool,
+    gamemode_delegates: impl Fn() -> bool,
+) -> Result<UserOptions, &'static str> {
+    check_for_session(options, trusted, gamemode_delegates, false)
 }
 
 // Keep arguments after %command% opaque. Only pre-command tokens are
 // executable wrappers. Neither shell quoting nor a leading env makes an
 // unchecked second command safe.
-fn check(
+fn check_for_session(
     mut options: UserOptions,
     trusted: impl Fn(&str) -> bool,
     gamemode_delegates: impl Fn() -> bool,
+    dedicated_wayland: bool,
 ) -> Result<UserOptions, &'static str> {
     // Reject an unrepresentable argv or environment before preparing
     // the prefix. Never include the player's option values in the error.
@@ -50,53 +678,115 @@ fn check(
     for (key, value) in &options.env {
         variable(key, value)?;
     }
-    let words = &mut options.wrapper;
+    let words = &options.wrapper;
+    let mut out = Vec::with_capacity(words.len());
+    let mut seen_armada = false;
+    let mut seen_gamemode = false;
+    let mut seen_lsfg = false;
+    let mut seen_vela = false;
+    let mut mangohud_idx: Option<usize> = None;
     let mut i = 0;
     while i < words.len() {
-        let path = match words[i].as_str() {
-            "env" | "/usr/bin/env" | "/bin/env" => "/usr/bin/env",
-            "mangohud" | "/usr/bin/mangohud" | "/bin/mangohud" => "/usr/bin/mangohud",
-            "gamemoderun" | "/usr/bin/gamemoderun" | "/bin/gamemoderun" => "/usr/bin/gamemoderun",
-            other => {
-                let name = other.rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase();
-                return Err(match name.as_str() {
-                    "steam" | "steam.exe" | "steam.sh" | "steamwebhelper" | "steamhost" => STEAM,
-                    _ => UNKNOWN,
-                });
+        if is_env_wrapper(&words[i]) {
+            let path = "/usr/bin/env";
+            i += 1;
+            let mut seg = vec![path.to_string()];
+            if words.get(i).is_some_and(|s| s == "--") {
+                seg.push("--".into());
+                i += 1;
             }
+            while let Some((key, value)) = words.get(i).and_then(|s| s.split_once('=')) {
+                if !is_env_name(key) {
+                    return Err(UNKNOWN);
+                }
+                variable(key, value)?;
+                seg.push(words[i].clone());
+                i += 1;
+            }
+            if !trusted(path) {
+                return Err(UNAVAILABLE);
+            }
+            out.extend(seg);
+            continue;
+        }
+        let Some((kind, path)) = known_wrapper(&words[i]) else {
+            let name = words[i]
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            return Err(match name.as_str() {
+                "steam" | "steam.exe" | "steam.sh" | "steamwebhelper" | "steamhost" => STEAM,
+                _ => UNKNOWN,
+            });
         };
-        words[i] = path.into();
         i += 1;
-        match path {
-            "/usr/bin/env" => {
-                if words.get(i).is_some_and(|s| s == "--") {
-                    i += 1;
-                }
-                while let Some((key, value)) = words.get(i).and_then(|s| s.split_once('=')) {
-                    if !is_env_name(key) {
-                        return Err(UNKNOWN);
-                    }
-                    variable(key, value)?;
-                    i += 1;
-                }
-            }
-            "/usr/bin/mangohud" => {
+        let mut has_dlsym = false;
+        match kind {
+            WrapperKind::MangoHud => {
                 if words.get(i).is_some_and(|s| s == "--dlsym") {
+                    has_dlsym = true;
                     i += 1;
                 }
             }
             // GameMode can prepend an arbitrary executable via this variable.
-            "/usr/bin/gamemoderun" if gamemode_delegates() => return Err(VARIABLE),
+            WrapperKind::GameMode if gamemode_delegates() => return Err(VARIABLE),
             _ => {}
         }
         if !trusted(path) {
             return Err(UNAVAILABLE);
         }
+        match kind {
+            WrapperKind::Armada => {
+                if !seen_armada {
+                    seen_armada = true;
+                    out.push(path.into());
+                }
+            }
+            WrapperKind::GameMode => {
+                if !seen_gamemode {
+                    seen_gamemode = true;
+                    out.push(path.into());
+                }
+            }
+            WrapperKind::LsfgVk => {
+                if !seen_lsfg {
+                    seen_lsfg = true;
+                    out.push(path.into());
+                }
+            }
+            WrapperKind::Vela => {
+                if !seen_vela {
+                    seen_vela = true;
+                    out.push(path.into());
+                }
+            }
+            WrapperKind::MangoHud => {
+                if let Some(idx) = mangohud_idx {
+                    if has_dlsym && out.get(idx + 1).map(String::as_str) != Some("--dlsym") {
+                        out.insert(idx + 1, "--dlsym".into());
+                    }
+                } else {
+                    let idx = out.len();
+                    out.push(path.into());
+                    if has_dlsym {
+                        out.push("--dlsym".into());
+                    }
+                    mangohud_idx = Some(idx);
+                }
+            }
+        }
     }
     // odin_scope removes the login marker from Command after wrapping.
     // A nested env would otherwise put it back in the game. At this point
     // only validated env operands can be assignments. Keep game args intact.
-    words.retain(|arg| !arg.starts_with("AURORA_ODIN_SESSION="));
+    out.retain(|arg| !arg.starts_with("AURORA_ODIN_SESSION="));
+    if dedicated_wayland {
+        options.env.retain(|(key, value)| !(key == GAMESCOPE_WSI && value == "1"));
+        out.retain(|arg| arg != "ENABLE_GAMESCOPE_WSI=1");
+    }
+    options.wrapper = out;
+    detect_user_conflict(&options.env, &options.wrapper).map_err(|_| CONFLICT)?;
     Ok(options)
 }
 
@@ -133,7 +823,6 @@ pub(super) fn check_target(options: &UserOptions, target: &std::ffi::OsStr) -> R
 mod tests {
     use super::*;
     use crate::launch::{LaunchArgs, LaunchMode, STANDALONE_ARM};
-    use std::process::Command;
 
     fn checked(text: &str) -> Result<UserOptions, &'static str> {
         check(UserOptions::parse(text), |_| true, || false)
@@ -296,5 +985,283 @@ mod tests {
         assert_eq!(UserOptions::for_game(&args.user).is_err(), STANDALONE_ARM);
         // The existing parser is still used unchanged for shortcuts.
         assert_eq!(UserOptions::parse(&args.user).wrapper, ["steam"]);
+    }
+
+    #[test]
+    fn cross_plugin_wrappers_are_canonically_ordered_and_idempotent() {
+        let plugins = PluginLaunchSpec {
+            armada_control: true,
+            gamemode: true,
+            framegen: FrameGenPlugin::LsfgVk,
+            mangohud: true,
+            mangohud_dlsym: true,
+            env: vec![
+                ("TU_DEBUG".into(), "sysmem".into()),
+                ("DISABLE_LSFG_SGSR".into(), "0".into()),
+                ("DXVK_HDR".into(), "1".into()),
+            ],
+        };
+        let input = r#"TU_DEBUG=gmem mangohud armada-run gamemoderun lsfg-vk /bin/mangohud --dlsym /usr/bin/armada-run %command% -novid --profile "slot two""#;
+        let first = compose_steam_launch(input, &plugins, true).unwrap();
+        assert_eq!(
+            first.wrapper,
+            [
+                "/usr/bin/armada-run",
+                "/usr/bin/gamemoderun",
+                "/usr/bin/lsfg-vk",
+                "/usr/bin/mangohud",
+                "--dlsym",
+            ]
+        );
+        // Explicit user TU_DEBUG=gmem wins over Armada plugin default TU_DEBUG=sysmem.
+        assert!(first.env.contains(&("TU_DEBUG".into(), "gmem".into())));
+        assert!(!first.env.contains(&("TU_DEBUG".into(), "sysmem".into())));
+        assert!(first.env.contains(&("DISABLE_LSFG_SGSR".into(), "0".into())));
+        assert!(first.env.contains(&("DXVK_HDR".into(), "1".into())));
+        assert_eq!(first.args, ["-novid", "--profile", "slot two"]);
+
+        // Re-applying the same cross-plugin spec to the serialized options is strictly idempotent.
+        let rendered = first.to_launch_options();
+        let second = compose_steam_launch(&rendered, &plugins, true).unwrap();
+        assert_eq!(second, first);
+        assert_eq!(second.to_launch_options(), rendered);
+
+        // Standalone check() also deduplicates repeated wrappers and preserves --dlsym.
+        let deduped = checked("armada-run gamemoderun /usr/bin/gamemoderun mangohud /bin/mangohud --dlsym armada-run %command% -dx12").unwrap();
+        assert_eq!(
+            deduped.wrapper,
+            ["/usr/bin/armada-run", "/usr/bin/gamemoderun", "/usr/bin/mangohud", "--dlsym"]
+        );
+        assert_eq!(deduped.args, ["-dx12"]);
+    }
+
+    #[test]
+    fn non_steam_shortcuts_preserve_spaces_quotes_and_custom_wrappers() {
+        let plugins = PluginLaunchSpec {
+            armada_control: true,
+            gamemode: false,
+            framegen: FrameGenPlugin::Vela,
+            mangohud: true,
+            mangohud_dlsym: false,
+            env: vec![
+                ("ENABLE_VELA".into(), "1".into()),
+                ("TU_DEBUG".into(), "sysmem".into()),
+            ],
+        };
+        let user = concat!(
+            r#"DXVK_HDR=1 TU_DEBUG=gmem "/mnt/SD Card/My Tools/custom wrap.sh" --label 'Hero'"'"'s "Quest"' "#,
+            r#"%command% --save "/mnt/SD Card/My Games/Hero's Quest/save 1.dat" 'arg with "quotes"'"#,
+        );
+        let first = compose_shortcut_launch(user, &plugins, true).unwrap();
+        assert_eq!(
+            first.wrapper,
+            [
+                "/usr/bin/armada-run",
+                "/usr/bin/vela",
+                "/usr/bin/mangohud",
+                "/mnt/SD Card/My Tools/custom wrap.sh",
+                "--label",
+                r#"Hero's "Quest""#,
+            ]
+        );
+        assert_eq!(
+            first.args,
+            [
+                "--save",
+                "/mnt/SD Card/My Games/Hero's Quest/save 1.dat",
+                r#"arg with "quotes""#,
+            ]
+        );
+
+        // Lossless round-trip through launch-options quoting + idempotent re-composition.
+        let rendered = first.to_launch_options();
+        let second = compose_shortcut_launch(&rendered, &plugins, true).unwrap();
+        assert_eq!(second, first);
+
+        // Wrapping a shortcut executable path with spaces/quotes keeps exact argv boundaries.
+        let mut base = Command::new(r#"/mnt/SD Card/My Games/Hero's Quest/Play "Game".exe"#);
+        base.args(&first.args).current_dir("/mnt/SD Card/My Games/Hero's Quest");
+        let wrapped = first.wrap(base);
+        assert_eq!(wrapped.get_program(), "/usr/bin/armada-run");
+        assert_eq!(
+            wrapped.get_args().collect::<Vec<_>>(),
+            [
+                "/usr/bin/vela",
+                "/usr/bin/mangohud",
+                "/mnt/SD Card/My Tools/custom wrap.sh",
+                "--label",
+                r#"Hero's "Quest""#,
+                r#"/mnt/SD Card/My Games/Hero's Quest/Play "Game".exe"#,
+                "--save",
+                "/mnt/SD Card/My Games/Hero's Quest/save 1.dat",
+                r#"arg with "quotes""#,
+            ]
+        );
+    }
+
+    #[test]
+    fn conflicting_framegen_and_user_overrides_are_surfaced_cleanly() {
+        let vela_spec = PluginLaunchSpec {
+            armada_control: true,
+            framegen: FrameGenPlugin::Vela,
+            env: vec![("ENABLE_VELA".into(), "1".into())],
+            ..Default::default()
+        };
+        let lsfg_spec = PluginLaunchSpec {
+            armada_control: true,
+            framegen: FrameGenPlugin::LsfgVk,
+            env: vec![("DISABLE_LSFG_SGSR".into(), "0".into())],
+            ..Default::default()
+        };
+
+        // LSFG-VK/SGSR + Vela conflict across wrapper and env combinations.
+        assert_eq!(
+            compose_steam_launch("DISABLE_LSFG_SGSR=0 %command%", &vela_spec, true),
+            Err(WrapperComposeError::Conflict(WrapperConflict::ConflictingFrameGen))
+        );
+        assert_eq!(
+            compose_shortcut_launch("lsfg-vk %command%", &vela_spec, true),
+            Err(WrapperComposeError::Conflict(WrapperConflict::ConflictingFrameGen))
+        );
+        assert_eq!(
+            compose_steam_launch("ENABLE_VELA=1 %command%", &lsfg_spec, true),
+            Err(WrapperComposeError::Conflict(WrapperConflict::ConflictingFrameGen))
+        );
+
+        // Plugins never silently overwrite explicit user opt-outs.
+        assert_eq!(
+            compose_steam_launch("DISABLE_LSFG_SGSR=1 %command%", &lsfg_spec, true),
+            Err(WrapperComposeError::Conflict(WrapperConflict::ContradictsUserOverride("DISABLE_LSFG_SGSR")))
+        );
+        assert_eq!(
+            compose_steam_launch("ENABLE_VELA=0 %command%", &vela_spec, true),
+            Err(WrapperComposeError::Conflict(WrapperConflict::ContradictsUserOverride("ENABLE_VELA")))
+        );
+        let mh_spec = PluginLaunchSpec {
+            mangohud: true,
+            ..Default::default()
+        };
+        let mh_err = compose_steam_launch("MANGOHUD=0 %command%", &mh_spec, true).unwrap_err();
+        assert_eq!(mh_err, WrapperComposeError::Conflict(WrapperConflict::ContradictsUserOverride("MANGOHUD")));
+        assert!(mh_err.to_string().contains("MANGOHUD"));
+
+        // Explicitly disabling one framegen while enabling the other is valid.
+        assert!(compose_steam_launch("DISABLE_LSFG_SGSR=1 %command%", &vela_spec, true).is_ok());
+        assert!(compose_steam_launch("ENABLE_VELA=0 %command%", &lsfg_spec, true).is_ok());
+
+        // Standalone check() also rejects contradictory wrapper/framegen combinations.
+        assert_eq!(checked("lsfg-vk vela %command%"), Err(CONFLICT));
+        assert_eq!(checked("DISABLE_LSFG_SGSR=1 lsfg-vk %command%"), Err(CONFLICT));
+        assert_eq!(checked("DISABLE_LSFG_SGSR=0 ENABLE_VELA=1 %command%"), Err(CONFLICT));
+    }
+
+    #[test]
+    fn dedicated_wayland_strips_gamescope_wsi_while_preserving_auto_hdr() {
+        let plugins = PluginLaunchSpec {
+            armada_control: true,
+            env: vec![
+                ("ENABLE_GAMESCOPE_WSI".into(), "1".into()),
+                ("ENABLE_HDR_WSI".into(), "1".into()),
+                ("MESA_VK_WSI_PRESENT_MODE".into(), "mailbox".into()),
+            ],
+            ..Default::default()
+        };
+        let input = "DXVK_HDR=1 PROTON_ENABLE_HDR=1 ENABLE_GAMESCOPE_WSI=1 WAYLANDDRV_PRIMARY_MONITOR=HDMI-A-1 env -- ENABLE_GAMESCOPE_WSI=1 DISPLAY=:0 %command% -fullscreen";
+
+        // Dedicated Wayland strips ENABLE_GAMESCOPE_WSI=1 while preserving Auto HDR & docked vars.
+        let wayland = compose_steam_launch(input, &plugins, true).unwrap();
+        assert!(!wayland.env.iter().any(|(k, v)| k == GAMESCOPE_WSI && v == "1"));
+        assert!(!wayland.wrapper.iter().any(|w| w == "ENABLE_GAMESCOPE_WSI=1"));
+        for (k, v) in [
+            ("DXVK_HDR", "1"),
+            ("PROTON_ENABLE_HDR", "1"),
+            ("ENABLE_HDR_WSI", "1"),
+            ("WAYLANDDRV_PRIMARY_MONITOR", "HDMI-A-1"),
+            ("MESA_VK_WSI_PRESENT_MODE", "mailbox"),
+        ] {
+            assert!(wayland.env.contains(&(k.into(), v.into())), "missing {k}={v}");
+        }
+        assert!(wayland.wrapper.contains(&"DISPLAY=:0".into()));
+
+        // Gamescope session preserves ENABLE_GAMESCOPE_WSI=1 alongside HDR vars.
+        let gamescope = compose_steam_launch(input, &plugins, false).unwrap();
+        assert!(gamescope.env.contains(&(GAMESCOPE_WSI.into(), "1".into())));
+        assert!(gamescope.wrapper.contains(&"ENABLE_GAMESCOPE_WSI=1".into()));
+
+        // check_for_session also enforces the same rule on saved Steam options.
+        let prepared = check_for_session(
+            UserOptions::parse("ENABLE_GAMESCOPE_WSI=1 DXVK_HDR=1 env ENABLE_GAMESCOPE_WSI=1 %command%"),
+            |_| true,
+            || false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(prepared.env, [("DXVK_HDR".into(), "1".into())]);
+        assert!(!prepared.wrapper.iter().any(|w| w == "ENABLE_GAMESCOPE_WSI=1"));
+    }
+
+    #[test]
+    fn launch_env_state_restores_clean_defaults_on_switch_and_exit() {
+        let baseline = BTreeMap::from([
+            ("WAYLAND_DISPLAY".into(), "wayland-1".into()),
+            ("DXVK_HDR".into(), "1".into()),
+            ("PROTON_ENABLE_HDR".into(), "1".into()),
+            ("ENABLE_HDR_WSI".into(), "1".into()),
+            ("WAYLANDDRV_PRIMARY_MONITOR".into(), "HDMI-A-1".into()),
+            ("ENABLE_GAMESCOPE_WSI".into(), "1".into()),
+            ("TU_DEBUG".into(), "perf".into()),
+        ]);
+        let mut state = LaunchEnvState::new(baseline.clone());
+        assert_eq!(state.baseline_env(), &baseline);
+
+        let game_a = compose_steam_launch(
+            "TU_DEBUG=sysmem DISABLE_LSFG_SGSR=0 PROTON_ENABLE_WAYLAND=1 %command%",
+            &PluginLaunchSpec {
+                armada_control: true,
+                framegen: FrameGenPlugin::LsfgVk,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        state.enter_game("steam:570", &game_a, true);
+        state.apply_override("SDL_VIDEODRIVER", Some("wayland".into()));
+        assert_eq!(state.active_game(), Some("steam:570"));
+        assert!(!state.current_env().contains_key("ENABLE_GAMESCOPE_WSI"));
+        assert_eq!(state.current_env().get("DXVK_HDR").map(String::as_str), Some("1"));
+        assert_eq!(state.current_env().get("TU_DEBUG").map(String::as_str), Some("sysmem"));
+        assert_eq!(state.current_env().get("DISABLE_LSFG_SGSR").map(String::as_str), Some("0"));
+        assert_eq!(state.current_env().get("SDL_VIDEODRIVER").map(String::as_str), Some("wayland"));
+
+        let mut cmd_a = Command::new("/fixture/game_a");
+        state.apply_to_command(&mut cmd_a);
+        assert!(cmd_a.get_envs().any(|(k, v)| k == "ENABLE_GAMESCOPE_WSI" && v.is_none()));
+        assert!(cmd_a.get_envs().any(|(k, v)| k == "TU_DEBUG" && v == Some("sysmem".as_ref())));
+
+        // Switching directly to Game B clears Game A's overrides and restores baseline TU_DEBUG.
+        let game_b = compose_shortcut_launch(
+            r#"ENABLE_VELA=1 "/mnt/SD Card/My Tools/wrap.sh" %command%"#,
+            &PluginLaunchSpec {
+                framegen: FrameGenPlugin::Vela,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        state.enter_game("shortcut:hero", &game_b, true);
+        assert_eq!(state.active_game(), Some("shortcut:hero"));
+        assert!(!state.current_env().contains_key("DISABLE_LSFG_SGSR"));
+        assert!(!state.current_env().contains_key("PROTON_ENABLE_WAYLAND"));
+        assert_eq!(state.current_env().get("TU_DEBUG").map(String::as_str), Some("perf"));
+        assert_eq!(state.current_env().get("ENABLE_VELA").map(String::as_str), Some("1"));
+        assert_eq!(state.current_env().get("WAYLANDDRV_PRIMARY_MONITOR").map(String::as_str), Some("HDMI-A-1"));
+        assert!(!state.current_env().contains_key("ENABLE_GAMESCOPE_WSI"));
+
+        // Exiting Game B restores the exact clean baseline environment.
+        state.exit_game();
+        assert_eq!(state.active_game(), None);
+        assert!(!state.current_env().contains_key("SDL_VIDEODRIVER"));
+        assert_eq!(state.current_env(), state.baseline_env());
+        assert_eq!(state.current_env(), &baseline);
     }
 }

@@ -1678,6 +1678,23 @@ pub struct FamilyStatus {
     pub invites: Vec<FamilyInvite>,
 }
 
+/// One family member currently playing a shared copy of an app (from
+/// `FamilyGroupsClient.NotifyRunningApps`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FamilyPlayingMember {
+    /// The member who is currently playing the game.
+    pub member: SteamId,
+    /// The member whose copy/license is being used (`0` if omitted by Steam).
+    pub owner: SteamId,
+}
+
+/// Active play sessions for one app inside a Steam Family.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FamilyRunningApp {
+    pub app_id: AppId,
+    pub playing_members: Vec<FamilyPlayingMember>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MyListings {
     pub listings: Vec<MyListing>,

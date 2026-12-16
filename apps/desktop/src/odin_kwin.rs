@@ -1,0 +1,2538 @@
+//! Standalone KWin Wayland Game Mode launcher, window-rule / placeholder
+//! deferral policy, safe one-shot rollback guard, and direct-scanout A/B
+//! telemetry parity with `odin_sway`.
+//!
+//! Launches Aurora fullscreen on Odin 3 `DSI-1` (`1080x1920@120Hz`, rotated 90°
+//! clockwise -> `1920x1080` logical landscape) directly under `kwin_wayland --drm`
+//! without Gamescope or Plasma desktop shell processes.
+
+#![allow(dead_code)]
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use std::process::ExitStatus;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use std::time::Duration;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use tokio::process::{Child, Command};
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use tokio::signal::unix::{SignalKind, signal};
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use tokio::time::timeout;
+
+pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const DEFAULT_KWIN_BIN: &str = "/usr/bin/kwin_wayland";
+const DEFAULT_SOCKET_NAME: &str = "aurora-kwin-0";
+const LAUNCHER_APP_ID: &str = "SteamInRust";
+const PANEL_CONNECTOR: &str = "DSI-1";
+const VIRTUAL_CONNECTOR: &str = "Virtual-0";
+const PANEL_PHYS_WIDTH: u32 = 1080;
+const PANEL_PHYS_HEIGHT: u32 = 1920;
+const LOGICAL_WIDTH: u32 = 1920;
+const LOGICAL_HEIGHT: u32 = 1080;
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
+const PROBE_ENV: &str = "AURORA_ISOLATED_PROBE";
+const ROLLBACK_SCHEMA: &str = "aurora-kwin-rollback-v1";
+const TELEMETRY_SCHEMA: &str = "odin3-scanout-ab-v1";
+const DEFER_GRACE_MS: u64 = 2_000;
+
+/// Hardware presentation flags from `wp_presentation_feedback.kind`.
+pub(crate) const WP_KIND_VSYNC: u32 = 0x1;
+pub(crate) const WP_KIND_HW_CLOCK: u32 = 0x2;
+pub(crate) const WP_KIND_HW_COMPLETION: u32 = 0x4;
+pub(crate) const WP_KIND_ZERO_COPY: u32 = 0x8;
+
+/// KMS `rotation` property bitmask values from Linux DRM UAPI (`drm_blend.h`).
+pub(crate) const DRM_MODE_ROTATE_0: u64 = 0x1;
+pub(crate) const DRM_MODE_ROTATE_90: u64 = 0x2;
+pub(crate) const DRM_MODE_ROTATE_270: u64 = 0x8;
+
+/// CLI entrypoint for standalone KWin Game Mode, planning, telemetry, and rollback.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn entrypoint() -> Option<Result<()>> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match args.first()?.to_str()? {
+        "--odin-kwin" => Some((|| {
+            let settings = KwinSettings::read(&args[1..])?;
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(supervise(settings))
+        })()),
+        "--odin-kwin-plan" => Some(report_plan(&args[1..])),
+        "--odin-kwin-telemetry" => Some(report_telemetry(&args[1..])),
+        "--odin-kwin-rollback" => Some(run_rollback_cli(&args[1..])),
+        _ => None,
+    }
+}
+
+/// Physical portrait (`1080x1920`) to landscape (`1920x1080`) panel orientation.
+///
+/// Convention mapping across Odin 3 stacks:
+/// - `Clockwise90` (default): Sway `transform 90` == KWin `"Rotated270"` ==
+///   Wayland `WL_OUTPUT_TRANSFORM_270` (3) == DRM `DRM_MODE_ROTATE_270` (`0x8`).
+/// - `Clockwise270` (`--reverse`): Sway `transform 270` == KWin `"Rotated90"` ==
+///   Wayland `WL_OUTPUT_TRANSFORM_90` (1) == DRM `DRM_MODE_ROTATE_90` (`0x2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PanelTransform {
+    Clockwise90,
+    Clockwise270,
+}
+
+impl PanelTransform {
+    pub(crate) fn sway_degrees(self) -> u16 {
+        match self {
+            Self::Clockwise90 => 90,
+            Self::Clockwise270 => 270,
+        }
+    }
+
+    pub(crate) fn kwin_name(self) -> &'static str {
+        match self {
+            Self::Clockwise90 => "Rotated270",
+            Self::Clockwise270 => "Rotated90",
+        }
+    }
+
+    pub(crate) fn drm_rotation_mask(self) -> u64 {
+        match self {
+            Self::Clockwise90 => DRM_MODE_ROTATE_270,
+            Self::Clockwise270 => DRM_MODE_ROTATE_90,
+        }
+    }
+
+    pub(crate) fn wayland_transform(self) -> u32 {
+        match self {
+            Self::Clockwise90 => 3,
+            Self::Clockwise270 => 1,
+        }
+    }
+
+    pub(crate) fn logical_size(self) -> (u32, u32) {
+        match self {
+            Self::Clockwise90 | Self::Clockwise270 => (LOGICAL_WIDTH, LOGICAL_HEIGHT),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KwinSettings {
+    pub headless: bool,
+    pub transform: PanelTransform,
+    pub hz: u16,
+    pub hdr: bool,
+    pub vrr: bool,
+    pub color_pipeline: bool,
+    pub direct_scanout: bool,
+    pub allow_tearing: bool,
+    pub defer_placeholder: bool,
+    pub socket_name: String,
+}
+
+impl KwinSettings {
+    pub(crate) fn parse(args: &[impl AsRef<OsStr>]) -> Result<Self> {
+        let mut iter = args.iter().map(|s| s.as_ref().to_str());
+        let headless = match iter.next() {
+            Some(Some("--virtual")) => true,
+            Some(Some("--drm")) => false,
+            _ => return Err("expected --virtual or --drm".into()),
+        };
+        let mut s = Self {
+            headless,
+            transform: PanelTransform::Clockwise90,
+            hz: 120,
+            hdr: false,
+            vrr: false,
+            color_pipeline: false,
+            direct_scanout: true,
+            allow_tearing: false,
+            defer_placeholder: true,
+            socket_name: DEFAULT_SOCKET_NAME.to_owned(),
+        };
+        while let Some(arg) = iter.next() {
+            match arg {
+                Some("--60hz") => s.hz = 60,
+                Some("--120hz") => s.hz = 120,
+                Some("--reverse") => s.transform = PanelTransform::Clockwise270,
+                Some("--hdr") => s.hdr = true,
+                Some("--vrr") => s.vrr = true,
+                Some("--color-pipeline") => s.color_pipeline = true,
+                Some("--no-direct-scanout") => s.direct_scanout = false,
+                Some("--allow-tearing") => s.allow_tearing = true,
+                Some("--no-defer-placeholder") => s.defer_placeholder = false,
+                Some("--defer-placeholder") => s.defer_placeholder = true,
+                Some("--socket") => {
+                    let Some(Some(name)) = iter.next() else {
+                        return Err("missing value for --socket".into());
+                    };
+                    if !is_safe_socket_name(name) {
+                        return Err("invalid Wayland socket name".into());
+                    }
+                    s.socket_name = name.to_owned();
+                }
+                _ => return Err("unknown or conflicting KWin option".into()),
+            }
+        }
+        Ok(s)
+    }
+
+    pub(crate) fn output_name(&self) -> &'static str {
+        if self.headless {
+            VIRTUAL_CONNECTOR
+        } else {
+            PANEL_CONNECTOR
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn read(args: &[impl AsRef<OsStr>]) -> Result<Self> {
+        Self::read_with_env(args, |k| env::var_os(k), is_virtual_sandbox_isolated)
+    }
+
+    pub(crate) fn read_with_env(
+        args: &[impl AsRef<OsStr>],
+        get_env: impl Fn(&str) -> Option<OsString>,
+        check_virtual_sandbox: impl FnOnce() -> Result<bool>,
+    ) -> Result<Self> {
+        let settings = Self::parse(args)?;
+        const GRAPHICAL_SESSION_VARS: [&str; 6] = [
+            "WAYLAND_DISPLAY",
+            "WAYLAND_SOCKET",
+            "DISPLAY",
+            "GAMESCOPE_WAYLAND_DISPLAY",
+            "SWAYSOCK",
+            "I3SOCK",
+        ];
+        if GRAPHICAL_SESSION_VARS
+            .iter()
+            .any(|name| get_env(name).is_some_and(|v| !v.is_empty()))
+        {
+            return Err("refusing to replace or nest in an existing graphical session".into());
+        }
+        if settings.headless {
+            if get_env(PROBE_ENV).as_deref() != Some(OsStr::new("1")) || !check_virtual_sandbox()? {
+                return Err("use a render-node-only sandbox for --virtual".into());
+            }
+        } else if get_env(PROBE_ENV).is_some()
+            || get_env("XDG_SESSION_ID").is_none_or(|v| v.is_empty())
+        {
+            return Err("a dedicated login session is required for --drm".into());
+        }
+        Ok(settings)
+    }
+
+    pub(crate) fn plan_json(&self) -> Value {
+        let (lw, lh) = self.transform.logical_size();
+        json!({
+            "scope": "plan",
+            "compositor": "kwin",
+            "backend": if self.headless { "virtual" } else { "drm" },
+            "output": self.output_name(),
+            "mode": [PANEL_PHYS_WIDTH, PANEL_PHYS_HEIGHT],
+            "logical": [lw, lh],
+            "hz": self.hz,
+            "sway_transform": self.transform.sway_degrees(),
+            "kwin_transform": self.transform.kwin_name(),
+            "drm_rotation_mask": self.transform.drm_rotation_mask(),
+            "hdr_requested": self.hdr,
+            "vrr_requested": self.vrr,
+            "color_pipeline": self.color_pipeline,
+            "direct_scanout_requested": self.direct_scanout,
+            "allow_tearing": self.allow_tearing,
+            "placeholder_deferral": self.defer_placeholder,
+            "socket": self.socket_name,
+            "gamescope": false,
+            "plasma_shell": false,
+            "physical": Value::Null,
+        })
+    }
+}
+
+pub(crate) fn is_safe_socket_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && !name.contains("..")
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn is_virtual_sandbox_isolated() -> Result<bool> {
+    if Path::new("/dev/input").exists() || Path::new("/run/dbus/system_bus_socket").exists() {
+        return Ok(false);
+    }
+    let has_card = fs::read_dir("/dev/dri")?.try_fold(false, |found, e| {
+        Ok::<_, io::Error>(found || e?.file_name().as_encoded_bytes().starts_with(b"card"))
+    })?;
+    Ok(!has_card)
+}
+
+/// Complete, auditable specification for invoking standalone `kwin_wayland`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KwinCommandSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env_set: BTreeMap<String, String>,
+    pub env_remove: Vec<String>,
+}
+
+/// Build the standalone `kwin_wayland` command without Gamescope or Plasma shell.
+pub(crate) fn build_kwin_command(
+    settings: &KwinSettings,
+    kwin_bin: &Path,
+    isolated_config_dir: &Path,
+    runtime_dir: &Path,
+    previous_xdg_config: Option<&str>,
+    exit_with_session: Option<&str>,
+) -> Result<KwinCommandSpec> {
+    if !is_safe_socket_name(&settings.socket_name) {
+        return Err("invalid Wayland socket name".into());
+    }
+    let full_socket = runtime_dir.join(&settings.socket_name);
+    if full_socket.to_string_lossy().len() > MAX_UNIX_SOCKET_PATH_BYTES {
+        return Err("KWin Wayland socket path exceeds Unix sockaddr_un limit".into());
+    }
+    let mut args = Vec::new();
+    if settings.headless {
+        args.extend([
+            "--virtual".to_owned(),
+            "--width".to_owned(),
+            PANEL_PHYS_WIDTH.to_string(),
+            "--height".to_owned(),
+            PANEL_PHYS_HEIGHT.to_string(),
+        ]);
+    } else {
+        args.push("--drm".to_owned());
+        args.push("--xwayland".to_owned());
+    }
+    // Strip Plasma lockscreen, desktop global shortcuts, and KActivities bloat.
+    args.extend([
+        "--no-lockscreen".to_owned(),
+        "--no-global-shortcuts".to_owned(),
+        "--no-kactivities".to_owned(),
+        "--socket".to_owned(),
+        settings.socket_name.clone(),
+    ]);
+    if let Some(session_cmd) = exit_with_session {
+        if session_cmd.is_empty()
+            || session_cmd.contains(char::is_whitespace)
+            || session_cmd.contains('\0')
+        {
+            return Err("exit-with-session launcher path must not contain whitespace".into());
+        }
+        args.push("--exit-with-session".to_owned());
+        args.push(session_cmd.to_owned());
+    }
+
+    let mut env_set = BTreeMap::new();
+    env_set.insert("XDG_SESSION_TYPE".to_owned(), "wayland".to_owned());
+    env_set.insert("XDG_CURRENT_DESKTOP".to_owned(), "kwin-aurora".to_owned());
+    env_set.insert("QT_QPA_PLATFORM".to_owned(), "wayland".to_owned());
+    env_set.insert("DISABLE_LSFG_SGSR".to_owned(), "1".to_owned());
+    env_set.insert("DISABLE_GAMESCOPE_WSI".to_owned(), "1".to_owned());
+    env_set.insert("AURORA_COMPOSITOR".to_owned(), "kwin".to_owned());
+    env_set.insert(
+        "AURORA_WAYLAND_SESSION".to_owned(),
+        if settings.headless { "probe" } else { "drm" }.to_owned(),
+    );
+    env_set.insert(
+        "XDG_CONFIG_HOME".to_owned(),
+        isolated_config_dir.to_string_lossy().into_owned(),
+    );
+    env_set.insert(
+        "AURORA_PREVIOUS_CONFIG".to_owned(),
+        previous_xdg_config.unwrap_or("").to_owned(),
+    );
+    if settings.headless {
+        env_set.insert(
+            "KWIN_RENDER_NODES".to_owned(),
+            "/dev/dri/renderD128".to_owned(),
+        );
+    }
+    if settings.color_pipeline {
+        env_set.insert("KWIN_DRM_USE_COLOR_PIPELINE".to_owned(), "1".to_owned());
+    }
+    if !settings.direct_scanout {
+        env_set.insert("KWIN_DRM_NO_DIRECT_SCANOUT".to_owned(), "1".to_owned());
+    }
+
+    let mut env_remove = vec![
+        "ENABLE_GAMESCOPE_WSI".to_owned(),
+        "GAMESCOPE_WAYLAND_DISPLAY".to_owned(),
+        "SWAYSOCK".to_owned(),
+        "I3SOCK".to_owned(),
+        "WLR_ODIN_SCANOUT_ROTATION".to_owned(),
+        "WLR_ODIN_TRACE_FLIPS".to_owned(),
+        "LD_LIBRARY_PATH".to_owned(),
+        "LD_PRELOAD".to_owned(),
+        "KWIN_DRM_DEVICES".to_owned(),
+        "PLASMA_USE_QT_SCALING".to_owned(),
+    ];
+    if !settings.headless {
+        env_remove.push("KWIN_RENDER_NODES".to_owned());
+    }
+    if settings.direct_scanout {
+        env_remove.push("KWIN_DRM_NO_DIRECT_SCANOUT".to_owned());
+    }
+    if !settings.color_pipeline {
+        env_remove.push("KWIN_DRM_USE_COLOR_PIPELINE".to_owned());
+    }
+
+    Ok(KwinCommandSpec {
+        program: kwin_bin.to_path_buf(),
+        args,
+        env_set,
+        env_remove,
+    })
+}
+
+/// Output timing and display policy for Odin 3 `DSI-1` or `Virtual-0`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct OutputConfig {
+    pub headless: bool,
+    pub width: u32,
+    pub height: u32,
+    pub hz: u16,
+    pub native_mhz: Option<u32>,
+    pub transform: PanelTransform,
+    pub hdr: bool,
+    pub vrr: bool,
+    pub allow_tearing: bool,
+    pub brightness: Option<f64>,
+}
+
+impl OutputConfig {
+    pub(crate) fn from_settings(
+        settings: &KwinSettings,
+        native_mhz: Option<u32>,
+        brightness: Option<f64>,
+    ) -> Result<Self> {
+        if !matches!(settings.hz, 60 | 120) {
+            return Err("unsupported Odin 3 panel refresh rate".into());
+        }
+        if let Some(mhz) = native_mhz {
+            let expected = i64::from(settings.hz) * 1000;
+            if (i64::from(mhz) - expected).abs() >= 500 {
+                return Err("native panel millihertz disagrees with requested Hz".into());
+            }
+        }
+        if let Some(b) = brightness {
+            if !b.is_finite() || b <= 0.0 || b > 1.0 {
+                return Err("invalid panel brightness".into());
+            }
+        }
+        Ok(Self {
+            headless: settings.headless,
+            width: PANEL_PHYS_WIDTH,
+            height: PANEL_PHYS_HEIGHT,
+            hz: settings.hz,
+            native_mhz,
+            transform: settings.transform,
+            hdr: settings.hdr,
+            vrr: settings.vrr,
+            allow_tearing: settings.allow_tearing,
+            brightness,
+        })
+    }
+
+    pub(crate) fn refresh_mhz(&self) -> u32 {
+        self.native_mhz.unwrap_or_else(|| u32::from(self.hz) * 1000)
+    }
+
+    pub(crate) fn connector_name(&self) -> &'static str {
+        if self.headless {
+            VIRTUAL_CONNECTOR
+        } else {
+            PANEL_CONNECTOR
+        }
+    }
+
+    /// Generate a standalone KWin 6.8 `kwinoutputconfig.json` document.
+    pub(crate) fn to_kwin_output_json(&self) -> Value {
+        let mode = if self.headless {
+            // KWin 6.8 ships a 60 Hz Preferred virtual mode; Generated | Custom (10)
+            // installs a 120 Hz mode so VirtualOutput::applyChanges updates its timer.
+            json!({
+                "basic": {
+                    "width": self.width,
+                    "height": self.height,
+                    "refreshRate": self.refresh_mhz(),
+                },
+                "flags": if self.hz == 120 { 10 } else { 1 },
+            })
+        } else {
+            json!({
+                "width": self.width,
+                "height": self.height,
+                "refreshRate": self.refresh_mhz(),
+            })
+        };
+
+        let mut output = serde_json::Map::new();
+        output.insert("connectorName".into(), json!(self.connector_name()));
+        output.insert("autoRotation".into(), json!("Never"));
+        output.insert("scale".into(), json!(1.0));
+        output.insert("transform".into(), json!(self.transform.kwin_name()));
+        output.insert("mode".into(), mode.clone());
+        output.insert(
+            "vrrPolicy".into(),
+            json!(if self.vrr { "Automatic" } else { "Never" }),
+        );
+        output.insert("highDynamicRange".into(), json!(self.hdr));
+        output.insert("wideColorGamut".into(), json!(self.hdr));
+        output.insert("allowTearing".into(), json!(self.allow_tearing));
+        if self.headless && self.hz != 60 {
+            output.insert("customModes".into(), json!([mode]));
+        }
+        if let Some(brightness) = self.brightness {
+            output.insert("brightness".into(), json!(brightness));
+        }
+
+        let layout = json!({
+            "enabled": true,
+            "outputIndex": 0,
+            "position": { "x": 0, "y": 0 },
+            "priority": 0,
+            "replicationSource": "",
+        });
+
+        json!([
+            { "name": "outputs", "data": [Value::Object(output)] },
+            { "name": "setups", "data": [{ "lidClosed": false, "outputs": [layout] }] },
+        ])
+    }
+
+    /// Adapt an existing KWin `kwinoutputconfig.json` (including KWin 6.8 `cvt`
+    /// DRM timing entries) into an isolated game-mode config without ever
+    /// modifying the source file.
+    pub(crate) fn adapt_existing_kwin_output_json(&self, existing: &Value) -> Result<Value> {
+        if self.headless {
+            return Ok(self.to_kwin_output_json());
+        }
+        let mut cloned = existing.clone();
+        let groups = cloned
+            .as_array_mut()
+            .ok_or("kwinoutputconfig.json must be a JSON array")?;
+        let outputs_group = groups
+            .iter_mut()
+            .find(|g| g["name"] == "outputs")
+            .ok_or("missing outputs group in kwinoutputconfig.json")?;
+        let outputs = outputs_group["data"]
+            .as_array_mut()
+            .ok_or("missing outputs data array")?;
+        let mut dsi_matches: Vec<&mut Value> = outputs
+            .iter_mut()
+            .filter(|o| o["connectorName"] == PANEL_CONNECTOR)
+            .collect();
+        if dsi_matches.len() != 1 {
+            return Err("expected exactly one DSI-1 entry in kwinoutputconfig.json".into());
+        }
+        let selected = dsi_matches.remove(0);
+
+        // Validate physical panel geometry (handles both legacy/basic and KWin 6.8 cvt blocks).
+        let saved_mode = selected
+            .get("mode")
+            .ok_or("DSI-1 entry missing mode")?;
+        if let Some(cvt) = saved_mode.get("cvt") {
+            let hdisp = cvt["hdisplay"].as_u64();
+            let vdisp = cvt["vdisplay"].as_u64();
+            let clock = cvt["clock"].as_u64().unwrap_or(0);
+            if hdisp != Some(u64::from(PANEL_PHYS_WIDTH))
+                || vdisp != Some(u64::from(PANEL_PHYS_HEIGHT))
+                || clock == 0
+            {
+                return Err("unsupported KWin DRM cvt timing for DSI-1".into());
+            }
+        } else {
+            let basic = saved_mode.get("basic").unwrap_or(saved_mode);
+            if basic["width"].as_u64() != Some(u64::from(PANEL_PHYS_WIDTH))
+                || basic["height"].as_u64() != Some(u64::from(PANEL_PHYS_HEIGHT))
+            {
+                return Err("unexpected DSI-1 physical dimensions".into());
+            }
+        }
+
+        let obj = selected
+            .as_object_mut()
+            .ok_or("DSI-1 entry must be an object")?;
+        obj.insert("scale".into(), json!(1.0));
+        obj.insert("autoRotation".into(), json!("Never"));
+        obj.insert("transform".into(), json!(self.transform.kwin_name()));
+        obj.insert(
+            "mode".into(),
+            json!({
+                "width": self.width,
+                "height": self.height,
+                "refreshRate": self.refresh_mhz(),
+            }),
+        );
+        obj.insert(
+            "vrrPolicy".into(),
+            json!(if self.vrr { "Automatic" } else { "Never" }),
+        );
+        obj.insert("highDynamicRange".into(), json!(self.hdr));
+        obj.insert("wideColorGamut".into(), json!(self.hdr));
+        obj.insert("allowTearing".into(), json!(self.allow_tearing));
+        if let Some(brightness) = self.brightness {
+            obj.insert("brightness".into(), json!(brightness));
+        }
+        Ok(cloned)
+    }
+}
+
+/// Minimal KWin compositor config (`kwinrc`) and window rules (`kwinrulesrc`)
+/// tailored for fullscreen Game Mode, direct scanout, and placeholder deferral.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KwinRulesConfig {
+    pub allow_tearing: bool,
+    pub defer_placeholder: bool,
+    pub instant_animations: bool,
+}
+
+impl KwinRulesConfig {
+    pub(crate) fn from_settings(settings: &KwinSettings) -> Self {
+        Self {
+            allow_tearing: settings.allow_tearing,
+            defer_placeholder: settings.defer_placeholder,
+            instant_animations: true,
+        }
+    }
+
+    /// Generate `kwinrc` disabling desktop shell effects that block direct scanout.
+    pub(crate) fn render_kwinrc(&self) -> String {
+        let anim_factor = if self.instant_animations { "0" } else { "1" };
+        let tearing = if self.allow_tearing { "true" } else { "false" };
+        let desktops = if self.defer_placeholder { 2 } else { 1 };
+        format!(
+            "[Compositing]\n\
+             AllowTearing={tearing}\n\
+             AnimationDurationFactor={anim_factor}\n\
+             GLCore=true\n\
+             LatencyPolicy=Low\n\
+             WindowsBlockCompositing=false\n\
+             \n\
+             [Desktops]\n\
+             Number={desktops}\n\
+             Rows=1\n\
+             \n\
+             [Plugins]\n\
+             blurEnabled=false\n\
+             contrastEnabled=false\n\
+             fadeEnabled=false\n\
+             kscreenEnabled=false\n\
+             overviewEnabled=false\n\
+             presentwindowsEnabled=false\n\
+             screenedgeEnabled=false\n\
+             slideEnabled=false\n\
+             slidingpopupsEnabled=false\n\
+             translucencyEnabled=false\n\
+             wobblywindowsEnabled=false\n\
+             \n\
+             [Wayland]\n\
+             VirtualKeyboardEnabled=false\n\
+             \n\
+             [Windows]\n\
+             AutoRaise=false\n\
+             FocusPolicy=ClickToFocus\n\
+             FocusStealingPreventionLevel=0\n\
+             Placement=Maximizing\n"
+        )
+    }
+
+    /// Generate `kwinrulesrc` providing fullscreen, borderless, console-suppression,
+    /// and launcher placeholder deferral parity with `odin_sway`.
+    ///
+    /// Notice Aurora (`SteamInRust`) uses `fullscreenrule=3` (Apply Initially)
+    /// rather than `2` (Force), so games launched from Aurora can cleanly take
+    /// fullscreen without the launcher stealing it back.
+    pub(crate) fn render_kwinrulesrc(&self) -> String {
+        let mut rules = vec![
+            (
+                "aurora-launcher",
+                format!(
+                    "Description=Aurora Game Mode Launcher\n\
+                     wmclass={LAUNCHER_APP_ID}\n\
+                     wmclasscomplete=false\n\
+                     wmclassmatch=1\n\
+                     noborder=true\n\
+                     noborderrule=2\n\
+                     fullscreen=true\n\
+                     fullscreenrule=3\n\
+                     skiptaskbar=true\n\
+                     skiptaskbarrule=2\n\
+                     skippager=true\n\
+                     skippagerrule=2\n"
+                ),
+            ),
+            (
+                "aurora-console-defer",
+                "Description=Defer Wine/Proton Console Helpers\n\
+                 wmclass=conhost.exe|wineconsole.exe\n\
+                 wmclasscomplete=false\n\
+                 wmclassmatch=3\n\
+                 acceptfocus=false\n\
+                 acceptfocusrule=2\n\
+                 fullscreen=false\n\
+                 fullscreenrule=2\n\
+                 minimize=true\n\
+                 minimizerule=3\n\
+                 skiptaskbar=true\n\
+                 skiptaskbarrule=2\n\
+                 skippager=true\n\
+                 skippagerrule=2\n\
+                 skipswitcher=true\n\
+                 skipswitcherrule=2\n"
+                    .to_owned(),
+            ),
+        ];
+
+        if self.defer_placeholder {
+            rules.push((
+                "aurora-placeholder-defer",
+                format!(
+                    "Description=Aurora Placeholder Deferral Layering\n\
+                     wmclass={LAUNCHER_APP_ID}\n\
+                     wmclasscomplete=false\n\
+                     wmclassmatch=1\n\
+                     above=false\n\
+                     aboverule=2\n\
+                     fsplevel=1\n\
+                     fsplevelrule=2\n"
+                ),
+            ));
+        }
+
+        let ids: Vec<&str> = rules.iter().map(|(id, _)| *id).collect();
+        let mut out = format!("[General]\ncount={}\nrules={}\n", rules.len(), ids.join(","));
+        for (id, body) in rules {
+            out.push('\n');
+            out.push('[');
+            out.push_str(id);
+            out.push_str("]\n");
+            out.push_str(&body);
+        }
+        out
+    }
+}
+
+/// Identifies Wine/Proton console companion processes that must not steal
+/// fullscreen or trigger placeholder parking (parity with `odin_sway/focus.rs`).
+pub(crate) fn is_console_companion(comm: &str) -> bool {
+    ["conhost.exe", "wineconsole.exe"]
+        .iter()
+        .any(|n| comm.trim_end_matches('\n').eq_ignore_ascii_case(n))
+}
+
+/// Parse and validate an Aurora systemd game launch scope from `/proc/<pid>/cgroup`
+/// (exact parity with `odin_sway/focus.rs::launch_scope`).
+pub(crate) fn parse_game_launch_scope(cgroup: &str, launcher_pid: u32) -> Option<&str> {
+    if launcher_pid < 2 || cgroup.len() > 4096 {
+        return None;
+    }
+    let mut entries = cgroup.lines().filter_map(|s| s.strip_prefix("0::/"));
+    let path = entries.next()?;
+    if entries.next().is_some()
+        || path
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+    {
+        return None;
+    }
+    let (slice, leaf) = path.rsplit_once('/')?;
+    if slice.split('/').any(|p| p.ends_with(".scope")) {
+        return None;
+    }
+    let (app, owner) = leaf
+        .strip_prefix("app-aurora-game")?
+        .strip_suffix(".scope")?
+        .split_once('-')?;
+    let id = app.parse::<u32>().ok()?;
+    (id != 0 && id.to_string() == app && owner == launcher_pid.to_string()).then_some(path)
+}
+
+/// Window lifecycle event consumed by [`PlaceholderDeferralTracker`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DeferralEvent {
+    LauncherMapped {
+        window_id: u64,
+    },
+    GameWindowMapped {
+        window_id: u64,
+        pid: u32,
+        scope: String,
+        comm: String,
+        fullscreen: bool,
+    },
+    GameWindowClosed {
+        window_id: u64,
+        scope_populated: bool,
+    },
+    LauncherFocused,
+    Tick,
+}
+
+/// Action emitted by [`PlaceholderDeferralTracker`] for KWin window management.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DeferralAction {
+    None,
+    DeferLauncherPlaceholder {
+        launcher_window: u64,
+        game_window: u64,
+    },
+    RestoreLauncherFullscreen {
+        launcher_window: u64,
+    },
+}
+
+/// State machine mirroring `odin_sway/focus/split.rs` placeholder deferral:
+/// parks/defers Aurora while a verified game owns fullscreen, ignores console
+/// helpers, and restores Aurora after bounded grace once the game exits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlaceholderDeferralTracker {
+    launcher_window: Option<u64>,
+    active_game: Option<(u64, String)>,
+    launcher_deferred: bool,
+    pending_restore_since_ms: Option<u64>,
+}
+
+impl PlaceholderDeferralTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            launcher_window: None,
+            active_game: None,
+            launcher_deferred: false,
+            pending_restore_since_ms: None,
+        }
+    }
+
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.launcher_deferred
+    }
+
+    pub(crate) fn on_event(&mut self, event: DeferralEvent, now_ms: u64) -> DeferralAction {
+        match event {
+            DeferralEvent::LauncherMapped { window_id } => {
+                self.launcher_window = Some(window_id);
+                DeferralAction::None
+            }
+            DeferralEvent::GameWindowMapped {
+                window_id,
+                pid: _,
+                scope,
+                comm,
+                fullscreen,
+            } => {
+                if is_console_companion(&comm) || !fullscreen {
+                    return DeferralAction::None;
+                }
+                self.active_game = Some((window_id, scope));
+                self.pending_restore_since_ms = None;
+                if let Some(launcher_window) = self.launcher_window {
+                    if !self.launcher_deferred {
+                        self.launcher_deferred = true;
+                        return DeferralAction::DeferLauncherPlaceholder {
+                            launcher_window,
+                            game_window: window_id,
+                        };
+                    }
+                }
+                DeferralAction::None
+            }
+            DeferralEvent::GameWindowClosed {
+                window_id,
+                scope_populated,
+            } => {
+                let matches_active = self
+                    .active_game
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == window_id);
+                if !matches_active {
+                    return DeferralAction::None;
+                }
+                self.active_game = None;
+                if !self.launcher_deferred {
+                    return DeferralAction::None;
+                }
+                if !scope_populated {
+                    self.launcher_deferred = false;
+                    self.pending_restore_since_ms = None;
+                    return self.launcher_window.map_or(DeferralAction::None, |w| {
+                        DeferralAction::RestoreLauncherFullscreen { launcher_window: w }
+                    });
+                }
+                self.pending_restore_since_ms = Some(now_ms);
+                DeferralAction::None
+            }
+            DeferralEvent::LauncherFocused => {
+                // User explicitly brought the launcher back: stop pending auto-restore.
+                self.launcher_deferred = false;
+                self.pending_restore_since_ms = None;
+                DeferralAction::None
+            }
+            DeferralEvent::Tick => {
+                if let Some(since) = self.pending_restore_since_ms {
+                    if self.active_game.is_none()
+                        && self.launcher_deferred
+                        && now_ms.saturating_sub(since) >= DEFER_GRACE_MS
+                    {
+                        self.launcher_deferred = false;
+                        self.pending_restore_since_ms = None;
+                        return self.launcher_window.map_or(DeferralAction::None, |w| {
+                            DeferralAction::RestoreLauncherFullscreen { launcher_window: w }
+                        });
+                    }
+                }
+                DeferralAction::None
+            }
+        }
+    }
+}
+
+/// Safe one-shot rollback record stored strictly inside private runtime storage.
+///
+/// Because standalone KWin never mutates system display-manager files or the
+/// user's Plasma `~/.config/kwin*` files, removing this volatile runtime state
+/// on exit (or automatic kernel tmpfs reset on reboot) guarantees return to the
+/// user's normal session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RollbackRecord {
+    pub schema: String,
+    pub pid: u32,
+    pub boot_id: String,
+    pub session_dir: PathBuf,
+    pub socket_name: String,
+    pub previous_xdg_config: Option<String>,
+    pub saved_brightness: Option<(u64, u64)>,
+    pub armed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StaleRollbackOutcome {
+    Clean,
+    ReclaimedFromPreviousBoot,
+    ReclaimedDeadSession { previous_pid: u32 },
+    ActiveSessionConflict { active_pid: u32 },
+}
+
+pub(crate) struct RollbackGuard {
+    marker_path: PathBuf,
+    record: RollbackRecord,
+    disarmed: bool,
+}
+
+impl RollbackGuard {
+    /// Inspect an existing rollback marker before arming a new one-shot session.
+    pub(crate) fn inspect_and_reclaim_stale(
+        marker_path: &Path,
+        current_boot_id: &str,
+        pid_alive: impl Fn(u32) -> bool,
+    ) -> Result<StaleRollbackOutcome> {
+        let meta = match fs::symlink_metadata(marker_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(StaleRollbackOutcome::Clean);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("refusing non-regular rollback marker".into());
+        }
+        let raw = fs::read_to_string(marker_path)?;
+        let rec: RollbackRecord = serde_json::from_str(&raw)?;
+        if rec.schema != ROLLBACK_SCHEMA {
+            return Err("unexpected rollback marker schema".into());
+        }
+        if rec.boot_id != current_boot_id {
+            cleanup_session_files(&rec.session_dir, &rec.socket_name);
+            let _ = fs::remove_file(marker_path);
+            return Ok(StaleRollbackOutcome::ReclaimedFromPreviousBoot);
+        }
+        if pid_alive(rec.pid) {
+            return Ok(StaleRollbackOutcome::ActiveSessionConflict {
+                active_pid: rec.pid,
+            });
+        }
+        cleanup_session_files(&rec.session_dir, &rec.socket_name);
+        let _ = fs::remove_file(marker_path);
+        Ok(StaleRollbackOutcome::ReclaimedDeadSession {
+            previous_pid: rec.pid,
+        })
+    }
+
+    /// Arm a one-shot rollback guard using exclusive file creation (`create_new`).
+    pub(crate) fn arm(marker_path: PathBuf, record: RollbackRecord) -> Result<Self> {
+        if let Some(parent) = marker_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if fs::symlink_metadata(&marker_path).is_ok() {
+            return Err("rollback marker already exists".into());
+        }
+        let payload = serde_json::to_vec_pretty(&record)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        use std::io::Write;
+        let mut file = opts.open(&marker_path)?;
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        Ok(Self {
+            marker_path,
+            record,
+            disarmed: false,
+        })
+    }
+
+    pub(crate) fn record(&self) -> &RollbackRecord {
+        &self.record
+    }
+
+    /// Explicitly disarm and clean up isolated session files. Safe to call once;
+    /// subsequent calls (including `Drop`) are no-ops.
+    pub(crate) fn disarm(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        self.disarmed = true;
+        cleanup_session_files(&self.record.session_dir, &self.record.socket_name);
+        let _ = fs::remove_file(&self.marker_path);
+    }
+}
+
+impl Drop for RollbackGuard {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
+fn cleanup_session_files(session_dir: &Path, socket_name: &str) {
+    let known_files = [
+        "kwinoutputconfig.json",
+        "kwinrc",
+        "kwinrulesrc",
+        "ready",
+        socket_name,
+    ];
+    for name in known_files {
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+            continue;
+        }
+        let path = session_dir.join(name);
+        if fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink()) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    let _ = fs::remove_dir(session_dir);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn current_boot_id() -> String {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|_| "unknown-boot".to_owned())
+}
+
+// ============================================================================
+// DRM Plane Probing & Direct-Scanout A/B Telemetry Parity (matches odin_sway)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum CompositorKind {
+    Kwin,
+    Sway,
+    SwayVk,
+}
+
+impl CompositorKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Kwin => "kwin",
+            Self::Sway => "sway",
+            Self::SwayVk => "sway-vk",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DirectScanoutState {
+    DirectScanoutActive,
+    GpuComposited,
+    Intermittent,
+    Unconfirmed,
+    Virtual,
+}
+
+/// Exact row emitted by `tools/odin3-planes.c` (one JSON object per line).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DrmPlaneSnapshot {
+    pub t_ns: u64,
+    pub plane: u32,
+    #[serde(rename = "type")]
+    pub plane_type: String,
+    pub crtc: u32,
+    pub panel_crtc: u32,
+    pub fb: u32,
+    pub stable: bool,
+    pub rotation_mask: u64,
+    pub source_xywh: [f64; 4],
+    pub origin: [i32; 2],
+    pub destination: [u32; 2],
+    #[serde(default)]
+    pub zpos: Option<u64>,
+    #[serde(default)]
+    pub alpha: Option<u64>,
+    #[serde(default)]
+    pub pixel_blend_mode: Option<u64>,
+    #[serde(default)]
+    pub buffer: Option<[u32; 2]>,
+    #[serde(default)]
+    pub fourcc: Option<String>,
+    #[serde(default)]
+    pub modifier: Option<String>,
+    #[serde(default)]
+    pub qcom_compressed: Option<bool>,
+}
+
+/// Classification of one KMS plane observation (parity with `odin3-scanout-test.py::panel_sample`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PlaneSampleKind {
+    RotatedPrimary(PlaneSignature),
+    PreRotatedPrimary(PlaneSignature),
+    Overlay,
+    MultiplePrimaries,
+    Blended,
+    Different,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PlaneSignature {
+    pub crtc: u32,
+    pub plane: u32,
+    pub rotation_mask: u64,
+    pub fourcc: String,
+    pub modifier: Option<String>,
+    pub fb: u32,
+}
+
+pub(crate) fn parse_drm_plane_ndjson(raw: &str) -> Result<Vec<DrmPlaneSnapshot>> {
+    let mut rows = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        rows.push(serde_json::from_str::<DrmPlaneSnapshot>(trimmed)?);
+    }
+    Ok(rows)
+}
+
+/// Classify a single DRM plane snapshot without guessing ownership from FPS or renderer.
+pub(crate) fn classify_drm_planes(
+    rows: &[DrmPlaneSnapshot],
+    expected_buffer: [u32; 2],
+    wl_transform: u32,
+    window_ns: Option<[u64; 2]>,
+) -> PlaneSampleKind {
+    if rows.is_empty() {
+        return PlaneSampleKind::Unknown;
+    }
+    // Reject duplicate plane IDs or zero IDs.
+    let mut seen_planes = std::collections::HashSet::new();
+    let mut panel_crtc: Option<u32> = None;
+    for r in rows {
+        if r.plane == 0 || r.crtc == 0 || r.panel_crtc == 0 || !seen_planes.insert(r.plane) {
+            return PlaneSampleKind::Unknown;
+        }
+        match panel_crtc {
+            None => panel_crtc = Some(r.panel_crtc),
+            Some(prev) if prev != r.panel_crtc => return PlaneSampleKind::Unknown,
+            Some(_) => {}
+        }
+    }
+    let Some(panel_crtc) = panel_crtc else {
+        return PlaneSampleKind::Unknown;
+    };
+    let attached: Vec<&DrmPlaneSnapshot> = rows.iter().filter(|r| r.crtc == panel_crtc).collect();
+    if attached.is_empty() {
+        return PlaneSampleKind::Unknown;
+    }
+    for r in &attached {
+        if !r.stable {
+            return PlaneSampleKind::Unknown;
+        }
+        if let Some([start, end]) = window_ns {
+            if r.t_ns < start || r.t_ns > end {
+                return PlaneSampleKind::Unknown;
+            }
+        }
+    }
+    if attached.iter().any(|r| r.plane_type == "overlay") {
+        return PlaneSampleKind::Overlay;
+    }
+    let non_cursor: Vec<&DrmPlaneSnapshot> = attached
+        .into_iter()
+        .filter(|r| r.plane_type != "cursor")
+        .collect();
+    let primary_count = non_cursor
+        .iter()
+        .filter(|r| r.plane_type == "primary")
+        .count();
+    if primary_count > 1 {
+        return PlaneSampleKind::MultiplePrimaries;
+    }
+    if non_cursor.len() != 1 || non_cursor[0].plane_type != "primary" {
+        return PlaneSampleKind::Unknown;
+    }
+    let p = non_cursor[0];
+    if p.alpha.is_some_and(|a| a != 65535) {
+        return PlaneSampleKind::Blended;
+    }
+    let (Some(buffer), Some(fourcc)) = (p.buffer, p.fourcc.as_ref()) else {
+        return PlaneSampleKind::Unknown;
+    };
+    if p.fb == 0 {
+        return PlaneSampleKind::Unknown;
+    }
+    let expected_src = [0.0, 0.0, f64::from(expected_buffer[0]), f64::from(expected_buffer[1])];
+    if buffer != expected_buffer
+        || p.source_xywh != expected_src
+        || p.origin != [0, 0]
+        || p.destination != [PANEL_PHYS_WIDTH, PANEL_PHYS_HEIGHT]
+    {
+        return PlaneSampleKind::Different;
+    }
+    let sig = PlaneSignature {
+        crtc: p.crtc,
+        plane: p.plane,
+        rotation_mask: p.rotation_mask,
+        fourcc: fourcc.clone(),
+        modifier: p.modifier.clone(),
+        fb: p.fb,
+    };
+    if expected_buffer == [LOGICAL_WIDTH, LOGICAL_HEIGHT]
+        && wl_transform == 0
+        && matches!(p.rotation_mask, DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270)
+    {
+        PlaneSampleKind::RotatedPrimary(sig)
+    } else if expected_buffer == [PANEL_PHYS_WIDTH, PANEL_PHYS_HEIGHT]
+        && matches!(wl_transform, 1 | 3)
+        && p.rotation_mask == DRM_MODE_ROTATE_0
+    {
+        PlaneSampleKind::PreRotatedPrimary(sig)
+    } else {
+        PlaneSampleKind::Different
+    }
+}
+
+/// Frame time percentiles in milliseconds (nearest-rank, matching `odin3-scanout-test.py`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct FrameTimePercentiles {
+    pub p50_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+    pub p99_ms: Option<f64>,
+    pub max_ms: Option<f64>,
+}
+
+impl FrameTimePercentiles {
+    pub(crate) fn from_intervals_ns(intervals_ns: &[u64]) -> Self {
+        if intervals_ns.is_empty() {
+            return Self {
+                p50_ms: None,
+                p95_ms: None,
+                p99_ms: None,
+                max_ms: None,
+            };
+        }
+        let mut sorted = intervals_ns.to_vec();
+        sorted.sort_unstable();
+        let rank = |q: usize| -> f64 {
+            let idx = (sorted.len() * q).div_ceil(100).saturating_sub(1);
+            round_ms(sorted[idx])
+        };
+        Self {
+            p50_ms: Some(rank(50)),
+            p95_ms: Some(rank(95)),
+            p99_ms: Some(rank(99)),
+            max_ms: sorted.last().copied().map(round_ms),
+        }
+    }
+
+    pub(crate) fn as_interval_ms_array(&self) -> Option<[f64; 3]> {
+        Some([self.p50_ms?, self.p95_ms?, self.p99_ms?])
+    }
+}
+
+fn round_ms(ns: u64) -> f64 {
+    ((ns as f64 / 1_000_000.0) * 1000.0).round() / 1000.0
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FrameCounters {
+    pub submitted: u64,
+    pub presented: u64,
+    pub dropped: u64,
+    pub discarded: u64,
+    pub timed_out: u64,
+    pub missed_slots: u64,
+    pub zero_copy: u64,
+    pub hardware: u64,
+    pub vsync: u64,
+    pub long_intervals: u64,
+}
+
+/// Parity snapshot with `odin_sway::feedback::Record`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BeforeMenuSnapshot {
+    pub version: u8,
+    pub frames: u8,
+    pub hardware: u8,
+    pub direct: u8,
+    pub zero_copy: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SystemMetrics {
+    pub power_watts: Option<f64>,
+    pub cpu_one_core_pct: Option<f64>,
+    pub gpu_busy_pct: Option<f64>,
+    /// Optional: KWin with DRM capabilities may deny `smaps_rollup` reads.
+    pub compositor_pss_kib: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DisplayFeatureFlags {
+    pub hdr_requested: bool,
+    pub hdr_active: Option<bool>,
+    pub hdr_metadata_property: Option<bool>,
+    pub plane_color_pipeline: Option<bool>,
+    pub vrr_requested: bool,
+    pub vrr_active: Option<bool>,
+    pub tearing_allowed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PhaseTelemetry {
+    pub submitted: u64,
+    pub presented: u64,
+    pub dropped: u64,
+    pub zero: u64,
+    pub hardware: u64,
+    pub long: u64,
+    pub interval_ms: [f64; 3],
+    pub verdict: String,
+    pub observations: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ThreePhaseSummary {
+    pub full: PhaseTelemetry,
+    pub menu: PhaseTelemetry,
+    pub resumed: PhaseTelemetry,
+}
+
+/// Unified A/B telemetry report shared between KWin and Sway runs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct TelemetryReport {
+    pub schema: String,
+    pub compositor: CompositorKind,
+    pub variant: String,
+    pub scope: String,
+    pub output: String,
+    pub output_hz: u16,
+    pub pre_rotated: bool,
+    pub scanout_state: DirectScanoutState,
+    pub direct_scanout_active: bool,
+    pub verdict: String,
+    pub frame_time_ms: FrameTimePercentiles,
+    pub frames: FrameCounters,
+    pub metrics: SystemMetrics,
+    pub display_flags: DisplayFeatureFlags,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_menu: Option<BeforeMenuSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phases: Option<ThreePhaseSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planes: Vec<DrmPlaneSnapshot>,
+}
+
+impl TelemetryReport {
+    /// Evaluate direct-scanout state strictly from presentation counters and
+    /// independent DRM plane observations (never guessed from FPS or renderer).
+    pub(crate) fn evaluate_scanout_state(
+        is_panel: bool,
+        frames: &FrameCounters,
+        plane_samples: &[PlaneSampleKind],
+        streak_frames: u64,
+    ) -> (DirectScanoutState, &'static str) {
+        if !is_panel {
+            return (DirectScanoutState::Virtual, "virtual");
+        }
+        if frames.presented == 0 {
+            return (DirectScanoutState::Unconfirmed, "insufficient");
+        }
+        if frames.zero_copy == 0 {
+            return (DirectScanoutState::GpuComposited, "no-zero-copy");
+        }
+        if frames.zero_copy != frames.presented {
+            return (DirectScanoutState::Intermittent, "intermittent");
+        }
+        if plane_samples
+            .iter()
+            .any(|s| matches!(s, PlaneSampleKind::Overlay))
+        {
+            return (DirectScanoutState::GpuComposited, "overlay-present");
+        }
+        if plane_samples
+            .iter()
+            .any(|s| matches!(s, PlaneSampleKind::MultiplePrimaries))
+        {
+            return (DirectScanoutState::Unconfirmed, "ambiguous-primary");
+        }
+        if plane_samples
+            .iter()
+            .any(|s| matches!(s, PlaneSampleKind::Blended))
+        {
+            return (DirectScanoutState::GpuComposited, "blended");
+        }
+        let mut consistent_sig: Option<(u32, u32, u64, &str, Option<&str>)> = None;
+        let mut fbs = std::collections::HashSet::new();
+        for sample in plane_samples {
+            let sig = match sample {
+                PlaneSampleKind::RotatedPrimary(s) | PlaneSampleKind::PreRotatedPrimary(s) => s,
+                _ => return (DirectScanoutState::Unconfirmed, "insufficient"),
+            };
+            let key = (
+                sig.crtc,
+                sig.plane,
+                sig.rotation_mask,
+                sig.fourcc.as_str(),
+                sig.modifier.as_deref(),
+            );
+            match consistent_sig {
+                None => consistent_sig = Some(key),
+                Some(prev) if prev != key => {
+                    return (DirectScanoutState::Unconfirmed, "insufficient");
+                }
+                Some(_) => {}
+            }
+            fbs.insert(sig.fb);
+        }
+        let all_hw = frames.hardware == frames.presented;
+        let lossless = frames.dropped == 0 && frames.submitted == frames.presented;
+        if plane_samples.len() >= 3
+            && fbs.len() >= 2
+            && frames.zero_copy >= streak_frames
+            && all_hw
+            && lossless
+        {
+            (DirectScanoutState::DirectScanoutActive, "primary-consistent")
+        } else {
+            (DirectScanoutState::Unconfirmed, "insufficient")
+        }
+    }
+
+    /// Convert a Sway run object from `docs/odin3-internal-panel.json` (emitted by
+    /// `tools/odin3-panel-report.py`) into the unified [`TelemetryReport`] schema.
+    pub(crate) fn from_sway_panel_run(run: &Value) -> Result<Self> {
+        let compositor = match run["compositor"].as_str() {
+            Some("sway") => CompositorKind::Sway,
+            Some("sway-vk") => CompositorKind::SwayVk,
+            Some("kwin") => CompositorKind::Kwin,
+            _ => return Err("unknown compositor in panel run".into()),
+        };
+        let variant = run["variant"]
+            .as_str()
+            .ok_or("missing variant")?
+            .to_owned();
+        let output_hz = u16::try_from(run["output_hz"].as_u64().ok_or("missing output_hz")?)?;
+        let pre_rotated = run["pre_rotated"].as_bool().ok_or("missing pre_rotated")?;
+        let totals = &run["totals"];
+        let discarded = totals["discarded"].as_u64().unwrap_or(0);
+        let timed_out = totals["timed_out"].as_u64().unwrap_or(0);
+        let hw_clock = totals["hw_clock"].as_u64().unwrap_or(0);
+        let hw_completion = totals["hw_completion"].as_u64().unwrap_or(0);
+
+        let parse_phase = |name: &str| -> Result<PhaseTelemetry> {
+            let p = &run["phases"][name];
+            let submitted = p["submitted"].as_u64().ok_or("missing phase submitted")?;
+            let presented = p["presented"].as_u64().ok_or("missing phase presented")?;
+            let arr = p["interval_ms"]
+                .as_array()
+                .ok_or("missing phase interval_ms")?;
+            if arr.len() != 3 {
+                return Err("expected [p50, p95, p99] interval_ms".into());
+            }
+            let interval_ms = [
+                arr[0].as_f64().ok_or("invalid p50")?,
+                arr[1].as_f64().ok_or("invalid p95")?,
+                arr[2].as_f64().ok_or("invalid p99")?,
+            ];
+            Ok(PhaseTelemetry {
+                submitted,
+                presented,
+                dropped: submitted.saturating_sub(presented),
+                zero: p["zero"].as_u64().unwrap_or(0),
+                hardware: p["hardware"].as_u64().unwrap_or(0),
+                long: p["long"].as_u64().unwrap_or(0),
+                interval_ms,
+                verdict: p["verdict"].as_str().unwrap_or("unknown").to_owned(),
+                observations: p["observations"].as_u64().unwrap_or(0) as usize,
+            })
+        };
+
+        let full = parse_phase("full")?;
+        let menu = parse_phase("menu")?;
+        let resumed = parse_phase("resumed")?;
+
+        let verdict = full.verdict.clone();
+        let scanout_state = match verdict.as_str() {
+            "primary-consistent" => DirectScanoutState::DirectScanoutActive,
+            "no-zero-copy" | "overlay-present" | "blended" => DirectScanoutState::GpuComposited,
+            "intermittent" => DirectScanoutState::Intermittent,
+            _ => DirectScanoutState::Unconfirmed,
+        };
+        let pss = run["pss_kib"]
+            .as_array()
+            .and_then(|a| a.iter().filter_map(Value::as_u64).max());
+
+        let frames = FrameCounters {
+            submitted: totals["submitted"].as_u64().unwrap_or(0),
+            presented: totals["presented"].as_u64().unwrap_or(0),
+            dropped: discarded.saturating_add(timed_out),
+            discarded,
+            timed_out,
+            missed_slots: totals["missed_slots"].as_u64().unwrap_or(0),
+            zero_copy: totals["zero_copy"].as_u64().unwrap_or(0),
+            hardware: hw_clock.min(hw_completion),
+            vsync: totals["vsync"].as_u64().unwrap_or(0),
+            long_intervals: full.long + menu.long + resumed.long,
+        };
+
+        let frame_time_ms = FrameTimePercentiles {
+            p50_ms: Some(full.interval_ms[0]),
+            p95_ms: Some(full.interval_ms[1]),
+            p99_ms: Some(full.interval_ms[2]),
+            max_ms: run["phases"]["full"]["max_interval_ms"].as_f64(),
+        };
+
+        Ok(Self {
+            schema: TELEMETRY_SCHEMA.to_owned(),
+            compositor,
+            variant,
+            scope: "panel".to_owned(),
+            output: PANEL_CONNECTOR.to_owned(),
+            output_hz,
+            pre_rotated,
+            direct_scanout_active: scanout_state == DirectScanoutState::DirectScanoutActive,
+            scanout_state,
+            verdict,
+            frame_time_ms,
+            frames,
+            metrics: SystemMetrics {
+                power_watts: None,
+                cpu_one_core_pct: run["cpu_one_core_pct"].as_f64(),
+                gpu_busy_pct: None,
+                compositor_pss_kib: pss,
+            },
+            display_flags: DisplayFeatureFlags::default(),
+            before_menu: None,
+            phases: Some(ThreePhaseSummary {
+                full,
+                menu,
+                resumed,
+            }),
+            planes: Vec::new(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ScanoutParity {
+    BothDirect,
+    SwayOnly,
+    KwinOnly,
+    NeitherDirect,
+    Unconfirmed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AbComparison {
+    pub schema: String,
+    pub comparable: bool,
+    pub baseline_compositor: CompositorKind,
+    pub candidate_compositor: CompositorKind,
+    pub output_hz: u16,
+    pub scanout_parity: ScanoutParity,
+    pub p50_delta_ms: Option<f64>,
+    pub p95_delta_ms: Option<f64>,
+    pub p99_delta_ms: Option<f64>,
+    pub dropped_delta: i64,
+    pub power_delta_watts: Option<f64>,
+    pub cpu_delta_pct: Option<f64>,
+    pub gpu_delta_pct: Option<f64>,
+}
+
+/// Compare a Sway baseline report against a KWin candidate report.
+pub(crate) fn compare_ab(sway: &TelemetryReport, kwin: &TelemetryReport) -> AbComparison {
+    let comparable = sway.schema == TELEMETRY_SCHEMA
+        && kwin.schema == TELEMETRY_SCHEMA
+        && sway.scope == kwin.scope
+        && sway.output_hz == kwin.output_hz
+        && sway.pre_rotated == kwin.pre_rotated;
+
+    let scanout_parity = match (sway.scanout_state, kwin.scanout_state) {
+        (DirectScanoutState::DirectScanoutActive, DirectScanoutState::DirectScanoutActive) => {
+            ScanoutParity::BothDirect
+        }
+        (DirectScanoutState::DirectScanoutActive, DirectScanoutState::GpuComposited) => {
+            ScanoutParity::SwayOnly
+        }
+        (DirectScanoutState::GpuComposited, DirectScanoutState::DirectScanoutActive) => {
+            ScanoutParity::KwinOnly
+        }
+        (DirectScanoutState::GpuComposited, DirectScanoutState::GpuComposited) => {
+            ScanoutParity::NeitherDirect
+        }
+        _ => ScanoutParity::Unconfirmed,
+    };
+
+    let diff_opt = |a: Option<f64>, b: Option<f64>| -> Option<f64> {
+        Some(((b? - a?) * 1000.0).round() / 1000.0)
+    };
+
+    AbComparison {
+        schema: TELEMETRY_SCHEMA.to_owned(),
+        comparable,
+        baseline_compositor: sway.compositor,
+        candidate_compositor: kwin.compositor,
+        output_hz: kwin.output_hz,
+        scanout_parity,
+        p50_delta_ms: diff_opt(sway.frame_time_ms.p50_ms, kwin.frame_time_ms.p50_ms),
+        p95_delta_ms: diff_opt(sway.frame_time_ms.p95_ms, kwin.frame_time_ms.p95_ms),
+        p99_delta_ms: diff_opt(sway.frame_time_ms.p99_ms, kwin.frame_time_ms.p99_ms),
+        dropped_delta: (kwin.frames.dropped as i64) - (sway.frames.dropped as i64),
+        power_delta_watts: diff_opt(sway.metrics.power_watts, kwin.metrics.power_watts),
+        cpu_delta_pct: diff_opt(sway.metrics.cpu_one_core_pct, kwin.metrics.cpu_one_core_pct),
+        gpu_delta_pct: diff_opt(sway.metrics.gpu_busy_pct, kwin.metrics.gpu_busy_pct),
+    }
+}
+
+/// Read-only sysfs probe helpers for power (Watts) and GPU utilization (%).
+pub(crate) fn parse_power_supply_watts(
+    power_now_uw: Option<&str>,
+    current_now_ua: Option<&str>,
+    voltage_now_uv: Option<&str>,
+) -> Option<f64> {
+    if let Some(uw) = power_now_uw.and_then(|s| s.trim().parse::<i64>().ok()) {
+        let w = (uw.unsigned_abs() as f64) / 1_000_000.0;
+        if w.is_finite() && w > 0.0 && w < 100.0 {
+            return Some((w * 1000.0).round() / 1000.0);
+        }
+    }
+    let ua = current_now_ua?.trim().parse::<i64>().ok()?.unsigned_abs() as f64;
+    let uv = voltage_now_uv?.trim().parse::<i64>().ok()?.unsigned_abs() as f64;
+    let w = (ua * uv) / 1_000_000_000_000.0;
+    (w.is_finite() && w > 0.0 && w < 100.0).then(|| (w * 1000.0).round() / 1000.0)
+}
+
+pub(crate) fn parse_gpu_busy_pct(raw: &str) -> Option<f64> {
+    // Supports Qualcomm kgsl ("42 %") and devfreq gpubusy ("<busy> <total>").
+    let trimmed = raw.trim();
+    if let Some(pct_str) = trimmed.strip_suffix('%') {
+        let v = pct_str.trim().parse::<f64>().ok()?;
+        return (v.is_finite() && (0.0..=100.0).contains(&v)).then(|| (v * 10.0).round() / 10.0);
+    }
+    let mut parts = trimmed.split_ascii_whitespace();
+    let busy: f64 = parts.next()?.parse().ok()?;
+    let total: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !busy.is_finite() || !total.is_finite() || total <= 0.0 {
+        return None;
+    }
+    let pct = (busy / total) * 100.0;
+    (0.0..=100.0).contains(&pct).then(|| (pct * 10.0).round() / 10.0)
+}
+
+// ============================================================================
+// Linux ARM64 Standalone Supervisor & CLI Handlers
+// ============================================================================
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn report_plan(args: &[impl AsRef<OsStr>]) -> Result<()> {
+    let settings = KwinSettings::parse(args)?;
+    println!("{}", settings.plan_json());
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn report_telemetry(args: &[impl AsRef<OsStr>]) -> Result<()> {
+    let mut iter = args.iter().map(|s| s.as_ref().to_str());
+    let mut planes_path: Option<PathBuf> = None;
+    let mut baseline_path: Option<PathBuf> = None;
+    let mut hz: u16 = 120;
+    let mut headless = false;
+    while let Some(arg) = iter.next() {
+        match arg {
+            Some("--planes") => {
+                let p = iter.next().flatten().ok_or("missing --planes path")?;
+                planes_path = Some(PathBuf::from(p));
+            }
+            Some("--sway-baseline") => {
+                let p = iter.next().flatten().ok_or("missing --sway-baseline path")?;
+                baseline_path = Some(PathBuf::from(p));
+            }
+            Some("--60hz") => hz = 60,
+            Some("--120hz") => hz = 120,
+            Some("--virtual") => headless = true,
+            _ => return Err("unknown --odin-kwin-telemetry option".into()),
+        }
+    }
+    let planes = if let Some(path) = planes_path {
+        parse_drm_plane_ndjson(&fs::read_to_string(path)?)?
+    } else {
+        Vec::new()
+    };
+    let sample = classify_drm_planes(&planes, [LOGICAL_WIDTH, LOGICAL_HEIGHT], 0, None);
+    let sample_slice = if planes.is_empty() {
+        Vec::new()
+    } else {
+        vec![sample]
+    };
+    let frames = FrameCounters::default();
+    let (scanout_state, verdict) =
+        TelemetryReport::evaluate_scanout_state(!headless, &frames, &sample_slice, u64::from(hz / 4));
+    let report = TelemetryReport {
+        schema: TELEMETRY_SCHEMA.to_owned(),
+        compositor: CompositorKind::Kwin,
+        variant: "stock".to_owned(),
+        scope: if headless { "virtual" } else { "panel" }.to_owned(),
+        output: if headless { VIRTUAL_CONNECTOR } else { PANEL_CONNECTOR }.to_owned(),
+        output_hz: hz,
+        pre_rotated: false,
+        direct_scanout_active: scanout_state == DirectScanoutState::DirectScanoutActive,
+        scanout_state,
+        verdict: verdict.to_owned(),
+        frame_time_ms: FrameTimePercentiles::from_intervals_ns(&[]),
+        frames,
+        metrics: probe_host_metrics(),
+        display_flags: DisplayFeatureFlags::default(),
+        before_menu: None,
+        phases: None,
+        planes,
+    };
+    if let Some(base) = baseline_path {
+        let sway_val: Value = serde_json::from_slice(&fs::read(base)?)?;
+        let sway_report = TelemetryReport::from_sway_panel_run(&sway_val)?;
+        let ab = compare_ab(&sway_report, &report);
+        println!("{}", serde_json::to_string(&json!({ "report": report, "ab": ab }))?);
+    } else {
+        println!("{}", serde_json::to_string(&report)?);
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn probe_host_metrics() -> SystemMetrics {
+    let power_watts = fs::read_dir("/sys/class/power_supply")
+        .ok()
+        .and_then(|entries| {
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                let kind = fs::read_to_string(dir.join("type")).ok();
+                if kind.as_deref().map(str::trim) != Some("Battery") {
+                    continue;
+                }
+                let p = fs::read_to_string(dir.join("power_now")).ok();
+                let c = fs::read_to_string(dir.join("current_now")).ok();
+                let v = fs::read_to_string(dir.join("voltage_now")).ok();
+                if let Some(w) = parse_power_supply_watts(p.as_deref(), c.as_deref(), v.as_deref()) {
+                    return Some(w);
+                }
+            }
+            None
+        });
+    let gpu_busy_pct = fs::read_to_string("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage")
+        .ok()
+        .and_then(|s| parse_gpu_busy_pct(&s));
+    SystemMetrics {
+        power_watts,
+        cpu_one_core_pct: None,
+        gpu_busy_pct,
+        compositor_pss_kib: None,
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn run_rollback_cli(args: &[impl AsRef<OsStr>]) -> Result<()> {
+    if !args.is_empty() {
+        return Err("--odin-kwin-rollback takes no extra arguments".into());
+    }
+    let runtime = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("no runtime directory")?);
+    let marker = runtime.join("aurora-kwin-rollback.json");
+    let boot = current_boot_id();
+    let outcome = RollbackGuard::inspect_and_reclaim_stale(&marker, &boot, |pid| {
+        Path::new("/proc").join(pid.to_string()).exists()
+    })?;
+    println!("{}", json!({ "rollback": format!("{outcome:?}") }));
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn spawn_with_pdeathsig(cmd: &mut Command) -> io::Result<Child> {
+    let parent = std::process::id();
+    // SAFETY: single-threaded supervisor invokes only async-signal-safe syscalls.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent as i32 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        });
+    }
+    cmd.kill_on_drop(true).spawn()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+async fn stop_child(child: &mut Child) -> io::Result<()> {
+    if let Some(pid) = child.id() {
+        // SAFETY: direct unreaped child PID cannot be recycled yet.
+        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        match timeout(Duration::from_secs(4), child.wait()).await {
+            Ok(res) => {
+                res?;
+            }
+            Err(_) => child.kill().await?,
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn finished(name: &str, status: ExitStatus) -> Result<()> {
+    if !status.success() {
+        return Err(format!("{name} ended with {status}").into());
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+async fn supervise(settings: KwinSettings) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    let exe = env::current_exe()?;
+    let root = exe.parent().ok_or("missing application directory")?;
+    let runtime = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("no runtime directory")?);
+    let rt_meta = fs::symlink_metadata(&runtime)?;
+    // SAFETY: geteuid has no preconditions.
+    if !runtime.is_absolute()
+        || !rt_meta.is_dir()
+        || rt_meta.uid() != unsafe { libc::geteuid() }
+        || rt_meta.mode() & 0o077 != 0
+    {
+        return Err("expected a private XDG_RUNTIME_DIR".into());
+    }
+
+    let marker_path = runtime.join("aurora-kwin-rollback.json");
+    let boot_id = current_boot_id();
+    if let StaleRollbackOutcome::ActiveSessionConflict { active_pid } =
+        RollbackGuard::inspect_and_reclaim_stale(&marker_path, &boot_id, |pid| {
+            Path::new("/proc").join(pid.to_string()).exists()
+        })?
+    {
+        return Err(format!("another Aurora KWin session is active (pid {active_pid})").into());
+    }
+
+    let session_dir = runtime.join(format!("aurora-kwin-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&session_dir)?;
+
+    let prev_config = env::var("XDG_CONFIG_HOME").ok();
+    let mut rollback = RollbackGuard::arm(
+        marker_path,
+        RollbackRecord {
+            schema: ROLLBACK_SCHEMA.to_owned(),
+            pid: std::process::id(),
+            boot_id,
+            session_dir: session_dir.clone(),
+            socket_name: settings.socket_name.clone(),
+            previous_xdg_config: prev_config.clone(),
+            saved_brightness: None,
+            armed: true,
+        },
+    )?;
+
+    let output_cfg = OutputConfig::from_settings(&settings, None, None)?;
+    let output_json = if !settings.headless {
+        let user_cfg_dir = prev_config
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+        let existing = user_cfg_dir
+            .map(|d| d.join("kwinoutputconfig.json"))
+            .filter(|p| p.is_file())
+            .and_then(|p| fs::read(p).ok())
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        match existing {
+            Some(ref val) => output_cfg
+                .adapt_existing_kwin_output_json(val)
+                .unwrap_or_else(|_| output_cfg.to_kwin_output_json()),
+            None => output_cfg.to_kwin_output_json(),
+        }
+    } else {
+        output_cfg.to_kwin_output_json()
+    };
+
+    let rules_cfg = KwinRulesConfig::from_settings(&settings);
+    fs::write(
+        session_dir.join("kwinoutputconfig.json"),
+        serde_json::to_vec_pretty(&output_json)?,
+    )?;
+    fs::write(session_dir.join("kwinrc"), rules_cfg.render_kwinrc())?;
+    fs::write(
+        session_dir.join("kwinrulesrc"),
+        rules_cfg.render_kwinrulesrc(),
+    )?;
+
+    let spec = build_kwin_command(
+        &settings,
+        Path::new(DEFAULT_KWIN_BIN),
+        &session_dir,
+        &runtime,
+        prev_config.as_deref(),
+        Some("./launch-aurora"),
+    )?;
+
+    let mut term = signal(SignalKind::terminate())?;
+    let mut intr = signal(SignalKind::interrupt())?;
+    let mut hup = signal(SignalKind::hangup())?;
+
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args).current_dir(root);
+    for key in &spec.env_remove {
+        cmd.env_remove(key);
+    }
+    for (k, v) in &spec.env_set {
+        cmd.env(k, v);
+    }
+
+    let mut kwin = spawn_with_pdeathsig(&mut cmd)?;
+    let outcome = tokio::select! {
+        status = kwin.wait() => finished("kwin_wayland", status?),
+        _ = term.recv() => Ok(()),
+        _ = intr.recv() => Ok(()),
+        _ = hup.recv() => Ok(()),
+    };
+    stop_child(&mut kwin).await?;
+    rollback.disarm();
+    outcome
+}
+
+// ============================================================================
+// Unit Tests (run on all platforms via `cargo test`)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kwin_settings_and_command_builder_enforce_standalone_drm_without_bloat() {
+        for bad in [
+            vec![],
+            vec!["--hdr"],
+            vec!["--drm", "--virtual"],
+            vec!["--drm", "--socket", "../escape"],
+            vec!["--drm", "--socket", "bad/name"],
+            vec!["--drm", "--unknown-flag"],
+            vec!["--drm", "--socket"],
+        ] {
+            assert!(KwinSettings::parse(&bad).is_err(), "expected error for {bad:?}");
+        }
+
+        let opts = KwinSettings::parse(&["--drm", "--hdr", "--vrr", "--color-pipeline"]).unwrap();
+        assert!(!opts.headless);
+        assert_eq!(opts.hz, 120);
+        assert_eq!(opts.transform, PanelTransform::Clockwise90);
+        assert!(opts.direct_scanout);
+        assert!(opts.defer_placeholder);
+
+        let spec = build_kwin_command(
+            &opts,
+            Path::new(DEFAULT_KWIN_BIN),
+            Path::new("/run/user/1000/aurora-kwin-42"),
+            Path::new("/run/user/1000"),
+            Some("/home/odin/.config"),
+            Some("./launch-aurora"),
+        )
+        .unwrap();
+
+        assert_eq!(spec.program, PathBuf::from("/usr/bin/kwin_wayland"));
+        assert!(spec.args.contains(&"--drm".to_owned()));
+        assert!(spec.args.contains(&"--xwayland".to_owned()));
+        assert!(spec.args.contains(&"--no-lockscreen".to_owned()));
+        assert!(spec.args.contains(&"--no-global-shortcuts".to_owned()));
+        assert!(spec.args.contains(&"--no-kactivities".to_owned()));
+        assert!(spec.args.contains(&"--exit-with-session".to_owned()));
+        assert!(spec.args.contains(&"./launch-aurora".to_owned()));
+        // Never invoke Gamescope or Plasma shell.
+        assert!(!spec.args.iter().any(|a| a.contains("gamescope") || a.contains("plasma")));
+        assert_eq!(spec.env_set.get("DISABLE_GAMESCOPE_WSI").map(String::as_str), Some("1"));
+        assert_eq!(spec.env_set.get("DISABLE_LSFG_SGSR").map(String::as_str), Some("1"));
+        assert_eq!(spec.env_set.get("AURORA_COMPOSITOR").map(String::as_str), Some("kwin"));
+        assert_eq!(spec.env_set.get("KWIN_DRM_USE_COLOR_PIPELINE").map(String::as_str), Some("1"));
+        assert!(spec.env_remove.contains(&"ENABLE_GAMESCOPE_WSI".to_owned()));
+        assert!(spec.env_remove.contains(&"KWIN_DRM_NO_DIRECT_SCANOUT".to_owned()));
+
+        // Explicitly disabling direct scanout sets KWIN_DRM_NO_DIRECT_SCANOUT=1 for A/B baseline.
+        let baseline = KwinSettings::parse(&["--drm", "--no-direct-scanout", "--60hz"]).unwrap();
+        let bspec = build_kwin_command(
+            &baseline,
+            Path::new(DEFAULT_KWIN_BIN),
+            Path::new("/run/user/1000/aurora-kwin-43"),
+            Path::new("/run/user/1000"),
+            None,
+            Some("./launch-aurora"),
+        )
+        .unwrap();
+        assert_eq!(
+            bspec.env_set.get("KWIN_DRM_NO_DIRECT_SCANOUT").map(String::as_str),
+            Some("1")
+        );
+
+        // Virtual probe uses --virtual with 1080x1920 portrait surface and no --xwayland.
+        let vopts = KwinSettings::parse(&["--virtual"]).unwrap();
+        let vspec = build_kwin_command(
+            &vopts,
+            Path::new(DEFAULT_KWIN_BIN),
+            Path::new("/tmp/run/aurora-kwin-99"),
+            Path::new("/tmp/run"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(vspec.args.contains(&"--virtual".to_owned()));
+        assert!(!vspec.args.contains(&"--xwayland".to_owned()));
+        assert_eq!(vspec.env_set.get("KWIN_RENDER_NODES").map(String::as_str), Some("/dev/dri/renderD128"));
+    }
+
+    #[test]
+    fn session_isolation_refuses_nesting_and_requires_login_or_sandbox() {
+        let drm_ok = KwinSettings::read_with_env(
+            &["--drm"],
+            |k| (k == "XDG_SESSION_ID").then(|| OsString::from("3")),
+            || Ok(false),
+        );
+        assert!(drm_ok.is_ok());
+
+        // Nested session rejected.
+        let nested = KwinSettings::read_with_env(
+            &["--drm"],
+            |k| match k {
+                "XDG_SESSION_ID" => Some(OsString::from("3")),
+                "WAYLAND_DISPLAY" => Some(OsString::from("wayland-0")),
+                _ => None,
+            },
+            || Ok(false),
+        );
+        assert!(nested.is_err());
+
+        // --drm without XDG_SESSION_ID rejected.
+        let no_seat = KwinSettings::read_with_env(&["--drm"], |_| None, || Ok(false));
+        assert!(no_seat.is_err());
+
+        // --virtual requires AURORA_ISOLATED_PROBE=1 AND render-node sandbox check.
+        let virt_no_sandbox = KwinSettings::read_with_env(
+            &["--virtual"],
+            |k| (k == PROBE_ENV).then(|| OsString::from("1")),
+            || Ok(false),
+        );
+        assert!(virt_no_sandbox.is_err());
+
+        let virt_ok = KwinSettings::read_with_env(
+            &["--virtual"],
+            |k| (k == PROBE_ENV).then(|| OsString::from("1")),
+            || Ok(true),
+        );
+        assert!(virt_ok.is_ok());
+    }
+
+    #[test]
+    fn dsi1_rotation_and_output_config_match_odin3_1080x1920_at_120hz_to_1920x1080() {
+        let settings = KwinSettings::parse(&["--drm", "--hdr", "--vrr"]).unwrap();
+        assert_eq!(settings.transform.sway_degrees(), 90);
+        assert_eq!(settings.transform.kwin_name(), "Rotated270");
+        assert_eq!(settings.transform.drm_rotation_mask(), DRM_MODE_ROTATE_270);
+        assert_eq!(settings.transform.wayland_transform(), 3);
+        assert_eq!(settings.transform.logical_size(), (1920, 1080));
+
+        let plan = settings.plan_json();
+        assert_eq!(plan["compositor"], "kwin");
+        assert_eq!(plan["output"], "DSI-1");
+        assert_eq!(plan["mode"], json!([1080, 1920]));
+        assert_eq!(plan["logical"], json!([1920, 1080]));
+        assert_eq!(plan["hz"], 120);
+        assert_eq!(plan["gamescope"], false);
+        assert_eq!(plan["plasma_shell"], false);
+        assert_eq!(plan["physical"], Value::Null);
+
+        let cfg = OutputConfig::from_settings(&settings, Some(120_000), Some(0.65)).unwrap();
+        let doc = cfg.to_kwin_output_json();
+        let out = &doc[0]["data"][0];
+        assert_eq!(out["connectorName"], "DSI-1");
+        assert_eq!(out["mode"]["width"], 1080);
+        assert_eq!(out["mode"]["height"], 1920);
+        assert_eq!(out["mode"]["refreshRate"], 120_000);
+        assert_eq!(out["transform"], "Rotated270");
+        assert_eq!(out["scale"], 1.0);
+        assert_eq!(out["autoRotation"], "Never");
+        assert_eq!(out["vrrPolicy"], "Automatic");
+        assert_eq!(out["highDynamicRange"], true);
+        assert_eq!(out["brightness"], 0.65);
+
+        // Reverse rotation maps cleanly to Rotated90 / DRM_MODE_ROTATE_90.
+        let rev = KwinSettings::parse(&["--drm", "--reverse", "--60hz"]).unwrap();
+        let rev_cfg = OutputConfig::from_settings(&rev, None, None).unwrap();
+        let rev_out = &rev_cfg.to_kwin_output_json()[0]["data"][0];
+        assert_eq!(rev_out["transform"], "Rotated90");
+        assert_eq!(rev_out["mode"]["refreshRate"], 60_000);
+        assert_eq!(rev.transform.drm_rotation_mask(), DRM_MODE_ROTATE_90);
+
+        // Adapting an existing Plasma KWin 6.8 cvt output config preserves layout while
+        // enforcing 1:1 scale, no auto-rotation, and requested timing.
+        let plasma_cvt = json!([
+            {
+                "name": "outputs",
+                "data": [{
+                    "connectorName": "DSI-1",
+                    "scale": 1.35,
+                    "autoRotation": "InTabletMode",
+                    "transform": "Rotated270",
+                    "mode": {
+                        "cvt": { "clock": 284000, "hdisplay": 1080, "vdisplay": 1920 },
+                        "flags": 1
+                    }
+                }]
+            },
+            { "name": "setups", "data": [] }
+        ]);
+        let adapted = cfg.adapt_existing_kwin_output_json(&plasma_cvt).unwrap();
+        let adapted_dsi = &adapted[0]["data"][0];
+        assert_eq!(adapted_dsi["scale"], 1.0);
+        assert_eq!(adapted_dsi["autoRotation"], "Never");
+        assert_eq!(adapted_dsi["mode"]["width"], 1080);
+        assert_eq!(adapted_dsi["mode"]["height"], 1920);
+        assert_eq!(adapted_dsi["mode"]["refreshRate"], 120_000);
+
+        // Mismatched native millihertz is rejected.
+        assert!(OutputConfig::from_settings(&settings, Some(60_000), None).is_err());
+
+        // Virtual 120 Hz emits customModes so VirtualOutput updates its vsync timer.
+        let vset = KwinSettings::parse(&["--virtual"]).unwrap();
+        let vcfg = OutputConfig::from_settings(&vset, None, None).unwrap();
+        let vout = &vcfg.to_kwin_output_json()[0]["data"][0];
+        assert_eq!(vout["connectorName"], "Virtual-0");
+        assert_eq!(vout["mode"]["flags"], 10);
+        assert!(vout["customModes"].is_array());
+    }
+
+    #[test]
+    fn kwin_rules_and_placeholder_deferral_preserve_game_fullscreen_and_ignore_consoles() {
+        let settings = KwinSettings::parse(&["--drm"]).unwrap();
+        let rules = KwinRulesConfig::from_settings(&settings);
+        let kwinrc = rules.render_kwinrc();
+        assert!(kwinrc.contains("blurEnabled=false"));
+        assert!(kwinrc.contains("LatencyPolicy=Low"));
+        assert!(kwinrc.contains("VirtualKeyboardEnabled=false"));
+
+        let rulesrc = rules.render_kwinrulesrc();
+        // Launcher uses Apply Initially (3), never Force (2), so games can take fullscreen.
+        assert!(rulesrc.contains("wmclass=SteamInRust"));
+        assert!(rulesrc.contains("fullscreenrule=3"));
+        assert!(rulesrc.contains("wmclass=conhost.exe|wineconsole.exe"));
+        assert!(rulesrc.contains("acceptfocus=false"));
+        assert!(rulesrc.contains("[aurora-placeholder-defer]"));
+
+        // Verify game cgroup scope matching parity with odin_sway/focus.rs.
+        assert_eq!(
+            parse_game_launch_scope("0::/app.slice/app-aurora-game42-777.scope\n", 777),
+            Some("app.slice/app-aurora-game42-777.scope")
+        );
+        assert_eq!(
+            parse_game_launch_scope("0::/app.slice/app-aurora-game42-778.scope\n", 777),
+            None
+        );
+
+        let mut tracker = PlaceholderDeferralTracker::new();
+        assert_eq!(
+            tracker.on_event(DeferralEvent::LauncherMapped { window_id: 1 }, 0),
+            DeferralAction::None
+        );
+        // Wine console companion must NOT defer the launcher.
+        assert_eq!(
+            tracker.on_event(
+                DeferralEvent::GameWindowMapped {
+                    window_id: 2,
+                    pid: 500,
+                    scope: "app.slice/app-aurora-game42-777.scope".into(),
+                    comm: "conhost.exe".into(),
+                    fullscreen: true,
+                },
+                100
+            ),
+            DeferralAction::None
+        );
+        assert!(!tracker.is_deferred());
+
+        // Real fullscreen game defers Aurora placeholder.
+        assert_eq!(
+            tracker.on_event(
+                DeferralEvent::GameWindowMapped {
+                    window_id: 3,
+                    pid: 501,
+                    scope: "app.slice/app-aurora-game42-777.scope".into(),
+                    comm: "VVVVVV".into(),
+                    fullscreen: true,
+                },
+                200
+            ),
+            DeferralAction::DeferLauncherPlaceholder {
+                launcher_window: 1,
+                game_window: 3,
+            }
+        );
+        assert!(tracker.is_deferred());
+
+        // Closing while launch scope is still populated waits for grace window.
+        assert_eq!(
+            tracker.on_event(
+                DeferralEvent::GameWindowClosed {
+                    window_id: 3,
+                    scope_populated: true,
+                },
+                1_000
+            ),
+            DeferralAction::None
+        );
+        assert_eq!(tracker.on_event(DeferralEvent::Tick, 2_500), DeferralAction::None);
+        assert_eq!(
+            tracker.on_event(DeferralEvent::Tick, 3_000),
+            DeferralAction::RestoreLauncherFullscreen { launcher_window: 1 }
+        );
+        assert!(!tracker.is_deferred());
+    }
+
+    #[test]
+    fn rollback_guard_cleans_up_on_drop_and_reclaims_reboot_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("aurora-kwin-rollback.json");
+        let session_dir = tmp.path().join("aurora-kwin-123");
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(session_dir.join("kwinoutputconfig.json"), b"{}").unwrap();
+        fs::write(session_dir.join("kwinrc"), b"[Compositing]\n").unwrap();
+        fs::write(session_dir.join("kwinrulesrc"), b"[General]\n").unwrap();
+
+        {
+            let guard = RollbackGuard::arm(
+                marker.clone(),
+                RollbackRecord {
+                    schema: ROLLBACK_SCHEMA.to_owned(),
+                    pid: 123,
+                    boot_id: "boot-aaa".to_owned(),
+                    session_dir: session_dir.clone(),
+                    socket_name: "aurora-kwin-0".to_owned(),
+                    previous_xdg_config: Some("/home/user/.config".to_owned()),
+                    saved_brightness: Some((500, 1000)),
+                    armed: true,
+                },
+            )
+            .unwrap();
+            assert!(marker.is_file());
+            assert_eq!(guard.record().boot_id, "boot-aaa");
+        }
+        // Drop must disarm and remove both marker and isolated session files.
+        assert!(!marker.exists());
+        assert!(!session_dir.exists());
+
+        // Simulate a hard power-off / reboot leaving an armed marker from boot-old.
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(session_dir.join("kwinrc"), b"stale").unwrap();
+        let stale = RollbackRecord {
+            schema: ROLLBACK_SCHEMA.to_owned(),
+            pid: 999,
+            boot_id: "boot-old".to_owned(),
+            session_dir: session_dir.clone(),
+            socket_name: "aurora-kwin-0".to_owned(),
+            previous_xdg_config: None,
+            saved_brightness: None,
+            armed: true,
+        };
+        fs::write(&marker, serde_json::to_vec(&stale).unwrap()).unwrap();
+
+        let outcome =
+            RollbackGuard::inspect_and_reclaim_stale(&marker, "boot-new", |_| true).unwrap();
+        assert_eq!(outcome, StaleRollbackOutcome::ReclaimedFromPreviousBoot);
+        assert!(!marker.exists());
+        assert!(!session_dir.exists());
+
+        // Active session on the same boot must be detected and not clobbered.
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(&marker, serde_json::to_vec(&stale).unwrap()).unwrap();
+        assert_eq!(
+            RollbackGuard::inspect_and_reclaim_stale(&marker, "boot-old", |pid| pid == 999)
+                .unwrap(),
+            StaleRollbackOutcome::ActiveSessionConflict { active_pid: 999 }
+        );
+        assert!(marker.exists());
+
+        // Dead session on the same boot is cleanly reclaimed.
+        assert_eq!(
+            RollbackGuard::inspect_and_reclaim_stale(&marker, "boot-old", |_| false).unwrap(),
+            StaleRollbackOutcome::ReclaimedDeadSession { previous_pid: 999 }
+        );
+        assert!(!marker.exists());
+        assert!(!session_dir.exists());
+    }
+
+    #[test]
+    fn drm_plane_probing_telemetry_json_and_sway_ab_schema_compatibility() {
+        // Parse realistic `tools/odin3-planes.c` NDJSON output for 120 Hz hardware-rotated direct scanout.
+        let make_plane = |t_ns: u64, fb: u32| -> DrmPlaneSnapshot {
+            serde_json::from_value(json!({
+                "t_ns": t_ns,
+                "plane": 47,
+                "type": "primary",
+                "crtc": 257,
+                "panel_crtc": 257,
+                "fb": fb,
+                "stable": true,
+                "rotation_mask": 8,
+                "source_xywh": [0.0, 0.0, 1920.0, 1080.0],
+                "origin": [0, 0],
+                "destination": [1080, 1920],
+                "zpos": 0,
+                "alpha": 65535,
+                "pixel_blend_mode": 0,
+                "buffer": [1920, 1080],
+                "fourcc": "AR24",
+                "modifier": "0x0500000000000001",
+                "qcom_compressed": true
+            }))
+            .unwrap()
+        };
+
+        let samples: Vec<PlaneSampleKind> = [(1_000_000, 301), (1_016_666, 302), (1_033_333, 301)]
+            .into_iter()
+            .map(|(t, fb)| {
+                classify_drm_planes(
+                    &[make_plane(t, fb)],
+                    [1920, 1080],
+                    0,
+                    Some([900_000, 2_000_000]),
+                )
+            })
+            .collect();
+        assert!(samples
+            .iter()
+            .all(|s| matches!(s, PlaneSampleKind::RotatedPrimary(_))));
+
+        // Multiple primary planes on the same CRTC must stay ambiguous (never guessed).
+        let multi = vec![make_plane(1_000_000, 301), {
+            let mut p2 = make_plane(1_000_000, 302);
+            p2.plane = 68;
+            p2
+        }];
+        assert_eq!(
+            classify_drm_planes(&multi, [1920, 1080], 0, None),
+            PlaneSampleKind::MultiplePrimaries
+        );
+
+        // Compute nearest-rank percentiles and evaluate direct-scanout state.
+        let intervals = vec![8_320_000u64; 148];
+        let pcts = FrameTimePercentiles::from_intervals_ns(&intervals);
+        assert_eq!(pcts.as_interval_ms_array(), Some([8.32, 8.32, 8.32]));
+
+        let kwin_frames = FrameCounters {
+            submitted: 149,
+            presented: 149,
+            dropped: 0,
+            discarded: 0,
+            timed_out: 0,
+            missed_slots: 0,
+            zero_copy: 149,
+            hardware: 149,
+            vsync: 149,
+            long_intervals: 0,
+        };
+        let (state, verdict) =
+            TelemetryReport::evaluate_scanout_state(true, &kwin_frames, &samples, 30);
+        assert_eq!(state, DirectScanoutState::DirectScanoutActive);
+        assert_eq!(verdict, "primary-consistent");
+
+        let kwin_report = TelemetryReport {
+            schema: TELEMETRY_SCHEMA.to_owned(),
+            compositor: CompositorKind::Kwin,
+            variant: "stock".to_owned(),
+            scope: "panel".to_owned(),
+            output: PANEL_CONNECTOR.to_owned(),
+            output_hz: 120,
+            pre_rotated: false,
+            scanout_state: state,
+            direct_scanout_active: true,
+            verdict: verdict.to_owned(),
+            frame_time_ms: pcts,
+            frames: kwin_frames,
+            metrics: SystemMetrics {
+                power_watts: parse_power_supply_watts(Some("6420000"), None, None),
+                cpu_one_core_pct: Some(2.15),
+                gpu_busy_pct: parse_gpu_busy_pct("38 %"),
+                compositor_pss_kib: None,
+            },
+            display_flags: DisplayFeatureFlags {
+                hdr_requested: true,
+                hdr_active: None,
+                hdr_metadata_property: Some(false),
+                plane_color_pipeline: Some(true),
+                vrr_requested: false,
+                vrr_active: Some(false),
+                tearing_allowed: false,
+            },
+            before_menu: Some(BeforeMenuSnapshot {
+                version: 1,
+                frames: 120,
+                hardware: 120,
+                direct: 120,
+                zero_copy: 120,
+            }),
+            phases: None,
+            planes: vec![make_plane(1_000_000, 301)],
+        };
+
+        // Round-trip JSON serialization must preserve all schema fields.
+        let serialized = serde_json::to_string(&kwin_report).unwrap();
+        let roundtrip: TelemetryReport = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip, kwin_report);
+        assert_eq!(roundtrip.metrics.power_watts, Some(6.42));
+        assert_eq!(roundtrip.metrics.gpu_busy_pct, Some(38.0));
+
+        // Verify A/B schema compatibility against an exact `docs/odin3-internal-panel.json` Sway run.
+        let sway_panel_fixture = json!({
+            "compositor": "sway-vk",
+            "variant": "on",
+            "pre_rotated": false,
+            "output_hz": 120,
+            "totals": {
+                "submitted": 600,
+                "presented": 598,
+                "discarded": 2,
+                "timed_out": 0,
+                "missed_slots": 0,
+                "zero_copy": 362,
+                "vsync": 598,
+                "hw_clock": 598,
+                "hw_completion": 598
+            },
+            "phases": {
+                "full": {
+                    "submitted": 149,
+                    "presented": 149,
+                    "zero": 149,
+                    "longest_zero": 149,
+                    "hardware": 149,
+                    "long": 0,
+                    "interval_ms": [8.322, 8.326, 8.327],
+                    "verdict": "primary-consistent",
+                    "observations": 4
+                },
+                "menu": {
+                    "submitted": 105,
+                    "presented": 105,
+                    "zero": 0,
+                    "longest_zero": 0,
+                    "hardware": 105,
+                    "long": 0,
+                    "interval_ms": [8.322, 8.326, 8.328],
+                    "verdict": "no-zero-copy",
+                    "observations": 4
+                },
+                "resumed": {
+                    "submitted": 213,
+                    "presented": 213,
+                    "zero": 213,
+                    "longest_zero": 213,
+                    "hardware": 213,
+                    "long": 0,
+                    "interval_ms": [8.322, 8.326, 8.327],
+                    "verdict": "primary-consistent",
+                    "observations": 4
+                }
+            },
+            "cpu_one_core_pct": 1.43,
+            "pss_kib": [53700, 53700, 53700]
+        });
+
+        let sway_report = TelemetryReport::from_sway_panel_run(&sway_panel_fixture).unwrap();
+        assert_eq!(sway_report.compositor, CompositorKind::SwayVk);
+        assert!(sway_report.direct_scanout_active);
+        assert_eq!(sway_report.frames.dropped, 2);
+
+        let ab = compare_ab(&sway_report, &kwin_report);
+        assert!(ab.comparable);
+        assert_eq!(ab.scanout_parity, ScanoutParity::BothDirect);
+        assert_eq!(ab.p99_delta_ms, Some(-0.007));
+        assert_eq!(ab.dropped_delta, -2);
+        assert_eq!(ab.cpu_delta_pct, Some(0.72));
+        assert_eq!(CompositorKind::Kwin.as_str(), "kwin");
+        assert_eq!(CompositorKind::SwayVk.as_str(), "sway-vk");
+
+        // Verify NDJSON parser, devfreq GPU busy parser, V*I power parser, and GPU-composited state.
+        let ndjson = format!(
+            "{}\n\n{}\n",
+            serde_json::to_string(&make_plane(1_000_000, 301)).unwrap(),
+            serde_json::to_string(&make_plane(1_008_333, 302)).unwrap()
+        );
+        assert_eq!(parse_drm_plane_ndjson(&ndjson).unwrap().len(), 2);
+        assert_eq!(
+            parse_power_supply_watts(None, Some("-1500000"), Some("3800000")),
+            Some(5.7)
+        );
+        assert_eq!(parse_gpu_busy_pct("4500 10000"), Some(45.0));
+
+        let composited_frames = FrameCounters {
+            submitted: 149,
+            presented: 149,
+            zero_copy: 0,
+            hardware: 149,
+            ..Default::default()
+        };
+        assert_eq!(
+            TelemetryReport::evaluate_scanout_state(true, &composited_frames, &samples, 30),
+            (DirectScanoutState::GpuComposited, "no-zero-copy")
+        );
+        assert_eq!(
+            TelemetryReport::evaluate_scanout_state(false, &kwin_frames, &samples, 30),
+            (DirectScanoutState::Virtual, "virtual")
+        );
+    }
+}

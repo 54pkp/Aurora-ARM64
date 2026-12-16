@@ -36,6 +36,7 @@ pub mod social;
 pub mod showcases;
 pub mod profile_page;
 pub mod cloud;
+pub mod compat;
 pub mod reviews;
 pub mod discovery;
 pub mod store_recs;
@@ -49,6 +50,7 @@ pub mod game_inventory;
 pub mod game_servers;
 mod input_config;
 pub mod account;
+pub mod family;
 pub mod chat_delivery;
 pub mod chat_groups;
 mod chat_attachments;
@@ -847,6 +849,8 @@ pub enum Event {
     Purchases { more: bool, result: Result<model::PurchasePage, String> },
     LicenseList(Result<Vec<model::License>, String>),
     Family { steam_id: SteamId, result: Result<model::FamilyStatus, String> },
+    /// Live family copy occupancy from `FamilyGroupsClient.NotifyRunningApps`.
+    FamilyRunningApps { steam_id: SteamId, family_id: u64, apps: Vec<model::FamilyRunningApp> },
     /// Steam's response to a preferred-copy change from the Library.
     PreferredCopyChanged { request_id: u64, steam_id: SteamId, family_id: u64, app_id: AppId, lender: SteamId, result: Result<(), String> },
     /// Outcome of a Steam Family management action.

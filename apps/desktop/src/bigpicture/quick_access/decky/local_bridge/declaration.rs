@@ -106,6 +106,24 @@ pub(super) fn capability_args(declaration: &Declaration) -> Value {
     })
 }
 
+/// Exact, canonical JSON key for a per-operation Wine Cellar write grant.
+/// Binds the declaration, endpoint, protocol, exact write capability and exact
+/// canonical operation arguments so read grants and other write operations can
+/// never be reused across actions.
+pub(super) fn write_capability_args(
+    declaration: &Declaration,
+    capability: &str,
+    operation: &Value,
+) -> Value {
+    json!({
+        "capability": capability,
+        "declaration": declaration.id,
+        "endpoint": declaration.url,
+        "operation": operation,
+        "protocol": declaration.protocol.as_str(),
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mismatch {
     Plugin,
@@ -300,5 +318,23 @@ mod tests {
         );
         assert!(persistent_allowed(d, d.backend_sha256));
         assert!(!persistent_allowed(d, None));
+    }
+
+    #[test]
+    fn write_capability_key_is_distinct_from_read_key_and_binds_exact_operation() {
+        let d = wine_cellar();
+        let read_key = capability_args(d);
+        let op_a = json!({"action": "remove_tool", "dir_name": "GE-Proton10-34", "tool_name": "GE-Proton10-34"});
+        let op_b = json!({"action": "remove_tool", "dir_name": "GE-Proton10-35", "tool_name": "GE-Proton10-35"});
+        let write_a = write_capability_args(d, "wine_cellar.local.write.remove_tool", &op_a);
+        let write_b = write_capability_args(d, "wine_cellar.local.write.remove_tool", &op_b);
+
+        assert_ne!(write_a, read_key);
+        assert_ne!(write_a, write_b);
+        assert_eq!(write_a["capability"], "wine_cellar.local.write.remove_tool");
+        assert_eq!(write_a["endpoint"], d.url);
+        assert_eq!(write_a["declaration"], d.id);
+        assert_eq!(write_a["protocol"], d.protocol.as_str());
+        assert_eq!(write_a["operation"], op_a);
     }
 }

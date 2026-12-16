@@ -429,7 +429,7 @@ impl Catalog {
         if self.state.alphabetical() {
             rows.note(t!("Select manual order to move plugins."));
         }
-        let frozen = entry.name == "Odin3 NPU Power";
+        let frozen = super::staging::is_npu_locked(&entry.name);
         if frozen {
             rows.note(t!("NPU controls are read-only. Only list preferences can change."));
         }

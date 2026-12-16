@@ -428,9 +428,20 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         let key = (owner, id);
         let open = bp.manage.family_details == Some(key);
         let can_select = client::STANDALONE_ARM && f.app.state.online();
+        let row_status = if open {
+            t!("Close").to_string()
+        } else if let Some(conflict) = super::identity::conflict_notice(&f.app.state, id) {
+            conflict.title
+        } else if let Some(badge) = super::identity::borrowed_badge(&f.app.state, id) {
+            badge.pill
+        } else if can_select {
+            t!("View copies").to_string()
+        } else {
+            t!("Read only").to_string()
+        };
         if compact_row(bp, ui, f, Id::unique(("family-source", key)),
             Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-            icons::USERS, t!("Steam Family"), if open { t!("Close") } else if can_select { t!("View copies") } else { t!("Read only") }).activated {
+            icons::USERS, t!("Steam Family"), &row_status).activated {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             bp.manage.family_copy.clear_view();
             bp.manage.family_details = (!open).then_some(key);

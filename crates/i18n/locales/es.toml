@@ -3737,3 +3737,26 @@
 "Twin Stick Gamepad" = "Mando de doble stick"
 "Side Scroller" = "Desplazamiento lateral"
 "2D Platformer" = "Plataformas 2D"
+
+# Family Sharing ownership & availability (wave5-agy3)
+"Borrowed" = "Prestado"
+"In use" = "En uso"
+"Borrowed from {member}" = "Prestado por {member}"
+"Borrowed from {member} · {n} copies" = "Prestado por {member} · {n} copias"
+"Borrowed from Steam Family · {n} copies" = "Prestado de Familia de Steam · {n} copias"
+"All family copies in use" = "Todas las copias familiares están en uso"
+"Borrowed copy in use" = "Copia prestada en uso"
+"Family copy in use" = "Copia familiar en uso"
+"Preferred copy in use" = "Copia preferida en uso"
+"{member} is currently playing this game." = "{member} está jugando a este juego ahora mismo."
+"Currently played by {members}." = "Actualmente en juego por {members}."
+"{member}'s copy is in use. {n} other family copy available." = "La copia de {member} está en uso. Hay {n} otra copia familiar disponible."
+"{player} is using {lender}'s copy. {n} other family copy available." = "{player} está usando la copia de {lender}. Hay {n} otra copia familiar disponible."
+
+# Updater source separation & rollback guard (lead-agy4-b)
+"Aurora client" = "Cliente Aurora"
+"Pending client update" = "Actualización pendiente del cliente"
+"None (manual replacement only)" = "Ninguna (solo reemplazo manual)"
+"System and driver updates" = "Actualizaciones del sistema y de los controladores"
+"Managed separately by the OS; Aurora never installs or reboots" = "Gestionadas aparte por el sistema operativo; Aurora nunca instala ni reinicia"
+"OS, kernel, and graphics driver updates are managed separately by the system. Leaving or cancelling never downloads, replaces files, reboots, or switches sessions." = "Las actualizaciones del sistema operativo, el núcleo y los controladores gráficos se gestionan aparte en el sistema. Salir o cancelar nunca descarga, reemplaza archivos, reinicia ni cambia de sesión."

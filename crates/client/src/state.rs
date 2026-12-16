@@ -88,6 +88,8 @@ pub struct State {
     pub purchases: Option<Result<model::PurchasePage, String>>,
     pub licenses: Option<Result<Vec<model::License>, String>>,
     pub family: Option<Result<model::FamilyStatus, String>>,
+    /// Live running apps in the current Steam Family (connection-scoped).
+    pub family_running: Option<crate::family::RunningSnapshot>,
     /// Sequence number and outcome of the most recent family management action.
     pub family_action: Option<(u64, Result<model::FamilyActionDone, String>)>,
     pub support_messages: HashMap<String, Result<Vec<model::SupportMessage>, String>>,
@@ -243,6 +245,7 @@ impl State {
             Event::LoginCancelled => {
                 self.notification_access = None;
                 self.inventory_access = None;
+                self.family_running = None;
                 self.retire_wallet();
                 self.phase = Phase::LoggedOut;
                 self.guard_error = None;
@@ -255,6 +258,7 @@ impl State {
                 self.notification_access = None;
                 self.cloud_pending_owned.clear();
                 self.inventory_access = None;
+                self.family_running = None;
                 self.retire_quotes();
                 self.my_reviews.clear();
                 self.wishlist_status = Default::default();
@@ -501,7 +505,51 @@ impl State {
             Event::LicenseList(r) => self.licenses = Some(r.clone()),
             Event::Family { steam_id, result } => {
                 if self.phase == Phase::LoggedIn && self.steam_id == *steam_id {
+                    let next_id = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|status| status.family.as_ref())
+                        .map(|group| group.id)
+                        .filter(|id| *id != 0);
+                    if self.family_running.as_ref().is_some_and(|running| Some(running.family_id) != next_id) {
+                        self.family_running = None;
+                    }
                     self.family = Some(result.clone());
+                }
+            }
+            Event::FamilyRunningApps { steam_id, family_id, apps } => {
+                if self.phase == Phase::LoggedIn
+                    && self.steam_id != 0
+                    && self.steam_id == *steam_id
+                    && self.account != "demo"
+                    && self.online()
+                    && *family_id != 0
+                    && self.family.as_ref().is_none_or(|res| {
+                        res.as_ref()
+                            .ok()
+                            .and_then(|status| status.family.as_ref())
+                            .is_some_and(|group| group.id == *family_id)
+                    })
+                {
+                    let mut map: BTreeMap<AppId, Vec<model::FamilyPlayingMember>> = BTreeMap::new();
+                    for row in apps {
+                        if row.app_id == 0 {
+                            continue;
+                        }
+                        let members: Vec<model::FamilyPlayingMember> = row
+                            .playing_members
+                            .iter()
+                            .copied()
+                            .filter(|m| m.member != 0)
+                            .collect();
+                        if !members.is_empty() {
+                            map.insert(row.app_id, members);
+                        }
+                    }
+                    self.family_running = Some(crate::family::RunningSnapshot {
+                        family_id: *family_id,
+                        apps: map,
+                    });
                 }
             }
             Event::PreferredCopyChanged { steam_id, family_id, app_id, lender, result, .. } => {
@@ -1067,6 +1115,7 @@ impl State {
                 if !self.online() {
                     self.notification_access = None;
                     self.inventory_access = None;
+                    self.family_running = None;
                     self.retire_quotes();
                     self.my_reviews.clear();
                     self.wishlist_status = Default::default();
@@ -2274,5 +2323,54 @@ mod group_tests {
         s.apply(&Event::GameLaunching { app_id: 570 });
         s.apply(&Event::StoreError("missing binary".into()));
         assert_eq!(s.launching, None);
+    }
+
+    #[test]
+    fn family_running_apps_retires_on_reconnect_offline_logout_and_family_error() {
+        let mut s = State::default();
+        s.apply(&Event::LoggedIn { steam_id: 7, account: "alice".into() });
+        let running = Event::FamilyRunningApps {
+            steam_id: 7,
+            family_id: 11,
+            apps: vec![model::FamilyRunningApp {
+                app_id: 620,
+                playing_members: vec![model::FamilyPlayingMember { member: 8, owner: 8 }],
+            }],
+        };
+        s.apply(&running);
+        assert_eq!(s.family_running.as_ref().map(|r| r.family_id), Some(11));
+
+        // Same-account reconnect clears connection-scoped running-apps state.
+        s.apply(&Event::LoggedIn { steam_id: 7, account: "alice".into() });
+        assert!(s.family_running.is_none());
+
+        // Offline link clears running-apps state and blocks new running-apps events until online.
+        s.apply(&running);
+        assert!(s.family_running.is_some());
+        s.apply(&Event::Link(crate::Link::Offline));
+        assert!(s.family_running.is_none());
+        s.apply(&running);
+        assert!(s.family_running.is_none());
+
+        // Back online: family error clears running-apps state.
+        s.apply(&Event::Link(crate::Link::Online));
+        s.apply(&running);
+        assert!(s.family_running.is_some());
+        s.apply(&Event::Family { steam_id: 7, result: Err("timeout".into()) });
+        assert!(s.family_running.is_none());
+
+        // Logout clears running-apps state.
+        s.apply(&Event::Family {
+            steam_id: 7,
+            result: Ok(model::FamilyStatus {
+                role: model::FamilyRole::Adult,
+                family: Some(model::Family { id: 11, ..Default::default() }),
+                ..Default::default()
+            }),
+        });
+        s.apply(&running);
+        assert!(s.family_running.is_some());
+        s.apply(&Event::LoggedOut { reason: "user".into() });
+        assert!(s.family_running.is_none());
     }
 }

@@ -4328,6 +4328,36 @@ impl Online {
                     }
                 } else if name.starts_with("ChatRoomClient.") {
                     crate::chat_groups::handle_notification(&self.conn, self.me, &self.active_groups, &name, &p, sink)?;
+                } else if name.starts_with("FamilyGroupsClient.NotifyRunningApps") {
+                    let n: proto::webui::CFamilyGroupsClientNotifyRunningAppsNotification = p.body()?;
+                    let family_id = n.family_groupid();
+                    let apps = n
+                        .running_apps
+                        .iter()
+                        .filter_map(|a| {
+                            let app_id = a.appid();
+                            if app_id == 0 {
+                                return None;
+                            }
+                            let playing_members = a
+                                .playing_members
+                                .iter()
+                                .filter_map(|m| {
+                                    let member = m.member_steamid();
+                                    (member != 0).then_some(model::FamilyPlayingMember {
+                                        member,
+                                        owner: m.owner_steamid(),
+                                    })
+                                })
+                                .collect();
+                            Some(model::FamilyRunningApp { app_id, playing_members })
+                        })
+                        .collect();
+                    (self.family_events.events)(Event::FamilyRunningApps {
+                        steam_id: self.me,
+                        family_id,
+                        apps,
+                    });
                 } else {
                     sink(Event::Unhandled { emsg: p.emsg, name });
                 }

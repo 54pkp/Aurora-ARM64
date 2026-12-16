@@ -487,6 +487,10 @@ pub(super) fn edit_physical_segment(
     if !state.accepts_input(ctx) {
         return (false, 0);
     }
+    // Password, masked, and Steam Guard fields strictly bypass Pinyin composition.
+    if (guard_code || !copy_allowed) && state.composing() {
+        state.cancel_preedit();
+    }
     let mut edits = Vec::new();
     let mut tab = 0;
     let mut navigating = false;
@@ -1163,6 +1167,9 @@ fn commit_candidate(state: &mut OskState, index: usize, out: &mut Vec<OverlayAct
         out.extend(word.chars().map(OverlayAction::Char));
     } else if index == 0 {
         // An unmatched sequence can still be entered literally.
+        state.discard_presses();
+        state.ctrl = false;
+        state.alt = false;
         out.extend(state.pinyin.preedit().chars().map(OverlayAction::Char));
         state.pinyin.clear();
     }
@@ -1831,14 +1838,18 @@ fn draw_panel(
     // arrive separately. Never confirm a word or submit a field that
     // changed under those presses. Leave navigation and cancel intact.
     if state.preedit_edit_frame == Some(ui.ctx().cumulative_frame_nr()) {
-        use OverlayAction::{Char, Submit};
-        if matches!(shortcut, Some(Submit | Char(' '))) {
+        use OverlayAction::{CaretLeft, CaretRight, Char, PageDown, PageUp, Submit};
+        if matches!(shortcut, Some(Submit | Char(' ')))
+            || (!composing && matches!(shortcut, Some(CaretLeft | CaretRight | PageUp | PageDown)))
+        {
             shortcut = None;
         }
         operations.retain(|(_, op)| match op {
             KeyOp::Candidate(_) | KeyOp::Action(Submit) => false,
             // After the spelling was cleared, these are literal text keys.
             KeyOp::Action(Char(' ' | '1'..='5')) => !composing,
+            // A shoulder/page press aimed at the vanished candidate bar must not move the caret.
+            KeyOp::Action(CaretLeft | CaretRight | PageUp | PageDown) => composing,
             _ => true,
         });
     }
@@ -3386,5 +3397,147 @@ mod tests {
         });
         assert_eq!(edit_physical_segment(&mut state, &mut text, &ctx, false, false, true, true), (false, -1));
         assert!(ctx.input(|i| i.events.is_empty()));
+    }
+
+    #[test]
+    fn shoulder_paging_never_moves_caret_while_candidates_open_or_just_cleared() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut state = OskState::default();
+        let mut text = String::from("你好，世界");
+        state.sync_target(Id::unique("shoulder-field"), &text);
+        state.caret = 3;
+        preedit(&mut state, "shi");
+
+        let step = |state: &mut OskState, text: &mut String, events, input, now| {
+            let mut actions = Vec::new();
+            let mut pending = Some(input);
+            ctx.run_ui(
+                egui::RawInput { events, screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    if let Some(input) = pending.take() {
+                        edit_physical(state, text, ui.ctx(), true, false, true);
+                        actions = draw_overlay(state, ui, &theme, 0.72, screen, now, "Send", input);
+                    }
+                },
+            ).textures_delta.clear();
+            for action in &actions {
+                apply_overlay_action(state, text, *action, None, false);
+            }
+            actions
+        };
+
+        assert!(step(&mut state, &mut text, vec![], OskInput { rb: true, ..Default::default() }, 1.0).is_empty());
+        assert_eq!((state.pinyin.page(), state.caret), (2, 3));
+        assert!(step(&mut state, &mut text, vec![], OskInput { lb: true, ..Default::default() }, 1.1).is_empty());
+        assert_eq!((state.pinyin.page(), state.caret), (1, 3));
+        // Repeated LB on page 1 still must not move the text cursor.
+        assert!(step(&mut state, &mut text, vec![], OskInput { lb: true, ..Default::default() }, 1.2).is_empty());
+        assert_eq!((state.pinyin.page(), state.caret), (1, 3));
+
+        // Clearing the last syllable via physical Backspace in the same frame as LB/RB
+        // must not leak CaretLeft/CaretRight into the text field.
+        for (idx, shoulder) in [
+            OskInput { lb: true, ..Default::default() },
+            OskInput { rb: true, ..Default::default() },
+        ].into_iter().enumerate() {
+            state.cancel_preedit();
+            preedit(&mut state, "n");
+            let erase = Event::Key {
+                key: Key::Backspace,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            assert!(step(&mut state, &mut text, vec![erase], shoulder, 1.4 + idx as f64 * 0.1).is_empty());
+            assert!(!state.composing());
+            assert_eq!(state.caret, 3);
+            assert_eq!(text, "你好，世界");
+        }
+    }
+
+    #[test]
+    fn cancelling_unfinished_pinyin_preserves_committed_text_and_punctuation() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut state = OskState::default();
+        let mut text = String::new();
+        state.sync_target(Id::unique("cancel-punct"), &text);
+        preedit(&mut state, "nihao");
+
+        let mut actions = Vec::new();
+        compose(&mut state, OverlayAction::Char('!'), &mut actions);
+        compose(&mut state, OverlayAction::Char('，'), &mut actions);
+        for action in actions {
+            apply_overlay_action(&mut state, &mut text, action, None, false);
+        }
+        assert_eq!(text, "你好!，");
+        assert_eq!(state.caret, 4);
+
+        preedit(&mut state, "shij");
+        let draw = |state: &mut OskState, input, now| {
+            let mut out = Vec::new();
+            let mut pending = Some(input);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                if let Some(input) = pending.take() {
+                    out = draw_overlay(state, ui, &theme, 0.72, screen, now, "Send", input);
+                }
+            }).textures_delta.clear();
+            out
+        };
+
+        let back = OskInput { back: true, ..Default::default() };
+        assert!(draw(&mut state, back, 1.0).is_empty());
+        assert!(!state.composing());
+        assert_eq!(text, "你好!，");
+        assert_eq!(state.caret, 4);
+        assert_eq!(draw(&mut state, back, 1.1), [OverlayAction::Hide]);
+        assert_eq!(text, "你好!，");
+    }
+
+    #[test]
+    fn secret_and_guard_fields_strictly_bypass_pinyin_for_all_inputs() {
+        use egui::{Event, Key, Modifiers};
+        let key = |key| Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+        };
+        let ctx = egui::Context::default();
+
+        // Guard code field: Backspace edits the code and leaves Enter intact even with stale preedit.
+        let mut state = OskState::default();
+        let mut code = String::from("AB12");
+        state.sync_target(Id::unique("guard"), &code);
+        preedit(&mut state, "ni");
+        ctx.input_mut(|i| i.events = vec![key(Key::Backspace), Event::Text("c".into()), key(Key::Enter)]);
+        assert!(edit_physical(&mut state, &mut code, &ctx, true, true, true));
+        assert_eq!(code, "AB1C");
+        assert!(!state.composing());
+        assert!(ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)));
+
+        // Masked password field: Backspace edits the password directly and keeps Enter intact.
+        let mut state = OskState::default();
+        let mut secret = String::from("pass");
+        state.sync_target(Id::unique("password"), &secret);
+        preedit(&mut state, "ni");
+        ctx.input_mut(|i| i.events = vec![key(Key::Backspace), key(Key::Enter)]);
+        assert!(edit_physical(&mut state, &mut secret, &ctx, true, false, false));
+        assert_eq!(secret, "pas");
+        assert!(!state.composing());
+        assert!(ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)));
+
+        // Disabling Pinyin for account/password/guard fields prevents layout switching back into Pinyin.
+        state.allow_pinyin(false);
+        for _ in 0..4 {
+            assert!(!state.pinyin_enabled);
+            let mut actions = Vec::new();
+            compose(&mut state, OverlayAction::Char('a'), &mut actions);
+            assert_eq!(actions, [OverlayAction::Char('a')]);
+            assert!(!state.composing());
+            state.switch_layout();
+        }
     }
 }

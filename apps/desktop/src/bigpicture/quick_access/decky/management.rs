@@ -2,6 +2,7 @@
 //! Plugin WebViews have no entry point into this state machine.
 
 mod controls;
+mod staging;
 
 use super::grants;
 use super::inventory::{Inventory, Status};
@@ -286,9 +287,14 @@ impl Grants {
         let (tx, rx) = mpsc::channel();
         let task = f.app._rt.spawn(async move {
             let entries = if available() {
-                run_grants(move || grants::list(owner).map(normalize_entries))
-                    .await
-                    .flatten()
+                run_grants(move || {
+                    if let Some(lifecycle) = staging::PluginLifecycle::default_local() {
+                        let _ = lifecycle.reconcile_pending_grants(owner, &staging::LiveGrantStore);
+                    }
+                    grants::list(owner).map(normalize_entries)
+                })
+                .await
+                .flatten()
             } else {
                 None
             };

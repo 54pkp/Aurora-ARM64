@@ -126,19 +126,38 @@ fn checked_mode_with_host(
         odin_native::check(&p.exe(install_dir))?;
     }
     #[cfg(not(windows))]
-    {
-        if force_official {
-            return Ok(LaunchMode::OfficialSteam { anti_cheat: "Steam for Linux".into() });
-        }
-        return match plan {
-            Ok(p) if !STANDALONE_ARM && linux::client_dll(&p, install_dir).is_some() => Ok(LaunchMode::Aurora),
-            Ok(p) => Ok(LaunchMode::NoSteam { reason: p.describe() }),
-            Err(e) if STANDALONE_ARM => Err(e),
-            Err(_) => Ok(LaunchMode::OfficialSteam { anti_cheat: "Steam for Linux".into() }),
-        };
-    }
+    return linux_non_host_mode(
+        plan,
+        install_dir,
+        STANDALONE_ARM,
+        force_official,
+        std::env::var_os("STEAMINRUST_PROTON_CLIENT").as_deref(),
+        steamclient_dll,
+    );
     #[cfg(windows)]
     return Ok(windows_mode(app, install_dir));
+}
+
+#[cfg(not(windows))]
+fn linux_non_host_mode(
+    plan: Result<linux::Plan, String>,
+    install_dir: &Path,
+    standalone_arm: bool,
+    force_official: bool,
+    proton_client_env: Option<&std::ffi::OsStr>,
+    resolve_dll: impl FnOnce(bool) -> Option<PathBuf>,
+) -> Result<LaunchMode, String> {
+    if force_official {
+        return Ok(LaunchMode::OfficialSteam { anti_cheat: "Steam for Linux".into() });
+    }
+    match plan {
+        Ok(p) if linux::client_dll_with(&p, install_dir, proton_client_env, resolve_dll).is_some() => {
+            Ok(LaunchMode::Aurora)
+        }
+        Ok(p) => Ok(LaunchMode::NoSteam { reason: p.describe() }),
+        Err(e) if standalone_arm => Err(e),
+        Err(_) => Ok(LaunchMode::OfficialSteam { anti_cheat: "Steam for Linux".into() }),
+    }
 }
 
 /// Whether this launch actively needs controller translation / Steam Input
@@ -498,15 +517,154 @@ fn pe_is_64bit(path: &Path) -> Option<bool> {
     }
 }
 
+/// Opt-in gate for Aurora's locally-staged sibling `steamclient32.dll` +
+/// `steamclient64.dll` pair on `STANDALONE_ARM`. Default OFF (`1` = enabled).
+const ENV_ARM_GUEST_STEAMCLIENT: &str = "AURORA_ARM_GUEST_STEAMCLIENT";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArmGuestSteamclientPair {
+    dll64: PathBuf,
+    dll32: PathBuf,
+}
+
+fn arm_guest_steamclient_enabled_in(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+fn arm_guest_steamclient_enabled() -> bool {
+    arm_guest_steamclient_enabled_in(std::env::var_os(ENV_ARM_GUEST_STEAMCLIENT).as_deref())
+}
+
+/// Open and validate a guest steamclient DLL fail-closed: must be a regular
+/// single-link file (never a symlink or hardlink) with a complete x86 or
+/// x86-64 PE DLL header matching `is64`.
+fn open_validated_pe_dll(path: &Path, is64: bool) -> Option<std::fs::File> {
+    use std::io::{Read, Seek, SeekFrom};
+    const IMAGE_FILE_MACHINE_I386: u16 = 0x014c;
+    const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+    const IMAGE_FILE_EXECUTABLE_IMAGE: u16 = 0x0002;
+    const IMAGE_FILE_DLL: u16 = 0x2000;
+    const IMAGE_NT_OPTIONAL_HDR32_MAGIC: u16 = 0x010b;
+    const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020b;
+
+    let lmeta = std::fs::symlink_metadata(path).ok()?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.nlink() != 1 {
+            return None;
+        }
+    }
+
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut f = open.open(path).ok()?;
+    let fmeta = f.metadata().ok()?;
+    if !fmeta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.nlink() != 1 || fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return None;
+        }
+    }
+    let file_len = fmeta.len();
+
+    let mut mz = [0u8; 64];
+    f.read_exact(&mut mz).ok()?;
+    if &mz[..2] != b"MZ" {
+        return None;
+    }
+    let pe = u32::from_le_bytes([mz[60], mz[61], mz[62], mz[63]]) as u64;
+    if pe < 64 {
+        return None;
+    }
+    f.seek(SeekFrom::Start(pe)).ok()?;
+    let mut hdr = [0u8; 26];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[..4] != b"PE\0\0" {
+        return None;
+    }
+    let machine = u16::from_le_bytes([hdr[4], hdr[5]]);
+    let sections = u16::from_le_bytes([hdr[6], hdr[7]]) as u64;
+    let opt_size = u16::from_le_bytes([hdr[20], hdr[21]]) as u64;
+    let characteristics = u16::from_le_bytes([hdr[22], hdr[23]]);
+    let opt_magic = u16::from_le_bytes([hdr[24], hdr[25]]);
+
+    let (want_machine, want_magic, min_opt) = if is64 {
+        (IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC, 112u64)
+    } else {
+        (IMAGE_FILE_MACHINE_I386, IMAGE_NT_OPTIONAL_HDR32_MAGIC, 96u64)
+    };
+    if machine != want_machine
+        || opt_magic != want_magic
+        || sections == 0
+        || opt_size < min_opt
+        || (characteristics & (IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_DLL))
+            != (IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_DLL)
+    {
+        return None;
+    }
+    let table_end = pe
+        .checked_add(24)?
+        .checked_add(opt_size)?
+        .checked_add(sections.checked_mul(40)?)?;
+    if table_end > file_len {
+        return None;
+    }
+    Some(f)
+}
+
+fn valid_pe_dll_file(path: &Path, is64: bool) -> bool {
+    open_validated_pe_dll(path, is64).is_some()
+}
+
+/// Resolve and validate the sibling `steamclient64.dll` + `steamclient32.dll`
+/// pair beside `dir` when explicitly opted in. Fail-closed: both regular
+/// single-link PE DLLs must be present and valid.
+fn arm_guest_steamclient_pair_in(dir: &Path, enabled: bool) -> Option<ArmGuestSteamclientPair> {
+    if !enabled {
+        return None;
+    }
+    let dll64 = dir.join("steamclient64.dll");
+    let dll32 = dir.join("steamclient32.dll");
+    if !valid_pe_dll_file(&dll64, true) || !valid_pe_dll_file(&dll32, false) {
+        return None;
+    }
+    Some(ArmGuestSteamclientPair { dll64, dll32 })
+}
+
+fn arm_guest_steamclient_pair() -> Option<ArmGuestSteamclientPair> {
+    if !arm_guest_steamclient_enabled() {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    arm_guest_steamclient_pair_in(dir, true)
+}
+
 /// Our steamclient DLL for 64-bit or 32-bit games, next to the app:
 /// `steamclient64.dll` / `steamclient.dll` (the cargo build name) and
 /// `steamclient32.dll`; while developing, also the cargo i686 build output
 /// (`target/i686-pc-windows-gnu/<profile>/steamclient.dll`).
 pub fn steamclient_dll(is64: bool) -> Option<PathBuf> {
-    // The standalone package ships no guest DLL. A legacy environment
-    // variable or a matching file name cannot establish its origin.
+    // The standalone ARM64 package ships no guest DLL by default. Only an
+    // explicit opt-in (`AURORA_ARM_GUEST_STEAMCLIENT=1`) with a validated
+    // sibling `steamclient32.dll` + `steamclient64.dll` pair next to `aurora`
+    // enables Aurora's guest steamclient; legacy env overrides are ignored.
     if STANDALONE_ARM {
-        return None;
+        let pair = arm_guest_steamclient_pair()?;
+        return Some(if is64 { pair.dll64 } else { pair.dll32 });
     }
     let var = if is64 { "STEAMINRUST_STEAMCLIENT64" } else { "STEAMINRUST_STEAMCLIENT32" };
     if let Some(p) = std::env::var_os(var).map(PathBuf::from) {
@@ -797,7 +955,11 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
     // overlay inside D3D11 games and reaches the app over loopback.
     #[cfg(not(windows))]
     {
-        let root = local::find_steam_root().ok_or("Steam Play needs a Steam install for Proton")?;
+        let root = local::find_steam_root().ok_or(if STANDALONE_ARM {
+            odin_launch::ROOT
+        } else {
+            "Steam Play needs a Steam install for Proton"
+        })?;
         cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", linux::client_shim(&root)?);
         if prefix_knows_client(app, install_dir) {
             cmd.env("PROTON_DISABLE_LSTEAMCLIENT", "1");
@@ -931,9 +1093,16 @@ fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, cmd: Command) 
 /// identifies the launcher owning the scope. The game retains its own PGID.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn odin_scope(mut cmd: Command, app_id: Option<AppId>) -> Command {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY");
     let active = std::env::var_os("AURORA_ODIN_SESSION").as_deref() == Some(std::ffi::OsStr::new("1"))
-        && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty());
+        && wayland.as_deref().is_some_and(|s| !s.is_empty());
     cmd.env_remove("AURORA_ODIN_SESSION");
+    odin_launch::scrub_non_gamescope_wsi(
+        &mut cmd,
+        wayland.as_deref(),
+        std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").as_deref(),
+        std::env::var_os("DISABLE_GAMESCOPE_WSI").as_deref(),
+    );
     if active {
         odin_scope_graphics(&mut cmd, std::env::var_os("AURORA_ODIN_GAME_LSFG").as_deref());
         crate::odin_turnip::apply(&mut cmd, app_id);
@@ -1192,8 +1361,50 @@ pub fn kill_tree(pid: u32) {
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("kill").args(["-TERM", &format!("-{pid}")]).status();
-        let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+        terminate_group(pid, false, Duration::from_millis(1500));
+    }
+}
+
+/// Terminate every process in a launch-owned process group `pgid_u32`,
+/// escalating from `SIGTERM` to `SIGKILL` after `term_grace` so lingering
+/// `wineserver` or launch-scoped FEX helpers cannot survive exit or Stop.
+/// Never signals PID 1, Aurora's own process group, or unrelated processes.
+#[cfg(not(windows))]
+fn terminate_group(pgid_u32: u32, require_leader_pgid: bool, term_grace: Duration) {
+    let Ok(pgid) = libc::pid_t::try_from(pgid_u32) else { return };
+    if pgid <= 1 {
+        return;
+    }
+    // SAFETY: `getpgrp`, `getpgid`, and `kill` take only integer IDs.
+    // Checking `pgid != own_pgid` ensures Aurora never signals its own group.
+    unsafe {
+        if pgid == libc::getpgrp() {
+            return;
+        }
+        if require_leader_pgid && libc::getpgid(pgid) != pgid {
+            return;
+        }
+        let _ = libc::kill(-pgid, libc::SIGTERM);
+        if libc::getpgid(pgid) == pgid {
+            let _ = libc::kill(pgid, libc::SIGTERM);
+        }
+    }
+    let deadline = Instant::now() + term_grace;
+    while group_alive(pgid_u32) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if group_alive(pgid_u32) {
+        // SAFETY: `pgid` was validated above (`> 1`, `!= own_pgid`) and still
+        // has live members belonging to this process group.
+        unsafe {
+            if !require_leader_pgid || libc::getpgid(pgid) == pgid {
+                let _ = libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        let kill_deadline = Instant::now() + Duration::from_millis(250);
+        while group_alive(pgid_u32) && Instant::now() < kill_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -1232,6 +1443,7 @@ fn post_exit_grace(initial_lifetime: Duration, descendant_lifetime: Option<Durat
 /// alive through launcher handoff. Also check the install directory when the job
 /// is empty, since a launcher can spawn the game before job assignment.
 #[cfg(test)]
+#[allow(dead_code)]
 pub fn wait_in_dir(app_id: AppId, install_dir: &Path, child: Child) -> AppId {
     wait_in_dir_cancellable(app_id, install_dir, child, None)
 }
@@ -1297,64 +1509,212 @@ pub fn wait_all(child: &mut Child) {
     wait_all_inner(child, Instant::now(), None);
 }
 
+/// Bounded flush grace given to healthy `wineserver` / runtime helpers still
+/// inside a finished launch's own process group (Wine's default persist delay
+/// is 3s) before scoped teardown reaps any wedged residual daemons.
+#[cfg(not(windows))]
+const RESIDUAL_FLUSH_GRACE: Duration = Duration::from_secs(4);
+
+#[cfg(target_os = "linux")]
+fn wait_child_exited_nowait(pid: u32) -> std::io::Result<()> {
+    if pid == 0 {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    let id = pid as libc::id_t;
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is valid writable memory; `WNOWAIT` observes child
+        // exit without reaping so `pid` cannot be recycled during group cleanup.
+        let rc = unsafe { libc::waitid(libc::P_PID, id, &mut info, libc::WEXITED | libc::WNOWAIT) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
 fn wait_all_inner(child: &mut Child, started: Instant, stop: Option<&std::sync::atomic::AtomicBool>) {
-    let _ = child.wait();
     #[cfg(not(windows))]
+    wait_all_with_grace(child, started, stop, RESIDUAL_FLUSH_GRACE);
+    #[cfg(windows)]
     {
-        // A launcher handing over can leave its group empty for a moment
-        // (dowser: none for ~0.1 s, then the Paradox Launcher), so the game
-        // only counts as closed once the group stays empty for the adaptive grace.
-        let initial_lifetime = started.elapsed();
-        let group = child.id();
-        let mut logged = false;
-        let mut descendant_since: Option<Instant> = None;
-        let mut descendant_lifetime: Option<Duration> = None;
-        let mut empty_since: Option<Instant> = None;
-        loop {
-            if group_alive(group) {
-                if !logged {
-                    tracing::info!("process {group} exited; waiting for the processes it started");
-                    logged = true;
+        let _ = child.wait();
+        let _ = (started, stop);
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_all_with_grace(
+    child: &mut Child,
+    started: Instant,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+    residual_grace: Duration,
+) {
+    let group = child.id();
+    #[cfg(target_os = "linux")]
+    let reserved = wait_child_exited_nowait(group).is_ok();
+    #[cfg(not(target_os = "linux"))]
+    let reserved = false;
+    if !reserved {
+        let _ = child.wait();
+    }
+    struct ReapOnDrop<'a> {
+        child: &'a mut Child,
+        needed: bool,
+    }
+    impl Drop for ReapOnDrop<'_> {
+        fn drop(&mut self) {
+            if self.needed {
+                let _ = self.child.wait();
+            }
+        }
+    }
+    let _reap = ReapOnDrop { child, needed: reserved };
+
+    // A launcher handing over can leave its group empty for a moment
+    // (dowser: none for ~0.1 s, then the Paradox Launcher), so the game
+    // only counts as closed once the group stays empty for the adaptive grace.
+    let initial_lifetime = started.elapsed();
+    let mut logged = false;
+    let mut descendant_since: Option<Instant> = None;
+    let mut descendant_lifetime: Option<Duration> = None;
+    let mut empty_since: Option<Instant> = None;
+    let mut residual_since: Option<Instant> = None;
+    let mut stop_since: Option<Instant> = None;
+    loop {
+        let stopped = stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire));
+        let members = group_members(group);
+        if !members.is_empty() {
+            if !logged {
+                tracing::info!("process {group} exited; waiting for the processes it started");
+                logged = true;
+            }
+            descendant_since.get_or_insert_with(Instant::now);
+            empty_since = None;
+            if only_residual_runtime_daemons(&members) {
+                if stopped || residual_since.get_or_insert_with(Instant::now).elapsed() >= residual_grace {
+                    tracing::info!("cleaning up residual Wine/FEX runtime processes in group {group}");
+                    terminate_group(group, reserved, Duration::from_secs(1));
+                    residual_since = Some(Instant::now());
+                    if !group_alive(group) {
+                        continue;
+                    }
+                    if stopped {
+                        break;
+                    }
                 }
-                descendant_since.get_or_insert_with(Instant::now);
-                empty_since = None;
             } else {
-                if let Some(since) = descendant_since.take() {
-                    let dur = since.elapsed();
-                    descendant_lifetime = Some(descendant_lifetime.map_or(dur, |prev| prev.max(dur)));
-                }
-                let stopped = stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire));
-                let grace = post_exit_grace(initial_lifetime, descendant_lifetime, stopped);
-                if grace.is_zero() || empty_since.get_or_insert_with(Instant::now).elapsed() >= grace {
+                residual_since = None;
+                if stopped && stop_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2) {
+                    tracing::info!("stopping stubborn game processes in group {group}");
+                    terminate_group(group, reserved, Duration::from_millis(500));
+                    stop_since = Some(Instant::now());
+                    if !group_alive(group) {
+                        continue;
+                    }
                     break;
                 }
             }
-            let stopped = stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire));
-            let poll_delay = if !stopped && empty_since.is_none() && descendant_since.is_some_and(|s| s.elapsed() >= Duration::from_secs(2)) {
-                Duration::from_secs(1)
-            } else {
-                Duration::from_millis(100)
-            };
-            std::thread::sleep(poll_delay);
+        } else {
+            residual_since = None;
+            stop_since = None;
+            if let Some(since) = descendant_since.take() {
+                let dur = since.elapsed();
+                descendant_lifetime = Some(descendant_lifetime.map_or(dur, |prev| prev.max(dur)));
+            }
+            let grace = post_exit_grace(initial_lifetime, descendant_lifetime, stopped);
+            if grace.is_zero() || empty_since.get_or_insert_with(Instant::now).elapsed() >= grace {
+                break;
+            }
+        }
+        let poll_delay = if !stopped
+            && empty_since.is_none()
+            && residual_since.is_none()
+            && descendant_since.is_some_and(|s| s.elapsed() >= Duration::from_secs(2))
+        {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(100)
+        };
+        std::thread::sleep(poll_delay);
+    }
+}
+
+/// Parse a `/proc/<pid>/stat` line into `(comm, live, pgrp)`. `comm` sits
+/// between the first `(` and last `)` so spaces and parentheses are preserved.
+#[cfg(any(test, not(windows)))]
+fn parse_proc_stat(stat: &str) -> Option<(String, bool, u32)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = &stat[open + 1..close];
+    let rest = stat.get(close + 1..)?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?;
+    let pgrp = fields.nth(1)?.parse::<u32>().ok()?;
+    let live = !matches!(state, "Z" | "X" | "x");
+    Some((comm.to_string(), live, pgrp))
+}
+
+/// Known Wine/Proton/FEX/runtime background helper daemons that must never
+/// linger in a finished game's own process group after the game exits.
+/// Real game binaries (including native x86-64 games under `FEXInterpreter`)
+/// intentionally return `false` so launcher handoffs stay intact.
+#[cfg(any(test, not(windows)))]
+fn is_residual_runtime_comm(comm: &str) -> bool {
+    matches!(
+        comm.to_ascii_lowercase().as_str(),
+        "wineserver"
+            | "wineserver64"
+            | "wineboot.exe"
+            | "services.exe"
+            | "winedevice.exe"
+            | "plugplay.exe"
+            | "svchost.exe"
+            | "rpcss.exe"
+            | "explorer.exe"
+            | "tabtip.exe"
+            | "conhost.exe"
+            | "fexserver"
+            | "pv-adverb"
+            | "srt-bwrap"
+    )
+}
+
+#[cfg(any(test, not(windows)))]
+fn only_residual_runtime_daemons(members: &[String]) -> bool {
+    !members.is_empty() && members.iter().all(|comm| is_residual_runtime_comm(comm))
+}
+
+/// Command names (`comm`) of live (non-zombie) processes in process group `pgid`.
+#[cfg(not(windows))]
+fn group_members(pgid: u32) -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in dir.flatten() {
+        if !entry.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else { continue };
+        if let Some((comm, live, pgrp)) = parse_proc_stat(&stat)
+            && live
+            && pgrp == pgid
+        {
+            out.push(comm);
         }
     }
-    #[cfg(windows)]
-    let _ = (started, stop);
+    out
 }
 
 /// Any live (not zombie) process in process group `pgid`?
 #[cfg(not(windows))]
 fn group_alive(pgid: u32) -> bool {
-    let Ok(dir) = std::fs::read_dir("/proc") else { return false };
-    dir.flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))).any(|e| {
-        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else { return false };
-        // `pid (comm) state ppid pgrp …`; comm may hold spaces or parentheses.
-        let Some((_, rest)) = stat.rsplit_once(')') else { return false };
-        let mut f = rest.split_whitespace();
-        let state = f.next();
-        let pgrp = f.nth(1).and_then(|v| v.parse::<u32>().ok());
-        pgrp == Some(pgid) && state != Some("Z") && state != Some("X")
-    })
+    !group_members(pgid).is_empty()
 }
 
 // ------------------------------------------------- the registry swap
@@ -3044,9 +3404,8 @@ fn default_proton_uncached(app: AppId) -> Option<String> {
     if STANDALONE_ARM && let Some(name) = proton_override() {
         return local::compat::named_tool(&root, &name).map(|t| t.display);
     }
-    let tools = local::compat::compat_tools(&root);
     proton_override()
-        .and_then(|n| tools.iter().find(|t| t.name.eq_ignore_ascii_case(&n)).cloned())
+        .and_then(|n| local::compat::named_tool(&root, &n))
         .or_else(|| local::compat::tool_for(&root, app))
         .map(|t| t.display)
 }
@@ -3103,10 +3462,16 @@ pub(crate) fn prefix_setup(app: &OwnedApp, install_dir: &Path) -> Option<Command
     if prefix_knows_client(app, install_dir) {
         return None;
     }
-    let mut cmd = in_prefix(app, install_dir, "cmd", &["/c".into(), "exit".into()])?;
-    // Our DLLs, copied into the prefix as on a real launch.
+    let plan = linux::plan(app, install_dir).ok()?;
+    if !plan.uses_proton() {
+        return None;
+    }
+    // Our DLLs, copied into the prefix as on a real launch. Stage the shim
+    // before touching the prefix so a missing/invalid ARM64 pair fails closed.
     let root = local::find_steam_root()?;
-    cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", linux::client_shim(&root).ok()?);
+    let shim = linux::client_shim(&root).ok()?;
+    let mut cmd = plan.in_prefix(app, install_dir, "cmd", &["/c".into(), "exit".into()])?;
+    cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", shim);
     Some(cmd)
 }
 
@@ -3419,10 +3784,16 @@ mod linux {
             tracing::info!("launching non-Steam game {} with {}", exe.display(), tool.display);
             let mut c = proton_base(&tool, runtime.as_deref());
             c.arg("waitforexitandrun").arg(exe).args(args);
-            c.env("STEAM_COMPAT_DATA_PATH", &data)
-                .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &root)
-                .env("STEAM_COMPAT_INSTALL_PATH", exe.parent().unwrap_or(exe))
-                .env("STEAM_COMPAT_APP_ID", id.to_string());
+            odin_launch::configure_proton_env(
+                &mut c,
+                &tool,
+                runtime.as_deref(),
+                &root,
+                &data,
+                exe.parent().unwrap_or(exe),
+                None,
+                id,
+            );
             c
         } else {
             // A game unpacked from an archive or an AppImage often isn't executable yet.
@@ -3452,7 +3823,13 @@ mod linux {
     // because it can change between preview, plan selection and preparation.
     fn check_runtime_entry(entry: &Path) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
-        let meta = entry.metadata().map_err(|_| odin_launch::RUNTIME)?;
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(odin_launch::RUNTIME_PERMISSION.into());
+            }
+            Err(_) => return Err(odin_launch::RUNTIME.into()),
+        };
         if !meta.is_file() {
             return Err(odin_launch::RUNTIME.into());
         }
@@ -3541,10 +3918,24 @@ mod linux {
     /// it's a native game, the DLL isn't there, or
     /// `STEAMINRUST_PROTON_CLIENT=0` turns this off.
     pub fn client_dll(plan: &Plan, install_dir: &Path) -> Option<PathBuf> {
-        if !plan.uses_proton() || std::env::var("STEAMINRUST_PROTON_CLIENT").as_deref() == Ok("0") {
+        client_dll_with(
+            plan,
+            install_dir,
+            std::env::var_os("STEAMINRUST_PROTON_CLIENT").as_deref(),
+            super::steamclient_dll,
+        )
+    }
+
+    pub(super) fn client_dll_with(
+        plan: &Plan,
+        install_dir: &Path,
+        proton_client_env: Option<&std::ffi::OsStr>,
+        resolve_dll: impl FnOnce(bool) -> Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        if !plan.uses_proton() || proton_client_env == Some(std::ffi::OsStr::new("0")) {
             return None;
         }
-        super::steamclient_dll(super::pe_is_64bit(&plan.exe(install_dir))?)
+        resolve_dll(super::pe_is_64bit(&plan.exe(install_dir))?)
     }
 
     /// A stand-in for the Steam folder, given to Proton as
@@ -3555,6 +3946,11 @@ mod linux {
     /// launch through Steam itself copies Valve's back.
     pub fn client_shim(root: &Path) -> Result<PathBuf, String> {
         let dir = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").ok_or("no data folder")?.data_dir().join("proton-steam");
+        if super::STANDALONE_ARM {
+            let pair = super::arm_guest_steamclient_pair()
+                .ok_or_else(|| "Aurora ARM64 guest steamclient DLL pair is unavailable or invalid".to_string())?;
+            return client_shim_arm_in(root, &dir, &pair);
+        }
         let compat = dir.join("legacycompat");
         std::fs::create_dir_all(&compat).map_err(|e| format!("{}: {e}", compat.display()))?;
         link_entries(root, &dir, &["legacycompat"])?;
@@ -3574,6 +3970,77 @@ mod linux {
             }
         }
         Ok(dir)
+    }
+
+    /// Fail-closed ARM64 client shim staging: requires a complete, validated
+    /// sibling 32/64-bit PE DLL pair and stages both into `dir/legacycompat/`
+    /// directly from validated non-symlink file descriptors.
+    pub(super) fn client_shim_arm_in(
+        root: &Path,
+        dir: &Path,
+        pair: &super::ArmGuestSteamclientPair,
+    ) -> Result<PathBuf, String> {
+        if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("{}: unexpected symlink", dir.display()));
+        }
+        let compat = dir.join("legacycompat");
+        if std::fs::symlink_metadata(&compat).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("{}: unexpected symlink", compat.display()));
+        }
+        if !super::valid_pe_dll_file(&pair.dll64, true) || !super::valid_pe_dll_file(&pair.dll32, false) {
+            return Err("Aurora ARM64 guest steamclient DLL pair is unavailable or invalid".into());
+        }
+        std::fs::create_dir_all(&compat).map_err(|e| format!("{}: {e}", compat.display()))?;
+        link_entries(root, dir, &["legacycompat"])?;
+        let _ = link_entries(&root.join("legacycompat"), &compat, &["steamclient.dll", "steamclient64.dll"]);
+        stage_validated_dll(&pair.dll64, &compat, "steamclient64.dll", true)?;
+        stage_validated_dll(&pair.dll32, &compat, "steamclient.dll", false)?;
+        Ok(dir.to_path_buf())
+    }
+
+    fn is_up_to_date_regular(src_meta: &std::fs::Metadata, dst: &Path, is64: bool) -> bool {
+        let Some(dst_file) = super::open_validated_pe_dll(dst, is64) else {
+            return false;
+        };
+        let Ok(dst_meta) = dst_file.metadata() else {
+            return false;
+        };
+        src_meta.len() == dst_meta.len()
+            && matches!((src_meta.modified(), dst_meta.modified()), (Ok(sm), Ok(dm)) if dm >= sm)
+    }
+
+    fn stage_validated_dll(src: &Path, compat: &Path, name: &str, is64: bool) -> Result<(), String> {
+        use std::io::{Seek, SeekFrom};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let dst = compat.join(name);
+        let mut file = super::open_validated_pe_dll(src, is64)
+            .ok_or_else(|| format!("invalid guest steamclient DLL: {}", src.display()))?;
+        let src_meta = file.metadata().map_err(|e| format!("{}: {e}", src.display()))?;
+        if is_up_to_date_regular(&src_meta, &dst, is64) {
+            return Ok(());
+        }
+        file.seek(SeekFrom::Start(0)).map_err(|e| format!("{}: {e}", src.display()))?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = compat.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("{}: {e}", dst.display()))?;
+        let copy = std::io::copy(&mut file, &mut out);
+        drop(out);
+        if let Err(e) = copy {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{}: {e}", dst.display()));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &dst) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{}: {e}", dst.display()));
+        }
+        Ok(())
     }
 
     /// Symlink each entry of `from` into `to` (except `skip`), fixing links
@@ -3613,9 +4080,7 @@ mod linux {
         fn prepare_prefix(&self, tool: &CompatTool, app: &OwnedApp, install_dir: &Path) -> Result<PathBuf, String> {
             if super::STANDALONE_ARM {
                 odin_launch::validate(&self.option, install_dir)?;
-                if !tool.script().is_file() {
-                    return Err(odin_launch::MISSING_TOOL.into());
-                }
+                odin_launch::check_tool_script(&tool.script(), self.runtime.is_none())?;
                 if let Some(entry) = self.runtime.as_deref() {
                     check_runtime_entry(entry)?;
                 }
@@ -3637,13 +4102,18 @@ mod linux {
             let data = self.prepare_prefix(tool, app, install_dir).ok()?;
             let mut cmd = proton_base(tool, self.runtime.as_deref());
             cmd.arg("waitforexitandrun").arg(program).args(args);
-            let library = install_dir.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
-            cmd.env("STEAM_COMPAT_DATA_PATH", &data)
-                .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &root)
-                .env("STEAM_COMPAT_INSTALL_PATH", install_dir)
-                .env("STEAM_COMPAT_LIBRARY_PATHS", &library)
-                .env("STEAM_COMPAT_APP_ID", app.app_id.to_string())
-                .env("SteamAppId", app.app_id.to_string())
+            let library = install_dir.parent().and_then(Path::parent);
+            odin_launch::configure_proton_env(
+                &mut cmd,
+                tool,
+                self.runtime.as_deref(),
+                &root,
+                &data,
+                install_dir,
+                library,
+                app.app_id,
+            );
+            cmd.env("SteamAppId", app.app_id.to_string())
                 .current_dir(install_dir);
             Some(cmd)
         }
@@ -3699,12 +4169,17 @@ mod linux {
             let data = self.prepare_prefix(tool, app, install_dir)?;
             let mut cmd = proton_base(tool, self.runtime.as_deref());
             cmd.arg("waitforexitandrun").arg(exe).args(split_args(&self.option.arguments));
-            let library = install_dir.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
-            cmd.env("STEAM_COMPAT_DATA_PATH", &data)
-                .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &root)
-                .env("STEAM_COMPAT_INSTALL_PATH", install_dir)
-                .env("STEAM_COMPAT_LIBRARY_PATHS", &library)
-                .env("STEAM_COMPAT_APP_ID", app.app_id.to_string());
+            let library = install_dir.parent().and_then(Path::parent);
+            odin_launch::configure_proton_env(
+                &mut cmd,
+                tool,
+                self.runtime.as_deref(),
+                &root,
+                &data,
+                install_dir,
+                library,
+                app.app_id,
+            );
             Ok(cmd)
         }
     }
@@ -5124,6 +5599,383 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
         let second = HostCount::acquire().expect("stopping host should hand off once dropped");
         releaser.join().unwrap();
         drop(second);
+    }
+
+    #[test]
+    fn residual_runtime_comm_classifier_keeps_real_games_and_catches_wine_fex_daemons() {
+        assert_eq!(
+            parse_proc_stat("4242 (wineserver) S 1 4000 4000 0 -1"),
+            Some(("wineserver".into(), true, 4000))
+        );
+        assert_eq!(
+            parse_proc_stat("4243 (Game (x64).exe) R 4242 4000 4000 0 -1"),
+            Some(("Game (x64).exe".into(), true, 4000))
+        );
+        assert_eq!(
+            parse_proc_stat("4244 (wineserver) Z 1 4000 4000 0 -1"),
+            Some(("wineserver".into(), false, 4000))
+        );
+        assert_eq!(parse_proc_stat("broken"), None);
+
+        assert!(only_residual_runtime_daemons(&[
+            "wineserver".into(),
+            "services.exe".into(),
+            "FEXServer".into(),
+            "pv-adverb".into(),
+        ]));
+        assert!(!only_residual_runtime_daemons(&[]));
+        // Real Windows/native/FEX guest games and launcher children must never be
+        // misclassified as residual infrastructure daemons.
+        assert!(!only_residual_runtime_daemons(&["wineserver".into(), "TUNIC.exe".into()]));
+        assert!(!only_residual_runtime_daemons(&["FEXInterpreter".into()]));
+        assert!(!only_residual_runtime_daemons(&["sleep".into()]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kill_tree_escalates_to_sigkill_for_stubborn_group_member() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+        let mut unrelated = Command::new("/bin/sleep")
+            .arg("8")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "trap '' TERM; exec /bin/sleep 8"])
+            .stdin(Stdio::null())
+            .process_group(0);
+        let mut stubborn = c.spawn().unwrap();
+        let pid = stubborn.id();
+        std::thread::sleep(Duration::from_millis(100));
+
+        super::kill_tree(pid);
+        let _ = stubborn.wait();
+
+        let preserved = unrelated.try_wait().unwrap().is_none();
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+        assert!(preserved, "kill_tree must not signal unrelated processes");
+        assert!(!super::group_alive(pid), "stubborn process group must be terminated");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wait_all_reaps_stubborn_residual_wineserver_in_group_only() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_wineserver = dir.path().join("wineserver");
+        std::fs::write(&fake_wineserver, "#!/bin/sh\ntrap '' TERM\nread _\n").unwrap();
+        std::fs::set_permissions(&fake_wineserver, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut unrelated = Command::new("/bin/sleep")
+            .arg("8")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", r#""$1" & exit 0"#, "_", fake_wineserver.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = c.spawn().unwrap();
+        let group = child.id();
+        // Keep stdin pipe open so the simulated wineserver blocks forever unless reaped.
+        let _keep_stdin = child.stdin.take();
+
+        let t = Instant::now();
+        super::wait_all_with_grace(&mut child, t, None, Duration::from_millis(150));
+
+        let preserved = unrelated.try_wait().unwrap().is_none();
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+        assert!(preserved, "wait_all must not signal unrelated processes");
+        assert!(!super::group_alive(group), "residual wineserver in group must be cleaned up");
+        assert!(t.elapsed() < Duration::from_secs(6), "cleanup hung for {:?}", t.elapsed());
+    }
+
+    fn make_pe_image(machine: u16, magic: u16, characteristics: u16, sections: u16, opt_size: u16) -> Vec<u8> {
+        let pe = 0x80usize;
+        let total = pe + 24 + usize::from(opt_size) + usize::from(sections) * 40;
+        let mut buf = vec![0u8; total];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3c..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+        buf[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        buf[pe + 4..pe + 6].copy_from_slice(&machine.to_le_bytes());
+        buf[pe + 6..pe + 8].copy_from_slice(&sections.to_le_bytes());
+        buf[pe + 20..pe + 22].copy_from_slice(&opt_size.to_le_bytes());
+        buf[pe + 22..pe + 24].copy_from_slice(&characteristics.to_le_bytes());
+        if opt_size >= 2 {
+            buf[pe + 24..pe + 26].copy_from_slice(&magic.to_le_bytes());
+        }
+        buf
+    }
+
+    fn valid_pe_dll_bytes(is64: bool) -> Vec<u8> {
+        if is64 {
+            make_pe_image(0x8664, 0x020b, 0x2022, 1, 240)
+        } else {
+            make_pe_image(0x014c, 0x010b, 0x2102, 1, 224)
+        }
+    }
+
+    #[test]
+    fn arm_guest_steamclient_opt_in_is_off_by_default_and_validates_sibling_pair() {
+        use std::ffi::OsStr;
+        assert!(!arm_guest_steamclient_enabled_in(None));
+        for bad in ["", "0", "true", "yes", "1 ", "2"] {
+            assert!(!arm_guest_steamclient_enabled_in(Some(OsStr::new(bad))));
+        }
+        assert!(arm_guest_steamclient_enabled_in(Some(OsStr::new("1"))));
+
+        let dir = tempfile::tempdir().unwrap();
+        let dll64 = dir.path().join("steamclient64.dll");
+        let dll32 = dir.path().join("steamclient32.dll");
+        std::fs::write(&dll64, valid_pe_dll_bytes(true)).unwrap();
+        std::fs::write(&dll32, valid_pe_dll_bytes(false)).unwrap();
+
+        // Default-off ignores even a valid sibling pair.
+        assert_eq!(arm_guest_steamclient_pair_in(dir.path(), false), None);
+        // Explicit opt-in resolves the validated sibling pair.
+        assert_eq!(
+            arm_guest_steamclient_pair_in(dir.path(), true),
+            Some(ArmGuestSteamclientPair { dll64, dll32 })
+        );
+    }
+
+    #[test]
+    fn arm_guest_steamclient_rejects_partial_corrupt_and_linked_pairs() {
+        // Missing / partial pairs fail closed.
+        let empty = tempfile::tempdir().unwrap();
+        assert!(arm_guest_steamclient_pair_in(empty.path(), true).is_none());
+
+        std::fs::write(empty.path().join("steamclient64.dll"), valid_pe_dll_bytes(true)).unwrap();
+        assert!(arm_guest_steamclient_pair_in(empty.path(), true).is_none());
+
+        // Legacy `steamclient.dll` does not substitute for `steamclient32.dll`.
+        std::fs::write(empty.path().join("steamclient.dll"), valid_pe_dll_bytes(false)).unwrap();
+        assert!(arm_guest_steamclient_pair_in(empty.path(), true).is_none());
+
+        std::fs::remove_file(empty.path().join("steamclient64.dll")).unwrap();
+        std::fs::write(empty.path().join("steamclient32.dll"), valid_pe_dll_bytes(false)).unwrap();
+        assert!(arm_guest_steamclient_pair_in(empty.path(), true).is_none());
+
+        // Corrupt, non-DLL, wrong-arch, zero-section, and truncated headers fail closed.
+        let mut truncated64 = valid_pe_dll_bytes(true);
+        truncated64.pop();
+        let bad_64_cases: &[Vec<u8>] = &[
+            valid_pe_dll_bytes(false),                     // swapped 32-bit in 64-bit slot
+            make_pe_image(0x8664, 0x020b, 0x0022, 1, 240), // EXE, missing IMAGE_FILE_DLL
+            make_pe_image(0xaa64, 0x020b, 0x2022, 1, 240), // ARM64 PE, not x86-64
+            make_pe_image(0x8664, 0x010b, 0x2022, 1, 240), // PE32 magic in AMD64 header
+            make_pe_image(0x8664, 0x020b, 0x2022, 0, 240), // zero sections
+            truncated64,                                   // truncated section table
+            b"not a PE DLL".to_vec(),                      // corrupt payload
+        ];
+        for bad in bad_64_cases {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("steamclient64.dll"), bad).unwrap();
+            std::fs::write(dir.path().join("steamclient32.dll"), valid_pe_dll_bytes(false)).unwrap();
+            assert!(arm_guest_steamclient_pair_in(dir.path(), true).is_none());
+        }
+
+        // Directory in place of DLL fails closed.
+        let dir_slot = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir_slot.path().join("steamclient64.dll")).unwrap();
+        std::fs::write(dir_slot.path().join("steamclient32.dll"), valid_pe_dll_bytes(false)).unwrap();
+        assert!(arm_guest_steamclient_pair_in(dir_slot.path(), true).is_none());
+
+        #[cfg(unix)]
+        {
+            // Symlinks fail closed.
+            let outside = tempfile::tempdir().unwrap();
+            let real64 = outside.path().join("real64.dll");
+            let real32 = outside.path().join("real32.dll");
+            std::fs::write(&real64, valid_pe_dll_bytes(true)).unwrap();
+            std::fs::write(&real32, valid_pe_dll_bytes(false)).unwrap();
+
+            let sym_dir = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(&real64, sym_dir.path().join("steamclient64.dll")).unwrap();
+            std::fs::write(sym_dir.path().join("steamclient32.dll"), valid_pe_dll_bytes(false)).unwrap();
+            assert!(arm_guest_steamclient_pair_in(sym_dir.path(), true).is_none());
+
+            let sym32_dir = tempfile::tempdir().unwrap();
+            std::fs::write(sym32_dir.path().join("steamclient64.dll"), valid_pe_dll_bytes(true)).unwrap();
+            std::os::unix::fs::symlink(&real32, sym32_dir.path().join("steamclient32.dll")).unwrap();
+            assert!(arm_guest_steamclient_pair_in(sym32_dir.path(), true).is_none());
+
+            // Hardlinks (nlink > 1) fail closed.
+            let hl_dir = tempfile::tempdir().unwrap();
+            let dll64 = hl_dir.path().join("steamclient64.dll");
+            let dll32 = hl_dir.path().join("steamclient32.dll");
+            std::fs::write(&dll64, valid_pe_dll_bytes(true)).unwrap();
+            std::fs::write(&dll32, valid_pe_dll_bytes(false)).unwrap();
+            std::fs::hard_link(&dll64, hl_dir.path().join("alias64.dll")).unwrap();
+            assert!(arm_guest_steamclient_pair_in(hl_dir.path(), true).is_none());
+            std::fs::remove_file(hl_dir.path().join("alias64.dll")).unwrap();
+            assert!(arm_guest_steamclient_pair_in(hl_dir.path(), true).is_some());
+            std::fs::hard_link(&dll32, hl_dir.path().join("alias32.dll")).unwrap();
+            assert!(arm_guest_steamclient_pair_in(hl_dir.path(), true).is_none());
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn arm_guest_steamclient_wires_proton_mode_and_client_shim() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("steam");
+        let apps = root.join("steamapps");
+        let game = apps.join("common/TunicFixture");
+        let custom = root.join("compatibilitytools.d/Aurora-Test-ARM64");
+        let tool = "Aurora-Test-ARM64";
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::create_dir_all(root.join("legacycompat")).unwrap();
+        std::fs::write(root.join("legacycompat/steamclient64.dll"), b"valve64").unwrap();
+        std::fs::write(root.join("legacycompat/steamclient.dll"), b"valve32").unwrap();
+        std::fs::write(root.join("legacycompat/helper.txt"), b"keep").unwrap();
+
+        let proton_script = custom.join("proton");
+        std::fs::write(&proton_script, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&proton_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            custom.join("compatibilitytool.vdf"),
+            format!(r#""compatibilitytools" {{ "compat_tools" {{ "{tool}" {{ "install_path" "." }} }} }}"#),
+        )
+        .unwrap();
+
+        let exe64 = make_pe_image(0x8664, 0x020b, 0x0022, 1, 240);
+        let exe32 = make_pe_image(0x014c, 0x010b, 0x0102, 1, 224);
+        std::fs::write(game.join("Tunic.exe"), &exe64).unwrap();
+        std::fs::write(game.join("Tunic32.exe"), &exe32).unwrap();
+        std::fs::write(game.join("TunicNative"), b"\x7fELF\x02\x01\x01").unwrap();
+
+        let bin_dir = tmp.path().join("aurora-bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let mut dll64_bytes = valid_pe_dll_bytes(true);
+        dll64_bytes.extend_from_slice(b"AURORA64");
+        let mut dll32_bytes = valid_pe_dll_bytes(false);
+        dll32_bytes.extend_from_slice(b"AURORA32");
+        std::fs::write(bin_dir.join("steamclient64.dll"), &dll64_bytes).unwrap();
+        std::fs::write(bin_dir.join("steamclient32.dll"), &dll32_bytes).unwrap();
+
+        let win_app = OwnedApp {
+            app_id: 4_000_000_301,
+            name: "TunicFixture".into(),
+            launch: vec![model::LaunchOption {
+                executable: "Tunic.exe".into(),
+                os_list: "windows".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let resolve = |enabled: bool| {
+            let dir = bin_dir.clone();
+            move |is64: bool| {
+                let pair = arm_guest_steamclient_pair_in(&dir, enabled)?;
+                Some(if is64 { pair.dll64 } else { pair.dll32 })
+            }
+        };
+
+        // Default-off keeps Proton Windows launches in NoSteam on STANDALONE_ARM.
+        let plan_off = linux::plan_at(&win_app, &game, Some(root.clone()), Some(tool.into()), None).unwrap();
+        assert!(matches!(
+            linux_non_host_mode(Ok(plan_off), &game, true, false, None, resolve(false)),
+            Ok(LaunchMode::NoSteam { .. })
+        ));
+
+        // Opt-in with a valid sibling pair selects LaunchMode::Aurora for 64-bit and 32-bit Proton launches.
+        let plan_on = linux::plan_at(&win_app, &game, Some(root.clone()), Some(tool.into()), None).unwrap();
+        assert_eq!(
+            linux::client_dll_with(&plan_on, &game, None, resolve(true)),
+            Some(bin_dir.join("steamclient64.dll"))
+        );
+        assert_eq!(linux::client_dll_with(&plan_on, &game, Some(OsStr::new("0")), resolve(true)), None);
+        assert_eq!(
+            linux_non_host_mode(Ok(plan_on), &game, true, false, None, resolve(true)),
+            Ok(LaunchMode::Aurora)
+        );
+
+        let win32_app = OwnedApp {
+            launch: vec![model::LaunchOption {
+                executable: "Tunic32.exe".into(),
+                os_list: "windows".into(),
+                ..Default::default()
+            }],
+            ..win_app.clone()
+        };
+        let plan32 = linux::plan_at(&win32_app, &game, Some(root.clone()), Some(tool.into()), None).unwrap();
+        assert_eq!(
+            linux::client_dll_with(&plan32, &game, None, resolve(true)),
+            Some(bin_dir.join("steamclient32.dll"))
+        );
+        assert_eq!(
+            linux_non_host_mode(Ok(plan32), &game, true, false, None, resolve(true)),
+            Ok(LaunchMode::Aurora)
+        );
+
+        // Native Linux builds never route to the Windows guest DLL pair.
+        let native_app = OwnedApp {
+            launch: vec![model::LaunchOption {
+                executable: "TunicNative".into(),
+                os_list: "linux".into(),
+                ..Default::default()
+            }],
+            ..win_app.clone()
+        };
+        let native_plan = linux::plan_at(&native_app, &game, Some(root.clone()), None, None).unwrap();
+        assert!(matches!(
+            linux_non_host_mode(Ok(native_plan), &game, true, false, None, resolve(true)),
+            Ok(LaunchMode::NoSteam { .. })
+        ));
+
+        // Plan errors on STANDALONE_ARM never silently fall back to OfficialSteam.
+        assert_eq!(
+            linux_non_host_mode(Err("local failure".into()), &game, true, false, None, resolve(true)),
+            Err("local failure".into())
+        );
+
+        // Client shim stages both validated DLLs (never Valve's), heals symlinked
+        // targets on re-stage, and fails closed on corruption or symlinked shim dirs.
+        let pair = arm_guest_steamclient_pair_in(&bin_dir, true).unwrap();
+        let shim_dir = tmp.path().join("proton-steam");
+        let staged = linux::client_shim_arm_in(&root, &shim_dir, &pair).unwrap();
+        assert_eq!(staged, shim_dir);
+        assert_eq!(std::fs::read(shim_dir.join("legacycompat/steamclient64.dll")).unwrap(), dll64_bytes);
+        assert_eq!(std::fs::read(shim_dir.join("legacycompat/steamclient.dll")).unwrap(), dll32_bytes);
+        assert!(valid_pe_dll_file(&shim_dir.join("legacycompat/steamclient64.dll"), true));
+        assert!(valid_pe_dll_file(&shim_dir.join("legacycompat/steamclient.dll"), false));
+        assert_eq!(std::fs::read(shim_dir.join("legacycompat/helper.txt")).unwrap(), b"keep");
+
+        // Re-staging when already up-to-date succeeds, and replacing a staged file with a symlink is healed.
+        assert_eq!(linux::client_shim_arm_in(&root, &shim_dir, &pair).unwrap(), shim_dir);
+        let staged64 = shim_dir.join("legacycompat/steamclient64.dll");
+        std::fs::remove_file(&staged64).unwrap();
+        std::os::unix::fs::symlink(root.join("legacycompat/steamclient64.dll"), &staged64).unwrap();
+        assert_eq!(linux::client_shim_arm_in(&root, &shim_dir, &pair).unwrap(), shim_dir);
+        assert!(valid_pe_dll_file(&staged64, true));
+        assert_eq!(std::fs::read(&staged64).unwrap(), dll64_bytes);
+
+        let sym_shim = tmp.path().join("proton-steam-link");
+        std::os::unix::fs::symlink(&shim_dir, &sym_shim).unwrap();
+        assert!(linux::client_shim_arm_in(&root, &sym_shim, &pair).is_err());
+
+        // Corrupting either sibling DLL fails both mode selection and shim staging closed.
+        std::fs::write(bin_dir.join("steamclient32.dll"), b"corrupt").unwrap();
+        let plan_bad = linux::plan_at(&win_app, &game, Some(root.clone()), Some(tool.into()), None).unwrap();
+        assert!(matches!(
+            linux_non_host_mode(Ok(plan_bad), &game, true, false, None, resolve(true)),
+            Ok(LaunchMode::NoSteam { .. })
+        ));
+        assert!(linux::client_shim_arm_in(&root, &shim_dir, &pair).is_err());
     }
 }
 

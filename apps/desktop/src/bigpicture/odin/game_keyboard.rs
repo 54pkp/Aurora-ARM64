@@ -91,7 +91,7 @@ impl Editor {
 
     pub(super) fn take_submission(&mut self) -> Option<String> {
         if self.submit && self.closed && self.status == Status::Active && !self.too_long
-            && !self.draft.is_empty() && self.draft.chars().count() <= MAX_CHARS
+            && !self.osk.composing() && !self.draft.is_empty() && self.draft.chars().count() <= MAX_CHARS
         {
             let text = std::mem::take(&mut self.draft);
             self.discard_draft();
@@ -133,13 +133,28 @@ impl Editor {
                 self.too_long = false;
                 repaint = true;
             }
-            if result.submitted && !self.too_long && !self.draft.is_empty() {
+            if result.submitted && !self.too_long && !self.osk.composing() && !self.draft.is_empty() {
                 self.submit = true;
                 self.closed = true;
                 return true;
             }
         }
         repaint
+    }
+
+    fn finish_frame(&mut self, spelling: Option<super::super::pinyin::Spelling>, actions: &[osk::OverlayAction]) -> bool {
+        if self.apply_actions(actions) {
+            if self.too_long {
+                self.osk.retry_rejected_word(spelling, actions);
+            }
+            true
+        } else if self.too_long && spelling.is_some() && !self.osk.composing() {
+            // Cancelling or erasing the rejected Pinyin syllable restores a submittable draft.
+            self.too_long = false;
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn preview(&mut self, finish: bool) {
@@ -281,10 +296,7 @@ impl Editor {
         );
         let spelling = self.osk.draft_spelling();
         let actions = osk::draw_overlay(&mut self.osk, ui, t, s, screen, now, t!("Insert text"), input);
-        if self.apply_actions(&actions) {
-            if self.too_long {
-                self.osk.retry_rejected_word(spelling, &actions);
-            }
+        if self.finish_frame(spelling, &actions) {
             ui.ctx().request_repaint();
         }
     }
@@ -394,5 +406,89 @@ mod tests {
         e.change(Status::Active);
         assert!(e.apply_actions(&[Char('名'), Submit, Hide]));
         assert!(e.closed && e.draft.is_empty() && e.take_submission().is_none());
+    }
+
+    #[test]
+    fn cancelling_rejected_pinyin_syllable_clears_limit_and_preserves_draft() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut e = Editor::new();
+        e.change(Status::Active);
+        e.osk.allow_pinyin(true);
+        let expected = format!("{}！", "甲".repeat(MAX_CHARS - 2));
+        e.draft = expected.clone();
+        e.osk.caret = MAX_CHARS - 1;
+
+        let step = |e: &mut Editor, input, now| {
+            let mut changed = false;
+            let mut pending = Some(input);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                if let Some(input) = pending.take() {
+                    let spelling = e.osk.draft_spelling();
+                    let actions = osk::draw_overlay(&mut e.osk, ui, &theme, 0.72, screen, now, "Insert text", input);
+                    changed = e.finish_frame(spelling, &actions);
+                }
+            }).textures_delta.clear();
+            changed
+        };
+
+        assert!(!step(&mut e, OskInput::default(), 1.0));
+        let keys = [
+            Id::unique(("bp-osk-k", 3usize, 6usize)), // n
+            Id::unique(("bp-osk-k", 1usize, 8usize)), // i
+            Id::unique(("bp-osk-k", 2usize, 6usize)), // h
+            Id::unique(("bp-osk-k", 2usize, 1usize)), // a
+            Id::unique(("bp-osk-k", 1usize, 9usize)), // o
+        ];
+        for (i, id) in keys.into_iter().enumerate() {
+            e.osk.focus.current = Some(id);
+            assert!(!step(&mut e, OskInput { confirm: true, ..Default::default() }, 1.3 + i as f64 * 0.1));
+        }
+        assert_eq!(e.osk.demo_composition(), Some(("nihao", 1)));
+
+        // Committing "你好" exceeds MAX_CHARS: rejected and restored to preedit.
+        assert!(step(&mut e, OskInput { rt: true, ..Default::default() }, 1.8));
+        assert!(e.too_long && !e.closed && e.draft == expected);
+        assert_eq!(e.osk.demo_composition(), Some(("nihao", 1)));
+
+        // Cancelling the unfinished syllable with B clears the limit warning and keeps the draft.
+        assert!(step(&mut e, OskInput { back: true, ..Default::default() }, 1.9));
+        assert!(!e.too_long && !e.closed && !e.osk.composing());
+        assert_eq!(e.draft, expected);
+
+        // Confirming now submits the preserved draft cleanly and retires the layer.
+        assert!(step(&mut e, OskInput { rt: true, ..Default::default() }, 2.0));
+        assert!(e.closed && e.label().is_none());
+        assert_eq!(e.take_submission().as_deref(), Some(expected.as_str()));
+        assert_eq!(e.take_submission(), None);
+    }
+
+    #[test]
+    fn dismiss_and_protected_status_retire_without_submitting() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+
+        let mut e = Editor::new();
+        e.change(Status::Protected);
+        let mut keys = vec![Press::B];
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            e.frame(ui, screen, 0.72, &theme, 1.0, &mut keys);
+        }).textures_delta.clear();
+        assert!(keys.is_empty() && e.closed && e.label().is_none() && e.take_submission().is_none());
+
+        for dismiss in [Press::ToggleOsk, Press::Guide, Press::QuickAccess] {
+            let mut e = Editor::new();
+            e.change(Status::Active);
+            e.draft = "原稿，".into();
+            e.osk.caret = 3;
+            let mut keys = vec![dismiss];
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                e.frame(ui, screen, 0.72, &theme, 1.0, &mut keys);
+            }).textures_delta.clear();
+            assert!(keys.is_empty() && e.closed && e.label().is_none());
+            assert!(e.draft.is_empty() && e.take_submission().is_none());
+        }
     }
 }

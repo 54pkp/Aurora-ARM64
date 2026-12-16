@@ -85,8 +85,8 @@ pub(super) fn visible(m: &model::GroupMessage) -> bool {
     !m.deleted && (!m.text.is_empty() || m.invite.as_ref().is_some_and(|inv| inv.app_id != 0))
 }
 
-fn latest(state: &client::State, target: ChatTarget) -> Option<Card> {
-    if !state.online() || state.steam_id == 0 || state.phase != client::state::Phase::LoggedIn {
+fn raw_tail(state: &client::State, target: ChatTarget) -> Option<(SteamId, u64, u32, &GameInvite)> {
+    if state.steam_id == 0 || state.account == "demo" {
         return None;
     }
     // Only the current tail gets a shortcut. Older invitations remain readable.
@@ -97,7 +97,7 @@ fn latest(state: &client::State, target: ChatTarget) -> Option<Card> {
             (m.from, m.time, 0, m.invite.as_ref()?)
         }
         ChatTarget::Group(group, room) => {
-            let channel = state.chat_groups.get(&group)?.channel(room)?;
+            let channel = state.chat_groups.get(&group)?.channel(room).filter(|c| !c.voice_allowed)?;
             let m = state.group_messages.get(&(group, room))?.last()?;
             if !super::chat_history::group_history_current(
                 Some((m.time, m.from)), channel.time_last_message, channel.accountid_last_message,
@@ -109,6 +109,20 @@ fn latest(state: &client::State, target: ChatTarget) -> Option<Card> {
         }
     };
     if from == 0 || from == state.steam_id || invite.app_id == 0 { return None; }
+    Some((from, time, ordinal, invite))
+}
+
+fn invite_id(state: &client::State, target: ChatTarget) -> Option<Id> {
+    let (from, time, ordinal, invite) = raw_tail(state, target)?;
+    let destination = crate::builtin::chat_render::invite_tag(&invite.connect);
+    Some(Id::unique(("bp-invite-id", state.steam_id, target, from, invite.app_id, time, ordinal, destination)))
+}
+
+fn latest(state: &client::State, target: ChatTarget) -> Option<Card> {
+    if !state.online() || state.phase != client::state::Phase::LoggedIn {
+        return None;
+    }
+    let (from, time, ordinal, invite) = raw_tail(state, target)?;
     let friend = state.friends.get(&from) == Some(&Relationship::Friend)
         && state.personas.get(&from).is_some_and(|p| {
             p.steam_id == from && p.game_app_id == Some(invite.app_id)
@@ -117,6 +131,48 @@ fn latest(state: &client::State, target: ChatTarget) -> Option<Card> {
         });
     let destination = crate::builtin::chat_render::invite_tag(&invite.connect);
     Some(Card { from, app: invite.app_id, time, ordinal, destination, friend })
+}
+
+// Track only opaque hashes per surface so a same-account reconnect cannot act
+// on an invite that was already at the tail before disconnecting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InviteGuard {
+    scope: Option<Id>,
+    retired: Option<Id>,
+    last_online: Option<Id>,
+}
+
+impl InviteGuard {
+    fn allow(&mut self, scope: Id, online: bool, current: Option<Id>) -> bool {
+        if self.scope != Some(scope) {
+            *self = Self { scope: Some(scope), retired: None, last_online: None };
+        }
+        if !online {
+            self.retired = current.or(self.last_online).or(self.retired);
+            self.last_online = None;
+            return false;
+        }
+        let Some(id) = current else {
+            self.retired = None;
+            self.last_online = None;
+            return false;
+        };
+        if self.retired == Some(id) {
+            return false;
+        }
+        self.retired = None;
+        self.last_online = Some(id);
+        true
+    }
+}
+
+fn guard_key(in_game: bool) -> Id {
+    Id::unique(("bp-chat-invite-guard", in_game))
+}
+
+fn anchor_invite(bp: &mut BigPicture, key: Id) {
+    bp.focus.current = Some(key);
+    bp.focus.by_pointer = false;
 }
 
 // "View friend" → "Send a message" may revisit the same direct chat.
@@ -151,18 +207,44 @@ pub(super) fn returned_to_history(bp: &mut BigPicture, ui: &Ui) {
 // Between the input and history so a single Up reaches the row even in a long chat.
 pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarget, area: &mut Rect) -> bool {
     let s = f.s;
-    if f.app.demo || bp.chat_keys || area.height() < 180.0 * s { return false; }
     let state = &f.app.state;
-    let Some(card) = latest(state, target) else { return false };
+    let online = !f.app.demo
+        && state.online()
+        && state.steam_id != 0
+        && state.phase == client::state::Phase::LoggedIn
+        && state.account != "demo";
+    let scope = Id::unique((state.steam_id, target));
+    let tail_id = invite_id(state, target);
+    let mut guard = ui.ctx().data(|d| d.get_temp::<InviteGuard>(guard_key(bp.in_game()))).unwrap_or_default();
+    let allowed = guard.allow(scope, online, tail_id);
+    ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
+    if !allowed || f.app.demo || f.app.exiting || bp.chat_keys || area.height() < 180.0 * s {
+        if !bp.chat_follow && !bp.chat_keys && area.height() >= 40.0 * s {
+            bp.preferred = Some(super::chat_history_id());
+        }
+        return false;
+    }
+    let Some(card) = latest(state, target) else {
+        if !bp.chat_follow && area.height() >= 40.0 * s {
+            bp.preferred = Some(super::chat_history_id());
+        }
+        return false;
+    };
     let rect = Rect::from_min_size(area.left_bottom() - vec2(0.0, 62.0 * s), vec2(area.width(), 62.0 * s));
     area.max.y = rect.top() - 12.0 * s;
     let key = Id::unique(("bp-invite", state.steam_id, target, card));
     let action = if card.friend { t!("View friend") } else { t!("Game details") };
     let hit = compact_row(bp, ui, f, key, rect, icons::CONTROLLER, &caption(state, card.app), action);
+    if !bp.chat_follow && bp.focus.current != Some(key) && area.height() >= 40.0 * s {
+        bp.preferred = Some(super::chat_history_id());
+    }
     if hit.activated && !bp.focus.moved && !bp.osk.composing()
-        && ui.ctx().current_pass_index() == 0 && bp.chat_visible(target, ui.ctx())
+        && ui.ctx().current_pass_index() == 0
+        && bp.chat_visible(target, ui.ctx())
+        && super::super::handoff::focused(ui.ctx())
     {
         bp.drafts.cancel_confirmation();
+        anchor_invite(bp, key);
         let reader = (!bp.chat_follow).then_some(key);
         ui.ctx().data_mut(|d| d.insert_temp(return_key(bp.in_game()), reader));
         if card.friend {
@@ -330,5 +412,60 @@ mod tests {
         assert!(visible(&m));
         m.deleted = true;
         assert!(!visible(&m));
+    }
+
+    #[test]
+    fn reconnect_retires_stale_invite_until_a_fresh_invite_or_account_switch() {
+        let mut guard = InviteGuard::default();
+        let scope_a = Id::unique((1_u64, ChatTarget::Friend(2)));
+        let scope_b = Id::unique((9_u64, ChatTarget::Friend(2)));
+        let stale = Id::unique(("invite", 1_u64, 42_u32, 9_u64));
+        let fresh = Id::unique(("invite", 1_u64, 42_u32, 10_u64));
+
+        assert!(guard.allow(scope_a, true, Some(stale)));
+        // Disconnect retires the pre-disconnect tail invite.
+        assert!(!guard.allow(scope_a, false, Some(stale)));
+        // Same-account reconnect must not immediately re-enable the stale invite.
+        assert!(!guard.allow(scope_a, true, Some(stale)));
+        // A newer invite after reconnect is accepted.
+        assert!(guard.allow(scope_a, true, Some(fresh)));
+
+        // An invite already cached when opening offline is also retired across reconnect.
+        let mut offline_open = InviteGuard::default();
+        assert!(!offline_open.allow(scope_a, false, Some(stale)));
+        assert!(!offline_open.allow(scope_a, true, Some(stale)));
+        // Switching accounts resets scope cleanly.
+        assert!(offline_open.allow(scope_b, true, Some(stale)));
+    }
+
+    #[test]
+    fn demo_session_and_voice_channels_never_offer_invite_shortcuts() {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = 1;
+        state.account = "demo".into();
+        state.chats.get_or_default(2).push(model::ChatMessage {
+            friend: 2, from: 2, time: 9, text: String::new(),
+            invite: Some(GameInvite { app_id: 42, connect: "+connect_lobby 5".into() }),
+            group_invite: None, media: vec![],
+        });
+        assert!(latest(&state, ChatTarget::Friend(2)).is_none());
+
+        state.account = "real".into();
+        state.chat_groups.insert(3, model::ChatGroup {
+            id: 3,
+            rooms: vec![model::ChatRoomChannel {
+                id: 4, time_last_message: 9, voice_allowed: true, ..Default::default()
+            }],
+            ..Default::default()
+        });
+        state.group_messages.get_or_default((3, 4)).push(model::GroupMessage {
+            group_id: 3, chat_id: 4, from: 2, text: String::new(), time: 9, ordinal: 1,
+            invite: Some(GameInvite { app_id: 42, connect: String::new() }),
+            group_invite: None, deleted: false, server_msg: None,
+            reactions: vec![], mentioned_me: false, media: vec![],
+        });
+        assert!(latest(&state, ChatTarget::Group(3, 4)).is_none());
     }
 }

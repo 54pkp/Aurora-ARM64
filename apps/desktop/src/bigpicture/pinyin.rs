@@ -96,7 +96,7 @@ impl Pinyin {
         self.raw.clear();
         self.raw.extend(spelling.bytes[..spelling.len].iter().copied().map(char::from));
         self.refresh();
-        self.page = spelling.page;
+        self.page = spelling.page.min(self.page_count().saturating_sub(1));
     }
 
     pub(super) fn preedit(&self) -> &str {
@@ -554,6 +554,23 @@ mod tests {
         assert_eq!(wan.consumed[i], 2);
         assert_eq!(wan.words.last(), Some(&"我爱你"));
         assert_eq!(compose("sedcswgzl").commit(0), Some("塞尔达传说王国之泪"));
+    }
+
+    #[test]
+    fn repeated_selections_keep_static_ranking_without_history() {
+        let baseline: Vec<&'static str> = compose("shi").candidates().to_vec();
+        assert!(baseline.len() >= 3);
+        let mut ime = compose("shi");
+        assert!(ime.next_page());
+        let later = ime.candidates()[1];
+        assert_eq!(ime.commit(1), Some(later));
+        assert!(ime.is_empty());
+        // Re-typing the same syllable must return the exact static dictionary order.
+        for ch in "shi".chars() {
+            assert!(ime.push(ch));
+        }
+        assert_eq!(ime.candidates(), baseline.as_slice());
+        assert_eq!(ime.page(), 1);
     }
 
     #[test]

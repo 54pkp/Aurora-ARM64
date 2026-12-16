@@ -205,6 +205,8 @@ pub(crate) struct LibraryEntry {
     pub installed: bool,
     pub runs: bool,
     pub favorite: bool,
+    pub borrowed: bool,
+    pub family_busy: bool,
     pub last_played: u64,
     pub playtime_minutes: u64,
     pub size_on_disk: u64,

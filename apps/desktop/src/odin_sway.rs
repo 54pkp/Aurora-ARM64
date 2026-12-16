@@ -13,6 +13,7 @@ use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::timeout;
 
+pub(crate) mod ab_report;
 pub(crate) mod color;
 mod drm_probe;
 pub(crate) mod feedback;
@@ -61,6 +62,7 @@ pub(super) fn entrypoint() -> Option<Result<()>> {
                 .block_on(supervise(settings))
         })()),
         "--odin-display-plan" => Some(plan::report(&args[1..])),
+        "--odin-ab-report" => Some(ab_report::cli(&args[1..])),
         "--odin-color-check" if args.len() == 1 => Some(color::replay()),
         "--odin-color-model" if args.len() == 1 => Some(color::model()),
         "--odin-color-tables" if args.len() == 2 => Some(color::stream(&args[1])),

@@ -70,7 +70,7 @@ pub(super) enum ProtocolError {
 // Only newline/tab/CR and emoji joiner/variation-selector codepoints
 // (U+200D, U+FE0F) are allowed inside Markdown bodies; everything else that is
 // a control, line separator or bidirectional/zero-width character is refused.
-fn inert_text(text: &str, max_chars: usize, multiline: bool) -> bool {
+pub(super) fn inert_text(text: &str, max_chars: usize, multiline: bool) -> bool {
     text.chars().count() <= max_chars
         && !text.chars().any(|c| {
             (c.is_control() && !(multiline && matches!(c, '\n' | '\r' | '\t')))

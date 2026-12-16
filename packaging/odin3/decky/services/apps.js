@@ -1,4 +1,7 @@
-import {appId, requireId, channel, string} from "./bridge.js";
+import {
+  appId, requireId, channel, string,
+  shortcutName, shortcutPath, shortcutExe, shortcutIcon, shortcutArgs,
+} from "./bridge.js";
 
 const SHORTCUT = 0x40000000;
 
@@ -33,6 +36,29 @@ function details(row) {
   if (typeof row.compat_tool === "string") value.strCompatToolName = row.compat_tool;
   if (Number.isInteger(row.compat_priority)) value.nCompatToolPriority = row.compat_priority;
   return Object.freeze(value);
+}
+
+function validPluginShortcut(row) {
+  return !!row && typeof row === "object"
+    && Number.isInteger(row.appid) && !!appId(row.appid)
+    && typeof row.name === "string" && !!row.name.trim()
+    && typeof row.exe === "string" && !!row.exe.trim()
+    && typeof row.start_dir === "string"
+    && typeof row.launch_options === "string"
+    && typeof row.icon === "string"
+    && typeof row.plugin === "string" && !!row.plugin.trim();
+}
+
+function freezePluginShortcut(row) {
+  return Object.freeze({
+    appid: row.appid,
+    name: row.name,
+    exe: row.exe,
+    start_dir: row.start_dir,
+    launch_options: row.launch_options,
+    icon: row.icon,
+    plugin: row.plugin,
+  });
 }
 
 // Shortcut GameIDs are decimal uint64 strings. Reject other ID kinds and
@@ -114,8 +140,11 @@ export function createApps(bridge) {
 
   function launchOptions(id, options, shortcut) {
     const appid = shortcut ? shortcutId(id) : requireId(id);
+    const isShortcut = shortcut || lookup(id)?.app_type === SHORTCUT;
     return bridge.write("set_launch_options", {
-      appid, launch_options: string(options, true), shortcut: shortcut || lookup(id)?.app_type === SHORTCUT,
+      appid,
+      launch_options: isShortcut ? shortcutArgs(options) : string(options, true),
+      shortcut: isShortcut,
     });
   }
 
@@ -154,16 +183,55 @@ export function createApps(bridge) {
     }),
     SetAppLaunchOptions: (id, options) => launchOptions(id, options, false),
     SetShortcutLaunchOptions: (id, options) => launchOptions(id, options, true),
-    AddShortcut(name, exe, startDir = "", options = "") {
-      return bridge.write("add_shortcut", {
-        name: string(name), exe: string(exe), start_dir: string(startDir, true),
-        launch_options: string(options, true),
-      }, result => Number.isInteger(result) && !!appId(result));
+    AddShortcut(name, exe, startDir = "", options = "", icon = undefined) {
+      const args = {
+        name: shortcutName(name),
+        exe: shortcutExe(exe),
+        start_dir: shortcutPath(startDir, {allowEmpty: true, allowTrailingSlash: true}),
+        launch_options: shortcutArgs(options),
+      };
+      if (icon !== undefined) args.icon = shortcutIcon(icon);
+      return bridge.write("add_shortcut", args, result => Number.isInteger(result) && !!appId(result));
+    },
+    UpdateShortcut(id, fields) {
+      if (!fields || typeof fields !== "object" || Array.isArray(fields)) {
+        throw new TypeError("Invalid shortcut update");
+      }
+      const allowed = new Set(["name", "exe", "start_dir", "launch_options", "icon"]);
+      const keys = Object.keys(fields);
+      if (!keys.length || keys.some(key => !allowed.has(key))) {
+        throw new TypeError("Invalid shortcut update");
+      }
+      const args = {appid: shortcutId(id)};
+      if (Object.hasOwn(fields, "name")) args.name = shortcutName(fields.name);
+      if (Object.hasOwn(fields, "exe")) args.exe = shortcutExe(fields.exe);
+      if (Object.hasOwn(fields, "start_dir")) {
+        args.start_dir = shortcutPath(fields.start_dir, {allowEmpty: true, allowTrailingSlash: true});
+      }
+      if (Object.hasOwn(fields, "launch_options")) args.launch_options = shortcutArgs(fields.launch_options);
+      if (Object.hasOwn(fields, "icon")) args.icon = shortcutIcon(fields.icon);
+      return bridge.write("update_shortcut", args);
     },
     SetShortcutName: (id, name) => bridge.write("set_shortcut_name", {
-      appid: shortcutId(id), name: string(name),
+      appid: shortcutId(id), name: shortcutName(name),
+    }),
+    SetShortcutExe: (id, exe) => bridge.write("set_shortcut_exe", {
+      appid: shortcutId(id), exe: shortcutExe(exe),
+    }),
+    SetShortcutStartDir: (id, startDir) => bridge.write("set_shortcut_start_dir", {
+      appid: shortcutId(id), start_dir: shortcutPath(startDir, {allowEmpty: true, allowTrailingSlash: true}),
+    }),
+    SetShortcutIcon: (id, icon) => bridge.write("set_shortcut_icon", {
+      appid: shortcutId(id), icon: shortcutIcon(icon),
     }),
     RemoveShortcut: id => bridge.write("remove_shortcut", {appid: shortcutId(id)}),
+    ListPluginShortcuts() {
+      return bridge.read(
+        "list_plugin_shortcuts",
+        {},
+        result => Array.isArray(result) && result.every(validPluginShortcut),
+      ).then(list => Object.freeze(list.map(freezePluginShortcut)));
+    },
     RunGame: runGame,
   });
 

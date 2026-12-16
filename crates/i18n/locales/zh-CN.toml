@@ -3707,3 +3707,26 @@
 "Twin Stick Gamepad" = "双摇杆手柄"
 "Side Scroller" = "横版卷轴"
 "2D Platformer" = "2D 平台跳跃"
+
+# Family Sharing ownership & availability (wave5-agy3)
+"Borrowed" = "已借用"
+"In use" = "使用中"
+"Borrowed from {member}" = "借自 {member}"
+"Borrowed from {member} · {n} copies" = "借自 {member} · 共 {n} 份"
+"Borrowed from Steam Family · {n} copies" = "借自 Steam 家庭 · 共 {n} 份"
+"All family copies in use" = "所有家庭副本均在使用中"
+"Borrowed copy in use" = "借用副本正在使用中"
+"Family copy in use" = "家庭副本正在使用中"
+"Preferred copy in use" = "首选副本正在使用中"
+"{member} is currently playing this game." = "{member} 当前正在游玩此游戏。"
+"Currently played by {members}." = "当前正在游玩：{members}。"
+"{member}'s copy is in use. {n} other family copy available." = "{member} 的副本正在使用中，另有 {n} 份家庭副本可用。"
+"{player} is using {lender}'s copy. {n} other family copy available." = "{player} 正在使用 {lender} 的副本，另有 {n} 份家庭副本可用。"
+
+# Updater source separation & rollback guard (lead-agy4-b)
+"Aurora client" = "Aurora 客户端"
+"Pending client update" = "待生效客户端更新"
+"None (manual replacement only)" = "无（仅支持手动替换）"
+"System and driver updates" = "系统与驱动更新"
+"Managed separately by the OS; Aurora never installs or reboots" = "由操作系统单独管理；Aurora 不会安装更新或重启设备"
+"OS, kernel, and graphics driver updates are managed separately by the system. Leaving or cancelling never downloads, replaces files, reboots, or switches sessions." = "操作系统、内核与图形驱动更新由系统单独管理。离开或取消不会下载文件、替换程序、重启设备或切换会话。"

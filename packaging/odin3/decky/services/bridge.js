@@ -130,3 +130,114 @@ export function string(value, allowEmpty = false) {
   }
   return value;
 }
+
+const INVISIBLE = /[\x00-\x1f\x7f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/;
+const FORBIDDEN_PATH_CHARS = /[\\"'`;|&$<>*?]/;
+const FORBIDDEN_ROOTS = ["/proc", "/sys", "/dev", "/etc", "/boot", "/root"];
+const FORBIDDEN_BINARIES = new Set(["/bin/su", "/usr/bin/su", "/usr/bin/sudo", "/usr/bin/pkexec", "/usr/bin/doas"]);
+const ICON_EXT = /\.(png|jpe?g|webp|ico)$/i;
+const FORBIDDEN_TITLE_PATTERNS = [
+  "www.", "http:", "https:", "steam:", "file:", "data:", "javascript:", "mailto:",
+  "%command%", " --", "bearer ", "token:", "password:", " -token ", " -password ",
+  " -auth ", "accountid:", "steamid:",
+];
+
+export function shortcutName(value) {
+  if (typeof value !== "string" || value.length > 256 || INVISIBLE.test(value)) {
+    throw new TypeError("Invalid shortcut name");
+  }
+  const clean = value.trim();
+  const lower = clean.toLowerCase();
+  if (!clean || clean.includes("..") || /[\/\\@<>=]/.test(clean) || /^[-~]/.test(clean) ||
+      FORBIDDEN_TITLE_PATTERNS.some(pattern => lower.includes(pattern)) ||
+      /\d{16}/.test(clean)) {
+    throw new TypeError("Invalid shortcut name");
+  }
+  return clean;
+}
+
+export function shortcutPath(value, {allowEmpty = false, allowTrailingSlash = false} = {}) {
+  if (typeof value !== "string") throw new TypeError("Invalid shortcut path");
+  if (value === "") {
+    if (allowEmpty) return "";
+    throw new TypeError("Invalid shortcut path");
+  }
+  if (value.length > 1024 || value.trim() !== value || INVISIBLE.test(value) ||
+      FORBIDDEN_PATH_CHARS.test(value) || !value.startsWith("/")) {
+    throw new TypeError("Invalid shortcut path");
+  }
+  const path = allowTrailingSlash && value.length > 1 && value.endsWith("/") ? value.slice(0, -1) : value;
+  if (path === "/" || path.endsWith("/")) throw new TypeError("Invalid shortcut path");
+  const segments = path.slice(1).split("/");
+  if (!segments.length || segments.some(seg => !seg || seg === "." || seg === "..")) {
+    throw new TypeError("Invalid shortcut path");
+  }
+  if (FORBIDDEN_ROOTS.some(root => path === root || path.startsWith(root + "/"))) {
+    throw new TypeError("Invalid shortcut path");
+  }
+  return path;
+}
+
+export function shortcutExe(value) {
+  const path = shortcutPath(value, {allowEmpty: false, allowTrailingSlash: false});
+  if (FORBIDDEN_BINARIES.has(path)) throw new TypeError("Invalid shortcut executable");
+  return path;
+}
+
+export function shortcutIcon(value) {
+  const path = shortcutPath(value, {allowEmpty: true, allowTrailingSlash: false});
+  if (path === "") return "";
+  const file = path.slice(path.lastIndexOf("/") + 1);
+  const dot = file.lastIndexOf(".");
+  if (dot <= 0 || !ICON_EXT.test(file)) throw new TypeError("Invalid shortcut icon");
+  return path;
+}
+
+function hasTraversalSegment(value) {
+  return value.split(/[\/\\]/).some(seg => seg === "..");
+}
+
+function validLaunchToken(token) {
+  if (token.toLowerCase() === "%command%" || hasTraversalSegment(token)) return false;
+  const eq = token.indexOf("=");
+  if (eq !== -1 && hasTraversalSegment(token.slice(eq + 1))) return false;
+  return true;
+}
+
+export function shortcutArgs(value) {
+  if (typeof value !== "string" || value.length > 1024 || INVISIBLE.test(value)) {
+    throw new TypeError("Invalid shortcut launch options");
+  }
+  if (value === "") return "";
+  if (value.includes("`") || value.includes("$(") || value.includes("${")) {
+    throw new TypeError("Invalid shortcut launch options");
+  }
+  let quote = null, token = "", hasToken = false;
+  for (const ch of value + " ") {
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+        hasToken = true;
+      } else {
+        token += ch;
+        hasToken = true;
+      }
+    } else if (ch === "\"" || ch === "'") {
+      quote = ch;
+      hasToken = true;
+    } else if (";|&<>".includes(ch)) {
+      throw new TypeError("Invalid shortcut launch options");
+    } else if (/\s/.test(ch)) {
+      if (hasToken) {
+        if (!validLaunchToken(token)) throw new TypeError("Invalid shortcut launch options");
+        token = "";
+        hasToken = false;
+      }
+    } else {
+      token += ch;
+      hasToken = true;
+    }
+  }
+  if (quote !== null) throw new TypeError("Invalid shortcut launch options");
+  return value.trim();
+}

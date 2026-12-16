@@ -71,7 +71,7 @@ pub async fn family(conn: &Connection, me: SteamId, language: &str) -> Result<Fa
     let g = match r.family_group {
         Some(g) => g,
         None => conn
-            .call::<_, CFamilyGroupsGetFamilyGroupResponse>("FamilyGroups.GetFamilyGroup#1", &CFamilyGroupsGetFamilyGroupRequest { family_groupid: Some(id), send_running_apps: Some(false) })
+            .call::<_, CFamilyGroupsGetFamilyGroupResponse>("FamilyGroups.GetFamilyGroup#1", &CFamilyGroupsGetFamilyGroupRequest { family_groupid: Some(id), send_running_apps: Some(true) })
             .await
             .map_err(|e| e.to_string())?,
     };

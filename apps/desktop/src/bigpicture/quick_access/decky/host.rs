@@ -1,6 +1,7 @@
 //! One instance per open plugin. The native header, confirmation sheet and
 //! text editor never share a DOM or an input queue with plugin content.
 mod runtime;
+mod shortcuts;
 mod touch;
 use super::super::{Dir, Press};
 use super::{

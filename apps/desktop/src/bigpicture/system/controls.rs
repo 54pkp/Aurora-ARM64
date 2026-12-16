@@ -43,6 +43,13 @@ impl Backlight {
         ((u64::from(percent.clamp(5, 100)) * u64::from(self.max) + 50) / 100).max(1) as u32
     }
 
+    fn quantized_percent(&self, percent: u8) -> u8 {
+        if self.max == 0 {
+            return percent.clamp(5, 100);
+        }
+        super::scale_brightness_percent(self.raw_target(percent).into(), self.max.into())
+    }
+
     // A 5% pad step can round straight back to the same hardware level.
     // Show the reachable level immediately so repeats can build on it.
     pub(crate) fn level_target(&self, shown: Option<u8>, requested: u8, absolute: bool) -> Option<u8> {
@@ -73,6 +80,68 @@ impl Light {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RadioState {
+    #[default]
+    Unknown,
+    Unavailable,
+    Off,
+    On,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RadioError {
+    #[default]
+    None,
+    Unconfirmed,
+    Unavailable,
+    SshSessionActive,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Radios {
+    #[allow(dead_code)]
+    pub wifi: RadioState,
+    #[allow(dead_code)]
+    pub bluetooth: RadioState,
+    #[allow(dead_code)]
+    pub airplane_mode: RadioState,
+    #[allow(dead_code)]
+    pub ssh_active: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RadioRequest {
+    Wifi(bool),
+    Bluetooth(bool),
+    Airplane(bool),
+}
+
+impl RadioRequest {
+    fn disables_wifi(self) -> bool {
+        matches!(self, Self::Wifi(false) | Self::Airplane(true))
+    }
+
+    fn current_state(self, radios: &Radios) -> RadioState {
+        match self {
+            Self::Wifi(_) => radios.wifi,
+            Self::Bluetooth(_) => radios.bluetooth,
+            Self::Airplane(_) => radios.airplane_mode,
+        }
+    }
+
+    fn satisfied_by(self, radios: &Radios) -> bool {
+        let want = |on: bool| if on { RadioState::On } else { RadioState::Off };
+        match self {
+            Self::Wifi(on) => radios.wifi == want(on),
+            Self::Bluetooth(on) => radios.bluetooth == want(on),
+            Self::Airplane(on) => radios.airplane_mode == want(on),
+        }
+    }
+}
+
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Controls {
     pub current: Option<Output>,
@@ -86,6 +155,12 @@ pub struct Controls {
     pub light_error: bool,
     pub unavailable: bool,
     pub loading: bool,
+    #[allow(dead_code)]
+    pub radios: Radios,
+    #[allow(dead_code)]
+    pub pending_radio: bool,
+    #[allow(dead_code)]
+    pub radio_error: RadioError,
 }
 
 #[derive(Clone, Debug)]
@@ -99,10 +174,13 @@ enum Request {
 struct Job {
     audio: Option<Request>,
     light: Option<(Backlight, u8)>,
+    radio: Option<RadioRequest>,
     read_audio: bool,
+    read_radios: bool,
     require_muted: bool,
     audio_queued_at: Option<Instant>,
     light_queued_at: Option<Instant>,
+    radio_queued_at: Option<Instant>,
     read_sysfs: bool,
     read_clock: bool,
     queued_at: Option<Instant>,
@@ -110,7 +188,13 @@ struct Job {
 
 impl Job {
     fn empty(&self) -> bool {
-        !self.read_clock && !self.read_audio && !self.read_sysfs && self.audio.is_none() && self.light.is_none()
+        !self.read_clock
+            && !self.read_audio
+            && !self.read_sysfs
+            && !self.read_radios
+            && self.audio.is_none()
+            && self.light.is_none()
+            && self.radio.is_none()
     }
 
     fn levels(&mut self, target: &Target, volume: Option<u8>, mute: bool) {
@@ -134,16 +218,24 @@ trait Backend {
     fn light(&mut self) -> Option<Light>;
     fn set_light(&mut self, light: &Backlight, raw: u32) -> bool;
     fn telemetry(&mut self) -> Health;
+    fn radios(&mut self) -> Radios {
+        Radios::default()
+    }
+    fn set_radio(&mut self, _request: RadioRequest) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]
 struct Report {
     audio: Option<Audio>,
     light: Option<Light>,
+    radios: Option<Radios>,
     health: Health,
     clock: Option<(u64, String)>,
     audio_error: bool,
     light_error: bool,
+    radio_error: RadioError,
 }
 
 impl Request {
@@ -210,6 +302,38 @@ fn adjust_audio(
     }
 }
 
+fn adjust_radio(
+    backend: &mut impl Backend,
+    request: RadioRequest,
+    allowed: &dyn Fn() -> bool,
+) -> (Radios, bool, RadioError) {
+    let before = backend.radios();
+    if !allowed() {
+        return (before, false, RadioError::Unconfirmed);
+    }
+    // Never drop Wi-Fi or engage Airplane mode while an SSH management session is active.
+    if request.disables_wifi() && before.ssh_active {
+        return (before, false, RadioError::SshSessionActive);
+    }
+    match request.current_state(&before) {
+        RadioState::Unavailable => return (before, false, RadioError::Unavailable),
+        RadioState::Unknown => return (before, false, RadioError::Unconfirmed),
+        RadioState::On | RadioState::Off => {}
+    }
+    let wrote = allowed() && backend.set_radio(request);
+    let after = backend.radios();
+    if wrote && request.satisfied_by(&after) {
+        (after, true, RadioError::None)
+    } else {
+        let err = if request.current_state(&after) == RadioState::Unavailable {
+            RadioError::Unavailable
+        } else {
+            RadioError::Unconfirmed
+        };
+        (after, false, err)
+    }
+}
+
 fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) -> Report {
     let started = Instant::now();
     backend.begin(started + Duration::from_secs(3));
@@ -248,6 +372,20 @@ fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) ->
     } else if job.read_audio {
         report.audio = backend.audio();
     }
+    if (job.read_audio || job.audio.is_some()) && !running() {
+        return report;
+    }
+    if let Some(req) = job.radio {
+        let queued = job.radio_queued_at.or(job.queued_at).unwrap_or(started);
+        let radio_fresh = || running() && queued.elapsed() < Duration::from_secs(2);
+        backend.begin(Instant::now() + Duration::from_secs(3));
+        let (radios, ok, err) = adjust_radio(backend, req, &radio_fresh);
+        report.radios = Some(radios);
+        report.radio_error = if ok { RadioError::None } else { err };
+    } else if job.read_radios {
+        backend.begin(Instant::now() + Duration::from_millis(1200));
+        report.radios = Some(backend.radios());
+    }
     if job.read_sysfs && running() {
         // A slow audio query must not consume the telemetry budget.
         // Every power and Wi-Fi helper shares this single deadline.
@@ -267,6 +405,8 @@ struct State {
     active: Job,
     report: Report,
     audio_at: Option<Instant>,
+    audio_retry: Option<Instant>,
+    radios_at: Option<Instant>,
     refresh: Refresh,
     wake: Vec<egui::Context>,
     shutdown: bool,
@@ -301,11 +441,17 @@ impl State {
             return;
         }
         if job.read_audio || job.audio.is_some() {
+            let had_audio = self.report.audio.is_some();
             // A held step can be queued against an optimistic level while
             // the earlier read/write is still in flight.
             let expected = match &job.audio {
                 Some(Request::Levels { volume: Some(v), .. }) => Some(u16::from(*v)),
                 _ => self.report.audio.as_ref().map(|a| a.volume),
+            };
+            let expected_muted = match &job.audio {
+                Some(Request::Levels { mute: true, .. }) => Some(true),
+                Some(Request::Unmute { .. }) => Some(false),
+                _ => self.report.audio.as_ref().map(|a| a.muted),
             };
             self.report.audio = report.audio;
             // A disappearing route must revoke queued writes now. A later
@@ -313,7 +459,9 @@ impl State {
             let revoked = self.queued.audio.as_ref().is_some_and(|request| {
                 !self.report.audio.as_ref().is_some_and(|a| request.valid_for(a, self.queued.require_muted))
             });
-            let changed = expected.zip(self.report.audio.as_ref()).is_some_and(|(v, a)| v != a.volume);
+            let changed = report.audio_error
+                || expected.zip(self.report.audio.as_ref()).is_some_and(|(v, a)| v != a.volume)
+                || expected_muted.zip(self.report.audio.as_ref()).is_some_and(|(m, a)| m != a.muted);
             let mut discarded = false;
             if changed && let Some(Request::Levels { volume, .. }) = &mut self.queued.audio {
                 // Keep an explicit mute on the same route, not its stale level.
@@ -325,7 +473,14 @@ impl State {
                 self.queued.audio_queued_at = None;
             }
             self.report.audio_error = report.audio_error || revoked || discarded;
-            self.audio_at = Some(Instant::now());
+            let now = Instant::now();
+            self.audio_at = Some(now);
+            // Bounded single fast recovery read if audio vanished mid-hotplug.
+            self.audio_retry = if self.report.audio.is_none() && had_audio {
+                Some(now + Duration::from_millis(350))
+            } else {
+                None
+            };
         }
         if job.read_sysfs || job.light.is_some() {
             // Compare physical levels: a successful 50% request can read
@@ -336,13 +491,42 @@ impl State {
             // A panel may return at the same path before the next preflight.
             // Once absence or loss of access is observed, retire its old step.
             let revoked = self.queued.light.as_ref().is_some_and(|(key, _)| {
-                !self.report.light.as_ref().is_some_and(|l| l.id == *key && l.writable && expected == Some(l.raw))
+                report.light_error
+                    || !self.report.light.as_ref().is_some_and(|l| l.id == *key && l.writable && expected == Some(l.raw))
             });
             if revoked {
                 self.queued.light = None;
                 self.queued.light_queued_at = None;
             }
             self.report.light_error = report.light_error || revoked;
+        }
+        if job.read_radios || job.radio.is_some() {
+            self.report.radios = report.radios;
+            let mut err = report.radio_error;
+            if let Some(req) = self.queued.radio {
+                let cancel = if err != RadioError::None {
+                    Some(err)
+                } else if let Some(r) = self.report.radios {
+                    if req.disables_wifi() && r.ssh_active {
+                        Some(RadioError::SshSessionActive)
+                    } else {
+                        match req.current_state(&r) {
+                            RadioState::Unavailable => Some(RadioError::Unavailable),
+                            RadioState::Unknown => Some(RadioError::Unconfirmed),
+                            RadioState::On | RadioState::Off => None,
+                        }
+                    }
+                } else {
+                    Some(RadioError::Unconfirmed)
+                };
+                if let Some(reason) = cancel {
+                    self.queued.radio = None;
+                    self.queued.radio_queued_at = None;
+                    err = reason;
+                }
+            }
+            self.report.radio_error = err;
+            self.radios_at = Some(Instant::now());
         }
         if job.read_sysfs {
             self.report.health = report.health;
@@ -367,6 +551,11 @@ impl State {
         state.audio_error = self.report.audio_error;
         state.light_error = self.report.light_error;
         state.switching = self.switching();
+        if let Some(r) = self.report.radios {
+            state.radios = r;
+        }
+        state.pending_radio = self.active.radio.is_some() || self.queued.radio.is_some();
+        state.radio_error = self.report.radio_error;
         if let Some(a) = &self.report.audio {
             state.current = Some(a.current.clone());
             state.outputs = a.outputs.clone();
@@ -397,7 +586,8 @@ impl State {
             if let Some((key, pct)) = &job.light
                 && state.light.as_ref() == Some(key)
             {
-                status.brightness_percent = Some(*pct);
+                // Project the reachable quantized level so coarse panels do not bounce on readback.
+                status.brightness_percent = Some(key.quantized_percent(*pct));
                 state.pending_light = true;
             }
         }
@@ -522,6 +712,7 @@ impl SystemMonitor {
         let was_idle = s.queued.empty();
         let first_audio = s.queued.audio.is_none();
         let first_light = s.queued.light.is_none();
+        let first_radio = s.queued.radio.is_none();
         f(&mut s);
         // Never inherit the age of a queued read or renew a merged write.
         if first_audio && s.queued.audio.is_some() {
@@ -529,6 +720,9 @@ impl SystemMonitor {
         }
         if first_light && s.queued.light.is_some() {
             s.queued.light_queued_at = Some(Instant::now());
+        }
+        if first_radio && s.queued.radio.is_some() {
+            s.queued.radio_queued_at = Some(Instant::now());
         }
         if !s.queued.empty() || !s.active.empty() {
             if let Some(ctx) = ctx
@@ -556,9 +750,18 @@ impl SystemMonitor {
             if want_audio
                 && !s.active.read_audio
                 && s.active.audio.is_none()
-                && s.audio_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
+                && (s.audio_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
+                    || s.audio_retry.is_some_and(|at| now >= at))
             {
                 s.queued.read_audio = true;
+                s.audio_retry = None;
+            }
+            if want_audio
+                && !s.active.read_radios
+                && s.active.radio.is_none()
+                && s.radios_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
+            {
+                s.queued.read_radios = true;
             }
         });
         let (mut status, retry) = {
@@ -571,7 +774,14 @@ impl SystemMonitor {
                 .filter(|(epoch, _)| wall.is_some_and(|(m, _)| m == *epoch))
                 .map_or_else(|| "--:--".to_owned(), |c| c.1.clone());
             status.secs_until_next_minute = wall.map_or(60, |(_, wait)| wait);
-            (status, state.refresh.retry_after(now))
+            let audio_wait = want_audio
+                .then(|| state.audio_retry.and_then(|at| at.checked_duration_since(now)))
+                .flatten();
+            let retry = match (state.refresh.retry_after(now), audio_wait) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            (status, retry)
         };
         if let (Some(ctx), Some(delay)) = (ctx, retry) {
             ctx.request_repaint_after(delay);
@@ -595,6 +805,8 @@ impl SystemMonitor {
         state.active = Job::default();
         state.queued = Job::default();
         state.audio_at = None;
+        state.audio_retry = None;
+        state.radios_at = None;
         state.refresh = Refresh::after_gap();
         state.report = Report::default();
         state.wake.clear();
@@ -607,6 +819,7 @@ impl SystemMonitor {
         self.update(ctx, |s| {
             s.queued.read_sysfs = true;
             s.queued.read_audio = true;
+            s.queued.read_radios = true;
         });
     }
 
@@ -617,11 +830,16 @@ impl SystemMonitor {
                 && s.report.audio.as_ref().is_some_and(|a| a.current == *output && a.muted && a.volume == seen)
             {
                 s.queued.audio = Some(Request::Unmute { target: output.target.clone(), seen });
+            } else {
+                s.report.audio_error = true;
             }
         });
     }
 
     pub fn set_levels(&mut self, output: &Output, volume: Option<u8>, mute: bool, ctx: &egui::Context) {
+        if volume.is_none() && !mute {
+            return;
+        }
         let shown_muted = self.shown_muted;
         let shown_volume = self.shown_volume;
         self.update(Some(ctx), |s| {
@@ -641,6 +859,8 @@ impl SystemMonitor {
                 s.queued.require_muted |= shown_muted || s.report.audio.as_ref().is_some_and(|a| a.muted)
                     || matches!(s.active.audio, Some(Request::Levels { mute: true, .. }));
                 s.queued.levels(&output.target, volume.map(|v| v.min(100)), mute);
+            } else {
+                s.report.audio_error = true;
             }
         });
     }
@@ -653,6 +873,8 @@ impl SystemMonitor {
                 && current.target != next.target
             {
                 s.queued.audio = Some(Request::Switch { from: current.target.clone(), to: next.target.clone() });
+            } else {
+                s.report.audio_error = true;
             }
         });
     }
@@ -666,8 +888,48 @@ impl SystemMonitor {
                     return;
                 }
                 s.queued.light = Some((key.clone(), percent.clamp(5, 100)));
+            } else {
+                s.report.light_error = true;
             }
         });
+    }
+
+    #[allow(dead_code)]
+    fn queue_radio(&mut self, req: RadioRequest, ctx: &egui::Context) {
+        self.update(Some(ctx), |s| {
+            if s.active.radio.is_some() || s.queued.radio.is_some() {
+                s.report.radio_error = RadioError::Unconfirmed;
+                return;
+            }
+            let Some(radios) = s.report.radios else {
+                s.report.radio_error = RadioError::Unconfirmed;
+                return;
+            };
+            if req.disables_wifi() && radios.ssh_active {
+                s.report.radio_error = RadioError::SshSessionActive;
+                return;
+            }
+            match req.current_state(&radios) {
+                RadioState::Unavailable => s.report.radio_error = RadioError::Unavailable,
+                RadioState::Unknown => s.report.radio_error = RadioError::Unconfirmed,
+                RadioState::On | RadioState::Off => s.queued.radio = Some(req),
+            }
+        });
+    }
+
+    #[allow(dead_code)]
+    pub fn set_wifi(&mut self, enable: bool, ctx: &egui::Context) {
+        self.queue_radio(RadioRequest::Wifi(enable), ctx);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_bluetooth(&mut self, enable: bool, ctx: &egui::Context) {
+        self.queue_radio(RadioRequest::Bluetooth(enable), ctx);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_airplane_mode(&mut self, enable: bool, ctx: &egui::Context) {
+        self.queue_radio(RadioRequest::Airplane(enable), ctx);
     }
 }
 

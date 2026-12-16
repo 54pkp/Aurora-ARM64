@@ -10,7 +10,7 @@
 
 面向 **AYN Odin 3 和 Armada Linux** 的独立游戏模式。目标是从开机、登录、选游戏到游玩、呼出快捷菜单和休眠恢复，日常只用 Aurora。主界面使用 Rust 和 egui，游戏优先走原生 Wayland，按需使用 Xwayland、FEX、Wine 或 Proton。
 
-**开发预览 · 2026-12-16 05:20（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
+**开发预览 · 2026-12-16 09:20（北京时间）** · [整体进度](#整体进度) · [各模块进展](#各模块进展) · [试运行](#linux-arm64-分支) · [ARM64 构建](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [上游项目](#上游项目)
 
 **《VVVVVV》和《TUNIC》已在奥丁 3 上进入菜单，玩家确认两款游戏的手柄输入有效。**《讨鬼传 2》经授权交给官方 Steam 启动后卡在标题画面之前。现阶段建议保留原有启动入口。
 
@@ -24,7 +24,7 @@
 
 **本轮实机结果**　首轮已冻结 86 个独立场景（58 通过、17 失败、8 受阻、3 观察）。第二轮在 Odin 3 真实 120 Hz 内屏上（独立 Sway 1.12，零 Gamescope、零 Steam、零 DSI 报错，基于 `7b2d13f`）对 17 项失败场景逐一复测，**目前已通过 13/17 项**（`A04`、`B03`、`C05`、`D02`、`D04`、`E02`、`E03`、`F02`、`H09`、`I02`、`K06`、`K07`、`P04`）。剩余 4 项待清零后进入完整回归：`L12`（原声带 `steamapps/music` 识别）、`K09`（Wine Cellar 0.1.7 默认启用已校验本机桥）、`D07`（退出云同步保护与重连旧请求失效）及 `D05`（《讨鬼传 2》标题画面，需用户单次明确确认官方 Steam 交接）。下表的 118 项按完整流程独立计数，不与局部复测混算。
 
-**开发构建**　本轮整合批次已合入 `L12`、`K09`、`D07`、冷启动 Wi-Fi/DNS 短暂延迟自动重试（`A04` 强化）、wlroots KMS 平面旋转重置补丁（`A05`）、商店免费价格与 36 项标准手柄模板全量中文化，并清零全部 ARM64 编译警告，随后推送一次以归档绿灯 CI。掌机上继续保留首轮基线 `7bc2aea`、官方游戏模式及原启动入口作为回退路径。
+**开发构建**　[构建 `ed3ce74`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49651026859) 已双绿灯通过 `Linux ARM64`（6 分 19 秒）与 `Odin Sway rotation experiment` 工作流，整合 `L12` 原声带分离、`K09` Wine Cellar 默认本机桥、`D07` 重连云同步退出保护、`A04` 冷启动 DNS 自动重试、`A05` wlroots KMS 平面旋转重置与零警告 ARM64 编译。当前第二批整合进一步以零 ARM64 编译警告合入 13 项功能模块：独立 KWin Wayland 游戏模式与 `odin3-scanout-ab-v1` A/B 对照（`odin_kwin.rs`、`tools/odin3-kwin-ab.py`）、Sway A/B 报告排序器、《TUNIC》Proton/FEX 启动加固与可选 `AURORA_ARM_GUEST_STEAMCLIENT=1` PE 校验、Steam 家庭共享借用徽章与副本占用提示、Decky 分阶段安装/升级/回退、Decky 插件快捷方式桥、Wine Cellar 写入校验与活跃工具保护、带 SSH 保护的音频/亮度/无线快捷控制、跨插件包装器排序与自动 HDR 环境保护、更新器与 `launch-aurora` 回退加固、离线拼音与游戏内键盘边界修复，以及好友/直播/创意工坊/支持页重连清理。掌机上继续保留首轮基线 `7bc2aea`、官方游戏模式及原启动入口作为回退路径。
 
 **当前限制**　`L12`、`K09` 与 `D07` 尚待本地构建在掌机内屏复核确认，`D05` 需待用户明确同意单次官方 Steam 交接。Sway Vulkan 与 KWin Wayland 实体屏 A/B 对照、真实游戏直接扫描输出、《TUNIC》Steamworks 兼容、成就、联机及云存档冲突处理仍待清零后在完整回归中验收。[查看本轮实机记录](docs/odin3-game-mode.zh-CN.md#新版实机广测)。
 

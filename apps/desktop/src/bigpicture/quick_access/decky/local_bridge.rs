@@ -15,7 +15,10 @@
 //!   `procfs`);
 //! * only a rebuilt `RequestState` goes to the backend and only projected
 //!   `UpdateState` / `Notification` frames reach the page; every Task/write is
-//!   refused;
+//!   refused by default (`WritePolicy::ReadOnly`), and opt-in Wine Cellar tool
+//!   management writes (`wine_cellar`) require explicit per-operation grants,
+//!   active-tool protection, fallback notices, and strict `compatibilitytools.d`
+//!   path confinement;
 //! * the endpoint is fixed to `ws://localhost:8887/`; arbitrary URLs, wss,
 //!   redirects, DNS, extra paths/queries and other ports are impossible;
 //! * close, blur, page switch, account switch, plugin unload, fingerprint
@@ -32,6 +35,7 @@ mod declaration;
 mod manager;
 mod procfs;
 mod protocol;
+mod wine_cellar;
 
 pub(super) use declaration::REVIEW_ID;
 pub(super) use manager::{

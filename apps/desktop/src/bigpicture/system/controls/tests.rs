@@ -18,6 +18,22 @@ impl Script {
         self.push("pactl --format=json list sinks", Some(SINKS));
         self.push("pactl get-default-sink", Some(name));
     }
+    fn radios(
+        &mut self,
+        rfkill: Option<&str>,
+        nmcli: Option<&str>,
+        bt: Option<&str>,
+        tcp: Option<&str>,
+        tcp6: Option<&str>,
+    ) {
+        self.push("rfkill -n -o TYPE,SOFT,HARD", rfkill);
+        self.push("/usr/bin/nmcli --wait 1 --colors no radio wifi", nmcli);
+        self.push("bluetoothctl show", bt);
+        self.push("/usr/bin/cat /proc/net/tcp", tcp);
+        if !tcp.is_some_and(host::proc_net_has_established_ssh) {
+            self.push("/usr/bin/cat /proc/net/tcp6", tcp6);
+        }
+    }
     fn host(self) -> host::Host<Self> {
         host::Host { exec: self }
     }
@@ -914,4 +930,267 @@ fn new_output_switch_does_not_inherit_an_expired_read_timestamp() {
     assert!(!report.audio_error);
     assert_eq!(report.audio.unwrap().current.target, phones());
     assert!(host.exec.0.is_empty());
+}
+
+#[test]
+fn quantized_brightness_overlay_matches_readback_and_stale_requests_report_errors() {
+    let mut state = State::default();
+    state.report.light = Some(Light { id: panel(), raw: 1, writable: true });
+    state.queued.light = Some((panel(), 50));
+    // raw_target(50) on max=7 is 4 -> 57%, avoiding a 50% -> 57% slider bounce on readback.
+    assert_eq!(state.cached().brightness_percent, Some(57));
+
+    let mut script = Script::default();
+    script.pulse("speakers");
+    let audio = script.host().audio().unwrap();
+    let mut monitor = SystemMonitor::default();
+    monitor.started = true;
+    {
+        let mut s = monitor.shared.0.lock().unwrap();
+        s.report.audio = Some(audio.clone());
+        s.report.light = Some(Light { id: panel(), raw: 1, writable: true });
+    }
+    let ctx = egui::Context::default();
+    let wrong_panel = Backlight { path: "other".into(), max: 7 };
+    monitor.set_light(&wrong_panel, 50, &ctx);
+    assert!(monitor.shared.0.lock().unwrap().report.light_error);
+
+    let wrong_output = Output { target: phones(), label: "Headphones".into() };
+    monitor.set_levels(&wrong_output, Some(40), false, &ctx);
+    assert!(monitor.shared.0.lock().unwrap().report.audio_error);
+
+    monitor.shared.0.lock().unwrap().report.audio_error = false;
+    monitor.unmute(&audio.current, 10, &ctx);
+    assert!(monitor.shared.0.lock().unwrap().report.audio_error);
+
+    monitor.shared.0.lock().unwrap().report.audio_error = false;
+    monitor.switch_output(&wrong_output, &audio.current, &ctx);
+    assert!(monitor.shared.0.lock().unwrap().report.audio_error);
+}
+
+#[test]
+fn audio_write_error_or_hotplug_drop_resyncs_and_schedules_bounded_recovery() {
+    let mut script = Script::default();
+    script.pulse("speakers");
+    let audio = script.host().audio().unwrap();
+
+    // A failed write (e.g. external mute flip) must discard stale queued volume steps.
+    let mut s = State::default();
+    s.report.audio = Some(audio.clone());
+    s.queued.levels(&speaker(), Some(50), false);
+    s.next();
+    s.queued.levels(&speaker(), Some(55), false);
+    let mut flipped = audio.clone();
+    flipped.volume = 50;
+    flipped.muted = false;
+    s.complete(Report { audio: Some(flipped), audio_error: true, ..Default::default() });
+    assert!(s.queued.audio.is_none());
+    assert!(s.cached().controls.audio_error);
+    assert_eq!(s.cached().volume_percent, Some(50));
+
+    // Dropping from Some -> None (mid-hotplug) arms exactly one bounded fast recovery read.
+    let mut monitor = SystemMonitor::default();
+    monitor.started = true;
+    {
+        let mut st = monitor.shared.0.lock().unwrap();
+        st.report.audio = Some(audio);
+        st.queued.read_audio = true;
+        st.next();
+        st.complete(Report { audio: None, ..Default::default() });
+        assert!(st.audio_retry.is_some());
+        st.audio_retry = Some(Instant::now() - Duration::from_millis(1));
+    }
+    let _ = monitor.snapshot(true, None);
+    {
+        let mut st = monitor.shared.0.lock().unwrap();
+        assert!(st.queued.read_audio);
+        assert!(st.audio_retry.is_none());
+        st.next();
+        st.complete(Report { audio: None, ..Default::default() });
+        // Second consecutive None must not create an idle retry loop.
+        assert!(st.audio_retry.is_none());
+    }
+}
+
+#[test]
+fn pulse_multi_port_headphone_plug_unplug_and_wire_vanished_sink_fallback() {
+    let plugged = r#"[{
+        "name":"card0","index":4,"description":"Built-in Audio","mute":false,
+        "volume":{"left":{"value_percent":"40%"}},
+        "active_port":"[Out] Speaker",
+        "ports":[
+            {"name":"[Out] Speaker","description":"Speaker","availability":"unknown"},
+            {"name":"[Out] Headphones","description":"Headphones","availability":"available"}
+        ]
+    }]"#;
+    let switched = plugged
+        .replace("\"active_port\":\"[Out] Speaker\"", "\"active_port\":\"[Out] Headphones\"")
+        .replace("40%", "25%");
+    let unplugged = plugged.replace("\"availability\":\"available\"", "\"availability\":\"not available\"");
+
+    let mut script = Script::default();
+    for data in [plugged, switched.as_str(), unplugged.as_str()] {
+        script.push("pactl get-default-sink", Some("card0"));
+        script.push("pactl --format=json list sinks", Some(data));
+        script.push("pactl get-default-sink", Some("card0"));
+        if data == plugged {
+            script.push("pactl set-default-sink card0", Some(""));
+            script.push("pactl set-sink-port card0 [Out] Headphones", Some(""));
+        }
+    }
+    let mut host = script.host();
+    let spk = Target::PulsePort { name: "card0".into(), index: 4, port: "[Out] Speaker".into() };
+    let jack = Target::PulsePort { name: "card0".into(), index: 4, port: "[Out] Headphones".into() };
+    let (after, ok) = adjust_audio(&mut host, &Request::Switch { from: spk.clone(), to: jack.clone() });
+    assert!(ok);
+    let after = after.unwrap();
+    assert_eq!(after.current.target, jack);
+    assert_eq!(after.outputs.len(), 2);
+    assert_eq!(after.volume, 25);
+
+    let fallback = host.audio().unwrap();
+    assert_eq!(fallback.current.target, spk);
+    assert_eq!(fallback.outputs.len(), 1);
+    assert!(host.exec.0.is_empty());
+
+    // Empty active_port falls back to Target::Pulse instead of dropping the audio snapshot.
+    let mut script = Script::default();
+    let empty_port = SINKS.replace("\"index\":7", "\"index\":7,\"active_port\":\"\"");
+    script.push("pactl get-default-sink", Some("speakers"));
+    script.push("pactl --format=json list sinks", Some(&empty_port));
+    script.push("pactl get-default-sink", Some("speakers"));
+    assert_eq!(script.host().audio().unwrap().current.target, speaker());
+
+    // PipeWire skips a vanished non-default sink instead of discarding all verified choices.
+    let mut script = Script::default();
+    script.push("pactl get-default-sink", None);
+    script.push("wpctl inspect @DEFAULT_AUDIO_SINK@", Some(NODE));
+    script.push("wpctl get-volume 38", Some("Volume: 0.45"));
+    script.push(
+        "wpctl status -n",
+        Some("Audio\n ├─ Sinks:\n │ * 38. usb\n │ 39. hdmi\n │ 40. jack\n ├─ Sources:"),
+    );
+    script.push("wpctl inspect 39", Some(ALT));
+    script.push("wpctl inspect 40", None);
+    script.push("wpctl inspect @DEFAULT_AUDIO_SINK@", Some(NODE));
+    let audio = script.host().audio().unwrap();
+    assert_eq!(audio.outputs.len(), 2);
+    assert_eq!(audio.volume, 45);
+}
+
+#[test]
+fn radio_readback_and_toggles_never_report_fake_success_on_failure_or_hard_block() {
+    const TCP_IDLE: &str = "  sl  local_address rem_address   st\n   0: 00000000:0016 00000000:0000 0A\n";
+    let rf_on = "wlan unblocked unblocked\nbluetooth unblocked unblocked\n";
+    let rf_bt_off = "wlan unblocked unblocked\nbluetooth blocked unblocked\n";
+    let rf_hard = "wlan unblocked blocked\nbluetooth unblocked unblocked\n";
+
+    // Verified Bluetooth power off updates state; while pending, cached() never fakes the toggle.
+    let mut script = Script::default();
+    script.radios(Some(rf_on), Some("enabled\n"), Some("Controller AA\n\tPowered: yes\n"), Some(TCP_IDLE), Some(TCP_IDLE));
+    script.push("bluetoothctl power off", Some(""));
+    script.radios(Some(rf_bt_off), Some("enabled\n"), Some("Controller AA\n\tPowered: no\n"), Some(TCP_IDLE), Some(TCP_IDLE));
+    let mut host = script.host();
+    let mut state = State::default();
+    state.report.radios = Some(Radios {
+        wifi: RadioState::On,
+        bluetooth: RadioState::On,
+        airplane_mode: RadioState::Off,
+        ssh_active: false,
+    });
+    state.queued.radio = Some(RadioRequest::Bluetooth(false));
+    let pending = state.cached();
+    assert!(pending.controls.pending_radio);
+    assert_eq!(pending.controls.radios.bluetooth, RadioState::On);
+    let report = execute(&mut host, &state.next());
+    state.complete(report);
+    let done = state.cached();
+    assert!(!done.controls.pending_radio);
+    assert_eq!(done.controls.radio_error, RadioError::None);
+    assert_eq!(done.controls.radios.bluetooth, RadioState::Off);
+    assert_eq!(done.controls.radios.airplane_mode, RadioState::Off);
+    assert!(host.exec.0.is_empty());
+
+    // Exit code 0 with unchanged readback must report Unconfirmed and keep real state.
+    let mut script = Script::default();
+    script.radios(Some(rf_on), Some("enabled\n"), Some("\tPowered: yes\n"), Some(TCP_IDLE), Some(TCP_IDLE));
+    script.push("/usr/bin/nmcli --wait 2 --colors no radio wifi off", Some(""));
+    script.radios(Some(rf_on), Some("enabled\n"), Some("\tPowered: yes\n"), Some(TCP_IDLE), Some(TCP_IDLE));
+    let report = execute(&mut script.host(), &Job { radio: Some(RadioRequest::Wifi(false)), ..Default::default() });
+    assert_eq!(report.radio_error, RadioError::Unconfirmed);
+    assert_eq!(report.radios.unwrap().wifi, RadioState::On);
+
+    // Hard-blocked Wi-Fi refuses software toggle with Unavailable without running commands.
+    let mut script = Script::default();
+    script.radios(Some(rf_hard), Some("disabled\n"), Some("\tPowered: yes\n"), Some(TCP_IDLE), Some(TCP_IDLE));
+    let mut host = script.host();
+    let report = execute(&mut host, &Job { radio: Some(RadioRequest::Wifi(true)), ..Default::default() });
+    assert_eq!(report.radio_error, RadioError::Unavailable);
+    assert_eq!(report.radios.unwrap().wifi, RadioState::Unavailable);
+    assert!(host.exec.0.is_empty());
+
+    // Missing tools report Unknown instead of fabricating Off/On.
+    let mut script = Script::default();
+    script.radios(None, None, None, None, None);
+    let radios = script.host().radios();
+    assert_eq!(radios, Radios::default());
+}
+
+#[test]
+fn ssh_session_guard_blocks_wifi_off_and_airplane_on_without_disconnecting() {
+    const TCP_LISTEN: &str = "  sl  local_address rem_address   st\n   0: 00000000:0016 00000000:0000 0A\n";
+    const TCP_SSH: &str = "  sl  local_address rem_address   st\n   0: 0A000005:0016 0A000001:C350 01\n";
+    const TCP6_SSH: &str =
+        "  sl  local_address rem_address   st\n   0: 0000000000000000FFFF00000A000005:0016 0000000000000000FFFF00000A000001:C350 01\n";
+    assert!(!host::proc_net_has_established_ssh(TCP_LISTEN));
+    assert!(host::proc_net_has_established_ssh(TCP_SSH));
+    assert!(host::proc_net_has_established_ssh(TCP6_SSH));
+    assert!(!host::ssh_env_present(None, None, Some(std::ffi::OsStr::new(""))));
+    assert!(host::ssh_env_present(Some(std::ffi::OsStr::new("10.0.0.1 50000 10.0.0.5 22")), None, None));
+
+    let rf_on = "wlan unblocked unblocked\nbluetooth unblocked unblocked\n";
+    for blocked_req in [RadioRequest::Wifi(false), RadioRequest::Airplane(true)] {
+        let mut script = Script::default();
+        script.radios(Some(rf_on), Some("enabled\n"), Some("\tPowered: yes\n"), Some(TCP_SSH), None);
+        let mut host = script.host();
+        let report = execute(&mut host, &Job { radio: Some(blocked_req), ..Default::default() });
+        assert_eq!(report.radio_error, RadioError::SshSessionActive);
+        let radios = report.radios.unwrap();
+        assert!(radios.ssh_active);
+        assert_eq!(radios.wifi, RadioState::On);
+        assert_eq!(radios.airplane_mode, RadioState::Off);
+        // No nmcli/rfkill/bluetoothctl disable command may be executed.
+        assert!(host.exec.0.is_empty());
+    }
+
+    // Bluetooth off remains allowed while SSH is active over IPv6.
+    let rf_bt_off = "wlan unblocked unblocked\nbluetooth blocked unblocked\n";
+    let mut script = Script::default();
+    script.radios(Some(rf_on), Some("enabled\n"), Some("\tPowered: yes\n"), Some(TCP_LISTEN), Some(TCP6_SSH));
+    script.push("bluetoothctl power off", Some(""));
+    script.radios(Some(rf_bt_off), Some("enabled\n"), Some("\tPowered: no\n"), Some(TCP_LISTEN), Some(TCP6_SSH));
+    let mut host = script.host();
+    let report = execute(&mut host, &Job { radio: Some(RadioRequest::Bluetooth(false)), ..Default::default() });
+    assert_eq!(report.radio_error, RadioError::None);
+    assert_eq!(report.radios.unwrap().bluetooth, RadioState::Off);
+    assert!(host.exec.0.is_empty());
+
+    // UI queue rejects Wi-Fi off / Airplane on immediately when ssh_active is cached.
+    let mut monitor = SystemMonitor::default();
+    monitor.started = true;
+    monitor.shared.0.lock().unwrap().report.radios = Some(Radios {
+        wifi: RadioState::On,
+        bluetooth: RadioState::On,
+        airplane_mode: RadioState::Off,
+        ssh_active: true,
+    });
+    let ctx = egui::Context::default();
+    monitor.set_wifi(false, &ctx);
+    assert!(monitor.shared.0.lock().unwrap().queued.radio.is_none());
+    assert_eq!(monitor.shared.0.lock().unwrap().report.radio_error, RadioError::SshSessionActive);
+
+    monitor.shared.0.lock().unwrap().report.radio_error = RadioError::None;
+    monitor.set_airplane_mode(true, &ctx);
+    assert!(monitor.shared.0.lock().unwrap().queued.radio.is_none());
+    assert_eq!(monitor.shared.0.lock().unwrap().report.radio_error, RadioError::SshSessionActive);
 }

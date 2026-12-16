@@ -47,13 +47,26 @@ impl Record {
 #[derive(Default)]
 pub(crate) struct History {
     owner: SteamId,
+    disconnected: bool,
     items: ReadCache<u64, Record, 96>,
     errors: ReadCache<AppId, bool, 32>,
     blocked: ReadCache<(AppId, u64), (), 96>,
 }
 
 fn title(s: &str) -> String {
-    s.trim().chars().filter(|c| !c.is_control()).take(96).collect()
+    let clean: String = s
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .skip_while(|c| c.is_whitespace())
+        .take(96)
+        .collect();
+    clean.trim().to_owned()
 }
 
 fn format_item_label(id: u64, name: &str) -> String {
@@ -82,6 +95,33 @@ impl History {
     }
 
     pub(crate) fn event(&mut self, event: &Event) {
+        match event {
+            Event::LoggedOut { .. }
+            | Event::LoginFailed(_)
+            | Event::ConnectionError { .. }
+            | Event::LoginCancelled => {
+                *self = Self::default();
+                return;
+            }
+            Event::LoggedIn { steam_id, account } => {
+                // Both account switches and same-account reconnects start a fresh
+                // session; prior Workshop records or errors may be stale.
+                let next = if account == "demo" { 0 } else { *steam_id };
+                *self = Self { owner: next, ..Default::default() };
+                return;
+            }
+            Event::Link(link) => {
+                if matches!(link, client::Link::Online) {
+                    if self.disconnected {
+                        *self = Self { owner: self.owner, ..Default::default() };
+                    }
+                } else {
+                    self.disconnected = true;
+                }
+                return;
+            }
+            _ => {}
+        }
         if self.owner == 0 { return; }
         match event {
             Event::Hub(Response::Item { file_id, result: Ok(item), .. }) => {
@@ -223,24 +263,49 @@ fn caption(ui: &Ui, f: &Frame, y: &mut f32, text: &str) {
     *y += rect.height() + 14.0 * f.s;
 }
 
+fn item_row_id(owner: SteamId, app: AppId, id: u64) -> Id {
+    Id::unique(("ws-item", owner, app, id))
+}
+
+fn anchor_item(bp: &mut BigPicture, owner: SteamId, app: AppId, id: u64) {
+    bp.focus.current = Some(item_row_id(owner, app, id));
+    bp.focus.by_pointer = false;
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                    owner: SteamId, app: AppId, selected: Option<u64>) -> f32 {
-    if !bp.workshop.allows(f.app.demo, f.app.state.steam_id, owner, app) {
+    if f.app.exiting
+        || super::super::identity::viewer(&f.app.state) != Some(owner)
+        || !bp.workshop.allows(f.app.demo, f.app.state.steam_id, owner, app)
+    {
         bp.back(f.now);
         return 0.0;
     }
+    let active = bp.active
+        && ui.ctx().current_pass_index() == 0
+        && ui.is_enabled()
+        && !bp.launch_dialog
+        && bp.menu.is_none()
+        && bp.quick_access.is_none()
+        && !bp.focus.moved
+        && super::super::handoff::focused(ui.ctx());
     let s = f.s;
     let (x, rw) = (f.view.left() + f.pad, f.view.width() - 2.0 * f.pad);
     let mut y = top + 20.0 * s;
     heading(ui, f, &mut y, t!("Workshop activity"));
     let rect = |y| Rect::from_min_size(pos2(x, y), vec2(rw, 64.0 * s));
-    if compact_row(bp, ui, f, Id::unique(("ws-back", owner, app, selected)), rect(y),
-        icons::CARET_LEFT, t!("Back"), t!("Read only")).activated {
+    let back_id = Id::unique(("ws-back", owner, app, selected));
+    bp.preferred = Some(back_id);
+    if compact_row(bp, ui, f, back_id, rect(y),
+        icons::CARET_LEFT, t!("Back"), t!("Read only")).activated && active {
         bp.back(f.now);
         return 0.0;
     }
     y += 78.0 * s;
     caption(ui, f, &mut y, t!("Partial session history. Subscriptions and installed files have not been rechecked."));
+    if !f.app.state.online() {
+        caption(ui, f, &mut y, t!("You're offline"));
+    }
     if bp.workshop.errors.get(&app) == Some(&true)
         || selected.and_then(|id| bp.workshop.detail(app, id)).is_some_and(|r| r.detail_failed)
     {
@@ -260,7 +325,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 let bounds = rect(y);
                 let key = Id::unique(("ws-related", owner, app, id, child));
                 let hit = bp.focus.item(ui, key, bounds, ui.clip_rect(), Place::Page);
-                if hit.activated && navigable {
+                if hit.activated && navigable && active {
                     // Dependencies can form cycles. Keep a single detail page above the list.
                     let target = Page::Workshop(owner, app, Some(child));
                     bp.replace_top(target, f.now);
@@ -280,12 +345,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     } else {
         let ids = bp.workshop.listed_ids(app);
         if ids.is_empty() { caption(ui, f, &mut y, t!("No cached Workshop records.")); }
+        let mut first_item = true;
         for id in ids {
             let Some(item) = bp.workshop.detail(app, id) else { continue };
             let label = format_item_label(id, &item.title);
             let hint = item.summary();
-            if compact_row(bp, ui, f, Id::unique(("ws-item", owner, app, id)), rect(y),
-                icons::CUBE, &label, hint).activated {
+            let item_key = item_row_id(owner, app, id);
+            if first_item {
+                bp.preferred = Some(item_key);
+                first_item = false;
+            }
+            if compact_row(bp, ui, f, item_key, rect(y),
+                icons::CUBE, &label, hint).activated && active {
+                anchor_item(bp, owner, app, id);
                 bp.open(Page::Workshop(owner, app, Some(id)), f.now);
                 return 0.0;
             }
@@ -563,5 +635,61 @@ mod tests {
         assert!(!h.has(11));
         h.event(&detail());
         assert_eq!(h.related_rows(11, 7).len(), 1);
+    }
+
+    #[test]
+    fn reconnect_cancel_and_demo_login_clear_stale_workshop_evidence() {
+        let mut h = History::default();
+        h.bind(41);
+        h.event(&detail());
+        h.event(&Event::WorkshopSync { app_id: 11, result: Err("offline".into()) });
+        assert!(h.has(11));
+
+        // Same-account reconnect via LoggedIn wipes stale records and errors.
+        h.event(&Event::LoggedIn { steam_id: 41, account: "fixture".into() });
+        assert!(!h.has(11));
+        assert!(h.detail(11, 7).is_none());
+
+        // Offline -> Online Link transition also retires pre-disconnect records.
+        h.event(&detail());
+        assert!(h.has(11));
+        h.event(&Event::Link(client::Link::Offline));
+        assert!(h.has(11));
+        h.event(&Event::Link(client::Link::Online));
+        assert!(!h.has(11));
+
+        // LoginCancelled and ConnectionError clear history even before steam_id resets.
+        h.event(&detail());
+        h.event(&Event::LoginCancelled);
+        assert!(!h.has(11));
+        h.bind(41);
+        h.event(&detail());
+        h.event(&Event::ConnectionError { account: "fixture".into(), message: "drop".into(), offline_ready: true });
+        assert!(!h.has(11));
+
+        // Demo login cannot accumulate or expose Workshop records.
+        h.event(&Event::LoggedIn { steam_id: 41, account: "demo".into() });
+        h.event(&detail());
+        assert!(!h.has(11));
+    }
+
+    #[test]
+    fn workshop_detail_return_restores_anchored_list_row_and_strips_bidi_titles() {
+        let mut bp = BigPicture::default();
+        let list = Page::Workshop(41, 11, None);
+        bp.open(list.clone(), 1.0);
+        bp.focus.current = Some(item_row_id(41, 11, 1));
+        bp.focus.by_pointer = true;
+        bp.scroller("page").pos = 180.0;
+        anchor_item(&mut bp, 41, 11, 7);
+        bp.open(Page::Workshop(41, 11, Some(7)), 2.0);
+        bp.replace_top(Page::Workshop(41, 11, Some(8)), 3.0);
+        bp.back(4.0);
+        assert_eq!(bp.page(), list);
+        assert_eq!(bp.focus.current, Some(item_row_id(41, 11, 7)));
+        assert!(!bp.focus.by_pointer);
+        assert_eq!(bp.scroller("page").pos, 180.0);
+        assert_eq!(title("\u{202e}\u{200f}\n\t "), "");
+        assert_eq!(title(" \u{202a}Mod\u{202c} "), "Mod");
     }
 }

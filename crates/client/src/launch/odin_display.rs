@@ -2,15 +2,42 @@
 //! Never change Proton, WINEPREFIX, the desktop or a user's FEX profile.
 //! Xwayland remains available for tools without a native display driver.
 use super::{UserOptions, linux};
+pub use super::odin_wrapper::{
+    ComposedLaunch, FrameGenPlugin, LaunchEnvState, PluginLaunchSpec, WrapperComposeError, WrapperConflict,
+    compose_shortcut_launch, compose_steam_launch, format_options,
+};
 use model::{AppId, OwnedApp};
 use std::{
     collections::BTreeMap,
     env,
+    ffi::OsStr,
     io::Read,
     path::{Path, PathBuf},
     process::Command,
     sync::Mutex,
 };
+
+const GAMESCOPE_WSI: &str = "ENABLE_GAMESCOPE_WSI";
+
+/// Auto HDR and docked display graphics variables that must be preserved
+/// across wrapper composition, display routing, and session restoration.
+pub const PRESERVED_GRAPHICS_VARS: &[&str] = &[
+    "DXVK_HDR",
+    "PROTON_ENABLE_HDR",
+    "ENABLE_HDR_WSI",
+    "WINE_ENABLE_HDR",
+    "VK_HDR_ENABLE",
+    "WAYLANDDRV_PRIMARY_MONITOR",
+    "MESA_VK_WSI_PRESENT_MODE",
+    "DXVK_FRAME_RATE",
+    "DXVK_CONFIG",
+    "VKD3D_CONFIG",
+    "WINE_FULLSCREEN_FSR",
+    "WINE_FULLSCREEN_FSR_STRENGTH",
+    "WINE_FULLSCREEN_INTEGER_SCALING",
+    "SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY",
+    "TU_DEBUG",
+];
 
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -323,6 +350,51 @@ pub fn gamescope_display_present() -> bool {
     current_session() == DisplaySession::GamescopeDisplay
 }
 
+pub(super) fn is_dedicated_wayland_session() -> bool {
+    current_session() == DisplaySession::OdinWayland
+}
+
+/// Strip `ENABLE_GAMESCOPE_WSI=1` in dedicated Odin Wayland sessions while
+/// preserving Auto HDR, docked display graphics variables, and explicit `0`.
+fn apply_session_wsi_policy(cmd: &mut Command, session: DisplaySession, inherited_wsi: Option<&OsStr>) {
+    if session != DisplaySession::OdinWayland {
+        return;
+    }
+    let explicit = cmd
+        .get_envs()
+        .find(|(key, _)| *key == GAMESCOPE_WSI)
+        .map(|(_, value)| value.map(OsStr::to_os_string));
+    match explicit {
+        Some(Some(val)) if val.as_os_str() == OsStr::new("1") => {
+            cmd.env_remove(GAMESCOPE_WSI);
+        }
+        None if inherited_wsi == Some(OsStr::new("1")) => {
+            cmd.env_remove(GAMESCOPE_WSI);
+        }
+        _ => {}
+    }
+}
+
+/// Apply the current session's Gamescope WSI / Auto HDR preservation rule to a
+/// child command (useful for both Steam games and non-Steam shortcuts).
+pub fn apply_wsi_policy(cmd: &mut Command) {
+    apply_session_wsi_policy(cmd, current_session(), env::var_os(GAMESCOPE_WSI).as_deref());
+}
+
+/// Apply display-route variables onto a launch-scoped [`LaunchEnvState`] without
+/// overwriting Auto HDR, docked graphics, or explicit per-game user settings.
+pub fn apply_to_env_state(state: &mut LaunchEnvState, route: Choice, what: Support, profile: Option<&Path>) {
+    let mut scratch = Command::new("/not-run");
+    configure(&mut scratch, route, what, profile, |key| {
+        state.current_env().contains_key(key)
+    });
+    for (key, value) in scratch.get_envs() {
+        if let Some(key) = key.to_str() {
+            state.apply_override(key, value.and_then(|v| v.to_str()).map(str::to_owned));
+        }
+    }
+}
+
 // The parent login can be healthy while this game's Launch Options
 // deliberately hide its display. env operands run after UserOptions::wrap.
 fn child_display_disabled(cmd: &Command, opts: &UserOptions, route: Choice) -> bool {
@@ -342,11 +414,13 @@ fn child_display_disabled(cmd: &Command, opts: &UserOptions, route: Choice) -> b
 }
 
 pub(super) fn apply(cmd: &mut Command, app: &OwnedApp, dir: &Path, plan: &linux::Plan, opts: &UserOptions, controller: u8) {
+    let session = current_session();
+    apply_session_wsi_policy(cmd, session, env::var_os(GAMESCOPE_WSI).as_deref());
     let route = choice(app.app_id);
     if app.app_id == 0
         || route == Choice::Unchanged
         || child_display_disabled(cmd, opts, route)
-        || current_session() != DisplaySession::OdinWayland
+        || session != DisplaySession::OdinWayland
         || (route == Choice::Xwayland && env::var_os("DISPLAY").is_none_or(|s| s.is_empty()))
     {
         return;
@@ -546,5 +620,97 @@ mod tests {
         sample[18] = 183;
         fs::write(&exe, &sample).unwrap();
         assert!(!x64_elf(&exe));
+    }
+
+    #[test]
+    fn dedicated_wayland_strips_gamescope_wsi_and_preserves_hdr_and_docked_vars() {
+        let mut cmd = Command::new("/not-run");
+        cmd.env("DXVK_HDR", "1")
+            .env("PROTON_ENABLE_HDR", "1")
+            .env("ENABLE_HDR_WSI", "1")
+            .env("MESA_VK_WSI_PRESENT_MODE", "mailbox")
+            .env("ENABLE_GAMESCOPE_WSI", "1");
+
+        apply_session_wsi_policy(&mut cmd, DisplaySession::OdinWayland, Some(OsStr::new("1")));
+        configure(&mut cmd, Choice::PreferWayland, Support::ProtonWayland, None, |_| false);
+
+        let envs: BTreeMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|s| s.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("ENABLE_GAMESCOPE_WSI"), Some(&None));
+        assert_eq!(envs.get("DXVK_HDR").and_then(|v| v.as_deref()), Some("1"));
+        assert_eq!(envs.get("PROTON_ENABLE_HDR").and_then(|v| v.as_deref()), Some("1"));
+        assert_eq!(envs.get("ENABLE_HDR_WSI").and_then(|v| v.as_deref()), Some("1"));
+        assert_eq!(envs.get("MESA_VK_WSI_PRESENT_MODE").and_then(|v| v.as_deref()), Some("mailbox"));
+        assert_eq!(envs.get("PROTON_ENABLE_WAYLAND").and_then(|v| v.as_deref()), Some("1"));
+
+        // Explicit ENABLE_GAMESCOPE_WSI=0 is untouched, while inherited =1 is stripped.
+        let mut inherited = Command::new("/not-run");
+        apply_session_wsi_policy(&mut inherited, DisplaySession::OdinWayland, Some(OsStr::new("1")));
+        assert!(inherited.get_envs().any(|(k, v)| k == "ENABLE_GAMESCOPE_WSI" && v.is_none()));
+
+        let mut explicit_zero = Command::new("/not-run");
+        explicit_zero.env("ENABLE_GAMESCOPE_WSI", "0");
+        apply_session_wsi_policy(&mut explicit_zero, DisplaySession::OdinWayland, Some(OsStr::new("1")));
+        assert!(explicit_zero.get_envs().any(|(k, v)| k == "ENABLE_GAMESCOPE_WSI" && v == Some(OsStr::new("0"))));
+
+        // Gamescope session preserves ENABLE_GAMESCOPE_WSI=1 alongside Auto HDR vars.
+        let mut gs = Command::new("/not-run");
+        gs.env("DXVK_HDR", "1").env("ENABLE_GAMESCOPE_WSI", "1");
+        apply_session_wsi_policy(&mut gs, DisplaySession::GamescopeDisplay, Some(OsStr::new("1")));
+        assert!(gs.get_envs().any(|(k, v)| k == "ENABLE_GAMESCOPE_WSI" && v == Some(OsStr::new("1"))));
+        assert!(gs.get_envs().any(|(k, v)| k == "DXVK_HDR" && v == Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn switching_games_and_exit_restores_clean_display_and_graphics_env() {
+        let baseline = BTreeMap::from([
+            ("WAYLAND_DISPLAY".into(), "wayland-1".into()),
+            ("DXVK_HDR".into(), "1".into()),
+            ("PROTON_ENABLE_HDR".into(), "1".into()),
+            ("ENABLE_HDR_WSI".into(), "1".into()),
+            ("ENABLE_GAMESCOPE_WSI".into(), "1".into()),
+        ]);
+        let mut state = LaunchEnvState::new(baseline.clone());
+        let steam = compose_steam_launch(
+            "TU_DEBUG=sysmem %command% -novid",
+            &PluginLaunchSpec {
+                armada_control: true,
+                framegen: FrameGenPlugin::LsfgVk,
+                env: vec![("DISABLE_LSFG_SGSR".into(), "0".into())],
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        state.enter_game("steam:100", &steam, true);
+        apply_to_env_state(&mut state, Choice::PreferWayland, Support::ProtonWayland, None);
+        assert_eq!(state.current_env().get("PROTON_ENABLE_WAYLAND").map(String::as_str), Some("1"));
+        assert_eq!(state.current_env().get("DXVK_HDR").map(String::as_str), Some("1"));
+        assert!(!state.current_env().contains_key("ENABLE_GAMESCOPE_WSI"));
+
+        // Switch to an Xwayland shortcut game: previous Proton Wayland & LSFG overrides are cleared.
+        let shortcut = compose_shortcut_launch(
+            r#""/mnt/SD Card/My Tools/wrap.sh" %command% --profile "docked 4k""#,
+            &PluginLaunchSpec {
+                framegen: FrameGenPlugin::Vela,
+                env: vec![("ENABLE_VELA".into(), "1".into())],
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        state.enter_game("shortcut:200", &shortcut, true);
+        apply_to_env_state(&mut state, Choice::Xwayland, Support::TranslatedSdl, None);
+        assert!(!state.current_env().contains_key("PROTON_ENABLE_WAYLAND"));
+        assert!(!state.current_env().contains_key("DISABLE_LSFG_SGSR"));
+        assert!(!state.current_env().contains_key("TU_DEBUG"));
+        assert_eq!(state.current_env().get("SDL_VIDEODRIVER").map(String::as_str), Some("x11"));
+        assert_eq!(state.current_env().get("ENABLE_VELA").map(String::as_str), Some("1"));
+
+        // On exit, every per-game display and plugin override is restored to the clean baseline.
+        state.exit_game();
+        assert_eq!(state.current_env(), &baseline);
     }
 }

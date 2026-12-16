@@ -11,7 +11,7 @@ use super::super::{
     },
     renderer, services,
 };
-use super::{Action, Notice, Review, ReviewKind};
+use super::{Action, Notice, Review, ReviewKind, shortcuts};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -39,7 +39,12 @@ const REVIEW_MAX: Duration = Duration::from_secs(92);
 const ENTRY_MAX: Duration = Duration::from_secs(110);
 const MAX_ID: u64 = (1 << 53) - 1;
 
-type CallFuture<'a> = Pin<Box<dyn Future<Output = (u64, Result<Value, loader::Failure>)> + Send + 'a>>;
+enum CallError {
+    Loader(loader::Failure),
+    Service(&'static str),
+}
+
+type CallFuture<'a> = Pin<Box<dyn Future<Output = (u64, Result<Value, CallError>)> + Send + 'a>>;
 
 pub(super) struct Client {
     pub events: mpsc::Sender<Notice>,
@@ -63,10 +68,16 @@ pub(in super::super) enum Fault {
 }
 type R<T> = Result<T, Fault>;
 
+enum RequestTarget {
+    Loader,
+    Shortcut(shortcuts::Operation),
+}
+
 struct Request {
     id: u64,
     method: String,
     args: Vec<Value>,
+    target: RequestTarget,
 }
 struct Wait {
     until: Instant,
@@ -325,7 +336,34 @@ async fn completed<F: Future + ?Sized>(calls: &mut BTreeMap<u64, Pin<Box<F>>>) -
 
 fn rpc<'a>(session: &'a Session, req: Request, approval: Approval) -> CallFuture<'a> {
     let id = req.id;
-    Box::pin(async move { (id, session.call(&req.method, req.args, approval).await) })
+    Box::pin(async move {
+        let res = session
+            .call(&req.method, req.args, approval)
+            .await
+            .map_err(CallError::Loader);
+        (id, res)
+    })
+}
+
+fn run_shortcut_op<'a>(ctx: shortcuts::Context, id: u64, op: shortcuts::Operation) -> CallFuture<'a> {
+    Box::pin(async move {
+        let res = tokio::task::spawn_blocking(move || ctx.execute(op))
+            .await
+            .unwrap_or(Err(shortcuts::Error::Storage))
+            .map_err(|err| CallError::Service(err.client_message()));
+        (id, res)
+    })
+}
+
+fn can_dispatch_confirm(
+    req: &Request,
+    session: Option<&Session>,
+    shortcut_ctx: Option<&shortcuts::Context>,
+) -> bool {
+    match &req.target {
+        RequestTarget::Loader => session.is_some_and(|s| s.access(&req.method, &req.args) == Access::Confirm),
+        RequestTarget::Shortcut(_) => shortcut_ctx.is_some(),
+    }
 }
 
 async fn next(session: Option<&Session>) -> Result<standard::Event, loader::Failure> {
@@ -692,7 +730,9 @@ pub(super) async fn run(
     // The page's services become read-only when the local bridge is advertised
     // (contexts.js splits UI interactivity from service readOnly).
     // The native header's "Read only" label is still reserved for NPU only.
-    info["readOnly"] = Value::Bool(plugin.name == "Odin3 NPU Power" || matches!(&bridge, Prepared::Ready(_)));
+    let read_only = plugin.name == "Odin3 NPU Power" || matches!(&bridge, Prepared::Ready(_));
+    info["readOnly"] = Value::Bool(read_only);
+    let shortcut_ctx = shortcuts::Context::for_view(owner, &plugin, fixture, read_only);
     let mut data = info.clone();
     data["source"] = Value::String(source);
     if let Prepared::Ready(config) = &bridge {
@@ -714,7 +754,7 @@ pub(super) async fn run(
     let result = tokio::select! {
         biased;
         _=client.events.closed()=>Ok(()),
-        result=serve(session.as_ref(), &info, client, &mut actions, &write, &mut receive, grants, bridge)=>result,
+        result=serve(session.as_ref(), &info, client, &mut actions, &write, &mut receive, grants, bridge, shortcut_ctx)=>result,
     };
     drop(write);
     drop(receive);
@@ -728,6 +768,7 @@ pub(super) async fn run(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve<'a>(
     session: Option<&'a Session>,
     info: &Value,
@@ -737,6 +778,7 @@ async fn serve<'a>(
     receive: &mut mpsc::Receiver<renderer::Event>,
     mut grants: Option<GrantState>,
     bridge: Prepared,
+    shortcut_ctx: Option<shortcuts::Context>,
 ) -> R<()> {
     // K09 bridge manager: one per plugin view. `bridge_cmd` drives it and
     // `bridge_out` carries page events, native status and authorization sheets
@@ -775,14 +817,29 @@ async fn serve<'a>(
         }
         // Dispatch confirmed approvals strictly in decision order. A later
         // approval waits while an earlier one is still saving, never overtakes it.
-        if let Some(s) = session {
-            while calls.len() < PENDING {
-                let Some((req, approval)) = approvals.take_ready() else {
-                    break;
-                };
-                next_call += 1;
-                call_ids.insert(req.id, next_call);
-                calls.insert(next_call, rpc(s, req, approval));
+        while calls.len() < PENDING {
+            let Some((req, approval)) = approvals.take_ready() else {
+                break;
+            };
+            match req.target {
+                RequestTarget::Loader => {
+                    if let Some(s) = session {
+                        next_call += 1;
+                        call_ids.insert(req.id, next_call);
+                        calls.insert(next_call, rpc(s, req, approval));
+                    } else {
+                        reply(write, req.id, Err("Not approved")).await?;
+                    }
+                }
+                RequestTarget::Shortcut(op) => {
+                    if let Some(ctx) = shortcut_ctx.clone() {
+                        next_call += 1;
+                        call_ids.insert(req.id, next_call);
+                        calls.insert(next_call, run_shortcut_op(ctx, req.id, op));
+                    } else {
+                        reply(write, req.id, Err("Aurora service unavailable")).await?;
+                    }
+                }
             }
         }
         let first = requests.pending.first_key_value().map(|(id, w)| (*id, w.until));
@@ -826,7 +883,11 @@ async fn serve<'a>(
                         } else if allow {
                             if let Some((req,approval))=requests.decide(id,true,Instant::now()){
                                 if let Some(a @ Approval::Confirmed(seq))=approval{
-                                    if session.is_some(){
+                                    let ready = match &req.target {
+                                        RequestTarget::Loader => session.is_some(),
+                                        RequestTarget::Shortcut(_) => shortcut_ctx.is_some(),
+                                    };
+                                    if ready {
                                         approvals.start(req.id,seq,req,a);
                                     }else{
                                         approvals.skip(seq);
@@ -910,12 +971,16 @@ async fn serve<'a>(
                                 reply(write,id,Err("Not approved")).await?;
                                 continue;
                             };
-                            let Some(s)=session else{
+                            let target_ready = match &req.target {
+                                RequestTarget::Loader => session.is_some(),
+                                RequestTarget::Shortcut(_) => shortcut_ctx.is_some(),
+                            };
+                            if !target_ready {
                                 client.post(Notice::SaveFailed(id))?;
                                 reply(write,id,Err("Not approved")).await?;
                                 continue;
-                            };
-                            if s.access(&req.method,&req.args)!=Access::Confirm
+                            }
+                            if !can_dispatch_confirm(&req, session, shortcut_ctx.as_ref())
                                 || reviewable(&req.args).is_none()
                                 || requests.is_denied(&req.method,&req.args)
                                 || !grant.scope.bindable(&req.method,&req.args)
@@ -975,17 +1040,18 @@ async fn serve<'a>(
                         }
                         let fresh_gen=grants.is_some()&&generation==view_gen.active();
                         match outcome{
-                            CheckOutcome::Allowed if fresh_gen=>match session{
-                                Some(s) if s.access(&req.method,&req.args)==Access::Confirm=>{
+                            CheckOutcome::Allowed if fresh_gen=>{
+                                if can_dispatch_confirm(&req, session, shortcut_ctx.as_ref()){
                                     if calls.len()+approvals.pending_len()>=PENDING{
                                         reply(write,request_id,Err("Too many outstanding calls")).await?;
                                     }else{
                                         let (seq,approval)=requests.next_approval();
                                         approvals.start(request_id,seq,req,approval);
                                     }
+                                }else{
+                                    reply(write,request_id,Err("Not approved")).await?;
                                 }
-                                _=>reply(write,request_id,Err("Not approved")).await?,
-                            },
+                            }
                             CheckOutcome::Allowed|CheckOutcome::Ask|CheckOutcome::Invalidated=>{
                                 let persistent=fresh_gen&&basis.is_some();
                                 if let Some(review)=requests.ask_checked(req,pretty,Instant::now(),persistent,basis){
@@ -1012,7 +1078,7 @@ async fn serve<'a>(
                             SaveOutcome::Saved{created}=>{
                                 let expired=Instant::now()>=deadline;
                                 let denied=requests.is_denied(&req.method,&req.args);
-                                let session_ok=session.is_some_and(|s| s.access(&req.method,&req.args)==Access::Confirm);
+                                let session_ok=can_dispatch_confirm(&req, session, shortcut_ctx.as_ref());
                                 if !fresh_gen||expired||denied||!session_ok{
                                     // Nothing may survive an approval that can no
                                     // longer run. Only undo a record we created.
@@ -1065,8 +1131,9 @@ async fn serve<'a>(
                 call_ids.remove(&id);
                 let result=match answer{
                     Ok(v)=>Ok(v),
-                    Err(loader::Failure::Timeout)=>Err("Plugin timed out. Check the result before retrying."),
-                    Err(_)=>Err("Plugin call failed"),
+                    Err(CallError::Loader(loader::Failure::Timeout))=>Err("Plugin timed out. Check the result before retrying."),
+                    Err(CallError::Loader(_))=>Err("Plugin call failed"),
+                    Err(CallError::Service(msg))=>Err(msg),
                 };
                 reply(write,id,result).await?;
             }
@@ -1128,9 +1195,79 @@ async fn serve<'a>(
                     Some("service")=>{
                         let id=requests.id(&msg)?;
                         let method=msg["method"].as_str().ok_or(Fault::Renderer)?;
-                        let result=services::answer(info,method,&msg["args"]).ok_or("Aurora service unavailable");
-                        if client.events.is_closed(){return Ok(())}
-                        reply(write,id,result).await?;
+                        if let Some(value)=services::answer(info,method,&msg["args"]){
+                            if client.events.is_closed(){return Ok(())}
+                            reply(write,id,Ok(value)).await?;
+                            continue;
+                        }
+                        if !shortcuts::is_shortcut_method(method,&msg["args"]){
+                            if client.events.is_closed(){return Ok(())}
+                            reply(write,id,Err("Aurora service unavailable")).await?;
+                            continue;
+                        }
+                        let Some(ctx)=shortcut_ctx.as_ref() else{
+                            if client.events.is_closed(){return Ok(())}
+                            reply(write,id,Err("Aurora service unavailable")).await?;
+                            continue;
+                        };
+                        let op=match shortcuts::parse_request(method,&msg["args"]){
+                            Ok(op)=>op,
+                            Err(err)=>{
+                                if client.events.is_closed(){return Ok(())}
+                                reply(write,id,Err(err.client_message())).await?;
+                                continue;
+                            }
+                        };
+                        if !op.is_mutating(){
+                            if calls.len()>=PENDING{
+                                reply(write,id,Err("Too many outstanding calls")).await?;
+                                continue;
+                            }
+                            next_call+=1;
+                            call_ids.insert(id,next_call);
+                            calls.insert(next_call,run_shortcut_op(ctx.clone(),id,op));
+                            continue;
+                        }
+                        let req=Request{
+                            id,
+                            method:op.grant_method().to_owned(),
+                            args:op.canonical_args(),
+                            target:RequestTarget::Shortcut(op),
+                        };
+                        if requests.is_denied(&req.method,&req.args){
+                            reply(write,id,Err("Not approved")).await?;
+                            continue;
+                        }
+                        let Some(pretty)=reviewable(&req.args) else{
+                            reply(write,id,Err("Cannot review this request")).await?;
+                            continue;
+                        };
+                        if requests.pending.len()+grant_ops.len()+approvals.pending_len()>=PENDING{
+                            reply(write,id,Err("Cannot review this request")).await?;
+                            continue;
+                        }
+                        let grantable=grants.as_ref().filter(|g| g.scope.bindable(&req.method,&req.args)).cloned();
+                        if let Some(grant)=grantable{
+                            let cancelled=Arc::new(AtomicBool::new(false));
+                            grant_meta.insert(id,(req.method.clone(),req.args.clone(),Arc::clone(&cancelled)));
+                            grant_ops.insert(id,check_grant(
+                                grant,
+                                req,
+                                pretty,
+                                view_gen.active(),
+                                cancelled,
+                                client.events.clone(),
+                                view_gen.shared(),
+                            ));
+                        }else if let Some(review)=requests.ask_checked(req,pretty,Instant::now(),false,None){
+                            if !mounted && !entry_waited {
+                                start=Instant::now()+ENTRY_MAX;
+                                entry_waited=true;
+                            }
+                            client.post(Notice::Ask(review))?;
+                        }else{
+                            reply(write,id,Err("Cannot review this request")).await?;
+                        }
                     }
                     Some("call")=>{
                         let id=requests.id(&msg)?;
@@ -1144,7 +1281,7 @@ async fn serve<'a>(
                             reply(write,id,Err("Too many outstanding calls")).await?;
                             continue;
                         }
-                        let req=Request{id,method,args};
+                        let req=Request{id,method,args,target:RequestTarget::Loader};
                         match s.access(&req.method,&req.args){
                             Access::Denied=>reply(write,id,Err("Permission denied")).await?,
                             Access::ReadOnly=>{
@@ -1208,6 +1345,7 @@ mod tests {
             id,
             method: "example".into(),
             args: vec![json!(1)],
+            target: RequestTarget::Loader,
         }
     }
 
@@ -1324,6 +1462,7 @@ mod tests {
             id,
             method: method.into(),
             args: vec![json!(arg)],
+            target: RequestTarget::Loader,
         };
         assert!(q.ask(make(1, "poll", 1), now).is_some());
         assert!(q.ask(make(2, "poll", 1), now).is_some());
@@ -1453,6 +1592,7 @@ mod tests {
                 id: 2,
                 method: "set_x".into(),
                 args: vec![json!(1)],
+                target: RequestTarget::Loader,
             },
             Approval::Confirmed(2),
         );
@@ -1463,6 +1603,7 @@ mod tests {
                 id: 3,
                 method: "set_y".into(),
                 args: vec![json!(1)],
+                target: RequestTarget::Loader,
             },
             Approval::Confirmed(3),
         );
@@ -1578,5 +1719,45 @@ mod tests {
         assert!(!runtime_bridge_ok(true, false, true, true, false), "collection preview");
         assert!(!runtime_bridge_ok(true, false, false, false, false), "no loader session");
         assert!(!runtime_bridge_ok(true, false, false, true, true), "syntheticOnly info");
+    }
+
+    #[test]
+    fn shortcut_mutations_require_context_and_share_review_queue_gates() {
+        let plugin = Plugin {
+            name: "Armada Emulation".into(),
+            version: Some("1.0.0".into()),
+            api_version: Some(1),
+            root: false,
+            status: super::super::super::inventory::Status::Loaded,
+            loaded_version: Some("1.0.0".into()),
+        };
+        let ctx = shortcuts::Context::for_view(Some(42), &plugin, false, false).unwrap();
+        let op = shortcuts::parse_request(
+            "add_shortcut",
+            &json!({
+                "name": "Super Mario World",
+                "exe": "/usr/bin/flatpak",
+                "launch_options": "run org.libretro.RetroArch"
+            }),
+        )
+        .unwrap();
+        let request = Request {
+            id: 1,
+            method: op.grant_method().to_owned(),
+            args: op.canonical_args(),
+            target: RequestTarget::Shortcut(op),
+        };
+        assert!(!can_dispatch_confirm(&request, None, None));
+        assert!(can_dispatch_confirm(&request, None, Some(&ctx)));
+        assert!(reviewable(&request.args).is_some());
+
+        let mut q = Queue::default();
+        let now = Instant::now();
+        let review = q.ask(request, now).unwrap();
+        assert_eq!(review.method, "aurora_shortcut_add");
+        let (denied, approval) = q.decide(1, false, now).unwrap();
+        assert!(approval.is_none());
+        assert!(q.deny(&denied.method, &denied.args).is_empty());
+        assert!(q.is_denied(&denied.method, &denied.args));
     }
 }

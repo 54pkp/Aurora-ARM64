@@ -618,11 +618,13 @@ pub fn parse_hotkey_env(s: Option<&str>, default: (u8, u32)) -> (u8, u32) {
 }
 
 /// Tracks presented frames and returns an integer FPS once per second.
+#[allow(dead_code)]
 pub struct FpsCounter {
     frames: u32,
     since: std::time::Instant,
 }
 
+#[allow(dead_code)]
 impl FpsCounter {
     pub fn new() -> Self {
         Self { frames: 0, since: std::time::Instant::now() }

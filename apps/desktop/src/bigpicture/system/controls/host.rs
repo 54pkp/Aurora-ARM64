@@ -1,4 +1,4 @@
-use super::{Audio, Backend, Backlight, Light, Output, Target};
+use super::{Audio, Backend, Backlight, Light, Output, RadioRequest, RadioState, Radios, Target};
 use super::super::telemetry::{self, Health};
 use std::path::Path;
 
@@ -8,6 +8,17 @@ const LIMIT: u64 = 512 * 1024;
 pub(super) trait Executor {
     fn begin(&mut self, _deadline: std::time::Instant) {}
     fn command(&mut self, tool: &str, args: &[&str]) -> Option<String>;
+    fn ssh_env_active(&self) -> bool {
+        false
+    }
+}
+
+pub(super) fn ssh_env_present(
+    connection: Option<&std::ffi::OsStr>,
+    client: Option<&std::ffi::OsStr>,
+    tty: Option<&std::ffi::OsStr>,
+) -> bool {
+    [connection, client, tty].into_iter().flatten().any(|v| !v.is_empty())
 }
 
 pub(super) struct Timed(tokio::runtime::Runtime, std::time::Instant);
@@ -15,6 +26,13 @@ pub(super) struct Timed(tokio::runtime::Runtime, std::time::Instant);
 impl Executor for Timed {
     fn begin(&mut self, deadline: std::time::Instant) {
         self.1 = deadline;
+    }
+    fn ssh_env_active(&self) -> bool {
+        ssh_env_present(
+            std::env::var_os("SSH_CONNECTION").as_deref(),
+            std::env::var_os("SSH_CLIENT").as_deref(),
+            std::env::var_os("SSH_TTY").as_deref(),
+        )
     }
     fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
         use std::{process::Stdio, time::Duration};
@@ -71,6 +89,13 @@ fn sane_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
+fn sane_port(port: &str) -> bool {
+    !port.trim().is_empty()
+        && port.len() <= 255
+        && !port.starts_with('-')
+        && !port.chars().any(char::is_control)
+}
+
 fn label(desc: Option<&str>, name: &str) -> String {
     let clean: String = desc
         .unwrap_or("")
@@ -96,17 +121,66 @@ fn pulse_snapshot(default: &str, json: &str) -> Option<Audio> {
         if !names.insert(name) || !indices.insert(index) {
             return None;
         }
+        let sink_desc = sink.get("description").and_then(|v| v.as_str());
         let target = match sink.get("active_port") {
             None | Some(serde_json::Value::Null) => Target::Pulse { name: name.into(), index },
             Some(value) => {
                 let port = value.as_str().or_else(|| value.get("name")?.as_str())?;
                 if port.trim().is_empty() {
+                    Target::Pulse { name: name.into(), index }
+                } else if !sane_port(port) {
                     return None;
+                } else {
+                    Target::PulsePort { name: name.into(), index, port: port.into() }
                 }
-                Target::PulsePort { name: name.into(), index, port: port.into() }
             }
         };
-        let output = Output { target, label: label(sink.get("description").and_then(|v| v.as_str()), name) };
+        let fallback_output = Output { target: target.clone(), label: label(sink_desc, name) };
+        let mut current_output = fallback_output.clone();
+        if let Target::PulsePort { port: active_port, .. } = &target
+            && let Some(ports) = sink.get("ports").and_then(|v| v.as_array())
+            && !ports.is_empty()
+        {
+            let mut seen_ports = std::collections::HashSet::new();
+            let mut found_active = false;
+            for entry in ports {
+                let Some(port_name) = entry.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if !sane_port(port_name) || !seen_ports.insert(port_name) {
+                    continue;
+                }
+                let unavailable = entry
+                    .get("availability")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "not available" | "no"));
+                if port_name != active_port.as_str() && unavailable {
+                    continue;
+                }
+                let port_desc = entry
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                let item = Output {
+                    target: Target::PulsePort { name: name.into(), index, port: port_name.into() },
+                    label: if let Some(desc) = port_desc {
+                        label(Some(desc), port_name)
+                    } else {
+                        label(sink_desc, name)
+                    },
+                };
+                if port_name == active_port.as_str() {
+                    current_output = item.clone();
+                    found_active = true;
+                }
+                outputs.push(item);
+            }
+            if !found_active {
+                outputs.push(fallback_output);
+            }
+        } else {
+            outputs.push(fallback_output);
+        }
         if name == default {
             if active.is_some() {
                 return None;
@@ -118,9 +192,8 @@ fn pulse_snapshot(default: &str, json: &str) -> Option<Audio> {
                 let v = ch.get("value_percent")?.as_str()?.trim().strip_suffix('%')?.parse::<u16>().ok()?;
                 volume = Some(volume.unwrap_or(0).max(v));
             }
-            active = Some((output.clone(), volume?, muted));
+            active = Some((current_output, volume?, muted));
         }
-        outputs.push(output);
     }
     let (current, volume, muted) = active?;
     Some(Audio { current, outputs, volume, muted })
@@ -267,7 +340,12 @@ impl<E: Executor> Host<E> {
                 found = true;
                 current.clone()
             } else {
-                wire_output(&self.exec.command("wpctl", &["inspect", &id.to_string()])?)?
+                let Some(inspected) = self.exec.command("wpctl", &["inspect", &id.to_string()]) else {
+                    // A non-default output disappeared mid-hotplug (e.g. headphones unplugged).
+                    // Skip it instead of discarding the rest of the verified sink inventory.
+                    continue;
+                };
+                wire_output(&inspected)?
             };
             if !matches!(&item.target,Target::Wire{id:i,name:n,..} if *i==id && n==name) {
                 return None;
@@ -312,6 +390,244 @@ impl<E: Executor> Host<E> {
             }
         }
     }
+
+    fn check_ssh_session_active(&mut self) -> bool {
+        if self.exec.ssh_env_active() {
+            return true;
+        }
+        for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            if self
+                .exec
+                .command("/usr/bin/cat", &[path])
+                .is_some_and(|text| proc_net_has_established_ssh(&text))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn read_radios(&mut self) -> Radios {
+        let rfkill = self
+            .exec
+            .command("rfkill", &["-n", "-o", "TYPE,SOFT,HARD"])
+            .as_deref()
+            .and_then(parse_rfkill);
+        let nm_wifi = self
+            .exec
+            .command("/usr/bin/nmcli", &["--wait", "1", "--colors", "no", "radio", "wifi"])
+            .as_deref()
+            .and_then(parse_nmcli_radio);
+        let bt_ctrl = self
+            .exec
+            .command("bluetoothctl", &["show"])
+            .as_deref()
+            .map(parse_bluetoothctl_show)
+            .unwrap_or(RadioState::Unknown);
+
+        let wifi = match (rfkill.and_then(|r| r.wifi), nm_wifi) {
+            (Some(RadioState::Unavailable), _) => RadioState::Unavailable,
+            (Some(RadioState::Off), _) => RadioState::Off,
+            (_, Some(true)) => RadioState::On,
+            (_, Some(false)) => RadioState::Off,
+            (Some(state), None) => state,
+            (None, None) => {
+                if rfkill.is_some_and(|r| r.any) {
+                    RadioState::Unavailable
+                } else {
+                    RadioState::Unknown
+                }
+            }
+        };
+        let bluetooth = match (rfkill.and_then(|r| r.bluetooth), bt_ctrl) {
+            (Some(RadioState::Unavailable), _) => RadioState::Unavailable,
+            (Some(RadioState::Off), _) => RadioState::Off,
+            (_, state @ (RadioState::On | RadioState::Off | RadioState::Unavailable)) => state,
+            (Some(state), RadioState::Unknown) => state,
+            (None, RadioState::Unknown) => {
+                if rfkill.is_some_and(|r| r.any) {
+                    RadioState::Unavailable
+                } else {
+                    RadioState::Unknown
+                }
+            }
+        };
+        let airplane_mode = if rfkill.is_some_and(|r| r.other_unblocked)
+            || wifi == RadioState::On
+            || bluetooth == RadioState::On
+        {
+            RadioState::Off
+        } else if (wifi == RadioState::Off || bluetooth == RadioState::Off)
+            && wifi != RadioState::Unknown
+            && bluetooth != RadioState::Unknown
+        {
+            RadioState::On
+        } else if wifi == RadioState::Unavailable && bluetooth == RadioState::Unavailable {
+            RadioState::Unavailable
+        } else {
+            RadioState::Unknown
+        };
+        let ssh_active = self.check_ssh_session_active();
+        Radios { wifi, bluetooth, airplane_mode, ssh_active }
+    }
+
+    fn write_radio(&mut self, request: RadioRequest) -> bool {
+        match request {
+            RadioRequest::Wifi(enable) => {
+                let nm_arg = if enable { "on" } else { "off" };
+                if self
+                    .exec
+                    .command("/usr/bin/nmcli", &["--wait", "2", "--colors", "no", "radio", "wifi", nm_arg])
+                    .is_some()
+                {
+                    return true;
+                }
+                let rf_arg = if enable { "unblock" } else { "block" };
+                self.exec.command("rfkill", &[rf_arg, "wifi"]).is_some()
+            }
+            RadioRequest::Bluetooth(enable) => {
+                let bt_arg = if enable { "on" } else { "off" };
+                if self.exec.command("bluetoothctl", &["power", bt_arg]).is_some() {
+                    return true;
+                }
+                let rf_arg = if enable { "unblock" } else { "block" };
+                if self.exec.command("rfkill", &[rf_arg, "bluetooth"]).is_none() {
+                    return false;
+                }
+                if enable {
+                    // BlueZ may stay Powered: no right after rfkill unblock;
+                    // post-write readback verifies whether power actually came up.
+                    let _ = self.exec.command("bluetoothctl", &["power", "on"]);
+                }
+                true
+            }
+            RadioRequest::Airplane(true) => {
+                let nm = self
+                    .exec
+                    .command("/usr/bin/nmcli", &["--wait", "2", "--colors", "no", "radio", "all", "off"])
+                    .is_some();
+                let bt = self.exec.command("bluetoothctl", &["power", "off"]).is_some();
+                let rf = self.exec.command("rfkill", &["block", "all"]).is_some();
+                nm || bt || rf
+            }
+            RadioRequest::Airplane(false) => {
+                // Unblock rfkill first so NetworkManager and BlueZ can power radios back on.
+                let rf = self.exec.command("rfkill", &["unblock", "all"]).is_some();
+                let nm = self
+                    .exec
+                    .command("/usr/bin/nmcli", &["--wait", "2", "--colors", "no", "radio", "all", "on"])
+                    .is_some();
+                let bt = self.exec.command("bluetoothctl", &["power", "on"]).is_some();
+                rf || nm || bt
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Rfkill {
+    wifi: Option<RadioState>,
+    bluetooth: Option<RadioState>,
+    other_unblocked: bool,
+    any: bool,
+}
+
+fn merge_rfkill_entry(slot: &mut Option<RadioState>, soft_blocked: bool, hard_blocked: bool) {
+    let next = if hard_blocked {
+        RadioState::Unavailable
+    } else if soft_blocked {
+        RadioState::Off
+    } else {
+        RadioState::On
+    };
+    *slot = Some(match (*slot, next) {
+        (Some(RadioState::On), _) | (_, RadioState::On) => RadioState::On,
+        (Some(RadioState::Off), _) | (_, RadioState::Off) => RadioState::Off,
+        _ => RadioState::Unavailable,
+    });
+}
+
+fn parse_rfkill(text: &str) -> Option<Rfkill> {
+    let mut out = Rfkill::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let kind = parts.next()?.to_ascii_lowercase();
+        let soft = match parts.next()? {
+            "blocked" => true,
+            "unblocked" => false,
+            _ => return None,
+        };
+        let hard = match parts.next()? {
+            "blocked" => true,
+            "unblocked" => false,
+            _ => return None,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        out.any = true;
+        match kind.as_str() {
+            "wlan" | "wifi" => merge_rfkill_entry(&mut out.wifi, soft, hard),
+            "bluetooth" => merge_rfkill_entry(&mut out.bluetooth, soft, hard),
+            _ => {
+                if !soft && !hard {
+                    out.other_unblocked = true;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+fn parse_nmcli_radio(text: &str) -> Option<bool> {
+    match text.trim() {
+        "enabled" => Some(true),
+        "disabled" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_bluetoothctl_show(text: &str) -> RadioState {
+    if text.lines().any(|l| l.trim().eq_ignore_ascii_case("no default controller available")) {
+        return RadioState::Unavailable;
+    }
+    let mut powered = None;
+    for line in text.lines() {
+        let Some(val) = line.trim().strip_prefix("Powered:") else { continue };
+        let next = match val.trim() {
+            "yes" => RadioState::On,
+            "no" => RadioState::Off,
+            _ => return RadioState::Unknown,
+        };
+        if powered.is_some_and(|prev| prev != next) {
+            return RadioState::Unknown;
+        }
+        powered = Some(next);
+    }
+    powered.unwrap_or(RadioState::Unknown)
+}
+
+pub(super) fn proc_net_has_established_ssh(text: &str) -> bool {
+    for line in text.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let Some(_) = cols.next() else { continue };
+        let Some(local) = cols.next() else { continue };
+        let Some(_) = cols.next() else { continue };
+        let Some(state) = cols.next() else { continue };
+        if state != "01" {
+            continue;
+        }
+        if let Some((_, port_hex)) = local.rsplit_once(':')
+            && u16::from_str_radix(port_hex, 16) == Ok(22)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn read_number(path: &Path) -> Option<u32> {
@@ -320,7 +636,7 @@ fn read_number(path: &Path) -> Option<u32> {
 
 fn read_panel(path: &Path) -> Option<Light> {
     let max = read_number(&path.join("max_brightness"))?;
-    let raw = read_number(&path.join("brightness"))?;
+    let raw = read_number(&path.join("brightness")).or_else(|| read_number(&path.join("actual_brightness")))?;
     if max == 0 || raw > max {
         return None;
     }
@@ -349,8 +665,13 @@ impl<E: Executor> Backend for Host<E> {
     }
     fn select(&mut self, target: &Target) -> bool {
         match target {
-            Target::Pulse { name, .. } | Target::PulsePort { name, .. } => {
+            Target::Pulse { name, .. } => {
                 self.exec.command("pactl", &["set-default-sink", name]).is_some()
+            }
+            Target::PulsePort { name, port, .. } => {
+                sane_port(port)
+                    && self.exec.command("pactl", &["set-default-sink", name]).is_some()
+                    && self.exec.command("pactl", &["set-sink-port", name, port]).is_some()
             }
             Target::Wire { id, .. } => self.exec.command("wpctl", &["set-default", &id.to_string()]).is_some(),
         }
@@ -366,13 +687,23 @@ impl<E: Executor> Backend for Host<E> {
             return false;
         }
         match std::fs::OpenOptions::new().write(true).open(path.join("brightness")) {
-            Ok(mut file) => write!(file, "{raw}").is_ok(),
+            Ok(mut file) => match write!(file, "{raw}") {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => self.set_named_light(path, raw),
+                Err(_) => false,
+            },
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => self.set_named_light(path, raw),
             Err(_) => false,
         }
     }
     fn telemetry(&mut self) -> Health {
         collect(&mut self.exec)
+    }
+    fn radios(&mut self) -> Radios {
+        self.read_radios()
+    }
+    fn set_radio(&mut self, request: RadioRequest) -> bool {
+        self.write_radio(request)
     }
 }
 

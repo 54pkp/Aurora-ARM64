@@ -10,11 +10,16 @@
 use super::declaration::{self, CAPABILITY_METHOD, Declaration, REVIEW_ID};
 use super::protocol::{self, BackendFrame, ClientError, ClientFrame, ProtocolError, RateGate, RequestGate};
 use super::procfs::{self, BackendIdentity, ProcView, VerifyError};
+use super::wine_cellar::{self, TaskParseError, TaskValidationError};
 use super::super::bundle::Bundle;
 use super::super::grants;
 use super::super::host::{Notice, Review};
 use super::super::inventory::Plugin;
 use super::super::services;
+use client::compat::{
+    CompatWriteAction, CompatWriteContext, CompatWriteError, WriteApproval, WritePolicy,
+    apply_local_selection, execute_confined_remove,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -107,6 +112,9 @@ impl BridgeGrant {
     fn allowed(&self) -> bool {
         self.scope.allowed(self.method, &self.args)
     }
+    fn allowed_for(&self, method: &str, args: &[Value]) -> bool {
+        self.scope.allowed(method, args)
+    }
     fn epoch(&self) -> Option<u64> {
         self.scope.epoch()
     }
@@ -126,11 +134,13 @@ pub(in super::super) struct ManagerConfig {
     plugin_dir: PathBuf,
     backend_path: PathBuf,
     backend_sha256: Option<String>,
-    bundle: Arc<Bundle>,
+    bundle: Option<Arc<Bundle>>,
     tools: Option<Value>,
     grant: Option<BridgeGrant>,
     persistent: bool,
     root: bool,
+    write_policy: WritePolicy,
+    write_context: Option<CompatWriteContext>,
 }
 
 pub(in super::super) enum Prepared {
@@ -175,7 +185,10 @@ impl ManagerConfig {
     /// tells the host-side transport which URL may use the bridge; the target,
     /// hashes, account and authorization remain host-owned.
     pub(in super::super) fn advertisement(&self) -> Value {
-        json!({"url": self.declaration.url, "readOnly": true})
+        json!({
+            "url": self.declaration.url,
+            "readOnly": self.write_policy == WritePolicy::ReadOnly,
+        })
     }
 }
 
@@ -220,16 +233,43 @@ fn prepare_for(
     });
     let persistent = declaration::persistent_allowed(declaration, backend.as_deref()) && grant.is_some();
     let tools = snapshot_tools(info);
+    let write_policy = wine_cellar::write_policy(
+        gate.fixture,
+        gate.bridge_ok,
+        std::env::var(wine_cellar::WRITE_ENV).ok().as_deref(),
+    );
+    let write_context = (write_policy == WritePolicy::PermissionGated).then(|| {
+        let steam_root = local::find_steam_root();
+        let per_app = client::app_protons();
+        let global_default = client::proton_override();
+        let installed = wine_cellar::installed_tools(tools.as_ref(), steam_root.as_deref());
+        let active = wine_cellar::active_session_from_snapshot(
+            info,
+            &installed,
+            global_default.as_deref(),
+            &per_app,
+        );
+        CompatWriteContext {
+            policy: write_policy,
+            steam_root,
+            installed,
+            global_default,
+            per_app,
+            active,
+        }
+    });
     Prepared::Ready(ManagerConfig {
         declaration,
         plugin_dir,
         backend_path,
         backend_sha256: backend,
-        bundle: Arc::clone(bundle),
+        bundle: Some(Arc::clone(bundle)),
         tools,
         grant,
         persistent,
         root: plugin.root,
+        write_policy,
+        write_context,
     })
 }
 
@@ -313,6 +353,7 @@ struct Manager {
     events: mpsc::Sender<Notice>,
     open_window: Instant,
     opens: u32,
+    sent_fallback_notices: bool,
 }
 
 pub(in super::super) fn start(
@@ -336,6 +377,7 @@ pub(in super::super) fn start(
         events,
         open_window: Instant::now(),
         opens: 0,
+        sent_fallback_notices: false,
     };
     tokio::spawn(async move { manager.run(commands, conn_rx, revocations).await })
 }
@@ -541,7 +583,11 @@ impl Manager {
         };
         match frame {
             ClientFrame::Task => {
-                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+                if self.config.write_policy == WritePolicy::ReadOnly {
+                    let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+                } else {
+                    self.handle_write_task(id, data).await;
+                }
             }
             ClientFrame::RequestState => {
                 let allowed = match self.handles.get_mut(&id).map(|handle| &mut handle.state) {
@@ -578,6 +624,188 @@ impl Manager {
                 }
                 if let Some(HandleState::Open { role, .. }) = self.handles.get_mut(&id).map(|handle| &mut handle.state) {
                     *role = Role::Manager;
+                }
+                if !self.sent_fallback_notices
+                    && let Some(ctx) = &self.config.write_context
+                {
+                    self.sent_fallback_notices = true;
+                    for envelope in wine_cellar::startup_fallback_notices(
+                        &ctx.installed,
+                        ctx.global_default.as_deref(),
+                        &ctx.per_app,
+                    ) {
+                        let _ = self.output.send(BridgeOutput::Page(page_message(id, &envelope))).await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn send_page_notice(&self, id: u64, message: &str) {
+        if let Some(envelope) = wine_cellar::notification_envelope(message) {
+            let _ = self.output.send(BridgeOutput::Page(page_message(id, &envelope))).await;
+        }
+    }
+
+    async fn handle_write_task(&mut self, id: u64, data: String) {
+        let Some(ctx) = self.config.write_context.clone() else {
+            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+            return;
+        };
+        let planned = tokio::task::spawn_blocking(move || wine_cellar::validate_task(&ctx, &data))
+            .await
+            .unwrap_or(Err(TaskValidationError::Policy(
+                CompatWriteError::UnverifiedCompatRoot,
+            )));
+        let plan = match planned {
+            Ok(plan) => plan,
+            Err(TaskValidationError::Parse(TaskParseError::Oversize)) => {
+                self.fail_handle(id, BridgeStatus::ProtocolError).await;
+                return;
+            }
+            Err(TaskValidationError::Parse(_)) => {
+                self.send_page_notice(id, "Unsupported or invalid Wine Cellar write request.").await;
+                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
+                return;
+            }
+            Err(TaskValidationError::Policy(CompatWriteError::ReadOnlyRejected)) => {
+                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+                return;
+            }
+            Err(TaskValidationError::Policy(CompatWriteError::MissingTool(notice))) => {
+                self.send_page_notice(id, &notice.message).await;
+                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
+                return;
+            }
+            Err(TaskValidationError::Policy(err)) => {
+                self.send_page_notice(id, &err.to_string()).await;
+                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
+                return;
+            }
+        };
+
+        // Every Wine Cellar write requires an exact per-operation K07 grant
+        // (never reusing the read-only local_bridge_read grant).
+        let (method, args) = wine_cellar::grant_key(self.config.declaration, &plan);
+        let permitted = if self.config.persistent
+            && let Some(grant) = self.config.grant.clone()
+        {
+            tokio::task::spawn_blocking(move || grant.allowed_for(method, &args))
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if !permitted {
+            self.send_page_notice(
+                id,
+                &format!("Explicit per-operation permission required: {}", plan.disclosure()),
+            )
+            .await;
+            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
+            return;
+        }
+
+        // Re-verify backend identity before executing any approved mutation.
+        match verify_backend(&self.config, self.last_identity.as_ref()).await {
+            Ok(identity) => self.last_identity = Some(identity),
+            Err(VerifyError::Changed) => {
+                self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
+                return;
+            }
+            Err(_) => {
+                self.close_handle(id, true).await;
+                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::BackendUnavailable)).await;
+                return;
+            }
+        }
+
+        let approval = WriteApproval::for_plan(&plan);
+        match &plan.action {
+            CompatWriteAction::SelectAppTool { .. } | CompatWriteAction::SetGlobalDefault { .. } => {
+                let active = self
+                    .config
+                    .write_context
+                    .as_ref()
+                    .map(|ctx| ctx.active.clone())
+                    .unwrap_or_default();
+                let plan_copy = plan.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    apply_local_selection(&plan_copy, &approval, &active)
+                })
+                .await
+                .unwrap_or(Err(CompatWriteError::IoFailed("selection task cancelled".into())));
+                match result {
+                    Ok(()) => {
+                        if let Some(ctx) = self.config.write_context.as_mut() {
+                            ctx.per_app = client::app_protons();
+                            ctx.global_default = client::proton_override();
+                        }
+                        self.send_page_notice(id, &plan.disclosure()).await;
+                    }
+                    Err(err) => {
+                        self.send_page_notice(id, &err.to_string()).await;
+                        let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
+                    }
+                }
+            }
+            CompatWriteAction::RemoveTool { tool_name, .. } => {
+                let Some(steam_root) = self
+                    .config
+                    .write_context
+                    .as_ref()
+                    .and_then(|ctx| ctx.steam_root.clone())
+                else {
+                    let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
+                    return;
+                };
+                let active = self
+                    .config
+                    .write_context
+                    .as_ref()
+                    .map(|ctx| ctx.active.clone())
+                    .unwrap_or_default();
+                let removed_name = tool_name.clone();
+                let plan_copy = plan.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    execute_confined_remove(&plan_copy, &approval, &active, &steam_root)
+                })
+                .await
+                .unwrap_or(Err(CompatWriteError::IoFailed("remove task cancelled".into())));
+                match result {
+                    Ok(notice) => {
+                        if let Some(ctx) = self.config.write_context.as_mut() {
+                            ctx.installed
+                                .retain(|t| !t.name.eq_ignore_ascii_case(&removed_name));
+                        }
+                        if let Some(fallback) = notice {
+                            self.send_page_notice(id, &fallback.message).await;
+                        } else {
+                            self.send_page_notice(id, &plan.disclosure()).await;
+                        }
+                    }
+                    Err(CompatWriteError::MissingTool(notice)) => {
+                        self.send_page_notice(id, &notice.message).await;
+                        let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
+                    }
+                    Err(err) => {
+                        self.send_page_notice(id, &err.to_string()).await;
+                        let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
+                    }
+                }
+            }
+            CompatWriteAction::InstallTool { .. } => {
+                let Some(rebuilt) = wine_cellar::build_backend_install_task(&plan) else {
+                    let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
+                    return;
+                };
+                let Some(sender) = self.senders.get(&id).cloned() else {
+                    self.close_handle(id, true).await;
+                    return;
+                };
+                if sender.try_send(ConnCommand::Send(rebuilt)).is_err() {
+                    self.close_handle(id, true).await;
+                    let _ = self.output.send(BridgeOutput::Status(BridgeStatus::Disconnected)).await;
                 }
             }
         }
@@ -864,7 +1092,9 @@ fn page_message(id: u64, data: &str) -> Value {
 // RequestState; a changed content hash, pid or inode fails closed.
 async fn verify_backend(config: &ManagerConfig, expected: Option<&BackendIdentity>) -> Result<BackendIdentity, VerifyError> {
     let declaration = config.declaration;
-    let bundle = Arc::clone(&config.bundle);
+    let Some(bundle) = config.bundle.as_ref().map(Arc::clone) else {
+        return Err(VerifyError::Unreadable);
+    };
     let plugin_dir = config.plugin_dir.clone();
     let backend_path = config.backend_path.clone();
     let backend_sha256 = config.backend_sha256.clone();
@@ -1006,13 +1236,23 @@ mod tests {
     use super::super::super::bundle;
     use super::super::super::inventory::{Plugin, Status};
     use super::super::declaration::{self, Declaration, Protocol};
-    use super::{Gate, Prepared, enabled, prepare_for, protocol, request_state_payload, snapshot_tools};
+    use super::{
+        Auth, BridgeOutput, BridgeStatus, Gate, Handle, HandleState, Manager, ManagerConfig,
+        Prepared, Role, enabled, prepare_for, protocol, request_state_payload, snapshot_tools,
+        wine_cellar,
+    };
+    use client::compat::{ActiveSession, CompatToolEntry, CompatWriteContext, WritePolicy};
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
     use std::ffi::OsStr;
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
     use std::sync::Arc;
+    use std::time::Instant;
+    use tokio::sync::mpsc;
+    use tokio::task::JoinSet;
 
     const REAL_ODIN: Gate = Gate {
         dedicated_session: true,
@@ -1061,6 +1301,57 @@ mod tests {
             assert!(!enabled(gate, Some(OsStr::new("1"))), "{label} with explicit =1");
             assert!(!enabled(gate, Some(OsStr::new("0"))), "{label} with kill-switch =0");
         }
+    }
+
+    fn test_manager(
+        write_policy: WritePolicy,
+        write_context: Option<CompatWriteContext>,
+    ) -> (Manager, mpsc::Receiver<BridgeOutput>) {
+        let (conn_tx, _conn_rx) = mpsc::channel(8);
+        let (out_tx, out_rx) = mpsc::channel(16);
+        let (events_tx, _events_rx) = mpsc::channel(8);
+        let config = ManagerConfig {
+            declaration: declaration::wine_cellar(),
+            plugin_dir: PathBuf::from("/tmp/wine-cellar-test"),
+            backend_path: PathBuf::from("/tmp/wine-cellar-test/bin/backend"),
+            backend_sha256: None,
+            bundle: None,
+            tools: Some(json!([{"strToolName": "GE-Proton10-34", "strDisplayName": "GE-Proton 10-34"}])),
+            grant: None,
+            persistent: false,
+            root: false,
+            write_policy,
+            write_context,
+        };
+        let mut handles = BTreeMap::new();
+        handles.insert(
+            1,
+            Handle {
+                state: HandleState::Open {
+                    role: Role::Manager,
+                    gate: protocol::RateGate::new(Instant::now(), 32, 1024 * 1024),
+                    notify: protocol::RateGate::new(Instant::now(), 10, 16 * 1024),
+                    requests: protocol::RequestGate::default(),
+                    invalid: 0,
+                },
+            },
+        );
+        let manager = Manager {
+            config,
+            handles,
+            senders: BTreeMap::new(),
+            tasks: JoinSet::new(),
+            auth: Auth::Once,
+            review: None,
+            last_identity: None,
+            conn_tx,
+            output: out_tx,
+            events: events_tx,
+            open_window: Instant::now(),
+            opens: 0,
+            sent_fallback_notices: false,
+        };
+        (manager, out_rx)
     }
 
     #[test]
@@ -1251,5 +1542,127 @@ mod tests {
             let tools = snapshot_tools(&bad);
             assert!(request_state_payload(tools.as_ref()).is_none(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn read_only_default_still_emits_read_only_rejected_for_tasks() {
+        assert_eq!(wine_cellar::write_policy(false, true, None), WritePolicy::ReadOnly);
+        let (mut manager, mut out) = test_manager(WritePolicy::ReadOnly, None);
+        assert_eq!(manager.config.advertisement()["readOnly"], json!(true));
+        manager
+            .send(1, r#"{"type":"Task","task":{"type":"InstallCompatibilityTool"}}"#.into())
+            .await;
+        assert!(matches!(
+            out.recv().await,
+            Some(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))
+        ));
+        assert!(out.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn permission_gated_writes_reject_ungranted_active_missing_and_traversal_tasks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("steam");
+        let compat = root.join("compatibilitytools.d");
+        let tool_dir = compat.join("GE-Proton10-34");
+        fs::create_dir_all(&tool_dir).unwrap();
+        fs::write(tool_dir.join("proton"), b"#!/bin/sh\n").unwrap();
+
+        let installed = vec![
+            CompatToolEntry {
+                name: "proton-experimental-arm64".into(),
+                display: "Proton Experimental (ARM64)".into(),
+                dir: Some(root.join("steamapps/common/Proton - Experimental")),
+                valve_managed: true,
+            },
+            CompatToolEntry {
+                name: "GE-Proton10-34".into(),
+                display: "GE-Proton 10-34".into(),
+                dir: Some(tool_dir.clone()),
+                valve_managed: false,
+            },
+        ];
+
+        // 1. Missing tool surfaces a clear fallback notification + ToolsUnavailable.
+        let idle_ctx = CompatWriteContext {
+            policy: WritePolicy::PermissionGated,
+            steam_root: Some(root.clone()),
+            installed: installed.clone(),
+            global_default: None,
+            per_app: BTreeMap::new(),
+            active: ActiveSession::idle(),
+        };
+        let (mut manager, mut out) = test_manager(WritePolicy::PermissionGated, Some(idle_ctx.clone()));
+        manager
+            .send(
+                1,
+                json!({
+                    "type": "Task",
+                    "task": {"type": "SelectAppCompatibilityTool", "appid": 42, "tool": "Missing-Tool"}
+                })
+                .to_string(),
+            )
+            .await;
+        let Some(BridgeOutput::Page(notice)) = out.recv().await else {
+            panic!("expected fallback notice page frame");
+        };
+        assert!(notice["data"].as_str().unwrap().contains("Falling back to"));
+        assert!(matches!(
+            out.recv().await,
+            Some(BridgeOutput::Status(BridgeStatus::ToolsUnavailable))
+        ));
+
+        // 2. Valid operation without an explicit per-operation grant hits ReadOnlyRejected.
+        manager
+            .send(
+                1,
+                json!({
+                    "type": "Task",
+                    "task": {
+                        "type": "UninstallCompatibilityTool",
+                        "uninstall": {"tool_name": "GE-Proton10-34", "directory_name": "GE-Proton10-34"}
+                    }
+                })
+                .to_string(),
+            )
+            .await;
+        let Some(BridgeOutput::Page(perm_notice)) = out.recv().await else {
+            panic!("expected permission-required notice");
+        };
+        assert!(perm_notice["data"].as_str().unwrap().contains("Explicit per-operation permission required"));
+        assert!(matches!(
+            out.recv().await,
+            Some(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected))
+        ));
+        assert!(tool_dir.is_dir(), "ungranted remove must not delete tool");
+
+        // 3. Active tool cannot be removed even with write mode enabled.
+        let mut active = ActiveSession::idle();
+        active.add_active_tool_name("GE-Proton10-34");
+        let active_ctx = CompatWriteContext { active, ..idle_ctx };
+        let (mut active_mgr, mut active_out) =
+            test_manager(WritePolicy::PermissionGated, Some(active_ctx));
+        active_mgr
+            .send(
+                1,
+                json!({
+                    "type": "Task",
+                    "task": {
+                        "type": "UninstallCompatibilityTool",
+                        "uninstall": {"tool_name": "GE-Proton10-34", "directory_name": "GE-Proton10-34"}
+                    }
+                })
+                .to_string(),
+            )
+            .await;
+        let Some(BridgeOutput::Page(active_notice)) = active_out.recv().await else {
+            panic!("expected active-tool notice");
+        };
+        assert!(active_notice["data"].as_str().unwrap().contains("currently in use"));
+        assert!(matches!(
+            active_out.recv().await,
+            Some(BridgeOutput::Status(BridgeStatus::MessageRejected))
+        ));
+        assert!(tool_dir.is_dir(), "active tool must remain intact");
     }
 }

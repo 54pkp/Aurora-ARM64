@@ -33,7 +33,7 @@ impl CompatTool {
         self.dir.join("proton")
     }
 
-    fn arm64(&self) -> bool {
+    pub fn is_arm64(&self) -> bool {
         match self.app_id {
             Some(PROTON_EXPERIMENTAL_ARM64 | PROTON_11_ARM64) => return true,
             Some(PROTON_EXPERIMENTAL | PROTON_11) => return false,
@@ -45,11 +45,36 @@ impl CompatTool {
                 s.contains("arm64") || s.contains("aarch64")
             })
             || self.dir.join("files/bin-arm64/wine").is_file()
+            || self.dir.join("files/lib/wine/aarch64-unix").is_dir()
     }
 }
 
+/// Decode VDF text read-only, tolerating UTF-8/UTF-16 BOMs and non-UTF-8 bytes
+/// in unrelated keys so Steam/Armada `config.vdf` mappings are never lost.
+fn decode_vdf_bytes(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 fn read_vdf(path: &Path) -> Option<vdf::Obj> {
-    vdf::parse(&std::fs::read_to_string(path).ok()?).ok()
+    let bytes = std::fs::read(path).ok()?;
+    vdf::parse(&decode_vdf_bytes(&bytes)).ok()
 }
 
 fn runtime_of(dir: &Path) -> Option<AppId> {
@@ -109,7 +134,7 @@ fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<
                 let mut tool = CompatTool { app_id, name: internal, display: name.to_string(), runtime_app: runtime_of(&dir), dir };
                 // Steam's ARM keys use two different separators. Keep the x86
                 // keys intact so explicit selections survive a second install.
-                let native_arm = tool.arm64();
+                let native_arm = tool.is_arm64();
                 if native_arm {
                     if tool.name == "proton_experimental" {
                         tool.name = "proton-experimental-arm64".into();
@@ -138,7 +163,7 @@ fn compat_tools_in(root: &Path, dirs: impl IntoIterator<Item = PathBuf>) -> Vec<
                     Some(sub) if crate::is_valid_folder_name(sub) => folder.join(sub),
                     Some(_) => continue,
                 };
-                if !dir.join("proton").is_file() || out.iter().any(|x: &CompatTool| x.name == name) {
+                if !dir.join("proton").is_file() || out.iter().any(|x: &CompatTool| x.name.eq_ignore_ascii_case(name)) {
                     continue;
                 }
                 out.push(CompatTool { app_id: None, name: name.to_string(), display: display_label(t.str("display_name").unwrap_or_default(), name, false), runtime_app: runtime_of(&dir), dir });
@@ -172,13 +197,19 @@ fn valve_internal_name(app_name: &str) -> Option<String> {
     }
 }
 
-/// The tool set for `app` in Steam (Properties -> Compatibility), and
-/// whether it was chosen for this game specifically (`false` = the global
-/// default for all games).
-fn mapped_tool(root: &Path, app: AppId) -> Option<(String, bool)> {
+/// The tool set for `app` in Steam / Armada Control (`config.vdf`
+/// `CompatToolMapping`, read-only), and whether it was chosen for this game
+/// specifically (`false` = the global `"0"` default for all games).
+pub fn mapped_tool(root: &Path, app: AppId) -> Option<(String, bool)> {
     let cfg = read_vdf(&root.join("config").join("config.vdf"))?;
     let map = cfg.path(&["InstallConfigStore", "Software", "Valve", "Steam", "CompatToolMapping"])?;
-    let name_of = |key: &str| map.obj(key).and_then(|o| o.str("name")).filter(|n| !n.is_empty()).map(String::from);
+    let name_of = |key: &str| {
+        map.obj(key)
+            .and_then(|o| o.str("name"))
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(String::from)
+    };
     name_of(&app.to_string()).map(|n| (n, true)).or_else(|| name_of("0").map(|n| (n, false)))
 }
 
@@ -201,10 +232,26 @@ pub fn named_tool(root: &Path, name: &str) -> Option<CompatTool> {
     find_tool(&compat_tools(root), name).cloned()
 }
 
+fn arm64_alias_app_id(name: &str) -> Option<AppId> {
+    // Only map explicit ARM64 key variants (written by Steam or Armada Control);
+    // never collapse x86 keys like `proton_11` or `proton_experimental` onto ARM64.
+    match name.to_ascii_lowercase().as_str() {
+        "proton11_arm64" | "proton_11_arm64" | "proton-11-arm64" | "proton_11-arm64" => Some(PROTON_11_ARM64),
+        "proton_experimental_arm64"
+        | "proton_experimental-arm64"
+        | "proton-experimental-arm64"
+        | "protonexperimental_arm64" => Some(PROTON_EXPERIMENTAL_ARM64),
+        _ => None,
+    }
+}
+
 fn find_tool<'a>(tools: &'a [CompatTool], name: &str) -> Option<&'a CompatTool> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
     tools.iter().find(|t| t.name.eq_ignore_ascii_case(name)).or_else(|| {
-        // Older Armada versions registered Proton 11 separately under this key.
-        let id = if name.eq_ignore_ascii_case("proton11_arm64") { PROTON_11_ARM64 } else { name.parse().ok()? };
+        let id = arm64_alias_app_id(name).or_else(|| name.parse().ok())?;
         tools.iter().find(|t| t.app_id == Some(id))
     })
 }
@@ -216,7 +263,7 @@ fn select_tool(tools: Vec<CompatTool>, mapped: Option<&str>, arm64: bool) -> Opt
     // Only the automatic choice prefers the host architecture. Otherwise an
     // x86 Experimental install could outrank even a native stable release.
     let rank = |t: &CompatTool| {
-        let native = t.arm64() == arm64;
+        let native = t.is_arm64() == arm64;
         if matches!(t.name.as_str(), "proton_experimental" | "proton-experimental-arm64") {
             return (native, 2, 0);
         }
@@ -447,6 +494,121 @@ mod tests {
 
         // Unsafe traversal components in `install_dir` are rejected.
         assert_eq!(prefix_dir(&root.join("steamapps").join("common").join(".."), 420), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn armada_compat_mapping_read_only_reuse_with_bom_and_aliases() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("aurora-armada-compat-{}-{nonce}", std::process::id()));
+        let apps = root.join("steamapps");
+        for (id, name, runtime) in [
+            (PROTON_11, "Proton 11.0", 4183110),
+            (PROTON_11_ARM64, "Proton 11.0", STEAMRT4_ARM64),
+            (PROTON_EXPERIMENTAL_ARM64, "Proton Experimental", STEAMRT4_ARM64),
+        ] {
+            let dir = apps.join("common").join(id.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("proton"), b"").unwrap();
+            std::fs::write(
+                dir.join("toolmanifest.vdf"),
+                format!(r#""manifest" {{ "require_tool_appid" "{runtime}" }}"#),
+            )
+            .unwrap();
+            std::fs::write(
+                apps.join(format!("appmanifest_{id}.acf")),
+                format!(r#""AppState" {{ "appid" "{id}" "name" "{name}" "installdir" "{id}" }}"#),
+            )
+            .unwrap();
+        }
+        let custom = root.join("compatibilitytools.d").join("custom-arm64");
+        std::fs::create_dir_all(custom.join("files/lib/wine/aarch64-unix")).unwrap();
+        std::fs::write(custom.join("proton"), b"").unwrap();
+        std::fs::write(
+            custom.join("compatibilitytool.vdf"),
+            r#""compatibilitytools" { "compat_tools" { "Custom-Proton-Test" { "install_path" "." } } }"#,
+        )
+        .unwrap();
+
+        let cfg_dir = root.join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.vdf");
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice(
+            br#""InstallConfigStore"
+{
+	"Software"
+	{
+		"Valve"
+		{
+			"Steam"
+			{
+				"UnrelatedBinary"	"bad-"#,
+        );
+        raw.extend_from_slice(&[0xFF, 0xFE]);
+        raw.extend_from_slice(
+            br#"-bytes"
+				"CompatToolMapping"
+				{
+					"0"
+					{
+						"name"		"proton_experimental_arm64"
+						"config"	""
+						"priority"	"75"
+					}
+					"553420"
+					{
+						"name"		" proton_11_arm64 "
+						"config"	""
+						"priority"	"250"
+					}
+				}
+			}
+		}
+	}
+}
+"#,
+        );
+        std::fs::write(&cfg_path, &raw).unwrap();
+
+        assert_eq!(mapped_tool(&root, 553420), Some(("proton_11_arm64".into(), true)));
+        assert_eq!(mapped_tool(&root, 999999), Some(("proton_experimental_arm64".into(), false)));
+        assert!(forced_tool(&root, 553420));
+        assert!(!forced_tool(&root, 999999));
+
+        let tools = compat_tools_in(&root, [root.join("compatibilitytools.d")]);
+        let tunic = select_tool(
+            tools.clone(),
+            mapped_tool(&root, 553420).as_ref().map(|(n, _)| n.as_str()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(tunic.app_id, Some(PROTON_11_ARM64));
+        assert!(tunic.is_arm64());
+
+        let fallback = select_tool(
+            tools.clone(),
+            mapped_tool(&root, 999999).as_ref().map(|(n, _)| n.as_str()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(fallback.app_id, Some(PROTON_EXPERIMENTAL_ARM64));
+        assert!(fallback.is_arm64());
+
+        assert_eq!(find_tool(&tools, "proton-11-arm64").unwrap().app_id, Some(PROTON_11_ARM64));
+        assert_eq!(
+            find_tool(&tools, "proton_experimental-arm64").unwrap().app_id,
+            Some(PROTON_EXPERIMENTAL_ARM64)
+        );
+        // x86 registration stays separate from ARM64.
+        let x86 = find_tool(&tools, "proton_11").unwrap();
+        assert_eq!(x86.app_id, Some(PROTON_11));
+        assert!(!x86.is_arm64());
+        // ARM64 detection recognizes `files/lib/wine/aarch64-unix` even without an arm64 suffix.
+        assert!(find_tool(&tools, "Custom-Proton-Test").unwrap().is_arm64());
+        // Strict read-only reuse: config.vdf bytes must remain untouched.
+        assert_eq!(std::fs::read(&cfg_path).unwrap(), raw);
 
         let _ = std::fs::remove_dir_all(&root);
     }

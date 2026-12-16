@@ -1031,6 +1031,7 @@ fn library_fingerprint(
         }
     }
     f.app.state.steam_id.hash(&mut h);
+    client::family::state_fingerprint(&f.app.state).hash(&mut h);
     crate::offline_ui::owns_local_history(&f.app.state, &f.app.local.accounts).hash(&mut h);
     for row in &f.app.state.offline_playtime {
         row.hash(&mut h);
@@ -1120,12 +1121,17 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame, filters: LibraryFilt
                 return None;
             }
             let name = library_title(&names, &query, prefer_han).map(str::to_owned).unwrap_or_else(|| e.app_id.to_string());
+            let family = (!f.app.demo).then(|| client::family::inspect(&f.app.state, e.app_id));
+            let borrowed = family.as_ref().is_some_and(client::family::AppFamilyStatus::is_borrowed);
+            let family_busy = borrowed && family.as_ref().is_some_and(client::family::AppFamilyStatus::is_busy);
             Some(super::LibraryEntry {
                 id: e.app_id,
                 name,
                 installed: game_installed,
                 runs: e.owned.is_some_and(runs_here),
                 favorite: favorites.contains(&e.app_id),
+                borrowed,
+                family_busy,
                 last_played,
                 playtime_minutes: minutes.unwrap_or(0),
                 size_on_disk: size,
@@ -1671,7 +1677,25 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
                 _ => t!("Not installed").to_string(),
             };
             let name = game.name.clone();
+            let borrowed = game.borrowed;
+            let family_busy = game.family_busy;
             capsule(bp, ui, f, r, &hit, k.min(10), id, &name, &caption, !installed);
+            if borrowed {
+                let (badge_text, fg) = if family_busy {
+                    (format!("{} {}", icons::WARNING, t!("In use")), f.t.away)
+                } else {
+                    (format!("{} {}", icons::USERS, t!("Borrowed")), f.t.accent)
+                };
+                paint::badge(
+                    ui.painter(),
+                    pos2(r.left() + 8.0 * s, r.top() + 8.0 * s),
+                    Align2::LEFT_TOP,
+                    &badge_text,
+                    s * 0.85,
+                    Color32::from_black_alpha(195),
+                    fg,
+                );
+            }
             if favorite {
                 let star_c = pos2(r.right() - 18.0 * s, r.top() + 18.0 * s);
                 ui.painter().circle_filled(star_c, 14.0 * s, Color32::from_black_alpha(165));
@@ -1820,6 +1844,8 @@ mod library_tests {
             installed,
             runs: false,
             favorite: !installed,
+            borrowed: false,
+            family_busy: false,
             last_played: 0,
             playtime_minutes: 0,
             size_on_disk: 0,
@@ -2189,6 +2215,70 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         bp.open(Page::Media(id), f.now);
     }
     y += 72.0 * s + 44.0 * s;
+
+    if !f.app.demo {
+        if let Some(badge) = super::identity::borrowed_badge(&f.app.state, id) {
+            let pill_text = format!("{} {}", icons::USERS, badge.pill);
+            let pill_fg = if badge.busy { f.t.away } else { f.t.accent };
+            let pill_r = paint::badge(
+                ui.painter(),
+                pos2(left, y),
+                Align2::LEFT_TOP,
+                &pill_text,
+                s,
+                Color32::from_black_alpha(180),
+                pill_fg,
+            );
+            let detail_x = pill_r.right() + 14.0 * s;
+            let detail_r = paint::wrapped(
+                ui.painter(),
+                pos2(detail_x, y + 3.0 * s),
+                &badge.detail,
+                w::font_medium(20.0 * s),
+                f.t.text_dim,
+                (right - detail_x).max(120.0 * s),
+                2,
+            );
+            y = pill_r.bottom().max(detail_r.bottom()) + 14.0 * s;
+        }
+        if let Some(conflict) = super::identity::conflict_notice(&f.app.state, id) {
+            let accent = if conflict.blocked { f.t.danger } else { f.t.away };
+            let notice_w = (right - left).min(960.0 * s);
+            let pad_x = 18.0 * s;
+            let pad_y = 14.0 * s;
+            let inner_w = (notice_w - pad_x * 2.0).max(160.0 * s);
+            let header = format!("{}  {}", icons::WARNING, conflict.title);
+            let title_galley = ui.painter().layout_job(egui::text::LayoutJob::simple(
+                header,
+                w::font_bold(20.0 * s),
+                accent,
+                inner_w,
+            ));
+            let body_galley = ui.painter().layout_job(egui::text::LayoutJob::simple(
+                conflict.detail,
+                w::font(19.0 * s),
+                f.t.text,
+                inner_w,
+            ));
+            let title_h = title_galley.size().y;
+            let card_h = pad_y * 2.0 + title_h + 6.0 * s + body_galley.size().y;
+            let card = Rect::from_min_size(pos2(left, y), vec2(notice_w, card_h));
+            ui.painter().rect_filled(card, paint::radius(12.0 * s), accent.gamma_multiply(0.16));
+            ui.painter().rect_stroke(
+                card,
+                paint::radius(12.0 * s),
+                egui::Stroke::new(1.5 * s, accent.gamma_multiply(0.65)),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().galley(pos2(card.left() + pad_x, card.top() + pad_y), title_galley, accent);
+            ui.painter().galley(
+                pos2(card.left() + pad_x, card.top() + pad_y + title_h + 6.0 * s),
+                body_galley,
+                f.t.text,
+            );
+            y = card.bottom() + 18.0 * s;
+        }
+    }
 
     if client::STANDALONE_ARM && !f.app.demo
         && let Some(game) = &installed

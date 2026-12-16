@@ -3737,3 +3737,26 @@
 "Twin Stick Gamepad" = "Manette à double stick"
 "Side Scroller" = "Défilement latéral"
 "2D Platformer" = "Jeu de plateforme 2D"
+
+# Family Sharing ownership & availability (wave5-agy3)
+"Borrowed" = "Emprunté"
+"In use" = "En cours d'utilisation"
+"Borrowed from {member}" = "Emprunté à {member}"
+"Borrowed from {member} · {n} copies" = "Emprunté à {member} · {n} exemplaires"
+"Borrowed from Steam Family · {n} copies" = "Emprunté à la famille Steam · {n} exemplaires"
+"All family copies in use" = "Tous les exemplaires familiaux sont utilisés"
+"Borrowed copy in use" = "Exemplaire emprunté en cours d'utilisation"
+"Family copy in use" = "Exemplaire familial en cours d'utilisation"
+"Preferred copy in use" = "Exemplaire préféré en cours d'utilisation"
+"{member} is currently playing this game." = "{member} joue actuellement à ce jeu."
+"Currently played by {members}." = "Actuellement joué par {members}."
+"{member}'s copy is in use. {n} other family copy available." = "L'exemplaire de {member} est utilisé. {n} autre exemplaire familial disponible."
+"{player} is using {lender}'s copy. {n} other family copy available." = "{player} utilise l'exemplaire de {lender}. {n} autre exemplaire familial disponible."
+
+# Updater source separation & rollback guard (lead-agy4-b)
+"Aurora client" = "Client Aurora"
+"Pending client update" = "Mise à jour client en attente"
+"None (manual replacement only)" = "Aucune (remplacement manuel uniquement)"
+"System and driver updates" = "Mises à jour du système et des pilotes"
+"Managed separately by the OS; Aurora never installs or reboots" = "Gérées séparément par le système ; Aurora n'installe rien et ne redémarre pas"
+"OS, kernel, and graphics driver updates are managed separately by the system. Leaving or cancelling never downloads, replaces files, reboots, or switches sessions." = "Les mises à jour du système, du noyau et des pilotes graphiques sont gérées séparément par le système. Quitter ou annuler ne télécharge rien, ne remplace aucun fichier, ne redémarre pas et ne change pas de session."

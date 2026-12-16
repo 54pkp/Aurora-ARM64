@@ -227,7 +227,7 @@ pub(super) fn check(exe: &std::path::Path) -> Result<(), String> {
             }
             Some(fs::read_to_string(entry.path()).ok())
         });
-        let extension = exe.extension().unwrap_or_default().to_str()?;
+        let extension = exe.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
         translated(image, reason, extension, &status, entries, available)
     });
     match problem {
@@ -405,5 +405,33 @@ mod tests {
         assert_eq!(launch(&[X86_RULE]), Ok(()));
         assert_eq!(launch(&[]), Err(X86));
         assert_eq!(starts, 1);
+    }
+
+    #[test]
+    fn shortcut_and_steam_paths_with_spaces_and_quotes_keep_translator_detection() {
+        let interp = r#"/mnt/SD Card/My "Tools"/FEX 'ARM64'/bin/FEXInterpreter"#;
+        let entry = X64_RULE.replace("/usr/bin/FEX", interp);
+        let check_interp = |present| {
+            translated(&game(62), X64, "x86_64", "enabled\n", [Some(entry.clone())].into_iter(), |p| {
+                assert_eq!(p, interp);
+                Some(present)
+            })
+        };
+        assert_eq!(check_interp(true), None);
+        assert_eq!(check_interp(false), Some(HANDLER));
+
+        // Extension-based rule matches non-Steam shortcut extension without splitting paths.
+        let ext_rule = format!("enabled\ninterpreter {interp}\nflags: OC\nextension .x86_64");
+        assert_eq!(
+            translated(&game(62), X64, "x86_64", "enabled\n", [Some(ext_rule.clone())].into_iter(), |p| {
+                assert_eq!(p, interp);
+                Some(true)
+            }),
+            None
+        );
+        assert_eq!(
+            translated(&game(62), X64, "", "enabled\n", [Some(ext_rule)].into_iter(), |_| Some(true)),
+            Some(X64)
+        );
     }
 }

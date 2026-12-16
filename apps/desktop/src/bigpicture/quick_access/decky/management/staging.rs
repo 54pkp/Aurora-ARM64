@@ -1,0 +1,2198 @@
+//! Fail-closed staged Decky plugin package lifecycle (install, upgrade,
+//! rollback preview, atomic directory swap, backup preservation, and
+//! persisted state).
+//!
+//! Security invariants:
+//! - Staging work dirs, rollback backups, and `state.json` live in a private
+//!   `0700` sibling directory outside `~/homebrew/plugins/` so Decky Loader
+//!   and `Inventory::scan` never observe partial or shadow plugin trees.
+//! - Every source, staged copy, live target, and backup tree is verified
+//!   without following symlinks (`O_NOFOLLOW | O_NONBLOCK`), with bounded
+//!   depth/counts/bytes, strict manifest/package/`dist/index.js` checks, and
+//!   canonical SHA-256 verification.
+//! - `Odin3 NPU Power` (and any NPU-targeting identifier) is permanently
+//!   read-only locked across install, upgrade, rollback, and persisted state.
+//! - Any plugin version or content digest change automatically invalidates
+//!   prior Always-Allow grants and tracks per-owner epoch cleanup.
+
+// Staged install/upgrade/rollback APIs are exercised by unit tests and ready
+// for confirmation-sheet UI wiring.
+#![allow(dead_code)]
+
+use super::super::grants;
+use super::super::inventory::{MAX_METADATA, MAX_PLUGINS, displayable};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::ffi::{CString, OsString};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(super) const ODIN3_NPU_POWER: &str = "Odin3 NPU Power";
+
+const STATE_FORMAT_VERSION: u32 = 1;
+const STATE_FILE: &str = "state.json";
+const WORK_DIR: &str = "work";
+const BACKUPS_DIR: &str = "backups";
+const MAX_STATE_BYTES: u64 = 512 * 1024;
+const MAX_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_STAGE_DEPTH: usize = 16;
+const MAX_STAGE_DIRS: usize = 256;
+const MAX_STAGE_FILES: usize = 1024;
+const MAX_STAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_STAGE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_FLAGS: usize = 32;
+const MAX_CLEARED_OWNERS: usize = 64;
+const TREE_DIGEST_DOMAIN: &[u8] = b"aurora.decky.stage.tree.v1\0";
+const OWNER_TAG_DOMAIN: &[u8] = b"aurora.decky.stage.owner.v1\0";
+const RENAME_EXCHANGE: libc::c_uint = 2;
+
+static STAGE_LOCK: Mutex<()> = Mutex::new(());
+static TX_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Fail-closed read-only lock for `Odin3 NPU Power` and any NPU-targeting
+/// plugin identifier. Mirrors `grants.rs`'s token boundary rule so ordinary
+/// names like `InputPlumber` or `unpublish` remain unaffected while any
+/// `Odin3 NPU Power` / `npu` / `Npu` / `NPU` variant is unconditionally locked.
+pub(super) fn is_npu_locked(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(ODIN3_NPU_POWER) || has_npu_token(name)
+}
+
+fn has_npu_token(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 3 {
+        if !bytes[i..i + 3].eq_ignore_ascii_case(b"npu") {
+            continue;
+        }
+        let starts_token = i == 0
+            || !bytes[i - 1].is_ascii_alphabetic()
+            || (bytes[i].is_ascii_uppercase() && bytes[i - 1].is_ascii_lowercase())
+            || (bytes[i] == b'N' && bytes[i + 1] == b'p' && bytes[i + 2] == b'u');
+        let ends_token = i + 3 == bytes.len()
+            || !bytes[i + 3].is_ascii_alphabetic()
+            || (bytes[i + 3].is_ascii_uppercase() && bytes[i + 2].is_ascii_lowercase());
+        if starts_token || ends_token {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum StageError {
+    ReadOnlyLocked,
+    InvalidDirName,
+    CorruptManifest(&'static str),
+    UnsafeFileType(&'static str),
+    LimitExceeded(&'static str),
+    DigestMismatch,
+    AlreadyInstalled,
+    NotInstalled,
+    PluginIdentityMismatch,
+    DuplicatePluginName,
+    NoChange,
+    NoRollbackBackup,
+    BackupMissing,
+    StateCorrupt,
+    PreconditionChanged,
+    Io(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Operation {
+    Install,
+    Upgrade,
+    Rollback,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PackageIdentity {
+    pub name: String,
+    pub version: String,
+    pub api_version: u32,
+    pub root: bool,
+    pub author: Option<String>,
+    pub sha256: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BackupRecord {
+    pub backup_id: String,
+    pub dir_name: String,
+    pub identity: PackageIdentity,
+    pub created_unix_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PluginRecord {
+    pub plugin_name: String,
+    pub dir_name: String,
+    pub active: PackageIdentity,
+    pub backup: Option<BackupRecord>,
+    pub transition_count: u64,
+    pub grant_epoch: u64,
+    pub pending_grant_invalidation: bool,
+    #[serde(default)]
+    pub cleared_owner_epochs: BTreeMap<String, u64>,
+    pub updated_unix_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StagingState {
+    pub format: u32,
+    pub plugins: BTreeMap<String, PluginRecord>,
+}
+
+impl StagingState {
+    fn empty() -> Self {
+        Self {
+            format: STATE_FORMAT_VERSION,
+            plugins: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StagePreview {
+    pub operation: Operation,
+    pub plugin_name: String,
+    pub dir_name: String,
+    pub current: Option<PackageIdentity>,
+    pub target: PackageIdentity,
+    pub will_create_backup: bool,
+    pub will_invalidate_grants: bool,
+    pub requests_root: bool,
+    pub root_escalated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GrantInvalidation {
+    NotRequired,
+    Cleared { revoked: usize },
+    Incomplete { revoked: usize, failed: usize },
+    DeferredNoOwner,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CommitOutcome {
+    pub operation: Operation,
+    pub plugin_name: String,
+    pub dir_name: String,
+    pub active: PackageIdentity,
+    pub backup: Option<BackupRecord>,
+    pub grants: GrantInvalidation,
+}
+
+/// Abstraction over the Always-Allow grants store so commit/reconcile logic
+/// can execute against both the live per-owner store and isolated unit tests.
+pub(super) trait GrantStore {
+    fn list(&self, owner: u64) -> Option<Vec<grants::Entry>>;
+    fn revoke_outcome(&self, owner: u64, id: &str) -> grants::RevokeOutcome;
+}
+
+pub(super) struct LiveGrantStore;
+
+impl GrantStore for LiveGrantStore {
+    fn list(&self, owner: u64) -> Option<Vec<grants::Entry>> {
+        grants::list(owner)
+    }
+
+    fn revoke_outcome(&self, owner: u64, id: &str) -> grants::RevokeOutcome {
+        grants::revoke_outcome(owner, id)
+    }
+}
+
+/// Non-cloneable staged plan owned by a confirmation review. Dropping without
+/// committing removes the private staged copy automatically.
+pub(super) struct StagedPlan {
+    preview: StagePreview,
+    plugins_root: PathBuf,
+    staging_root: PathBuf,
+    staged_dir: Option<PathBuf>,
+    backup_id: Option<String>,
+}
+
+impl Drop for StagedPlan {
+    fn drop(&mut self) {
+        if let Some(dir) = self.staged_dir.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+impl StagedPlan {
+    pub(super) fn preview(&self) -> &StagePreview {
+        &self.preview
+    }
+
+    pub(super) fn commit(self, owner: Option<u64>) -> Result<CommitOutcome, StageError> {
+        self.commit_with_grants(owner, &LiveGrantStore)
+    }
+
+    pub(super) fn commit_with_grants(
+        mut self,
+        owner: Option<u64>,
+        grant_store: &impl GrantStore,
+    ) -> Result<CommitOutcome, StageError> {
+        if is_npu_locked(&self.preview.plugin_name) || is_npu_locked(&self.preview.dir_name) {
+            return Err(StageError::ReadOnlyLocked);
+        }
+        if !valid_dir_name(&self.preview.dir_name) {
+            return Err(StageError::InvalidDirName);
+        }
+        let staged_dir = self.staged_dir.as_ref().ok_or(StageError::PreconditionChanged)?.clone();
+
+        let _guard = STAGE_LOCK.lock().map_err(|_| StageError::PreconditionChanged)?;
+        let locked = open_locked_staging_dir(&self.staging_root, true, true)?
+            .ok_or(StageError::PreconditionChanged)?;
+        ensure_private_subdir(&self.staging_root, WORK_DIR)?;
+        ensure_private_subdir(&self.staging_root, BACKUPS_DIR)?;
+        verify_plugins_root(&self.plugins_root)?;
+
+        let mut state = load_state_locked(&locked.dir)?;
+        let staged_identity = inspect_package_dir(&staged_dir)?;
+        if staged_identity != self.preview.target {
+            return Err(StageError::DigestMismatch);
+        }
+        if is_npu_locked(&staged_identity.name) {
+            return Err(StageError::ReadOnlyLocked);
+        }
+
+        let live_dir = self.plugins_root.join(&self.preview.dir_name);
+        let mut superseded_backup_id: Option<String> = None;
+        let mut created_backup: Option<BackupRecord> = None;
+
+        match self.preview.operation {
+            Operation::Install => {
+                if fs::symlink_metadata(&live_dir).is_ok() {
+                    return Err(StageError::AlreadyInstalled);
+                }
+                ensure_no_duplicate_name(&self.plugins_root, &staged_identity.name, None)?;
+                let staged_owned = self.staged_dir.take().ok_or(StageError::PreconditionChanged)?;
+                fs::rename(&staged_owned, &live_dir).map_err(|err| {
+                    let _ = fs::remove_dir_all(&staged_owned);
+                    io_err(err)
+                })?;
+                sync_dir_best_effort(&self.plugins_root);
+            }
+            Operation::Upgrade => {
+                let expected_current = self
+                    .preview
+                    .current
+                    .as_ref()
+                    .ok_or(StageError::PreconditionChanged)?;
+                check_live_not_npu_locked(&live_dir)?;
+                let live_identity = inspect_package_dir(&live_dir)?;
+                if &live_identity != expected_current {
+                    return Err(StageError::PreconditionChanged);
+                }
+                if live_identity.name != staged_identity.name {
+                    return Err(StageError::PluginIdentityMismatch);
+                }
+                ensure_no_duplicate_name(
+                    &self.plugins_root,
+                    &staged_identity.name,
+                    Some(&self.preview.dir_name),
+                )?;
+
+                let new_backup_id = unique_token("bak");
+                let backup_dir = self.staging_root.join(BACKUPS_DIR).join(&new_backup_id);
+                let fallback_tmp = self.staging_root.join(WORK_DIR).join(unique_token("swap"));
+                let staged_owned = self.staged_dir.take().ok_or(StageError::PreconditionChanged)?;
+
+                if let Err(err) = atomic_swap_dirs(&staged_owned, &live_dir, &fallback_tmp) {
+                    let _ = fs::remove_dir_all(&staged_owned);
+                    return Err(err);
+                }
+                // `staged_owned` now holds the displaced previous live plugin.
+                if let Err(err) = fs::rename(&staged_owned, &backup_dir) {
+                    let _ = atomic_swap_dirs(&staged_owned, &live_dir, &fallback_tmp);
+                    let _ = fs::remove_dir_all(&staged_owned);
+                    return Err(io_err(err));
+                }
+                sync_dir_best_effort(&self.plugins_root);
+                sync_dir_best_effort(&self.staging_root.join(BACKUPS_DIR));
+
+                superseded_backup_id = state
+                    .plugins
+                    .get(&self.preview.plugin_name)
+                    .and_then(|record| record.backup.as_ref())
+                    .map(|record| record.backup_id.clone());
+                created_backup = Some(BackupRecord {
+                    backup_id: new_backup_id,
+                    dir_name: self.preview.dir_name.clone(),
+                    identity: live_identity,
+                    created_unix_secs: now_unix_secs(),
+                });
+            }
+            Operation::Rollback => {
+                let expected_current = self
+                    .preview
+                    .current
+                    .as_ref()
+                    .ok_or(StageError::PreconditionChanged)?;
+                let expected_backup_id = self
+                    .backup_id
+                    .as_deref()
+                    .ok_or(StageError::NoRollbackBackup)?;
+                let existing = state
+                    .plugins
+                    .get(&self.preview.plugin_name)
+                    .and_then(|record| record.backup.as_ref())
+                    .ok_or(StageError::NoRollbackBackup)?;
+                if existing.backup_id != expected_backup_id || existing.identity != staged_identity {
+                    return Err(StageError::PreconditionChanged);
+                }
+                let backup_path = self.staging_root.join(BACKUPS_DIR).join(expected_backup_id);
+                if inspect_package_dir(&backup_path)? != existing.identity {
+                    return Err(StageError::DigestMismatch);
+                }
+
+                check_live_not_npu_locked(&live_dir)?;
+                let live_identity = inspect_package_dir(&live_dir)?;
+                if &live_identity != expected_current {
+                    return Err(StageError::PreconditionChanged);
+                }
+                if live_identity.name != staged_identity.name {
+                    return Err(StageError::PluginIdentityMismatch);
+                }
+
+                let fallback_tmp = self.staging_root.join(WORK_DIR).join(unique_token("swap"));
+                let staged_owned = self.staged_dir.take().ok_or(StageError::PreconditionChanged)?;
+                if let Err(err) = atomic_swap_dirs(&staged_owned, &live_dir, &fallback_tmp) {
+                    let _ = fs::remove_dir_all(&staged_owned);
+                    return Err(err);
+                }
+                // `staged_owned` now holds the displaced version being rolled back from.
+                let _ = fs::remove_dir_all(&staged_owned);
+                sync_dir_best_effort(&self.plugins_root);
+                superseded_backup_id = Some(expected_backup_id.to_owned());
+            }
+        }
+
+        let prev_record = state.plugins.get(&self.preview.plugin_name);
+        let transition_count = prev_record.map_or(0, |r| r.transition_count).saturating_add(1);
+        let grant_epoch = prev_record.map_or(0, |r| r.grant_epoch).saturating_add(1);
+        let mut cleared_owner_epochs = prev_record
+            .map(|r| r.cleared_owner_epochs.clone())
+            .unwrap_or_default();
+
+        let (grants_report, pending_grant_invalidation) = if self.preview.will_invalidate_grants {
+            match owner.filter(|&id| id != 0) {
+                Some(owner_id) => {
+                    let report = invalidate_plugin_grants(owner_id, &self.preview.plugin_name, grant_store);
+                    match report {
+                        GrantInvalidation::Cleared { .. } | GrantInvalidation::NotRequired => {
+                            record_owner_epoch(&mut cleared_owner_epochs, owner_id, grant_epoch);
+                            (report, false)
+                        }
+                        GrantInvalidation::Incomplete { .. } | GrantInvalidation::DeferredNoOwner => (report, true),
+                    }
+                }
+                None => (GrantInvalidation::DeferredNoOwner, true),
+            }
+        } else {
+            (GrantInvalidation::NotRequired, false)
+        };
+
+        let updated_record = PluginRecord {
+            plugin_name: self.preview.plugin_name.clone(),
+            dir_name: self.preview.dir_name.clone(),
+            active: staged_identity.clone(),
+            backup: created_backup.clone(),
+            transition_count,
+            grant_epoch,
+            pending_grant_invalidation,
+            cleared_owner_epochs,
+            updated_unix_secs: now_unix_secs(),
+        };
+        state
+            .plugins
+            .insert(self.preview.plugin_name.clone(), updated_record);
+
+        if let Err(err) = save_state_locked(&locked.dir, &state) {
+            // Best-effort compensating rollback if persisting state failed after
+            // an upgrade swap so the live installation matches persisted state.
+            if let Some(backup) = &created_backup {
+                let backup_dir = self.staging_root.join(BACKUPS_DIR).join(&backup.backup_id);
+                let fallback_tmp = self.staging_root.join(WORK_DIR).join(unique_token("undo"));
+                if atomic_swap_dirs(&backup_dir, &live_dir, &fallback_tmp).is_ok() {
+                    let _ = fs::remove_dir_all(&backup_dir);
+                }
+            }
+            return Err(err);
+        }
+
+        if let Some(old_id) = superseded_backup_id {
+            let old_backup = self.staging_root.join(BACKUPS_DIR).join(old_id);
+            let _ = fs::remove_dir_all(old_backup);
+        }
+
+        Ok(CommitOutcome {
+            operation: self.preview.operation,
+            plugin_name: self.preview.plugin_name.clone(),
+            dir_name: self.preview.dir_name.clone(),
+            active: staged_identity,
+            backup: created_backup,
+            grants: grants_report,
+        })
+    }
+}
+
+pub(super) struct PluginLifecycle {
+    plugins_root: PathBuf,
+    staging_root: PathBuf,
+}
+
+impl PluginLifecycle {
+    pub(super) fn default_local() -> Option<Self> {
+        let base = directories::BaseDirs::new()?;
+        Some(Self::for_homebrew(&base.home_dir().join("homebrew")))
+    }
+
+    pub(super) fn for_homebrew(homebrew_root: &Path) -> Self {
+        Self {
+            plugins_root: homebrew_root.join("plugins"),
+            staging_root: homebrew_root.join(".aurora-stage"),
+        }
+    }
+
+    pub(super) fn load_state(&self) -> Result<StagingState, StageError> {
+        let _guard = STAGE_LOCK.lock().map_err(|_| StageError::PreconditionChanged)?;
+        let Some(locked) = open_locked_staging_dir(&self.staging_root, false, false)? else {
+            return Ok(StagingState::empty());
+        };
+        load_state_locked(&locked.dir)
+    }
+
+    /// Reconcile and revoke any Always-Allow grants invalidated by earlier
+    /// staged installs, upgrades, or rollbacks for `owner`. Returns
+    /// `NotRequired` without creating any directories if no staging state
+    /// exists yet.
+    pub(super) fn reconcile_pending_grants(
+        &self,
+        owner: u64,
+        grant_store: &impl GrantStore,
+    ) -> Result<GrantInvalidation, StageError> {
+        if owner == 0 {
+            return Ok(GrantInvalidation::DeferredNoOwner);
+        }
+        let _guard = STAGE_LOCK.lock().map_err(|_| StageError::PreconditionChanged)?;
+        let Some(locked) = open_locked_staging_dir(&self.staging_root, false, true)? else {
+            return Ok(GrantInvalidation::NotRequired);
+        };
+        let mut state = load_state_locked(&locked.dir)?;
+        let tag = owner_tag(owner);
+        let mut total_revoked = 0usize;
+        let mut total_failed = 0usize;
+        let mut ran_any = false;
+        let mut dirty = false;
+
+        for record in state.plugins.values_mut() {
+            let needs_owner_cleanup = record.pending_grant_invalidation
+                || record.cleared_owner_epochs.get(&tag).copied() != Some(record.grant_epoch);
+            if !needs_owner_cleanup {
+                continue;
+            }
+            ran_any = true;
+            match invalidate_plugin_grants(owner, &record.plugin_name, grant_store) {
+                GrantInvalidation::Cleared { revoked } => {
+                    total_revoked = total_revoked.saturating_add(revoked);
+                    record_owner_epoch(&mut record.cleared_owner_epochs, owner, record.grant_epoch);
+                    record.pending_grant_invalidation = false;
+                    dirty = true;
+                }
+                GrantInvalidation::NotRequired => {
+                    record_owner_epoch(&mut record.cleared_owner_epochs, owner, record.grant_epoch);
+                    record.pending_grant_invalidation = false;
+                    dirty = true;
+                }
+                GrantInvalidation::Incomplete { revoked, failed } => {
+                    total_revoked = total_revoked.saturating_add(revoked);
+                    total_failed = total_failed.saturating_add(failed);
+                    record.pending_grant_invalidation = true;
+                    dirty = true;
+                }
+                GrantInvalidation::DeferredNoOwner => {
+                    total_failed = total_failed.saturating_add(1);
+                }
+            }
+        }
+
+        if dirty {
+            save_state_locked(&locked.dir, &state)?;
+        }
+
+        if !ran_any {
+            Ok(GrantInvalidation::NotRequired)
+        } else if total_failed > 0 {
+            Ok(GrantInvalidation::Incomplete {
+                revoked: total_revoked,
+                failed: total_failed,
+            })
+        } else {
+            Ok(GrantInvalidation::Cleared {
+                revoked: total_revoked,
+            })
+        }
+    }
+
+    pub(super) fn preview_install(
+        &self,
+        source_dir: &Path,
+        dir_name: &str,
+        expected_sha256: &str,
+    ) -> Result<StagedPlan, StageError> {
+        validate_target_dir_name(dir_name)?;
+        if !valid_hex64(expected_sha256) {
+            return Err(StageError::DigestMismatch);
+        }
+
+        let _guard = STAGE_LOCK.lock().map_err(|_| StageError::PreconditionChanged)?;
+        let _locked = open_locked_staging_dir(&self.staging_root, true, true)?
+            .ok_or(StageError::PreconditionChanged)?;
+        ensure_private_subdir(&self.staging_root, WORK_DIR)?;
+        ensure_private_subdir(&self.staging_root, BACKUPS_DIR)?;
+        verify_plugins_root(&self.plugins_root)?;
+
+        let live_dir = self.plugins_root.join(dir_name);
+        if fs::symlink_metadata(&live_dir).is_ok() {
+            return Err(StageError::AlreadyInstalled);
+        }
+
+        let source_identity = inspect_package_dir(source_dir)?;
+        if is_npu_locked(&source_identity.name) {
+            return Err(StageError::ReadOnlyLocked);
+        }
+        if source_identity.sha256 != expected_sha256 {
+            return Err(StageError::DigestMismatch);
+        }
+        ensure_no_duplicate_name(&self.plugins_root, &source_identity.name, None)?;
+
+        let staged_dir = self.staging_root.join(WORK_DIR).join(unique_token("stage"));
+        if let Err(err) = copy_verified_tree(source_dir, &staged_dir) {
+            let _ = fs::remove_dir_all(&staged_dir);
+            return Err(err);
+        }
+        let verified = match inspect_package_dir(&staged_dir) {
+            Ok(id) if id == source_identity => id,
+            Ok(_) => {
+                let _ = fs::remove_dir_all(&staged_dir);
+                return Err(StageError::DigestMismatch);
+            }
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staged_dir);
+                return Err(err);
+            }
+        };
+
+        let requests_root = verified.root;
+        Ok(StagedPlan {
+            preview: StagePreview {
+                operation: Operation::Install,
+                plugin_name: verified.name.clone(),
+                dir_name: dir_name.to_owned(),
+                current: None,
+                target: verified,
+                will_create_backup: false,
+                will_invalidate_grants: true,
+                requests_root,
+                root_escalated: requests_root,
+            },
+            plugins_root: self.plugins_root.clone(),
+            staging_root: self.staging_root.clone(),
+            staged_dir: Some(staged_dir),
+            backup_id: None,
+        })
+    }
+
+    pub(super) fn preview_upgrade(
+        &self,
+        source_dir: &Path,
+        dir_name: &str,
+        expected_sha256: &str,
+    ) -> Result<StagedPlan, StageError> {
+        validate_target_dir_name(dir_name)?;
+        if !valid_hex64(expected_sha256) {
+            return Err(StageError::DigestMismatch);
+        }
+
+        let _guard = STAGE_LOCK.lock().map_err(|_| StageError::PreconditionChanged)?;
+        let _locked = open_locked_staging_dir(&self.staging_root, true, true)?
+            .ok_or(StageError::PreconditionChanged)?;
+        ensure_private_subdir(&self.staging_root, WORK_DIR)?;
+        ensure_private_subdir(&self.staging_root, BACKUPS_DIR)?;
+        verify_plugins_root(&self.plugins_root)?;
+
+        let live_dir = self.plugins_root.join(dir_name);
+        match fs::symlink_metadata(&live_dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(StageError::UnsafeFileType("live plugin directory"));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Err(StageError::NotInstalled),
+            Err(err) => return Err(io_err(err)),
+        }
+
+        check_live_not_npu_locked(&live_dir)?;
+        let live_identity = inspect_package_dir(&live_dir)?;
+
+        let source_identity = inspect_package_dir(source_dir)?;
+        if is_npu_locked(&source_identity.name) {
+            return Err(StageError::ReadOnlyLocked);
+        }
+        if source_identity.name != live_identity.name {
+            return Err(StageError::PluginIdentityMismatch);
+        }
+        if source_identity.sha256 != expected_sha256 {
+            return Err(StageError::DigestMismatch);
+        }
+        if source_identity.version == live_identity.version
+            && source_identity.sha256 == live_identity.sha256
+        {
+            return Err(StageError::NoChange);
+        }
+        ensure_no_duplicate_name(&self.plugins_root, &source_identity.name, Some(dir_name))?;
+
+        let staged_dir = self.staging_root.join(WORK_DIR).join(unique_token("stage"));
+        if let Err(err) = copy_verified_tree(source_dir, &staged_dir) {
+            let _ = fs::remove_dir_all(&staged_dir);
+            return Err(err);
+        }
+        let verified = match inspect_package_dir(&staged_dir) {
+            Ok(id) if id == source_identity => id,
+            Ok(_) => {
+                let _ = fs::remove_dir_all(&staged_dir);
+                return Err(StageError::DigestMismatch);
+            }
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staged_dir);
+                return Err(err);
+            }
+        };
+
+        let requests_root = verified.root;
+        let root_escalated = requests_root && !live_identity.root;
+        Ok(StagedPlan {
+            preview: StagePreview {
+                operation: Operation::Upgrade,
+                plugin_name: verified.name.clone(),
+                dir_name: dir_name.to_owned(),
+                current: Some(live_identity),
+                target: verified,
+                will_create_backup: true,
+                will_invalidate_grants: true,
+                requests_root,
+                root_escalated,
+            },
+            plugins_root: self.plugins_root.clone(),
+            staging_root: self.staging_root.clone(),
+            staged_dir: Some(staged_dir),
+            backup_id: None,
+        })
+    }
+
+    pub(super) fn preview_rollback(&self, plugin_name: &str) -> Result<StagedPlan, StageError> {
+        if is_npu_locked(plugin_name) {
+            return Err(StageError::ReadOnlyLocked);
+        }
+        if !displayable(plugin_name) {
+            return Err(StageError::CorruptManifest("invalid plugin name"));
+        }
+
+        let _guard = STAGE_LOCK.lock().map_err(|_| StageError::PreconditionChanged)?;
+        let locked = open_locked_staging_dir(&self.staging_root, false, true)?
+            .ok_or(StageError::NoRollbackBackup)?;
+        ensure_private_subdir(&self.staging_root, WORK_DIR)?;
+        verify_plugins_root(&self.plugins_root)?;
+
+        let state = load_state_locked(&locked.dir)?;
+        let record = state
+            .plugins
+            .get(plugin_name)
+            .ok_or(StageError::NoRollbackBackup)?;
+        let backup = record.backup.as_ref().ok_or(StageError::NoRollbackBackup)?;
+        validate_target_dir_name(&record.dir_name)?;
+        if backup.dir_name != record.dir_name
+            || backup.identity.name != plugin_name
+            || is_npu_locked(&backup.identity.name)
+            || is_npu_locked(&backup.dir_name)
+        {
+            return Err(StageError::StateCorrupt);
+        }
+
+        let live_dir = self.plugins_root.join(&record.dir_name);
+        match fs::symlink_metadata(&live_dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(StageError::UnsafeFileType("live plugin directory"));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Err(StageError::NotInstalled),
+            Err(err) => return Err(io_err(err)),
+        }
+        check_live_not_npu_locked(&live_dir)?;
+        let live_identity = inspect_package_dir(&live_dir)?;
+        if live_identity.name != plugin_name {
+            return Err(StageError::PluginIdentityMismatch);
+        }
+
+        let backup_dir = self.staging_root.join(BACKUPS_DIR).join(&backup.backup_id);
+        match fs::symlink_metadata(&backup_dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(StageError::UnsafeFileType("rollback backup directory"));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Err(StageError::BackupMissing),
+            Err(err) => return Err(io_err(err)),
+        }
+        let backup_identity = inspect_package_dir(&backup_dir)?;
+        if backup_identity != backup.identity {
+            return Err(StageError::DigestMismatch);
+        }
+        if is_npu_locked(&backup_identity.name) {
+            return Err(StageError::ReadOnlyLocked);
+        }
+
+        let staged_dir = self.staging_root.join(WORK_DIR).join(unique_token("rollback"));
+        if let Err(err) = copy_verified_tree(&backup_dir, &staged_dir) {
+            let _ = fs::remove_dir_all(&staged_dir);
+            return Err(err);
+        }
+        let verified = match inspect_package_dir(&staged_dir) {
+            Ok(id) if id == backup.identity => id,
+            Ok(_) => {
+                let _ = fs::remove_dir_all(&staged_dir);
+                return Err(StageError::DigestMismatch);
+            }
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staged_dir);
+                return Err(err);
+            }
+        };
+
+        let requests_root = verified.root;
+        let root_escalated = requests_root && !live_identity.root;
+        Ok(StagedPlan {
+            preview: StagePreview {
+                operation: Operation::Rollback,
+                plugin_name: verified.name.clone(),
+                dir_name: record.dir_name.clone(),
+                current: Some(live_identity),
+                target: verified,
+                will_create_backup: false,
+                will_invalidate_grants: true,
+                requests_root,
+                root_escalated,
+            },
+            plugins_root: self.plugins_root.clone(),
+            staging_root: self.staging_root.clone(),
+            staged_dir: Some(staged_dir),
+            backup_id: Some(backup.backup_id.clone()),
+        })
+    }
+}
+
+/// Compute the deterministic canonical SHA-256 digest for a validated plugin
+/// package directory.
+pub(super) fn compute_package_digest(package_dir: &Path) -> Result<String, StageError> {
+    Ok(inspect_package_dir(package_dir)?.sha256)
+}
+
+fn invalidate_plugin_grants(
+    owner: u64,
+    plugin_name: &str,
+    grant_store: &impl GrantStore,
+) -> GrantInvalidation {
+    let Some(entries) = grant_store.list(owner) else {
+        return GrantInvalidation::Incomplete {
+            revoked: 0,
+            failed: 1,
+        };
+    };
+    let mut revoked = 0usize;
+    let mut failed = 0usize;
+    for entry in entries {
+        if entry.name != plugin_name {
+            continue;
+        }
+        match grant_store.revoke_outcome(owner, &entry.id) {
+            grants::RevokeOutcome::Removed => revoked = revoked.saturating_add(1),
+            grants::RevokeOutcome::NotFound => {}
+            grants::RevokeOutcome::Failed => failed = failed.saturating_add(1),
+        }
+    }
+    if failed > 0 {
+        GrantInvalidation::Incomplete { revoked, failed }
+    } else {
+        GrantInvalidation::Cleared { revoked }
+    }
+}
+
+fn record_owner_epoch(map: &mut BTreeMap<String, u64>, owner: u64, epoch: u64) {
+    let tag = owner_tag(owner);
+    if !map.contains_key(&tag) && map.len() >= MAX_CLEARED_OWNERS {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|&(_, &ep)| ep)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+    map.insert(tag, epoch);
+}
+
+#[derive(Deserialize)]
+struct RawManifest {
+    name: String,
+    api_version: Option<u32>,
+    #[serde(default)]
+    flags: Vec<String>,
+    #[serde(default)]
+    author: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct RawPackage {
+    version: String,
+}
+
+#[derive(Deserialize)]
+struct RawNameOnly {
+    name: String,
+}
+
+fn check_live_not_npu_locked(live_dir: &Path) -> Result<(), StageError> {
+    if let Ok(bytes) = read_regular_bounded(&live_dir.join("plugin.json"), MAX_METADATA)
+        && let Ok(raw) = serde_json::from_slice::<RawNameOnly>(&bytes)
+        && is_npu_locked(&raw.name)
+    {
+        return Err(StageError::ReadOnlyLocked);
+    }
+    Ok(())
+}
+
+fn inspect_package_dir(dir: &Path) -> Result<PackageIdentity, StageError> {
+    let root_meta = fs::symlink_metadata(dir).map_err(io_err)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(StageError::UnsafeFileType("package directory"));
+    }
+
+    let manifest_bytes = read_regular_bounded(&dir.join("plugin.json"), MAX_METADATA)
+        .map_err(|err| match err {
+            StageError::UnsafeFileType(_) | StageError::LimitExceeded(_) => err,
+            _ => StageError::CorruptManifest("missing or unreadable plugin.json"),
+        })?;
+    let manifest: RawManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|_| StageError::CorruptManifest("invalid plugin.json"))?;
+    if is_npu_locked(&manifest.name) {
+        return Err(StageError::ReadOnlyLocked);
+    }
+    if !displayable(&manifest.name) {
+        return Err(StageError::CorruptManifest("invalid plugin name"));
+    }
+    let Some(api_version @ 1) = manifest.api_version else {
+        return Err(StageError::CorruptManifest("unsupported or missing api_version"));
+    };
+    if manifest.flags.len() > MAX_FLAGS || manifest.flags.iter().any(|f| !displayable(f)) {
+        return Err(StageError::CorruptManifest("invalid plugin flags"));
+    }
+    let root = manifest.flags.iter().any(|f| f == "root");
+    let author = match manifest.author {
+        Some(serde_json::Value::String(s)) if displayable(&s) => Some(s),
+        _ => None,
+    };
+
+    let package_bytes = read_regular_bounded(&dir.join("package.json"), MAX_METADATA)
+        .map_err(|err| match err {
+            StageError::UnsafeFileType(_) | StageError::LimitExceeded(_) => err,
+            _ => StageError::CorruptManifest("missing or unreadable package.json"),
+        })?;
+    let package: RawPackage = serde_json::from_slice(&package_bytes)
+        .map_err(|_| StageError::CorruptManifest("invalid package.json"))?;
+    if !displayable(&package.version) {
+        return Err(StageError::CorruptManifest("invalid package version"));
+    }
+
+    let dist_dir = dir.join("dist");
+    let dist_meta = fs::symlink_metadata(&dist_dir)
+        .map_err(|_| StageError::CorruptManifest("missing dist directory"))?;
+    if dist_meta.file_type().is_symlink() || !dist_meta.is_dir() {
+        return Err(StageError::UnsafeFileType("dist directory"));
+    }
+    let entry_bytes = read_regular_bounded(&dist_dir.join("index.js"), MAX_ENTRY_BYTES)
+        .map_err(|err| match err {
+            StageError::UnsafeFileType(_) | StageError::LimitExceeded(_) => err,
+            _ => StageError::CorruptManifest("missing or unreadable dist/index.js"),
+        })?;
+    let entry_text = std::str::from_utf8(&entry_bytes)
+        .map_err(|_| StageError::CorruptManifest("dist/index.js is not valid UTF-8"))?;
+    if entry_text.trim().is_empty() {
+        return Err(StageError::CorruptManifest("empty dist/index.js"));
+    }
+
+    let mut scan = TreeScan::default();
+    let mut prefix = Vec::new();
+    scan.walk(dir, &mut prefix, 0)?;
+    scan.files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = Sha256::new();
+    hasher.update(TREE_DIGEST_DOMAIN);
+    for (rel_bytes, len, digest) in &scan.files {
+        hasher.update((rel_bytes.len() as u64).to_le_bytes());
+        hasher.update(rel_bytes);
+        hasher.update(b"\0");
+        hasher.update(len.to_le_bytes());
+        hasher.update(digest);
+    }
+
+    Ok(PackageIdentity {
+        name: manifest.name,
+        version: package.version,
+        api_version,
+        root,
+        author,
+        sha256: hex_lower(&hasher.finalize()),
+        file_count: scan.files.len(),
+        total_bytes: scan.total_bytes,
+    })
+}
+
+#[derive(Default)]
+struct TreeScan {
+    dir_count: usize,
+    total_bytes: u64,
+    files: Vec<(Vec<u8>, u64, [u8; 32])>,
+}
+
+impl TreeScan {
+    fn walk(
+        &mut self,
+        dir: &Path,
+        prefix: &mut Vec<OsString>,
+        depth: usize,
+    ) -> Result<(), StageError> {
+        if depth > MAX_STAGE_DEPTH {
+            return Err(StageError::LimitExceeded("directory depth"));
+        }
+        let mut entries = Vec::new();
+        for item in fs::read_dir(dir).map_err(io_err)? {
+            let item = item.map_err(io_err)?;
+            let ft = item.file_type().map_err(io_err)?;
+            entries.push((item.file_name(), ft));
+        }
+        entries.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+
+        for (name, ft) in entries {
+            if ft.is_symlink() {
+                return Err(StageError::UnsafeFileType("symlink in package"));
+            }
+            let child_path = dir.join(&name);
+            if ft.is_dir() {
+                self.dir_count += 1;
+                if self.dir_count > MAX_STAGE_DIRS {
+                    return Err(StageError::LimitExceeded("directory count"));
+                }
+                let meta = fs::symlink_metadata(&child_path).map_err(io_err)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(StageError::UnsafeFileType("directory"));
+                }
+                prefix.push(name);
+                self.walk(&child_path, prefix, depth + 1)?;
+                prefix.pop();
+            } else if ft.is_file() {
+                if self.files.len() >= MAX_STAGE_FILES {
+                    return Err(StageError::LimitExceeded("file count"));
+                }
+                let remaining = MAX_STAGE_TOTAL_BYTES.saturating_sub(self.total_bytes);
+                let (digest, len) =
+                    hash_regular_bounded(&child_path, MAX_STAGE_FILE_BYTES.min(remaining))?;
+                self.total_bytes = self.total_bytes.saturating_add(len);
+                prefix.push(name);
+                self.files.push((join_rel_bytes(prefix), len, digest));
+                prefix.pop();
+            } else {
+                return Err(StageError::UnsafeFileType("special file in package"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn copy_verified_tree(src: &Path, dst: &Path) -> Result<(), StageError> {
+    let mut dirs = 0usize;
+    let mut files = 0usize;
+    let mut total_bytes = 0u64;
+    copy_dir_recursive(src, dst, 0, &mut dirs, &mut files, &mut total_bytes)
+}
+
+fn copy_dir_recursive(
+    src: &Path,
+    dst: &Path,
+    depth: usize,
+    dir_count: &mut usize,
+    file_count: &mut usize,
+    total_bytes: &mut u64,
+) -> Result<(), StageError> {
+    if depth > MAX_STAGE_DEPTH {
+        return Err(StageError::LimitExceeded("directory depth"));
+    }
+    let src_meta = fs::symlink_metadata(src).map_err(io_err)?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+        return Err(StageError::UnsafeFileType("source directory"));
+    }
+    DirBuilder::new()
+        .mode(0o755)
+        .create(dst)
+        .map_err(io_err)?;
+
+    let mut entries = Vec::new();
+    for item in fs::read_dir(src).map_err(io_err)? {
+        let item = item.map_err(io_err)?;
+        let ft = item.file_type().map_err(io_err)?;
+        entries.push((item.file_name(), ft));
+    }
+    entries.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+
+    for (name, ft) in entries {
+        if ft.is_symlink() {
+            return Err(StageError::UnsafeFileType("symlink in package"));
+        }
+        let child_src = src.join(&name);
+        let child_dst = dst.join(&name);
+        if ft.is_dir() {
+            *dir_count += 1;
+            if *dir_count > MAX_STAGE_DIRS {
+                return Err(StageError::LimitExceeded("directory count"));
+            }
+            copy_dir_recursive(
+                &child_src,
+                &child_dst,
+                depth + 1,
+                dir_count,
+                file_count,
+                total_bytes,
+            )?;
+        } else if ft.is_file() {
+            *file_count += 1;
+            if *file_count > MAX_STAGE_FILES {
+                return Err(StageError::LimitExceeded("file count"));
+            }
+            let remaining = MAX_STAGE_TOTAL_BYTES.saturating_sub(*total_bytes);
+            let copied = copy_regular_file(
+                &child_src,
+                &child_dst,
+                MAX_STAGE_FILE_BYTES.min(remaining),
+            )?;
+            *total_bytes = total_bytes.saturating_add(copied);
+        } else {
+            return Err(StageError::UnsafeFileType("special file in package"));
+        }
+    }
+    sync_dir_best_effort(dst);
+    Ok(())
+}
+
+fn copy_regular_file(src: &Path, dst: &Path, limit: u64) -> Result<u64, StageError> {
+    let mut reader = open_regular_readonly(src, limit)?;
+    let src_meta = reader.metadata().map_err(io_err)?;
+    // Strip SUID/SGID/sticky and group/world write bits; preserve safe rx bits.
+    let mode = (src_meta.mode() & 0o755) | 0o600;
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(mode)
+        .open(dst)
+        .map_err(io_err)?;
+
+    let mut buf = [0u8; 16 * 1024];
+    let mut copied = 0u64;
+    loop {
+        let n = reader.read(&mut buf).map_err(io_err)?;
+        if n == 0 {
+            break;
+        }
+        copied = copied.saturating_add(n as u64);
+        if copied > limit {
+            return Err(StageError::LimitExceeded("file size"));
+        }
+        writer.write_all(&buf[..n]).map_err(io_err)?;
+    }
+    writer.sync_all().map_err(io_err)?;
+    let _ = fs::set_permissions(dst, fs::Permissions::from_mode(mode));
+    Ok(copied)
+}
+
+fn open_regular_readonly(path: &Path, limit: u64) -> Result<File, StageError> {
+    let link_meta = fs::symlink_metadata(path).map_err(io_err)?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return Err(StageError::UnsafeFileType("file"));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|err| match err.raw_os_error() {
+            Some(libc::ELOOP) => StageError::UnsafeFileType("symlink"),
+            _ => io_err(err),
+        })?;
+    let meta = file.metadata().map_err(io_err)?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(StageError::UnsafeFileType("non-regular or hardlinked file"));
+    }
+    if meta.len() > limit {
+        return Err(StageError::LimitExceeded("file size"));
+    }
+    Ok(file)
+}
+
+fn read_regular_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, StageError> {
+    let file = open_regular_readonly(path, limit)?;
+    let mut data = Vec::new();
+    file.take(limit + 1).read_to_end(&mut data).map_err(io_err)?;
+    if data.len() as u64 > limit {
+        return Err(StageError::LimitExceeded("file size"));
+    }
+    Ok(data)
+}
+
+fn hash_regular_bounded(path: &Path, limit: u64) -> Result<([u8; 32], u64), StageError> {
+    let mut file = open_regular_readonly(path, limit)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf).map_err(io_err)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > limit {
+            return Err(StageError::LimitExceeded("file size"));
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok((<[u8; 32]>::from(hasher.finalize()), total))
+}
+
+fn verify_plugins_root(plugins_root: &Path) -> Result<(), StageError> {
+    let meta = fs::symlink_metadata(plugins_root).map_err(io_err)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(StageError::UnsafeFileType("plugins root"));
+    }
+    Ok(())
+}
+
+fn ensure_no_duplicate_name(
+    plugins_root: &Path,
+    plugin_name: &str,
+    allowed_dir_name: Option<&str>,
+) -> Result<(), StageError> {
+    let mut count = 0usize;
+    for item in fs::read_dir(plugins_root).map_err(io_err)? {
+        count += 1;
+        if count > MAX_PLUGINS * 4 {
+            return Err(StageError::LimitExceeded("plugins directory entries"));
+        }
+        let item = item.map_err(io_err)?;
+        let leaf = item.file_name();
+        if leaf.as_bytes().starts_with(b".") {
+            continue;
+        }
+        if allowed_dir_name.is_some_and(|allowed| leaf.as_bytes() == allowed.as_bytes()) {
+            continue;
+        }
+        let ft = item.file_type().map_err(io_err)?;
+        if !ft.is_dir() {
+            continue;
+        }
+        let manifest_path = item.path().join("plugin.json");
+        if let Ok(bytes) = read_regular_bounded(&manifest_path, MAX_METADATA)
+            && let Ok(raw) = serde_json::from_slice::<RawNameOnly>(&bytes)
+            && raw.name == plugin_name
+        {
+            return Err(if allowed_dir_name.is_some() {
+                StageError::DuplicatePluginName
+            } else {
+                StageError::AlreadyInstalled
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_target_dir_name(dir_name: &str) -> Result<(), StageError> {
+    if is_npu_locked(dir_name) {
+        return Err(StageError::ReadOnlyLocked);
+    }
+    if !valid_dir_name(dir_name) {
+        return Err(StageError::InvalidDirName);
+    }
+    Ok(())
+}
+
+fn valid_dir_name(dir_name: &str) -> bool {
+    !dir_name.is_empty()
+        && dir_name.len() <= 128
+        && !dir_name.starts_with('.')
+        && dir_name != "."
+        && dir_name != ".."
+        && dir_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn valid_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn owner_tag(owner: u64) -> String {
+    let mut h = Sha256::new();
+    h.update(OWNER_TAG_DOMAIN);
+    h.update(owner.to_le_bytes());
+    hex_lower(&h.finalize())
+}
+
+fn join_rel_bytes(parts: &[OsString]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push(b'/');
+        }
+        out.extend_from_slice(part.as_bytes());
+    }
+    out
+}
+
+fn unique_token(prefix: &str) -> String {
+    let seq = TX_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{}-{seq}", std::process::id())
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn io_err(err: io::Error) -> StageError {
+    StageError::Io(err.to_string())
+}
+
+fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
+    let ca = CString::new(a.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "nul in path"))?;
+    let cb = CString::new(b.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "nul in path"))?;
+    // SAFETY: Both pointers refer to live NUL-terminated C strings.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            ca.as_ptr(),
+            libc::AT_FDCWD,
+            cb.as_ptr(),
+            RENAME_EXCHANGE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn atomic_swap_dirs(
+    staged_dir: &Path,
+    live_dir: &Path,
+    fallback_tmp: &Path,
+) -> Result<(), StageError> {
+    match rename_exchange(staged_dir, live_dir) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+            ) =>
+        {
+            fs::rename(live_dir, fallback_tmp).map_err(io_err)?;
+            if let Err(err) = fs::rename(staged_dir, live_dir) {
+                let _ = fs::rename(fallback_tmp, live_dir);
+                return Err(io_err(err));
+            }
+            if let Err(err) = fs::rename(fallback_tmp, staged_dir) {
+                let _ = fs::rename(live_dir, staged_dir);
+                let _ = fs::rename(fallback_tmp, live_dir);
+                return Err(io_err(err));
+            }
+            Ok(())
+        }
+        Err(err) => Err(io_err(err)),
+    }
+}
+
+fn sync_dir_best_effort(dir: &Path) {
+    if let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+    {
+        let _ = file.sync_all();
+    }
+}
+
+struct LockedStagingDir {
+    dir: OwnedFd,
+}
+
+impl Drop for LockedStagingDir {
+    fn drop(&mut self) {
+        // SAFETY: `self.dir` is a valid open directory fd owned by `self`.
+        unsafe {
+            libc::flock(self.dir.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn current_uid() -> libc::uid_t {
+    // SAFETY: `geteuid()` has no preconditions and never fails.
+    unsafe { libc::geteuid() }
+}
+
+fn fstat_fd(fd: &OwnedFd) -> Result<libc::stat, StageError> {
+    let mut st = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is valid and `st` points to writable `libc::stat` storage.
+    if unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return Err(io_err(io::Error::last_os_error()));
+    }
+    // SAFETY: `fstat` succeeded and initialized `st`.
+    Ok(unsafe { st.assume_init() })
+}
+
+fn is_private_dir(st: &libc::stat) -> bool {
+    (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+        && st.st_uid == current_uid()
+        && (st.st_mode & 0o077) == 0
+}
+
+fn is_private_file(st: &libc::stat) -> bool {
+    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && st.st_uid == current_uid()
+        && (st.st_mode & 0o077) == 0
+        && st.st_nlink == 1
+        && st.st_size >= 0
+        && (st.st_size as u64) <= MAX_STATE_BYTES
+}
+
+fn open_private_dir(path: &Path) -> Result<Option<(OwnedFd, libc::stat)>, StageError> {
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| StageError::UnsafeFileType("staging path"))?;
+    // SAFETY: `cpath` is a live NUL-terminated C string.
+    let raw = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        let err = io::Error::last_os_error();
+        return if err.raw_os_error() == Some(libc::ENOENT) {
+            Ok(None)
+        } else {
+            Err(StageError::UnsafeFileType("staging directory"))
+        };
+    }
+    // SAFETY: `open` returned a freshly owned fd.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let st = fstat_fd(&fd)?;
+    if !is_private_dir(&st) {
+        return Err(StageError::UnsafeFileType("staging directory permissions"));
+    }
+    Ok(Some((fd, st)))
+}
+
+fn ensure_private_subdir(root: &Path, name: &str) -> Result<(), StageError> {
+    let path = root.join(name);
+    if open_private_dir(&path)?.is_some() {
+        return Ok(());
+    }
+    match DirBuilder::new().mode(0o700).create(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(io_err(err)),
+    }
+    open_private_dir(&path)?
+        .ok_or(StageError::UnsafeFileType("staging subdirectory"))?;
+    Ok(())
+}
+
+fn flock_fd(fd: &OwnedFd, exclusive: bool) -> Result<(), StageError> {
+    let op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
+    loop {
+        // SAFETY: `fd` is a valid open directory descriptor.
+        if unsafe { libc::flock(fd.as_raw_fd(), op) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            return Err(io_err(err));
+        }
+    }
+}
+
+fn open_locked_staging_dir(
+    staging_root: &Path,
+    create: bool,
+    exclusive: bool,
+) -> Result<Option<LockedStagingDir>, StageError> {
+    let opened = match open_private_dir(staging_root)? {
+        Some(pair) => pair,
+        None if !create => return Ok(None),
+        None => {
+            if let Some(parent) = staging_root.parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.exists()
+            {
+                fs::create_dir_all(parent).map_err(io_err)?;
+            }
+            match DirBuilder::new().mode(0o700).create(staging_root) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(io_err(err)),
+            }
+            open_private_dir(staging_root)?
+                .ok_or(StageError::UnsafeFileType("staging directory"))?
+        }
+    };
+    let (fd, initial_st) = opened;
+    flock_fd(&fd, exclusive)?;
+    let locked = LockedStagingDir { dir: fd };
+
+    let live_st = fstat_fd(&locked.dir)?;
+    let path_meta = fs::symlink_metadata(staging_root).map_err(io_err)?;
+    if !is_private_dir(&live_st)
+        || live_st.st_nlink == 0
+        || live_st.st_dev != initial_st.st_dev
+        || live_st.st_ino != initial_st.st_ino
+        || path_meta.file_type().is_symlink()
+        || path_meta.dev() != live_st.st_dev
+        || path_meta.ino() != live_st.st_ino
+    {
+        return Err(StageError::UnsafeFileType("staging directory race"));
+    }
+    Ok(Some(locked))
+}
+
+fn validate_identity(id: &PackageIdentity) -> Result<(), StageError> {
+    if is_npu_locked(&id.name) {
+        return Err(StageError::ReadOnlyLocked);
+    }
+    if !displayable(&id.name)
+        || !displayable(&id.version)
+        || id.api_version != 1
+        || !valid_hex64(&id.sha256)
+        || id.file_count == 0
+        || id.file_count > MAX_STAGE_FILES
+        || id.total_bytes > MAX_STAGE_TOTAL_BYTES
+    {
+        return Err(StageError::StateCorrupt);
+    }
+    if let Some(author) = &id.author
+        && !displayable(author)
+    {
+        return Err(StageError::StateCorrupt);
+    }
+    Ok(())
+}
+
+fn validate_state(state: &StagingState) -> Result<(), StageError> {
+    if state.format != STATE_FORMAT_VERSION || state.plugins.len() > MAX_PLUGINS {
+        return Err(StageError::StateCorrupt);
+    }
+    for (key, record) in &state.plugins {
+        if is_npu_locked(key)
+            || is_npu_locked(&record.plugin_name)
+            || is_npu_locked(&record.dir_name)
+        {
+            return Err(StageError::ReadOnlyLocked);
+        }
+        if key != &record.plugin_name
+            || !valid_dir_name(&record.dir_name)
+            || record.active.name != record.plugin_name
+            || record.cleared_owner_epochs.len() > MAX_CLEARED_OWNERS
+        {
+            return Err(StageError::StateCorrupt);
+        }
+        validate_identity(&record.active)?;
+        for owner_hash in record.cleared_owner_epochs.keys() {
+            if !valid_hex64(owner_hash) {
+                return Err(StageError::StateCorrupt);
+            }
+        }
+        if let Some(backup) = &record.backup {
+            if !valid_dir_name(&backup.backup_id)
+                || backup.dir_name != record.dir_name
+                || backup.identity.name != record.plugin_name
+            {
+                return Err(StageError::StateCorrupt);
+            }
+            validate_identity(&backup.identity)?;
+        }
+    }
+    Ok(())
+}
+
+fn load_state_locked(dir_fd: &OwnedFd) -> Result<StagingState, StageError> {
+    let name = CString::new(STATE_FILE).map_err(|_| StageError::StateCorrupt)?;
+    // SAFETY: `dir_fd` is valid and `name` is NUL-terminated.
+    let raw = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        let err = io::Error::last_os_error();
+        return if err.raw_os_error() == Some(libc::ENOENT) {
+            Ok(StagingState::empty())
+        } else {
+            Err(StageError::StateCorrupt)
+        };
+    }
+    // SAFETY: `openat` succeeded and returned an owned fd.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let st = fstat_fd(&fd)?;
+    if !is_private_file(&st) {
+        return Err(StageError::StateCorrupt);
+    }
+    let file = File::from(fd);
+    let mut data = Vec::new();
+    file.take(MAX_STATE_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| StageError::StateCorrupt)?;
+    if data.len() as u64 > MAX_STATE_BYTES {
+        return Err(StageError::StateCorrupt);
+    }
+    let state: StagingState = serde_json::from_slice(&data).map_err(|_| StageError::StateCorrupt)?;
+    validate_state(&state)?;
+    Ok(state)
+}
+
+fn save_state_locked(dir_fd: &OwnedFd, state: &StagingState) -> Result<(), StageError> {
+    validate_state(state)?;
+    let bytes = serde_json::to_vec(state).map_err(|_| StageError::StateCorrupt)?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err(StageError::LimitExceeded("state file"));
+    }
+    let target = CString::new(STATE_FILE).map_err(|_| StageError::StateCorrupt)?;
+    let tmp = CString::new(format!(".{}.json", unique_token("state-tmp")))
+        .map_err(|_| StageError::StateCorrupt)?;
+    // SAFETY: `dir_fd` is valid and `tmp` is NUL-terminated.
+    let raw = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw < 0 {
+        return Err(io_err(io::Error::last_os_error()));
+    }
+    // SAFETY: `openat` returned a newly created owned fd.
+    let mut handle = File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    if let Err(err) = handle.write_all(&bytes).and_then(|()| handle.sync_all()) {
+        drop(handle);
+        // SAFETY: `dir_fd` and `tmp` are valid.
+        unsafe {
+            libc::unlinkat(dir_fd.as_raw_fd(), tmp.as_ptr(), 0);
+        }
+        return Err(io_err(err));
+    }
+    drop(handle);
+    // SAFETY: `dir_fd`, `tmp`, and `target` are valid.
+    if unsafe {
+        libc::renameat(
+            dir_fd.as_raw_fd(),
+            tmp.as_ptr(),
+            dir_fd.as_raw_fd(),
+            target.as_ptr(),
+        )
+    } != 0
+    {
+        let err = io::Error::last_os_error();
+        // SAFETY: `dir_fd` and `tmp` are valid.
+        unsafe {
+            libc::unlinkat(dir_fd.as_raw_fd(), tmp.as_ptr(), 0);
+        }
+        return Err(io_err(err));
+    }
+    // SAFETY: `dir_fd` is a valid directory descriptor.
+    let _ = unsafe { libc::fsync(dir_fd.as_raw_fd()) };
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::os::unix::fs::symlink;
+
+    struct MockGrantStore {
+        entries: RefCell<BTreeMap<u64, Vec<grants::Entry>>>,
+        fail_revoke: RefCell<bool>,
+    }
+
+    impl MockGrantStore {
+        fn new() -> Self {
+            Self {
+                entries: RefCell::new(BTreeMap::new()),
+                fail_revoke: RefCell::new(false),
+            }
+        }
+
+        fn insert(&self, owner: u64, name: &str, version: &str, method: &str, id: &str) {
+            self.entries.borrow_mut().entry(owner).or_default().push(grants::Entry {
+                name: name.to_owned(),
+                version: version.to_owned(),
+                method: method.to_owned(),
+                root: false,
+                id: id.to_owned(),
+            });
+        }
+
+        fn set_fail_revoke(&self, fail: bool) {
+            *self.fail_revoke.borrow_mut() = fail;
+        }
+
+        fn count_for(&self, owner: u64, plugin_name: &str) -> usize {
+            self.entries
+                .borrow()
+                .get(&owner)
+                .map_or(0, |list| list.iter().filter(|e| e.name == plugin_name).count())
+        }
+    }
+
+    impl GrantStore for MockGrantStore {
+        fn list(&self, owner: u64) -> Option<Vec<grants::Entry>> {
+            Some(self.entries.borrow().get(&owner).cloned().unwrap_or_default())
+        }
+
+        fn revoke_outcome(&self, owner: u64, id: &str) -> grants::RevokeOutcome {
+            if *self.fail_revoke.borrow() {
+                return grants::RevokeOutcome::Failed;
+            }
+            let mut map = self.entries.borrow_mut();
+            let Some(list) = map.get_mut(&owner) else {
+                return grants::RevokeOutcome::NotFound;
+            };
+            let before = list.len();
+            list.retain(|entry| entry.id != id);
+            if list.len() != before {
+                grants::RevokeOutcome::Removed
+            } else {
+                grants::RevokeOutcome::NotFound
+            }
+        }
+    }
+
+    fn write_plugin_fixture(
+        dir: &Path,
+        name: &str,
+        version: &str,
+        root: bool,
+        script_body: &str,
+    ) {
+        fs::create_dir_all(dir.join("dist")).unwrap();
+        let flags = if root { r#"["root"]"# } else { "[]" };
+        let manifest = format!(
+            r#"{{"name":"{name}","api_version":1,"author":"Aurora QA","flags":{flags}}}"#
+        );
+        let package = format!(r#"{{"version":"{version}"}}"#);
+        fs::write(dir.join("plugin.json"), manifest).unwrap();
+        fs::write(dir.join("package.json"), package).unwrap();
+        fs::write(dir.join("dist/index.js"), script_body).unwrap();
+    }
+
+    fn setup_homebrew() -> (tempfile::TempDir, PluginLifecycle) {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("plugins")).unwrap();
+        let lifecycle = PluginLifecycle::for_homebrew(tmp.path());
+        (tmp, lifecycle)
+    }
+
+    #[test]
+    fn install_preview_and_commit_persists_state_and_cleans_cancelled_stage() {
+        let (tmp, lifecycle) = setup_homebrew();
+        let src = tmp.path().join("src-powertools-v1");
+        write_plugin_fixture(&src, "PowerTools", "1.0.0", false, "export default 1;");
+        let digest = compute_package_digest(&src).unwrap();
+
+        let cancelled = lifecycle
+            .preview_install(&src, "powertools", &digest)
+            .unwrap();
+        let preview = cancelled.preview().clone();
+        assert_eq!(preview.operation, Operation::Install);
+        assert_eq!(preview.plugin_name, "PowerTools");
+        assert_eq!(preview.dir_name, "powertools");
+        assert!(preview.current.is_none());
+        assert_eq!(preview.target.version, "1.0.0");
+        assert_eq!(preview.target.sha256, digest);
+        assert!(!preview.will_create_backup);
+        assert!(preview.will_invalidate_grants);
+        assert!(!preview.requests_root);
+
+        let work_path = cancelled.staged_dir.clone().unwrap();
+        assert!(work_path.exists());
+        drop(cancelled);
+        assert!(!work_path.exists());
+        assert!(!tmp.path().join("plugins/powertools").exists());
+
+        let store = MockGrantStore::new();
+        let plan = lifecycle
+            .preview_install(&src, "powertools", &digest)
+            .unwrap();
+        let outcome = plan.commit_with_grants(Some(77), &store).unwrap();
+        assert_eq!(outcome.operation, Operation::Install);
+        assert_eq!(outcome.active.version, "1.0.0");
+        assert_eq!(outcome.active.sha256, digest);
+        assert!(outcome.backup.is_none());
+        assert_eq!(outcome.grants, GrantInvalidation::Cleared { revoked: 0 });
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("plugins/powertools/dist/index.js")).unwrap(),
+            "export default 1;"
+        );
+
+        let state_path = tmp.path().join(".aurora-stage/state.json");
+        assert_eq!(fs::symlink_metadata(&state_path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::symlink_metadata(tmp.path().join(".aurora-stage"))
+                .unwrap()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let loaded = lifecycle.load_state().unwrap();
+        let record = loaded.plugins.get("PowerTools").unwrap();
+        assert_eq!(record.active.version, "1.0.0");
+        assert_eq!(record.active.sha256, digest);
+        assert_eq!(record.transition_count, 1);
+
+        assert_eq!(
+            lifecycle.preview_install(&src, "powertools", &digest).err(),
+            Some(StageError::AlreadyInstalled)
+        );
+    }
+
+    #[test]
+    fn upgrade_preserves_rollback_backup_and_restores_atomically() {
+        let (tmp, lifecycle) = setup_homebrew();
+        let store = MockGrantStore::new();
+
+        let src_v1 = tmp.path().join("src-v1");
+        write_plugin_fixture(&src_v1, "PowerTools", "1.0.0", false, "export default 'v1';");
+        let digest_v1 = compute_package_digest(&src_v1).unwrap();
+        lifecycle
+            .preview_install(&src_v1, "powertools", &digest_v1)
+            .unwrap()
+            .commit_with_grants(Some(10), &store)
+            .unwrap();
+
+        let src_v2 = tmp.path().join("src-v2");
+        write_plugin_fixture(&src_v2, "PowerTools", "2.0.0", true, "export default 'v2';");
+        let digest_v2 = compute_package_digest(&src_v2).unwrap();
+
+        let upgrade = lifecycle
+            .preview_upgrade(&src_v2, "powertools", &digest_v2)
+            .unwrap();
+        assert_eq!(upgrade.preview().operation, Operation::Upgrade);
+        assert_eq!(upgrade.preview().current.as_ref().unwrap().version, "1.0.0");
+        assert_eq!(upgrade.preview().target.version, "2.0.0");
+        assert!(upgrade.preview().will_create_backup);
+        assert!(upgrade.preview().requests_root);
+        assert!(upgrade.preview().root_escalated);
+
+        let upgraded = upgrade.commit_with_grants(Some(10), &store).unwrap();
+        assert_eq!(upgraded.active.version, "2.0.0");
+        assert_eq!(upgraded.active.sha256, digest_v2);
+        let backup = upgraded.backup.expect("upgrade must preserve rollback backup");
+        assert_eq!(backup.identity.version, "1.0.0");
+        assert_eq!(backup.identity.sha256, digest_v1);
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("plugins/powertools/dist/index.js")).unwrap(),
+            "export default 'v2';"
+        );
+        let backup_dir = tmp
+            .path()
+            .join(".aurora-stage/backups")
+            .join(&backup.backup_id);
+        assert_eq!(
+            fs::read_to_string(backup_dir.join("dist/index.js")).unwrap(),
+            "export default 'v1';"
+        );
+
+        let rollback = lifecycle.preview_rollback("PowerTools").unwrap();
+        assert_eq!(rollback.preview().operation, Operation::Rollback);
+        assert_eq!(rollback.preview().current.as_ref().unwrap().version, "2.0.0");
+        assert_eq!(rollback.preview().target.version, "1.0.0");
+        assert!(rollback.preview().will_invalidate_grants);
+
+        let restored = rollback.commit_with_grants(Some(10), &store).unwrap();
+        assert_eq!(restored.operation, Operation::Rollback);
+        assert_eq!(restored.active.version, "1.0.0");
+        assert_eq!(restored.active.sha256, digest_v1);
+        assert!(restored.backup.is_none());
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("plugins/powertools/dist/index.js")).unwrap(),
+            "export default 'v1';"
+        );
+        assert!(!backup_dir.exists());
+
+        assert_eq!(
+            lifecycle.preview_rollback("PowerTools").err(),
+            Some(StageError::NoRollbackBackup)
+        );
+    }
+
+    #[test]
+    fn corrupt_manifests_tampered_digests_and_symlinks_fail_closed() {
+        let (tmp, lifecycle) = setup_homebrew();
+        let store = MockGrantStore::new();
+
+        // Corrupt JSON manifest.
+        let bad_json = tmp.path().join("bad-json");
+        fs::create_dir_all(bad_json.join("dist")).unwrap();
+        fs::write(bad_json.join("plugin.json"), "{not-json").unwrap();
+        fs::write(bad_json.join("package.json"), r#"{"version":"1.0.0"}"#).unwrap();
+        fs::write(bad_json.join("dist/index.js"), "export default 1;").unwrap();
+        assert!(matches!(
+            compute_package_digest(&bad_json),
+            Err(StageError::CorruptManifest(_))
+        ));
+
+        // Bidi override in manifest name.
+        let bad_bidi = tmp.path().join("bad-bidi");
+        write_plugin_fixture(&bad_bidi, "Evil\u{202e}Plugin", "1.0.0", false, "export default 1;");
+        assert!(matches!(
+            compute_package_digest(&bad_bidi),
+            Err(StageError::CorruptManifest(_))
+        ));
+
+        // Unsupported api_version.
+        let bad_api = tmp.path().join("bad-api");
+        fs::create_dir_all(bad_api.join("dist")).unwrap();
+        fs::write(bad_api.join("plugin.json"), r#"{"name":"Tool","api_version":2}"#).unwrap();
+        fs::write(bad_api.join("package.json"), r#"{"version":"1.0.0"}"#).unwrap();
+        fs::write(bad_api.join("dist/index.js"), "export default 1;").unwrap();
+        assert!(matches!(
+            compute_package_digest(&bad_api),
+            Err(StageError::CorruptManifest(_))
+        ));
+
+        // Empty dist/index.js.
+        let empty_entry = tmp.path().join("empty-entry");
+        write_plugin_fixture(&empty_entry, "Tool", "1.0.0", false, "   \n");
+        assert!(matches!(
+            compute_package_digest(&empty_entry),
+            Err(StageError::CorruptManifest(_))
+        ));
+
+        // Symlink inside package.
+        let symlink_pkg = tmp.path().join("symlink-pkg");
+        write_plugin_fixture(&symlink_pkg, "Tool", "1.0.0", false, "export default 1;");
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, "secret").unwrap();
+        symlink(&outside, symlink_pkg.join("leak.txt")).unwrap();
+        assert!(matches!(
+            compute_package_digest(&symlink_pkg),
+            Err(StageError::UnsafeFileType(_))
+        ));
+
+        // Digest mismatch rejects install without touching plugins_root.
+        let valid_v1 = tmp.path().join("valid-v1");
+        write_plugin_fixture(&valid_v1, "Tool", "1.0.0", false, "export default 1;");
+        let digest_v1 = compute_package_digest(&valid_v1).unwrap();
+        let wrong_digest = "0".repeat(64);
+        assert_eq!(
+            lifecycle.preview_install(&valid_v1, "tool", &wrong_digest).err(),
+            Some(StageError::DigestMismatch)
+        );
+        assert!(!tmp.path().join("plugins/tool").exists());
+
+        // Post-preview tamper of staged copy is caught on commit.
+        let plan = lifecycle.preview_install(&valid_v1, "tool", &digest_v1).unwrap();
+        fs::write(
+            plan.staged_dir.as_ref().unwrap().join("dist/index.js"),
+            "export default 'tampered';",
+        )
+        .unwrap();
+        assert_eq!(
+            plan.commit_with_grants(Some(1), &store).err(),
+            Some(StageError::DigestMismatch)
+        );
+        assert!(!tmp.path().join("plugins/tool").exists());
+
+        // Tampered rollback backup is rejected and leaves live v2 intact.
+        lifecycle
+            .preview_install(&valid_v1, "tool", &digest_v1)
+            .unwrap()
+            .commit_with_grants(Some(1), &store)
+            .unwrap();
+        let valid_v2 = tmp.path().join("valid-v2");
+        write_plugin_fixture(&valid_v2, "Tool", "2.0.0", false, "export default 2;");
+        let digest_v2 = compute_package_digest(&valid_v2).unwrap();
+        let upgraded = lifecycle
+            .preview_upgrade(&valid_v2, "tool", &digest_v2)
+            .unwrap()
+            .commit_with_grants(Some(1), &store)
+            .unwrap();
+        let backup_id = upgraded.backup.unwrap().backup_id;
+        fs::write(
+            tmp.path()
+                .join(".aurora-stage/backups")
+                .join(backup_id)
+                .join("dist/index.js"),
+            "export default 'corrupted-backup';",
+        )
+        .unwrap();
+        assert_eq!(
+            lifecycle.preview_rollback("Tool").err(),
+            Some(StageError::DigestMismatch)
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("plugins/tool/dist/index.js")).unwrap(),
+            "export default 2;"
+        );
+    }
+
+    #[test]
+    fn odin3_npu_power_read_only_lock_cannot_be_weakened() {
+        let (tmp, lifecycle) = setup_homebrew();
+
+        assert!(is_npu_locked("Odin3 NPU Power"));
+        assert!(is_npu_locked("odin3 npu power"));
+        assert!(is_npu_locked("odin3-npu-power"));
+        assert!(is_npu_locked("NPU Control"));
+        assert!(!is_npu_locked("InputPlumber"));
+        assert!(!is_npu_locked("PowerTools"));
+
+        // Install of Odin3 NPU Power is rejected fail-closed.
+        let npu_src = tmp.path().join("src-npu");
+        write_plugin_fixture(&npu_src, ODIN3_NPU_POWER, "0.2.0", false, "export default 2;");
+        assert_eq!(
+            compute_package_digest(&npu_src).err(),
+            Some(StageError::ReadOnlyLocked)
+        );
+        assert_eq!(
+            lifecycle
+                .preview_install(&npu_src, "safe-dir", &"a".repeat(64))
+                .err(),
+            Some(StageError::ReadOnlyLocked)
+        );
+
+        // Even an ordinary plugin targeting an NPU-named directory is rejected.
+        let normal_src = tmp.path().join("src-normal");
+        write_plugin_fixture(&normal_src, "PowerTools", "1.0.0", false, "export default 1;");
+        let normal_digest = compute_package_digest(&normal_src).unwrap();
+        assert_eq!(
+            lifecycle
+                .preview_install(&normal_src, "odin3-npu-power", &normal_digest)
+                .err(),
+            Some(StageError::ReadOnlyLocked)
+        );
+
+        // Pre-installed Odin3 NPU Power cannot be upgraded even via a renamed manifest.
+        let live_npu = tmp.path().join("plugins/power-slot");
+        write_plugin_fixture(&live_npu, ODIN3_NPU_POWER, "0.1.1", false, "export default 'locked';");
+        assert_eq!(
+            lifecycle
+                .preview_upgrade(&normal_src, "power-slot", &normal_digest)
+                .err(),
+            Some(StageError::ReadOnlyLocked)
+        );
+        assert_eq!(
+            fs::read_to_string(live_npu.join("dist/index.js")).unwrap(),
+            "export default 'locked';"
+        );
+
+        // Rollback on Odin3 NPU Power is rejected unconditionally.
+        assert_eq!(
+            lifecycle.preview_rollback(ODIN3_NPU_POWER).err(),
+            Some(StageError::ReadOnlyLocked)
+        );
+
+        // Tampering state.json to inject an NPU record fails closed on load.
+        let (tmp_tamper, lifecycle_tamper) = setup_homebrew();
+        let stage_dir = tmp_tamper.path().join(".aurora-stage");
+        DirBuilder::new().mode(0o700).create(&stage_dir).unwrap();
+        let fake_state = StagingState {
+            format: STATE_FORMAT_VERSION,
+            plugins: BTreeMap::from([(
+                ODIN3_NPU_POWER.to_owned(),
+                PluginRecord {
+                    plugin_name: ODIN3_NPU_POWER.to_owned(),
+                    dir_name: "power-slot".to_owned(),
+                    active: PackageIdentity {
+                        name: ODIN3_NPU_POWER.to_owned(),
+                        version: "0.1.1".to_owned(),
+                        api_version: 1,
+                        root: false,
+                        author: None,
+                        sha256: "b".repeat(64),
+                        file_count: 3,
+                        total_bytes: 128,
+                    },
+                    backup: None,
+                    transition_count: 1,
+                    grant_epoch: 1,
+                    pending_grant_invalidation: false,
+                    cleared_owner_epochs: BTreeMap::new(),
+                    updated_unix_secs: 1,
+                },
+            )]),
+        };
+        let state_path = stage_dir.join(STATE_FILE);
+        fs::write(&state_path, serde_json::to_vec(&fake_state).unwrap()).unwrap();
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(lifecycle_tamper.load_state().err(), Some(StageError::ReadOnlyLocked));
+    }
+
+    #[test]
+    fn version_and_digest_changes_invalidate_always_allow_grants_automatically() {
+        let (tmp, lifecycle) = setup_homebrew();
+        let store = MockGrantStore::new();
+        let owner_a = 76561198000000001u64;
+        let owner_b = 76561198000000002u64;
+
+        // Install v1.0.0.
+        let src_v1 = tmp.path().join("src-v1");
+        write_plugin_fixture(&src_v1, "PowerTools", "1.0.0", false, "export default 'v1';");
+        let digest_v1 = compute_package_digest(&src_v1).unwrap();
+        lifecycle
+            .preview_install(&src_v1, "powertools", &digest_v1)
+            .unwrap()
+            .commit_with_grants(Some(owner_a), &store)
+            .unwrap();
+
+        // Seed Always-Allow grants for both owners plus an unrelated plugin.
+        store.insert(owner_a, "PowerTools", "1.0.0", "set_tdp", &"1".repeat(64));
+        store.insert(owner_a, "PowerTools", "1.0.0", "local_bridge_read", &"2".repeat(64));
+        store.insert(owner_a, "CSS Loader", "1.5.0", "apply_theme", &"3".repeat(64));
+        store.insert(owner_b, "PowerTools", "1.0.0", "set_tdp", &"4".repeat(64));
+
+        // Digest-only upgrade (same version string, different code) revokes owner_a's grants.
+        let src_v1_patched = tmp.path().join("src-v1-patched");
+        write_plugin_fixture(
+            &src_v1_patched,
+            "PowerTools",
+            "1.0.0",
+            false,
+            "export default 'v1-patched';",
+        );
+        let digest_v1_patched = compute_package_digest(&src_v1_patched).unwrap();
+        assert_ne!(digest_v1, digest_v1_patched);
+        let patched = lifecycle
+            .preview_upgrade(&src_v1_patched, "powertools", &digest_v1_patched)
+            .unwrap()
+            .commit_with_grants(Some(owner_a), &store)
+            .unwrap();
+        assert_eq!(patched.grants, GrantInvalidation::Cleared { revoked: 2 });
+        assert_eq!(store.count_for(owner_a, "PowerTools"), 0);
+        assert_eq!(store.count_for(owner_a, "CSS Loader"), 1);
+
+        // Version upgrade (1.0.0 -> 2.0.0) with simulated revoke failure fails closed
+        // and leaves pending_grant_invalidation armed until reconcile succeeds.
+        store.insert(owner_a, "PowerTools", "1.0.0", "set_tdp", &"5".repeat(64));
+        store.set_fail_revoke(true);
+        let src_v2 = tmp.path().join("src-v2");
+        write_plugin_fixture(&src_v2, "PowerTools", "2.0.0", false, "export default 'v2';");
+        let digest_v2 = compute_package_digest(&src_v2).unwrap();
+        let upgraded = lifecycle
+            .preview_upgrade(&src_v2, "powertools", &digest_v2)
+            .unwrap()
+            .commit_with_grants(Some(owner_a), &store)
+            .unwrap();
+        assert_eq!(
+            upgraded.grants,
+            GrantInvalidation::Incomplete {
+                revoked: 0,
+                failed: 1,
+            }
+        );
+        assert!(
+            lifecycle
+                .load_state()
+                .unwrap()
+                .plugins
+                .get("PowerTools")
+                .unwrap()
+                .pending_grant_invalidation
+        );
+
+        // Reconcile once the grant store recovers.
+        store.set_fail_revoke(false);
+        assert_eq!(
+            lifecycle.reconcile_pending_grants(owner_a, &store).unwrap(),
+            GrantInvalidation::Cleared { revoked: 1 }
+        );
+        assert_eq!(store.count_for(owner_a, "PowerTools"), 0);
+        assert_eq!(
+            lifecycle.reconcile_pending_grants(owner_a, &store).unwrap(),
+            GrantInvalidation::NotRequired
+        );
+
+        // Rollback (2.0.0 -> 1.0.0) invalidates v2.0.0 grants automatically.
+        store.insert(owner_a, "PowerTools", "2.0.0", "set_tdp", &"6".repeat(64));
+        let rolled = lifecycle
+            .preview_rollback("PowerTools")
+            .unwrap()
+            .commit_with_grants(Some(owner_a), &store)
+            .unwrap();
+        assert_eq!(rolled.grants, GrantInvalidation::Cleared { revoked: 1 });
+        assert_eq!(store.count_for(owner_a, "PowerTools"), 0);
+
+        // Owner B (offline during upgrade and rollback) has stale v1 grants
+        // purged on reconcile so rollback cannot silently resurrect them.
+        assert_eq!(store.count_for(owner_b, "PowerTools"), 1);
+        assert_eq!(
+            lifecycle.reconcile_pending_grants(owner_b, &store).unwrap(),
+            GrantInvalidation::Cleared { revoked: 1 }
+        );
+        assert_eq!(store.count_for(owner_b, "PowerTools"), 0);
+        assert_eq!(
+            lifecycle.reconcile_pending_grants(owner_b, &store).unwrap(),
+            GrantInvalidation::NotRequired
+        );
+        assert_eq!(store.count_for(owner_a, "CSS Loader"), 1);
+    }
+}

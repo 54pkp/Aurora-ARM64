@@ -4,27 +4,76 @@ base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$base"
 role=${AURORA_WAYLAND_SESSION:-${AURORA_KWIN_SESSION:-}}
 unset AURORA_ODIN_SESSION AURORA_WAYLAND_SESSION AURORA_KWIN_SESSION AURORA_WAYLAND_PROBE
+# Always restore the user's config home (even on desktop fallback) so user data
+# is preserved and never redirected into a compositor's private config folder.
+if [ "${AURORA_PREVIOUS_CONFIG+x}" = x ]; then
+  if [ -n "$AURORA_PREVIOUS_CONFIG" ]; then
+    export XDG_CONFIG_HOME="$AURORA_PREVIOUS_CONFIG"
+  else
+    unset XDG_CONFIG_HOME
+  fi
+  unset AURORA_PREVIOUS_CONFIG
+fi
+# Never mutate this directory, user data, or any sibling rollback bundle.
+if [ ! -f "$base/aurora" ] || [ ! -x "$base/aurora" ]; then
+  printf '%s\n' "launch-aurora: missing or non-executable $base/aurora; user data untouched; launch a working rollback bundle" >&2
+  exit 127
+fi
 if [ -n "$role" ]; then
-  : "${WAYLAND_DISPLAY:?missing compositor socket}"
+  case "$role" in
+    probe|drm) ;;
+    *)
+      printf '%s\n' "launch-aurora: unsupported session role '$role'; user data untouched" >&2
+      exit 2
+      ;;
+  esac
+  if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    printf '%s\n' "launch-aurora: missing compositor socket (WAYLAND_DISPLAY); controller untouched" >&2
+    exit 1
+  fi
   if [ "${AURORA_ODIN_GAME_LSFG+x}" != x ]; then
-    . "$base/libexec/odin3-shell-graphics"
+    if [ -r "$base/libexec/odin3-shell-graphics" ]; then
+      . "$base/libexec/odin3-shell-graphics"
+    else
+      printf '%s\n' "launch-aurora: missing libexec/odin3-shell-graphics; using safe graphics defaults" >&2
+      if [ "${DISABLE_LSFG_SGSR+x}" = x ]; then
+        export AURORA_ODIN_GAME_LSFG="set:$DISABLE_LSFG_SGSR"
+      else
+        export AURORA_ODIN_GAME_LSFG=unset
+      fi
+      unset ENABLE_GAMESCOPE_WSI
+      export DISABLE_GAMESCOPE_WSI=1
+    fi
   fi
   export DISABLE_LSFG_SGSR=1 AURORA_ODIN_SESSION=1
-  if [ "${AURORA_PREVIOUS_CONFIG+x}" = x ]; then
-    if [ -n "$AURORA_PREVIOUS_CONFIG" ]; then
-      export XDG_CONFIG_HOME="$AURORA_PREVIOUS_CONFIG"
-    else
-      unset XDG_CONFIG_HOME
-    fi
-    unset AURORA_PREVIOUS_CONFIG
-  fi
   if [ "$role" = probe ]; then
     # Probe has no user account, gamepad or X11 connection.
     unset DISPLAY
     export AURORA_WAYLAND_PROBE=1
     exec "$base/aurora" --separate --demo --no-local --no-auto-login --lang=zh-CN --steam-deck
   fi
-  [ "$role" = drm ] || exit 2
+fi
+# Web helper failure must never block opening Aurora or the local library.
+if [ -n "${AURORA_HTML_HELPER:-}" ]; then
+  if [ ! -f "$AURORA_HTML_HELPER" ] || [ ! -x "$AURORA_HTML_HELPER" ]; then
+    printf '%s\n' "launch-aurora: ignoring unusable AURORA_HTML_HELPER; continuing into local library" >&2
+    unset AURORA_HTML_HELPER
+  fi
+fi
+if [ -z "${AURORA_HTML_HELPER:-}" ]; then
+  if [ -f "$base/libexec/aurora-html-helper" ] && [ -x "$base/libexec/aurora-html-helper" ]; then
+    if [ ! -f "$base/aurora-html-helper" ] || [ ! -x "$base/aurora-html-helper" ]; then
+      printf '%s\n' "launch-aurora: wrapper aurora-html-helper unavailable; falling back to libexec/aurora-html-helper" >&2
+      export AURORA_HTML_HELPER="$base/libexec/aurora-html-helper"
+    elif [ -d "$base/webkit/usr" ] && { [ ! -x /usr/bin/bwrap ] || [ ! -d "$base/webkit/usr/libexec/webkit2gtk-4.1" ] || [ ! -d "$base/webkit/usr/lib64" ]; }; then
+      printf '%s\n' "launch-aurora: bundled WebKit sandbox unavailable; falling back to system WebKit helper" >&2
+      export AURORA_HTML_HELPER="$base/libexec/aurora-html-helper"
+    fi
+  else
+    printf '%s\n' "launch-aurora: web helper unavailable; continuing into local library without webview" >&2
+  fi
+fi
+if [ "$role" = drm ]; then
   "$base/aurora" --odin-controller-guard "$$" &
 fi
 exec "$base/aurora" --steam-deck --odin-default-zh-cn "$@"

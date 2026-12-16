@@ -1,15 +1,15 @@
 //! Read-only preflight for standalone Odin launches. A missing mount or a
 //! missing selected tool must stop before Workshop, cloud and prefix setup.
 use model::LaunchOption;
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 pub(super) const LIBRARY: &str = "The game folder is unavailable. Check the library drive or SD card.";
 pub(super) const GAME_FILE: &str = "The game executable is missing. Verify the game files.";
 pub(super) const CHOICE: &str = "The installed game files do not match the saved platform. Open Compatibility and choose an installed version.";
 pub(super) const MISSING_TOOL: &str = "The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.";
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 const PROTON_PERMISSION: &str = "The selected Proton launcher is not executable. Check its permissions or select another version in Compatibility.";
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 const PROTON_ACCESS: &str = "Cannot access the selected Proton launcher. Check library drive permissions or select another version in Compatibility.";
 pub(super) const MISSING_GLOBAL: &str =
     "The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game.";
@@ -128,21 +128,218 @@ pub(super) fn tool(
     // own entry point and is checked by runtime_for instead.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if selected.runtime_app.unwrap_or(0) == 0 {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(selected.script())
-            .map(|m| m.is_file().then(|| m.permissions().mode()));
-        direct_script(mode)?;
+        check_tool_script(&selected.script(), true)?;
     }
     Ok(selected)
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn check_tool_script(script: &Path, direct: bool) -> Result<(), &'static str> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(script)
+        .map(|m| m.is_file().then(|| m.permissions().mode()));
+    if direct {
+        direct_script(mode)
+    } else {
+        match mode {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(PROTON_ACCESS),
+            Err(_) | Ok(None) => Err(MISSING_TOOL),
+            Ok(Some(_)) => Ok(()),
+        }
+    }
+}
+
 fn direct_script(mode: std::io::Result<Option<u32>>) -> Result<(), &'static str> {
     match mode {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(PROTON_ACCESS),
         Err(_) | Ok(None) => Err(MISSING_TOOL),
         Ok(Some(bits)) if bits & 0o111 == 0 => Err(PROTON_PERMISSION),
         Ok(Some(_)) => Ok(()),
+    }
+}
+
+/// Host Wine redirection variables that must not leak from a parent shell into
+/// a Proton launch (they can corrupt the prefix or spawn a mismatched host
+/// `wineserver`). Explicit player Launch Options are applied later via
+/// `UserOptions::wrap` and continue to win.
+const STALE_WINE_ENV: &[&str] = &[
+    "WINEPREFIX",
+    "WINESERVER",
+    "WINELOADER",
+    "WINEDLLPATH",
+    "WINEARCH",
+];
+
+fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
+    if !path.as_os_str().is_empty() && !out.iter().any(|existing| existing == &path) {
+        out.push(path);
+    }
+}
+
+fn library_root_of(dir: &Path) -> Option<PathBuf> {
+    if dir.parent().and_then(|p| p.file_name()) == Some(OsStr::new("common")) {
+        dir.parent().and_then(Path::parent).map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
+/// Colon-separated `STEAM_COMPAT_TOOL_PATHS` exposing the compatibility tool
+/// folder and Steam Linux Runtime folder (e.g. `SteamLinuxRuntime_4-arm64`) to
+/// pressure-vessel, preserving any inherited entries.
+pub(super) fn compat_tool_paths(
+    tool_dir: &Path,
+    runtime_entry: Option<&Path>,
+    inherited: Option<&OsStr>,
+) -> Option<OsString> {
+    let mut paths = Vec::new();
+    push_unique_path(&mut paths, tool_dir.to_path_buf());
+    if let Some(runtime_dir) = runtime_entry.and_then(Path::parent) {
+        push_unique_path(&mut paths, runtime_dir.to_path_buf());
+    }
+    if let Some(existing) = inherited {
+        for path in std::env::split_paths(existing) {
+            push_unique_path(&mut paths, path);
+        }
+    }
+    if paths.is_empty() {
+        None
+    } else {
+        std::env::join_paths(&paths).ok()
+    }
+}
+
+/// Colon-separated `STEAM_COMPAT_LIBRARY_PATHS` covering both the game's
+/// library (e.g. SD card) and the Steam/tool/runtime library (e.g. internal
+/// storage), preserving any inherited entries without duplicates.
+pub(super) fn compat_library_paths(
+    game_library: Option<&Path>,
+    steam_root: &Path,
+    tool_dir: &Path,
+    runtime_entry: Option<&Path>,
+    inherited: Option<&OsStr>,
+) -> Option<OsString> {
+    let mut paths = Vec::new();
+    if let Some(lib) = game_library {
+        push_unique_path(&mut paths, lib.to_path_buf());
+    }
+    if !steam_root.as_os_str().is_empty() {
+        push_unique_path(&mut paths, steam_root.join("steamapps"));
+    }
+    if let Some(lib) = library_root_of(tool_dir) {
+        push_unique_path(&mut paths, lib);
+    }
+    if let Some(lib) = runtime_entry.and_then(Path::parent).and_then(library_root_of) {
+        push_unique_path(&mut paths, lib);
+    }
+    if let Some(existing) = inherited {
+        for path in std::env::split_paths(existing) {
+            push_unique_path(&mut paths, path);
+        }
+    }
+    if paths.is_empty() {
+        None
+    } else {
+        std::env::join_paths(&paths).ok()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn configure_proton_env_with(
+    cmd: &mut Command,
+    tool: &local::compat::CompatTool,
+    runtime_entry: Option<&Path>,
+    steam_root: &Path,
+    data: &Path,
+    install_dir: &Path,
+    game_library: Option<&Path>,
+    app_id: model::AppId,
+    inherited_tool_paths: Option<&OsStr>,
+    inherited_library_paths: Option<&OsStr>,
+    inherited_proton_arm64: Option<&OsStr>,
+) {
+    // Clear stale host Wine redirections while preserving FEX_*, PROTON_*,
+    // WINEDLLOVERRIDES, DXVK_*, VKD3D_*, TU_DEBUG, and any Launch Options.
+    for &key in STALE_WINE_ENV {
+        cmd.env_remove(key);
+    }
+    cmd.env("STEAM_COMPAT_DATA_PATH", data)
+        .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_root)
+        .env("STEAM_COMPAT_INSTALL_PATH", install_dir)
+        .env("STEAM_COMPAT_APP_ID", app_id.to_string());
+    if let Some(libs) = compat_library_paths(
+        game_library,
+        steam_root,
+        &tool.dir,
+        runtime_entry,
+        inherited_library_paths,
+    ) {
+        cmd.env("STEAM_COMPAT_LIBRARY_PATHS", libs);
+    } else if let Some(lib) = game_library {
+        cmd.env("STEAM_COMPAT_LIBRARY_PATHS", lib);
+    }
+    if let Some(tools) = compat_tool_paths(&tool.dir, runtime_entry, inherited_tool_paths) {
+        cmd.env("STEAM_COMPAT_TOOL_PATHS", tools);
+    }
+    // Proton ARM64 (FEX / ARM64EC) honors PROTON_USE_ARM64=1. Set it only when
+    // unset in the inherited environment so explicit session/user settings win.
+    if tool.is_arm64() && inherited_proton_arm64.is_none() {
+        cmd.env("PROTON_USE_ARM64", "1");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn configure_proton_env(
+    cmd: &mut Command,
+    tool: &local::compat::CompatTool,
+    runtime_entry: Option<&Path>,
+    steam_root: &Path,
+    data: &Path,
+    install_dir: &Path,
+    game_library: Option<&Path>,
+    app_id: model::AppId,
+) {
+    let inherited_tools = std::env::var_os("STEAM_COMPAT_TOOL_PATHS");
+    let inherited_libs = std::env::var_os("STEAM_COMPAT_LIBRARY_PATHS");
+    let inherited_arm64 = std::env::var_os("PROTON_USE_ARM64");
+    configure_proton_env_with(
+        cmd,
+        tool,
+        runtime_entry,
+        steam_root,
+        data,
+        install_dir,
+        game_library,
+        app_id,
+        inherited_tools.as_deref(),
+        inherited_libs.as_deref(),
+        inherited_arm64.as_deref(),
+    );
+}
+
+/// On Odin standalone Wayland (outside Gamescope), an inherited
+/// `ENABLE_GAMESCOPE_WSI=1` breaks Proton Vulkan swapchains (e.g. TUNIC).
+/// Scrub it and default `DISABLE_GAMESCOPE_WSI=1` unless already set explicitly.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn scrub_non_gamescope_wsi(
+    cmd: &mut Command,
+    wayland_display: Option<&OsStr>,
+    gamescope_display: Option<&OsStr>,
+    inherited_disable_wsi: Option<&OsStr>,
+) {
+    let wayland = wayland_display.is_some_and(|v| !v.is_empty());
+    let gamescope = gamescope_display.is_some_and(|v| !v.is_empty());
+    if !wayland || gamescope {
+        return;
+    }
+    let explicit = cmd.get_envs().any(|(name, _)| {
+        name == OsStr::new("ENABLE_GAMESCOPE_WSI") || name == OsStr::new("DISABLE_GAMESCOPE_WSI")
+    });
+    if explicit {
+        return;
+    }
+    cmd.env_remove("ENABLE_GAMESCOPE_WSI");
+    if inherited_disable_wsi.is_none() {
+        cmd.env("DISABLE_GAMESCOPE_WSI", "1");
     }
 }
 
@@ -431,5 +628,284 @@ mod tests {
                 .any(|(k, v)| k == "STEAM_COMPAT_DATA_PATH" && v == Some(prefix.as_os_str()))
         );
         assert!(!apps.join("compatdata/0").exists());
+    }
+
+    #[test]
+    fn proton_arm64_env_preserves_fex_and_scrubs_stale_host_wine_vars() {
+        use std::collections::HashMap;
+        let steam_root = Path::new("/internal/Steam");
+        let tool_dir = Path::new("/internal/Steam/steamapps/common/Proton 11.0 (ARM64)");
+        let runtime_entry = Path::new("/internal/Steam/steamapps/common/SteamLinuxRuntime_4-arm64/_v2-entry-point");
+        let install_dir = Path::new("/sd/SteamLibrary/steamapps/common/TUNIC");
+        let game_lib = Path::new("/sd/SteamLibrary/steamapps");
+        let data = Path::new("/sd/SteamLibrary/steamapps/compatdata/553420");
+        let arm_tool = local::compat::CompatTool {
+            app_id: Some(4_628_740),
+            name: "proton_11-arm64".into(),
+            display: "Proton 11.0 (ARM64)".into(),
+            dir: tool_dir.to_path_buf(),
+            runtime_app: Some(4_185_400),
+        };
+
+        let mut cmd = Command::new(runtime_entry);
+        configure_proton_env_with(
+            &mut cmd,
+            &arm_tool,
+            Some(runtime_entry),
+            steam_root,
+            data,
+            install_dir,
+            Some(game_lib),
+            553420,
+            Some(OsStr::new("/extra/tools")),
+            Some(OsStr::new("/extra/lib/steamapps")),
+            None,
+        );
+        let envs: HashMap<OsString, Option<OsString>> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+            .collect();
+        for &key in STALE_WINE_ENV {
+            assert_eq!(envs.get(OsStr::new(key)), Some(&None), "stale {key} must be scrubbed");
+        }
+        assert_eq!(envs.get(OsStr::new("PROTON_USE_ARM64")), Some(&Some(OsString::from("1"))));
+        let tool_paths: Vec<PathBuf> = std::env::split_paths(
+            envs.get(OsStr::new("STEAM_COMPAT_TOOL_PATHS")).unwrap().as_ref().unwrap(),
+        )
+        .collect();
+        assert_eq!(
+            tool_paths,
+            vec![
+                tool_dir.to_path_buf(),
+                runtime_entry.parent().unwrap().to_path_buf(),
+                PathBuf::from("/extra/tools"),
+            ]
+        );
+        let lib_paths: Vec<PathBuf> = std::env::split_paths(
+            envs.get(OsStr::new("STEAM_COMPAT_LIBRARY_PATHS")).unwrap().as_ref().unwrap(),
+        )
+        .collect();
+        assert_eq!(
+            lib_paths,
+            vec![
+                game_lib.to_path_buf(),
+                steam_root.join("steamapps"),
+                PathBuf::from("/extra/lib/steamapps"),
+            ]
+        );
+
+        // User Launch Options (FEX_*, PROTON_*, WINEDLLOVERRIDES, explicit PROTON_USE_ARM64=0)
+        // must be preserved and win over Aurora defaults.
+        let opts = super::super::UserOptions::parse(
+            r#"FEX_TSOENABLED=1 FEX_MULTIBLOCK=1 PROTON_LOG=1 PROTON_USE_ARM64=0 WINEDLLOVERRIDES="dinput8=n,b" %command% -windowed"#,
+        );
+        let wrapped = opts.wrap(cmd);
+        let wrapped_envs: HashMap<OsString, Option<OsString>> = wrapped
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+            .collect();
+        assert_eq!(wrapped_envs.get(OsStr::new("FEX_TSOENABLED")), Some(&Some(OsString::from("1"))));
+        assert_eq!(wrapped_envs.get(OsStr::new("FEX_MULTIBLOCK")), Some(&Some(OsString::from("1"))));
+        assert_eq!(wrapped_envs.get(OsStr::new("PROTON_LOG")), Some(&Some(OsString::from("1"))));
+        assert_eq!(wrapped_envs.get(OsStr::new("PROTON_USE_ARM64")), Some(&Some(OsString::from("0"))));
+        assert_eq!(
+            wrapped_envs.get(OsStr::new("WINEDLLOVERRIDES")),
+            Some(&Some(OsString::from("dinput8=n,b")))
+        );
+
+        // Respect an inherited PROTON_USE_ARM64 setting without clobbering it.
+        let mut inherited_cmd = Command::new(runtime_entry);
+        configure_proton_env_with(
+            &mut inherited_cmd,
+            &arm_tool,
+            Some(runtime_entry),
+            steam_root,
+            data,
+            install_dir,
+            Some(game_lib),
+            553420,
+            None,
+            None,
+            Some(OsStr::new("0")),
+        );
+        assert!(inherited_cmd.get_envs().all(|(k, _)| k != OsStr::new("PROTON_USE_ARM64")));
+
+        // An x86 Proton tool must not receive PROTON_USE_ARM64=1.
+        let x86_tool = local::compat::CompatTool {
+            app_id: Some(4_628_710),
+            name: "proton_11".into(),
+            display: "Proton 11.0".into(),
+            dir: PathBuf::from("/internal/Steam/steamapps/common/Proton 11.0"),
+            runtime_app: Some(4_183_110),
+        };
+        let mut x86_cmd = Command::new(runtime_entry);
+        configure_proton_env_with(
+            &mut x86_cmd,
+            &x86_tool,
+            None,
+            steam_root,
+            data,
+            install_dir,
+            Some(game_lib),
+            553420,
+            None,
+            None,
+            None,
+        );
+        assert!(x86_cmd.get_envs().all(|(k, _)| k != OsStr::new("PROTON_USE_ARM64")));
+    }
+
+    #[test]
+    fn non_gamescope_wsi_guard_scrubs_stale_enable_without_overriding_user_or_gamescope() {
+        let mut cmd = Command::new("/bin/true");
+        scrub_non_gamescope_wsi(&mut cmd, Some(OsStr::new("wayland-0")), None, None);
+        assert!(cmd.get_envs().any(|(k, v)| k == "ENABLE_GAMESCOPE_WSI" && v.is_none()));
+        assert!(cmd.get_envs().any(|(k, v)| k == "DISABLE_GAMESCOPE_WSI" && v == Some(OsStr::new("1"))));
+
+        // Inherited DISABLE_GAMESCOPE_WSI is preserved while stale ENABLE is still scrubbed.
+        let mut inherited = Command::new("/bin/true");
+        scrub_non_gamescope_wsi(&mut inherited, Some(OsStr::new("wayland-0")), None, Some(OsStr::new("0")));
+        assert!(inherited.get_envs().any(|(k, v)| k == "ENABLE_GAMESCOPE_WSI" && v.is_none()));
+        assert!(inherited.get_envs().all(|(k, _)| k != "DISABLE_GAMESCOPE_WSI"));
+
+        // Inside Gamescope, WSI variables stay untouched.
+        let mut gs = Command::new("/bin/true");
+        scrub_non_gamescope_wsi(&mut gs, Some(OsStr::new("wayland-0")), Some(OsStr::new("gamescope-0")), None);
+        assert_eq!(gs.get_envs().count(), 0);
+
+        // Explicit user Launch Option wins over the guard.
+        let mut explicit = Command::new("/bin/true");
+        explicit.env("ENABLE_GAMESCOPE_WSI", "1");
+        scrub_non_gamescope_wsi(&mut explicit, Some(OsStr::new("wayland-0")), None, None);
+        assert!(explicit.get_envs().any(|(k, v)| k == "ENABLE_GAMESCOPE_WSI" && v == Some(OsStr::new("1"))));
+        assert!(explicit.get_envs().all(|(k, _)| k != "DISABLE_GAMESCOPE_WSI"));
+    }
+
+    #[test]
+    fn direct_proton_recheck_enforces_execute_bits_and_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("proton");
+        assert_eq!(check_tool_script(&script, true), Err(MISSING_TOOL));
+        assert_eq!(check_tool_script(&script, false), Err(MISSING_TOOL));
+        fs::write(&script, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(check_tool_script(&script, true), Err(PROTON_PERMISSION));
+        assert_eq!(check_tool_script(&script, false), Ok(()));
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(check_tool_script(&script, true), Ok(()));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn tunic_arm64_reuses_armada_compat_mapping_read_only_and_builds_clean_command() {
+        use super::super::linux::plan_at;
+        use std::os::unix::fs::PermissionsExt;
+
+        let internal = tempfile::tempdir().unwrap();
+        let sd = tempfile::tempdir().unwrap();
+        let internal_apps = internal.path().join("steamapps");
+        let sd_apps = sd.path().join("steamapps");
+        let tunic_dir = sd_apps.join("common").join("TUNIC");
+        fs::create_dir_all(&tunic_dir).unwrap();
+        fs::write(tunic_dir.join("TUNIC.exe"), b"MZ").unwrap();
+
+        let proton_dir = internal_apps.join("common").join("Proton 11.0 (ARM64)");
+        let runtime_dir = internal_apps.join("common").join("SteamLinuxRuntime_4-arm64");
+        fs::create_dir_all(&proton_dir).unwrap();
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::write(proton_dir.join("proton"), b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(proton_dir.join("proton"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            proton_dir.join("toolmanifest.vdf"),
+            r#""manifest" { "require_tool_appid" "4185400" }"#,
+        )
+        .unwrap();
+        fs::write(
+            internal_apps.join("appmanifest_4628740.acf"),
+            r#""AppState" { "appid" "4628740" "name" "Proton 11.0" "installdir" "Proton 11.0 (ARM64)" }"#,
+        )
+        .unwrap();
+        let entry = runtime_dir.join("_v2-entry-point");
+        fs::write(&entry, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            internal_apps.join("appmanifest_4185400.acf"),
+            r#""AppState" { "appid" "4185400" "name" "Steam Linux Runtime 4.0 (arm64)" "installdir" "SteamLinuxRuntime_4-arm64" }"#,
+        )
+        .unwrap();
+
+        // Armada Control compat mapping in config.vdf (with UTF-8 BOM).
+        let cfg_dir = internal.path().join("config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.vdf");
+        let mut cfg_bytes = vec![0xEF, 0xBB, 0xBF];
+        cfg_bytes.extend_from_slice(
+            br#""InstallConfigStore"
+{
+	"Software"
+	{
+		"Valve"
+		{
+			"Steam"
+			{
+				"CompatToolMapping"
+				{
+					"553420"
+					{
+						"name"		"proton_11_arm64"
+						"config"	""
+						"priority"	"250"
+					}
+				}
+			}
+		}
+	}
+}
+"#,
+        );
+        fs::write(&cfg_path, &cfg_bytes).unwrap();
+
+        let app = model::OwnedApp {
+            app_id: 553_420,
+            name: "TUNIC".into(),
+            launch: vec![LaunchOption {
+                executable: "TUNIC.exe".into(),
+                os_list: "windows".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let selected = plan_at(&app, &tunic_dir, Some(internal.path().to_path_buf()), None, None).unwrap();
+        assert!(selected.uses_proton());
+        assert_eq!(fs::read(&cfg_path).unwrap(), cfg_bytes, "config.vdf must remain read-only");
+        assert!(!sd_apps.join("compatdata").exists(), "plan_at must stay read-only");
+
+        let cmd = selected.command(&app, &tunic_dir).unwrap();
+        assert_eq!(cmd.get_program(), entry.as_os_str());
+        assert!(cmd.get_args().any(|a| a == proton_dir.join("proton").as_os_str()));
+        assert_eq!(cmd.get_args().last(), Some(tunic_dir.join("TUNIC.exe").as_os_str()));
+
+        let tool_paths: Vec<PathBuf> = cmd
+            .get_envs()
+            .find_map(|(k, v)| if k == "STEAM_COMPAT_TOOL_PATHS" { v } else { None })
+            .map(|v| std::env::split_paths(v).collect())
+            .unwrap();
+        assert!(tool_paths.contains(&proton_dir));
+        assert!(tool_paths.contains(&runtime_dir));
+
+        let lib_paths: Vec<PathBuf> = cmd
+            .get_envs()
+            .find_map(|(k, v)| if k == "STEAM_COMPAT_LIBRARY_PATHS" { v } else { None })
+            .map(|v| std::env::split_paths(v).collect())
+            .unwrap();
+        assert!(lib_paths.contains(&sd_apps));
+        assert!(lib_paths.contains(&internal_apps));
+
+        for &key in STALE_WINE_ENV {
+            assert!(cmd.get_envs().any(|(k, v)| k == key && v.is_none()));
+        }
+        assert_eq!(fs::read(&cfg_path).unwrap(), cfg_bytes);
     }
 }

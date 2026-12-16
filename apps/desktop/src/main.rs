@@ -23,6 +23,8 @@ mod odin_layer;
 mod odin_resume;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_session;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod odin_kwin;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_sway;
 mod overlay;
@@ -58,6 +60,14 @@ fn main() -> eframe::Result {
     if let Some(result) = odin_sway::entrypoint() {
         if let Err(e) = result {
             eprintln!("aurora-sway: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(result) = odin_kwin::entrypoint() {
+        if let Err(e) = result {
+            eprintln!("aurora-kwin: {e}");
             std::process::exit(1);
         }
         return Ok(());
