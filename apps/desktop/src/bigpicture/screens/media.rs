@@ -1,7 +1,14 @@
 //! Local per-game screenshot gallery. Legacy shared pictures require an explicit
 //! source toggle and remain read-only.
 use super::*;
+use crate::bigpicture::steam_skin_switch::ActiveSkin;
+use crate::bigpicture::steam_skin_views::{
+    self, LOCAL_ONLY_BADGE_TEXT, MediaFilterState, MediaGalleryLayout, MediaItemView,
+};
 use crate::builtin::screenshots::Screenshots;
+use local::media_manager::{
+    LocalMediaItem, MediaFilter, MediaKind, MediaSortOrder, ShareMediaAction, ShareMediaOutcome,
+};
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -10,6 +17,35 @@ use std::time::SystemTime;
 use tokio::sync::oneshot;
 
 const PAGE_SIZE: usize = 8;
+const MIN_MEDIA_ACTION_PILL_HEIGHT: f32 = 42.0;
+
+fn is_steam_skin(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<ActiveSkin>(egui::Id::from("aurora_active_skin"))
+            == Some(ActiveSkin::SteamGameMode)
+    })
+}
+
+fn steam_label(zh: &'static str, en: &'static str) -> &'static str {
+    if i18n::language() == i18n::Lang::SimplifiedChinese {
+        zh
+    } else {
+        en
+    }
+}
+
+/// Compute `(row_pitch, pill_height, vertical_gap)` for Media action pills,
+/// enforcing a handheld-ergonomic `>= 42 px` pill height (Scene 9 QoL).
+fn media_action_pill_metrics(scale: f32) -> (f32, f32, f32) {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let gap = (6.0 * s).max(4.0);
+    let pill_h = (46.0 * s).max(MIN_MEDIA_ACTION_PILL_HEIGHT);
+    (pill_h + gap, pill_h, gap)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SortOrder {
@@ -389,6 +425,104 @@ fn display_local_path(path: &Path) -> String {
     sanitize_filename(path.as_os_str())
 }
 
+/// Validate the active screenshot path through `local::media_manager::prepare_share_media`
+/// (blocking path traversal / symlink escape outside the open album root) before
+/// copying the local path to the clipboard (G17.06, zero auto-upload).
+fn validated_share_copy_path(album: &Album) -> Option<String> {
+    let backup = album.backup_path()?;
+    match local::media_manager::prepare_share_media(
+        std::slice::from_ref(&album.path),
+        &backup,
+        ShareMediaAction::CopyFilePath,
+    ) {
+        Ok(ShareMediaOutcome::CopiedFilePath(path)) => Some(path),
+        _ => None,
+    }
+}
+
+/// Convert visible album entries into `local::media_manager::LocalMediaItem`
+/// records (strictly `local_only = true`, zero auto-upload) and filter them
+/// through `local::media_manager::query_media` for SteamOS 3-column gallery views.
+fn build_steam_media_items(
+    album: &Album,
+    app_id: AppId,
+    game_name: &str,
+    window: PageWindow,
+) -> Vec<MediaItemView> {
+    let mut items_only = Vec::with_capacity(window.end.saturating_sub(window.start));
+    for idx in window.start..window.end {
+        let Some(name) = album.names.get(idx) else {
+            continue;
+        };
+        let label = display_name(&album.names, idx);
+        let file_path = album.path.join(name);
+        items_only.push(LocalMediaItem::new(
+            format!("{idx:06}:{label}"),
+            Some(app_id),
+            game_name,
+            MediaKind::Screenshot,
+            file_path,
+            idx as u64,
+            0,
+        ));
+    }
+    let filter = MediaFilter {
+        app_id: Some(app_id),
+        favorites_only: false,
+        kind: Some(MediaKind::Screenshot),
+        sort: MediaSortOrder::OldestFirst,
+    };
+    local::media_manager::query_media(&items_only, &filter)
+        .into_iter()
+        .map(|item| {
+            let title = item
+                .id
+                .split_once(':')
+                .map(|(_, title)| title.to_owned())
+                .unwrap_or_else(|| item.id.clone());
+            MediaItemView {
+                title,
+                game_name: item.game_name,
+                timestamp: String::new(),
+                local_only: item.local_only,
+            }
+        })
+        .collect()
+}
+
+/// Compute the Steam Game Mode 3-column 16:9 media gallery layout inside
+/// `stage_area`, ensuring header filter pills meet the `>= 42 px` ergonomic floor.
+fn layout_steam_media_stage(
+    stage_area: Rect,
+    item_count: usize,
+    scale: f32,
+) -> MediaGalleryLayout {
+    let mut layout = steam_skin_views::layout_media_gallery(stage_area, item_count, scale);
+    let min_pill_h = MIN_MEDIA_ACTION_PILL_HEIGHT.min(stage_area.height().max(0.0));
+    if layout.filter_pill_rect.height() < min_pill_h && layout.filter_pill_rect.width() > 0.0 {
+        let extra = min_pill_h - layout.filter_pill_rect.height();
+        layout.header_rect.max.y = (layout.header_rect.max.y + extra).min(stage_area.bottom());
+        layout.filter_pill_rect = Rect::from_min_size(
+            pos2(
+                layout.header_rect.left(),
+                layout.header_rect.center().y - min_pill_h * 0.5,
+            ),
+            vec2(layout.filter_pill_rect.width(), min_pill_h),
+        );
+        let shift =
+            (layout.header_rect.bottom() + 12.0 * scale.max(0.5) - layout.grid_rect.top()).max(0.0);
+        if shift > 0.0 {
+            layout.grid_rect = layout.grid_rect.translate(vec2(0.0, shift));
+            for tile in &mut layout.tiles {
+                tile.rect = tile.rect.translate(vec2(0.0, shift));
+                tile.local_badge_rect = tile.local_badge_rect.translate(vec2(0.0, shift));
+            }
+            layout.content_height += shift;
+        }
+    }
+    layout
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfirmKind {
     Delete,
@@ -469,6 +603,7 @@ pub(in crate::bigpicture) struct Gallery {
     failed: bool,
     refresh: bool,
     page_step: i8,
+    select_index: Option<usize>,
     fullscreen: bool,
     focus_before_fullscreen: Option<Id>,
     pending_focus: Option<Id>,
@@ -482,6 +617,10 @@ fn shot_focus_id() -> Id {
 
 fn control_id(index: usize) -> Id {
     Id::unique(("media-action", index))
+}
+
+fn steam_tile_id(index: usize) -> Id {
+    Id::unique(("media-steam-tile", index))
 }
 
 fn fullscreen_close_id() -> Id {
@@ -604,10 +743,73 @@ impl Gallery {
         restore_focus(focus, target);
     }
 
+    /// Dismiss any active confirmation modal (Delete / Share) or fullscreen
+    /// preview without exiting the Media page, clearing any armed destructive
+    /// flag and scheduling focus restoration to the triggering control (Q-P0-4).
+    #[allow(dead_code)]
+    pub(crate) fn dismiss_active_dialog_or_fullscreen(&mut self) -> bool {
+        if let Some(confirm) = self.confirm.take() {
+            self.step = 0;
+            self.page_step = 0;
+            self.select_index = None;
+            self.pending_focus = Some(confirm.return_focus);
+            return true;
+        }
+        if self.fullscreen {
+            self.fullscreen = false;
+            self.step = 0;
+            self.page_step = 0;
+            self.select_index = None;
+            let target = self
+                .focus_before_fullscreen
+                .take()
+                .unwrap_or_else(shot_focus_id);
+            self.pending_focus = Some(target);
+            return true;
+        }
+        false
+    }
+
+    /// Guard Left/Right carousel stepping while a confirmation modal is open (Scene 9).
+    #[allow(dead_code)]
+    pub(crate) fn step_carousel(&mut self, delta: i8) -> bool {
+        if self.confirm.is_some() {
+            self.step = 0;
+            self.page_step = 0;
+            return false;
+        }
+        if delta == 0 {
+            return false;
+        }
+        self.step = delta;
+        true
+    }
+
+    /// Returns `true` while a Delete/Share confirmation modal is open.
+    #[allow(dead_code)]
+    pub(crate) fn has_open_confirm(&self) -> bool {
+        self.confirm.is_some()
+    }
+
+    fn take_carousel_steps(&mut self) -> (i8, i8, Option<usize>) {
+        if self.confirm.is_some() {
+            self.step = 0;
+            self.page_step = 0;
+            self.select_index = None;
+            return (0, 0, None);
+        }
+        (
+            std::mem::take(&mut self.step),
+            std::mem::take(&mut self.page_step),
+            self.select_index.take(),
+        )
+    }
+
     fn begin_confirm(&mut self, focus: &mut super::super::focus::Focus, state: ConfirmState) {
         self.confirm = Some(state);
         self.step = 0;
         self.page_step = 0;
+        self.select_index = None;
         // Cancel is always the default focused button on confirmation prompts.
         self.pending_focus = Some(confirm_cancel_id());
         restore_focus(focus, confirm_cancel_id());
@@ -631,6 +833,7 @@ impl Gallery {
         self.focus_before_fullscreen = None;
         self.pending_focus = None;
         self.confirm = None;
+        self.select_index = None;
         if was_modal
             || focus.current.is_some_and(|id| {
                 id == fullscreen_close_id()
@@ -711,10 +914,16 @@ impl Gallery {
             }
             self.pending = None;
         }
-        let step = std::mem::take(&mut self.step);
-        let page_step = std::mem::take(&mut self.page_step);
+        let (step, page_step, select_index) = self.take_carousel_steps();
         let refresh = std::mem::take(&mut self.refresh);
-        if !fresh && !switch && !sort_changed && !refresh && step == 0 && page_step == 0 {
+        if !fresh
+            && !switch
+            && !sort_changed
+            && !refresh
+            && step == 0
+            && page_step == 0
+            && select_index.is_none()
+        {
             return;
         }
         // Keep displaying the same-scope frame during a user-requested read.
@@ -739,7 +948,9 @@ impl Gallery {
             let result = album.map(|a| {
                 a.map(|mut a| {
                     let base = selection(&a.names, prev_name.as_deref(), prev_at, step, neighbor.as_deref());
-                    a.at = if page_step != 0 {
+                    a.at = if let Some(target_idx) = select_index {
+                        target_idx.min(a.names.len().saturating_sub(1))
+                    } else if page_step != 0 {
                         step_page(base, a.names.len(), PAGE_SIZE, page_step)
                     } else {
                         base
@@ -757,6 +968,7 @@ impl Gallery {
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -> f32 {
     let area = f.view.shrink2(vec2(f.pad, 12.0 * f.s));
+    let steam_skin = is_steam_skin(ui.ctx());
     let same = bp.media.same_scope(f.app, id);
     if !same {
         bp.media.reset_for_scope_change(&mut bp.focus);
@@ -768,6 +980,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     if bp.media.confirm.is_some() {
         bp.media.step = 0;
         bp.media.page_step = 0;
+        bp.media.select_index = None;
         let owner = f.app.state.steam_id;
         let valid = {
             let confirm = bp.media.confirm.as_ref().unwrap();
@@ -791,11 +1004,22 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let target_id = confirm.file_id;
             let s = f.s.min(area.height() / 460.0).min(area.width() / 490.0).max(0.1);
             let card_w = area.width().min(720.0 * s);
-            let card_h = area.height().min(400.0 * s);
+            let card_h = area.height().min(420.0 * s);
             let card = Rect::from_center_size(area.center(), vec2(card_w, card_h));
             let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
-            p.rect_filled(card, paint::radius(16.0 * s), f.t.surface);
-            p.rect_stroke(card, paint::radius(16.0 * s), egui::Stroke::new(1.5 * s, f.t.border), egui::StrokeKind::Inside);
+            if steam_skin {
+                p.rect_filled(area, egui::CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0x06, 0x0a, 0x0e, 184));
+                p.rect_filled(card, paint::radius(8.0 * s), steam_skin_views::STEAM_SURFACE_ELEVATED);
+                p.rect_stroke(
+                    card,
+                    paint::radius(8.0 * s),
+                    egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE),
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                p.rect_filled(card, paint::radius(16.0 * s), f.t.surface);
+                p.rect_stroke(card, paint::radius(16.0 * s), egui::Stroke::new(1.5 * s, f.t.border), egui::StrokeKind::Inside);
+            }
             let (title_text, body_text, ok_label, ok_kind) = match kind {
                 ConfirmKind::Delete => (
                     t!("Delete this screenshot?"),
@@ -812,28 +1036,54 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             };
             let inner = card.shrink2(vec2(28.0 * s, 24.0 * s));
             let mut y = inner.top();
-            paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, title_text, w::font_bold(26.0 * s), f.t.text, inner.width());
+            let title_col = if steam_skin { steam_skin_views::STEAM_TEXT_PRIMARY } else { f.t.text };
+            let accent_col = if steam_skin { steam_skin_views::STEAM_DOWNLOAD_NET_BLUE } else { f.t.accent };
+            let dim_col = if steam_skin { steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
+            paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, title_text, w::font_bold(26.0 * s), title_col, inner.width());
+            if steam_skin {
+                let badge_w = 66.0 * s;
+                let badge_h = 24.0 * s;
+                let badge_rect = Rect::from_min_size(pos2(inner.right() - badge_w, y + 2.0 * s), vec2(badge_w, badge_h));
+                let br = paint::radius(badge_h * 0.5);
+                p.rect_filled(badge_rect, br, steam_skin_views::STEAM_BG_DEEP);
+                p.rect_stroke(badge_rect, br, egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
+                paint::line(&p, badge_rect.center(), Align2::CENTER_CENTER, LOCAL_ONLY_BADGE_TEXT, w::font_bold(11.5 * s), steam_skin_views::STEAM_TEXT_PRIMARY, badge_w - 8.0 * s);
+            }
             y += 38.0 * s;
-            paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, &label, w::font_semibold(20.0 * s), f.t.accent, inner.width());
+            paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, &label, w::font_semibold(20.0 * s), accent_col, inner.width());
             y += 28.0 * s;
             if let Some(ref path_text) = local_path {
-                y = paint::wrapped(&p, pos2(inner.left(), y), path_text, w::font(15.0 * s), f.t.text_dim, inner.width(), 2).bottom() + 10.0 * s;
+                y = paint::wrapped(&p, pos2(inner.left(), y), path_text, w::font(15.0 * s), dim_col, inner.width(), 2).bottom() + 10.0 * s;
             }
-            y = paint::wrapped(&p, pos2(inner.left(), y), body_text, w::font(19.0 * s), f.t.text_dim, inner.width(), 3).bottom() + 20.0 * s;
+            y = paint::wrapped(&p, pos2(inner.left(), y), body_text, w::font(19.0 * s), dim_col, inner.width(), 3).bottom() + 20.0 * s;
 
-            let btn_h = 54.0 * s;
+            let btn_h = (54.0 * s).max(MIN_MEDIA_ACTION_PILL_HEIGHT);
             let cancel_id = confirm_cancel_id();
             let ok_id = confirm_ok_id(kind);
             bp.preferred = Some(cancel_id);
             let cancel_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), btn_h));
             let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, ui.clip_rect(), Place::Page);
             let cancel_shown = paint::pill(ui, &f.t, cancel_rect, Some(icons::X), t!("Cancel"), Kind::Secondary, &cancel_hit, s, None);
-            if cancel_hit.focused { bp.focus.ring_around(cancel_shown, cancel_shown.height() / 2.0); }
+            if cancel_hit.focused {
+                if steam_skin {
+                    bp.focus.hide_ring();
+                    steam_skin_views::paint_focus_glow_ring(&p, cancel_shown, cancel_shown.height() * 0.5, s);
+                } else {
+                    bp.focus.ring_around(cancel_shown, cancel_shown.height() / 2.0);
+                }
+            }
             let ok_rect = Rect::from_min_size(pos2(inner.left(), y + btn_h + 12.0 * s), vec2(inner.width(), btn_h));
             let ok_hit = bp.focus.item(ui, ok_id, ok_rect, ui.clip_rect(), Place::Page);
             let ok_icon = if kind == ConfirmKind::Delete { icons::TRASH } else { icons::COPY };
             let ok_shown = paint::pill(ui, &f.t, ok_rect, Some(ok_icon), ok_label, ok_kind, &ok_hit, s, None);
-            if ok_hit.focused { bp.focus.ring_around(ok_shown, ok_shown.height() / 2.0); }
+            if ok_hit.focused {
+                if steam_skin {
+                    bp.focus.hide_ring();
+                    steam_skin_views::paint_focus_glow_ring(&p, ok_shown, ok_shown.height() * 0.5, s);
+                } else {
+                    bp.focus.ring_around(ok_shown, ok_shown.height() / 2.0);
+                }
+            }
 
             if cancel_hit.activated && !bp.focus.moved {
                 bp.media.cancel_confirm(&mut bp.focus);
@@ -841,9 +1091,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             } else if ready && ok_hit.activated && !bp.focus.moved {
                 match kind {
                     ConfirmKind::Share => {
-                        let copied = bp.media.album.as_ref().and_then(|a| {
-                            a.backup_path().and_then(|path| path.into_os_string().into_string().ok())
-                        });
+                        let copied = bp.media.album.as_ref().and_then(validated_share_copy_path);
                         if let Some(path) = copied {
                             ui.ctx().copy_text(path);
                             f.app.toast(f.now, t!("Screenshot path copied"), "");
@@ -883,7 +1131,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             ui.ctx().request_repaint();
         } else {
             let s = f.s.min(area.height() / 460.0).min(area.width() / 490.0).max(0.1);
-            let close_h = 52.0 * s;
+            let close_h = (52.0 * s).max(MIN_MEDIA_ACTION_PILL_HEIGHT);
             let stage = Rect::from_min_max(area.min, pos2(area.right(), (area.bottom() - close_h - 10.0 * s).max(area.top() + 40.0 * s)));
             let close_id = fullscreen_close_id();
             bp.preferred = Some(close_id);
@@ -899,6 +1147,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 if same && f.rt { bp.media.page_step = 1; }
                 bp.media.update(f.app, ui.ctx(), id, false, false);
                 let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+                if steam_skin {
+                    p.rect_filled(area, egui::CornerRadius::ZERO, steam_skin_views::STEAM_BG_DEEP);
+                }
                 if let Some(tex) = &bp.media.texture {
                     let [w, h] = fit(tex.size(), stage.width(), stage.height() - 32.0 * s);
                     let dst = Rect::from_center_size(stage.center(), vec2(w, h));
@@ -908,19 +1159,40 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 }
                 if let Some(a) = bp.media.album.as_ref().filter(|a| a.at < a.names.len()) {
                     let caption = format!("{} / {} · {}", a.at + 1, a.names.len(), a.label);
-                    paint::line(&p, pos2(stage.center().x, stage.top() + 14.0 * s), Align2::CENTER_CENTER, &caption, w::font(18.0 * s), f.t.text_dim, stage.width());
+                    let cap_col = if steam_skin { steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
+                    paint::line(&p, pos2(stage.center().x, stage.top() + 14.0 * s), Align2::CENTER_CENTER, &caption, w::font(18.0 * s), cap_col, stage.width());
+                }
+                if steam_skin {
+                    let badge_w = 66.0 * s;
+                    let badge_h = 24.0 * s;
+                    let badge_rect = Rect::from_min_size(pos2(stage.right() - badge_w - 8.0 * s, stage.top() + 4.0 * s), vec2(badge_w, badge_h));
+                    let br = paint::radius(badge_h * 0.5);
+                    p.rect_filled(badge_rect, br, steam_skin_views::STEAM_SURFACE_ELEVATED);
+                    p.rect_stroke(badge_rect, br, egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
+                    paint::line(&p, badge_rect.center(), Align2::CENTER_CENTER, LOCAL_ONLY_BADGE_TEXT, w::font_bold(11.5 * s), steam_skin_views::STEAM_TEXT_PRIMARY, badge_w - 8.0 * s);
                 }
                 let shown = paint::pill(ui, &f.t, close_rect, Some(icons::X), t!("Exit full screen"), Kind::Secondary, &close_hit, s, None);
-                if close_hit.focused { bp.focus.ring_around(shown, shown.height() / 2.0); }
+                if close_hit.focused {
+                    if steam_skin {
+                        bp.focus.hide_ring();
+                        steam_skin_views::paint_focus_glow_ring(&p, shown, shown.height() * 0.5, s);
+                    } else {
+                        bp.focus.ring_around(shown, shown.height() / 2.0);
+                    }
+                }
                 return f.view.height();
             }
         }
     }
 
+    if steam_skin {
+        return page_steam(bp, ui, f, id, area, same);
+    }
+
     let mut stage_area = area;
     // Left/right already turn pages. Stack actions vertically for up/down navigation.
     let scale = f.s.min(stage_area.height() / 540.0).min(stage_area.width() / 490.0).max(0.1);
-    let row = 46.0 * scale;
+    let (row_pitch, pill_h, pill_gap) = media_action_pill_metrics(scale);
     let has_decoded = bp.media.texture.is_some()
         && bp.media.album.as_ref().is_some_and(|a| a.inspected.is_some() && a.at < a.names.len());
     let has_entry = same && bp.media.album.as_ref().is_some_and(|a| a.at < a.names.len());
@@ -929,11 +1201,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         && !show_shared
         && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
     let action_count = 2 + usize::from(show_share) + usize::from(show_delete);
-    stage_area.max.y -= action_count as f32 * row;
+    stage_area.max.y = (stage_area.max.y - action_count as f32 * row_pitch).max(stage_area.top() + 120.0 * scale);
 
     let control = |bp: &mut BigPicture, slot: usize, id_idx: usize, icon: Option<&str>, label: &str, kind: Kind| {
-        let pos = pos2(stage_area.left(), stage_area.bottom() + row * slot as f32 + 4.0 * scale);
-        let rect = Rect::from_min_size(pos, vec2(stage_area.width(), row - 8.0 * scale));
+        let pos = pos2(stage_area.left(), stage_area.bottom() + row_pitch * slot as f32 + pill_gap * 0.5);
+        let rect = Rect::from_min_size(pos, vec2(stage_area.width(), pill_h));
         let hit = bp.focus.item(ui, control_id(id_idx), rect, ui.clip_rect(), Place::Page);
         let shown = paint::pill(ui, &f.t, rect, icon, label, kind, &hit, scale, None);
         if hit.focused { bp.focus.ring_around(shown, shown.height() / 2.0); }
@@ -945,7 +1217,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     bp.preferred = Some(shot_id);
     let hit = bp.focus.item(ui, shot_id, stage_area, ui.clip_rect(), Place::Page);
     if hit.focused {
-        bp.focus.hide_ring();
+        bp.focus.ring_around(stage_area, 12.0 * scale);
     }
 
     let source_label = if show_shared { t!("Current account") } else { t!("Shared local screenshots") };
@@ -1098,6 +1370,310 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         };
         paint::line(&p, center.center(), Align2::CENTER_CENTER, text, w::font(23.0 * s), f.t.text_dim, center.width());
     }
+    f.view.height()
+}
+
+/// SteamOS Game Mode 3-column 16:9 Local Media Gallery with game filter pills,
+/// crisp `#ffffff` focus rings, `>= 42 px` action pills, and mandatory `"仅本地"`
+/// local-only badges (zero auto-upload, preserving G17.03 / G17.06).
+fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: Rect, same: bool) -> f32 {
+    let scale = f.s.min(area.height() / 540.0).min(area.width() / 490.0).max(0.1);
+    let (row_pitch, pill_h, pill_gap) = media_action_pill_metrics(scale);
+    let has_decoded = bp.media.texture.is_some()
+        && bp.media.album.as_ref().is_some_and(|a| a.inspected.is_some() && a.at < a.names.len());
+    let has_entry = same && bp.media.album.as_ref().is_some_and(|a| a.at < a.names.len());
+    let (show_shared, show_share) = frame_controls(same, bp.media.shared, has_decoded);
+    let show_delete = has_entry
+        && !show_shared
+        && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
+
+    let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+    p.rect_filled(area, egui::CornerRadius::ZERO, steam_skin_views::STEAM_SURFACE);
+
+    let bottom_bar_h = if show_share || show_delete {
+        row_pitch + 8.0 * scale
+    } else {
+        0.0
+    };
+    let mut gallery_area = area;
+    gallery_area.max.y = (gallery_area.max.y - bottom_bar_h).max(gallery_area.top() + 140.0 * scale);
+
+    let game_title = f
+        .app
+        .state
+        .app_name(id)
+        .or_else(|| f.app.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.as_str()))
+        .unwrap_or(t!("Screenshots"))
+        .to_owned();
+    let total_shots = bp.media.album.as_ref().map_or(0, |a| a.names.len());
+    let active_idx = bp
+        .media
+        .album
+        .as_ref()
+        .map_or(0, |a| a.at.min(a.names.len().saturating_sub(1)));
+    let win = page_window(active_idx, total_shots, PAGE_SIZE);
+    let page_items = bp
+        .media
+        .album
+        .as_ref()
+        .filter(|a| a.at < a.names.len())
+        .map(|a| build_steam_media_items(a, id, &game_title, win))
+        .unwrap_or_default();
+
+    let grid_layout = layout_steam_media_stage(gallery_area, page_items.len(), scale);
+
+    // Header game filter pill (switches between current game account & shared local screenshots).
+    let filter_state = MediaFilterState {
+        selected_game: Some(if show_shared {
+            t!("Shared local screenshots").to_owned()
+        } else {
+            game_title.clone()
+        }),
+        dropdown_open: false,
+        total_matching: total_shots,
+    };
+    let filter_hit = bp.focus.item(ui, control_id(0), grid_layout.filter_pill_rect, ui.clip_rect(), Place::Page);
+    if filter_hit.focused {
+        bp.focus.hide_ring();
+    }
+    steam_skin_views::paint_filter_dropdown_pill(&p, grid_layout.filter_pill_rect, &filter_state, filter_hit.focused, scale);
+    let toggle = filter_hit.activated && !bp.focus.moved;
+
+    // Sort filter pill (>= 42 px tall) placed cleanly beside the game filter pill.
+    let sort_left = grid_layout.filter_pill_rect.right() + 12.0 * scale;
+    let local_badge_w = (72.0 * scale).min((grid_layout.header_rect.width() * 0.2).max(0.0));
+    let badge_rect = Rect::from_min_size(
+        pos2(
+            (grid_layout.header_rect.right() - local_badge_w).max(sort_left),
+            grid_layout.header_rect.center().y - (26.0 * scale) * 0.5,
+        ),
+        vec2(local_badge_w, 26.0 * scale),
+    );
+    let sort_max_w = (badge_rect.left() - sort_left - 12.0 * scale).max(0.0);
+    let sort_w = (200.0 * scale).min(sort_max_w);
+    let sort_rect = Rect::from_min_size(
+        pos2(sort_left, grid_layout.filter_pill_rect.top()),
+        vec2(sort_w, grid_layout.filter_pill_rect.height()),
+    );
+    let cycle_sort = if sort_rect.width() > 24.0 {
+        let sort_hit = bp.focus.item(ui, control_id(1), sort_rect, ui.clip_rect(), Place::Page);
+        let sr = paint::radius(sort_rect.height() * 0.5);
+        let sbg = if sort_hit.focused {
+            steam_skin_views::STEAM_SURFACE_HOVER
+        } else {
+            steam_skin_views::STEAM_SURFACE_ELEVATED
+        };
+        p.rect_filled(sort_rect, sr, sbg);
+        p.rect_stroke(
+            sort_rect,
+            sr,
+            egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+        if sort_hit.focused {
+            bp.focus.hide_ring();
+            steam_skin_views::paint_focus_glow_ring(&p, sort_rect, sort_rect.height() * 0.5, scale);
+        }
+        let sort_label = format!("{} · {}", t!("Sort"), bp.media.sort.label());
+        paint::line(
+            &p,
+            sort_rect.center(),
+            Align2::CENTER_CENTER,
+            &sort_label,
+            w::font_semibold(14.0 * scale),
+            steam_skin_views::STEAM_TEXT_PRIMARY,
+            (sort_rect.width() - 20.0 * scale).max(1.0),
+        );
+        sort_hit.activated && !bp.focus.moved
+    } else {
+        false
+    };
+
+    // Mandatory "仅本地" local-only badge in header bar.
+    if badge_rect.width() > 8.0 {
+        let br = paint::radius(badge_rect.height() * 0.5);
+        p.rect_filled(badge_rect, br, steam_skin_views::STEAM_BG_DEEP);
+        p.rect_stroke(
+            badge_rect,
+            br,
+            egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+        paint::line(
+            &p,
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            LOCAL_ONLY_BADGE_TEXT,
+            w::font_bold(12.0 * scale),
+            steam_skin_views::STEAM_TEXT_PRIMARY,
+            (badge_rect.width() - 8.0 * scale).max(1.0),
+        );
+    }
+
+    // 3-column 16:9 thumbnail grid.
+    if !page_items.is_empty() {
+        for (tile, (offset, item)) in grid_layout.tiles.iter().zip(page_items.iter().enumerate()) {
+            let abs_idx = win.start + offset;
+            let tile_id = steam_tile_id(abs_idx);
+            if abs_idx == active_idx {
+                bp.preferred = Some(tile_id);
+            }
+            let tile_hit = bp.focus.item(ui, tile_id, tile.rect, ui.clip_rect(), Place::Page);
+            if tile_hit.focused {
+                bp.focus.hide_ring();
+            }
+            let tex = (abs_idx == active_idx)
+                .then(|| bp.media.texture.as_ref().map(|t| (t.id(), t.size())))
+                .flatten();
+            steam_skin_views::paint_media_tile_with_texture(
+                &p,
+                tile,
+                item,
+                tex,
+                abs_idx == active_idx,
+                tile_hit.focused,
+                scale,
+            );
+            if same && tile_hit.activated && !bp.focus.moved {
+                if abs_idx == active_idx && has_decoded {
+                    bp.media.open_fullscreen(&mut bp.focus, tile_id);
+                    ui.ctx().request_repaint();
+                    return f.view.height();
+                } else {
+                    bp.media.select_index = Some(abs_idx);
+                }
+            }
+        }
+    } else {
+        let shot_id = shot_focus_id();
+        bp.preferred = Some(shot_id);
+        let empty_rect = Rect::from_min_max(
+            pos2(grid_layout.header_rect.left(), grid_layout.grid_rect.top()),
+            pos2(grid_layout.header_rect.right(), gallery_area.bottom() - 8.0 * scale),
+        );
+        let empty_hit = bp.focus.item(ui, shot_id, empty_rect, ui.clip_rect(), Place::Page);
+        let er = paint::radius(6.0 * scale);
+        p.rect_filled(empty_rect, er, steam_skin_views::STEAM_SURFACE_ELEVATED);
+        p.rect_stroke(
+            empty_rect,
+            er,
+            egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+        if empty_hit.focused {
+            bp.focus.hide_ring();
+            steam_skin_views::paint_focus_glow_ring(&p, empty_rect, 6.0 * scale, scale);
+        }
+        if same && empty_hit.activated && !bp.focus.moved && (bp.media.failed || bp.media.shot_error.is_some()) {
+            bp.media.refresh = true;
+        }
+        let text = if bp.media.pending.is_some() {
+            t!("Loading…")
+        } else if bp.media.failed {
+            t!("Unable to load local screenshots")
+        } else if bp.media.shot_error.is_some() {
+            t!("This screenshot file is missing or unreadable.")
+        } else {
+            steam_label("暂无本地截图（仅本地保存，不自动上传）", t!("No screenshots yet"))
+        };
+        paint::line(
+            &p,
+            empty_rect.center(),
+            Align2::CENTER_CENTER,
+            text,
+            w::font(18.0 * scale),
+            steam_skin_views::STEAM_TEXT_SECONDARY,
+            (empty_rect.width() - 24.0 * scale).max(1.0),
+        );
+    }
+
+    // Bottom action pills (>= 42 px tall): Share path & Delete screenshot.
+    let mut share_req = false;
+    let mut delete_req = false;
+    if show_share || show_delete {
+        let count = usize::from(show_share) + usize::from(show_delete);
+        let bar_y = gallery_area.bottom() + pill_gap * 0.5 + 4.0 * scale;
+        let btn_gap = 12.0 * scale;
+        let total_w = grid_layout.header_rect.width();
+        let btn_w = ((total_w - btn_gap * (count.saturating_sub(1)) as f32) / count as f32).max(0.0);
+        let mut bx = grid_layout.header_rect.left();
+        let mut steam_action = |bp: &mut BigPicture, id_idx: usize, label: &str, bg: Color32| {
+            let rect = Rect::from_min_size(pos2(bx, bar_y), vec2(btn_w, pill_h));
+            bx += btn_w + btn_gap;
+            let hit = bp.focus.item(ui, control_id(id_idx), rect, ui.clip_rect(), Place::Page);
+            let rr = paint::radius(4.0 * scale);
+            let (fill, ink) = if hit.focused {
+                (steam_skin_views::STEAM_FOCUS_RING, steam_skin_views::STEAM_TEXT_ON_FOCUS)
+            } else {
+                (bg, steam_skin_views::STEAM_TEXT_PRIMARY)
+            };
+            p.rect_filled(rect, rr, fill);
+            p.rect_stroke(
+                rect,
+                rr,
+                egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+            if hit.focused {
+                bp.focus.hide_ring();
+                steam_skin_views::paint_focus_glow_ring(&p, rect, 4.0 * scale, scale);
+            }
+            paint::line(
+                &p,
+                rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                w::font_semibold(15.0 * scale),
+                ink,
+                (rect.width() - 16.0 * scale).max(1.0),
+            );
+            hit.activated && !bp.focus.moved
+        };
+        if show_share {
+            share_req = steam_action(bp, 2, t!("Share screenshot path"), steam_skin_views::STEAM_SURFACE_ELEVATED);
+        }
+        if show_delete {
+            delete_req = steam_action(bp, 3, t!("Delete screenshot"), Color32::from_rgb(0xd9, 0x41, 0x26));
+        }
+    }
+
+    if same && f.lt {
+        bp.media.page_step = -1;
+    } else if same && f.rt {
+        bp.media.page_step = 1;
+    }
+    if same && f.y && !bp.focus.moved {
+        bp.media.refresh = true;
+    }
+
+    if !toggle && !cycle_sort && bp.media.step == 0 && bp.media.page_step == 0 {
+        let owner = f.app.state.steam_id;
+        let shared = bp.media.shared;
+        let requested = if share_req {
+            Some((ConfirmKind::Share, control_id(2)))
+        } else if delete_req {
+            Some((ConfirmKind::Delete, control_id(3)))
+        } else {
+            None
+        };
+        if let Some((kind, origin)) = requested {
+            let pending_confirm = bp.media.album.as_ref().and_then(|album| {
+                let name = album.names.get(album.at)?.clone();
+                let local_path = album.current_local_path().map(|p| display_local_path(&p));
+                ConfirmState::open(kind, owner, id, shared, name, album.label.clone(), local_path, album.selected_id, album.inspected, origin)
+            });
+            if let Some(confirm) = pending_confirm {
+                bp.media.begin_confirm(&mut bp.focus, confirm);
+                ui.ctx().request_repaint();
+                return f.view.height();
+            } else {
+                bp.media.refresh = true;
+                f.app.toast(f.now, t!("Unable to load local screenshots"), "");
+            }
+        }
+    }
+
+    bp.media.update(f.app, ui.ctx(), id, toggle, cycle_sort);
     f.view.height()
 }
 
@@ -1457,6 +2033,192 @@ mod tests {
         assert!(album.delete_verified(std::ffi::OsStr::new("test_shot.png"), fid));
         assert!(!png_path.exists());
         assert!(!thumb_path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dismiss_active_dialog_or_fullscreen_clears_armed_confirm_and_restores_focus() {
+        let mut bp = BigPicture::default();
+        let mut gallery = Gallery::default();
+        let fid = FileIdentity(1, 77);
+        let fstamp = FileStamp(1, 77, 2048, 20, 0);
+
+        // Nothing open -> returns false.
+        assert!(!gallery.dismiss_active_dialog_or_fullscreen());
+        assert!(!gallery.has_open_confirm());
+
+        // Armed Delete Confirm -> B dismisses ONLY the confirm, clears armed flag, restores focus.
+        let del = ConfirmState::open(
+            ConfirmKind::Delete,
+            7,
+            10,
+            false,
+            "boss.png".into(),
+            "boss.png".into(),
+            None,
+            Some(fid),
+            None,
+            control_id(3),
+        )
+        .unwrap();
+        gallery.begin_confirm(&mut bp.focus, del);
+        gallery.step = 1;
+        gallery.page_step = -1;
+        gallery.select_index = Some(2);
+        assert!(gallery.has_open_confirm());
+        assert!(gallery.dismiss_active_dialog_or_fullscreen());
+        assert!(!gallery.has_open_confirm());
+        assert!(gallery.confirm.is_none());
+        assert_eq!(gallery.step, 0);
+        assert_eq!(gallery.page_step, 0);
+        assert_eq!(gallery.select_index, None);
+        assert_eq!(gallery.pending_focus, Some(control_id(3)));
+        gallery.apply_pending_focus(&mut bp.focus);
+        assert_eq!(bp.focus.current, Some(control_id(3)));
+        assert!(!gallery.dismiss_active_dialog_or_fullscreen());
+
+        // Share Confirm -> B dismisses cleanly.
+        let share = ConfirmState::open(
+            ConfirmKind::Share,
+            7,
+            10,
+            false,
+            "boss.png".into(),
+            "boss.png".into(),
+            None,
+            Some(fid),
+            Some(fstamp),
+            control_id(2),
+        )
+        .unwrap();
+        gallery.begin_confirm(&mut bp.focus, share);
+        assert!(gallery.dismiss_active_dialog_or_fullscreen());
+        assert!(gallery.confirm.is_none());
+        assert_eq!(gallery.pending_focus, Some(control_id(2)));
+
+        // Fullscreen lightbox -> B closes fullscreen and restores originating focus.
+        gallery.open_fullscreen(&mut bp.focus, steam_tile_id(1));
+        assert!(gallery.fullscreen);
+        assert!(gallery.dismiss_active_dialog_or_fullscreen());
+        assert!(!gallery.fullscreen);
+        assert_eq!(gallery.pending_focus, Some(steam_tile_id(1)));
+        gallery.apply_pending_focus(&mut bp.focus);
+        assert_eq!(bp.focus.current, Some(steam_tile_id(1)));
+        assert!(!gallery.dismiss_active_dialog_or_fullscreen());
+    }
+
+    #[test]
+    fn left_right_carousel_stepping_is_guarded_when_delete_confirm_open() {
+        let mut bp = BigPicture::default();
+        let mut gallery = Gallery::default();
+        let fid = FileIdentity(2, 88);
+
+        // Allowed when no confirm modal is open.
+        assert!(gallery.step_carousel(1));
+        assert_eq!(gallery.take_carousel_steps(), (1, 0, None));
+        assert!(gallery.step_carousel(-1));
+        assert_eq!(gallery.take_carousel_steps(), (-1, 0, None));
+
+        // Blocked while Delete Confirm is open (even if step was set externally).
+        let del = ConfirmState::open(
+            ConfirmKind::Delete,
+            7,
+            10,
+            false,
+            "shot.png".into(),
+            "shot.png".into(),
+            None,
+            Some(fid),
+            None,
+            control_id(3),
+        )
+        .unwrap();
+        gallery.begin_confirm(&mut bp.focus, del);
+        assert!(!gallery.step_carousel(1));
+        assert!(!gallery.step_carousel(-1));
+        gallery.step = 1;
+        gallery.page_step = 1;
+        gallery.select_index = Some(4);
+        assert_eq!(gallery.take_carousel_steps(), (0, 0, None));
+        assert_eq!(gallery.step, 0);
+        assert_eq!(gallery.page_step, 0);
+        assert_eq!(gallery.select_index, None);
+    }
+
+    #[test]
+    fn media_action_pills_enforce_at_least_42px_height() {
+        for scale in [0.1, 0.5, 0.75, 0.92, 1.0, 1.25, 1.5] {
+            let (row_pitch, pill_h, gap) = media_action_pill_metrics(scale);
+            assert!(
+                pill_h >= MIN_MEDIA_ACTION_PILL_HEIGHT,
+                "pill height {pill_h} < 42px at scale {scale}"
+            );
+            assert!(gap >= 4.0, "gap {gap} < 4px at scale {scale}");
+            assert!((row_pitch - (pill_h + gap)).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn steam_3col_16_9_gallery_geometry_and_local_only_badge_invariants() {
+        let ctx = egui::Context::default();
+        assert!(!is_steam_skin(&ctx));
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::from("aurora_active_skin"), ActiveSkin::SteamGameMode);
+        });
+        assert!(is_steam_skin(&ctx));
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::from("aurora_active_skin"), ActiveSkin::AuroraDefault);
+        });
+        assert!(!is_steam_skin(&ctx));
+
+        let stage = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 620.0));
+        let layout = layout_steam_media_stage(stage, 7, 0.92);
+        assert_eq!(layout.tiles.len(), 7);
+        assert!(
+            layout.filter_pill_rect.height() >= MIN_MEDIA_ACTION_PILL_HEIGHT,
+            "filter pill height {} < 42px",
+            layout.filter_pill_rect.height()
+        );
+        assert!(layout.header_rect.bottom() <= layout.grid_rect.top() + 1e-2);
+        for (idx, tile) in layout.tiles.iter().enumerate() {
+            assert_eq!(tile.row, idx / steam_skin_views::MEDIA_GRID_COLUMNS);
+            assert_eq!(tile.col, idx % steam_skin_views::MEDIA_GRID_COLUMNS);
+            let aspect = tile.rect.width() / tile.rect.height();
+            assert!(
+                (aspect - (16.0 / 9.0)).abs() < 1e-3,
+                "tile {idx} expected 16:9 aspect, got {aspect}"
+            );
+            assert!(tile.local_badge_rect.min.x >= tile.rect.min.x - 1e-2);
+            assert!(tile.local_badge_rect.max.x <= tile.rect.max.x + 1e-2);
+            assert!(tile.local_badge_rect.min.y >= tile.rect.min.y - 1e-2);
+            assert!(tile.local_badge_rect.max.y <= tile.rect.max.y + 1e-2);
+        }
+        assert_eq!(LOCAL_ONLY_BADGE_TEXT, "仅本地");
+
+        // Verify local::media_manager integration enforces local_only == true and blocks unconfirmed upload.
+        let root = std::env::temp_dir().join(format!("aurora-bp-media-steam-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_path = location(&root, 42, 730).unwrap();
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let shot_path = dir_path.join("20261217120000_1.png");
+        std::fs::write(&shot_path, b"fake-png-data").unwrap();
+
+        let mut album = scan(&root, 42, 730, false, SortOrder::Newest).unwrap().unwrap();
+        let meta = std::fs::symlink_metadata(&shot_path).unwrap();
+        album.inspected = stamp(&meta);
+        let items = build_steam_media_items(&album, 730, "Counter-Strike 2", page_window(0, 1, PAGE_SIZE));
+        assert_eq!(items.len(), 1);
+        assert!(items[0].local_only);
+        assert_eq!(items[0].game_name, "Counter-Strike 2");
+        assert!(validated_share_copy_path(&album).is_some());
+        assert!(matches!(
+            local::media_manager::prepare_share_media(
+                std::slice::from_ref(&album.path),
+                &shot_path,
+                ShareMediaAction::ExplicitUploadRequiresConsent { confirmed: false },
+            ),
+            Err(local::media_manager::MediaError::UploadConsentRequired)
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

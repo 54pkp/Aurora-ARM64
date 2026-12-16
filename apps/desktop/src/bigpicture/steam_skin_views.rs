@@ -17,13 +17,15 @@ use super::paint;
 // ---------------------------------------------------------------------------
 
 pub(crate) const STEAM_BG_DEEP: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
-pub(crate) const STEAM_SURFACE: Color32 = Color32::from_rgb(0x1b, 0x28, 0x38);
+pub(crate) const STEAM_SURFACE: Color32 = Color32::from_rgb(0x14, 0x1a, 0x21);
 pub(crate) const STEAM_SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
-pub(crate) const STEAM_SURFACE_HOVER: Color32 = Color32::from_rgb(0x2a, 0x31, 0x3c);
-pub(crate) const STEAM_BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(24, 24, 24, 24);
-pub(crate) const STEAM_TEXT_PRIMARY: Color32 = Color32::from_rgb(0xf3, 0xf6, 0xfa);
+pub(crate) const STEAM_SURFACE_HOVER: Color32 = Color32::from_rgb(0x2d, 0x32, 0x3d);
+pub(crate) const STEAM_BORDER_SUBTLE: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
+pub(crate) const STEAM_FOCUS_RING: Color32 = Color32::WHITE;
+pub(crate) const STEAM_TEXT_ON_FOCUS: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+pub(crate) const STEAM_TEXT_PRIMARY: Color32 = Color32::WHITE;
 pub(crate) const STEAM_TEXT_SECONDARY: Color32 = Color32::from_rgb(0xb8, 0xbc, 0xbf);
-pub(crate) const STEAM_TEXT_MUTED: Color32 = Color32::from_rgb(0x89, 0x89, 0x89);
+pub(crate) const STEAM_TEXT_MUTED: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
 
 /// Downloads dual-series throughput graph colors.
 pub(crate) const STEAM_DOWNLOAD_NET_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
@@ -110,7 +112,7 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn paint_focus_glow_ring(p: &Painter, rect: Rect, rounding: f32, scale: f32) {
+pub(crate) fn paint_focus_glow_ring(p: &Painter, rect: Rect, rounding: f32, scale: f32) {
     let s = clamp_scale(scale);
     let r = paint::radius(rounding);
     // Soft outer white halo glow.
@@ -123,11 +125,11 @@ fn paint_focus_glow_ring(p: &Painter, rect: Rect, rounding: f32, scale: f32) {
             StrokeKind::Outside,
         );
     }
-    // Crisp 2.5px white focus ring.
+    // Crisp 2.5px #ffffff white focus ring.
     p.rect_stroke(
         rect,
         r,
-        Stroke::new(2.5 * s, Color32::WHITE),
+        Stroke::new(2.5 * s, STEAM_FOCUS_RING),
         StrokeKind::Outside,
     );
 }
@@ -1409,15 +1411,53 @@ pub(crate) fn paint_media_tile(
     focused: bool,
     scale: f32,
 ) {
+    paint_media_tile_with_texture(p, tile, item, None, false, focused, scale);
+}
+
+/// Paint one 16:9 media thumbnail tile with an optional decoded texture, active
+/// selection highlight (`#1a9fff`), crisp `#ffffff` focus ring, and mandatory
+/// `"仅本地"` local-only badge.
+pub(crate) fn paint_media_tile_with_texture(
+    p: &Painter,
+    tile: &MediaTileLayout,
+    item: &MediaItemView,
+    texture: Option<(egui::TextureId, [usize; 2])>,
+    selected: bool,
+    focused: bool,
+    scale: f32,
+) {
     let s = clamp_scale(scale);
-    let rounding = 8.0 * s;
+    let rounding = 4.0 * s;
     let r = paint::radius(rounding);
 
     p.rect_filled(tile.rect, r, STEAM_SURFACE);
-    p.rect_stroke(tile.rect, r, Stroke::new(1.0, STEAM_BORDER_SUBTLE), StrokeKind::Inside);
+
+    if let Some((tex_id, [w, h])) = texture
+        && w > 0
+        && h > 0
+        && tile.rect.width() > 1.0
+        && tile.rect.height() > 1.0
+    {
+        let k = (tile.rect.width() / w as f32).min(tile.rect.height() / h as f32);
+        let dst = Rect::from_center_size(tile.rect.center(), vec2(w as f32 * k, h as f32 * k));
+        let clipped = p.with_clip_rect(tile.rect.intersect(p.clip_rect()));
+        clipped.image(
+            tex_id,
+            dst,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+
+    let border_stroke = if selected && !focused {
+        Stroke::new((2.0 * s).max(1.5), STEAM_DOWNLOAD_NET_BLUE)
+    } else {
+        Stroke::new(1.0, STEAM_BORDER_SUBTLE)
+    };
+    p.rect_stroke(tile.rect, r, border_stroke, StrokeKind::Inside);
 
     // Bottom caption scrim inside the 16:9 tile.
-    let scrim_h = (36.0 * s).min(tile.rect.height() * 0.45);
+    let scrim_h = (34.0 * s).min(tile.rect.height() * 0.45);
     let scrim_rect = safe_rect(
         pos2(tile.rect.left(), tile.rect.bottom() - scrim_h),
         vec2(tile.rect.width(), scrim_h),
@@ -1430,29 +1470,34 @@ pub(crate) fn paint_media_tile(
             sw: rounding.clamp(0.0, 255.0) as u8,
             se: rounding.clamp(0.0, 255.0) as u8,
         },
-        Color32::from_black_alpha(150),
+        Color32::from_black_alpha(168),
     );
 
     if scrim_rect.width() > 8.0 {
+        let caption = if !item.title.is_empty() {
+            item.title.as_str()
+        } else {
+            item.game_name.as_str()
+        };
         paint::line(
             p,
             pos2(scrim_rect.left() + 10.0 * s, scrim_rect.center().y),
             Align2::LEFT_CENTER,
-            &item.game_name,
+            caption,
             w::font_semibold(13.0 * s),
             STEAM_TEXT_PRIMARY,
             (scrim_rect.width() - 20.0 * s).max(1.0),
         );
     }
 
-    // Local-only badge (`仅本地`).
+    // Mandatory local-only badge (`仅本地`).
     if item.local_only && tile.local_badge_rect.width() > 4.0 && tile.local_badge_rect.height() > 4.0 {
         let br = paint::radius(tile.local_badge_rect.height() * 0.5);
-        p.rect_filled(tile.local_badge_rect, br, Color32::from_black_alpha(200));
+        p.rect_filled(tile.local_badge_rect, br, Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 220));
         p.rect_stroke(
             tile.local_badge_rect,
             br,
-            Stroke::new(1.0, Color32::from_white_alpha(80)),
+            Stroke::new(1.0, STEAM_BORDER_SUBTLE),
             StrokeKind::Inside,
         );
         paint::line(
@@ -1466,7 +1511,7 @@ pub(crate) fn paint_media_tile(
         );
     }
 
-    // White focus glow ring when focused.
+    // Crisp #ffffff focus ring when focused.
     if focused {
         paint_focus_glow_ring(p, tile.rect, rounding, s);
     }
@@ -1914,5 +1959,18 @@ mod tests {
             assert_non_negative(t.rect, "tiny.mg.tile");
             assert_non_negative(t.local_badge_rect, "tiny.mg.badge");
         }
+    }
+
+    #[test]
+    fn sp_css_neutral_grey_palette_calibration() {
+        assert_eq!(STEAM_BG_DEEP, Color32::from_rgb(0x0e, 0x14, 0x1b));
+        assert_eq!(STEAM_SURFACE, Color32::from_rgb(0x14, 0x1a, 0x21));
+        assert_eq!(STEAM_SURFACE_ELEVATED, Color32::from_rgb(0x23, 0x26, 0x2e));
+        assert_eq!(STEAM_SURFACE_HOVER, Color32::from_rgb(0x2d, 0x32, 0x3d));
+        assert_eq!(STEAM_BORDER_SUBTLE, Color32::from_rgb(0x3d, 0x44, 0x50));
+        assert_eq!(STEAM_DOWNLOAD_NET_BLUE, Color32::from_rgb(0x1a, 0x9f, 0xff));
+        assert_eq!(STEAM_DOWNLOAD_DISK_GREEN, Color32::from_rgb(0x59, 0xbf, 0x40));
+        assert_eq!(STEAM_FOCUS_RING, Color32::from_rgb(0xff, 0xff, 0xff));
+        assert_eq!(LOCAL_ONLY_BADGE_TEXT, "仅本地");
     }
 }
