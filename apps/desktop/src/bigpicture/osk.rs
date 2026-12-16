@@ -64,6 +64,7 @@ pub struct OskState {
     pub field_rect: Option<Rect>,
     function_key: Option<egui::Key>,
     key_pop: Option<(Id, f64)>,
+    last_caps: Vec<(Id, Rect)>,
 }
 
 impl Default for OskState {
@@ -100,6 +101,7 @@ impl Default for OskState {
             field_rect: None,
             function_key: None,
             key_pop: None,
+            last_caps: Vec::new(),
         }
     }
 }
@@ -333,6 +335,7 @@ impl OskState {
         self.focus.current = None;
         self.opened_at = None;
         self.reveal_pending = true;
+        self.last_caps.clear();
     }
 }
 
@@ -1171,15 +1174,68 @@ fn overlay_metrics(screen: Rect, s: f32, state: &OskState) -> (f32, f32, f32, f3
     let height = screen.height().max(0.0);
     let gap = (6.0 * s).clamp(4.0, 9.0);
     let pad_y = (12.0 * s).clamp(8.0, 16.0);
-    let key_h = (height * 0.08).clamp((38.0 * s).max(32.0), (78.0 * s).max(46.0));
+    let key_h = (height * 0.084).clamp((44.0 * s).max(36.0), (80.0 * s).max(56.0));
     let extra_rows = usize::from(state.master_bar) + usize::from(state.pinyin_enabled);
-    let master_h = if extra_rows > 0 { (key_h * 0.72).clamp(28.0, 50.0) } else { 0.0 };
+    let master_h = if extra_rows > 0 { (key_h * 0.78).clamp(34.0, 54.0) } else { 0.0 };
     let total_h = pad_y * 2.0
         + 5.0 * key_h
         + 4.0 * gap
         + extra_rows as f32 * (master_h + gap * 1.2);
     let fit = (height * 0.55 / total_h).min(1.0);
     (total_h * fit, key_h * fit, master_h * fit, gap * fit, pad_y * fit)
+}
+
+fn wrap_focus_target(caps: &[(Id, Rect)], current: Option<Id>, dir: Dir) -> Option<Id> {
+    let cur_id = current?;
+    let (_, from) = caps.iter().find(|(id, _)| *id == cur_id)?;
+    let row_tol = (from.height() * 0.5).max(8.0);
+    let target = match dir {
+        Dir::Left => caps
+            .iter()
+            .filter(|(_, r)| (r.center().y - from.center().y).abs() <= row_tol)
+            .max_by(|(_, a), (_, b)| a.center().x.total_cmp(&b.center().x))
+            .map(|(id, _)| *id),
+        Dir::Right => caps
+            .iter()
+            .filter(|(_, r)| (r.center().y - from.center().y).abs() <= row_tol)
+            .min_by(|(_, a), (_, b)| a.center().x.total_cmp(&b.center().x))
+            .map(|(id, _)| *id),
+        Dir::Up => {
+            let bottom_y = caps
+                .iter()
+                .map(|(_, r)| r.center().y)
+                .fold(f32::NEG_INFINITY, f32::max);
+            if (bottom_y - from.center().y).abs() <= row_tol {
+                return None;
+            }
+            caps.iter()
+                .filter(|(_, r)| (bottom_y - r.center().y).abs() <= row_tol)
+                .min_by(|(_, a), (_, b)| {
+                    (a.center().x - from.center().x)
+                        .abs()
+                        .total_cmp(&(b.center().x - from.center().x).abs())
+                })
+                .map(|(id, _)| *id)
+        }
+        Dir::Down => {
+            let top_y = caps
+                .iter()
+                .map(|(_, r)| r.center().y)
+                .fold(f32::INFINITY, f32::min);
+            if (top_y - from.center().y).abs() <= row_tol {
+                return None;
+            }
+            caps.iter()
+                .filter(|(_, r)| (r.center().y - top_y).abs() <= row_tol)
+                .min_by(|(_, a), (_, b)| {
+                    (a.center().x - from.center().x)
+                        .abs()
+                        .total_cmp(&(b.center().x - from.center().x).abs())
+                })
+                .map(|(id, _)| *id)
+        }
+    };
+    target.filter(|&id| id != cur_id)
 }
 
 /// Height occupied by [`draw_overlay`] at the bottom of `screen`.
@@ -1433,6 +1489,16 @@ fn draw_panel(
     let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel));
     panel_ui.set_clip_rect(panel.intersect(screen));
     state.focus.begin(&panel_ui, input.dir, input.confirm);
+    if let Some(dir) = input.dir
+        && !state.focus.moved
+        && let Some(wrapped) = wrap_focus_target(&state.last_caps, state.focus.current, dir)
+    {
+        state.focus.current = Some(wrapped);
+        state.focus.moved = true;
+        state.focus.by_pointer = false;
+        state.focus.changed_at = now;
+        panel_ui.ctx().request_repaint();
+    }
 
     let mut caps: Vec<RenderedCap> = Vec::with_capacity(80);
     let mut op_triggered: Option<(Id, KeyOp)> = None;
@@ -1459,10 +1525,15 @@ fn draw_panel(
             label
         };
         // At high zoom keep the latest letters and the page number in view.
+        if !raw.is_empty() {
+            let pill_r = paint::radius((8.0 * s).clamp(5.0, 12.0));
+            p.rect_filled(cells[0], pill_r, w::mix(t.surface, Color32::from_rgb(18, 24, 34), 0.7).gamma_multiply(0.92));
+            p.rect_stroke(cells[0], pill_r, Stroke::new(1.0, t.accent.gamma_multiply(0.45)), StrokeKind::Inside);
+        }
         let color = if state.pinyin.at_capacity() { t.accent } else { t.text };
         let galley = p.layout_no_wrap(page, w::font_semibold((18.0 * s).clamp(11.0, 23.0)), color);
         let size = galley.size();
-        let x = (cells[0].center().x - size.x * 0.5).min(cells[0].right() - size.x);
+        let x = (cells[0].center().x - size.x * 0.5).min(cells[0].right() - size.x - 4.0 * s);
         p.with_clip_rect(cells[0]).galley(pos2(x, cells[0].center().y - size.y * 0.5), galley, color);
         if raw.is_empty() {
             let guide = cells[1].union(cells[7]);
@@ -1475,19 +1546,21 @@ fn draw_panel(
             };
             p.with_clip_rect(guide).text(guide.center(), Align2::CENTER_CENTER, hint, w::font((17.0 * s).clamp(11.0, 22.0)), t.text_dim);
         } else {
+            const SLOT_NUMS: [&str; 5] = ["1", "2", "3", "4", "5"];
             for i in 1..8 {
-                let (label, op, style) = match i {
-                    1 if state.pinyin.page() > 1 => ("LB ‹", KeyOp::Action(OverlayAction::PageUp), CapStyle::Utility),
-                    7 if state.pinyin.page() < state.pinyin.page_count() => ("› RB", KeyOp::Action(OverlayAction::PageDown), CapStyle::Utility),
+                let (label, sec, op, style) = match i {
+                    1 if state.pinyin.page() > 1 => ("LB ‹", None, KeyOp::Action(OverlayAction::PageUp), CapStyle::Utility),
+                    7 if state.pinyin.page() < state.pinyin.page_count() => ("› RB", None, KeyOp::Action(OverlayAction::PageDown), CapStyle::Utility),
                     2..=6 => {
-                        let Some(&word) = state.pinyin.candidates().get(i - 2) else { continue };
-                        (word, KeyOp::Candidate(i - 2), if i == 2 { CapStyle::ActiveModifier } else { CapStyle::Char })
+                        let slot = i - 2;
+                        let Some(&word) = state.pinyin.candidates().get(slot) else { continue };
+                        (word, Some(SLOT_NUMS[slot]), KeyOp::Candidate(slot), if i == 2 { CapStyle::ActiveModifier } else { CapStyle::Char })
                     }
                     _ => continue,
                 };
                 let id = Id::unique(("bp-osk-pinyin", i));
                 let rect = cells[i];
-                let (hit, down) = paint_key_cap(state, &panel_ui, t, s, panel, id, rect, label, None, None, style, now);
+                let (hit, down) = paint_key_cap(state, &panel_ui, t, s, panel, id, rect, label, sec, None, style, now);
                 if hit { op_triggered = Some((id, op)); }
                 if down { pointer_down_cap = Some(id); }
                 caps.push(RenderedCap { id, rect, op, secondary_op: None, secondary_label: None });
@@ -1979,6 +2052,8 @@ fn draw_panel(
     } else {
         home_id
     };
+    state.last_caps.clear();
+    state.last_caps.extend(caps.iter().map(|c| (c.id, c.rect)));
     state.focus.end(&[fallback, home_id], home_id);
     state.focus.paint_ring(&panel_ui, t, s, (9.0 * s).clamp(6.0, 12.0), panel);
 
@@ -2175,38 +2250,57 @@ fn paint_key_cap(
         CapStyle::Accent => t.accent,
     };
     let fill = if matches!(style, CapStyle::Accent) {
-        w::mix(base, Color32::WHITE, hit.glow * 0.22)
+        if hit.focused {
+            w::mix(base, Color32::WHITE, 0.24 * hit.glow.max(0.65))
+        } else {
+            w::mix(base, Color32::WHITE, hit.glow * 0.22)
+        }
     } else if hit.focused {
-        w::mix(base, Color32::WHITE, 0.16)
+        let lifted = w::mix(base, t.accent, 0.38);
+        w::mix(lifted, Color32::WHITE, 0.16)
     } else {
         w::mix(base, t.accent, hit.glow * 0.25)
     };
     let p = ui.painter();
     p.rect_filled(shown, paint::radius(radius), fill);
-    let border_col = match style {
-        CapStyle::Accent => Color32::TRANSPARENT,
-        CapStyle::ActiveModifier => t.accent,
-        _ => Color32::from_white_alpha(if hit.focused { 90 } else { 24 }),
+    let (border_width, border_col) = if hit.focused {
+        let col = match style {
+            CapStyle::Accent | CapStyle::ActiveModifier => Color32::from_white_alpha(235),
+            _ => w::mix(t.accent, Color32::WHITE, 0.55),
+        };
+        ((2.0 * s).max(1.5), col)
+    } else {
+        let col = match style {
+            CapStyle::Accent => Color32::TRANSPARENT,
+            CapStyle::ActiveModifier => t.accent,
+            _ => Color32::from_white_alpha(24),
+        };
+        (1.0, col)
     };
     if border_col != Color32::TRANSPARENT {
-        p.rect_stroke(shown, paint::radius(radius), Stroke::new(1.0, border_col), StrokeKind::Inside);
+        p.rect_stroke(shown, paint::radius(radius), Stroke::new(border_width, border_col), StrokeKind::Inside);
     }
 
     let text_col = if matches!(style, CapStyle::Accent) {
         t.on_accent
-    } else if hit.focused && matches!(style, CapStyle::Char) {
+    } else if hit.focused {
         Color32::WHITE
     } else {
         t.text
     };
     if let Some(sec) = secondary {
         let sec_size = (11.5 * s).clamp(9.0, 15.0);
+        let sec_col = if hit.focused {
+            Color32::from_white_alpha(210)
+        } else {
+            t.text_faint
+        };
         p.text(
             pos2(shown.left() + 7.0 * s, shown.top() + 5.0 * s),
             Align2::LEFT_TOP,
             sec,
             w::font_medium(sec_size),
-            t.text_faint,
+            sec_col,
         );
     }
     let single = primary.chars().count() == 1;
@@ -4074,5 +4168,120 @@ mod tests {
         assert_eq!(state.pinyin.page(), 2);
         state.reset_focus();
         assert_no_pending_input(&state);
+    }
+
+    #[test]
+    fn dpad_wraps_smoothly_across_rows_and_candidate_bar_at_odin3_1080p_150() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        // Odin 3 1080p@150% logical viewport is 1280x720.
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let s = 0.72;
+        let mut state = OskState::default();
+        preedit(&mut state, "he");
+        assert_eq!((state.pinyin.page(), state.pinyin.page_count()), (1, 9));
+
+        // Verify comfortable keycap & candidate bar hit targets within 55% screen height.
+        let (total_h, key_h, master_h, _, _) = overlay_metrics(screen, s, &state);
+        assert!(key_h >= 46.0, "key_h={key_h}");
+        assert!(master_h >= 36.0, "master_h={master_h}");
+        assert!(total_h <= screen.height() * 0.55 + 0.5, "total_h={total_h}");
+
+        let step = |state: &mut OskState, dir: Option<Dir>, now: f64| {
+            let mut pending = Some(OskInput { dir, ..Default::default() });
+            ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    if let Some(input) = pending.take() {
+                        draw_overlay(state, ui, &theme, s, screen, now, "Search", input);
+                    }
+                },
+            )
+            .textures_delta
+            .clear();
+        };
+
+        // Prime layout geometry.
+        step(&mut state, None, 1.0);
+        assert!(!state.last_caps.is_empty());
+
+        // Horizontal wrap on Row 0: rightmost Delete (0, 13) + Right -> leftmost ` (0, 0), and Left wraps back.
+        let row0_left = Id::unique(("bp-osk-k", 0usize, 0usize));
+        let row0_right = Id::unique(("bp-osk-k", 0usize, 13usize));
+        state.focus.current = Some(row0_right);
+        step(&mut state, Some(Dir::Right), 1.1);
+        assert_eq!(state.focus.current, Some(row0_left));
+        step(&mut state, Some(Dir::Left), 1.2);
+        assert_eq!(state.focus.current, Some(row0_right));
+
+        // Vertical wrap: Spacebar (Row 4) + Down -> top visible row (Pinyin candidate bar).
+        let space = Id::unique(("bp-osk-k", 4usize, 2usize));
+        state.focus.current = Some(space);
+        step(&mut state, Some(Dir::Down), 1.3);
+        let in_candidates = (1usize..=7).any(|i| state.focus.current == Some(Id::unique(("bp-osk-pinyin", i))));
+        assert!(in_candidates, "expected focus to wrap into candidate bar");
+
+        // Horizontal wrap inside candidate bar: first candidate (slot 2 on page 1) + Left -> › RB (slot 7).
+        state.focus.current = Some(Id::unique(("bp-osk-pinyin", 2usize)));
+        step(&mut state, Some(Dir::Left), 1.4);
+        assert_eq!(state.focus.current, Some(Id::unique(("bp-osk-pinyin", 7usize))));
+
+        // Vertical wrap from candidate bar + Up -> Row 4.
+        step(&mut state, Some(Dir::Up), 1.5);
+        let in_row4 = (0usize..=6).any(|c| state.focus.current == Some(Id::unique(("bp-osk-k", 4usize, c))));
+        assert!(in_row4, "expected focus to wrap from candidate bar to bottom row");
+    }
+
+    #[test]
+    fn close_reopen_clears_preedit_and_sensitive_fields_stay_pinyin_locked() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let mut state = OskState::default();
+        let search = String::new();
+        state.sync_target(Id::unique("search-field"), &search);
+        preedit(&mut state, "he");
+        assert!(state.pinyin.next_page());
+        assert_eq!(state.pinyin.page(), 2);
+
+        // C08.11: Closing OSK via ToggleOsk and reopening must start with zero preedit or page state.
+        let mut actions = Vec::new();
+        let mut pending = Some(OskInput { toggle: true, ..Default::default() });
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            if let Some(input) = pending.take() {
+                actions = draw_overlay(&mut state, ui, &theme, 0.72, screen, 1.0, "Search", input);
+            }
+        }).textures_delta.clear();
+        assert_eq!(actions, [OverlayAction::Hide]);
+        assert_no_pending_input(&state);
+        assert!(state.last_caps.is_empty());
+
+        // Reopen frame must not resurrect any composition.
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let reopen_actions = draw_overlay(&mut state, ui, &theme, 0.72, screen, 1.2, "Search", OskInput::default());
+            assert!(reopen_actions.is_empty());
+        }).textures_delta.clear();
+        assert_no_pending_input(&state);
+        assert!(search.is_empty());
+
+        // C08.12/13: Switching to password/account field clears any preedit and keeps Pinyin disabled.
+        preedit(&mut state, "nihao");
+        let mut account = String::new();
+        state.sync_target(Id::unique("account-field"), &account);
+        state.allow_pinyin(false);
+        assert_no_pending_input(&state);
+        assert!(!state.pinyin_enabled && !state.chinese_layout);
+        for _ in 0..3 {
+            let mut out = Vec::new();
+            compose(&mut state, OverlayAction::Char('h'), &mut out);
+            compose(&mut state, OverlayAction::Char('e'), &mut out);
+            assert_eq!(out, [OverlayAction::Char('h'), OverlayAction::Char('e')]);
+            for a in out {
+                apply_overlay_action(&mut state, &mut account, a, None, false);
+            }
+            state.switch_layout();
+            assert!(!state.pinyin_enabled && !state.composing());
+        }
+        assert_eq!(account, "hehehe");
     }
 }

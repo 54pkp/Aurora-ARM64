@@ -6,18 +6,76 @@
 //! all per-session state.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::sync::OnceLock;
 
 pub(super) const PAGE_SIZE: usize = 5;
 const MAX_INPUT: usize = 64;
 // Bound prefix probes on long inputs. Checked against the embedded keys below.
 const MAX_KEY: usize = 32;
+const BUCKET_COUNT: usize = 27; // 'a'..='z' (0..26) + '~' (26)
 const DATA: &str = include_str!("pinyin/lexicon.txt");
+
+fn bucket_index(byte: u8) -> Option<usize> {
+    match byte {
+        b'a'..=b'z' => Some((byte - b'a') as usize),
+        b'~' => Some(26),
+        _ => None,
+    }
+}
+
+fn line_lower_bound(target: u8) -> usize {
+    let bytes = DATA.as_bytes();
+    let mut lo = 0usize;
+    let mut hi = bytes.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let line_start = bytes[lo..mid]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(lo, |i| lo + i + 1);
+        let line_end = bytes[line_start..hi]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(hi, |i| line_start + i + 1);
+        let first = bytes.get(line_start).copied().unwrap_or(0);
+        if first < target {
+            lo = line_end;
+        } else {
+            hi = line_start;
+        }
+    }
+    lo
+}
+
+fn buckets() -> &'static [(usize, usize); BUCKET_COUNT] {
+    static BUCKETS: OnceLock<[(usize, usize); BUCKET_COUNT]> = OnceLock::new();
+    BUCKETS.get_or_init(|| {
+        let mut table = [(0usize, 0usize); BUCKET_COUNT];
+        for (i, slot) in table.iter_mut().take(26).enumerate() {
+            let b = b'a' + i as u8;
+            *slot = (line_lower_bound(b), line_lower_bound(b + 1));
+        }
+        table[26] = (line_lower_bound(b'~'), line_lower_bound(b'~' + 1));
+        table
+    })
+}
 
 /// Find one frequency-ranked row without decoding the dictionary at startup.
 /// All notice lines sort before the ASCII keys. Only slice text at line ends:
 /// the middle byte may be in the middle of a UTF-8 character.
 fn lookup(key: &str) -> Option<&'static str> {
-    let mut rows = DATA;
+    let first = *key.as_bytes().first()?;
+    if key.len() > MAX_KEY {
+        return None;
+    }
+    let mut rows = match bucket_index(first) {
+        Some(idx) => {
+            let (lo, hi) = buckets()[idx];
+            &DATA[lo..hi]
+        }
+        None => DATA,
+    };
     while !rows.is_empty() {
         let mid = rows.len() / 2;
         let start = rows.as_bytes()[..mid].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
@@ -67,13 +125,34 @@ fn matches_syllables(raw: &str, word: &str) -> bool {
     })
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct Pinyin {
     raw: String,
     words: Vec<&'static str>,
     // Bytes to remove from raw on selection. A prefix may leave another word.
     consumed: Vec<u8>,
+    // Reused deduplication set (avoids O(N^2) linear scans and per-keystroke allocations).
+    seen: HashSet<&'static str>,
+    // Fixed-size prefix lookup cache for incremental typing and backspacing.
+    cached_code: [u8; MAX_KEY],
+    cached_len: u8,
+    cached_rows: [Option<&'static str>; MAX_KEY],
     page: usize,
+}
+
+impl Default for Pinyin {
+    fn default() -> Self {
+        Self {
+            raw: String::new(),
+            words: Vec::new(),
+            consumed: Vec::new(),
+            seen: HashSet::new(),
+            cached_code: [0; MAX_KEY],
+            cached_len: 0,
+            cached_rows: [None; MAX_KEY],
+            page: 0,
+        }
+    }
 }
 
 // A single frame can consume a candidate before the target checks its
@@ -129,6 +208,10 @@ impl Pinyin {
         self.raw.clear();
         self.words.clear();
         self.consumed.clear();
+        self.seen.clear();
+        self.cached_code = [0; MAX_KEY];
+        self.cached_len = 0;
+        self.cached_rows = [None; MAX_KEY];
         self.page = 0;
     }
 
@@ -213,49 +296,72 @@ impl Pinyin {
         self.page = 0;
         self.words.clear();
         self.consumed.clear();
+        self.seen.clear();
         if self.raw.is_empty() {
+            self.cached_len = 0;
             return;
         }
 
+        // Stack-only normalization and code assembly: zero heap allocations per keystroke.
         // Keep offsets into the actual input, including apostrophes. Each
         // separator requires another syllable: xi'an must not produce 先.
-        let mut code = String::with_capacity(self.raw.len() + 1);
-        code.push('~'); // separate index for initials and incomplete input
-        let mut ends = [0; MAX_INPUT + 1];
+        let raw_bytes = self.raw.as_bytes();
+        let raw_len = raw_bytes.len().min(MAX_INPUT);
+        let mut norm_buf = [0u8; MAX_INPUT];
+        let mut code_buf = [0u8; MAX_INPUT + 1];
+        code_buf[0] = b'~'; // separate index for initials and incomplete input
+        let mut code_len = 1usize;
+        let mut ends = [0usize; MAX_INPUT + 1];
+
         // The keyboard advertises v = ü. After j/q/x/y the dictionary uses
         // u instead. Keep the typed spelling for display, deletion and fallback.
-        let normalized: String;
-        let raw = if self.raw.contains('v') {
-            normalized = self.raw.char_indices().map(|(i, c)| {
-                if c == 'v' && i > 0 && matches!(self.raw.as_bytes()[i - 1], b'j' | b'q' | b'x' | b'y') {
-                    'u'
-                } else {
-                    c
-                }
-            }).collect();
-            normalized.as_str()
-        } else {
-            self.raw.as_str()
-        };
-        for (i, b) in raw.bytes().enumerate() {
-            if b != b'\'' {
-                code.push(b as char);
+        for (i, &b) in raw_bytes[..raw_len].iter().enumerate() {
+            let norm = if b == b'v' && i > 0 && matches!(raw_bytes[i - 1], b'j' | b'q' | b'x' | b'y') {
+                b'u'
+            } else {
+                b
+            };
+            norm_buf[i] = norm;
+            if norm != b'\'' {
+                code_buf[code_len] = norm;
+                code_len += 1;
             }
-            ends[code.len() - 1] = i + 1;
+            ends[code_len - 1] = i + 1;
         }
+        // All bytes in norm_buf and code_buf are normalized ASCII ('a'..='z', '\'', '~').
+        let raw = std::str::from_utf8(&norm_buf[..raw_len]).unwrap_or("");
+        let code = std::str::from_utf8(&code_buf[..code_len]).unwrap_or("");
+
+        // Reuse cached prefix lookups across incremental keystrokes and backspaces.
+        let prefix_len = MAX_KEY.min(code_len - 1);
+        let prev_len = usize::from(self.cached_len).min(prefix_len);
+        let shared = self.cached_code[..prev_len]
+            .iter()
+            .zip(&code_buf[1..1 + prev_len])
+            .take_while(|(a, b)| a == b)
+            .count();
+        for n in (shared + 1)..=prefix_len {
+            self.cached_code[n - 1] = code_buf[n];
+            self.cached_rows[n - 1] = lookup(&code[1..=n]);
+        }
+        self.cached_len = prefix_len as u8;
 
         // Longest matches first, then shorter prefixes. Selecting 你好 from
         // nihaoyouxi leaves youxi ready for a second selection.
-        let mut initials = if code.len() <= MAX_KEY && self.raw.len() + 1 == code.len() { lookup(&code) } else { None };
-        for n in (1..=MAX_KEY.min(code.len() - 1)).rev() {
+        let mut initials = if code_len <= MAX_KEY && self.raw.len() + 1 == code_len {
+            lookup(code)
+        } else {
+            None
+        };
+        for n in (1..=prefix_len).rev() {
             let end = ends[n];
-            let matches = lookup(&code[1..=n]).or_else(|| {
-                if n + 1 == code.len() { initials.take() } else { None }
+            let matches = self.cached_rows[n - 1].or_else(|| {
+                if n + 1 == code_len { initials.take() } else { None }
             });
             let Some(matches) = matches else { continue };
             let spelling = raw[..end].trim_end_matches('\'');
             for word in matches.split_ascii_whitespace() {
-                if (spelling.len() == n || matches_syllables(spelling, word)) && !self.words.contains(&word) {
+                if (spelling.len() == n || matches_syllables(spelling, word)) && self.seen.insert(word) {
                     self.words.push(word);
                     self.consumed.push(end as u8);
                 }
@@ -265,7 +371,7 @@ impl Pinyin {
         // every existing page and slot, including shorter spelling prefixes.
         if self.raw.len() > 1 && let Some(row) = initials {
             for word in row.split_ascii_whitespace() {
-                if !self.words.contains(&word) {
+                if self.seen.insert(word) {
                     self.words.push(word);
                     self.consumed.push(self.raw.len() as u8);
                 }
@@ -899,5 +1005,63 @@ mod tests {
         }
         assert!(count >= 80_000);
         assert_eq!(lookup("zzzzzzzz"), None);
+    }
+
+    #[test]
+    fn he_multi_tone_pagination_and_incremental_lookup_determinism() {
+        // Verify "he" preserves exact 1/9..9/9 multi-tone candidate pagination.
+        let mut he = compose("he");
+        assert_eq!((he.page(), he.page_count()), (1, 9));
+        assert_eq!(he.candidates(), &["和", "合", "河", "喝", "何"]);
+        let mut all_pages = vec![he.candidates().to_vec()];
+        while he.next_page() {
+            all_pages.push(he.candidates().to_vec());
+        }
+        assert_eq!(all_pages.len(), 9);
+        assert_eq!(he.page(), 9);
+        assert!(he.candidates().contains(&"孩儿"));
+
+        // Incremental typing, backspacing, and re-typing must match fresh composition identically.
+        let mut reused = Pinyin::default();
+        for phrase in ["he", "chuansongmen", "nihaoyouxi", "xve'xi", "fang'an", "fan'gan"] {
+            for ch in phrase.chars() {
+                assert!(reused.push(ch));
+            }
+            let fresh = compose(phrase);
+            assert_eq!(reused.words, fresh.words, "{phrase}");
+            assert_eq!(reused.consumed, fresh.consumed, "{phrase}");
+            assert_eq!((reused.page(), reused.page_count()), (fresh.page(), fresh.page_count()), "{phrase}");
+
+            // Backspace partway and re-type the suffix: cached prefixes must stay deterministic.
+            let mid = phrase.chars().count() / 2;
+            for _ in 0..mid {
+                assert!(reused.backspace());
+            }
+            let prefix_str = reused.preedit().to_owned();
+            assert_eq!(reused.words, compose(&prefix_str).words, "prefix {prefix_str}");
+            for ch in phrase.chars().skip(phrase.chars().count() - mid) {
+                assert!(reused.push(ch));
+            }
+            assert_eq!(reused.words, fresh.words, "retype {phrase}");
+            assert_eq!(reused.consumed, fresh.consumed, "retype {phrase}");
+            reused.clear();
+            assert_eq!(reused.cached_len, 0);
+            assert!(reused.seen.is_empty());
+        }
+
+        // Warmed repeated keystrokes should remain instantaneous (<1ms average even in debug builds).
+        let start = std::time::Instant::now();
+        let mut ime = Pinyin::default();
+        for _ in 0..25 {
+            for ch in "chuansongmen".chars() {
+                assert!(ime.push(ch));
+            }
+            while ime.backspace() {}
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "600 incremental Pinyin keystrokes took {elapsed:?}"
+        );
     }
 }
