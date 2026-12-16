@@ -698,6 +698,8 @@ pub struct SteamApp {
     pub exiting: bool,
     /// "A download is in progress, exit anyway?" is showing.
     confirm_exit: bool,
+    /// Focus the Cancel button by default on the first frame the exit confirmation opens.
+    confirm_exit_needs_focus: bool,
     window_mode: Option<WindowMode>,
     pub(crate) bigpicture: crate::bigpicture::BigPicture,
     /// Middle-click autoscroll, like a browser.
@@ -1030,6 +1032,7 @@ impl SteamApp {
             activate: None,
             exiting: false,
             confirm_exit: false,
+            confirm_exit_needs_focus: false,
             window_mode: None,
             bigpicture,
             autoscroll: Default::default(),
@@ -1306,6 +1309,7 @@ impl SteamApp {
                     self.monitor_clamped = false;
                     if reason == "Logged out" && !once.protected() {
                         self.prefs.auto_login = None;
+                        self.prefs.wants_offline = false;
                     }
                     self.saved = client::store::load();
                 }
@@ -2209,13 +2213,14 @@ impl SteamApp {
     }
 
     pub fn downloading(&self) -> bool {
-        !self.state.download_queue.is_empty() || self.state.downloads.values().any(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+        has_active_downloads(&self.state)
     }
 
     /// Exit the app, asking first if a download is in progress (like Steam).
     pub fn request_exit(&mut self, ctx: &egui::Context) {
         if self.downloading() {
             self.confirm_exit = true;
+            self.confirm_exit_needs_focus = true;
         } else {
             self.exiting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2236,6 +2241,7 @@ impl SteamApp {
             .or_else(|| self.state.download_queue.first().copied())
             .and_then(|id| self.state.app_name(id).map(String::from))
             .unwrap_or_default();
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let (mut exit, mut tray, mut cancel) = (false, false, false);
         ui::widgets::modal(ctx, egui::Id::unique("confirm-exit")).show(ctx, |ui| {
             ui.set_width(500.0);
@@ -2250,19 +2256,60 @@ impl SteamApp {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 exit = ui::widgets::button(ui, &t, Some(ui::icons::POWER), i18n::tr("Exit anyway"), ui::widgets::Kind::Danger, ui::widgets::Size::Md).clicked();
                 tray = ui::widgets::button(ui, &t, None, keep, ui::widgets::Kind::Secondary, ui::widgets::Size::Md).clicked();
-                cancel = ui::widgets::button(ui, &t, None, i18n::tr("Cancel"), ui::widgets::Kind::Ghost, ui::widgets::Size::Md).clicked();
+                let cancel_resp = ui::widgets::button(ui, &t, None, i18n::tr("Cancel"), ui::widgets::Kind::Ghost, ui::widgets::Size::Md);
+                if std::mem::take(&mut self.confirm_exit_needs_focus) {
+                    cancel_resp.request_focus();
+                }
+                cancel = cancel_resp.clicked();
             });
         });
-        if exit {
-            self.confirm_exit = false;
-            self.exiting = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if tray {
-            self.confirm_exit = false;
-            self.hide_to_tray(&ctx);
-        } else if cancel {
-            self.confirm_exit = false;
+        match resolve_exit_dialog(escape, cancel, tray, exit) {
+            ExitDialogAction::Cancel => {
+                self.confirm_exit = false;
+                self.confirm_exit_needs_focus = false;
+            }
+            ExitDialogAction::HideToTray => {
+                self.confirm_exit = false;
+                self.confirm_exit_needs_focus = false;
+                self.hide_to_tray(&ctx);
+            }
+            ExitDialogAction::Exit => {
+                self.confirm_exit = false;
+                self.confirm_exit_needs_focus = false;
+                self.exiting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ExitDialogAction::KeepOpen => {}
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitDialogAction {
+    KeepOpen,
+    Cancel,
+    HideToTray,
+    Exit,
+}
+
+fn has_active_downloads(state: &client::State) -> bool {
+    !state.download_queue.is_empty()
+        || state
+            .downloads
+            .values()
+            .any(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+}
+
+fn resolve_exit_dialog(escape: bool, cancel: bool, tray: bool, exit: bool) -> ExitDialogAction {
+    // Cancel / Escape always wins over destructive exit if pressed in the same frame.
+    if escape || cancel {
+        ExitDialogAction::Cancel
+    } else if tray {
+        ExitDialogAction::HideToTray
+    } else if exit {
+        ExitDialogAction::Exit
+    } else {
+        ExitDialogAction::KeepOpen
     }
 }
 
@@ -2849,6 +2896,7 @@ impl eframe::App for SteamApp {
             // Closing for real while something downloads: ask first.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_exit = true;
+            self.confirm_exit_needs_focus = true;
         }
         self.exit_dialog(&ctx);
         let visible = !self.hidden && frame.is_window_attached();
@@ -3511,6 +3559,51 @@ mod memory_trim_tests {
         pending_memory_trim = 1;
         assert!(finish_memory_trim(&ctx, &mut pending_memory_trim));
         assert!(!finish_memory_trim(&ctx, &mut pending_memory_trim));
+    }
+
+    #[test]
+    fn exit_confirmation_detects_active_or_queued_downloads_and_prefers_cancel() {
+        let mut state = client::State::default();
+        assert!(!super::has_active_downloads(&state));
+
+        state.downloads.insert(
+            10,
+            model::DownloadStatus {
+                app_id: 10,
+                phase: model::DownloadPhase::Done,
+                ..Default::default()
+            },
+        );
+        state.downloads.insert(
+            11,
+            model::DownloadStatus {
+                app_id: 11,
+                phase: model::DownloadPhase::Failed,
+                ..Default::default()
+            },
+        );
+        assert!(!super::has_active_downloads(&state));
+
+        state.download_queue.push(20);
+        assert!(super::has_active_downloads(&state));
+        state.download_queue.clear();
+
+        state.downloads.insert(
+            30,
+            model::DownloadStatus {
+                app_id: 30,
+                phase: model::DownloadPhase::Downloading,
+                paused: true,
+                ..Default::default()
+            },
+        );
+        assert!(super::has_active_downloads(&state));
+
+        assert_eq!(super::resolve_exit_dialog(true, false, false, true), super::ExitDialogAction::Cancel);
+        assert_eq!(super::resolve_exit_dialog(false, true, false, true), super::ExitDialogAction::Cancel);
+        assert_eq!(super::resolve_exit_dialog(false, false, true, false), super::ExitDialogAction::HideToTray);
+        assert_eq!(super::resolve_exit_dialog(false, false, false, true), super::ExitDialogAction::Exit);
+        assert_eq!(super::resolve_exit_dialog(false, false, false, false), super::ExitDialogAction::KeepOpen);
     }
 }
 

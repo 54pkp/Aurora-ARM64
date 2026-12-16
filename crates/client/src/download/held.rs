@@ -1198,4 +1198,30 @@ mod tests {
         assert!(!action(&mut next, key, 1, Action::Enable));
         assert!(next.dismissed.contains_key(&17));
     }
+
+    #[test]
+    fn paused_active_and_queued_downloads_persist_and_restore_cleanly() {
+        let mut q = live();
+        let active_paused = request("public");
+        let mut queued_req = request("beta");
+        queued_req.app_id = 42;
+        let pending = VecDeque::from([queued_req.clone()]);
+
+        let bytes = q.encode(Some(&active_paused), true, &pending).unwrap();
+        let mut reloaded = Queue::load(Ok(bytes));
+        assert!(!reloaded.unreadable);
+        assert!(!reloaded.damaged);
+        reloaded.catalog_ready = true;
+
+        let mut restored_queue = VecDeque::new();
+        reloaded.restore(&mut restored_queue, |_| true);
+        // Queued job restores into the active dispatch queue in order.
+        assert_eq!(restored_queue.len(), 1);
+        assert_eq!(restored_queue[0].app_id, 42);
+        assert_eq!(restored_queue[0].branch, "beta");
+        // Paused active job stays held as Paused rather than auto-resuming.
+        assert_eq!(reloaded.rows.len(), 1);
+        assert_eq!(reloaded.rows[0].request.app_id, 17);
+        assert!(matches!(reloaded.rows[0].reason, Reason::Paused));
+    }
 }

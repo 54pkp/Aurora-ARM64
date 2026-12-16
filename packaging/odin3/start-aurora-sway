@@ -4,4 +4,35 @@ set -eu
 base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$base"
 . "$base/libexec/odin3-shell-graphics"
-exec "$base/aurora" --odin-sway "$@"
+
+# Isolated --virtual probes never modify boot-guard state or launch a desktop fallback.
+if [ "${1:-}" = "--virtual" ]; then
+  exec "$base/aurora" --odin-sway "$@"
+fi
+
+status=0
+"$base/aurora" --odin-sway "$@" || status=$?
+if [ "$status" -eq 0 ]; then
+  exit 0
+fi
+
+# Check whether the anti-boot-loop guard tripped on consecutive startup failures.
+guard_state=${AURORA_SWAY_BOOT_GUARD_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/aurora-odin/sway-boot-guard.json}
+if [ -r "$guard_state" ] && grep -q '"fallback_triggered"[[:space:]]*:[[:space:]]*true' "$guard_state" 2>/dev/null; then
+  fallback=${AURORA_DESKTOP_FALLBACK:-}
+  if [ -z "$fallback" ]; then
+    for candidate in /usr/bin/startplasma-wayland /usr/bin/plasma-wayland; do
+      if [ -x "$candidate" ]; then
+        fallback=$candidate
+        break
+      fi
+    done
+  fi
+  if [ -n "$fallback" ] && [ -x "$fallback" ]; then
+    printf '%s\n' "start-aurora-sway: anti-boot-loop guard active (state: $guard_state); falling back to desktop session $fallback" >&2
+    exec "$fallback"
+  fi
+  printf '%s\n' "start-aurora-sway: anti-boot-loop guard active (state: $guard_state) but no desktop fallback session found; clear $guard_state or retry with --drm --stock" >&2
+fi
+
+exit "$status"

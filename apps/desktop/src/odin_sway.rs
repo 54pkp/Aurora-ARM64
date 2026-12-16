@@ -10,13 +10,14 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{UnixDatagram, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::time::timeout;
 
 pub(crate) mod ab_report;
+mod boot_guard;
 pub(crate) mod color;
 pub(crate) mod drm_probe;
 pub(crate) mod feedback;
@@ -307,21 +308,84 @@ fn check_prelaunch_kms(settings: Settings, probe: impl FnOnce(bool)) {
 
 async fn supervise(request: Settings) -> Result<()> {
     let exe = env::current_exe()?;
-    let plan = plan::select(request, exe.parent().ok_or("missing application directory")?);
+    let mut plan = plan::select(request, exe.parent().ok_or("missing application directory")?);
+    let guard_path = (!request.headless).then(boot_guard::state_path).flatten();
+    let mut guard_state = guard_path
+        .as_deref()
+        .map(boot_guard::load)
+        .unwrap_or_default();
+    if !request.headless {
+        match boot_guard::evaluate(&guard_state, boot_guard::now_epoch(), plan != request) {
+            boot_guard::BootDecision::Proceed => {}
+            boot_guard::BootDecision::FallbackToStock { failures } => {
+                eprintln!(
+                    "aurora-sway: {failures} recent startup failure(s); auto-falling back to stock Sway"
+                );
+                plan = request;
+            }
+            boot_guard::BootDecision::FallbackToDesktop { failures, last_error } => {
+                eprintln!(
+                    "{}",
+                    boot_guard::fallback_message(failures, &last_error, guard_path.as_deref())
+                );
+                return Err("anti-boot-loop guard tripped; falling back to desktop session".into());
+            }
+        }
+    }
     check_prelaunch_kms(plan, drm_probe::warn_if_stale_kms_state);
     let mut retryable = false;
-    let first = run_once(plan, &mut retryable).await;
-    if first.is_err() && request != plan && retryable {
+    let mut started_at = None;
+    let mut outcome = run_once(plan, &mut retryable, &mut started_at).await;
+    if outcome.is_err() && request != plan && retryable {
         // No client was launched. The previous child has exited or could
         // not be spawned. Never replace an active session or restart a game.
         eprintln!("aurora-sway: private display startup failed, trying stock Sway once");
-        return run_once(request, &mut retryable).await;
+        started_at = None;
+        outcome = run_once(request, &mut retryable, &mut started_at).await;
     }
-    first
+    if !request.headless {
+        let uptime = started_at.map(|t| t.elapsed()).unwrap_or_default();
+        if boot_guard::is_healthy_session(outcome.is_ok(), uptime) {
+            boot_guard::record_healthy(&mut guard_state);
+            if let Some(path) = guard_path.as_deref() {
+                boot_guard::clear(path);
+            }
+        } else if let Err(err) = &outcome {
+            let tripped = boot_guard::record_failure(
+                &mut guard_state,
+                boot_guard::now_epoch(),
+                &err.to_string(),
+            );
+            if let Some(path) = guard_path.as_deref() {
+                if let Err(save_err) = boot_guard::save(path, &guard_state) {
+                    eprintln!(
+                        "aurora-sway: could not persist boot guard state {}: {save_err}",
+                        path.display()
+                    );
+                }
+            }
+            if tripped {
+                eprintln!(
+                    "{}",
+                    boot_guard::fallback_message(
+                        guard_state.consecutive_failures,
+                        &guard_state.last_error,
+                        guard_path.as_deref(),
+                    )
+                );
+            }
+        }
+    }
+    outcome
 }
 
-async fn run_once(settings: Settings, retryable: &mut bool) -> Result<()> {
+async fn run_once(
+    settings: Settings,
+    retryable: &mut bool,
+    started_at: &mut Option<Instant>,
+) -> Result<()> {
     *retryable = false;
+    *started_at = None;
     let exe = env::current_exe()?;
     let root = exe.parent().ok_or("missing application directory")?;
     let runtime = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("no runtime directory")?);
@@ -431,6 +495,7 @@ async fn run_once(settings: Settings, retryable: &mut bool) -> Result<()> {
         started = true;
         let mut app = spawn(&mut client)?;
         let app_pid = app.id().ok_or("no Aurora pid")?;
+        *started_at = Some(Instant::now());
         eprintln!("aurora-sway: display ownership verified");
         let outcome = tokio::select! {
             v = app.wait() => finished("Aurora", v?),

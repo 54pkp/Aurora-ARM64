@@ -180,6 +180,7 @@ struct Cmds {
     rx: mpsc::UnboundedReceiver<Queued>,
     cloud: CloudInbox,
     auto_downloads: bool,
+    remember_login: bool,
 }
 
 impl Cmds {
@@ -198,6 +199,10 @@ impl Cmds {
                     Poll::Ready(Some(item)) => match item.command {
                         Command::CancelLogin | Command::LoginPassword { .. } | Command::LoginSaved { .. }
                         | Command::StartOffline { .. } | Command::LoginQr => *next = Some(item.command),
+                        Command::SetRememberLogin(remember) => {
+                            self.remember_login = remember;
+                            continue;
+                        }
                         _ => {
                             self.deferred.push_back(item);
                             continue;
@@ -215,8 +220,10 @@ impl Cmds {
             Some(item) => Some(item),
             None => self.rx.recv().await,
         };
-        if let Some(Queued { command: Command::SetAutoDownloads(on), .. }) = &cmd {
-            self.auto_downloads = *on;
+        match &cmd {
+            Some(Queued { command: Command::SetAutoDownloads(on), .. }) => self.auto_downloads = *on,
+            Some(Queued { command: Command::SetRememberLogin(remember), .. }) => self.remember_login = *remember,
+            _ => {}
         }
         cmd
     }
@@ -230,7 +237,22 @@ mod login_wait_tests {
 
     fn commands() -> (mpsc::UnboundedSender<Queued>, Cmds) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (tx, Cmds { rx, cloud: CloudInbox::default(), auto_downloads: true, deferred: Default::default() })
+        (tx, Cmds { rx, cloud: CloudInbox::default(), auto_downloads: true, remember_login: true, deferred: Default::default() })
+    }
+
+    #[test]
+    fn set_remember_login_updates_preference_during_login_wait_without_cancelling() {
+        let (tx, mut cmds) = commands();
+        assert!(cmds.remember_login);
+        let inbox = CloudInbox::default();
+        let _ = tx.send(Queued::new(Command::SetRememberLogin(false), &inbox));
+        let mut next = None;
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fut = std::pin::pin!(cmds.login_wait(&mut next, ready(42u32)));
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(42))));
+        drop(fut);
+        assert!(!cmds.remember_login);
+        assert!(next.is_none());
     }
 
     #[test]
@@ -654,8 +676,23 @@ fn handle_storage_command(
     }
 }
 
+fn forget_account_storage(account: &str) {
+    let owner = store::find(account).map(|a| a.steam_id).unwrap_or(0);
+    store::remove(account);
+    if owner != 0 {
+        offline::clear_ephemeral(owner);
+        let aliased = store::load()
+            .iter()
+            .any(|a| model::steam_id_to_account(a.steam_id) == model::steam_id_to_account(owner));
+        if !aliased {
+            let _ = offline::purge_account(owner);
+            let _ = std::fs::remove_file(store::config_dir().join(format!("downloads-{owner}.json")));
+        }
+    }
+}
+
 pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: CloudInbox) {
-    let mut cmds = Cmds { rx, auto_downloads: true, cloud, deferred: Default::default() };
+    let mut cmds = Cmds { rx, auto_downloads: true, remember_login: true, cloud, deferred: Default::default() };
     // A login command that arrived while another login was waiting.
     let mut next: Option<Command> = None;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -710,7 +747,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
                 }
             },
             Command::ForgetAccount { account } => {
-                store::remove(&account);
+                forget_account_storage(&account);
                 continue;
             }
             _ => continue,
@@ -724,6 +761,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
         sink(Event::Connecting);
         let outcome = session(login, &mut cmds, &sink, &mut next, &storage).await;
         cmds.deferred.clear();
+        cmds.remember_login = true;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             storage_floor = crate::download::held::ticket();
@@ -931,7 +969,7 @@ mod initial_connect_retry_tests {
 
     fn test_commands() -> (mpsc::UnboundedSender<Queued>, Cmds) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (tx, Cmds { rx, cloud: CloudInbox::default(), auto_downloads: true, deferred: Default::default() })
+        (tx, Cmds { rx, cloud: CloudInbox::default(), auto_downloads: true, remember_login: true, deferred: Default::default() })
     }
 
     fn dns_lookup_error() -> Error {
@@ -1265,7 +1303,7 @@ fn login_owner_must_match_and_old_denials_do_not_forget_new_sign_ins() {
 }
 
 /// `ClientLogon` with the saved refresh token, on a fresh connection.
-async fn logon(conn: &Connection, events: &mut net::connection::Events, account: &store::SavedAccount) -> Result<Logon, Error> {
+async fn logon(conn: &Connection, events: &mut net::connection::Events, account: &store::SavedAccount, remember: bool) -> Result<Logon, Error> {
     let device = Device::default();
     conn.set_session(account.steam_id, 0);
     conn.send(
@@ -1274,7 +1312,7 @@ async fn logon(conn: &Connection, events: &mut net::connection::Events, account:
             protocol_version: Some(PROTOCOL_VERSION),
             client_os_type: Some(OS_TYPE_WIN11),
             client_language: Some("english".into()),
-            should_remember_password: Some(true),
+            should_remember_password: Some(remember),
             account_name: Some(account.account_name.clone()),
             access_token: Some(account.refresh_token.clone()),
             machine_name: Some(device.name.clone()),
@@ -1314,7 +1352,8 @@ async fn logon(conn: &Connection, events: &mut net::connection::Events, account:
 async fn reconnect(account: store::SavedAccount) -> Result<(Connection, net::connection::Events, Logon), Error> {
     let (conn, mut events) = connect_any().await?;
     conn.send(emsg::CLIENT_HELLO, &CMsgClientHello { protocol_version: Some(PROTOCOL_VERSION) })?;
-    let info = logon(&conn, &mut events, &account).await?;
+    let remember = !offline::is_ephemeral(account.steam_id);
+    let info = logon(&conn, &mut events, &account, remember).await?;
     Ok((conn, events, info))
 }
 
@@ -1336,6 +1375,7 @@ async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<C
     conn.send(emsg::CLIENT_HELLO, &CMsgClientHello { protocol_version: Some(PROTOCOL_VERSION) })?;
     let device = Device::default();
 
+    let is_interactive = matches!(login, Login::Password { .. } | Login::Qr);
     let account = match login {
         Login::Saved { account: saved, .. } | Login::Offline(saved) => saved,
         Login::Qr => {
@@ -1372,9 +1412,17 @@ async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<C
         }
     };
 
-    let info = cmds.login_wait(next, logon(&conn, &mut events, &account)).await??;
+    let remember = !is_interactive || cmds.remember_login;
+    let info = cmds.login_wait(next, logon(&conn, &mut events, &account, remember)).await??;
     let account = store::SavedAccount { steam_id: info.steam_id, ..account };
-    store::upsert(account.clone());
+    if remember {
+        offline::clear_ephemeral(account.steam_id);
+        store::upsert(account.clone());
+    } else {
+        offline::mark_ephemeral(account.steam_id);
+        store::remove(&account.account_name);
+        let _ = offline::purge_account(account.steam_id);
+    }
     online(Some((conn, events, info)), cmds, sink, &account, storage, next).await
 }
 
@@ -2395,6 +2443,8 @@ async fn online(
                         *next_login = Some(c);
                     }
                     st.record_active_unconnected_play();
+                    st.refresh_token.clear();
+                    offline::clear_ephemeral(st.me);
                     let _ = conn.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff {});
                     return Ok("Logged out".into());
                 }
@@ -2825,7 +2875,7 @@ async fn online(
                         tokio::task::spawn_blocking(move || launch::kill_tree(pid));
                     }
                 }
-                Some(Command::ForgetAccount { account }) => store::remove(&account),
+                Some(Command::ForgetAccount { account }) => forget_account_storage(&account),
                 Some(Command::SendMessage { to, text }) => {
                     if let Some(output) = chat_window.sink(chat_attempt.take(), st.me, st.link == Link::Online, chat_sink) {
                         st.send_message(to, text, &output);
@@ -3473,7 +3523,6 @@ async fn online(
                     }
                     st.auto_paused = false;
                     st.with_progress(app_id, |p| p.paused.store(true, std::sync::atomic::Ordering::Relaxed));
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     st.save_downloads(sink);
                 }
                 Some(Command::ResumeDownload { app_id }) => st.resume_download(app_id, sink),
@@ -4275,7 +4324,7 @@ impl Online {
                     if let Some(t) = f.last_logoff {
                         entry.last_logoff = Some(t as u64);
                     }
-                    if id == self.me {
+                    if id == self.me && !offline::is_ephemeral(self.me) {
                         let (name, avatar) = (entry.name.clone(), entry.avatar_hash.clone());
                         store::update(&self.account, |a| {
                             if !name.is_empty() {
@@ -4324,7 +4373,9 @@ impl Online {
             emsg::CLIENT_ACCOUNT_INFO => {
                 let info: CMsgClientAccountInfo = p.body()?;
                 let name = info.persona_name().to_string();
-                store::update(&self.account, |a| a.persona_name = name.clone());
+                if !offline::is_ephemeral(self.me) {
+                    store::update(&self.account, |a| a.persona_name = name.clone());
+                }
                 self.country = info.ip_country().to_string();
                 self.cache_dirty = true;
                 sink(Event::AccountInfo { persona_name: name, country: info.ip_country().into() });
@@ -4562,7 +4613,6 @@ impl Online {
             self.held.manual_control(app_id, false);
         }
         self.with_progress(app_id, |p| p.paused.store(false, std::sync::atomic::Ordering::Relaxed));
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.save_downloads(_sink);
     }
 
@@ -4754,13 +4804,17 @@ impl Online {
 
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     fn save_downloads(&self, _sink: &Sink) {
-        let pending = self.active_req.iter().chain(self.queue.iter());
-        let list: Vec<&crate::download::InstallRequest> = pending.collect();
+        let paused = self.active.as_ref().is_some_and(|(_, p)| {
+            !self.auto_paused && p.paused.load(std::sync::atomic::Ordering::Relaxed)
+        });
         let path = self.downloads_path();
-        if list.is_empty() {
+        if self.active_req.is_none() && self.queue.is_empty() {
             let _ = std::fs::remove_file(&path);
-        } else if let Ok(text) = serde_json::to_string_pretty(&list) {
-            if let Err(e) = store::write_private(&path, text.as_bytes()) {
+        } else if let Ok(bytes) = crate::download::encode_queue(
+            self.active_req.as_ref().map(|req| (req, paused)),
+            self.queue.iter(),
+        ) {
+            if let Err(e) = store::write_private(&path, &bytes) {
                 tracing::warn!("couldn't save {}: {e}", path.display());
             }
         }
@@ -4785,17 +4839,26 @@ impl Online {
             tracing::info!("automatic downloads are off; not resuming saved downloads");
             return;
         }
-        let Ok(text) = std::fs::read_to_string(self.downloads_path()) else { return };
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let Ok(list) = serde_json::from_str::<Vec<crate::download::InstallRequest>>(&text) else { return };
-        for req in list {
+        let Ok(bytes) = std::fs::read(self.downloads_path()) else { return };
+        let Some(list) = crate::download::decode_queue(&bytes) else { return };
+        let mut paused_apps = std::collections::HashSet::new();
+        for entry in list {
+            let req = entry.request;
             let busy = self.active.as_ref().is_some_and(|a| a.0 == req.app_id) || self.queue.iter().any(|q| q.app_id == req.app_id);
             if !busy && self.apps.contains_key(&req.app_id) {
-                tracing::info!("resuming the download of {}", req.app_id);
+                tracing::info!("resuming the download of {} (paused={})", req.app_id, entry.paused);
+                if entry.paused {
+                    paused_apps.insert(req.app_id);
+                }
                 self.queue.push_back(req);
             }
         }
         self.pump(sink, done);
+        if let Some((active_id, p)) = &self.active {
+            if paused_apps.contains(active_id) {
+                p.paused.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         self.save_downloads(sink);
     }
 

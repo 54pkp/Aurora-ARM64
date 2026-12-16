@@ -1793,6 +1793,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     }
     if rem_hit.activated && !bp.focus.moved && !busy {
         f.app.login.toggle_remember_me();
+        f.app.client.send(client::Command::SetRememberLogin(f.app.login.remember_me()));
     }
     y += 32.0 * s + 8.0 * s;
 
@@ -1807,6 +1808,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     let sign_r = Rect::from_min_size(pos2(left, y), vec2(form_w, 52.0 * s));
     let sign_kind = if ready && !busy { Kind::Primary } else { Kind::Muted };
     if pill_btn(bp, ui, f, form_signin_id(), sign_r, None, sign_label, sign_kind) && ready && !busy {
+        f.app.client.send(client::Command::SetRememberLogin(f.app.login.remember_me()));
         let cmd = f.app.login.submit_password();
         f.app.client.send(cmd);
     }

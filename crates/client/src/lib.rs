@@ -147,6 +147,8 @@ pub enum Command {
     LoginPassword { account: String, password: String },
     /// Log in by scanning a QR code with the Steam Mobile app.
     LoginQr,
+    /// Whether an interactive password/QR login should persist credentials to disk.
+    SetRememberLogin(bool),
     /// Log in with a refresh token saved from an earlier login.
     LoginSaved { account: String },
     /// Start a saved account in offline mode, from what was cached at its
@@ -492,6 +494,7 @@ impl std::fmt::Debug for Command {
         match self {
             Command::LoginPassword { account, .. } => f.debug_struct("LoginPassword").field("account", account).field("password", &"[REDACTED]").finish(),
             Command::LoginQr => f.write_str("LoginQr"),
+            Command::SetRememberLogin(remember) => f.debug_tuple("SetRememberLogin").field(remember).finish(),
             Command::LoginSaved { account } => f.debug_struct("LoginSaved").field("account", account).finish(),
             Command::StartOffline { account } => f.debug_struct("StartOffline").field("account", account).finish(),
             Command::GoOnline => f.write_str("GoOnline"),

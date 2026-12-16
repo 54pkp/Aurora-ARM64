@@ -950,6 +950,7 @@ pub(crate) fn forget_saved_account(app: &mut SteamApp, account: &str, owner: u64
             .any(|a| model::steam_id_to_account(a.steam_id) == model::steam_id_to_account(owner));
         if !aliased {
             let _ = client::offline::purge_account(owner);
+            let _ = std::fs::remove_file(client::store::config_dir().join(format!("downloads-{owner}.json")));
         }
     }
     isolate_forgotten_account(
@@ -1158,6 +1159,7 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
                 let mut remember = app.login.remember_me();
                 if ui.checkbox(&mut remember, w::text(t!("Remember me"), 13.0, t.text_dim)).changed() {
                     app.login.set_remember_me(remember);
+                    app.client.send(Command::SetRememberLogin(remember));
                 }
                 ui.add_space(if osk_open { 8.0 } else { 12.0 });
                 let ready = !app.login.account.trim().is_empty() && !app.login.password.is_empty();
@@ -1169,6 +1171,7 @@ fn form_and_qr(app: &mut SteamApp, ui: &mut Ui, t: &Theme, phase: &Phase) {
                     .inner
                     .clicked();
                 if ready && (clicked || pass_lost_enter) {
+                    app.client.send(Command::SetRememberLogin(app.login.remember_me()));
                     let cmd = app.login.submit_password();
                     app.client.send(cmd);
                 }
@@ -2100,5 +2103,25 @@ mod tests {
         assert!(matches!(retry, Command::LoginPassword { ref account, ref password } if account == "alice" && password == "NewPassword!2"));
         assert!(form.password_error.is_none());
         assert!(form.password.is_empty());
+    }
+
+    #[test]
+    fn clean_logout_resets_login_form_secrets_and_remember_state() {
+        let mut form = LoginForm {
+            account: "alice".into(),
+            password: "MySecretPass!9".into(),
+            code: "12345".into(),
+            submitted: true,
+            forget_after_login: true,
+            bp_forget_confirm: Some(("alice".into(), 11, 5.0)),
+            ..Default::default()
+        };
+        let logged_out = Event::LoggedOut { reason: "Logged out".into() };
+        assert!(form.admit_event(&logged_out));
+        assert!(form.password.is_empty());
+        assert!(form.code.is_empty());
+        assert!(!form.submitted);
+        assert!(form.remember_me());
+        assert!(form.bp_forget_confirm.is_none());
     }
 }

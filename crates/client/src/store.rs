@@ -978,4 +978,51 @@ mod tests {
         assert!(!credentials_path(&dir_fb).exists());
         let _ = std::fs::remove_dir_all(&dir_fb);
     }
+
+    #[test]
+    fn removing_one_saved_account_clears_its_credentials_without_affecting_other_accounts() {
+        let dir = temp_store_dir("remove-isolation");
+        let keyring = MockKeyring::available();
+
+        let alice = SavedAccount {
+            account_name: "Alice".into(),
+            steam_id: 76561198000000101,
+            persona_name: "Alice P".into(),
+            avatar_hash: None,
+            refresh_token: "alice-secret-token".into(),
+            guard_data: Some("alice-guard".into()),
+        };
+        let bob = SavedAccount {
+            account_name: "Bob".into(),
+            steam_id: 76561198000000102,
+            persona_name: "Bob P".into(),
+            avatar_hash: None,
+            refresh_token: "bob-secret-token".into(),
+            guard_data: Some("bob-guard".into()),
+        };
+
+        upsert_with(&dir, &keyring, alice);
+        upsert_with(&dir, &keyring, bob);
+        // Also seed fallback credentials for both to verify remove_with cleans both stores.
+        fallback_store::set(&dir, "alice", "alice-fallback", Some("alice-fb-guard")).unwrap();
+        fallback_store::set(&dir, "bob", "bob-fallback", Some("bob-fb-guard")).unwrap();
+
+        remove_with(&dir, &keyring, "ALICE");
+
+        let remaining = load_with(&dir, &keyring);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].account_name, "Bob");
+        assert!(credentials_with(&dir, &keyring, "alice").is_none());
+
+        let bob_creds = credentials_with(&dir, &keyring, "bob").unwrap();
+        assert_eq!(bob_creds.refresh_token, "bob-secret-token");
+        assert_eq!(bob_creds.guard_data.as_deref(), Some("bob-guard"));
+        assert!(fallback_store::get(&dir, "alice").is_none());
+        assert_eq!(
+            fallback_store::get(&dir, "bob").map(|s| s.refresh_token),
+            Some("bob-fallback".into())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

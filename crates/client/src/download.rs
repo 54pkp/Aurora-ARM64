@@ -42,6 +42,59 @@ pub struct InstallRequest {
     pub platform: String,
 }
 
+/// Persisted entry for an unfinished download (active or queued) across restarts.
+/// Backward-compatible with legacy JSON arrays of plain `InstallRequest` objects.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PersistedDownload {
+    #[serde(flatten)]
+    pub request: InstallRequest,
+    /// Whether the user paused this download before Aurora exited.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+}
+
+/// Encode active and queued downloads into JSON bytes for local persistence.
+/// Deduplicates by `app_id`, preserving the active download first followed by queue order.
+pub fn encode_queue<'a>(
+    active: Option<(&'a InstallRequest, bool)>,
+    queue: impl IntoIterator<Item = &'a InstallRequest>,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut list = Vec::new();
+    if let Some((req, paused)) = active {
+        list.push(PersistedDownload { request: req.clone(), paused });
+    }
+    for req in queue {
+        if list.iter().any(|item| item.request.app_id == req.app_id) {
+            continue;
+        }
+        list.push(PersistedDownload { request: req.clone(), paused: false });
+    }
+    serde_json::to_vec_pretty(&list)
+}
+
+/// Decode persisted downloads from JSON bytes.
+/// Accepts both `PersistedDownload` entries (with `"paused": true` or `"held": "paused"`)
+/// and legacy plain `InstallRequest` entries, ignoring malformed items safely.
+pub fn decode_queue(bytes: &[u8]) -> Option<Vec<PersistedDownload>> {
+    let items: Vec<serde_json::Value> = serde_json::from_slice(bytes).ok()?;
+    let mut out = Vec::new();
+    for item in items {
+        if item.get("skip_auto").is_some() {
+            continue;
+        }
+        let held_paused = item.get("held").and_then(|v| v.as_str()) == Some("paused");
+        if let Ok(mut entry) = serde_json::from_value::<PersistedDownload>(item) {
+            if held_paused {
+                entry.paused = true;
+            }
+            if !out.iter().any(|existing: &PersistedDownload| existing.request.app_id == entry.request.app_id) {
+                out.push(entry);
+            }
+        }
+    }
+    Some(out)
+}
+
 /// The build an install or update downloads: the one asked for, else the
 /// one on disk (a Linux install stays Linux), else Windows.
 pub fn platform_for<'a>(app: &OwnedApp, req: &'a InstallRequest, installed: &HashSet<u32>) -> &'a str {
@@ -1303,5 +1356,73 @@ mod cancel_tests {
         assert!(!resolved.starts_with(&internal));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn persisted_download_queue_round_trips_paused_and_queued_entries() {
+        let mk_req = |app_id: AppId, branch: &str| InstallRequest {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            target: None,
+            app_id,
+            library: PathBuf::from("/games/steam"),
+            steam_root: PathBuf::from("/games/root"),
+            branch: branch.into(),
+            language: "schinese".into(),
+            skip_dlc: vec![99],
+            add_dlc: vec![101],
+            platform: "windows".into(),
+        };
+        let active = mk_req(420, "public");
+        let queued_a = mk_req(620, "beta");
+        let queued_dup = mk_req(420, "public");
+        let queued_b = mk_req(730, "public");
+
+        let bytes = encode_queue(Some((&active, true)), [&queued_a, &queued_dup, &queued_b]).unwrap();
+        let decoded = decode_queue(&bytes).unwrap();
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(decoded[0].request.app_id, 420);
+        assert!(decoded[0].paused);
+        assert_eq!(decoded[0].request.language, "schinese");
+        assert_eq!(decoded[0].request.skip_dlc, vec![99]);
+        assert_eq!(decoded[0].request.add_dlc, vec![101]);
+        assert_eq!(decoded[1].request.app_id, 620);
+        assert!(!decoded[1].paused);
+        assert_eq!(decoded[1].request.branch, "beta");
+        assert_eq!(decoded[2].request.app_id, 730);
+        assert!(!decoded[2].paused);
+    }
+
+    #[test]
+    fn decode_queue_supports_legacy_plain_requests_held_paused_and_rejects_corrupt_json() {
+        let legacy = serde_json::json!([
+            {
+                "app_id": 10,
+                "library": "/lib",
+                "steam_root": "/root",
+                "branch": "public",
+                "language": "english",
+                "skip_dlc": []
+            },
+            {
+                "app_id": 20,
+                "library": "/lib",
+                "steam_root": "/root",
+                "branch": "public",
+                "language": "english",
+                "skip_dlc": [],
+                "held": "paused"
+            },
+            {
+                "skip_auto": 30
+            }
+        ]);
+        let decoded = decode_queue(legacy.to_string().as_bytes()).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].request.app_id, 10);
+        assert!(!decoded[0].paused);
+        assert_eq!(decoded[1].request.app_id, 20);
+        assert!(decoded[1].paused);
+
+        assert!(decode_queue(b"{not-an-array").is_none());
     }
 }

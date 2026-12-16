@@ -1307,6 +1307,49 @@ mod tests {
     }
 
     #[test]
+    fn quit_download_detects_active_paused_and_queued_and_ignores_finished() {
+        let mut state = client::State::default();
+        assert_eq!(quit_download(&state), None);
+
+        state.downloads.insert(
+            10,
+            DownloadStatus { app_id: 10, phase: DownloadPhase::Done, ..Default::default() },
+        );
+        state.downloads.insert(
+            11,
+            DownloadStatus { app_id: 11, phase: DownloadPhase::Failed, ..Default::default() },
+        );
+        assert_eq!(quit_download(&state), None);
+
+        state.download_queue.push(42);
+        assert_eq!(quit_download(&state), Some(42));
+
+        state.downloads.insert(
+            17,
+            DownloadStatus { app_id: 17, phase: DownloadPhase::Downloading, paused: true, ..Default::default() },
+        );
+        assert_eq!(quit_download(&state), Some(17));
+
+        let mut menu = Menu::new(0.0);
+        menu.set_view(View::ConfirmQuit);
+        assert_eq!(menu.focus.current, Some(menu_id("cancel")));
+        let first_review = Review {
+            account: 7,
+            playing: None,
+            quit_download: quit_download(&state),
+            active_download_count: active_download_count(&state),
+            power: None,
+        };
+        // First frame must be reviewed before confirmation can succeed.
+        assert!(!menu.review(first_review, false));
+        assert!(menu.review(first_review, false));
+        // Canceling via B returns to Power without exiting.
+        menu.input(&[(Press::B, false)], 1.0);
+        assert_eq!(menu.view, View::Power);
+        assert!(menu.closing.is_none());
+    }
+
+    #[test]
     fn guide_cancels_each_confirmation_without_exiting() {
         for (view, parent) in
             [(View::ConfirmQuit, View::Power), (View::ConfirmSignOut, View::Power), (View::ConfirmStop(42), View::Main)]
