@@ -379,10 +379,31 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         y = super::paint::wrapped(ui.painter(), pos2(left, y), &format!("{title} ({})", row.games.len()), ui::widgets::font_semibold(24.0 * s), f.t.text, width, 3).bottom() + 16.0 * s;
         if row.games.is_empty() { heading(ui, f, &mut y, t!("No games in this collection.")); }
         let title_for = collection_titles(f.app);
+        let mut clicked_readonly = false;
         for &id in &row.games {
             let label = title_for(id);
-            compact_row(bp, ui, f, Id::unique(("device-title", owner, row.ui_scope_id(), id)), rect(y), icons::BOOKS, label, &format!("#{id}"));
+            if compact_row(
+                bp,
+                ui,
+                f,
+                Id::unique(("device-title", owner, row.ui_scope_id(), id)),
+                rect(y),
+                icons::BOOKS,
+                label,
+                &format!("#{id}"),
+            )
+            .activated
+            {
+                clicked_readonly = true;
+            }
             y += 80.0 * s;
+        }
+        if clicked_readonly {
+            super::nav_sound::play_with_policy(
+                super::nav_sound::Cue::Back,
+                bp.nav_sound_policy(f.app),
+            );
+            f.actions.push(Action::Toast(note.into()));
         }
     } else {
         for (i, row) in groups.iter().enumerate() {

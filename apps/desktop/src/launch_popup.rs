@@ -2,8 +2,9 @@
 //! from outside the main window (desktop shortcut, steam:// link, tray).
 
 use crate::app::SteamApp;
+use crate::bigpicture::nav_sound::{self, Cue, PlaybackPolicy};
 use client::Command;
-use egui::{Align, Color32, Layout, Margin, Sense, Stroke, vec2};
+use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Sense, Stroke, StrokeKind, vec2};
 use i18n::t;
 use model::{AppId, art};
 use ui::{icons, widgets as w};
@@ -64,29 +65,187 @@ pub struct LaunchPopup {
     pub name: String,
     pub since: f64,
     pub stage: Stage,
+    focus: PopupFocus,
 }
 
 impl LaunchPopup {
     pub fn new(app_id: AppId, name: String, now: f64) -> Self {
-        Self { app_id, name, since: now, stage: Stage::Launching }
+        Self {
+            app_id,
+            name,
+            since: now,
+            stage: Stage::Launching,
+            focus: PopupFocus::default(),
+        }
     }
+}
+
+/// Self-contained gamepad/keyboard focus state for LaunchPopup cards.
+/// Always defaults to the safe `Close` action so a stray confirm press
+/// never accidentally cancels an active launch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PopupFocus {
+    current: ProgressAction,
+    opened_frame: Option<u64>,
+}
+
+impl PopupFocus {
+    fn sync(&mut self, can_cancel: bool, frame: u64) -> bool {
+        let opened = *self.opened_frame.get_or_insert(frame);
+        if !can_cancel && self.current == ProgressAction::Cancel {
+            self.current = ProgressAction::Close;
+        }
+        frame > opened
+    }
+
+    fn move_dir(&mut self, step: isize, can_cancel: bool) -> bool {
+        let before = self.current;
+        self.current = if !can_cancel || step < 0 {
+            ProgressAction::Close
+        } else {
+            ProgressAction::Cancel
+        };
+        self.current != before
+    }
+
+    fn handle_keys(
+        &mut self,
+        ctx: &egui::Context,
+        can_cancel: bool,
+        armed: bool,
+    ) -> (bool, Option<ProgressAction>) {
+        let (left, right, tab, confirm, back) = ctx.input_mut(|i| {
+            let left = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+            let right = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+            let tab = i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+            let confirm = armed
+                && (i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+            let back = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            (left, right, tab, confirm, back)
+        });
+        let mut moved = false;
+        if left {
+            moved |= self.move_dir(-1, can_cancel);
+        } else if right {
+            moved |= self.move_dir(1, can_cancel);
+        } else if tab && can_cancel {
+            self.current = match self.current {
+                ProgressAction::Close => ProgressAction::Cancel,
+                ProgressAction::Cancel => ProgressAction::Close,
+            };
+            moved = true;
+        }
+        let action = if back {
+            Some(ProgressAction::Close)
+        } else if confirm {
+            Some(self.current)
+        } else {
+            None
+        };
+        (moved, action)
+    }
+}
+
+fn nav_policy(app: &SteamApp) -> PlaybackPolicy {
+    PlaybackPolicy {
+        ui_nav_sounds: app.prefs.ui_nav_sounds,
+        do_not_disturb: app.prefs.do_not_disturb,
+        system_muted: false,
+        volume_percent: None,
+    }
+}
+
+/// Draw a gamepad- and touch-friendly pill button (`>= 48*s` logical height)
+/// without taking egui's keyboard focus memory.
+fn popup_pill_button(
+    ui: &mut egui::Ui,
+    t: &ui::Theme,
+    label: &str,
+    danger: bool,
+    focused: bool,
+    enabled: bool,
+    s: f32,
+) -> egui::Response {
+    let font = w::font_bold((15.0 * s).max(14.0));
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), t.text);
+    let btn_h = (48.0 * s).max(48.0);
+    let btn_w = (galley.size().x + 36.0 * s).max(112.0 * s).min(ui.available_width().max(80.0));
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(btn_w, btn_h), sense);
+    let p = ui.painter();
+    let radius = CornerRadius::same((btn_h * 0.5).min(255.0) as u8);
+    let base_fill = if danger {
+        t.danger.gamma_multiply(if enabled { 0.88 } else { 0.35 })
+    } else {
+        t.raised
+    };
+    let fill = if focused || resp.hovered() {
+        w::mix(base_fill, if danger { t.danger } else { t.accent }, if focused { 0.28 } else { 0.14 })
+    } else {
+        base_fill
+    };
+    let stroke_col = if focused {
+        t.accent
+    } else if danger {
+        t.danger.gamma_multiply(0.75)
+    } else {
+        t.border
+    };
+    p.rect_filled(rect, radius, fill);
+    p.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(if focused { 2.0 * s } else { 1.0 * s }, stroke_col),
+        StrokeKind::Inside,
+    );
+    if focused {
+        let outer = rect.expand(3.0 * s);
+        let outer_r = CornerRadius::same(((btn_h * 0.5) + 3.0 * s).min(255.0) as u8);
+        p.rect_stroke(outer, outer_r, Stroke::new(2.5 * s, t.accent), StrokeKind::Outside);
+    }
+    let text_col = if danger {
+        Color32::WHITE
+    } else if enabled {
+        t.text
+    } else {
+        t.text_dim
+    };
+    p.text(rect.center(), Align2::CENTER_CENTER, label, font, text_col);
+    resp
 }
 
 /// In Big Picture the separate, always-on-top viewport cannot consume
 /// launcher pad events. Keep the error visible until explicitly dismissed.
 pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: bool) {
     let Some(LaunchPopup { app_id, name, stage: Stage::Failed(error), .. }) = &app.launch_popup else { return };
-    let t = &app.prefs.theme;
+    let t = app.prefs.theme.clone();
+    let policy = nav_policy(app);
+    let screen = ctx.content_rect();
+    let s = app.bigpicture.compute_scale(ctx, screen, app.prefs.bigpicture_scale);
+    let card_w = (screen.width() - 64.0 * s).clamp(300.0, 540.0 * s);
+    let app_id = *app_id;
+    let name = name.clone();
+    let error = error.clone();
     let mut close = false;
-    let modal = w::modal(ctx, egui::Id::unique(("bp-launch-failure", *app_id))).show(ctx, |ui| {
-        ui.set_width(440.0);
-        ui.label(w::text_bold(name, 20.0, t.text));
-        ui.add(egui::Label::new(w::text(i18n::tr_dyn(error.as_str()), 15.0, t.danger)).wrap());
-        let button = w::button(ui, t, None, t!("Close"), w::Kind::Secondary, w::Size::Md);
-        w::autofocus(&button, true);
-        close = button.clicked();
+    let modal = w::modal(ctx, egui::Id::unique(("bp-launch-failure", app_id))).show(ctx, |ui| {
+        ui.set_width(card_w);
+        ui.label(w::text_bold(&name, (20.0 * s).max(18.0), t.text));
+        ui.add_space(6.0 * s);
+        ui.add(egui::Label::new(w::text(i18n::tr_dyn(error.as_str()), (15.5 * s).max(14.5), t.danger)).wrap());
+        ui.add_space(14.0 * s);
+        let resp = popup_pill_button(ui, &t, t!("Close"), false, true, true, s);
+        close = resp.clicked();
     });
-    if dismiss || close || modal.should_close() {
+    let key_dismiss = ctx.input_mut(|i| {
+        i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+            || i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+            || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+    });
+    if dismiss || close || key_dismiss || modal.should_close() {
+        nav_sound::play_with_policy(Cue::Back, policy);
         app.launch_popup = None;
         ctx.request_repaint();
     }
@@ -107,13 +266,50 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context) {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(until - now));
     }
-    let preparation = app.launch_progress.for_app(p.app_id);
-    match progress_card(ctx, &app.prefs.theme, p, preparation) {
+    let app_id = p.app_id;
+    let preparation = app.launch_progress.for_app(app_id);
+    let screen = ctx.content_rect();
+    let s = app.bigpicture.compute_scale(ctx, screen, app.prefs.bigpicture_scale);
+    let reduced_motion = app.prefs.bigpicture_instant_menus;
+    let policy = nav_policy(app);
+    let frame = ctx.cumulative_frame_nr();
+    let focused = crate::bigpicture::handoff::focused(ctx);
+
+    let (moved, action) = {
+        let Some(p) = app.launch_popup.as_mut() else { return };
+        let preparing = matches!(p.stage, Stage::Launching);
+        let can_cancel = preparing && preparation == Preparation::Local;
+        let armed = p.focus.sync(can_cancel, frame);
+        let (moved, key_action) = if focused {
+            p.focus.handle_keys(ctx, can_cancel, armed)
+        } else {
+            (false, None)
+        };
+        let click_action = progress_card_scaled(
+            ctx,
+            &app.prefs.theme,
+            p,
+            preparation,
+            s,
+            reduced_motion,
+            Some(p.focus.current),
+        );
+        (moved, key_action.or(click_action))
+    };
+    if moved {
+        nav_sound::play_with_policy(Cue::FocusMove, policy);
+        ctx.request_repaint();
+    }
+    match action {
         Some(ProgressAction::Cancel) => {
-            app.client.send(Command::cancel_launch(p.app_id));
+            nav_sound::play_with_policy(Cue::Back, policy);
+            app.client.send(Command::cancel_launch(app_id));
             app.launch_popup = None;
         }
-        Some(ProgressAction::Close) => app.launch_popup = None,
+        Some(ProgressAction::Close) => {
+            nav_sound::play_with_policy(Cue::Back, policy);
+            app.launch_popup = None;
+        }
         None => return,
     }
     ctx.request_repaint();
@@ -140,51 +336,76 @@ fn progress_deadline(p: &LaunchPopup, launching: Option<AppId>, playing: Option<
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ProgressAction {
+    #[default]
     Close,
     Cancel,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn progress_card(
     ctx: &egui::Context, t: &ui::Theme, popup: &LaunchPopup, preparation: Preparation,
+) -> Option<ProgressAction> {
+    progress_card_scaled(ctx, t, popup, preparation, 1.0, false, Some(popup.focus.current))
+}
+
+fn progress_card_scaled(
+    ctx: &egui::Context,
+    t: &ui::Theme,
+    popup: &LaunchPopup,
+    preparation: Preparation,
+    s: f32,
+    reduced_motion: bool,
+    focused_action: Option<ProgressAction>,
 ) -> Option<ProgressAction> {
     use egui::PointerButton::Primary;
 
     let preparing = matches!(popup.stage, Stage::Launching);
+    let can_cancel = preparing && preparation == Preparation::Local;
     let focused = crate::bigpicture::handoff::focused(ctx);
     let mut action = None;
-    let width = (ctx.content_rect().width() - 64.0).clamp(1.0, 420.0);
+    let width = (ctx.content_rect().width() - 64.0).clamp(1.0, 480.0 * s);
     egui::Area::new(egui::Id::unique(("bp-launch-progress", popup.app_id)))
-        .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 64.0))
+        .anchor(egui::Align2::CENTER_TOP, vec2(0.0, (56.0 * s).min(64.0)))
         .order(egui::Order::Foreground)
-        .default_size(vec2(width + 38.0, 90.0))
+        .default_size(vec2(width + 38.0, 128.0 * s))
         .fade_in(false)
         .movable(false)
         .show(ctx, |ui| {
             w::card(t).stroke(Stroke::new(1.0, t.border)).show(ui, |ui| {
                 ui.set_width(width);
-                ui.add(egui::Label::new(w::text_bold(&popup.name, 17.0, t.text)).truncate());
+                ui.add(egui::Label::new(w::text_bold(&popup.name, (18.0 * s).max(16.0), t.text)).truncate());
+                ui.add_space(6.0 * s);
                 ui.horizontal_wrapped(|ui| {
-                    if preparing && preparation == Preparation::Steam {
-                        ui.label(w::text(t!("Steam is starting the game. Closing this message won’t cancel the launch."), 14.0, t.text_dim));
-                    } else if preparing {
-                        ui.label(w::text(t!("Preparing to launch…"), 14.0, t.text_dim));
+                    if preparing {
+                        if reduced_motion {
+                            ui.label(w::text(icons::CLOCK, (16.0 * s).max(15.0), t.accent));
+                        } else {
+                            ui.add(egui::Spinner::new().size((20.0 * s).max(18.0)).color(t.accent));
+                        }
                     } else {
-                        ui.label(w::text(t!("Running"), 14.0, t.play));
+                        ui.label(w::text(icons::CHECK, (16.0 * s).max(15.0), t.play));
                     }
-                    // Keep Big Picture navigation on the current page. Only
-                    // a direct click/tap may act here, never a forwarded Enter.
-                    if !focused {
-                        ui.disable();
+                    if preparing && preparation == Preparation::Steam {
+                        ui.label(w::text(t!("Steam is starting the game. Closing this message won’t cancel the launch."), (14.5 * s).max(13.5), t.text_dim));
+                    } else if preparing {
+                        ui.label(w::text(t!("Preparing to launch…"), (14.5 * s).max(13.5), t.text_dim));
+                    } else {
+                        ui.label(w::text(t!("Running"), (14.5 * s).max(13.5), t.play));
                     }
-                    if w::button(ui, t, None, t!("Close"), w::Kind::Secondary, w::Size::Md).clicked_by(Primary) {
+                });
+                ui.add_space(10.0 * s);
+                ui.horizontal_wrapped(|ui| {
+                    let close_focused = focused && focused_action == Some(ProgressAction::Close);
+                    if popup_pill_button(ui, t, t!("Close"), false, close_focused, focused, s).clicked_by(Primary) {
                         action = Some(ProgressAction::Close);
                     }
-                    if preparing && preparation == Preparation::Local
-                        && w::button(ui, t, None, t!("Cancel"), w::Kind::Danger, w::Size::Md).clicked_by(Primary)
-                    {
-                        action = Some(ProgressAction::Cancel);
+                    if can_cancel {
+                        let cancel_focused = focused && focused_action == Some(ProgressAction::Cancel);
+                        if popup_pill_button(ui, t, t!("Cancel"), true, cancel_focused, focused, s).clicked_by(Primary) {
+                            action = Some(ProgressAction::Cancel);
+                        }
                     }
                 });
             });
@@ -350,5 +571,29 @@ mod tests {
                 assert!(card.is_positive() && screen.contains_rect(card), "{card:?}");
             }
         }
+    }
+
+    #[test]
+    fn popup_focus_navigates_close_and_cancel_and_guards_opening_frame() {
+        let mut focus = PopupFocus::default();
+        assert_eq!(focus.current, ProgressAction::Close);
+        // Opening frame is not yet armed against forwarded Enter presses.
+        assert!(!focus.sync(true, 10));
+        assert!(focus.sync(true, 11));
+
+        // Navigating right moves to Cancel when local preparation allows it.
+        assert!(focus.move_dir(1, true));
+        assert_eq!(focus.current, ProgressAction::Cancel);
+        assert!(!focus.move_dir(1, true));
+        // Navigating left returns to Close.
+        assert!(focus.move_dir(-1, true));
+        assert_eq!(focus.current, ProgressAction::Close);
+
+        // If Cancel becomes unavailable (e.g. Steam handoff / Running), focus falls back to Close.
+        assert!(focus.move_dir(1, true));
+        assert_eq!(focus.current, ProgressAction::Cancel);
+        assert!(focus.sync(false, 12));
+        assert_eq!(focus.current, ProgressAction::Close);
+        assert!(!focus.move_dir(1, false));
     }
 }

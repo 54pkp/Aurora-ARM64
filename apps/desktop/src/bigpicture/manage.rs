@@ -7,7 +7,8 @@ mod progress;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod family_copy;
 
-use super::focus::Place;
+use super::focus::{Focus, Place};
+use super::nav_sound::{self, Cue};
 use super::paint::{self, Kind};
 use super::screens::{button, compact_row, heading, with_library};
 use super::{BigPicture, Frame, Page};
@@ -270,6 +271,8 @@ pub struct ManageState {
     pub move_targets: Vec<(PathBuf, Option<u64>)>,
     pub confirm_uninstall: bool,
     uninstall_focus: Option<Id>,
+    restore_focus: Option<Id>,
+    beta_return_focus: Option<Id>,
     pub beta_preview: Option<BetaSwitchPreview>,
     pub dlc_plan: Option<DlcChangePlan>,
     pub cleanup_plan: Option<local::manage::CleanupPlan>,
@@ -313,6 +316,8 @@ impl ManageState {
             self.app_id = Some(app_id);
             self.confirm_uninstall = false;
             self.uninstall_focus = None;
+            self.restore_focus = None;
+            self.beta_return_focus = None;
             self.beta_preview = None;
             self.dlc_plan = None;
             self.cleanup_plan = None;
@@ -351,6 +356,69 @@ impl ManageState {
             self.cleanup_plan = None;
         }
     }
+
+    /// Cancel any armed inline confirmation (uninstall, cleanup, DLC plan, or
+    /// beta switch preview) and restore safe focus to its triggering control.
+    /// Returns `true` when an inline confirmation was dismissed so callers
+    /// (e.g. `BigPicture::back()`) stay on the Manage page instead of exiting
+    /// with destructive flags left armed.
+    pub(crate) fn cancel_inline_confirm(&mut self, focus: &mut Focus) -> bool {
+        if self.confirm_uninstall {
+            self.confirm_uninstall = false;
+            if let Some(id) = self.app_id {
+                let target = Id::unique(("bp-manage-uninst", id));
+                self.uninstall_focus = Some(target);
+                focus.current = Some(target);
+                focus.by_pointer = false;
+                focus.moved = true;
+            }
+            return true;
+        }
+        if let Some(plan) = self.cleanup_plan.take() {
+            let _ = local::manage::execute_cleanup(&plan, false);
+            let target = match plan.scope {
+                local::manage::CleanupScope::ShaderCache => Id::unique(("bp-manage-clean-shader", plan.app_id)),
+                local::manage::CleanupScope::CompatPrefix => Id::unique(("bp-manage-clean-compat", plan.app_id)),
+            };
+            self.restore_focus = Some(target);
+            focus.current = Some(target);
+            focus.by_pointer = false;
+            focus.moved = true;
+            return true;
+        }
+        if let Some(plan) = self.dlc_plan.take() {
+            let target = Id::unique(("bp-manage-dlc-apply", plan.app_id));
+            self.restore_focus = Some(target);
+            focus.current = Some(target);
+            focus.by_pointer = false;
+            focus.moved = true;
+            return true;
+        }
+        if let Some(preview) = self.beta_preview.take() {
+            let target = self
+                .beta_return_focus
+                .take()
+                .unwrap_or_else(|| Id::unique(("bp-manage-beta", preview.app_id, &preview.to_branch)));
+            self.restore_focus = Some(target);
+            focus.current = Some(target);
+            focus.by_pointer = false;
+            focus.moved = true;
+            return true;
+        }
+        false
+    }
+}
+
+fn notify_locked(bp: &BigPicture, f: &mut Frame, message: &str) {
+    nav_sound::play_with_policy(Cue::Back, bp.nav_sound_policy(f.app));
+    f.actions.push(extensions::Action::Toast(message.to_owned()));
+}
+
+fn busy_message() -> &'static str {
+    zh_or_en(
+        "当前有操作正在进行，请稍后再试。",
+        "Another operation is in progress. Please wait.",
+    )
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -773,23 +841,38 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         if let Some(g) = &installed {
             let cloud_locked = checking || !live || launch_pending || syncing || op_busy || running
                 || f.app.state.launching == Some(id) || f.app.state.restoring.is_some();
+            let cloud_locked_msg = || {
+                if running {
+                    t!("Close the game first.")
+                } else if syncing || checking {
+                    t!("Syncing…")
+                } else if !live {
+                    zh_or_en("离线状态下无法同步云存档，请先联网。", "Go online to sync Steam Cloud saves.")
+                } else {
+                    busy_message()
+                }
+            };
             let (_, refresh) = button(
                 bp, ui, f, Id::unique(("bp-manage-cloud-check", id)), pos2(left, y), 0.0,
                 Some(icons::REFRESH), t!("Refresh cloud files"),
                 if cloud_locked { Kind::Muted } else { Kind::Secondary }, None,
             );
-            if refresh.activated && !cloud_locked {
-                f.app.client.send(Command::CloudSync {
-                    app_id: id,
-                    install_dir: g.install_dir.clone(),
-                    mode: client::cloud::Mode::Check,
-                    keep_local: vec![],
-                    keep_cloud: vec![],
-                    then_launch: None,
-                });
+            if refresh.activated {
+                if cloud_locked {
+                    notify_locked(bp, f, cloud_locked_msg());
+                } else {
+                    f.app.client.send(Command::CloudSync {
+                        app_id: id,
+                        install_dir: g.install_dir.clone(),
+                        mode: client::cloud::Mode::Check,
+                        keep_local: vec![],
+                        keep_cloud: vec![],
+                        then_launch: None,
+                    });
+                }
             }
             y += 88.0 * s;
-            let cloud_locked = cloud_locked || refresh.activated;
+            let cloud_locked = cloud_locked || (refresh.activated && !cloud_locked);
             let sync_label = if syncing {
                 t!("Syncing…")
             } else if running {
@@ -809,15 +892,19 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 if cloud_locked { Kind::Muted } else { Kind::Secondary },
                 None,
             );
-            if sync_hit.activated && !cloud_locked {
-                f.app.client.send(Command::CloudSync {
-                    app_id: id,
-                    install_dir: g.install_dir.clone(),
-                    mode: client::cloud::Mode::Sync,
-                    keep_local: vec![],
-                    keep_cloud: vec![],
-                    then_launch: None,
-                });
+            if sync_hit.activated {
+                if cloud_locked {
+                    notify_locked(bp, f, cloud_locked_msg());
+                } else {
+                    f.app.client.send(Command::CloudSync {
+                        app_id: id,
+                        install_dir: g.install_dir.clone(),
+                        mode: client::cloud::Mode::Sync,
+                        keep_local: vec![],
+                        keep_cloud: vec![],
+                        then_launch: None,
+                    });
+                }
             }
             let bx = r.right() + 16.0 * s;
             if let Some(rep) = report.as_ref().filter(|r| !r.conflicts.is_empty() && r.errors.is_empty() && r.review.is_some()) {
@@ -833,17 +920,21 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     if cloud_locked { Kind::Muted } else { Kind::Primary },
                     None,
                 );
-                if review_hit.activated && !cloud_locked {
-                    let drive = super::cloud_conflict::DriveLocation::for_install(f.app, &g.install_dir);
-                    bp.cloud_conflict.open_manual(
-                        f.app.state.steam_id,
-                        id,
-                        g.install_dir.clone(),
-                        rep.clone(),
-                        drive,
-                        ui.ctx().cumulative_frame_nr(),
-                    );
-                    ui.ctx().request_repaint();
+                if review_hit.activated {
+                    if cloud_locked {
+                        notify_locked(bp, f, cloud_locked_msg());
+                    } else {
+                        let drive = super::cloud_conflict::DriveLocation::for_install(f.app, &g.install_dir);
+                        bp.cloud_conflict.open_manual(
+                            f.app.state.steam_id,
+                            id,
+                            g.install_dir.clone(),
+                            rep.clone(),
+                            drive,
+                            ui.ctx().cumulative_frame_nr(),
+                        );
+                        ui.ctx().request_repaint();
+                    }
                 }
             }
             y += 88.0 * s;
@@ -953,14 +1044,27 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 y += row_step;
             }
             if let (Some(g), Some(switch)) = (&installed, switch) {
+                let switch_btn_id = switch.with((&g.library, &g.install_dir));
                 let preview_active = bp
                     .manage
                     .beta_preview
                     .as_ref()
                     .is_some_and(|p| p.app_id == id && p.to_branch == chosen && p.target_path == g.install_dir);
+                let beta_label = if defer_copy {
+                    t!("Busy")
+                } else if offline_apply {
+                    t!("Go online to apply changes")
+                } else {
+                    t!("Switch now")
+                };
                 if preview_active {
                     let preview = bp.manage.beta_preview.clone().unwrap();
-                    let panel = Rect::from_min_size(pos2(left, y + 6.0 * s), vec2(width, 232.0 * s));
+                    let inner_w = width - 40.0 * s;
+                    let cancel_w = paint::pill_width(ui, true, t!("Cancel"), s);
+                    let confirm_w = paint::pill_width(ui, true, beta_label, s);
+                    let stack_btns = cancel_w + 18.0 * s + confirm_w > inner_w;
+                    let panel_h = if stack_btns { 328.0 * s } else { 244.0 * s };
+                    let panel = Rect::from_min_size(pos2(left, y + 6.0 * s), vec2(width, panel_h));
                     ui.painter().rect_filled(panel, paint::radius(14.0 * s), f.t.surface);
                     ui.painter().rect_stroke(
                         panel,
@@ -1035,73 +1139,95 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                         f.t.text_faint,
                         inner.width(),
                     );
-                    let btn_y = inner.bottom() - 60.0 * s;
+                    let cancel_y = if stack_btns {
+                        inner.bottom() - 156.0 * s
+                    } else {
+                        inner.bottom() - 72.0 * s
+                    };
                     let cancel_id = Id::unique(("bp-manage-beta-cancel", id));
                     let (r, cancel) = button(
                         bp,
                         ui,
                         f,
                         cancel_id,
-                        pos2(inner.left(), btn_y),
-                        200.0 * s,
+                        pos2(inner.left(), cancel_y),
+                        0.0,
                         Some(icons::X),
                         t!("Cancel"),
                         Kind::Secondary,
                         None,
                     );
+                    let confirm_pos = if stack_btns {
+                        pos2(inner.left(), r.bottom() + 12.0 * s)
+                    } else {
+                        pos2(r.right() + 18.0 * s, cancel_y)
+                    };
                     let (_, confirm) = button(
                         bp,
                         ui,
                         f,
                         switch.with((&g.library, &g.install_dir, "confirm")),
-                        pos2(r.right() + 18.0 * s, btn_y),
-                        240.0 * s,
+                        confirm_pos,
+                        0.0,
                         Some(icons::DOWNLOAD),
-                        if defer_copy { t!("Busy") } else if offline_apply { t!("Go online to apply changes") } else { t!("Switch now") },
+                        beta_label,
                         if defer_copy || offline_apply { Kind::Muted } else { Kind::Primary },
                         None,
                     );
                     if cancel.activated {
-                        bp.manage.beta_preview = None;
-                    } else if confirm.activated
-                        && !defer_copy
-                        && !offline_apply
-                        && !picked
-                        && (!client::STANDALONE_ARM || (!bp.focus.moved && !bp.launch_dialog))
-                    {
-                        bp.manage.beta_preview = None;
-                        let lib_path = g.library.clone();
-                        with_library(f.app, f.actions, |lib, cx| lib.apply_game_changes(cx, id, lib_path));
+                        bp.manage.cancel_inline_confirm(&mut bp.focus);
+                        ui.ctx().request_repaint();
+                    } else if confirm.activated {
+                        if defer_copy {
+                            notify_locked(bp, f, busy_message());
+                        } else if offline_apply {
+                            notify_locked(bp, f, t!("Go online to apply changes"));
+                        } else if !picked
+                            && (!client::STANDALONE_ARM || (!bp.focus.moved && !bp.launch_dialog))
+                        {
+                            bp.manage.beta_preview = None;
+                            bp.manage.beta_return_focus = None;
+                            let lib_path = g.library.clone();
+                            with_library(f.app, f.actions, |lib, cx| lib.apply_game_changes(cx, id, lib_path));
+                        }
                     }
                     y = panel.bottom() + 18.0 * s;
                 } else {
+                    apply_uninstall_focus(&mut bp.manage.restore_focus, switch_btn_id, &mut bp.preferred, &mut bp.focus.current);
                     let (_, hit) = button(
                         bp,
                         ui,
                         f,
-                        switch.with((&g.library, &g.install_dir)),
+                        switch_btn_id,
                         pos2(left, y + 6.0 * s),
                         0.0,
                         Some(icons::DOWNLOAD),
-                        if defer_copy { t!("Busy") } else if offline_apply { t!("Go online to apply changes") } else { t!("Switch now") },
-                        Kind::Primary,
+                        beta_label,
+                        if defer_copy || offline_apply { Kind::Muted } else { Kind::Primary },
                         None,
                     );
                     // Focus movement and selection must settle before opening preview.
-                    if hit.activated && !defer_copy && !offline_apply && !picked
-                        && (!client::STANDALONE_ARM || (!bp.focus.moved && !bp.launch_dialog))
-                    {
-                        bp.manage.beta_preview = build_beta_switch_preview(
-                            id,
-                            o,
-                            &installed_branch,
-                            bp.manage.installed_build.0,
-                            &chosen,
-                            g,
-                            &bp.manage.installed_depots,
-                        );
-                        if bp.manage.beta_preview.is_some() {
-                            bp.focus.current = Some(Id::unique(("bp-manage-beta-cancel", id)));
+                    if hit.activated {
+                        if defer_copy {
+                            notify_locked(bp, f, busy_message());
+                        } else if offline_apply {
+                            notify_locked(bp, f, t!("Go online to apply changes"));
+                        } else if !picked
+                            && (!client::STANDALONE_ARM || (!bp.focus.moved && !bp.launch_dialog))
+                        {
+                            bp.manage.beta_preview = build_beta_switch_preview(
+                                id,
+                                o,
+                                &installed_branch,
+                                bp.manage.installed_build.0,
+                                &chosen,
+                                g,
+                                &bp.manage.installed_depots,
+                            );
+                            if bp.manage.beta_preview.is_some() {
+                                bp.manage.beta_return_focus = Some(switch_btn_id);
+                                bp.focus.current = Some(Id::unique(("bp-manage-beta-cancel", id)));
+                            }
                         }
                     }
                     y += 92.0 * s;
@@ -1168,6 +1294,14 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             y += row_step;
         }
         if let Some(g) = &installed {
+            let dlc_apply_id = Id::unique(("bp-manage-dlc-apply", id));
+            let dlc_label = if defer_copy {
+                t!("Busy")
+            } else if offline_apply {
+                t!("Go online to apply changes")
+            } else {
+                t!("Apply DLC changes")
+            };
             let dlc_plan_active = bp
                 .manage
                 .dlc_plan
@@ -1176,7 +1310,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             if dlc_plan_active {
                 let plan = bp.manage.dlc_plan.clone().unwrap();
                 let item_lines = (plan.to_install.len() + plan.to_remove.len()).min(6);
-                let panel_h = (212.0 + item_lines as f32 * 24.0) * s;
+                let inner_w = width - 40.0 * s;
+                let cancel_w = paint::pill_width(ui, true, t!("Cancel"), s);
+                let confirm_w = paint::pill_width(ui, true, dlc_label, s);
+                let stack_btns = cancel_w + 18.0 * s + confirm_w > inner_w;
+                let panel_h = (224.0 + item_lines as f32 * 24.0 + if stack_btns { 84.0 } else { 0.0 }) * s;
                 let panel = Rect::from_min_size(pos2(left, y + 6.0 * s), vec2(width, panel_h));
                 ui.painter().rect_filled(panel, paint::radius(14.0 * s), f.t.surface);
                 ui.painter().rect_stroke(
@@ -1264,67 +1402,92 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     f.t.text_faint,
                     inner.width(),
                 );
-                let btn_y = inner.bottom() - 60.0 * s;
+                let cancel_y = if stack_btns {
+                    inner.bottom() - 156.0 * s
+                } else {
+                    inner.bottom() - 72.0 * s
+                };
                 let cancel_id = Id::unique(("bp-manage-dlc-cancel", id));
                 let (r, cancel) = button(
                     bp,
                     ui,
                     f,
                     cancel_id,
-                    pos2(inner.left(), btn_y),
-                    200.0 * s,
+                    pos2(inner.left(), cancel_y),
+                    0.0,
                     Some(icons::X),
                     t!("Cancel"),
                     Kind::Secondary,
                     None,
                 );
+                let confirm_pos = if stack_btns {
+                    pos2(inner.left(), r.bottom() + 12.0 * s)
+                } else {
+                    pos2(r.right() + 18.0 * s, cancel_y)
+                };
                 let (_, confirm) = button(
                     bp,
                     ui,
                     f,
                     Id::unique(("bp-manage-dlc-confirm", id)),
-                    pos2(r.right() + 18.0 * s, btn_y),
-                    240.0 * s,
+                    confirm_pos,
+                    0.0,
                     Some(icons::DOWNLOAD),
-                    if defer_copy { t!("Busy") } else if offline_apply { t!("Go online to apply changes") } else { t!("Apply DLC changes") },
+                    dlc_label,
                     if defer_copy || offline_apply || !plan.has_changes() { Kind::Muted } else { Kind::Primary },
                     None,
                 );
                 if cancel.activated {
-                    bp.manage.dlc_plan = None;
-                } else if confirm.activated && !defer_copy && !offline_apply && plan.has_changes() {
-                    bp.manage.dlc_plan = None;
-                    let lib_path = g.library.clone();
-                    with_library(f.app, f.actions, |lib, cx| lib.apply_game_changes(cx, id, lib_path));
+                    bp.manage.cancel_inline_confirm(&mut bp.focus);
+                    ui.ctx().request_repaint();
+                } else if confirm.activated {
+                    if defer_copy {
+                        notify_locked(bp, f, busy_message());
+                    } else if offline_apply {
+                        notify_locked(bp, f, t!("Go online to apply changes"));
+                    } else if !plan.has_changes() {
+                        notify_locked(bp, f, zh_or_en("当前没有待应用的 DLC 变更。", "No DLC changes to apply."));
+                    } else {
+                        bp.manage.dlc_plan = None;
+                        let lib_path = g.library.clone();
+                        with_library(f.app, f.actions, |lib, cx| lib.apply_game_changes(cx, id, lib_path));
+                    }
                 }
                 y = panel.bottom() + 18.0 * s;
             } else {
+                apply_uninstall_focus(&mut bp.manage.restore_focus, dlc_apply_id, &mut bp.preferred, &mut bp.focus.current);
                 let (_, hit) = button(
                     bp,
                     ui,
                     f,
-                    Id::unique(("bp-manage-dlc-apply", id)),
+                    dlc_apply_id,
                     pos2(left, y + 6.0 * s),
                     0.0,
                     Some(icons::DOWNLOAD),
-                    if defer_copy { t!("Busy") } else if offline_apply { t!("Go online to apply changes") } else { t!("Apply DLC changes") },
-                    Kind::Primary,
+                    dlc_label,
+                    if defer_copy || offline_apply { Kind::Muted } else { Kind::Primary },
                     None,
                 );
-                if hit.activated && !defer_copy && !offline_apply {
-                    let dlc_branch = crate::builtin::library::display_branch(&snap.branch, &bp.manage.installed_build.1);
-                    let plan = build_dlc_change_plan(
-                        id,
-                        owned.as_ref(),
-                        &dlcs,
-                        &bp.manage.installed_depots,
-                        &snap.enabled_dlc,
-                        &snap.disabled_dlc,
-                        dlc_branch,
-                        g,
-                    );
-                    bp.manage.dlc_plan = Some(plan);
-                    bp.focus.current = Some(Id::unique(("bp-manage-dlc-cancel", id)));
+                if hit.activated {
+                    if defer_copy {
+                        notify_locked(bp, f, busy_message());
+                    } else if offline_apply {
+                        notify_locked(bp, f, t!("Go online to apply changes"));
+                    } else {
+                        let dlc_branch = crate::builtin::library::display_branch(&snap.branch, &bp.manage.installed_build.1);
+                        let plan = build_dlc_change_plan(
+                            id,
+                            owned.as_ref(),
+                            &dlcs,
+                            &bp.manage.installed_depots,
+                            &snap.enabled_dlc,
+                            &snap.disabled_dlc,
+                            dlc_branch,
+                            g,
+                        );
+                        bp.manage.dlc_plan = Some(plan);
+                        bp.focus.current = Some(Id::unique(("bp-manage-dlc-cancel", id)));
+                    }
                 }
                 y += 92.0 * s;
             }
@@ -1361,9 +1524,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             if op_busy { t!("Busy") } else { "" },
         )
         .activated
-            && !op_busy
         {
-            with_library(f.app, f.actions, |lib, cx| lib.verify_game_quiet(cx, &g));
+            if op_busy {
+                notify_locked(bp, f, busy_message());
+            } else {
+                with_library(f.app, f.actions, |lib, cx| lib.verify_game_quiet(cx, &g));
+            }
         }
         y += row_step;
 
@@ -1392,13 +1558,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     &status,
                 )
                 .activated
-                    && !op_busy
                 {
-                    f.app.client.send(Command::MoveGame {
-                        game: g.clone(),
-                        dest_library: dest,
-                    });
-                    f.actions.push(extensions::Action::Toast(t!("Moving game…").into()));
+                    if op_busy {
+                        notify_locked(bp, f, busy_message());
+                    } else {
+                        f.app.client.send(Command::MoveGame {
+                            game: g.clone(),
+                            dest_library: dest,
+                        });
+                        f.actions.push(extensions::Action::Toast(t!("Moving game…").into()));
+                    }
                 }
                 y += row_step;
             }
@@ -1407,48 +1576,58 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         // Scoped cache & compatibility prefix cleanup (Cancel focused by default).
         if !secondary {
             let cleanup_locked = op_busy || running || f.app.state.launching == Some(id);
+            let shader_id = Id::unique(("bp-manage-clean-shader", id));
+            let compat_id = Id::unique(("bp-manage-clean-compat", id));
+            apply_uninstall_focus(&mut bp.manage.restore_focus, shader_id, &mut bp.preferred, &mut bp.focus.current);
             if compact_row(
                 bp,
                 ui,
                 f,
-                Id::unique(("bp-manage-clean-shader", id)),
+                shader_id,
                 Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
                 icons::TRASH,
                 zh_or_en("清理着色器缓存（仅本游戏）", "Clear shader cache (this game only)"),
                 if cleanup_locked { t!("Busy") } else { "" },
             )
             .activated
-                && !cleanup_locked
             {
-                match local::manage::plan_cleanup(&g, local::manage::CleanupScope::ShaderCache) {
-                    Ok(plan) => {
-                        bp.manage.cleanup_plan = Some(plan);
-                        bp.focus.current = Some(Id::unique(("bp-manage-clean-cancel", id)));
+                if cleanup_locked {
+                    notify_locked(bp, f, if running { t!("Close the game first.") } else { busy_message() });
+                } else {
+                    match local::manage::plan_cleanup(&g, local::manage::CleanupScope::ShaderCache) {
+                        Ok(plan) => {
+                            bp.manage.cleanup_plan = Some(plan);
+                            bp.focus.current = Some(Id::unique(("bp-manage-clean-cancel", id)));
+                        }
+                        Err(e) => f.actions.push(extensions::Action::Toast(e)),
                     }
-                    Err(e) => f.actions.push(extensions::Action::Toast(e)),
                 }
             }
             y += row_step;
 
+            apply_uninstall_focus(&mut bp.manage.restore_focus, compat_id, &mut bp.preferred, &mut bp.focus.current);
             if compact_row(
                 bp,
                 ui,
                 f,
-                Id::unique(("bp-manage-clean-compat", id)),
+                compat_id,
                 Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
                 icons::TRASH,
                 zh_or_en("清理兼容层前缀（保留用户存档）", "Clean compatibility prefix (preserves saves)"),
                 if cleanup_locked { t!("Busy") } else { "" },
             )
             .activated
-                && !cleanup_locked
             {
-                match local::manage::plan_cleanup(&g, local::manage::CleanupScope::CompatPrefix) {
-                    Ok(plan) => {
-                        bp.manage.cleanup_plan = Some(plan);
-                        bp.focus.current = Some(Id::unique(("bp-manage-clean-cancel", id)));
+                if cleanup_locked {
+                    notify_locked(bp, f, if running { t!("Close the game first.") } else { busy_message() });
+                } else {
+                    match local::manage::plan_cleanup(&g, local::manage::CleanupScope::CompatPrefix) {
+                        Ok(plan) => {
+                            bp.manage.cleanup_plan = Some(plan);
+                            bp.focus.current = Some(Id::unique(("bp-manage-clean-cancel", id)));
+                        }
+                        Err(e) => f.actions.push(extensions::Action::Toast(e)),
                     }
-                    Err(e) => f.actions.push(extensions::Action::Toast(e)),
                 }
             }
             y += row_step;
@@ -1456,7 +1635,12 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             if let Some(plan) = bp.manage.cleanup_plan.clone().filter(|p| p.app_id == id) {
                 let shown_targets = plan.targets.len().min(6);
                 let extra_lines = shown_targets + usize::from(!plan.preserved_paths.is_empty());
-                let panel_h = (224.0 + extra_lines as f32 * 24.0) * s;
+                let confirm_label = zh_or_en("确认清理", "Confirm cleanup");
+                let inner_w = width - 40.0 * s;
+                let cancel_w = paint::pill_width(ui, true, t!("Cancel"), s);
+                let confirm_w = paint::pill_width(ui, true, confirm_label, s);
+                let stack_btns = cancel_w + 18.0 * s + confirm_w > inner_w;
+                let panel_h = (236.0 + extra_lines as f32 * 24.0 + if stack_btns { 84.0 } else { 0.0 }) * s;
                 let panel = Rect::from_min_size(pos2(left, y + 6.0 * s), vec2(width, panel_h));
                 ui.painter().rect_filled(panel, paint::radius(14.0 * s), f.t.danger.gamma_multiply(0.10));
                 ui.painter().rect_stroke(
@@ -1549,48 +1733,67 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     f.t.text_faint,
                     inner.width(),
                 );
-                let btn_y = inner.bottom() - 60.0 * s;
+                let cancel_y = if stack_btns {
+                    inner.bottom() - 156.0 * s
+                } else {
+                    inner.bottom() - 72.0 * s
+                };
                 let cancel_id = Id::unique(("bp-manage-clean-cancel", id));
                 let (r, cancel) = button(
                     bp,
                     ui,
                     f,
                     cancel_id,
-                    pos2(inner.left(), btn_y),
-                    200.0 * s,
+                    pos2(inner.left(), cancel_y),
+                    0.0,
                     Some(icons::X),
                     t!("Cancel"),
                     Kind::Secondary,
                     None,
                 );
+                let confirm_pos = if stack_btns {
+                    pos2(inner.left(), r.bottom() + 12.0 * s)
+                } else {
+                    pos2(r.right() + 18.0 * s, cancel_y)
+                };
                 let (_, confirm) = button(
                     bp,
                     ui,
                     f,
                     Id::unique(("bp-manage-clean-confirm", id)),
-                    pos2(r.right() + 18.0 * s, btn_y),
-                    240.0 * s,
+                    confirm_pos,
+                    0.0,
                     Some(icons::TRASH),
-                    zh_or_en("确认清理", "Confirm cleanup"),
+                    confirm_label,
                     if cleanup_locked || plan.targets.is_empty() { Kind::Muted } else { Kind::Danger },
                     None,
                 );
                 if cancel.activated {
-                    let _ = local::manage::execute_cleanup(&plan, false);
-                    bp.manage.cleanup_plan = None;
-                } else if confirm.activated && !cleanup_locked && !plan.targets.is_empty() {
-                    match local::manage::execute_cleanup(&plan, true) {
-                        Ok(report) => {
-                            let msg = format!(
-                                "{}: {}",
-                                zh_or_en("清理完成，已释放", "Cleanup complete, freed"),
-                                ui::bytes(report.freed_bytes)
-                            );
-                            f.actions.push(extensions::Action::Toast(msg));
+                    bp.manage.cancel_inline_confirm(&mut bp.focus);
+                    ui.ctx().request_repaint();
+                } else if confirm.activated {
+                    if cleanup_locked {
+                        notify_locked(bp, f, if running { t!("Close the game first.") } else { busy_message() });
+                    } else if plan.targets.is_empty() {
+                        notify_locked(
+                            bp,
+                            f,
+                            zh_or_en("未发现可清理的目标文件。", "No cleanable files found in this scope."),
+                        );
+                    } else {
+                        match local::manage::execute_cleanup(&plan, true) {
+                            Ok(report) => {
+                                let msg = format!(
+                                    "{}: {}",
+                                    zh_or_en("清理完成，已释放", "Cleanup complete, freed"),
+                                    ui::bytes(report.freed_bytes)
+                                );
+                                f.actions.push(extensions::Action::Toast(msg));
+                            }
+                            Err(e) => f.actions.push(extensions::Action::Toast(e)),
                         }
-                        Err(e) => f.actions.push(extensions::Action::Toast(e)),
+                        bp.manage.cleanup_plan = None;
                     }
-                    bp.manage.cleanup_plan = None;
                 }
                 y = panel.bottom() + 18.0 * s;
             }
@@ -1600,10 +1803,16 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         y += 14.0 * s;
         let cancel_id = Id::unique(("bp-manage-uninst-cancel", id));
         let uninst_id = Id::unique(("bp-manage-uninst", id));
+        let uninstall_locked = op_busy || running || snap.uninstalling;
         if bp.manage.confirm_uninstall {
             bp.preferred = Some(cancel_id);
             apply_uninstall_focus(&mut bp.manage.uninstall_focus, cancel_id, &mut bp.preferred, &mut bp.focus.current);
-            let panel = Rect::from_min_size(pos2(left, y), vec2(width, 192.0 * s));
+            let inner_w = width - 44.0 * s;
+            let cancel_w = paint::pill_width(ui, true, t!("Cancel"), s);
+            let confirm_w = paint::pill_width(ui, true, t!("Uninstall"), s);
+            let stack_btns = cancel_w + 18.0 * s + confirm_w > inner_w;
+            let panel_h = if stack_btns { 288.0 * s } else { 204.0 * s };
+            let panel = Rect::from_min_size(pos2(left, y), vec2(width, panel_h));
             ui.painter().rect_filled(panel, paint::radius(14.0 * s), f.t.danger.gamma_multiply(0.14));
             ui.painter().rect_stroke(
                 panel,
@@ -1637,45 +1846,64 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 f.t.text_faint,
                 inner.width(),
             );
-            let btn_y = inner.bottom() - 64.0 * s;
+            let cancel_y = if stack_btns {
+                inner.bottom() - 156.0 * s
+            } else {
+                inner.bottom() - 72.0 * s
+            };
             let (r, cancel) = button(
                 bp,
                 ui,
                 f,
                 cancel_id,
-                pos2(inner.left(), btn_y),
-                200.0 * s,
+                pos2(inner.left(), cancel_y),
+                0.0,
                 Some(icons::X),
                 t!("Cancel"),
                 Kind::Secondary,
                 None,
             );
+            let confirm_pos = if stack_btns {
+                pos2(inner.left(), r.bottom() + 12.0 * s)
+            } else {
+                pos2(r.right() + 18.0 * s, cancel_y)
+            };
             let (_, confirm) = button(
                 bp,
                 ui,
                 f,
                 Id::unique(("bp-manage-uninst-go", id)),
-                pos2(r.right() + 18.0 * s, btn_y),
-                220.0 * s,
+                confirm_pos,
+                0.0,
                 Some(icons::TRASH),
                 t!("Uninstall"),
-                if op_busy { Kind::Muted } else { Kind::Danger },
+                if uninstall_locked { Kind::Muted } else { Kind::Danger },
                 None,
             );
             if cancel.activated {
-                bp.manage.confirm_uninstall = false;
-                bp.manage.uninstall_focus = Some(uninst_id);
+                bp.manage.cancel_inline_confirm(&mut bp.focus);
                 ui.ctx().request_repaint();
-            } else if confirm.activated && !op_busy {
-                let ctx = ui.ctx().clone();
-                let started = with_library(f.app, f.actions, |lib, cx| {
-                    lib.start_uninstall_bg(cx, ctx, g.clone(), name.clone())
-                })
-                .unwrap_or(false);
-                bp.manage.confirm_uninstall = false;
-                bp.manage.uninstall_focus = None;
-                if started {
-                    bp.back(f.now);
+            } else if confirm.activated {
+                if uninstall_locked {
+                    let msg = if running {
+                        t!("Close the game first.")
+                    } else if snap.uninstalling {
+                        t!("Uninstalling…")
+                    } else {
+                        busy_message()
+                    };
+                    notify_locked(bp, f, msg);
+                } else {
+                    let ctx = ui.ctx().clone();
+                    let started = with_library(f.app, f.actions, |lib, cx| {
+                        lib.start_uninstall_bg(cx, ctx, g.clone(), name.clone())
+                    })
+                    .unwrap_or(false);
+                    bp.manage.confirm_uninstall = false;
+                    bp.manage.uninstall_focus = None;
+                    if started {
+                        bp.back(f.now);
+                    }
                 }
             }
             y = panel.bottom() + 20.0 * s;
@@ -1694,16 +1922,27 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 f,
                 uninst_id,
                 pos2(left, y),
-                260.0 * s,
+                0.0,
                 Some(icons::TRASH),
                 label,
-                if op_busy { Kind::Muted } else { Kind::Danger },
+                if uninstall_locked { Kind::Muted } else { Kind::Danger },
                 None,
             );
-            if hit.activated && !op_busy {
-                bp.manage.confirm_uninstall = true;
-                bp.manage.uninstall_focus = Some(cancel_id);
-                ui.ctx().request_repaint();
+            if hit.activated {
+                if uninstall_locked {
+                    let msg = if running {
+                        t!("Close the game first.")
+                    } else if snap.uninstalling {
+                        t!("Uninstalling…")
+                    } else {
+                        busy_message()
+                    };
+                    notify_locked(bp, f, msg);
+                } else {
+                    bp.manage.confirm_uninstall = true;
+                    bp.manage.uninstall_focus = Some(cancel_id);
+                    ui.ctx().request_repaint();
+                }
             }
             y += 90.0 * s;
         }
@@ -1897,5 +2136,71 @@ mod dlc_tests {
         assert_eq!(plan.to_remove[0].bytes, 2_000);
         assert_eq!(plan.add_bytes, 4_000);
         assert_eq!(plan.remove_bytes, 2_000);
+    }
+
+    #[test]
+    fn cancel_inline_confirm_clears_destructive_flags_and_restores_safe_focus() {
+        use super::super::focus::Focus;
+        use egui::Id;
+
+        let mut focus = Focus::default();
+        let mut state = super::ManageState {
+            app_id: Some(70300),
+            ..Default::default()
+        };
+        assert!(!state.cancel_inline_confirm(&mut focus));
+
+        // 1. Uninstall confirm -> clears flag and restores focus to Uninstall CTA.
+        state.confirm_uninstall = true;
+        assert!(state.cancel_inline_confirm(&mut focus));
+        assert!(!state.confirm_uninstall);
+        assert_eq!(focus.current, Some(Id::unique(("bp-manage-uninst", 70300u32))));
+        assert!(focus.moved);
+
+        // 2. Cleanup plan -> clears plan and restores focus to matching cleanup row.
+        state.cleanup_plan = Some(local::manage::CleanupPlan {
+            app_id: 70300,
+            scope: local::manage::CleanupScope::ShaderCache,
+            root: std::path::PathBuf::from("/tmp/shader"),
+            targets: Vec::new(),
+            preserved_paths: Vec::new(),
+            total_files: 0,
+            total_bytes: 0,
+        });
+        assert!(state.cancel_inline_confirm(&mut focus));
+        assert!(state.cleanup_plan.is_none());
+        assert_eq!(focus.current, Some(Id::unique(("bp-manage-clean-shader", 70300u32))));
+
+        // 3. DLC change plan -> clears plan and restores focus to DLC apply CTA.
+        state.dlc_plan = Some(super::DlcChangePlan {
+            app_id: 70300,
+            target_path: std::path::PathBuf::from("/tmp/game"),
+            to_install: Vec::new(),
+            to_remove: Vec::new(),
+            add_bytes: 0,
+            remove_bytes: 0,
+        });
+        assert!(state.cancel_inline_confirm(&mut focus));
+        assert!(state.dlc_plan.is_none());
+        assert_eq!(focus.current, Some(Id::unique(("bp-manage-dlc-apply", 70300u32))));
+
+        // 4. Beta switch preview -> clears preview and restores focus to saved trigger.
+        let trigger = Id::unique(("bp-manage-beta-trigger", 70300u32));
+        state.beta_return_focus = Some(trigger);
+        state.beta_preview = Some(super::BetaSwitchPreview {
+            app_id: 70300,
+            from_branch: "public".into(),
+            from_build: 1,
+            to_branch: "beta".into(),
+            to_build: 2,
+            to_description: String::new(),
+            target_path: std::path::PathBuf::from("/tmp/game"),
+            current_bytes: 100,
+            estimated_target_bytes: 120,
+        });
+        assert!(state.cancel_inline_confirm(&mut focus));
+        assert!(state.beta_preview.is_none());
+        assert_eq!(focus.current, Some(trigger));
+        assert!(!state.cancel_inline_confirm(&mut focus));
     }
 }

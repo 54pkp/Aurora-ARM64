@@ -14,7 +14,7 @@
 //! - Re-validates destructive choices against the live report before applying
 //!   them, and never auto-resolves a conflict on open or receipt change.
 
-use super::{BigPicture, Dir, Frame, Press, focus::Hit, handoff, paint, screens};
+use super::{BigPicture, Dir, Frame, Press, focus::Hit, handoff, nav_sound::{self, Cue}, paint, screens};
 use crate::app::SteamApp;
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
@@ -207,6 +207,33 @@ pub(crate) fn timestamp_label(unix: u64) -> String {
 pub(crate) fn preview_conflicts(total: usize, max_rows: usize) -> (usize, usize) {
     let shown = total.min(max_rows);
     (shown, total - shown)
+}
+
+/// Dynamically clamp the number of visible conflict file rows to the vertical
+/// budget remaining above the backup note and bottom action buttons so the
+/// file list never overlaps the action bar at higher UI scales.
+pub(crate) fn clamp_visible_conflicts(
+    total: usize,
+    max_rows: usize,
+    avail_h: f32,
+    file_row_h: f32,
+    extra_row_h: f32,
+    block_pad: f32,
+) -> (usize, usize) {
+    if total == 0 || file_row_h <= 0.0 || avail_h <= 0.0 {
+        return (0, total);
+    }
+    let limit = total.min(max_rows);
+    for shown in (1..=limit).rev() {
+        let extra = total - shown;
+        let needed = shown as f32 * file_row_h
+            + if extra > 0 { extra_row_h } else { 0.0 }
+            + block_pad;
+        if needed <= avail_h + 0.5 {
+            return (shown, extra);
+        }
+    }
+    (0, total)
 }
 
 /// Format the overflow row for a truncated conflict-file list.
@@ -638,12 +665,18 @@ pub(crate) fn show(
     }
     let frame = ui.ctx().cumulative_frame_nr();
     let window_focused = handoff::focused(ui.ctx()) && !bp.launch_dialog && !f.app.exiting;
+    let nav_sounds = bp.nav_sound_policy(f.app);
     let mut chosen = None;
     if window_focused {
         for &(press, _) in presses {
+            let before = bp.cloud_conflict.session.as_ref().map(|s| s.focused);
             if let Some(action) = bp.cloud_conflict.handle_press(press, frame) {
                 chosen = Some(action);
                 break;
+            }
+            let after = bp.cloud_conflict.session.as_ref().map(|s| s.focused);
+            if matches!(press, Press::Move(_)) && before != after {
+                nav_sound::play_with_policy(Cue::FocusMove, nav_sounds);
             }
         }
     }
@@ -684,30 +717,52 @@ pub(crate) fn show(
 
     let max_card_w = (screen.width() - 2.0 * f.pad).max(320.0 * s);
     let card_w = max_card_w.min(980.0 * s);
+    let inner_pad = 28.0 * s;
+    let inner_w = (card_w - inner_pad * 2.0).max(200.0 * s);
     let max_files = if screen.height() >= 840.0 * s { 4 } else { 3 };
-    let (shown_files, extra_files) = preview_conflicts(session.report.conflicts.len(), max_files);
+    let (ideal_files, ideal_extra) = preview_conflicts(session.report.conflicts.len(), max_files);
+
+    // Pre-measure action button rows so the card height and file-list clamp
+    // reserve exact room and never overlap the bottom action buttons.
+    let btn_h = (54.0 * s).max(44.0);
+    let btn_gap = 12.0 * s;
+    let widths: Vec<f32> = actions
+        .iter()
+        .map(|a| paint::pill_width(ui, true, a.label(), s * 0.88).min(inner_w))
+        .collect();
+    let mut btn_rows = 1usize;
+    let mut row_x = 0.0f32;
+    for &bw in &widths {
+        if row_x > 0.0 && row_x + bw > inner_w + 1.0 {
+            btn_rows += 1;
+            row_x = 0.0;
+        }
+        row_x += bw + btn_gap;
+    }
+    let needed_btn_h = btn_rows as f32 * btn_h + (btn_rows.saturating_sub(1)) as f32 * btn_gap;
 
     // Compute card layout height cleanly for Deck (1280x800) and desktop monitors.
-    let inner_pad = 28.0 * s;
     let header_h = 66.0 * s;
     let subtitle_h = 44.0 * s;
     let compare_h = 156.0 * s;
     let file_row_h = 34.0 * s;
-    let files_block_h = if shown_files > 0 {
-        shown_files as f32 * file_row_h + if extra_files > 0 { 24.0 * s } else { 0.0 } + 16.0 * s
+    let extra_row_h = 24.0 * s;
+    let files_block_pad = 12.0 * s;
+    let files_block_h = if ideal_files > 0 {
+        ideal_files as f32 * file_row_h + if ideal_extra > 0 { extra_row_h } else { 0.0 } + files_block_pad
     } else {
         0.0
     };
-    let backup_note_h = 42.0 * s;
-    let buttons_block_h = 132.0 * s;
+    let backup_note_h = 46.0 * s;
     let total_h = (inner_pad * 2.0
         + header_h
         + subtitle_h
         + compare_h
         + files_block_h
         + backup_note_h
-        + buttons_block_h)
-        .min((screen.height() - 96.0 * s).max(400.0 * s));
+        + 16.0 * s
+        + needed_btn_h)
+        .min((screen.height() - 64.0 * s).max(400.0 * s));
 
     let card = Rect::from_center_size(
         pos2(screen.center().x, screen.center().y - 16.0 * s),
@@ -836,15 +891,28 @@ pub(crate) fn show(
     );
     y = local_rect.bottom() + 14.0 * s;
 
-    // ---- Conflicting files preview ----
+    // ---- Conflicting files preview (dynamically clamped above backup note + buttons) ----
+    let buttons_top = (inner.bottom() - needed_btn_h).max(inner.top());
+    let backup_reserve = backup_note_h + 16.0 * s;
+    let avail_files_h = (buttons_top - backup_reserve - y).max(0.0);
+    let (shown_files, extra_files) = clamp_visible_conflicts(
+        session.report.conflicts.len(),
+        max_files,
+        avail_files_h,
+        file_row_h,
+        extra_row_h,
+        files_block_pad,
+    );
     if shown_files > 0 {
+        let list_clip = Rect::from_min_max(pos2(inner.left(), y), pos2(inner.right(), (y + avail_files_h).max(y)));
+        let lp = p.with_clip_rect(list_clip);
         for c in session.report.conflicts.iter().take(shown_files) {
             let row = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), file_row_h - 4.0 * s));
-            p.rect_filled(row, paint::radius(8.0 * s), t.surface);
+            lp.rect_filled(row, paint::radius(8.0 * s), t.surface);
             let short = file_display_name(&c.name, 42);
             let name_w = (row.width() * 0.34).max(120.0 * s);
             paint::line(
-                p,
+                &lp,
                 pos2(row.left() + 12.0 * s, row.center().y),
                 Align2::LEFT_CENTER,
                 &short,
@@ -861,7 +929,7 @@ pub(crate) fn show(
             let detail_x = row.left() + 12.0 * s + name_w + 12.0 * s;
             let detail_w = ((row.right() - detail_x - 20.0 * s) / 2.0).max(80.0 * s);
             paint::line(
-                p,
+                &lp,
                 pos2(detail_x, row.center().y),
                 Align2::LEFT_CENTER,
                 &local_desc,
@@ -871,7 +939,7 @@ pub(crate) fn show(
             );
             let has_remote = session.report.files.iter().any(|f| f.name == c.name);
             paint::line(
-                p,
+                &lp,
                 pos2(detail_x + detail_w + 10.0 * s, row.center().y),
                 Align2::LEFT_CENTER,
                 &cloud_desc,
@@ -883,6 +951,20 @@ pub(crate) fn show(
         }
         if let Some(extra_label) = extra_files_label(extra_files) {
             paint::line(
+                &lp,
+                pos2(inner.left() + 4.0 * s, y),
+                Align2::LEFT_TOP,
+                &extra_label,
+                w::font(15.0 * s),
+                t.text_faint,
+                inner.width(),
+            );
+            y += extra_row_h;
+        }
+        y += 8.0 * s;
+    } else if extra_files > 0 && avail_files_h >= extra_row_h {
+        if let Some(extra_label) = extra_files_label(extra_files) {
+            paint::line(
                 p,
                 pos2(inner.left() + 4.0 * s, y),
                 Align2::LEFT_TOP,
@@ -891,9 +973,8 @@ pub(crate) fn show(
                 t.text_faint,
                 inner.width(),
             );
-            y += 22.0 * s;
+            y += extra_row_h + 6.0 * s;
         }
-        y += 8.0 * s;
     }
 
     // ---- Non-destructive backup guarantee note ----
@@ -910,7 +991,9 @@ pub(crate) fn show(
             t.away,
         )
     };
-    p.text(
+    let note_clip = Rect::from_min_max(pos2(inner.left(), y), pos2(inner.right(), buttons_top.max(y)));
+    let np = p.with_clip_rect(note_clip);
+    np.text(
         pos2(inner.left(), y + 10.0 * s),
         Align2::LEFT_CENTER,
         note_icon,
@@ -918,7 +1001,7 @@ pub(crate) fn show(
         note_color,
     );
     y = paint::wrapped(
-        p,
+        &np,
         pos2(inner.left() + 26.0 * s, y),
         note_text,
         w::font(15.5 * s),
@@ -927,27 +1010,11 @@ pub(crate) fn show(
         2,
     )
     .bottom()
-        + 16.0 * s;
+        + 12.0 * s;
 
     // ---- Action buttons (Cancel focused by default) ----
-    let btn_h = 54.0 * s;
-    let btn_gap = 12.0 * s;
-    let widths: Vec<f32> = actions
-        .iter()
-        .map(|a| paint::pill_width(ui, true, a.label(), s * 0.88).min(inner.width()))
-        .collect();
-    let mut rows = 1usize;
-    let mut row_x = 0.0f32;
-    for &bw in &widths {
-        if row_x > 0.0 && row_x + bw > inner.width() + 1.0 {
-            rows += 1;
-            row_x = 0.0;
-        }
-        row_x += bw + btn_gap;
-    }
-    let needed_h = rows as f32 * btn_h + (rows.saturating_sub(1)) as f32 * btn_gap;
     let mut bx = inner.left();
-    let mut by = y.min((inner.bottom() - needed_h).max(inner.top()));
+    let mut by = buttons_top;
     for (action, bw) in actions.into_iter().zip(widths) {
         let label = action.label();
         if bx > inner.left() && bx + bw > inner.right() + 1.0 {
@@ -983,6 +1050,7 @@ pub(crate) fn show(
 
     if let Some(action) = chosen {
         if !bp.cloud_conflict.session.as_ref().is_some_and(|s| s.can_apply(action)) {
+            nav_sound::play_with_policy(Cue::Back, nav_sounds);
             if let Some(session) = bp.cloud_conflict.session.as_mut() {
                 session.focused = ConflictAction::Cancel;
                 session.confirm_latched = false;
@@ -990,6 +1058,12 @@ pub(crate) fn show(
             ui.ctx().request_repaint();
             return;
         }
+        let cue = if action == ConflictAction::Cancel {
+            Cue::Back
+        } else {
+            Cue::Confirm
+        };
+        nav_sound::play_with_policy(cue, nav_sounds);
         let Some(session) = bp.cloud_conflict.take() else { return };
         if session.held_launch.is_some() {
             screens::with_library(f.app, f.actions, |lib, _| lib.clear_cloud_hold(session.app_id));
@@ -1677,5 +1751,17 @@ mod tests {
             DriveLocation::classify(Path::new("/mnt/sdcard/steamapps/common/Game"), root, None),
             DriveLocation::SdCard
         );
+    }
+
+    #[test]
+    fn clamp_visible_conflicts_prevents_file_list_from_overlapping_buttons() {
+        // Plenty of vertical room: shows up to max_rows.
+        assert_eq!(clamp_visible_conflicts(5, 4, 240.0, 34.0, 24.0, 12.0), (4, 1));
+        // Tight height (e.g. 1.25x-1.35x scale with wrapped button row): shrinks shown count cleanly.
+        assert_eq!(clamp_visible_conflicts(5, 4, 110.0, 34.0, 24.0, 12.0), (2, 3));
+        assert_eq!(clamp_visible_conflicts(5, 4, 72.0, 34.0, 24.0, 12.0), (1, 4));
+        // Zero/tiny budget: hides rows instead of overlapping bottom action buttons.
+        assert_eq!(clamp_visible_conflicts(5, 4, 20.0, 34.0, 24.0, 12.0), (0, 5));
+        assert_eq!(clamp_visible_conflicts(0, 4, 200.0, 34.0, 24.0, 12.0), (0, 0));
     }
 }

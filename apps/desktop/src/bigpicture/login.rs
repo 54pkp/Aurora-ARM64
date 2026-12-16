@@ -4,6 +4,7 @@
 
 use super::focus::{Dir, Place};
 use super::input::Press;
+use super::nav_sound::{self, Cue};
 use super::osk;
 pub(crate) use super::osk::{Key as OskKey, OskState, apply_key, draw_desktop};
 use super::paint::{self, Kind};
@@ -329,6 +330,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     }
 
     let presses = bp.drain_pad_and_keys(&ctx, typing);
+    let nav_sounds = bp.nav_sound_policy(app);
     // Back owns this batch. In particular B+A must not submit an old form,
     // and B+B must not queue a second cancellation against the next login.
     if !app.login.bp_osk_open && presses.iter().any(|(p, _)| *p == Press::B) {
@@ -354,7 +356,10 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
                 true
             }
             LoginScreen::Saved => {
-                if app.login.bp_forget_confirm.take().is_none() && app.login.offline_picker() {
+                if app.login.bp_forget_confirm.take().is_some() {
+                    nav_sound::play_with_policy(Cue::Back, nav_sounds);
+                } else if app.login.offline_picker() {
+                    nav_sound::play_with_policy(Cue::Back, nav_sounds);
                     app.login.saved_focus = app.saved.iter()
                         .find(|a| bp.focus.current == Some(saved_tile_id(Some(a.steam_id), true)))
                         .map(|a| a.steam_id);
@@ -369,6 +374,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
             _ => false,
         };
         if leaving {
+            nav_sound::play_with_policy(Cue::Back, nav_sounds);
             app.state.last_error = None;
             bp.focus.current = None;
             bp.focus.pause_frame();
@@ -388,6 +394,21 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
 
     if app.login.bp_osk_open {
         for (p, from_keys) in presses {
+            match p {
+                Press::Move(_) => {
+                    nav_sound::play_with_policy(Cue::FocusMove, nav_sounds);
+                }
+                Press::A | Press::X | Press::Y | Press::Start => {
+                    nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
+                }
+                Press::B => {
+                    nav_sound::play_with_policy(Cue::Back, nav_sounds);
+                }
+                Press::Lb | Press::Rb => {
+                    nav_sound::play_with_policy(Cue::TabSwitch, nav_sounds);
+                }
+                _ => {}
+            }
             osk_input.handle_press(p, from_keys);
         }
     } else {
@@ -404,17 +425,34 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
                                 && bp.focus.current == Some(guard_code_id())
                                 && app.login.code.trim().len() == 5)) =>
                 {
+                    nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
                     physical_enter = true;
                 }
-                Press::A => press = true,
+                Press::A => {
+                    nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
+                    press = true;
+                }
                 Press::ToggleOsk if matches!(screen_kind, LoginScreen::Form) || (screen_kind == LoginScreen::Guard && guard_has_code) => {
+                    nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
                     app.login.bp_osk_open = true;
                     bp.osk.reset_focus();
                 }
-                Press::X => x = true,
-                Press::Y => y = true,
-                Press::Lt => lt = true,
-                Press::Rt => rt = true,
+                Press::X => {
+                    nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
+                    x = true;
+                }
+                Press::Y => {
+                    nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
+                    y = true;
+                }
+                Press::Lt => {
+                    nav_sound::play_with_policy(Cue::TabSwitch, nav_sounds);
+                    lt = true;
+                }
+                Press::Rt => {
+                    nav_sound::play_with_policy(Cue::TabSwitch, nav_sounds);
+                    rt = true;
+                }
                 _ => {}
             }
         }
@@ -462,11 +500,15 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         }
         bp.focus.begin(ui, dir, press);
         bp.focus.moved |= row.is_some();
+        if bp.focus.moved {
+            nav_sound::play_with_policy(Cue::FocusMove, nav_sounds);
+        }
     }
 
     // Top bar: logo + brand on left; controller + battery + clock + Exit Big Picture on right.
     let bar = Rect::from_min_size(screen.min, vec2(screen.width(), top_h));
     if header_bar(bp, ui, &t, s, bar, pad) {
+        nav_sound::play_with_policy(Cue::Back, nav_sounds);
         bp.leave(&ctx);
         ctx.request_repaint();
         return;
@@ -604,7 +646,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     }
 
     // Battery-friendly repaint scheduling (never unconditional idle loop).
-    if typing {
+    if typing && !f.app.prefs.bigpicture_instant_menus {
         ctx.request_repaint_after(Duration::from_millis(500));
     }
     if let Some((_, _, expires)) = f.app.login.bp_forget_confirm {
@@ -640,7 +682,7 @@ fn header_bar(bp: &mut BigPicture, ui: &mut Ui, t: &Theme, s: f32, bar: Rect, pa
     let exit_label = format!("{}  {}", icons::DESKTOP, t!("Exit Big Picture"));
     let exit_font = w::font_semibold(17.0 * s);
     let exit_w = paint::text_width(&p, &exit_label, exit_font.clone()) + 34.0 * s;
-    let exit_h = 42.0 * s;
+    let exit_h = (42.0 * s).max(42.0);
     let exit_r = Rect::from_min_size(pos2(rx - exit_w, bar.center().y - exit_h / 2.0), vec2(exit_w, exit_h));
     let exit_hit = bp.focus.item(ui, exit_bp_id(), exit_r, bar, Place::Bar);
     let exit_shown = paint::grow(exit_r, 1.0 + 0.03 * exit_hit.glow);
@@ -762,6 +804,9 @@ fn pill_btn(
     if hit.focused {
         bp.focus.ring_around(shown, shown.height() / 2.0);
     }
+    if hit.activated {
+        nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
+    }
     hit.activated
 }
 
@@ -798,6 +843,9 @@ fn compact_btn(
     paint::line(p, shown.center(), Align2::CENTER_CENTER, &text, font, f.t.text, (shown.width() - 20.0 * s).max(20.0));
     if hit.focused {
         bp.focus.ring_around(shown, r);
+    }
+    if hit.activated {
+        nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
     }
     hit.activated
 }
@@ -851,9 +899,9 @@ fn draw_language(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> 
     let card_w = (f.view.width() - 2.0 * f.pad).min(560.0 * s);
     let left = f.view.center().x - card_w * 0.5;
     let langs = i18n::Lang::ALL;
-    let chip_h = 56.0 * s;
+    let chip_h = (56.0 * s).max(42.0);
     let gap = 12.0 * s;
-    let go_h = 58.0 * s;
+    let go_h = (58.0 * s).max(42.0);
     let total_h = 90.0 * s + langs.len() as f32 * (chip_h + gap) + 18.0 * s + go_h;
     let mut y = (f.view.center().y - total_h * 0.5).max(f.view.top() + 12.0 * s);
 
@@ -920,6 +968,7 @@ fn draw_language(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> 
             bp.focus.ring_around(shown, 14.0 * s);
         }
         if hit.activated {
+            nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
             pick = *lang;
             i18n::set_language(*lang);
         }
@@ -1004,9 +1053,13 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
         p.rect_filled(card, paint::radius(14.0 * s), f.t.raised);
         p.rect_stroke(card, paint::radius(14.0 * s), Stroke::new(1.0 * s, f.t.border), StrokeKind::Inside);
         let spin_r = Rect::from_center_size(pos2(card.left() + 28.0 * s, card.center().y), vec2(22.0 * s, 22.0 * s));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(spin_r), |ui| {
-            ui.add(egui::Spinner::new().size(20.0 * s).color(f.t.accent));
-        });
+        if f.app.prefs.bigpicture_instant_menus {
+            p.text(spin_r.center(), Align2::CENTER_CENTER, icons::CLOCK, w::font(20.0 * s), f.t.accent);
+        } else {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(spin_r), |ui| {
+                ui.add(egui::Spinner::new().size(20.0 * s).color(f.t.accent));
+            });
+        }
         let msg = match c {
             Guard::DeviceConfirmation => t!("Approve this sign-in in the Steam Mobile App."),
             _ => t!("Open the confirmation link Steam emailed you."),
@@ -1055,7 +1108,8 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
                 p.rect_filled(underline, paint::radius(1.0), f.t.text_faint);
             }
         }
-        if editing && !bp.osk.selected_all && (f.now * 2.0).fract() < 0.55 {
+        let reduced_motion = f.app.prefs.bigpicture_instant_menus;
+        if editing && !bp.osk.selected_all && (reduced_motion || (f.now * 2.0).fract() < 0.55) {
             let x = slot_start + bp.osk.caret.min(chars.len()) as f32 * slot_w;
             p.vline(x, (code_r.top() + 12.0 * s)..=(code_r.bottom() - 12.0 * s), Stroke::new(2.0 * s, f.t.accent));
         }
@@ -1076,7 +1130,8 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
         }
 
         let ready = f.app.login.code.trim().len() == 5;
-        let btn_h = if osk_open { 46.0 * s } else { 54.0 * s };
+        let avail_btn_h = (f.view.bottom() - y).max(24.0);
+        let btn_h = (if osk_open { 46.0 * s } else { 54.0 * s }).max(42.0_f32.min(avail_btn_h));
         let go_w = paint::pill_width(ui, false, t!("Continue"), s).max(170.0 * s);
         let cancel_w = paint::pill_width(ui, false, t!("Cancel"), s).max(150.0 * s);
         let gap = 16.0 * s;
@@ -1099,7 +1154,8 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
     } else {
         y += 12.0 * s;
         let cancel_w = paint::pill_width(ui, false, t!("Cancel"), s).max(180.0 * s);
-        let cancel_r = Rect::from_min_size(pos2(f.view.center().x - cancel_w * 0.5, y), vec2(cancel_w, 54.0 * s));
+        let cancel_h = (54.0 * s).max(42.0);
+        let cancel_r = Rect::from_min_size(pos2(f.view.center().x - cancel_w * 0.5, y), vec2(cancel_w, cancel_h));
         if pill_btn(bp, ui, f, guard_cancel_id(), cancel_r, None, t!("Cancel"), Kind::Secondary) {
             f.app.state.last_error = None;
             bp.focus.current = None;
@@ -1196,6 +1252,10 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
             bp.focus.ring_around(shown, shown.height() * 0.5);
         }
         if hit.activated && !bp.focus.moved {
+            nav_sound::play_with_policy(
+                if matches!(action, Choice::Back) { Cue::Back } else { Cue::Confirm },
+                bp.nav_sound_policy(f.app),
+            );
             choice = Some(action);
         }
     }
@@ -1219,6 +1279,7 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
             bp.focus.ring_around(row_r, 12.0 * s);
         }
         if hit.activated && !bp.focus.moved && choice.is_none() {
+            nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
             f.app.prefs.auto_offline = !f.app.prefs.auto_offline;
         }
     } else {
@@ -1342,15 +1403,20 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
 
     let bar_w = (f.view.width() - 2.0 * f.pad).min(420.0 * s);
     let bar_r = Rect::from_min_size(pos2(f.view.center().x - bar_w * 0.5, y), vec2(bar_w, 8.0 * s));
-    let k = (f.now * 0.75).fract() as f32;
-    let seg_w = bar_w * 0.36;
-    let x0 = bar_r.left() - seg_w + (bar_w + seg_w) * k;
-    let seg = Rect::from_min_max(pos2(x0.max(bar_r.left()), bar_r.top()), pos2((x0 + seg_w).min(bar_r.right()), bar_r.bottom()));
     p.rect_filled(bar_r, paint::radius(4.0 * s), Color32::from_white_alpha(28));
-    if seg.is_positive() {
+    if f.app.prefs.bigpicture_instant_menus {
+        let seg = Rect::from_center_size(bar_r.center(), vec2(bar_w * 0.5, bar_r.height()));
         w::gradient(&p.with_clip_rect(seg), bar_r, f.t.accent, f.t.accent_2, true);
+    } else {
+        let k = (f.now * 0.75).fract() as f32;
+        let seg_w = bar_w * 0.36;
+        let x0 = bar_r.left() - seg_w + (bar_w + seg_w) * k;
+        let seg = Rect::from_min_max(pos2(x0.max(bar_r.left()), bar_r.top()), pos2((x0 + seg_w).min(bar_r.right()), bar_r.bottom()));
+        if seg.is_positive() {
+            w::gradient(&p.with_clip_rect(seg), bar_r, f.t.accent, f.t.accent_2, true);
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
     }
-    ui.ctx().request_repaint_after(Duration::from_millis(16));
     y += 38.0 * s;
 
     let offline_w = can_offline.then(|| paint::pill_width(ui, true, t!("Start in offline mode"), s).max(220.0 * s));
@@ -1397,11 +1463,12 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
     let count = f.app.saved.len() + usize::from(!offline);
     let per_row = saved_columns(avail_w, s);
     let rows = count.div_ceil(per_row);
-    let toggle_width = if rows > 1 { avail_w - 112.0 * s } else { avail_w };
-    let toggle_rect = Rect::from_center_size(pos2(f.view.center().x, y + 22.0 * s), vec2((348.0 * s).min(toggle_width), 44.0 * s));
+    let toggle_h = (46.0 * s).max(42.0);
+    let toggle_width = if rows > 1 { avail_w - 116.0 * s } else { avail_w };
+    let toggle_rect = Rect::from_center_size(pos2(f.view.center().x, y + toggle_h * 0.5), vec2((348.0 * s).min(toggle_width), toggle_h));
     let label = if offline { t!("Back") } else { t!("Start offline once") };
     let toggle = compact_btn(bp, ui, f, toggle_id, toggle_rect, Some(icons::PLUGS), label, offline);
-    y += if compact { 50.0 } else { 56.0 } * s;
+    y += (if compact { 50.0 } else { 56.0 } * s).max(toggle_h + 6.0);
 
     if let Some(e) = &f.app.state.last_error {
         let error = format!("{}  {}", icons::WARNING, crate::login::login_error_text(e));
@@ -1432,11 +1499,13 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
     // way to reach those same accounts without adding stops to that route.
     let mut paged = false;
     if rows > visible_rows {
+        let page_sz = (46.0 * s).max(42.0);
+        let page_offset = page_sz * 0.5 + 10.0 * s;
         for (up, icon, x) in [
-            (true, icons::CARET_UP, toggle_rect.left() - 32.0 * s),
-            (false, icons::CARET_DOWN, toggle_rect.right() + 32.0 * s),
+            (true, icons::CARET_UP, toggle_rect.left() - page_offset),
+            (false, icons::CARET_DOWN, toggle_rect.right() + page_offset),
         ] {
-            let rect = Rect::from_center_size(pos2(x, toggle_rect.center().y), vec2(44.0, 44.0) * s);
+            let rect = Rect::from_center_size(pos2(x, toggle_rect.center().y), vec2(page_sz, page_sz));
             let enabled = if up { first_row > 0 } else { first_row + visible_rows < rows };
             let id = Id::unique(("bp-login-page", offline, up));
             let response = ui.interact(rect, id, egui::Sense::click());
@@ -1444,6 +1513,7 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
             p.rect_filled(rect, paint::radius(12.0 * s), f.t.raised);
             p.text(rect.center(), Align2::CENTER_CENTER, icon, w::font(24.0 * s), color);
             if enabled && response.clicked() && !paged {
+                nav_sound::play_with_policy(Cue::FocusMove, bp.nav_sound_policy(f.app));
                 first_row = if up { first_row - 1 } else { first_row + 1 };
                 let target = if up { first_row } else { first_row + visible_rows - 1 };
                 bp.focus.current = Some(saved_tile_id(accounts.get(target * per_row).map(|a| a.steam_id), offline));
@@ -1518,12 +1588,14 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
                         bp.focus.ring_around(shown, r);
                     }
                     if hit.activated && !bp.focus.moved && restored.is_none() {
+                        nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
                         picks.push(SavedPick::Login(acc.account_name.clone(), acc.steam_id));
                     }
                     continue;
                 }
                 // Direct touch/mouse remove icon on top-right corner of the tile.
-                let xr = Rect::from_center_size(shown.right_top() + vec2(-18.0 * s, 18.0 * s), vec2(30.0 * s, 30.0 * s));
+                let x_hit_sz = (42.0 * s).max(42.0);
+                let xr = Rect::from_center_size(shown.right_top() + vec2(-21.0 * s, 21.0 * s), vec2(x_hit_sz, x_hit_sz));
                 let x_resp = ui.interact(xr, saved_forget_id(acc.steam_id), egui::Sense::click());
                 if hit.focused || x_resp.hovered() || armed {
                     let xbg = if armed || x_resp.hovered() { f.t.danger } else { f.t.surface };
@@ -1531,9 +1603,11 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
                     p.text(xr.center(), Align2::CENTER_CENTER, if armed { icons::TRASH } else { icons::X }, w::font(14.0 * s), Color32::WHITE);
                 }
                 if x_resp.clicked() {
+                    nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
                     picks.push(SavedPick::Forget(acc.account_name.clone(), acc.steam_id));
                 }
                 if hit.activated {
+                    nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
                     picks.push(SavedPick::Login(acc.account_name.clone(), acc.steam_id));
                 }
             } else {
@@ -1544,6 +1618,7 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
                 p.text(pic.center(), Align2::CENTER_CENTER, icons::PLUS, w::font(44.0 * s), w::mix(f.t.text_dim, f.t.accent, hit.glow));
                 paint::line(&p, pos2(shown.center().x, pic.bottom() + 26.0 * s), Align2::CENTER_CENTER, t!("Add account"), w::font_semibold(19.0 * s), f.t.text_dim, shown.width() - 20.0 * s);
                 if hit.activated {
+                    nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
                     picks.push(SavedPick::Add);
                 }
             }
@@ -1777,7 +1852,8 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     }
     y += 54.0 * s + 10.0 * s;
 
-    let rem_r = Rect::from_min_size(pos2(left, y), vec2(form_w, 32.0 * s));
+    let rem_h = if f.view.height() >= 440.0 && !osk_open { (42.0 * s).max(42.0) } else { 32.0 * s };
+    let rem_r = Rect::from_min_size(pos2(left, y), vec2(form_w, rem_h));
     let rem_hit = bp.focus.item(ui, form_remember_id(), rem_r, f.view, Place::Page);
     let remember = f.app.login.remember_me();
     p.rect_filled(rem_r, paint::radius(9.0 * s), w::mix(f.t.surface, f.t.raised, 0.25 + 0.5 * rem_hit.glow));
@@ -1792,10 +1868,11 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
         bp.focus.ring_around(rem_r, 9.0 * s);
     }
     if rem_hit.activated && !bp.focus.moved && !busy {
+        nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
         f.app.login.toggle_remember_me();
         f.app.client.send(client::Command::SetRememberLogin(f.app.login.remember_me()));
     }
-    y += 32.0 * s + 8.0 * s;
+    y += rem_h + 8.0 * s;
 
     if let Some(e) = &f.app.login.password_error {
         paint::line(&p, pos2(left, y), Align2::LEFT_TOP, &format!("{}  {}", icons::WARNING, crate::login::login_error_text(e)), w::font(16.0 * s), f.t.danger, form_w);
@@ -1805,21 +1882,23 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     }
 
     let sign_label = if busy { t!("Signing in…") } else { t!("Sign in") };
-    let sign_r = Rect::from_min_size(pos2(left, y), vec2(form_w, 52.0 * s));
+    let sign_h = (52.0 * s).max(42.0);
+    let sign_r = Rect::from_min_size(pos2(left, y), vec2(form_w, sign_h));
     let sign_kind = if ready && !busy { Kind::Primary } else { Kind::Muted };
     if pill_btn(bp, ui, f, form_signin_id(), sign_r, None, sign_label, sign_kind) && ready && !busy {
         f.app.client.send(client::Command::SetRememberLogin(f.app.login.remember_me()));
         let cmd = f.app.login.submit_password();
         f.app.client.send(cmd);
     }
-    y += 52.0 * s + 12.0 * s;
+    y += sign_h + 12.0 * s;
 
     // Secondary action row: Keyboard toggle + Saved accounts.
+    let sec_h = (46.0 * s).max(42.0);
     let mut kbd_w = (paint::text_width(&p, t!("Keyboard"), w::font_semibold(17.0 * s)) + 38.0 * s).max(140.0 * s);
     if !f.app.saved.is_empty() {
         kbd_w = kbd_w.min(form_w * 0.45);
     }
-    let kbd_r = Rect::from_min_size(pos2(left, y), vec2(kbd_w, 44.0 * s));
+    let kbd_r = Rect::from_min_size(pos2(left, y), vec2(kbd_w, sec_h));
     if compact_btn(bp, ui, f, form_osk_btn_id(), kbd_r, None, t!("Keyboard"), osk_open) {
         f.app.login.bp_osk_open = !f.app.login.bp_osk_open;
         if f.app.login.bp_osk_open {
@@ -1829,7 +1908,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     if !f.app.saved.is_empty() {
         let saved_w = (paint::text_width(&p, t!("Saved accounts"), w::font_semibold(17.0 * s)) + 44.0 * s)
             .max(180.0 * s).min(form_w - kbd_w - 12.0 * s);
-        let saved_r = Rect::from_min_size(pos2(kbd_r.right() + 12.0 * s, y), vec2(saved_w, 44.0 * s));
+        let saved_r = Rect::from_min_size(pos2(kbd_r.right() + 12.0 * s, y), vec2(saved_w, sec_h));
         if compact_btn(bp, ui, f, form_saved_btn_id(), saved_r, Some(icons::USERS), t!("Saved accounts"), false) {
             if let Some(cmd) = f.app.login.back_to_saved() {
                 f.app.client.send(cmd);
@@ -1872,7 +1951,8 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     }
 
     if issue.is_some() && !f.app.login.submitted {
-        let ref_r = Rect::from_center_size(pos2(card_r.center().x, qr_r.bottom() + 42.0 * s), vec2(qr_col_w - 32.0 * s, 46.0 * s));
+        let ref_h = (46.0 * s).max(42.0);
+        let ref_r = Rect::from_center_size(pos2(card_r.center().x, qr_r.bottom() + 42.0 * s), vec2(qr_col_w - 32.0 * s, ref_h));
         if compact_btn(bp, ui, f, form_qr_refresh_id(), ref_r, Some(icons::REFRESH), t!("Get a new code"), false)
             && !bp.focus.moved && let Some(cmd) = f.app.login.request_qr(phase, true)
         {
