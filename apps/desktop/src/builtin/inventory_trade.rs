@@ -221,11 +221,76 @@ impl TradeDialog {
         self.sending = true;
         Some((partner, token, message, give, take))
     }
+
+    pub(super) fn has_review(&self) -> bool {
+        self.review.is_some()
+    }
+
+    pub(super) fn enter_review(
+        &mut self,
+        frame: u64,
+        me: SteamId,
+        my_inv: SideInventory<'_>,
+        partner_inv: SideInventory<'_>,
+        outgoing: Vec<String>,
+        incoming: Vec<String>,
+    ) -> bool {
+        if !self.can_send(me, my_inv, partner_inv) {
+            return false;
+        }
+        let Some((partner, _, _)) = &self.partner else {
+            return false;
+        };
+        self.review = Some(Review {
+            frame,
+            partner: *partner,
+            give: self.give.clone(),
+            take: self.take.clone(),
+            outgoing,
+            incoming,
+            message: self.message.clone(),
+        });
+        true
+    }
+
+    pub(super) fn cancel_review(&mut self) {
+        self.review = None;
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub(super) fn confirm_review(
+        &mut self,
+        frame: u64,
+        cancel: bool,
+        online: bool,
+        has_access: bool,
+        already_in_flight: bool,
+        me: SteamId,
+        my_inv: SideInventory<'_>,
+        partner_inv: SideInventory<'_>,
+    ) -> Option<(SteamId, Option<String>, String, Vec<TradeAsset>, Vec<TradeAsset>)> {
+        if cancel || !online || !has_access {
+            self.review = None;
+            return None;
+        }
+        let review = self.review.take()?;
+        if review.frame >= frame {
+            return None;
+        }
+        if self.partner.as_ref().map(|p| p.0) != Some(review.partner)
+            || self.give != review.give
+            || self.take != review.take
+            || self.message != review.message
+        {
+            return None;
+        }
+        self.begin_send(me, my_inv, partner_inv, already_in_flight)
+    }
 }
 
 impl Inventory {
     pub(super) fn open_trade_give(&mut self, owner: SteamId, item: &InventoryItem, app: AppId) {
-        if owner == 0 || !item.tradable || item.amount == 0 || self.writes_locked() || self.sell.is_some() {
+        if owner == 0 || app == 0 || item.context_id == 0 || item.asset_id == 0 || !item.tradable || item.amount == 0 || self.writes_locked() || self.sell.is_some() || self.trade.is_some() {
             return;
         }
         self.external_handoff = None;
@@ -234,7 +299,7 @@ impl Inventory {
     }
 
     pub(super) fn open_trade_take(&mut self, owner: SteamId, item: &InventoryItem, app: AppId, partner: SteamId, name: String) {
-        if owner == 0 || partner == 0 || partner == owner || !item.tradable || item.amount == 0 || self.writes_locked() || self.sell.is_some() {
+        if owner == 0 || partner == 0 || partner == owner || app == 0 || item.context_id == 0 || item.asset_id == 0 || !item.tradable || item.amount == 0 || self.writes_locked() || self.sell.is_some() || self.trade.is_some() {
             return;
         }
         self.external_handoff = None;
@@ -244,6 +309,12 @@ impl Inventory {
 
     pub(super) fn trade_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let already_in_flight = self.writes_locked();
+        if self.trade.as_ref().is_some_and(|d| !d.sending)
+            && (ctx.state.inventory_access.is_none() || !ctx.state.online())
+        {
+            self.cancel_trade_draft();
+            return;
+        }
         let Some(d) = &mut self.trade else { return };
         let requested = &mut self.requested;
         let me = ctx.state.steam_id;
@@ -298,7 +369,7 @@ impl Inventory {
         }
         let mut retry_who: Option<SteamId> = None;
         let width = (ui.ctx().content_rect().width() - 80.0).clamp(360.0, 760.0);
-        let modal = w::modal(ui.ctx(), egui::Id::unique(("trade-offer", d.edit_id, d.review.is_some()))).show(ui.ctx(), |ui| {
+        let modal = w::modal(ui.ctx(), egui::Id::unique(("trade-offer", d.edit_id, d.has_review()))).show(ui.ctx(), |ui| {
             ui.set_width(width);
             let sending = d.sending;
             ui.horizontal(|ui| {
@@ -339,12 +410,17 @@ impl Inventory {
                     }
                     ui.label(w::text(&review.message, 13.0, t.text_dim));
                 });
+                let can_confirm = !sending && !already_in_flight && ctx.state.online() && ctx.state.inventory_access.is_some();
                 ui.horizontal_wrapped(|ui| {
-                    if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
+                    if !sending && w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
                         close = true;
                     }
-                    edit_offer = w::button(ui, t, None, t!("Edit offer"), w::Kind::Secondary, w::Size::Md).clicked();
-                    confirm = w::button(ui, t, Some(icons::SWAP), t!("Send trade offer"), w::Kind::Primary, w::Size::Md).clicked();
+                    if !sending {
+                        edit_offer = w::button(ui, t, None, t!("Edit offer"), w::Kind::Secondary, w::Size::Md).clicked();
+                    }
+                    ui.add_enabled_ui(can_confirm, |ui| {
+                        confirm = w::button(ui, t, Some(icons::SWAP), t!("Send trade offer"), w::Kind::Primary, w::Size::Md).clicked();
+                    });
                 });
                 return;
             }
@@ -392,12 +468,9 @@ impl Inventory {
                     && d.can_send(me, my_snaps.as_side(), partner_side);
                 let label = if sending { t!("Sending…") } else { t!("Review trade offer") };
                 if ui.add_enabled_ui(ready, |ui| w::button(ui, t, Some(icons::SWAP), label, w::Kind::Primary, w::Size::Md)).inner.clicked() {
-                    d.review = Some(Review {
-                        frame: ui.ctx().cumulative_frame_nr(), partner, give: d.give.clone(), take: d.take.clone(),
-                        outgoing: d.item_labels(ctx, me, &d.give),
-                        incoming: d.item_labels(ctx, partner, &d.take),
-                        message: d.message.clone(),
-                    });
+                    let outgoing = d.item_labels(ctx, me, &d.give);
+                    let incoming = d.item_labels(ctx, partner, &d.take);
+                    d.enter_review(ui.ctx().cumulative_frame_nr(), me, my_snaps.as_side(), partner_side, outgoing, incoming);
                 }
             });
         });
@@ -407,13 +480,22 @@ impl Inventory {
             }
         }
         if !sending_before && (close || modal.should_close() || super::market::review_interrupted(ui)) {
-            self.trade = None;
+            self.cancel_trade_draft();
         } else if edit_offer && !sending_before {
             // Return to this draft without retaining its approval.
-            d.review = None;
-        } else if confirm && ctx.state.online() && d.review.take().is_some_and(|r| r.frame < ui.ctx().cumulative_frame_nr())
+            d.cancel_review();
+        } else if confirm
             && let Some(ticket) = ctx.state.inventory_access.clone()
-            && let Some((partner, token, message, give, take)) = d.begin_send(me, my_snaps.as_side(), partner_side, already_in_flight)
+            && let Some((partner, token, message, give, take)) = d.confirm_review(
+                ui.ctx().cumulative_frame_nr(),
+                false,
+                ctx.state.online(),
+                true,
+                already_in_flight,
+                me,
+                my_snaps.as_side(),
+                partner_side,
+            )
         {
             self.pending_trade = Some((partner, Instant::now()));
             ctx.send(Command::SendTradeOffer { ticket, partner, token, message, give, take });
@@ -481,6 +563,48 @@ fn exact_partner_number_cannot_match_another_display_name() {
     assert!(!partner_matches(88, "#42", "#42"));
     assert!(partner_matches(42, "", "#42"));
     assert!(partner_matches(88, "#昵称", "#昵称"));
+}
+
+#[cfg(test)]
+mod trade_write_tests {
+    use super::*;
+
+    #[test]
+    fn trade_review_cancel_and_duplicate_submit_safety() {
+        let item = InventoryItem { asset_id: 10, context_id: 2, name: "Hat".into(), amount: 1, tradable: true, ..Default::default() };
+        let snap = [super::super::ItemSnapshot::from_item(&item)];
+        let my_inv = SideInventory::Loaded(&snap);
+        let partner_inv = SideInventory::Loaded(&[]);
+
+        let mut dialog = TradeDialog::give(7, &item, 730);
+        assert!(dialog.set_partner(9, "Friend".into(), None));
+        assert!(dialog.enter_review(10, 7, my_inv, partner_inv, vec!["1 × Hat  #10".into()], vec![]));
+        assert!(dialog.has_review());
+
+        // Same-frame confirmation is rejected and disarms the review.
+        assert!(dialog.confirm_review(10, false, true, true, false, 7, my_inv, partner_inv).is_none());
+        assert!(!dialog.has_review());
+        assert!(!dialog.is_sending());
+
+        // Canceling or going offline during review never submits.
+        assert!(dialog.enter_review(11, 7, my_inv, partner_inv, vec!["1 × Hat  #10".into()], vec![]));
+        assert!(dialog.confirm_review(12, true, true, true, false, 7, my_inv, partner_inv).is_none());
+        assert!(!dialog.has_review());
+        assert!(!dialog.is_sending());
+
+        assert!(dialog.enter_review(13, 7, my_inv, partner_inv, vec!["1 × Hat  #10".into()], vec![]));
+        assert!(dialog.confirm_review(14, false, false, true, false, 7, my_inv, partner_inv).is_none());
+        assert!(!dialog.has_review());
+        assert!(!dialog.is_sending());
+
+        // Confirmed send is single-use; duplicate submits and re-reviews are blocked.
+        assert!(dialog.enter_review(15, 7, my_inv, partner_inv, vec!["1 × Hat  #10".into()], vec![]));
+        let sent = dialog.confirm_review(16, false, true, true, false, 7, my_inv, partner_inv);
+        assert!(sent.is_some());
+        assert!(dialog.is_sending());
+        assert!(dialog.confirm_review(17, false, true, true, false, 7, my_inv, partner_inv).is_none());
+        assert!(!dialog.enter_review(18, 7, my_inv, partner_inv, vec!["1 × Hat  #10".into()], vec![]));
+    }
 }
 
 fn pick_partner(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, d: &mut TradeDialog, me: SteamId) {

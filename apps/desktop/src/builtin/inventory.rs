@@ -65,6 +65,7 @@ struct ExternalHandoff {
     owner: SteamId,
     asset_id: Option<u64>,
     location: Option<(AppId, u64)>,
+    view: View,
     label: String,
     url: String,
 }
@@ -236,11 +237,7 @@ impl Extension for Inventory {
         let t = ctx.theme.clone();
         // An extension can miss broadcasts while disabled. Also compare the
         // exact connection on first paint, including a same-account relogin.
-        let access = ctx.state.inventory_access.as_ref();
-        if self.access.as_ref().is_some_and(|old| !access.is_some_and(|key| std::sync::Arc::ptr_eq(key, old))) {
-            self.reset_connection(ctx.state.steam_id);
-        }
-        self.access = access.cloned();
+        self.sync_access(ctx.state.inventory_access.as_ref(), ctx.state.steam_id);
         self.sync_account(ctx.state.steam_id);
         self.expire_stale_in_flight(Instant::now());
         if self.receipt_unknown {
@@ -628,14 +625,9 @@ impl Extension for Inventory {
             Event::LoginCancelled | Event::LoginFailed(_) | Event::LoggedOut { .. }
             | Event::ConnectionError { .. } => *self = Self::default(),
             Event::Link(link) if *link != client::Link::Online => self.reset_connection(ctx.state.steam_id),
+            Event::Link(client::Link::Online) => self.on_reconnect(ctx.state.steam_id),
             Event::InventoryAccess { .. } => {
-                if self.pending_write() {
-                    // A retired ticket was queued before the wallet changed.
-                    self.reset_connection(ctx.state.steam_id);
-                } else {
-                    self.clear_drafts();
-                }
-                self.access = ctx.state.inventory_access.clone();
+                self.on_access_event(ctx.state.steam_id, ctx.state.inventory_access.as_ref());
             }
             Event::Wallet { .. } => {
                 if self.sync_currency(wallet_currency(ctx)) {
@@ -722,6 +714,68 @@ impl Inventory {
         self.external_handoff = None;
     }
 
+    fn invalidate_quotes(&mut self) {
+        self.price_queue.clear();
+        self.price_asked.clear();
+        self.full_asked.clear();
+        self.full_in_flight.clear();
+        self.next_price_at = 0.0;
+        self.last_currency = None;
+    }
+
+    fn sync_access(&mut self, access: Option<&std::sync::Arc<()>>, steam_id: SteamId) {
+        let changed = match (&self.access, access) {
+            (Some(old), Some(cur)) => !std::sync::Arc::ptr_eq(old, cur),
+            (Some(_), None) => true,
+            (None, Some(_)) => {
+                self.clear_drafts();
+                self.invalidate_quotes();
+                false
+            }
+            (None, None) => false,
+        };
+        if changed {
+            self.reset_connection(steam_id);
+        }
+        self.access = access.cloned();
+    }
+
+    fn on_reconnect(&mut self, steam_id: SteamId) {
+        if self.pending_write() {
+            self.reset_connection(steam_id);
+            return;
+        }
+        self.sync_account(steam_id);
+        self.clear_drafts();
+        self.invalidate_quotes();
+    }
+
+    fn on_access_event(&mut self, steam_id: SteamId, access: Option<&std::sync::Arc<()>>) {
+        if self.pending_write() {
+            // A retired ticket was queued before the wallet or connection changed.
+            self.reset_connection(steam_id);
+        } else {
+            self.sync_account(steam_id);
+            self.clear_drafts();
+            self.invalidate_quotes();
+        }
+        self.access = access.cloned();
+    }
+
+    pub(super) fn cancel_sell_draft(&mut self) {
+        if self.sell.as_ref().is_some_and(|s| !s.is_sending()) {
+            self.sell = None;
+        }
+        self.external_handoff = None;
+    }
+
+    pub(super) fn cancel_trade_draft(&mut self) {
+        if self.trade.as_ref().is_some_and(|d| !d.is_sending()) {
+            self.trade = None;
+        }
+        self.external_handoff = None;
+    }
+
     fn listings_tab_chip(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let n = match &ctx.state.my_listings {
             Some(Ok(l)) => format!("  {}", l.listings.len().saturating_add(l.buy_orders.len())),
@@ -763,6 +817,7 @@ impl Inventory {
         self.receipt_unknown = false;
         if prev == 0 {
             self.clear_drafts();
+            self.invalidate_quotes();
             self.pending_sell = None;
             self.pending_trade = None;
             self.cancelling_listing = None;
@@ -786,12 +841,7 @@ impl Inventory {
         self.requested.clear();
         self.games_requested.clear();
         self.apps_requested.clear();
-        self.price_queue.clear();
-        self.price_asked.clear();
-        self.full_asked.clear();
-        self.full_in_flight.clear();
-        self.next_price_at = 0.0;
-        self.last_currency = None;
+        self.invalidate_quotes();
         self.listings_requested = false;
         self.last_listings_refresh = None;
         self.pending_sell = None;
@@ -874,17 +924,25 @@ impl Inventory {
     }
 
     fn request_external_handoff(&mut self, owner: SteamId, asset_id: Option<u64>, label: impl Into<String>, url: &str) -> bool {
+        if self.sell.is_some() || self.trade.is_some() {
+            return false;
+        }
         let Some(valid) = validate_external_url(url) else {
             return false;
         };
         self.confirm_cancel = None;
-        self.external_handoff = Some(ExternalHandoff { id: draft_id(), owner, asset_id, location: self.app, label: label.into(), url: valid });
+        self.external_handoff = Some(ExternalHandoff { id: draft_id(), owner, asset_id, location: self.app, view: self.view, label: label.into(), url: valid });
         true
     }
 
     fn confirm_external_handoff(&mut self, current_owner: SteamId) -> Option<String> {
         let handoff = self.external_handoff.take()?;
-        let valid = handoff.owner == current_owner && handoff.location == self.app && handoff.asset_id.is_none_or(|id| self.selected == Some(id));
+        let valid = self.sell.is_none()
+            && self.trade.is_none()
+            && handoff.owner == current_owner
+            && handoff.location == self.app
+            && handoff.view == self.view
+            && handoff.asset_id.is_none_or(|id| self.selected == Some(id));
         valid.then_some(handoff.url)
     }
 
@@ -892,16 +950,22 @@ impl Inventory {
         self.external_handoff = None;
     }
 
-    fn arm_cancel(&mut self, target: PendingCancel) -> bool {
+    fn arm_cancel(&mut self, target: PendingCancel, frame: u64) -> bool {
         if self.writes_locked() || matches!(target, PendingCancel::Listing(0) | PendingCancel::BuyOrder(0)) {
             return false;
         }
+        self.external_handoff = None;
         self.confirm_cancel = Some(target);
+        self.cancel_frame = frame;
         true
     }
 
-    fn confirm_armed_cancel(&mut self, target: PendingCancel, now: Instant) -> bool {
-        if self.writes_locked() || self.confirm_cancel != Some(target) {
+    fn disarm_cancel(&mut self) {
+        self.confirm_cancel = None;
+    }
+
+    fn confirm_armed_cancel(&mut self, target: PendingCancel, frame: u64, now: Instant) -> bool {
+        if self.writes_locked() || self.confirm_cancel != Some(target) || frame <= self.cancel_frame {
             return false;
         }
         self.confirm_cancel = None;
@@ -920,13 +984,19 @@ impl Inventory {
 
     fn external_handoff_dialog(&mut self, ui: &mut Ui, t: &Theme, owner: SteamId) {
         let Some(handoff) = self.external_handoff.clone() else { return };
-        if handoff.owner != owner || handoff.location != self.app || handoff.asset_id.is_some_and(|id| self.selected != Some(id)) {
+        if self.sell.is_some()
+            || self.trade.is_some()
+            || handoff.owner != owner
+            || handoff.location != self.app
+            || handoff.view != self.view
+            || handoff.asset_id.is_some_and(|id| self.selected != Some(id))
+        {
             self.external_handoff = None;
             return;
         }
         let mut open = false;
         let mut close = false;
-        w::modal(ui.ctx(), egui::Id::unique(("open-browser", handoff.id))).show(ui.ctx(), |ui| {
+        let modal = w::modal(ui.ctx(), egui::Id::unique(("open-browser", handoff.id))).show(ui.ctx(), |ui| {
             ui.set_width(420.0);
             ui.label(w::text_bold(t!("Open in browser"), 18.0, t.text));
             ui.add_space(6.0);
@@ -949,7 +1019,7 @@ impl Inventory {
                 }
             });
         });
-        if close || ui.input(|i| !i.viewport().focused.unwrap_or(i.raw.focused)) || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if close || modal.should_close() || market::review_interrupted(ui) {
             self.cancel_external_handoff();
         } else if open && let Some(url) = self.confirm_external_handoff(owner) {
             crate::links::open_http(&url);
@@ -1145,6 +1215,23 @@ fn skeleton_grid(ui: &mut Ui, t: &Theme) {
 mod inventory_write_tests {
     use super::*;
 
+    fn sample_item(asset_id: u64) -> InventoryItem {
+        InventoryItem {
+            asset_id,
+            context_id: 2,
+            name: "Item".into(),
+            market_hash_name: "Item".into(),
+            amount: 2,
+            tradable: true,
+            marketable: true,
+            ..Default::default()
+        }
+    }
+
+    fn sample_rules() -> model::fees::Rules {
+        model::fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default: 0.10 }
+    }
+
     #[test]
     fn receipts_are_exact_and_a_timeout_is_not_permission_to_retry() {
         let now = Instant::now();
@@ -1159,7 +1246,7 @@ mod inventory_write_tests {
         assert!(ui.take_sale_receipt(1, 2, 3));
         assert!(!ui.take_sale_receipt(1, 2, 3));
         ui.unknown_result();
-        assert!(!ui.arm_cancel(PendingCancel::BuyOrder(9)));
+        assert!(!ui.arm_cancel(PendingCancel::BuyOrder(9), 1));
         ui.reset_connection(7);
         assert!(ui.writes_locked() && !ui.pending_write());
         ui.reset_connection(8);
@@ -1170,13 +1257,107 @@ mod inventory_write_tests {
     fn cancellation_needs_the_same_kind_and_id_and_cannot_fire_twice() {
         let mut ui = Inventory::default();
         let now = Instant::now();
-        assert!(!ui.arm_cancel(PendingCancel::Listing(0)));
-        assert!(ui.arm_cancel(PendingCancel::Listing(5)));
-        assert!(!ui.confirm_armed_cancel(PendingCancel::BuyOrder(5), now));
-        assert!(!ui.confirm_armed_cancel(PendingCancel::Listing(6), now));
-        assert!(ui.confirm_armed_cancel(PendingCancel::Listing(5), now));
-        assert!(!ui.confirm_armed_cancel(PendingCancel::Listing(5), now));
-        assert!(!ui.arm_cancel(PendingCancel::BuyOrder(7)));
+        assert!(!ui.arm_cancel(PendingCancel::Listing(0), 1));
+        assert!(ui.arm_cancel(PendingCancel::Listing(5), 1));
+        assert!(!ui.confirm_armed_cancel(PendingCancel::Listing(5), 1, now));
+        assert!(!ui.confirm_armed_cancel(PendingCancel::BuyOrder(5), 2, now));
+        assert!(!ui.confirm_armed_cancel(PendingCancel::Listing(6), 2, now));
+        assert!(ui.confirm_armed_cancel(PendingCancel::Listing(5), 2, now));
+        assert!(!ui.confirm_armed_cancel(PendingCancel::Listing(5), 3, now));
+        assert!(!ui.arm_cancel(PendingCancel::BuyOrder(7), 4));
         assert!(ui.writes_locked());
+    }
+
+    #[test]
+    fn account_switch_and_reconnect_clear_drafts_and_stale_quotes() {
+        let item = sample_item(42);
+        let rules = sample_rules();
+        let key = (730, "Item".to_string());
+
+        let mut ui = Inventory::default();
+        ui.sync_account(7);
+        ui.sell = Some(market::SellDialog::new(
+            7, 730, 2, 42, item.name.clone(), String::new(), None, 2, 115, 1, 0.10, item.market_hash_name.clone(), rules,
+        ));
+        ui.trade = Some(trade::TradeDialog::give(7, &item, 730));
+        ui.confirm_cancel = Some(PendingCancel::Listing(9));
+        ui.price_queue.push_back(key.clone());
+        ui.price_asked.insert(key.clone());
+        ui.full_asked.insert(key.clone());
+        ui.full_in_flight.insert(key.clone());
+        ui.last_currency = Some(1);
+
+        // Account switch immediately clears drafts, cancels, and quote caches.
+        ui.sync_account(8);
+        assert!(ui.sell.is_none());
+        assert!(ui.trade.is_none());
+        assert!(ui.confirm_cancel.is_none());
+        assert!(ui.external_handoff.is_none());
+        assert!(ui.price_queue.is_empty());
+        assert!(ui.price_asked.is_empty());
+        assert!(ui.full_asked.is_empty());
+        assert!(ui.full_in_flight.is_empty());
+        assert_eq!(ui.last_currency, None);
+
+        // Reconnect / access rotation also clears open drafts and invalidates quotes.
+        let ticket_a = std::sync::Arc::new(());
+        let ticket_b = std::sync::Arc::new(());
+        ui.sync_access(Some(&ticket_a), 8);
+        ui.trade = Some(trade::TradeDialog::give(8, &item, 730));
+        ui.full_in_flight.insert(key.clone());
+        ui.last_currency = Some(23);
+        ui.on_reconnect(8);
+        assert!(ui.trade.is_none());
+        assert!(ui.full_in_flight.is_empty());
+        assert_eq!(ui.last_currency, None);
+
+        ui.sell = Some(market::SellDialog::new(
+            8, 730, 2, 42, item.name.clone(), String::new(), None, 2, 115, 23, 0.10, item.market_hash_name.clone(), rules,
+        ));
+        ui.price_asked.insert(key.clone());
+        ui.sync_access(Some(&ticket_b), 8);
+        assert!(ui.sell.is_none());
+        assert!(ui.price_asked.is_empty());
+        assert_eq!(ui.last_currency, None);
+    }
+
+    #[test]
+    fn cancel_safety_never_submits_or_opens_browser_unexpectedly() {
+        let item = sample_item(42);
+        let rules = sample_rules();
+        let mut ui = Inventory::default();
+        ui.sync_account(7);
+        ui.app = Some((730, 2));
+        ui.selected = Some(42);
+
+        // External browser handoff cannot open while a sell/trade preview is active,
+        // and canceling either preview leaves no pending mutation or browser target.
+        ui.sell = Some(market::SellDialog::new(
+            7, 730, 2, 42, item.name.clone(), String::new(), None, 2, 115, 1, 0.10, item.market_hash_name.clone(), rules,
+        ));
+        assert!(!ui.request_external_handoff(7, Some(42), "Market", "https://steamcommunity.com/market/"));
+        ui.cancel_sell_draft();
+        assert!(ui.sell.is_none());
+        assert!(!ui.writes_locked());
+        assert_eq!(ui.confirm_external_handoff(7), None);
+
+        ui.open_trade_give(7, &item, 730);
+        assert!(ui.trade.is_some());
+        assert!(!ui.request_external_handoff(7, Some(42), "Market", "https://steamcommunity.com/market/"));
+        ui.cancel_trade_draft();
+        assert!(ui.trade.is_none());
+        assert!(!ui.writes_locked());
+        assert_eq!(ui.confirm_external_handoff(7), None);
+
+        // Disarming a listing cancel never starts a cancellation write.
+        assert!(ui.arm_cancel(PendingCancel::Listing(11), 5));
+        ui.disarm_cancel();
+        assert!(!ui.confirm_armed_cancel(PendingCancel::Listing(11), 6, Instant::now()));
+        assert!(!ui.writes_locked());
+
+        // Canceling an external handoff prevents browser launch.
+        assert!(ui.request_external_handoff(7, Some(42), "Market", "https://steamcommunity.com/market/"));
+        ui.cancel_external_handoff();
+        assert_eq!(ui.confirm_external_handoff(7), None);
     }
 }

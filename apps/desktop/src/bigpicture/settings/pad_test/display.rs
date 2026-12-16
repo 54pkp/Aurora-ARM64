@@ -1,4 +1,4 @@
-use super::{Buttons, Device, View};
+use super::{Buttons, Device, MotionReason, View};
 use crate::bigpicture::paint;
 use client::{LiveInput, PadCalibration};
 use egui::{Align2, Color32, Id, Painter, Pos2, Rect, Sense, Stroke, Ui, vec2};
@@ -201,7 +201,7 @@ impl Canvas<'_> {
         self.key(732., 454., 60., "…", Buttons::MISC, view);
         self.key(799., 454., 60., "TP", Buttons::TOUCH, view);
     }
-    fn motion(&self, pad: &Device, l: &LiveInput, c: PadCalibration) {
+    fn motion(&self, pad: &Device, l: &LiveInput, reason: &MotionReason, c: PadCalibration) {
         let t = self.t;
         if pad.has_gyro && c.gyro_enabled && l.has_motion {
             for (y, label, values) in [
@@ -213,10 +213,37 @@ impl Canvas<'_> {
                     self.center(668. + i as f32 * 62., y, 60., &format!("{val:+.1}"), t.text, 16.);
                 }
             }
+        } else if !pad.has_gyro {
+            match reason {
+                MotionReason::VirtualXbox360 { target_profile } => {
+                    let title = t!("Virtual target (Xbox 360) has no motion sensor");
+                    if target_profile.is_empty() {
+                        self.center(640., 543., 396., title, t.text, 17.);
+                    } else {
+                        self.center(640., 524., 396., title, t.text, 17.);
+                        self.center(
+                            640.,
+                            558.,
+                            396.,
+                            &t!("Active target: {target}", target = target_profile),
+                            t.text_dim,
+                            15.,
+                        );
+                    }
+                }
+                MotionReason::HardwareUnavailable => {
+                    self.center(
+                        640.,
+                        543.,
+                        396.,
+                        t!("Hardware motion sensor unavailable"),
+                        t.text_dim,
+                        18.,
+                    );
+                }
+            }
         } else {
-            let label = if !pad.has_gyro {
-                t!("No motion sensor detected")
-            } else if !c.gyro_enabled {
+            let label = if !c.gyro_enabled {
                 t!("Motion sensors disabled")
             } else {
                 t!("Waiting for motion data…")
@@ -273,7 +300,7 @@ pub(super) fn draw(
         d.side(222., true, live, c);
         d.side(1058., false, live, c);
         d.buttons(view);
-        d.motion(pad, live, c);
+        d.motion(pad, live, &view.motion_reason, c);
     } else {
         let message = if view.disconnected {
             t!("Controller disconnected. Return to settings and select it again.")

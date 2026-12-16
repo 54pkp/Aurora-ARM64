@@ -51,7 +51,6 @@ impl From<&DetectedController> for Device {
 }
 
 impl Device {
-    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn available(&self, pads: &[DetectedController]) -> bool {
         pads.iter().any(|pad| self.matches(pad) && addressable(pads, pad))
     }
@@ -65,6 +64,168 @@ impl Device {
             && self.vendor == pad.vendor_id
             && self.product == pad.product_id
     }
+}
+
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum MotionReason {
+    /// Hardware or driver reports no motion sensor (or no virtual Xbox 360 target is active).
+    #[default]
+    HardwareUnavailable,
+    /// InputPlumber exposes a virtual Xbox 360 gamepad target, which has no HID gyro/accelerometer report.
+    VirtualXbox360 {
+        /// Active InputPlumber gamepad target summary reported read-only (e.g. `"xb360"` or `"deck-uhid, xb360"`).
+        target_profile: String,
+    },
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn is_xbox360_pad(pad: &Device) -> bool {
+    if pad.vendor == 0x045e && pad.product == 0x028e {
+        return true;
+    }
+    if pad.vendor == 0 && pad.product == 0 {
+        let lower = pad.name.to_ascii_lowercase();
+        return lower.contains("xbox 360") || lower.contains("x-box 360") || lower.contains("xb360");
+    }
+    false
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn is_xbox360_target_name(kind: &str) -> bool {
+    let kind = kind.trim();
+    kind.eq_ignore_ascii_case("xb360") || kind.eq_ignore_ascii_case("xbox-360")
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn classify_motion_reason(pad: &Device, active_targets: Option<&[String]>) -> MotionReason {
+    if pad.has_gyro || !is_xbox360_pad(pad) {
+        return MotionReason::HardwareUnavailable;
+    }
+    let Some(targets) = active_targets else {
+        return MotionReason::HardwareUnavailable;
+    };
+    if !targets.iter().any(|t| is_xbox360_target_name(t)) {
+        return MotionReason::HardwareUnavailable;
+    }
+    let mut pads: Vec<String> = targets
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| {
+            !s.is_empty()
+                && !matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "keyboard" | "mouse" | "dbus" | "touchpad" | "touchscreen"
+                )
+        })
+        .collect();
+    pads.sort_unstable();
+    pads.dedup();
+    let target_profile = if pads.is_empty() {
+        "xb360".to_string()
+    } else {
+        pads.join(", ")
+    };
+    MotionReason::VirtualXbox360 { target_profile }
+}
+
+/// Read-only inspection of InputPlumber's active target device types on the system bus.
+/// Never auto-starts InputPlumber, installs subscriptions, or mutates profiles/targets.
+#[cfg(target_os = "linux")]
+async fn read_inputplumber_targets() -> Option<Vec<String>> {
+    use futures_util::future::try_join_all;
+    use zbus::{
+        Connection, Proxy,
+        proxy::{CacheProperties, MethodFlags},
+        zvariant::OwnedValue,
+    };
+
+    if !std::path::Path::new("/run/dbus/system_bus_socket").exists() {
+        return None;
+    }
+
+    async fn get_prop(
+        bus: &Connection,
+        unique: &str,
+        path: &str,
+        iface: &str,
+        key: &str,
+    ) -> Result<OwnedValue, ()> {
+        let p = zbus::proxy::Builder::<Proxy>::new(bus)
+            .destination(unique)
+            .map_err(|_| ())?
+            .path(path)
+            .map_err(|_| ())?
+            .interface("org.freedesktop.DBus.Properties")
+            .map_err(|_| ())?
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .map_err(|_| ())?;
+        p.call_with_flags::<_, _, OwnedValue>(
+            "Get",
+            MethodFlags::NoAutoStart.into(),
+            &(iface, key),
+        )
+        .await
+        .map_err(|_| ())?
+        .ok_or(())
+    }
+
+    tokio::time::timeout(Duration::from_millis(500), async {
+        let bus = Connection::system().await.ok()?;
+        let dbus = zbus::proxy::Builder::<Proxy>::new(&bus)
+            .destination("org.freedesktop.DBus")
+            .ok()?
+            .path("/org/freedesktop/DBus")
+            .ok()?
+            .interface("org.freedesktop.DBus")
+            .ok()?
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .ok()?;
+        let unique = dbus
+            .call_with_flags::<_, _, String>(
+                "GetNameOwner",
+                MethodFlags::NoAutoStart.into(),
+                &("org.shadowblip.InputPlumber",),
+            )
+            .await
+            .ok()??;
+        if !unique.starts_with(':') {
+            return None;
+        }
+        let paths_val = get_prop(
+            &bus,
+            &unique,
+            "/org/shadowblip/InputPlumber/CompositeDevice0",
+            "org.shadowblip.Input.CompositeDevice",
+            "TargetDevices",
+        )
+        .await
+        .ok()?;
+        let paths = Vec::<String>::try_from(paths_val).ok()?;
+        if paths.len() > 16
+            || !paths.iter().enumerate().all(|(i, p)| !p.is_empty() && !paths[..i].contains(p))
+        {
+            return None;
+        }
+        let types = try_join_all(
+            paths
+                .iter()
+                .map(|path| get_prop(&bus, &unique, path, "org.shadowblip.Input.Target", "DeviceType")),
+        )
+        .await
+        .ok()?;
+        types
+            .into_iter()
+            .map(|v| String::try_from(v).ok())
+            .collect::<Option<Vec<String>>>()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -125,6 +286,7 @@ struct View {
     exit: bool,
     opening: Option<Buttons>,
     stale: bool,
+    motion_reason: MotionReason,
 }
 
 impl View {
@@ -212,13 +374,39 @@ pub(super) struct Test {
 }
 
 impl Test {
-    fn begin(mut pad: Device, label: String, ctx: &Context, swap: bool) -> Self {
+    fn begin(
+        mut pad: Device,
+        label: String,
+        ctx: &Context,
+        swap: bool,
+        rt: &tokio::runtime::Handle,
+    ) -> Self {
         let shared = Arc::new(Mutex::new(View::default()));
         let data = shared.clone();
         let watch = pad.clone();
         // Match against the exact observed name. Only the display copy is sanitized.
         pad.name = label;
         let wake = ctx.clone();
+        #[cfg(target_os = "linux")]
+        if !watch.has_gyro && is_xbox360_pad(&watch) {
+            let weak = Arc::downgrade(&shared);
+            let probe_pad = watch.clone();
+            let probe_wake = ctx.clone();
+            rt.spawn(async move {
+                let targets = read_inputplumber_targets().await;
+                let reason = classify_motion_reason(&probe_pad, targets.as_deref());
+                if let Some(view_lock) = weak.upgrade() {
+                    let mut view = view_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if view.motion_reason != reason {
+                        view.motion_reason = reason;
+                        drop(view);
+                        probe_wake.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                }
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = rt;
         let guard = DetectionSnapshot::inspect_inputs(move |next| {
             let changed = data
                 .lock()
@@ -314,9 +502,8 @@ pub(super) fn rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
                     {
                         // A row can outlive its cached connection. Check the
                         // host's latest snapshot once, before attaching the tap.
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         if !pad.available(&client::poll_controllers().controllers) {
-                            bp.settings.invalidate_pad_inventory();
+                            bp.settings.controller_cache = None;
                             focus_refresh(bp);
                             ctx.request_repaint();
                             return;
@@ -326,6 +513,7 @@ pub(super) fn rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
                             display_name,
                             ctx,
                             f.app.prefs.bigpicture_swap_ab,
+                            f.app._rt.handle(),
                         ));
                         ctx.request_repaint();
                     }
@@ -356,6 +544,13 @@ pub(in crate::bigpicture) fn input_test(
         || bp.quick_access.is_some()
         || bp.launch_dialog
     {
+        let lost = bp.settings.input_test.as_ref().is_some_and(|test| {
+            let view = test.shared.lock().unwrap_or_else(|e| e.into_inner());
+            view.disconnected || view.live.is_none()
+        });
+        if lost && bp.page() == Page::Settings && bp.settings.section == CONTROLLER {
+            focus_refresh(bp);
+        }
         bp.settings.controller_cache = None;
         bp.settings.stop_input_test();
         bp.pointer_hint = None;
@@ -378,7 +573,7 @@ pub(in crate::bigpicture) fn input_test(
     // stick or a broken trigger cannot trap the user in the tester.
     let clear = presses.is_empty() && ui.input(|i| i.keys_down.is_empty() && !i.pointer.any_down());
     if test.quiet(now, clear) {
-        if view.disconnected {
+        if view.disconnected || view.live.is_none() {
             focus_refresh(bp);
         }
         bp.settings.controller_cache = None;

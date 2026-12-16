@@ -1,7 +1,10 @@
 //! InputPlumber v0.83.0. Only enter from the dedicated game child. Never
 //! edit a profile file, start the service or replace a custom controller map.
 use super::gate::{Gate, Step};
-use futures_util::StreamExt;
+use futures_util::{
+    StreamExt,
+    future::{try_join, try_join_all},
+};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 use tokio::{
@@ -9,13 +12,19 @@ use tokio::{
     net::UnixStream,
     time::{sleep, timeout},
 };
-use zbus::{Connection, Proxy, proxy::CacheProperties};
+use zbus::{
+    Connection, Proxy,
+    proxy::{CacheProperties, MethodFlags},
+    zvariant::OwnedValue,
+};
 
 pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const BUS: &str = "org.shadowblip.InputPlumber";
 const DEVICE: &str = "/org/shadowblip/InputPlumber/CompositeDevice0";
 const COMPOSITE: &str = "org.shadowblip.Input.CompositeDevice";
+const TARGET: &str = "org.shadowblip.Input.Target";
 const EVENT: &str = "org.shadowblip.Input.DBusDevice";
+const MAX_TARGETS: usize = 16;
 const PATH: &str = "/usr/share/inputplumber/profiles/default.yaml";
 // The distro file and InputPlumber's normalized copy are two different
 // objects. Pin both. An upgrade or customization needs fresh verification.
@@ -69,6 +78,180 @@ async fn proxy<'a>(bus: &Connection, unique: &'a str) -> Result<Proxy<'a>> {
         .cache_properties(CacheProperties::No)
         .build()
         .await?)
+}
+
+/// Motion sensor capability inferred read-only from InputPlumber's active target devices.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TargetMotion {
+    /// Active virtual gamepad target(s) support HID motion (gyro/accelerometer).
+    Supported,
+    /// Both a motion-capable target and an Xbox 360 virtual target are exposed.
+    MixedWithXbox360,
+    /// Only an Xbox 360 virtual gamepad target is exposed (no HID motion report).
+    Xbox360VirtualOnly,
+    /// No recognized motion-capable or Xbox 360 virtual gamepad target is active.
+    NoMotionTarget,
+}
+
+/// Read-only snapshot of InputPlumber's active composite target profile.
+/// Never auto-starts InputPlumber, subscribes to signals, or mutates profiles/targets.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TargetProfile {
+    pub(super) device_name: String,
+    pub(super) profile_path: String,
+    pub(super) target_types: Vec<String>,
+    pub(super) motion: TargetMotion,
+}
+
+#[allow(dead_code)]
+pub(super) fn is_xbox360_target(kind: &str) -> bool {
+    let kind = kind.trim();
+    kind.eq_ignore_ascii_case("xb360") || kind.eq_ignore_ascii_case("xbox-360")
+}
+
+#[allow(dead_code)]
+pub(super) fn is_motion_capable_target(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "deck-uhid" | "deck" | "ds5" | "ds5-edge" | "ds4" | "switch-pro" | "hori-steam"
+    )
+}
+
+#[allow(dead_code)]
+fn is_auxiliary_target(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "keyboard" | "mouse" | "dbus" | "touchpad" | "touchscreen"
+    )
+}
+
+#[allow(dead_code)]
+async fn read_property(
+    bus: &Connection,
+    unique: &str,
+    path: &str,
+    interface: &str,
+    key: &str,
+) -> Result<OwnedValue> {
+    let p = zbus::proxy::Builder::<Proxy>::new(bus)
+        .destination(unique)?
+        .path(path)?
+        .interface("org.freedesktop.DBus.Properties")?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
+    Ok(p.call_with_flags::<_, _, OwnedValue>(
+        "Get",
+        MethodFlags::NoAutoStart.into(),
+        &(interface, key),
+    )
+    .await?
+    .ok_or("missing property reply")?)
+}
+
+#[allow(dead_code)]
+impl TargetProfile {
+    pub(super) fn from_snapshot(device_name: String, profile_path: String, mut target_types: Vec<String>) -> Self {
+        target_types.sort_unstable();
+        let has_xb360 = target_types.iter().any(|t| is_xbox360_target(t));
+        let has_motion = target_types.iter().any(|t| is_motion_capable_target(t));
+        let motion = match (has_motion, has_xb360) {
+            (true, false) => TargetMotion::Supported,
+            (true, true) => TargetMotion::MixedWithXbox360,
+            (false, true) => TargetMotion::Xbox360VirtualOnly,
+            (false, false) => TargetMotion::NoMotionTarget,
+        };
+        Self {
+            device_name,
+            profile_path,
+            target_types,
+            motion,
+        }
+    }
+
+    pub(super) fn has_xbox360_target(&self) -> bool {
+        self.target_types.iter().any(|t| is_xbox360_target(t))
+    }
+
+    /// Concise summary of active gamepad target device types (excluding keyboard/mouse/dbus).
+    pub(super) fn gamepad_summary(&self) -> String {
+        let mut pads: Vec<&str> = self
+            .target_types
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !is_auxiliary_target(s))
+            .collect();
+        pads.dedup();
+        if pads.is_empty() {
+            let mut all: Vec<&str> = self
+                .target_types
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            all.dedup();
+            all.join(", ")
+        } else {
+            pads.join(", ")
+        }
+    }
+
+    /// Read the active InputPlumber target profile strictly read-only on `bus`.
+    /// Uses `NoAutoStart` and `CacheProperties::No` so it never starts the service,
+    /// installs subscriptions, or modifies controller configuration.
+    pub(super) async fn inspect(bus: &Connection) -> Result<Self> {
+        let d = zbus::proxy::Builder::<Proxy>::new(bus)
+            .destination("org.freedesktop.DBus")?
+            .path("/org/freedesktop/DBus")?
+            .interface("org.freedesktop.DBus")?
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await?;
+        let unique = d
+            .call_with_flags::<_, _, String>("GetNameOwner", MethodFlags::NoAutoStart.into(), &(BUS,))
+            .await?
+            .ok_or("missing InputPlumber owner reply")?;
+        if !unique.starts_with(':') {
+            return Err("expected a unique InputPlumber owner".into());
+        }
+        let ((name, profile_path), paths) = try_join(
+            try_join(
+                read_property(bus, &unique, DEVICE, COMPOSITE, "Name"),
+                read_property(bus, &unique, DEVICE, COMPOSITE, "ProfilePath"),
+            ),
+            read_property(bus, &unique, DEVICE, COMPOSITE, "TargetDevices"),
+        )
+        .await?;
+        let device_name = String::try_from(name)?;
+        let profile_path = String::try_from(profile_path)?;
+        let paths = Vec::<String>::try_from(paths)?;
+        if paths.len() > MAX_TARGETS
+            || !paths.iter().enumerate().all(|(i, p)| !p.is_empty() && !paths[..i].contains(p))
+        {
+            return Err("invalid InputPlumber target device list".into());
+        }
+        let types = try_join_all(
+            paths
+                .iter()
+                .map(|path| read_property(bus, &unique, path, TARGET, "DeviceType")),
+        )
+        .await?;
+        let target_types = types
+            .into_iter()
+            .map(String::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(Self::from_snapshot(device_name, profile_path, target_types))
+    }
+
+    pub(super) async fn inspect_system() -> Result<Self> {
+        timeout(Duration::from_secs(1), async {
+            let bus = Connection::system().await?;
+            Self::inspect(&bus).await
+        })
+        .await?
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]

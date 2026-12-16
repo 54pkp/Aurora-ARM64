@@ -282,3 +282,71 @@ async fn truncated_and_unacknowledged_receipts_do_not_arm_the_device() {
         assert!(Receipt::accept(&mut std::io::Cursor::new(bytes)).is_err());
     }
 }
+
+struct TargetDevice(&'static str);
+
+#[zbus::interface(name = "org.shadowblip.Input.Target")]
+impl TargetDevice {
+    #[zbus(property)]
+    fn device_type(&self) -> &str {
+        self.0
+    }
+}
+
+#[test]
+fn target_profile_classification_distinguishes_xbox360_from_motion_targets() {
+    let xb_only = TargetProfile::from_snapshot(
+        "AYN Odin 3".into(),
+        PATH.into(),
+        vec!["mouse".into(), "xb360".into(), "keyboard".into()],
+    );
+    assert_eq!(xb_only.motion, TargetMotion::Xbox360VirtualOnly);
+    assert!(xb_only.has_xbox360_target());
+    assert_eq!(xb_only.gamepad_summary(), "xb360");
+
+    let mixed = TargetProfile::from_snapshot(
+        "AYN Odin 3".into(),
+        PATH.into(),
+        vec!["deck-uhid".into(), "keyboard".into(), "mouse".into(), "xb360".into()],
+    );
+    assert_eq!(mixed.motion, TargetMotion::MixedWithXbox360);
+    assert!(mixed.has_xbox360_target());
+    assert_eq!(mixed.gamepad_summary(), "deck-uhid, xb360");
+
+    let deck_only = TargetProfile::from_snapshot(
+        "AYN Odin 3".into(),
+        PATH.into(),
+        vec!["deck-uhid".into(), "keyboard".into(), "mouse".into()],
+    );
+    assert_eq!(deck_only.motion, TargetMotion::Supported);
+    assert!(!deck_only.has_xbox360_target());
+    assert_eq!(deck_only.gamepad_summary(), "deck-uhid");
+
+    let aux_only = TargetProfile::from_snapshot(
+        "AYN Odin 3".into(),
+        PATH.into(),
+        vec!["mouse".into(), "keyboard".into()],
+    );
+    assert_eq!(aux_only.motion, TargetMotion::NoMotionTarget);
+    assert!(!aux_only.has_xbox360_target());
+    assert_eq!(aux_only.gamepad_summary(), "keyboard, mouse");
+}
+
+#[tokio::test]
+async fn read_only_target_inspection_reports_active_profile_without_mutating_device() {
+    let (_daemon, server, lease, device) = setup().await.unwrap();
+    server.object_server().at(PAD, TargetDevice("xb360")).await.unwrap();
+
+    let profile = TargetProfile::inspect(&lease.bus).await.unwrap();
+    assert_eq!(profile.device_name, "AYN Odin 3");
+    assert_eq!(profile.profile_path, PATH);
+    assert_eq!(profile.target_types, ["xb360"]);
+    assert_eq!(profile.motion, TargetMotion::Xbox360VirtualOnly);
+    assert!(profile.has_xbox360_target());
+    assert_eq!(profile.gamepad_summary(), "xb360");
+    assert!(device.0.lock().unwrap().writes.is_empty());
+
+    server.release_name(BUS).await.unwrap();
+    assert!(TargetProfile::inspect(&lease.bus).await.is_err());
+    assert!(device.0.lock().unwrap().writes.is_empty());
+}

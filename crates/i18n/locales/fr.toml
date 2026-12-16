@@ -3816,3 +3816,8 @@
 "Opt-in per game (default Off). Uses Aurora's offline-verified 32/64-bit Steamworks compatibility layer (AURORA_ARM_GUEST_STEAMCLIENT) for compatible Windows games. Never bypasses Steam DRM or anti-cheat, and never modifies Steam's global config." = "Activation optionnelle par jeu (désactivé par défaut). Utilise la couche de compatibilité Steamworks 32/64 bits vérifiée hors ligne d'Aurora (AURORA_ARM_GUEST_STEAMCLIENT) pour les jeux Windows compatibles. Ne contourne jamais Steam DRM ni les anti-triche, et ne modifie jamais la configuration globale de Steam."
 "Display & advanced compatibility" = "Affichage et compatibilité avancée"
 "Changes are saved locally for this game only and do not modify Steam's global configuration." = "Les modifications sont enregistrées localement pour ce jeu uniquement et ne modifient pas la configuration globale de Steam."
+
+# Motion sensor / InputPlumber F04 inspection (lead-agy4)
+"Virtual target (Xbox 360) has no motion sensor" = "La cible virtuelle (Xbox 360) n'a pas de capteur de mouvement"
+"Active target: {target}" = "Cible active : {target}"
+"Hardware motion sensor unavailable" = "Capteur de mouvement matériel indisponible"

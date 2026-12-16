@@ -2088,6 +2088,401 @@ def resources(pid, proc=Path("/proc")):
     }
 
 
+BATTERY_STATUSES = frozenset(
+    {"Discharging", "Charging", "Full", "Not charging", "Unknown"}
+)
+
+
+def _read_int(path):
+    try:
+        return int(path.read_text(encoding="ascii", errors="ignore").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _median_valid(values, digits=3):
+    clean = sorted(
+        v for v in values if type(v) in (int, float) and math.isfinite(v)
+    )
+    if not clean:
+        return None
+    mid = len(clean) // 2
+    val = clean[mid] if len(clean) % 2 else (clean[mid - 1] + clean[mid]) / 2.0
+    return round(val, digits)
+
+
+def read_system_cpu_ticks(proc_stat=Path("/proc/stat")):
+    try:
+        first = proc_stat.read_text(encoding="ascii", errors="ignore").splitlines()[0]
+    except (OSError, IndexError):
+        return None
+    parts = first.split()
+    if len(parts) < 5 or parts[0] != "cpu":
+        return None
+    try:
+        nums = [int(x) for x in parts[1:]]
+    except ValueError:
+        return None
+    idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+    return sum(nums), idle
+
+
+def read_ram_telemetry(pid=None, proc=Path("/proc")):
+    total_kb = avail_kb = rss_kb = None
+    with contextlib.suppress(OSError):
+        for line in (proc / "meminfo").read_text(encoding="ascii", errors="ignore").splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    total_kb = int(parts[1])
+            elif line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    avail_kb = int(parts[1])
+    if pid is not None:
+        with contextlib.suppress(OSError):
+            for line in (proc / str(pid) / "status").read_text(
+                encoding="ascii", errors="ignore"
+            ).splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        rss_kb = int(parts[1])
+                    break
+    used_mib = (
+        round((total_kb - avail_kb) / 1024.0, 1)
+        if total_kb is not None and avail_kb is not None and total_kb >= avail_kb
+        else None
+    )
+    return {
+        "system_total_mib": round(total_kb / 1024.0, 1) if total_kb is not None else None,
+        "system_used_mib": used_mib,
+        "compositor_rss_mib": round(rss_kb / 1024.0, 2) if rss_kb is not None else None,
+    }
+
+
+def read_gpu_telemetry(sys_class=Path("/sys/class")):
+    busy_pct = None
+    freq_mhz = None
+    source = None
+    # 1. Standard DRM GPU busy percent (Freedreno/MSM and upstream DRM drivers).
+    with contextlib.suppress(OSError):
+        for card in sorted((sys_class / "drm").glob("card[0-9]*/device/gpu_busy_percent")):
+            val = _read_int(card)
+            if val is not None and 0 <= val <= 100:
+                busy_pct = float(val)
+                source = "drm"
+                break
+    # 2. Qualcomm KGSL sysfs (Adreno downstream/hybrid kernels).
+    kgsl = sys_class / "kgsl/kgsl-3d0"
+    if kgsl.is_dir():
+        if busy_pct is None:
+            with contextlib.suppress(OSError, ValueError):
+                parts = (kgsl / "gpubusy").read_text(encoding="ascii", errors="ignore").split()
+                if len(parts) >= 2:
+                    busy, total = int(parts[0]), int(parts[1])
+                    if total > 0 and 0 <= busy <= total:
+                        busy_pct = round(100.0 * busy / total, 2)
+                        source = "kgsl"
+        if busy_pct is None:
+            val = _read_int(kgsl / "gpu_busy_percentage")
+            if val is not None and 0 <= val <= 100:
+                busy_pct = float(val)
+                source = "kgsl"
+        clk = _read_int(kgsl / "gpuclk")
+        if clk is not None and clk > 0:
+            freq_mhz = round(clk / 1e6, 1)
+            source = source or "kgsl"
+    # 3. Devfreq GPU node (mainline Adreno/MSM freedreno).
+    devfreq = sys_class / "devfreq"
+    if devfreq.is_dir():
+        with contextlib.suppress(OSError):
+            for entry in sorted(devfreq.iterdir()):
+                name = entry.name.lower()
+                if "gpu" not in name and "kgsl" not in name and "3d0" not in name:
+                    continue
+                if freq_mhz is None:
+                    cur = _read_int(entry / "cur_freq")
+                    if cur is not None and cur > 0:
+                        freq_mhz = round(cur / 1e6, 1)
+                        source = source or "devfreq"
+                if busy_pct is None:
+                    with contextlib.suppress(OSError, ValueError):
+                        raw_load = (entry / "load").read_text(
+                            encoding="ascii", errors="ignore"
+                        ).strip()
+                        token = raw_load.split("@", 1)[0].strip()
+                        if token.isdigit():
+                            val = int(token)
+                            if 0 <= val <= 100:
+                                busy_pct = float(val)
+                                source = source or "devfreq"
+                if freq_mhz is not None and busy_pct is not None:
+                    break
+    return {
+        "busy_pct": busy_pct,
+        "freq_mhz": freq_mhz,
+        "source": source,
+    }
+
+
+def read_power_telemetry(power_root=Path("/sys/class/power_supply")):
+    """Read-only battery telemetry from /sys/class/power_supply/* without PII/serials."""
+    empty = {
+        "status": None,
+        "capacity_pct": None,
+        "power_w": None,
+        "voltage_v": None,
+        "current_ma": None,
+    }
+    if not power_root.is_dir():
+        return empty
+    entries = []
+    with contextlib.suppress(OSError):
+        entries = sorted(power_root.iterdir())
+    for entry in entries:
+        try:
+            kind = (entry / "type").read_text(encoding="ascii", errors="ignore").strip()
+        except OSError:
+            continue
+        if kind.lower() != "battery":
+            continue
+        raw_status = None
+        with contextlib.suppress(OSError):
+            raw_status = (entry / "status").read_text(
+                encoding="ascii", errors="ignore"
+            ).strip()
+        status = raw_status if raw_status in BATTERY_STATUSES else (
+            "Unknown" if raw_status else None
+        )
+        capacity = _read_int(entry / "capacity")
+        if capacity is not None and not (0 <= capacity <= 100):
+            capacity = None
+        voltage_uv = _read_int(entry / "voltage_now")
+        current_ua = _read_int(entry / "current_now")
+        power_uw = _read_int(entry / "power_now")
+        voltage_v = (
+            round(voltage_uv / 1e6, 3)
+            if voltage_uv is not None and voltage_uv > 0
+            else None
+        )
+        current_ma = (
+            round(current_ua / 1e3, 2) if current_ua is not None else None
+        )
+        power_w = None
+        if power_uw is not None:
+            power_w = round(abs(power_uw) / 1e6, 3)
+        elif voltage_uv is not None and voltage_uv > 0 and current_ua is not None:
+            power_w = round(abs(current_ua) * voltage_uv / 1e12, 3)
+        return {
+            "status": status,
+            "capacity_pct": capacity,
+            "power_w": power_w,
+            "voltage_v": voltage_v,
+            "current_ma": current_ma,
+        }
+    return empty
+
+
+def parse_edid_hdr_capability(edid_bytes):
+    """Parse CTA-861 HDR Static Metadata Data Block (extended tag 0x06) if present."""
+    if not edid_bytes or len(edid_bytes) < 256 or len(edid_bytes) % 128 != 0:
+        return None
+    saw_cta = False
+    eotfs = set()
+    for offset in range(128, len(edid_bytes), 128):
+        block = edid_bytes[offset : offset + 128]
+        if block[0] != 0x02:
+            continue
+        saw_cta = True
+        dtd_start = block[2]
+        if dtd_start < 4 or dtd_start > 127:
+            continue
+        pos = 4
+        while pos < dtd_start:
+            header = block[pos]
+            tag = (header >> 5) & 0x7
+            length = header & 0x1F
+            if pos + 1 + length > dtd_start:
+                break
+            if tag == 7 and length >= 2 and block[pos + 1] == 0x06:
+                mask = block[pos + 2]
+                if mask & 0x01:
+                    eotfs.add("sdr")
+                if mask & 0x04:
+                    eotfs.add("pq_hdr10")
+                if mask & 0x08:
+                    eotfs.add("hlg")
+            pos += 1 + length
+    if not saw_cta:
+        return None
+    return sorted(eotfs)
+
+
+def parse_modetest_hdr(text, connector="DSI-1"):
+    """Extract sanitized HDR/Colorspace/max-bpc state for one connector from modetest -c."""
+    result = {
+        "hdr_metadata_supported": None,
+        "hdr_active": None,
+        "eotf": "unknown",
+        "colorspace": None,
+        "max_bpc": None,
+    }
+    in_connector = False
+    in_hdr_prop = False
+    current_prop = None
+    conn_re = re.compile(r"^\d+\s+\d+\s+(?:connected|disconnected|unknown)\s+(\S+)\s+")
+    prop_re = re.compile(r"^\s+\d+\s+([^:]+):\s*$")
+    for line in text.splitlines():
+        m = conn_re.match(line)
+        if m:
+            if in_connector:
+                break
+            in_connector = m.group(1) == connector
+            in_hdr_prop = False
+            current_prop = None
+            continue
+        if not in_connector:
+            continue
+        pm = prop_re.match(line)
+        if pm:
+            prop_name = pm.group(1).strip()
+            in_hdr_prop = prop_name == "HDR_OUTPUT_METADATA"
+            if in_hdr_prop:
+                result["hdr_metadata_supported"] = True
+            current_prop = prop_name
+            continue
+        stripped = line.strip()
+        if in_hdr_prop:
+            vm = re.match(r"^value:\s*(\d+)", stripped)
+            if vm:
+                blob_id = int(vm.group(1))
+                if blob_id == 0:
+                    result["hdr_active"] = False
+                    result["eotf"] = "sdr"
+                else:
+                    result["hdr_active"] = True
+            em = re.search(r"\beotf\s*[:=]\s*([^\s,]+)", stripped, re.I)
+            if em:
+                raw_eotf = em.group(1).lower()
+                if raw_eotf in ("0", "sdr", "traditional_gamma_sdr"):
+                    result["eotf"] = "sdr"
+                    result["hdr_active"] = False
+                elif raw_eotf in ("2", "pq", "smpte_st2084", "hdr10"):
+                    result["eotf"] = "pq_hdr10"
+                    result["hdr_active"] = True
+                elif raw_eotf in ("3", "hlg", "bt2100_hlg"):
+                    result["eotf"] = "hlg"
+                    result["hdr_active"] = True
+        elif stripped.startswith("value:"):
+            val = stripped.split(":", 1)[1].strip()
+            if current_prop == "max bpc" and val.isdigit():
+                bpc = int(val)
+                if 6 <= bpc <= 16:
+                    result["max_bpc"] = bpc
+            elif current_prop == "Colorspace":
+                if re.fullmatch(r"[A-Za-z0-9_ .-]{1,40}", val):
+                    result["colorspace"] = val
+    return result
+
+
+def read_drm_hdr_state(connector_dir=PANEL, modetest_bin="modetest"):
+    """Strictly read-only DRM HDR metadata & connector capability inspection."""
+    connector = connector_dir.name.split("-", 1)[-1] if "-" in connector_dir.name else connector_dir.name
+    state = {
+        "connector": connector,
+        "hdr_metadata_supported": None,
+        "hdr_active": None,
+        "eotf": "unknown",
+        "colorspace": None,
+        "max_bpc": None,
+        "edid_hdr_eotfs": None,
+    }
+    with contextlib.suppress(OSError):
+        edid_path = connector_dir / "edid"
+        if edid_path.is_file():
+            eotfs = parse_edid_hdr_capability(edid_path.read_bytes())
+            if eotfs is not None:
+                state["edid_hdr_eotfs"] = eotfs
+                if any(e in ("pq_hdr10", "hlg") for e in eotfs):
+                    state["hdr_metadata_supported"] = True
+    # Optional read-only modetest connector query (never sets modes or acquires DRM master).
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        proc = subprocess.run(
+            [modetest_bin, "-c"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            parsed = parse_modetest_hdr(proc.stdout, connector=connector)
+            for key, value in parsed.items():
+                if value is not None and (key != "eotf" or value != "unknown"):
+                    state[key] = value
+    return state
+
+
+def summarize_telemetry(phase_samples, cpu_start, cpu_end, drm_hdr):
+    system_cpu_pct = None
+    if cpu_start and cpu_end:
+        total_d = cpu_end[0] - cpu_start[0]
+        idle_d = cpu_end[1] - cpu_start[1]
+        if total_d > 0 and 0 <= idle_d <= total_d:
+            system_cpu_pct = round(100.0 * (total_d - idle_d) / total_d, 2)
+    samples = list(phase_samples.values())
+    statuses = [
+        s["power"]["status"]
+        for s in samples
+        if s.get("power") and s["power"].get("status")
+    ]
+    return {
+        "system_cpu_pct": system_cpu_pct,
+        "gpu_busy_pct": _median_valid(
+            [s["gpu"]["busy_pct"] for s in samples if s.get("gpu")], 2
+        ),
+        "gpu_freq_mhz": _median_valid(
+            [s["gpu"]["freq_mhz"] for s in samples if s.get("gpu")], 1
+        ),
+        "gpu_source": next(
+            (s["gpu"]["source"] for s in samples if s.get("gpu") and s["gpu"].get("source")),
+            None,
+        ),
+        "compositor_rss_mib": _median_valid(
+            [s["ram"]["compositor_rss_mib"] for s in samples if s.get("ram")], 2
+        ),
+        "system_ram_used_mib": _median_valid(
+            [s["ram"]["system_used_mib"] for s in samples if s.get("ram")], 1
+        ),
+        "system_ram_total_mib": _median_valid(
+            [s["ram"]["system_total_mib"] for s in samples if s.get("ram")], 1
+        ),
+        "battery_power_w": _median_valid(
+            [s["power"]["power_w"] for s in samples if s.get("power")], 3
+        ),
+        "battery_voltage_v": _median_valid(
+            [s["power"]["voltage_v"] for s in samples if s.get("power")], 3
+        ),
+        "battery_current_ma": _median_valid(
+            [s["power"]["current_ma"] for s in samples if s.get("power")], 2
+        ),
+        "battery_capacity_pct": (
+            int(round(cap))
+            if (
+                cap := _median_valid(
+                    [s["power"]["capacity_pct"] for s in samples if s.get("power")], 0
+                )
+            )
+            is not None
+            else None
+        ),
+        "battery_status": statuses[-1] if statuses else None,
+        "drm_hdr": drm_hdr,
+        "phases": phase_samples,
+    }
+
+
 def execute(args):
     if not args.panel:
         sandbox_check()
@@ -2152,6 +2547,9 @@ def execute(args):
                         )
                     if args.stress:
                         env["AURORA_STRESS_COMPOSITOR"] = str(render_pid)
+                phase_telemetry = {}
+                cpu_start = None
+                cpu_end = None
                 with running(cmd, env=env, stdout=subprocess.PIPE, text=True) as guest:
                     for line in guest.stdout:
                         message = json.loads(line)
@@ -2163,6 +2561,8 @@ def execute(args):
                             )
                             result["resources"][stage] = resources(render_pid)
                             if args.panel:
+                                if stage == PHASES[0]:
+                                    cpu_start = read_system_cpu_ticks()
                                 initial = time.monotonic()
                                 records = result["observations"][stage] = []
                                 for frames in (0.0, 1.3, 3.8, 7.2):
@@ -2183,6 +2583,13 @@ def execute(args):
                                 result["planes"][stage] = (
                                     records[0]["planes"] if records else []
                                 )
+                                phase_telemetry[stage] = {
+                                    "gpu": read_gpu_telemetry(),
+                                    "ram": read_ram_telemetry(render_pid),
+                                    "power": read_power_telemetry(),
+                                }
+                                if stage == PHASES[-1]:
+                                    cpu_end = read_system_cpu_ticks()
                         else:
                             result["report"] = message["result"]
                     require(
@@ -2196,6 +2603,9 @@ def execute(args):
                 if args.panel:
                     result["panel_timing"] = verify_panel_mode(
                         before_mode, active_panel_mode(root), args.hz
+                    )
+                    result["telemetry"] = summarize_telemetry(
+                        phase_telemetry, cpu_start, cpu_end, read_drm_hdr_state()
                     )
             completed = True
         finally:

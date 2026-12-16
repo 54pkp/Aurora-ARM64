@@ -144,6 +144,49 @@ impl SellDialog {
         }
     }
 
+    fn quote_valid(
+        &self,
+        active_currency: Option<i32>,
+        online: bool,
+        has_access: bool,
+        price: Option<&Result<MarketPrice, String>>,
+        fee_rules: Option<fees::Rules>,
+    ) -> bool {
+        active_currency == Some(self.currency)
+            && !model::currency(self.currency).0.is_empty()
+            && has_access
+            && online
+            && usable_rules(&self.rules, self.game_fee)
+            && price.is_some_and(|r| {
+                r.as_ref().is_ok_and(|p| {
+                    p.currency == self.currency
+                        && (self.sending || self.prefill.is_none_or(|basis| basis.matches(p)))
+                })
+            })
+            && fee_rules == Some(self.rules)
+    }
+
+    fn cancel_review(&mut self) {
+        self.review = None;
+    }
+
+    fn submit_step(
+        &mut self,
+        current: Option<SaleReview>,
+        frame: u64,
+        clicked: bool,
+        cancel: bool,
+        already_in_flight: bool,
+    ) -> Option<SaleReview> {
+        if self.sending || already_in_flight {
+            self.review = None;
+            return None;
+        }
+        let sale = consent(&mut self.review, current, frame, clicked, cancel)?;
+        self.sending = true;
+        Some(sale)
+    }
+
 }
 
 // Keep the exact minor units. The store formatter rounds some currencies.
@@ -619,7 +662,19 @@ impl Inventory {
 
     #[allow(clippy::too_many_arguments)]
     fn open_sell(&mut self, owner: SteamId, item: &InventoryItem, count: u64, app: AppId, rules: fees::Rules, game_fee: f64, prefill: Option<Prefill>, currency: i32) {
-        if owner == 0 || item.asset_id == 0 || app == 0 || item.context_id == 0 || !item.marketable || item.amount == 0 || self.writes_locked() || self.trade.is_some() {
+        if owner == 0
+            || item.asset_id == 0
+            || app == 0
+            || item.context_id == 0
+            || !item.marketable
+            || item.amount == 0
+            || item.market_hash_name.trim().is_empty()
+            || model::currency(currency).0.is_empty()
+            || !usable_rules(&rules, game_fee)
+            || self.writes_locked()
+            || self.trade.is_some()
+            || self.sell.is_some()
+        {
             return;
         }
         self.external_handoff = None;
@@ -665,12 +720,13 @@ impl Inventory {
         let key = (d.app, d.hash.clone());
         let currency = d.currency;
         let rules = d.rules;
-        let valid_quote = wallet_currency(ctx) == Some(currency)
-            && ctx.state.inventory_access.is_some() && ctx.state.online()
-            && ctx.state.market_prices.get(&key).is_some_and(|r| r.as_ref().is_ok_and(|p| {
-                p.currency == currency && (d.sending || d.prefill.is_none_or(|basis| basis.matches(p)))
-            }))
-            && ctx.state.market_fee_rules(d.app, &d.hash) == Some(rules);
+        let valid_quote = d.quote_valid(
+            wallet_currency(ctx),
+            ctx.state.online(),
+            ctx.state.inventory_access.is_some(),
+            ctx.state.market_prices.get(&key),
+            ctx.state.market_fee_rules(d.app, &d.hash),
+        );
         if !valid_quote {
             self.sell = None;
             ctx.toast(t!("Sale details changed. Review the item and price again."));
@@ -779,14 +835,16 @@ impl Inventory {
         });
         let cancel = close || modal.should_close() || review_interrupted(ui);
         if !sending && cancel {
-            self.sell = None;
-        } else if let Some(sale) = consent(&mut d.review, current, ui.ctx().cumulative_frame_nr(), clicked, cancel || edit_sale)
-            && let Some(ticket) = ctx.state.inventory_access.clone()
+            self.cancel_sell_draft();
+        } else if edit_sale && !sending {
+            d.cancel_review();
+        } else if let Some(ticket) = ctx.state.inventory_access.clone()
+            && let Some(sale) = d.submit_step(current, ui.ctx().cumulative_frame_nr(), clicked, false, already_in_flight)
         {
-            d.sending = true;
+            let key = (d.app, d.context, d.asset);
             let cmd = Command::SellItem { ticket, currency: sale.currency, app_id: sale.app, context_id: sale.context,
                 asset_id: sale.asset, amount: sale.amount, receive: sale.receive };
-            self.pending_sell = Some((d.app, d.context, d.asset, Instant::now()));
+            self.pending_sell = Some((key.0, key.1, key.2, Instant::now()));
             ctx.send(cmd);
             ctx.toast(t!("Listing your item…"));
         }
@@ -914,20 +972,20 @@ impl Inventory {
                         });
                     });
                     if (busy && armed) || interrupted {
-                        self.confirm_cancel = None;
+                        self.disarm_cancel();
                     } else if arm {
                         let target = super::PendingCancel::Listing(id);
                         if let Some(snapshot) = cancel_review(&data, target)
-                            && self.arm_cancel(target)
+                            && self.arm_cancel(target, ui.ctx().cumulative_frame_nr())
                         {
                             ui.data_mut(|d| d.insert_temp(review_id, snapshot));
-                            self.cancel_frame = ui.ctx().cumulative_frame_nr();
                         }
                     } else if disarm {
-                        self.confirm_cancel = None;
-                    } else if confirm && self.cancel_frame < ui.ctx().cumulative_frame_nr()
+                        self.disarm_cancel();
+                    } else if confirm
                         && let Some(ticket) = ctx.state.inventory_access.clone()
-                        && self.confirm_armed_cancel(super::PendingCancel::Listing(id), Instant::now()) {
+                        && self.confirm_armed_cancel(super::PendingCancel::Listing(id), ui.ctx().cumulative_frame_nr(), Instant::now())
+                    {
                         ctx.send(Command::CancelListing { ticket, listing_id: id });
                     }
                 }
@@ -962,20 +1020,20 @@ impl Inventory {
                         ui.label(w::text_bold(price, 14.0, t.text));
                     });
                     if (busy && armed) || interrupted {
-                        self.confirm_cancel = None;
+                        self.disarm_cancel();
                     } else if arm {
                         let target = super::PendingCancel::BuyOrder(id);
                         if let Some(snapshot) = cancel_review(&data, target)
-                            && self.arm_cancel(target)
+                            && self.arm_cancel(target, ui.ctx().cumulative_frame_nr())
                         {
                             ui.data_mut(|d| d.insert_temp(review_id, snapshot));
-                            self.cancel_frame = ui.ctx().cumulative_frame_nr();
                         }
                     } else if disarm {
-                        self.confirm_cancel = None;
-                    } else if confirm && self.cancel_frame < ui.ctx().cumulative_frame_nr()
+                        self.disarm_cancel();
+                    } else if confirm
                         && let Some(ticket) = ctx.state.inventory_access.clone()
-                        && self.confirm_armed_cancel(super::PendingCancel::BuyOrder(id), Instant::now()) {
+                        && self.confirm_armed_cancel(super::PendingCancel::BuyOrder(id), ui.ctx().cumulative_frame_nr(), Instant::now())
+                    {
                         ctx.send(Command::CancelBuyOrder { ticket, order_id: id });
                     }
                 }
@@ -1284,5 +1342,54 @@ mod write_tests {
             assert_eq!(pays, fees::buyer_pays(receive, 0.1, &r));
             assert!(pays <= limit && fees::buyer_pays(receive + 1, 0.1, &r) > limit);
         }
+    }
+
+    #[test]
+    fn stale_quote_and_currency_rejected_for_sell_dialog() {
+        let rules = fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default: 0.10 };
+        let mut dialog = SellDialog::new(7, 730, 2, 42, "AK".into(), String::new(), None, 1, 100, 1, 0.10, "AK".into(), rules);
+        dialog.prefill = Some(Prefill::BelowAsk(100));
+
+        let fresh = Ok(MarketPrice { currency: 1, lowest_sell: Some(101), highest_buy: Some(95), fee_rules: Some(rules), ..Default::default() });
+        assert!(dialog.quote_valid(Some(1), true, true, Some(&fresh), Some(rules)));
+
+        // Currency mismatch, missing wallet currency, offline, or missing access ticket are rejected.
+        assert!(!dialog.quote_valid(Some(23), true, true, Some(&fresh), Some(rules)));
+        assert!(!dialog.quote_valid(None, true, true, Some(&fresh), Some(rules)));
+        assert!(!dialog.quote_valid(Some(1), false, true, Some(&fresh), Some(rules)));
+        assert!(!dialog.quote_valid(Some(1), true, false, Some(&fresh), Some(rules)));
+
+        // Missing, errored, wrong-currency, or moved quotes and changed fee rules are rejected.
+        assert!(!dialog.quote_valid(Some(1), true, true, None, Some(rules)));
+        let err: Result<MarketPrice, String> = Err("stale".into());
+        assert!(!dialog.quote_valid(Some(1), true, true, Some(&err), Some(rules)));
+        let wrong_currency = Ok(MarketPrice { currency: 23, lowest_sell: Some(101), ..Default::default() });
+        assert!(!dialog.quote_valid(Some(1), true, true, Some(&wrong_currency), Some(rules)));
+        let moved_ask = Ok(MarketPrice { currency: 1, lowest_sell: Some(98), ..Default::default() });
+        assert!(!dialog.quote_valid(Some(1), true, true, Some(&moved_ask), Some(rules)));
+        let changed_rules = fees::Rules { percent: 0.08, ..rules };
+        assert!(!dialog.quote_valid(Some(1), true, true, Some(&fresh), Some(changed_rules)));
+        assert!(!dialog.quote_valid(Some(1), true, true, Some(&fresh), None));
+    }
+
+    #[test]
+    fn sell_submit_step_is_single_use_and_cancel_never_submits() {
+        let rules = fees::Rules { minimum: 1, percent: 0.05, base: 0, game_default: 0.10 };
+        let mut dialog = SellDialog::new(7, 12, 2, 4, "Item".into(), String::new(), None, 3, 115, 23, 0.10, "Item".into(), rules);
+        let review = sample().checked(3);
+
+        // First click enters review; same-frame click and cancel both refuse submission.
+        assert_eq!(dialog.submit_step(review, 10, true, false, false), None);
+        assert_eq!(dialog.submit_step(review, 10, true, false, false), None);
+        assert_eq!(dialog.submit_step(review, 11, true, true, false), None);
+        assert!(!dialog.is_sending());
+
+        // Re-enter review, confirm on a later frame once, then reject duplicate clicks.
+        assert_eq!(dialog.submit_step(review, 12, true, false, false), None);
+        assert_eq!(dialog.submit_step(review, 13, true, false, true), None);
+        assert_eq!(dialog.submit_step(review, 14, true, false, false), None);
+        assert_eq!(dialog.submit_step(review, 15, true, false, false), review);
+        assert!(dialog.is_sending());
+        assert_eq!(dialog.submit_step(review, 16, true, false, false), None);
     }
 }

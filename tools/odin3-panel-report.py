@@ -8,6 +8,11 @@ import math
 from pathlib import Path
 
 PHASES = ("full", "menu", "resumed")
+BATTERY_STATUSES = frozenset(
+    {"Discharging", "Charging", "Full", "Not charging", "Unknown"}
+)
+GPU_SOURCES = frozenset({"drm", "devfreq", "kgsl"})
+HDR_EOTFS = frozenset({"sdr", "pq_hdr10", "hlg", "unknown"})
 
 
 def require(ok, reason):
@@ -21,6 +26,88 @@ def count(n):
 
 def ms(n):
     return count(n) or (type(n) is float and math.isfinite(n) and n >= 0)
+
+
+def finite_num(n):
+    return type(n) in (int, float) and math.isfinite(n)
+
+
+def archive_telemetry(trial, result):
+    """Preserve strictly whitelisted numeric/enum host telemetry, never raw paths or logs."""
+    src = trial.get("telemetry")
+    if src is None:
+        return
+    require(isinstance(src, dict), "invalid telemetry summary")
+    out = {}
+    for key in (
+        "system_cpu_pct",
+        "gpu_busy_pct",
+        "gpu_freq_mhz",
+        "compositor_rss_mib",
+        "system_ram_used_mib",
+        "system_ram_total_mib",
+        "battery_power_w",
+        "battery_voltage_v",
+    ):
+        if key in src:
+            val = src[key]
+            require(val is None or ms(val), f"invalid telemetry field: {key}")
+            out[key] = val
+    if "battery_current_ma" in src:
+        val = src["battery_current_ma"]
+        require(val is None or finite_num(val), "invalid battery current")
+        out["battery_current_ma"] = val
+    if "battery_capacity_pct" in src:
+        val = src["battery_capacity_pct"]
+        require(val is None or (count(val) and val <= 100), "invalid battery capacity")
+        out["battery_capacity_pct"] = val
+    if "battery_status" in src:
+        val = src["battery_status"]
+        require(val is None or val in BATTERY_STATUSES, "invalid battery status")
+        out["battery_status"] = val
+    if "gpu_source" in src:
+        val = src["gpu_source"]
+        require(val is None or val in GPU_SOURCES, "invalid gpu telemetry source")
+        out["gpu_source"] = val
+    if "drm_hdr" in src and src["drm_hdr"] is not None:
+        hdr = src["drm_hdr"]
+        require(isinstance(hdr, dict), "invalid drm hdr telemetry")
+        clean_hdr = {}
+        for flag_key in ("hdr_metadata_supported", "hdr_active"):
+            if flag_key in hdr:
+                val = hdr[flag_key]
+                require(val is None or type(val) is bool, f"invalid {flag_key}")
+                clean_hdr[flag_key] = val
+        if "eotf" in hdr:
+            val = hdr["eotf"]
+            require(val in HDR_EOTFS, "invalid hdr eotf")
+            clean_hdr["eotf"] = val
+        if "max_bpc" in hdr:
+            val = hdr["max_bpc"]
+            require(val is None or (count(val) and 6 <= val <= 16), "invalid max_bpc")
+            clean_hdr["max_bpc"] = val
+        if "colorspace" in hdr:
+            val = hdr["colorspace"]
+            require(
+                val is None
+                or (
+                    isinstance(val, str)
+                    and 0 < len(val) <= 40
+                    and all(ch.isalnum() or ch in " _.-" for ch in val)
+                ),
+                "invalid colorspace",
+            )
+            clean_hdr["colorspace"] = val
+        if "edid_hdr_eotfs" in hdr:
+            val = hdr["edid_hdr_eotfs"]
+            require(
+                val is None
+                or (isinstance(val, list) and all(e in HDR_EOTFS for e in val)),
+                "invalid edid_hdr_eotfs",
+            )
+            clean_hdr["edid_hdr_eotfs"] = val
+        out["drm_hdr"] = clean_hdr
+    result["telemetry"] = out
 
 
 def intervals(src, dst):
@@ -305,10 +392,30 @@ def summarize(trial):
                 if p["type"] == "primary" and p["stable"]
             }
         )
+        stats["overlay_planes"] = sorted(
+            {
+                (
+                    p["plane"],
+                    p["fourcc"],
+                    p["rotation_mask"],
+                    p["modifier"],
+                    *p["buffer"],
+                    *p["destination"],
+                )
+                for v in records
+                for p in v["planes"]
+                if p["type"] == "overlay"
+                and p["stable"]
+                and (p.get("panel_crtc") is None or p.get("crtc") == p.get("panel_crtc"))
+                and p.get("buffer")
+                and p.get("destination")
+            }
+        )
         phases[stage] = stats
     result["phases"] = phases
     archive_pacing(report, result)
     archive_close(report, result)
+    archive_telemetry(trial, result)
     obs = [trial["resources"][k] for k in PHASES]
     start, end = obs[0], obs[-1]
     elapsed = end["time_ns"] - start["time_ns"]

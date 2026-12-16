@@ -3786,3 +3786,8 @@
 "Opt-in per game (default Off). Uses Aurora's offline-verified 32/64-bit Steamworks compatibility layer (AURORA_ARM_GUEST_STEAMCLIENT) for compatible Windows games. Never bypasses Steam DRM or anti-cheat, and never modifies Steam's global config." = "按游戏单独选择启用（默认关闭）。为兼容的 Windows 游戏启用 Aurora 离线校验的 32/64 位 Steamworks 兼容层（AURORA_ARM_GUEST_STEAMCLIENT）。绝不绕过 Steam DRM 或反作弊，也绝不修改 Steam 全局配置。"
 "Display & advanced compatibility" = "显示与高级兼容性"
 "Changes are saved locally for this game only and do not modify Steam's global configuration." = "更改仅保存在此游戏的本地配置中，不会修改 Steam 的全局配置。"
+
+# Motion sensor / InputPlumber F04 inspection (lead-agy4)
+"Virtual target (Xbox 360) has no motion sensor" = "虚拟目标（Xbox 360）无体感传感器"
+"Active target: {target}" = "当前目标：{target}"
+"Hardware motion sensor unavailable" = "硬件体感传感器不可用"

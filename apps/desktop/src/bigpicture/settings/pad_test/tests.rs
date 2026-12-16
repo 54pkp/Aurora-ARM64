@@ -364,3 +364,158 @@ fn modal_consumes_menu_shortcuts_and_restores_refresh_focus_after_disconnect() {
         Some(Id::unique(("bp-set-row", CONTROLLER, "ctrl-refresh".to_string())))
     );
 }
+
+#[test]
+fn motion_reason_distinguishes_virtual_xbox360_target_from_hardware_unavailable() {
+    let mut xb360 = Device::from(&pad("sdl-1-1", 0));
+    xb360.name = "Microsoft X-Box 360 pad".into();
+    xb360.vendor = 0x045e;
+    xb360.product = 0x028e;
+    xb360.has_gyro = false;
+
+    let mixed = vec!["deck-uhid".into(), "keyboard".into(), "mouse".into(), "xb360".into()];
+    assert_eq!(
+        classify_motion_reason(&xb360, Some(&mixed)),
+        MotionReason::VirtualXbox360 {
+            target_profile: "deck-uhid, xb360".into(),
+        }
+    );
+
+    let xb_only = vec!["xb360".into(), "keyboard".into(), "mouse".into()];
+    assert_eq!(
+        classify_motion_reason(&xb360, Some(&xb_only)),
+        MotionReason::VirtualXbox360 {
+            target_profile: "xb360".into(),
+        }
+    );
+
+    // Without an active InputPlumber xb360 target, never mislabel a physical pad as virtual.
+    assert_eq!(classify_motion_reason(&xb360, None), MotionReason::HardwareUnavailable);
+    let deck_only = vec!["deck-uhid".into(), "keyboard".into(), "mouse".into()];
+    assert_eq!(
+        classify_motion_reason(&xb360, Some(&deck_only)),
+        MotionReason::HardwareUnavailable
+    );
+
+    // A non-Xbox controller without gyro reports hardware unavailability even if xb360 is active.
+    let mut dualsense = Device::from(&pad("sdl-2-2", 0));
+    dualsense.name = "DualSense Wireless Controller".into();
+    dualsense.vendor = 0x054c;
+    dualsense.product = 0x0ce6;
+    dualsense.has_gyro = false;
+    assert_eq!(
+        classify_motion_reason(&dualsense, Some(&mixed)),
+        MotionReason::HardwareUnavailable
+    );
+
+    // A gyro-capable controller never maps to VirtualXbox360.
+    let mut with_gyro = xb360.clone();
+    with_gyro.has_gyro = true;
+    assert_eq!(
+        classify_motion_reason(&with_gyro, Some(&mixed)),
+        MotionReason::HardwareUnavailable
+    );
+}
+
+#[test]
+fn motion_reason_variants_render_within_bounds_at_handheld_and_docked_sizes() {
+    let ctx = context();
+    for reason in [
+        MotionReason::HardwareUnavailable,
+        MotionReason::VirtualXbox360 {
+            target_profile: "deck-uhid, xb360".into(),
+        },
+    ] {
+        let mut sample = example();
+        sample.pad.has_gyro = false;
+        sample.shared.lock().unwrap().motion_reason = reason;
+        let view = sample.shared.lock().unwrap().clone();
+        for (width, height, scale) in [(960., 540., 0.7), (1280., 800., 1.2)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(!display::draw(
+                        ui,
+                        &Theme::default(),
+                        scale,
+                        &sample.pad,
+                        &view,
+                        sample.calibration,
+                        false,
+                        false
+                    ));
+                },
+            );
+            assert!(output.shapes.len() > 40);
+            for shape in &output.shapes {
+                let bounds = shape.shape.visual_bounding_rect();
+                assert!(
+                    !bounds.is_positive() || screen.expand(2.).contains_rect(bounds),
+                    "{bounds:?} outside {screen:?}"
+                );
+            }
+            output.textures_delta.clear();
+        }
+    }
+}
+
+#[test]
+fn stale_or_interrupted_disconnect_exit_restores_refresh_focus() {
+    let ctx = context();
+    let refresh_id = Some(Id::unique(("bp-set-row", CONTROLLER, "ctrl-refresh".to_string())));
+    let stale_row = Some(Id::unique(("bp-set-row", CONTROLLER, "ctrl-test-gone".to_string())));
+
+    let render = |bp: &mut BigPicture, presses: &[(Press, bool)]| {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                assert!(input_test(bp, ui, &Theme::default(), 1., presses, false));
+            },
+        );
+        output.textures_delta.clear();
+    };
+
+    // Case 1: Controller vanished at enumeration boundary (stale, never live); exiting restores refresh focus.
+    let mut bp = BigPicture::default();
+    bp.open(Page::Settings, 1.0);
+    bp.settings.section = CONTROLLER;
+    bp.focus.current = stale_row;
+    let test = example();
+    *test.shared.lock().unwrap() = View {
+        stale: true,
+        ..Default::default()
+    };
+    bp.settings.input_test = Some(test);
+    render(&mut bp, &[(Press::B, true)]);
+    bp.settings.input_test.as_mut().unwrap().quiet_since = Some(Instant::now() - QUIET);
+    render(&mut bp, &[]);
+    assert!(bp.settings.input_test.is_none());
+    assert_eq!(bp.focus.current, refresh_id);
+
+    // Case 2: Disconnected test interrupted by opening Guide menu still repairs settings focus and clears cache.
+    let mut bp = BigPicture::default();
+    bp.open(Page::Settings, 1.0);
+    bp.settings.section = CONTROLLER;
+    bp.focus.current = stale_row;
+    bp.settings.controller_cache = Some((Instant::now(), frame(vec![pad("gone", 0)])));
+    let test = example();
+    *test.shared.lock().unwrap() = View {
+        disconnected: true,
+        ..Default::default()
+    };
+    bp.settings.input_test = Some(test);
+    bp.open_menu(1.0);
+    render(&mut bp, &[]);
+    assert!(bp.settings.input_test.is_none());
+    assert!(bp.settings.controller_cache.is_none());
+    assert_eq!(bp.focus.current, refresh_id);
+    assert_eq!(bp.settings.last_focus, refresh_id);
+}

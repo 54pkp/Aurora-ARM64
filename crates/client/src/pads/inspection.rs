@@ -80,8 +80,35 @@ pub(super) fn active() -> bool {
 }
 
 pub(super) fn publish(next: DetectionSnapshot) {
-    TAP.notify(&next);
-    *snapshot_lock().lock().unwrap_or_else(|e| e.into_inner()) = next;
+    if TAP.enabled.load(Ordering::Acquire) {
+        let snapshot = next.clone();
+        *snapshot_lock().lock().unwrap_or_else(|e| e.into_inner()) = next;
+        TAP.notify(&snapshot);
+    } else {
+        *snapshot_lock().lock().unwrap_or_else(|e| e.into_inner()) = next;
+    }
+}
+
+fn sanitize_axis(v: f32, min: f32, max: f32) -> f32 {
+    if v.is_finite() {
+        let clamped = v.clamp(min, max);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_sample(sample: &mut LauncherPadSample) {
+    sample.lx = sanitize_axis(sample.lx, -1.0, 1.0);
+    sample.ly = sanitize_axis(sample.ly, -1.0, 1.0);
+    sample.rx = sanitize_axis(sample.rx, -1.0, 1.0);
+    sample.ry = sanitize_axis(sample.ry, -1.0, 1.0);
+    sample.lt = sanitize_axis(sample.lt, 0.0, 1.0);
+    sample.rt = sanitize_axis(sample.rt, 0.0, 1.0);
+    for pad in &mut sample.touchpads {
+        pad.x = sanitize_axis(pad.x, 0.0, 1.0);
+        pad.y = sanitize_axis(pad.y, 0.0, 1.0);
+    }
 }
 
 /// Owned only by the host reader, between the hardware sampler and the
@@ -97,6 +124,24 @@ pub(super) struct LauncherOutput {
 
 impl LauncherOutput {
     pub(super) fn filter(&mut self, frame: &mut LauncherPadFrame, inspecting: bool) {
+        // Deduplicate any transient duplicate pad IDs during hotplug/reconnect
+        // (keeping the freshest sample) and sanitize non-finite axes so
+        // frame equality and release thresholds never stall or emit duplicates.
+        let original_len = frame.pads.len();
+        let mut unique: Vec<LauncherPadSample> = Vec::with_capacity(original_len);
+        for mut sample in frame.pads.drain(..) {
+            sanitize_sample(&mut sample);
+            if let Some(existing) = unique.iter_mut().find(|p| p.id == sample.id) {
+                *existing = sample;
+            } else {
+                unique.push(sample);
+            }
+        }
+        let duplicates = original_len - unique.len();
+        frame.pads = unique;
+        if duplicates > 0 {
+            frame.connected = frame.connected.saturating_sub(duplicates);
+        }
         if inspecting {
             self.held = std::mem::take(&mut frame.pads);
         } else {
@@ -123,7 +168,7 @@ fn suppress_held(old: &mut LauncherPadSample, current: &mut LauncherPadSample) -
     // A chord split over the inspection boundary may report its face
     // first. Do not turn the trailing Guide release into an open menu.
     let old_face = down != 0 && down & !old.buttons == 0;
-    if current.buttons & GUIDE != 0 && (old_face || (old.misc && down & QUICK != 0)) {
+    if current.buttons & GUIDE != 0 && (old_face || old.misc) {
         old.buttons |= GUIDE;
     }
     if old.buttons & GUIDE != 0 {
@@ -332,5 +377,70 @@ mod tests {
         tap.notify(&next);
         assert!(!tap.enabled.load(Ordering::Acquire));
         assert_eq!((a.load(Ordering::Relaxed), b.load(Ordering::Relaxed)), (1, 1));
+    }
+
+    #[test]
+    fn hotplug_deduplicates_duplicate_ids_and_sanitizes_non_finite_axes() {
+        let mut out = LauncherOutput::default();
+        let mut frame = LauncherPadFrame {
+            connected: 3,
+            pads: vec![
+                LauncherPadSample {
+                    lx: f32::NAN,
+                    ly: f32::INFINITY,
+                    rx: f32::NEG_INFINITY,
+                    ry: -0.0,
+                    lt: -0.5,
+                    rt: 1.5,
+                    ..pad(1, 0x1000)
+                },
+                pad(2, 0x8000),
+                LauncherPadSample {
+                    lx: f32::NAN,
+                    lt: -0.0,
+                    rt: 1.4,
+                    ..pad(1, 0)
+                },
+            ],
+        };
+        out.filter(&mut frame, false);
+        assert_eq!(frame.connected, 2);
+        assert_eq!(frame.pads.len(), 2);
+        assert_eq!(frame.pads[0], LauncherPadSample { rt: 1.0, ..pad(1, 0) });
+        assert_eq!(frame.pads[0].lt.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(frame.pads[1], pad(2, 0x8000));
+        // Equal sanitized frames compare equal so PartialEq deduplication never spams duplicates.
+        assert_eq!(frame, frame.clone());
+
+        // Duplicate IDs crossing an inspection boundary suppress the surviving sample cleanly.
+        let mut inspecting_frame = LauncherPadFrame {
+            connected: 2,
+            pads: vec![pad(1, 0x2000), pad(1, 0x1000)],
+        };
+        out.filter(&mut inspecting_frame, true);
+        assert_eq!(inspecting_frame.connected, 1);
+        assert!(inspecting_frame.pads.is_empty());
+        let mut exit_frame = LauncherPadFrame {
+            connected: 2,
+            pads: vec![pad(1, 0x1000), pad(1, 0x1000)],
+        };
+        out.filter(&mut exit_frame, false);
+        assert_eq!(exit_frame.connected, 1);
+        assert_eq!(exit_frame.pads, [pad(1, 0)]);
+    }
+
+    #[test]
+    fn staggered_misc_to_guide_chord_on_exit_does_not_leak_phantom_guide() {
+        let mut out = LauncherOutput::default();
+        let misc_only = LauncherPadSample { misc: true, ..pad(1, 0) };
+        let misc_and_guide = LauncherPadSample { misc: true, ..pad(1, 0x0400) };
+        let guide_and_a = pad(1, 0x1400);
+
+        assert!(run(&mut out, &[misc_only], true).is_empty());
+        assert_eq!(run(&mut out, &[misc_and_guide], false), [pad(1, 0)]);
+        assert_eq!(run(&mut out, &[guide_and_a], false), [pad(1, 0)]);
+        assert_eq!(run(&mut out, &[pad(1, 0)], false), [pad(1, 0)]);
+        assert!(out.held.is_empty());
+        assert_eq!(run(&mut out, &[pad(1, 0x0400)], false), [pad(1, 0x0400)]);
     }
 }
