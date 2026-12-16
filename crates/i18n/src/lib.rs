@@ -246,6 +246,21 @@ mod tests {
     }
 
     #[test]
+    fn review_recommended_is_disambiguated() {
+        assert_eq!(strip_context("Recommended|review"), "Recommended");
+        let zh = table(Lang::SimplifiedChinese).unwrap();
+        assert_eq!(zh.get("Recommended").copied(), Some("推荐配置"));
+        assert_eq!(zh.get("Recommended|review").copied(), Some("推荐"));
+        for lang in [Lang::French, Lang::Spanish, Lang::Russian, Lang::SimplifiedChinese] {
+            let tbl = table(lang).unwrap();
+            assert!(
+                tbl.get("Recommended|review").is_some_and(|s| !s.trim().is_empty()),
+                "missing Recommended|review for {lang:?}"
+            );
+        }
+    }
+
+    #[test]
     fn simplified_chinese_includes_dynamic_strings() {
         // The t! scanner below cannot see keys passed to tr_dyn at runtime.
         let zh = table(Lang::SimplifiedChinese).unwrap();

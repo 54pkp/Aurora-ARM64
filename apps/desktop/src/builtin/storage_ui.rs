@@ -148,7 +148,7 @@ impl MoveDialog {
             .local
             .libraries
             .iter()
-            .filter(|l| !same_move_library(l, &game.library))
+            .filter(|l| !overlapping_move_library(l, &game.library))
             .cloned()
             .collect();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -212,7 +212,9 @@ impl MoveDialog {
             }
             if w::button(ui, t, Some(icons::FOLDER), t!("Choose another folder…"), w::Kind::Ghost, w::Size::Sm).clicked() {
                 if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                    if same_move_library(&p, &self.game.library) {
+                    if overlapping_move_library(&p, &self.game.library)
+                        || overlapping_move_library(&p, &self.game.install_dir)
+                    {
                         ctx.toast(t!("Choose a different library folder."));
                     } else {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -258,6 +260,10 @@ impl MoveDialog {
                 ui.label(w::text(label, 13.0, t.text));
             }
             let enough_space = move_space_ok(free, need, may_rename);
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            if self.dest.is_some() && free.is_none() {
+                ui.label(w::text(format!("{}  {}", icons::WARNING, t!("This library is offline")), 13.0, t.away));
+            }
             if !enough_space {
                 ui.label(w::text(format!("{}  {}", icons::WARNING, t!("Not enough free space on this drive.")), 13.0, t.danger));
             }
@@ -761,6 +767,27 @@ fn same_move_library(a: &Path, b: &Path) -> bool {
     if cfg!(all(target_os = "linux", target_arch = "aarch64")) { a == b } else { same_lib(a, b) }
 }
 
+fn overlapping_move_library(a: &Path, b: &Path) -> bool {
+    if same_move_library(a, b) {
+        return true;
+    }
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        a.starts_with(b) || b.starts_with(a)
+    } else {
+        let parts = |p: &Path| -> Vec<String> {
+            p.to_string_lossy()
+                .to_lowercase()
+                .replace('\\', "/")
+                .split('/')
+                .filter(|s| !s.is_empty() && *s != ".")
+                .map(String::from)
+                .collect()
+        };
+        let (pa, pb) = (parts(a), parts(b));
+        !pa.is_empty() && !pb.is_empty() && (pa.starts_with(&pb) || pb.starts_with(&pa))
+    }
+}
+
 fn same_lib(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| p.to_string_lossy().to_lowercase().replace('/', "\\");
     norm(a).trim_end_matches('\\') == norm(b).trim_end_matches('\\')
@@ -799,6 +826,17 @@ fn rename_is_not_blocked_by_a_full_copy_estimate() {
     assert!(move_space_ok(Some(1024), 4096, true));
     assert!(!move_space_ok(Some(1024), 4096, false));
     assert!(move_space_ok(Some(4096), 4096, false));
+}
+
+#[cfg(test)]
+#[test]
+fn move_rejects_same_and_overlapping_libraries() {
+    assert!(overlapping_move_library(Path::new("/mnt/sd/Steam"), Path::new("/mnt/sd/Steam")));
+    assert!(overlapping_move_library(Path::new("/mnt/sd/Steam"), Path::new("/mnt/sd/Steam/")));
+    assert!(overlapping_move_library(Path::new("/mnt/sd/Steam"), Path::new("/mnt/sd/Steam/sub")));
+    assert!(overlapping_move_library(Path::new("/mnt/sd/Steam/sub"), Path::new("/mnt/sd/Steam")));
+    assert!(!overlapping_move_library(Path::new("/mnt/sd/Steam"), Path::new("/mnt/sd/Steam2")));
+    assert!(!overlapping_move_library(Path::new("/mnt/internal/Steam"), Path::new("/mnt/sd/Steam")));
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
