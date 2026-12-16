@@ -10,7 +10,7 @@
 
 A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to use Aurora from sign-in through game launch, the in-game menu and resume. The interface uses Rust and egui. Games use native Wayland where possible, with Xwayland, FEX, Wine or Proton when needed.
 
-**Development preview · 16 Dec 2026, 15:37 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
+**Development preview · 16 Dec 2026, 16:24 UTC** · [Progress](#overall-progress) · [Module status](#module-status) · [Try the build](#linux-arm64-fork) · [ARM64 builds](https://github.com/54pkp/Aurora-ARM64/actions/workflows/linux-arm64.yml) · [Upstream project](#upstream-overview)
 
 **VVVVVV, TUNIC, and Toukiden 2 (approved Steam handoff) all ran fullscreen on Odin 3 with zero Gamescope.** All 17 Round-1 physical-screen failures are now cleared (17/17 passed). Keep your current launcher available while end-to-end checklist regression continues.
 
@@ -24,29 +24,29 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 
 [Build `7bc2aea`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49561785978) passed 1,469 ARM64 tests with 3 ignored. On the 120 Hz internal screen, saved sign-in failed before the network was ready. After a manual retry, Aurora found 109 installation records on the SD card and 13 on internal storage. One SD record is a soundtrack. The Installed view showed 121 games.
 
-**On-device tests.** Round 1 covered 86 scenarios. Of those, 58 passed, 17 failed, 8 were blocked and 3 were observations. All 17 failures passed their second-round retests. In [round 3](docs/odin3-game-mode.zh-CN.md#第三轮内屏回归), [build `300253b`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49795854604) ran VVVVVV at 1920 × 1080 on the 120 Hz internal display. Closing the game returned focus to its details page by the second 200 ms check after closing the window. The handheld is back in Steam Game Mode.
+**On-device tests.** Round 1 covered 86 scenarios. Of those, 58 passed, 17 failed, 8 were blocked and 3 were observations. All 17 failures passed their second-round retests. In [round 3](docs/odin3-game-mode.zh-CN.md#第三轮内屏回归), [build `300253b`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49795854604) ran VVVVVV at 1920 × 1080 on the 120 Hz internal display. Closing the game returned focus to its details page by the second 200 ms check after closing the window. After a display ownership error on reboot, restarting Steam Game Mode restored the display.
 
-**Development build.** [`38fdc6c`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49830957464) passed 2,107 automated checks with 3 ignored. It rechecks download cancellations against the current job, drops request URLs from CDN errors, invalidates stale cloud choices after remote deletion, filters trigger jitter during Pinyin input and opens read-only Workshop dependency details when the cache is incomplete. [`f024198`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49832739391) stops manifest requests when Steam fails to return a request code, checks mixed cloud entries and preserves Workshop list focus. Its ARM64 workflow passed 2,112 tests with 3 ignored. [`c009c82`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49835015576) checks the contents of each rollback copy before cloud sync overwrites a local save. These changes await device tests.
+**December 17 device checks.** [Build `c009c82`](https://github.com/54pkp/Aurora-ARM64/actions/runs/49835015576) passed 2,115 automated tests with 3 ignored. On Odin 3, account and family information (C03) and community browsing (N06) passed. Some steps used Aurora’s desktop interface with pointer input. The wishlist took over a minute to load and reported missing details for 389 items. After a display ownership error on reboot, restarting Steam Game Mode restored the display.
 
 **Current limitations.** A manifest download returned HTTP 403. The cause remains open. The full regression, in-game text entry, cloud conflict handling, physical suspend and resume, TUNIC Steamworks integration and direct scanout during gameplay still need verification.
 
 <!-- odin3-progress:begin -->
 
-**44/118 acceptance checks passed (37.3%).** 53 in development, 2 untested and 19 with known gaps.
+**46/118 acceptance checks passed (39.0%).** 52 in development, 1 untested and 19 with known gaps.
 
 | Module | Total | Verified | In development | Untested | Known gaps |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Builds, sessions and rollback | 7 | 4 | 1 | 1 | 1 |
+| Builds, sessions and rollback | 7 | 4 | 2 | 0 | 1 |
 | Wayland, direct scanout and HDR | 23 | 12 | 10 | 0 | 1 |
-| Accounts, offline mode and Chinese support | 11 | 7 | 4 | 0 | 0 |
+| Accounts, offline mode and Chinese support | 11 | 8 | 3 | 0 | 0 |
 | Home, library and installation | 11 | 7 | 4 | 0 | 0 |
 | Game launch, overlay and cloud saves | 17 | 5 | 10 | 1 | 1 |
 | Controllers and in-game keyboard | 5 | 0 | 5 | 0 | 0 |
 | System controls, performance and suspend | 9 | 4 | 5 | 0 | 0 |
-| Store, social features and community | 8 | 0 | 8 | 0 | 0 |
+| Store, social features and community | 8 | 1 | 7 | 0 | 0 |
 | Decky Loader and plugin UI host | 6 | 4 | 2 | 0 | 0 |
 | Plugin features and interoperability | 21 | 1 | 4 | 0 | 16 |
-| **Total** | 118 | 44 | 53 | 2 | 19 |
+| **Total** | 118 | 46 | 52 | 1 | 19 |
 
 Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal weight. A row counts only when all its checks pass, including isolated device tests where specified. The 7 historical baselines and build records are excluded. This percentage measures verification coverage. It cannot predict the remaining work or the share of games that will run.
 
