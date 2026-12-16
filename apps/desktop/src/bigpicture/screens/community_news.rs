@@ -252,12 +252,18 @@ fn body(blocks: &[Block], reveal: bool) -> (String, bool) {
 fn items(list: &[News]) -> impl Iterator<Item = (u64, &News)> {
     let mut seen = std::collections::HashSet::new();
     // Steam republishes one announcement under several feeds with distinct
-    // gids; show it once (same title and timestamp).
+    // gids; show it once when title and timestamp both match.
     let mut same = std::collections::HashSet::new();
     list.iter().filter_map(move |news| {
         let gid = news.id.parse::<u64>().ok()?;
-        (gid != 0 && seen.insert(gid) && same.insert((news.title.trim().to_owned(), news.time)))
-            .then_some((gid, news))
+        if gid == 0 || !seen.insert(gid) {
+            return None;
+        }
+        let title = news.title.trim();
+        if !title.is_empty() && news.time != 0 && !same.insert((title.to_owned(), news.time)) {
+            return None;
+        }
+        Some((gid, news))
     })
 }
 

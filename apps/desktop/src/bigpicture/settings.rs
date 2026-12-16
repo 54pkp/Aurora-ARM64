@@ -1180,6 +1180,13 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     }
                 })
             };
+            let tr_theme = |raw: &str| {
+                if matches!(raw, "Standard" | "System") {
+                    i18n::tr_dyn(&format!("{raw}|theme"))
+                } else {
+                    i18n::tr_dyn(raw)
+                }
+            };
             if let Some((theme_id, values, options)) = active_options {
                 for (opt_key, opt) in options {
                     let current = values.get(&opt_key).unwrap_or(&opt.default);
@@ -1191,8 +1198,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                             let k = opt_key.clone();
                             out.push(toggle(
                                 row_key,
-                                &opt.label,
-                                &opt.description,
+                                &tr_theme(&opt.label),
+                                &tr_theme(&opt.description),
                                 cur,
                                 act(move |_, f, _| {
                                     f.actions.push(Action::SetThemeOption {
@@ -1206,14 +1213,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         themes::OptionKind::Select if !opt.choices.is_empty() => {
                             let cur_val = current.as_str().unwrap_or("");
                             let idx = opt.choices.iter().position(|c| c.value == cur_val).unwrap_or(0);
-                            let label_shown = opt.choices[idx].label.clone();
+                            let label_shown = tr_theme(&opt.choices[idx].label);
                             let choices: Vec<String> = opt.choices.iter().map(|c| c.value.clone()).collect();
                             let tid = theme_id.clone();
                             let k = opt_key.clone();
                             out.push(choice(
                                 row_key,
-                                &opt.label,
-                                &opt.description,
+                                &tr_theme(&opt.label),
+                                &tr_theme(&opt.description),
                                 label_shown,
                                 idx == 0,
                                 idx + 1 >= choices.len(),
@@ -1236,8 +1243,8 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                             let k = opt_key.clone();
                             out.push(choice(
                                 row_key,
-                                &opt.label,
-                                &opt.description,
+                                &tr_theme(&opt.label),
+                                &tr_theme(&opt.description),
                                 format!("{cur:.1}"),
                                 cur <= min + step_v * 0.01,
                                 cur >= max - step_v * 0.01,
