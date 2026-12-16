@@ -40,6 +40,7 @@ pub(crate) mod audio_mixer;
 pub(crate) mod hardware_info;
 pub(crate) mod perf_profile;
 pub(crate) mod family_pin;
+pub(crate) mod wifi_clock;
 
 impl SystemStatus {
     pub(crate) fn battery_display(&self, bolt: &str) -> Option<String> {
