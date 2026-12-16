@@ -2,6 +2,63 @@
 use super::{ChatTarget, SteamId};
 
 const PARKED: usize = 16;
+const MAX_DRAFT_CHARS: usize = 4096;
+
+fn is_disallowed_control(ch: char) -> bool {
+    (ch.is_control() && ch != '\n' && ch != '\t')
+        || matches!(ch, '\u{FEFF}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+fn needs_sanitize(text: &str) -> bool {
+    let mut count = 0usize;
+    for ch in text.chars() {
+        if ch == '\r' || is_disallowed_control(ch) {
+            return true;
+        }
+        count += 1;
+        if count > MAX_DRAFT_CHARS {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strip unsafe control / bidi-override characters, normalize line endings,
+/// and clamp to `MAX_DRAFT_CHARS` Unicode scalar values without splitting UTF-8.
+fn sanitize_draft(text: &str) -> std::borrow::Cow<'_, str> {
+    if !needs_sanitize(text) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len().min(MAX_DRAFT_CHARS.saturating_mul(4)));
+    let mut count = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if count >= MAX_DRAFT_CHARS {
+            break;
+        }
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+            count += 1;
+        } else if !is_disallowed_control(ch) {
+            out.push(ch);
+            count += 1;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn sanitize_in_place(text: &mut String) {
+    if let std::borrow::Cow::Owned(clean) = sanitize_draft(text) {
+        *text = clean;
+    }
+}
+
+fn has_visible_content(text: &str) -> bool {
+    text.chars().any(|ch| !ch.is_whitespace() && !is_disallowed_control(ch))
+}
 
 #[derive(Default)]
 pub(super) struct Drafts {
@@ -24,6 +81,9 @@ impl Drafts {
     /// True when an existing identity lost the view. Never cache by account on disk.
     pub(super) fn bind(&mut self, owner: SteamId) -> bool {
         if self.owner == owner {
+            if owner == 0 {
+                *self = Self::default();
+            }
             return false;
         }
         let switched = self.owner != 0;
@@ -46,7 +106,7 @@ impl Drafts {
     // Physical edits run before painting. The first unavailable frame must
     // not modify or copy the draft that belonged to the previous view.
     pub(super) fn accepts_editor_input(&self, state: &client::State) -> bool {
-        self.owner == state.steam_id && self.suspended.is_none() && match self.target {
+        self.owner != 0 && self.owner == state.steam_id && self.suspended.is_none() && match self.target {
             Some(ChatTarget::Group(group, room)) => state.chat_groups.get(&group)
                 .and_then(|g| g.channel(room)).is_some_and(|ch| !ch.voice_allowed),
             Some(ChatTarget::Friend(_)) => true,
@@ -57,17 +117,20 @@ impl Drafts {
     pub(super) fn suspend(&mut self, caret: usize) {
         self.cancel_confirmation();
         self.system_preedit = false;
-        if self.target.is_some() && self.suspended.is_none() {
-            self.suspended = Some((std::mem::take(&mut self.text), caret));
+        if self.owner != 0 && self.target.is_some() && self.suspended.is_none() {
+            sanitize_in_place(&mut self.text);
+            let clamped = caret.min(self.text.chars().count());
+            self.suspended = Some((std::mem::take(&mut self.text), clamped));
         } else {
             self.text.clear();
         }
     }
 
     pub(super) fn resume(&mut self) -> Option<usize> {
-        let (draft, caret) = self.suspended.take()?;
+        let (mut draft, caret) = self.suspended.take()?;
         // Discard edits and Enter received while the only visible control was Back.
         self.cancel_confirmation();
+        sanitize_in_place(&mut draft);
         self.text = draft;
         Some(caret.min(self.text.chars().count()))
     }
@@ -76,6 +139,15 @@ impl Drafts {
     /// A confirmation can never survive a frame or a trip away and back.
     pub(super) fn select(&mut self, next: Option<ChatTarget>) {
         self.cancel_confirmation();
+        if self.owner == 0 {
+            self.target = None;
+            self.text.clear();
+            self.rejected = false;
+            self.saved.clear();
+            self.suspended = None;
+            self.system_preedit = false;
+            return;
+        }
         if next == self.target {
             return;
         }
@@ -83,14 +155,15 @@ impl Drafts {
         self.system_preedit = false;
         let (restored, rejected) = next.and_then(|target| {
             let index = self.saved.iter().position(|(key, ..)| *key == target)?;
-            let (_, text, rejected) = self.saved.remove(index);
+            let (_, mut text, rejected) = self.saved.remove(index);
+            sanitize_in_place(&mut text);
             Some((text, rejected))
         }).unwrap_or_default();
-        let old = std::mem::replace(&mut self.text, restored);
+        let mut old = std::mem::replace(&mut self.text, restored);
         let was_rejected = std::mem::replace(&mut self.rejected, rejected);
+        sanitize_in_place(&mut old);
         if let Some(key) = self.target
-            && self.owner != 0
-            && !old.trim().is_empty()
+            && has_visible_content(&old)
         {
             if self.saved.len() == PARKED {
                 self.saved.remove(0);
@@ -101,26 +174,34 @@ impl Drafts {
     }
 
     pub(super) fn has(&self, target: ChatTarget) -> bool {
+        if self.owner == 0 {
+            return false;
+        }
         if self.target == Some(target) {
             let text = self.suspended.as_ref().map_or(&self.text, |(draft, _)| draft);
-            !text.trim().is_empty()
+            has_visible_content(text)
         } else {
-            self.saved.iter().any(|(key, ..)| *key == target)
+            self.saved.iter().any(|(key, text, _)| *key == target && has_visible_content(text))
         }
     }
 
     pub(super) fn not_sent(&self, target: ChatTarget) -> bool {
-        self.target == Some(target) && self.rejected && self.has(target)
+        self.owner != 0 && self.target == Some(target) && self.rejected && self.has(target)
     }
 
     pub(super) fn rendered(&mut self, target: ChatTarget) {
-        self.rendered = Some(target);
+        if self.owner != 0 {
+            self.rendered = Some(target);
+        }
     }
 
     /// Physical Enter arrives before painting, OSK submit can arrive after it.
     /// Neither may consume a draft while the session is disconnected.
     pub(super) fn render_connected(&mut self, target: ChatTarget, online: bool) {
-        if self.rejected && self.suspended.is_none() && self.text.trim().is_empty() {
+        if self.suspended.is_none() {
+            sanitize_in_place(&mut self.text);
+        }
+        if self.rejected && self.suspended.is_none() && !has_visible_content(&self.text) {
             self.rejected = false;
         }
         if online {
@@ -131,8 +212,11 @@ impl Drafts {
     }
 
     pub(super) fn request(&mut self, target: ChatTarget) {
-        if self.target == Some(target) && self.suspended.is_none() && self.pending.is_none() && !self.text.trim().is_empty() {
-            self.pending = Some((target, self.text.clone()));
+        if self.owner != 0 && self.target == Some(target) && self.suspended.is_none() && self.pending.is_none() {
+            sanitize_in_place(&mut self.text);
+            if has_visible_content(&self.text) {
+                self.pending = Some((target, self.text.clone()));
+            }
         }
     }
 
@@ -170,15 +254,21 @@ impl Drafts {
             || self.rendered != Some(target)
             || !unblocked
             || composing
-            || self.text.trim().is_empty()
+            || !has_visible_content(&self.text)
         {
             return None;
         }
-        let original = std::mem::take(&mut self.text);
-        let text = if original.trim().len() == original.len() {
+        let mut original = std::mem::take(&mut self.text);
+        let clean_reuse = !needs_sanitize(&original) && original.trim().len() == original.len();
+        let text = if clean_reuse {
             confirmed_text
         } else {
-            original.trim().to_owned()
+            sanitize_in_place(&mut original);
+            let trimmed = original.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            trimmed.to_owned()
         };
         let command = match target {
             ChatTarget::Friend(to) => client::Command::SendMessage { to, text },
@@ -199,7 +289,10 @@ pub(super) fn caught_up(
     last_visible_time: Option<u64>,
     latest: u64,
 ) -> bool {
-    visible && distance_to_bottom.abs() <= 1.0 && last_visible_time.is_some_and(|time| time >= latest)
+    visible
+        && distance_to_bottom.is_finite()
+        && distance_to_bottom.abs() <= 1.0
+        && last_visible_time.is_some_and(|time| time >= latest)
 }
 
 #[cfg(test)]
@@ -633,8 +726,64 @@ mod tests {
         assert!(caught_up(true, 0.5, Some(20), 20));
         assert!(!caught_up(true, 10.0, Some(20), 20));
         assert!(!caught_up(true, -10.0, Some(20), 20));
+        assert!(!caught_up(true, f32::NAN, Some(20), 20));
+        assert!(!caught_up(true, f32::INFINITY, Some(20), 20));
         assert!(!caught_up(false, 0.0, Some(20), 20));
         assert!(!caught_up(true, 0.0, None, 0));
         assert!(!caught_up(true, 0.0, Some(19), 20));
+    }
+
+    #[test]
+    fn oversized_and_control_char_drafts_are_sanitized_and_clamped_safely() {
+        let mut d = Drafts::default();
+        d.bind(1);
+        let target = Friend(2);
+        d.select(Some(target));
+
+        // Control chars and bidi overrides are stripped; CRLF/CR normalize to LF.
+        d.text = "hi\0\x07\x1b\u{202E}there\r\nline2\rline3\t!".into();
+        d.render_connected(target, true);
+        assert_eq!(d.text, "hithere\nline2\nline3\t!");
+
+        // Control-only draft is treated as empty and never parked or sent.
+        d.text = "\0\x07\x1b\u{FEFF}\u{202E}   ".into();
+        assert!(!d.has(target));
+        d.request(target);
+        assert!(d.take_send(1, target, true, false).is_none());
+        d.select(Some(Friend(3)));
+        assert!(!d.has(target));
+
+        // Oversized multibyte UTF-8 draft is clamped to MAX_DRAFT_CHARS without panic.
+        let oversized = "你好🌙".repeat(MAX_DRAFT_CHARS);
+        d.select(Some(target));
+        d.text = oversized;
+        d.render_connected(target, true);
+        assert_eq!(d.text.chars().count(), MAX_DRAFT_CHARS);
+        d.request(target);
+        let (client::Command::SendMessage { to, text }, original) =
+            d.take_send(1, target, true, false).expect("clamped message should send") else {
+                panic!("expected SendMessage");
+            };
+        assert_eq!(to, 2);
+        assert_eq!(text.chars().count(), MAX_DRAFT_CHARS);
+        assert_eq!(original.chars().count(), MAX_DRAFT_CHARS);
+    }
+
+    #[test]
+    fn signed_out_state_never_retains_or_accepts_drafts() {
+        let mut d = Drafts::default();
+        let state = client::State::default();
+        d.text = "leaked".into();
+        d.select(Some(Friend(2)));
+        assert!(d.text.is_empty());
+        assert!(!d.has(Friend(2)));
+        assert!(!d.accepts_editor_input(&state));
+        d.text = "residual".into();
+        assert!(!d.bind(0));
+        assert!(d.text.is_empty());
+        d.bind(7);
+        d.select(Some(Friend(2)));
+        assert!(d.text.is_empty());
+        assert!(!d.has(Friend(2)));
     }
 }

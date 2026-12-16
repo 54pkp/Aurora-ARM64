@@ -1,9 +1,12 @@
 //! Render structured game invites, including invitations without a text body.
 //! Only navigate locally. The existing friend page owns explicit join actions.
-use super::{AppId, BigPicture, ChatTarget, Frame, Id, Page, Ui, compact_row, icons, open_game};
-use egui::{Rect, vec2};
+use super::{AppId, BigPicture, ChatTarget, Frame, Id, Page, Ui, compact_row, icons};
+use egui::{Rect, pos2, vec2};
 use i18n::t;
-use model::{GameInvite, PersonaState, Relationship, SteamId};
+use model::{GameInvite, InstallState, PersonaState, Relationship, SteamId};
+
+/// Game lobby/session invitations older than 30 minutes are treated as expired.
+const INVITE_MAX_AGE_SECS: u64 = 30 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Card {
@@ -54,35 +57,122 @@ fn bare_link(text: &str, app: AppId) -> Option<(&str, &str)> {
 }
 
 pub(super) fn body(state: &client::State, text: &str, invite: Option<&GameInvite>) -> String {
-    let Some(invite) = invite else { return text.to_owned() };
+    let Some(invite) = invite else {
+        return super::chat_history::sanitize_display_text(text);
+    };
     let normalized = normalize_run_links(text);
     let text = normalized.as_ref();
     // A parsed zero AppID is not actionable. Do not fall back to displaying
     // its raw launch arguments in either a direct or a group conversation.
     if invite.app_id == 0 {
-        return crate::builtin::chat_render::replace_game_links(text, t!("Unavailable"))
+        let out = crate::builtin::chat_render::replace_game_links(text, t!("Unavailable"))
             .unwrap_or_else(|| text.to_owned());
+        return super::chat_history::sanitize_display_text(&out);
     }
     let label = caption(state, invite.app_id);
     // The model parses decimal AppID digits, then an optional "//" payload.
     // Chinese prose often starts immediately after a bare AppID. Preserve it,
     // but keep payload-bearing links on the existing redaction path.
-    if invite.connect.is_empty() && let Some((before, after)) = bare_link(text, invite.app_id) {
+    let out = if invite.connect.is_empty() && let Some((before, after)) = bare_link(text, invite.app_id) {
         let prefix = crate::builtin::chat_render::replace_game_links(before, "");
         let suffix = crate::builtin::chat_render::replace_game_links(after, "");
-        return format!("{}{label}{}", prefix.as_deref().unwrap_or(before), suffix.as_deref().unwrap_or(after));
-    }
-    if let Some(body) = crate::builtin::chat_render::replace_game_links(text, &label) {
+        format!("{}{label}{}", prefix.as_deref().unwrap_or(before), suffix.as_deref().unwrap_or(after))
+    } else if let Some(body) = crate::builtin::chat_render::replace_game_links(text, &label) {
         body
     } else if text.trim().is_empty() {
         label
     } else {
         format!("{text}\n{label}")
-    }
+    };
+    super::chat_history::sanitize_display_text(&out)
 }
 
 pub(super) fn visible(m: &model::GroupMessage) -> bool {
-    !m.deleted && (!m.text.is_empty() || m.invite.as_ref().is_some_and(|inv| inv.app_id != 0))
+    !m.deleted && (super::chat_history::has_display_text(&m.text) || m.invite.as_ref().is_some_and(|inv| inv.app_id != 0))
+}
+
+fn is_expired(invite_time: u64, now_unix: u64) -> bool {
+    invite_time == 0 || (now_unix > 0 && now_unix.saturating_sub(invite_time) > INVITE_MAX_AGE_SECS)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GameAccess {
+    Ready,
+    NotInstalled,
+    Unowned,
+}
+
+fn game_access(state: &client::State, local: &local::LocalState, app: AppId) -> GameAccess {
+    if app == 0 {
+        return GameAccess::Unowned;
+    }
+    let owned = state
+        .apps
+        .as_ref()
+        .and_then(|apps| apps.get(&app))
+        .is_some_and(|a| !a.is_dlc() && !local::is_music_kind(&a.kind));
+    if !owned {
+        return GameAccess::Unowned;
+    }
+    let installed = local
+        .games
+        .iter()
+        .any(|g| g.app_id == app && g.state == InstallState::Installed);
+    if installed {
+        GameAccess::Ready
+    } else {
+        GameAccess::NotInstalled
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InviteStatus {
+    Joinable,
+    NeedsInstall,
+    NotOwned,
+    ViewGame,
+}
+
+fn invite_status(card: &Card, access: GameAccess) -> InviteStatus {
+    match access {
+        GameAccess::Unowned => InviteStatus::NotOwned,
+        GameAccess::NotInstalled => InviteStatus::NeedsInstall,
+        GameAccess::Ready if card.friend => InviteStatus::Joinable,
+        GameAccess::Ready => InviteStatus::ViewGame,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InviteTarget {
+    Friend(SteamId),
+    Game(AppId),
+    Store(AppId),
+}
+
+fn invite_destination(card: &Card, status: InviteStatus) -> InviteTarget {
+    match status {
+        InviteStatus::Joinable => InviteTarget::Friend(card.from),
+        InviteStatus::NeedsInstall | InviteStatus::ViewGame => InviteTarget::Game(card.app),
+        InviteStatus::NotOwned => InviteTarget::Store(card.app),
+    }
+}
+
+fn primary_action_label(status: InviteStatus, decision: InviteDecision) -> &'static str {
+    match status {
+        InviteStatus::Joinable if decision == InviteDecision::Accepted => t!("View friend"),
+        InviteStatus::Joinable => t!("Accept"),
+        InviteStatus::NeedsInstall => t!("Not installed"),
+        InviteStatus::NotOwned => t!("Store page"),
+        InviteStatus::ViewGame => t!("Game details"),
+    }
+}
+
+fn secondary_action_label(status: InviteStatus, decision: InviteDecision) -> &'static str {
+    if status == InviteStatus::Joinable && decision == InviteDecision::Pending {
+        t!("Decline")
+    } else {
+        t!("Dismiss")
+    }
 }
 
 fn raw_tail(state: &client::State, target: ChatTarget) -> Option<(SteamId, u64, u32, &GameInvite)> {
@@ -108,7 +198,7 @@ fn raw_tail(state: &client::State, target: ChatTarget) -> Option<(SteamId, u64, 
             (m.from, m.time, m.ordinal, m.invite.as_ref()?)
         }
     };
-    if from == 0 || from == state.steam_id || invite.app_id == 0 { return None; }
+    if from == 0 || from == state.steam_id || invite.app_id == 0 || time == 0 { return None; }
     Some((from, time, ordinal, invite))
 }
 
@@ -118,11 +208,14 @@ fn invite_id(state: &client::State, target: ChatTarget) -> Option<Id> {
     Some(Id::unique(("bp-invite-id", state.steam_id, target, from, invite.app_id, time, ordinal, destination)))
 }
 
-fn latest(state: &client::State, target: ChatTarget) -> Option<Card> {
+fn latest_at(state: &client::State, target: ChatTarget, now_unix: Option<u64>) -> Option<Card> {
     if !state.online() || state.phase != client::state::Phase::LoggedIn {
         return None;
     }
     let (from, time, ordinal, invite) = raw_tail(state, target)?;
+    if now_unix.is_some_and(|now| is_expired(time, now)) {
+        return None;
+    }
     let friend = state.friends.get(&from) == Some(&Relationship::Friend)
         && state.personas.get(&from).is_some_and(|p| {
             p.steam_id == from && p.game_app_id == Some(invite.app_id)
@@ -133,19 +226,36 @@ fn latest(state: &client::State, target: ChatTarget) -> Option<Card> {
     Some(Card { from, app: invite.app_id, time, ordinal, destination, friend })
 }
 
+#[cfg(test)]
+fn latest(state: &client::State, target: ChatTarget) -> Option<Card> {
+    latest_at(state, target, None)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum InviteDecision {
+    #[default]
+    Pending,
+    Accepted,
+    Declined,
+    Dismissed,
+}
+
 // Track only opaque hashes per surface so a same-account reconnect cannot act
-// on an invite that was already at the tail before disconnecting.
+// on an invite that was already at the tail before disconnecting, and
+// declined/dismissed invites stay hidden until a fresh invite or account switch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct InviteGuard {
     scope: Option<Id>,
     retired: Option<Id>,
     last_online: Option<Id>,
+    decided: Option<(Id, InviteDecision)>,
+    focus_keys: Option<(Id, Id)>,
 }
 
 impl InviteGuard {
     fn allow(&mut self, scope: Id, online: bool, current: Option<Id>) -> bool {
         if self.scope != Some(scope) {
-            *self = Self { scope: Some(scope), retired: None, last_online: None };
+            *self = Self { scope: Some(scope), ..Self::default() };
         }
         if !online {
             self.retired = current.or(self.last_online).or(self.retired);
@@ -155,14 +265,37 @@ impl InviteGuard {
         let Some(id) = current else {
             self.retired = None;
             self.last_online = None;
+            self.decided = None;
             return false;
         };
         if self.retired == Some(id) {
             return false;
         }
+        if matches!(self.decided, Some((did, InviteDecision::Declined | InviteDecision::Dismissed)) if did == id) {
+            return false;
+        }
+        if self.decided.is_some_and(|(did, _)| did != id) {
+            self.decided = None;
+        }
         self.retired = None;
         self.last_online = Some(id);
         true
+    }
+
+    fn decision(&self, id: Id) -> InviteDecision {
+        match self.decided {
+            Some((did, decision)) if did == id => decision,
+            _ => InviteDecision::Pending,
+        }
+    }
+
+    fn record(&mut self, id: Id, decision: InviteDecision) {
+        self.decided = Some((id, decision));
+    }
+
+    fn owns_focus(&self, current: Option<Id>) -> bool {
+        let Some(cur) = current else { return false };
+        self.focus_keys.is_some_and(|(main, secondary)| cur == main || cur == secondary)
     }
 }
 
@@ -173,6 +306,18 @@ fn guard_key(in_game: bool) -> Id {
 fn anchor_invite(bp: &mut BigPicture, key: Id) {
     bp.focus.current = Some(key);
     bp.focus.by_pointer = false;
+}
+
+fn restore_focus_after_invite(bp: &mut BigPicture, has_history: bool) {
+    let target = if !bp.chat_follow && has_history {
+        super::chat_history_id()
+    } else {
+        super::chat_input_id()
+    };
+    bp.focus.current = Some(target);
+    bp.focus.by_pointer = false;
+    bp.focus.moved = true;
+    bp.preferred = Some(target);
 }
 
 // "View friend" → "Send a message" may revisit the same direct chat.
@@ -217,44 +362,101 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     let tail_id = invite_id(state, target);
     let mut guard = ui.ctx().data(|d| d.get_temp::<InviteGuard>(guard_key(bp.in_game()))).unwrap_or_default();
     let allowed = guard.allow(scope, online, tail_id);
-    ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
-    if !allowed || f.app.demo || f.app.exiting || bp.chat_keys || area.height() < 180.0 * s {
-        if !bp.chat_follow && !bp.chat_keys && area.height() >= 40.0 * s {
-            bp.preferred = Some(super::chat_history_id());
+    let has_history = area.height() >= 40.0 * s;
+    let hide = |bp: &mut BigPicture, guard: &mut InviteGuard| {
+        if guard.owns_focus(bp.focus.current) {
+            guard.focus_keys = None;
+            restore_focus_after_invite(bp, has_history);
+        } else {
+            guard.focus_keys = None;
+            if !bp.chat_follow && !bp.chat_keys && has_history {
+                bp.preferred = Some(super::chat_history_id());
+            }
         }
+    };
+    if !allowed || f.app.demo || f.app.exiting || bp.chat_keys || area.height() < 180.0 * s {
+        hide(bp, &mut guard);
+        ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
         return false;
     }
-    let Some(card) = latest(state, target) else {
-        if !bp.chat_follow && area.height() >= 40.0 * s {
-            bp.preferred = Some(super::chat_history_id());
-        }
+    let Some(card) = latest_at(state, target, Some(super::now_unix())) else {
+        hide(bp, &mut guard);
+        ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
         return false;
     };
-    let rect = Rect::from_min_size(area.left_bottom() - vec2(0.0, 62.0 * s), vec2(area.width(), 62.0 * s));
-    area.max.y = rect.top() - 12.0 * s;
+    let Some(id) = tail_id else {
+        hide(bp, &mut guard);
+        ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
+        return false;
+    };
+    let decision = guard.decision(id);
+    let access = game_access(state, &f.app.local, card.app);
+    let status = invite_status(&card, access);
+    let row_rect = Rect::from_min_size(area.left_bottom() - vec2(0.0, 62.0 * s), vec2(area.width(), 62.0 * s));
+    area.max.y = row_rect.top() - 12.0 * s;
     let key = Id::unique(("bp-invite", state.steam_id, target, card));
-    let action = if card.friend { t!("View friend") } else { t!("Game details") };
-    let hit = compact_row(bp, ui, f, key, rect, icons::CONTROLLER, &caption(state, card.app), action);
-    if !bp.chat_follow && bp.focus.current != Some(key) && area.height() >= 40.0 * s {
+    let secondary_key = Id::unique(("bp-invite-dismiss", state.steam_id, target, card));
+    guard.focus_keys = Some((key, secondary_key));
+
+    let action = primary_action_label(status, decision);
+    let secondary_label = secondary_action_label(status, decision);
+    let show_secondary = row_rect.width() >= 360.0 * s;
+    let secondary_w = if show_secondary {
+        (super::paint::text_width(ui.painter(), secondary_label, super::w::font_semibold(21.0 * s)) + 72.0 * s)
+            .clamp(130.0 * s, (row_rect.width() * 0.32).max(130.0 * s))
+    } else {
+        0.0
+    };
+    let gap = if show_secondary { 10.0 * s } else { 0.0 };
+    let main_rect = Rect::from_min_size(row_rect.min, vec2((row_rect.width() - secondary_w - gap).max(1.0), row_rect.height()));
+    let hit = compact_row(bp, ui, f, key, main_rect, icons::CONTROLLER, &caption(state, card.app), action);
+    let secondary_hit = if show_secondary {
+        let secondary_rect = Rect::from_min_size(pos2(main_rect.right() + gap, row_rect.top()), vec2(secondary_w, row_rect.height()));
+        Some(compact_row(bp, ui, f, secondary_key, secondary_rect, icons::X, secondary_label, ""))
+    } else {
+        None
+    };
+
+    if !bp.chat_follow && bp.focus.current != Some(key) && bp.focus.current != Some(secondary_key) && area.height() >= 40.0 * s {
         bp.preferred = Some(super::chat_history_id());
     }
-    if hit.activated && !bp.focus.moved && !bp.osk.composing()
+    let can_act = !bp.focus.moved
+        && !bp.osk.composing()
         && ui.ctx().current_pass_index() == 0
         && bp.chat_visible(target, ui.ctx())
-        && super::super::handoff::focused(ui.ctx())
-    {
+        && super::super::handoff::focused(ui.ctx());
+    if can_act && secondary_hit.is_some_and(|h| h.activated) {
+        let next_decision = if status == InviteStatus::Joinable && decision == InviteDecision::Pending {
+            InviteDecision::Declined
+        } else {
+            InviteDecision::Dismissed
+        };
+        guard.record(id, next_decision);
+        guard.focus_keys = None;
+        bp.drafts.cancel_confirmation();
+        restore_focus_after_invite(bp, area.height() >= 40.0 * s);
+        ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
+        ui.ctx().request_repaint();
+        return false;
+    }
+    if can_act && hit.activated {
+        guard.record(id, InviteDecision::Accepted);
+        ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
         bp.drafts.cancel_confirmation();
         anchor_invite(bp, key);
         let reader = (!bp.chat_follow).then_some(key);
         ui.ctx().data_mut(|d| d.insert_temp(return_key(bp.in_game()), reader));
-        if card.friend {
-            fold_invite_loop(&mut bp.stack, card.from);
-            bp.open(Page::Friend(card.from), f.now);
-        } else {
-            open_game(bp, f, card.app);
+        match invite_destination(&card, status) {
+            InviteTarget::Friend(from) => {
+                fold_invite_loop(&mut bp.stack, from);
+                bp.open(Page::Friend(from), f.now);
+            }
+            InviteTarget::Game(app) => bp.open(Page::Game(app), f.now),
+            InviteTarget::Store(app) => bp.open(Page::StoreApp(app), f.now),
         }
         return true;
     }
+    ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
     false
 }
 
@@ -467,5 +669,128 @@ mod tests {
             reactions: vec![], mentioned_me: false, media: vec![],
         });
         assert!(latest(&state, ChatTarget::Group(3, 4)).is_none());
+    }
+
+    #[test]
+    fn expired_or_zero_timestamp_invites_are_rejected() {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = 1;
+        let target = ChatTarget::Friend(2);
+        state.chats.get_or_default(2).push(model::ChatMessage {
+            friend: 2, from: 2, time: 0, text: String::new(),
+            invite: Some(GameInvite { app_id: 42, connect: "+connect_lobby 5".into() }),
+            group_invite: None, media: vec![],
+        });
+        assert!(latest_at(&state, target, Some(1_000)).is_none());
+
+        state.chats.get_or_default(2)[0].time = 10_000;
+        assert!(latest_at(&state, target, Some(10_000 + INVITE_MAX_AGE_SECS)).is_some());
+        assert!(latest_at(&state, target, Some(10_000 + INVITE_MAX_AGE_SECS + 1)).is_none());
+        assert!(is_expired(0, 10_000));
+        assert!(!is_expired(10_000, 10_000 + INVITE_MAX_AGE_SECS));
+        assert!(is_expired(10_000, 10_000 + INVITE_MAX_AGE_SECS + 1));
+    }
+
+    #[test]
+    fn invite_guards_unowned_uninstalled_dlc_and_soundtrack_games() {
+        let mut state = client::State::default();
+        let mut local = local::LocalState::default();
+        let card = Card { from: 2, app: 42, time: 100, ordinal: 0, destination: 7, friend: true };
+
+        // Catalog not loaded -> treated as unowned, routes to Store page.
+        assert_eq!(game_access(&state, &local, 42), GameAccess::Unowned);
+        assert_eq!(invite_status(&card, GameAccess::Unowned), InviteStatus::NotOwned);
+        assert_eq!(invite_destination(&card, InviteStatus::NotOwned), InviteTarget::Store(42));
+        assert_eq!(primary_action_label(InviteStatus::NotOwned, InviteDecision::Pending), t!("Store page"));
+
+        // Owned DLC or soundtrack is never joinable.
+        state.apps = Some([
+            (42, model::OwnedApp { app_id: 42, kind: "dlc".into(), ..Default::default() }),
+            (43, model::OwnedApp { app_id: 43, kind: "music".into(), ..Default::default() }),
+            (44, model::OwnedApp { app_id: 44, kind: "game".into(), ..Default::default() }),
+        ].into_iter().collect());
+        assert_eq!(game_access(&state, &local, 42), GameAccess::Unowned);
+        assert_eq!(game_access(&state, &local, 43), GameAccess::Unowned);
+
+        // Owned game but not installed -> routes to Game page (install), never Friend join.
+        assert_eq!(game_access(&state, &local, 44), GameAccess::NotInstalled);
+        let owned_card = Card { app: 44, ..card };
+        assert_eq!(invite_status(&owned_card, GameAccess::NotInstalled), InviteStatus::NeedsInstall);
+        assert_eq!(invite_destination(&owned_card, InviteStatus::NeedsInstall), InviteTarget::Game(44));
+        assert_eq!(primary_action_label(InviteStatus::NeedsInstall, InviteDecision::Pending), t!("Not installed"));
+
+        // Downloading manifest is not ready yet.
+        local.games.push(model::InstalledGame {
+            app_id: 44, name: "Game".into(), install_dir: "/tmp/g".into(), library: "/tmp".into(),
+            size_on_disk: 1024, last_updated: None, last_update_bytes: None, last_played: None,
+            playtime_minutes: None, state: InstallState::Downloading,
+        });
+        assert_eq!(game_access(&state, &local, 44), GameAccess::NotInstalled);
+
+        // Installed + owned + live friend match -> Joinable (Accept -> Friend page).
+        local.games[0].state = InstallState::Installed;
+        assert_eq!(game_access(&state, &local, 44), GameAccess::Ready);
+        assert_eq!(invite_status(&owned_card, GameAccess::Ready), InviteStatus::Joinable);
+        assert_eq!(invite_destination(&owned_card, InviteStatus::Joinable), InviteTarget::Friend(2));
+        assert_eq!(primary_action_label(InviteStatus::Joinable, InviteDecision::Pending), t!("Accept"));
+        assert_eq!(primary_action_label(InviteStatus::Joinable, InviteDecision::Accepted), t!("View friend"));
+        assert_eq!(secondary_action_label(InviteStatus::Joinable, InviteDecision::Pending), t!("Decline"));
+        assert_eq!(secondary_action_label(InviteStatus::Joinable, InviteDecision::Accepted), t!("Dismiss"));
+    }
+
+    #[test]
+    fn accept_decline_dismiss_states_and_focus_preservation_work_cleanly() {
+        let mut guard = InviteGuard::default();
+        let scope = Id::unique((1_u64, ChatTarget::Friend(2)));
+        let other_scope = Id::unique((9_u64, ChatTarget::Friend(2)));
+        let inv_a = Id::unique(("inv", 1_u64));
+        let inv_b = Id::unique(("inv", 2_u64));
+
+        assert!(guard.allow(scope, true, Some(inv_a)));
+        assert_eq!(guard.decision(inv_a), InviteDecision::Pending);
+
+        // Accept keeps invite visible (returning via Back stays anchored) until dismissed.
+        guard.record(inv_a, InviteDecision::Accepted);
+        assert!(guard.allow(scope, true, Some(inv_a)));
+        assert_eq!(guard.decision(inv_a), InviteDecision::Accepted);
+
+        // Declining hides the invite until a new invite arrives or account switches.
+        guard.record(inv_a, InviteDecision::Declined);
+        assert!(!guard.allow(scope, true, Some(inv_a)));
+        assert!(guard.allow(scope, true, Some(inv_b)));
+        assert_eq!(guard.decision(inv_b), InviteDecision::Pending);
+
+        // Dismissing hides inv_b too; switching accounts resets scope cleanly.
+        guard.record(inv_b, InviteDecision::Dismissed);
+        assert!(!guard.allow(scope, true, Some(inv_b)));
+        assert!(guard.allow(other_scope, true, Some(inv_b)));
+
+        // Gamepad focus restoration after decline/dismiss or invite disappearance.
+        let mut bp = BigPicture::default();
+        let main_key = Id::unique("bp-invite-main");
+        let dismiss_key = Id::unique("bp-invite-dismiss");
+        guard.focus_keys = Some((main_key, dismiss_key));
+        bp.focus.current = Some(dismiss_key);
+        assert!(guard.owns_focus(bp.focus.current));
+        bp.chat_follow = true;
+        restore_focus_after_invite(&mut bp, true);
+        assert_eq!(bp.focus.current, Some(super::super::chat_input_id()));
+        assert!(!bp.focus.by_pointer && bp.focus.moved);
+
+        bp.chat_follow = false;
+        restore_focus_after_invite(&mut bp, true);
+        assert_eq!(bp.focus.current, Some(super::super::chat_history_id()));
+    }
+
+    #[test]
+    fn plain_and_invite_bodies_sanitize_control_chars_and_clamp_oversized_text() {
+        let state = client::State::default();
+        assert_eq!(body(&state, "hi\0\x1b\u{202E}\r\nnext", None), "hi\nnext");
+        let huge = "猫".repeat(super::super::chat_history::MAX_DISPLAY_CHARS + 50);
+        let rendered = body(&state, &huge, None);
+        assert_eq!(rendered.chars().count(), super::super::chat_history::MAX_DISPLAY_CHARS + 1);
+        assert!(rendered.ends_with('…'));
     }
 }

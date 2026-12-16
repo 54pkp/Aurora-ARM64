@@ -103,6 +103,7 @@ struct Mapped {
     covered: Option<View>,
     corrected: bool,
     split_spent: bool,
+    xwayland_promoted: bool,
 }
 
 fn recent(game: &Mapped, console: &Mapped, now: Instant) -> bool {
@@ -114,12 +115,13 @@ fn recent(game: &Mapped, console: &Mapped, now: Instant) -> bool {
 pub(super) enum Reason {
     Console { game: View, console: View },
     Return { game: View },
+    XwaylandGame { game: View },
 }
 
 impl Reason {
     fn game(self) -> View {
         match self {
-            Self::Console { game, .. } | Self::Return { game } => game,
+            Self::Console { game, .. } | Self::Return { game } | Self::XwaylandGame { game } => game,
         }
     }
 }
@@ -171,6 +173,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     w.covered = None;
                     w.split_spent = true;
                     w.corrected |= w.process.console;
+                    w.xwayland_promoted = true;
                 }
             }
             return None;
@@ -197,13 +200,35 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                         covered,
                         corrected: false,
                         split_spent: false,
+                        xwayland_promoted: false,
                     },
                 );
+                if self.mapped.len() == 1
+                    && window["shell"] == "xwayland"
+                    && let Some(only) = self.mapped.get(&view.id)
+                    && !only.process.console
+                {
+                    return Some(Reason::XwaylandGame { game: view });
+                }
+            }
+            "floating" => {
+                if self.mapped.len() == 1
+                    && window["shell"] == "xwayland"
+                    && let Some(only) = self.mapped.get(&view.id).filter(|w| w.view == view)
+                    && !only.process.console
+                    && !only.fullscreen
+                    && !only.xwayland_promoted
+                    && now.saturating_duration_since(only.mapped) <= STARTUP
+                {
+                    return Some(Reason::XwaylandGame { game: view });
+                }
+                return None;
             }
             "fullscreen_mode" => {
                 let previous = self.mapped.get_mut(&view.id).filter(|w| w.view == view)?;
                 if window["fullscreen_mode"] == 1 {
                     previous.fullscreen = true;
+                    previous.xwayland_promoted = true;
                     self.returning = None;
                     // Once the interrupted game has recovered, closing its
                     // old companion must not undo a later user resize.
@@ -264,6 +289,9 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
     /// window sizing. Never promote a floating surface, transient, secondary
     /// workspace or unknown window. The stock policy remains in those cases.
     pub(super) fn select(&self, root: &Value, reason: Reason, now: Instant) -> Option<View> {
+        if let Reason::XwaylandGame { game } = reason {
+            return self.select_xwayland_game(root, game);
+        }
         let game = reason.game();
         let main = self.still_owned(game)?;
         let console = match reason {
@@ -275,7 +303,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 Some(console)
             }
             Reason::Return { .. } if self.returning == Some(game) => None,
-            Reason::Return { .. } => return None,
+            Reason::Return { .. } | Reason::XwaylandGame { .. } => return None,
         };
         let mut views = Vec::new();
         scene(root, None, &mut views)?;
@@ -327,6 +355,64 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         Some(game)
     }
 
+    /// Promote an unambiguous sole full-output XWayland Proton/Wine game window
+    /// (including fixed-size floating_con or post-D04 tiled windows) to
+    /// borderless fullscreen. Never promotes 1x1 placeholders (D04), dialogs,
+    /// console helpers, or multi-window launchers.
+    fn select_xwayland_game(&self, root: &Value, game: View) -> Option<View> {
+        let main = self.still_owned(game)?;
+        if main.process.console || main.xwayland_promoted || self.mapped.len() != 1 {
+            return None;
+        }
+        let mut views = Vec::new();
+        scene_all(root, None, &mut views)?;
+        if views.len() != 2 {
+            return None;
+        }
+        let (workspace, _) = *views.first()?;
+        let output = workspace["output"].as_str()?;
+        if !matches!(output, "DSI-1" | "HEADLESS-1") || size(&workspace["rect"])? != (1920, 1080) {
+            return None;
+        }
+        let mut launcher = false;
+        let mut target = None;
+        let mut focused = None;
+        for (ws, view) in views {
+            if !std::ptr::eq(ws, workspace) {
+                return None;
+            }
+            let key = View::from(view)?;
+            if view["focused"].as_bool()? && (view["visible"] != true || focused.replace(key).is_some()) {
+                return None;
+            }
+            if key.pid == self.launcher
+                && !launcher
+                && eligible(view)
+                && view["shell"] == "xdg_shell"
+                && view["app_id"] == self.launcher_app_id()
+            {
+                if view["fullscreen_mode"] != 0 {
+                    return None;
+                }
+                launcher = true;
+            } else if key == game && target.is_none() && eligible_xwayland_game(view) {
+                target = Some(view);
+            } else {
+                return None;
+            }
+        }
+        let target = target?;
+        if !launcher
+            || focused != Some(game)
+            || target["fullscreen_mode"] != 0
+            || is_placeholder_surface(target)
+            || !is_full_output_surface(target)
+        {
+            return None;
+        }
+        Some(game)
+    }
+
     pub(super) fn launcher_app_id(&self) -> &'static str {
         #[cfg(test)]
         if self.fixture_launcher {
@@ -337,10 +423,18 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
 
     pub(super) fn consume(&mut self, reason: Reason) {
         self.returning = None;
-        if let Reason::Console { console, .. } = reason
-            && let Some(w) = self.mapped.get_mut(&console.id)
-        {
-            w.corrected = true;
+        match reason {
+            Reason::Console { console, .. } => {
+                if let Some(w) = self.mapped.get_mut(&console.id) {
+                    w.corrected = true;
+                }
+            }
+            Reason::XwaylandGame { game } => {
+                if let Some(w) = self.mapped.get_mut(&game.id) {
+                    w.xwayland_promoted = true;
+                }
+            }
+            Reason::Return { .. } => {}
         }
     }
 }
@@ -367,6 +461,65 @@ fn eligible(v: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+fn raw_size(value: &Value) -> Option<(u64, u64)> {
+    Some((value["width"].as_u64()?, value["height"].as_u64()?))
+}
+
+fn is_placeholder_surface(v: &Value) -> bool {
+    if let Some((w, h)) = raw_size(&v["rect"])
+        && (w <= 1 || h <= 1)
+    {
+        return true;
+    }
+    if let Some((w, h)) = raw_size(&v["geometry"])
+        && (w > 0 || h > 0)
+        && (w <= 1 || h <= 1)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_full_output_surface(v: &Value) -> bool {
+    ["geometry", "rect"]
+        .iter()
+        .any(|field| size(&v[field]).is_some_and(|(w, h)| w == 1920 && (1000..=1080).contains(&h)))
+}
+
+fn eligible_xwayland_game(v: &Value) -> bool {
+    if !matches!(v["type"].as_str(), Some("con" | "floating_con"))
+        || v["sticky"] == true
+        || v["urgent"] == true
+        || v["fullscreen_mode"] != 0
+        || v["shell"] != "xwayland"
+    {
+        return false;
+    }
+    let p = &v["window_properties"];
+    p.is_object()
+        && p["transient_for"].is_null()
+        && (p["window_role"].is_null() || p["window_role"] == "")
+        && (p["window_type"].is_null() || p["window_type"] == "normal")
+}
+
+fn scene_all<'a>(v: &'a Value, mut workspace: Option<&'a Value>, found: &mut Vec<(&'a Value, &'a Value)>) -> Option<()> {
+    if v["type"] == "workspace" {
+        workspace = Some(v);
+    }
+    if !v["pid"].is_null() || v["shell"].is_string() || v["window"].is_number() {
+        if found.len() >= 3 {
+            return None;
+        }
+        found.push((workspace?, v));
+    }
+    for list in ["nodes", "floating_nodes"] {
+        for child in v[list].as_array().into_iter().flatten() {
+            scene_all(child, workspace, found)?;
+        }
+    }
+    Some(())
 }
 
 fn scene<'a>(v: &'a Value, mut workspace: Option<&'a Value>, found: &mut Vec<(&'a Value, &'a Value)>) -> Option<()> {

@@ -6,6 +6,12 @@ use i18n::t;
 use model::{AppId, SteamId};
 use ui::{icons, widgets as w};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChangeError {
+    Subscribe,
+    Unsubscribe,
+}
+
 #[derive(Default)]
 struct Record {
     app: AppId,
@@ -15,6 +21,7 @@ struct Record {
     detail_subscribed: bool,
     detail_failed: bool,
     change: Option<bool>,
+    change_error: Option<ChangeError>,
     download: Option<bool>,
 }
 
@@ -24,6 +31,12 @@ impl Record {
     }
 
     fn summary(&self) -> &'static str {
+        if let Some(err) = self.change_error {
+            return match err {
+                ChangeError::Subscribe => t!("Subscribe failed"),
+                ChangeError::Unsubscribe => t!("Unsubscribe failed"),
+            };
+        }
         if self.subscription() == Some(false) {
             t!("Unsubscribed")
         } else if self.download == Some(false) {
@@ -32,6 +45,14 @@ impl Record {
             t!("Last download succeeded")
         } else {
             self.status()
+        }
+    }
+
+    fn change_error_notice(&self) -> Option<&'static str> {
+        match self.change_error {
+            Some(ChangeError::Subscribe) => Some(t!("Last subscribe request failed. Subscription state was not changed.")),
+            Some(ChangeError::Unsubscribe) => Some(t!("Last unsubscribe request failed. Subscription state was not changed.")),
+            None => None,
         }
     }
 
@@ -44,6 +65,14 @@ impl Record {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ListAnchor {
+    owner: SteamId,
+    app: AppId,
+    item: u64,
+    neighbor: Option<u64>,
+}
+
 #[derive(Default)]
 pub(crate) struct History {
     owner: SteamId,
@@ -51,6 +80,44 @@ pub(crate) struct History {
     items: ReadCache<u64, Record, 96>,
     errors: ReadCache<AppId, bool, 32>,
     blocked: ReadCache<(AppId, u64), (), 96>,
+    list_anchor: Option<ListAnchor>,
+    restore_on_list: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccessState {
+    Ready,
+    Unauthenticated,
+    AccountChanged,
+    Invalid,
+}
+
+fn access_state(
+    exiting: bool,
+    demo: bool,
+    viewer: Option<SteamId>,
+    page_owner: SteamId,
+    app: AppId,
+    allowed: bool,
+) -> AccessState {
+    if exiting || app == 0 {
+        return AccessState::Invalid;
+    }
+    if viewer.is_some_and(|v| v != page_owner) {
+        return AccessState::AccountChanged;
+    }
+    if demo || viewer.is_none() || page_owner == 0 || !allowed {
+        return AccessState::Unauthenticated;
+    }
+    AccessState::Ready
+}
+
+fn connection_notice(link: &client::Link) -> Option<&'static str> {
+    match link {
+        client::Link::Online => None,
+        client::Link::Reconnecting { .. } => Some(t!("Reconnecting. Workshop updates will resume when online.")),
+        client::Link::Offline => Some(t!("Offline. Showing cached Workshop records only.")),
+    }
 }
 
 fn title(s: &str) -> String {
@@ -75,6 +142,23 @@ fn format_item_label(id: u64, name: &str) -> String {
 
 fn format_detail_header(id: u64, state: &str, name: &str) -> String {
     if name.is_empty() { format!("#{id} · {state}") } else { format!("#{id} · {state}  {name}") }
+}
+
+fn adjacent_neighbor(ids: &[u64], id: u64) -> Option<u64> {
+    let pos = ids.iter().position(|&x| x == id)?;
+    ids.get(pos + 1).copied().or_else(|| pos.checked_sub(1).and_then(|i| ids.get(i).copied()))
+}
+
+fn resolve_list_target(owner: SteamId, app: AppId, ids: &[u64], anchor: Option<ListAnchor>, back_id: Id) -> Id {
+    if let Some(a) = anchor.filter(|a| a.owner == owner && a.app == app) {
+        if ids.contains(&a.item) {
+            return item_row_id(owner, app, a.item);
+        }
+        if let Some(next) = a.neighbor.filter(|n| ids.contains(n)) {
+            return item_row_id(owner, app, next);
+        }
+    }
+    ids.first().map(|&id| item_row_id(owner, app, id)).unwrap_or(back_id)
 }
 
 impl History {
@@ -188,6 +272,24 @@ impl History {
                     row.download = None;
                 }
                 row.change = Some(sub);
+                row.change_error = None;
+            }
+            Event::WorkshopSubscribed { file_id, result: Err(_) }
+            | Event::WorkshopUnsubscribed { file_id, result: Err(_) } if *file_id != 0 => {
+                // Only attach a mutation error to an already-observed, non-blocked item
+                // without altering its last-known subscription state.
+                let known = self.items.get(file_id).map(|row| row.app).unwrap_or(0);
+                if known == 0 || self.blocked.contains_key(&(known, *file_id)) {
+                    return;
+                }
+                let err = if matches!(event, Event::WorkshopSubscribed { .. }) {
+                    ChangeError::Subscribe
+                } else {
+                    ChangeError::Unsubscribe
+                };
+                if let Some(row) = self.items.get_mut(file_id).filter(|r| r.app == known) {
+                    row.change_error = Some(err);
+                }
             }
             Event::WorkshopSync { app_id, result } if *app_id != 0 => {
                 if result.is_err() {
@@ -274,10 +376,10 @@ fn anchor_item(bp: &mut BigPicture, owner: SteamId, app: AppId, id: u64) {
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                    owner: SteamId, app: AppId, selected: Option<u64>) -> f32 {
-    if f.app.exiting
-        || super::super::identity::viewer(&f.app.state) != Some(owner)
-        || !bp.workshop.allows(f.app.demo, f.app.state.steam_id, owner, app)
-    {
+    let viewer = super::super::identity::viewer(&f.app.state);
+    let allowed = bp.workshop.allows(f.app.demo, f.app.state.steam_id, owner, app);
+    let access = access_state(f.app.exiting, f.app.demo, viewer, owner, app, allowed);
+    if matches!(access, AccessState::Invalid | AccessState::AccountChanged) {
         bp.back(f.now);
         return 0.0;
     }
@@ -298,13 +400,23 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     bp.preferred = Some(back_id);
     if compact_row(bp, ui, f, back_id, rect(y),
         icons::CARET_LEFT, t!("Back"), t!("Read only")).activated && active {
+        if selected.is_some()
+            && bp.workshop.list_anchor.is_some_and(|a| a.owner == owner && a.app == app)
+        {
+            bp.workshop.restore_on_list = true;
+        }
         bp.back(f.now);
+        ui.ctx().request_repaint();
         return 0.0;
     }
     y += 78.0 * s;
+    if access == AccessState::Unauthenticated {
+        caption(ui, f, &mut y, t!("Sign in to view Workshop activity."));
+        return y - top + 24.0 * s;
+    }
     caption(ui, f, &mut y, t!("Partial session history. Subscriptions and installed files have not been rechecked."));
-    if !f.app.state.online() {
-        caption(ui, f, &mut y, t!("You're offline"));
+    if let Some(notice) = connection_notice(&f.app.state.link) {
+        caption(ui, f, &mut y, notice);
     }
     if bp.workshop.errors.get(&app) == Some(&true)
         || selected.and_then(|id| bp.workshop.detail(app, id)).is_some_and(|r| r.detail_failed)
@@ -314,9 +426,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     if let Some(id) = selected {
         if let Some(item) = bp.workshop.detail(app, id) {
             let header = format_detail_header(id, item.status(), &item.title);
+            let change_err = item.change_error_notice();
             let download = (item.subscription() != Some(false)).then_some(item.download).flatten();
             let related = bp.workshop.related_rows(app, id);
             caption(ui, f, &mut y, &header);
+            if let Some(err_notice) = change_err {
+                caption(ui, f, &mut y, err_notice);
+            }
             if let Some(ok) = download {
                 caption(ui, f, &mut y, if ok { t!("Last download succeeded") } else { t!("Last download failed") });
             }
@@ -344,19 +460,52 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         }
     } else {
         let ids = bp.workshop.listed_ids(app);
+        let returning = bp.workshop.restore_on_list || (bp.slide < 0.0 && bp.page_since == f.now);
+        let focused_vanished = bp.workshop.list_anchor.is_some_and(|a| {
+            a.owner == owner && a.app == app
+                && bp.focus.current == Some(item_row_id(owner, app, a.item))
+                && !ids.contains(&a.item)
+        });
+        let reveal_focus = returning || focused_vanished;
+        if reveal_focus {
+            bp.workshop.restore_on_list = false;
+            let target = resolve_list_target(owner, app, &ids, bp.workshop.list_anchor, back_id);
+            bp.focus.current = Some(target);
+            bp.focus.by_pointer = false;
+            bp.preferred = Some(target);
+        }
         if ids.is_empty() { caption(ui, f, &mut y, t!("No cached Workshop records.")); }
-        let mut first_item = true;
-        for id in ids {
-            let Some(item) = bp.workshop.detail(app, id) else { continue };
-            let label = format_item_label(id, &item.title);
-            let hint = item.summary();
+        let mut first_item = !reveal_focus;
+        for &id in &ids {
+            let Some((label, hint)) = bp.workshop.detail(app, id).map(|item| {
+                (format_item_label(id, &item.title), item.summary())
+            }) else { continue };
             let item_key = item_row_id(owner, app, id);
             if first_item {
                 bp.preferred = Some(item_key);
                 first_item = false;
             }
-            if compact_row(bp, ui, f, item_key, rect(y),
-                icons::CUBE, &label, hint).activated && active {
+            let bounds = rect(y);
+            let hit = compact_row(bp, ui, f, item_key, bounds, icons::CUBE, &label, hint);
+            if hit.focused {
+                bp.workshop.list_anchor = Some(ListAnchor {
+                    owner,
+                    app,
+                    item: id,
+                    neighbor: adjacent_neighbor(&ids, id),
+                });
+                if reveal_focus && !f.view.contains_rect(bounds) {
+                    bp.scroller("page").reveal(y - top, y - top + bounds.height(), f.view.height(), 12.0 * s);
+                }
+            }
+            if hit.activated && active {
+                bp.workshop.list_anchor = Some(ListAnchor {
+                    owner,
+                    app,
+                    item: id,
+                    neighbor: adjacent_neighbor(&ids, id),
+                });
+                bp.workshop.restore_on_list = true;
                 anchor_item(bp, owner, app, id);
                 bp.open(Page::Workshop(owner, app, Some(id)), f.now);
                 return 0.0;
@@ -691,5 +840,86 @@ mod tests {
         assert_eq!(bp.scroller("page").pos, 180.0);
         assert_eq!(title("\u{202e}\u{200f}\n\t "), "");
         assert_eq!(title(" \u{202a}Mod\u{202c} "), "Mod");
+    }
+
+    #[test]
+    fn subscribe_and_unsubscribe_errors_surface_notices_without_mutating_state() {
+        let mut h = History::default();
+        h.bind(41);
+
+        // Unobserved item error must not create a ghost entry.
+        h.event(&Event::WorkshopSubscribed { file_id: 7, result: Err("timeout".into()) });
+        assert!(h.detail(11, 7).is_none());
+
+        // Observed subscribed item preserves state and surfaces unsubscribe failure.
+        h.event(&detail());
+        h.event(&Event::WorkshopUnsubscribed { file_id: 7, result: Err("denied".into()) });
+        let row = h.detail(11, 7).unwrap();
+        assert_eq!(row.subscription(), Some(true));
+        assert_eq!(row.status(), t!("Subscribed"));
+        assert_eq!(row.summary(), t!("Unsubscribe failed"));
+        assert_eq!(
+            row.change_error_notice(),
+            Some(t!("Last unsubscribe request failed. Subscription state was not changed."))
+        );
+
+        // Successful unsubscribe clears the error notice cleanly.
+        h.event(&Event::WorkshopUnsubscribed { file_id: 7, result: Ok(()) });
+        let row = h.detail(11, 7).unwrap();
+        assert_eq!(row.subscription(), Some(false));
+        assert_eq!(row.summary(), t!("Unsubscribed"));
+        assert_eq!(row.change_error_notice(), None);
+
+        // Failed re-subscribe keeps Unsubscribed status and surfaces subscribe failure.
+        h.event(&Event::WorkshopSubscribed { file_id: 7, result: Err("offline".into()) });
+        let row = h.detail(11, 7).unwrap();
+        assert_eq!(row.subscription(), Some(false));
+        assert_eq!(row.summary(), t!("Subscribe failed"));
+        assert_eq!(
+            row.change_error_notice(),
+            Some(t!("Last subscribe request failed. Subscription state was not changed."))
+        );
+    }
+
+    #[test]
+    fn access_and_connection_notices_handle_offline_and_unauthenticated_states() {
+        assert_eq!(access_state(false, false, Some(41), 41, 11, true), AccessState::Ready);
+        assert_eq!(access_state(false, false, None, 41, 11, false), AccessState::Unauthenticated);
+        assert_eq!(access_state(false, true, Some(41), 41, 11, false), AccessState::Unauthenticated);
+        assert_eq!(access_state(false, false, Some(42), 41, 11, false), AccessState::AccountChanged);
+        assert_eq!(access_state(true, false, Some(41), 41, 11, true), AccessState::Invalid);
+        assert_eq!(access_state(false, false, Some(41), 41, 0, false), AccessState::Invalid);
+
+        assert_eq!(connection_notice(&client::Link::Online), None);
+        assert_eq!(
+            connection_notice(&client::Link::Offline),
+            Some(t!("Offline. Showing cached Workshop records only."))
+        );
+        assert_eq!(
+            connection_notice(&client::Link::Reconnecting { attempt: 2, retry_in: 5 }),
+            Some(t!("Reconnecting. Workshop updates will resume when online."))
+        );
+    }
+
+    #[test]
+    fn list_focus_preservation_falls_back_to_neighbor_on_refresh_and_back_navigation() {
+        let back = Id::unique(("ws-back", 41u64, 11u32, None::<u64>));
+        let ids = vec![7, 8, 9];
+        assert_eq!(adjacent_neighbor(&ids, 7), Some(8));
+        assert_eq!(adjacent_neighbor(&ids, 8), Some(9));
+        assert_eq!(adjacent_neighbor(&ids, 9), Some(8));
+        assert_eq!(adjacent_neighbor(&[7], 7), None);
+
+        let anchor = ListAnchor { owner: 41, app: 11, item: 8, neighbor: Some(9) };
+        // Reordered list keeps exact focused item.
+        assert_eq!(resolve_list_target(41, 11, &[9, 7, 8], Some(anchor), back), item_row_id(41, 11, 8));
+        // Vanished item falls back to its recorded neighbor rather than jumping to top.
+        assert_eq!(resolve_list_target(41, 11, &[7, 9], Some(anchor), back), item_row_id(41, 11, 9));
+        // If both item and neighbor vanished, falls back to first remaining item.
+        assert_eq!(resolve_list_target(41, 11, &[7], Some(anchor), back), item_row_id(41, 11, 7));
+        // Empty list falls back cleanly to Back.
+        assert_eq!(resolve_list_target(41, 11, &[], Some(anchor), back), back);
+        // Foreign owner/app anchor is ignored.
+        assert_eq!(resolve_list_target(42, 11, &[7, 9], Some(anchor), back), item_row_id(42, 11, 7));
     }
 }

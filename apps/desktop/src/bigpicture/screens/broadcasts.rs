@@ -4,6 +4,8 @@ use crate::builtin::community_home::{CommunityHome, PAGE};
 use client::feed::{ExploreQuery, Post, PostKind, Section};
 use model::SteamId;
 
+const LOAD_TIMEOUT_MS: i64 = 15_000;
+
 pub(super) fn with_home<R>(f: &mut Frame, use_home: impl FnOnce(&mut CommunityHome, &mut extensions::Ctx) -> R) -> Option<R> {
     let app = &mut *f.app;
     let env = extensions::Env {
@@ -48,22 +50,67 @@ fn session_key() -> Id {
     Id::unique("bp-broadcast-session")
 }
 
-/// Tracks account and connection transitions so cached live directories from
-/// before a disconnect or account switch cannot survive as stale "Live" rows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Tracks account, query, and connection transitions so cached live directories
+/// or stalled fetches from before a disconnect, language change, or account switch
+/// cannot survive as stale "Live" rows or an endless spinner.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct SessionState {
     owner: SteamId,
     online: bool,
+    last_query_key: String,
+    loading_since_ms: Option<i64>,
+    row_anchor: Option<(SteamId, u64, Option<u64>)>,
 }
 
 impl SessionState {
     fn observe(&mut self, owner: SteamId, online: bool) -> bool {
+        let account_changed = self.owner != 0 && self.owner != owner;
         let stale = !online
-            || (self.owner != 0 && self.owner != owner)
+            || account_changed
             || (self.owner == owner && !self.online && online);
+        if stale {
+            self.loading_since_ms = None;
+            if account_changed {
+                self.row_anchor = None;
+            }
+        }
         self.owner = owner;
         self.online = online;
         stale
+    }
+
+    fn observe_query(&mut self, query_key: &str) -> Option<String> {
+        if self.last_query_key == query_key {
+            return None;
+        }
+        let prev = if self.last_query_key.is_empty() {
+            None
+        } else {
+            self.loading_since_ms = None;
+            Some(std::mem::take(&mut self.last_query_key))
+        };
+        self.last_query_key = query_key.to_owned();
+        prev
+    }
+
+    fn begin_load(&mut self, now_ms: i64) {
+        self.loading_since_ms = Some(now_ms);
+    }
+
+    fn finish_load(&mut self) {
+        self.loading_since_ms = None;
+    }
+
+    fn load_timed_out(&self, now_ms: i64) -> bool {
+        self.loading_since_ms
+            .is_some_and(|start| now_ms.saturating_sub(start) >= LOAD_TIMEOUT_MS)
+    }
+
+    fn remaining_wait(&self, now_ms: i64) -> std::time::Duration {
+        let left_ms = self
+            .loading_since_ms
+            .map_or(LOAD_TIMEOUT_MS, |start| (LOAD_TIMEOUT_MS - now_ms.saturating_sub(start)).clamp(100, LOAD_TIMEOUT_MS));
+        std::time::Duration::from_millis(left_ms as u64)
     }
 }
 
@@ -81,6 +128,36 @@ fn offline_title(link: &client::Link) -> &'static str {
         client::Link::Reconnecting { .. } => t!("Reconnecting…"),
         _ => t!("Steam offline"),
     }
+}
+
+fn offline_body(link: &client::Link) -> &'static str {
+    match link {
+        client::Link::Reconnecting { .. } => t!("Check back later."),
+        _ => t!("This page needs a connection to Steam."),
+    }
+}
+
+fn adjacent_channel(ids: &[u64], target: u64) -> Option<u64> {
+    let pos = ids.iter().position(|&id| id == target)?;
+    ids.get(pos + 1).copied().or_else(|| pos.checked_sub(1).and_then(|i| ids.get(i).copied()))
+}
+
+fn resolve_broadcast_focus(
+    owner: SteamId,
+    ids: &[u64],
+    anchor: Option<(SteamId, u64, Option<u64>)>,
+) -> Option<Id> {
+    let (a_owner, id, neighbor) = anchor?;
+    if a_owner != owner {
+        return None;
+    }
+    if ids.contains(&id) {
+        return Some(row_id(owner, id));
+    }
+    neighbor
+        .filter(|n| ids.contains(n))
+        .or_else(|| ids.first().copied())
+        .map(|fallback| row_id(owner, fallback))
 }
 
 fn anchor_broadcast(bp: &mut BigPicture, owner: SteamId, id: u64) {
@@ -126,7 +203,14 @@ pub(super) fn page(
     {
         with_home(f, |home, _| home.close_broadcast());
         bp.broadcast_press = false;
-        ui.ctx().data_mut(|d| d.remove_temp::<SessionState>(session_key()));
+        if let Some(prev) = ui.ctx().data_mut(|d| {
+            let old = d.get_temp::<SessionState>(session_key());
+            d.remove_temp::<SessionState>(session_key());
+            old
+        }) && !prev.last_query_key.is_empty()
+        {
+            f.app.state.hub.explore.retain(|k, _| k != &prev.last_query_key);
+        }
         bp.back(f.now);
         return 0.0;
     }
@@ -138,11 +222,16 @@ pub(super) fn page(
     };
     let query_key = query.key();
     let online = f.app.state.online();
+    let now_ms = if f.now.is_finite() { (f.now * 1000.0).round() as i64 } else { 0 };
     let mut session = ui.ctx().data(|d| d.get_temp::<SessionState>(session_key())).unwrap_or_default();
-    if session.observe(owner, online) {
+    let old_query_key = session.observe_query(&query_key);
+    let session_stale = session.observe(owner, online);
+    if session_stale {
         f.app.state.hub.explore.retain(|k, _| k != &query_key);
     }
-    ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
+    if let Some(prev_key) = old_query_key {
+        f.app.state.hub.explore.retain(|k, _| k != &prev_key);
+    }
     let height = f.view.height();
     let active = bp.active
         && ui.ctx().current_pass_index() == 0
@@ -157,8 +246,10 @@ pub(super) fn page(
         let mute = active && f.x;
         let retry = active && f.y;
         if online
+            && !session_stale
             && with_home(f, |home, _| home.pad_show(ui, &theme, (owner, id), pause, mute, retry)) == Some(true)
         {
+            ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
             bp.focus.hide_ring();
             return height;
         }
@@ -170,6 +261,7 @@ pub(super) fn page(
         // Register the restored row before focus.end falls back to the tab bar.
         bp.back(f.now);
         if bp.page() != Page::Broadcasts(owner, None) {
+            ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
             return height;
         }
     } else {
@@ -192,57 +284,113 @@ pub(super) fn page(
             y,
             icons::MONITOR,
             title,
-            t!("Check back later."),
+            offline_body(&f.app.state.link),
             Some((icons::CARET_LEFT, t!("Back"))),
         ) == Some(true)
             && active
             && !bp.focus.moved
         {
+            ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
             bp.back(f.now);
+            return height;
         }
+        ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
         return height;
     }
-    let mut selected = None;
+    let mut selected: Option<(u64, Option<u64>)> = None;
     let mut fetch = false;
+    let mut clear_error_before_fetch = false;
     match f.app.state.hub.explore.get(&query_key) {
         None => {
-            // Keep A off the tab bar while the feed is loading. A distinct ID
-            // prevents a press on the placeholder from opening the first stream.
-            let key = Id::unique(("loading-broadcasts", owner));
-            let rect =
-                Rect::from_min_size(pos2(f.view.left() + f.pad, y), vec2(f.view.width() - 2.0 * f.pad, 62.0 * f.s));
-            compact_row(bp, ui, f, key, rect, icons::MONITOR, t!("Loading…"), "");
-            bp.preferred = Some(key);
-            fetch = active;
+            if session.load_timed_out(now_ms) {
+                let title = t!("Couldn't load broadcasts");
+                bp.preferred = Some(Id::unique(("bp-empty", title)));
+                if empty(
+                    bp,
+                    ui,
+                    f,
+                    y,
+                    icons::MONITOR,
+                    title,
+                    t!("Check back later."),
+                    Some((icons::REFRESH, t!("Retry"))),
+                ) == Some(true)
+                    && active
+                    && !bp.focus.moved
+                {
+                    session.begin_load(now_ms);
+                    fetch = true;
+                }
+            } else {
+                // Keep A off the tab bar while the feed is loading. A distinct ID
+                // prevents a press on the placeholder from opening the first stream.
+                if session.loading_since_ms.is_none() && active {
+                    session.begin_load(now_ms);
+                    fetch = true;
+                }
+                if session.loading_since_ms.is_some() {
+                    ui.ctx().request_repaint_after(session.remaining_wait(now_ms));
+                }
+                let key = Id::unique(("loading-broadcasts", owner));
+                let rect =
+                    Rect::from_min_size(pos2(f.view.left() + f.pad, y), vec2(f.view.width() - 2.0 * f.pad, 62.0 * f.s));
+                compact_row(bp, ui, f, key, rect, icons::MONITOR, t!("Loading…"), "");
+                bp.preferred = Some(key);
+            }
         }
         Some(Err(_)) => {
+            session.finish_load();
             let title = t!("Couldn't load broadcasts");
             bp.preferred = Some(Id::unique(("bp-empty", title)));
-            fetch = empty(
+            if empty(
                 bp,
                 ui,
                 f,
                 y,
                 icons::MONITOR,
                 title,
-                "",
+                t!("Check back later."),
                 Some((icons::REFRESH, t!("Retry"))),
             ) == Some(true)
                 && active
-                && !bp.focus.moved;
+                && !bp.focus.moved
+            {
+                clear_error_before_fetch = true;
+                fetch = true;
+            }
         }
         Some(Ok(feed)) => {
+            session.finish_load();
+            let live_ids: Vec<u64> = rows(&feed.posts).map(|(id, _)| id).collect();
+            let returning = watch.is_some() || (bp.slide < 0.0 && bp.page_since == f.now);
+            let focused_vanished = session.row_anchor.is_some_and(|(o, id, _)| {
+                o == owner && bp.focus.current == Some(row_id(owner, id)) && !live_ids.contains(&id)
+            });
+            let reveal_now = returning || focused_vanished;
+            if reveal_now
+                && let Some(target) = resolve_broadcast_focus(owner, &live_ids, session.row_anchor)
+            {
+                bp.focus.current = Some(target);
+                bp.focus.by_pointer = false;
+                bp.preferred = Some(target);
+            }
             let start = y;
             let width = f.view.width() - 2.0 * f.pad;
             for (id, post) in rows(&feed.posts) {
                 let key = row_id(owner, id);
-                if y == start {
+                if y == start && bp.preferred.is_none() {
                     bp.preferred = Some(key);
                 }
                 let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, y), vec2(width, 62.0 * f.s));
                 let hit = compact_row(bp, ui, f, key, rect, icons::MONITOR, &label(post), &format!("#{id}"));
+                if hit.focused {
+                    session.row_anchor = Some((owner, id, adjacent_channel(&live_ids, id)));
+                    if reveal_now && !f.view.contains_rect(rect) {
+                        bp.scroller("page").reveal(y - top, y - top + rect.height(), height, 12.0 * f.s);
+                    }
+                }
                 if hit.activated && active && !bp.focus.moved {
-                    selected = Some(id);
+                    selected = Some((id, adjacent_channel(&live_ids, id)));
                 }
                 y += 72.0 * f.s;
             }
@@ -267,20 +415,31 @@ pub(super) fn page(
     // A live directory can outlast its streams. Refresh only on request
     // and route it through the same per-query gate as desktop.
     if fetch || (active && f.y && !bp.focus.moved) {
+        if clear_error_before_fetch || f.app.state.hub.explore.get(&query_key).is_some_and(Result::is_err) {
+            f.app.state.hub.explore.retain(|k, _| k != &query_key);
+        }
+        session.begin_load(now_ms);
         if with_home(f, |home, ctx| home.pad_feed(ctx, query)).is_none() {
+            session.finish_load();
             with_home(f, |home, _| home.close_broadcast());
+            ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
             f.actions.push(Action::Toast(t!("This page isn't available").into()));
             bp.back(f.now);
+            return height;
         }
-    } else if let Some(id) = selected {
+    } else if let Some((id, neighbor)) = selected {
         if with_home(f, |home, _| home.pad_open(owner, id)) == Some(true) {
+            session.row_anchor = Some((owner, id, neighbor));
+            ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
             anchor_broadcast(bp, owner, id);
             bp.open(Page::Broadcasts(owner, Some(id)), f.now);
+            return (y - top).max(height);
         } else {
             with_home(f, |home, _| home.close_broadcast());
             f.actions.push(Action::Toast(t!("Couldn't play broadcast").into()));
         }
     }
+    ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
     (y - top).max(height)
 }
 
@@ -393,9 +552,51 @@ mod tests {
         }];
         assert_eq!(empty_list_title(&malformed_live), t!("Couldn't load broadcasts"));
         assert_eq!(offline_title(&client::Link::Offline), t!("Steam offline"));
+        assert_eq!(offline_body(&client::Link::Offline), t!("This page needs a connection to Steam."));
         assert_eq!(
             offline_title(&client::Link::Reconnecting { attempt: 1, retry_in: 5 }),
             t!("Reconnecting…")
         );
+        assert_eq!(
+            offline_body(&client::Link::Reconnecting { attempt: 1, retry_in: 5 }),
+            t!("Check back later.")
+        );
+    }
+
+    #[test]
+    fn broadcast_session_cancels_stale_query_loads_and_detects_timeout() {
+        let mut session = SessionState::default();
+        assert_eq!(session.observe_query("broadcasts:english"), None);
+        session.begin_load(1_000);
+        assert!(!session.load_timed_out(10_000));
+        assert!(session.load_timed_out(16_000));
+        assert_eq!(session.remaining_wait(11_000), std::time::Duration::from_millis(5_000));
+
+        // Changing language/query cancels the previous load and returns the stale key to purge.
+        assert_eq!(session.observe_query("broadcasts:schinese").as_deref(), Some("broadcasts:english"));
+        assert!(session.loading_since_ms.is_none());
+        assert!(!session.load_timed_out(20_000));
+
+        // Account switch drops both pending load and prior row anchor.
+        session.begin_load(20_000);
+        session.row_anchor = Some((7, 17, Some(3)));
+        assert!(session.observe(8, true));
+        assert!(session.loading_since_ms.is_none());
+        assert!(session.row_anchor.is_none());
+    }
+
+    #[test]
+    fn broadcast_focus_fallback_tracks_ended_stream_neighbor_cleanly() {
+        let ids = [3u64, 17, 25];
+        assert_eq!(adjacent_channel(&ids, 17), Some(25));
+        assert_eq!(adjacent_channel(&ids, 25), Some(17));
+        assert_eq!(adjacent_channel(&[17], 17), None);
+
+        let anchor = Some((7u64, 17u64, Some(25u64)));
+        assert_eq!(resolve_broadcast_focus(7, &[25, 3, 17], anchor), Some(row_id(7, 17)));
+        assert_eq!(resolve_broadcast_focus(7, &[3, 25], anchor), Some(row_id(7, 25)));
+        assert_eq!(resolve_broadcast_focus(7, &[3], anchor), Some(row_id(7, 3)));
+        assert_eq!(resolve_broadcast_focus(7, &[], anchor), None);
+        assert_eq!(resolve_broadcast_focus(8, &[3, 25], anchor), None);
     }
 }

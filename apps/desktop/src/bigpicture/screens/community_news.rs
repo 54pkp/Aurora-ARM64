@@ -45,6 +45,168 @@ impl View {
     }
 }
 
+fn session_key() -> Id {
+    Id::unique("bp-community-news-session")
+}
+
+fn game_row_id(owner: SteamId, app: AppId) -> Id {
+    Id::unique(("news-game", owner, app))
+}
+
+fn post_row_id(owner: SteamId, app: AppId, gid: u64) -> Id {
+    Id::unique(("news-post", owner, app, gid))
+}
+
+fn anchor_game(bp: &mut BigPicture, owner: SteamId, app: AppId) {
+    bp.focus.current = Some(game_row_id(owner, app));
+    bp.focus.by_pointer = false;
+}
+
+fn anchor_post(bp: &mut BigPicture, owner: SteamId, app: AppId, gid: u64) {
+    bp.focus.current = Some(post_row_id(owner, app, gid));
+    bp.focus.by_pointer = false;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SessionTransition {
+    purge_all: bool,
+    purge_errors: bool,
+}
+
+/// Tracks account, connection, and active app transitions so stale requests
+/// from a prior account, offline session, or abandoned game never keep the
+/// current view stuck loading or displaying foreign data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NewsSession {
+    owner: SteamId,
+    online: bool,
+    in_flight: Option<(SteamId, AppId)>,
+    stale_wait: bool,
+    post_anchor: Option<(SteamId, AppId, u64, Option<u64>)>,
+    pending_return_focus: Option<(SteamId, Id)>,
+}
+
+impl NewsSession {
+    fn observe(&mut self, owner: SteamId, online: bool) -> SessionTransition {
+        if self.owner != 0 && self.owner != owner {
+            *self = Self { owner, online, stale_wait: true, ..Default::default() };
+            return SessionTransition { purge_all: true, purge_errors: true };
+        }
+        if !online {
+            let had_flight = self.in_flight.take().is_some();
+            if had_flight || self.online {
+                self.stale_wait = true;
+            }
+            self.owner = owner;
+            self.online = false;
+            return SessionTransition { purge_all: false, purge_errors: false };
+        }
+        if self.owner == owner && !self.online && online {
+            self.in_flight = None;
+            self.stale_wait = true;
+            self.online = true;
+            return SessionTransition { purge_all: false, purge_errors: true };
+        }
+        self.owner = owner;
+        self.online = online;
+        SessionTransition { purge_all: false, purge_errors: false }
+    }
+
+    fn sync_active_app(&mut self, owner: SteamId, app: Option<AppId>) {
+        if let Some((req_owner, req_app)) = self.in_flight {
+            if req_owner != owner || Some(req_app) != app {
+                self.in_flight = None;
+                self.stale_wait = true;
+            }
+        }
+    }
+
+    fn start_request(&mut self, owner: SteamId, app: AppId) {
+        self.in_flight = Some((owner, app));
+        self.stale_wait = false;
+    }
+
+    fn finish_request(&mut self, owner: SteamId, app: AppId) {
+        if self.in_flight == Some((owner, app)) {
+            self.in_flight = None;
+        }
+    }
+
+    fn allows_wait(&self, owner: SteamId, app: AppId) -> bool {
+        self.online
+            && !self.stale_wait
+            && (self.in_flight.is_none() || self.in_flight == Some((owner, app)))
+    }
+}
+
+fn offline_title(link: &client::Link) -> &'static str {
+    match link {
+        client::Link::Reconnecting { .. } => t!("Reconnecting…"),
+        _ => t!("Steam offline"),
+    }
+}
+
+fn headline_empty_state(
+    online: bool,
+    link: &client::Link,
+    cached: Option<&Result<Vec<News>, String>>,
+    has_valid_items: bool,
+) -> Option<(&'static str, &'static str, bool)> {
+    if has_valid_items {
+        return None;
+    }
+    if !online {
+        return Some((offline_title(link), t!("This page needs a connection to Steam."), false));
+    }
+    match cached {
+        None | Some(Err(_)) => Some((t!("Couldn't load news"), t!("Check back later."), true)),
+        Some(Ok(list)) if list.is_empty() => {
+            Some((t!("No news yet"), t!("This game hasn't posted any news."), true))
+        }
+        Some(Ok(_)) => Some((t!("Article unavailable"), t!("Check back later."), true)),
+    }
+}
+
+fn sanitize_title(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .skip_while(|c| c.is_whitespace())
+        .take(96)
+        .collect();
+    clean.trim().to_owned()
+}
+
+fn adjacent_gid(gids: &[u64], target: u64) -> Option<u64> {
+    let pos = gids.iter().position(|&g| g == target)?;
+    gids.get(pos + 1).copied().or_else(|| pos.checked_sub(1).and_then(|i| gids.get(i).copied()))
+}
+
+fn resolve_post_focus(
+    owner: SteamId,
+    app: AppId,
+    gids: &[u64],
+    anchor: Option<(SteamId, AppId, u64, Option<u64>)>,
+) -> Option<Id> {
+    let (a_owner, a_app, gid, neighbor) = anchor?;
+    if a_owner != owner || a_app != app {
+        return None;
+    }
+    if gids.contains(&gid) {
+        return Some(post_row_id(owner, app, gid));
+    }
+    neighbor
+        .filter(|n| gids.contains(n))
+        .or_else(|| gids.first().copied())
+        .map(|id| post_row_id(owner, app, id))
+}
+
 fn request(f: &mut Frame, owner: SteamId, app: AppId) -> bool {
     if super::broadcasts::with_home(f, |home, ctx| home.pad_news(ctx, owner, app)).is_none() {
         f.actions.push(Action::Toast(t!("This page isn't available").into()));
@@ -98,9 +260,25 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     if f.app.demo || f.app.exiting || bp.in_game() || f.app.state.playing.is_some()
         || super::super::identity::viewer(&f.app.state) != Some(owner)
     {
+        ui.ctx().data_mut(|d| d.remove_temp::<NewsSession>(session_key()));
         bp.back(f.now);
         return 0.0;
     }
+    let online = f.app.state.online();
+    let mut session = ui.ctx().data(|d| d.get_temp::<NewsSession>(session_key())).unwrap_or_default();
+    let transition = session.observe(owner, online);
+    if transition.purge_all {
+        f.app.state.hub.news.clear();
+    } else if transition.purge_errors {
+        f.app.state.hub.news.retain(|_, res| res.is_ok());
+    }
+    let active_app = match &view {
+        View::Headlines(app) => Some(*app),
+        View::Article { app, .. } => Some(*app),
+        View::Games(_) => None,
+    };
+    session.sync_active_app(owner, active_app);
+
     let s = f.s;
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
@@ -114,6 +292,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         && bp.quick_access.is_none()
         && super::super::handoff::focused(ui.ctx());
     if let View::Article { title, text, .. } = &view {
+        ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
         // No selectable links in the text reader. Keep the fallback tab
         // from looking like the target of a controller press.
         bp.focus.hide_ring();
@@ -139,58 +318,103 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 _ => None,
             })
             .or_else(|| f.app.state.app_name(*id))
+            .map(sanitize_title)
             .unwrap_or_default();
-        let heading = format!("{} · {game}  #{id}", t!("News"));
+        let heading = if game.is_empty() {
+            format!("{} · #{id}", t!("News"))
+        } else {
+            format!("{} · {game}  #{id}", t!("News"))
+        };
         paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, &heading, w::font_bold(30.0 * s), f.t.text, width);
         y += 54.0 * s;
     } else {
         heading(ui, f, &mut y, t!("News"));
     }
+    if !online {
+        let banner = match &view {
+            View::Headlines(app) if f.app.state.hub.news.get(app).is_some_and(Result::is_ok) => {
+                t!("Offline. Showing cached news only.")
+            }
+            View::Games(_) => offline_title(&f.app.state.link),
+            _ => "",
+        };
+        if !banner.is_empty() {
+            let r = paint::wrapped(ui.painter(), pos2(left, y), banner, w::font(19.0 * s), f.t.text_dim, width, 2);
+            y = r.bottom() + 14.0 * s;
+        }
+    }
     let first = y;
-    let online = f.app.state.online();
-    // A pending read gets a single timeout wake. Expiry exposes Retry,
-    // including after eviction; drawing the list never starts a read.
+    // A pending read gets a single timeout wake only when it belongs to this
+    // active (owner, app) and online session. Drawing the list never starts a read.
     let wait = if let View::Headlines(app) = &view
-        && online
+        && session.allows_wait(owner, *app)
         && !f.app.state.hub.news.get(app).is_some_and(Result::is_ok)
     {
         super::broadcasts::with_home(f, |home, _| home.pad_news_wait(*app)).flatten()
     } else {
         None
     };
-    let mut next = None;
+    if let View::Headlines(app) = &view
+        && wait.is_none()
+        && f.app.state.hub.news.contains_key(app)
+    {
+        session.finish_request(owner, *app);
+    }
+
+    let mut reveal_return = bp.slide < 0.0 && bp.page_since == f.now;
+    if let Some((who, target)) = session.pending_return_focus {
+        if who == owner && matches!(view, View::Games(_)) {
+            session.pending_return_focus = None;
+            bp.focus.current = Some(target);
+            bp.focus.by_pointer = false;
+            bp.preferred = Some(target);
+            reveal_return = true;
+        }
+    }
+
+    let mut next: Option<(View, Option<AppId>, Option<u64>)> = None;
     let mut fetch = None;
-    let mut row = |bp: &mut BigPicture, id, title: &str, value: &str| {
-        if y == first {
+    let mut go_back_for: Option<AppId> = None;
+    let mut focused_post: Option<(AppId, u64, Option<u64>)> = None;
+    let mut row = |bp: &mut BigPicture, id, title: &str, value: &str, reveal_now: bool| {
+        if y == first && bp.preferred.is_none() {
             bp.preferred = Some(id);
         }
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, 62.0 * s));
         let hit = compact_row(bp, ui, f, id, rect, icons::NOTE, title, value);
         // Back normally restores the exact scroll offset. If a feed refresh
-        // moved this gid outside the viewport, reveal it once on return.
-        if hit.focused && bp.slide < 0.0 && bp.page_since == f.now && !f.view.contains_rect(rect) {
+        // moved this item outside the viewport, reveal it once on return.
+        if hit.focused && reveal_now && !f.view.contains_rect(rect) {
             bp.scroller("page").reveal(y - top, y - top + rect.height(), height, 12.0 * s);
         }
         y += 72.0 * s;
-        active && hit.activated && !bp.focus.moved
+        (hit.focused, active && hit.activated && !bp.focus.moved)
     };
     match view {
         View::Games(games) => {
             if games.is_empty() {
-                empty(
+                let title = t!("No games yet");
+                bp.preferred = Some(Id::unique(("bp-empty", title)));
+                if empty(
                     bp,
                     ui,
                     f,
                     first,
                     icons::NOTE,
-                    t!("No games yet"),
+                    title,
                     t!("News from the developers of your games shows here."),
-                    None,
-                );
+                    Some((icons::CARET_LEFT, t!("Back"))),
+                ) == Some(true)
+                    && active
+                    && !bp.focus.moved
+                {
+                    go_back_for = Some(0);
+                }
             }
             for (app, game) in games.iter() {
-                if row(bp, Id::unique(("news-game", owner, app)), game, &format!("#{app}")) {
-                    next = Some(View::Headlines(*app));
+                let (_, activated) = row(bp, game_row_id(owner, *app), game, &format!("#{app}"), reveal_return);
+                if activated {
+                    next = Some((View::Headlines(*app), Some(*app), None));
                     if online && !f.app.state.hub.news.contains_key(app) {
                         fetch = Some(*app);
                     }
@@ -199,35 +423,64 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             }
         }
         View::Headlines(app) => {
-            let mut message = None;
-            match (wait, f.app.state.hub.news.get(&app)) {
-                (Some(delay), _) => {
-                    ui.ctx().request_repaint_after(delay);
-                    row(bp, Id::unique(("pending-news", owner, app)), t!("Loading…"), "");
-                }
-                (_, None | Some(Err(_))) => {
-                    message = Some(if online { t!("Couldn't load news") } else { t!("Steam offline") })
-                }
-                (_, Some(Ok(list))) => {
-                    let mut present = false;
+            let mut has_valid = false;
+            if let Some(delay) = wait {
+                ui.ctx().request_repaint_after(delay);
+                let loading_id = Id::unique(("pending-news", owner, app));
+                bp.preferred = Some(loading_id);
+                row(bp, loading_id, t!("Loading…"), "", false);
+            } else {
+                let cached = f.app.state.hub.news.get(&app);
+                if let Some(Ok(list)) = cached {
+                    let gids: Vec<u64> = items(list).map(|(gid, _)| gid).collect();
+                    let focused_vanished = session.post_anchor.is_some_and(|(o, a, gid, _)| {
+                        o == owner && a == app
+                            && bp.focus.current == Some(post_row_id(owner, app, gid))
+                            && !gids.contains(&gid)
+                    });
+                    if (reveal_return || focused_vanished)
+                        && let Some(target) = resolve_post_focus(owner, app, &gids, session.post_anchor)
+                    {
+                        bp.focus.current = Some(target);
+                        bp.focus.by_pointer = false;
+                        bp.preferred = Some(target);
+                        reveal_return = true;
+                    }
                     for (gid, post) in items(list) {
-                        present = true;
+                        has_valid = true;
                         let title = if post.title.trim().is_empty() { t!("News") } else { post.title.trim() };
                         let date = if post.time == 0 { String::new() } else { ui::date(post.time) };
-                        if row(bp, Id::unique(("news-post", owner, app, gid)), title, &date) && !(online && f.y) {
-                            next = Some(View::article(app, gid, post));
+                        let (focused, activated) =
+                            row(bp, post_row_id(owner, app, gid), title, &date, reveal_return);
+                        if focused {
+                            focused_post = Some((app, gid, adjacent_gid(&gids, gid)));
+                        }
+                        if activated && !(online && f.y) {
+                            focused_post = Some((app, gid, adjacent_gid(&gids, gid)));
+                            next = Some((View::article(app, gid, post), Some(app), Some(gid)));
                             break;
                         }
                     }
-                    if !present {
-                        message = Some(if list.is_empty() { t!("No news yet") } else { t!("Article unavailable") });
-                    }
                 }
-            }
-            if let Some(label) = message {
-                let action = online.then_some((icons::REFRESH, t!("Retry")));
-                if empty(bp, ui, f, first, icons::NOTE, label, "", action) == Some(true) && active && !bp.focus.moved {
-                    fetch = Some(app);
+                if let Some((label, body_text, can_retry)) =
+                    headline_empty_state(online, &f.app.state.link, cached, has_valid)
+                {
+                    let action = if can_retry {
+                        Some((icons::REFRESH, t!("Retry")))
+                    } else {
+                        Some((icons::CARET_LEFT, t!("Back")))
+                    };
+                    bp.preferred = Some(Id::unique(("bp-empty", label)));
+                    if empty(bp, ui, f, first, icons::NOTE, label, body_text, action) == Some(true)
+                        && active
+                        && !bp.focus.moved
+                    {
+                        if can_retry {
+                            fetch = Some(app);
+                        } else {
+                            go_back_for = Some(app);
+                        }
+                    }
                 }
             }
             if online && active && f.y && !bp.focus.moved {
@@ -236,12 +489,33 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         }
         View::Article { .. } => unreachable!(),
     }
-    if let Some(app) = fetch
-        && !request(f, owner, app)
-    {
+    if let Some((app, gid, neighbor)) = focused_post {
+        session.post_anchor = Some((owner, app, gid, neighbor));
+    }
+    if let Some(back_app) = go_back_for {
+        if back_app != 0 {
+            session.pending_return_focus = Some((owner, game_row_id(owner, back_app)));
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
+        bp.back(f.now);
+        ui.ctx().request_repaint();
         return height;
     }
-    if let Some(view) = next {
+    if let Some(app) = fetch {
+        session.start_request(owner, app);
+        if !request(f, owner, app) {
+            session.finish_request(owner, app);
+            ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
+            return height;
+        }
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
+    if let Some((view, anchor_app, anchor_gid)) = next {
+        if let (Some(app), Some(gid)) = (anchor_app, anchor_gid) {
+            anchor_post(bp, owner, app, gid);
+        } else if let Some(app) = anchor_app {
+            anchor_game(bp, owner, app);
+        }
         bp.open(Page::CommunityNews(owner, view), f.now);
     }
     (y - top).max(height)
@@ -307,5 +581,97 @@ mod tests {
         assert!(article.contains(&"界".repeat(550)));
         assert_eq!(article.matches(t!("Spoiler")).count(), 1);
         assert!(!article.contains("private") && !article.contains("hidden") && !article.contains("target"));
+    }
+
+    #[test]
+    fn community_news_session_cancels_stale_account_app_and_offline_requests() {
+        let mut session = NewsSession::default();
+        assert_eq!(session.observe(7, true), SessionTransition { purge_all: false, purge_errors: false });
+        session.start_request(7, 570);
+        assert!(session.allows_wait(7, 570));
+        assert!(!session.allows_wait(7, 730));
+
+        // Switching to a different app cancels the stale app's in-flight state.
+        session.sync_active_app(7, Some(730));
+        assert!(session.in_flight.is_none());
+        assert!(!session.allows_wait(7, 570));
+        assert!(!session.allows_wait(7, 730));
+
+        // Starting a fresh request for the new app re-enables waiting for it.
+        session.start_request(7, 730);
+        assert!(session.allows_wait(7, 730));
+
+        // Going offline cancels in-flight wait; reconnecting clears stale errors.
+        assert_eq!(session.observe(7, false), SessionTransition { purge_all: false, purge_errors: false });
+        assert!(session.in_flight.is_none());
+        assert!(!session.allows_wait(7, 730));
+        assert_eq!(session.observe(7, true), SessionTransition { purge_all: false, purge_errors: true });
+        assert!(!session.allows_wait(7, 730));
+
+        // Switching accounts purges all cached news and cancels any in-flight wait.
+        session.start_request(7, 730);
+        assert_eq!(session.observe(8, true), SessionTransition { purge_all: true, purge_errors: true });
+        assert!(session.in_flight.is_none());
+        assert!(!session.allows_wait(8, 730));
+    }
+
+    #[test]
+    fn community_news_empty_error_and_offline_states_are_distinct() {
+        let online = client::Link::Online;
+        let offline = client::Link::Offline;
+        let reconnecting = client::Link::Reconnecting { attempt: 1, retry_in: 5 };
+        let empty_ok: Result<Vec<News>, String> = Ok(Vec::new());
+        let bad_gid_ok: Result<Vec<News>, String> = Ok(vec![News { id: "bad".into(), ..Default::default() }]);
+        let err: Result<Vec<News>, String> = Err("timeout".into());
+
+        assert_eq!(headline_empty_state(true, &online, Some(&empty_ok), true), None);
+        assert_eq!(headline_empty_state(false, &offline, Some(&empty_ok), true), None);
+        assert_eq!(
+            headline_empty_state(true, &online, Some(&empty_ok), false),
+            Some((t!("No news yet"), t!("This game hasn't posted any news."), true))
+        );
+        assert_eq!(
+            headline_empty_state(true, &online, Some(&bad_gid_ok), false),
+            Some((t!("Article unavailable"), t!("Check back later."), true))
+        );
+        assert_eq!(
+            headline_empty_state(true, &online, Some(&err), false),
+            Some((t!("Couldn't load news"), t!("Check back later."), true))
+        );
+        assert_eq!(
+            headline_empty_state(false, &offline, None, false),
+            Some((t!("Steam offline"), t!("This page needs a connection to Steam."), false))
+        );
+        assert_eq!(
+            headline_empty_state(false, &reconnecting, Some(&err), false),
+            Some((t!("Reconnecting…"), t!("This page needs a connection to Steam."), false))
+        );
+    }
+
+    #[test]
+    fn community_news_anchors_activated_row_and_falls_back_to_neighbor_after_refresh() {
+        let mut bp = BigPicture::default();
+        let games = Page::CommunityNews(7, View::Games(vec![(12, "A".into()), (15, "B".into())].into()));
+        bp.open(games.clone(), 1.0);
+        bp.focus.current = Some(game_row_id(7, 12));
+        bp.focus.by_pointer = true;
+        anchor_game(&mut bp, 7, 15);
+        bp.open(Page::CommunityNews(7, View::Headlines(15)), 2.0);
+        bp.back(3.0);
+        assert_eq!(bp.page(), games);
+        assert_eq!(bp.focus.current, Some(game_row_id(7, 15)));
+        assert!(!bp.focus.by_pointer);
+
+        // Post neighbor resolution across reorder and removal.
+        let gids = [10u64, 20, 30];
+        assert_eq!(adjacent_gid(&gids, 20), Some(30));
+        assert_eq!(adjacent_gid(&gids, 30), Some(20));
+        let anchor = Some((7u64, 15u32, 20u64, Some(30u64)));
+        assert_eq!(resolve_post_focus(7, 15, &[30, 10, 20], anchor), Some(post_row_id(7, 15, 20)));
+        assert_eq!(resolve_post_focus(7, 15, &[10, 30], anchor), Some(post_row_id(7, 15, 30)));
+        assert_eq!(resolve_post_focus(7, 15, &[10], anchor), Some(post_row_id(7, 15, 10)));
+        assert_eq!(resolve_post_focus(7, 15, &[], anchor), None);
+        assert_eq!(resolve_post_focus(8, 15, &[10, 30], anchor), None);
+        assert_eq!(sanitize_title(" \u{202e}Game\n\t "), "Game");
     }
 }

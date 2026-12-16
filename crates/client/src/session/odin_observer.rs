@@ -66,6 +66,20 @@ pub(super) fn report_unverified(
     }
 }
 
+/// Clean exit (status 0) after real active runtime without a verified game
+/// window: clear preparation state without emitting a false-positive error toast.
+pub(super) fn report_clean_unverified(
+    app_id: AppId,
+    relaunch: bool,
+    superseded: bool,
+    mut emit: impl FnMut(crate::Event),
+) {
+    emit(crate::Event::LaunchCancelled { app_id });
+    if !superseded && relaunch {
+        emit(crate::Event::RelaunchForSteamDrm { app_id });
+    }
+}
+
 pub(super) struct Probe {
     app_id: AppId,
     unit: String,
@@ -206,7 +220,7 @@ impl Probe {
             .ok()?
             .ok()?;
         let tree = verified_reply(scope, self.scope(None), tree)?;
-        Some(self.views.inspect(&tree, &members, |pid| {
+        Some(self.views.inspect_for_app(self.app_id, &tree, &members, |pid| {
             // Recheck membership after the IPC round trip. Only inspect
             // the comm of a candidate from this specific game's cgroup.
             let path = PathBuf::from(format!("/proc/{pid}"));
@@ -301,6 +315,15 @@ impl Probe {
                     let _ = tx.send((app_id, LaunchUpdate::Exited(None)));
                     return;
                 }
+                Some(Change::CleanExit) => {
+                    tracing::info!(
+                        app_id,
+                        elapsed_secs = start.elapsed().as_secs(),
+                        "launcher exited cleanly after runtime without a verified game window; suppressing error toast"
+                    );
+                    let _ = tx.send((app_id, LaunchUpdate::CleanExit));
+                    return;
+                }
                 Some(Change::Failed(code)) => {
                     tracing::warn!(app_id, ?code, "launcher closed before a game window was verified");
                     let reason = if cancelled {
@@ -332,7 +355,7 @@ impl Probe {
 
 #[cfg(test)]
 mod receipts {
-    use super::report_unverified;
+    use super::{report_clean_unverified, report_unverified};
     use crate::{Event, State};
 
     #[test]
@@ -377,6 +400,26 @@ mod receipts {
         });
         assert_eq!(prompts, 1);
         assert!(state.last_error.is_none());
+    }
+
+    #[test]
+    fn clean_unverified_exit_clears_preparation_without_emitting_error_toast() {
+        let mut state = State::default();
+        state.apply(&Event::GameLaunching { app_id: 553420 });
+        report_clean_unverified(553420, false, false, |event| state.apply(&event));
+        assert_eq!(state.launching, None);
+        assert!(state.last_error.is_none());
+
+        let mut events = Vec::new();
+        report_clean_unverified(553420, true, false, |event| events.push(event));
+        assert!(matches!(
+            events.as_slice(),
+            [Event::LaunchCancelled { app_id: 553420 }, Event::RelaunchForSteamDrm { app_id: 553420 }]
+        ));
+
+        let mut superseded_events = Vec::new();
+        report_clean_unverified(553420, true, true, |event| superseded_events.push(event));
+        assert!(matches!(superseded_events.as_slice(), [Event::LaunchCancelled { app_id: 553420 }]));
     }
 }
 

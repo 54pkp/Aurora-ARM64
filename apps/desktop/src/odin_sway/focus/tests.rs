@@ -713,3 +713,161 @@ async fn split_ipc_reads_survive_a_timer_and_a_late_dialog_cancels_the_switch() 
         };
     }
 }
+
+#[test]
+fn xwayland_proton_game_window_promotes_once_while_preserving_d04_and_multiwindow_launchers() {
+    let now = Instant::now();
+    let xw_event = |change: &str, v: View, mode: u8| {
+        json!({"change":change,"container":{"id":v.id,"pid":v.pid,"shell":"xwayland","fullscreen_mode":mode}})
+    };
+    let launcher_node = json!({
+        "pid": APP, "id": 7, "type": "con", "app_id": "SteamInRust",
+        "shell": "xdg_shell", "focused": false, "visible": true, "fullscreen_mode": 0
+    });
+    let game_node = |kind: &str, rect: (u32, u32), geom: (u32, u32)| {
+        json!({
+            "pid": MAIN.pid, "id": MAIN.id, "type": kind, "name": "Secret Legend",
+            "shell": "xwayland", "focused": true, "visible": true, "fullscreen_mode": 0,
+            "window_properties": {
+                "title": "Secret Legend",
+                "class": "steam_app_553420",
+                "instance": "steam_app_553420",
+                "transient_for": null,
+                "window_role": "",
+                "window_type": "normal"
+            },
+            "rect": {"width": rect.0, "height": rect.1},
+            "geometry": {"width": geom.0, "height": geom.1}
+        })
+    };
+
+    // 1. Fixed-size floating_con 1920x1080 Wine/Unity window promotes once.
+    let mut watch = Watch::new(APP, process);
+    let why = watch.event(&xw_event("new", MAIN, 0), now).unwrap();
+    assert_eq!(why, Reason::XwaylandGame { game: MAIN });
+    let floating_tree = json!({
+        "type": "workspace", "output": "DSI-1", "rect": {"width": 1920, "height": 1080},
+        "nodes": [launcher_node.clone()],
+        "floating_nodes": [game_node("floating_con", (1920, 1080), (1920, 1080))]
+    });
+    assert_eq!(watch.select(&floating_tree, why, now), Some(MAIN));
+
+    // Tiled window with a ~24px titlebar (1920x1056) also qualifies.
+    let titled_tree = json!({
+        "type": "workspace", "output": "DSI-1", "rect": {"width": 1920, "height": 1080},
+        "nodes": [launcher_node.clone(), game_node("con", (1920, 1056), (1920, 1056))],
+        "floating_nodes": []
+    });
+    assert_eq!(watch.select(&titled_tree, why, now), Some(MAIN));
+
+    // D04: 1x1 placeholder is NEVER promoted even with 1920x1080 rect.
+    let d04_placeholder = json!({
+        "type": "workspace", "output": "DSI-1", "rect": {"width": 1920, "height": 1080},
+        "nodes": [launcher_node.clone(), game_node("con", (1920, 1080), (1, 1))],
+        "floating_nodes": []
+    });
+    assert_eq!(watch.select(&d04_placeholder, why, now), None);
+
+    // Small launcher window (800x600) is NEVER promoted.
+    let small_launcher = json!({
+        "type": "workspace", "output": "DSI-1", "rect": {"width": 1920, "height": 1080},
+        "nodes": [launcher_node.clone()],
+        "floating_nodes": [game_node("floating_con", (800, 600), (800, 600))]
+    });
+    assert_eq!(watch.select(&small_launcher, why, now), None);
+
+    // Multi-window launcher (extra dialog / second window) is NEVER promoted.
+    let multi_window = json!({
+        "type": "workspace", "output": "DSI-1", "rect": {"width": 1920, "height": 1080},
+        "nodes": [launcher_node.clone(), game_node("con", (1920, 1080), (1920, 1080))],
+        "floating_nodes": [{"pid": MAIN.pid, "id": 300, "type": "floating_con", "focused": false}]
+    });
+    assert_eq!(watch.select(&multi_window, why, now), None);
+
+    // Consuming promotion prevents re-promotion on subsequent floating events.
+    watch.consume(why);
+    assert_eq!(watch.select(&floating_tree, why, now), None);
+    assert_eq!(watch.event(&xw_event("floating", MAIN, 0), now), None);
+
+    // Console helper (conhost.exe) never triggers XwaylandGame promotion.
+    let mut console_watch = Watch::new(APP, process);
+    assert_eq!(console_watch.event(&xw_event("new", AUX, 0), now), None);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn xwayland_game_ipc_issues_border_none_and_fullscreen_enable() {
+    use super::super::ipc::Events;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixStream,
+        time::timeout,
+    };
+    fn packet(kind: u32, v: Value) -> Vec<u8> {
+        let raw = serde_json::to_vec(&v).unwrap();
+        [
+            b"i3-ipc".as_slice(),
+            &(raw.len() as u32).to_ne_bytes(),
+            &kind.to_ne_bytes(),
+            &raw,
+        ]
+        .concat()
+    }
+    async fn exchange(command: &mut UnixStream, kind: u32, want: &str, response: Value) {
+        let mut header = [0u8; 14];
+        command.read_exact(&mut header).await.unwrap();
+        assert_eq!(&header[..6], b"i3-ipc");
+        assert_eq!(u32::from_ne_bytes(header[10..14].try_into().unwrap()), kind);
+        assert_eq!(u32::from_ne_bytes(header[6..10].try_into().unwrap()) as usize, want.len());
+        let mut body = vec![0u8; want.len()];
+        command.read_exact(&mut body).await.unwrap();
+        assert_eq!(body, want.as_bytes());
+        command.write_all(&packet(kind, response)).await.unwrap();
+    }
+    const WINDOW: u32 = 0x80000003;
+    let (mut compositor, stream) = UnixStream::pair().unwrap();
+    let (mut control, commands) = UnixStream::pair().unwrap();
+    let mut events = Events::mock_connection(stream, commands);
+    let floating_tree = json!({
+        "type": "workspace", "output": "DSI-1", "rect": {"width": 1920, "height": 1080},
+        "nodes": [{
+            "pid": APP, "id": 7, "type": "con", "app_id": "SteamInRust",
+            "shell": "xdg_shell", "focused": false, "visible": true, "fullscreen_mode": 0
+        }],
+        "floating_nodes": [{
+            "pid": MAIN.pid, "id": MAIN.id, "type": "floating_con", "name": "Secret Legend",
+            "shell": "xwayland", "focused": true, "visible": true, "fullscreen_mode": 0,
+            "window_properties": {
+                "title": "Secret Legend",
+                "class": "steam_app_553420",
+                "instance": "steam_app_553420",
+                "transient_for": null,
+                "window_type": "normal"
+            },
+            "rect": {"width": 1920, "height": 1080},
+            "geometry": {"width": 1920, "height": 1080}
+        }]
+    });
+    let scenario = async {
+        compositor
+            .write_all(&packet(
+                WINDOW,
+                json!({"change":"new","container":{"id":MAIN.id,"pid":MAIN.pid,"shell":"xwayland","fullscreen_mode":0}}),
+            ))
+            .await
+            .unwrap();
+        exchange(&mut control, 4, "", floating_tree.clone()).await;
+        exchange(&mut control, 4, "", floating_tree).await;
+        exchange(
+            &mut control,
+            0,
+            "[con_id=216 pid=201] border none, fullscreen enable",
+            json!([{"success":true}]),
+        )
+        .await;
+    };
+    tokio::select! {
+        state = events.run_with(APP, Watch::new(APP, process), false) => panic!("observer ended early: {state:?}"),
+        done = timeout(Duration::from_secs(2), scenario) => done.unwrap(),
+    }
+}

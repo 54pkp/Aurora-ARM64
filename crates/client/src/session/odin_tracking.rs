@@ -25,10 +25,17 @@ pub(super) enum Leader {
     Unknown,
 }
 
+/// Minimum observed active runtime before a clean exit (`code == Some(0)`)
+/// without a verified game window is treated as a quiet exit rather than a
+/// launch failure. Immediate wrapper exits and any non-zero/signal exit still
+/// surface an error.
+pub(super) const CLEAN_EXIT_MIN_RUNTIME: Duration = Duration::from_secs(8);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Change {
     Started,
     Failed(Option<i32>),
+    CleanExit,
     Stopped,
 }
 
@@ -37,6 +44,10 @@ pub(super) struct State {
     started: bool,
     done: bool,
     quiet: Option<Duration>,
+    first_active: Option<Duration>,
+    last_active: Option<Duration>,
+    saw_live: bool,
+    first_exit_after_live: Option<Duration>,
 }
 
 impl State {
@@ -44,9 +55,29 @@ impl State {
         self.started
     }
 
+    fn active_runtime(&self) -> Duration {
+        let Some(first) = self.first_active else {
+            return Duration::ZERO;
+        };
+        let last = match (self.last_active, self.first_exit_after_live) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => first,
+        };
+        last.saturating_sub(first)
+    }
+
     pub(super) fn observe(&mut self, elapsed: Duration, leader: Leader, scope: Scope, windows: Windows, cancelled: bool) -> Option<Change> {
         if self.done {
             return None;
+        }
+        if !cancelled && (leader == Leader::Live || scope == Scope::Active) {
+            self.first_active.get_or_insert(elapsed);
+            self.last_active = Some(elapsed);
+            if leader == Leader::Live {
+                self.saw_live = true;
+            }
         }
         if !self.started && !cancelled && leader != Leader::Unknown && scope == Scope::Active && windows == Windows::Game {
             self.started = true;
@@ -57,6 +88,9 @@ impl State {
             self.quiet = None;
             return None;
         };
+        if !cancelled && self.saw_live {
+            self.first_exit_after_live.get_or_insert(elapsed);
+        }
         if scope != Scope::Empty || windows != Windows::Empty {
             self.quiet = None;
             return None;
@@ -74,7 +108,13 @@ impl State {
             return None;
         }
         self.done = true;
-        Some(if self.started { Change::Stopped } else { Change::Failed(code) })
+        Some(if self.started {
+            Change::Stopped
+        } else if !cancelled && code == Some(0) && self.active_runtime() >= CLEAN_EXIT_MIN_RUNTIME {
+            Change::CleanExit
+        } else {
+            Change::Failed(code)
+        })
     }
 }
 
@@ -101,6 +141,73 @@ pub(super) fn owned_path<'a>(raw: &'a str, unit: &str) -> Option<&'a str> {
 
 type Key = (u64, u32);
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ProtonMatch {
+    ExactApp,
+    GenericProton,
+}
+
+fn box_size(rect: &Value) -> Option<(u64, u64)> {
+    Some((rect["width"].as_u64()?, rect["height"].as_u64()?))
+}
+
+/// D04: suppress 1x1 (or degenerate <=1px) placeholder surfaces from counting
+/// as verified game windows, even if Sway marked them fullscreen.
+fn is_placeholder_surface(node: &Value) -> bool {
+    if let Some((w, h)) = box_size(&node["rect"])
+        && (w <= 1 || h <= 1)
+    {
+        return true;
+    }
+    if let Some((w, h)) = box_size(&node["geometry"])
+        && (w > 0 || h > 0)
+        && (w <= 1 || h <= 1)
+    {
+        return true;
+    }
+    false
+}
+
+fn has_surface_at_least(node: &Value, min_width: u64, min_height: u64) -> bool {
+    for field in ["rect", "geometry"] {
+        if let Some((w, h)) = box_size(&node[field])
+            && w >= min_width
+            && h >= min_height
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_normal_xwayland(node: &Value) -> bool {
+    let p = &node["window_properties"];
+    p.is_object()
+        && p["transient_for"].is_null()
+        && (p["window_role"].is_null() || p["window_role"] == "")
+        && (p["window_type"].is_null() || p["window_type"] == "normal")
+}
+
+fn xwayland_proton_match(node: &Value, app_id: u32) -> Option<ProtonMatch> {
+    if app_id == 0 {
+        return None;
+    }
+    let p = &node["window_properties"];
+    let expected = format!("steam_app_{app_id}");
+    let mut generic = false;
+    for field in ["class", "instance"] {
+        if let Some(value) = p[field].as_str() {
+            if value.eq_ignore_ascii_case(&expected) {
+                return Some(ProtonMatch::ExactApp);
+            }
+            if value.eq_ignore_ascii_case("steam_proton") {
+                generic = true;
+            }
+        }
+    }
+    generic.then_some(ProtonMatch::GenericProton)
+}
+
 #[derive(Default)]
 pub(super) struct Views(BTreeSet<Key>);
 
@@ -109,16 +216,28 @@ impl Views {
         !self.0.is_empty()
     }
 
-    /// Confirm a tiled fullscreen client with a stable, in-scope PID.
-    /// A console, a transient and a launcher's dialog can keep the view
-    /// alive but do not start accounting. Never inspect window titles.
+    #[cfg(test)]
     pub(super) fn inspect(&mut self, tree: &Value, members: &BTreeSet<u32>, is_main: impl Fn(u32) -> bool) -> Windows {
+        self.inspect_for_app(0, tree, members, is_main)
+    }
+
+    /// Confirm a game client belonging to this launch scope.
+    /// A console helper, transient dialog, or D04 1x1 placeholder can keep the
+    /// view alive but does not start accounting. Never inspect window titles.
+    pub(super) fn inspect_for_app(
+        &mut self,
+        app_id: u32,
+        tree: &Value,
+        members: &BTreeSet<u32>,
+        is_main: impl Fn(u32) -> bool,
+    ) -> Windows {
         if tree["type"] != "root" || !tree["nodes"].is_array() {
             return Windows::Unknown;
         }
         let mut stack = vec![(tree, false)];
         let mut seen = BTreeSet::new();
         let mut game = false;
+        let mut scope_has_main: Option<bool> = None;
         while let Some((node, floating)) = stack.pop() {
             if !node["type"].is_string() {
                 return Windows::Unknown;
@@ -132,34 +251,64 @@ impl Views {
             let Some(id) = node["id"].as_u64().filter(|v| *v > 0) else {
                 continue;
             };
-            let Some(pid) = node["pid"].as_u64().and_then(|v| u32::try_from(v).ok()).filter(|v| *v > 1) else {
-                // Sway may lose the peer PID before unmapping its surface.
-                seen.extend(self.0.iter().copied().filter(|&(con, _)| con == id));
-                continue;
-            };
-            if !members.contains(&pid) {
-                if self.0.contains(&(id, pid)) {
-                    seen.insert((id, pid));
+            let pid = node["pid"].as_u64().and_then(|v| u32::try_from(v).ok()).filter(|v| *v > 1);
+            let fullscreen = !floating && node["type"] == "con" && matches!(node["fullscreen_mode"].as_u64(), Some(1 | 2));
+            let visible = node["visible"] != false;
+            let placeholder = is_placeholder_surface(node);
+
+            if let Some(pid) = pid
+                && members.contains(&pid)
+            {
+                seen.insert((id, pid));
+                if !placeholder && visible && is_main(pid) {
+                    game |= match node["shell"].as_str() {
+                        Some("xdg_shell") => fullscreen,
+                        Some("xwayland") if is_normal_xwayland(node) => {
+                            fullscreen
+                                || (matches!(node["type"].as_str(), Some("con" | "floating_con"))
+                                    && has_surface_at_least(node, 320, 200))
+                        }
+                        _ => false,
+                    };
                 }
                 continue;
             }
-            seen.insert((id, pid));
-            let shell = match node["shell"].as_str() {
-                Some("xdg_shell") => true,
-                Some("xwayland") => {
-                    let p = &node["window_properties"];
-                    p.get("transient_for").is_some_and(Value::is_null)
-                        && p["window_role"].is_null()
-                        && (p["window_type"].is_null() || p["window_type"] == "normal")
+
+            // Sway may lose the peer PID before unmapping its surface.
+            match pid {
+                None => seen.extend(self.0.iter().copied().filter(|&(con, _)| con == id)),
+                Some(pid) if self.0.contains(&(id, pid)) => {
+                    seen.insert((id, pid));
                 }
-                _ => false,
-            };
-            game |= !floating
-                && shell
-                && node["type"] == "con"
-                && matches!(node["fullscreen_mode"].as_u64(), Some(1 | 2))
-                && node["visible"] != false
-                && is_main(pid);
+                Some(_) => {}
+            }
+
+            // Under Proton/Wine + SteamLinuxRuntime (srt-bwrap), XWayland
+            // _NET_WM_PID can be absent or container-namespaced while the host
+            // cgroup still holds the live game process(es). Match Proton's
+            // WM_CLASS only when our scope actively contains a main process.
+            if !members.is_empty()
+                && node["shell"] == "xwayland"
+                && is_normal_xwayland(node)
+                && let Some(matched) = xwayland_proton_match(node, app_id)
+                && *scope_has_main.get_or_insert_with(|| members.iter().any(|&p| is_main(p)))
+            {
+                seen.insert((id, pid.unwrap_or(0)));
+                let size_ok = match matched {
+                    ProtonMatch::ExactApp => has_surface_at_least(node, 320, 200),
+                    ProtonMatch::GenericProton => {
+                        (pid.is_none() && has_surface_at_least(node, 320, 200))
+                            || has_surface_at_least(node, 800, 600)
+                    }
+                };
+                if !placeholder
+                    && visible
+                    && (fullscreen
+                        || (matches!(node["type"].as_str(), Some("con" | "floating_con")) && size_ok))
+                {
+                    game = true;
+                }
+            }
         }
         self.0 = seen;
         if game {
@@ -356,5 +505,280 @@ mod tests {
             node[key] = value;
             assert_eq!(views.inspect(&tree(node), &members, |_| true), Windows::Other);
         }
+    }
+
+    #[test]
+    fn proton_xwayland_game_windows_verify_regardless_of_title_floating_or_namespaced_pid() {
+        const TUNIC_APP_ID: u32 = 553420;
+        let members = BTreeSet::from([18423, 18450]);
+
+        // 1. Live TUNIC catch: host PID in scope, mismatched window title
+        //    "Secret Legend", floating_con at 1920x1080 with fullscreen_mode 0
+        //    and omitted transient_for / empty window_role.
+        let mut views = Views::default();
+        let floating_tunic = json!({
+            "type": "root",
+            "nodes": [],
+            "floating_nodes": [{
+                "type": "floating_con",
+                "id": 91,
+                "name": "Secret Legend",
+                "shell": "xwayland",
+                "pid": 18450,
+                "fullscreen_mode": 0,
+                "visible": true,
+                "rect": {"width": 1920, "height": 1080},
+                "geometry": {"width": 1920, "height": 1080},
+                "window_properties": {
+                    "title": "Secret Legend",
+                    "class": "steam_app_553420",
+                    "instance": "steam_app_553420",
+                    "window_role": "",
+                    "window_type": "normal"
+                }
+            }]
+        });
+        assert_eq!(
+            views.inspect_for_app(TUNIC_APP_ID, &floating_tunic, &members, |pid| pid == 18450),
+            Windows::Game
+        );
+
+        // 2. Non-fullscreen tiled XWayland window after D04 deferral.
+        let mut views = Views::default();
+        let tiled_non_fs = tree(json!({
+            "type": "con",
+            "id": 92,
+            "name": "Secret Legend",
+            "shell": "xwayland",
+            "pid": 18450,
+            "fullscreen_mode": 0,
+            "visible": true,
+            "rect": {"width": 1920, "height": 1056},
+            "geometry": {"width": 1920, "height": 1056},
+            "window_properties": {
+                "title": "Secret Legend",
+                "class": "steam_proton",
+                "instance": "steam_proton",
+                "transient_for": null,
+                "window_type": "normal"
+            }
+        }));
+        assert_eq!(
+            views.inspect_for_app(TUNIC_APP_ID, &tiled_non_fs, &members, |pid| pid == 18450),
+            Windows::Game
+        );
+
+        // 3. Container-namespaced _NET_WM_PID (e.g. srt-bwrap PID 42 != host
+        //    cgroup PID 18450) matched via exact steam_app_<app_id>, plus
+        //    delayed unmap retention once cgroup empties.
+        let mut views = Views::default();
+        let namespaced = tree(json!({
+            "type": "con",
+            "id": 93,
+            "name": "Secret Legend",
+            "shell": "xwayland",
+            "pid": 42,
+            "fullscreen_mode": 0,
+            "visible": true,
+            "rect": {"width": 1920, "height": 1080},
+            "geometry": {"width": 1920, "height": 1080},
+            "window_properties": {
+                "title": "Secret Legend",
+                "class": "steam_app_553420",
+                "instance": "steam_app_553420",
+                "transient_for": null,
+                "window_type": "normal"
+            }
+        }));
+        assert_eq!(
+            views.inspect_for_app(TUNIC_APP_ID, &namespaced, &members, |pid| pid == 18450),
+            Windows::Game
+        );
+        // Wrong app_id does not match container-namespaced window.
+        let mut other_views = Views::default();
+        assert_eq!(
+            other_views.inspect_for_app(999999, &namespaced, &members, |pid| pid == 18450),
+            Windows::Empty
+        );
+        // Scope containing only console helpers never confirms via WM_CLASS.
+        let mut helper_only = Views::default();
+        assert_eq!(
+            helper_only.inspect_for_app(TUNIC_APP_ID, &namespaced, &members, |_| false),
+            Windows::Empty
+        );
+        // Retained during delayed unmap, then empty once unmapped.
+        assert_eq!(
+            views.inspect_for_app(TUNIC_APP_ID, &namespaced, &BTreeSet::new(), |_| panic!()),
+            Windows::Other
+        );
+        assert_eq!(
+            views.inspect_for_app(TUNIC_APP_ID, &json!({"type":"root","nodes":[]}), &BTreeSet::new(), |_| panic!()),
+            Windows::Empty
+        );
+
+        // 4. Host-owned console helper with steam_app_<app_id> is still rejected
+        //    (never falls through to WM_CLASS when PID is in members).
+        let mut console_views = Views::default();
+        let mut console_node = tiled_non_fs.clone();
+        console_node["nodes"][0]["window_properties"]["class"] = json!("steam_app_553420");
+        assert_eq!(
+            console_views.inspect_for_app(TUNIC_APP_ID, &console_node, &members, |_| false),
+            Windows::Other
+        );
+
+        // 5. Dialogs remain rejected even with steam_app_<app_id> and large size.
+        let mut dialog_views = Views::default();
+        let mut dialog = namespaced.clone();
+        dialog["nodes"][0]["window_properties"]["window_type"] = json!("dialog");
+        assert_eq!(
+            dialog_views.inspect_for_app(TUNIC_APP_ID, &dialog, &members, |pid| pid == 18450),
+            Windows::Empty
+        );
+    }
+
+    #[test]
+    fn d04_one_by_one_placeholder_is_suppressed_until_real_game_surface_maps() {
+        const APP_ID: u32 = 553420;
+        let members = BTreeSet::from([5001]);
+        let mut views = Views::default();
+
+        // 1x1 geometry placeholder is suppressed even if Sway marked it fullscreen.
+        let placeholder_geom = tree(json!({
+            "type": "con",
+            "id": 101,
+            "shell": "xwayland",
+            "pid": 5001,
+            "fullscreen_mode": 1,
+            "visible": true,
+            "rect": {"width": 1920, "height": 1080},
+            "geometry": {"width": 1, "height": 1},
+            "window_properties": {
+                "class": "steam_app_553420",
+                "transient_for": null,
+                "window_type": "normal"
+            }
+        }));
+        assert_eq!(
+            views.inspect_for_app(APP_ID, &placeholder_geom, &members, |_| true),
+            Windows::Other
+        );
+
+        // 1x1 rect placeholder is also suppressed.
+        let placeholder_rect = tree(json!({
+            "type": "con",
+            "id": 101,
+            "shell": "xwayland",
+            "pid": 5001,
+            "fullscreen_mode": 0,
+            "visible": true,
+            "rect": {"width": 1, "height": 1},
+            "window_properties": {
+                "class": "steam_app_553420",
+                "transient_for": null,
+                "window_type": "normal"
+            }
+        }));
+        assert_eq!(
+            views.inspect_for_app(APP_ID, &placeholder_rect, &members, |_| true),
+            Windows::Other
+        );
+
+        // Once the window resizes to the real 1920x1080 surface, it verifies.
+        let real_game = tree(json!({
+            "type": "con",
+            "id": 101,
+            "shell": "xwayland",
+            "pid": 5001,
+            "fullscreen_mode": 0,
+            "visible": true,
+            "rect": {"width": 1920, "height": 1080},
+            "geometry": {"width": 1920, "height": 1080},
+            "window_properties": {
+                "class": "steam_app_553420",
+                "transient_for": null,
+                "window_type": "normal"
+            }
+        }));
+        assert_eq!(
+            views.inspect_for_app(APP_ID, &real_game, &members, |_| true),
+            Windows::Game
+        );
+
+        // Native Wayland (xdg_shell) nodes often report 0x0 geometry with a
+        // real 1920x1080 rect and must NOT be treated as 1x1 placeholders.
+        let mut wayland_views = Views::default();
+        let wayland_game = tree(json!({
+            "type": "con",
+            "id": 102,
+            "shell": "xdg_shell",
+            "pid": 5001,
+            "fullscreen_mode": 1,
+            "visible": true,
+            "rect": {"width": 1920, "height": 1080},
+            "geometry": {"width": 0, "height": 0}
+        }));
+        assert_eq!(
+            wayland_views.inspect_for_app(APP_ID, &wayland_game, &members, |_| true),
+            Windows::Game
+        );
+    }
+
+    #[test]
+    fn clean_exit_after_real_runtime_never_reports_false_positive_failure() {
+        // 1. Launcher stays live for 30s (e.g. Proton/reaper), then exits cleanly with 0.
+        let mut s = State::default();
+        assert_eq!(s.observe(Duration::ZERO, Leader::Live, Scope::Active, Windows::Empty, false), None);
+        assert_eq!(s.observe(Duration::from_secs(15), Leader::Live, Scope::Active, Windows::Other, false), None);
+        assert_eq!(s.observe(Duration::from_secs(30), Leader::Exited(Some(0)), Scope::Empty, Windows::Empty, false), None);
+        assert_eq!(s.observe(Duration::from_secs(31), Leader::Exited(Some(0)), Scope::Empty, Windows::Empty, false), None);
+        assert_eq!(
+            s.observe(Duration::from_secs(32), Leader::Exited(Some(0)), Scope::Empty, Windows::Empty, false),
+            Some(Change::CleanExit)
+        );
+        assert!(!s.started());
+        assert_eq!(s.observe(Duration::from_secs(35), Leader::Exited(Some(0)), Scope::Empty, Windows::Empty, false), None);
+
+        // 2. Detached Proton child: wrapper exits 0 at 1s, cgroup stays Active for 30s.
+        let mut detached = State::default();
+        assert_eq!(detached.observe(Duration::ZERO, Leader::Live, Scope::Active, Windows::Empty, false), None);
+        assert_eq!(detached.observe(Duration::from_secs(1), Leader::Exited(Some(0)), Scope::Active, Windows::Other, false), None);
+        assert_eq!(detached.observe(Duration::from_secs(30), Leader::Exited(Some(0)), Scope::Active, Windows::Other, false), None);
+        assert_eq!(detached.observe(Duration::from_secs(31), Leader::Exited(Some(0)), Scope::Empty, Windows::Empty, false), None);
+        assert_eq!(
+            detached.observe(Duration::from_secs(33), Leader::Exited(Some(0)), Scope::Empty, Windows::Empty, false),
+            Some(Change::CleanExit)
+        );
+    }
+
+    #[test]
+    fn immediate_exit_or_nonzero_crash_still_reports_failure() {
+        // 1. Short clean exit (< CLEAN_EXIT_MIN_RUNTIME) without a game window still fails.
+        let mut quick = State::default();
+        assert_eq!(quick.observe(Duration::ZERO, Leader::Live, Scope::Active, Windows::Empty, false), None);
+        assert_eq!(quick.observe(Duration::from_secs(3), Leader::Exited(Some(0)), Scope::Empty, Windows::Empty, false), None);
+        assert_eq!(
+            quick.observe(Duration::from_secs(5), Leader::Exited(Some(0)), Scope::Empty, Windows::Empty, false),
+            Some(Change::Failed(Some(0)))
+        );
+
+        // 2. Non-zero exit or signal crash STILL fails even after 30s runtime.
+        for code in [Some(1), Some(127), None] {
+            let mut crashed = State::default();
+            assert_eq!(crashed.observe(Duration::ZERO, Leader::Live, Scope::Active, Windows::Other, false), None);
+            assert_eq!(crashed.observe(Duration::from_secs(30), Leader::Exited(code), Scope::Empty, Windows::Empty, false), None);
+            assert_eq!(
+                crashed.observe(Duration::from_secs(32), Leader::Exited(code), Scope::Empty, Windows::Empty, false),
+                Some(Change::Failed(code))
+            );
+        }
+
+        // 3. User-cancelled launch with exit 0 after 30s reports Failed (cancelled), not CleanExit.
+        let mut cancelled = State::default();
+        assert_eq!(cancelled.observe(Duration::ZERO, Leader::Live, Scope::Active, Windows::Other, false), None);
+        assert_eq!(cancelled.observe(Duration::from_secs(30), Leader::Live, Scope::Active, Windows::Other, false), None);
+        assert_eq!(
+            cancelled.observe(Duration::from_secs(31), Leader::Exited(Some(0)), Scope::Empty, Windows::Empty, true),
+            Some(Change::Failed(Some(0)))
+        );
     }
 }

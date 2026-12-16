@@ -261,7 +261,30 @@ impl ProfileState {
                 self.comment_draft.clear();
                 self.comment_open = false;
             }
-            Event::LoggedIn { .. } | Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => {
+            Event::LoggedIn { .. } => {
+                self.requested.clear();
+                self.games_requested.clear();
+                self.lists_requested.clear();
+                self.showcase_requested.clear();
+                self.social_requested.clear();
+                self.edit.asked_locations.clear();
+                self.edit.badges_asked = false;
+                self.edit.asked = false;
+                self.edit.reloading = false;
+                if self.edit.batch.interrupt() {
+                    actions.push(Action::Toast(t!("Could not confirm the write. Check the saved value before trying again.").into()));
+                }
+            }
+            Event::Link(client::Link::Online) => {
+                self.requested.clear();
+                self.games_requested.clear();
+                self.lists_requested.clear();
+                self.showcase_requested.clear();
+                self.social_requested.clear();
+                self.edit.asked_locations.clear();
+                self.edit.badges_asked = false;
+            }
+            Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => {
                 self.edit.asked = false;
                 self.edit.reloading = false;
                 if self.edit.batch.interrupt() {
@@ -316,6 +339,9 @@ impl ProfileState {
     }
 
     fn request_social(&mut self, state: &client::State, client: &client::Client, id: SteamId) {
+        if id == 0 || !can_fetch(state) {
+            return;
+        }
         let have_badges = state.badges.contains_key(&id);
         let have_comments = state.comments.contains_key(&id);
         if have_badges && have_comments {
@@ -334,6 +360,191 @@ impl ProfileState {
         if self.lists_requested.insert((id, 3, 0)) {
             client.send(Command::LoadGroups { steam_id: id });
         }
+    }
+}
+
+fn can_fetch(state: &client::State) -> bool {
+    state.online() && state.phase == client::state::Phase::LoggedIn && state.steam_id != 0
+}
+
+fn offline_status_label(state: &client::State) -> &'static str {
+    if state.phase == client::state::Phase::LoggedIn
+        && state.steam_id != 0
+        && matches!(state.link, client::Link::Reconnecting { .. })
+    {
+        t!("Reconnecting…")
+    } else {
+        t!("You're offline")
+    }
+}
+
+fn safe_unit_progress(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn clamp_achievement_percent(pct: f32) -> f32 {
+    if pct.is_finite() {
+        pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    }
+}
+
+fn achievement_unlock_pct(unlocked: u32, total: u32) -> u8 {
+    if total == 0 {
+        return 0;
+    }
+    let done = unlocked.min(total);
+    ((u64::from(done) * 100) / u64::from(total)).min(100) as u8
+}
+
+fn achievement_progress_ratio(unlocked: u32, total: u32) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    safe_unit_progress(unlocked.min(total) as f32 / total as f32)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct AchievementLabel {
+    title: String,
+    description: String,
+    rarity_pct: f32,
+    hidden: bool,
+}
+
+fn format_achievement_label(a: &model::Achievement) -> AchievementLabel {
+    let hidden = a.hidden && !a.unlocked;
+    let rarity_pct = clamp_achievement_percent(a.global_percent);
+    if hidden {
+        return AchievementLabel {
+            title: t!("Hidden achievement").to_string(),
+            description: t!("Hidden until you unlock it").to_string(),
+            rarity_pct,
+            hidden: true,
+        };
+    }
+    let trimmed = a.name.trim();
+    let title = if trimmed.is_empty() {
+        t!("Achievements").to_string()
+    } else {
+        trimmed.to_string()
+    };
+    AchievementLabel {
+        title,
+        description: a.description.trim().to_string(),
+        rarity_pct,
+        hidden: false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProfileAchievementSummary {
+    games: usize,
+    unlocked: u32,
+    total: u32,
+    pct: u8,
+}
+
+fn summarize_achievements(state: &client::State) -> Option<ProfileAchievementSummary> {
+    let mut games = 0usize;
+    let mut unlocked = 0u32;
+    let mut total = 0u32;
+    for &(got, all) in state.achievements.values() {
+        if all == 0 {
+            continue;
+        }
+        games += 1;
+        unlocked = unlocked.saturating_add(got.min(all));
+        total = total.saturating_add(all);
+    }
+    if total == 0 {
+        return None;
+    }
+    Some(ProfileAchievementSummary {
+        games,
+        unlocked,
+        total,
+        pct: achievement_unlock_pct(unlocked, total),
+    })
+}
+
+fn set_focus(bp: &mut BigPicture, id: Id) {
+    bp.focus.current = Some(id);
+    bp.focus.by_pointer = false;
+    bp.focus.moved = true;
+    bp.preferred = Some(id);
+}
+
+fn boundary_pagination_focus(prev_id: Id, next_id: Id, fallback: Id, page: u32, pages: u32, went_prev: bool) -> Id {
+    if went_prev {
+        if page > 1 {
+            prev_id
+        } else if pages > 1 {
+            next_id
+        } else {
+            fallback
+        }
+    } else if page < pages {
+        next_id
+    } else if page > 1 {
+        prev_id
+    } else {
+        fallback
+    }
+}
+
+fn back_empty(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: f32, icon: &str, title: &str, body: &str) -> bool {
+    bp.preferred = Some(Id::unique(("bp-empty", title)));
+    empty(bp, ui, f, y, icon, title, body, Some((icons::CARET_LEFT, t!("Back")))) == Some(true)
+}
+
+fn local_player_games(state: &client::State, local: &local::LocalState) -> Vec<model::PlayerGame> {
+    crate::offline_ui::personal_games(state, local)
+        .iter()
+        .map(|g| model::PlayerGame {
+            app_id: g.app_id,
+            name: g.name.clone(),
+            playtime_minutes: g.playtime_minutes.unwrap_or(0),
+            playtime_2weeks: 0,
+            last_played: g.last_played,
+            icon: None,
+        })
+        .collect()
+}
+
+enum ProfileGamesData {
+    Loaded(Vec<model::PlayerGame>),
+    Loading,
+    Offline,
+    Error(String),
+}
+
+fn resolve_profile_games(state: &client::State, local: &local::LocalState, id: SteamId, mine: bool) -> ProfileGamesData {
+    match state.player_games.get(&id) {
+        Some(Ok(g)) if mine && g.is_empty() => ProfileGamesData::Loaded(local_player_games(state, local)),
+        Some(Ok(g)) => ProfileGamesData::Loaded(g.clone()),
+        Some(Err(e)) => {
+            if mine && !can_fetch(state) {
+                let local_games = local_player_games(state, local);
+                if !local_games.is_empty() {
+                    return ProfileGamesData::Loaded(local_games);
+                }
+            }
+            ProfileGamesData::Error(e.clone())
+        }
+        None if !can_fetch(state) => {
+            if mine {
+                ProfileGamesData::Loaded(local_player_games(state, local))
+            } else {
+                ProfileGamesData::Offline
+            }
+        }
+        None => ProfileGamesData::Loading,
     }
 }
 
@@ -460,8 +671,9 @@ fn plain_markup(raw: &str) -> String {
 }
 
 fn ensure_profile_loaded(bp: &mut BigPicture, f: &Frame, id: SteamId) -> (bool, bool, Visibility) {
-    let mine = id == f.app.state.steam_id;
-    if id != 0 && !f.app.state.profiles.contains_key(&id) && bp.profile.requested.insert(id) {
+    let mine = id != 0 && id == f.app.state.steam_id;
+    let online = can_fetch(&f.app.state);
+    if id != 0 && online && !f.app.state.profiles.contains_key(&id) && bp.profile.requested.insert(id) {
         f.app.client.send(Command::LoadProfile { steam_id: id });
     }
     let friend = f.app.state.friends.get(&id) == Some(&Relationship::Friend);
@@ -472,17 +684,25 @@ fn ensure_profile_loaded(bp: &mut BigPicture, f: &Frame, id: SteamId) -> (bool, 
             Visibility::FriendsOnly => friend,
             Visibility::Private => false,
         };
-    if id != 0 && open && !f.app.state.player_games.contains_key(&id) && bp.profile.games_requested.insert(id) {
+    if id != 0 && online && open && !f.app.state.player_games.contains_key(&id) && bp.profile.games_requested.insert(id) {
         f.app.client.send(Command::LoadPlayerGames { steam_id: id, language: lang() });
     }
     (mine, open, visibility)
 }
 
 fn profile_display_name(state: &client::State, id: SteamId) -> String {
-    if id == state.steam_id && !state.persona_name.is_empty() {
-        state.persona_name.clone()
+    if id != 0 && id == state.steam_id && !state.persona_name.trim().is_empty() {
+        return state.persona_name.trim().to_string();
+    }
+    if id == 0 {
+        return t!("Unknown").to_string();
+    }
+    let display = state.persona(id).display_name();
+    let trimmed = display.trim();
+    if !trimmed.is_empty() && trimmed != "0" {
+        trimmed.to_string()
     } else {
-        state.persona(id).name
+        t!("Friend {id}", id = id)
     }
 }
 
@@ -492,8 +712,15 @@ fn profile_display_name(state: &client::State, id: SteamId) -> String {
 
 pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, raw_id: SteamId) -> f32 {
     let id = if raw_id == 0 { f.app.state.steam_id } else { raw_id };
-    let (mine, open, visibility) = ensure_profile_loaded(bp, f, id);
     let s = f.s;
+    if id == 0 {
+        if back_empty(bp, ui, f, top + 24.0 * s, icons::USER_CIRCLE, t!("Couldn't open this profile"), t!("This page needs a connection to Steam.")) {
+            bp.back(f.now);
+        }
+        return 360.0 * s;
+    }
+    let (mine, open, visibility) = ensure_profile_loaded(bp, f, id);
+    let online = can_fetch(&f.app.state);
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).min(1380.0 * s);
     let mut y = top + 24.0 * s;
@@ -569,6 +796,10 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
             }
             Some(_) => {
                 paint::line(p, pos2(tx, ty), Align2::LEFT_TOP, t!("No profile summary yet."), w::font(17.0 * s), f.t.text_faint, tw);
+                ty += 24.0 * s;
+            }
+            None if !online => {
+                paint::line(p, pos2(tx, ty), Align2::LEFT_TOP, offline_status_label(&f.app.state), w::font(17.0 * s), f.t.away, tw);
                 ty += 24.0 * s;
             }
             None => {
@@ -674,12 +905,14 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
         } else {
             t!("This profile is private")
         };
-        empty(bp, ui, f, y, icons::LOCK_SIMPLE, title, t!("Games, inventory and friends are hidden by its owner."), None);
+        if back_empty(bp, ui, f, y, icons::LOCK_SIMPLE, title, t!("Games, inventory and friends are hidden by its owner.")) {
+            bp.back(f.now);
+        }
         return y - top + 340.0 * s;
     }
 
     bp.profile.request_social(&f.app.state, &f.app.client, id);
-    if bp.profile.showcase_requested.insert(id) {
+    if online && bp.profile.showcase_requested.insert(id) {
         f.app.client.send(Command::LoadInventory { steam_id: id, app_id: 753, context_id: 6, language: lang() });
     }
 
@@ -690,8 +923,13 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
     // ---- Level & Badges Preview ----
     y = profile_badges_strip(bp, ui, f, left, y, width, id);
 
+    // ---- Achievements Summary (own profile, works offline from cache) ----
+    if mine {
+        y = profile_achievements(bp, ui, f, left, y, width, id);
+    }
+
     // ---- Recent Activity ----
-    y = profile_recent_games(bp, ui, f, left, y, width, id);
+    y = profile_recent_games(bp, ui, f, left, y, width, id, mine);
 
     // ---- Item Showcase ----
     y = profile_showcase(bp, ui, f, left, y, width, id);
@@ -713,16 +951,29 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
 fn profile_links_grid(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32, id: SteamId, mine: bool) -> f32 {
     let s = f.s;
     let owned = f.app.state.apps.as_ref().map(|a| a.values().filter(|a| !a.is_dlc()).count());
+    let local_fallback = if mine {
+        let n = crate::offline_ui::personal_games(&f.app.state, &f.app.local).len();
+        (n > 0).then(|| n.to_string())
+    } else {
+        None
+    };
     let games = match f.app.state.player_games.get(&id) {
-        Some(Ok(g)) if mine && g.is_empty() => owned.map(|n| n.to_string()).unwrap_or_default(),
+        Some(Ok(g)) if mine && g.is_empty() => owned.map(|n| n.to_string()).or(local_fallback).unwrap_or_default(),
         Some(Ok(g)) => g.len().to_string(),
+        Some(Err(_)) if mine => owned.map(|n| n.to_string()).or(local_fallback).unwrap_or_else(|| "—".into()),
         Some(Err(_)) => "—".into(),
-        None if mine => owned.map(|n| n.to_string()).unwrap_or_default(),
+        None if mine => owned.map(|n| n.to_string()).or(local_fallback).unwrap_or_default(),
         None => String::new(),
     };
     let items: u64 = match f.app.state.inventory_apps.get(&id) {
-        Some(Ok(apps)) => apps.iter().flat_map(|a| a.contexts.iter()).map(|c| c.2 as u64).sum(),
-        _ => f.app.state.inventories.iter().filter(|(k, _)| k.0 == id).map(|(_, v)| v.total as u64).sum(),
+        Some(Ok(apps)) => apps
+            .iter()
+            .flat_map(|a| a.contexts.iter())
+            .fold(0u64, |acc, c| acc.saturating_add(c.2 as u64)),
+        _ => f.app.state.inventories
+            .iter()
+            .filter(|(k, _)| k.0 == id)
+            .fold(0u64, |acc, (_, v)| acc.saturating_add(v.total as u64)),
     };
     let badges = match f.app.state.badges.get(&id) {
         Some(Ok(b)) if !b.items.is_empty() => b.items.len().to_string(),
@@ -830,7 +1081,7 @@ fn profile_badges_strip(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f
         }
         if !b.next.is_empty() {
             let track = Rect::from_min_size(pos2(tx, card.bottom() - 18.0 * s), vec2((card.right() - tx - 28.0 * s).min(460.0 * s), 6.0 * s));
-            paint::bar(ui, &f.t, track, b.progress, false);
+            paint::bar(ui, &f.t, track, safe_unit_progress(b.progress), false);
         }
     }
     y += 108.0 * s;
@@ -866,34 +1117,104 @@ fn profile_badges_strip(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f
     y
 }
 
-fn profile_recent_games(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32, id: SteamId) -> f32 {
-    let s = f.s;
-    heading(ui, f, &mut y, t!("Recent activity"));
-    let Some(result) = f.app.state.player_games.get(&id).cloned() else {
-        for _ in 0..3 {
-            paint::skeleton(ui, &f.t, Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s)), paint::radius(12.0 * s));
-            y += 88.0 * s;
-        }
-        return y + 16.0 * s;
-    };
-    let Ok(mut games) = result else {
+fn profile_achievements(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32, id: SteamId) -> f32 {
+    let Some(summary) = summarize_achievements(&f.app.state) else {
         return y;
     };
-    if games.is_empty() && id == f.app.state.steam_id {
-        games = crate::offline_ui::personal_games(&f.app.state, &f.app.local)
-            .iter()
-            .map(|g| model::PlayerGame {
-                app_id: g.app_id,
-                name: g.name.clone(),
-                playtime_minutes: g.playtime_minutes.unwrap_or(0),
-                playtime_2weeks: 0,
-                last_played: g.last_played,
-                icon: None,
-            })
-            .collect();
+    let s = f.s;
+    heading(ui, f, &mut y, t!("Achievements"));
+
+    let card = Rect::from_min_size(pos2(left, y), vec2(width, 92.0 * s));
+    if card.intersects(ui.clip_rect()) {
+        let p = ui.painter();
+        p.rect_filled(card, paint::radius(14.0 * s), f.t.chrome.gamma_multiply(0.82));
+        p.text(pos2(card.left() + 38.0 * s, card.center().y), Align2::CENTER_CENTER, icons::TROPHY, w::font(32.0 * s), f.t.away);
+        let tx = card.left() + 74.0 * s;
+        let tw = (card.right() - tx - 24.0 * s).max(120.0 * s);
+        let headline = t!("{done} of {all} ({pct}%)", done = summary.unlocked, all = summary.total, pct = summary.pct);
+        let games_label = t!("{n} games", n = summary.games);
+        paint::line(p, pos2(tx, card.top() + 18.0 * s), Align2::LEFT_TOP, &headline, w::font_bold(22.0 * s), f.t.text, tw);
+        paint::line(p, pos2(tx, card.top() + 46.0 * s), Align2::LEFT_TOP, &games_label, w::font(16.0 * s), f.t.text_dim, tw);
+        let track = Rect::from_min_size(pos2(tx, card.bottom() - 16.0 * s), vec2(tw.min(460.0 * s), 6.0 * s));
+        paint::bar(ui, &f.t, track, achievement_progress_ratio(summary.unlocked, summary.total), false);
     }
-    let total_hours: u64 = games.iter().map(|g| g.playtime_minutes).sum::<u64>() / 60;
-    let recent_minutes: u64 = games.iter().map(|g| g.playtime_2weeks).sum();
+    y += 104.0 * s;
+
+    let mut highlights: Vec<(AppId, model::Achievement)> = Vec::new();
+    for (&app_id, res) in f.app.state.achievement_list.iter() {
+        if let Ok(list) = res {
+            for a in list {
+                highlights.push((app_id, a.clone()));
+            }
+        }
+    }
+    highlights.sort_by(|(_, a), (_, b)| {
+        b.unlocked
+            .cmp(&a.unlocked)
+            .then(b.unlock_time.cmp(&a.unlock_time))
+            .then(clamp_achievement_percent(a.global_percent).total_cmp(&clamp_achievement_percent(b.global_percent)))
+    });
+    for (i, (app_id, a)) in highlights.into_iter().take(4).enumerate() {
+        let label = format_achievement_label(&a);
+        let rect = Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s));
+        let hit = bp.focus.item(ui, Id::unique(("bp-prof-ach", id, app_id, i)), rect, ui.clip_rect(), Place::Page);
+        if rect.intersects(ui.clip_rect()) {
+            ui.painter().rect_filled(rect, paint::radius(12.0 * s), w::mix(f.t.chrome.gamma_multiply(0.80), f.t.raised, hit.glow));
+            let icon_r = Rect::from_center_size(pos2(rect.left() + 40.0 * s, rect.center().y), vec2(52.0 * s, 52.0 * s));
+            let url = if a.unlocked { &a.icon } else { &a.icon_gray };
+            if url.is_empty() || !w::paint_cover(ui, icon_r, url, paint::radius(8.0 * s)) {
+                ui.painter().rect_filled(icon_r, paint::radius(8.0 * s), f.t.raised);
+                ui.painter().text(
+                    icon_r.center(),
+                    Align2::CENTER_CENTER,
+                    if label.hidden { icons::LOCK_SIMPLE } else { icons::TROPHY },
+                    w::font(24.0 * s),
+                    if a.unlocked { f.t.away } else { f.t.text_faint },
+                );
+            }
+            let tx = icon_r.right() + 16.0 * s;
+            let tw = (rect.right() - tx - 20.0 * s).max(100.0 * s);
+            let p = ui.painter();
+            let rarity = t!("{pct}% of players have this", pct = format!("{:.1}", label.rarity_pct));
+            let detail = if label.description.is_empty() {
+                rarity
+            } else {
+                format!("{rarity}  ·  {}", label.description)
+            };
+            paint::line(p, pos2(tx, rect.top() + 14.0 * s), Align2::LEFT_TOP, &label.title, w::font_semibold(19.0 * s), f.t.text, tw);
+            paint::line(p, pos2(tx, rect.bottom() - 14.0 * s), Align2::LEFT_BOTTOM, &detail, w::font(15.5 * s), f.t.text_dim, tw);
+        }
+        if hit.focused {
+            bp.focus.ring_around(rect, 12.0 * s);
+        }
+        if hit.activated {
+            open_game(bp, f, app_id);
+        }
+        y += 86.0 * s;
+    }
+    y + 20.0 * s
+}
+
+fn profile_recent_games(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32, id: SteamId, mine: bool) -> f32 {
+    let s = f.s;
+    heading(ui, f, &mut y, t!("Recent activity"));
+    let mut games = match resolve_profile_games(&f.app.state, &f.app.local, id, mine) {
+        ProfileGamesData::Loading => {
+            for _ in 0..3 {
+                paint::skeleton(ui, &f.t, Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s)), paint::radius(12.0 * s));
+                y += 88.0 * s;
+            }
+            return y + 16.0 * s;
+        }
+        ProfileGamesData::Offline => {
+            paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, offline_status_label(&f.app.state), w::font(18.0 * s), f.t.away, width);
+            return y + 42.0 * s;
+        }
+        ProfileGamesData::Error(_) => return y,
+        ProfileGamesData::Loaded(games) => games,
+    };
+    let total_hours: u64 = games.iter().fold(0u64, |acc, g| acc.saturating_add(g.playtime_minutes)) / 60;
+    let recent_minutes: u64 = games.iter().fold(0u64, |acc, g| acc.saturating_add(g.playtime_2weeks));
     let stats = t!(
         "{hours} hours past 2 weeks · {total} hours total",
         hours = format!("{:.1}", recent_minutes as f64 / 60.0),
@@ -909,7 +1230,7 @@ fn profile_recent_games(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f
         y += 38.0 * s;
     } else {
         for g in shown {
-            y = profile_game_row(bp, ui, f, left, y, width, g, "recent");
+            y = profile_game_row(bp, ui, f, left, y, width, g, "recent", mine);
         }
     }
     let (all_r, all_hit) = button(bp, ui, f, Id::unique(("bp-prof-all-games", id)), pos2(left, y + 6.0 * s), 0.0, Some(icons::BOOKS), &t!("See all {n} games", n = games.len()), Kind::Secondary, None);
@@ -919,7 +1240,8 @@ fn profile_recent_games(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f
     all_r.bottom() + 34.0 * s
 }
 
-fn profile_game_row(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, y: f32, width: f32, g: &model::PlayerGame, salt: &str) -> f32 {
+#[allow(clippy::too_many_arguments)]
+fn profile_game_row(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, y: f32, width: f32, g: &model::PlayerGame, salt: &str, show_achievements: bool) -> f32 {
     let s = f.s;
     let rect = Rect::from_min_size(pos2(left, y), vec2(width, 84.0 * s));
     let hit = bp.focus.item(ui, Id::unique(("bp-prof-game", salt, g.app_id)), rect, ui.clip_rect(), Place::Page);
@@ -940,6 +1262,13 @@ fn profile_game_row(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
         }
         if let Some(when) = g.last_played {
             sub = format!("{sub} · {}", t!("last played {when}", when = ui::ago(when)));
+        }
+        if show_achievements
+            && let Some(&(got, total)) = f.app.state.achievements.get(&g.app_id)
+            && total > 0
+        {
+            let pct = achievement_unlock_pct(got, total);
+            sub = format!("{sub} · {}", t!("{done} of {all} ({pct}%)", done = got.min(total), all = total, pct = pct));
         }
         paint::line(p, pos2(tx, rect.bottom() - 17.0 * s), Align2::LEFT_BOTTOM, &sub, w::font(16.0 * s), f.t.text_dim, rect.right() - tx - right_reserve);
         if owned {
@@ -1040,7 +1369,7 @@ fn profile_most_played(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f3
             paint::line(p, pos2(tx, rect.top() + 12.0 * s), Align2::LEFT_TOP, name, w::font_semibold(18.5 * s), f.t.text, tw - 140.0 * s);
             p.text(pos2(rect.right() - 20.0 * s, rect.top() + 14.0 * s), Align2::RIGHT_TOP, ui::playtime(*minutes), w::font_medium(16.5 * s), f.t.text_dim);
             let bar = Rect::from_min_size(pos2(tx, rect.bottom() - 18.0 * s), vec2(tw, 6.0 * s));
-            paint::bar(ui, &f.t, bar, *minutes as f32 / max, false);
+            paint::bar(ui, &f.t, bar, safe_unit_progress(*minutes as f32 / max), false);
         }
         if hit.focused {
             bp.focus.ring_around(rect, 10.0 * s);
@@ -1098,26 +1427,23 @@ fn profile_friends_preview(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left
 
 fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32, id: SteamId, mine: bool) -> f32 {
     let s = f.s;
+    let online = can_fetch(&f.app.state);
     let total = match f.app.state.comments.get(&id) {
         Some(Ok(c)) => c.total,
         _ => 0,
     };
     let title = if total > 0 { format!("{}  ({total})", t!("Comments")) } else { t!("Comments").to_string() };
-    if section_header_button(
-        bp,
-        ui,
-        f,
-        left,
-        &mut y,
-        width,
-        &title,
-        Some((Id::unique(("bp-prof-c-refresh", id)), Some(icons::REFRESH), t!("Refresh"))),
-    ) {
+    let refresh_btn = online.then_some((Id::unique(("bp-prof-c-refresh", id)), Some(icons::REFRESH), t!("Refresh")));
+    if section_header_button(bp, ui, f, left, &mut y, width, &title, refresh_btn) {
         bp.profile.comment_start.remove(&id);
         f.app.client.send(Command::LoadComments { steam_id: id, start: 0 });
     }
 
     let data = match f.app.state.comments.get(&id).cloned() {
+        None if !online => {
+            paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, offline_status_label(&f.app.state), w::font(18.0 * s), f.t.away, width);
+            return y + 42.0 * s;
+        }
         None => {
             for _ in 0..2 {
                 paint::skeleton(ui, &f.t, Rect::from_min_size(pos2(left, y), vec2(width, 72.0 * s)), paint::radius(12.0 * s));
@@ -1182,7 +1508,7 @@ fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
     }
 
     let trimmed = bp.profile.comment_draft.trim().to_string();
-    let can_post = !trimmed.is_empty() && trimmed.chars().count() <= 1000;
+    let can_post = online && !trimmed.is_empty() && trimmed.chars().count() <= 1000;
     let (post_r, post_hit) = button(
         bp,
         ui,
@@ -1207,8 +1533,9 @@ fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
 
     let my_id = f.app.state.steam_id;
     let del_w = paint::pill_width(ui, true, t!("Delete"), s);
+    let composer_id = Id::unique(("bp-prof-c-input", id));
     for c in &data.items {
-        let can_del = mine || c.author == my_id;
+        let can_del = online && (mine || c.author == my_id);
         let body = plain_markup(&c.html);
         let est_lines = ((body.len() as f32 / 78.0).ceil() as usize).clamp(1, 5);
         let card_h = ((64.0 + est_lines as f32 * 25.0) * s).max(94.0 * s);
@@ -1252,6 +1579,7 @@ fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
                 None,
             );
             if del_hit.activated {
+                set_focus(bp, composer_id);
                 f.app.client.send(Command::DeleteComment { steam_id: id, comment_id: c.id });
             }
         }
@@ -1262,26 +1590,32 @@ fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
     if data.total as usize > data.items.len() {
         y += 8.0 * s;
         let mut bx = left;
+        let newer_id = Id::unique(("bp-prof-c-newer", id));
+        let older_id = Id::unique(("bp-prof-c-older", id));
+        let page = start / 20 + 1;
+        let pages = data.total.div_ceil(20).max(1);
         if start > 0 {
-            let (r, hit) = button(bp, ui, f, Id::unique(("bp-prof-c-newer", id)), pos2(bx, y), 0.0, Some(icons::CARET_LEFT), t!("Newer"), Kind::Secondary, None);
-            if hit.activated {
+            let (r, hit) = button(bp, ui, f, newer_id, pos2(bx, y), 0.0, Some(icons::CARET_LEFT), t!("Newer"), Kind::Secondary, None);
+            if hit.activated && online {
                 let next = start.saturating_sub(20);
+                let next_page = next / 20 + 1;
                 bp.profile.comment_start.insert(id, next);
+                set_focus(bp, boundary_pagination_focus(newer_id, older_id, composer_id, next_page, pages, true));
                 f.app.client.send(Command::LoadComments { steam_id: id, start: next });
             }
             bx = r.right() + 16.0 * s;
         }
-        let page = start / 20 + 1;
-        let pages = data.total.div_ceil(20).max(1);
         let label = t!("Page {page} of {pages}", page = page, pages = pages);
         let lw = paint::text_width(ui.painter(), &label, w::font_medium(18.0 * s));
         ui.painter().text(pos2(bx, y + 30.0 * s), Align2::LEFT_CENTER, &label, w::font_medium(18.0 * s), f.t.text_dim);
         bx += lw + 18.0 * s;
         if start + 20 < data.total {
-            let (_, hit) = button(bp, ui, f, Id::unique(("bp-prof-c-older", id)), pos2(bx, y), 0.0, Some(icons::CARET_RIGHT), t!("Older"), Kind::Secondary, None);
-            if hit.activated {
+            let (_, hit) = button(bp, ui, f, older_id, pos2(bx, y), 0.0, Some(icons::CARET_RIGHT), t!("Older"), Kind::Secondary, None);
+            if hit.activated && online {
                 let next = start + 20;
+                let next_page = next / 20 + 1;
                 bp.profile.comment_start.insert(id, next);
+                set_focus(bp, boundary_pagination_focus(newer_id, older_id, composer_id, next_page, pages, false));
                 f.app.client.send(Command::LoadComments { steam_id: id, start: next });
             }
         }
@@ -1296,12 +1630,20 @@ fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
 
 pub(super) fn games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, raw_id: SteamId) -> f32 {
     let id = if raw_id == 0 { f.app.state.steam_id } else { raw_id };
-    let (mine, _, _) = ensure_profile_loaded(bp, f, id);
-    let name = profile_display_name(&f.app.state, id);
     let s = f.s;
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).min(1380.0 * s);
     let mut y = top + 24.0 * s;
+
+    if id == 0 {
+        if back_empty(bp, ui, f, y, icons::USER_CIRCLE, t!("Couldn't open this profile"), t!("This page needs a connection to Steam.")) {
+            bp.back(f.now);
+        }
+        return y - top + 340.0 * s;
+    }
+
+    let (mine, _, _) = ensure_profile_loaded(bp, f, id);
+    let name = profile_display_name(&f.app.state, id);
 
     if f.y && !bp.profile.games_search_open {
         bp.profile.games_sort = bp.profile.games_sort.next();
@@ -1310,23 +1652,31 @@ pub(super) fn games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     let title = if mine { t!("Your games").to_string() } else { t!("{name}'s games", name = name) };
     heading(ui, f, &mut y, &title);
 
-    let games = match f.app.state.player_games.get(&id).cloned() {
-        None => {
+    let games = match resolve_profile_games(&f.app.state, &f.app.local, id, mine) {
+        ProfileGamesData::Loading => {
             for _ in 0..7 {
                 paint::skeleton(ui, &f.t, Rect::from_min_size(pos2(left, y), vec2(width, 84.0 * s)), paint::radius(12.0 * s));
                 y += 96.0 * s;
             }
             return y - top + 32.0 * s;
         }
-        Some(Err(e)) => {
-            let body = if e == "private" { t!("Its owner has chosen not to show their games.").to_string() } else { e };
-            empty(bp, ui, f, y, icons::LOCK_SIMPLE, t!("These games are hidden"), &body, None);
+        ProfileGamesData::Offline => {
+            if back_empty(bp, ui, f, y, icons::PLUGS, offline_status_label(&f.app.state), t!("This page needs a connection to Steam.")) {
+                bp.back(f.now);
+            }
             return y - top + 340.0 * s;
         }
-        Some(Ok(g)) => g,
+        ProfileGamesData::Error(e) => {
+            let body = if e == "private" { t!("Its owner has chosen not to show their games.").to_string() } else { e };
+            if back_empty(bp, ui, f, y, icons::LOCK_SIMPLE, t!("These games are hidden"), &body) {
+                bp.back(f.now);
+            }
+            return y - top + 340.0 * s;
+        }
+        ProfileGamesData::Loaded(g) => g,
     };
 
-    let hours: u64 = games.iter().map(|g| g.playtime_minutes).sum::<u64>() / 60;
+    let hours: u64 = games.iter().fold(0u64, |acc, g| acc.saturating_add(g.playtime_minutes)) / 60;
     let shared = if mine { 0 } else { games.iter().filter(|g| f.app.state.apps.as_ref().is_some_and(|a| a.contains_key(&g.app_id))).count() };
     let mut sub = t!("{n} games · {hours} hours on record", n = games.len(), hours = hours);
     if !mine && shared > 0 {
@@ -1336,6 +1686,8 @@ pub(super) fn games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     y += 30.0 * s;
 
     // Search + Sort bar
+    let search_id = Id::unique(("bp-prof-games-search", id));
+    bp.preferred = Some(search_id);
     let search_label = if bp.profile.games_search.is_empty() {
         t!("Search games").to_string()
     } else {
@@ -1345,7 +1697,7 @@ pub(super) fn games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         bp,
         ui,
         f,
-        Id::unique(("bp-prof-games-search", id)),
+        search_id,
         pos2(left, y),
         340.0 * s,
         Some(icons::SEARCH),
@@ -1376,6 +1728,7 @@ pub(super) fn games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         bar_bottom = bar_bottom.max(cr.bottom());
         if clr.activated {
             bp.profile.games_search.clear();
+            set_focus(bp, search_id);
         }
     }
     y = bar_bottom + 18.0 * s;
@@ -1404,7 +1757,7 @@ pub(super) fn games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         return y - top + 80.0 * s;
     }
     for g in list {
-        y = profile_game_row(bp, ui, f, left, y, width, g, "list");
+        y = profile_game_row(bp, ui, f, left, y, width, g, "list", mine);
     }
     y - top + 36.0 * s
 }
@@ -1415,18 +1768,32 @@ pub(super) fn games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
 
 pub(super) fn badges_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, raw_id: SteamId) -> f32 {
     let id = if raw_id == 0 { f.app.state.steam_id } else { raw_id };
-    let (mine, _, _) = ensure_profile_loaded(bp, f, id);
-    bp.profile.request_social(&f.app.state, &f.app.client, id);
-    let name = profile_display_name(&f.app.state, id);
     let s = f.s;
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).min(1380.0 * s);
     let mut y = top + 24.0 * s;
 
+    if id == 0 {
+        if back_empty(bp, ui, f, y, icons::USER_CIRCLE, t!("Couldn't open this profile"), t!("This page needs a connection to Steam.")) {
+            bp.back(f.now);
+        }
+        return y - top + 340.0 * s;
+    }
+
+    let (mine, _, _) = ensure_profile_loaded(bp, f, id);
+    bp.profile.request_social(&f.app.state, &f.app.client, id);
+    let name = profile_display_name(&f.app.state, id);
+
     let title = if mine { t!("Your badges").to_string() } else { t!("{name}'s badges", name = name) };
     heading(ui, f, &mut y, &title);
 
     let b = match f.app.state.badges.get(&id).cloned() {
+        None if !can_fetch(&f.app.state) => {
+            if back_empty(bp, ui, f, y, icons::PLUGS, offline_status_label(&f.app.state), t!("This page needs a connection to Steam.")) {
+                bp.back(f.now);
+            }
+            return y - top + 340.0 * s;
+        }
         None => {
             for _ in 0..6 {
                 paint::skeleton(ui, &f.t, Rect::from_min_size(pos2(left, y), vec2(width, 84.0 * s)), paint::radius(12.0 * s));
@@ -1436,7 +1803,9 @@ pub(super) fn badges_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         }
         Some(Err(e)) => {
             let body = if e == "private" { t!("Its owner has chosen to keep it private.").to_string() } else { e };
-            empty(bp, ui, f, y, icons::LOCK_SIMPLE, t!("These badges are hidden"), &body, None);
+            if back_empty(bp, ui, f, y, icons::LOCK_SIMPLE, t!("These badges are hidden"), &body) {
+                bp.back(f.now);
+            }
             return y - top + 340.0 * s;
         }
         Some(Ok(b)) => b,
@@ -1456,7 +1825,7 @@ pub(super) fn badges_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         }
         if !b.next.is_empty() {
             let track = Rect::from_min_size(pos2(tx, card.bottom() - 18.0 * s), vec2((card.right() - tx - 28.0 * s).min(480.0 * s), 6.0 * s));
-            paint::bar(ui, &f.t, track, b.progress, false);
+            paint::bar(ui, &f.t, track, safe_unit_progress(b.progress), false);
         }
     }
     y += 116.0 * s;
@@ -1464,10 +1833,13 @@ pub(super) fn badges_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     y += 34.0 * s;
 
     if b.items.is_empty() {
-        paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, t!("No badges yet."), w::font(18.0 * s), f.t.text_faint, width);
-        return y - top + 60.0 * s;
+        if back_empty(bp, ui, f, y, icons::MEDAL, t!("No badges yet."), "") {
+            bp.back(f.now);
+        }
+        return y - top + 340.0 * s;
     }
 
+    bp.preferred = Some(Id::unique(("bp-prof-badge", id, 0usize)));
     for (i, badge) in b.items.iter().enumerate() {
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, 92.0 * s));
         let hit = bp.focus.item(ui, Id::unique(("bp-prof-badge", id, i)), rect, ui.clip_rect(), Place::Page);
@@ -1511,15 +1883,32 @@ pub(super) fn badges_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
 
 pub(super) fn cards_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, raw_id: SteamId, app: AppId, foil: bool) -> f32 {
     let id = if raw_id == 0 { f.app.state.steam_id } else { raw_id };
-    if bp.profile.lists_requested.insert((id, 4, app * 2 + u32::from(foil))) {
-        f.app.client.send(Command::LoadCardSet { steam_id: id, app_id: app, foil });
-    }
+    let online = can_fetch(&f.app.state);
     let s = f.s;
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).min(1380.0 * s);
     let mut y = top + 24.0 * s;
 
+    if id == 0 {
+        heading(ui, f, &mut y, t!("Card collection"));
+        if back_empty(bp, ui, f, y, icons::USER_CIRCLE, t!("Couldn't open this profile"), t!("This page needs a connection to Steam.")) {
+            bp.back(f.now);
+        }
+        return y - top + 340.0 * s;
+    }
+
+    if online && bp.profile.lists_requested.insert((id, 4, app * 2 + u32::from(foil))) {
+        f.app.client.send(Command::LoadCardSet { steam_id: id, app_id: app, foil });
+    }
+
     let set = match f.app.state.card_sets.get(&(id, app, foil)).cloned() {
+        None if !online => {
+            heading(ui, f, &mut y, t!("Card collection"));
+            if back_empty(bp, ui, f, y, icons::PLUGS, offline_status_label(&f.app.state), t!("This page needs a connection to Steam.")) {
+                bp.back(f.now);
+            }
+            return y - top + 340.0 * s;
+        }
         None => {
             heading(ui, f, &mut y, t!("Card collection"));
             for _ in 0..4 {
@@ -1530,15 +1919,19 @@ pub(super) fn cards_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         }
         Some(Err(e)) => {
             let body = if e == "private" { t!("Its owner has chosen to keep it private.").to_string() } else { e };
-            empty(bp, ui, f, y, icons::LOCK_SIMPLE, t!("This card collection is hidden"), &body, None);
+            if back_empty(bp, ui, f, y, icons::LOCK_SIMPLE, t!("This card collection is hidden"), &body) {
+                bp.back(f.now);
+            }
             return y - top + 340.0 * s;
         }
         Some(Ok(s)) => s,
     };
 
     // Game header row
+    let header_id = Id::unique(("bp-cards-game", app));
+    bp.preferred = Some(header_id);
     let header_r = Rect::from_min_size(pos2(left, y), vec2(width, 108.0 * s));
-    let h_hit = bp.focus.item(ui, Id::unique(("bp-cards-game", app)), header_r, ui.clip_rect(), Place::Page);
+    let h_hit = bp.focus.item(ui, header_id, header_r, ui.clip_rect(), Place::Page);
     if header_r.intersects(ui.clip_rect()) {
         ui.painter().rect_filled(header_r, paint::radius(14.0 * s), w::mix(f.t.chrome.gamma_multiply(0.84), f.t.raised, h_hit.glow));
         let img = Rect::from_center_size(pos2(header_r.left() + 114.0 * s, header_r.center().y), vec2(196.0 * s, 82.0 * s));
@@ -1562,12 +1955,16 @@ pub(super) fn cards_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     y += 126.0 * s;
 
     // Normal / Foil switcher
-    let (nr, nhit) = button(bp, ui, f, Id::unique(("bp-cards-normal", app)), pos2(left, y), 150.0 * s, None, t!("Normal"), if !foil { Kind::Primary } else { Kind::Secondary }, None);
-    let (fr, fhit) = button(bp, ui, f, Id::unique(("bp-cards-foil", app)), pos2(nr.right() + 14.0 * s, y), 150.0 * s, None, t!("Foil"), if foil { Kind::Primary } else { Kind::Secondary }, None);
+    let normal_id = Id::unique(("bp-cards-normal", app));
+    let foil_id = Id::unique(("bp-cards-foil", app));
+    let (nr, nhit) = button(bp, ui, f, normal_id, pos2(left, y), 150.0 * s, None, t!("Normal"), if !foil { Kind::Primary } else { Kind::Secondary }, None);
+    let (fr, fhit) = button(bp, ui, f, foil_id, pos2(nr.right() + 14.0 * s, y), 150.0 * s, None, t!("Foil"), if foil { Kind::Primary } else { Kind::Secondary }, None);
     if nhit.activated && foil {
         bp.replace_top(Page::ProfileCards(id, app, false), f.now);
+        set_focus(bp, normal_id);
     } else if fhit.activated && !foil {
         bp.replace_top(Page::ProfileCards(id, app, true), f.now);
+        set_focus(bp, foil_id);
     }
     y = nr.bottom().max(fr.bottom()) + 20.0 * s;
 
@@ -1598,7 +1995,7 @@ pub(super) fn cards_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     let total = set.cards.len();
     paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, &t!("Collected {n} of {total} cards", n = have, total = total), w::font_bold(20.0 * s), f.t.text, width);
     y += 30.0 * s;
-    paint::bar(ui, &f.t, Rect::from_min_size(pos2(left, y), vec2(width.min(520.0 * s), 8.0 * s)), have as f32 / total.max(1) as f32, false);
+    paint::bar(ui, &f.t, Rect::from_min_size(pos2(left, y), vec2(width.min(520.0 * s), 8.0 * s)), safe_unit_progress(have as f32 / total.max(1) as f32), false);
     y += 18.0 * s;
     if have == total && total > 0 {
         paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, t!("Every card is collected: the next badge level can be crafted on Steam."), w::font(16.5 * s), f.t.online, width);
@@ -1646,21 +2043,36 @@ pub(super) fn cards_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
 
 pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, raw_id: SteamId) -> f32 {
     let id = if raw_id == 0 { f.app.state.steam_id } else { raw_id };
-    let (mine, _, _) = ensure_profile_loaded(bp, f, id);
-    let page = bp.profile.review_page.max(1);
-    if bp.profile.lists_requested.insert((id, 2, page)) {
-        f.app.client.send(Command::LoadReviews { steam_id: id, page });
-    }
-    let name = profile_display_name(&f.app.state, id);
     let s = f.s;
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).min(1380.0 * s);
     let mut y = top + 24.0 * s;
 
+    if id == 0 {
+        if back_empty(bp, ui, f, y, icons::USER_CIRCLE, t!("Couldn't open this profile"), t!("This page needs a connection to Steam.")) {
+            bp.back(f.now);
+        }
+        return y - top + 340.0 * s;
+    }
+
+    let online = can_fetch(&f.app.state);
+    let (mine, _, _) = ensure_profile_loaded(bp, f, id);
+    let page = bp.profile.review_page.max(1);
+    if online && bp.profile.lists_requested.insert((id, 2, page)) {
+        f.app.client.send(Command::LoadReviews { steam_id: id, page });
+    }
+    let name = profile_display_name(&f.app.state, id);
+
     let title = if mine { t!("Your reviews").to_string() } else { t!("{name}'s reviews", name = name) };
     heading(ui, f, &mut y, &title);
 
     let reviews = match f.app.state.reviews.get(&(id, page)).cloned() {
+        None if !online => {
+            if back_empty(bp, ui, f, y, icons::PLUGS, offline_status_label(&f.app.state), t!("This page needs a connection to Steam.")) {
+                bp.back(f.now);
+            }
+            return y - top + 340.0 * s;
+        }
         None => {
             for _ in 0..4 {
                 paint::skeleton(ui, &f.t, Rect::from_min_size(pos2(left, y), vec2(width, 148.0 * s)), paint::radius(12.0 * s));
@@ -1670,7 +2082,9 @@ pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
         }
         Some(Err(e)) => {
             let body = if e == "private" { t!("Its owner has chosen to keep it private.").to_string() } else { e };
-            empty(bp, ui, f, y, icons::LOCK_SIMPLE, t!("These reviews are hidden"), &body, None);
+            if back_empty(bp, ui, f, y, icons::LOCK_SIMPLE, t!("These reviews are hidden"), &body) {
+                bp.back(f.now);
+            }
             return y - top + 340.0 * s;
         }
         Some(Ok(r)) => r,
@@ -1680,10 +2094,13 @@ pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
     y += 30.0 * s;
 
     if reviews.items.is_empty() {
-        empty(bp, ui, f, y, icons::THUMBS_UP, t!("No reviews yet"), "", None);
-        return y - top + 320.0 * s;
+        if back_empty(bp, ui, f, y, icons::THUMBS_UP, t!("No reviews yet"), "") {
+            bp.back(f.now);
+        }
+        return y - top + 340.0 * s;
     }
 
+    bp.preferred = Some(Id::unique(("bp-prof-rev", id, page, 0usize)));
     for (i, r) in reviews.items.iter().enumerate() {
         let body_lines = if r.text.is_empty() { 0 } else { ((r.text.len() as f32 / 86.0).ceil() as usize).clamp(1, 6) };
         let card_h = (118.0 + body_lines as f32 * 25.0 + if r.helpful.is_empty() { 0.0 } else { 26.0 }) * s;
@@ -1733,10 +2150,15 @@ pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
     if pages > 1 {
         y += 8.0 * s;
         let mut bx = left;
+        let prev_id = Id::unique(("bp-prof-rev-prev", id));
+        let next_id = Id::unique(("bp-prof-rev-next", id));
         if page > 1 {
-            let (r, hit) = button(bp, ui, f, Id::unique(("bp-prof-rev-prev", id)), pos2(bx, y), 0.0, Some(icons::CARET_LEFT), t!("Previous"), Kind::Secondary, None);
-            if hit.activated {
-                bp.profile.review_page = page - 1;
+            let (r, hit) = button(bp, ui, f, prev_id, pos2(bx, y), 0.0, Some(icons::CARET_LEFT), t!("Previous"), Kind::Secondary, None);
+            if hit.activated && (online || f.app.state.reviews.contains_key(&(id, page - 1))) {
+                let target_page = page - 1;
+                bp.profile.review_page = target_page;
+                let target_first = Id::unique(("bp-prof-rev", id, target_page, 0usize));
+                set_focus(bp, boundary_pagination_focus(prev_id, next_id, target_first, target_page, pages, true));
             }
             bx = r.right() + 16.0 * s;
         }
@@ -1745,9 +2167,12 @@ pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
         ui.painter().text(pos2(bx, y + 30.0 * s), Align2::LEFT_CENTER, &label, w::font_medium(18.5 * s), f.t.text_dim);
         bx += lw + 18.0 * s;
         if page < pages {
-            let (_, hit) = button(bp, ui, f, Id::unique(("bp-prof-rev-next", id)), pos2(bx, y), 0.0, Some(icons::CARET_RIGHT), t!("Next"), Kind::Secondary, None);
-            if hit.activated {
-                bp.profile.review_page = page + 1;
+            let (_, hit) = button(bp, ui, f, next_id, pos2(bx, y), 0.0, Some(icons::CARET_RIGHT), t!("Next"), Kind::Secondary, None);
+            if hit.activated && (online || f.app.state.reviews.contains_key(&(id, page + 1))) {
+                let target_page = page + 1;
+                bp.profile.review_page = target_page;
+                let target_first = Id::unique(("bp-prof-rev", id, target_page, 0usize));
+                set_focus(bp, boundary_pagination_focus(prev_id, next_id, target_first, target_page, pages, false));
             }
         }
         y += 78.0 * s;
@@ -1761,20 +2186,35 @@ pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
 
 pub(super) fn groups_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, raw_id: SteamId) -> f32 {
     let id = if raw_id == 0 { f.app.state.steam_id } else { raw_id };
-    let (mine, _, _) = ensure_profile_loaded(bp, f, id);
-    if bp.profile.lists_requested.insert((id, 3, 0)) {
-        f.app.client.send(Command::LoadGroups { steam_id: id });
-    }
-    let name = profile_display_name(&f.app.state, id);
     let s = f.s;
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).min(1380.0 * s);
     let mut y = top + 24.0 * s;
 
+    if id == 0 {
+        if back_empty(bp, ui, f, y, icons::USER_CIRCLE, t!("Couldn't open this profile"), t!("This page needs a connection to Steam.")) {
+            bp.back(f.now);
+        }
+        return y - top + 340.0 * s;
+    }
+
+    let online = can_fetch(&f.app.state);
+    let (mine, _, _) = ensure_profile_loaded(bp, f, id);
+    if online && bp.profile.lists_requested.insert((id, 3, 0)) {
+        f.app.client.send(Command::LoadGroups { steam_id: id });
+    }
+    let name = profile_display_name(&f.app.state, id);
+
     let title = if mine { t!("Your groups").to_string() } else { t!("{name}'s groups", name = name) };
     heading(ui, f, &mut y, &title);
 
     let groups = match f.app.state.groups.get(&id).cloned() {
+        None if !online => {
+            if back_empty(bp, ui, f, y, icons::PLUGS, offline_status_label(&f.app.state), t!("This page needs a connection to Steam.")) {
+                bp.back(f.now);
+            }
+            return y - top + 340.0 * s;
+        }
         None => {
             for _ in 0..6 {
                 paint::skeleton(ui, &f.t, Rect::from_min_size(pos2(left, y), vec2(width, 82.0 * s)), paint::radius(12.0 * s));
@@ -1784,7 +2224,9 @@ pub(super) fn groups_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         }
         Some(Err(e)) => {
             let body = if e == "private" { t!("Its owner has chosen to keep it private.").to_string() } else { e };
-            empty(bp, ui, f, y, icons::LOCK_SIMPLE, t!("These groups are hidden"), &body, None);
+            if back_empty(bp, ui, f, y, icons::LOCK_SIMPLE, t!("These groups are hidden"), &body) {
+                bp.back(f.now);
+            }
             return y - top + 340.0 * s;
         }
         Some(Ok(g)) => g,
@@ -1794,10 +2236,13 @@ pub(super) fn groups_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     y += 30.0 * s;
 
     if groups.is_empty() {
-        empty(bp, ui, f, y, icons::USERS_THREE, t!("Not in any groups"), "", None);
-        return y - top + 320.0 * s;
+        if back_empty(bp, ui, f, y, icons::USERS_THREE, t!("Not in any groups"), "") {
+            bp.back(f.now);
+        }
+        return y - top + 340.0 * s;
     }
 
+    bp.preferred = Some(Id::unique(("bp-prof-group", id, 0usize)));
     for (i, g) in groups.iter().enumerate() {
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, 84.0 * s));
         let hit = bp.focus.item(ui, Id::unique(("bp-prof-group", id, i)), rect, ui.clip_rect(), Place::Page);
@@ -1836,8 +2281,15 @@ pub(super) fn groups_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
 pub(super) fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let s = f.s;
     let me = f.app.state.steam_id;
-    if me == 0 { return f.view.height(); }
-    if !bp.profile.edit.asked {
+    if me == 0 {
+        if back_empty(bp, ui, f, f.view.top() + 24.0 * s, icons::USER_CIRCLE, t!("Couldn't open this profile"), t!("This page needs a connection to Steam.")) {
+            bp.back(f.now);
+        }
+        return f.view.height();
+    }
+    let online = can_fetch(&f.app.state);
+    bp.preferred = Some(Id::unique(("bp-pedit-sec", bp.profile.edit.section as usize)));
+    if online && !bp.profile.edit.asked {
         bp.profile.edit.asked = true;
         f.app.client.send(Command::LoadProfileEdit { language: lang() });
     }
@@ -1960,9 +2412,21 @@ pub(super) fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 
         y += 38.0 * s;
         paint::wrapped(body_ui.painter(), pos2(body_left, y), &i18n::tr_dyn(e), w::font(18.0 * s), f.t.text_dim, body_w, 3);
         y += 66.0 * s;
-        let (_, retry) = button(bp, &mut body_ui, f, Id::unique("bp-pedit-retry"), pos2(body_left, y), 180.0 * s, Some(icons::REFRESH), t!("Retry"), Kind::Primary, None);
-        if retry.activated {
+        let (_, retry) = button(bp, &mut body_ui, f, Id::unique("bp-pedit-retry"), pos2(body_left, y), 180.0 * s, Some(icons::REFRESH), t!("Retry"), if online { Kind::Primary } else { Kind::Secondary }, None);
+        if retry.activated && online {
             bp.profile.edit.asked = false;
+        }
+        return f.view.height();
+    }
+
+    if bp.profile.edit.draft.is_none() && !online {
+        paint::line(body_ui.painter(), pos2(body_left, y), Align2::LEFT_TOP, offline_status_label(&f.app.state), w::font_bold(24.0 * s), f.t.text, body_w);
+        y += 38.0 * s;
+        paint::wrapped(body_ui.painter(), pos2(body_left, y), t!("This page needs a connection to Steam."), w::font(18.0 * s), f.t.text_dim, body_w, 3);
+        y += 66.0 * s;
+        let (_, back_hit) = button(bp, &mut body_ui, f, Id::unique("bp-pedit-back"), pos2(body_left, y), 180.0 * s, Some(icons::CARET_LEFT), t!("Back"), Kind::Primary, None);
+        if back_hit.activated {
+            bp.back(f.now);
         }
         return f.view.height();
     }
@@ -2197,9 +2661,11 @@ fn edit_general(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
     if !d.country.is_empty() && !d.state.is_empty() {
         want.push((Some(d.country.clone()), Some(d.state.clone())));
     }
-    for key in want {
-        if bp.profile.edit.asked_locations.insert(key.clone()) {
-            f.app.client.send(Command::LoadLocations { country: key.0, state: key.1 });
+    if can_fetch(&f.app.state) {
+        for key in want {
+            if bp.profile.edit.asked_locations.insert(key.clone()) {
+                f.app.client.send(Command::LoadLocations { country: key.0, state: key.1 });
+            }
         }
     }
     let countries = f.app.state.locations.get(&(None, None)).cloned();
@@ -2567,8 +3033,9 @@ fn edit_theme(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
 fn edit_badge(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y: f32, width: f32, clip: Rect, me: SteamId) -> f32 {
     let s = f.s;
     let saving = bp.profile.edit.saving();
+    let online = can_fetch(&f.app.state);
     let badges = f.app.state.badges.get(&me).cloned();
-    if badges.is_none() && !bp.profile.edit.badges_asked {
+    if online && badges.is_none() && !bp.profile.edit.badges_asked {
         bp.profile.edit.badges_asked = true;
         f.app.client.send(Command::LoadBadges { steam_id: me });
     }
@@ -2588,6 +3055,10 @@ fn edit_badge(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut y:
     );
 
     match &badges {
+        None if !online => {
+            paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, offline_status_label(&f.app.state), w::font(18.0 * s), f.t.text_dim, width);
+            y += 38.0 * s;
+        }
         None => {
             for _ in 0..2 {
                 paint::skeleton(ui, &f.t, Rect::from_min_size(pos2(left, y), vec2(width, 90.0 * s)), paint::radius(12.0 * s));
@@ -2735,7 +3206,12 @@ fn edit_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, mut 
 
     restrict_children(before, &mut d.privacy);
     if d.privacy != before {
-        f.app.client.send(Command::SaveProfilePrivacy(d.privacy));
+        if can_fetch(&f.app.state) {
+            f.app.client.send(Command::SaveProfilePrivacy(d.privacy));
+        } else {
+            d.privacy = before;
+            f.actions.push(Action::Toast(t!("Reconnect before saving your profile.").into()));
+        }
     }
     bp.profile.edit.draft = Some(d);
     y
@@ -2879,5 +3355,194 @@ mod tests {
     #[test]
     fn strips_basic_html_markup_cleanly() {
         assert_eq!(plain_markup("Hello <b>world</b><br>Line 2 &amp; more"), "Hello world\nLine 2 & more");
+    }
+
+    #[test]
+    fn achievement_percentages_and_progress_are_bounded_to_0_to_100() {
+        assert_eq!(achievement_unlock_pct(0, 0), 0);
+        assert_eq!(achievement_unlock_pct(5, 10), 50);
+        assert_eq!(achievement_unlock_pct(55, 50), 100);
+        assert_eq!(achievement_unlock_pct(u32::MAX, u32::MAX), 100);
+        assert_eq!(achievement_unlock_pct(u32::MAX, 10), 100);
+
+        assert_eq!(achievement_progress_ratio(0, 0), 0.0);
+        assert!((achievement_progress_ratio(3, 4) - 0.75).abs() < 1e-6);
+        assert_eq!(achievement_progress_ratio(99, 10), 1.0);
+
+        assert_eq!(clamp_achievement_percent(f32::NAN), 0.0);
+        assert_eq!(clamp_achievement_percent(f32::NEG_INFINITY), 0.0);
+        assert_eq!(clamp_achievement_percent(f32::INFINITY), 0.0);
+        assert_eq!(clamp_achievement_percent(-12.5), 0.0);
+        assert_eq!(clamp_achievement_percent(142.0), 100.0);
+        assert!((clamp_achievement_percent(37.5) - 37.5).abs() < 1e-6);
+
+        assert_eq!(safe_unit_progress(f32::NAN), 0.0);
+        assert_eq!(safe_unit_progress(f32::INFINITY), 0.0);
+        assert_eq!(safe_unit_progress(-0.25), 0.0);
+        assert_eq!(safe_unit_progress(1.75), 1.0);
+
+        let mut state = client::State::default();
+        assert_eq!(summarize_achievements(&state), None);
+        // Zero-total games are ignored, and per-game overflow is clamped before summing.
+        state.achievements.insert(10, (5, 0));
+        state.achievements.insert(20, (15, 10));
+        state.achievements.insert(30, (5, 10));
+        let summary = summarize_achievements(&state).expect("summary should exist");
+        assert_eq!(summary, ProfileAchievementSummary { games: 2, unlocked: 15, total: 20, pct: 75 });
+    }
+
+    #[test]
+    fn hidden_achievements_mask_locked_details_and_reveal_when_unlocked() {
+        let locked_hidden = model::Achievement {
+            name: "Secret Boss".into(),
+            description: "Defeat the hidden final boss.".into(),
+            hidden: true,
+            unlocked: false,
+            global_percent: 185.0,
+            ..Default::default()
+        };
+        let masked = format_achievement_label(&locked_hidden);
+        assert!(masked.hidden);
+        assert_eq!(masked.title, t!("Hidden achievement"));
+        assert_eq!(masked.description, t!("Hidden until you unlock it"));
+        assert_eq!(masked.rarity_pct, 100.0);
+
+        let unlocked_hidden = model::Achievement {
+            unlocked: true,
+            global_percent: f32::NAN,
+            ..locked_hidden
+        };
+        let revealed = format_achievement_label(&unlocked_hidden);
+        assert!(!revealed.hidden);
+        assert_eq!(revealed.title, "Secret Boss");
+        assert_eq!(revealed.description, "Defeat the hidden final boss.");
+        assert_eq!(revealed.rarity_pct, 0.0);
+
+        let blank_public = model::Achievement {
+            name: "   ".into(),
+            description: "  Complete stage 1  ".into(),
+            hidden: false,
+            unlocked: false,
+            global_percent: -4.0,
+            ..Default::default()
+        };
+        let public_label = format_achievement_label(&blank_public);
+        assert!(!public_label.hidden);
+        assert_eq!(public_label.title, t!("Achievements"));
+        assert_eq!(public_label.description, "Complete stage 1");
+        assert_eq!(public_label.rarity_pct, 0.0);
+    }
+
+    #[test]
+    fn missing_and_offline_profile_stats_degrade_cleanly_and_retry_on_reconnect() {
+        let me = 76561198000000010;
+        let friend = 76561198000000020;
+
+        let mut state = client::State::default();
+        assert_eq!(profile_display_name(&state, 0), t!("Unknown"));
+        assert_eq!(offline_status_label(&state), t!("You're offline"));
+
+        state.apply(&Event::LoggedIn { steam_id: me, account: "handheld".into() });
+        state.persona_name = "   ".into();
+        assert_eq!(profile_display_name(&state, me), t!("Friend {id}", id = me));
+
+        state.apply(&Event::Link(client::Link::Reconnecting { attempt: 1, retry_in: 5 }));
+        assert!(!can_fetch(&state));
+        assert_eq!(offline_status_label(&state), t!("Reconnecting…"));
+
+        state.apply(&Event::Link(client::Link::Offline));
+        assert_eq!(offline_status_label(&state), t!("You're offline"));
+
+        let mut local = local::LocalState::default();
+        local.accounts.push(model::LocalAccount {
+            steam_id: me,
+            account_name: "handheld".into(),
+            persona_name: "Player".into(),
+            most_recent: true,
+            last_login: None,
+        });
+        local.games.push(model::InstalledGame {
+            app_id: 620,
+            name: "Portal 2".into(),
+            install_dir: Default::default(),
+            library: Default::default(),
+            size_on_disk: 0,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: Some(1_700_000_000),
+            playtime_minutes: Some(120),
+            state: model::InstallState::Installed,
+        });
+
+        match resolve_profile_games(&state, &local, me, true) {
+            ProfileGamesData::Loaded(games) => {
+                assert_eq!(games.len(), 1);
+                assert_eq!(games[0].app_id, 620);
+                assert_eq!(games[0].playtime_minutes, 120);
+            }
+            _ => panic!("offline own profile should fall back to local installed games"),
+        }
+        assert!(matches!(resolve_profile_games(&state, &local, friend, false), ProfileGamesData::Offline));
+
+        state.apply(&Event::Link(client::Link::Online));
+        assert!(can_fetch(&state));
+        assert!(matches!(resolve_profile_games(&state, &local, friend, false), ProfileGamesData::Loading));
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut prof = ProfileState::default();
+        prof.requested.insert(friend);
+        prof.games_requested.insert(friend);
+        prof.lists_requested.insert((friend, 2, 1));
+        prof.showcase_requested.insert(friend);
+        prof.social_requested.insert(friend);
+        prof.edit.badges_asked = true;
+        prof.edit.asked_locations.insert((None, None));
+        let mut actions = Vec::new();
+        prof.on_event(&Event::Link(client::Link::Online), &client, me, &mut actions);
+        assert!(prof.requested.is_empty());
+        assert!(prof.games_requested.is_empty());
+        assert!(prof.lists_requested.is_empty());
+        assert!(prof.showcase_requested.is_empty());
+        assert!(prof.social_requested.is_empty());
+        assert!(!prof.edit.badges_asked);
+        assert!(prof.edit.asked_locations.is_empty());
+    }
+
+    #[test]
+    fn back_navigation_and_pagination_preserve_gamepad_focus() {
+        let me = 76561198000000001;
+        let mut bp = BigPicture::default();
+        bp.open(Page::Profile(me), 1.0);
+        let games_link = Id::unique(("bp-prof-link", me, "games"));
+        set_focus(&mut bp, games_link);
+        assert_eq!(bp.focus.current, Some(games_link));
+        assert_eq!(bp.preferred, Some(games_link));
+        assert!(bp.focus.moved);
+        assert!(!bp.focus.by_pointer);
+
+        bp.open(Page::ProfileGames(me), 2.0);
+        assert_eq!(bp.page(), Page::ProfileGames(me));
+        bp.back(3.0);
+        assert_eq!(bp.page(), Page::Profile(me));
+        assert_eq!(bp.focus.current, Some(games_link));
+
+        let edit_btn = Id::unique(("bp-prof-edit", me));
+        set_focus(&mut bp, edit_btn);
+        bp.open(Page::ProfileEdit, 4.0);
+        assert_eq!(bp.page(), Page::ProfileEdit);
+        bp.back(5.0);
+        assert_eq!(bp.page(), Page::Profile(me));
+        assert_eq!(bp.focus.current, Some(edit_btn));
+
+        let prev = Id::unique("prev");
+        let next = Id::unique("next");
+        let fallback = Id::unique("fallback");
+        assert_eq!(boundary_pagination_focus(prev, next, fallback, 2, 3, true), prev);
+        assert_eq!(boundary_pagination_focus(prev, next, fallback, 1, 3, true), next);
+        assert_eq!(boundary_pagination_focus(prev, next, fallback, 2, 3, false), next);
+        assert_eq!(boundary_pagination_focus(prev, next, fallback, 3, 3, false), prev);
+        assert_eq!(boundary_pagination_focus(prev, next, fallback, 1, 1, true), fallback);
+        assert_eq!(boundary_pagination_focus(prev, next, fallback, 1, 1, false), fallback);
     }
 }

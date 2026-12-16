@@ -1,11 +1,106 @@
-//! Read-only, one game at a time. Legacy pictures require an explicit source change.
+//! Local per-game screenshot gallery. Legacy shared pictures require an explicit
+//! source toggle and remain read-only.
 use super::*;
 use crate::builtin::screenshots::Screenshots;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 use tokio::sync::oneshot;
+
+const PAGE_SIZE: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SortOrder {
+    #[default]
+    Newest,
+    Oldest,
+    Name,
+}
+
+impl SortOrder {
+    fn next(self) -> Self {
+        match self {
+            Self::Newest => Self::Oldest,
+            Self::Oldest => Self::Name,
+            Self::Name => Self::Newest,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Newest => t!("Newest"),
+            Self::Oldest => t!("Oldest"),
+            Self::Name => t!("Name"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MediaEntry {
+    modified: SystemTime,
+    name: std::ffi::OsString,
+}
+
+fn cmp_os_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> std::cmp::Ordering {
+    use std::os::unix::ffi::OsStrExt;
+    let a_lower = a.to_string_lossy().to_lowercase();
+    let b_lower = b.to_string_lossy().to_lowercase();
+    a_lower
+        .cmp(&b_lower)
+        .then_with(|| a.as_bytes().cmp(b.as_bytes()))
+}
+
+fn sort_entries(entries: &mut [MediaEntry], order: SortOrder) {
+    entries.sort_by(|a, b| match order {
+        SortOrder::Newest => b.modified.cmp(&a.modified).then_with(|| cmp_os_name(&a.name, &b.name)),
+        SortOrder::Oldest => a.modified.cmp(&b.modified).then_with(|| cmp_os_name(&a.name, &b.name)),
+        SortOrder::Name => cmp_os_name(&a.name, &b.name).then_with(|| b.modified.cmp(&a.modified)),
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PageWindow {
+    page: usize,
+    total_pages: usize,
+    start: usize,
+    end: usize,
+}
+
+fn page_window(index: usize, len: usize, page_size: usize) -> PageWindow {
+    if len == 0 || page_size == 0 {
+        return PageWindow { page: 0, total_pages: 0, start: 0, end: 0 };
+    }
+    let clamped = index.min(len - 1);
+    let total_pages = len.div_ceil(page_size);
+    let page = clamped / page_size;
+    let start = page * page_size;
+    let end = (start + page_size).min(len);
+    PageWindow { page, total_pages, start, end }
+}
+
+fn step_page(index: usize, len: usize, page_size: usize, delta: i8) -> usize {
+    if len == 0 || page_size == 0 {
+        return 0;
+    }
+    let win = page_window(index, len, page_size);
+    if win.total_pages <= 1 || delta == 0 {
+        return index.min(len - 1);
+    }
+    let next_page = if delta < 0 {
+        win.page.checked_sub(1).unwrap_or(win.total_pages - 1)
+    } else {
+        (win.page + 1) % win.total_pages
+    };
+    next_page * page_size
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShotError {
+    Missing,
+    Corrupt,
+}
 
 struct Album {
     dir: File,
@@ -14,15 +109,24 @@ struct Album {
     at: usize,
     label: String,
     inspected: Option<FileStamp>,
+    selected_id: Option<FileIdentity>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileStamp(u64, u64, u64, i64, i64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity(u64, u64);
 
 fn stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
     use std::os::unix::fs::MetadataExt;
     (meta.is_file() && meta.len() > 0 && meta.len() <= 64 << 20)
         .then(|| FileStamp(meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()))
+}
+
+fn identity(meta: &std::fs::Metadata) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_file().then(|| FileIdentity(meta.dev(), meta.ino()))
 }
 
 fn fd(dir: &File) -> PathBuf {
@@ -114,7 +218,7 @@ fn source(root: &Path, owner: u64, game: AppId, shared: bool, config: impl FnOnc
 
 // Anchor below the configured root. Follow no links within userdata, including
 // when a directory or the selected file is replaced between listing and decoding.
-fn scan(root: &Path, owner: u64, game: AppId, shared: bool) -> std::io::Result<Option<Album>> {
+fn scan(root: &Path, owner: u64, game: AppId, shared: bool, order: SortOrder) -> std::io::Result<Option<Album>> {
     let (base, path) = source(root, owner, game, shared, || {
         directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")
             .map(|dirs| dirs.config_dir().to_owned()).unwrap_or_else(client::store::config_dir)
@@ -132,22 +236,67 @@ fn scan(root: &Path, owner: u64, game: AppId, shared: bool) -> std::io::Result<O
     }
     let mut files = Vec::new();
     for entry in std::fs::read_dir(fd(&dir))? {
-        let entry = entry?;
+        let Ok(entry) = entry else { continue };
         if !supported(&entry.path()) {
             continue;
         }
         let meta = match entry.metadata() {
             Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) => continue,
             Err(e) => return Err(e),
         };
         if meta.is_file() {
-            files.push((meta.modified()?, entry.file_name()));
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            files.push(MediaEntry { modified, name: entry.file_name() });
         }
     }
-    files.sort_unstable_by(|a, b| b.cmp(a));
-    let names = files.into_iter().map(|(_, name)| name).collect();
-    Ok(Some(Album { dir, path, names, at: 0, label: String::new(), inspected: None }))
+    sort_entries(&mut files, order);
+    let names = files.into_iter().map(|entry| entry.name).collect();
+    Ok(Some(Album { dir, path, names, at: 0, label: String::new(), inspected: None, selected_id: None }))
+}
+
+fn load_with_missing_fallback<T>(
+    names: &mut Vec<std::ffi::OsString>,
+    at: &mut usize,
+    mut load: impl FnMut(&std::ffi::OsStr) -> Result<T, ShotError>,
+) -> Option<Result<T, ShotError>> {
+    let mut attempts = 0usize;
+    while !names.is_empty() && attempts < 16 {
+        *at = (*at).min(names.len() - 1);
+        match load(names[*at].as_os_str()) {
+            Ok(value) => return Some(Ok(value)),
+            Err(ShotError::Corrupt) => return Some(Err(ShotError::Corrupt)),
+            Err(ShotError::Missing) => {
+                names.remove(*at);
+                if !names.is_empty() && *at >= names.len() {
+                    *at = 0;
+                }
+                attempts += 1;
+            }
+        }
+    }
+    (!names.is_empty()).then_some(Err(ShotError::Missing))
+}
+
+fn decode_entry(dir: &File, name: &std::ffi::OsStr) -> (Option<FileIdentity>, Result<(egui::ColorImage, FileStamp), ShotError>) {
+    let path = fd(dir).join(name);
+    let mut id = std::fs::symlink_metadata(&path).ok().and_then(|meta| identity(&meta));
+    let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, Err(ShotError::Missing)),
+        Err(_) => return (id, Err(ShotError::Corrupt)),
+    };
+    let Ok(meta) = file.metadata() else {
+        return (id, Err(ShotError::Corrupt));
+    };
+    id = identity(&meta);
+    let Some(file_stamp) = stamp(&meta) else {
+        return (id, Err(ShotError::Corrupt));
+    };
+    match Screenshots::decode_file(file, Some((1920, 1200))) {
+        Ok(image) => (id, Ok((image, file_stamp))),
+        Err(_) => (id, Err(ShotError::Corrupt)),
+    }
 }
 
 impl Album {
@@ -164,30 +313,150 @@ impl Album {
         (self.inspected? == stamp(&meta)?).then(|| self.path.join(name))
     }
 
-    fn image(&mut self) -> Option<egui::ColorImage> {
+    // Delete only a verified regular file anchored to this account's open album.
+    fn delete_verified(&self, expected_name: &std::ffi::OsStr, expected_id: FileIdentity) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(opened) = self.dir.metadata() else { return false };
+        let Ok(current) = std::fs::symlink_metadata(&self.path) else { return false };
+        if !current.is_dir() || (current.dev(), current.ino()) != (opened.dev(), opened.ino()) {
+            return false;
+        }
+        if self.names.get(self.at).map(std::ffi::OsString::as_os_str) != Some(expected_name) {
+            return false;
+        }
+        let target = self.path.join(expected_name);
+        let Ok(meta) = std::fs::symlink_metadata(&target) else { return false };
+        if identity(&meta) != Some(expected_id) {
+            return false;
+        }
+        std::fs::remove_file(&target).is_ok()
+    }
+
+    fn load_current(&mut self) -> Option<Result<egui::ColorImage, ShotError>> {
         self.inspected = None;
-        let path = fd(&self.dir).join(self.names.get(self.at)?);
-        let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
-        let meta = file.metadata().ok()?;
-        let file_stamp = stamp(&meta)?;
-        let image = Screenshots::decode_file(file, Some((1920, 1200))).ok()?;
-        self.inspected = Some(file_stamp);
-        Some(image)
+        self.selected_id = None;
+        let dir = &self.dir;
+        let mut last_id = None;
+        let outcome = load_with_missing_fallback(&mut self.names, &mut self.at, |name| {
+            let (id, result) = decode_entry(dir, name);
+            last_id = id;
+            result
+        });
+        self.selected_id = last_id;
+        self.label = display_name(&self.names, self.at);
+        match outcome {
+            Some(Ok((image, file_stamp))) => {
+                self.inspected = Some(file_stamp);
+                Some(Ok(image))
+            }
+            Some(Err(err)) => Some(Err(err)),
+            None => None,
+        }
     }
 }
 
-type Reply = std::io::Result<Option<(Album, Option<egui::ColorImage>)>>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfirmKind {
+    Delete,
+    Share,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConfirmState {
+    kind: ConfirmKind,
+    owner: u64,
+    game: AppId,
+    shared: bool,
+    name: std::ffi::OsString,
+    label: String,
+    file_id: Option<FileIdentity>,
+    stamp: Option<FileStamp>,
+    return_focus: Id,
+    reviewed: bool,
+}
+
+impl ConfirmState {
+    fn open(
+        kind: ConfirmKind,
+        owner: u64,
+        game: AppId,
+        shared: bool,
+        name: std::ffi::OsString,
+        label: String,
+        file_id: Option<FileIdentity>,
+        stamp: Option<FileStamp>,
+        return_focus: Id,
+    ) -> Option<Self> {
+        if owner as u32 == 0 || game == 0 || name.is_empty() {
+            return None;
+        }
+        match kind {
+            // Shared legacy screenshots are never deletable from this gallery.
+            ConfirmKind::Delete if shared || file_id.is_none() => return None,
+            ConfirmKind::Share if stamp.is_none() => return None,
+            _ => {}
+        }
+        Some(Self { kind, owner, game, shared, name, label, file_id, stamp, return_focus, reviewed: false })
+    }
+
+    fn matches_target(
+        &self,
+        owner: u64,
+        game: AppId,
+        shared: bool,
+        name: Option<&std::ffi::OsStr>,
+        file_id: Option<FileIdentity>,
+        stamp: Option<FileStamp>,
+    ) -> bool {
+        if self.owner != owner || self.game != game || self.shared != shared || name != Some(self.name.as_os_str()) {
+            return false;
+        }
+        match self.kind {
+            ConfirmKind::Delete => !shared && self.file_id.is_some() && self.file_id == file_id,
+            ConfirmKind::Share => self.stamp.is_some() && self.stamp == stamp,
+        }
+    }
+}
+
+type Reply = std::io::Result<Option<(Album, Option<Result<egui::ColorImage, ShotError>>)>>;
 
 #[derive(Default)]
 pub(in crate::bigpicture) struct Gallery {
     scope: Option<(u64, AppId, PathBuf)>,
     shared: bool,
+    sort: SortOrder,
     pending: Option<oneshot::Receiver<Reply>>,
     album: Option<Album>,
     texture: Option<egui::TextureHandle>,
+    shot_error: Option<ShotError>,
     failed: bool,
     refresh: bool,
+    page_step: i8,
+    fullscreen: bool,
+    focus_before_fullscreen: Option<Id>,
+    pending_focus: Option<Id>,
+    confirm: Option<ConfirmState>,
     pub(in crate::bigpicture) step: i8,
+}
+
+fn shot_focus_id() -> Id {
+    Id::unique("bp-local-shot")
+}
+
+fn control_id(index: usize) -> Id {
+    Id::unique(("media-action", index))
+}
+
+fn fullscreen_close_id() -> Id {
+    Id::unique("media-fullscreen-close")
+}
+
+fn confirm_cancel_id() -> Id {
+    Id::unique("media-confirm-cancel")
+}
+
+fn confirm_ok_id(kind: ConfirmKind) -> Id {
+    Id::unique(("media-confirm-ok", kind as u8))
 }
 
 fn advance(i: usize, len: usize, step: i8) -> usize {
@@ -267,6 +536,11 @@ fn frame_controls(same_scope: bool, shared: bool, has_shot: bool) -> (bool, bool
     (same_scope && shared, same_scope && has_shot)
 }
 
+fn restore_focus(focus: &mut super::super::focus::Focus, target: Id) {
+    focus.current = Some(target);
+    focus.by_pointer = false;
+}
+
 impl Gallery {
     fn matches(&self, owner: u64, game: AppId, root: &Path) -> bool {
         owner as u32 != 0 && game != 0
@@ -279,7 +553,62 @@ impl Gallery {
             && self.matches(app.state.steam_id, id, &app.local.steam_root)
     }
 
-    fn update(&mut self, app: &SteamApp, ctx: &egui::Context, id: AppId, toggle: bool) {
+    fn open_fullscreen(&mut self, focus: &mut super::super::focus::Focus, origin: Id) {
+        self.fullscreen = true;
+        self.focus_before_fullscreen = Some(origin);
+        self.pending_focus = Some(fullscreen_close_id());
+        restore_focus(focus, fullscreen_close_id());
+    }
+
+    fn close_fullscreen(&mut self, focus: &mut super::super::focus::Focus) {
+        self.fullscreen = false;
+        let target = self.focus_before_fullscreen.take().unwrap_or_else(shot_focus_id);
+        self.pending_focus = Some(target);
+        restore_focus(focus, target);
+    }
+
+    fn begin_confirm(&mut self, focus: &mut super::super::focus::Focus, state: ConfirmState) {
+        self.confirm = Some(state);
+        self.step = 0;
+        self.page_step = 0;
+        // Cancel is always the default focused button on confirmation prompts.
+        self.pending_focus = Some(confirm_cancel_id());
+        restore_focus(focus, confirm_cancel_id());
+    }
+
+    fn cancel_confirm(&mut self, focus: &mut super::super::focus::Focus) {
+        let target = self.confirm.take().map_or_else(shot_focus_id, |c| c.return_focus);
+        self.pending_focus = Some(target);
+        restore_focus(focus, target);
+    }
+
+    fn apply_pending_focus(&mut self, focus: &mut super::super::focus::Focus) {
+        if let Some(target) = self.pending_focus.take() {
+            restore_focus(focus, target);
+        }
+    }
+
+    fn reset_for_scope_change(&mut self, focus: &mut super::super::focus::Focus) {
+        let was_modal = self.fullscreen || self.confirm.is_some();
+        self.fullscreen = false;
+        self.focus_before_fullscreen = None;
+        self.pending_focus = None;
+        self.confirm = None;
+        if was_modal
+            || focus.current.is_some_and(|id| {
+                id == fullscreen_close_id()
+                    || id == confirm_cancel_id()
+                    || id == confirm_ok_id(ConfirmKind::Delete)
+                    || id == confirm_ok_id(ConfirmKind::Share)
+                    || id == control_id(2)
+                    || id == control_id(3)
+            })
+        {
+            restore_focus(focus, shot_focus_id());
+        }
+    }
+
+    fn update(&mut self, app: &SteamApp, ctx: &egui::Context, id: AppId, toggle: bool, cycle_sort: bool) {
         let owner = app.state.steam_id;
         let root = &app.local.steam_root;
         if app.demo || app.state.phase != client::state::Phase::LoggedIn || owner as u32 == 0 || id == 0 {
@@ -289,40 +618,66 @@ impl Gallery {
         let fresh = !self.same_scope(app, id);
         let switch = toggle && !fresh;
         if fresh || switch {
-            // Drop the previous receiver, directory and texture together.
+            // Drop the previous receiver, directory, texture, preview and confirm state together.
             *self = Self {
                 scope: Some((owner, id, root.clone())),
                 shared: shared_after_change(self.shared, fresh, toggle),
+                sort: if fresh { SortOrder::default() } else { self.sort },
                 ..Default::default()
             };
         }
+        let mut sort_changed = false;
+        if cycle_sort && !fresh && !switch {
+            self.sort = self.sort.next();
+            self.confirm = None;
+            sort_changed = true;
+        }
         let shared = self.shared;
+        let order = self.sort;
         if let Some(rx) = &mut self.pending {
             match rx.try_recv() {
                 Err(oneshot::error::TryRecvError::Empty) => return,
                 Ok(Ok(Some((album, image)))) => {
                     self.failed = false;
                     self.album = Some(album);
-                    self.texture = image.map(|im| ctx.load_texture("local-shot", im, egui::TextureOptions::LINEAR));
+                    match image {
+                        Some(Ok(im)) => {
+                            self.shot_error = None;
+                            self.texture = Some(ctx.load_texture("local-shot", im, egui::TextureOptions::LINEAR));
+                        }
+                        Some(Err(err)) => {
+                            self.shot_error = Some(err);
+                            self.texture = None;
+                        }
+                        None => {
+                            self.shot_error = None;
+                            self.texture = None;
+                        }
+                    }
                 }
                 Ok(Ok(None)) => {
                     self.failed = false;
+                    self.shot_error = None;
                     self.album = None;
                     self.texture = None;
                     self.step = 0;
+                    self.page_step = 0;
                 }
                 _ => {
                     self.failed = true;
+                    self.shot_error = None;
                     self.album = None;
                     self.texture = None;
                     self.step = 0;
+                    self.page_step = 0;
                 }
             }
             self.pending = None;
         }
         let step = std::mem::take(&mut self.step);
+        let page_step = std::mem::take(&mut self.page_step);
         let refresh = std::mem::take(&mut self.refresh);
-        if !fresh && !switch && !refresh && step == 0 {
+        if !fresh && !switch && !sort_changed && !refresh && step == 0 && page_step == 0 {
             return;
         }
         // Keep displaying the same-scope frame during a user-requested read.
@@ -339,16 +694,20 @@ impl Gallery {
             if tx.is_closed() {
                 return;
             }
-            let album = scan(&root, owner, id, shared);
+            let album = scan(&root, owner, id, shared, order);
             if tx.is_closed() {
                 return;
             }
             let (prev_name, prev_at, neighbor) = prev_sel.unwrap_or_default();
             let result = album.map(|a| {
                 a.map(|mut a| {
-                    a.at = selection(&a.names, prev_name.as_deref(), prev_at, step, neighbor.as_deref());
-                    a.label = display_name(&a.names, a.at);
-                    let image = a.image();
+                    let base = selection(&a.names, prev_name.as_deref(), prev_at, step, neighbor.as_deref());
+                    a.at = if page_step != 0 {
+                        step_page(base, a.names.len(), PAGE_SIZE, page_step)
+                    } else {
+                        base
+                    };
+                    let image = a.load_current();
                     (a, image)
                 })
             });
@@ -360,53 +719,271 @@ impl Gallery {
 }
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -> f32 {
-    let mut area = f.view.shrink2(vec2(f.pad, 12.0 * f.s));
-    // Left/right already turn pages. Stack actions for up/down navigation.
-    let scale = f.s.min(area.height() / 460.0).min(area.width() / 490.0).max(0.1);
-    let row = 60.0 * scale;
-    area.max.y -= 2.0 * row;
-    let control = |bp: &mut BigPicture, index: usize, label: &str| {
-        let pos = pos2(area.left(), area.bottom() + row * index as f32 + 5.0 * scale);
-        let rect = Rect::from_min_size(pos, vec2(area.width(), row - 10.0 * scale));
-        let hit = bp.focus.item(ui, Id::unique(("media-action", index)), rect, ui.clip_rect(), Place::Page);
-        let shown = paint::pill(ui, &f.t, rect, None, label, Kind::Secondary, &hit, scale, None);
+    let area = f.view.shrink2(vec2(f.pad, 12.0 * f.s));
+    let same = bp.media.same_scope(f.app, id);
+    if !same {
+        bp.media.reset_for_scope_change(&mut bp.focus);
+    } else {
+        bp.media.apply_pending_focus(&mut bp.focus);
+    }
+
+    // Confirmation modal (Delete / Share): Cancel is always first and default-focused.
+    if bp.media.confirm.is_some() {
+        bp.media.step = 0;
+        bp.media.page_step = 0;
+        let owner = f.app.state.steam_id;
+        let valid = {
+            let confirm = bp.media.confirm.as_ref().unwrap();
+            let album = bp.media.album.as_ref().filter(|a| a.at < a.names.len());
+            let name = album.and_then(|a| a.names.get(a.at)).map(std::ffi::OsString::as_os_str);
+            let file_id = album.and_then(|a| a.selected_id);
+            let file_stamp = album.and_then(|a| a.inspected);
+            same && confirm.matches_target(owner, id, bp.media.shared, name, file_id, file_stamp)
+        };
+        if !valid {
+            bp.media.cancel_confirm(&mut bp.focus);
+            ui.ctx().request_repaint();
+        } else {
+            let confirm = bp.media.confirm.as_mut().unwrap();
+            let ready = confirm.reviewed;
+            confirm.reviewed = true;
+            let kind = confirm.kind;
+            let label = confirm.label.clone();
+            let target_name = confirm.name.clone();
+            let target_id = confirm.file_id;
+            let s = f.s.min(area.height() / 460.0).min(area.width() / 490.0).max(0.1);
+            let card_w = area.width().min(720.0 * s);
+            let card_h = area.height().min(360.0 * s);
+            let card = Rect::from_center_size(area.center(), vec2(card_w, card_h));
+            let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+            p.rect_filled(card, paint::radius(16.0 * s), f.t.surface);
+            p.rect_stroke(card, paint::radius(16.0 * s), egui::Stroke::new(1.5 * s, f.t.border), egui::StrokeKind::Inside);
+            let (title_text, body_text, ok_label, ok_kind) = match kind {
+                ConfirmKind::Delete => (
+                    t!("Delete this screenshot?"),
+                    t!("This permanently deletes the screenshot file from this device."),
+                    t!("Confirm delete"),
+                    Kind::Danger,
+                ),
+                ConfirmKind::Share => (
+                    t!("Share screenshot path"),
+                    t!("Copy this screenshot path to the clipboard?"),
+                    t!("Copy path"),
+                    Kind::Primary,
+                ),
+            };
+            let inner = card.shrink2(vec2(28.0 * s, 24.0 * s));
+            let mut y = inner.top();
+            paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, title_text, w::font_bold(26.0 * s), f.t.text, inner.width());
+            y += 38.0 * s;
+            paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, &label, w::font_semibold(20.0 * s), f.t.accent, inner.width());
+            y += 30.0 * s;
+            y = paint::wrapped(&p, pos2(inner.left(), y), body_text, w::font(19.0 * s), f.t.text_dim, inner.width(), 3).bottom() + 24.0 * s;
+
+            let btn_h = 54.0 * s;
+            let cancel_id = confirm_cancel_id();
+            let ok_id = confirm_ok_id(kind);
+            bp.preferred = Some(cancel_id);
+            let cancel_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), btn_h));
+            let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, ui.clip_rect(), Place::Page);
+            let cancel_shown = paint::pill(ui, &f.t, cancel_rect, Some(icons::X), t!("Cancel"), Kind::Secondary, &cancel_hit, s, None);
+            if cancel_hit.focused { bp.focus.ring_around(cancel_shown, cancel_shown.height() / 2.0); }
+            let ok_rect = Rect::from_min_size(pos2(inner.left(), y + btn_h + 12.0 * s), vec2(inner.width(), btn_h));
+            let ok_hit = bp.focus.item(ui, ok_id, ok_rect, ui.clip_rect(), Place::Page);
+            let ok_icon = if kind == ConfirmKind::Delete { icons::TRASH } else { icons::COPY };
+            let ok_shown = paint::pill(ui, &f.t, ok_rect, Some(ok_icon), ok_label, ok_kind, &ok_hit, s, None);
+            if ok_hit.focused { bp.focus.ring_around(ok_shown, ok_shown.height() / 2.0); }
+
+            if cancel_hit.activated && !bp.focus.moved {
+                bp.media.cancel_confirm(&mut bp.focus);
+                ui.ctx().request_repaint();
+            } else if ready && ok_hit.activated && !bp.focus.moved {
+                match kind {
+                    ConfirmKind::Share => {
+                        let copied = bp.media.album.as_ref().and_then(|a| {
+                            a.backup_path().and_then(|path| path.into_os_string().into_string().ok())
+                        });
+                        if let Some(path) = copied {
+                            ui.ctx().copy_text(path);
+                            f.app.toast(f.now, t!("Screenshot path copied"), "");
+                        } else {
+                            bp.media.refresh = true;
+                            f.app.toast(f.now, t!("Unable to load local screenshots"), "");
+                        }
+                        bp.media.cancel_confirm(&mut bp.focus);
+                    }
+                    ConfirmKind::Delete => {
+                        let deleted = !bp.media.shared
+                            && target_id.is_some_and(|fid| {
+                                bp.media.album.as_ref().is_some_and(|a| a.delete_verified(target_name.as_os_str(), fid))
+                            });
+                        bp.media.confirm = None;
+                        bp.media.refresh = true;
+                        bp.media.pending_focus = Some(shot_focus_id());
+                        restore_focus(&mut bp.focus, shot_focus_id());
+                        if deleted {
+                            f.app.toast(f.now, t!("Screenshot deleted"), "");
+                        } else {
+                            f.app.toast(f.now, t!("Couldn't delete screenshot"), "");
+                        }
+                    }
+                }
+                ui.ctx().request_repaint();
+            }
+            bp.media.update(f.app, ui.ctx(), id, false, false);
+            return f.view.height();
+        }
+    }
+
+    // Full-screen preview mode: Left/Right still step screenshots; closing restores focus cleanly.
+    if bp.media.fullscreen {
+        if same && bp.media.pending.is_none() && bp.media.texture.is_none() {
+            bp.media.close_fullscreen(&mut bp.focus);
+            ui.ctx().request_repaint();
+        } else {
+            let s = f.s.min(area.height() / 460.0).min(area.width() / 490.0).max(0.1);
+            let close_h = 52.0 * s;
+            let stage = Rect::from_min_max(area.min, pos2(area.right(), (area.bottom() - close_h - 10.0 * s).max(area.top() + 40.0 * s)));
+            let close_id = fullscreen_close_id();
+            bp.preferred = Some(close_id);
+            let close_rect = Rect::from_min_size(pos2(area.left(), area.bottom() - close_h), vec2(area.width(), close_h));
+            let close_hit = bp.focus.item(ui, close_id, close_rect, ui.clip_rect(), Place::Page);
+            let stage_resp = ui.interact(stage.intersect(ui.clip_rect()), Id::unique("media-fullscreen-stage"), egui::Sense::click());
+            let close_now = (close_hit.activated && !bp.focus.moved) || stage_resp.clicked() || f.x;
+            if close_now {
+                bp.media.close_fullscreen(&mut bp.focus);
+                ui.ctx().request_repaint();
+            } else {
+                if same && f.lt { bp.media.page_step = -1; }
+                if same && f.rt { bp.media.page_step = 1; }
+                bp.media.update(f.app, ui.ctx(), id, false, false);
+                let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+                if let Some(tex) = &bp.media.texture {
+                    let [w, h] = fit(tex.size(), stage.width(), stage.height() - 32.0 * s);
+                    let dst = Rect::from_center_size(stage.center(), vec2(w, h));
+                    p.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                } else {
+                    paint::line(&p, stage.center(), Align2::CENTER_CENTER, t!("Loading…"), w::font(22.0 * s), f.t.text_dim, stage.width());
+                }
+                if let Some(a) = bp.media.album.as_ref().filter(|a| a.at < a.names.len()) {
+                    let caption = format!("{} / {} · {}", a.at + 1, a.names.len(), a.label);
+                    paint::line(&p, pos2(stage.center().x, stage.top() + 14.0 * s), Align2::CENTER_CENTER, &caption, w::font(18.0 * s), f.t.text_dim, stage.width());
+                }
+                let shown = paint::pill(ui, &f.t, close_rect, Some(icons::X), t!("Exit full screen"), Kind::Secondary, &close_hit, s, None);
+                if close_hit.focused { bp.focus.ring_around(shown, shown.height() / 2.0); }
+                return f.view.height();
+            }
+        }
+    }
+
+    let mut stage_area = area;
+    // Left/right already turn pages. Stack actions vertically for up/down navigation.
+    let scale = f.s.min(stage_area.height() / 540.0).min(stage_area.width() / 490.0).max(0.1);
+    let row = 46.0 * scale;
+    let has_decoded = bp.media.texture.is_some()
+        && bp.media.album.as_ref().is_some_and(|a| a.inspected.is_some() && a.at < a.names.len());
+    let has_entry = same && bp.media.album.as_ref().is_some_and(|a| a.at < a.names.len());
+    let (show_shared, show_share) = frame_controls(same, bp.media.shared, has_decoded);
+    let show_delete = has_entry
+        && !show_shared
+        && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
+    let action_count = 2 + usize::from(show_share) + usize::from(show_delete);
+    stage_area.max.y -= action_count as f32 * row;
+
+    let control = |bp: &mut BigPicture, slot: usize, id_idx: usize, icon: Option<&str>, label: &str, kind: Kind| {
+        let pos = pos2(stage_area.left(), stage_area.bottom() + row * slot as f32 + 4.0 * scale);
+        let rect = Rect::from_min_size(pos, vec2(stage_area.width(), row - 8.0 * scale));
+        let hit = bp.focus.item(ui, control_id(id_idx), rect, ui.clip_rect(), Place::Page);
+        let shown = paint::pill(ui, &f.t, rect, icon, label, kind, &hit, scale, None);
         if hit.focused { bp.focus.ring_around(shown, shown.height() / 2.0); }
         hit.activated && !bp.focus.moved
     };
-    let (s, title_w) = header(area.width(), f.s.min(area.height() / 200.0));
-    let shot_id = Id::unique("bp-local-shot");
+
+    let (s, title_w) = header(stage_area.width(), f.s.min(stage_area.height() / 200.0));
+    let shot_id = shot_focus_id();
     bp.preferred = Some(shot_id);
-    let hit = bp.focus.item(ui, shot_id, area, ui.clip_rect(), Place::Page);
+    let hit = bp.focus.item(ui, shot_id, stage_area, ui.clip_rect(), Place::Page);
     if hit.focused {
         bp.focus.hide_ring();
     }
-    let same = bp.media.same_scope(f.app, id);
-    let (show_shared, show_copy) = frame_controls(
-        same,
-        bp.media.shared,
-        bp.media.texture.is_some()
-            && bp.media.album.as_ref().is_some_and(|a| a.inspected.is_some() && a.at < a.names.len()),
-    );
-    let label = if show_shared { t!("Current account") } else { t!("Shared local screenshots") };
-    let toggle = control(bp, 0, label);
-    let copy = show_copy && control(bp, 1, t!("Copy path"));
-    let gallery = &mut bp.media;
+
+    let source_label = if show_shared { t!("Current account") } else { t!("Shared local screenshots") };
+    let sort_label = format!("{} · {}", t!("Sort"), bp.media.sort.label());
+    let mut slot = 0usize;
+    let toggle = control(bp, slot, 0, Some(icons::USER_SWITCH), source_label, Kind::Secondary);
+    slot += 1;
+    let cycle_sort = control(bp, slot, 1, Some(icons::SORT), &sort_label, Kind::Secondary);
+    slot += 1;
+    let share_req = show_share && {
+        let pressed = control(bp, slot, 2, Some(icons::COPY), t!("Share screenshot path"), Kind::Secondary);
+        slot += 1;
+        pressed
+    };
+    let delete_req = show_delete && {
+        control(bp, slot, 3, Some(icons::TRASH), t!("Delete screenshot"), Kind::Danger)
+    };
+
+    if same && f.lt {
+        bp.media.page_step = -1;
+    } else if same && f.rt {
+        bp.media.page_step = 1;
+    }
+    if same && f.y && !bp.focus.moved {
+        bp.media.refresh = true;
+    }
+
     if same && hit.activated && !bp.focus.moved {
         let pointer = hit.response.as_ref().filter(|r| r.clicked()).and_then(|r| r.interact_pointer_pos());
-        gallery.step = if pointer.is_some_and(|pos| pos.x < area.center().x) { -1 } else { 1 };
-    }
-    // Act on the file visible at the time of the click, before consuming
-    // any newly completed selection. A scope change never exposes Copy.
-    if copy && !toggle && gallery.step == 0 && let Some(album) = &gallery.album {
-        if let Some(path) = album.backup_path().and_then(|path| path.into_os_string().into_string().ok()) {
-            ui.ctx().copy_text(path);
-        } else {
-            gallery.refresh = true;
-            f.app.toast(f.now, t!("Unable to load local screenshots"), "");
+        if let Some(pos) = pointer {
+            // Edge taps step previous/next; center tap opens full-screen preview.
+            if pos.x < stage_area.left() + stage_area.width() * 0.25 {
+                bp.media.step = -1;
+            } else if pos.x > stage_area.right() - stage_area.width() * 0.25 {
+                bp.media.step = 1;
+            } else if has_decoded {
+                bp.media.open_fullscreen(&mut bp.focus, shot_id);
+                ui.ctx().request_repaint();
+                return f.view.height();
+            }
+        } else if has_decoded {
+            bp.media.open_fullscreen(&mut bp.focus, shot_id);
+            ui.ctx().request_repaint();
+            return f.view.height();
+        } else if bp.media.failed || bp.media.shot_error.is_some() {
+            bp.media.refresh = true;
         }
     }
-    gallery.update(f.app, ui.ctx(), id, toggle);
-    let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+
+    // Open Delete / Share confirmation (default Cancel) against the currently visible shot.
+    if !toggle && !cycle_sort && bp.media.step == 0 && bp.media.page_step == 0 {
+        let owner = f.app.state.steam_id;
+        let shared = bp.media.shared;
+        let requested = if share_req {
+            Some((ConfirmKind::Share, control_id(2)))
+        } else if delete_req {
+            Some((ConfirmKind::Delete, control_id(3)))
+        } else {
+            None
+        };
+        if let Some((kind, origin)) = requested {
+            let pending_confirm = bp.media.album.as_ref().and_then(|album| {
+                let name = album.names.get(album.at)?.clone();
+                ConfirmState::open(kind, owner, id, shared, name, album.label.clone(), album.selected_id, album.inspected, origin)
+            });
+            if let Some(confirm) = pending_confirm {
+                bp.media.begin_confirm(&mut bp.focus, confirm);
+                ui.ctx().request_repaint();
+                return f.view.height();
+            } else {
+                bp.media.refresh = true;
+                f.app.toast(f.now, t!("Unable to load local screenshots"), "");
+            }
+        }
+    }
+
+    let gallery = &mut bp.media;
+    gallery.update(f.app, ui.ctx(), id, toggle, cycle_sort);
+    let p = ui.painter().with_clip_rect(stage_area.intersect(ui.clip_rect()));
     let title = f
         .app
         .state
@@ -414,35 +991,52 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         .or_else(|| f.app.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.as_str()))
         .unwrap_or(t!("Screenshots"));
     let title = if gallery.shared { t!("Shared local screenshots") } else { title };
-    let y = area.top() + 23.0 * s;
-    paint::line(&p, pos2(area.left(), y), Align2::LEFT_CENTER, title, w::font_semibold(28.0 * s), f.t.text, title_w);
-    let center = area.shrink2(vec2(52.0 * s, 52.0 * s));
+    let y = stage_area.top() + 23.0 * s;
+    paint::line(&p, pos2(stage_area.left(), y), Align2::LEFT_CENTER, title, w::font_semibold(28.0 * s), f.t.text, title_w);
+    let center = stage_area.shrink2(vec2(52.0 * s, 52.0 * s));
     let album = gallery.album.as_ref().filter(|a| a.at < a.names.len());
     if let Some(a) = album {
-        let count = format!("{} / {}", a.at + 1, a.names.len());
+        let win = page_window(a.at, a.names.len(), PAGE_SIZE);
+        let count = if win.total_pages > 1 {
+            format!("{} · {} / {}", t!("Page {page} of {pages}", page = win.page + 1, pages = win.total_pages), a.at + 1, a.names.len())
+        } else {
+            format!("{} / {}", a.at + 1, a.names.len())
+        };
         paint::line(
             &p,
-            pos2(area.right(), y),
+            pos2(stage_area.right(), y),
             Align2::RIGHT_CENTER,
             &count,
-            w::font(19.0 * s),
+            w::font(18.0 * s),
             f.t.text_dim,
-            140.0 * s,
+            240.0 * s,
         );
         let label = &a.label;
         paint::line(
             &p,
-            pos2(area.center().x, area.bottom() - 22.0 * s),
+            pos2(stage_area.center().x, stage_area.bottom() - 22.0 * s),
             Align2::CENTER_CENTER,
             label,
             w::font(19.0 * s),
             f.t.text_dim,
-            area.width(),
+            stage_area.width(),
         );
         if a.names.len() > 1 {
             for (side, icon) in [(-1, icons::CARET_LEFT), (1, icons::CARET_RIGHT)] {
-                let x = area.center().x + side as f32 * (area.width() * 0.5 - 24.0 * s);
-                p.text(pos2(x, area.center().y), Align2::CENTER_CENTER, icon, w::font(28.0 * s), f.t.text);
+                let x = stage_area.center().x + side as f32 * (stage_area.width() * 0.5 - 24.0 * s);
+                p.text(pos2(x, stage_area.center().y), Align2::CENTER_CENTER, icon, w::font(28.0 * s), f.t.text);
+            }
+            let page_len = win.end - win.start;
+            if page_len > 1 {
+                let dot_gap = 12.0 * s;
+                let start_x = stage_area.center().x - (page_len - 1) as f32 * dot_gap * 0.5;
+                let dot_y = stage_area.bottom() - 6.0 * s;
+                for (offset, idx) in (win.start..win.end).enumerate() {
+                    let active_dot = idx == a.at;
+                    let radius = if active_dot { 3.5 * s } else { 2.5 * s };
+                    let color = if active_dot { f.t.accent } else { f.t.text_dim.gamma_multiply(0.55) };
+                    p.circle_filled(pos2(start_x + offset as f32 * dot_gap, dot_y), radius, color);
+                }
             }
         }
     }
@@ -453,8 +1047,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     } else {
         let text = if gallery.pending.is_some() {
             t!("Loading…")
-        } else if gallery.failed || album.is_some() {
+        } else if gallery.failed {
             t!("Unable to load local screenshots")
+        } else if gallery.shot_error.is_some() || album.is_some() {
+            t!("This screenshot file is missing or unreadable.")
         } else {
             t!("No screenshots yet")
         };
@@ -466,6 +1062,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn shared_media_requires_manual_choice_and_stays_in_game() {
@@ -631,5 +1228,162 @@ mod tests {
 
         assert_eq!(neighbor_index(0, 0, 0), 0);
         assert_eq!(neighbor_index(5, 1, 0), 0);
+    }
+
+    #[test]
+    fn deterministic_sort_breaks_timestamp_and_case_ties_consistently() {
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
+        let entry = |secs: SystemTime, name: &str| MediaEntry { modified: secs, name: name.into() };
+        let mut forward = vec![
+            entry(t1, "b.png"),
+            entry(t2, "Shot_b.png"),
+            entry(t2, "shot_a.png"),
+            entry(t2, "Shot_A.png"),
+            entry(t1, "a.png"),
+        ];
+        let mut reversed = forward.clone();
+        reversed.reverse();
+
+        for order in [SortOrder::Newest, SortOrder::Oldest, SortOrder::Name] {
+            let mut a = forward.clone();
+            let mut b = reversed.clone();
+            sort_entries(&mut a, order);
+            sort_entries(&mut b, order);
+            assert_eq!(a, b);
+        }
+
+        sort_entries(&mut forward, SortOrder::Newest);
+        let newest: Vec<_> = forward.iter().map(|e| e.name.to_string_lossy().into_owned()).collect();
+        assert_eq!(newest, ["Shot_A.png", "shot_a.png", "Shot_b.png", "a.png", "b.png"]);
+
+        sort_entries(&mut forward, SortOrder::Oldest);
+        let oldest: Vec<_> = forward.iter().map(|e| e.name.to_string_lossy().into_owned()).collect();
+        assert_eq!(oldest, ["a.png", "b.png", "Shot_A.png", "shot_a.png", "Shot_b.png"]);
+
+        sort_entries(&mut forward, SortOrder::Name);
+        let by_name: Vec<_> = forward.iter().map(|e| e.name.to_string_lossy().into_owned()).collect();
+        assert_eq!(by_name, ["a.png", "b.png", "Shot_A.png", "shot_a.png", "Shot_b.png"]);
+        assert_eq!(SortOrder::Newest.next().next().next(), SortOrder::Newest);
+    }
+
+    #[test]
+    fn pagination_windows_and_page_steps_wrap_and_clamp_deterministically() {
+        assert_eq!(page_window(0, 0, PAGE_SIZE), PageWindow { page: 0, total_pages: 0, start: 0, end: 0 });
+        assert_eq!(page_window(99, 5, PAGE_SIZE), PageWindow { page: 0, total_pages: 1, start: 0, end: 5 });
+        assert_eq!(page_window(0, 18, PAGE_SIZE), PageWindow { page: 0, total_pages: 3, start: 0, end: 8 });
+        assert_eq!(page_window(8, 18, PAGE_SIZE), PageWindow { page: 1, total_pages: 3, start: 8, end: 16 });
+        assert_eq!(page_window(17, 18, PAGE_SIZE), PageWindow { page: 2, total_pages: 3, start: 16, end: 18 });
+        assert_eq!(page_window(50, 18, PAGE_SIZE), PageWindow { page: 2, total_pages: 3, start: 16, end: 18 });
+
+        assert_eq!(step_page(3, 18, PAGE_SIZE, 1), 8);
+        assert_eq!(step_page(10, 18, PAGE_SIZE, 1), 16);
+        assert_eq!(step_page(17, 18, PAGE_SIZE, 1), 0);
+        assert_eq!(step_page(2, 18, PAGE_SIZE, -1), 16);
+        assert_eq!(step_page(17, 18, PAGE_SIZE, -1), 8);
+        assert_eq!(step_page(3, 5, PAGE_SIZE, 1), 3);
+        assert_eq!(step_page(3, 0, PAGE_SIZE, 1), 0);
+    }
+
+    #[test]
+    fn missing_files_skip_to_survivor_while_corrupt_files_remain_navigable() {
+        let mut names: Vec<_> = ["gone1.png", "gone2.png", "ok.png", "bad.png"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        let mut at = 0;
+        let res = load_with_missing_fallback(&mut names, &mut at, |name| match name.to_str() {
+            Some("gone1.png" | "gone2.png") => Err(ShotError::Missing),
+            Some("bad.png") => Err(ShotError::Corrupt),
+            _ => Ok("decoded"),
+        });
+        assert_eq!(res, Some(Ok("decoded")));
+        assert_eq!(at, 0);
+        assert_eq!(names, [std::ffi::OsString::from("ok.png"), std::ffi::OsString::from("bad.png")]);
+
+        // Corrupt entry stays selected so user sees error and can still step or delete it.
+        at = 1;
+        let corrupt = load_with_missing_fallback(&mut names, &mut at, |name| match name.to_str() {
+            Some("bad.png") => Err(ShotError::Corrupt),
+            _ => Ok("decoded"),
+        });
+        assert_eq!(corrupt, Some(Err(ShotError::Corrupt)));
+        assert_eq!(at, 1);
+        assert_eq!(names.len(), 2);
+
+        // If every file disappears concurrently, fallback ends cleanly with empty names.
+        let mut vanished: Vec<_> = ["a.png", "b.png"].into_iter().map(std::ffi::OsString::from).collect();
+        let mut vanished_at = 1;
+        let empty = load_with_missing_fallback(&mut vanished, &mut vanished_at, |_| Err::<(), _>(ShotError::Missing));
+        assert_eq!(empty, None);
+        assert!(vanished.is_empty());
+    }
+
+    #[test]
+    fn delete_and_share_confirmations_default_to_cancel_and_enforce_scope() {
+        let mut bp = BigPicture::default();
+        let mut gallery = Gallery::default();
+        let fid = FileIdentity(1, 42);
+        let fstamp = FileStamp(1, 42, 1024, 10, 0);
+
+        // Delete is refused for shared legacy screenshots or missing file identity.
+        assert!(ConfirmState::open(ConfirmKind::Delete, 7, 10, true, "a.png".into(), "a.png".into(), Some(fid), Some(fstamp), control_id(3)).is_none());
+        assert!(ConfirmState::open(ConfirmKind::Delete, 7, 10, false, "a.png".into(), "a.png".into(), None, None, control_id(3)).is_none());
+        // Share requires a verified decoded stamp.
+        assert!(ConfirmState::open(ConfirmKind::Share, 7, 10, false, "a.png".into(), "a.png".into(), Some(fid), None, control_id(2)).is_none());
+
+        let del = ConfirmState::open(ConfirmKind::Delete, 7, 10, false, "a.png".into(), "a.png".into(), Some(fid), None, control_id(3)).unwrap();
+        assert!(!del.reviewed);
+        assert!(del.matches_target(7, 10, false, Some(std::ffi::OsStr::new("a.png")), Some(fid), None));
+        assert!(!del.matches_target(8, 10, false, Some(std::ffi::OsStr::new("a.png")), Some(fid), None));
+        assert!(!del.matches_target(7, 10, false, Some(std::ffi::OsStr::new("a.png")), Some(FileIdentity(1, 99)), None));
+
+        bp.focus.by_pointer = true;
+        gallery.step = 1;
+        gallery.page_step = 1;
+        gallery.begin_confirm(&mut bp.focus, del);
+        assert_eq!(bp.focus.current, Some(confirm_cancel_id()));
+        assert!(!bp.focus.by_pointer);
+        assert_eq!(gallery.step, 0);
+        assert_eq!(gallery.page_step, 0);
+
+        gallery.cancel_confirm(&mut bp.focus);
+        assert!(gallery.confirm.is_none());
+        assert_eq!(bp.focus.current, Some(control_id(3)));
+        assert!(!bp.focus.by_pointer);
+    }
+
+    #[test]
+    fn fullscreen_preview_and_account_switch_restore_gamepad_focus_cleanly() {
+        let mut bp = BigPicture::default();
+        let mut gallery = Gallery::default();
+        let origin = shot_focus_id();
+        bp.focus.current = Some(origin);
+        bp.focus.by_pointer = true;
+
+        gallery.open_fullscreen(&mut bp.focus, origin);
+        assert!(gallery.fullscreen);
+        assert_eq!(bp.focus.current, Some(fullscreen_close_id()));
+        assert!(!bp.focus.by_pointer);
+        // Simulate Focus::end clobbering current on the early-return transition frame.
+        bp.focus.current = Some(origin);
+        gallery.apply_pending_focus(&mut bp.focus);
+        assert_eq!(bp.focus.current, Some(fullscreen_close_id()));
+
+        gallery.close_fullscreen(&mut bp.focus);
+        assert!(!gallery.fullscreen);
+        assert_eq!(bp.focus.current, Some(origin));
+        assert!(!bp.focus.by_pointer);
+        bp.focus.current = Some(fullscreen_close_id());
+        gallery.apply_pending_focus(&mut bp.focus);
+        assert_eq!(bp.focus.current, Some(origin));
+
+        // Switching accounts while in fullscreen or confirmation resets modal state and focus.
+        gallery.open_fullscreen(&mut bp.focus, control_id(2));
+        gallery.reset_for_scope_change(&mut bp.focus);
+        assert!(!gallery.fullscreen);
+        assert!(gallery.confirm.is_none());
+        assert_eq!(bp.focus.current, Some(shot_focus_id()));
+        assert!(!bp.focus.by_pointer);
     }
 }

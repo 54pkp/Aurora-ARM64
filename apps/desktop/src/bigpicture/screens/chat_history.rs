@@ -3,6 +3,66 @@
 use std::time::{Duration, Instant};
 
 const RETRY_AFTER: Duration = Duration::from_secs(30);
+pub(super) const MAX_DISPLAY_CHARS: usize = 4096;
+
+pub(super) fn is_stripped_control(ch: char) -> bool {
+    (ch.is_control() && ch != '\n' && ch != '\t')
+        || matches!(ch, '\u{FEFF}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+pub(super) fn has_display_text(text: &str) -> bool {
+    text.chars().any(|ch| !is_stripped_control(ch))
+}
+
+/// Sanitize incoming or formatted chat text for Big Picture layout:
+/// normalize CR/CRLF line endings, strip unsafe control/bidi characters,
+/// and clamp oversized payloads to `MAX_DISPLAY_CHARS` scalars with an ellipsis.
+pub(super) fn sanitize_display_text(raw: &str) -> String {
+    let mut needs_clean = false;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if ch == '\r' || is_stripped_control(ch) {
+            needs_clean = true;
+            break;
+        }
+        count += 1;
+        if count > MAX_DISPLAY_CHARS {
+            needs_clean = true;
+            break;
+        }
+    }
+    if !needs_clean {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len().min(MAX_DISPLAY_CHARS.saturating_mul(4)));
+    let mut written = 0usize;
+    let mut truncated = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            if written >= MAX_DISPLAY_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push('\n');
+            written += 1;
+        } else if !is_stripped_control(ch) {
+            if written >= MAX_DISPLAY_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            written += 1;
+        }
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
+}
 
 #[derive(Clone, Copy, Default)]
 struct History {
@@ -143,12 +203,16 @@ pub(super) fn group_history_current(last: Option<(u64, model::SteamId)>, summary
 // History text is only painted for an empty list. With existing messages
 // reserve part of the header for the local connection state instead.
 fn notice_width(available: f32, text: f32) -> f32 {
-    text.min(available.max(0.0) * 0.5)
+    if !available.is_finite() || !text.is_finite() || available <= 0.0 || text <= 0.0 {
+        return 0.0;
+    }
+    text.min(available * 0.5)
 }
 
 // Stacked CJK notices need smaller type and wider center spacing to avoid
 // vertical glyph collisions inside the 72-point header.
 fn notice_layout(rejected: bool, show_link: bool, scale: f32) -> (f32, f32) {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     if rejected && show_link {
         (16.0 * scale, 14.0 * scale)
     } else {
@@ -157,9 +221,10 @@ fn notice_layout(rejected: bool, show_link: bool, scale: f32) -> (f32, f32) {
 }
 
 fn notice_budget(room: f32, text: f32, rejected_online: bool, scale: f32) -> f32 {
-    if room <= 0.0 {
+    if !room.is_finite() || !text.is_finite() || !scale.is_finite() || room <= 0.0 || text <= 0.0 {
         return 0.0;
     }
+    let scale = scale.max(0.0);
     if rejected_online {
         text.min((room - 80.0 * scale).max(room * 0.5))
     } else {
@@ -169,15 +234,63 @@ fn notice_budget(room: f32, text: f32, rejected_online: bool, scale: f32) -> f32
 
 // Keep the participant name visible even when both actions are translated.
 fn action_width(available: f32, preferred: f32, two: bool, scale: f32) -> f32 {
+    if !available.is_finite() || !preferred.is_finite() || !scale.is_finite() || available <= 0.0 || preferred <= 0.0 {
+        return 0.0;
+    }
     let slots = if two { 2.0 } else { 1.0 };
-    let budget = available * 0.76 / slots - 16.0 * scale;
+    let budget = available * 0.76 / slots - 16.0 * scale.max(0.0);
     preferred.min(budget.max(0.0))
 }
 
 // Keep both 60-point actions reachable when the rejection notice appears.
 // 200 * 0.76 leaves two buttons and their 16-point gaps.
 fn action_area(total: f32, scale: f32, notice: f32) -> f32 {
+    if !total.is_finite() || total <= 0.0 {
+        return 0.0;
+    }
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 0.0 };
+    let notice = if notice.is_finite() && notice > 0.0 { notice } else { 0.0 };
     (total - notice).max(200.0 * scale).min(total)
+}
+
+fn is_signed_in(state: &client::State) -> bool {
+    state.phase == client::state::Phase::LoggedIn && state.steam_id != 0
+}
+
+fn has_visible_messages(state: &client::State, target: super::ChatTarget) -> bool {
+    match target {
+        super::ChatTarget::Friend(id) => state.chats.get(&id).is_some_and(|messages| !messages.is_empty()),
+        super::ChatTarget::Group(group, room) => state
+            .group_messages
+            .get(&(group, room))
+            .is_some_and(|messages| messages.iter().any(super::chat_invites::visible)),
+    }
+}
+
+fn show_connection_notice(online: bool, has_messages: bool) -> bool {
+    !online && has_messages
+}
+
+fn empty_history_label(step: &Step, cached: bool, link: client::Link, signed_in: bool) -> &'static str {
+    use i18n::t;
+    match step {
+        Step::Offline => {
+            if signed_in && matches!(link, client::Link::Reconnecting { .. }) {
+                t!("Reconnecting…")
+            } else {
+                t!("You're offline")
+            }
+        }
+        Step::Load | Step::Wait(_) => {
+            if cached {
+                t!("No messages yet")
+            } else {
+                t!("Loading…")
+            }
+        }
+        Step::Ready if cached => t!("No messages yet"),
+        Step::Ready => t!("Still waiting for chat history"),
+    }
 }
 
 pub(super) fn header(
@@ -199,8 +312,8 @@ pub(super) fn header(
         bp.osk.caret = caret;
     }
     let state = &f.app.state;
-    let online =
-        state.online() && state.phase == client::state::Phase::LoggedIn && state.steam_id != 0;
+    let signed_in = is_signed_in(state);
+    let online = state.online() && signed_in;
     let (cached, cursor) = match target {
         ChatTarget::Friend(id) => (state.chats.contains_key(&id), None),
         ChatTarget::Group(group, room) => {
@@ -230,11 +343,7 @@ pub(super) fn header(
     let mut right = f.view.right() - f.pad;
     let s = f.s;
     let warning = t!("Not sent");
-    let show_link = !online && match target {
-        ChatTarget::Friend(id) => state.chats.get(&id).is_some_and(|messages| !messages.is_empty()),
-        ChatTarget::Group(group, room) => state.group_messages.get(&(group, room))
-            .is_some_and(|messages| messages.iter().any(super::chat_invites::visible)),
-    };
+    let show_link = show_connection_notice(online, has_visible_messages(state, target));
     let (notice_size, notice_offset) = notice_layout(rejected, show_link, s);
     let reserved = if rejected {
         paint::text_width(ui.painter(), warning, super::w::font_semibold(notice_size))
@@ -311,27 +420,15 @@ pub(super) fn header(
             }
         }
     }
-    let empty = match step {
-        Step::Offline => match state.link {
-            client::Link::Reconnecting { .. } => t!("Reconnecting…"),
-            _ => t!("You're offline"),
-        },
-        Step::Load | Step::Wait(_) => {
-            if let Step::Wait(delay) = step {
-                ui.ctx().request_repaint_after(delay);
-            } else {
-                f.app.client.send(request(target));
-                ui.ctx().request_repaint_after(RETRY_AFTER);
-            }
-            if cached {
-                t!("No messages yet")
-            } else {
-                t!("Loading…")
-            }
+    match step {
+        Step::Wait(delay) => ui.ctx().request_repaint_after(delay),
+        Step::Load => {
+            f.app.client.send(request(target));
+            ui.ctx().request_repaint_after(RETRY_AFTER);
         }
-        Step::Ready if cached => t!("No messages yet"),
-        Step::Ready => t!("Still waiting for chat history"),
-    };
+        Step::Offline | Step::Ready => {}
+    }
+    let empty = empty_history_label(&step, cached, state.link, signed_in);
     if rejected || show_link {
         let painter = ui.painter();
         let font = super::w::font_semibold(notice_size);
@@ -529,5 +626,60 @@ mod tests {
         assert_eq!(notice_budget(0.0, 160.0, true, 1.0), 0.0);
         assert_eq!(notice_budget(-12.0, 160.0, false, 1.0), 0.0);
         assert_eq!(notice_budget(200.0, 300.0, false, 1.0), 100.0);
+        assert_eq!(notice_width(f32::NAN, 100.0), 0.0);
+        assert_eq!(notice_budget(f32::INFINITY, 100.0, true, 1.0), 0.0);
+        assert_eq!(action_area(-50.0, 1.0, 20.0), 0.0);
+        assert_eq!(action_area(f32::NAN, 1.0, 20.0), 0.0);
+        assert_eq!(action_width(f32::NAN, 120.0, true, 1.0), 0.0);
+    }
+
+    #[test]
+    fn empty_offline_and_reconnect_history_labels_are_clear() {
+        use i18n::t;
+        let reconnecting = client::Link::Reconnecting { attempt: 1, retry_in: 5 };
+        assert_eq!(empty_history_label(&Step::Offline, false, client::Link::Offline, true), t!("You're offline"));
+        assert_eq!(empty_history_label(&Step::Offline, true, reconnecting, true), t!("Reconnecting…"));
+        // Signed-out session never claims to be reconnecting.
+        assert_eq!(empty_history_label(&Step::Offline, false, reconnecting, false), t!("You're offline"));
+        assert_eq!(empty_history_label(&Step::Load, false, client::Link::Online, true), t!("Loading…"));
+        assert_eq!(empty_history_label(&Step::Wait(RETRY_AFTER), true, client::Link::Online, true), t!("No messages yet"));
+        assert_eq!(empty_history_label(&Step::Ready, true, client::Link::Online, true), t!("No messages yet"));
+        assert_eq!(empty_history_label(&Step::Ready, false, client::Link::Online, true), t!("Still waiting for chat history"));
+    }
+
+    #[test]
+    fn connection_notice_only_appears_offline_with_visible_messages() {
+        use super::super::ChatTarget;
+        let mut state = client::State::default();
+        let friend = ChatTarget::Friend(2);
+        let group = ChatTarget::Group(3, 4);
+        assert!(!has_visible_messages(&state, friend));
+        assert!(!show_connection_notice(false, has_visible_messages(&state, friend)));
+        state.chats.get_or_default(2).push(model::ChatMessage {
+            friend: 2, from: 2, time: 10, text: "hi".into(),
+            invite: None, group_invite: None, media: vec![],
+        });
+        assert!(has_visible_messages(&state, friend));
+        assert!(show_connection_notice(false, has_visible_messages(&state, friend)));
+        assert!(!show_connection_notice(true, has_visible_messages(&state, friend)));
+
+        // Deleted or control-only group messages do not count as visible history.
+        state.group_messages.get_or_default((3, 4)).push(model::GroupMessage {
+            group_id: 3, chat_id: 4, from: 2, text: "\0\x07\x1b".into(), time: 10, ordinal: 1,
+            invite: None, group_invite: None, deleted: false, server_msg: None,
+            reactions: vec![], mentioned_me: false, media: vec![],
+        });
+        assert!(!has_visible_messages(&state, group));
+    }
+
+    #[test]
+    fn display_text_strips_controls_normalizes_newlines_and_clamps_utf8() {
+        assert!(!has_display_text("\0\x07\x1b\u{FEFF}\u{202E}"));
+        assert!(has_display_text("a"));
+        assert_eq!(sanitize_display_text("hello\r\n\0\x1bworld\r\t\u{202E}ok"), "hello\nworld\n\tok");
+        let huge = "星🌙".repeat(MAX_DISPLAY_CHARS);
+        let clamped = sanitize_display_text(&huge);
+        assert_eq!(clamped.chars().count(), MAX_DISPLAY_CHARS + 1);
+        assert!(clamped.ends_with('…'));
     }
 }

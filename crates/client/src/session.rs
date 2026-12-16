@@ -293,6 +293,8 @@ enum LaunchUpdate {
     Observed(odin_observer::Receipt),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     OfficialExited(Option<(u32, u64)>),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    CleanExit,
     Failed(&'static str),
     Exited(Option<std::path::PathBuf>),
 }
@@ -3746,6 +3748,8 @@ async fn online(
             Some((app_id, update)) = exit_rx.recv() => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut review = None;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let mut clean_exit = false;
                 let (host_cloud_dir, failure) = match update {
                     LaunchUpdate::LeaderExited(pid) => {
                         // Keep the reservation without following a recycled PID.
@@ -3788,6 +3792,13 @@ async fn online(
                             st.confirm_play(app_id, sink);
                         }
                         continue;
+                    }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    LaunchUpdate::CleanExit if !st.pending_play.contains(&app_id) => continue,
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    LaunchUpdate::CleanExit => {
+                        clean_exit = true;
+                        (None, None)
                     }
                     LaunchUpdate::Failed(_) if !st.pending_play.contains(&app_id) => continue,
                     LaunchUpdate::Failed(reason) => (None, Some(reason)),
@@ -3842,7 +3853,11 @@ async fn online(
                         continue;
                     }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    odin_observer::report_unverified(app_id, st.drm_relaunch.remove(&app_id), superseded, failure, |event| sink(event));
+                    if clean_exit {
+                        odin_observer::report_clean_unverified(app_id, st.drm_relaunch.remove(&app_id), superseded, |event| sink(event));
+                    } else {
+                        odin_observer::report_unverified(app_id, st.drm_relaunch.remove(&app_id), superseded, failure, |event| sink(event));
+                    }
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     if st.drm_relaunch.remove(&app_id) {
                         sink(Event::RelaunchForSteamDrm { app_id });

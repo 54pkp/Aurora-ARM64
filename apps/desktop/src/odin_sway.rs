@@ -157,10 +157,13 @@ impl Settings {
     }
 
     fn config(self) -> String {
-        let (xwayland, panel) = if self.headless {
-            ("disable", "HEADLESS-1")
+        let (xwayland, panel, xwayland_rules) = if self.headless {
+            ("disable", "HEADLESS-1", "")
         } else {
-            ("enable", "DSI-1")
+            // Strip Sway titlebars/borders from XWayland Wine/Proton windows
+            // without forcing fullscreen on 1x1 placeholders (D04) or
+            // multi-window launchers.
+            ("enable", "DSI-1", "for_window [shell=\"xwayland\"] border none\n")
         };
         // Clockwise Sway angles. Keep 1:1 pixels; do not enable fractional scaling.
         // Never emit DPMS or output power commands (Qualcomm SM8750 DSI wedges with -110).
@@ -172,6 +175,7 @@ impl Settings {
                  focus_follows_mouse no\n\
                  focus_on_window_activation focus\n\
                  for_window [tiling] fullscreen enable\n\
+                 {xwayland_rules}\
                  seat * hide_cursor 3000\n\
                  output {panel} mode 1080x1920@{}Hz transform {} scale 1\n\
                  exec exec \"$AURORA_SWAY_EXECUTABLE\" --odin-sway-ready\n",
@@ -543,5 +547,15 @@ mod tests {
             let cfg = Settings::parse(&args).unwrap().config();
             assert!(!command_toggles_dpms(&cfg), "unexpected DPMS/power rule in {args:?}: {cfg}");
         }
+    }
+
+    #[test]
+    fn drm_config_strips_xwayland_borders_without_forcing_placeholder_fullscreen() {
+        let drm = Settings::parse(&["--drm"]).unwrap().config();
+        assert!(drm.contains("for_window [shell=\"xwayland\"] border none\n"));
+        assert!(!drm.contains("for_window [shell=\"xwayland\"] fullscreen"));
+
+        let headless = Settings::parse(&["--virtual"]).unwrap().config();
+        assert!(!headless.contains("for_window [shell=\"xwayland\"] border none"));
     }
 }

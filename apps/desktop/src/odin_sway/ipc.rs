@@ -412,6 +412,15 @@ async fn fullscreen<S: AsyncRead + AsyncWrite + Unpin>(commands: &mut S, v: View
     Ok(reply[0]["success"] == true)
 }
 
+async fn fullscreen_borderless<S: AsyncRead + AsyncWrite + Unpin>(commands: &mut S, v: View) -> Result<bool> {
+    let reply = run_command(
+        commands,
+        &format!("[con_id={} pid={}] border none, fullscreen enable", v.id, v.pid),
+    )
+    .await?;
+    Ok(reply[0]["success"] == true)
+}
+
 async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpin>(
     commands: &mut S,
     watch: &mut Watch<F>,
@@ -430,7 +439,11 @@ async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpi
     watch.consume(reason);
     #[cfg(test)]
     eprintln!("focus probe correction");
-    if !fullscreen(commands, target).await? {
+    let ok = match reason {
+        Reason::XwaylandGame { .. } => fullscreen_borderless(commands, target).await?,
+        Reason::Console { .. } | Reason::Return { .. } => fullscreen(commands, target).await?,
+    };
+    if !ok {
         eprintln!("aurora-sway: game no longer eligible");
     }
     Ok(())
