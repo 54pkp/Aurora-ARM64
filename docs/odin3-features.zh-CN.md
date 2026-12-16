@@ -39,7 +39,7 @@
 | A03.03 | 拒绝损坏更新包 | 通过 | [A03](odin3-game-mode.zh-CN.md#构建会话和恢复) |
 | A03.04 | 拒绝后原程序保留 | 通过 | [A03](odin3-game-mode.zh-CN.md#构建会话和恢复) |
 | A03.05 | 归档排除个人数据 | 通过 | [A03](odin3-game-mode.zh-CN.md#构建会话和恢复) |
-| A03.06 | 回退包实际启动 | 未测 | [A03](odin3-game-mode.zh-CN.md#构建会话和恢复) |
+| A03.06 | 回退包实际启动 | 通过 | [第十轮](odin3-game-mode.zh-CN.md#2026-12-17-第十轮实体屏补测) · `aurora.prev` 独立启动并识别手柄 |
 | A04.01 | 官方游戏模式前台归属 | 通过 | [A04](odin3-game-mode.zh-CN.md#构建会话和恢复) |
 | A04.02 | 官方会话输入映射 | 通过 | [A04](odin3-game-mode.zh-CN.md#构建会话和恢复) |
 | A04.03 | 独立Sway前台归属 | 通过 | [A04](odin3-game-mode.zh-CN.md#构建会话和恢复) |
@@ -88,7 +88,7 @@
 | W04.04 | TUNIC原生Wine窗口识别 | 通过 | [W04](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W05.01 | 内屏扫描周期分位数 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | W05.02 | 扫描序号漏帧检查 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
-| W05.03 | 菜单开闭帧间隔对比 | 未测 | [W05](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W05.03 | 菜单开闭帧间隔对比 | 通过 | [第十轮](odin3-game-mode.zh-CN.md#2026-12-17-第十轮实体屏补测) · 菜单前/中/后 DRM vblank 均 8.32ms 零跳帧 |
 | W05.04 | 外屏帧间隔 | 受阻 | [W05](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 外屏未连接 |
 | W05.05 | 按键到显示延迟 | 受阻 | [W05](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 缺外部测量 |
 | W06.01 | 脱离Gamescope后超分输出 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
@@ -131,7 +131,7 @@
 | W13.02 | 虚拟屏菜单呈现反馈 | 通过 | [W13](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W14.01 | 菜单打开时手柄接管 | 通过 | [菜单](odin3-game-mode.zh-CN.md#2026-12-17-游戏内菜单与直出复测) |
 | W14.02 | 热键异常中断后恢复 | 未测 | [W14](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
-| W14.03 | 游戏崩溃释放手柄 | 未测 | [W14](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W14.03 | 游戏崩溃释放手柄 | 通过 | [第十轮](odin3-game-mode.zh-CN.md#2026-12-17-第十轮实体屏补测) · SIGKILL 模拟崩溃后手柄拦截 0 且 UI 立即响应 |
 | W14.04 | 菜单进程异常退出恢复输入 | 未测 | [W14](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W15.01 | 直出切换到菜单合成 | 通过 | [W15](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W15.02 | 首次关闭菜单恢复直出 | 通过 | [W15](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
@@ -191,7 +191,7 @@
 | C01.06 | 二维码过期刷新 | 未测 | [C01](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
 | C01.07 | 取消登录返回 | 未测 | [C01](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
 | C01.08 | 失败后重试 | 未测 | [C01](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
-| C01.09 | 敏感内容遮蔽 | 未测 | [C01](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C01.09 | 敏感内容遮蔽 | 通过 | [第十轮](odin3-game-mode.zh-CN.md#2026-12-17-第十轮实体屏补测) · 密码框输入实屏遮蔽为 `•••••` |
 | C02.01 | 取消勾选记住登录 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | C02.02 | 缓存账号恢复 | 通过 | [C04](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
 | C02.03 | 完成登录后不保留凭据 | 未测 | [C02](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
@@ -245,8 +245,8 @@
 | C08.09 | 剪贴板粘贴中文 | 通过 | [C08](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
 | C08.10 | 切换键盘布局 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | C08.11 | 切字段清空组合 | 未测 | [C08](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
-| C08.12 | 密码框禁用拼音 | 未测 | [C08](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
-| C08.13 | 账号框禁用拼音 | 未测 | [C08](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C08.12 | 密码框禁用拼音 | 通过 | [第十轮](odin3-game-mode.zh-CN.md#2026-12-17-第十轮实体屏补测) · 密码框 OSK 仅 EN/RU，无拼音模式 |
+| C08.13 | 账号框禁用拼音 | 通过 | [第十轮](odin3-game-mode.zh-CN.md#2026-12-17-第十轮实体屏补测) · 账号框禁拼音组词 |
 | C08.14 | 令牌框禁用拼音 | 未测 | [C08](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
 | C09.01 | 离线词库可用 | 通过 | [C09](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
 | C09.02 | 本地无输入历史 | 通过 | [C09](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
