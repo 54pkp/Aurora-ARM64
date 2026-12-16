@@ -189,6 +189,24 @@ fn read_vdf(path: &Path) -> Result<vdf::Obj> {
     vdf::parse(&text).map_err(|e| Error::Parse(path.into(), e))
 }
 
+/// Sort rows into a stable order and split them into the primary per-AppId
+/// list plus every physical copy. When an AppID is installed in more than one
+/// library, the first row after sorting wins for the primary list, while
+/// `all` keeps every library record.
+fn merge_installations(mut rows: Vec<InstalledGame>) -> (Vec<InstalledGame>, Vec<InstalledGame>) {
+    rows.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.library.cmp(&b.library))
+            .then_with(|| a.install_dir.cmp(&b.install_dir))
+    });
+    let all = rows.clone();
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|g| seen.insert(g.app_id));
+    (rows, all)
+}
+
 /// Load the full local state. Missing optional files are skipped, not errors.
 pub fn load(steam_root: Option<PathBuf>) -> Result<LocalState> {
     // No Steam installed: games go to a Steam-shaped folder of our own.
@@ -248,16 +266,11 @@ pub fn load(steam_root: Option<PathBuf>) -> Result<LocalState> {
         .iter()
         .filter_map(|(&id, u)| Some((id, u.launch_options.clone()?)))
         .collect();
-    games.sort_by_key(|g| g.name.to_lowercase());
+    let (games, all_installations) = merge_installations(games);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let installations = {
-        let all = games.clone();
-        let mut seen = std::collections::HashSet::new();
-        games.retain(|g| seen.insert(g.app_id));
-        all
-    };
+    let installations = all_installations;
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    games.dedup_by_key(|g| g.app_id);
+    let _ = all_installations;
 
     Ok(LocalState {
         steam_root: root, libraries, games, accounts, steam_launch_options,
@@ -1198,6 +1211,239 @@ mod tests {
         assert_eq!(rows[0].install_dir, apps.join("music").join("Shared Title"));
         assert!(is_soundtrack(&rows[0]));
         assert_eq!(rows[0].size_on_disk, 4000);
+        let _ = fs::remove_dir_all(&lib);
+    }
+
+    fn temp_path(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("sir-local-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        path
+    }
+
+    #[test]
+    fn dual_drive_separates_soundtracks_from_playable_games() {
+        let base = temp_path("dual-drive-separation");
+        let internal = base.join("internal-btrfs").join("Steam");
+        let sd = base.join("sdcard").join("SteamLibrary");
+        let internal_apps = internal.join("steamapps");
+        let sd_apps = sd.join("steamapps");
+
+        fs::create_dir_all(internal_apps.join("common").join("Playable Game")).unwrap();
+        fs::create_dir_all(internal_apps.join("music").join("Internal Album")).unwrap();
+        fs::create_dir_all(internal_apps.join("common").join("Cross Drive Name")).unwrap();
+        fs::create_dir_all(sd_apps.join("common").join("SD Game")).unwrap();
+        fs::create_dir_all(sd_apps.join("music").join("SD Album")).unwrap();
+        fs::create_dir_all(sd_apps.join("music").join("Cross Drive Name")).unwrap();
+        // A same-named soundtrack folder on the SD card must not reclassify the
+        // internal game or satisfy its music lookup.
+        fs::create_dir_all(sd_apps.join("music").join("Playable Game")).unwrap();
+
+        write_manifest(&internal_apps, 1000, "Playable Game", "Playable Game", 5000);
+        write_manifest(&internal_apps, 1001, "Internal Album", "Internal Album", 700);
+        write_manifest(&internal_apps, 1002, "Cross Drive Name", "Cross Drive Name", 100);
+        write_manifest(&sd_apps, 2000, "SD Game", "SD Game", 3000);
+        write_manifest(&sd_apps, 2001, "SD Album", "SD Album", 900);
+        write_manifest(&sd_apps, 2002, "Cross Drive Name", "Cross Drive Name", 200);
+
+        let internal_rows = scan_library(&internal);
+        let sd_rows = scan_library(&sd);
+        assert_eq!(internal_rows.len(), 3);
+        assert_eq!(sd_rows.len(), 3);
+
+        let internal_game = internal_rows.iter().find(|g| g.app_id == 1000).unwrap();
+        assert_eq!(internal_game.install_dir, internal_apps.join("common").join("Playable Game"));
+        assert_eq!(install_kind(internal_game), "game");
+        assert!(!is_soundtrack(internal_game));
+
+        // Cross-drive folder-name collision: each manifest resolves inside its
+        // own library.
+        let internal_cross = internal_rows.iter().find(|g| g.app_id == 1002).unwrap();
+        assert_eq!(internal_cross.install_dir, internal_apps.join("common").join("Cross Drive Name"));
+        assert_eq!(install_kind(internal_cross), "game");
+
+        let internal_album = internal_rows.iter().find(|g| g.app_id == 1001).unwrap();
+        assert_eq!(internal_album.install_dir, internal_apps.join("music").join("Internal Album"));
+        assert_eq!(install_kind(internal_album), MUSIC_KIND);
+
+        let sd_game = sd_rows.iter().find(|g| g.app_id == 2000).unwrap();
+        assert_eq!(sd_game.install_dir, sd_apps.join("common").join("SD Game"));
+        assert_eq!(install_kind(sd_game), "game");
+
+        let sd_album = sd_rows.iter().find(|g| g.app_id == 2001).unwrap();
+        assert_eq!(sd_album.install_dir, sd_apps.join("music").join("SD Album"));
+        assert_eq!(install_kind(sd_album), MUSIC_KIND);
+        assert!(is_soundtrack(sd_album));
+
+        let sd_cross = sd_rows.iter().find(|g| g.app_id == 2002).unwrap();
+        assert_eq!(sd_cross.install_dir, sd_apps.join("music").join("Cross Drive Name"));
+        assert_eq!(install_kind(sd_cross), MUSIC_KIND);
+
+        let all: Vec<InstalledGame> = internal_rows.iter().chain(sd_rows.iter()).cloned().collect();
+        let summary = summarize_installed(&all);
+        assert_eq!(summary.games, 3);
+        assert_eq!(summary.soundtracks, 3);
+        assert_eq!(summary.game_bytes, 5000 + 100 + 3000);
+        assert_eq!(summary.soundtrack_bytes, 700 + 900 + 200);
+        assert_eq!(summary.total(), 6);
+
+        // Music lookup stays inside the row's own library and never hops drives.
+        assert_eq!(music_content_dir(internal_game, true), None);
+        assert_eq!(library_of_install_dir(&internal_game.install_dir), Some(internal.clone()));
+        assert_eq!(library_of_install_dir(&sd_album.install_dir), Some(sd.clone()));
+        assert_eq!(music_content_dir(sd_album, false), Some(sd_apps.join("music").join("SD Album")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn duplicate_appid_on_two_drives_is_deterministic_and_keeps_both_records() {
+        let base = temp_path("duplicate-appid");
+        let internal = base.join("internal-btrfs").join("Steam");
+        let sd = base.join("sdcard").join("SteamLibrary");
+        for (lib, size) in [(&internal, 1111u64), (&sd, 2222u64)] {
+            let apps = lib.join("steamapps");
+            fs::create_dir_all(apps.join("common").join("Duplicated")).unwrap();
+            write_manifest(&apps, 500, "Duplicated", "Duplicated", size);
+        }
+
+        // Each library scan keeps that library's own physical record.
+        let internal_rows = scan_library(&internal);
+        let sd_rows = scan_library(&sd);
+        assert_eq!(internal_rows.len(), 1);
+        assert_eq!(sd_rows.len(), 1);
+        let internal_row = internal_rows[0].clone();
+        let sd_row = sd_rows[0].clone();
+        assert_eq!(internal_row.app_id, 500);
+        assert_eq!(sd_row.app_id, 500);
+        assert_eq!(internal_row.library, internal);
+        assert_eq!(sd_row.library, sd);
+        assert_eq!(internal_row.size_on_disk, 1111);
+        assert_eq!(sd_row.size_on_disk, 2222);
+
+        // Input order must not change the primary winner, and every physical
+        // copy remains available in the full installation list.
+        let forward = merge_installations(vec![internal_row.clone(), sd_row.clone()]);
+        let reverse = merge_installations(vec![sd_row.clone(), internal_row.clone()]);
+        assert_eq!(forward.0.len(), 1);
+        assert_eq!(reverse.0.len(), 1);
+        assert_eq!(forward.0[0].app_id, 500);
+        assert_eq!(reverse.0[0].app_id, 500);
+        assert_eq!(forward.0[0].library, internal);
+        assert_eq!(reverse.0[0].library, internal, "resolution must not depend on input order");
+        assert_eq!(forward.0[0].size_on_disk, 1111);
+
+        for (_, all) in [&forward, &reverse] {
+            assert_eq!(all.len(), 2);
+            assert!(all.iter().any(|g| g.app_id == 500 && g.library == internal && g.size_on_disk == 1111));
+            assert!(all.iter().any(|g| g.app_id == 500 && g.library == sd && g.size_on_disk == 2222));
+        }
+
+        // Other apps survive and sort case-insensitively alongside the deduped row.
+        let mut other = sd_row.clone();
+        other.app_id = 400;
+        other.name = "alpha".into();
+        let mut zeta = internal_row.clone();
+        zeta.app_id = 600;
+        zeta.name = "Zeta".into();
+        let (primary, all) = merge_installations(vec![zeta, other, internal_row, sd_row]);
+        assert_eq!(primary.iter().map(|g| g.app_id).collect::<Vec<_>>(), vec![400, 500, 600]);
+        assert_eq!(all.len(), 4);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn missing_sd_library_is_skipped_without_touching_internal_state() {
+        let base = temp_path("missing-sd-library");
+        let root = base.join("Steam");
+        let root_apps = root.join("steamapps");
+        let missing_sd = base.join("mnt").join("sdcard").join("SteamLibrary");
+        fs::create_dir_all(root_apps.join("common").join("Internal Game")).unwrap();
+        write_manifest(&root_apps, 1000, "Internal Game", "Internal Game", 4096);
+
+        let vdf_path = |p: &Path| p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        let vdf_text = format!(
+            "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t\t\"contentid\"\t\t\"111\"\n\t}}\n\t\"1\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t\t\"label\"\t\t\"SD card\"\n\t\t\"contentid\"\t\t\"222\"\n\t}}\n}}\n",
+            vdf_path(&root),
+            vdf_path(&missing_sd),
+        );
+        fs::write(root_apps.join("libraryfolders.vdf"), &vdf_text).unwrap();
+
+        assert!(!missing_sd.exists());
+        let libs = library_folders(&root).unwrap();
+        assert_eq!(libs, vec![root.clone()], "unmounted SD library must be skipped without panicking");
+
+        // Scanning an unmounted library is a graceful empty, incomplete scan.
+        assert!(scan_library(&missing_sd).is_empty());
+        let (rows, complete) = scan_rows(&missing_sd, true);
+        assert!(rows.is_empty());
+        assert!(!complete);
+
+        // Internal library state stays intact and fully scannable.
+        let internal_rows = scan_library(&root);
+        assert_eq!(internal_rows.len(), 1);
+        assert_eq!(internal_rows[0].app_id, 1000);
+        assert_eq!(internal_rows[0].library, root);
+        assert_eq!(internal_rows[0].install_dir, root_apps.join("common").join("Internal Game"));
+        let (owned_rows, complete) = scan_rows(&root, true);
+        assert_eq!(owned_rows.len(), 1);
+        assert!(complete);
+
+        // Syncing only an unmounted path is a no-op and leaves the VDF intact.
+        assert!(!sync_steam_library_folders(&root, &[missing_sd.clone()]).unwrap());
+        assert_eq!(fs::read_to_string(root_apps.join("libraryfolders.vdf")).unwrap(), vdf_text);
+        assert!(vdf_text.contains(&vdf_path(&missing_sd)));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupt_and_truncated_manifests_are_skipped_resiliently() {
+        let lib = temp_path("corrupt-manifest");
+        let apps = lib.join("steamapps");
+        fs::create_dir_all(apps.join("common").join("Good Game")).unwrap();
+        write_manifest(&apps, 1000, "Good Game", "Good Game", 8192);
+
+        // Truncated VDF: unterminated string/object.
+        fs::write(
+            apps.join("appmanifest_1001.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\"1001\"\n\t\"installdir\"\t\"Truncated",
+        )
+        .unwrap();
+        // Empty file and a valid VDF without AppState.
+        fs::write(apps.join("appmanifest_1002.acf"), "").unwrap();
+        fs::write(apps.join("appmanifest_1003.acf"), "\"LibraryFolders\"\n{\n\t\"0\"\t\t\"0\"\n}\n").unwrap();
+        // Garbage and invalid UTF-8 bytes.
+        fs::write(apps.join("appmanifest_1004.acf"), "this is not a vdf manifest {{{{\n").unwrap();
+        fs::write(apps.join("appmanifest_1005.acf"), [0xff, 0xfe, 0x00, 0x41, 0x42]).unwrap();
+        // Syntactically valid manifests with missing appid / unsafe installdir.
+        fs::write(
+            apps.join("appmanifest_1006.acf"),
+            "\"AppState\"\n{\n\t\"name\"\t\"No AppId\"\n\t\"installdir\"\t\"No AppId\"\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            apps.join("appmanifest_1007.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\"1007\"\n\t\"name\"\t\"Unsafe\"\n\t\"installdir\"\t\"../escape\"\n}\n",
+        )
+        .unwrap();
+
+        // Normal scan keeps the valid manifest and never panics on corrupt ones.
+        let rows = scan_library(&lib);
+        assert_eq!(rows.len(), 1, "corrupt manifests leaked rows: {rows:?}");
+        assert_eq!(rows[0].app_id, 1000);
+        assert_eq!(rows[0].install_dir, apps.join("common").join("Good Game"));
+        assert_eq!(rows[0].size_on_disk, 8192);
+
+        // Ownership scans flag the library as incomplete so callers can warn
+        // instead of silently losing data, while still returning valid rows.
+        let (owned, complete) = scan_rows(&lib, true);
+        assert_eq!(owned.len(), 1);
+        assert!(!complete);
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert!(move_owners(&lib).is_err());
+
         let _ = fs::remove_dir_all(&lib);
     }
 }

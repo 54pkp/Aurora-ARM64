@@ -495,4 +495,32 @@ mod cloud_policy {
             assert_eq!(now.decide(Mode::Sync, &names, &[]), Decision::Refresh);
         }
     }
+
+    #[test]
+    fn sd_card_swap_with_matching_filename_invalidates_conflict_receipt() {
+        let names = ["slot".into()];
+        let (mut old, mut report) = first();
+        old.bind(Binding { scope: "card-a-scope".into(), parents: Some(vec![(0, 100, 200)]) });
+        let old = old.publish(&mut report).expect("card A review should publish");
+
+        // Swapping to Card B with the exact same filename, bytes, and timestamps
+        // changes the bound storage identity, so the old confirmation must refresh
+        // instead of overwriting or uploading Card B's saves.
+        let mut swapped = Review::new(&target(), Some(old), report.review.as_ref());
+        add(&mut swapped, "slot", "save", "a", "b", "slot");
+        swapped.bind(Binding { scope: "card-b-scope".into(), parents: Some(vec![(0, 101, 200)]) });
+        assert_eq!(swapped.decide(Mode::Sync, &[], &names), Decision::Refresh);
+        assert_eq!(swapped.decide(Mode::Sync, &names, &[]), Decision::Refresh);
+        // Without explicit user choices, conflicts never auto-resolve.
+        assert_eq!(swapped.decide(Mode::Sync, &[], &[]), Decision::Refresh);
+
+        // Sanity check: when Card A stays mounted with the same binding, explicit choice applies.
+        let (mut old2, mut report2) = first();
+        old2.bind(Binding { scope: "card-a-scope".into(), parents: Some(vec![(0, 100, 200)]) });
+        let old2 = old2.publish(&mut report2).expect("card A review should publish");
+        let mut same_card = Review::new(&target(), Some(old2), report2.review.as_ref());
+        add(&mut same_card, "slot", "save", "a", "b", "slot");
+        same_card.bind(Binding { scope: "card-a-scope".into(), parents: Some(vec![(0, 100, 200)]) });
+        assert_eq!(same_card.decide(Mode::Sync, &[], &names), Decision::Apply);
+    }
 }

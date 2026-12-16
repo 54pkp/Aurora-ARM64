@@ -915,4 +915,148 @@ mod tests {
         assert!(!st.is_busy());
         assert_eq!(st.copy_counts(), Some((1, 2)));
     }
+
+    #[test]
+    fn multi_copy_group_with_two_of_three_busy_keeps_one_copy_free() {
+        let status = make_family(
+            42,
+            &[7, 8, 9, 10],
+            vec![SharedApp { app_id: 700, owners: vec![8, 9, 10], ..Default::default() }],
+            vec![],
+        );
+        let mut s = logged_in_state(7, status);
+
+        // Initially all three family copies are free.
+        assert_eq!(inspect(&s, 700).copy_counts(), Some((3, 3)));
+
+        // Two of the three copies are occupied by other family members.
+        s.apply(&Event::FamilyRunningApps {
+            steam_id: 7,
+            family_id: 42,
+            apps: vec![FamilyRunningApp {
+                app_id: 700,
+                playing_members: vec![
+                    FamilyPlayingMember { member: 8, owner: 8 },
+                    FamilyPlayingMember { member: 9, owner: 9 },
+                ],
+            }],
+        });
+
+        let st = inspect(&s, 700);
+        assert!(st.is_borrowed());
+        assert!(!st.is_busy());
+        assert_eq!(st.conflict(), None);
+        assert_eq!(st.copy_counts(), Some((1, 3)));
+        assert_eq!(st.availability, Availability::Available { free_copies: 1, total_copies: 3 });
+        assert_eq!(
+            st.ownership,
+            Ownership::Borrowed { lender: None, owners: vec![8, 9, 10], preferred_selected: false }
+        );
+    }
+
+    #[test]
+    fn lender_persona_transitions_offline_online_playing_stopped_without_stale_conflict() {
+        let status = make_family(
+            42,
+            &[7, 8],
+            vec![SharedApp { app_id: 800, owners: vec![8], ..Default::default() }],
+            vec![],
+        );
+        let mut s = logged_in_state(7, status);
+        let persona = |state: PersonaState, game_app_id: Option<AppId>| {
+            Event::Personas(vec![Persona {
+                steam_id: 8,
+                name: "Bob".into(),
+                state,
+                game_app_id,
+                ..Default::default()
+            }])
+        };
+
+        // Lender starts offline -> available, no conflict.
+        s.apply(&persona(PersonaState::Offline, None));
+        assert!(!inspect(&s, 800).is_busy());
+        assert_eq!(inspect(&s, 800).conflict(), None);
+        assert_eq!(inspect(&s, 800).availability, Availability::Available { free_copies: 1, total_copies: 1 });
+
+        // Lender comes online without launching the shared game -> still available.
+        s.apply(&persona(PersonaState::Online, None));
+        assert!(!inspect(&s, 800).is_busy());
+        assert_eq!(inspect(&s, 800).conflict(), None);
+        assert_eq!(inspect(&s, 800).copy_counts(), Some((1, 1)));
+
+        // Lender starts playing the shared game -> sole copy conflict.
+        s.apply(&persona(PersonaState::Online, Some(800)));
+        let busy = inspect(&s, 800);
+        assert!(busy.is_busy());
+        assert_eq!(busy.copy_counts(), Some((0, 1)));
+        assert_eq!(
+            busy.conflict(),
+            Some(&LenderConflict::AllCopiesInUse {
+                lender: Some(8),
+                active_players: vec![8],
+                total_copies: 1,
+            })
+        );
+
+        // Lender stops playing -> stale conflict clears immediately.
+        s.apply(&persona(PersonaState::Online, None));
+        let stopped = inspect(&s, 800);
+        assert!(!stopped.is_busy());
+        assert_eq!(stopped.conflict(), None);
+        assert_eq!(stopped.copy_counts(), Some((1, 1)));
+        assert_eq!(stopped.availability, Availability::Available { free_copies: 1, total_copies: 1 });
+    }
+
+    #[test]
+    fn account_switch_between_family_members_invalidates_scoped_value_and_running_snapshot() {
+        let status = make_family(
+            42,
+            &[7, 8, 9],
+            vec![SharedApp { app_id: 900, owners: vec![9], ..Default::default() }],
+            vec![],
+        );
+        let mut s = logged_in_state(7, status.clone());
+        let running = FamilyRunningApp {
+            app_id: 900,
+            playing_members: vec![FamilyPlayingMember { member: 9, owner: 9 }],
+        };
+        s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: vec![running.clone()] });
+        assert!(inspect(&s, 900).is_busy());
+        assert!(s.family_running.is_some());
+
+        // Cache a notice and a running snapshot bound to account 7 / family 42.
+        let mut notice_slot = Some(ScopedValue::new(&s, "notice-for-7").unwrap());
+        let cached_running = ScopedValue::new(&s, s.family_running.clone().unwrap()).unwrap();
+        assert_eq!(notice_slot.as_ref().unwrap().scope(), AccountScope { steam_id: 7, family_id: Some(42) });
+
+        // Switch to family member 8: cached scope and running snapshot invalidate immediately.
+        s.apply(&Event::LoggedIn { steam_id: 8, account: "bob".into() });
+        assert!(s.family.is_none());
+        assert!(s.family_running.is_none());
+        assert!(ScopedValue::retain_current(&mut notice_slot, &s).is_none());
+        assert!(notice_slot.is_none());
+        assert!(cached_running.get(&s).is_none());
+        assert!(cached_running.into_if_current(&s).is_none());
+
+        // Late family/running events for the old account are dropped.
+        s.apply(&Event::Family { steam_id: 7, result: Ok(status.clone()) });
+        s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: vec![running.clone()] });
+        assert!(s.family.is_none());
+        assert!(s.family_running.is_none());
+        assert_eq!(inspect(&s, 900).ownership, Ownership::Unknown);
+
+        // Member 8 loads the shared family and receives its own running snapshot.
+        s.apply(&Event::Family { steam_id: 8, result: Ok(status) });
+        s.apply(&Event::FamilyRunningApps { steam_id: 8, family_id: 42, apps: vec![running] });
+        assert!(s.family_running.is_some());
+        assert_eq!(
+            inspect(&s, 900).conflict(),
+            Some(&LenderConflict::AllCopiesInUse {
+                lender: Some(9),
+                active_players: vec![9],
+                total_copies: 1,
+            })
+        );
+    }
 }

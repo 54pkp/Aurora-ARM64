@@ -154,6 +154,7 @@ impl super::BigPicture {
     fn discard_root_input(&mut self) {
         drop(self.quick_access.take());
         self.menu = None;
+        self.cloud_conflict.close();
         self.queued.clear();
         self.drafts.cancel_confirmation();
         self.chat_nudge = 0.0;

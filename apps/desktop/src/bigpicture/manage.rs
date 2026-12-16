@@ -653,44 +653,52 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                     then_launch: None,
                 });
             }
-            let mut bx = r.right() + 16.0 * s;
+            let bx = r.right() + 16.0 * s;
             if let Some(rep) = report.as_ref().filter(|r| !r.conflicts.is_empty() && r.errors.is_empty() && r.review.is_some()) {
-                let names: Vec<String> = rep.conflicts.iter().map(|c| c.name.clone()).collect();
-                if crate::offline_ui::can_restore_cloud(rep) {
-                    let (r2, use_cloud) = button(
-                        bp,
-                        ui,
-                        f,
-                        Id::unique(("bp-manage-cloud-use-cloud", id)),
-                        pos2(bx, y),
-                        0.0,
-                        Some(icons::DOWNLOAD),
-                        t!("Use the cloud's saves"),
-                        if cloud_locked { Kind::Muted } else { Kind::Primary },
-                        None,
-                    );
-                    if use_cloud.activated && !cloud_locked {
-                        f.app.client.resolve_cloud(rep, g.install_dir.clone(), vec![], names.clone(), None);
-                    }
-                    bx = r2.right() + 16.0 * s;
-                }
-                let (_, keep_local) = button(
+                let (_, review_hit) = button(
                     bp,
                     ui,
                     f,
-                    Id::unique(("bp-manage-cloud-keep-local", id)),
+                    Id::unique(("bp-manage-cloud-review", id)),
                     pos2(bx, y),
                     0.0,
-                    Some(icons::DESKTOP),
-                    t!("Upload local saves"),
-                    if cloud_locked { Kind::Muted } else { Kind::Secondary },
+                    Some(icons::WARNING),
+                    t!("Review conflict"),
+                    if cloud_locked { Kind::Muted } else { Kind::Primary },
                     None,
                 );
-                if keep_local.activated && !cloud_locked {
-                    f.app.client.resolve_cloud(rep, g.install_dir.clone(), names, vec![], None);
+                if review_hit.activated && !cloud_locked {
+                    let drive = super::cloud_conflict::DriveLocation::for_install(f.app, &g.install_dir);
+                    bp.cloud_conflict.open_manual(
+                        f.app.state.steam_id,
+                        id,
+                        g.install_dir.clone(),
+                        rep.clone(),
+                        drive,
+                        ui.ctx().cumulative_frame_nr(),
+                    );
+                    ui.ctx().request_repaint();
                 }
             }
             y += 88.0 * s;
+            if let Some(rep) = report.as_ref().filter(|r| !r.conflicts.is_empty() && r.errors.is_empty() && r.review.is_some()) {
+                let drive = super::cloud_conflict::DriveLocation::for_install(f.app, &g.install_dir);
+                let conflict_line = if rep.conflicts.len() == 1 {
+                    format!("{} · {}", t!("1 conflicting file · Review before syncing"), drive.label())
+                } else {
+                    format!("{} · {}", t!("{n} conflicting files · Review before syncing", n = rep.conflicts.len()), drive.label())
+                };
+                paint::line(
+                    ui.painter(),
+                    pos2(left + 4.0 * s, y),
+                    Align2::LEFT_TOP,
+                    &conflict_line,
+                    w::font(17.5 * s),
+                    f.t.away,
+                    width,
+                );
+                y += 30.0 * s;
+            }
         }
     }
 

@@ -632,4 +632,83 @@ mod cloud_ownership {
         missing.authorize(&empty, None).unwrap();
         assert!(!test_plan(missing, "a", "f"));
     }
+
+    #[test]
+    fn sd_card_swap_preserves_other_cards_pending_upload_on_matching_filenames() {
+        let root = tempfile::tempdir().unwrap();
+        let steam_root = root.path().join("steam");
+        let card_a = root.path().join("sd-card-a/steamapps/common/Game");
+        let card_b = root.path().join("sd-card-b/steamapps/common/Game");
+        std::fs::create_dir_all(&steam_root).unwrap();
+        std::fs::create_dir_all(card_a.join("saves")).unwrap();
+        std::fs::create_dir_all(card_b.join("saves")).unwrap();
+
+        let save_a = card_a.join("saves/slot1.sav");
+        let save_b = card_b.join("saves/slot1.sav");
+        std::fs::write(&save_a, b"card-a-save").unwrap();
+        std::fs::write(&save_b, b"card-b-save").unwrap();
+
+        let cfg = model::CloudConfig {
+            quota: 1024 * 1024,
+            max_files: 16,
+            save_files: vec![model::SaveRule {
+                root: "GameInstall".into(),
+                path: "saves".into(),
+                pattern: "*.sav".into(),
+                recursive: false,
+            }],
+        };
+        let target_a = Target {
+            app_id: 42,
+            steam_id: A,
+            install_dir: card_a.clone(),
+            steam_root: Some(steam_root.clone()),
+            config: Some(cfg.clone()),
+            cell_id: 0,
+            prefix_user: None,
+        };
+        let target_b = Target {
+            app_id: 42,
+            steam_id: A,
+            install_dir: card_b.clone(),
+            steam_root: Some(steam_root),
+            config: Some(cfg),
+            cell_id: 0,
+            prefix_user: None,
+        };
+
+        let storage_a = Storage::capture(&target_a).unwrap();
+        let storage_b = Storage::capture(&target_b).unwrap();
+        let scope_a = scope(&target_a, &storage_a).unwrap();
+        let scope_b = scope(&target_b, &storage_b).unwrap();
+        assert_ne!(scope_a, scope_b);
+
+        let cloud_name = "%GameInstall%saves/slot1.sav";
+        let proof_a = Proof {
+            version: 1,
+            owner: A,
+            app: 42,
+            scope: scope_a,
+            files: BTreeMap::from([(
+                key(cloud_name, &save_a),
+                FileVersion {
+                    sha: "a".repeat(40),
+                    bytes: 11,
+                    base: Some("f".repeat(40)),
+                    authorized: true,
+                },
+            )]),
+        };
+
+        // Card B has the exact same filename, but a different storage scope & resolved path:
+        // 1) Automatic replay check must pause instead of clearing Card A's pending upload.
+        assert!(matches!(Check::new(&target_b, &storage_b, Some(proof_a.clone())), Err(PAUSED)));
+        // 2) Manual pending-slot presence check must NOT treat Card B's matching filename as Card A's slot.
+        let local_b = target_b.scan_local().unwrap();
+        assert!(local_b.contains_key(cloud_name));
+        assert!(!proof_a.pending_slots_present(&local_b));
+        // 3) Even if Card B were remounted at the same path with different bytes on the same filename,
+        //    unreviewed_slot_matches refuses to retire Card A's pending upload.
+        assert!(!proof_a.unreviewed_slot_matches(&scope_b, cloud_name, &save_a, Some(&"b".repeat(40)), 11));
+    }
 }

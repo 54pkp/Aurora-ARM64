@@ -1,5 +1,7 @@
 //! One state machine per monitor, retained across logind owner and bus changes.
 
+#![cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+
 /// Always clear local held buttons and repeats first. Only request fresh
 /// controller and display state when `needs_recheck()` is true.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -1248,6 +1248,7 @@ impl Library {
 
     /// Saves changed both here and in the cloud: ask which to keep, like Steam.
     fn cloud_conflict_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+        use crate::bigpicture::cloud_conflict::{ConflictSummary, DriveLocation, file_count_label, timestamp_label};
         if self.cloud_hold.as_ref().is_some_and(|hold| !self.cloud_enabled(hold.app)) {
             self.cloud_hold = None;
         }
@@ -1255,30 +1256,76 @@ impl Library {
         let app = hold.app;
         let name = ctx.state.app_name(app).unwrap_or_default().to_string();
         let names: Vec<String> = hold.report.conflicts.iter().map(|c| c.name.clone()).collect();
+        let default_dir = ctx.local.games.iter().find(|g| g.app_id == app).map(|g| g.install_dir.clone());
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let display_dir = hold
+            .args
+            .selected_install_dir(app, &ctx.local.installations)
+            .ok()
+            .flatten()
+            .or(default_dir);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let display_dir = default_dir;
+        let drive = display_dir
+            .as_deref()
+            .map(|dir| {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let mount = ctx
+                    .local
+                    .installations
+                    .iter()
+                    .chain(&ctx.local.games)
+                    .find(|g| g.install_dir == dir)
+                    .and_then(|g| local::odin_storage::scanned_library(&g.library).ok())
+                    .map(|id| id.mount_point().to_path_buf());
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let mount: Option<PathBuf> = None;
+                DriveLocation::classify(dir, &ctx.local.steam_root, mount.as_deref())
+            })
+            .unwrap_or(DriveLocation::Internal);
+        let summary = ConflictSummary::from_report(&hold.report, drive);
         let mut choice = ui.input(|i| i.key_pressed(egui::Key::Escape)).then_some(0);
         ui::widgets::modal(ui.ctx(), egui::Id::unique(("cloud-conflict", app))).show(ui.ctx(), |ui| {
-            ui.set_width(560.0);
+            ui.set_width(580.0);
             ui.horizontal(|ui| {
-                ui.label(w::text(icons::CLOUD_CHECK, 28.0, t.away));
+                ui.label(w::text(icons::WARNING, 28.0, t.away));
                 ui.vertical(|ui| {
                     ui.label(w::text_bold(t!("Steam Cloud conflict"), 19.0, t.text));
-                    ui.label(w::text(&name, 13.5, t.text_dim));
+                    ui.label(w::text(format!("{name} · {} {}", icons::DRIVES, summary.drive.label()), 13.5, t.text_dim));
                 });
             });
             ui.add_space(6.0);
             ui.add(egui::Label::new(w::text(t!("Check that these saves belong to this account. Uploading local saves can replace files in Steam Cloud."), 13.5, t.text_dim)).wrap());
-            ui.add_space(10.0);
+            ui.add_space(8.0);
+            w::panel(t).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.columns(2, |cols| {
+                    cols[0].label(w::caption_text(t, t!("Local saves")));
+                    cols[0].label(w::text(format!("{} · {}", file_count_label(summary.local_file_count), ui::bytes(summary.local_total_bytes)), 12.5, t.text));
+                    cols[0].label(w::text(format!("{}: {}", t!("Modified"), timestamp_label(summary.local_latest_time)), 12.0, t.text_dim));
+                    cols[0].label(w::text(format!("{}: {}", t!("Drive location"), summary.drive.label()), 12.0, t.text_dim));
+
+                    cols[1].label(w::caption_text(t, t!("Cloud saves")));
+                    if summary.cloud_file_count == 0 {
+                        cols[1].label(w::text(t!("No cloud copy"), 12.5, t.away));
+                    } else {
+                        cols[1].label(w::text(format!("{} · {}", file_count_label(summary.cloud_file_count), ui::bytes(summary.cloud_total_bytes)), 12.5, t.text));
+                        cols[1].label(w::text(format!("{}: {}", t!("Modified"), timestamp_label(summary.cloud_latest_time)), 12.0, t.text_dim));
+                    }
+                });
+            });
+            ui.add_space(8.0);
             for c in hold.report.conflicts.iter().take(6) {
                 w::panel(t).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let file = c.name.rsplit(['/', '%']).next().unwrap_or(&c.name);
                     ui.label(w::text_semibold(file, 13.5, t.text)).on_hover_text(&c.name);
                     ui.columns(2, |cols| {
-                        cols[0].label(w::caption_text(&t, t!("ON THIS PC")));
-                        cols[0].label(w::text(format!("{} · {}", ui::date(c.local_time), ui::bytes(c.local_size)), 12.5, t.text));
-                        cols[1].label(w::caption_text(&t, t!("IN STEAM CLOUD")));
+                        cols[0].label(w::caption_text(t, t!("ON THIS PC")));
+                        cols[0].label(w::text(format!("{} · {}", timestamp_label(c.local_time), ui::bytes(c.local_size)), 12.5, t.text));
+                        cols[1].label(w::caption_text(t, t!("IN STEAM CLOUD")));
                         if hold.report.files.iter().any(|file| file.name == c.name) {
-                            cols[1].label(w::text(format!("{} · {}", ui::date(c.cloud_time), ui::bytes(c.cloud_size)), 12.5, t.text));
+                            cols[1].label(w::text(format!("{} · {}", timestamp_label(c.cloud_time), ui::bytes(c.cloud_size)), 12.5, t.text));
                         } else {
                             cols[1].label(w::text(t!("No cloud copy"), 12.5, t.away));
                         }
@@ -1289,21 +1336,36 @@ impl Library {
             if hold.report.conflicts.len() > 6 {
                 ui.label(w::text(t!("and {n} more files", n = hold.report.conflicts.len() - 6), 12.5, t.text_faint));
             }
+            ui.add_space(6.0);
+            if summary.can_use_cloud {
+                ui.add(egui::Label::new(w::text(t!("Before overwriting local saves, Aurora copies conflicting files to a timestamped rollback backup."), 12.5, t.text_dim)).wrap());
+            } else {
+                ui.add(egui::Label::new(w::text(t!("Some conflicting files have no cloud copy. Review them before uploading, or cancel to leave saves untouched."), 12.5, t.away)).wrap());
+            }
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                if crate::offline_ui::can_restore_cloud(&hold.report)
-                    && w::button(ui, t, Some(icons::DOWNLOAD), t!("Use the cloud's saves"), w::Kind::Primary, w::Size::Md).clicked() {
-                    choice = Some(1);
+                // Safe non-destructive default focus on Cancel.
+                let cancel_resp = w::button(ui, t, Some(icons::X), t!("Cancel"), w::Kind::Secondary, w::Size::Md);
+                let receipt_id = hold.report.review.as_ref().map(|r| std::sync::Arc::as_ptr(r) as usize).unwrap_or(0);
+                let focus_key = egui::Id::unique(("cloud-conflict-cancel-focus", app));
+                if ui.ctx().data(|d| d.get_temp::<usize>(focus_key)) != Some(receipt_id) {
+                    cancel_resp.request_focus();
+                    ui.ctx().data_mut(|d| d.insert_temp(focus_key, receipt_id));
                 }
-                if w::button(ui, t, Some(icons::DESKTOP), t!("Upload local saves"), w::Kind::Secondary, w::Size::Md).clicked() {
+                if cancel_resp.clicked() {
+                    choice = Some(0);
+                }
+                if w::button(ui, t, Some(icons::DESKTOP), t!("Keep local & upload"), w::Kind::Primary, w::Size::Md).clicked() {
                     choice = Some(2);
+                }
+                if summary.can_use_cloud
+                    && w::button(ui, t, Some(icons::DOWNLOAD), t!("Use cloud & back up local first"), w::Kind::Secondary, w::Size::Md).clicked()
+                {
+                    choice = Some(1);
                 }
                 if w::button(ui, t, Some(icons::PLAY), t!("Play without syncing"), w::Kind::Ghost, w::Size::Md).clicked() {
                     choice = Some(3);
-                }
-                if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
-                    choice = Some(0);
                 }
             });
         });
@@ -4584,17 +4646,48 @@ impl Library {
     }
 
     /// Hidden from the library by the user.
+    #[allow(dead_code)]
     pub(crate) fn launch_dialog_pending(&self) -> bool {
-        self.prefix_choice.is_some() || self.cloud_hold.is_some() || matches!(self.dialog, Some(Dialog::DrmNotice { .. }))
+        self.launch_dialog_pending_for(false)
+    }
+
+    pub(crate) fn launch_dialog_pending_for(&self, big_picture: bool) -> bool {
+        self.prefix_choice.is_some()
+            || matches!(self.dialog, Some(Dialog::DrmNotice { .. }))
+            || (!big_picture && self.cloud_hold.is_some())
+    }
+
+    pub(crate) fn has_cloud_hold(&self) -> bool {
+        self.cloud_hold.as_ref().is_some_and(|hold| self.cloud_enabled(hold.app))
+    }
+
+    pub(crate) fn cloud_hold_snapshot(&self) -> Option<(AppId, model::CloudReport, client::LaunchArgs)> {
+        self.cloud_hold
+            .as_ref()
+            .filter(|hold| self.cloud_enabled(hold.app))
+            .map(|hold| (hold.app, hold.report.clone(), hold.args.clone()))
+    }
+
+    pub(crate) fn clear_cloud_hold(&mut self, app: AppId) {
+        if self.cloud_hold.as_ref().is_some_and(|hold| hold.app == app) {
+            self.cloud_hold = None;
+        }
     }
 
     /// Questions the library may need answered whatever page is open (a
     /// Steam Cloud conflict before a game starts): the app draws these
     /// every frame, so a launch from a shortcut, a plugin or another page
     /// isn't left waiting on a dialog that isn't shown.
+    #[allow(dead_code)]
     pub(crate) fn background_dialogs(&mut self, ui: &mut Ui, ctx: &mut Ctx) {
+        self.background_dialogs_for(ui, ctx, false);
+    }
+
+    pub(crate) fn background_dialogs_for(&mut self, ui: &mut Ui, ctx: &mut Ctx, big_picture: bool) {
         let t = ctx.theme.clone();
-        self.cloud_conflict_dialog(ui, &t, ctx);
+        if !big_picture {
+            self.cloud_conflict_dialog(ui, &t, ctx);
+        }
         self.drm_notice(ui, &t, ctx);
         self.prefix_dialog(ui, &t, ctx);
     }

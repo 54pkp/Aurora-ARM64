@@ -662,6 +662,80 @@ fn save_snapshot(t: &Target, s: &Snapshot) {
     }
 }
 
+/// Format a Unix timestamp (seconds, UTC) as `YYYYMMDD-HHMMSS` for rollback backup folders.
+fn format_rollback_timestamp(stamp: u64) -> String {
+    let days = (stamp / 86_400) as i64;
+    let secs = stamp % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    let hh = secs / 3600;
+    let mm = (secs / 60) % 60;
+    let ss = secs % 60;
+    format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
+}
+
+fn create_rollback_dir(base: &Path, stamp: u64) -> Result<PathBuf, String> {
+    crate::store::ensure_private_dir(base).map_err(|e| e.to_string())?;
+    let label = format!("rollback-{}", format_rollback_timestamp(stamp));
+    for suffix in 0u32..1000 {
+        let name = if suffix == 0 { label.clone() } else { format!("{label}-{suffix}") };
+        let candidate = base.join(&name);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                crate::store::ensure_private_dir(&candidate).map_err(|e| e.to_string())?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("could not allocate rollback backup directory".into())
+}
+
+/// Copy every existing local save slated for overwrite into a unique,
+/// timestamped rollback directory under `base` before any cloud download
+/// modifies local files. Returns `Ok(None)` when no local file will be
+/// overwritten.
+pub(crate) fn backup_files_before_overwrite<'a>(
+    base: &Path,
+    stamp: u64,
+    files: impl IntoIterator<Item = (&'a str, &'a Path)>,
+) -> Result<Option<PathBuf>, String> {
+    let mut to_back_up: Vec<(&'a str, &'a Path)> = Vec::new();
+    for (name, path) in files {
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if is_symlink_or_reparse(&m) || !m.is_file() => {
+                return Err("refusing to back up symlink or non-regular file".into());
+            }
+            Ok(_) => to_back_up.push((name, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    if to_back_up.is_empty() {
+        return Ok(None);
+    }
+    let dir = create_rollback_dir(base, stamp)?;
+    for (name, path) in to_back_up {
+        backup_into(&dir, name, path)?;
+    }
+    Ok(Some(dir))
+}
+
 /// Copy a local file aside before it's replaced. Kept per app and time.
 fn backup(t: &Target, name: &str, path: &Path, stamp: u64) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
@@ -672,7 +746,7 @@ fn backup(t: &Target, name: &str, path: &Path, stamp: u64) -> Result<(), String>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.to_string()),
     }
-    let dir = backups_dir(t.app_id).join(stamp.to_string());
+    let dir = backups_dir(t.app_id).join(format!("rollback-{}", format_rollback_timestamp(stamp)));
     backup_into(&dir, name, path)
 }
 
@@ -683,8 +757,9 @@ fn backup_into(dir: &Path, name: &str, path: &Path) -> Result<(), String> {
     crate::store::copy_private(path, &dest).map_err(|e| e.to_string())
 }
 
+/// Timestamped pre-overwrite rollback backups under Aurora's local data dir.
 pub fn backups_dir(app_id: AppId) -> PathBuf {
-    crate::store::config_dir().join("cloud-backups").join(app_id.to_string())
+    crate::store::local_data_dir().join("cloud-backups").join(app_id.to_string())
 }
 
 struct RemoteFile {
@@ -1164,11 +1239,54 @@ pub(crate) async fn sync_reviewed(
         return report;
     }
     if batch_ready(&report) {
+        // Before overwriting any local save, copy every local file slated for
+        // replacement into a single timestamped rollback backup directory under
+        // Aurora's local data dir. If backup fails, abort before touching disk.
+        let overwrite_targets: Vec<(String, PathBuf)> = downloads
+            .iter()
+            .filter(|(_, _, _, local_sha)| local_sha.is_some())
+            .map(|(_, path, remote, _)| (remote.raw.clone(), (*path).clone()))
+            .collect();
+        let pre_backed_up = if !overwrite_targets.is_empty() {
+            if let Err(e) = storage.verify() {
+                report.errors.push((String::new(), e));
+                return report;
+            }
+            if revoked(&mut report, valid) {
+                return report;
+            }
+            let backup_base = backups_dir(t.app_id);
+            let backup_res = tokio::task::spawn_blocking(move || {
+                backup_files_before_overwrite(
+                    &backup_base,
+                    stamp,
+                    overwrite_targets.iter().map(|(name, path)| (name.as_str(), path.as_path())),
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            match backup_res {
+                Ok(dir) => {
+                    if let Some(dir) = &dir {
+                        tracing::info!("backed up local saves for app {} to {}", t.app_id, dir.display());
+                    }
+                    dir.is_some()
+                }
+                Err(e) => {
+                    report.errors.push((String::new(), format!("Could not back up local saves before overwriting: {e}")));
+                    return report;
+                }
+            }
+        } else {
+            false
+        };
         for (name, path, remote, local_sha) in downloads {
             if revoked(&mut report, valid) {
                 return report;
             }
-            match download(conn, t, remote, path, stamp, local_sha.as_deref(), valid, &storage).await {
+            let already_backed_up = pre_backed_up && local_sha.is_some();
+            match download(conn, t, remote, path, stamp, local_sha.as_deref(), already_backed_up, valid, &storage).await {
                 Ok(sha) => {
                     report.downloaded += 1;
                     snap.record(t, name.clone(), sha);
@@ -1237,6 +1355,7 @@ async fn verify_destination(path: &Path, original: Option<&str>) -> Result<(), S
 }
 
 /// Fetch one file from the cloud into place (backing up what was there).
+#[allow(clippy::too_many_arguments)]
 async fn download(
     conn: &Connection,
     t: &Target,
@@ -1244,6 +1363,7 @@ async fn download(
     path: &Path,
     stamp: u64,
     original: Option<&str>,
+    pre_backed_up: bool,
     valid: &(dyn Fn() -> bool + Sync),
     storage: &Storage,
 ) -> Result<String, String> {
@@ -1288,7 +1408,9 @@ async fn download(
     verify_destination(path, original).await?;
     storage.verify()?;
     still_allowed(valid)?;
-    backup(t, name, path, stamp)?;
+    if !pre_backed_up {
+        backup(t, name, path, stamp)?;
+    }
     storage.verify()?;
     still_allowed(valid)?;
     let verified = prepare_parent_under_root(&base, &segs)?;
@@ -2226,5 +2348,69 @@ mod tests {
         std::os::unix::fs::symlink(&sym_file, t.install_dir.join("link.sav")).unwrap();
         assert!(backup(&t, "link.sav", &t.install_dir.join("link.sav"), 1).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pre_overwrite_rollback_backup_copies_conflicting_files_into_unique_timestamped_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let save_root = root.path().join("saves");
+        let backup_base = root.path().join("local-data").join("cloud-backups").join("440");
+        std::fs::create_dir_all(save_root.join("slots")).unwrap();
+
+        let slot1 = save_root.join("slots/slot1.sav");
+        let profile = save_root.join("profile.dat");
+        let missing = save_root.join("not-on-disk.sav");
+        std::fs::write(&slot1, b"local-progress-v1").unwrap();
+        std::fs::write(&profile, b"local-profile-v1").unwrap();
+
+        // Missing local files produce no empty rollback directory.
+        assert_eq!(
+            backup_files_before_overwrite(&backup_base, 1_767_225_600, [("missing.sav", missing.as_path())]).unwrap(),
+            None
+        );
+        assert!(!backup_base.exists());
+
+        // Conflicting local files are copied into a timestamped rollback dir before overwrite.
+        let first = backup_files_before_overwrite(
+            &backup_base,
+            1_767_225_600,
+            [
+                ("slots/slot1.sav", slot1.as_path()),
+                ("profile.dat", profile.as_path()),
+                ("missing.sav", missing.as_path()),
+            ],
+        )
+        .unwrap()
+        .expect("should create timestamped rollback dir");
+        assert_eq!(first, backup_base.join("rollback-20260101-000000"));
+        assert_eq!(std::fs::read(first.join("slots/slot1.sav")).unwrap(), b"local-progress-v1");
+        assert_eq!(std::fs::read(first.join("profile.dat")).unwrap(), b"local-profile-v1");
+        assert!(!first.join("missing.sav").exists());
+
+        // A second rollback in the same second allocates a unique suffix and preserves the first.
+        std::fs::write(&slot1, b"local-progress-v2").unwrap();
+        let second = backup_files_before_overwrite(
+            &backup_base,
+            1_767_225_600,
+            [("slots/slot1.sav", slot1.as_path())],
+        )
+        .unwrap()
+        .expect("should create second unique rollback dir");
+        assert_eq!(second, backup_base.join("rollback-20260101-000000-1"));
+        assert_eq!(std::fs::read(first.join("slots/slot1.sav")).unwrap(), b"local-progress-v1");
+        assert_eq!(std::fs::read(second.join("slots/slot1.sav")).unwrap(), b"local-progress-v2");
+
+        // backups_dir lives under Aurora's local data directory, scoped per app.
+        assert_eq!(backups_dir(440), crate::store::local_data_dir().join("cloud-backups").join("440"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&first).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::metadata(first.join("profile.dat")).unwrap().permissions().mode() & 0o777, 0o600);
+            let sym = save_root.join("symlink.sav");
+            std::os::unix::fs::symlink(&profile, &sym).unwrap();
+            assert!(backup_files_before_overwrite(&backup_base, 1_767_225_601, [("symlink.sav", sym.as_path())]).is_err());
+        }
     }
 }

@@ -1741,6 +1741,50 @@ pub(crate) fn compare_ab(sway: &TelemetryReport, kwin: &TelemetryReport) -> AbCo
     }
 }
 
+/// Winner of a Sway-vs-KWin A/B telemetry comparison under strict priority:
+/// completeness gate (comparable + both direct scanout) > P95/P99 latency > power draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AbRanking {
+    SwayPreferred,
+    KwinPreferred,
+    Tie,
+    Incomparable,
+}
+
+/// Rank a Sway baseline report against a KWin candidate report.
+///
+/// Fails closed (`Incomparable`) unless both reports are comparable and both
+/// prove direct scanout. Lower P95 breaks ties first, then lower P99, then lower
+/// power draw; exact equality at every tier yields `Tie`.
+pub(crate) fn rank_ab(sway: &TelemetryReport, kwin: &TelemetryReport) -> AbRanking {
+    let ab = compare_ab(sway, kwin);
+    if !ab.comparable {
+        return AbRanking::Incomparable;
+    }
+    match ab.scanout_parity {
+        ScanoutParity::BothDirect => {}
+        ScanoutParity::KwinOnly => return AbRanking::KwinPreferred,
+        ScanoutParity::SwayOnly => return AbRanking::SwayPreferred,
+        ScanoutParity::NeitherDirect | ScanoutParity::Unconfirmed => {
+            return AbRanking::Incomparable;
+        }
+    }
+    for delta in [ab.p95_delta_ms, ab.p99_delta_ms, ab.power_delta_watts]
+        .iter()
+        .copied()
+        .flatten()
+    {
+        if delta < 0.0 {
+            return AbRanking::KwinPreferred;
+        }
+        if delta > 0.0 {
+            return AbRanking::SwayPreferred;
+        }
+    }
+    AbRanking::Tie
+}
+
 /// Read-only sysfs probe helpers for power (Watts) and GPU utilization (%).
 pub(crate) fn parse_power_supply_watts(
     power_now_uw: Option<&str>,
@@ -2748,5 +2792,771 @@ mod tests {
         assert!(!tracker.is_deferred());
         assert!(!tracker.is_qam_open());
         assert!(!tracker.direct_scanout_eligible());
+    }
+
+    #[test]
+    fn cli_flag_matrix_covers_timings_rotation_hdr_vrr_tearing_scanout_and_menu_controller() {
+        let flags = [
+            "--60hz",
+            "--120hz",
+            "--reverse",
+            "--hdr",
+            "--vrr",
+            "--no-direct-scanout",
+            "--allow-tearing",
+            "--no-menu-controller",
+        ];
+        for backend in ["--drm", "--virtual"] {
+            for mask in 0u32..(1 << flags.len()) {
+                let mut args = vec![backend];
+                for (bit, flag) in flags.iter().copied().enumerate() {
+                    if mask & (1 << bit) != 0 {
+                        args.push(flag);
+                    }
+                }
+                let settings = KwinSettings::parse(&args)
+                    .unwrap_or_else(|e| panic!("parse failed for {args:?}: {e}"));
+                let headless = backend == "--virtual";
+                let expected_hz = if mask & (1 << 1) != 0 {
+                    120
+                } else if mask & (1 << 0) != 0 {
+                    60
+                } else {
+                    120
+                };
+                let expected_transform = if mask & (1 << 2) != 0 {
+                    PanelTransform::Clockwise270
+                } else {
+                    PanelTransform::Clockwise90
+                };
+                let expected_hdr = mask & (1 << 3) != 0;
+                let expected_vrr = mask & (1 << 4) != 0;
+                let expected_direct = mask & (1 << 5) == 0;
+                let expected_tearing = mask & (1 << 6) != 0;
+                let expected_menu = !headless && (mask & (1 << 7)) == 0;
+
+                assert_eq!(settings.headless, headless);
+                assert_eq!(settings.hz, expected_hz);
+                assert_eq!(settings.transform, expected_transform);
+                assert_eq!(settings.hdr, expected_hdr);
+                assert_eq!(settings.vrr, expected_vrr);
+                assert_eq!(settings.direct_scanout, expected_direct);
+                assert_eq!(settings.allow_tearing, expected_tearing);
+                assert_eq!(settings.menu_controller, expected_menu);
+                assert!(settings.defer_placeholder);
+                assert!(!settings.color_pipeline);
+                assert_eq!(settings.socket_name, DEFAULT_SOCKET_NAME);
+
+                let plan = settings.plan_json();
+                assert_eq!(
+                    plan["backend"],
+                    json!(if headless { "virtual" } else { "drm" })
+                );
+                assert_eq!(plan["output"], json!(settings.output_name()));
+                assert_eq!(plan["hz"], json!(expected_hz));
+                assert_eq!(
+                    plan["sway_transform"],
+                    json!(expected_transform.sway_degrees())
+                );
+                assert_eq!(
+                    plan["kwin_transform"],
+                    json!(expected_transform.kwin_name())
+                );
+                assert_eq!(
+                    plan["drm_rotation_mask"],
+                    json!(expected_transform.drm_rotation_mask())
+                );
+                assert_eq!(plan["hdr_requested"], json!(expected_hdr));
+                assert_eq!(plan["vrr_requested"], json!(expected_vrr));
+                assert_eq!(
+                    plan["direct_scanout_requested"],
+                    json!(expected_direct)
+                );
+                assert_eq!(plan["allow_tearing"], json!(expected_tearing));
+                assert_eq!(plan["placeholder_deferral"], json!(true));
+                assert_eq!(plan["menu_controller"], json!(expected_menu));
+                assert_eq!(plan["socket"], json!(DEFAULT_SOCKET_NAME));
+                assert_eq!(plan["gamescope"], json!(false));
+                assert_eq!(plan["plasma_shell"], json!(false));
+                assert_eq!(plan["physical"], Value::Null);
+
+                let cfg = OutputConfig::from_settings(&settings, None, None).unwrap();
+                assert_eq!(cfg.hz, expected_hz);
+                assert_eq!(cfg.transform, expected_transform);
+                assert_eq!(cfg.hdr, expected_hdr);
+                assert_eq!(cfg.vrr, expected_vrr);
+                assert_eq!(cfg.allow_tearing, expected_tearing);
+                let doc = cfg.to_kwin_output_json();
+                let out = &doc[0]["data"][0];
+                assert_eq!(out["transform"], json!(expected_transform.kwin_name()));
+                assert_eq!(out["highDynamicRange"], json!(expected_hdr));
+                assert_eq!(out["wideColorGamut"], json!(expected_hdr));
+                assert_eq!(
+                    out["vrrPolicy"],
+                    json!(if expected_vrr { "Automatic" } else { "Never" })
+                );
+                assert_eq!(out["allowTearing"], json!(expected_tearing));
+                assert_eq!(
+                    out["mode"]["refreshRate"],
+                    json!(u32::from(expected_hz) * 1000)
+                );
+                if headless {
+                    assert_eq!(out["connectorName"], "Virtual-0");
+                    assert_eq!(
+                        out["mode"]["flags"],
+                        json!(if expected_hz == 120 { 10 } else { 1 })
+                    );
+                    assert_eq!(out["customModes"].is_array(), expected_hz != 60);
+                } else {
+                    assert_eq!(out["connectorName"], "DSI-1");
+                    assert!(out.get("customModes").is_none());
+                }
+                let rules = KwinRulesConfig::from_settings(&settings);
+                assert_eq!(rules.allow_tearing, expected_tearing);
+                let expected_tearing_line = format!(
+                    "AllowTearing={}",
+                    if expected_tearing { "true" } else { "false" }
+                );
+                assert!(rules.render_kwinrc().contains(expected_tearing_line.as_str()));
+            }
+        }
+
+        // Last explicit Hz flag wins.
+        assert_eq!(
+            KwinSettings::parse(&["--drm", "--120hz", "--60hz"])
+                .unwrap()
+                .hz,
+            60
+        );
+        assert_eq!(
+            KwinSettings::parse(&["--drm", "--60hz", "--120hz"])
+                .unwrap()
+                .hz,
+            120
+        );
+    }
+
+    #[test]
+    fn cli_socket_validation_and_command_builder_reject_traversal_and_unsafe_paths() {
+        let mut bad_names = vec![
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/../b",
+            "foo..bar",
+            "-leading",
+            ".hidden",
+            "has space",
+            "slash/name",
+            "back\\slash",
+            "..\\escape",
+            "tab\tname",
+            "nul\0name",
+        ];
+        let too_long = "a".repeat(65);
+        bad_names.push(&too_long);
+        for bad in bad_names {
+            assert!(!is_safe_socket_name(bad), "expected unsafe socket {bad:?}");
+            let args = ["--drm", "--socket", bad];
+            assert!(
+                KwinSettings::parse(&args).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        let max_len = "b".repeat(64);
+        for good in ["a", "aurora-kwin-0", "A1._-z", max_len.as_str()] {
+            assert!(is_safe_socket_name(good), "expected safe socket {good:?}");
+            let args = ["--drm", "--socket", good];
+            assert_eq!(KwinSettings::parse(&args).unwrap().socket_name, good);
+        }
+        for bad_args in [
+            vec!["--drm", "--socket"],
+            vec!["--drm", "--socket", "--hdr"],
+            vec!["--virtual", "--socket"],
+            vec!["--drm", "--socket", ""],
+            vec!["--drm", "--allowed-tearing"],
+        ] {
+            assert!(
+                KwinSettings::parse(&bad_args).is_err(),
+                "expected error for {bad_args:?}"
+            );
+        }
+
+        let all = KwinSettings::parse(&[
+            "--drm",
+            "--60hz",
+            "--reverse",
+            "--hdr",
+            "--vrr",
+            "--no-direct-scanout",
+            "--allow-tearing",
+            "--no-menu-controller",
+            "--socket",
+            "aurora-kwin.7-A",
+        ])
+        .unwrap();
+        let spec = build_kwin_command(
+            &all,
+            Path::new(DEFAULT_KWIN_BIN),
+            Path::new("/run/user/1000/aurora-kwin-55"),
+            Path::new("/run/user/1000"),
+            Some("/home/odin/.config"),
+            Some("./launch-aurora"),
+        )
+        .unwrap();
+        assert_eq!(
+            spec.args.iter().filter(|a| a.as_str() == "--socket").count(),
+            1
+        );
+        let socket_idx = spec
+            .args
+            .iter()
+            .position(|a| a.as_str() == "--socket")
+            .unwrap();
+        assert_eq!(
+            spec.args.get(socket_idx + 1).map(String::as_str),
+            Some("aurora-kwin.7-A")
+        );
+        assert!(spec.args.contains(&"--drm".to_owned()));
+        assert!(spec.args.contains(&"--xwayland".to_owned()));
+        assert!(!spec.args.contains(&"--virtual".to_owned()));
+        assert_eq!(
+            spec.env_set.get("AURORA_WAYLAND_SESSION").map(String::as_str),
+            Some("drm")
+        );
+        assert_eq!(
+            spec.env_set
+                .get("KWIN_DRM_NO_DIRECT_SCANOUT")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(!spec.env_set.contains_key("KWIN_DRM_USE_COLOR_PIPELINE"));
+        assert!(!spec.env_set.contains_key(MENU_CONTROLLER_ENV));
+        assert!(spec.env_remove.contains(&MENU_CONTROLLER_ENV.to_owned()));
+        assert!(spec
+            .env_remove
+            .contains(&"KWIN_DRM_USE_COLOR_PIPELINE".to_owned()));
+        assert!(!spec
+            .env_remove
+            .contains(&"KWIN_DRM_NO_DIRECT_SCANOUT".to_owned()));
+
+        let defaults = KwinSettings::parse(&["--drm", "--120hz"]).unwrap();
+        let dspec = build_kwin_command(
+            &defaults,
+            Path::new(DEFAULT_KWIN_BIN),
+            Path::new("/run/user/1000/aurora-kwin-56"),
+            Path::new("/run/user/1000"),
+            None,
+            Some("./launch-aurora"),
+        )
+        .unwrap();
+        assert!(!dspec.env_set.contains_key("KWIN_DRM_NO_DIRECT_SCANOUT"));
+        assert!(dspec
+            .env_remove
+            .contains(&"KWIN_DRM_NO_DIRECT_SCANOUT".to_owned()));
+        assert_eq!(
+            dspec.env_set.get(MENU_CONTROLLER_ENV).map(String::as_str),
+            Some("1")
+        );
+        assert!(!dspec.env_remove.contains(&MENU_CONTROLLER_ENV.to_owned()));
+
+        let mut tampered = defaults.clone();
+        tampered.socket_name = "../escape".to_owned();
+        assert!(build_kwin_command(
+            &tampered,
+            Path::new(DEFAULT_KWIN_BIN),
+            Path::new("/run/user/1000/aurora-kwin-56"),
+            Path::new("/run/user/1000"),
+            None,
+            None,
+        )
+        .is_err());
+        let long_runtime = PathBuf::from("/run/user/1000").join("x".repeat(120));
+        assert!(build_kwin_command(
+            &defaults,
+            Path::new(DEFAULT_KWIN_BIN),
+            Path::new("/run/user/1000/aurora-kwin-56"),
+            &long_runtime,
+            None,
+            None,
+        )
+        .is_err());
+
+        let no_defer = KwinSettings::parse(&[
+            "--drm",
+            "--no-direct-scanout",
+            "--allow-tearing",
+            "--no-defer-placeholder",
+        ])
+        .unwrap();
+        assert!(!no_defer.defer_placeholder);
+        let rules = KwinRulesConfig::from_settings(&no_defer);
+        let kwinrc = rules.render_kwinrc();
+        assert!(kwinrc.contains("Number=1"));
+        assert!(kwinrc.contains("AllowTearing=true"));
+        let rulesrc = rules.render_kwinrulesrc();
+        assert!(rulesrc.contains("count=2"));
+        assert!(!rulesrc.contains("[aurora-placeholder-defer]"));
+        let re_defer = KwinSettings::parse(&[
+            "--drm",
+            "--no-defer-placeholder",
+            "--defer-placeholder",
+        ])
+        .unwrap();
+        assert!(re_defer.defer_placeholder);
+    }
+
+    fn test_telemetry_report(
+        compositor: CompositorKind,
+        state: DirectScanoutState,
+        p95_ms: Option<f64>,
+        p99_ms: Option<f64>,
+        power_watts: Option<f64>,
+    ) -> TelemetryReport {
+        let direct = state == DirectScanoutState::DirectScanoutActive;
+        TelemetryReport {
+            schema: TELEMETRY_SCHEMA.to_owned(),
+            compositor,
+            variant: if compositor == CompositorKind::SwayVk {
+                "on"
+            } else {
+                "stock"
+            }
+            .to_owned(),
+            scope: "panel".to_owned(),
+            output: PANEL_CONNECTOR.to_owned(),
+            output_hz: 120,
+            pre_rotated: false,
+            scanout_state: state,
+            direct_scanout_active: direct,
+            verdict: if direct {
+                "primary-consistent"
+            } else {
+                "no-zero-copy"
+            }
+            .to_owned(),
+            frame_time_ms: FrameTimePercentiles {
+                p50_ms: p95_ms.or(p99_ms).map(|v| (v - 0.01).max(0.0)),
+                p95_ms,
+                p99_ms,
+                max_ms: p99_ms,
+            },
+            frames: FrameCounters {
+                submitted: 120,
+                presented: 120,
+                dropped: 0,
+                zero_copy: if direct { 120 } else { 0 },
+                hardware: 120,
+                ..Default::default()
+            },
+            metrics: SystemMetrics {
+                power_watts,
+                cpu_one_core_pct: if compositor == CompositorKind::SwayVk {
+                    Some(1.2)
+                } else {
+                    Some(1.5)
+                },
+                gpu_busy_pct: Some(35.0),
+                compositor_pss_kib: Some(52_000),
+            },
+            display_flags: DisplayFeatureFlags::default(),
+            before_menu: None,
+            phases: None,
+            planes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn compare_ab_ranking_enforces_completeness_then_latency_then_power_tiebreaks() {
+        let sway = test_telemetry_report(
+            CompositorKind::SwayVk,
+            DirectScanoutState::DirectScanoutActive,
+            Some(8.40),
+            Some(8.50),
+            Some(5.0),
+        );
+        let kwin = test_telemetry_report(
+            CompositorKind::Kwin,
+            DirectScanoutState::DirectScanoutActive,
+            Some(8.30),
+            Some(8.60),
+            Some(7.0),
+        );
+        let ab = compare_ab(&sway, &kwin);
+        assert!(ab.comparable);
+        assert_eq!(ab.scanout_parity, ScanoutParity::BothDirect);
+        assert_eq!(ab.baseline_compositor, CompositorKind::SwayVk);
+        assert_eq!(ab.candidate_compositor, CompositorKind::Kwin);
+        assert_eq!(ab.output_hz, 120);
+        assert_eq!(ab.p95_delta_ms, Some(-0.1));
+        assert_eq!(ab.p99_delta_ms, Some(0.1));
+        assert_eq!(ab.power_delta_watts, Some(2.0));
+        assert_eq!(ab.dropped_delta, 0);
+        assert_eq!(ab.cpu_delta_pct, Some(0.3));
+        assert_eq!(ab.gpu_delta_pct, Some(0.0));
+        // P95 latency outranks the worse P99 and higher power draw.
+        assert_eq!(rank_ab(&sway, &kwin), AbRanking::KwinPreferred);
+
+        // Equal P95 falls through to P99 even when KWin draws more power.
+        let sway_p95_tie = test_telemetry_report(
+            CompositorKind::SwayVk,
+            DirectScanoutState::DirectScanoutActive,
+            Some(8.40),
+            Some(8.50),
+            Some(5.0),
+        );
+        let kwin_p99_better = test_telemetry_report(
+            CompositorKind::Kwin,
+            DirectScanoutState::DirectScanoutActive,
+            Some(8.40),
+            Some(8.40),
+            Some(9.0),
+        );
+        assert_eq!(
+            rank_ab(&sway_p95_tie, &kwin_p99_better),
+            AbRanking::KwinPreferred
+        );
+        let kwin_p99_worse = test_telemetry_report(
+            CompositorKind::Kwin,
+            DirectScanoutState::DirectScanoutActive,
+            Some(8.40),
+            Some(8.60),
+            Some(1.0),
+        );
+        assert_eq!(
+            rank_ab(&sway_p95_tie, &kwin_p99_worse),
+            AbRanking::SwayPreferred
+        );
+
+        // Equal P95 and P99 falls through to lower power draw.
+        let sway_latency_power_tie = test_telemetry_report(
+            CompositorKind::SwayVk,
+            DirectScanoutState::DirectScanoutActive,
+            Some(8.40),
+            Some(8.50),
+            Some(6.0),
+        );
+        let kwin_low_power = test_telemetry_report(
+            CompositorKind::Kwin,
+            DirectScanoutState::DirectScanoutActive,
+            Some(8.40),
+            Some(8.50),
+            Some(5.5),
+        );
+        let ab_power = compare_ab(&sway_latency_power_tie, &kwin_low_power);
+        assert_eq!(ab_power.p95_delta_ms, Some(0.0));
+        assert_eq!(ab_power.p99_delta_ms, Some(0.0));
+        assert_eq!(ab_power.power_delta_watts, Some(-0.5));
+        assert_eq!(
+            rank_ab(&sway_latency_power_tie, &kwin_low_power),
+            AbRanking::KwinPreferred
+        );
+        let kwin_high_power = test_telemetry_report(
+            CompositorKind::Kwin,
+            DirectScanoutState::DirectScanoutActive,
+            Some(8.40),
+            Some(8.50),
+            Some(6.5),
+        );
+        assert_eq!(
+            rank_ab(&sway_latency_power_tie, &kwin_high_power),
+            AbRanking::SwayPreferred
+        );
+
+        // Exact equality at every tier yields a tie; missing power ties after equal latency.
+        let kwin_exact = test_telemetry_report(
+            CompositorKind::Kwin,
+            DirectScanoutState::DirectScanoutActive,
+            Some(8.40),
+            Some(8.50),
+            Some(6.0),
+        );
+        assert_eq!(rank_ab(&sway_latency_power_tie, &kwin_exact), AbRanking::Tie);
+        let kwin_no_power = test_telemetry_report(
+            CompositorKind::Kwin,
+            DirectScanoutState::DirectScanoutActive,
+            Some(8.40),
+            Some(8.50),
+            None,
+        );
+        assert_eq!(
+            compare_ab(&sway_latency_power_tie, &kwin_no_power).power_delta_watts,
+            None
+        );
+        assert_eq!(
+            rank_ab(&sway_latency_power_tie, &kwin_no_power),
+            AbRanking::Tie
+        );
+
+        // Missing P95 falls back to P99.
+        let sway_no_p95 = test_telemetry_report(
+            CompositorKind::SwayVk,
+            DirectScanoutState::DirectScanoutActive,
+            None,
+            Some(8.50),
+            Some(5.0),
+        );
+        let kwin_no_p95 = test_telemetry_report(
+            CompositorKind::Kwin,
+            DirectScanoutState::DirectScanoutActive,
+            None,
+            Some(8.40),
+            Some(8.0),
+        );
+        let ab_no_p95 = compare_ab(&sway_no_p95, &kwin_no_p95);
+        assert_eq!(ab_no_p95.p95_delta_ms, None);
+        assert_eq!(ab_no_p95.p99_delta_ms, Some(-0.1));
+        assert_eq!(
+            rank_ab(&sway_no_p95, &kwin_no_p95),
+            AbRanking::KwinPreferred
+        );
+
+        // Completeness gate: direct scanout evidence gates every latency/power tier.
+        let kwin_composited = test_telemetry_report(
+            CompositorKind::Kwin,
+            DirectScanoutState::GpuComposited,
+            Some(7.0),
+            Some(7.0),
+            Some(2.0),
+        );
+        let ab_sway_direct = compare_ab(&sway, &kwin_composited);
+        assert_eq!(ab_sway_direct.scanout_parity, ScanoutParity::SwayOnly);
+        assert_eq!(
+            rank_ab(&sway, &kwin_composited),
+            AbRanking::SwayPreferred
+        );
+        let sway_composited = test_telemetry_report(
+            CompositorKind::SwayVk,
+            DirectScanoutState::GpuComposited,
+            Some(7.0),
+            Some(7.0),
+            Some(2.0),
+        );
+        let ab_kwin_direct = compare_ab(&sway_composited, &kwin);
+        assert_eq!(ab_kwin_direct.scanout_parity, ScanoutParity::KwinOnly);
+        assert_eq!(rank_ab(&sway_composited, &kwin), AbRanking::KwinPreferred);
+        let neither = compare_ab(&sway_composited, &kwin_composited);
+        assert_eq!(neither.scanout_parity, ScanoutParity::NeitherDirect);
+        assert_eq!(
+            rank_ab(&sway_composited, &kwin_composited),
+            AbRanking::Incomparable
+        );
+        let sway_unconfirmed = test_telemetry_report(
+            CompositorKind::SwayVk,
+            DirectScanoutState::Unconfirmed,
+            Some(7.0),
+            Some(7.0),
+            Some(2.0),
+        );
+        let kwin_intermittent = test_telemetry_report(
+            CompositorKind::Kwin,
+            DirectScanoutState::Intermittent,
+            Some(9.0),
+            Some(9.0),
+            Some(9.0),
+        );
+        let ab_unconfirmed = compare_ab(&sway_unconfirmed, &kwin_intermittent);
+        assert_eq!(ab_unconfirmed.scanout_parity, ScanoutParity::Unconfirmed);
+        assert_eq!(
+            rank_ab(&sway_unconfirmed, &kwin_intermittent),
+            AbRanking::Incomparable
+        );
+
+        // Comparable gate: schema/scope/hz/pre_rotated mismatches fail closed even when faster.
+        let mut mismatches = Vec::new();
+        let mut wrong_schema = kwin.clone();
+        wrong_schema.schema = "odin3-scanout-ab-v0".to_owned();
+        mismatches.push(wrong_schema);
+        let mut wrong_scope = kwin.clone();
+        wrong_scope.scope = "virtual".to_owned();
+        mismatches.push(wrong_scope);
+        let mut wrong_hz = kwin.clone();
+        wrong_hz.output_hz = 60;
+        mismatches.push(wrong_hz);
+        let mut wrong_pre_rotated = kwin.clone();
+        wrong_pre_rotated.pre_rotated = true;
+        mismatches.push(wrong_pre_rotated);
+        for candidate in mismatches {
+            let ab_bad = compare_ab(&sway, &candidate);
+            assert!(!ab_bad.comparable);
+            assert_eq!(rank_ab(&sway, &candidate), AbRanking::Incomparable);
+        }
+    }
+
+    #[test]
+    fn malformed_and_partial_ndjson_plane_snapshots_fail_closed_to_unconfirmed() {
+        let base_plane = json!({
+            "t_ns": 1_000_000,
+            "plane": 47,
+            "type": "primary",
+            "crtc": 257,
+            "panel_crtc": 257,
+            "fb": 301,
+            "stable": true,
+            "rotation_mask": 8,
+            "source_xywh": [0.0, 0.0, 1920.0, 1080.0],
+            "origin": [0, 0],
+            "destination": [1080, 1920],
+            "zpos": 0,
+            "alpha": 65535,
+            "pixel_blend_mode": 0,
+            "buffer": [1920, 1080],
+            "fourcc": "AR24",
+            "modifier": "0x0500000000000001",
+            "qcom_compressed": true
+        });
+        let valid_line = base_plane.to_string();
+        let ndjson = format!("{valid_line}\n\n   \n{valid_line}\n");
+        assert_eq!(parse_drm_plane_ndjson(&ndjson).unwrap().len(), 2);
+
+        let malformed = [
+            "{",
+            "not-json",
+            "[]",
+            "\"primary\"",
+            "{\"t_ns\":1000}",
+            "{\"t_ns\":\"1000\",\"plane\":47,\"type\":\"primary\",\"crtc\":257,\"panel_crtc\":257,\"fb\":301,\"stable\":true,\"rotation_mask\":8,\"source_xywh\":[0,0,1920,1080],\"origin\":[0,0],\"destination\":[1080,1920]}",
+            "{\"t_ns\":1000,\"plane\":47,\"type\":\"primary\",\"crtc\":257,\"panel_crtc\":257,\"fb\":301,\"stable\":true,\"rotation_mask\":8,\"source_xywh\":[0,0,1920],\"origin\":[0,0],\"destination\":[1080,1920]}",
+        ];
+        for bad in malformed {
+            assert!(
+                parse_drm_plane_ndjson(bad).is_err(),
+                "expected parse failure for {bad}"
+            );
+        }
+        assert!(parse_drm_plane_ndjson(&format!("{valid_line}\n{{\"t_ns\":1}}")).is_err());
+        assert!(
+            parse_drm_plane_ndjson(&format!("{valid_line}\n{valid_line} trailing")).is_err()
+        );
+
+        // A row with core fields but missing optional buffer/fourcc parses but fails closed.
+        let partial_optional = json!({
+            "t_ns": 1_000_000,
+            "plane": 47,
+            "type": "primary",
+            "crtc": 257,
+            "panel_crtc": 257,
+            "fb": 301,
+            "stable": true,
+            "rotation_mask": 8,
+            "source_xywh": [0.0, 0.0, 1920.0, 1080.0],
+            "origin": [0, 0],
+            "destination": [1080, 1920]
+        });
+        let partial_rows = parse_drm_plane_ndjson(&partial_optional.to_string()).unwrap();
+        assert_eq!(partial_rows.len(), 1);
+        assert!(partial_rows[0].buffer.is_none());
+        assert!(partial_rows[0].fourcc.is_none());
+        assert_eq!(
+            classify_drm_planes(&partial_rows, [1920, 1080], 0, None),
+            PlaneSampleKind::Unknown
+        );
+
+        let rows = parse_drm_plane_ndjson(&valid_line).unwrap();
+        let sample = classify_drm_planes(&rows, [1920, 1080], 0, None);
+        assert!(matches!(&sample, PlaneSampleKind::RotatedPrimary(_)));
+        assert_eq!(
+            classify_drm_planes(&rows, [1920, 1080], 0, Some([2_000_000, 3_000_000])),
+            PlaneSampleKind::Unknown
+        );
+        let mut unstable = rows.clone();
+        unstable[0].stable = false;
+        assert_eq!(
+            classify_drm_planes(&unstable, [1920, 1080], 0, None),
+            PlaneSampleKind::Unknown
+        );
+        let mut duplicate = rows.clone();
+        duplicate.push(rows[0].clone());
+        assert_eq!(
+            classify_drm_planes(&duplicate, [1920, 1080], 0, None),
+            PlaneSampleKind::Unknown
+        );
+        let mut zero_plane = rows.clone();
+        zero_plane[0].plane = 0;
+        assert_eq!(
+            classify_drm_planes(&zero_plane, [1920, 1080], 0, None),
+            PlaneSampleKind::Unknown
+        );
+        let mut wrong_panel = rows.clone();
+        wrong_panel[0].panel_crtc = 258;
+        assert_eq!(
+            classify_drm_planes(&wrong_panel, [1920, 1080], 0, None),
+            PlaneSampleKind::Unknown
+        );
+        let mut wrong_dest = rows.clone();
+        wrong_dest[0].destination = [1920, 1080];
+        let different = classify_drm_planes(&wrong_dest, [1920, 1080], 0, None);
+        assert_eq!(different, PlaneSampleKind::Different);
+
+        let frames = FrameCounters {
+            submitted: 149,
+            presented: 149,
+            zero_copy: 149,
+            hardware: 149,
+            ..Default::default()
+        };
+        assert_eq!(
+            TelemetryReport::evaluate_scanout_state(true, &frames, &[], 30),
+            (DirectScanoutState::Unconfirmed, "insufficient")
+        );
+        assert_eq!(
+            TelemetryReport::evaluate_scanout_state(
+                true,
+                &frames,
+                &[PlaneSampleKind::Unknown],
+                30
+            ),
+            (DirectScanoutState::Unconfirmed, "insufficient")
+        );
+        // Fewer than three samples, one repeated framebuffer, or mixed partial
+        // samples cannot prove direct scanout.
+        let repeated = vec![sample.clone(), sample.clone(), sample.clone()];
+        assert_eq!(
+            TelemetryReport::evaluate_scanout_state(true, &frames, &repeated, 30),
+            (DirectScanoutState::Unconfirmed, "insufficient")
+        );
+        let mut fb302_json = base_plane.clone();
+        fb302_json["fb"] = json!(302);
+        let fb302_rows = parse_drm_plane_ndjson(&fb302_json.to_string()).unwrap();
+        let sample_b = classify_drm_planes(&fb302_rows, [1920, 1080], 0, None);
+        let partial_mix = vec![sample.clone(), sample_b.clone(), PlaneSampleKind::Unknown];
+        assert_eq!(
+            TelemetryReport::evaluate_scanout_state(true, &frames, &partial_mix, 30),
+            (DirectScanoutState::Unconfirmed, "insufficient")
+        );
+        let different_mix = vec![sample.clone(), sample_b.clone(), different];
+        assert_eq!(
+            TelemetryReport::evaluate_scanout_state(true, &frames, &different_mix, 30),
+            (DirectScanoutState::Unconfirmed, "insufficient")
+        );
+        let mut inconsistent_plane = rows.clone();
+        inconsistent_plane[0].plane = 48;
+        let sample_other_plane =
+            classify_drm_planes(&inconsistent_plane, [1920, 1080], 0, None);
+        let inconsistent = vec![sample.clone(), sample_other_plane, sample_b.clone()];
+        assert_eq!(
+            TelemetryReport::evaluate_scanout_state(true, &frames, &inconsistent, 30),
+            (DirectScanoutState::Unconfirmed, "insufficient")
+        );
+
+        // Sanity check: complete consistent samples with lossless counters pass,
+        // and incomplete hardware counters fail closed again.
+        let consistent = vec![sample.clone(), sample_b.clone(), sample.clone()];
+        assert_eq!(
+            TelemetryReport::evaluate_scanout_state(true, &frames, &consistent, 30),
+            (
+                DirectScanoutState::DirectScanoutActive,
+                "primary-consistent"
+            )
+        );
+        let incomplete_hw = FrameCounters {
+            hardware: 148,
+            ..frames
+        };
+        assert_eq!(
+            TelemetryReport::evaluate_scanout_state(true, &incomplete_hw, &consistent, 30),
+            (DirectScanoutState::Unconfirmed, "insufficient")
+        );
     }
 }

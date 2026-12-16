@@ -48,6 +48,12 @@ fn no_route() -> bool {
     missing(&v4, &v6)
 }
 
+/// Non-blocking read-only check for a usable non-loopback IPv4/IPv6 default route.
+/// Reused by post-wake reconnect grace to share boot-time route settling discipline.
+pub(super) fn has_default_route() -> bool {
+    !no_route()
+}
+
 pub(super) struct Wait {
     account: String,
     owner: u64,

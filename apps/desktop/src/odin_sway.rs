@@ -18,13 +18,15 @@ use tokio::time::timeout;
 
 pub(crate) mod ab_report;
 pub(crate) mod color;
-mod drm_probe;
+pub(crate) mod drm_probe;
 pub(crate) mod feedback;
 mod focus;
 #[path = "odin_sway/ipc.rs"]
 mod ipc;
 pub(crate) mod text_target;
 mod plan;
+
+pub(crate) use crate::odin_resume::recovery::command_toggles_dpms;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELPER: &str = "--odin-sway-ready";
@@ -161,7 +163,8 @@ impl Settings {
             ("enable", "DSI-1")
         };
         // Clockwise Sway angles. Keep 1:1 pixels; do not enable fractional scaling.
-        format!(
+        // Never emit DPMS or output power commands (Qualcomm SM8750 DSI wedges with -110).
+        let cfg = format!(
             "xwayland {xwayland}\n\
                  swaybg_command -\n\
                  default_border none\n\
@@ -173,7 +176,9 @@ impl Settings {
                  output {panel} mode 1080x1920@{}Hz transform {} scale 1\n\
                  exec exec \"$AURORA_SWAY_EXECUTABLE\" --odin-sway-ready\n",
             self.hz, self.transform
-        )
+        );
+        debug_assert!(!command_toggles_dpms(&cfg));
+        cfg
     }
 }
 
@@ -523,5 +528,20 @@ mod tests {
         // Virtual probes must always strip AURORA_MENU_CONTROLLER even if inherited.
         assert_eq!(env_entry(true, None), Some(None));
         assert_eq!(env_entry(true, Some(OsStr::new("1"))), Some(None));
+    }
+
+    #[test]
+    fn generated_sway_configs_never_toggle_dpms_or_output_power() {
+        for args in [
+            vec!["--virtual"],
+            vec!["--virtual", "--vulkan"],
+            vec!["--drm"],
+            vec!["--drm", "--stock"],
+            vec!["--drm", "--vulkan", "--reverse", "--60hz", "--lab-off"],
+            vec!["--drm", "--vulkan", "--lab-on"],
+        ] {
+            let cfg = Settings::parse(&args).unwrap().config();
+            assert!(!command_toggles_dpms(&cfg), "unexpected DPMS/power rule in {args:?}: {cfg}");
+        }
     }
 }

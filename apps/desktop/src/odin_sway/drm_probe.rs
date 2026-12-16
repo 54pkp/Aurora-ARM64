@@ -497,6 +497,118 @@ pub(super) fn warn_if_stale_kms_state(using_patched_wlroots: bool) {
     }
 }
 
+/// Read-only sysfs snapshot of one DRM connector after suspend/resume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConnectorStatus {
+    pub name: String,
+    pub status: String,
+    pub enabled: Option<String>,
+    pub dpms: Option<String>,
+}
+
+impl ConnectorStatus {
+    pub(crate) fn is_internal_panel(&self) -> bool {
+        self.name.contains("-DSI-") || self.name.contains("-eDP-")
+    }
+
+    pub(crate) fn is_connected(&self) -> bool {
+        self.status == "connected"
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.is_connected()
+            && self.enabled.as_deref() != Some("disabled")
+            && self.dpms.as_deref().is_none_or(|v| v.eq_ignore_ascii_case("on"))
+    }
+}
+
+/// Strictly read-only post-wake DRM display status summary.
+/// Never writes to sysfs or toggles DPMS (Qualcomm SM8750 `panel-chipone-icna35xx`
+/// wedges with `-110` if userland toggles DPMS).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WakeDisplayStatus {
+    pub internal_panel: Option<ConnectorStatus>,
+    pub external_connected: Vec<ConnectorStatus>,
+    pub connectors_checked: usize,
+    pub dpms_writes_performed: usize,
+}
+
+impl WakeDisplayStatus {
+    pub(crate) fn has_ready_output(&self) -> bool {
+        self.internal_panel.as_ref().is_some_and(ConnectorStatus::is_ready)
+            || self.external_connected.iter().any(ConnectorStatus::is_ready)
+    }
+
+    pub(crate) fn advisory_warning(&self) -> Option<String> {
+        let panel = self.internal_panel.as_ref()?;
+        if panel.is_connected()
+            && !panel.is_ready()
+            && !self.external_connected.iter().any(ConnectorStatus::is_ready)
+        {
+            return Some(format!(
+                "aurora-sway: post-wake read-only DRM check saw {} connected but not active \
+                 (enabled={:?}, dpms={:?}); intentionally skipping DPMS toggle to avoid SM8750 DSI -110 wedge",
+                panel.name, panel.enabled, panel.dpms
+            ));
+        }
+        None
+    }
+}
+
+fn read_trimmed(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_wake_display_status(sys_drm: &Path) -> WakeDisplayStatus {
+    let Ok(entries) = fs::read_dir(sys_drm) else {
+        return WakeDisplayStatus::default();
+    };
+    let mut dirs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_owned();
+            if !name.starts_with("card") || !name.contains('-') || name.contains("-Writeback-") {
+                return None;
+            }
+            Some((name, entry.path()))
+        })
+        .collect();
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = WakeDisplayStatus::default();
+    for (name, path) in dirs {
+        let Some(status) = read_trimmed(&path.join("status")) else {
+            continue;
+        };
+        let enabled = read_trimmed(&path.join("enabled"));
+        let dpms = read_trimmed(&path.join("dpms"));
+        out.connectors_checked += 1;
+        let snap = ConnectorStatus {
+            name,
+            status,
+            enabled,
+            dpms,
+        };
+        if snap.is_internal_panel() {
+            let prefer_dsi1 = snap.name.ends_with("-DSI-1");
+            if out.internal_panel.is_none() || prefer_dsi1 {
+                out.internal_panel = Some(snap);
+            }
+        } else if snap.is_connected() {
+            out.external_connected.push(snap);
+        }
+    }
+    out
+}
+
+/// Read-only post-wake verification of `/sys/class/drm` connector states.
+pub(crate) fn read_system_wake_display_status() -> WakeDisplayStatus {
+    read_wake_display_status(Path::new("/sys/class/drm"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,5 +795,36 @@ mod tests {
         let mut invalid = [0u8; DRM_PROP_NAME_LEN];
         invalid[0] = 0xff;
         assert_eq!(prop_name_from_bytes(&invalid), None);
+    }
+
+    #[test]
+    fn post_wake_drm_status_is_strictly_readonly_and_never_toggles_dpms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sys_drm = tmp.path();
+        for dir in ["card1-DSI-1", "card1-DP-1", "card1-Writeback-1"] {
+            fs::create_dir_all(sys_drm.join(dir)).unwrap();
+        }
+        fs::write(sys_drm.join("card1-DSI-1/status"), "connected\n").unwrap();
+        fs::write(sys_drm.join("card1-DSI-1/enabled"), "enabled\n").unwrap();
+        fs::write(sys_drm.join("card1-DSI-1/dpms"), "On\n").unwrap();
+        fs::write(sys_drm.join("card1-DP-1/status"), "disconnected\n").unwrap();
+        fs::write(sys_drm.join("card1-Writeback-1/status"), "unknown\n").unwrap();
+
+        let ready = read_wake_display_status(sys_drm);
+        assert_eq!(ready.dpms_writes_performed, 0);
+        assert_eq!(ready.connectors_checked, 2);
+        assert!(ready.has_ready_output());
+        assert!(ready.advisory_warning().is_none());
+        assert_eq!(ready.internal_panel.as_ref().map(|c| c.name.as_str()), Some("card1-DSI-1"));
+
+        // If kernel reports DSI-1 still Off after wake, emit advisory only and never write DPMS.
+        fs::write(sys_drm.join("card1-DSI-1/dpms"), "Off\n").unwrap();
+        let waking = read_wake_display_status(sys_drm);
+        assert_eq!(waking.dpms_writes_performed, 0);
+        assert!(!waking.has_ready_output());
+        let warning = waking.advisory_warning().expect("expected advisory warning when panel is Off");
+        assert!(warning.contains("card1-DSI-1"));
+        assert!(warning.contains("skipping DPMS toggle"));
+        assert_eq!(fs::read_to_string(sys_drm.join("card1-DSI-1/dpms")).unwrap(), "Off\n");
     }
 }

@@ -94,6 +94,13 @@ async fn request<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, kind: u32, body: 
     Ok(value)
 }
 
+async fn run_command<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, cmd: &str) -> Result<Value> {
+    if super::command_toggles_dpms(cmd) {
+        return Err("refusing DPMS or output power toggle on Odin 3 DSI panel".into());
+    }
+    request(s, RUN_COMMAND, cmd).await
+}
+
 pub(super) async fn outputs<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Result<Value> {
     request(s, GET_OUTPUTS, "").await
 }
@@ -233,7 +240,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                 }
             };
             if kind != WINDOW {
-                if parked.is_some() {
+                if let Some(lease) = parked.as_ref() {
                     // Focus and output changes are not interruptions. Keep the
                     // lease; only re-check whether it is now safe to restore.
                     if restore.is_some() {
@@ -246,12 +253,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Events<S> {
                         if relevant {
                             pending = Some((tokio::time::Instant::now(), Action::Restore));
                         }
+                    } else if kind == OUTPUT
+                        && lease.populated() == Some(false)
+                        && !watch.scope_open(lease.pair.scope())
+                    {
+                        // A parked game may have exited while suspended; restore
+                        // the launcher once the output returns and the scope is empty.
+                        restore = Some(Restore { since: Instant::now() });
+                        pending = Some((tokio::time::Instant::now(), Action::Restore));
                     }
                     continue;
                 }
                 if kind == OUTPUT || (kind == WORKSPACE && !matches!(event["change"].as_str(), Some("init" | "empty"))) {
                     if !matches!(pending, Some((_, Action::Focus(_)))) {
                         pending = None;
+                    }
+                }
+                if kind == OUTPUT && pending.is_none() {
+                    let tree = window_tree(&mut self.commands).await?;
+                    if let Some(id) = restore_target(&tree, pid, watch.launcher_app_id())
+                        && !fullscreen(&mut self.commands, View { id, pid }).await?
+                    {
+                        eprintln!("aurora-sway: launcher no longer eligible after output wake");
                     }
                 }
                 continue;
@@ -330,7 +353,7 @@ async fn park<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpin>(
     if watch.split_pair(&window_tree(s).await?, game, Instant::now()) != Some(pair.clone()) || lease.populated() != Some(true) {
         return Ok(None);
     }
-    let reply = request(s, RUN_COMMAND, &pair.park_command()).await?;
+    let reply = run_command(s, &pair.park_command()).await?;
     Ok((reply[0]["success"] == true).then_some(lease))
 }
 
@@ -361,7 +384,7 @@ async fn restore_now<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + 
                 let Some(command) = pair.restore_command(from, to) else {
                     return Ok(RestoreFlow::Wait);
                 };
-                if request(s, RUN_COMMAND, &command).await?[0]["success"] != true {
+                if run_command(s, &command).await?[0]["success"] != true {
                     return Ok(RestoreFlow::Wait);
                 }
             }
@@ -381,9 +404,8 @@ async fn restore_now<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + 
 // Numeric selectors only. Sway's workspace fullscreen operation also focuses
 // the destination. Never issue a separate focus against an unverified view.
 async fn fullscreen<S: AsyncRead + AsyncWrite + Unpin>(commands: &mut S, v: View) -> Result<bool> {
-    let reply = request(
+    let reply = run_command(
         commands,
-        RUN_COMMAND,
         &format!("[con_id={} pid={} tiling] fullscreen enable", v.id, v.pid),
     )
     .await?;
@@ -507,5 +529,29 @@ mod tests {
         assert!(!park_split_enabled(true, Some(OsStr::new(""))));
         assert!(!park_split_enabled(true, Some(OsStr::new("yes"))));
         assert!(park_split_enabled(true, Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn run_command_rejects_dpms_and_power_toggles_before_writing_to_ipc() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for forbidden in [
+                    "output DSI-1 dpms off",
+                    "output DSI-1 dpms on",
+                    "output DSI-1 power off",
+                    "output * power toggle",
+                    "output DSI-1 disable",
+                ] {
+                    let (mut client, mut server) = tokio::io::duplex(256);
+                    assert!(run_command(&mut client, forbidden).await.is_err());
+                    drop(client);
+                    let mut buf = Vec::new();
+                    server.read_to_end(&mut buf).await.unwrap();
+                    assert!(buf.is_empty(), "must not transmit forbidden IPC command: {forbidden}");
+                }
+            });
     }
 }

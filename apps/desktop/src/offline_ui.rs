@@ -215,6 +215,10 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
     match e {
         Event::ConnectionError { account, message, offline_ready } => {
             app.login.signing_in = None;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if app.defer_resume_connection_error(account, message, *offline_ready) {
+                return;
+            }
             if *offline_ready && app.prefs.auto_offline {
                 tracing::info!("Steam unreachable, starting {account} offline as chosen before");
                 app.login.loading_offline = true;
@@ -239,11 +243,19 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
                     if !app.login.offline_once.protected() {
                         app.prefs.wants_offline = false;
                     }
-                    if before != Link::Online && app.state.phase == client::state::Phase::LoggedIn {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let quiet_wake = app.note_resume_link_online();
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let quiet_wake = false;
+                    if !quiet_wake && before != Link::Online && app.state.phase == client::state::Phase::LoggedIn {
                         app.toast(now, t!("Back online"), t!("Connected to Steam again."));
                     }
                 }
                 Link::Reconnecting { .. } if before == Link::Online => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if app.suppress_resume_reconnecting_toast() {
+                        return;
+                    }
                     app.toast(now, t!("Connection to Steam lost"), t!("Reconnecting… Your games keep running."));
                 }
                 Link::Reconnecting { .. } => {}

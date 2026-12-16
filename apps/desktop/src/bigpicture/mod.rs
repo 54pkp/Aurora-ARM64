@@ -8,6 +8,7 @@
 //! menu, Guide opens the menu and, pressed again there, leaves Big Picture.
 
 mod chat_drafts;
+pub(crate) mod cloud_conflict;
 mod focus;
 pub(crate) mod handoff;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -349,6 +350,7 @@ pub struct BigPicture {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) odin_display_cache: Option<(AppId, client::odin_display::Support)>,
     pub(crate) manage: manage::ManageState,
+    pub(crate) cloud_conflict: cloud_conflict::ReviewModal,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     slot: slot::Slot,
     pub(crate) profile: profile::ProfileState,
@@ -589,15 +591,36 @@ impl BigPicture {
         self.profile.on_event(event, client, my_id, actions);
         if matches!(event, client::Event::Link(link) if !matches!(link, client::Link::Online))
             || matches!(event, client::Event::ConnectionError { .. } | client::Event::LoginFailed(_)
-                | client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. })
+                | client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. } | client::Event::LoginCancelled)
         {
             self.support_pending = None;
+            self.cloud_conflict.close();
         }
     }
 
 
     pub(crate) fn reset_achievement_requests(&mut self) {
         self.asked.clear();
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn is_game_running(&self) -> bool {
+        self.playback != Playback::Idle
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn running_app_id(&self) -> Option<AppId> {
+        self.playback.profile()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn is_shortcut_running(&self) -> bool {
+        matches!(self.playback, Playback::Shortcut { .. } | Playback::Multiple)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn invalidate_pad_inventory(&mut self) {
+        self.settings.invalidate_pad_inventory();
     }
 
     fn bind_chat_account(&mut self, owner: SteamId) {
@@ -637,6 +660,7 @@ impl BigPicture {
         self.pointer_hint = None;
         self.quick_access = None;
         self.menu = None;
+        self.cloud_conflict.close();
         self.focus = Default::default();
         self.memory.clear();
         self.scroll.clear();
@@ -749,6 +773,7 @@ impl BigPicture {
         let was_active = std::mem::replace(&mut self.active, false);
         self.menu = None;
         self.quick_access = None;
+        self.cloud_conflict.close();
         self.queued.clear();
         self.pointer_hint = None;
         self.modal_keys.clear();
@@ -1403,12 +1428,14 @@ impl BigPicture {
         self.bind_chat_account(app.state.steam_id);
         self.drafts.select(self.stack.last().and_then(Page::chat_target));
         let ctx = ui.ctx().clone();
+        cloud_conflict::sync_state(self, app, actions, ctx.cumulative_frame_nr());
+        let conflict_open = self.cloud_conflict.is_open();
         let t = app.prefs.theme.clone();
         let screen = ui.max_rect();
         let s = self.compute_scale(&ctx, screen, app.prefs.bigpicture_scale);
         let now = ctx.input(|i| i.time);
         self.sys_status = self.system.snapshot(self.quick_access.is_some(), Some(&ctx));
-        if !self.launch_dialog && exit_shortcut(&ctx) {
+        if !self.launch_dialog && !conflict_open && exit_shortcut(&ctx) {
             self.leave(&ctx);
             return;
         }
@@ -1442,9 +1469,9 @@ impl BigPicture {
         });
         let lib_typing = page.library_field() && self.library_search_open;
         let prof_typing = self.profile.active_text_open(&page);
-        let typing = (page == Page::Search || chat || lib_typing || prof_typing || self.manage.launch.is_some()) && !drawer_open && !self.launch_dialog;
+        let typing = (page == Page::Search || chat || lib_typing || prof_typing || self.manage.launch.is_some()) && !drawer_open && !conflict_open && !self.launch_dialog;
         self.osk.allow_pinyin(i18n::language() == i18n::Lang::SimplifiedChinese);
-        let osk_active = self.osk_open() && !drawer_open && !self.launch_dialog;
+        let osk_active = self.osk_open() && !drawer_open && !conflict_open && !self.launch_dialog;
         let mut submit = false;
 
         let field_focused = match page {
@@ -1502,6 +1529,11 @@ impl BigPicture {
             self.leave(&ctx);
             return;
         }
+        let conflict_presses = if conflict_open {
+            std::mem::take(&mut presses)
+        } else {
+            Vec::new()
+        };
         let mut dir = None;
         let mut press = false;
         let (mut x, mut y, mut lt, mut rt) = (false, false, false, false);
@@ -1678,7 +1710,7 @@ impl BigPicture {
             dir = None;
         }
         let drawer_open = self.menu.is_some() || self.quick_access.is_some();
-        let overlay_blocks_bg = drawer_open || osk_active;
+        let overlay_blocks_bg = drawer_open || osk_active || conflict_open;
         let before = self.focus.current;
         if overlay_blocks_bg {
             self.focus.pause_frame();
@@ -1807,7 +1839,10 @@ impl BigPicture {
         if self.quick_access.is_some() {
             quick_access::show(self, ui, &mut f, drawer_screen);
         }
-        if !drawer_open && !self.launch_dialog && self.osk_open() {
+        if self.cloud_conflict.is_open() {
+            cloud_conflict::show(self, ui, &mut f, drawer_screen, &conflict_presses);
+        }
+        if !drawer_open && !self.cloud_conflict.is_open() && !self.launch_dialog && self.osk_open() {
             let go_label = match self.page() {
                 Page::Search | Page::ProfileGames(_) => t!("Search"),
                 Page::Chat(_) => t!("Send"),
@@ -2203,7 +2238,10 @@ impl BigPicture {
         let drawer_open = self.menu.is_some() || self.quick_access.is_some();
         let shoulders = if pad_mode { "LB / RB" } else { "Q / E" };
         let arrows = if pad_mode { "◀ / ▶" } else { "← / →" };
-        let left = if self.quick_access.is_some() {
+        let conflict_open = self.cloud_conflict.is_open();
+        let left = if conflict_open {
+            String::new()
+        } else if self.quick_access.is_some() {
             format!("{shoulders}  {}     {arrows}  {}", t!("Switch section"), t!("Adjust"))
         } else if self.menu.is_some() {
             String::new()
@@ -2217,7 +2255,9 @@ impl BigPicture {
             }
         };
         let osk_open = self.osk_open();
-        let back = if let Some(menu) = &self.menu {
+        let back = if conflict_open {
+            t!("Cancel")
+        } else if let Some(menu) = &self.menu {
             menu.back_label()
         } else if drawer_open || osk_open {
             t!("Close")
@@ -2225,7 +2265,7 @@ impl BigPicture {
             t!("Back")
         };
         let mut hints = vec![(Press::A, t!("Select").into()), (Press::B, back.into())];
-        if !drawer_open {
+        if !drawer_open && !conflict_open {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if matches!(self.page(), Page::Broadcasts(_, Some(_))) {
                 hints[0].1 = t!("Play / pause").into();
@@ -2259,7 +2299,7 @@ impl BigPicture {
     ) {
         let bar = Rect::from_min_max(pos2(screen.left(), screen.bottom() - hint_bar_height(screen, s)), screen.max);
         let p = ui.painter().with_clip_rect(screen);
-        let drawer_open = self.menu.is_some() || self.quick_access.is_some();
+        let drawer_open = self.menu.is_some() || self.quick_access.is_some() || self.cloud_conflict.is_open();
         if drawer_open {
             p.rect_filled(bar, 0.0, t.bg);
         } else {

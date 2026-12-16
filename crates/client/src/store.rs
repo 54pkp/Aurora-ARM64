@@ -68,8 +68,18 @@ fn fallback_config_dir() -> PathBuf {
     }
 }
 
+fn fallback_local_data_dir() -> PathBuf {
+    fallback_config_dir().join("data")
+}
+
 fn resolve_config_dir(primary: Option<PathBuf>) -> PathBuf {
     let dir = primary.filter(|p| !p.as_os_str().is_empty() && p != Path::new(".")).unwrap_or_else(fallback_config_dir);
+    let _ = ensure_private_dir_at(&dir, None);
+    dir
+}
+
+fn resolve_local_data_dir(primary: Option<PathBuf>) -> PathBuf {
+    let dir = primary.filter(|p| !p.as_os_str().is_empty() && p != Path::new(".")).unwrap_or_else(fallback_local_data_dir);
     let _ = ensure_private_dir_at(&dir, None);
     dir
 }
@@ -131,14 +141,37 @@ pub fn config_dir() -> PathBuf {
     resolve_config_dir(directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").map(|d| d.config_dir().to_path_buf()))
 }
 
+/// Aurora's local data directory (used for non-config local data such as
+/// timestamped pre-overwrite cloud save rollback backups).
+pub fn local_data_dir() -> PathBuf {
+    if let Some(root) = preview_root() {
+        let dir = root.join("data");
+        let _ = ensure_private_dir_at(&dir, Some(root));
+        return dir;
+    }
+    resolve_local_data_dir(directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").map(|d| d.data_local_dir().to_path_buf()))
+}
+
 pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     if let Some(root) = preview_root() {
         return ensure_private_dir_at(dir, Some(root));
     }
-    let base = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")
+    let proj = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust");
+    let config_base = proj
+        .as_ref()
         .map(|d| d.config_dir().to_path_buf())
         .unwrap_or_else(fallback_config_dir);
-    ensure_private_dir_at(dir, Some(&base))
+    if dir.starts_with(&config_base) {
+        return ensure_private_dir_at(dir, Some(&config_base));
+    }
+    let data_base = proj
+        .as_ref()
+        .map(|d| d.data_local_dir().to_path_buf())
+        .unwrap_or_else(fallback_local_data_dir);
+    if dir.starts_with(&data_base) {
+        return ensure_private_dir_at(dir, Some(&data_base));
+    }
+    ensure_private_dir_at(dir, None)
 }
 
 fn ensure_private_dir_at(dir: &Path, base: Option<&Path>) -> std::io::Result<()> {

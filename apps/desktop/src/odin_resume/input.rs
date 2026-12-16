@@ -1,5 +1,6 @@
 //! Invalidate queued presses and repeat timers across a sleep boundary.
 //! No polling thread. Each input source stamps the sample before it queues it.
+#![cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
 use super::Action;
 use tokio::sync::watch;
 
@@ -9,13 +10,24 @@ pub(crate) struct Input(pub(super) watch::Receiver<InputStamp>);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct InputStamp {
     generation: u64,
+    sleep_seq: u64,
+    resume_seq: u64,
     pub(super) action: Option<Action>,
 }
 
 impl InputStamp {
     pub(super) fn invalidate(&mut self, action: Action) {
         self.generation = self.generation.wrapping_add(1);
+        match action {
+            Action::PrepareForSleep => self.sleep_seq = self.sleep_seq.wrapping_add(1),
+            Action::Resume => self.resume_seq = self.resume_seq.wrapping_add(1),
+            Action::MonitorLost | Action::Reconnected => {}
+        }
         self.action = Some(action);
+    }
+
+    pub(super) fn sleep_seq(self) -> u64 {
+        self.sleep_seq
     }
 }
 

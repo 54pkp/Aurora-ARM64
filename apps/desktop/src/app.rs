@@ -405,9 +405,21 @@ struct AntiCheatNotice {
     skip_cloud: bool,
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct WakeDisplayReport {
+    drm: crate::odin_sway::drm_probe::WakeDisplayStatus,
+    sway: Option<crate::odin_sway::feedback::OutputSummary>,
+}
+
 pub struct SteamApp {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) resume: Option<crate::odin_resume::Monitor>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    resume_recovery: crate::odin_resume::recovery::Recovery,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    wake_display_rx: Option<mpsc::Receiver<WakeDisplayReport>>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pending_wake_focus_restore: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     discard_resume_input: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -740,6 +752,12 @@ impl SteamApp {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             resume,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            resume_recovery: crate::odin_resume::recovery::Recovery::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            wake_display_rx: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            pending_wake_focus_restore: false,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             discard_resume_input: false,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             recheck_viewport: false,
@@ -1017,6 +1035,8 @@ impl SteamApp {
             }
             match &e {
                 Event::LoggedIn { account, .. } => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    self.resume_recovery.on_logged_in();
                     self.cancel_steam_handoffs();
                     // A late success can precede the queued switch. Preserve
                     // the new selection until its own result arrives.
@@ -1047,7 +1067,15 @@ impl SteamApp {
                     self.saved = client::store::load();
                 }
                 // Store actions that failed (they used to be silent).
-                Event::StoreError(e) => self.toast(now, i18n::tr_dyn(e), ""),
+                Event::StoreError(e) => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let suppress = self.suppress_resume_network_error(e);
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let suppress = false;
+                    if !suppress {
+                        self.toast(now, i18n::tr_dyn(e), "");
+                    }
+                }
                 Event::WishlistStatus(client::WishlistStatus::Failed(_)) => self.toast(now, i18n::t!("Couldn't load your wishlist."), ""),
                 Event::WishlistStatus(client::WishlistStatus::Unconfirmed(_)) => {
                     self.toast(now, i18n::t!("Your wishlist change hasn't been confirmed. Reload to check it."), "");
@@ -1159,7 +1187,15 @@ impl SteamApp {
                 Event::Error(msg) => {
                     match self.launch_popup.as_mut().filter(|p| matches!(p.stage, crate::launch_popup::Stage::Launching)) {
                         Some(p) => p.stage = crate::launch_popup::Stage::Failed(msg.clone()),
-                        None => self.toast(now, i18n::t!("Something went wrong"), i18n::tr_dyn(msg)),
+                        None => {
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                            let suppress = self.suppress_resume_network_error(msg);
+                            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                            let suppress = false;
+                            if !suppress {
+                                self.toast(now, i18n::t!("Something went wrong"), i18n::tr_dyn(msg));
+                            }
+                        }
                     }
                 }
                 Event::ChatTextUnconfirmed => {
@@ -1935,11 +1971,148 @@ fn instant_wheel(raw_input: &mut egui::RawInput, line_points: f32) {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl SteamApp {
+    pub(crate) fn defer_resume_connection_error(&mut self, account: &str, message: &str, offline_ready: bool) -> bool {
+        self.resume_recovery
+            .defer_connection_error(account.to_owned(), message.to_owned(), offline_ready)
+    }
+
+    pub(crate) fn note_resume_link_online(&mut self) -> bool {
+        self.resume_recovery.on_link_online()
+    }
+
+    pub(crate) fn suppress_resume_reconnecting_toast(&mut self) -> bool {
+        self.resume_recovery.should_suppress_reconnecting_toast()
+    }
+
+    fn suppress_resume_network_error(&mut self, message: &str) -> bool {
+        self.resume_recovery.should_suppress_network_error(message)
+    }
+
+    fn current_resume_state(&self) -> crate::odin_resume::recovery::CurrentState {
+        crate::odin_resume::recovery::CurrentState {
+            playing_app: self.state.playing,
+            shortcut_running: self.bigpicture.is_shortcut_running(),
+            shortcut_profile: self.bigpicture.running_app_id(),
+            bigpicture_active: self.bigpicture.active,
+            launcher_hidden: self.hidden,
+            is_online: self.state.phase == Phase::LoggedIn && self.state.link == client::Link::Online,
+            is_reconnecting: matches!(self.state.link, client::Link::Reconnecting { .. }),
+            wants_offline: self.prefs.wants_offline,
+            demo: self.demo,
+        }
+    }
+
+    fn spawn_readonly_wake_display_check(&mut self, ctx: &egui::Context, query_sway: bool) {
+        let (tx, rx) = mpsc::channel();
+        self.wake_display_rx = Some(rx);
+        let ctx = ctx.clone();
+        let demo = self.demo;
+        self._rt.spawn(async move {
+            let drm = crate::odin_sway::drm_probe::read_system_wake_display_status();
+            let sway = if query_sway {
+                if let Some(req) = crate::odin_sway::feedback::Request::detect(demo) {
+                    req.read_summary().await
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let _ = tx.send(WakeDisplayReport { drm, sway });
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    }
+
+    fn apply_pad_refresh(&mut self, action: crate::odin_resume::recovery::PadRefreshAction) {
+        use crate::odin_resume::recovery::PadRefreshAction;
+        match action {
+            PadRefreshAction::FullRescan => {
+                // Safe only when no game is running (no active virtual pads to tear down).
+                if !self.demo {
+                    client::refresh_controllers();
+                }
+                self.bigpicture.invalidate_pad_inventory();
+                self.bigpicture.pads = client::connected_pad_summary().total;
+            }
+            PadRefreshAction::LiveResyncOnly => {
+                // Keep active virtual pads intact; InputPlumber bridge already received RESYNC.
+                self.bigpicture.invalidate_pad_inventory();
+                self.bigpicture.pads = client::connected_pad_summary().total;
+            }
+            PadRefreshAction::None => {}
+        }
+    }
+
+    fn retire_exited_game_ui(&mut self, ctx: &egui::Context, app_id: Option<model::AppId>) {
+        let Some(id) = app_id else { return };
+        if self.launch_popup.as_ref().is_some_and(|p| {
+            p.app_id == id && matches!(p.stage, crate::launch_popup::Stage::Running(_))
+        }) {
+            self.launch_popup = None;
+        }
+        if self.overlay.game.is_some_and(|(cur, _)| cur == id) {
+            let current = self.overlay.game.map(|(cur, _)| cur);
+            let renderer = self.overlay.ingame.as_ref().map(|s| s.conn.app_id);
+            crate::overlay::retire_game(self, ctx, id);
+            if crate::overlay::accepts_stop(current, renderer, id) {
+                self.overlay.game_stopped(ctx);
+            }
+        }
+    }
+
+    fn apply_wake_effects(
+        &mut self,
+        ctx: &egui::Context,
+        effects: crate::odin_resume::recovery::WakeEffects,
+    ) {
+        use crate::odin_resume::recovery::{GameReconciliation, ROUTE_POLL_INTERVAL};
+        debug_assert!(!effects.display.allow_dpms_toggle);
+        self.apply_pad_refresh(effects.pad_refresh);
+        if !self.exiting && effects.display.verify_drm_readonly {
+            self.spawn_readonly_wake_display_check(ctx, effects.display.verify_sway_outputs_readonly);
+        }
+        match effects.reconciliation {
+            GameReconciliation::GameExitedRestoreBigPicture { app_id }
+            | GameReconciliation::GameExitedRestoreDesktop { app_id } => {
+                self.retire_exited_game_ui(ctx, app_id);
+                if effects.restore_bigpicture_focus {
+                    if !self.bigpicture.active {
+                        self.bigpicture.enter(ctx);
+                    }
+                    self.pending_wake_focus_restore = true;
+                }
+            }
+            GameReconciliation::BigPictureActive if effects.restore_bigpicture_focus => {
+                self.pending_wake_focus_restore = true;
+            }
+            _ => {}
+        }
+        tracing::info!(
+            pre_sleep = ?effects.snapshot.activity,
+            reconciliation = ?effects.reconciliation,
+            display_mode = ?effects.display.mode,
+            pad_refresh = ?effects.pad_refresh,
+            reconnect_grace = effects.reconnect_grace_started,
+            overtook_prepare = effects.overtook_prepare,
+            dpms_toggles = self.resume_recovery.dpms_toggles(),
+            "Odin post-wake recovery scheduled"
+        );
+        // Ask the existing Wayland viewport for a new frame, never activate,
+        // reposition or remap a launcher hidden behind a surviving game.
+        if !self.hidden || self.pending_wake_focus_restore {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        if effects.reconnect_grace_started {
+            ctx.request_repaint_after_for(ROUTE_POLL_INTERVAL, egui::ViewportId::ROOT);
+        }
+    }
+
     /// Called even if the launcher is hidden. A wake overtaking sleep still
     /// clears every local latch before any queued press can raise a window.
     fn consume_resume(&mut self, ctx: &egui::Context) -> bool {
         let Some(monitor) = &mut self.resume else { return false };
-        let Some(action) = monitor.take_action() else { return monitor.preparing() };
+        let Some(transition) = monitor.take_transition() else { return monitor.preparing() };
+        let action = transition.action;
         self.bigpicture.invalidate_input(ctx, action.preparing());
         if matches!(action, crate::odin_resume::Action::PrepareForSleep | crate::odin_resume::Action::Resume) {
             self.close_community_broadcast();
@@ -1957,18 +2130,165 @@ impl SteamApp {
             i.events.retain(|e| matches!(e, egui::Event::WindowFocused(_)));
             i.raw.events.retain(|e| matches!(e, egui::Event::WindowFocused(_)));
         });
-        self.recheck_viewport = action.needs_recheck() && !self.exiting;
-        if self.recheck_viewport {
-            // refresh_controllers tears down SDL and virtual pads on Linux.
-            // Read the live inventory; subsequent Connected events refine it.
-            self.bigpicture.pads = client::connected_pad_summary().total;
-            // Ask the existing Wayland viewport for a new frame, never
-            // activate, reposition or remap a launcher hidden behind a game.
-            if !self.hidden {
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
+        let current = self.current_resume_state();
+        match action {
+            crate::odin_resume::Action::PrepareForSleep => {
+                self.pending_wake_focus_restore = false;
+                let effects = self.resume_recovery.on_prepare_for_sleep(current.as_snapshot());
+                debug_assert!(!effects.display.allow_dpms_toggle);
+                tracing::info!(
+                    activity = ?effects.snapshot.activity,
+                    bigpicture = effects.snapshot.bigpicture_active,
+                    pause_network_popups = effects.pause_network_popups,
+                    display_mode = ?effects.display.mode,
+                    dpms_toggles = self.resume_recovery.dpms_toggles(),
+                    "Odin prepare-for-sleep snapshot captured; network popups paused"
+                );
+            }
+            crate::odin_resume::Action::Resume => {
+                let effects = self.resume_recovery.on_wake(
+                    std::time::Instant::now(),
+                    current,
+                    transition.overtook_prepare,
+                );
+                self.apply_wake_effects(ctx, effects);
+            }
+            crate::odin_resume::Action::Reconnected => {
+                let effects = self.resume_recovery.on_reconnected(std::time::Instant::now(), current);
+                self.apply_wake_effects(ctx, effects);
+            }
+            crate::odin_resume::Action::MonitorLost => {
+                self.resume_recovery.on_monitor_lost();
             }
         }
+        self.recheck_viewport = action.needs_recheck() && !self.exiting;
         true
+    }
+
+    fn drive_resume_recovery(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        use crate::odin_resume::recovery::ReconnectTick;
+
+        let wake_report = if let Some(rx) = &self.wake_display_rx {
+            match rx.try_recv() {
+                Ok(report) => Some(Ok(report)),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+                Err(mpsc::TryRecvError::Empty) => None,
+            }
+        } else {
+            None
+        };
+        if let Some(result) = wake_report {
+            self.wake_display_rx = None;
+            if let Ok(report) = result {
+                debug_assert_eq!(report.drm.dpms_writes_performed, 0);
+                if let Some(warning) = report.drm.advisory_warning() {
+                    tracing::warn!("{warning}");
+                }
+                tracing::info!(
+                    drm_ready = report.drm.has_ready_output(),
+                    connectors = report.drm.connectors_checked,
+                    sway_connector = ?report.sway.as_ref().and_then(|s| s.active_connector.as_deref()),
+                    sway_refresh_mhz = ?report.sway.as_ref().and_then(|s| s.refresh_mhz),
+                    dpms_writes = report.drm.dpms_writes_performed,
+                    "Odin post-wake read-only DRM/output status verified"
+                );
+            }
+        }
+
+        let now = std::time::Instant::now();
+        let current = self.current_resume_state();
+        self.resume_recovery.observe_awake(current.as_snapshot());
+
+        if let Some(exited) = self
+            .resume_recovery
+            .tick_game_reconciliation(now, current.game_running(), self.demo)
+        {
+            tracing::info!(
+                app_id = ?exited.app_id,
+                restore_bigpicture = exited.restore_bigpicture_focus,
+                "Odin post-wake reconciliation: pre-sleep game exited"
+            );
+            self.retire_exited_game_ui(ctx, exited.app_id);
+            self.apply_pad_refresh(exited.pad_refresh);
+            if exited.restore_bigpicture_focus {
+                if !self.bigpicture.active {
+                    self.bigpicture.enter(ctx);
+                }
+                self.pending_wake_focus_restore = true;
+            }
+        } else if let Some(delay) = self.resume_recovery.next_reconcile_wait(now) {
+            ctx.request_repaint_after_for(delay, egui::ViewportId::ROOT);
+        }
+
+        let tick = self.resume_recovery.tick_reconnect(
+            now,
+            odin_boot_net::has_default_route,
+            current.is_online,
+            current.is_reconnecting,
+            self.prefs.wants_offline,
+        );
+        match tick {
+            Some(ReconnectTick::Wait(delay)) => {
+                ctx.request_repaint_after_for(delay, egui::ViewportId::ROOT);
+            }
+            Some(ReconnectTick::TriggerReconnect { attempt, next_wait }) => {
+                if self.state.phase == Phase::LoggedIn
+                    && matches!(self.state.link, client::Link::Reconnecting { .. })
+                {
+                    tracing::info!(attempt, "Odin post-wake reconnect grace: requesting Steam GoOnline");
+                    self.client.send(Command::GoOnline);
+                } else if self.state.phase == Phase::LoggedOut && self.login.signing_in.is_none() {
+                    if let Some(account) = self.resume_recovery.deferred_account().map(str::to_owned) {
+                        tracing::info!(attempt, "Odin post-wake reconnect grace: retrying saved auto-login");
+                        self.login.signing_in = Some(account.clone());
+                        self.client.auto_login_saved(account);
+                    }
+                }
+                ctx.request_repaint_after_for(next_wait, egui::ViewportId::ROOT);
+            }
+            Some(ReconnectTick::Resolved) => {
+                tracing::info!(
+                    suppressed = self.resume_recovery.suppressed_network_popups(),
+                    "Odin post-wake Steam reconnect grace resolved"
+                );
+            }
+            Some(ReconnectTick::Exhausted { deferred_connection_error }) => {
+                tracing::warn!(
+                    suppressed = self.resume_recovery.suppressed_network_popups(),
+                    "Odin post-wake Steam reconnect grace exhausted"
+                );
+                if let Some(err) = deferred_connection_error && self.state.phase == Phase::LoggedOut {
+                    if err.offline_ready && self.prefs.auto_offline {
+                        self.login.loading_offline = true;
+                        self.login.signing_in = Some(err.account.clone());
+                        self.client.send(Command::StartOffline { account: err.account });
+                    } else {
+                        self.login.connection_error = Some(crate::offline_ui::ConnectionError {
+                            account: err.account,
+                            message: err.message,
+                            offline_ready: err.offline_ready,
+                        });
+                    }
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+            }
+            None => {}
+        }
+
+        if std::mem::take(&mut self.pending_wake_focus_restore)
+            && !self.exiting
+            && !self.resume.as_ref().is_some_and(|m| m.preparing() || m.has_pending())
+            && self.state.playing.is_none()
+            && !self.bigpicture.is_game_running()
+        {
+            self.show_window(ctx, frame, None);
+            if self.tray.wayland() && !ctx.input(|i| i.raw.focused) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+            }
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
     }
 }
 
@@ -2040,6 +2360,8 @@ impl eframe::App for SteamApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
             }
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.drive_resume_recovery(ctx, frame);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         crate::bigpicture::odin::logic(self, ctx);
         crate::overlay::logic(self, ctx);
@@ -2230,11 +2552,18 @@ impl eframe::App for SteamApp {
             state: &self.state, local: &self.local, theme: &self.prefs.theme,
             zoom: self.prefs.zoom, client: &self.client, actions: &mut actions,
         };
-        let launch_dialog = signed_in_now && self.registry.with_ext::<crate::builtin::library::Library, _>(
-            "library", env, |lib, _| lib.launch_dialog_pending(),
-        ).unwrap_or(false);
+        let big_picture_now = self.bigpicture.active;
+        let (launch_dialog, cloud_hold_pending) = if signed_in_now {
+            self.registry
+                .with_ext::<crate::builtin::library::Library, _>("library", env, |lib, _| {
+                    (lib.launch_dialog_pending_for(big_picture_now), lib.has_cloud_hold())
+                })
+                .unwrap_or((false, false))
+        } else {
+            (false, false)
+        };
         let handoff = self.steam_handoffs.front_mut().and_then(|notice| {
-            if signed_in_now && !self.exiting && !self.confirm_exit && !launch_dialog && self.anti_cheat_notices.is_empty() {
+            if signed_in_now && !self.exiting && !self.confirm_exit && !launch_dialog && !cloud_hold_pending && self.anti_cheat_notices.is_empty() {
                 Some(handoff::Input::take(&mut self.bigpicture))
             } else {
                 notice.consent = Default::default();
@@ -2242,7 +2571,7 @@ impl eframe::App for SteamApp {
             }
         });
         let launch_dialog = launch_dialog || !self.anti_cheat_notices.is_empty() || !self.steam_handoffs.is_empty();
-        let bp_failure = self.bigpicture.active && signed_in_now && !launch_dialog
+        let bp_failure = self.bigpicture.active && signed_in_now && !launch_dialog && !cloud_hold_pending
             && !self.exiting && !self.confirm_exit
             && matches!(self.launch_popup.as_ref().map(|p| &p.stage), Some(crate::launch_popup::Stage::Failed(_)));
         let dismiss_failure = bp_failure && self.bigpicture.take_launch_failure(handoff::focused(&ctx));
@@ -2510,7 +2839,7 @@ impl eframe::App for SteamApp {
             actions: &mut actions,
         };
         if signed_in {
-            self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, cx| lib.background_dialogs(ui, cx));
+            self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, cx| lib.background_dialogs_for(ui, cx, big_picture));
             if let Some(input) = handoff {
                 self.steam_handoff_notice(&ctx, input);
             } else if !self.anti_cheat_notices.is_empty() {
