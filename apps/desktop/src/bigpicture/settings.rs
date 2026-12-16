@@ -1550,7 +1550,9 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     "gen-start-bp",
                     t!("Start Aurora in Big Picture"),
                     if client::STANDALONE_ARM { t!("The handheld launcher always starts in Big Picture.") } else { "" },
-                    f.app.prefs.bigpicture_start || (bp.system.is_steam_deck() && !f.app.prefs.bigpicture_start_explicit),
+                    // The handheld launcher always opens Big Picture, so the
+                    // switch must not read "off" next to that statement.
+                    client::STANDALONE_ARM || f.app.prefs.bigpicture_start || (bp.system.is_steam_deck() && !f.app.prefs.bigpicture_start_explicit),
                     act(|bp, f, _| {
                         let prefs = &mut f.app.prefs;
                         let current = prefs.bigpicture_start || (bp.system.is_steam_deck() && !prefs.bigpicture_start_explicit);

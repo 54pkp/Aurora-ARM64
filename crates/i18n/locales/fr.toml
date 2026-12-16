@@ -3956,3 +3956,8 @@
 "The download content was not found (HTTP {code}). Check for an update and retry." = "Contenu de téléchargement introuvable (HTTP {code}). Recherchez une mise à jour puis réessayez."
 "The download server is busy (HTTP {code}). Retry later from Downloads." = "Le serveur de téléchargement est occupé (HTTP {code}). Réessayez plus tard depuis Téléchargements."
 "The download server returned an error (HTTP {code})." = "Le serveur de téléchargement a renvoyé une erreur (HTTP {code})."
+"Guide button" = "Bouton Guide"
+"Guide + A" = "Guide + A"
+"Guide + B" = "Guide + B"
+"Guide + A / B" = "Guide + A / B"
+"Guide + X" = "Guide + X"

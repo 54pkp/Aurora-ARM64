@@ -4065,3 +4065,8 @@
 "The download content was not found (HTTP {code}). Check for an update and retry." = "Содержимое загрузки не найдено (HTTP {code}). Проверьте обновления и повторите."
 "The download server is busy (HTTP {code}). Retry later from Downloads." = "Сервер загрузки занят (HTTP {code}). Повторите позже в разделе «Загрузки»."
 "The download server returned an error (HTTP {code})." = "Сервер загрузки вернул ошибку (HTTP {code})."
+"Guide button" = "Кнопка Guide"
+"Guide + A" = "Guide + A"
+"Guide + B" = "Guide + B"
+"Guide + A / B" = "Guide + A / B"
+"Guide + X" = "Guide + X"

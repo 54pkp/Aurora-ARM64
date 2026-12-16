@@ -118,14 +118,14 @@ fn pages(ctx: &Context, key: String, label: &str, entries: &[(&str, &str)]) -> R
 
 pub(super) fn shortcuts(ctx: &Context, swap: bool) -> Row {
     let quick = match (swap, cfg!(all(target_os = "linux", target_arch = "aarch64"))) {
-        (true, true) => "Guide + A / B",
-        (true, false) => "Guide + B",
-        (false, _) => "Guide + A",
+        (true, true) => t!("Guide + A / B"),
+        (true, false) => t!("Guide + B"),
+        (false, _) => t!("Guide + A"),
     };
     pages(ctx, "ctrl-shortcuts".into(), t!("Launcher shortcuts"), &[
-        ("Guide", t!("Menu")),
+        (t!("Guide button"), t!("Menu")),
         (quick, t!("Quick Access")),
-        ("Guide + X", t!("On-screen keyboard")),
+        (t!("Guide + X"), t!("On-screen keyboard")),
     ])
 }
 
