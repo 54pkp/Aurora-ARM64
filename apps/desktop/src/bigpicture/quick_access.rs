@@ -919,13 +919,13 @@ fn legacy_device_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, step: Step
     }
     if sys.can_set_volume || sys.volume_percent.is_some() {
         let icon = if sys.volume_muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH };
-        if let Some(pct) = level(rows, step, "volume", icon, t!("Volume"), sys.volume_percent, 0, true) {
+        if let Some(pct) = level(rows, step, "volume", icon, t!("Volume"), sys.volume_percent, 0, sys.can_set_volume) {
             bp.system.set_volume(pct, Some(rows.ui.ctx().clone()));
             rows.ui.ctx().request_repaint();
         }
         let (icon, label) =
             if sys.volume_muted { (icons::SPEAKER_X, t!("Unmute")) } else { (icons::SPEAKER_HIGH, t!("Mute")) };
-        if rows.button(qa_id("mute"), icon, label, "", false) {
+        if sys.can_set_volume && rows.button(qa_id("mute"), icon, label, "", false) {
             bp.system.toggle_mute(Some(rows.ui.ctx().clone()));
             rows.ui.ctx().request_repaint();
         }

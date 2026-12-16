@@ -58,16 +58,20 @@ impl Backlight {
     // Show the reachable level immediately so repeats can build on it.
     pub(crate) fn level_target(&self, shown: Option<u8>, requested: u8, absolute: bool) -> Option<u8> {
         let shown = shown?;
+        if self.max == 0 {
+            return None;
+        }
+        let requested = requested.clamp(5, 100);
         if absolute || self.max > 20 {
             return Some(requested);
         }
         let max = u64::from(self.max);
-        if max == 0 || shown == requested {
+        if shown == requested {
             return None;
         }
         let raw = (u64::from(shown) * max + 50) / 100;
         let next = if requested > shown { (raw + 1).min(max) } else { raw.saturating_sub(1).max(1) };
-        (next != raw).then(|| super::scale_brightness_percent(next, max))
+        (next != raw).then(|| super::scale_brightness_percent(next, max).clamp(5, 100))
     }
 }
 
@@ -1270,4 +1274,95 @@ fn backlight_hotplug_drop_and_zero_max_panel_never_panic_or_write_invalid_raw() 
     assert!(!status.controls.light_error);
     assert!(status.can_set_brightness);
     assert_eq!(status.brightness_percent, Some(50));
+}
+
+#[test]
+fn s01_brightness_min_floor_and_clamping_never_black_out_screen() {
+    for max in [1_u32, 7, 20, 100, 4095] {
+        let panel = Backlight { path: "panel0".into(), max };
+        // Every requested value down to 0% maps to raw >= 1 so the display never blacks out.
+        for req in [0_u8, 1, 4, 5] {
+            let raw = panel.raw_target(req);
+            assert!((1..=max).contains(&raw), "max={max} req={req} raw={raw}");
+            assert!(panel.quantized_percent(req) >= 5, "max={max} req={req}");
+        }
+        assert_eq!(panel.raw_target(100), max);
+        assert_eq!(panel.raw_target(255), max);
+        assert_eq!(panel.quantized_percent(255), 100);
+    }
+
+    // Zero-max broken panel never returns a writable target, even for absolute clicks.
+    let broken = Backlight { path: "broken".into(), max: 0 };
+    assert_eq!(broken.level_target(Some(50), 80, true), None);
+    assert_eq!(broken.level_target(Some(50), 80, false), None);
+
+    // Fine panel clamps requested values to 5..=100 for both relative and absolute input.
+    let fine = Backlight { path: "fine".into(), max: 1000 };
+    assert_eq!(fine.level_target(Some(50), 0, true), Some(5));
+    assert_eq!(fine.level_target(Some(50), 2, false), Some(5));
+    assert_eq!(fine.level_target(Some(50), 250, true), Some(100));
+
+    // Coarse panel (7 steps) never steps down below raw=1 (14%).
+    let coarse = Backlight { path: "coarse".into(), max: 7 };
+    assert_eq!(coarse.level_target(Some(14), 5, false), None);
+    assert_eq!(coarse.level_target(Some(14), 0, false), None);
+}
+
+#[test]
+fn s01_missing_sink_and_backlight_graceful_fallback_without_stuck_ui_state() {
+    let mut state = State::default();
+    state.queued.read_audio = true;
+    state.queued.read_sysfs = true;
+    state.next();
+    state.complete(Report {
+        audio: None,
+        light: None,
+        ..Default::default()
+    });
+    let status = state.cached();
+    assert!(!status.controls.loading);
+    assert!(!status.controls.pending_audio);
+    assert!(!status.controls.pending_light);
+    assert!(!status.controls.switching);
+    assert!(!status.can_set_volume);
+    assert_eq!(status.volume_percent, None);
+    assert_eq!(status.controls.current, None);
+    assert!(status.controls.outputs.is_empty());
+    assert!(!status.can_set_brightness);
+    assert_eq!(status.brightness_percent, None);
+    assert_eq!(status.controls.light, None);
+}
+
+#[test]
+fn s03_controls_invalidate_status_resets_cached_and_pending_state_on_wake() {
+    let monitor = SystemMonitor::default();
+    let target = Target::Pulse { name: "speakers".into(), index: 1 };
+    let panel = Backlight { path: "panel".into(), max: 100 };
+    {
+        let mut s = monitor.shared.0.lock().unwrap();
+        s.report.audio = Some(Audio {
+            current: Output { target: target.clone(), label: "Speakers".into() },
+            outputs: vec![Output { target: target.clone(), label: "Speakers".into() }],
+            volume: 65,
+            muted: false,
+        });
+        s.report.light = Some(Light { id: panel.clone(), raw: 70, writable: true });
+        s.queued.levels(&target, Some(80), false);
+        s.queued.light = Some((panel, 90));
+        s.audio_at = Some(Instant::now());
+        s.audio_retry = Some(Instant::now());
+        s.light_retry = Some(Instant::now());
+    }
+
+    monitor.invalidate_status();
+
+    let s = monitor.shared.0.lock().unwrap();
+    assert!(s.queued.empty());
+    assert!(s.active.empty());
+    assert!(s.report.audio.is_none());
+    assert!(s.report.light.is_none());
+    assert!(s.audio_at.is_none());
+    assert!(s.audio_retry.is_none());
+    assert!(s.light_retry.is_none());
+    assert!(s.wake.is_empty());
 }

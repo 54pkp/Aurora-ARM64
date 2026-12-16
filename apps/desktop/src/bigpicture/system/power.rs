@@ -294,6 +294,35 @@ pub(crate) fn classify_error_name(name: &str, detail: Option<&str>) -> Failure {
     Failure::Failed
 }
 
+/// Returns `true` if `path` targets an NPU / `vela-npu` / Odin 3 NPU power knob.
+/// System power and performance controls must never write to any matching path.
+#[allow(dead_code)]
+pub(crate) fn is_forbidden_npu_power_path(path: &str) -> bool {
+    let low = path.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    [
+        "vela-npu",
+        "vela_npu",
+        "odin3-npu",
+        "odin3_npu",
+        "odin-npu",
+        "odin_npu",
+        "npu-power",
+        "npu_power",
+        "qcom-npu",
+        "/npu/",
+        "fastdsp",
+        "cdsp",
+        "adsp",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+        || low.ends_with("/npu")
+        || low == "npu"
+}
+
 /// Active or queued download identifier that invalidates stale destructive
 /// confirmations when a new download starts or changes.
 pub(crate) fn active_download_id(state: &client::State) -> Option<model::AppId> {
@@ -739,6 +768,13 @@ impl PowerMonitor {
         let mut status = state.published.clone();
         status.supported = self.enabled();
         status.loading = state.loading();
+        // If a sleep/wake transition invalidated the current generation while
+        // the worker was idle, hide stale pre-sleep capabilities/outcomes so
+        // the UI prompts a fresh probe and revokes any open confirmation.
+        if !state.gate.allowed() && status.indeterminate.is_none() {
+            status.capabilities = None;
+            status.outcome = None;
+        }
         status
     }
 
@@ -2127,5 +2163,130 @@ mod tests {
             classify_error_name("org.freedesktop.login1.InsufficientPermissions", None),
             Failure::NotAuthorized
         );
+    }
+
+    #[test]
+    fn s03_power_actions_require_explicit_confirmation_gate_never_single_click() {
+        let ready_status = PowerStatus {
+            supported: true,
+            loading: false,
+            capabilities: Some(Capabilities {
+                actions: [
+                    Availability::Blocked(Blocked::LockHandlerMissing),
+                    Availability::Ready,
+                    Availability::Ready,
+                    Availability::Ready,
+                ],
+            }),
+            in_flight: None,
+            indeterminate: None,
+            outcome: None,
+        };
+        let state = client::State::default();
+
+        for action in [DestructiveAction::Sleep, DestructiveAction::Restart, DestructiveAction::PowerOff] {
+            let ctx = ConfirmContext::for_action(action, &state, &ready_status);
+            let mut modal = ConfirmModal::open_for_status(action, &ready_status)
+                .expect("available power action opens confirmation modal");
+            assert_eq!(modal.focus(), ConfirmFocus::Cancel);
+
+            // Single-click / unreviewed confirmation cannot fire, even if focus is forced to Confirm.
+            modal.set_focus(ConfirmFocus::Confirm);
+            assert_eq!(modal.try_confirm(ctx), None, "{action:?} must not fire on first frame");
+
+            // Switching back to Cancel never fires even after review.
+            modal.set_focus(ConfirmFocus::Cancel);
+            assert_eq!(modal.try_confirm(ctx), None);
+
+            // Only explicit focus on Confirm after review fires once.
+            modal.set_focus(ConfirmFocus::Confirm);
+            assert_eq!(modal.try_confirm(ctx), Some(action));
+            assert_eq!(modal.try_confirm(ctx), None);
+        }
+
+        // Missing logind D-Bus blocks modal creation and direct execution cleanly.
+        let unavailable = PowerStatus {
+            supported: true,
+            loading: false,
+            capabilities: Some(Capabilities {
+                actions: [Availability::Blocked(Blocked::LoginUnavailable); 4],
+            }),
+            in_flight: None,
+            indeterminate: None,
+            outcome: None,
+        };
+        for action in [DestructiveAction::Sleep, DestructiveAction::Restart, DestructiveAction::PowerOff] {
+            assert_eq!(ConfirmModal::open_for_status(action, &unavailable), None);
+        }
+    }
+
+    #[test]
+    fn s03_post_wake_resume_resets_stale_power_state_and_missing_logind_never_hangs() {
+        let fake = Fake::ready();
+        let monitor = PowerMonitor::with_bus(fake.clone());
+        monitor.probe();
+        loaded(&monitor);
+        assert!(monitor.perform(PowerAction::Sleep));
+        let accepted = wait_for(&monitor, "sleep accepted", |s| s.outcome.is_some());
+        assert_eq!(accepted.outcome, Some(Outcome::Accepted(PowerAction::Sleep)));
+
+        // Simulate suspend/wake while the worker is idle: stale pre-sleep capabilities
+        // and outcomes must disappear immediately without hanging or executing anything.
+        monitor.set_paused(true);
+        let stale = monitor.snapshot();
+        assert!(stale.capabilities.is_none());
+        assert!(stale.outcome.is_none());
+        assert_eq!(stale.confirm_availability(PowerAction::ShutDown), None);
+        assert!(!monitor.perform(PowerAction::ShutDown));
+        assert_eq!(fake.inside(|inner| inner.perform_calls), 1);
+
+        // After wake, a fresh probe restores live capabilities cleanly.
+        monitor.set_paused(false);
+        monitor.probe();
+        let resumed = loaded(&monitor);
+        assert_eq!(
+            resumed.confirm_availability(PowerAction::Restart),
+            Some(Availability::Ready)
+        );
+        assert!(resumed.outcome.is_none());
+
+        // Missing logind D-Bus resolves promptly to LoginUnavailable without hanging.
+        let missing_bus = Fake::with([Availability::Blocked(Blocked::LoginUnavailable); 4]);
+        let missing_monitor = PowerMonitor::with_bus(missing_bus.clone());
+        missing_monitor.probe();
+        let status = loaded(&missing_monitor);
+        assert!(!status.loading);
+        assert_eq!(
+            status.capabilities.unwrap().actions,
+            [Availability::Blocked(Blocked::LoginUnavailable); 4]
+        );
+        assert!(!missing_monitor.perform(PowerAction::Sleep));
+        assert!(!missing_monitor.perform(PowerAction::Restart));
+        assert!(!missing_monitor.perform(PowerAction::ShutDown));
+        assert_eq!(missing_bus.inside(|inner| inner.perform_calls), 0);
+    }
+
+    #[test]
+    fn s03_npu_and_vela_npu_power_knobs_are_strictly_excluded() {
+        for forbidden in [
+            "/sys/class/devfreq/vela-npu/governor",
+            "/sys/devices/platform/vela_npu/power",
+            "/etc/odin3-npu/power.conf",
+            "/sys/kernel/odin_npu_power",
+            "/sys/class/misc/fastdsp",
+            "/sys/class/remoteproc/cdsp/state",
+            "/sys/class/npu/power",
+            "VELA-NPU",
+        ] {
+            assert!(is_forbidden_npu_power_path(forbidden), "expected forbidden: {forbidden}");
+        }
+        for allowed in [
+            "",
+            "/sys/class/backlight/panel0-backlight/brightness",
+            "/run/dbus/system_bus_socket",
+            "/sys/class/power_supply/battery/uevent",
+        ] {
+            assert!(!is_forbidden_npu_power_path(allowed), "unexpectedly forbidden: {allowed}");
+        }
     }
 }
