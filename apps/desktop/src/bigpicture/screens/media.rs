@@ -313,7 +313,8 @@ impl Album {
         (self.inspected? == stamp(&meta)?).then(|| self.path.join(name))
     }
 
-    // Delete only a verified regular file anchored to this account's open album.
+    // Delete only a verified regular file anchored to this account's open album,
+    // along with its companion thumbnail (if present as a real file).
     fn delete_verified(&self, expected_name: &std::ffi::OsStr, expected_id: FileIdentity) -> bool {
         use std::os::unix::fs::MetadataExt;
         let Ok(opened) = self.dir.metadata() else { return false };
@@ -329,7 +330,19 @@ impl Album {
         if identity(&meta) != Some(expected_id) {
             return false;
         }
-        std::fs::remove_file(&target).is_ok()
+        if std::fs::remove_file(&target).is_ok() {
+            let _ = remove_thumbnail_in(&self.path, expected_name);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Exact local path of the currently selected screenshot when still anchored
+    /// to this open album, for display and locate/copy actions.
+    fn current_local_path(&self) -> Option<PathBuf> {
+        let name = self.names.get(self.at)?;
+        Some(self.path.join(name))
     }
 
     fn load_current(&mut self) -> Option<Result<egui::ColorImage, ShotError>> {
@@ -355,6 +368,27 @@ impl Album {
     }
 }
 
+/// Remove `<album_dir>/thumbnails/<name>` only when `thumbnails` is a real
+/// directory and `<name>` is a regular file (never following symlinks).
+fn remove_thumbnail_in(album_dir: &Path, name: &std::ffi::OsStr) -> bool {
+    let thumbs_dir = album_dir.join("thumbnails");
+    let Ok(dir_meta) = std::fs::symlink_metadata(&thumbs_dir) else { return false };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return false;
+    }
+    let thumb = thumbs_dir.join(name);
+    let Ok(file_meta) = std::fs::symlink_metadata(&thumb) else { return false };
+    if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+        return false;
+    }
+    std::fs::remove_file(&thumb).is_ok()
+}
+
+/// Sanitize a local path for on-screen display without altering path separators.
+fn display_local_path(path: &Path) -> String {
+    sanitize_filename(path.as_os_str())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfirmKind {
     Delete,
@@ -369,6 +403,7 @@ struct ConfirmState {
     shared: bool,
     name: std::ffi::OsString,
     label: String,
+    local_path: Option<String>,
     file_id: Option<FileIdentity>,
     stamp: Option<FileStamp>,
     return_focus: Id,
@@ -376,6 +411,7 @@ struct ConfirmState {
 }
 
 impl ConfirmState {
+    #[allow(clippy::too_many_arguments)]
     fn open(
         kind: ConfirmKind,
         owner: u64,
@@ -383,6 +419,7 @@ impl ConfirmState {
         shared: bool,
         name: std::ffi::OsString,
         label: String,
+        local_path: Option<String>,
         file_id: Option<FileIdentity>,
         stamp: Option<FileStamp>,
         return_focus: Id,
@@ -396,7 +433,7 @@ impl ConfirmState {
             ConfirmKind::Share if stamp.is_none() => return None,
             _ => {}
         }
-        Some(Self { kind, owner, game, shared, name, label, file_id, stamp, return_focus, reviewed: false })
+        Some(Self { kind, owner, game, shared, name, label, local_path, file_id, stamp, return_focus, reviewed: false })
     }
 
     fn matches_target(
@@ -749,11 +786,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             confirm.reviewed = true;
             let kind = confirm.kind;
             let label = confirm.label.clone();
+            let local_path = confirm.local_path.clone();
             let target_name = confirm.name.clone();
             let target_id = confirm.file_id;
             let s = f.s.min(area.height() / 460.0).min(area.width() / 490.0).max(0.1);
             let card_w = area.width().min(720.0 * s);
-            let card_h = area.height().min(360.0 * s);
+            let card_h = area.height().min(400.0 * s);
             let card = Rect::from_center_size(area.center(), vec2(card_w, card_h));
             let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
             p.rect_filled(card, paint::radius(16.0 * s), f.t.surface);
@@ -761,13 +799,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let (title_text, body_text, ok_label, ok_kind) = match kind {
                 ConfirmKind::Delete => (
                     t!("Delete this screenshot?"),
-                    t!("This permanently deletes the screenshot file from this device."),
+                    t!("This permanently deletes the screenshot and its thumbnail from this device."),
                     t!("Confirm delete"),
                     Kind::Danger,
                 ),
                 ConfirmKind::Share => (
-                    t!("Share screenshot path"),
-                    t!("Copy this screenshot path to the clipboard?"),
+                    t!("Locate screenshot file"),
+                    t!("Local file only (never auto-uploaded). Copy this exact path to the clipboard?"),
                     t!("Copy path"),
                     Kind::Primary,
                 ),
@@ -777,8 +815,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, title_text, w::font_bold(26.0 * s), f.t.text, inner.width());
             y += 38.0 * s;
             paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, &label, w::font_semibold(20.0 * s), f.t.accent, inner.width());
-            y += 30.0 * s;
-            y = paint::wrapped(&p, pos2(inner.left(), y), body_text, w::font(19.0 * s), f.t.text_dim, inner.width(), 3).bottom() + 24.0 * s;
+            y += 28.0 * s;
+            if let Some(ref path_text) = local_path {
+                y = paint::wrapped(&p, pos2(inner.left(), y), path_text, w::font(15.0 * s), f.t.text_dim, inner.width(), 2).bottom() + 10.0 * s;
+            }
+            y = paint::wrapped(&p, pos2(inner.left(), y), body_text, w::font(19.0 * s), f.t.text_dim, inner.width(), 3).bottom() + 20.0 * s;
 
             let btn_h = 54.0 * s;
             let cancel_id = confirm_cancel_id();
@@ -968,7 +1009,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         if let Some((kind, origin)) = requested {
             let pending_confirm = bp.media.album.as_ref().and_then(|album| {
                 let name = album.names.get(album.at)?.clone();
-                ConfirmState::open(kind, owner, id, shared, name, album.label.clone(), album.selected_id, album.inspected, origin)
+                let local_path = album.current_local_path().map(|p| display_local_path(&p));
+                ConfirmState::open(kind, owner, id, shared, name, album.label.clone(), local_path, album.selected_id, album.inspected, origin)
             });
             if let Some(confirm) = pending_confirm {
                 bp.media.begin_confirm(&mut bp.focus, confirm);
@@ -1327,12 +1369,12 @@ mod tests {
         let fstamp = FileStamp(1, 42, 1024, 10, 0);
 
         // Delete is refused for shared legacy screenshots or missing file identity.
-        assert!(ConfirmState::open(ConfirmKind::Delete, 7, 10, true, "a.png".into(), "a.png".into(), Some(fid), Some(fstamp), control_id(3)).is_none());
-        assert!(ConfirmState::open(ConfirmKind::Delete, 7, 10, false, "a.png".into(), "a.png".into(), None, None, control_id(3)).is_none());
+        assert!(ConfirmState::open(ConfirmKind::Delete, 7, 10, true, "a.png".into(), "a.png".into(), None, Some(fid), Some(fstamp), control_id(3)).is_none());
+        assert!(ConfirmState::open(ConfirmKind::Delete, 7, 10, false, "a.png".into(), "a.png".into(), None, None, None, control_id(3)).is_none());
         // Share requires a verified decoded stamp.
-        assert!(ConfirmState::open(ConfirmKind::Share, 7, 10, false, "a.png".into(), "a.png".into(), Some(fid), None, control_id(2)).is_none());
+        assert!(ConfirmState::open(ConfirmKind::Share, 7, 10, false, "a.png".into(), "a.png".into(), None, Some(fid), None, control_id(2)).is_none());
 
-        let del = ConfirmState::open(ConfirmKind::Delete, 7, 10, false, "a.png".into(), "a.png".into(), Some(fid), None, control_id(3)).unwrap();
+        let del = ConfirmState::open(ConfirmKind::Delete, 7, 10, false, "a.png".into(), "a.png".into(), Some("/steam/userdata/7/760/remote/10/screenshots/a.png".into()), Some(fid), None, control_id(3)).unwrap();
         assert!(!del.reviewed);
         assert!(del.matches_target(7, 10, false, Some(std::ffi::OsStr::new("a.png")), Some(fid), None));
         assert!(!del.matches_target(8, 10, false, Some(std::ffi::OsStr::new("a.png")), Some(fid), None));
@@ -1385,5 +1427,36 @@ mod tests {
         assert!(gallery.confirm.is_none());
         assert_eq!(bp.focus.current, Some(shot_focus_id()));
         assert!(!bp.focus.by_pointer);
+    }
+
+    #[test]
+    fn delete_verified_removes_png_and_thumbnail_and_never_auto_uploads() {
+        assert!(!client::ingame::AUTO_UPLOAD_SCREENSHOTS);
+        assert!(!client::ingame::may_upload_screenshot(client::ingame::ScreenshotUploadPolicy::LocalOnly));
+
+        let root = std::env::temp_dir().join(format!("aurora-bp-media-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_path = location(&root, 42, 730).unwrap();
+        let thumbs_dir = dir_path.join("thumbnails");
+        std::fs::create_dir_all(&thumbs_dir).unwrap();
+
+        let png_path = dir_path.join("test_shot.png");
+        let thumb_path = thumbs_dir.join("test_shot.png");
+        std::fs::write(&png_path, b"fake-png-bytes").unwrap();
+        std::fs::write(&thumb_path, b"fake-thumb-bytes").unwrap();
+
+        let mut album = scan(&root, 42, 730, false, SortOrder::Newest).unwrap().unwrap();
+        assert_eq!(album.names, [std::ffi::OsString::from("test_shot.png")]);
+        assert_eq!(album.current_local_path(), Some(png_path.clone()));
+        assert_eq!(display_local_path(&png_path), png_path.to_string_lossy());
+
+        let meta = std::fs::symlink_metadata(&png_path).unwrap();
+        let fid = identity(&meta).unwrap();
+        album.selected_id = Some(fid);
+
+        assert!(album.delete_verified(std::ffi::OsStr::new("test_shot.png"), fid));
+        assert!(!png_path.exists());
+        assert!(!thumb_path.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

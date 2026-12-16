@@ -88,7 +88,7 @@ pub fn imp(kind: &str, name: &str) -> Option<Fp> {
 
         // ISteamFriends
         ("ISteamFriends", "GetPersonaName") => f!(fr_persona_name),
-        ("ISteamFriends", "GetPersonaState") => f!(one),
+        ("ISteamFriends", "GetPersonaState") => f!(fr_my_state),
         ("ISteamFriends", "GetFriendCount") => f!(fr_count),
         ("ISteamFriends", "GetFriendByIndex") => f!(fr_by_index),
         ("ISteamFriends", "GetFriendRelationship") => f!(fr_relationship),
@@ -1084,6 +1084,9 @@ extern "C" fn fr_persona_name(_t: This) -> *const c_char {
     let n = g.session.as_ref().map(|s| s.persona_name.clone()).unwrap_or_default();
     g.intern(&n)
 }
+extern "C" fn fr_my_state(_t: This) -> i32 {
+    with_session(|s| if s.offline { 0 } else { 1 }).unwrap_or(0)
+}
 
 /// EFriendFlags: 0x04 friends, 0x08 requests to you, 0x80 requests you sent.
 fn flag_match(relationship: u32, flags: i32) -> bool {
@@ -1113,8 +1116,29 @@ extern "C" fn fr_by_index(_t: This, ret: *mut u64, i: i32, flags: i32) -> *mut u
 extern "C" fn fr_relationship(_t: This, id: u64) -> i32 {
     with_session(|s| s.friends.iter().find(|f| f.steam_id == id).map(|f| f.relationship as i32).unwrap_or(0)).unwrap_or(0)
 }
+fn friend_persona_state(s: &Session, id: u64) -> i32 {
+    if s.offline {
+        return 0;
+    }
+    if id == s.steam_id {
+        1
+    } else {
+        s.friends.iter().find(|f| f.steam_id == id).map(|f| f.state as i32).unwrap_or(0)
+    }
+}
+
+fn friend_game_played(s: &Session, id: u64) -> u32 {
+    if id == s.steam_id {
+        s.app_id
+    } else if s.offline {
+        0
+    } else {
+        s.friends.iter().find(|f| f.steam_id == id).map(|f| f.game).unwrap_or(0)
+    }
+}
+
 extern "C" fn fr_state(_t: This, id: u64) -> i32 {
-    with_session(|s| if id == s.steam_id { 1 } else { s.friends.iter().find(|f| f.steam_id == id).map(|f| f.state as i32).unwrap_or(0) }).unwrap_or(0)
+    with_session(|s| friend_persona_state(s, id)).unwrap_or(0)
 }
 extern "C" fn fr_name(_t: This, id: u64) -> *const c_char {
     let mut name = with_session(|s| if id == s.steam_id { s.persona_name.clone() } else { s.friends.iter().find(|f| f.steam_id == id).map(|f| f.name.clone()).unwrap_or_default() })
@@ -1127,7 +1151,7 @@ extern "C" fn fr_name(_t: This, id: u64) -> *const c_char {
     lock().intern(&name)
 }
 extern "C" fn fr_game_played(_t: This, id: u64, out: *mut u8) -> bool {
-    let game = with_session(|s| if id == s.steam_id { s.app_id } else { s.friends.iter().find(|f| f.steam_id == id).map(|f| f.game).unwrap_or(0) }).unwrap_or(0);
+    let game = with_session(|s| friend_game_played(s, id)).unwrap_or(0);
     if game == 0 {
         return false;
     }
@@ -1404,6 +1428,60 @@ extern "C" fn st_store(_t: This) -> bool {
     store_stats()
 }
 
+/// Apply a `StoreStats` IPC reply to in-process stats state.
+///
+/// Honesty boundary: only mark stats/achievements as synced to Steam and emit
+/// `USER_ACHIEVEMENT_STORED` / toast notifications when Steam confirmed the
+/// write (`eresult == RESULT_OK && synced`). Offline/failed writes keep local
+/// state un-synced and report the honest non-OK EResult.
+fn apply_store_stats_reply(
+    g: &mut Global,
+    changes: &[(u32, u32)],
+    reply: Option<Reply>,
+) -> Vec<crate::protocol::AchievementToast> {
+    let app = g.app_id();
+    g.stats.storing = false;
+    let mut unlocked_toasts = Vec::new();
+    match reply {
+        Some(Reply::Stored { eresult, crc, synced: true }) if eresult == state::RESULT_OK => {
+            g.stats.crc = crc;
+            for (id, v) in changes {
+                if let Some(s) = g.stats.stats.iter_mut().find(|s| s.def.id == *id) {
+                    s.stored = *v;
+                }
+            }
+            let mut unlocked = Vec::new();
+            for a in g.stats.achs.iter_mut() {
+                let Some((_, v)) = changes.iter().find(|(id, _)| *id == a.def.block) else { continue };
+                let on = (v >> a.def.bit) & 1 == 1;
+                if on && !a.stored {
+                    unlocked.push(a.def.name.clone());
+                    let title = if a.def.display_name.is_empty() { &a.def.name } else { &a.def.display_name };
+                    unlocked_toasts.push(crate::protocol::AchievementToast {
+                        title: title.chars().take(256).collect(),
+                        icon: a.def.icon.rsplit('/').next().unwrap_or("").chars().take(80).collect(),
+                    });
+                }
+                a.stored = on;
+            }
+            for name in unlocked {
+                crate::log!("achievement {name} stored");
+                g.post(cb::USER_ACHIEVEMENT_STORED, achievement_stored(app, &name, 0, 0));
+            }
+            g.post(cb::USER_STATS_STORED, stats_stored(app, state::RESULT_OK));
+        }
+        other => {
+            crate::log!("storing stats did not sync to Steam: {other:?}");
+            let code = match other {
+                Some(Reply::Stored { eresult, .. }) if eresult != state::RESULT_OK => eresult,
+                _ => state::RESULT_NO_CONNECTION,
+            };
+            g.post(cb::USER_STATS_STORED, stats_stored(app, code));
+        }
+    }
+    unlocked_toasts
+}
+
 fn store_stats() -> bool {
     let (changes, crc, reset) = {
         let mut g = lock();
@@ -1427,49 +1505,11 @@ fn store_stats() -> bool {
     crate::log!("storing {} stat(s)", changes.len());
     std::thread::spawn(move || {
         let reply = crate::ipc::request(Request::StoreStats { stats: changes.clone(), crc, reset });
-        let mut unlocked_toasts = Vec::new();
-        let again = {
+        let (unlocked_toasts, again) = {
             let mut g = lock();
-            let app = g.app_id();
-            g.stats.storing = false;
-            match reply {
-                Some(Reply::Stored { eresult, crc }) if eresult == state::RESULT_OK => {
-                    g.stats.crc = crc;
-                    for (id, v) in &changes {
-                        if let Some(s) = g.stats.stats.iter_mut().find(|s| s.def.id == *id) {
-                            s.stored = *v;
-                        }
-                    }
-                    let mut unlocked = Vec::new();
-                    for a in g.stats.achs.iter_mut() {
-                        let Some((_, v)) = changes.iter().find(|(id, _)| *id == a.def.block) else { continue };
-                        let on = (v >> a.def.bit) & 1 == 1;
-                        if on && !a.stored {
-                            unlocked.push(a.def.name.clone());
-                            let title = if a.def.display_name.is_empty() { &a.def.name } else { &a.def.display_name };
-                            unlocked_toasts.push(crate::protocol::AchievementToast {
-                                title: title.chars().take(256).collect(),
-                                icon: a.def.icon.rsplit('/').next().unwrap_or("").chars().take(80).collect(),
-                            });
-                        }
-                        a.stored = on;
-                    }
-                    for name in unlocked {
-                        crate::log!("achievement {name} stored");
-                        g.post(cb::USER_ACHIEVEMENT_STORED, achievement_stored(app, &name, 0, 0));
-                    }
-                    g.post(cb::USER_STATS_STORED, stats_stored(app, state::RESULT_OK));
-                }
-                other => {
-                    crate::log!("storing stats failed: {other:?}");
-                    let code = match other {
-                        Some(Reply::Stored { eresult, .. }) => eresult,
-                        _ => state::RESULT_NO_CONNECTION,
-                    };
-                    g.post(cb::USER_STATS_STORED, stats_stored(app, code));
-                }
-            }
-            std::mem::take(&mut g.stats.store_again)
+            let toasts = apply_store_stats_reply(&mut g, &changes, reply);
+            let again = std::mem::take(&mut g.stats.store_again);
+            (toasts, again)
         };
         if again {
             store_stats();
@@ -1847,5 +1887,104 @@ mod tests {
         assert_eq!(a.len(), 152);
         assert_eq!(&a[9..16], b"ACH_WIN");
         assert_eq!(stats_stored(480, 1).len(), 16);
+    }
+
+    #[test]
+    fn offline_and_failed_store_stats_never_report_synced_to_steam() {
+        use crate::protocol::{Achievement, Stat, Stats};
+
+        let mut g = lock();
+        g.queue.clear();
+        g.session = Some(Session { app_id: 480, steam_id: 76561198000000001, ..Default::default() });
+        g.stats.load(&Stats {
+            crc: 10,
+            stats: vec![
+                Stat { id: 1, name: "Wins".into(), kind: 1, value: 3, ..Default::default() },
+                Stat { id: 21, kind: 4, ..Default::default() },
+            ],
+            achievements: vec![Achievement {
+                name: "ACH_WIN".into(),
+                block: 21,
+                bit: 0,
+                display_name: "Winner".into(),
+                ..Default::default()
+            }],
+        });
+        g.stats.stats[0].value = 4;
+        g.stats.set_ach(0, true);
+        let changes = vec![(1, 4), (21, 1)];
+
+        // Offline / unsynced reply (even if a legacy peer sent OK with synced: false)
+        // must NOT mark stats/achievements stored or emit unlock toasts.
+        let toasts = apply_store_stats_reply(
+            &mut g,
+            &changes,
+            Some(Reply::Stored { eresult: state::RESULT_NO_CONNECTION, crc: 10, synced: false }),
+        );
+        assert!(toasts.is_empty());
+        assert_eq!(g.stats.stats[0].stored, 3);
+        assert!(!g.stats.achs[0].stored);
+        assert_eq!(g.queue.len(), 1);
+        assert_eq!(g.queue[0].0, cb::USER_STATS_STORED);
+        assert_eq!(i32::from_le_bytes(g.queue[0].1[8..12].try_into().unwrap()), state::RESULT_NO_CONNECTION);
+
+        g.queue.clear();
+        let legacy_unsynced = apply_store_stats_reply(
+            &mut g,
+            &changes,
+            Some(Reply::Stored { eresult: state::RESULT_OK, crc: 10, synced: false }),
+        );
+        assert!(legacy_unsynced.is_empty());
+        assert!(!g.stats.achs[0].stored);
+        assert_eq!(i32::from_le_bytes(g.queue[0].1[8..12].try_into().unwrap()), state::RESULT_NO_CONNECTION);
+
+        // Only a confirmed Steam sync marks stats/achievements stored and emits toasts.
+        g.queue.clear();
+        let synced = apply_store_stats_reply(
+            &mut g,
+            &changes,
+            Some(Reply::Stored { eresult: state::RESULT_OK, crc: 11, synced: true }),
+        );
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0].title, "Winner");
+        assert_eq!(g.stats.crc, 11);
+        assert_eq!(g.stats.stats[0].stored, 4);
+        assert!(g.stats.achs[0].stored);
+        assert!(g.queue.iter().any(|(k, _)| *k == cb::USER_ACHIEVEMENT_STORED));
+        let stored_cb = g.queue.iter().find(|(k, _)| *k == cb::USER_STATS_STORED).unwrap();
+        assert_eq!(i32::from_le_bytes(stored_cb.1[8..12].try_into().unwrap()), state::RESULT_OK);
+        g.queue.clear();
+        g.session = None;
+    }
+
+    #[test]
+    fn offline_friend_status_and_capability_boundaries_are_honest() {
+        use crate::protocol::{CapabilityBoundary, Friend, InGameCapability, capability_boundary};
+
+        let mut session = Session {
+            app_id: 480,
+            steam_id: 100,
+            friends: vec![Friend { steam_id: 200, name: "Bob".into(), state: 1, relationship: 3, game: 730 }],
+            offline: true,
+            ..Default::default()
+        };
+        assert_eq!(friend_persona_state(&session, 100), 0);
+        assert_eq!(friend_persona_state(&session, 200), 0);
+        assert_eq!(friend_game_played(&session, 100), 480);
+        assert_eq!(friend_game_played(&session, 200), 0);
+
+        session.offline = false;
+        assert_eq!(friend_persona_state(&session, 100), 1);
+        assert_eq!(friend_persona_state(&session, 200), 1);
+        assert_eq!(friend_game_played(&session, 200), 730);
+
+        assert_eq!(capability_boundary(InGameCapability::AchievementsAndStatsSync, false), CapabilityBoundary::LocalOnly);
+        assert_eq!(capability_boundary(InGameCapability::AchievementsAndStatsSync, true), CapabilityBoundary::AuroraDirect);
+        assert_eq!(capability_boundary(InGameCapability::DlcOwnership, false), CapabilityBoundary::LocalOnly);
+        assert_eq!(capability_boundary(InGameCapability::DlcOwnership, true), CapabilityBoundary::AuroraDirect);
+        assert_eq!(capability_boundary(InGameCapability::InventoryPurchaseCheckout, true), CapabilityBoundary::OfficialClientRequired);
+        assert_eq!(capability_boundary(InGameCapability::InventoryCrossUserSignatureVerify, true), CapabilityBoundary::OfficialClientRequired);
+        assert_eq!(capability_boundary(InGameCapability::ScreenshotCloudUpload, true), CapabilityBoundary::OfficialClientRequired);
+        assert_eq!(capability_boundary(InGameCapability::GameServerOtherPlayerStats, true), CapabilityBoundary::OfficialClientRequired);
     }
 }

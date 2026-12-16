@@ -380,7 +380,14 @@ pub enum GameEvent {
 pub enum Reply {
     Hello(Box<Session>),
     Stats { result: Result<Stats, String> },
-    Stored { eresult: i32, crc: u32 },
+    Stored {
+        eresult: i32,
+        crc: u32,
+        /// True only when Steam's server confirmed the write.
+        /// False when kept locally offline or when the sync request failed.
+        #[serde(default)]
+        synced: bool,
+    },
     Players { count: Option<i32> },
     /// A session ticket, its CRC (its id with Steam) and ticket-list number.
     Ticket { ticket: Vec<u8>, crc: u32, seq: u32 },
@@ -508,4 +515,52 @@ pub struct Achievement {
 pub struct AchievementToast {
     pub title: String,
     pub icon: String,
+}
+
+/// Distinguishes local-only cached/queued state, Aurora-direct Steam protocol
+/// support, and capabilities that require Valve's official Steam client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilityBoundary {
+    /// Local device state only (offline cache/queue or local screenshot files);
+    /// never claim these are synced to Steam until confirmed online.
+    LocalOnly,
+    /// Handled directly by Aurora against Steam's CM/WebAPI when online.
+    AuroraDirect,
+    /// Requires Valve's official Steam client (e.g. overlay checkout, Valve
+    /// inventory signature verification, or authenticated game-server stats).
+    OfficialClientRequired,
+}
+
+/// In-game Steamworks capabilities classified by their honesty boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InGameCapability {
+    AchievementsAndStatsSync,
+    DlcOwnership,
+    InventoryReadWrite,
+    InventoryPurchaseCheckout,
+    InventoryCrossUserSignatureVerify,
+    FriendLiveStatus,
+    ScreenshotCloudUpload,
+    GameServerOtherPlayerStats,
+}
+
+/// Report the honest capability boundary for an in-game feature given whether
+/// Aurora currently has a live online Steam session.
+pub const fn capability_boundary(cap: InGameCapability, online: bool) -> CapabilityBoundary {
+    match cap {
+        InGameCapability::AchievementsAndStatsSync
+        | InGameCapability::DlcOwnership
+        | InGameCapability::InventoryReadWrite
+        | InGameCapability::FriendLiveStatus => {
+            if online {
+                CapabilityBoundary::AuroraDirect
+            } else {
+                CapabilityBoundary::LocalOnly
+            }
+        }
+        InGameCapability::InventoryPurchaseCheckout
+        | InGameCapability::InventoryCrossUserSignatureVerify
+        | InGameCapability::ScreenshotCloudUpload
+        | InGameCapability::GameServerOtherPlayerStats => CapabilityBoundary::OfficialClientRequired,
+    }
 }

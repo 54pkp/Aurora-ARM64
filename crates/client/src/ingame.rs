@@ -332,6 +332,24 @@ where
     wake();
 }
 
+/// Screenshots captured or viewed in Aurora stay local unless the user
+/// explicitly confirms an upload action for that specific screenshot.
+pub const AUTO_UPLOAD_SCREENSHOTS: bool = false;
+
+/// Explicit consent gate for any screenshot upload flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenshotUploadPolicy {
+    /// Local storage only: never auto-upload on capture, exit, or gallery view.
+    LocalOnly,
+    /// Explicitly confirmed by the user for a single screenshot.
+    ExplicitUserConfirmed,
+}
+
+/// Returns `true` only when the user has explicitly confirmed an upload.
+pub const fn may_upload_screenshot(policy: ScreenshotUploadPolicy) -> bool {
+    matches!(policy, ScreenshotUploadPolicy::ExplicitUserConfirmed)
+}
+
 /// A saved local screenshot (main JPEG/PNG and optional 200px thumbnail).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalScreenshot {
@@ -555,15 +573,27 @@ fn collect_screenshot_library(base: &std::path::Path, steam_layout: bool, out: &
     }
 }
 
-/// Delete a screenshot and its thumbnail from disk.
+/// Delete a screenshot and its companion thumbnail from disk without following symlinks.
 pub fn delete_screenshot(path: &std::path::Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("refusing to delete non-regular screenshot path".into());
+    }
+    std::fs::remove_file(path).map_err(|e| e.to_string())?;
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        let thumb = parent.join("thumbnails").join(name);
-        if thumb.is_file() {
-            let _ = std::fs::remove_file(thumb);
+        let thumbs_dir = parent.join("thumbnails");
+        if std::fs::symlink_metadata(&thumbs_dir)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        {
+            let thumb = thumbs_dir.join(name);
+            if std::fs::symlink_metadata(&thumb)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+            {
+                let _ = std::fs::remove_file(thumb);
+            }
         }
     }
-    std::fs::remove_file(path).map_err(|e| e.to_string())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -664,6 +694,34 @@ mod tests {
         // Invalid PNG bytes are rejected cleanly without writing files.
         assert!(save_screenshot_png(root, 42, 70300, b"not-a-png").is_err());
         assert_eq!(list_screenshots(root, 42, 70300).len(), 1);
+    }
+
+    #[test]
+    fn delete_screenshot_removes_png_and_thumbnail_and_guard_blocks_auto_upload() {
+        assert!(!AUTO_UPLOAD_SCREENSHOTS);
+        assert!(!may_upload_screenshot(ScreenshotUploadPolicy::LocalOnly));
+        assert!(may_upload_screenshot(ScreenshotUploadPolicy::ExplicitUserConfirmed));
+
+        let root = std::env::temp_dir().join(format!("aurora-shots-png-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = screenshots_dir(&root, 99, 440);
+        let thumbs = dir.join("thumbnails");
+        std::fs::create_dir_all(&thumbs).unwrap();
+        let png = dir.join("sample.png");
+        let thumb = thumbs.join("sample.png");
+        std::fs::write(&png, b"png").unwrap();
+        std::fs::write(&thumb, b"thumb").unwrap();
+
+        let listed = list_screenshots(&root, 99, 440);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, png);
+        assert_eq!(listed[0].thumb.as_deref(), Some(thumb.as_path()));
+
+        delete_screenshot(&png).unwrap();
+        assert!(!png.exists());
+        assert!(!thumb.exists());
+        assert!(list_screenshots(&root, 99, 440).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

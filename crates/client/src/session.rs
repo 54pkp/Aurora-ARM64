@@ -5933,10 +5933,11 @@ impl Online {
                 let _ = reply.send(Reply::Stats { result });
             }
             Request::StoreStats { stats, crc, reset } if self.link != Link::Online => {
-                // Like Steam offline: kept here, sent once back online.
+                // Keep locally for later sync, but honestly report NoConnection / unsynced
+                // so the game never believes offline stats/achievements were synced to Steam.
                 offline::store_offline(me, app_id, &stats, reset);
-                tracing::info!("game {app_id} stored {} stat(s) while offline", stats.len());
-                let _ = reply.send(Reply::Stored { eresult: eresult::OK, crc });
+                tracing::info!("game {app_id} queued {} stat(s) locally while offline (not synced to Steam)", stats.len());
+                let _ = reply.send(Reply::Stored { eresult: 3, crc, synced: false });
             }
             Request::Hello => {
                 tracing::info!("game {app_id} (pid {pid}) connected to Aurora's steamclient");
@@ -5981,18 +5982,22 @@ impl Online {
             }
             Request::StoreStats { stats, crc, reset } => {
                 tokio::spawn(async move {
-                    let (mut eresult, crc) = crate::ipc::store_stats(&conn, app_id, me, &stats, crc, reset).await;
+                    let (eresult, crc) = crate::ipc::store_stats(&conn, app_id, me, &stats, crc, reset).await;
                     tracing::info!("game {app_id} stored {} stat(s): result {eresult}", stats.len());
-                    if eresult == 3 {
-                        // The connection is gone: keep them for later, like Steam.
+                    let (stored_reply, queue_offline) = classify_store_stats_reply(eresult, crc);
+                    if queue_offline {
+                        // The connection dropped: cache locally for retry, but never
+                        // rewrite the EResult to OK or claim it synced to Steam.
                         offline::store_offline(me, app_id, &stats, reset);
-                        eresult = net::eresult::OK;
                     }
-                    let _ = reply.send(Reply::Stored { eresult, crc });
+                    let _ = reply.send(stored_reply);
                 });
             }
             Request::AchievementsUnlocked { unlocks } => {
-                if self.running.contains_key(&app_id) && self.launch_tokens.get(&app_id) == Some(&token) {
+                if self.link == Link::Online
+                    && self.running.contains_key(&app_id)
+                    && self.launch_tokens.get(&app_id) == Some(&token)
+                {
                     emit_stored_achievements(_sink, app_id, unlocks);
                 }
                 let _ = reply.send(Reply::Ok);
@@ -6208,6 +6213,9 @@ impl Online {
                     let _ = reply.send(Reply::Result { eresult: crate::game_ugc::delete_item(&conn, app_id, id).await });
                 });
             }
+            Request::Inventory(_) if self.link != Link::Online => {
+                let _ = reply.send(Reply::Inventory { eresult: 3, items: Vec::new(), ticket: Vec::new() });
+            }
             Request::Inventory(op) => {
                 tokio::spawn(async move {
                     let _ = reply.send(crate::game_inventory::run(&conn, app_id, me, op).await);
@@ -6371,6 +6379,9 @@ impl Online {
                 _sink(Event::CoplayRecorded { steam_id, app_id, time });
                 let _ = reply.send(Reply::Ok);
             }
+            Request::PromoItems if self.link != Link::Online => {
+                let _ = reply.send(Reply::PromoItems { eresult: 3, defs: Vec::new() });
+            }
             Request::PromoItems => {
                 tokio::spawn(async move {
                     let _ = reply.send(crate::game_inventory::promo_items(&conn, app_id, me).await);
@@ -6442,12 +6453,13 @@ impl Online {
                 .iter()
                 .map(|(id, rel)| {
                     let p = self.personas.get(id);
+                    let online = self.link == Link::Online;
                     Friend {
                         steam_id: *id,
                         name: p.map(|p| p.name.clone()).unwrap_or_default(),
-                        state: p.map(|p| p.state.as_u32()).unwrap_or(0),
+                        state: if online { p.map(|p| p.state.as_u32()).unwrap_or(0) } else { 0 },
                         relationship: relationship_code(*rel),
-                        game: p.and_then(|p| p.game_app_id).unwrap_or(0),
+                        game: if online { p.and_then(|p| p.game_app_id).unwrap_or(0) } else { 0 },
                     }
                 })
                 .collect(),
@@ -6870,6 +6882,17 @@ impl Online {
     }
 }
 
+/// Map a Steam `StoreUserStats2` result to an honest IPC reply plus whether
+/// the changes should be queued locally for later offline retry.
+///
+/// Never rewrites `NoConnection` (3) or any failure into `eresult::OK`, and
+/// only sets `synced: true` when Steam actually returned `eresult::OK`.
+fn classify_store_stats_reply(eresult: i32, crc: u32) -> (crate::ipc::protocol::Reply, bool) {
+    let synced = eresult == net::eresult::OK;
+    let queue_offline = eresult == 3;
+    (crate::ipc::protocol::Reply::Stored { eresult, crc, synced }, queue_offline)
+}
+
 fn emit_stored_achievements(sink: &Sink, app_id: AppId, unlocks: Vec<crate::ipc::protocol::AchievementToast>) {
     let achievements: Vec<_> = unlocks.into_iter().filter_map(|a| {
         let name: String = a.title.chars().filter(|c| !c.is_control()).take(256).collect();
@@ -7251,6 +7274,34 @@ mod reorder_tests {
         // When all sessions are already reported or zero-second, returns None.
         let none = super::build_disconnected_playtime_request(steam_id, &sessions[1..3]);
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn store_stats_reply_never_falsely_reports_synced_on_offline_or_failure() {
+        use crate::ipc::protocol::{CapabilityBoundary, InGameCapability, Reply, capability_boundary};
+
+        let (ok_reply, ok_queue) = super::classify_store_stats_reply(net::eresult::OK, 42);
+        assert!(!ok_queue);
+        assert!(matches!(ok_reply, Reply::Stored { eresult: 1, crc: 42, synced: true }));
+
+        // Connection loss (EResult 3) queues locally for retry, but stays unsynced & non-OK.
+        let (no_conn_reply, no_conn_queue) = super::classify_store_stats_reply(3, 42);
+        assert!(no_conn_queue);
+        assert!(matches!(no_conn_reply, Reply::Stored { eresult: 3, crc: 42, synced: false }));
+
+        // Server/validation failure (EResult 2) neither queues nor claims synced.
+        let (fail_reply, fail_queue) = super::classify_store_stats_reply(net::eresult::FAIL, 42);
+        assert!(!fail_queue);
+        assert!(matches!(fail_reply, Reply::Stored { eresult: 2, crc: 42, synced: false }));
+
+        // Capability boundaries distinguish local/offline, Aurora-direct, and official-client-only.
+        assert_eq!(capability_boundary(InGameCapability::AchievementsAndStatsSync, false), CapabilityBoundary::LocalOnly);
+        assert_eq!(capability_boundary(InGameCapability::AchievementsAndStatsSync, true), CapabilityBoundary::AuroraDirect);
+        assert_eq!(capability_boundary(InGameCapability::FriendLiveStatus, false), CapabilityBoundary::LocalOnly);
+        assert_eq!(capability_boundary(InGameCapability::FriendLiveStatus, true), CapabilityBoundary::AuroraDirect);
+        assert_eq!(capability_boundary(InGameCapability::InventoryReadWrite, false), CapabilityBoundary::LocalOnly);
+        assert_eq!(capability_boundary(InGameCapability::InventoryReadWrite, true), CapabilityBoundary::AuroraDirect);
+        assert_eq!(capability_boundary(InGameCapability::InventoryPurchaseCheckout, true), CapabilityBoundary::OfficialClientRequired);
     }
 }
 

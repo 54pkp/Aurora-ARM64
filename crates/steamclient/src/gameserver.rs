@@ -662,15 +662,18 @@ extern "C" fn stats_store(_t: This, user: u64) -> u64 {
             if let Some(st) = st {
                 let stats: Vec<(u32, u32)> = st.stats.iter().map(|e| (e.id, e.value)).collect();
                 match crate::ipc::request(Request::StoreStats { stats, crc: st.crc, reset: false }) {
-                    Some(Reply::Stored { eresult, .. }) => eresult,
+                    Some(Reply::Stored { eresult, synced: true, .. }) if eresult == state::RESULT_OK => state::RESULT_OK,
+                    Some(Reply::Stored { eresult, .. }) if eresult != state::RESULT_OK => eresult,
+                    Some(Reply::Stored { synced: false, .. }) => state::RESULT_NO_CONNECTION,
                     _ => state::RESULT_FAIL,
                 }
             } else {
                 state::RESULT_FAIL
             }
         } else {
-            // Storing another player's stats requires a Steam-authenticated GS connection.
-            state::RESULT_OK
+            // Storing another player's stats requires a Steam-authenticated GS connection;
+            // never report false success when Aurora cannot sync it to Steam.
+            state::RESULT_FAIL
         };
         let mut b = Bytes::new(16);
         b.i32(0, eresult).u64(8, user);

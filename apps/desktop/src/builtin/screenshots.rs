@@ -583,7 +583,9 @@ impl Extension for Screenshots {
                         }
                     });
                 });
-                ui.add_space(8.0);
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(w::text(view_path.display().to_string(), 11.5, t.text_dim)).truncate());
+                ui.add_space(6.0);
                 let (rect, _) = ui.allocate_exact_size(vec2(820.0, 480.0), Sense::hover());
                 match &self.viewer_tex {
                     Some((p, tex)) if *p == view_path => {
@@ -670,5 +672,11 @@ mod screenshot_scope_tests {
         assert!(gallery.tx.send(DecodeResult::Full { key: path, serial, image: Err(String::new()) }).is_ok());
         gallery.drain_decoded(&egui::Context::default());
         assert!(gallery.viewer_err.is_none());
+    }
+
+    #[test]
+    fn screenshots_manager_is_local_only_and_never_auto_uploads() {
+        assert!(!client::ingame::AUTO_UPLOAD_SCREENSHOTS);
+        assert!(!client::ingame::may_upload_screenshot(client::ingame::ScreenshotUploadPolicy::LocalOnly));
     }
 }
