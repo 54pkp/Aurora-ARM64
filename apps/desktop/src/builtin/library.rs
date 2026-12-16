@@ -13,6 +13,10 @@ pub(crate) mod compat_label;
 mod download_builds;
 #[path = "library_news.rs"]
 mod news;
+#[path = "library_sort.rs"]
+pub(crate) mod sort;
+#[path = "whats_new.rs"]
+pub(crate) mod whats_new;
 #[path = "cloud_browser.rs"]
 mod cloud_browser;
 #[path = "library_props.rs"]
@@ -355,6 +359,17 @@ enum Sort {
     Recent,
     Playtime,
     Size,
+}
+
+impl From<Sort> for sort::SortMode {
+    fn from(value: Sort) -> Self {
+        match value {
+            Sort::Name => Self::Alphabetical,
+            Sort::Recent => Self::RecentlyPlayed,
+            Sort::Playtime => Self::Playtime,
+            Sort::Size => Self::DiskSize,
+        }
+    }
 }
 
 /// Where a game's install stands: one answer used by the list, the game
@@ -1855,12 +1870,9 @@ impl Library {
                 }
                 && self.adv_match_kind(e, &playtime, owns_history, is_soundtrack_app(ctx, e.app_id))
         });
-        match self.sort {
-            Sort::Name => items.sort_by(|a, b| model::cmp_ignore_case(a.name, b.name)),
-            Sort::Recent => items.sort_by_key(|e| std::cmp::Reverse(e.installed.filter(|_| owns_history).and_then(|g| g.last_played))),
-            Sort::Playtime => items.sort_by_key(|e| std::cmp::Reverse(e.installed.filter(|_| owns_history).and_then(|g| g.playtime_minutes))),
-            Sort::Size => items.sort_by_key(|e| std::cmp::Reverse(e.installed.map(|g| g.size_on_disk))),
-        }
+        sort::sort_slice(&mut items, self.sort.into(), |e| {
+            sort::SortKey::from_local(e.app_id, e.name, e.installed, owns_history)
+        });
         items
     }
 
@@ -2899,12 +2911,9 @@ impl Library {
             .into_iter()
             .filter(|e| game_ids.contains(&e.app_id))
             .collect();
-        match self.sort {
-            Sort::Name => items.sort_by_key(|e| e.name.to_lowercase()),
-            Sort::Recent => items.sort_by_key(|e| std::cmp::Reverse(e.installed.filter(|_| owns_history).and_then(|g| g.last_played))),
-            Sort::Playtime => items.sort_by_key(|e| std::cmp::Reverse(e.installed.filter(|_| owns_history).and_then(|g| g.playtime_minutes))),
-            Sort::Size => items.sort_by_key(|e| std::cmp::Reverse(e.installed.map(|g| g.size_on_disk))),
-        }
+        sort::sort_slice(&mut items, self.sort.into(), |e| {
+            sort::SortKey::from_local(e.app_id, e.name, e.installed, owns_history)
+        });
 
         let viewport_bottom = ui.max_rect().bottom();
         egui::ScrollArea::vertical().id_salt(("lib-collection-detail", i)).auto_shrink([false, false]).show(ui, |ui| {
@@ -3329,14 +3338,17 @@ impl Library {
     }
 
     fn home(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let mut recent: Vec<_> = crate::offline_ui::personal_games(ctx.state, ctx.local).iter().filter(|g| g.last_played.is_some()).collect();
-        recent.sort_by_key(|g| std::cmp::Reverse(g.last_played));
+        let mut recent: Vec<_> = crate::offline_ui::personal_games(ctx.state, ctx.local)
+            .iter()
+            .filter(|g| g.last_played.is_some_and(|t| t > 0))
+            .collect();
+        recent.sort_by_key(|g| (std::cmp::Reverse(g.last_played.filter(|&t| t > 0)), g.app_id));
         // Recent games across the whole account (installed or not), like Steam.
         let mut account_recent: Vec<(AppId, &str, u64)> = match ctx.state.player_games.get(&ctx.state.steam_id) {
-            Some(Ok(list)) if !list.is_empty() => list.iter().filter_map(|g| Some((g.app_id, g.name.as_str(), g.last_played?))).collect(),
-            _ => recent.iter().filter_map(|g| Some((g.app_id, g.name.as_str(), g.last_played?))).collect(),
+            Some(Ok(list)) if !list.is_empty() => list.iter().filter_map(|g| Some((g.app_id, g.name.as_str(), g.last_played.filter(|&t| t > 0)?))).collect(),
+            _ => recent.iter().filter_map(|g| Some((g.app_id, g.name.as_str(), g.last_played.filter(|&t| t > 0)?))).collect(),
         };
-        account_recent.sort_by_key(|g| std::cmp::Reverse(g.2));
+        account_recent.sort_by_key(|g| (std::cmp::Reverse(g.2), g.0));
 
         egui::ScrollArea::vertical().id_salt("lib-home").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(24.0);
@@ -4674,17 +4686,39 @@ impl Library {
 
     /// Recent news for Big Picture and the desktop library.
     pub(crate) fn whats_new_posts(&mut self, ids: &[AppId]) -> (Vec<(AppId, usize, store::events::GameEvent)>, bool) {
-        let mut posts: Vec<(AppId, usize, store::events::GameEvent)> = Vec::new();
+        self.whats_new_posts_with_limit(ids, whats_new::DEFAULT_PER_APP)
+    }
+
+    fn whats_new_posts_with_limit(
+        &mut self,
+        ids: &[AppId],
+        per_app: usize,
+    ) -> (Vec<(AppId, usize, store::events::GameEvent)>, bool) {
+        let unique_ids = whats_new::candidate_apps(
+            ids.iter().copied(),
+            std::iter::empty(),
+            whats_new::DEFAULT_MAX_APPS,
+        );
+        let active_locale = i18n::language().steam_name();
+        let mut batches = Vec::with_capacity(unique_ids.len());
         let mut loading = false;
-        for id in ids.iter().take(10) {
-            match self.events(*id) {
-                Some(list) => posts.extend(list.iter().take(3).cloned().enumerate().map(|(i, e)| (*id, i, e))),
+        for id in unique_ids {
+            match self.events(id) {
+                Some(list) => batches.push((id, self.news_language, list)),
                 None => loading = true,
             }
         }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        posts.retain(|p| now.saturating_sub(p.2.time) < 45 * 86_400);
-        posts.sort_by_key(|p| std::cmp::Reverse(p.2.time));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let posts = whats_new::merge_localized_events(
+            &batches,
+            active_locale,
+            now,
+            per_app,
+            whats_new::DEFAULT_MAX_AGE_SECS,
+        );
         (posts, loading)
     }
 
@@ -5761,13 +5795,7 @@ fn merge_recent_games(
     account: impl IntoIterator<Item = (AppId, String, u64)>,
     local: impl IntoIterator<Item = (AppId, String, u64)>,
 ) -> Vec<(AppId, String, u64)> {
-    let mut games: BTreeMap<AppId, (String, u64)> = BTreeMap::new();
-    for (id, name, time) in account.into_iter().chain(local) {
-        games.entry(id).and_modify(|g| g.1 = g.1.max(time)).or_insert((name, time));
-    }
-    let mut games: Vec<_> = games.into_iter().map(|(id, (name, time))| (id, name, time)).collect();
-    games.sort_by_key(|g| (std::cmp::Reverse(g.2), g.0));
-    games
+    sort::select_recently_played(account, local, None)
 }
 
 fn themed_recent_games(ctx: &Ctx) -> Vec<(AppId, String, u64)> {
@@ -6533,18 +6561,8 @@ impl crate::theme_renderer::LibraryHost for Library {
             return;
         }
         let account_recent = themed_recent_games(ctx);
-
-        let mut posts: Vec<(AppId, usize, store::events::GameEvent)> = Vec::new();
-        let mut loading = false;
-        for (id, _, _) in account_recent.iter().take(10) {
-            match self.events(*id) {
-                Some(list) => posts.extend(list.iter().take(1).cloned().enumerate().map(|(i, e)| (*id, i, e))),
-                None => loading = true,
-            }
-        }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        posts.retain(|p| now.saturating_sub(p.2.time) < 45 * 86_400);
-        posts.sort_by_key(|p| std::cmp::Reverse(p.2.time));
+        let ids: Vec<AppId> = account_recent.iter().map(|(id, _, _)| *id).collect();
+        let (posts, loading) = self.whats_new_posts_with_limit(&ids, 1);
         if posts.is_empty() && !loading {
             return;
         }

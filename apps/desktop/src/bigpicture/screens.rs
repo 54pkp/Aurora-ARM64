@@ -419,34 +419,18 @@ fn detail_main_button_reflects_failed_and_paused_download_issue() {
 
 /// Recently played games merged across account history and local installs, newest first.
 fn recent_games(app: &SteamApp, hidden: &std::collections::BTreeSet<AppId>) -> Vec<(AppId, String, u64)> {
-    let mut by_id: std::collections::HashMap<AppId, (String, u64)> = std::collections::HashMap::new();
-    if let Some(Ok(list)) = app.state.player_games.get(&app.state.steam_id) {
-        for g in list {
-            if let Some(when) = g.last_played {
-                by_id.insert(g.app_id, (g.name.clone(), when));
-            }
-        }
-    }
-    for g in crate::offline_ui::personal_games(&app.state, &app.local) {
-        if let Some(when) = g.last_played {
-            by_id
-                .entry(g.app_id)
-                .and_modify(|e| {
-                    if when > e.1 {
-                        e.1 = when;
-                    }
-                    if e.0.is_empty() {
-                        e.0 = g.name.clone();
-                    }
-                })
-                .or_insert_with(|| (g.name.clone(), when));
-        }
-    }
-    let mut list: Vec<(AppId, String, u64)> = by_id.into_iter()
-        .filter(|(id, (_, when))| *when > 0 && !hidden.contains(id))
-        .map(|(id, (n, w))| (id, n, w)).collect();
-    list.sort_by_key(|g| (std::cmp::Reverse(g.2), g.0));
-    list
+    let account = app
+        .state
+        .player_games
+        .get(&app.state.steam_id)
+        .and_then(|r| r.as_ref().ok())
+        .into_iter()
+        .flatten()
+        .filter_map(|g| Some((g.app_id, g.name.clone(), g.last_played?)));
+    let local = crate::offline_ui::personal_games(&app.state, &app.local)
+        .iter()
+        .filter_map(|g| Some((g.app_id, g.name.clone(), g.last_played?)));
+    crate::builtin::library::sort::select_recently_played(account, local, Some(hidden))
 }
 
 // ---------- Home ----------
@@ -1183,14 +1167,20 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame, filters: LibraryFilt
         .collect();
 
     // Navigation is based on AppId. Even equal names keep a stable order.
-    all_games.sort_by(|a, b| {
-        let order = match bp.library_sort {
-            super::LibrarySort::Title => std::cmp::Ordering::Equal,
-            super::LibrarySort::Recent => b.last_played.cmp(&a.last_played),
-            super::LibrarySort::Playtime => b.playtime_minutes.cmp(&a.playtime_minutes),
-            super::LibrarySort::Size => b.size_on_disk.cmp(&a.size_on_disk),
-        };
-        order.then_with(|| model::cmp_ignore_case(&a.name, &b.name)).then_with(|| a.id.cmp(&b.id))
+    let sort_mode = match bp.library_sort {
+        super::LibrarySort::Title => crate::builtin::library::sort::SortMode::Alphabetical,
+        super::LibrarySort::Recent => crate::builtin::library::sort::SortMode::RecentlyPlayed,
+        super::LibrarySort::Playtime => crate::builtin::library::sort::SortMode::Playtime,
+        super::LibrarySort::Size => crate::builtin::library::sort::SortMode::DiskSize,
+    };
+    crate::builtin::library::sort::sort_slice(&mut all_games, sort_mode, |g| {
+        crate::builtin::library::sort::SortKey {
+            app_id: g.id,
+            name: &g.name,
+            last_played: (g.last_played > 0).then_some(g.last_played),
+            playtime_minutes: (g.playtime_minutes > 0).then_some(g.playtime_minutes),
+            installed_size_bytes: (g.installed || g.size_on_disk > 0).then_some(g.size_on_disk),
+        }
     });
     if !collections.is_empty() {
         let visible: std::collections::HashSet<_> = all_games.iter().map(|g| g.id).collect();
