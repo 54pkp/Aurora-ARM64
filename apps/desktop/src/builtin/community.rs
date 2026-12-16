@@ -664,7 +664,7 @@ pub(crate) fn game_invite_card(
         let online = state.steam_id != 0
             && state.phase == client::state::Phase::LoggedIn
             && state.online();
-        let guard_id = egui::Id::new("desktop-game-invite-guard");
+        let guard_id = egui::Id::unique("desktop-game-invite-guard");
         let mut guard = ui
             .ctx()
             .data(|d| d.get_temp::<InviteSessionGuard>(guard_id))

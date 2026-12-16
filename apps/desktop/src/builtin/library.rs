@@ -6585,6 +6585,7 @@ impl crate::theme_renderer::LibraryHost for Library {
         let actual_w = card_width.max(1.0);
         let actual_h = card_height.max(1.0);
         let card = vec2(actual_w, top_off + actual_h + 58.0);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         themed_shelf_scroll(ui, "whats-new-themed", scroll_delta).show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;

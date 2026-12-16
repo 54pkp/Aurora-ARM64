@@ -252,7 +252,7 @@ impl DisplayModeSession {
             return RestoreOutcome::NoOp;
         };
 
-        let mut last_error = String::new();
+        let mut last_error;
 
         // 1. Primary path: restore exact saved baseline on the original output if connected.
         if let Some(orig) = outputs
