@@ -29,6 +29,7 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 fs4 = "1"
+tempfile = "3"
 qrcode.workspace = true
 global-hotkey.workspace = true
 rfd = "0.18"
@@ -44,9 +45,6 @@ raw-window-handle = "0.6"
 tray-icon.workspace = true
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
-
-[dev-dependencies]
-tempfile = "3"
 
 [build-dependencies]
 winresource = "0.1"
