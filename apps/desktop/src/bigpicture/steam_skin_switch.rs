@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use egui::{Color32, CornerRadius, Margin, Shadow, Stroke, Visuals, vec2};
 use serde::{Deserialize, Serialize};
@@ -212,6 +212,47 @@ impl SkinPreferenceStore {
     /// payload is empty or invalid.
     pub(crate) fn from_json_or_default(raw: &str) -> Self {
         Self::from_json(raw).unwrap_or_default()
+    }
+
+    /// Default Aurora-owned persistence path (`~/.local/state/aurora-odin/skin_preference.json`
+    /// on Linux, `%APPDATA%\aurora-odin\skin_preference.json` on Windows). Never touches Steam VDFs.
+    pub(crate) fn default_path() -> Option<PathBuf> {
+        #[cfg(target_os = "windows")]
+        {
+            std::env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(|dir| PathBuf::from(dir).join("aurora-odin").join("skin_preference.json"))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Some(state) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+                return Some(PathBuf::from(state).join("aurora-odin").join("skin_preference.json"));
+            }
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| {
+                    PathBuf::from(home)
+                        .join(".local")
+                        .join("state")
+                        .join("aurora-odin")
+                        .join("skin_preference.json")
+                })
+        }
+    }
+
+    /// Loads preferences from [`Self::default_path()`], defaulting to [`ActiveSkin::AuroraDefault`]
+    /// if the file does not exist or cannot be parsed.
+    pub(crate) fn load_default() -> Self {
+        Self::default_path()
+            .and_then(|path| Self::load_from_path(&path).ok())
+            .unwrap_or_default()
+    }
+
+    /// Saves preferences to [`Self::default_path()`], ignoring I/O errors when no writable dir exists.
+    pub(crate) fn save_default(&self) {
+        if let Some(path) = Self::default_path() {
+            let _ = self.save_to_path(&path);
+        }
     }
 
     /// Loads preferences from a JSON file on disk.
@@ -497,23 +538,26 @@ impl SteamSkinCoverageMap {
     }
 }
 
-/// Steam Game Mode visual palette constants (self-contained so this module
-/// compiles independently of unmerged sibling token modules).
+/// Steam Game Mode visual palette constants calibrated to verified Odin 3 `sp.css`
+/// cool neutral-grey ramp (`--color-greyneutral-1..12`).
 mod steam_palette {
     use egui::Color32;
 
-    pub(super) const BG_BASE: Color32 = Color32::from_rgb(0x0E, 0x14, 0x1B);
-    pub(super) const BG_PANEL: Color32 = Color32::from_rgb(0x17, 0x1D, 0x25);
-    pub(super) const BG_ELEVATED: Color32 = Color32::from_rgb(0x23, 0x2A, 0x34);
-    pub(super) const BG_HOVER: Color32 = Color32::from_rgb(0x2E, 0x37, 0x45);
-    pub(super) const BG_EXTREME: Color32 = Color32::from_rgb(0x0B, 0x10, 0x16);
-    pub(super) const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x32, 0x3C, 0x4B);
+    pub(super) const BG_EXTREME: Color32 = Color32::from_rgb(0x06, 0x0A, 0x0E);
+    pub(super) const BG_MENU: Color32 = Color32::from_rgb(0x0E, 0x14, 0x1B);
+    pub(super) const BG_BASE: Color32 = Color32::from_rgb(0x14, 0x1A, 0x21);
+    pub(super) const BG_SIDEBAR: Color32 = Color32::from_rgb(0x17, 0x1D, 0x25);
+    pub(super) const BG_WELL: Color32 = Color32::from_rgb(0x1D, 0x1F, 0x23);
+    pub(super) const BG_PANEL: Color32 = Color32::from_rgb(0x23, 0x26, 0x2E);
+    pub(super) const BG_HOVER: Color32 = Color32::from_rgb(0x2D, 0x32, 0x3D);
+    pub(super) const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x3D, 0x44, 0x50);
     pub(super) const ACCENT_BLUE: Color32 = Color32::from_rgb(0x1A, 0x9F, 0xFF);
-    pub(super) const ACCENT_LINK: Color32 = Color32::from_rgb(0x66, 0xC0, 0xF4);
+    pub(super) const ACCENT_LINK: Color32 = Color32::from_rgb(0x56, 0xAB, 0xFF);
+    pub(super) const PLAY_GREEN: Color32 = Color32::from_rgb(0x59, 0xBF, 0x40);
     pub(super) const FOCUS_WHITE: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-    pub(super) const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEC, 0xF0, 0xF5);
-    pub(super) const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA9, 0xB4, 0xC2);
-    pub(super) const ACTIVE_BG: Color32 = Color32::from_rgb(0x1F, 0x7A, 0xC4);
+    pub(super) const FOCUS_INK: Color32 = BG_MENU;
+    pub(super) const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xB8, 0xBC, 0xBF);
+    pub(super) const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x8B, 0x92, 0x9A);
 }
 
 #[derive(Clone)]
@@ -582,7 +626,11 @@ impl SkinStylePatch {
     }
 
     /// Applies `skin` to the global style of an [`egui::Context`] idempotently.
+    /// Fast-paths as a zero-allocation no-op when `skin` is already applied.
     pub(crate) fn apply_to_ctx(&mut self, ctx: &egui::Context, skin: ActiveSkin) {
+        if self.applied_skin == skin && (skin.is_aurora_default() || self.baseline.is_some()) {
+            return;
+        }
         ctx.global_style_mut(|style| {
             self.apply_to_style(style, skin);
         });
@@ -617,8 +665,8 @@ impl SkinStylePatch {
         };
         v.menu_corner_radius = CornerRadius::same(4);
         v.extreme_bg_color = steam_palette::BG_EXTREME;
-        v.faint_bg_color = steam_palette::BG_PANEL;
-        v.code_bg_color = steam_palette::BG_ELEVATED;
+        v.faint_bg_color = steam_palette::BG_SIDEBAR;
+        v.code_bg_color = steam_palette::BG_WELL;
         v.hyperlink_color = steam_palette::ACCENT_LINK;
         v.selection.bg_fill = steam_palette::ACCENT_BLUE.linear_multiply(0.35);
         v.selection.stroke = Stroke::new(1.5, steam_palette::FOCUS_WHITE);
@@ -633,8 +681,8 @@ impl SkinStylePatch {
         w.noninteractive.corner_radius = r;
         w.noninteractive.expansion = 0.0;
 
-        w.inactive.bg_fill = steam_palette::BG_ELEVATED;
-        w.inactive.weak_bg_fill = steam_palette::BG_ELEVATED;
+        w.inactive.bg_fill = steam_palette::BG_WELL;
+        w.inactive.weak_bg_fill = steam_palette::BG_WELL;
         w.inactive.bg_stroke = Stroke::NONE;
         w.inactive.fg_stroke = Stroke::new(1.0, steam_palette::TEXT_PRIMARY);
         w.inactive.corner_radius = r;
@@ -647,10 +695,10 @@ impl SkinStylePatch {
         w.hovered.corner_radius = r;
         w.hovered.expansion = 1.0;
 
-        w.active.bg_fill = steam_palette::ACTIVE_BG;
-        w.active.weak_bg_fill = steam_palette::ACTIVE_BG;
+        w.active.bg_fill = steam_palette::FOCUS_WHITE;
+        w.active.weak_bg_fill = steam_palette::FOCUS_WHITE;
         w.active.bg_stroke = Stroke::new(2.0, steam_palette::FOCUS_WHITE);
-        w.active.fg_stroke = Stroke::new(2.0, steam_palette::FOCUS_WHITE);
+        w.active.fg_stroke = Stroke::new(2.0, steam_palette::FOCUS_INK);
         w.active.corner_radius = r;
         w.active.expansion = 0.0;
 
@@ -700,6 +748,17 @@ impl SteamSkinSwitcher {
             style_patch: SkinStylePatch::new(),
             change_revision: 0,
         }
+    }
+
+    /// Creates a switcher loaded from [`SkinPreferenceStore::load_default()`],
+    /// defaulting to [`ActiveSkin::AuroraDefault`] when no preference exists.
+    pub(crate) fn load_default() -> Self {
+        Self::new(SkinPreferenceStore::load_default())
+    }
+
+    /// Persists the current skin selection to the default Aurora preference path.
+    pub(crate) fn save_preference(&self) {
+        self.store.save_default();
     }
 
     /// Currently active skin.
@@ -790,6 +849,19 @@ impl SteamSkinSwitcher {
     /// Ensures `ctx`'s global style matches the switcher's active skin.
     pub(crate) fn sync_ctx(&mut self, ctx: &egui::Context) {
         self.style_patch.apply_to_ctx(ctx, self.active_skin());
+    }
+
+    /// Idempotently synchronizes `ctx`'s global `egui::Style` with the active skin
+    /// (snapshotting Aurora's baseline on first switch to `SteamGameMode` and restoring
+    /// the exact baseline on switch-back with zero drift).
+    pub(crate) fn sync_egui_style(&mut self, ctx: &egui::Context) {
+        self.sync_ctx(ctx);
+    }
+
+    /// Restores the snapshotted Aurora desktop `egui::Style` when leaving Big Picture,
+    /// without altering the persisted active skin preference.
+    pub(crate) fn restore_ctx_baseline(&mut self, ctx: &egui::Context) {
+        self.style_patch.apply_to_ctx(ctx, ActiveSkin::AuroraDefault);
     }
 }
 
@@ -1084,5 +1156,35 @@ mod tests {
         assert_eq!(switcher.coverage().active_surface_count(), 0);
         assert!(!switcher.is_surface_skinned(SteamSkinSurface::HomeCarousel));
         assert_style_visuals_and_spacing_eq(&ctx.global_style(), &baseline);
+
+        // sync_egui_style + restore_ctx_baseline round-trip cleanly with zero drift.
+        assert!(switcher.set_skin(ActiveSkin::SteamGameMode));
+        switcher.sync_egui_style(&ctx);
+        assert_eq!(ctx.global_style().visuals.panel_fill, steam_palette::BG_BASE);
+        assert_eq!(ctx.global_style().visuals.widgets.active.bg_fill, steam_palette::FOCUS_WHITE);
+        assert_eq!(ctx.global_style().visuals.widgets.active.fg_stroke.color, steam_palette::FOCUS_INK);
+        switcher.restore_ctx_baseline(&ctx);
+        assert_eq!(switcher.active_skin(), ActiveSkin::SteamGameMode);
+        assert_style_visuals_and_spacing_eq(&ctx.global_style(), &baseline);
+        switcher.sync_egui_style(&ctx);
+        assert_eq!(ctx.global_style().visuals.panel_fill, steam_palette::BG_BASE);
+    }
+
+    #[test]
+    fn steam_palette_matches_verified_sp_css_neutral_ramp() {
+        assert_eq!(steam_palette::BG_EXTREME, Color32::from_rgb(0x06, 0x0A, 0x0E));
+        assert_eq!(steam_palette::BG_MENU, Color32::from_rgb(0x0E, 0x14, 0x1B));
+        assert_eq!(steam_palette::BG_BASE, Color32::from_rgb(0x14, 0x1A, 0x21));
+        assert_eq!(steam_palette::BG_SIDEBAR, Color32::from_rgb(0x17, 0x1D, 0x25));
+        assert_eq!(steam_palette::BG_WELL, Color32::from_rgb(0x1D, 0x1F, 0x23));
+        assert_eq!(steam_palette::BG_PANEL, Color32::from_rgb(0x23, 0x26, 0x2E));
+        assert_eq!(steam_palette::BG_HOVER, Color32::from_rgb(0x2D, 0x32, 0x3D));
+        assert_eq!(steam_palette::BORDER_SUBTLE, Color32::from_rgb(0x3D, 0x44, 0x50));
+        assert_eq!(steam_palette::TEXT_SECONDARY, Color32::from_rgb(0x8B, 0x92, 0x9A));
+        assert_eq!(steam_palette::TEXT_PRIMARY, Color32::from_rgb(0xB8, 0xBC, 0xBF));
+        assert_eq!(steam_palette::FOCUS_WHITE, Color32::from_rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!(steam_palette::FOCUS_INK, Color32::from_rgb(0x0E, 0x14, 0x1B));
+        assert_eq!(steam_palette::ACCENT_BLUE, Color32::from_rgb(0x1A, 0x9F, 0xFF));
+        assert_eq!(steam_palette::PLAY_GREEN, Color32::from_rgb(0x59, 0xBF, 0x40));
     }
 }

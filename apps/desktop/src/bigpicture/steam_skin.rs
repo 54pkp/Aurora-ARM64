@@ -87,34 +87,34 @@ impl BigPictureSkin {
     }
 }
 
-/// Surface and text colors for SteamOS / Steam Deck Game Mode.
+/// Surface and text colors for SteamOS / Steam Deck Game Mode (`sp.css` neutral-grey ramp).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SurfacePalette {
-    /// Deep slate root canvas (`#0e141b`).
+    /// Primary viewport / card recess (`#141a21`, `--color-greyneutral-3`).
     pub canvas: Color32,
-    /// Elevated card and panel surface (`#1b2838`).
+    /// Elevated card, QAM and dialog shell surface (`#23262e`, `--color-greyneutral-6`).
     pub elevated_card: Color32,
-    /// Hovered card surface (`#233347`).
+    /// Hovered card / secondary button surface (`#2d323d`, `--color-greyneutral-7`).
     pub elevated_card_hover: Color32,
-    /// Translucent header glass bar (`#171d25` at ~90% alpha).
+    /// Translucent header glass bar (`#0e141b` at 90% alpha).
     pub header_glass: Color32,
-    /// Opaque header base (`#171d25`).
+    /// Elevated pane / Settings sidebar base (`#171d25`, `--color-greyneutral-4`).
     pub header_solid: Color32,
-    /// Left Steam Menu sidebar fill (`#1a1f28`).
+    /// Left Steam Menu sidebar fill (`#0e141b`, `--color-greyneutral-2` / `--menu-background`).
     pub left_sidebar: Color32,
-    /// Right Quick Access Menu (QAM) sidebar fill (`#1a1f28`).
+    /// Right Quick Access Menu (QAM) sidebar fill (`#23262e`, `--color-greyneutral-6`).
     pub right_qam_sidebar: Color32,
-    /// Bottom button-prompt footer bar fill (`#10151c`).
+    /// Bottom button-prompt footer bar fill (`#0e141b`, `--color-greyneutral-2`).
     pub footer_bar: Color32,
-    /// Dimmed modal backdrop scrim.
+    /// Dimmed modal backdrop scrim (`#060a0e` at 72% alpha, `--color-greyneutral-1`).
     pub modal_scrim: Color32,
-    /// Subtle hairline divider between groups and chrome surfaces (`#2a3646`).
+    /// Subtle hairline divider between groups and chrome surfaces (`#3d4450`, `--color-greyneutral-8`).
     pub divider: Color32,
     /// High-contrast primary foreground text (`#ffffff`).
     pub text_primary: Color32,
-    /// Secondary label text (`#b8bcbf`).
+    /// Primary body / secondary label text (`#b8bcbf`, `--color-greyneutral-12`).
     pub text_secondary: Color32,
-    /// Muted metadata / footer hint text (`#8b929a`).
+    /// Muted metadata / footer hint text (`#8b929a`, `--color-greyneutral-11`).
     pub text_muted: Color32,
     /// Dark foreground text used on bright focused CTAs (`#0e141b`).
     pub text_on_light_focus: Color32,
@@ -151,9 +151,9 @@ pub struct InteractivePalette {
     pub selection_fill: Color32,
     /// Solid selection outline (`#1a9fff`).
     pub selection_stroke: Color32,
-    /// Resting control fill (`#232a35`).
+    /// Resting control well fill (`#1d1f23`, `--color-greyneutral-5`).
     pub inactive_control_fill: Color32,
-    /// Hovered control fill (`#2d3746`).
+    /// Hovered control fill (`#2d323d`, `--color-greyneutral-7`).
     pub hovered_control_fill: Color32,
 }
 
@@ -277,20 +277,20 @@ pub struct SteamSkinTokens {
 }
 
 impl SteamSkinTokens {
-    /// Canonical SteamOS / Steam Deck Game Mode design tokens.
+    /// Canonical SteamOS / Steam Deck Game Mode design tokens (calibrated to Odin 3 `sp.css`).
     pub fn steam_game_mode() -> Self {
         Self {
             surfaces: SurfacePalette {
-                canvas: Color32::from_rgb(0x0e, 0x14, 0x1b),
-                elevated_card: Color32::from_rgb(0x1b, 0x28, 0x38),
-                elevated_card_hover: Color32::from_rgb(0x23, 0x33, 0x47),
-                header_glass: Color32::from_rgba_unmultiplied(0x17, 0x1d, 0x25, 0xe6),
+                canvas: Color32::from_rgb(0x14, 0x1a, 0x21),
+                elevated_card: Color32::from_rgb(0x23, 0x26, 0x2e),
+                elevated_card_hover: Color32::from_rgb(0x2d, 0x32, 0x3d),
+                header_glass: Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 0xe6),
                 header_solid: Color32::from_rgb(0x17, 0x1d, 0x25),
-                left_sidebar: Color32::from_rgb(0x1a, 0x1f, 0x28),
-                right_qam_sidebar: Color32::from_rgb(0x1a, 0x1f, 0x28),
-                footer_bar: Color32::from_rgb(0x10, 0x15, 0x1c),
-                modal_scrim: Color32::from_rgba_unmultiplied(0x09, 0x0d, 0x12, 0xb8),
-                divider: Color32::from_rgb(0x2a, 0x36, 0x46),
+                left_sidebar: Color32::from_rgb(0x0e, 0x14, 0x1b),
+                right_qam_sidebar: Color32::from_rgb(0x23, 0x26, 0x2e),
+                footer_bar: Color32::from_rgb(0x0e, 0x14, 0x1b),
+                modal_scrim: Color32::from_rgba_unmultiplied(0x06, 0x0a, 0x0e, 0xb8),
+                divider: Color32::from_rgb(0x3d, 0x44, 0x50),
                 text_primary: Color32::WHITE,
                 text_secondary: Color32::from_rgb(0xb8, 0xbc, 0xbf),
                 text_muted: Color32::from_rgb(0x8b, 0x92, 0x9a),
@@ -298,7 +298,7 @@ impl SteamSkinTokens {
             },
             interactive: InteractivePalette {
                 focus_ring_inner: Color32::WHITE,
-                focus_ring_halo: Color32::from_rgba_unmultiplied(0xb8, 0xe2, 0xff, 0xb0),
+                focus_ring_halo: Color32::from_rgba_unmultiplied(0x1a, 0x9f, 0xff, 0xb0),
                 focus_ring_width: 2.0,
                 focus_halo_spread: 4.0,
                 focused_button_fill: Color32::WHITE,
@@ -307,12 +307,12 @@ impl SteamSkinTokens {
                 play_green_hover: Color32::from_rgb(0x6c, 0xd1, 0x53),
                 play_green_text: Color32::from_rgb(0x0b, 0x1a, 0x08),
                 install_blue: Color32::from_rgb(0x1a, 0x9f, 0xff),
-                install_blue_hover: Color32::from_rgb(0x3d, 0xb0, 0xff),
+                install_blue_hover: Color32::from_rgb(0x3b, 0x9e, 0xff),
                 install_blue_text: Color32::from_rgb(0x0e, 0x14, 0x1b),
                 selection_fill: Color32::from_rgba_unmultiplied(0x1a, 0x9f, 0xff, 0x47),
                 selection_stroke: Color32::from_rgb(0x1a, 0x9f, 0xff),
-                inactive_control_fill: Color32::from_rgb(0x23, 0x2a, 0x35),
-                hovered_control_fill: Color32::from_rgb(0x2d, 0x37, 0x46),
+                inactive_control_fill: Color32::from_rgb(0x1d, 0x1f, 0x23),
+                hovered_control_fill: Color32::from_rgb(0x2d, 0x32, 0x3d),
             },
             chrome: ChromeGeometry {
                 header_height: 56.0,
@@ -327,12 +327,12 @@ impl SteamSkinTokens {
                 cover_source_height: 900.0,
                 cover_aspect_ratio: 600.0 / 900.0,
                 cover_grid_gap: 16.0,
-                cover_corner_radius: 4.0,
-                cover_focus_scale: 1.06,
+                cover_corner_radius: 2.0,
+                cover_focus_scale: 1.04,
                 home_hero_height: 340.0,
-                home_hero_scrim_top: Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 0x26),
-                home_hero_scrim_mid: Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 0x99),
-                home_hero_scrim_bottom: Color32::from_rgb(0x0e, 0x14, 0x1b),
+                home_hero_scrim_top: Color32::from_rgba_unmultiplied(0x14, 0x1a, 0x21, 0x26),
+                home_hero_scrim_mid: Color32::from_rgba_unmultiplied(0x14, 0x1a, 0x21, 0x99),
+                home_hero_scrim_bottom: Color32::from_rgb(0x14, 0x1a, 0x21),
                 tab_strip_pill_gap: 8.0,
                 tab_strip_pill_padding_x: 16.0,
                 tab_strip_pill_padding_y: 8.0,
@@ -341,8 +341,8 @@ impl SteamSkinTokens {
             },
             detail: GameDetailGeometry {
                 hero_banner_height: 360.0,
-                hero_scrim_top: Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 0x33),
-                hero_scrim_bottom: Color32::from_rgb(0x0e, 0x14, 0x1b),
+                hero_scrim_top: Color32::from_rgba_unmultiplied(0x14, 0x1a, 0x21, 0x33),
+                hero_scrim_bottom: Color32::from_rgb(0x14, 0x1a, 0x21),
                 action_bar_height: 64.0,
                 action_bar_overlay_offset: 28.0,
                 action_bar_padding_x: 28.0,
@@ -610,16 +610,25 @@ mod tests {
         let s = &t.surfaces;
         let i = &t.interactive;
 
-        assert_eq!(s.canvas, Color32::from_rgb(0x0e, 0x14, 0x1b));
-        assert_eq!(s.elevated_card, Color32::from_rgb(0x1b, 0x28, 0x38));
+        assert_eq!(s.canvas, Color32::from_rgb(0x14, 0x1a, 0x21));
+        assert_eq!(s.elevated_card, Color32::from_rgb(0x23, 0x26, 0x2e));
+        assert_eq!(s.elevated_card_hover, Color32::from_rgb(0x2d, 0x32, 0x3d));
         assert_eq!(s.header_solid, Color32::from_rgb(0x17, 0x1d, 0x25));
-        assert_eq!(s.header_glass, Color32::from_rgba_unmultiplied(0x17, 0x1d, 0x25, 0xe6));
+        assert_eq!(s.header_glass, Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 0xe6));
         assert!(s.header_glass.a() > 0 && s.header_glass.a() < 255);
-        assert_eq!(s.left_sidebar, Color32::from_rgb(0x1a, 0x1f, 0x28));
-        assert_eq!(s.right_qam_sidebar, Color32::from_rgb(0x1a, 0x1f, 0x28));
-        assert_eq!(s.footer_bar, Color32::from_rgb(0x10, 0x15, 0x1c));
+        assert_eq!(s.left_sidebar, Color32::from_rgb(0x0e, 0x14, 0x1b));
+        assert_eq!(s.right_qam_sidebar, Color32::from_rgb(0x23, 0x26, 0x2e));
+        assert_eq!(s.footer_bar, Color32::from_rgb(0x0e, 0x14, 0x1b));
+        assert_eq!(s.modal_scrim, Color32::from_rgba_unmultiplied(0x06, 0x0a, 0x0e, 0xb8));
+        assert_eq!(s.divider, Color32::from_rgb(0x3d, 0x44, 0x50));
+        assert_eq!(s.text_secondary, Color32::from_rgb(0xb8, 0xbc, 0xbf));
+        assert_eq!(s.text_muted, Color32::from_rgb(0x8b, 0x92, 0x9a));
+        assert_eq!(s.text_on_light_focus, Color32::from_rgb(0x0e, 0x14, 0x1b));
 
         assert_eq!(i.focused_button_fill, Color32::from_rgb(0xff, 0xff, 0xff));
+        assert_eq!(i.focused_button_text, Color32::from_rgb(0x0e, 0x14, 0x1b));
+        assert_eq!(i.inactive_control_fill, Color32::from_rgb(0x1d, 0x1f, 0x23));
+        assert_eq!(i.hovered_control_fill, Color32::from_rgb(0x2d, 0x32, 0x3d));
         assert_eq!(i.play_green, Color32::from_rgb(0x59, 0xbf, 0x40));
         assert_eq!(i.install_blue, Color32::from_rgb(0x1a, 0x9f, 0xff));
     }

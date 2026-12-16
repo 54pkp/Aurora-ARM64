@@ -367,6 +367,8 @@ pub struct BigPicture {
     /// happens until the user opens that page.
     pub(crate) power: system::PowerMonitor,
     pub(crate) sys_status: system::SystemStatus,
+    /// Live Big Picture visual skin switcher (`AuroraDefault` <-> `SteamGameMode`).
+    pub(crate) skin: steam_skin_switch::SteamSkinSwitcher,
     pad: Option<mpsc::Receiver<PadEvent>>,
     last_tuned: Option<(bool, u8, u8)>,
     /// Controller presses waiting for the next frame.
@@ -504,6 +506,7 @@ impl BigPicture {
                 Some(input::spawn(ctx.clone()))
             },
             slide: 0.0,
+            skin: steam_skin_switch::SteamSkinSwitcher::load_default(),
             ..Default::default()
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -852,6 +855,7 @@ impl BigPicture {
             ctx.forget_image(&uri);
         }
         let was_active = std::mem::replace(&mut self.active, false);
+        self.skin.restore_ctx_baseline(ctx);
         self.menu = None;
         self.quick_access = None;
         self.cloud_conflict.close();
@@ -1387,6 +1391,7 @@ pub fn show_login(app: &mut SteamApp, ui: &mut Ui) {
 /// Draw Big Picture over the whole window.
 pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let mut bp = std::mem::take(&mut app.bigpicture);
+    bp.skin.sync_egui_style(ui.ctx());
     // The launcher drains account events again between App::logic and App::ui.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     bp.guard_launcher(ui.ctx(), true, &app.state);
@@ -1400,6 +1405,29 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     // Keep anything that arrived meanwhile (it's empty unless Guide re-entered).
     bp.queued.append(&mut app.bigpicture.queued);
     app.bigpicture = bp;
+}
+
+thread_local! {
+    static FRAME_STEAM_SKIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct SteamSkinFrameGuard(bool);
+
+impl SteamSkinFrameGuard {
+    fn enter(active: bool) -> Self {
+        let prev = FRAME_STEAM_SKIN.with(|cell| cell.replace(active));
+        Self(prev)
+    }
+}
+
+impl Drop for SteamSkinFrameGuard {
+    fn drop(&mut self) {
+        FRAME_STEAM_SKIN.with(|cell| cell.set(self.0));
+    }
+}
+
+fn set_frame_steam_skin(active: bool) {
+    FRAME_STEAM_SKIN.with(|cell| cell.set(active));
 }
 
 /// What a page is drawn with this frame.
@@ -1421,7 +1449,19 @@ pub struct Frame<'a> {
     pub stick_scroll: f32,
 }
 
+impl Frame<'_> {
+    /// Returns `true` when `ActiveSkin::SteamGameMode` is active for this frame.
+    /// Zero per-frame allocations; backed by thread-local state synced by `BigPicture::frame()`.
+    pub(crate) fn is_steam_skin(&self) -> bool {
+        FRAME_STEAM_SKIN.with(std::cell::Cell::get)
+    }
+}
+
 impl BigPicture {
+    /// Returns `true` when `ActiveSkin::SteamGameMode` is active.
+    pub(crate) fn is_steam_skin(&self) -> bool {
+        self.skin.active_skin().is_steam_game_mode()
+    }
     fn system_mode_label(&self, demo: bool) -> &'static str {
         ModeLabelsInput::live(self, demo).system_mode()
     }
@@ -1539,6 +1579,8 @@ impl BigPicture {
         self.bind_chat_account(app.state.steam_id);
         self.drafts.select(self.stack.last().and_then(Page::chat_target));
         let ctx = ui.ctx().clone();
+        self.skin.sync_egui_style(&ctx);
+        let _skin_frame_guard = SteamSkinFrameGuard::enter(self.is_steam_skin());
         cloud_conflict::sync_state(self, app, actions, ctx.cumulative_frame_nr());
         let conflict_open = self.cloud_conflict.is_open();
         let t = app.prefs.theme.clone();
@@ -1892,8 +1934,17 @@ impl BigPicture {
         }
 
         // ---- draw ----
-        let top_h = (98.0 * s).min(screen.height() * 0.32).max(0.0);
-        let hint_h = hint_bar_height(screen, s);
+        let steam_skin = self.is_steam_skin();
+        let top_h = if steam_skin {
+            (steam_skin_chrome::HEADER_BASE_HEIGHT * s).min(screen.height() * 0.25).max(0.0)
+        } else {
+            (98.0 * s).min(screen.height() * 0.32).max(0.0)
+        };
+        let hint_h = if steam_skin {
+            (steam_skin_chrome::FOOTER_BASE_HEIGHT * s).min(screen.height() * 0.25).max(0.0)
+        } else {
+            hint_bar_height(screen, s)
+        };
         let view = Rect::from_min_max(pos2(screen.left(), screen.top() + top_h), pos2(screen.right(), screen.bottom() - hint_h));
         self.preferred = None;
 
@@ -1950,6 +2001,9 @@ impl BigPicture {
         self.background(ui, &f);
         self.osk.field_rect = None;
         let height = screens::draw(self, &mut content, &mut f, pos);
+        // If Settings toggled the visual skin live during this frame, sync style and frame flag immediately.
+        self.skin.sync_egui_style(&ctx);
+        set_frame_steam_skin(self.is_steam_skin());
         // If Settings toggled A/B swap (or repeat/stick tuning) during this frame,
         // propagate immediately before hint_bar / OSK render so labels stay in lockstep.
         if self.sync_input_tuning(
@@ -2098,6 +2152,11 @@ impl BigPicture {
 
     pub(crate) fn paint_backdrop(&self, ui: &mut Ui, t: &Theme, screen: Rect) {
         let p = ui.painter();
+        if self.is_steam_skin() {
+            let tokens = steam_skin::SteamSkinTokens::steam_game_mode();
+            p.rect_filled(screen, 0.0, tokens.surfaces.canvas);
+            return;
+        }
         p.rect_filled(screen, 0.0, t.bg);
         // Two calm theme glows in fixed balanced positions (zero idle animation cost).
         let a = screen.center() + vec2(-screen.width() * 0.24, -screen.height() * 0.22);
@@ -2180,7 +2239,154 @@ impl BigPicture {
         w::fade_right(ui, screen, t.bg.gamma_multiply(0.75), 0.6);
     }
 
+    fn steam_top_bar(&mut self, ui: &mut Ui, f: &mut Frame, screen: Rect, _h: f32, y_off: f32) {
+        let s = f.s;
+        let shifted = screen.translate(vec2(0.0, y_off));
+        let layout = steam_skin_chrome::compute_chrome_layout(shifted, s);
+        let p = ui.painter().clone();
+
+        let use_zh = i18n::language() == i18n::Lang::SimplifiedChinese;
+        let mut focused_tab = None;
+        for (htab, rect) in steam_skin_chrome::HeaderTab::ALL.iter().zip(layout.header.tab_rects.iter()) {
+            if !rect.is_positive() {
+                continue;
+            }
+            let mapped_tab = match *htab {
+                steam_skin_chrome::HeaderTab::Home => Some(Tab::Home),
+                steam_skin_chrome::HeaderTab::Library => Some(Tab::Library),
+                steam_skin_chrome::HeaderTab::Store => Some(Tab::Store),
+                steam_skin_chrome::HeaderTab::Downloads => Some(Tab::Downloads),
+                steam_skin_chrome::HeaderTab::Friends => Some(Tab::Friends),
+                steam_skin_chrome::HeaderTab::Media => None,
+            };
+            let id = mapped_tab.map(tab_id).unwrap_or_else(top_media_id);
+            let hit = self.focus.item(ui, id, *rect, screen, Place::Bar);
+            if hit.focused {
+                focused_tab = Some(*htab);
+            }
+            if let Some(tab) = mapped_tab {
+                let selected = tab == self.tab && self.stack.is_empty();
+                if hit.focused && tab != self.tab && !self.focus.by_pointer {
+                    self.switch_tab(tab, f.now, false);
+                    nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, self.nav_sound_policy(f.app));
+                }
+                if hit.activated {
+                    if !selected {
+                        self.switch_tab(tab, f.now, true);
+                        nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, self.nav_sound_policy(f.app));
+                    } else {
+                        self.focus.current = self.memory.get(&Page::Tab(tab).key()).copied().or(self.preferred);
+                        self.focus.moved = true;
+                    }
+                }
+            } else if hit.activated {
+                #[cfg(target_os = "linux")]
+                self.open(Page::Media(0), f.now);
+                #[cfg(not(target_os = "linux"))]
+                self.switch_tab(Tab::Library, f.now, true);
+                nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, self.nav_sound_policy(f.app));
+            }
+        }
+
+        let search_hit = self.focus.item(ui, top_search_id(), layout.header.search_pill_rect, screen, Place::Bar);
+        if search_hit.activated {
+            self.open(Page::Search, f.now);
+        }
+
+        let bell_hit = self.focus.item(ui, top_bell_id(), layout.header.bell_rect, screen, Place::Bar);
+        if bell_hit.activated {
+            self.open_quick_access(&ui.ctx().clone(), quick_access::Section::Notifications, f.now);
+        }
+
+        let av_hit = self.focus.item(ui, top_avatar_id(), layout.header.avatar_rect, screen, Place::Bar);
+        if av_hit.activated && f.app.state.steam_id != 0 {
+            self.open(Page::Profile(f.app.state.steam_id), f.now);
+        }
+
+        let active_tab = {
+            #[cfg(target_os = "linux")]
+            let on_media = matches!(self.page(), Page::Media(_));
+            #[cfg(not(target_os = "linux"))]
+            let on_media = false;
+            if on_media {
+                steam_skin_chrome::HeaderTab::Media
+            } else {
+                match self.tab {
+                    Tab::Home => steam_skin_chrome::HeaderTab::Home,
+                    Tab::Library => steam_skin_chrome::HeaderTab::Library,
+                    Tab::Store => steam_skin_chrome::HeaderTab::Store,
+                    Tab::Downloads => steam_skin_chrome::HeaderTab::Downloads,
+                    Tab::Friends => steam_skin_chrome::HeaderTab::Friends,
+                }
+            }
+        };
+
+        let unread = f.app.state.notifications.as_ref().map_or(0usize, |d| d.unread as usize)
+            + f.app.state.total_unread();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let wifi_strength: u8 = if let Some(sig) = self.sys_status.health.wifi_details.signal {
+            if sig == 0 { 0 } else { ((u16::from(sig) + 24) / 25).min(4) as u8 }
+        } else if f.app.state.online() {
+            4
+        } else {
+            0
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let wifi_strength: u8 = if f.app.state.online() { 4 } else { 0 };
+
+        let me = f.app.state.me();
+        let initials: String = me
+            .and_then(|m| m.name.chars().find(|c| !c.is_whitespace()))
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "U".to_string());
+        let presence = if f.app.state.playing.is_some() || me.is_some_and(|m| m.in_game()) {
+            steam_skin_chrome::UserPresence::InGame
+        } else if let Some(m) = me {
+            match m.state {
+                model::PersonaState::Offline | model::PersonaState::Invisible => {
+                    steam_skin_chrome::UserPresence::Offline
+                }
+                model::PersonaState::Away | model::PersonaState::Snooze => {
+                    steam_skin_chrome::UserPresence::Away
+                }
+                _ => steam_skin_chrome::UserPresence::Online,
+            }
+        } else if f.app.state.online() {
+            steam_skin_chrome::UserPresence::Online
+        } else {
+            steam_skin_chrome::UserPresence::Offline
+        };
+
+        let clock_text = if self.sys_status.clock.is_empty() {
+            "12:00"
+        } else {
+            &self.sys_status.clock
+        };
+
+        let header_state = steam_skin_chrome::HeaderState {
+            active_tab,
+            focused_tab,
+            use_zh_labels: use_zh,
+            search_focused: search_hit.focused,
+            search_placeholder: if use_zh { "搜索" } else { "Search" },
+            unread_notifications: unread,
+            bell_focused: bell_hit.focused,
+            wifi_strength,
+            battery_percent: self.sys_status.battery_percent.unwrap_or(100),
+            battery_charging: self.sys_status.battery_charging,
+            clock_text,
+            avatar_initials: &initials,
+            presence,
+            avatar_focused: av_hit.focused,
+        };
+        steam_skin_chrome::paint_top_header(&p, &layout.header, &header_state, s);
+    }
+
     fn top_bar(&mut self, ui: &mut Ui, f: &mut Frame, screen: Rect, h: f32, y_off: f32) {
+        if self.is_steam_skin() {
+            self.steam_top_bar(ui, f, screen, h, y_off);
+            return;
+        }
         let (t, s) = (f.t.clone(), f.s);
         let bar = Rect::from_min_size(pos2(screen.left(), screen.top() + y_off), vec2(screen.width(), h));
         let p = ui.painter().clone();
@@ -2264,7 +2470,7 @@ impl BigPicture {
         p.circle_filled(bell_r.center(), 22.0 * s, w::mix(bell_idle, bell_active, bell_hit.glow));
         p.text(bell_r.center(), Align2::CENTER_CENTER, icons::BELL, w::font(21.0 * s), if unread > 0 || bell_hit.focused { t.text } else { t.text_dim });
         if unread > 0 {
-            paint::badge(&p, bell_r.right_top() + vec2(3.0 * s, -2.0 * s), Align2::CENTER_CENTER, &unread.min(99).to_string(), s * 0.72, t.accent, t.on_accent);
+            paint::badge(&p, bell_r.right_top() + vec2(3.0 * s, -2.0 * s), Align2::CENTER_CENTER, &unread.min(99).to_string(), s * (14.5 / 15.0), t.accent, t.on_accent);
         }
         if bell_hit.focused {
             self.focus.ring_around(bell_r, 22.0 * s);
@@ -2330,13 +2536,15 @@ impl BigPicture {
             let font = w::font_semibold(17.0 * s);
             let pw = (paint::text_width(&p, &pill_label, font.clone()) + 28.0 * s).min(200.0 * s).min((rx - left_edge - bar.width() * 0.35).max(0.0));
             if pw >= 32.0 * s {
-                let pr = Rect::from_min_size(pos2(left_edge, bar.center().y - 20.0 * s), vec2(pw, 40.0 * s));
+                let pill_w = pw.max(44.0 * s).min((rx - left_edge - bar.width() * 0.35).max(pw));
+                let pill_h = 44.0 * s;
+                let pr = Rect::from_min_size(pos2(left_edge, bar.center().y - pill_h * 0.5), vec2(pill_w, pill_h));
                 let hit = self.focus.item(ui, top_playing_id(), pr, screen, Place::Bar);
-                p.rect_filled(pr, paint::radius(20.0 * s), w::mix(t.play.gamma_multiply(0.28), t.play.gamma_multiply(0.48), hit.glow));
-                p.rect_stroke(pr, paint::radius(20.0 * s), egui::Stroke::new(1.5 * s, t.play.gamma_multiply(0.7)), egui::StrokeKind::Inside);
-                paint::line(&p, pr.center(), Align2::CENTER_CENTER, &pill_label, font, t.text, pw - 20.0 * s);
+                p.rect_filled(pr, paint::radius(pill_h * 0.5), w::mix(t.play.gamma_multiply(0.28), t.play.gamma_multiply(0.48), hit.glow));
+                p.rect_stroke(pr, paint::radius(pill_h * 0.5), egui::Stroke::new(1.5 * s, t.play.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+                paint::line(&p, pr.center(), Align2::CENTER_CENTER, &pill_label, font, t.text, pill_w - 20.0 * s);
                 if hit.focused {
-                    self.focus.ring_around(pr, 20.0 * s);
+                    self.focus.ring_around(pr, pill_h * 0.5);
                 }
                 if hit.activated {
                     self.open(Page::Game(playing_id), f.now);
@@ -2378,8 +2586,8 @@ impl BigPicture {
                     self.switch_tab(*tab, f.now, true);
                     nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, self.nav_sound_policy(f.app));
                 } else {
-                    // A on the current tab goes into its page.
-                    self.focus.current = self.memory.get(&Page::Tab(*tab).key()).copied().or(Some(Id::NULL));
+                    // A on the current tab goes into its page without an Id::NULL focus flash.
+                    self.focus.current = self.memory.get(&Page::Tab(*tab).key()).copied().or(self.preferred);
                     self.focus.moved = true;
                 }
             }
@@ -2485,6 +2693,35 @@ impl BigPicture {
         &mut self, ui: &mut Ui, t: &Theme, s: f32, screen: Rect, pad: f32, pad_mode: bool, now: f64, left: &str,
         hints: &[(Press, String)],
     ) {
+        if self.is_steam_skin() {
+            let layout = steam_skin_chrome::compute_chrome_layout(screen, s);
+            let swap_ab = input::swapped_ab();
+            let use_zh = i18n::language() == i18n::Lang::SimplifiedChinese;
+            let prompts = steam_skin_chrome::localized_footer_prompts(swap_ab, use_zh);
+            let p = ui.painter().with_clip_rect(screen);
+            steam_skin_chrome::paint_footer_bar(&p, &layout.footer, &prompts, s);
+            let min_target = 44.0 * s;
+            for (action, item_rect) in steam_skin_chrome::footer_prompt_rects(&p, &layout.footer, &prompts, s) {
+                let hit = Rect::from_center_size(
+                    item_rect.center(),
+                    vec2(item_rect.width().max(min_target), item_rect.height().max(min_target)),
+                ).intersect(layout.footer.bar_rect);
+                let resp = ui.interact(hit, Id::unique(("bp-steam-footer", action)), egui::Sense::click());
+                if resp.clicked() {
+                    let press = match action {
+                        steam_skin_chrome::FooterAction::Select => Press::A,
+                        steam_skin_chrome::FooterAction::Back => Press::B,
+                        steam_skin_chrome::FooterAction::Search => Press::X,
+                        steam_skin_chrome::FooterAction::Filter => Press::Y,
+                        steam_skin_chrome::FooterAction::Menu => Press::Start,
+                        steam_skin_chrome::FooterAction::QuickAccess => Press::QuickAccess,
+                    };
+                    self.pointer_hint = Some(press);
+                    ui.ctx().request_repaint();
+                }
+            }
+            return;
+        }
         let bar = Rect::from_min_max(pos2(screen.left(), screen.bottom() - hint_bar_height(screen, s)), screen.max);
         let p = ui.painter().with_clip_rect(screen);
         let drawer_open = self.menu.is_some() || self.quick_access.is_some() || self.cloud_conflict.is_open();
@@ -2533,7 +2770,12 @@ impl BigPicture {
             let gw = paint::glyph_width(&p, key, round, s);
             x -= gw + 10.0 * s;
             let r = paint::glyph(&p, t, pos2(x, bar.center().y), key, round, s, fl);
-            let hit = Rect::from_min_max(r.min, r.max + vec2(lw + 10.0 * s, 0.0)).intersect(bar);
+            let raw_hit = Rect::from_min_max(r.min, r.max + vec2(lw + 10.0 * s, 0.0));
+            let min_target = 44.0 * s;
+            let hit = Rect::from_center_size(
+                raw_hit.center(),
+                vec2(raw_hit.width().max(min_target), raw_hit.height().max(min_target)),
+            ).intersect(bar);
             let resp = ui.interact(hit, Id::unique(("bp-hint", label)), egui::Sense::click());
             if resp.clicked() {
                 self.pointer_hint = Some(*press);
@@ -2827,6 +3069,14 @@ fn top_avatar_id() -> Id {
     Id::unique("bp-top-avatar")
 }
 
+fn top_search_id() -> Id {
+    Id::unique("bp-top-search")
+}
+
+fn top_media_id() -> Id {
+    Id::unique("bp-top-media")
+}
+
 fn is_tab_id(id: Id) -> bool {
     TABS.iter().any(|t| tab_id(*t) == id)
 }
@@ -2839,6 +3089,8 @@ fn is_bar_id(id: Id) -> bool {
         || id == top_qa_id()
         || id == top_exit_id()
         || id == top_avatar_id()
+        || id == top_search_id()
+        || id == top_media_id()
 }
 
 /// Tab names, with a count where it helps (downloads, friends online).
@@ -3339,5 +3591,38 @@ mod layout_tests {
 
         bp.cloud_conflict.close();
         assert_eq!(bp.focus.current, Some(saved_focus));
+    }
+
+    #[test]
+    fn steam_skin_defaults_to_aurora_and_syncs_style_idempotently() {
+        let ctx = egui::Context::default();
+        let baseline_panel_fill = ctx.global_style().visuals.panel_fill;
+
+        let mut bp = BigPicture::default();
+        assert_eq!(bp.skin.active_skin(), steam_skin_switch::ActiveSkin::AuroraDefault);
+        assert!(!bp.is_steam_skin());
+        bp.skin.sync_egui_style(&ctx);
+        assert_eq!(ctx.global_style().visuals.panel_fill, baseline_panel_fill);
+
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+        assert!(bp.is_steam_skin());
+        bp.skin.sync_egui_style(&ctx);
+        assert_eq!(ctx.global_style().visuals.panel_fill, Color32::from_rgb(0x14, 0x1A, 0x21));
+
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::AuroraDefault);
+        assert!(!bp.is_steam_skin());
+        bp.skin.sync_egui_style(&ctx);
+        assert_eq!(ctx.global_style().visuals.panel_fill, baseline_panel_fill);
+
+        assert!(is_bar_id(top_search_id()));
+        assert!(is_bar_id(top_media_id()));
+
+        // Thread-local frame guard restores cleanly on drop.
+        assert!(!FRAME_STEAM_SKIN.with(std::cell::Cell::get));
+        {
+            let _guard = SteamSkinFrameGuard::enter(true);
+            assert!(FRAME_STEAM_SKIN.with(std::cell::Cell::get));
+        }
+        assert!(!FRAME_STEAM_SKIN.with(std::cell::Cell::get));
     }
 }

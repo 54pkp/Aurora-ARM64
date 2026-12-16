@@ -26,40 +26,46 @@ pub const SIDEBAR_BASE_WIDTH: f32 = 320.0;
 /// Base (100% scale) height of the bottom button prompt footer bar.
 pub const FOOTER_BASE_HEIGHT: f32 = 48.0;
 
-/// Steam Game Mode chrome palette tokens.
+/// Steam Game Mode chrome palette tokens calibrated to verified Odin 3 `sp.css`.
 pub mod palette {
     use egui::Color32;
 
-    /// Translucent deep slate chrome backdrop (`#0e141b`, premultiplied RGBA).
-    pub const HEADER_BG: Color32 = Color32::from_rgba_premultiplied(12, 18, 24, 224);
-    pub const SIDEBAR_BG: Color32 = Color32::from_rgba_premultiplied(13, 19, 26, 245);
-    pub const FOOTER_BG: Color32 = Color32::from_rgba_premultiplied(13, 19, 25, 236);
-    pub const HAIRLINE: Color32 = Color32::from_rgba_premultiplied(22, 22, 22, 22);
+    /// Deepest backdrop (`#060a0e`, `--color-greyneutral-1`).
+    pub const BG_DEEPEST: Color32 = Color32::from_rgb(0x06, 0x0A, 0x0E);
+    /// Translucent `#0e141b` header backdrop at 90% alpha (premultiplied RGBA).
+    pub const HEADER_BG: Color32 = Color32::from_rgba_premultiplied(13, 18, 24, 230);
+    /// Left Steam Menu sidebar fill (`#0e141b`, `--menu-background`).
+    pub const SIDEBAR_BG: Color32 = Color32::from_rgb(0x0E, 0x14, 0x1B);
+    /// Bottom prompt footer backdrop (`#0e141b` at 95% alpha, premultiplied RGBA).
+    pub const FOOTER_BG: Color32 = Color32::from_rgba_premultiplied(13, 19, 26, 242);
+    /// Divider / subtle border (`#3d4450`, `--color-greyneutral-8`).
+    pub const HAIRLINE: Color32 = Color32::from_rgb(0x3D, 0x44, 0x50);
 
     /// Focused sidebar pill: white-inverted (`#ffffff` bg + `#0e141b` dark text).
     pub const SIDEBAR_FOCUS_BG: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
     pub const SIDEBAR_FOCUS_FG: Color32 = Color32::from_rgb(0x0E, 0x14, 0x1B);
-    /// Hovered sidebar pill (`#232d3b`).
-    pub const SIDEBAR_HOVER_BG: Color32 = Color32::from_rgb(0x23, 0x2D, 0x3B);
+    /// Hovered sidebar pill (`#2d323d`, `--color-greyneutral-7`).
+    pub const SIDEBAR_HOVER_BG: Color32 = Color32::from_rgb(0x2D, 0x32, 0x3D);
 
-    /// Neutral text & surface tokens.
-    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF3, 0xF6, 0xFA);
-    pub const TEXT_IDLE: Color32 = Color32::from_rgb(0xC5, 0xCC, 0xD6);
-    pub const TEXT_DIM: Color32 = Color32::from_rgb(0x8B, 0x95, 0xA5);
-    pub const PILL_BG: Color32 = Color32::from_rgb(0x23, 0x2D, 0x3B);
-    pub const PILL_BG_ACTIVE: Color32 = Color32::from_rgb(0x32, 0x40, 0x54);
+    /// Neutral text & surface tokens (`sp.css` neutral-grey ramp).
+    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+    pub const TEXT_IDLE: Color32 = Color32::from_rgb(0xB8, 0xBC, 0xBF);
+    pub const TEXT_DIM: Color32 = Color32::from_rgb(0x8B, 0x92, 0x9A);
+    pub const PILL_BG: Color32 = Color32::from_rgb(0x23, 0x26, 0x2E);
+    pub const PILL_BG_ACTIVE: Color32 = Color32::from_rgb(0x2D, 0x32, 0x3D);
     pub const ACCENT_BLUE: Color32 = Color32::from_rgb(0x1A, 0x9F, 0xFF);
+    pub const PLAY_GREEN: Color32 = Color32::from_rgb(0x59, 0xBF, 0x40);
 
-    /// User presence ring colors.
+    /// User presence ring colors (`sp.css` Friends UI).
     pub const STATUS_ONLINE: Color32 = Color32::from_rgb(0x57, 0xCB, 0xDE);
     pub const STATUS_IN_GAME: Color32 = Color32::from_rgb(0x90, 0xBA, 0x3C);
-    pub const STATUS_AWAY: Color32 = Color32::from_rgb(0xE8, 0xB0, 0x4B);
-    pub const STATUS_OFFLINE: Color32 = Color32::from_rgb(0x6B, 0x72, 0x7C);
+    pub const STATUS_AWAY: Color32 = Color32::from_rgb(0xFF, 0xC5, 0x3D);
+    pub const STATUS_OFFLINE: Color32 = Color32::from_rgb(0x89, 0x89, 0x89);
 
     /// Battery & telemetry colors.
-    pub const BATTERY_OK: Color32 = Color32::from_rgb(0xDC, 0xE3, 0xEC);
-    pub const BATTERY_CHARGING: Color32 = Color32::from_rgb(0x66, 0xD9, 0x8E);
-    pub const BATTERY_LOW: Color32 = Color32::from_rgb(0xE6, 0x5A, 0x45);
+    pub const BATTERY_OK: Color32 = Color32::from_rgb(0xB8, 0xBC, 0xBF);
+    pub const BATTERY_CHARGING: Color32 = Color32::from_rgb(0x59, 0xBF, 0x40);
+    pub const BATTERY_LOW: Color32 = Color32::from_rgb(0xD9, 0x41, 0x26);
 }
 
 /// Tabs displayed in the top status header bar.
@@ -241,6 +247,23 @@ pub fn default_footer_prompts(swap_ab: bool) -> [FooterPromptItem; 6] {
         FooterPromptItem::new(FooterAction::Filter, "Y", "筛选", GlyphShape::Circle),
         FooterPromptItem::new(FooterAction::Menu, "≡", "菜单", GlyphShape::Pill),
         FooterPromptItem::new(FooterAction::QuickAccess, "···", "快捷菜单", GlyphShape::Pill),
+    ]
+}
+
+/// Build localized Steam Game Mode footer prompts (`zh-CN` when `use_zh` is true, English otherwise),
+/// dynamically respecting `swap_ab`.
+pub fn localized_footer_prompts(swap_ab: bool, use_zh: bool) -> [FooterPromptItem; 6] {
+    if use_zh {
+        return default_footer_prompts(swap_ab);
+    }
+    let (select_glyph, back_glyph) = if swap_ab { ("B", "A") } else { ("A", "B") };
+    [
+        FooterPromptItem::new(FooterAction::Select, select_glyph, "Select", GlyphShape::Circle),
+        FooterPromptItem::new(FooterAction::Back, back_glyph, "Back", GlyphShape::Circle),
+        FooterPromptItem::new(FooterAction::Search, "X", "Search", GlyphShape::Circle),
+        FooterPromptItem::new(FooterAction::Filter, "Y", "Filter", GlyphShape::Circle),
+        FooterPromptItem::new(FooterAction::Menu, "≡", "Menu", GlyphShape::Pill),
+        FooterPromptItem::new(FooterAction::QuickAccess, "···", "Quick Access", GlyphShape::Pill),
     ]
 }
 
@@ -900,6 +923,52 @@ pub fn paint_footer_bar(
     }
 }
 
+/// Compute interactive hit rectangles for each rendered footer prompt item.
+pub fn footer_prompt_rects(
+    p: &Painter,
+    m: &FooterMetrics,
+    prompts: &[FooterPromptItem],
+    scale: f32,
+) -> Vec<(FooterAction, Rect)> {
+    let s = scale.clamp(0.5, 4.0);
+    if prompts.is_empty() || !m.prompts_rect.is_positive() {
+        return Vec::new();
+    }
+
+    let badge_h = (26.0 * s).min(m.prompts_rect.height());
+    let badge_font = w::font_bold(13.0 * s);
+    let label_font = w::font_medium(14.0 * s);
+    let badge_label_gap = 8.0 * s;
+    let item_gap = 20.0 * s;
+
+    let mut item_widths = Vec::with_capacity(prompts.len());
+    let mut total_w = 0.0f32;
+    for (idx, item) in prompts.iter().enumerate() {
+        let bw = match item.shape {
+            GlyphShape::Circle => badge_h,
+            GlyphShape::Pill => (paint::text_width(p, item.glyph, badge_font.clone()) + 14.0 * s).max(badge_h),
+        };
+        let lw = paint::text_width(p, item.label, label_font.clone());
+        let w_item = bw + badge_label_gap + lw;
+        item_widths.push(w_item);
+        total_w += w_item;
+        if idx + 1 < prompts.len() {
+            total_w += item_gap;
+        }
+    }
+
+    let cy = m.prompts_rect.center().y;
+    let mut x = (m.prompts_rect.right() - total_w).max(m.prompts_rect.left());
+    let mut rects = Vec::with_capacity(prompts.len());
+    for (item, w_item) in prompts.iter().zip(item_widths.into_iter()) {
+        let rect = Rect::from_min_size(pos2(x, cy - badge_h * 0.5), vec2(w_item, badge_h))
+            .intersect(m.prompts_rect);
+        rects.push((item.action, rect));
+        x += w_item + item_gap;
+    }
+    rects
+}
+
 /// Paint a single circular or pill button glyph badge.
 pub fn paint_prompt_badge(p: &Painter, rect: Rect, glyph: &str, shape: GlyphShape, scale: f32) {
     let s = scale.clamp(0.5, 4.0);
@@ -1080,9 +1149,17 @@ mod tests {
 
     #[test]
     fn sidebar_focus_and_hover_palette_tokens_match_spec() {
+        assert_eq!(palette::BG_DEEPEST, Color32::from_rgb(0x06, 0x0A, 0x0E));
+        assert_eq!(palette::SIDEBAR_BG, Color32::from_rgb(0x0E, 0x14, 0x1B));
         assert_eq!(palette::SIDEBAR_FOCUS_BG, Color32::from_rgb(0xFF, 0xFF, 0xFF));
         assert_eq!(palette::SIDEBAR_FOCUS_FG, Color32::from_rgb(0x0E, 0x14, 0x1B));
-        assert_eq!(palette::SIDEBAR_HOVER_BG, Color32::from_rgb(0x23, 0x2D, 0x3B));
+        assert_eq!(palette::SIDEBAR_HOVER_BG, Color32::from_rgb(0x2D, 0x32, 0x3D));
+        assert_eq!(palette::PILL_BG, Color32::from_rgb(0x23, 0x26, 0x2E));
+        assert_eq!(palette::HAIRLINE, Color32::from_rgb(0x3D, 0x44, 0x50));
+        assert_eq!(palette::TEXT_IDLE, Color32::from_rgb(0xB8, 0xBC, 0xBF));
+        assert_eq!(palette::TEXT_DIM, Color32::from_rgb(0x8B, 0x92, 0x9A));
+        assert_eq!(palette::ACCENT_BLUE, Color32::from_rgb(0x1A, 0x9F, 0xFF));
+        assert_eq!(palette::PLAY_GREEN, Color32::from_rgb(0x59, 0xBF, 0x40));
     }
 
     #[test]
