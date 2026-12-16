@@ -655,7 +655,7 @@ impl State {
         }
         if job.read_sysfs {
             self.report.health = report.health;
-            self.refresh.finish(Instant::now(), report.health.incomplete());
+            self.refresh.finish(Instant::now(), self.report.health.incomplete());
         }
         if job.read_clock {
             self.report.clock = report.clock;

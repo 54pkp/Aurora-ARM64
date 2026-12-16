@@ -221,7 +221,7 @@ fn ratio_fallback_never_combines_two_batteries_or_two_units() {
 
 fn sample_status(text: &str) -> SystemStatus {
     let mut status = SystemStatus::default();
-    Health { battery: battery(text), wifi: Wifi::Connected }.apply(&mut status);
+    Health { battery: battery(text), wifi: Wifi::Connected, ..Default::default() }.apply(&mut status);
     status
 }
 
@@ -339,4 +339,226 @@ fn rounding_does_not_invent_full_or_drop_low_charge_status() {
     let low = sample_status("POWER_SUPPLY_CAPACITY_LEVEL=Low\nPOWER_SUPPLY_STATUS=Charging");
     assert!(low.battery_alert());
     assert_eq!(low.battery_badge("bolt").as_deref(), Some("bolt —%"));
+}
+
+#[test]
+fn wifi_distinguishes_connected_ssid_signal_disconnected_rfkill_airplane_and_unavailable() {
+    // Connected with escaped colon in SSID and valid signal (picks highest active signal).
+    let active = "no:Neighbor:95\nyes:Home\\:5GHz:78\nyes:Backup\\\\Net:42\n";
+    let (state, details) = resolve_wifi(Some("wifi:connected"), None, Some(active));
+    assert_eq!(state, Wifi::Connected);
+    assert_eq!(details.ssid.as_deref(), Some("Home:5GHz"));
+    assert_eq!(details.signal, Some(78));
+    assert!(!details.airplane_mode && !details.rfkill_blocked);
+    let mut sys = SystemStatus::default();
+    Health { wifi: state, wifi_details: details, ..Default::default() }.apply(&mut sys);
+    assert_eq!(sys.wifi_detail(), format!("{} · Home:5GHz (78%)", t!("Connected")));
+
+    // Connected when active AP query fails/times out gracefully keeps Connected without SSID/signal.
+    let (state, details) = resolve_wifi(Some("wifi:connected (externally)"), None, None);
+    assert_eq!(state, Wifi::Connected);
+    assert_eq!(details, WifiDetails::default());
+
+    // Hidden SSID and out-of-range/malformed signal are sanitized cleanly.
+    assert_eq!(parse_active_wifi("yes::64\n"), (None, Some(64)));
+    assert_eq!(parse_active_wifi("yes:Cafe\u{202e}Net:150\n"), (Some("CafeNet".into()), None));
+    assert_eq!(parse_active_wifi("yes:Cafe:--\n"), (Some("Cafe".into()), None));
+
+    // Disconnected with unblocked radio.
+    let rf_unblocked = "wlan unblocked unblocked\nbluetooth unblocked unblocked\n";
+    let (state, details) = resolve_wifi(Some("wifi:disconnected"), Some(rf_unblocked), None);
+    assert_eq!(state, Wifi::Disconnected);
+    assert!(!details.airplane_mode && !details.rfkill_blocked);
+
+    // Wi-Fi soft-blocked only (Bluetooth still unblocked -> NOT airplane mode).
+    let rf_wifi_only = "wlan blocked unblocked\nbluetooth unblocked unblocked\n";
+    let (state, details) = resolve_wifi(Some("wifi:unavailable"), Some(rf_wifi_only), None);
+    assert_eq!(state, Wifi::Blocked);
+    assert!(details.rfkill_blocked);
+    assert!(!details.airplane_mode);
+
+    // Airplane mode (all rfkill radios blocked), even if nmcli is unavailable.
+    let rf_airplane = "wlan blocked unblocked\nbluetooth blocked unblocked\n";
+    for nm in [Some("wifi:unavailable"), None] {
+        let (state, details) = resolve_wifi(nm, Some(rf_airplane), None);
+        assert_eq!(state, Wifi::Blocked);
+        assert!(details.rfkill_blocked);
+        assert!(details.airplane_mode);
+    }
+
+    // Hard-blocked Wi-Fi reports Unavailable with rfkill_blocked set.
+    let rf_hard = "wlan unblocked blocked\nbluetooth unblocked unblocked\n";
+    let (state, details) = resolve_wifi(Some("wifi:unavailable"), Some(rf_hard), None);
+    assert_eq!(state, Wifi::Unavailable);
+    assert!(details.rfkill_blocked);
+    assert!(!details.airplane_mode);
+
+    // No Wi-Fi rfkill device when other radios exist and nmcli has no wifi -> Unavailable.
+    let (state, details) = resolve_wifi(Some("ethernet:connected"), Some("bluetooth unblocked unblocked\n"), None);
+    assert_eq!(state, Wifi::Unavailable);
+    assert!(!details.rfkill_blocked && !details.airplane_mode);
+
+    // Both nmcli and rfkill unavailable -> telemetry unavailable (Unknown).
+    let (state, details) = resolve_wifi(None, None, None);
+    assert_eq!(state, Wifi::Unknown);
+    assert_eq!(details, WifiDetails::default());
+    assert!(Health { battery: Battery::Absent, wifi: state, ..Default::default() }.incomplete());
+
+    // nmcli unavailable with unblocked rfkill stays Unknown (never fabricates Disconnected).
+    let (state, _) = resolve_wifi(None, Some(rf_unblocked), None);
+    assert_eq!(state, Wifi::Unknown);
+}
+
+#[test]
+fn bluetooth_parses_powered_connected_devices_and_degrades_on_timeout_or_errors() {
+    let show_on = "Controller AA:BB:CC:DD:EE:FF (public)\n\tName: odin\n\tPowered: yes\n";
+    let show_off = "Controller AA:BB:CC:DD:EE:FF (public)\n\tPowered: no\n";
+    let connected = concat!(
+        "\x1b[0;94mDevice 11:22:33:44:55:66 DualSense Wireless Controller\x1b[0m\n",
+        "Device 11:22:33:44:55:66 Duplicate Should Be Ignored\n",
+        "Device AA:BB:CC:DD:EE:FF Sony\u{202e} WH-1000XM5\n",
+        "Device not-a-mac Should Ignore Error Text\n",
+        "Waiting to connect to bluetoothd...\n",
+    );
+
+    let bt = resolve_bluetooth(Some(show_on), None, Some(connected));
+    assert_eq!(bt.power, BluetoothPower::On);
+    assert_eq!(bt.connected_count(), 2);
+    assert_eq!(bt.connected_devices, vec!["DualSense Wireless Controller", "Sony WH-1000XM5"]);
+    let mut sys = SystemStatus::default();
+    Health { bluetooth: bt, ..Default::default() }.apply(&mut sys);
+    assert!(sys.bluetooth_detail().contains("DualSense Wireless Controller"));
+    assert!(sys.bluetooth_detail().contains("(2)"));
+
+    // Timeout / failure on `bluetoothctl devices Connected` degrades cleanly to 0 devices while keeping On.
+    let bt_timeout = resolve_bluetooth(Some(show_on), None, None);
+    assert_eq!(bt_timeout.power, BluetoothPower::On);
+    assert_eq!(bt_timeout.connected_count(), 0);
+
+    // Powered off or rfkill soft-blocked never leaks connected peripherals.
+    let bt_off = resolve_bluetooth(Some(show_off), None, Some(connected));
+    assert_eq!(bt_off.power, BluetoothPower::Off);
+    assert_eq!(bt_off.connected_count(), 0);
+
+    let bt_rfkill = resolve_bluetooth(Some(show_on), Some("bluetooth blocked unblocked\n"), Some(connected));
+    assert_eq!(bt_rfkill.power, BluetoothPower::Off);
+    assert_eq!(bt_rfkill.connected_count(), 0);
+
+    // No default controller or hard-blocked -> Unavailable.
+    assert_eq!(
+        resolve_bluetooth(Some("No default controller available\n"), None, None).power,
+        BluetoothPower::Unavailable
+    );
+    assert_eq!(
+        resolve_bluetooth(None, Some("bluetooth unblocked blocked\n"), None).power,
+        BluetoothPower::Unavailable
+    );
+
+    // D-Bus / bluetoothctl completely unavailable -> Unknown without hanging or fabricating devices.
+    let bt_unknown = resolve_bluetooth(None, None, None);
+    assert_eq!(bt_unknown.power, BluetoothPower::Unknown);
+    assert_eq!(bt_unknown.connected_count(), 0);
+}
+
+#[test]
+fn qcom_battmgr_power_wrap_guard_and_ac_only_battery_handling() {
+    // Qualcomm qcom-battmgr-bat is recognized even without SCOPE=System.
+    let qcom_discharging = concat!(
+        "POWER_SUPPLY_NAME=qcom-battmgr-bat\n",
+        "POWER_SUPPLY_TYPE=Battery\n",
+        "POWER_SUPPLY_PRESENT=1\n",
+        "POWER_SUPPLY_STATUS=Discharging\n",
+        "POWER_SUPPLY_CAPACITY=84\n",
+        "POWER_SUPPLY_POWER_NOW=12500000\n",
+        "POWER_SUPPLY_TIME_TO_EMPTY_AVG=5400\n",
+    );
+    let mut sys = SystemStatus::default();
+    Health { battery: supplies([Some(qcom_discharging)]), wifi: Wifi::Connected, ..Default::default() }
+        .apply(&mut sys);
+    assert_eq!(sys.battery_percent, Some(84));
+    assert!(!sys.battery_charging);
+    assert!(sys.battery_detail().contains("12.5 W"));
+    assert!(sys.battery_detail().contains(&t!("{n} min", n = 90)));
+
+    // Bogus unsigned 32-bit wrapped POWER_NOW and CURRENT_NOW values are rejected.
+    for bogus in [
+        "POWER_SUPPLY_POWER_NOW=4294967295",
+        "POWER_SUPPLY_POWER_NOW=4294950000",
+        "POWER_SUPPLY_POWER_NOW=2147483647",
+        "POWER_SUPPLY_POWER_NOW=-4294967295",
+        "POWER_SUPPLY_CURRENT_NOW=4294967295\nPOWER_SUPPLY_VOLTAGE_NOW=4200000",
+        "POWER_SUPPLY_CURRENT_NOW=-4294967295\nPOWER_SUPPLY_VOLTAGE_NOW=4200000",
+    ] {
+        for status in ["Charging", "Discharging"] {
+            let sys = sample_status(&format!("POWER_SUPPLY_STATUS={status}\nPOWER_SUPPLY_CAPACITY=95\n{bogus}"));
+            assert!(!sys.battery_detail().contains(" W"), "bogus power leaked for {status}: {bogus}");
+        }
+    }
+
+    // Full battery suppresses both bogus wrapped power and time estimates.
+    let full = sample_status(
+        "POWER_SUPPLY_STATUS=Full\nPOWER_SUPPLY_CAPACITY=100\nPOWER_SUPPLY_POWER_NOW=4294967295\n\
+         POWER_SUPPLY_TIME_TO_FULL_NOW=120\nPOWER_SUPPLY_TIME_TO_EMPTY_AVG=120",
+    );
+    assert_eq!(full.battery_percent, Some(100));
+    assert!(!full.battery_charging);
+    assert!(full.battery_detail().contains(t!("Fully charged")));
+    assert!(!full.battery_detail().contains(" W"));
+    assert!(!full.battery_detail().contains(&t!("{n} min", n = 2)));
+
+    // Valid CURRENT_NOW * VOLTAGE_NOW fallback when POWER_NOW is absent.
+    let charging = sample_status(
+        "POWER_SUPPLY_STATUS=Charging\nPOWER_SUPPLY_CAPACITY=45\n\
+         POWER_SUPPLY_CURRENT_NOW=-2500000\nPOWER_SUPPLY_VOLTAGE_NOW=4200000",
+    );
+    assert!(charging.battery_charging);
+    assert!(charging.battery_detail().contains("10.5 W"));
+
+    // AC-only / missing battery returns Battery::Absent cleanly and is not incomplete.
+    let ac_only = "POWER_SUPPLY_NAME=ACAD\nPOWER_SUPPLY_TYPE=Mains\nPOWER_SUPPLY_ONLINE=1\n";
+    let usb_only = "POWER_SUPPLY_NAME=usb\nPOWER_SUPPLY_TYPE=USB\nPOWER_SUPPLY_ONLINE=1\n";
+    let mut ac_sys = SystemStatus::default();
+    let health = Health {
+        battery: supplies([Some(ac_only), Some(usb_only)]),
+        wifi: Wifi::Connected,
+        ..Default::default()
+    };
+    assert!(!health.incomplete());
+    health.apply(&mut ac_sys);
+    assert_eq!(ac_sys.battery_badge("!"), None);
+    assert_eq!(ac_sys.battery_detail(), t!("No system battery"));
+}
+
+#[test]
+fn telemetry_disconnect_and_reconnect_clears_stale_network_and_bluetooth_details() {
+    let mut sys = SystemStatus::default();
+    Health {
+        battery: battery("POWER_SUPPLY_STATUS=Charging\nPOWER_SUPPLY_CAPACITY=60\nPOWER_SUPPLY_POWER_NOW=15000000"),
+        wifi: Wifi::Connected,
+        wifi_details: WifiDetails { ssid: Some("HomeWiFi".into()), signal: Some(85), ..Default::default() },
+        bluetooth: Bluetooth { power: BluetoothPower::On, connected_devices: vec!["Gamepad".into()] },
+    }
+    .apply(&mut sys);
+    assert!(sys.wifi_detail().contains("HomeWiFi"));
+    assert_eq!(sys.health.bluetooth.connected_count(), 1);
+
+    // Disconnect / telemetry loss clears stale SSID, signal, Bluetooth devices, and battery.
+    Health::default().apply(&mut sys);
+    assert_eq!(sys.health.wifi, Wifi::Unknown);
+    assert_eq!(sys.health.wifi_details, WifiDetails::default());
+    assert_eq!(sys.health.bluetooth.connected_count(), 0);
+    assert_eq!(sys.battery_percent, None);
+    assert!(!sys.battery_charging);
+
+    // Reconnect restores fresh readings cleanly.
+    Health {
+        battery: battery("POWER_SUPPLY_STATUS=Discharging\nPOWER_SUPPLY_CAPACITY=58"),
+        wifi: Wifi::Connected,
+        wifi_details: WifiDetails { ssid: Some("Office5G".into()), signal: Some(92), ..Default::default() },
+        bluetooth: Bluetooth { power: BluetoothPower::On, connected_devices: vec!["Headset".into()] },
+    }
+    .apply(&mut sys);
+    assert!(sys.wifi_detail().contains("Office5G (92%)"));
+    assert_eq!(sys.health.bluetooth.connected_devices, vec!["Headset"]);
+    assert_eq!(sys.battery_percent, Some(58));
 }
