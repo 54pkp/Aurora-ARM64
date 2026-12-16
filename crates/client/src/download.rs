@@ -334,12 +334,39 @@ pub fn set_active_throttle_policy(policy: ThrottlePolicy) {
     }
 }
 
+/// Update only the active bandwidth cap in KiB/s (`0` = unlimited) while preserving
+/// the configured schedule window and gameplay policy.
+pub fn set_speed_limit(limit_kbps: u32) {
+    if let Ok(mut guard) = ACTIVE_THROTTLE_POLICY.write() {
+        guard.limit_bandwidth = limit_kbps > 0;
+        guard.limit_kib_per_sec = limit_kbps;
+    }
+}
+
+/// Read the active bandwidth cap in KiB/s (`0` = unlimited).
+pub fn speed_limit_kbps() -> u64 {
+    active_throttle_policy().effective_limit_kbps()
+}
+
 /// Read the currently configured bandwidth/schedule throttle policy.
 pub fn active_throttle_policy() -> ThrottlePolicy {
     ACTIVE_THROTTLE_POLICY
         .read()
         .map(|guard| *guard)
         .unwrap_or_default()
+}
+
+/// Evaluate the globally configured [`ThrottlePolicy`] against `ctx`.
+pub fn evaluate_active_throttle(ctx: &ThrottleContext) -> ThrottleDecision {
+    let policy = active_throttle_policy();
+    evaluate_throttle(&policy, ctx)
+}
+
+/// Evaluate the globally configured [`ThrottlePolicy`] against `ctx` and apply
+/// the resulting bandwidth cap and deferral state to `progress`.
+pub fn apply_active_throttle(progress: &depot::Progress, ctx: &ThrottleContext) -> ThrottleDecision {
+    let policy = active_throttle_policy();
+    apply_throttle_to_progress(progress, &policy, ctx)
 }
 
 /// Persisted entry for an unfinished download (active or queued) across restarts.
@@ -1848,5 +1875,82 @@ mod throttle_tests {
         let zero_policy = ThrottlePolicy { limit_bandwidth: true, limit_kib_per_sec: 0, ..policy };
         assert_eq!(zero_policy.cap_bytes_per_sec(), None);
         assert_eq!(zero_policy.effective_limit_kbps(), 0);
+    }
+
+    #[test]
+    fn set_speed_limit_and_active_schedule_evaluation_enforce_caps_and_windows() {
+        let base_policy = ThrottlePolicy {
+            auto_updates_enabled: true,
+            allow_while_playing: false,
+            allowed_window: Some(ScheduleWindow::from_hours(23, 7)),
+            limit_bandwidth: false,
+            limit_kib_per_sec: 0,
+        };
+        set_active_throttle_policy(base_policy);
+        assert_eq!(speed_limit_kbps(), 0);
+
+        // Configure custom cap (5 MiB/s) while keeping the 23:00-07:00 schedule window.
+        set_speed_limit(5_120);
+        assert_eq!(speed_limit_kbps(), 5_120);
+
+        let progress = depot::Progress::default();
+        // Inside wrap-around midnight window (02:15) -> permitted at 5120 KiB/s.
+        let inside = apply_active_throttle(
+            &progress,
+            &ThrottleContext {
+                now: LocalClockTime::new(2, 15),
+                trigger: DownloadTriggerKind::AutoUpdate,
+                is_playing: false,
+                per_game_override: GameplayThrottleOverride::UseGlobal,
+            },
+        );
+        assert_eq!(
+            inside,
+            ThrottleDecision::Allow {
+                cap_bytes_per_sec: Some(5_120 * BYTES_PER_KIB),
+                limit_kbps: 5_120,
+            }
+        );
+        assert_eq!(progress.limit_kbps.load(Ordering::Relaxed), 5_120);
+        assert!(!progress.paused.load(Ordering::Relaxed));
+
+        // Outside window (12:00) -> auto-update deferred and progress paused.
+        let outside = apply_active_throttle(
+            &progress,
+            &ThrottleContext {
+                now: LocalClockTime::new(12, 0),
+                trigger: DownloadTriggerKind::AutoUpdate,
+                is_playing: false,
+                per_game_override: GameplayThrottleOverride::UseGlobal,
+            },
+        );
+        assert_eq!(
+            outside.defer_reason(),
+            Some(ThrottleDeferReason::OutsideScheduleWindow {
+                opens_at: LocalClockTime::from_hour(23),
+                minutes_until_open: 11 * 60,
+            })
+        );
+        assert!(progress.paused.load(Ordering::Relaxed));
+
+        // Reset speed limit to 0 (unlimited) and verify active evaluation.
+        set_speed_limit(0);
+        assert_eq!(speed_limit_kbps(), 0);
+        let unlimited = evaluate_active_throttle(&ThrottleContext {
+            now: LocalClockTime::new(23, 30),
+            trigger: DownloadTriggerKind::AutoUpdate,
+            is_playing: false,
+            per_game_override: GameplayThrottleOverride::UseGlobal,
+        });
+        assert_eq!(
+            unlimited,
+            ThrottleDecision::Allow {
+                cap_bytes_per_sec: None,
+                limit_kbps: 0,
+            }
+        );
+
+        // Restore default global policy so other tests see a clean state.
+        set_active_throttle_policy(ThrottlePolicy::default());
     }
 }

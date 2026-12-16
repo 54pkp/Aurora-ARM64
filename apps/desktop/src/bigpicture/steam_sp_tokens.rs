@@ -589,6 +589,17 @@ mod tests {
             dark_on_green >= 7.0,
             "expected #0e141b on #59bf40 >= 7:1, got {dark_on_green:.2}:1"
         );
+
+        // Secondary text (#8b929a) on canvas (#141a21) and elevated surface (#23262e): >= 4.5:1 (AA)
+        assert!(wcag_contrast_ratio(SpPalette::GREYNEUTRAL_11, SpPalette::GREYNEUTRAL_3) >= 4.5);
+        assert!(wcag_contrast_ratio(SpPalette::GREYNEUTRAL_11, SpPalette::GREYNEUTRAL_6) >= 4.5);
+        // Primary body text (#b8bcbf) on elevated surface (#23262e): >= 4.5:1 (AA/AAA)
+        assert!(wcag_contrast_ratio(SpPalette::GREYNEUTRAL_12, SpPalette::GREYNEUTRAL_6) >= 4.5);
+        // Interactive accents (#1a9fff, #59bf40) on dark surfaces (#141a21, #23262e): >= 3.0:1 UI contrast
+        assert!(wcag_contrast_ratio(SpPalette::BLUE_8, SpPalette::GREYNEUTRAL_3) >= 3.0);
+        assert!(wcag_contrast_ratio(SpPalette::BLUE_8, SpPalette::GREYNEUTRAL_6) >= 3.0);
+        assert!(wcag_contrast_ratio(SpPalette::PLAY_GREEN, SpPalette::GREYNEUTRAL_3) >= 3.0);
+        assert!(wcag_contrast_ratio(SpPalette::PLAY_GREEN, SpPalette::GREYNEUTRAL_6) >= 3.0);
     }
 
     #[test]

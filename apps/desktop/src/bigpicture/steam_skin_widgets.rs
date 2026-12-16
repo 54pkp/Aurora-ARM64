@@ -14,11 +14,11 @@ use super::paint;
 
 // ---------- SteamOS / Steam Deck Game Mode palette ----------
 
-/// Deepest background canvas (`#0e141b`).
+/// Deepest background canvas (`#0e141b`, `sp.css` `--color-greyneutral-2`).
 pub const BG_DEEP: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
-/// Primary surface panel (`#1b2838`).
-pub const SURFACE_BASE: Color32 = Color32::from_rgb(0x1b, 0x28, 0x38);
-/// Elevated interactive control surface (`#23262e`).
+/// Primary surface panel (`#141a21`, `sp.css` `--color-greyneutral-3`).
+pub const SURFACE_BASE: Color32 = Color32::from_rgb(0x14, 0x1a, 0x21);
+/// Elevated interactive control surface (`#23262e`, `sp.css` `--color-greyneutral-6`).
 pub const SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
 /// High-contrast focused control fill (`#ffffff`).
 pub const FOCUS_FILL: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
@@ -50,6 +50,15 @@ pub const GLYPH_SYSTEM_BG: Color32 = Color32::from_rgb(0x2d, 0x33, 0x3e);
 
 /// Standard SteamOS bottom footer bar height at 100% UI scale.
 pub const FOOTER_HEIGHT_BASE: f32 = 48.0;
+/// Minimum accessible touch/controller interactive target height in logical px.
+pub const MIN_INTERACTIVE_HEIGHT: f32 = 44.0;
+
+/// Enforce the `>= 44px` minimum interactive button/row height at any UI scale.
+pub fn min_interactive_height(base: f32, scale: f32) -> f32 {
+    let s = sanitize_scale(scale);
+    let b = if base.is_finite() && base > 0.0 { base } else { MIN_INTERACTIVE_HEIGHT };
+    (b * s).max(MIN_INTERACTIVE_HEIGHT)
+}
 
 // ---------- Pure geometry & color helpers ----------
 
@@ -1014,7 +1023,8 @@ mod tests {
     #[test]
     fn exact_steamos_palette_values() {
         assert_eq!(BG_DEEP, Color32::from_rgb(0x0e, 0x14, 0x1b));
-        assert_eq!(SURFACE_BASE, Color32::from_rgb(0x1b, 0x28, 0x38));
+        assert_eq!(SURFACE_BASE, Color32::from_rgb(0x14, 0x1a, 0x21));
+        assert_ne!(SURFACE_BASE, Color32::from_rgb(0x1b, 0x28, 0x38));
         assert_eq!(SURFACE_ELEVATED, Color32::from_rgb(0x23, 0x26, 0x2e));
         assert_eq!(FOCUS_FILL, Color32::from_rgb(0xff, 0xff, 0xff));
         assert_eq!(FOCUS_TEXT, Color32::from_rgb(0x0e, 0x14, 0x1b));
@@ -1026,6 +1036,23 @@ mod tests {
         assert_eq!(GLYPH_B, Color32::from_rgb(0xd9, 0x41, 0x26));
         assert_eq!(GLYPH_X, Color32::from_rgb(0x1a, 0x9f, 0xff));
         assert_eq!(GLYPH_Y, Color32::from_rgb(0xf5, 0xc4, 0x51));
+    }
+
+    #[test]
+    fn calibrated_surfaces_meet_wcag_and_hit_target_floors() {
+        assert!(contrast_ratio(TEXT_PRIMARY, SURFACE_BASE) >= 4.5);
+        assert!(contrast_ratio(TEXT_PRIMARY, SURFACE_ELEVATED) >= 4.5);
+        assert!(contrast_ratio(TEXT_SECONDARY, SURFACE_BASE) >= 4.5);
+        assert!(contrast_ratio(TEXT_SECONDARY, SURFACE_ELEVATED) >= 4.5);
+        assert!(contrast_ratio(ACCENT_BLUE, SURFACE_BASE) >= 3.0);
+        assert!(contrast_ratio(ACCENT_BLUE, SURFACE_ELEVATED) >= 3.0);
+        assert!(contrast_ratio(PLAY_GREEN, SURFACE_ELEVATED) >= 3.0);
+
+        assert!(FOOTER_HEIGHT_BASE >= 44.0);
+        assert!(MIN_INTERACTIVE_HEIGHT >= 44.0);
+        assert!(min_interactive_height(48.0, 0.67) >= 44.0);
+        assert!(min_interactive_height(36.0, 0.67) >= 44.0);
+        assert!(min_interactive_height(56.0, 1.0) >= 56.0);
     }
 
     #[test]

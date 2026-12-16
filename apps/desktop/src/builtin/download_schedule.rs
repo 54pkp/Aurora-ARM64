@@ -8,7 +8,8 @@
 
 #![allow(dead_code)]
 
-use i18n::Lang;
+use client::download as client_download;
+use i18n::{Lang, t};
 use serde::{Deserialize, Serialize};
 
 /// Number of bytes in one kibibyte (KiB).
@@ -346,6 +347,126 @@ pub fn format_bandwidth_cap(cap_bytes_per_sec: Option<u64>, lang: Lang) -> Strin
 /// Convenience wrapper around [`format_bandwidth_cap`] using the active [`i18n::language`].
 pub fn format_bandwidth_cap_current(cap_bytes_per_sec: Option<u64>) -> String {
     format_bandwidth_cap(cap_bytes_per_sec, i18n::language())
+}
+
+/// Localized section title for download scheduling UI.
+pub fn schedule_label() -> &'static str {
+    t!("Download schedule")
+}
+
+impl From<LocalTime> for client_download::LocalClockTime {
+    fn from(value: LocalTime) -> Self {
+        Self::new(value.hour, value.minute)
+    }
+}
+
+impl From<client_download::LocalClockTime> for LocalTime {
+    fn from(value: client_download::LocalClockTime) -> Self {
+        Self::new(value.hour, value.minute)
+    }
+}
+
+impl From<TimeWindow> for client_download::ScheduleWindow {
+    fn from(value: TimeWindow) -> Self {
+        Self::new(value.start.into(), value.end.into())
+    }
+}
+
+impl From<BackgroundDownloadOverride> for client_download::GameplayThrottleOverride {
+    fn from(value: BackgroundDownloadOverride) -> Self {
+        match value {
+            BackgroundDownloadOverride::UseGlobal => Self::UseGlobal,
+            BackgroundDownloadOverride::AlwaysAllow => Self::AlwaysAllow,
+            BackgroundDownloadOverride::NeverAllow => Self::NeverAllow,
+        }
+    }
+}
+
+impl From<DownloadTrigger> for client_download::DownloadTriggerKind {
+    fn from(value: DownloadTrigger) -> Self {
+        match value {
+            DownloadTrigger::Manual => Self::Manual,
+            DownloadTrigger::AutoUpdate => Self::AutoUpdate,
+        }
+    }
+}
+
+impl From<DownloadSchedulePolicy> for client_download::ThrottlePolicy {
+    fn from(value: DownloadSchedulePolicy) -> Self {
+        Self {
+            auto_updates_enabled: value.auto_updates_enabled,
+            allow_while_playing: value.allow_while_playing,
+            allowed_window: value.allowed_window.map(Into::into),
+            limit_bandwidth: value.limit_bandwidth,
+            limit_kib_per_sec: value.limit_kib_per_sec,
+        }
+    }
+}
+
+impl From<ScheduleContext> for client_download::ThrottleContext {
+    fn from(value: ScheduleContext) -> Self {
+        Self {
+            now: value.now.into(),
+            trigger: value.trigger.into(),
+            is_playing: value.is_playing,
+            per_game_override: value.per_game_override.into(),
+        }
+    }
+}
+
+impl From<client_download::ThrottleDeferReason> for DeferReason {
+    fn from(value: client_download::ThrottleDeferReason) -> Self {
+        match value {
+            client_download::ThrottleDeferReason::AutoUpdatesDisabled => Self::AutoUpdatesDisabled,
+            client_download::ThrottleDeferReason::BlockedWhilePlaying => Self::BlockedWhilePlaying,
+            client_download::ThrottleDeferReason::OutsideScheduleWindow {
+                opens_at,
+                minutes_until_open,
+            } => Self::OutsideScheduleWindow {
+                opens_at: opens_at.into(),
+                minutes_until_open,
+            },
+        }
+    }
+}
+
+impl From<client_download::ThrottleDecision> for ScheduleDecision {
+    fn from(value: client_download::ThrottleDecision) -> Self {
+        match value {
+            client_download::ThrottleDecision::Allow { cap_bytes_per_sec, .. } => {
+                Self::Allow { cap_bytes_per_sec }
+            }
+            client_download::ThrottleDecision::Defer { reason } => Self::Defer {
+                reason: reason.into(),
+            },
+        }
+    }
+}
+
+/// Push `policy` into `client::download`'s active throttle policy.
+pub fn sync_policy_to_client(policy: &DownloadSchedulePolicy) {
+    client_download::set_active_throttle_policy((*policy).into());
+}
+
+/// Push a bandwidth limit in KiB/s (`0` = unlimited) directly to `client::download`.
+pub fn sync_speed_limit_to_client(limit_kib_per_sec: u32) {
+    client_download::set_speed_limit(limit_kib_per_sec);
+}
+
+/// Evaluate `policy` against `ctx` through `client::download::evaluate_throttle`.
+pub fn evaluate_via_client(
+    policy: &DownloadSchedulePolicy,
+    ctx: &ScheduleContext,
+) -> ScheduleDecision {
+    let client_policy: client_download::ThrottlePolicy = (*policy).into();
+    let client_ctx: client_download::ThrottleContext = (*ctx).into();
+    client_download::evaluate_throttle(&client_policy, &client_ctx).into()
+}
+
+/// Evaluate the currently synced `client::download` throttle policy against `ctx`.
+pub fn evaluate_active_via_client(ctx: &ScheduleContext) -> ScheduleDecision {
+    let client_ctx: client_download::ThrottleContext = (*ctx).into();
+    client_download::evaluate_active_throttle(&client_ctx).into()
 }
 
 #[cfg(test)]
@@ -750,5 +871,66 @@ mod tests {
             format_bandwidth_cap(policy.cap_bytes_per_sec(), Lang::SimplifiedChinese),
             "5.0 MB/s"
         );
+    }
+
+    #[test]
+    fn client_download_throttle_wiring_matches_schedule_evaluation() {
+        let policy = DownloadSchedulePolicy {
+            auto_updates_enabled: true,
+            allow_while_playing: false,
+            allowed_window: Some(TimeWindow::from_hours(23, 7)),
+            limit_bandwidth: true,
+            limit_kib_per_sec: 4_096,
+        };
+
+        // Inside wrap-around midnight window: both local and client evaluators permit at 4 MiB/s.
+        let inside_ctx = ScheduleContext {
+            now: LocalTime::new(1, 30),
+            trigger: DownloadTrigger::AutoUpdate,
+            is_playing: false,
+            per_game_override: BackgroundDownloadOverride::UseGlobal,
+        };
+        assert_eq!(
+            evaluate_via_client(&policy, &inside_ctx),
+            evaluate_download_schedule(&policy, &inside_ctx)
+        );
+        assert_eq!(
+            evaluate_via_client(&policy, &inside_ctx),
+            ScheduleDecision::Allow { cap_bytes_per_sec: Some(4_096 * BYTES_PER_KIB) }
+        );
+
+        // Outside window: auto-update is deferred cleanly until 23:00.
+        let outside_ctx = ScheduleContext {
+            now: LocalTime::new(13, 0),
+            ..inside_ctx
+        };
+        assert_eq!(
+            evaluate_via_client(&policy, &outside_ctx),
+            ScheduleDecision::Defer {
+                reason: DeferReason::OutsideScheduleWindow {
+                    opens_at: LocalTime::from_hour(23),
+                    minutes_until_open: 10 * 60,
+                },
+            }
+        );
+
+        // Sync policy and speed limit overrides (0 = unlimited) through client::download.
+        sync_policy_to_client(&policy);
+        assert_eq!(client_download::speed_limit_kbps(), 4_096);
+        assert_eq!(
+            evaluate_active_via_client(&inside_ctx),
+            ScheduleDecision::Allow { cap_bytes_per_sec: Some(4_096 * BYTES_PER_KIB) }
+        );
+
+        sync_speed_limit_to_client(0);
+        assert_eq!(client_download::speed_limit_kbps(), 0);
+        assert_eq!(
+            evaluate_active_via_client(&inside_ctx),
+            ScheduleDecision::Allow { cap_bytes_per_sec: None }
+        );
+
+        // Restore clean default policy and verify localized label.
+        sync_policy_to_client(&DownloadSchedulePolicy::default());
+        assert!(!schedule_label().is_empty());
     }
 }
