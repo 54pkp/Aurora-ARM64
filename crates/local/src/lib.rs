@@ -16,6 +16,7 @@ pub mod notes;
 pub mod soundtrack;
 pub mod steam_settings;
 pub mod storage_breakdown;
+pub mod media_manager;
 
 use model::{AppId, InstallState, InstalledGame, LocalAccount};
 use std::collections::HashMap;

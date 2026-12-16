@@ -1,0 +1,1259 @@
+//! Local media and screenshot manager engine for Steam Game Mode.
+//!
+//! Provides local-only media indexing, filtering, grouping, strict path-scoped
+//! deletion/location (G17.04), and consent-gated sharing (G17.06). Local media
+//! is never uploaded automatically (`local_only` defaults to `true`).
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Maximum directory nesting depth when scanning screenshot roots.
+const MAX_SCAN_DEPTH: usize = 6;
+
+/// Supported screenshot file extensions (lowercase, without leading dot).
+const SCREENSHOT_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+
+/// Supported video clip file extensions (lowercase, without leading dot).
+const CLIP_EXTENSIONS: &[&str] = &["mp4", "webm", "mkv"];
+
+/// Kind of captured local media item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum MediaKind {
+    Screenshot,
+    Clip,
+}
+
+fn default_local_only() -> bool {
+    true
+}
+
+/// Metadata for a single locally stored screenshot or gameplay clip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalMediaItem {
+    pub id: String,
+    pub app_id: Option<u32>,
+    pub game_name: String,
+    pub kind: MediaKind,
+    pub file_path: PathBuf,
+    pub thumbnail_path: Option<PathBuf>,
+    pub captured_epoch_secs: u64,
+    pub size_bytes: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub favorite: bool,
+    /// Always `true` by default; zero automatic cloud upload.
+    #[serde(default = "default_local_only")]
+    pub local_only: bool,
+}
+
+impl Default for LocalMediaItem {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            app_id: None,
+            game_name: String::new(),
+            kind: MediaKind::Screenshot,
+            file_path: PathBuf::new(),
+            thumbnail_path: None,
+            captured_epoch_secs: 0,
+            size_bytes: 0,
+            width: None,
+            height: None,
+            favorite: false,
+            local_only: true,
+        }
+    }
+}
+
+impl LocalMediaItem {
+    /// Construct a new local-only media item with `favorite = false` and
+    /// `local_only = true`.
+    pub fn new(
+        id: impl Into<String>,
+        app_id: Option<u32>,
+        game_name: impl Into<String>,
+        kind: MediaKind,
+        file_path: PathBuf,
+        captured_epoch_secs: u64,
+        size_bytes: u64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            app_id,
+            game_name: game_name.into(),
+            kind,
+            file_path,
+            thumbnail_path: None,
+            captured_epoch_secs,
+            size_bytes,
+            width: None,
+            height: None,
+            favorite: false,
+            local_only: true,
+        }
+    }
+}
+
+/// Sort order for media gallery queries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MediaSortOrder {
+    #[default]
+    NewestFirst,
+    OldestFirst,
+    LargestFirst,
+    ByGame,
+}
+
+/// Query filter and sort parameters for local media items.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaFilter {
+    pub app_id: Option<u32>,
+    pub favorites_only: bool,
+    pub kind: Option<MediaKind>,
+    pub sort: MediaSortOrder,
+}
+
+/// Aggregated media counts and storage usage for a single game bucket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameMediaSummary {
+    pub app_id: Option<u32>,
+    pub game_name: String,
+    pub total_count: usize,
+    pub screenshot_count: usize,
+    pub clip_count: usize,
+    pub favorite_count: usize,
+    pub total_bytes: u64,
+    pub latest_captured_epoch_secs: u64,
+}
+
+/// User-initiated sharing actions for a local media item (G17.06).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShareMediaAction {
+    CopyFilePath,
+    OpenContainingFolder,
+    ExplicitUploadRequiresConsent { confirmed: bool },
+}
+
+/// Validated, side-effect-free result of preparing a share action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShareMediaOutcome {
+    /// Canonicalized local path ready to be copied to the clipboard.
+    CopiedFilePath(String),
+    /// Canonicalized parent directory ready to be opened in the file manager.
+    ContainingFolder(PathBuf),
+    /// Upload explicitly authorized by user consent for the validated path.
+    UploadAuthorized { path: PathBuf },
+}
+
+/// Errors returned by local media validation, scanning, deletion, and sharing.
+#[derive(Debug, thiserror::Error)]
+pub enum MediaError {
+    #[error("no allowed media roots configured")]
+    NoAllowedRoots,
+    #[error("unsafe path traversal or invalid path component: {0}")]
+    PathTraversal(PathBuf),
+    #[error("symlink escapes allowed media roots: {0}")]
+    SymlinkEscape(PathBuf),
+    #[error("path is outside allowed media roots: {0}")]
+    OutsideAllowedRoots(PathBuf),
+    #[error("unsupported media file extension: {0}")]
+    UnsupportedExtension(PathBuf),
+    #[error("target is not a regular file: {0}")]
+    NotAFile(PathBuf),
+    #[error("target is not a directory: {0}")]
+    NotADirectory(PathBuf),
+    #[error("media path not found: {0}")]
+    NotFound(PathBuf),
+    #[error("explicit user consent is required before uploading local media")]
+    UploadConsentRequired,
+    #[error("io error on {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Filter and deterministically sort a slice of local media items.
+pub fn query_media(items: &[LocalMediaItem], filter: &MediaFilter) -> Vec<LocalMediaItem> {
+    let mut out: Vec<LocalMediaItem> = items
+        .iter()
+        .filter(|item| {
+            if let Some(app_id) = filter.app_id {
+                if item.app_id != Some(app_id) {
+                    return false;
+                }
+            }
+            if filter.favorites_only && !item.favorite {
+                return false;
+            }
+            if let Some(kind) = filter.kind {
+                if item.kind != kind {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+
+    match filter.sort {
+        MediaSortOrder::NewestFirst => {
+            out.sort_by(|a, b| {
+                b.captured_epoch_secs
+                    .cmp(&a.captured_epoch_secs)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+        MediaSortOrder::OldestFirst => {
+            out.sort_by(|a, b| {
+                a.captured_epoch_secs
+                    .cmp(&b.captured_epoch_secs)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+        MediaSortOrder::LargestFirst => {
+            out.sort_by(|a, b| {
+                b.size_bytes
+                    .cmp(&a.size_bytes)
+                    .then_with(|| b.captured_epoch_secs.cmp(&a.captured_epoch_secs))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+        MediaSortOrder::ByGame => {
+            out.sort_by(|a, b| {
+                a.game_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.game_name.to_ascii_lowercase())
+                    .then_with(|| a.app_id.cmp(&b.app_id))
+                    .then_with(|| b.captured_epoch_secs.cmp(&a.captured_epoch_secs))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+    }
+
+    out
+}
+
+/// Group local media items by game (`app_id` when present, otherwise case-folded
+/// `game_name`) and return deterministic per-game summary counts.
+pub fn group_by_game(items: &[LocalMediaItem]) -> Vec<GameMediaSummary> {
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum GroupKey {
+        App(u32),
+        Named(String),
+    }
+
+    let mut groups: BTreeMap<GroupKey, GameMediaSummary> = BTreeMap::new();
+
+    for item in items {
+        let key = match item.app_id {
+            Some(id) => GroupKey::App(id),
+            None => GroupKey::Named(item.game_name.to_ascii_lowercase()),
+        };
+
+        let entry = groups.entry(key).or_insert_with(|| GameMediaSummary {
+            app_id: item.app_id,
+            game_name: item.game_name.clone(),
+            total_count: 0,
+            screenshot_count: 0,
+            clip_count: 0,
+            favorite_count: 0,
+            total_bytes: 0,
+            latest_captured_epoch_secs: 0,
+        });
+
+        if entry.game_name.is_empty() && !item.game_name.is_empty() {
+            entry.game_name = item.game_name.clone();
+        }
+        entry.total_count += 1;
+        match item.kind {
+            MediaKind::Screenshot => entry.screenshot_count += 1,
+            MediaKind::Clip => entry.clip_count += 1,
+        }
+        if item.favorite {
+            entry.favorite_count += 1;
+        }
+        entry.total_bytes = entry.total_bytes.saturating_add(item.size_bytes);
+        if item.captured_epoch_secs > entry.latest_captured_epoch_secs {
+            entry.latest_captured_epoch_secs = item.captured_epoch_secs;
+        }
+    }
+
+    let mut summaries: Vec<GameMediaSummary> = groups.into_values().collect();
+    summaries.sort_by(|a, b| {
+        a.game_name
+            .to_ascii_lowercase()
+            .cmp(&b.game_name.to_ascii_lowercase())
+            .then_with(|| a.app_id.cmp(&b.app_id))
+    });
+    summaries
+}
+
+/// True when `path` has a supported screenshot extension (`.png`, `.jpg`, `.jpeg`, `.webp`).
+pub fn is_screenshot_path(path: &Path) -> bool {
+    extension_matches(path, SCREENSHOT_EXTENSIONS)
+}
+
+/// True when `path` has any supported media extension (screenshot or clip).
+pub fn is_supported_media_path(path: &Path) -> bool {
+    extension_matches(path, SCREENSHOT_EXTENSIONS) || extension_matches(path, CLIP_EXTENSIONS)
+}
+
+fn extension_matches(path: &Path, allowed: &[&str]) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| allowed.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate)))
+}
+
+fn contains_traversal_or_invalid_component(path: &Path) -> bool {
+    let raw = path.as_os_str().to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') {
+        return true;
+    }
+    if raw.split(['/', '\\']).any(|seg| seg == "..") {
+        return true;
+    }
+    path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn symlink_within_allowed_roots(allowed_roots: &[PathBuf], target: &Path) -> bool {
+    for root in allowed_roots {
+        if let Ok(rel) = target.strip_prefix(root) {
+            let mut current = root.clone();
+            for comp in rel.components() {
+                current.push(comp.as_os_str());
+                if let Ok(meta) = fs::symlink_metadata(&current) {
+                    if crate::is_symlink_or_reparse(&meta) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Strictly validate that `target` is an existing regular media file inside one
+/// of `allowed_roots`, blocking path traversal (`..`), symlinks escaping the
+/// allowed roots, and non-media extensions.
+pub fn validate_scoped_media_path(
+    allowed_roots: &[PathBuf],
+    target: &Path,
+) -> Result<PathBuf, MediaError> {
+    if allowed_roots.is_empty() {
+        return Err(MediaError::NoAllowedRoots);
+    }
+
+    if contains_traversal_or_invalid_component(target) {
+        return Err(MediaError::PathTraversal(target.to_path_buf()));
+    }
+
+    let mut canonical_roots = Vec::new();
+    for root in allowed_roots {
+        if contains_traversal_or_invalid_component(root) {
+            continue;
+        }
+        if let Ok(canon) = fs::canonicalize(root) {
+            if canon.is_dir() {
+                canonical_roots.push(canon);
+            }
+        }
+    }
+    if canonical_roots.is_empty() {
+        return Err(MediaError::OutsideAllowedRoots(target.to_path_buf()));
+    }
+
+    let symlink_meta = fs::symlink_metadata(target).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            MediaError::NotFound(target.to_path_buf())
+        } else {
+            MediaError::Io {
+                path: target.to_path_buf(),
+                source,
+            }
+        }
+    })?;
+
+    let involves_symlink = crate::is_symlink_or_reparse(&symlink_meta)
+        || symlink_within_allowed_roots(allowed_roots, target);
+
+    let canonical_target = match fs::canonicalize(target) {
+        Ok(canon) => canon,
+        Err(source) => {
+            if involves_symlink {
+                return Err(MediaError::SymlinkEscape(target.to_path_buf()));
+            }
+            if source.kind() == std::io::ErrorKind::NotFound {
+                return Err(MediaError::NotFound(target.to_path_buf()));
+            }
+            return Err(MediaError::Io {
+                path: target.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    let inside_allowed = canonical_roots
+        .iter()
+        .any(|root| canonical_target.starts_with(root) && canonical_target != *root);
+
+    if !inside_allowed {
+        if involves_symlink {
+            return Err(MediaError::SymlinkEscape(target.to_path_buf()));
+        }
+        return Err(MediaError::OutsideAllowedRoots(target.to_path_buf()));
+    }
+
+    let target_meta = fs::metadata(&canonical_target).map_err(|source| MediaError::Io {
+        path: canonical_target.clone(),
+        source,
+    })?;
+    if !target_meta.is_file() {
+        return Err(MediaError::NotAFile(canonical_target));
+    }
+
+    if !is_supported_media_path(target) || !is_supported_media_path(&canonical_target) {
+        return Err(MediaError::UnsupportedExtension(target.to_path_buf()));
+    }
+
+    Ok(canonical_target)
+}
+
+/// Safely delete a single media file after strict scope, symlink, and extension
+/// validation. Returns the canonical path that was deleted.
+pub fn delete_media_item(allowed_roots: &[PathBuf], target: &Path) -> Result<PathBuf, MediaError> {
+    let validated = validate_scoped_media_path(allowed_roots, target)?;
+    fs::remove_file(&validated).map_err(|source| MediaError::Io {
+        path: validated.clone(),
+        source,
+    })?;
+    Ok(validated)
+}
+
+/// Validate `target` and return its canonical parent directory for "Locate file"
+/// / "Show on disk" actions (G17.04).
+pub fn locate_media_parent_dir(
+    allowed_roots: &[PathBuf],
+    target: &Path,
+) -> Result<PathBuf, MediaError> {
+    let validated = validate_scoped_media_path(allowed_roots, target)?;
+    let parent = validated
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| MediaError::OutsideAllowedRoots(validated.clone()))?;
+    if !parent.is_dir() {
+        return Err(MediaError::NotADirectory(parent));
+    }
+    Ok(parent)
+}
+
+/// Validate and prepare a user-initiated share action (G17.06).
+///
+/// `ShareMediaAction::ExplicitUploadRequiresConsent { confirmed: false }` ALWAYS
+/// fails with `Err(MediaError::UploadConsentRequired)`.
+pub fn prepare_share_media(
+    allowed_roots: &[PathBuf],
+    target: &Path,
+    action: ShareMediaAction,
+) -> Result<ShareMediaOutcome, MediaError> {
+    match action {
+        ShareMediaAction::ExplicitUploadRequiresConsent { confirmed: false } => {
+            Err(MediaError::UploadConsentRequired)
+        }
+        ShareMediaAction::ExplicitUploadRequiresConsent { confirmed: true } => {
+            let validated = validate_scoped_media_path(allowed_roots, target)?;
+            Ok(ShareMediaOutcome::UploadAuthorized { path: validated })
+        }
+        ShareMediaAction::CopyFilePath => {
+            let validated = validate_scoped_media_path(allowed_roots, target)?;
+            Ok(ShareMediaOutcome::CopiedFilePath(
+                validated.to_string_lossy().into_owned(),
+            ))
+        }
+        ShareMediaAction::OpenContainingFolder => {
+            let parent = locate_media_parent_dir(allowed_roots, target)?;
+            Ok(ShareMediaOutcome::ContainingFolder(parent))
+        }
+    }
+}
+
+/// Safely enumerate screenshot files (`.png`, `.jpg`, `.jpeg`, `.webp`) under
+/// `root`, extracting capture timestamps from Steam/Aurora filename conventions
+/// (`YYYYMMDDHHMMSS_1.jpg`) with file modification time fallback.
+///
+/// Symlinks and reparse points are skipped so directory scans cannot escape
+/// `root` or loop infinitely. Every returned item has `local_only = true`.
+pub fn scan_screenshot_dir(root: &Path) -> Result<Vec<LocalMediaItem>, MediaError> {
+    if contains_traversal_or_invalid_component(root) {
+        return Err(MediaError::PathTraversal(root.to_path_buf()));
+    }
+    let root_meta = fs::metadata(root).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            MediaError::NotFound(root.to_path_buf())
+        } else {
+            MediaError::Io {
+                path: root.to_path_buf(),
+                source,
+            }
+        }
+    })?;
+    if !root_meta.is_dir() {
+        return Err(MediaError::NotADirectory(root.to_path_buf()));
+    }
+
+    let canonical_root = fs::canonicalize(root).map_err(|source| MediaError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+
+    let mut items = Vec::new();
+    scan_dir_recursive(&canonical_root, &canonical_root, 0, &mut items)?;
+
+    items.sort_by(|a, b| {
+        b.captured_epoch_secs
+            .cmp(&a.captured_epoch_secs)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(items)
+}
+
+fn scan_dir_recursive(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<LocalMediaItem>,
+) -> Result<(), MediaError> {
+    if depth > MAX_SCAN_DEPTH {
+        return Ok(());
+    }
+
+    let entries = fs::read_dir(dir).map_err(|source| MediaError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // Never follow symlinks or Windows junctions/reparse points during scan.
+        if crate::is_symlink_or_reparse(&meta) {
+            continue;
+        }
+
+        if meta.is_dir() {
+            // Skip Steam's generated thumbnail subdirectories from standalone indexing.
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case("thumbnails"))
+            {
+                continue;
+            }
+            scan_dir_recursive(root, &path, depth + 1, out)?;
+            continue;
+        }
+
+        if !meta.is_file() || !is_screenshot_path(&path) {
+            continue;
+        }
+
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        let id = rel.to_string_lossy().replace('\\', "/");
+        let app_id = infer_app_id_from_relative_path(rel);
+        let game_name = match app_id {
+            Some(id_num) => format!("App {id_num}"),
+            None => "Screenshots".to_string(),
+        };
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let captured_epoch_secs = parse_screenshot_timestamp_secs(file_name)
+            .unwrap_or_else(|| mtime_epoch_secs(&meta));
+
+        let thumbnail_path = find_sibling_thumbnail(&path);
+
+        let mut item = LocalMediaItem::new(
+            id,
+            app_id,
+            game_name,
+            MediaKind::Screenshot,
+            path,
+            captured_epoch_secs,
+            meta.len(),
+        );
+        item.thumbnail_path = thumbnail_path;
+        out.push(item);
+    }
+
+    Ok(())
+}
+
+fn find_sibling_thumbnail(screenshot_path: &Path) -> Option<PathBuf> {
+    let parent = screenshot_path.parent()?;
+    let file_name = screenshot_path.file_name()?;
+    let candidate = parent.join("thumbnails").join(file_name);
+    let meta = fs::symlink_metadata(&candidate).ok()?;
+    if crate::is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn infer_app_id_from_relative_path(rel: &Path) -> Option<u32> {
+    let parent = rel.parent()?;
+    for comp in parent.components().rev() {
+        if let Component::Normal(seg) = comp {
+            if let Some(s) = seg.to_str() {
+                if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(id) = s.parse::<u32>() {
+                        if id > 0 {
+                            return Some(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn mtime_epoch_secs(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t: SystemTime| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Parse a UTC Unix epoch timestamp from Steam/Aurora screenshot filenames.
+///
+/// Supported conventions:
+/// - Steam: `YYYYMMDDHHMMSS_1.jpg` (or any 14-digit prefix `YYYYMMDDHHMMSS`)
+/// - Aurora: `YYYYMMDD_HHMMSS...`, `aurora_YYYYMMDD_HHMMSS...`, `YYYY-MM-DD_HH-MM-SS...`
+pub fn parse_screenshot_timestamp_secs(file_name: &str) -> Option<u64> {
+    let stem = Path::new(file_name).file_stem()?.to_str()?;
+
+    // 1. Steam standard: 14 leading ASCII digits `YYYYMMDDHHMMSS` (e.g. `20260415183045_1`).
+    if stem.len() >= 14 && stem.as_bytes()[..14].iter().all(u8::is_ascii_digit) {
+        let next_ok = stem
+            .as_bytes()
+            .get(14)
+            .is_none_or(|b| !b.is_ascii_digit());
+        if next_ok {
+            if let Some(ts) = parse_compact_digits(&stem[..14]) {
+                return Some(ts);
+            }
+        }
+    }
+
+    // 2. Aurora prefixed or separated conventions: strip optional `aurora_` / `screenshot_` prefix.
+    let stripped = stem
+        .strip_prefix("aurora_")
+        .or_else(|| stem.strip_prefix("screenshot_"))
+        .unwrap_or(stem);
+
+    // `YYYYMMDD_HHMMSS` or `YYYYMMDD-HHMMSS`
+    if stripped.len() >= 15 {
+        let b = stripped.as_bytes();
+        if b[..8].iter().all(u8::is_ascii_digit)
+            && matches!(b[8], b'_' | b'-')
+            && b[9..15].iter().all(u8::is_ascii_digit)
+            && b.get(15).is_none_or(|c| !c.is_ascii_digit())
+        {
+            let compact = format!("{}{}", &stripped[..8], &stripped[9..15]);
+            if let Some(ts) = parse_compact_digits(&compact) {
+                return Some(ts);
+            }
+        }
+    }
+
+    // `YYYY-MM-DD_HH-MM-SS` or `YYYY-MM-DD-HH-MM-SS`
+    if stripped.len() >= 19 {
+        let b = stripped.as_bytes();
+        let seps_ok = b[4] == b'-'
+            && b[7] == b'-'
+            && matches!(b[10], b'_' | b'-' | b'T')
+            && b[13] == b'-'
+            && b[16] == b'-';
+        let digits_ok = b[0..4].iter().all(u8::is_ascii_digit)
+            && b[5..7].iter().all(u8::is_ascii_digit)
+            && b[8..10].iter().all(u8::is_ascii_digit)
+            && b[11..13].iter().all(u8::is_ascii_digit)
+            && b[14..16].iter().all(u8::is_ascii_digit)
+            && b[17..19].iter().all(u8::is_ascii_digit)
+            && b.get(19).is_none_or(|c| !c.is_ascii_digit());
+        if seps_ok && digits_ok {
+            let compact = format!(
+                "{}{}{}{}{}{}",
+                &stripped[0..4],
+                &stripped[5..7],
+                &stripped[8..10],
+                &stripped[11..13],
+                &stripped[14..16],
+                &stripped[17..19],
+            );
+            if let Some(ts) = parse_compact_digits(&compact) {
+                return Some(ts);
+            }
+        }
+    }
+
+    None
+}
+
+fn parse_compact_digits(digits: &str) -> Option<u64> {
+    if digits.len() != 14 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i64 = digits[0..4].parse().ok()?;
+    let month: u32 = digits[4..6].parse().ok()?;
+    let day: u32 = digits[6..8].parse().ok()?;
+    let hour: u32 = digits[8..10].parse().ok()?;
+    let minute: u32 = digits[10..12].parse().ok()?;
+    let second: u32 = digits[12..14].parse().ok()?;
+
+    civil_to_unix_secs(year, month, day, hour, minute, second)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> Option<u32> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap_year(year) { 29 } else { 28 }),
+        _ => None,
+    }
+}
+
+/// Convert a validated UTC civil date/time (year >= 1970) to Unix epoch seconds
+/// using Howard Hinnant's proleptic Gregorian algorithm.
+fn civil_to_unix_secs(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Option<u64> {
+    if !(1970..=9999).contains(&year) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let max_day = days_in_month(year, month)?;
+    if day < 1 || day > max_day {
+        return None;
+    }
+
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + (doe as i64) - 719_468;
+    if days_since_epoch < 0 {
+        return None;
+    }
+
+    let total_secs = (days_since_epoch as u64)
+        .checked_mul(86_400)?
+        .checked_add((hour as u64) * 3_600)?
+        .checked_add((minute as u64) * 60)?
+        .checked_add(second as u64)?;
+    Some(total_secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// Zero-dependency RAII temporary directory helper (no `tempfile` crate).
+    struct TempMediaDir {
+        path: PathBuf,
+    }
+
+    impl TempMediaDir {
+        fn new(tag: &str) -> Self {
+            let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir_name = format!(
+                "aurora-media-test-{tag}-{}-{seq}-{nanos}",
+                std::process::id()
+            );
+            let path = std::env::temp_dir().join(dir_name);
+            fs::create_dir_all(&path).expect("create temp media test dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn write_file(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+            let full = self.path.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).expect("create parent dirs");
+            }
+            fs::write(&full, bytes).expect("write test file");
+            full
+        }
+    }
+
+    impl Drop for TempMediaDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn sample_items() -> Vec<LocalMediaItem> {
+        let mut a = LocalMediaItem::new(
+            "a",
+            Some(440),
+            "Team Fortress 2",
+            MediaKind::Screenshot,
+            PathBuf::from("/shots/440/a.jpg"),
+            1_700_000_100,
+            150_000,
+        );
+        a.favorite = true;
+
+        let b = LocalMediaItem::new(
+            "b",
+            Some(440),
+            "Team Fortress 2",
+            MediaKind::Clip,
+            PathBuf::from("/shots/440/b.mp4"),
+            1_700_000_300,
+            5_000_000,
+        );
+
+        let mut c = LocalMediaItem::new(
+            "c",
+            Some(620),
+            "Portal 2",
+            MediaKind::Screenshot,
+            PathBuf::from("/shots/620/c.png"),
+            1_700_000_200,
+            400_000,
+        );
+        c.favorite = true;
+
+        let d = LocalMediaItem::new(
+            "d",
+            None,
+            "Desktop Capture",
+            MediaKind::Screenshot,
+            PathBuf::from("/shots/d.webp"),
+            1_700_000_050,
+            90_000,
+        );
+
+        vec![a, b, c, d]
+    }
+
+    #[test]
+    fn local_only_defaults_to_true_everywhere() {
+        let default_item = LocalMediaItem::default();
+        assert!(default_item.local_only);
+        assert!(!default_item.favorite);
+
+        let constructed = LocalMediaItem::new(
+            "x",
+            Some(570),
+            "Dota 2",
+            MediaKind::Screenshot,
+            PathBuf::from("x.png"),
+            100,
+            200,
+        );
+        assert!(constructed.local_only);
+
+        let json = r#"{
+            "id": "deser-1",
+            "app_id": 570,
+            "game_name": "Dota 2",
+            "kind": "Screenshot",
+            "file_path": "x.png",
+            "thumbnail_path": null,
+            "captured_epoch_secs": 100,
+            "size_bytes": 200,
+            "width": null,
+            "height": null,
+            "favorite": false
+        }"#;
+        let deserialized: LocalMediaItem =
+            serde_json::from_str(json).expect("deserialize without local_only");
+        assert!(deserialized.local_only);
+    }
+
+    #[test]
+    fn query_media_filters_and_sorts_correctly() {
+        let items = sample_items();
+
+        // NewestFirst (default)
+        let newest = query_media(&items, &MediaFilter::default());
+        let ids: Vec<&str> = newest.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "c", "a", "d"]);
+
+        // OldestFirst
+        let oldest = query_media(
+            &items,
+            &MediaFilter {
+                sort: MediaSortOrder::OldestFirst,
+                ..Default::default()
+            },
+        );
+        let ids: Vec<&str> = oldest.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["d", "a", "c", "b"]);
+
+        // LargestFirst
+        let largest = query_media(
+            &items,
+            &MediaFilter {
+                sort: MediaSortOrder::LargestFirst,
+                ..Default::default()
+            },
+        );
+        let ids: Vec<&str> = largest.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "c", "a", "d"]);
+
+        // ByGame (case-insensitive game_name, then newest within game)
+        let by_game = query_media(
+            &items,
+            &MediaFilter {
+                sort: MediaSortOrder::ByGame,
+                ..Default::default()
+            },
+        );
+        let ids: Vec<&str> = by_game.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["d", "c", "b", "a"]);
+
+        // Filter by app_id + kind
+        let tf2_clips = query_media(
+            &items,
+            &MediaFilter {
+                app_id: Some(440),
+                kind: Some(MediaKind::Clip),
+                ..Default::default()
+            },
+        );
+        assert_eq!(tf2_clips.len(), 1);
+        assert_eq!(tf2_clips[0].id, "b");
+
+        // Filter favorites_only
+        let favs = query_media(
+            &items,
+            &MediaFilter {
+                favorites_only: true,
+                sort: MediaSortOrder::NewestFirst,
+                ..Default::default()
+            },
+        );
+        let fav_ids: Vec<&str> = favs.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(fav_ids, vec!["c", "a"]);
+    }
+
+    #[test]
+    fn group_by_game_aggregates_counts_and_bytes() {
+        let items = sample_items();
+        let summaries = group_by_game(&items);
+        assert_eq!(summaries.len(), 3);
+
+        assert_eq!(summaries[0].game_name, "Desktop Capture");
+        assert_eq!(summaries[0].app_id, None);
+        assert_eq!(summaries[0].total_count, 1);
+        assert_eq!(summaries[0].screenshot_count, 1);
+        assert_eq!(summaries[0].clip_count, 0);
+        assert_eq!(summaries[0].favorite_count, 0);
+        assert_eq!(summaries[0].total_bytes, 90_000);
+
+        assert_eq!(summaries[1].game_name, "Portal 2");
+        assert_eq!(summaries[1].app_id, Some(620));
+        assert_eq!(summaries[1].total_count, 1);
+        assert_eq!(summaries[1].favorite_count, 1);
+
+        assert_eq!(summaries[2].game_name, "Team Fortress 2");
+        assert_eq!(summaries[2].app_id, Some(440));
+        assert_eq!(summaries[2].total_count, 2);
+        assert_eq!(summaries[2].screenshot_count, 1);
+        assert_eq!(summaries[2].clip_count, 1);
+        assert_eq!(summaries[2].favorite_count, 1);
+        assert_eq!(summaries[2].total_bytes, 5_150_000);
+        assert_eq!(summaries[2].latest_captured_epoch_secs, 1_700_000_300);
+    }
+
+    #[test]
+    fn validate_scoped_media_path_blocks_traversal_outside_and_non_media() {
+        let tmp = TempMediaDir::new("scope-check");
+        let allowed = tmp.path().join("screenshots");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&allowed).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let valid_png = tmp.write_file("screenshots/440/20260415120000_1.png", b"png-bytes");
+        let non_media = tmp.write_file("screenshots/440/notes.txt", b"not an image");
+        let outside_jpg = tmp.write_file("outside/secret.jpg", b"outside-bytes");
+
+        let roots = vec![allowed.clone()];
+
+        // Valid media succeeds
+        let canon = validate_scoped_media_path(&roots, &valid_png).expect("valid media");
+        assert_eq!(canon, fs::canonicalize(&valid_png).unwrap());
+
+        // Traversal via `..` is strictly rejected even if it lands inside or outside
+        let traversal = allowed.join("440").join("..").join("..").join("outside").join("secret.jpg");
+        assert!(matches!(
+            validate_scoped_media_path(&roots, &traversal),
+            Err(MediaError::PathTraversal(_))
+        ));
+
+        let inner_traversal = allowed.join("440").join("..").join("440").join("20260415120000_1.png");
+        assert!(matches!(
+            validate_scoped_media_path(&roots, &inner_traversal),
+            Err(MediaError::PathTraversal(_))
+        ));
+
+        // Direct path outside allowed roots is rejected
+        assert!(matches!(
+            validate_scoped_media_path(&roots, &outside_jpg),
+            Err(MediaError::OutsideAllowedRoots(_))
+        ));
+
+        // Non-media extension inside allowed root is rejected
+        assert!(matches!(
+            validate_scoped_media_path(&roots, &non_media),
+            Err(MediaError::UnsupportedExtension(_))
+        ));
+
+        // Directory inside allowed root is rejected
+        let sub_dir = allowed.join("440");
+        assert!(matches!(
+            validate_scoped_media_path(&roots, &sub_dir),
+            Err(MediaError::NotAFile(_))
+        ));
+
+        // Empty allowed roots rejected
+        assert!(matches!(
+            validate_scoped_media_path(&[], &valid_png),
+            Err(MediaError::NoAllowedRoots)
+        ));
+    }
+
+    #[test]
+    fn validate_scoped_media_path_blocks_escaping_symlink() {
+        let tmp = TempMediaDir::new("symlink-escape");
+        let allowed = tmp.path().join("screenshots");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&allowed).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let outside_file = tmp.write_file("outside/private.jpg", b"secret-jpg");
+        let link_path = allowed.join("escape.jpg");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_file, &link_path).expect("create unix symlink");
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(&outside_file, &link_path).is_err() {
+                // Windows without Developer Mode / SeCreateSymbolicLinkPrivilege cannot create symlinks.
+                return;
+            }
+        }
+
+        let roots = vec![allowed];
+        let err = validate_scoped_media_path(&roots, &link_path)
+            .expect_err("escaping symlink must be rejected");
+        assert!(
+            matches!(err, MediaError::SymlinkEscape(_)),
+            "expected SymlinkEscape, got {err:?}"
+        );
+
+        // Deleting via escaping symlink must also fail and preserve the outside file.
+        assert!(matches!(
+            delete_media_item(&roots, &link_path),
+            Err(MediaError::SymlinkEscape(_))
+        ));
+        assert!(outside_file.exists());
+    }
+
+    #[test]
+    fn delete_and_locate_media_item_respect_scope() {
+        let tmp = TempMediaDir::new("delete-locate");
+        let allowed = tmp.path().join("shots");
+        let outside = tmp.path().join("other");
+        fs::create_dir_all(&allowed).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let shot = tmp.write_file("shots/620/20260415183045_1.jpg", b"jpeg-data");
+        let outside_shot = tmp.write_file("other/keep.jpg", b"keep-me");
+        let text_file = tmp.write_file("shots/620/readme.txt", b"keep-text");
+        let roots = vec![allowed];
+
+        // Locate parent directory succeeds for valid media
+        let parent = locate_media_parent_dir(&roots, &shot).expect("locate parent");
+        assert_eq!(parent, fs::canonicalize(shot.parent().unwrap()).unwrap());
+
+        // Locate rejects outside file and non-media
+        assert!(matches!(
+            locate_media_parent_dir(&roots, &outside_shot),
+            Err(MediaError::OutsideAllowedRoots(_))
+        ));
+        assert!(matches!(
+            locate_media_parent_dir(&roots, &text_file),
+            Err(MediaError::UnsupportedExtension(_))
+        ));
+
+        // Delete refuses outside and non-media files without removing them
+        assert!(delete_media_item(&roots, &outside_shot).is_err());
+        assert!(outside_shot.exists());
+        assert!(delete_media_item(&roots, &text_file).is_err());
+        assert!(text_file.exists());
+
+        // Delete removes valid scoped media file
+        let deleted = delete_media_item(&roots, &shot).expect("delete valid shot");
+        assert!(!deleted.exists());
+        assert!(!shot.exists());
+    }
+
+    #[test]
+    fn share_media_action_enforces_mandatory_upload_consent() {
+        let tmp = TempMediaDir::new("share-consent");
+        let allowed = tmp.path().join("shots");
+        fs::create_dir_all(&allowed).unwrap();
+        let shot = tmp.write_file("shots/20260415183045_1.png", b"png-data");
+        let roots = vec![allowed];
+
+        // Unconfirmed upload MUST ALWAYS fail with UploadConsentRequired
+        let err = prepare_share_media(
+            &roots,
+            &shot,
+            ShareMediaAction::ExplicitUploadRequiresConsent { confirmed: false },
+        )
+        .expect_err("unconfirmed upload must fail");
+        assert!(matches!(err, MediaError::UploadConsentRequired));
+
+        // Confirmed upload succeeds for validated scoped path
+        let authorized = prepare_share_media(
+            &roots,
+            &shot,
+            ShareMediaAction::ExplicitUploadRequiresConsent { confirmed: true },
+        )
+        .expect("confirmed upload succeeds");
+        assert_eq!(
+            authorized,
+            ShareMediaOutcome::UploadAuthorized {
+                path: fs::canonicalize(&shot).unwrap()
+            }
+        );
+
+        // CopyFilePath returns canonical path string
+        let copied = prepare_share_media(&roots, &shot, ShareMediaAction::CopyFilePath)
+            .expect("copy path");
+        assert_eq!(
+            copied,
+            ShareMediaOutcome::CopiedFilePath(
+                fs::canonicalize(&shot).unwrap().to_string_lossy().into_owned()
+            )
+        );
+
+        // OpenContainingFolder returns canonical parent dir
+        let folder = prepare_share_media(&roots, &shot, ShareMediaAction::OpenContainingFolder)
+            .expect("open folder");
+        assert_eq!(
+            folder,
+            ShareMediaOutcome::ContainingFolder(
+                fs::canonicalize(shot.parent().unwrap()).unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn scan_screenshot_dir_parses_timestamps_thumbnails_and_app_ids() {
+        let tmp = TempMediaDir::new("scan-dir");
+        let root = tmp.path().join("userdata");
+        fs::create_dir_all(&root).unwrap();
+
+        // Steam convention: 2024-02-29 12:00:00 UTC (leap day) = 1709208000
+        let leap_shot = tmp.write_file("userdata/440/screenshots/20240229120000_1.jpg", b"jpg");
+        let leap_thumb = tmp.write_file(
+            "userdata/440/screenshots/thumbnails/20240229120000_1.jpg",
+            b"thumb",
+        );
+        // Aurora convention: 2026-04-15 18:30:45 UTC = 1776277845
+        let _aurora_shot = tmp.write_file("userdata/aurora_20260415_183045.webp", b"webp-data");
+        // Non-timestamp filename falls back to mtime
+        let _fallback_shot = tmp.write_file("userdata/manual_capture.PNG", b"png-data");
+        // Non-screenshot files must be ignored
+        let _ignored_txt = tmp.write_file("userdata/440/screenshots/notes.txt", b"ignored");
+        let _ignored_mp4 = tmp.write_file("userdata/440/screenshots/clip.mp4", b"ignored-clip");
+
+        let items = scan_screenshot_dir(&root).expect("scan screenshot dir");
+        assert_eq!(items.len(), 3, "thumbnails and non-images must not be indexed");
+        assert!(items.iter().all(|i| i.local_only && i.kind == MediaKind::Screenshot));
+
+        let leap_item = items
+            .iter()
+            .find(|i| i.file_path == fs::canonicalize(&leap_shot).unwrap())
+            .expect("leap shot indexed");
+        assert_eq!(leap_item.app_id, Some(440));
+        assert_eq!(leap_item.captured_epoch_secs, 1_709_208_000);
+        assert_eq!(
+            leap_item.thumbnail_path,
+            Some(fs::canonicalize(&leap_thumb).unwrap())
+        );
+
+        let aurora_item = items
+            .iter()
+            .find(|i| i.id.ends_with("aurora_20260415_183045.webp"))
+            .expect("aurora shot indexed");
+        assert_eq!(aurora_item.app_id, None);
+        assert_eq!(aurora_item.captured_epoch_secs, 1_776_277_845);
+
+        let fallback_item = items
+            .iter()
+            .find(|i| i.id.ends_with("manual_capture.PNG"))
+            .expect("fallback shot indexed");
+        assert!(fallback_item.captured_epoch_secs > 0);
+    }
+
+    #[test]
+    fn parse_screenshot_timestamp_handles_valid_and_invalid_names() {
+        // 1970-01-01 00:00:00 UTC
+        assert_eq!(parse_screenshot_timestamp_secs("19700101000000_1.jpg"), Some(0));
+        // 2024-02-29 12:00:00 UTC (leap year)
+        assert_eq!(
+            parse_screenshot_timestamp_secs("20240229120000_1.jpg"),
+            Some(1_709_208_000)
+        );
+        // 2023-02-29 is invalid (non-leap year)
+        assert_eq!(parse_screenshot_timestamp_secs("20230229120000_1.jpg"), None);
+        // ISO-like hyphenated Aurora format
+        assert_eq!(
+            parse_screenshot_timestamp_secs("2026-04-15_18-30-45.png"),
+            Some(1_776_277_845)
+        );
+        // Random text
+        assert_eq!(parse_screenshot_timestamp_secs("my_screenshot.png"), None);
+    }
+}
