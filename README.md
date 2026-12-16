@@ -34,7 +34,7 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 
 ### Feature acceptance
 
-**Feature checks passed: 424/842 (50.4%).** 30 failed, 182 blocked, 206 untested. 3 unsupported checks are excluded.
+**Feature checks passed: 426/842 (50.6%).** 30 failed, 182 blocked, 204 untested. 3 unsupported checks are excluded.
 
 | Module | In scope | Passed | Failed | Blocked | Untested | Excluded |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -44,11 +44,11 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 | Home, library and installation | 97 | 64 | 4 | 14 | 15 | 0 |
 | Game launch, overlay and cloud saves | 112 | 45 | 3 | 27 | 37 | 3 |
 | Controllers and in-game keyboard | 40 | 12 | 2 | 7 | 19 | 0 |
-| System controls, performance and suspend | 82 | 45 | 2 | 9 | 26 | 0 |
-| Store, social features and community | 79 | 52 | 4 | 11 | 12 | 0 |
+| System controls, performance and suspend | 82 | 46 | 2 | 9 | 25 | 0 |
+| Store, social features and community | 79 | 53 | 4 | 11 | 11 | 0 |
 | Decky Loader and plugin UI host | 40 | 22 | 1 | 5 | 12 | 0 |
 | Plugin features and interoperability | 159 | 18 | 6 | 97 | 38 | 0 |
-| **Total** | 842 | 424 | 30 | 182 | 206 | 3 |
+| **Total** | 842 | 426 | 30 | 182 | 204 | 3 |
 
 [Feature evidence](docs/odin3-features.zh-CN.md) tracks the latest documented result across builds. Each in-scope check counts once. A saved setting and its effect in a running game are separate checks. Scenario verdicts remain independent.
 
