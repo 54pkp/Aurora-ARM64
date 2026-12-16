@@ -2116,6 +2116,7 @@ async fn serve<'a>(
                             }
                         }
                     }
+                    Some("storage_sync") if matches!(msg["op"].as_str(), Some("set" | "remove" | "clear")) => {}
                     _=>{
                         teardown_view(
                             &mut fence,
