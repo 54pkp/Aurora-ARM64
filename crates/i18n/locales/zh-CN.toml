@@ -3974,3 +3974,4 @@
 "Required by item #{parent}. No other details are cached." = "项目 #{parent} 依赖此项。缓存中没有更多详情。"
 "Removing this task may stop automatic updates for this version." = "移除此任务后，可能会跳过该版本的自动更新。"
 "Canceling may delete partial files and stop automatic updates for this version." = "取消下载可能会删除未完成的文件，并跳过该版本的自动更新。"
+"Could not get the manifest request code from Steam. Try again later." = "无法从 Steam 获取下载清单请求码。请稍后重试。"

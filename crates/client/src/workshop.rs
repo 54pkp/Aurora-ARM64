@@ -214,7 +214,7 @@ async fn depot_item(
     limit_kbps: u64,
 ) -> Result<u64, String> {
     let key = crate::download::depot_key(conn, app, app).await.map_err(|e| e.to_string())?;
-    let code = crate::download::request_code(conn, app, app, gid, "public").await;
+    let code = crate::download::request_code(conn, app, app, gid, "public").await?;
     let raw = cdn.manifest(app, gid, code).await.map_err(|e| e.to_string())?;
     let mut manifest = depot::Manifest::from_cdn(&raw).map_err(|e| e.to_string())?;
     manifest.decrypt_names(&key).map_err(|e| e.to_string())?;

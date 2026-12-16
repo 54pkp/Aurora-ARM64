@@ -406,6 +406,17 @@ fn open_dependency(bp: &mut BigPicture, link: DependencyLink, now: f64) {
     bp.replace_top(Page::Workshop(bp.workshop.owner, link.app, Some(link.child)), now);
 }
 
+fn finish_list(bp: &mut BigPicture, activated: Option<ListAnchor>, now: f64, height: f32) -> f32 {
+    if let Some(anchor) = activated {
+        bp.workshop.list_anchor = Some(anchor);
+        bp.workshop.restore_on_list = true;
+        anchor_item(bp, anchor.owner, anchor.app, anchor.item);
+        bp.open(Page::Workshop(anchor.owner, anchor.app, Some(anchor.item)), now);
+    }
+    // The outer frame still clamps the outgoing list's scroller after open().
+    height
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                    owner: SteamId, app: AppId, selected: Option<u64>) -> f32 {
     let viewer = super::super::identity::viewer(&f.app.state);
@@ -512,6 +523,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         }
         if ids.is_empty() { caption(ui, f, &mut y, t!("No cached Workshop records.")); }
         let mut first_item = !reveal_focus;
+        let mut activated = None;
         for &id in &ids {
             let Some((label, hint)) = bp.workshop.detail(app, id).map(|item| {
                 (format_item_label(id, &item.title), item.summary())
@@ -523,31 +535,25 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             }
             let bounds = rect(y);
             let hit = compact_row(bp, ui, f, item_key, bounds, icons::CUBE, &label, hint);
-            if hit.focused {
-                bp.workshop.list_anchor = Some(ListAnchor {
+            if hit.focused || (hit.activated && active) {
+                let anchor = ListAnchor {
                     owner,
                     app,
                     item: id,
                     neighbor: adjacent_neighbor(&ids, id),
-                });
-                if reveal_focus && !f.view.contains_rect(bounds) {
+                };
+                bp.workshop.list_anchor = Some(anchor);
+                // The row may still be visible at pos while target would scroll it away.
+                if reveal_focus {
                     bp.scroller("page").reveal(y - top, y - top + bounds.height(), f.view.height(), 12.0 * s);
                 }
-            }
-            if hit.activated && active {
-                bp.workshop.list_anchor = Some(ListAnchor {
-                    owner,
-                    app,
-                    item: id,
-                    neighbor: adjacent_neighbor(&ids, id),
-                });
-                bp.workshop.restore_on_list = true;
-                anchor_item(bp, owner, app, id);
-                bp.open(Page::Workshop(owner, app, Some(id)), f.now);
-                return 0.0;
+                if hit.activated && active {
+                    activated = Some(anchor);
+                }
             }
             y += 74.0 * s;
         }
+        return finish_list(bp, activated, f.now, y - top + 24.0 * s);
     }
     y - top + 24.0 * s
 }
@@ -941,6 +947,29 @@ mod tests {
         assert_eq!(child.subscription(), Some(true));
         assert_eq!(child.display_title(h.dependency_context(11, 8).unwrap().1), "Updated");
         assert_eq!(h.related_rows(11, 7)[0].1, "Updated");
+    }
+
+    #[test]
+    fn opening_detail_preserves_list_target_through_the_outgoing_frame_clamp() {
+        let mut bp = BigPicture::default();
+        let list = Page::Workshop(41, 11, None);
+        bp.open(list.clone(), 1.0);
+        let key = format!("{}/page", list.key());
+        let sc = bp.scroller("page");
+        sc.pos = 740.0;
+        sc.target = 760.0;
+        let anchor = ListAnchor { owner: 41, app: 11, item: 11, neighbor: Some(12) };
+        let height = finish_list(&mut bp, Some(anchor), 2.0, 1800.0);
+        assert_eq!(bp.page(), Page::Workshop(41, 11, Some(11)));
+        // The renderer captured this key before drawing, even though the page changed.
+        bp.scroll.get_mut(&key).unwrap().clamp(height, 600.0);
+        bp.back(3.0);
+        assert_eq!(bp.page(), list);
+        assert_eq!(bp.focus.current, Some(item_row_id(41, 11, 11)));
+        assert!(bp.workshop.restore_on_list);
+        let sc = bp.scroller("page");
+        assert_eq!(sc.pos, 740.0);
+        assert_eq!(sc.target, 760.0);
     }
 
     #[test]

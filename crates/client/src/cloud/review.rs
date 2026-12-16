@@ -38,6 +38,7 @@ struct Transfer {
     plan: super::Plan,
     local: Option<String>,
     remote: Option<String>,
+    tombstones: BTreeSet<Tombstone>,
 }
 
 // Only for the live dialog. These filesystem identities must not be
@@ -150,6 +151,7 @@ impl Review {
     // The scan's BTreeMap gives a stable order across Check and Sync.
     pub(super) fn track_transfer(
         &mut self, plan: super::Plan, name: &str, path: &Path, local: Option<&str>, remote: Option<&RemoteFile>,
+        tombstones: &[Tombstone],
     ) {
         if matches!(plan, super::Plan::Download | super::Plan::Upload) {
             self.transfers.push(Transfer {
@@ -158,6 +160,7 @@ impl Review {
                 plan,
                 local: local.map(str::to_owned),
                 remote: remote.map(|r| r.sha.clone()),
+                tombstones: tombstones.iter().cloned().collect(),
             });
         }
     }
@@ -194,6 +197,7 @@ impl Review {
         local: &str,
         remote: &RemoteFile,
         base: Option<&String>,
+        tombstones: &[Tombstone],
     ) -> bool {
         // A missing cloud digest cannot authenticate a later choice, even
         // when both size and timestamp are identical.
@@ -210,7 +214,7 @@ impl Review {
                     remote: remote.sha.clone(),
                     base: base.cloned(),
                     metadata: [c.local_time, c.local_size, c.cloud_time, c.cloud_size],
-                    tombstones: BTreeSet::new(),
+                    tombstones: tombstones.iter().cloned().collect(),
                 },
             )
             .is_none()
@@ -1030,7 +1034,7 @@ mod cloud_policy {
             time: 2,
             size: 8,
         };
-        assert!(review.observe(&row, Path::new(path), &local.repeat(40), &file, None));
+        assert!(review.observe(&row, Path::new(path), &local.repeat(40), &file, None, &[]));
         row
     }
 
@@ -1102,11 +1106,51 @@ mod cloud_policy {
     }
 
     #[test]
+    fn persisted_copy_cannot_hide_changed_tombstones_in_a_reviewed_batch() {
+        use super::super::Plan;
+        let deleted = |raw: &str| Tombstone {
+            raw: raw.into(),
+            state: proto::ECloudStoragePersistState::KECloudStoragePersistStateDeleted,
+            time: Some(10), size: None, sha: None,
+        };
+        let slot = deleted("save//slot");
+        let index = deleted("save//index");
+        let row = CloudConflict {
+            name: "save/slot".into(), local_time: 1, cloud_time: 2, local_size: 8, cloud_size: 8,
+        };
+        let scan = |review: &mut Review, slots: &[Tombstone], indexes: &[Tombstone]| {
+            let remote = RemoteFile { raw: row.name.clone(), sha: "b".repeat(40), time: 2, size: 8 };
+            assert!(review.observe(&row, Path::new("save/slot"), &"a".repeat(40), &remote, None, slots));
+            let companion = RemoteFile { raw: "save/index".into(), ..remote };
+            review.track_transfer(Plan::Download, "save/index", Path::new("save/index"), None, Some(&companion), indexes);
+        };
+        let check = |slots: &[Tombstone], indexes: &[Tombstone], expected: Decision| {
+            let mut old = Review::new(&target(), None, None);
+            scan(&mut old, std::slice::from_ref(&slot), std::slice::from_ref(&index));
+            let mut report = CloudReport { app_id: 7, conflicts: vec![row.clone()], ..Default::default() };
+            let prior = old.publish(&mut report).unwrap();
+            let mut now = Review::new(&target(), Some(prior), report.review.as_ref());
+            scan(&mut now, slots, indexes);
+            let names = [row.name.clone()];
+            assert_eq!(now.decide(Mode::Sync, &names, &[]), expected);
+            assert_eq!(now.decide(Mode::Sync, &[], &names), expected);
+        };
+        let slots = std::slice::from_ref(&slot);
+        let indexes = std::slice::from_ref(&index);
+        check(slots, indexes, Decision::Apply);
+        check(&[], indexes, Decision::Refresh);
+        check(&[Tombstone { time: Some(11), ..slot.clone() }], indexes, Decision::Refresh);
+        check(&[slot.clone(), deleted(r"save\slot")], indexes, Decision::Refresh);
+        check(slots, &[], Decision::Refresh);
+        check(slots, &[Tombstone { time: Some(11), ..index.clone() }], Decision::Refresh);
+    }
+
+    #[test]
     fn changed_uncontested_slot_cannot_ride_an_earlier_answer() {
         use super::super::Plan;
         let transfer = |review: &mut Review, version: &str| {
             let file = RemoteFile { raw: "index".into(), sha: version.repeat(40), time: 9, size: 4 };
-            review.track_transfer(Plan::Download, "index", Path::new("index"), None, Some(&file));
+            review.track_transfer(Plan::Download, "index", Path::new("index"), None, Some(&file), &[]);
         };
         for (before, after, expected) in [
             (Some("a"), Some("a"), Decision::Apply),
@@ -1237,7 +1281,7 @@ mod cloud_policy {
         for kind in [ErrorKind::NotFound, ErrorKind::PermissionDenied, ErrorKind::NotADirectory] {
             let mut now = Review::new(&target(), None, None);
             let row = add(&mut now, "slot", "library/card/save", "a", "b", "slot");
-            now.track_transfer(Plan::Download, "related", Path::new("library/card/other"), None, None);
+            now.track_transfer(Plan::Download, "related", Path::new("library/card/other"), None, None, &[]);
             let parents = now.parent_ids(|_| Err(kind.into()));
             assert!(parents.is_none());
             now.bind(Binding { scope: "same-roots".into(), parents });
@@ -1267,7 +1311,7 @@ mod cloud_policy {
             time: 2,
             size: 8,
         };
-        assert!(!now.observe(&row, Path::new("save"), &"a".repeat(40), &missing, None));
+        assert!(!now.observe(&row, Path::new("save"), &"a".repeat(40), &missing, None, &[]));
         report.errors.clear();
         assert!(now.publish(&mut report).is_none() && report.review.is_none());
     }
@@ -1293,7 +1337,8 @@ mod cloud_policy {
                 Path::new("save"),
                 &"a".repeat(40),
                 &remote,
-                (!forged).then_some(&base)
+                (!forged).then_some(&base),
+                &[],
             ));
             assert_eq!(now.decide(Mode::Sync, &names, &[]), Decision::Refresh);
         }
@@ -1369,8 +1414,8 @@ mod cloud_policy {
             time: 1_767_225_800,
             size: 88,
         };
-        assert!(initial.observe(&row1, &slot1, &sha_local1, &remote1, None));
-        assert!(initial.observe(&row2, &slot2, &sha_local2, &remote2, None));
+        assert!(initial.observe(&row1, &slot1, &sha_local1, &remote1, None, &[]));
+        assert!(initial.observe(&row2, &slot2, &sha_local2, &remote2, None, &[]));
 
         // Dual-side summary exposes BOTH local & cloud counts, timestamps, sizes, paths, and consequences.
         let summary = initial.summary();
@@ -1411,8 +1456,8 @@ mod cloud_policy {
         };
         let published = initial.publish(&mut report).expect("review should publish");
         let mut answering = Review::new(&target(), Some(published), report.review.as_ref());
-        assert!(answering.observe(&row1, &slot1, &sha_local1, &remote1, None));
-        assert!(answering.observe(&row2, &slot2, &sha_local2, &remote2, None));
+        assert!(answering.observe(&row1, &slot1, &sha_local1, &remote1, None, &[]));
+        assert!(answering.observe(&row2, &slot2, &sha_local2, &remote2, None, &[]));
 
         assert_eq!(
             answering.resolve_choice(Mode::Sync, &summary.default_choice),

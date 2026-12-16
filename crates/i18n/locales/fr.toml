@@ -4004,3 +4004,4 @@
 "Required by item #{parent}. No other details are cached." = "Cet élément est requis par l’élément nº {parent}. Aucune autre information n’est en cache."
 "Removing this task may stop automatic updates for this version." = "Retirer cette tâche peut empêcher la mise à jour automatique vers cette version."
 "Canceling may delete partial files and stop automatic updates for this version." = "L’annulation peut supprimer les fichiers partiels et empêcher la mise à jour automatique vers cette version."
+"Could not get the manifest request code from Steam. Try again later." = "Impossible d’obtenir le code de requête du manifeste auprès de Steam. Réessayez plus tard."

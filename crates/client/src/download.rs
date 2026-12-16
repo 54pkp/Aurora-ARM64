@@ -166,8 +166,16 @@ fn classify_depot_key(r: CMsgClientGetDepotDecryptionKeyResponse, depot: u32) ->
     Ok(r.depot_encryption_key().to_vec())
 }
 
-pub(crate) async fn request_code(conn: &Connection, app: AppId, depot: u32, gid: u64, branch: &str) -> u64 {
-    conn.call::<_, CContentServerDirectoryGetManifestRequestCodeResponse>(
+const REQUEST_CODE_FAILED: &str = "Could not get the manifest request code from Steam. Try again later.";
+
+// Only a successful reply can select the zero-code manifest path. Never
+// forward transport details or server-provided text to reports or logs.
+fn manifest_code(reply: net::Result<CContentServerDirectoryGetManifestRequestCodeResponse>) -> Result<u64, &'static str> {
+    reply.map(|r| r.manifest_request_code()).map_err(|_| REQUEST_CODE_FAILED)
+}
+
+pub(crate) async fn request_code(conn: &Connection, app: AppId, depot: u32, gid: u64, branch: &str) -> Result<u64, &'static str> {
+    let reply = conn.call(
         "ContentServerDirectory.GetManifestRequestCode#1",
         &CContentServerDirectoryGetManifestRequestCodeRequest {
             app_id: Some(app),
@@ -177,9 +185,8 @@ pub(crate) async fn request_code(conn: &Connection, app: AppId, depot: u32, gid:
             branch_password_hash: None,
         },
     )
-    .await
-    .map(|r| r.manifest_request_code())
-    .unwrap_or(0)
+    .await;
+    manifest_code(reply)
 }
 
 fn matches_manifest(manifest: &depot::Manifest, depot: u32, gid: u64) -> bool {
@@ -320,7 +327,7 @@ pub(crate) async fn run_tracked(
                 continue;
             }
         };
-        let code = request_code(&conn, app.app_id, d.id, gid, &req.branch).await;
+        let code = request_code(&conn, app.app_id, d.id, gid, &req.branch).await?;
         let raw = cdn.manifest(d.id, gid, code).await.map_err(|e| e.to_string())?;
         let mut manifest = depot::Manifest::from_cdn(&raw).map_err(|e| e.to_string())?;
         if !matches_manifest(&manifest, d.id, gid) {
@@ -664,6 +671,26 @@ fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, d
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_code_preserves_successful_zero_and_nonzero_replies() {
+        for code in [None, Some(0), Some(u64::MAX)] {
+            let reply = CContentServerDirectoryGetManifestRequestCodeResponse { manifest_request_code: code };
+            assert_eq!(manifest_code(Ok(reply)), Ok(code.unwrap_or_default()));
+        }
+    }
+
+    #[test]
+    fn manifest_code_failure_never_becomes_a_request_or_exposes_service_text() {
+        for error in [net::Error::Timeout, net::Error::Disconnected, net::Error::Truncated,
+            net::Error::EResult(2, "private server detail".into())]
+        {
+            let reason = manifest_code(Err(error)).unwrap_err();
+            assert_eq!(reason, REQUEST_CODE_FAILED);
+            assert_eq!(Failure::from(reason).message, REQUEST_CODE_FAILED);
+            assert_eq!(String::from(reason), REQUEST_CODE_FAILED);
+        }
+    }
 
     #[test]
     fn retained_depots_protect_shared_files_and_unknown_owners() {

@@ -770,6 +770,26 @@ struct RemoteFile {
     size: u64,
 }
 
+// Prefer the canonical spelling, then the lexically first raw name. The
+// same listing in another order must select the same upload destination.
+fn insert_remote(files: &mut HashMap<String, RemoteFile>, key: String, file: RemoteFile) -> Result<(), &'static str> {
+    use std::collections::hash_map::Entry;
+    match files.entry(key) {
+        Entry::Vacant(entry) => { entry.insert(file); }
+        Entry::Occupied(mut entry) => {
+            let old = entry.get();
+            if old.sha != file.sha {
+                return Err(ownership::PAUSED);
+            }
+            let key = entry.key();
+            if (file.raw != *key, &file.raw, file.time, file.size) < (old.raw != *key, &old.raw, old.time, old.size) {
+                entry.insert(file);
+            }
+        }
+    }
+    Ok(())
+}
+
 // A forgotten or deleted file has no downloadable copy, but a new deletion
 // must invalidate a pending "keep local" answer. Several raw names may
 // normalize to one slot. Their order in the changelist is immaterial.
@@ -1027,15 +1047,11 @@ pub(crate) async fn sync_reviewed(
             });
             continue;
         }
-        if remote.get(&key).is_some_and(|r| r.sha != hex(f.sha_file())) {
-            return ownership::pause(report, ownership::PAUSED);
+        let file = RemoteFile { raw: name, sha: hex(f.sha_file()), time: f.time_stamp(), size: f.raw_file_size() as u64 };
+        if let Err(reason) = insert_remote(&mut remote, key, file) {
+            return ownership::pause(report, reason);
         }
         report.cloud_bytes += f.raw_file_size() as u64;
-        // A file under its clean name beats one under an old `//` name.
-        if remote.get(&key).is_some_and(|r| r.raw == key) {
-            continue;
-        }
-        remote.insert(key, RemoteFile { raw: name, sha: hex(f.sha_file()), time: f.time_stamp(), size: f.raw_file_size() as u64 });
     }
     report.cloud_files = remote.len() as u32;
     report.files = remote.iter().map(|(name, r)| model::CloudFile { raw: r.raw.clone(), name: name.clone(), size: r.size, time: r.time }).collect();
@@ -1151,7 +1167,7 @@ pub(crate) async fn sync_reviewed(
             }
             Plan::Conflict
         } else { plan };
-        review.track_transfer(plan, name, path, local_sha.as_deref(), r);
+        review.track_transfer(plan, name, path, local_sha.as_deref(), r, tombstones);
         match plan {
             Plan::Same => {
                 report.up_to_date += 1;
@@ -1164,7 +1180,7 @@ pub(crate) async fn sync_reviewed(
                 let r = r.expect("conflict needs a cloud file");
                 let local = local_sha.expect("conflict needs a local file");
                 let row = CloudConflict { name: name.clone(), local_time: mtime(path), cloud_time: r.time, local_size, cloud_size: r.size };
-                if !review.observe(&row, path, &local, r, snap.files.get(name)) {
+                if !review.observe(&row, path, &local, r, snap.files.get(name), tombstones) {
                     report.errors.push((name.clone(), "Could not verify the conflicting save versions.".into()));
                 }
                 conflicts.push((name, path, r, local, local_size));
@@ -2066,6 +2082,29 @@ mod tests {
             assert!(!documents_twin(known, path, &local, |k| remote.contains_key(k)));
             assert!(!documents_twin(missing, Path::new("remote/Slot"), &local, |k| remote.contains_key(k)));
             assert!(!documents_twin(missing, path, &BTreeMap::new(), |k| remote.contains_key(k)));
+        }
+    }
+
+    #[test]
+    fn equal_sha_aliases_select_the_same_raw_target_in_any_order() {
+        let canonical = "save/slot";
+        let first = "save//slot";
+        let second = r"save\slot";
+        let file = |raw: &str, sha: &str| RemoteFile {
+            raw: raw.into(), sha: sha.repeat(40), time: 3, size: 4,
+        };
+        for names in [
+            vec![first, second], vec![second, first],
+            vec![canonical, second, first], vec![first, canonical, second], vec![second, first, canonical],
+        ] {
+            let mut files = HashMap::new();
+            for &name in &names {
+                insert_remote(&mut files, clean_name(name), file(name, "a")).unwrap();
+            }
+            assert_eq!(files.len(), 1);
+            let expected = if names.contains(&canonical) { canonical } else { first };
+            assert_eq!(upload_name(canonical, files.get(canonical)), expected);
+            assert_eq!(insert_remote(&mut files, clean_name(second), file(second, "b")), Err(ownership::PAUSED));
         }
     }
 
