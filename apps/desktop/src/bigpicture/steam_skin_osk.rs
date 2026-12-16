@@ -17,8 +17,8 @@ use ui::widgets as w;
 // Exact SteamOS / Steam Deck Game Mode OSK palette
 // ---------------------------------------------------------------------------
 
-/// Outer OSK panel backdrop (`#171a21`).
-pub const OSK_BACKDROP: Color32 = Color32::from_rgb(0x17, 0x1a, 0x21);
+/// Outer OSK panel backdrop (`#23262e`, matching `virtualkeyboard.css`).
+pub const OSK_BACKDROP: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
 /// Standard character / space keycap fill (`#2a2f3a`).
 pub const KEY_IDLE: Color32 = Color32::from_rgb(0x2a, 0x2f, 0x3a);
 /// Modifier / utility keycap fill (`#1f242e`).
@@ -29,8 +29,8 @@ pub const KEY_FOCUSED: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
 pub const KEY_FOCUS_TEXT: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
 /// SteamOS signature blue accent for Enter, active modifiers, focus ring (`#1a9fff`).
 pub const KEY_ACCENT: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
-/// Pinyin / IME candidate strip surface (`#1b2838`).
-pub const CANDIDATE_BAR: Color32 = Color32::from_rgb(0x1b, 0x28, 0x38);
+/// Pinyin / IME candidate strip surface (`#0e141b`, matching `virtualkeyboard.css`).
+pub const CANDIDATE_BAR: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
 
 /// Primary keycap label ink on dark surfaces.
 pub const KEY_TEXT: Color32 = Color32::from_rgb(0xe6, 0xed, 0xf3);
@@ -53,10 +53,10 @@ pub const OSK_HEIGHT_RATIO: f32 = 0.42;
 pub const OSK_MIN_HEIGHT: f32 = 240.0;
 /// Maximum panel height on tall viewports.
 pub const OSK_MAX_HEIGHT: f32 = 380.0;
-/// Nominal Pinyin / IME candidate strip height in logical px.
-pub const CANDIDATE_BAR_HEIGHT: f32 = 40.0;
+/// Nominal Pinyin / IME candidate strip height in logical px (`>= 44px` touch floor).
+pub const CANDIDATE_BAR_HEIGHT: f32 = 44.0;
 /// Nominal bottom controller hint bar height in logical px.
-pub const FOOTER_BAR_HEIGHT: f32 = 34.0;
+pub const FOOTER_BAR_HEIGHT: f32 = 40.0;
 /// Nominal horizontal & vertical gap between keycaps in logical px.
 pub const KEY_GAP: f32 = 5.0;
 /// Nominal vertical padding around the keycap grid.
@@ -861,13 +861,17 @@ mod tests {
 
     #[test]
     fn palette_constants_match_steamos_hex() {
-        assert_eq!(OSK_BACKDROP, Color32::from_rgb(0x17, 0x1a, 0x21));
+        assert_eq!(OSK_BACKDROP, Color32::from_rgb(0x23, 0x26, 0x2e));
+        assert_ne!(OSK_BACKDROP, Color32::from_rgb(0x17, 0x1a, 0x21));
         assert_eq!(KEY_IDLE, Color32::from_rgb(0x2a, 0x2f, 0x3a));
         assert_eq!(KEY_MODIFIER, Color32::from_rgb(0x1f, 0x24, 0x2e));
         assert_eq!(KEY_FOCUSED, Color32::from_rgb(0xff, 0xff, 0xff));
         assert_eq!(KEY_FOCUS_TEXT, Color32::from_rgb(0x0e, 0x14, 0x1b));
         assert_eq!(KEY_ACCENT, Color32::from_rgb(0x1a, 0x9f, 0xff));
-        assert_eq!(CANDIDATE_BAR, Color32::from_rgb(0x1b, 0x28, 0x38));
+        assert_eq!(CANDIDATE_BAR, Color32::from_rgb(0x0e, 0x14, 0x1b));
+        assert_ne!(CANDIDATE_BAR, Color32::from_rgb(0x1b, 0x28, 0x38));
+        assert!(CANDIDATE_BAR_HEIGHT >= 44.0);
+        assert!(FOOTER_BAR_HEIGHT >= 40.0);
     }
 
     #[test]

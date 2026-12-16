@@ -49,6 +49,14 @@ const fn hex(rgb: u32) -> Color32 {
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
+/// Shared SteamOS Game Mode `sp.css` palette constants aligned with [`super::steam_sp_tokens::SpPalette`].
+pub const STEAM_BG_DEEP: Color32 = hex(0x0E141B);
+pub const STEAM_CANVAS: Color32 = hex(0x141A21);
+pub const STEAM_SURFACE: Color32 = hex(0x23262E);
+pub const STEAM_BORDER: Color32 = hex(0x3D4450);
+pub const STEAM_ACCENT_BLUE: Color32 = hex(0x1A9FFF);
+pub const STEAM_PLAY_GREEN: Color32 = hex(0x59BF40);
+
 /// Built-in Big Picture / Steam Game Mode theme identities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ThemeKind {
@@ -447,6 +455,27 @@ impl BigPictureTokens {
     pub fn scaled_focus_ring_px(&self, scale_factor: f32) -> f32 {
         let scale = scale_factor.max(1.0);
         self.focus_ring_stroke_px.max(MIN_FOCUS_RING_STROKE_PX) * scale
+    }
+
+    /// SteamOS Game Mode `sp.css`-calibrated token set (`#0e141b`, `#141a21`,
+    /// `#23262e`, `#3d4450`, `#1a9fff`, `#59bf40`) guaranteed to satisfy WCAG 2.1 AA.
+    pub fn steam_game_mode() -> Self {
+        Self {
+            dark: true,
+            bg: STEAM_BG_DEEP,
+            surface: STEAM_CANVAS,
+            raised: STEAM_SURFACE,
+            text_primary: hex(0xDCDEDF),
+            text_muted: hex(0x8B929A),
+            focus_ring: Color32::WHITE,
+            focus_ring_stroke_px: MIN_FOCUS_RING_STROKE_PX,
+            danger_bg: hex(0xC62828),
+            danger_fg: Color32::WHITE,
+            danger_text: hex(0xFF7A70),
+            accent: STEAM_ACCENT_BLUE,
+            on_accent: STEAM_BG_DEEP,
+            border: STEAM_BORDER,
+        }
     }
 }
 
@@ -1035,5 +1064,26 @@ mod tests {
         assert_eq!(metadata(ThemeKind::Square).corner_radius, 0);
         assert_eq!(metadata(ThemeKind::Metro).corner_radius, 0);
         assert!(metadata(ThemeKind::HighContrast).high_contrast);
+    }
+
+    #[test]
+    fn steam_game_mode_tokens_match_sp_css_and_pass_wcag_aa() {
+        assert_eq!(STEAM_BG_DEEP, hex(0x0E141B));
+        assert_eq!(STEAM_CANVAS, hex(0x141A21));
+        assert_eq!(STEAM_SURFACE, hex(0x23262E));
+        assert_eq!(STEAM_BORDER, hex(0x3D4450));
+        assert_eq!(STEAM_ACCENT_BLUE, hex(0x1A9FFF));
+        assert_eq!(STEAM_PLAY_GREEN, hex(0x59BF40));
+
+        let tokens = BigPictureTokens::steam_game_mode();
+        let report = audit_legibility(&tokens);
+        assert!(
+            report.passes_wcag_aa(),
+            "steam_game_mode tokens must pass WCAG 2.1 AA: {report:?}"
+        );
+        assert!(contrast_ratio(STEAM_PLAY_GREEN, STEAM_SURFACE) >= MIN_FOCUS_RING_CONTRAST);
+        assert!(contrast_ratio(STEAM_BG_DEEP, STEAM_PLAY_GREEN) >= MIN_TEXT_CONTRAST);
+        assert_ne!(tokens.surface, hex(0x1B2838));
+        assert_ne!(tokens.raised, hex(0x1B2838));
     }
 }
