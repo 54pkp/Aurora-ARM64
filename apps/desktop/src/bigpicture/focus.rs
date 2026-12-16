@@ -104,9 +104,15 @@ impl Focus {
         // The first position seen is just where the cursor already was (the
         // window appeared under it): only a move after that counts.
         let pos = ui.input(|i| i.pointer.latest_pos());
-        self.pointer_moved = matches!((self.last_pointer, pos), (Some(a), Some(b)) if (a - b).length() > 1.0) && now - self.opened > 0.6;
+        let gamepad_input = dir.is_some() || press;
+        self.pointer_moved = !gamepad_input
+            && matches!((self.last_pointer, pos), (Some(a), Some(b)) if (a - b).length() > 1.0)
+            && now - self.opened > 0.6;
         if pos.is_some() {
             self.last_pointer = pos;
+        }
+        if gamepad_input {
+            self.by_pointer = false;
         }
         if let Some(d) = dir {
             step(self, d, now);
@@ -132,8 +138,13 @@ impl Focus {
     fn step(&mut self, dir: Dir, now: f64) {
         self.by_pointer = false;
         let Some(from) = self.current.and_then(|c| self.last.iter().find(|i| i.id == c)).copied() else {
-            self.current = self.last.first().map(|i| i.id);
-            self.moved = true;
+            self.current = self
+                .last
+                .iter()
+                .find(|i| i.place == Place::Page)
+                .or_else(|| self.last.first())
+                .map(|i| i.id);
+            self.moved = self.current.is_some();
             return;
         };
         match nearest(&self.last, from.rect, dir) {
@@ -230,6 +241,9 @@ impl Focus {
             .or_else(|| self.items.first().map(|i| i.id));
         let changed = next != self.current;
         self.current = next;
+        if changed && self.current.is_some() {
+            self.by_pointer = false;
+        }
         self.ring_target = None;
         changed && self.current.is_some()
     }
@@ -532,6 +546,157 @@ mod tests {
         assert_eq!(focus.last_dir, None);
         assert!(!focus.moved);
         assert!(focus.items.is_empty());
+    }
+
+    #[test]
+    fn touch_tap_recovers_visible_gamepad_focus_on_very_next_directional_input() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
+        let top = Id::unique("touch-top");
+        let bottom = Id::unique("touch-bottom");
+        let top_rect = Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(200.0, 50.0));
+        let bottom_rect = Rect::from_min_size(egui::pos2(40.0, 120.0), egui::vec2(200.0, 50.0));
+        let mut focus = Focus { current: Some(bottom), ..Default::default() };
+
+        // Frame 1: initial layout establishes pointer baseline past the 0.6s open guard.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                events: vec![egui::Event::PointerMoved(egui::pos2(350.0, 260.0))],
+                ..Default::default()
+            },
+            |ui| {
+                focus.begin(ui, None, false);
+                focus.item(ui, top, top_rect, screen, Place::Page);
+                focus.item(ui, bottom, bottom_rect, screen, Place::Page);
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(focus.current, Some(bottom));
+
+        // Frame 2a: touch/pointer down on `top`.
+        let tap_pos = top_rect.center();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(2.0),
+                events: vec![
+                    egui::Event::PointerMoved(tap_pos),
+                    egui::Event::PointerButton {
+                        pos: tap_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                focus.begin(ui, None, false);
+                focus.item(ui, top, top_rect, screen, Place::Page);
+                focus.item(ui, bottom, bottom_rect, screen, Place::Page);
+            },
+        );
+        out.textures_delta.clear();
+
+        // Frame 2b: touch/pointer release activates `top` and focuses it.
+        let mut tapped = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(2.05),
+                events: vec![egui::Event::PointerButton {
+                    pos: tap_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                focus.begin(ui, None, false);
+                tapped = focus.item(ui, top, top_rect, screen, Place::Page).activated;
+                focus.item(ui, bottom, bottom_rect, screen, Place::Page);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(tapped);
+        assert_eq!(focus.current, Some(top));
+        assert!(!focus.by_pointer);
+
+        // Frame 3: very next D-pad Down arrives alongside finger-lift pointer jitter (>1px)
+        // still over `top`. Directional input must move directly to `bottom` on the first press
+        // and paint a visible focus ring around `bottom` without snapping back to `top`.
+        let jitter_pos = tap_pos + egui::vec2(4.0, 2.0);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(2.1),
+                events: vec![egui::Event::PointerMoved(jitter_pos)],
+                ..Default::default()
+            },
+            |ui| {
+                focus.begin(ui, Some(Dir::Down), false);
+                focus.item(ui, top, top_rect, screen, Place::Page);
+                focus.item(ui, bottom, bottom_rect, screen, Place::Page);
+                focus.paint_ring(ui, &Theme::default(), 1.0, 10.0, screen);
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(focus.current, Some(bottom));
+        assert!(!focus.by_pointer);
+        assert!(focus.moved);
+        let ring_rects: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => Some(rect.rect),
+            _ => None,
+        }).collect();
+        assert_eq!(ring_rects.len(), 6);
+        assert_eq!(ring_rects.last().unwrap().center(), bottom_rect.center());
+    }
+
+    #[test]
+    fn stale_focus_after_touch_recovers_to_page_item_on_first_direction_and_clears_pointer_flag() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
+        let bar = Id::unique("top-bar-tab");
+        let page = Id::unique("first-page-item");
+        let gone = Id::unique("dismissed-touch-target");
+        let bar_rect = Rect::from_min_size(egui::pos2(20.0, 10.0), egui::vec2(100.0, 30.0));
+        let page_rect = Rect::from_min_size(egui::pos2(20.0, 80.0), egui::vec2(160.0, 50.0));
+        let mut focus = Focus { current: Some(gone), by_pointer: true, ..Default::default() };
+
+        // Populate `last` with Bar before Page.
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
+            |ui| {
+                focus.begin(ui, None, false);
+                focus.item(ui, bar, bar_rect, screen, Place::Bar);
+                focus.item(ui, page, page_rect, screen, Place::Page);
+            },
+        );
+        out.textures_delta.clear();
+
+        // Next directional press recovers directly to the first Page item without losing focus.
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(1.2), ..Default::default() },
+            |ui| {
+                focus.begin(ui, Some(Dir::Down), false);
+                focus.item(ui, bar, bar_rect, screen, Place::Bar);
+                focus.item(ui, page, page_rect, screen, Place::Page);
+                focus.paint_ring(ui, &Theme::default(), 1.0, 10.0, screen);
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(focus.current, Some(page));
+        assert!(!focus.by_pointer);
+        assert!(focus.moved);
+        let ring_rects: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => Some(rect.rect),
+            _ => None,
+        }).collect();
+        assert_eq!(ring_rects.len(), 6);
+        assert_eq!(ring_rects.last().unwrap().center(), page_rect.center());
     }
 }
 

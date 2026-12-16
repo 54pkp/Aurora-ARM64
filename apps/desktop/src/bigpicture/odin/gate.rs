@@ -221,8 +221,10 @@ impl Gate {
 
     fn send_chord(&mut self, trigger: ChordTrigger, key: Key, now: Instant) -> Step {
         // Before the first frame maps, never let a duplicate chord bounce
-        // queue a close right behind the initial open trigger.
+        // queue a close right behind the initial open trigger. Update the
+        // debounce window so a bounce right after map cannot slip through.
         if !self.visible && self.open_sent {
+            let _ = self.debouncer.try_accept(trigger, now);
             return Step::Ignore;
         }
         if !self.debouncer.try_accept(trigger, now) {
@@ -339,7 +341,7 @@ impl Gate {
 
     fn release(&mut self) -> Step {
         *self = Self {
-            blocked: self.blocked,
+            blocked: self.blocked | self.held,
             debouncer: self.debouncer,
             ..Self::default()
         };
@@ -1048,5 +1050,54 @@ mod tests {
             builtin: true,
         }));
         assert_eq!(router.ordered_pads(), vec![odin.as_str(), usb.as_str()]);
+    }
+
+    #[test]
+    fn guide_a_and_guide_x_pre_map_repress_and_drain_timeout_never_duplicate_or_trap_focus() {
+        use crate::bigpicture::quick_access::chord_bridge::CHORD_DEBOUNCE;
+
+        for (partner_action, expected_key) in [("ui_accept", Key::Quick), ("ui_action", Key::Keyboard)] {
+            let mut g = Gate::default();
+            let t0 = Instant::now();
+
+            // 1. Open via Guide+A / Guide+X, release both before map, then repress chord
+            //    past CHORD_DEBOUNCE while still unmapped: must stay ignored AND refresh debounce.
+            assert_eq!(g.event("ui_guide", 1.0, t0), Step::Acquire);
+            assert_eq!(g.event(partner_action, 1.0, t0), Step::Key(expected_key));
+            assert_eq!(g.event("ui_guide", 0.0, t0 + Duration::from_millis(10)), Step::Ignore);
+            assert_eq!(g.event(partner_action, 0.0, t0 + Duration::from_millis(15)), Step::Ignore);
+
+            let t_premap = t0 + CHORD_DEBOUNCE + Duration::from_millis(10);
+            assert_eq!(g.event("ui_guide", 1.0, t_premap), Step::Ignore);
+            assert_eq!(g.event(partner_action, 1.0, t_premap), Step::Ignore);
+            assert_eq!(g.event(partner_action, 0.0, t_premap + Duration::from_millis(5)), Step::Ignore);
+            assert_eq!(g.event("ui_guide", 0.0, t_premap + Duration::from_millis(10)), Step::Ignore);
+
+            // 2. Immediately after mapped(), a trailing bounce within CHORD_DEBOUNCE of t_premap
+            //    must NOT close the freshly mapped overlay.
+            g.mapped();
+            let t_postmap_bounce = t_premap + Duration::from_millis(40);
+            assert_eq!(g.event("ui_guide", 1.0, t_postmap_bounce), Step::Ignore);
+            assert_eq!(g.event(partner_action, 1.0, t_postmap_bounce), Step::Ignore);
+            assert_eq!(g.event("ui_guide", 0.0, t_postmap_bounce + Duration::from_millis(5)), Step::Ignore);
+            assert_eq!(g.event(partner_action, 0.0, t_postmap_bounce + Duration::from_millis(10)), Step::Ignore);
+
+            // 3. Intentional chord after CHORD_DEBOUNCE closes menu and drains held keys cleanly
+            //    back to game focus (Step::Release).
+            let t_close = t_premap + CHORD_DEBOUNCE;
+            assert_eq!(g.event("ui_guide", 1.0, t_close), Step::Ignore);
+            assert_eq!(g.event(partner_action, 1.0, t_close), Step::Key(expected_key));
+            assert_eq!(g.closed(t_close), Step::Ignore);
+            assert!(g.draining());
+            // If key-up events are lost, RELEASE_DRAIN_LIMIT forces release AND blocks still-held keys
+            // so their delayed release never re-triggers or leaks.
+            assert_eq!(g.due(t_close + RELEASE_DRAIN_LIMIT), Step::Release);
+            assert!(!g.is_captured());
+            assert!(!g.draining());
+            assert_eq!(g.event("ui_guide", 0.0, t_close + RELEASE_DRAIN_LIMIT + Duration::from_millis(10)), Step::Ignore);
+            assert_eq!(g.event(partner_action, 0.0, t_close + RELEASE_DRAIN_LIMIT + Duration::from_millis(15)), Step::Ignore);
+            assert!(!g.is_captured());
+            assert_eq!(g.deadline(), None);
+        }
     }
 }
