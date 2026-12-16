@@ -42,6 +42,7 @@ pub(crate) mod search_rank;
 mod settings;
 mod shortcuts;
 pub(crate) mod system;
+pub(crate) mod theme_tokens;
 
 use crate::app::SteamApp;
 use egui::{Align2, Color32, Id, Rect, Ui, pos2, vec2};
