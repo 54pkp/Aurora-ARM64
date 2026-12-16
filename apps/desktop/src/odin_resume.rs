@@ -40,6 +40,7 @@ impl TransitionTracker {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[allow(unused_imports)]
 pub(crate) use live::{Monitor, start};
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 #[allow(unused_imports)]

@@ -7,9 +7,9 @@
 //! a strict zero-DPMS-toggle guarantee for Qualcomm SM8750 DSI
 //! (`panel-chipone-icna35xx` wedges with `-110` if userland toggles DPMS).
 
-#![cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+#![allow(dead_code)]
 
-use model::AppId;
+type AppId = u32;
 use std::time::{Duration, Instant};
 
 /// Bounded post-wake reconnect grace budget (matches `session::INITIAL_CONNECT_BUDGET`).
