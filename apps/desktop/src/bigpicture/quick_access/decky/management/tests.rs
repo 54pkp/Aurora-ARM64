@@ -17,8 +17,8 @@ fn back_restores_parent_and_consumes_the_transition_once() {
     assert!(!page.is_open());
     assert!(!page.back(&mut section));
     let mut picker = None;
-    assert!(page.sync_picker(&mut picker));
-    assert!(!page.sync_picker(&mut picker));
+    assert!(page.sync_picker(&mut picker, &[]));
+    assert!(!page.sync_picker(&mut picker, &[]));
 }
 
 fn job(writing: bool) -> (Pending, mpsc::Sender<Result<Reply, Failure>>) {
@@ -124,4 +124,57 @@ async fn interrupted_refresh_cannot_erase_an_uncertain_change() {
         assert_eq!(page.notice, notice);
         assert!(page.pending.is_none() && page.catalog.is_none() && page.review.is_none());
     }
+}
+
+#[test]
+fn decky_plugin_order_persists_in_aurora_prefs_and_merges_new_plugins_at_end() {
+    use super::super::inventory::{Plugin, apply_saved_order, reorder_saved_order};
+
+    let mut prefs: crate::app::Prefs = serde_json::from_str("{}").unwrap();
+    assert!(prefs.decky_plugin_order.is_empty());
+
+    // Simulate Decky Loader reporting ["Alpha", "Beta", "Gamma"].
+    let loader_order = ["Alpha", "Beta", "Gamma"];
+    // User moves "Gamma" up above "Beta" in Manage Plugins.
+    let updated = reorder_saved_order(&prefs.decky_plugin_order, &loader_order, 2, true).unwrap();
+    assert_eq!(updated, ["Alpha", "Gamma", "Beta"]);
+    prefs.decky_plugin_order = updated;
+
+    // Persist through Aurora's Prefs JSON serialization (simulating restart).
+    let serialized = serde_json::to_string(&prefs).unwrap();
+    let restored: crate::app::Prefs = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(restored.decky_plugin_order, ["Alpha", "Gamma", "Beta"]);
+
+    // After restart, Decky Loader's own settings.json still reports ["Alpha", "Beta", "Gamma"]
+    // plus newly installed plugins "00-New" and "Delta". Aurora restores its saved order and
+    // merges newly installed plugins gracefully at the end without touching Loader settings.
+    let mut restarted_entries = vec![
+        manage::Entry { name: "Alpha".into(), version: Some("1.0".into()), hidden: false, disabled: false },
+        manage::Entry { name: "Beta".into(), version: Some("1.0".into()), hidden: false, disabled: false },
+        manage::Entry { name: "Gamma".into(), version: Some("1.0".into()), hidden: false, disabled: false },
+        manage::Entry { name: "00-New".into(), version: Some("1.0".into()), hidden: false, disabled: false },
+        manage::Entry { name: "Delta".into(), version: Some("1.0".into()), hidden: false, disabled: false },
+    ];
+    apply_saved_order(&mut restarted_entries, &restored.decky_plugin_order, |e| e.name.as_str());
+    let names: Vec<&str> = restarted_entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["Alpha", "Gamma", "Beta", "00-New", "Delta"]);
+
+    // Local inventory fallback also applies the same persisted order.
+    let mut inv = Inventory {
+        plugins: ["Delta", "Beta", "00-New", "Gamma", "Alpha"]
+            .into_iter()
+            .map(|name| Plugin {
+                name: name.into(),
+                version: Some("1.0".into()),
+                api_version: Some(1),
+                root: false,
+                status: Status::Unknown,
+                loaded_version: None,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    inv.apply_order(&restored.decky_plugin_order);
+    let local_names: Vec<&str> = inv.plugins.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(local_names, ["Alpha", "Gamma", "Beta", "00-New", "Delta"]);
 }

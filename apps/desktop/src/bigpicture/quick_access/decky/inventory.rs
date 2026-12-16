@@ -10,6 +10,7 @@ use std::path::Path;
 
 pub(super) const MAX_METADATA: u64 = 128 * 1024;
 pub(super) const MAX_PLUGINS: usize = 256;
+pub(super) const MAX_SAVED_ORDER: usize = MAX_PLUGINS * 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Status {
@@ -129,7 +130,83 @@ impl Plugin {
     }
 }
 
+/// Deduplicate and sanitize a persisted Aurora plugin order list.
+pub(super) fn sanitize_saved_order(saved_order: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(saved_order.len().min(MAX_SAVED_ORDER));
+    for name in saved_order {
+        if out.len() >= MAX_SAVED_ORDER {
+            break;
+        }
+        if displayable(name) && !out.iter().any(|existing| existing == name) {
+            out.push(name.clone());
+        }
+    }
+    out
+}
+
+/// Sort `items` according to Aurora's persisted `saved_order`, merging any
+/// newly installed plugins gracefully at the end in case-insensitive
+/// alphabetical order. Does not mutate Decky Loader's own `settings.json`.
+pub(super) fn apply_saved_order<T>(items: &mut [T], saved_order: &[String], name_of: impl Fn(&T) -> &str) {
+    let clean = sanitize_saved_order(saved_order);
+    if clean.is_empty() {
+        return;
+    }
+    let rank: std::collections::HashMap<&str, usize> = clean
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| (name.as_str(), idx))
+        .collect();
+    items.sort_by_cached_key(|item| {
+        let name = name_of(item);
+        match rank.get(name) {
+            Some(&pos) => (0u8, pos, String::new()),
+            None => (1u8, usize::MAX, name.to_lowercase()),
+        }
+    });
+}
+
+/// Compute the next persisted Aurora plugin order when moving the item at
+/// `index` up or down within `current_names`. Preserves temporarily absent
+/// entries from `saved_order` and merges newly installed plugins at the end.
+pub(super) fn reorder_saved_order(
+    saved_order: &[String],
+    current_names: &[&str],
+    index: usize,
+    move_up: bool,
+) -> Option<Vec<String>> {
+    let other = if move_up {
+        index.checked_sub(1)?
+    } else {
+        index.checked_add(1)?
+    };
+    let name = *current_names.get(index)?;
+    let neighbor = *current_names.get(other)?;
+    if !displayable(name) || !displayable(neighbor) || name == neighbor {
+        return None;
+    }
+    let mut merged = sanitize_saved_order(saved_order);
+    for &present in current_names {
+        if displayable(present) && !merged.iter().any(|existing| existing == present) {
+            if merged.len() >= MAX_SAVED_ORDER {
+                return None;
+            }
+            merged.push(present.to_owned());
+        }
+    }
+    let pos_a = merged.iter().position(|n| n == name)?;
+    let pos_b = merged.iter().position(|n| n == neighbor)?;
+    merged.swap(pos_a, pos_b);
+    Some(merged)
+}
+
 impl Inventory {
+    /// Order local plugins according to Aurora's persisted `saved_order`,
+    /// merging any newly installed plugins gracefully at the end.
+    pub(super) fn apply_order(&mut self, saved_order: &[String]) {
+        apply_saved_order(&mut self.plugins, saved_order, |p| p.name.as_str());
+    }
+
     pub fn scan() -> Self {
         let Some(home) = directories::BaseDirs::new() else {
             return Self {
@@ -275,5 +352,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.version, None);
+    }
+
+    #[test]
+    fn saved_order_persists_user_order_and_merges_new_plugins_at_end() {
+        let mk = |name: &str| Plugin {
+            name: name.into(),
+            version: Some("1.0.0".into()),
+            api_version: Some(1),
+            root: false,
+            status: Status::Loaded,
+            loaded_version: Some("1.0.0".into()),
+        };
+        let mut inv = Inventory {
+            plugins: vec![mk("Alpha"), mk("Beta"), mk("Gamma"), mk("00-BrandNew"), mk("Zeta")],
+            ..Default::default()
+        };
+        let saved = vec!["Gamma".into(), "AbsentPlugin".into(), "Alpha".into()];
+        inv.apply_order(&saved);
+        let names: Vec<&str> = inv.plugins.iter().map(|p| p.name.as_str()).collect();
+        // Known plugins keep exact saved order; newly installed plugins merge at the end alphabetically.
+        assert_eq!(names, ["Gamma", "Alpha", "00-BrandNew", "Beta", "Zeta"]);
+    }
+
+    #[test]
+    fn reorder_saved_order_swaps_neighbors_preserves_absent_and_merges_new_at_end() {
+        // First move with empty saved order seeds from current displayed order.
+        let current = ["Beta", "Alpha", "Gamma"];
+        let order = reorder_saved_order(&[], &current, 2, true).unwrap();
+        assert_eq!(order, ["Beta", "Gamma", "Alpha"]);
+
+        // Out-of-bounds moves are rejected.
+        assert!(reorder_saved_order(&order, &current, 0, true).is_none());
+        assert!(reorder_saved_order(&order, &current, 2, false).is_none());
+
+        // Preserves temporarily absent plugins while merging newly installed ones at the end.
+        let saved = vec!["Beta".into(), "Absent".into(), "Alpha".into()];
+        let with_new = ["Beta", "Alpha", "NewPlugin"];
+        let next = reorder_saved_order(&saved, &with_new, 2, true).unwrap();
+        assert_eq!(next, ["Beta", "Absent", "NewPlugin", "Alpha"]);
+
+        // Applying that order back displays ["Beta", "NewPlugin", "Alpha"] and keeps "Absent" for later.
+        let mut displayed = vec!["Alpha", "Beta", "NewPlugin"];
+        apply_saved_order(&mut displayed, &next, |s| s);
+        assert_eq!(displayed, ["Beta", "NewPlugin", "Alpha"]);
+
+        // Reinstalling "Absent" restores its preserved slot.
+        let mut reinstalled = vec!["Alpha", "Absent", "Beta", "NewPlugin"];
+        apply_saved_order(&mut reinstalled, &next, |s| s);
+        assert_eq!(reinstalled, ["Beta", "Absent", "NewPlugin", "Alpha"]);
+    }
+
+    #[test]
+    fn sanitize_saved_order_deduplicates_and_rejects_untrusted_entries() {
+        let dirty = vec![
+            "Alpha".into(),
+            "   ".into(),
+            "Bad\u{202e}Name".into(),
+            "Alpha".into(),
+            "Beta".into(),
+            "Line\nBreak".into(),
+        ];
+        assert_eq!(sanitize_saved_order(&dirty), ["Alpha", "Beta"]);
     }
 }

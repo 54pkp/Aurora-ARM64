@@ -157,6 +157,9 @@ pub struct Prefs {
     /// Subtle UI navigation sound effects in Big Picture (focus move, confirm, back, tab switch).
     #[serde(default = "yes")]
     pub ui_nav_sounds: bool,
+    /// User-reordered Decky plugin display order in Aurora (persisted in Aurora's config without overwriting Decky Loader's `settings.json`).
+    #[serde(default)]
+    pub decky_plugin_order: Vec<String>,
 }
 
 fn yes() -> bool {
@@ -259,6 +262,7 @@ impl Default for Prefs {
             bigpicture_hints: crate::bigpicture::ButtonHintMode::Auto,
             osk_touchpad_haptics: true,
             ui_nav_sounds: true,
+            decky_plugin_order: Vec::new(),
         }
     }
 }

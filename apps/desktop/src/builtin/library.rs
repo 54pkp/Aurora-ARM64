@@ -198,6 +198,15 @@ struct CustomGame {
     // This is not permission to share a title with plugins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prefix_owner: Option<SteamId>,
+    /// Optional custom cover path configured in Aurora (preserved on idempotent re-import).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_cover: Option<String>,
+    /// Optional user tags configured in Aurora (preserved on idempotent re-import).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
+    /// Optional collection names configured in Aurora (preserved on idempotent re-import).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    collections: Vec<String>,
 }
 
 impl CustomGame {
@@ -206,10 +215,8 @@ impl CustomGame {
     }
 
     fn matches_shortcut(&self, s: &local::shortcuts::Shortcut) -> bool {
-        self.exe.trim().trim_matches('"') == s.exe
-            && self.args.trim() == s.launch_options
-            && self.steam_app_id.is_none_or(|id| id == s.app_id)
-            && self.start_dir == s.start_dir
+        local::shortcuts::dedup_key(&self.exe, &self.start_dir, &self.args) == s.dedup_key()
+            && (s.app_id == 0 || self.steam_app_id.is_none_or(|id| id == s.app_id))
     }
 
     fn already_imported(&self, s: &local::shortcuts::Shortcut) -> bool {
@@ -2629,6 +2636,9 @@ impl Library {
                 steam_app_id: (s.app_id != 0).then_some(s.app_id),
                 prefix_owner: self.account.filter(|&owner| client::STANDALONE_ARM && owner != 0 && s.app_id != 0 && (s.hidden || s.name.trim().is_empty())),
                 visible_import_owner: self.account.filter(|&owner| owner != 0 && !s.hidden && !s.name.trim().is_empty()),
+                custom_cover: (!s.icon.trim().is_empty()).then_some(s.icon),
+                tags: Vec::new(),
+                collections: Vec::new(),
             });
         }
         self.custom.len() - before

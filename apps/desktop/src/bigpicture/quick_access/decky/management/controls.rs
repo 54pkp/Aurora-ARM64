@@ -1,11 +1,11 @@
 use super::super::{
     error_text,
-    inventory::{Inventory, Plugin, displayable},
+    inventory::{Inventory, Plugin, displayable, reorder_saved_order},
     paint,
 };
 use super::{
     CANCEL, Catalog, DrawerRows, Failure, GRANTS_BTN, GrantItem, GrantNotice, GrantReview, Notice,
-    Plan, Review, StageFailure, StageReview, manage, qa_id, staging,
+    PendingChange, Review, StageFailure, StageReview, manage, qa_id, staging,
 };
 use egui::{Align2, Id, pos2};
 use i18n::t;
@@ -102,7 +102,7 @@ impl Selection {
 
     pub(super) fn id(self, catalog: &Catalog) -> Option<Id> {
         match self {
-            Self::Loader(i) => catalog.state.plugins().get(i).map(selected_id),
+            Self::Loader(i) => catalog.entries().get(i).map(selected_id),
             Self::Local(i) => catalog.local.plugins.get(i).map(local_id),
         }
     }
@@ -225,13 +225,13 @@ pub(super) fn list(
             return Some(Intent::Review(Choice::Sort(!state.alphabetical())));
         }
     }
-    if state.plugins().is_empty() {
+    if catalog.entries().is_empty() {
         rows.note(t!("Decky Loader lists no plugins."));
     }
     if catalog.local.unavailable || catalog.local.truncated || catalog.local.unreadable > 0 {
         rows.note(t!("The local plugin list is incomplete. Some actions are unavailable."));
     }
-    for (index, entry) in state.plugins().iter().enumerate() {
+    for (index, entry) in catalog.entries().iter().enumerate() {
         let read_only = staging::is_npu_locked(&entry.name);
         let icon = if read_only {
             icons::LOCK
@@ -253,7 +253,7 @@ pub(super) fn list(
         }
     }
     for (i, plugin) in catalog.local.plugins.iter().enumerate() {
-        if state.plugins().iter().any(|entry| entry.name == plugin.name) {
+        if catalog.entries().iter().any(|entry| entry.name == plugin.name) {
             continue;
         }
         let read_only = staging::is_npu_locked(&plugin.name);
@@ -550,7 +550,7 @@ impl Catalog {
     }
 
     fn plugin(&self, index: usize) -> Result<(&Entry, &Plugin), Failure> {
-        verified_plugin(self.state.plugins(), &self.local, index)
+        verified_plugin(self.entries(), &self.local, index)
     }
 
     fn staging_record(&self, name: &str) -> Option<&staging::PluginRecord> {
@@ -560,20 +560,36 @@ impl Catalog {
         self.staging.as_ref()?.plugins.get(name)
     }
 
-    pub(super) fn prepare(&self, choice: Choice, selected: Option<usize>) -> Result<Plan, Failure> {
+    pub(super) fn prepare(
+        &self,
+        choice: Choice,
+        selected: Option<usize>,
+        saved_order: &[String],
+    ) -> Result<PendingChange, Failure> {
         match (choice, selected) {
-            (Choice::Sort(value), None) => self.state.set_alphabetical(value),
+            (Choice::Sort(value), None) => self.state.set_alphabetical(value).map(PendingChange::Loader),
             (Choice::Plugin(action), Some(index)) => {
                 validate_plugin_action(
                     self.state.loader_version(),
                     self.state.alphabetical(),
-                    self.state.plugins(),
+                    self.entries(),
                     &self.local,
                     index,
                     action,
                 )?;
+                if matches!(action, Action::MoveUp | Action::MoveDown) {
+                    let current_names: Vec<&str> = self.entries().iter().map(|e| e.name.as_str()).collect();
+                    let next_order = reorder_saved_order(
+                        saved_order,
+                        &current_names,
+                        index,
+                        action == Action::MoveUp,
+                    )
+                    .ok_or(Failure::Unavailable)?;
+                    return Ok(PendingChange::AuroraOrder(next_order));
+                }
                 let (_, plugin) = self.plugin(index)?;
-                self.state.prepare(plugin, action)
+                self.state.prepare(plugin, action).map(PendingChange::Loader)
             }
             _ => Err(Failure::Invalid),
         }
@@ -583,7 +599,7 @@ impl Catalog {
         let index = selected.ok_or(staging::StageError::NotInstalled)?;
         validate_rollback_target(
             self.state.loader_version(),
-            self.state.plugins(),
+            self.entries(),
             &self.local,
             self.staging.as_ref(),
             index,
@@ -616,7 +632,7 @@ impl Catalog {
                 return None;
             }
         };
-        let entry = self.state.plugins().get(index)?;
+        let entry = self.entries().get(index)?;
         detail_text(
             rows,
             if displayable(&entry.name) {
@@ -666,7 +682,7 @@ impl Catalog {
         let controls = plugin_controls(
             self.state.loader_version(),
             self.state.alphabetical(),
-            self.state.plugins(),
+            self.entries(),
             &self.local,
             self.staging.as_ref(),
             index,
@@ -793,7 +809,7 @@ impl Review {
                         rows.note(&t!(
                             "Move to position {position} of {total}",
                             position = position,
-                            total = catalog.state.plugins().len()
+                            total = catalog.entries().len()
                         ));
                     }
                 }

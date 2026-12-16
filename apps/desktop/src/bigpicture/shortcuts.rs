@@ -1203,4 +1203,102 @@ mod tests {
         assert_eq!(Sha256::digest(&disk_a).as_slice(), hash_a.as_slice());
         assert_eq!(Sha256::digest(&disk_b).as_slice(), hash_b.as_slice());
     }
+
+    #[test]
+    fn selective_import_same_exe_different_args_and_idempotent_reimport_preserve_metadata() {
+        use crate::builtin::library::Library;
+        use extensions::Extension as _;
+        use sha2::{Digest, Sha256};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let steam_root = tmp.path().join("steam");
+        let acct: u64 = model::account_to_steam_id(505);
+        let vdf_path = steam_root.join("userdata").join("505").join("config").join("shortcuts.vdf");
+        std::fs::create_dir_all(vdf_path.parent().unwrap()).unwrap();
+
+        // Three shortcuts: two share the exact same exe with different launch options, plus a third unchecked shortcut.
+        let vdf_bytes = encode_binary_vdf(&[
+            ("Shared Launcher - Profile A", "\"/opt/emu/runner.sh\"", "\"/opt/emu/\"", "--core snes --rom a.sfc", "\"/covers/a.png\"", 0, 0),
+            ("Shared Launcher - Profile B", "\"/opt/emu/runner.sh\"", "\"/opt/emu/\"", "--core gba --rom b.gba", "\"/covers/b.png\"", 0, 0),
+            ("Unchecked Game", "\"/opt/other/game.sh\"", "\"/opt/other/\"", "--solo", "\"/covers/c.png\"", 9003, 0),
+        ]);
+        std::fs::write(&vdf_path, &vdf_bytes).unwrap();
+        let vdf_hash = Sha256::digest(&vdf_bytes).to_vec();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let local = local::LocalState { steam_root, ..Default::default() };
+        let theme = ui::Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let mut lib = Library::default();
+        let mut state = client::State::default();
+        let login = client::Event::LoggedIn { steam_id: acct, account: "acct_505".into() };
+        state.apply(&login);
+
+        let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.on_event(&login, &mut ctx);
+        let discovered = lib.steam_shortcuts(&ctx);
+        assert_eq!(discovered.len(), 3);
+
+        // L04.05: Select ONLY Profile A (leave Profile B and Unchecked Game unchecked).
+        let mut picker = Picker::new(acct, discovered.clone(), String::new());
+        assert_eq!(picker.selected().count(), 0);
+        let idx_a = picker.entries.iter().position(|e| e.name == "Shared Launcher - Profile A").unwrap();
+        picker.entries[idx_a].selected = true;
+        let picks_a = picker.confirm(acct, &discovered).unwrap();
+        assert_eq!(picks_a.len(), 1);
+        assert_eq!(picks_a[0].name, "Shared Launcher - Profile A");
+        assert_eq!(lib.import_shortcuts(picks_a), 1);
+        assert_eq!(lib.shortcut_count(), 1);
+
+        // L04.06: Profile B shares the exact same exe & start_dir with different args -> still marked new and distinct.
+        let after_a = lib.steam_shortcuts(&ctx);
+        let prof_a_state = after_a.iter().find(|(s, _)| s.name == "Shared Launcher - Profile A").unwrap();
+        let prof_b_state = after_a.iter().find(|(s, _)| s.name == "Shared Launcher - Profile B").unwrap();
+        let unchecked_state = after_a.iter().find(|(s, _)| s.name == "Unchecked Game").unwrap();
+        assert!(!prof_a_state.1, "Profile A should be marked already imported");
+        assert!(prof_b_state.1, "Profile B with different args must remain distinct and importable");
+        assert!(unchecked_state.1, "Unchecked Game must not have been imported");
+
+        // Import Profile B explicitly as well.
+        let mut picker2 = Picker::new(acct, after_a.clone(), String::new());
+        let idx_b = picker2.entries.iter().position(|e| e.name == "Shared Launcher - Profile B").unwrap();
+        picker2.entries[idx_b].selected = true;
+        let picks_b = picker2.confirm(acct, &after_a).unwrap();
+        assert_eq!(lib.import_shortcuts(picks_b), 1);
+        assert_eq!(lib.shortcut_count(), 2);
+
+        // L04.07: Customize cover, tags, and collections metadata in Aurora, then re-import with whitespace-equivalent args.
+        let mut saved: serde_json::Value = serde_json::from_str(&lib.save().unwrap()).unwrap();
+        let custom = saved["custom"].as_array_mut().unwrap();
+        let entry_a = custom.iter_mut().find(|v| v["name"] == "Shared Launcher - Profile A").unwrap();
+        entry_a["custom_cover"] = serde_json::json!("/aurora/covers/custom-a.png");
+        entry_a["tags"] = serde_json::json!(["Retro", "SNES"]);
+        entry_a["collections"] = serde_json::json!(["Favorites", "Handheld"]);
+        lib.load(&saved.to_string());
+
+        let mut reimport_a = prof_a_state.0.clone();
+        reimport_a.launch_options = "  --core   snes   --rom a.sfc  ".into();
+        reimport_a.start_dir = "/opt/emu".into();
+        reimport_a.icon = "/steam/overwritten.png".into();
+        assert_eq!(lib.import_shortcuts(vec![reimport_a]), 0, "idempotent re-import must not duplicate");
+        assert_eq!(lib.shortcut_count(), 2);
+
+        let after_reimport: serde_json::Value = serde_json::from_str(&lib.save().unwrap()).unwrap();
+        let persisted_a = after_reimport["custom"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "Shared Launcher - Profile A")
+            .unwrap();
+        assert_eq!(persisted_a["custom_cover"], "/aurora/covers/custom-a.png");
+        assert_eq!(persisted_a["tags"], serde_json::json!(["Retro", "SNES"]));
+        assert_eq!(persisted_a["collections"], serde_json::json!(["Favorites", "Handheld"]));
+
+        // Steam's shortcuts.vdf remains byte-identical and SHA-256 unchanged.
+        let disk_bytes = std::fs::read(&vdf_path).unwrap();
+        assert_eq!(disk_bytes, vdf_bytes);
+        assert_eq!(Sha256::digest(&disk_bytes).as_slice(), vdf_hash.as_slice());
+    }
 }

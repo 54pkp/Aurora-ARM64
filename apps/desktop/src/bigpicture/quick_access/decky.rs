@@ -168,6 +168,7 @@ impl Panel {
                 ..Default::default()
             };
         }
+        let saved_order = f.app.prefs.decky_plugin_order.clone();
         let (tx, rx) = mpsc::channel();
         let isolated = std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1");
         let task = f.app._rt.spawn(async move {
@@ -182,8 +183,11 @@ impl Panel {
             } else {
                 loader::manage::inspect()
                     .await
-                    .map(|state| management::apply_to_picker(&mut local, &state))
+                    .map(|state| management::apply_to_picker(&mut local, &state, &saved_order))
             };
+            if runtime.is_err() && !saved_order.is_empty() {
+                local.apply_order(&saved_order);
+            }
             if tx.send(Snapshot { local, runtime }).is_ok() {
                 ctx.request_repaint();
             }
@@ -233,7 +237,7 @@ impl Panel {
             self.bound = Some(current);
             return self.management.show(rows, f);
         }
-        let returning = self.management.sync_picker(&mut self.snapshot);
+        let returning = self.management.sync_picker(&mut self.snapshot, &f.app.prefs.decky_plugin_order);
         if returning {
             rows.ui.ctx().request_repaint();
         }

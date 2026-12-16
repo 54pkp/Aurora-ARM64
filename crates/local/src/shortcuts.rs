@@ -18,6 +18,13 @@ pub struct Shortcut {
 }
 
 impl Shortcut {
+    /// Canonical deduplication key `(exe, start_dir, normalized_launch_options)`.
+    /// Two shortcuts sharing the same executable with different launch options
+    /// always produce distinct keys.
+    pub fn dedup_key(&self) -> (String, String, String) {
+        dedup_key(&self.exe, &self.start_dir, &self.launch_options)
+    }
+
     /// Compare the visible choice and the exact import payload. An icon
     /// refresh alone does not change the program the player selected.
     pub fn same_import(&self, current: &Self) -> bool {
@@ -69,8 +76,55 @@ fn norm_dir(s: &str) -> &str {
     if trimmed.is_empty() || trimmed.ends_with(':') { s } else { trimmed }
 }
 
+/// Normalize launch options for deduplication: trim outer whitespace and
+/// collapse runs of whitespace outside single/double quotes into a single
+/// space, while preserving quoted arguments verbatim.
+pub fn normalize_launch_options(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut quote: Option<char> = None;
+    let mut pending_space = false;
+    for c in raw.trim().chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => {
+                out.push(c);
+                quote = None;
+            }
+            (Some(_), c) => out.push(c),
+            (None, '"' | '\'') => {
+                if pending_space && !out.is_empty() {
+                    out.push(' ');
+                }
+                pending_space = false;
+                quote = Some(c);
+                out.push(c);
+            }
+            (None, c) if c.is_whitespace() => {
+                pending_space = true;
+            }
+            (None, c) => {
+                if pending_space && !out.is_empty() {
+                    out.push(' ');
+                }
+                pending_space = false;
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// Canonical deduplication key `(exe, start_dir, normalized_launch_options)`
+/// so shortcuts sharing the same executable path with different launch options
+/// are always treated as distinct entries.
+pub fn dedup_key(exe: &str, start_dir: &str, launch_options: &str) -> (String, String, String) {
+    let exe = exe.trim().trim_matches('"').to_owned();
+    let start_dir = norm_dir(start_dir.trim().trim_matches('"')).to_owned();
+    let launch_options = normalize_launch_options(launch_options);
+    (exe, start_dir, launch_options)
+}
+
 fn same_launch(a: &Shortcut, b: &Shortcut) -> bool {
-    a.exe == b.exe && a.launch_options == b.launch_options && norm_dir(&a.start_dir) == norm_dir(&b.start_dir)
+    a.dedup_key() == b.dedup_key()
 }
 
 fn distinct_launches(items: Vec<Shortcut>) -> Vec<Shortcut> {
@@ -639,5 +693,51 @@ mod tests {
         assert_eq!(Sha256::digest(&disk_a).as_slice(), hash_a.as_slice());
         assert_eq!(Sha256::digest(&disk_b).as_slice(), hash_b.as_slice());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dedup_key_distinguishes_same_exe_with_different_args_and_normalizes_whitespace() {
+        assert_eq!(
+            super::normalize_launch_options("  --profile   alpha\t--fullscreen  "),
+            "--profile alpha --fullscreen"
+        );
+        // Spaces inside quotes are preserved verbatim.
+        assert_ne!(
+            super::normalize_launch_options(r#"--title "My  Game""#),
+            super::normalize_launch_options(r#"--title "My Game""#)
+        );
+
+        let a = super::Shortcut {
+            name: "Launcher A".into(),
+            exe: "/usr/bin/retroarch".into(),
+            start_dir: "/games/roms/".into(),
+            launch_options: "-L core_a.so  rom1.sfc".into(),
+            app_id: 0,
+            ..Default::default()
+        };
+        let a_dup = super::Shortcut {
+            name: "Launcher A".into(),
+            exe: "/usr/bin/retroarch".into(),
+            start_dir: "/games/roms".into(),
+            launch_options: "  -L   core_a.so rom1.sfc  ".into(),
+            app_id: 0,
+            ..Default::default()
+        };
+        let b = super::Shortcut {
+            name: "Launcher B".into(),
+            exe: "/usr/bin/retroarch".into(),
+            start_dir: "/games/roms".into(),
+            launch_options: "-L core_b.so rom2.sfc".into(),
+            app_id: 0,
+            ..Default::default()
+        };
+
+        assert_eq!(a.dedup_key(), a_dup.dedup_key());
+        assert_ne!(a.dedup_key(), b.dedup_key());
+
+        let normalized = super::normalize_shortcuts(vec![a, a_dup, b]);
+        assert_eq!(normalized.len(), 2);
+        assert_eq!(normalized[0].name, "Launcher A");
+        assert_eq!(normalized[1].name, "Launcher B");
     }
 }

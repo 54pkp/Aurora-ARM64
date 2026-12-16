@@ -70,6 +70,7 @@ struct Review {
     account: SteamId,
     playing: Option<AppId>,
     quit_download: Option<AppId>,
+    active_download_count: usize,
     power: Option<PowerReview>,
 }
 
@@ -79,9 +80,50 @@ struct PowerReview {
     availability: Option<Availability>,
 }
 
-// Review exactly the item named in the warning, not progress or queue length.
+// Review the warned download item and the active/queued download count so a
+// newly started download always invalidates a stale confirmation even when the
+// minimum active AppId stays the same.
 fn quit_download(state: &client::State) -> Option<AppId> {
     active_downloads(state).map(|d| d.app_id).min().or_else(|| state.download_queue.first().copied())
+}
+
+fn active_download_count(state: &client::State) -> usize {
+    active_downloads(state).count()
+        + state
+            .download_queue
+            .iter()
+            .filter(|id| !state.downloads.get(id).is_some_and(is_active_download))
+            .count()
+}
+
+fn confirmation_download(view: View, state: &client::State) -> (Option<AppId>, usize) {
+    match view {
+        View::ConfirmQuit | View::ConfirmSignOut => (quit_download(state), active_download_count(state)),
+        // Locking the session does not interrupt a download, so it neither
+        // warns nor binds the confirmation to download state.
+        View::ConfirmSystem(action) if action != PowerAction::Lock => {
+            (quit_download(state), active_download_count(state))
+        }
+        _ => (None, 0),
+    }
+}
+
+fn review_snapshot(view: View, state: &client::State, power: &PowerStatus) -> (Review, Option<AppId>) {
+    let (download, download_count) = confirmation_download(view, state);
+    let power_review = match view {
+        View::ConfirmSystem(action) => {
+            Some(PowerReview { action, availability: power.confirm_availability(action) })
+        }
+        _ => None,
+    };
+    let review = Review {
+        account: state.steam_id,
+        playing: state.playing,
+        quit_download: download,
+        active_download_count: download_count,
+        power: power_review,
+    };
+    (review, download)
 }
 
 pub struct Menu {
@@ -358,25 +400,8 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         bp.power.probe();
         power = bp.power.snapshot();
     }
-    let download = match menu.view {
-        View::ConfirmQuit => quit_download(&f.app.state),
-        // Locking the session does not interrupt a download, so it neither
-        // warns nor binds the confirmation to download state.
-        View::ConfirmSystem(action) if action != PowerAction::Lock => quit_download(&f.app.state),
-        _ => None,
-    };
-    let power_review = match menu.view {
-        View::ConfirmSystem(action) => {
-            Some(PowerReview { action, availability: power.confirm_availability(action) })
-        }
-        _ => None,
-    };
-    let ready = menu.review(Review {
-        account: f.app.state.steam_id,
-        playing: f.app.state.playing,
-        quit_download: download,
-        power: power_review,
-    }, bp.in_game());
+    let (review_state, download) = review_snapshot(menu.view, &f.app.state, &power);
+    let ready = menu.review(review_state, bp.in_game());
     let cancelled = std::mem::take(&mut menu.cancelled);
     let active = !cancelled && focused && menu.closing.is_none();
     let footer = menu_footer(panel, s, menu.view);
@@ -568,11 +593,7 @@ fn main_rows(rows: &mut DrawerRows<'_>, state: &client::State) -> Option<MenuAct
         }
         rows.separator();
     }
-    let downloads = active_downloads(state).count()
-        + state.download_queue
-            .iter()
-            .filter(|id| !state.downloads.get(id).is_some_and(is_active_download))
-            .count();
+    let downloads = active_download_count(state);
     let online = state
         .friends
         .iter()
@@ -857,10 +878,15 @@ fn confirm_rows(
             ));
         }
         (View::ConfirmStop(id), _) => rows.note(&game_name(&f.app.state, id)),
-        (View::ConfirmSignOut, _) if !f.app.demo => {
-            if let Some(who) = super::identity::current(&f.app.state) {
+        (View::ConfirmSignOut, _) => {
+            if !f.app.demo
+                && let Some(who) = super::identity::current(&f.app.state)
+            {
                 rows.note(&who);
                 rows.note(t!("To switch accounts, sign out and choose another account on the sign-in screen."));
+            }
+            if download.is_some() {
+                rows.note(t!("A download is in progress. It may be interrupted."));
             }
         }
         (View::ConfirmSystem(action), _) => {
@@ -1474,7 +1500,13 @@ mod power_tests {
     use super::*;
     use std::time::Duration;
 
-    const STATE: Review = Review { account: 7, playing: Some(42), quit_download: None, power: None };
+    const STATE: Review = Review {
+        account: 7,
+        playing: Some(42),
+        quit_download: None,
+        active_download_count: 0,
+        power: None,
+    };
 
     fn review_for(view: View) -> Review {
         let power = match view {
@@ -1887,5 +1919,107 @@ mod power_tests {
         assert!(m.cancelled);
         assert!(!m.release_pad(Some(Duration::from_millis(20))));
         assert_eq!(m.focus.current, Some(power_row_id(PowerAction::Restart)));
+    }
+
+    #[test]
+    fn new_download_or_increased_active_count_invalidates_stale_power_and_exit_confirmations() {
+        let mut power = PowerStatus::default();
+        power.supported = true;
+        power.capabilities = Some(super::super::system::power::Capabilities {
+            actions: [Availability::Ready; 4],
+        });
+
+        for (view, expected_parent) in [
+            (View::ConfirmQuit, View::Power),
+            (View::ConfirmSignOut, View::Power),
+            (View::ConfirmSystem(PowerAction::Sleep), View::SystemPower),
+            (View::ConfirmSystem(PowerAction::Restart), View::SystemPower),
+            (View::ConfirmSystem(PowerAction::ShutDown), View::SystemPower),
+        ] {
+            // 1. Start with one active download (App 4). Review and move focus to Confirm.
+            let mut state = client::State::default();
+            state.steam_id = 7;
+            state.downloads.insert(
+                4,
+                DownloadStatus {
+                    app_id: 4,
+                    phase: DownloadPhase::Downloading,
+                    downloaded: 100,
+                    ..Default::default()
+                },
+            );
+            let mut m = Menu::new(0.0);
+            m.set_view(view);
+            assert_eq!(m.focus.current, Some(menu_id("cancel")));
+            let (first, dl) = review_snapshot(view, &state, &power);
+            assert_eq!(dl, Some(4));
+            assert_eq!(first.active_download_count, 1);
+            assert!(!m.review(first, false));
+            assert!(m.review(first, false));
+
+            // Normal byte-progress ticks on App 4 must NOT invalidate the open confirmation.
+            state.downloads.get_mut(&4).unwrap().downloaded += 500;
+            let (progressed, _) = review_snapshot(view, &state, &power);
+            assert!(m.review(progressed, false));
+
+            m.focus.current = view.confirm_id();
+            assert!(m.capture_pad(Press::A));
+
+            // 2. A second download (App 10) starts while the confirmation is open.
+            // Even though min AppId is still 4, active_download_count increases 1 -> 2,
+            // so the stale confirmation must be invalidated and held press rejected.
+            state.downloads.insert(
+                10,
+                DownloadStatus {
+                    app_id: 10,
+                    phase: DownloadPhase::Downloading,
+                    ..Default::default()
+                },
+            );
+            let (second, dl2) = review_snapshot(view, &state, &power);
+            assert_eq!(dl2, Some(4));
+            assert_eq!(second.active_download_count, 2);
+            assert!(!m.review(second, false));
+            assert!(m.cancelled);
+            assert_eq!(m.view, expected_parent);
+            assert!(!m.release_pad(Some(Duration::from_millis(20))));
+
+            // 3. Reopening the confirmation resets focus safely to Cancel with the updated download state.
+            m.set_view(view);
+            assert_eq!(m.focus.current, Some(menu_id("cancel")));
+        }
+
+        // 4. Starting a download from zero also invalidates an open ConfirmQuit / ConfirmSignOut / ConfirmSystem.
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        let mut m = Menu::new(0.0);
+        m.set_view(View::ConfirmQuit);
+        let (idle, dl0) = review_snapshot(View::ConfirmQuit, &state, &power);
+        assert_eq!(dl0, None);
+        assert!(!m.review(idle, false));
+        assert!(m.review(idle, false));
+        m.focus.current = View::ConfirmQuit.confirm_id();
+        assert!(m.capture_pad(Press::A));
+        state.download_queue.push(99);
+        let (queued, dl1) = review_snapshot(View::ConfirmQuit, &state, &power);
+        assert_eq!(dl1, Some(99));
+        assert_eq!(queued.active_download_count, 1);
+        assert!(!m.review(queued, false));
+        assert!(m.cancelled && m.view == View::Power);
+        assert!(!m.release_pad(Some(Duration::from_millis(20))));
+
+        // 5. Locking the session does not interrupt downloads, so it stays valid when a download starts.
+        let mut lock_menu = Menu::new(0.0);
+        lock_menu.set_view(View::ConfirmSystem(PowerAction::Lock));
+        let mut lock_state = client::State::default();
+        lock_state.steam_id = 7;
+        let (before_lock, dl_lock0) = review_snapshot(View::ConfirmSystem(PowerAction::Lock), &lock_state, &power);
+        assert_eq!(dl_lock0, None);
+        assert!(!lock_menu.review(before_lock, false));
+        assert!(lock_menu.review(before_lock, false));
+        lock_state.download_queue.push(55);
+        let (after_lock, dl_lock1) = review_snapshot(View::ConfirmSystem(PowerAction::Lock), &lock_state, &power);
+        assert_eq!(dl_lock1, None);
+        assert!(lock_menu.review(after_lock, false));
     }
 }

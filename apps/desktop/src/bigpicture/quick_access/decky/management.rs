@@ -5,7 +5,7 @@ mod controls;
 mod staging;
 
 use super::grants;
-use super::inventory::{Inventory, Status};
+use super::inventory::{Inventory, Status, apply_saved_order};
 use super::loader::{
     Failure,
     manage::{self, Outcome, Plan},
@@ -27,7 +27,47 @@ const REVIEW_LIMIT: Duration = Duration::from_secs(30);
 struct Catalog {
     local: Inventory,
     state: manage::Snapshot,
+    entries: Vec<manage::Entry>,
     staging: Option<staging::StagingState>,
+}
+
+impl Catalog {
+    fn new(
+        mut local: Inventory,
+        state: manage::Snapshot,
+        staging: Option<staging::StagingState>,
+        saved_order: &[String],
+    ) -> Self {
+        let mut entries = state.plugins().to_vec();
+        if !state.alphabetical() && !saved_order.is_empty() {
+            apply_saved_order(&mut entries, saved_order, |e| e.name.as_str());
+            local.apply_order(saved_order);
+        }
+        Self {
+            local,
+            state,
+            entries,
+            staging,
+        }
+    }
+
+    pub(super) fn entries(&self) -> &[manage::Entry] {
+        &self.entries
+    }
+
+    fn apply_saved_order(&mut self, saved_order: &[String]) {
+        if !self.state.alphabetical() && !saved_order.is_empty() {
+            apply_saved_order(&mut self.entries, saved_order, |e| e.name.as_str());
+            self.local.apply_order(saved_order);
+        }
+    }
+}
+
+pub(super) enum PendingChange {
+    Loader(Plan),
+    /// User-reordered plugin order persisted in Aurora's config without
+    /// overwriting Decky Loader's `settings.json`.
+    AuroraOrder(Vec<String>),
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -61,7 +101,7 @@ enum Notice {
 }
 
 struct Review {
-    plan: Plan,
+    plan: PendingChange,
     choice: Choice,
     confirm_id: Id,
     until: Instant,
@@ -588,8 +628,11 @@ impl Grants {
 }
 
 /// Apply Loader preferences to the picker only. The management catalog must
-/// retain hidden entries so they can always be restored.
-pub(super) fn apply_to_picker(local: &mut Inventory, state: &manage::Snapshot) {
+/// retain hidden entries so they can always be restored. When Aurora has a
+/// persisted manual order and alphabetical sort is off, apply Aurora's order
+/// (merging newly installed plugins at the end) without clobbering Decky
+/// Loader's `settings.json`.
+pub(super) fn apply_to_picker(local: &mut Inventory, state: &manage::Snapshot, saved_order: &[String]) {
     let entries = state.plugins();
     local.version = Some(state.loader_version().to_owned());
     local.plugins.retain_mut(|plugin| {
@@ -602,9 +645,13 @@ pub(super) fn apply_to_picker(local: &mut Inventory, state: &manage::Snapshot) {
         };
         !entry.is_some_and(|p| p.hidden)
     });
-    local
-        .plugins
-        .sort_by_cached_key(|p| entries.iter().position(|e| e.name == p.name).unwrap_or(usize::MAX));
+    if !state.alphabetical() && !saved_order.is_empty() {
+        local.apply_order(saved_order);
+    } else {
+        local
+            .plugins
+            .sort_by_cached_key(|p| entries.iter().position(|e| e.name == p.name).unwrap_or(usize::MAX));
+    }
 }
 
 impl Management {
@@ -775,12 +822,12 @@ impl Management {
     /// Called by the picker before processing input. On true still draw the
     /// list to preserve focus and scroll, but ignore activations. The layer
     /// may deliver B and A as separate batches in one frame.
-    pub(super) fn sync_picker(&mut self, picker: &mut Option<super::Snapshot>) -> bool {
+    pub(super) fn sync_picker(&mut self, picker: &mut Option<super::Snapshot>, saved_order: &[String]) -> bool {
         if !std::mem::take(&mut self.returned) {
             return false;
         }
         if let Some(Catalog { mut local, state, .. }) = self.catalog.take() {
-            apply_to_picker(&mut local, &state);
+            apply_to_picker(&mut local, &state, saved_order);
             *picker = Some(super::Snapshot { local, runtime: Ok(()) });
         } else if let Some(picker) = picker {
             picker.runtime = Err(match self.notice {
@@ -829,6 +876,7 @@ impl Management {
         // An aborted read or a write must not republish old local metadata.
         self.catalog = None;
         self.list = None;
+        let saved_order = f.app.prefs.decky_plugin_order.clone();
         let (tx, rx) = mpsc::channel();
         let task = f.app._rt.spawn(async move {
             let result = async {
@@ -847,12 +895,12 @@ impl Management {
                         ..Default::default()
                     });
                     let staging = scan_staging().await;
-                    return Ok(Reply::Read(Catalog { local, state, staging }));
+                    return Ok(Reply::Read(Catalog::new(local, state, staging, &saved_order)));
                 }
                 let local = scan_local().await?;
                 let state = manage::inspect().await?;
                 let staging = scan_staging().await;
-                Ok(Reply::Read(Catalog { local, state, staging }))
+                Ok(Reply::Read(Catalog::new(local, state, staging, &saved_order)))
             }
             .await;
             if tx.send(result).is_ok() {
@@ -929,6 +977,7 @@ impl Management {
         self.suppress = true;
         self.catalog = None;
         self.list = None;
+        let saved_order = f.app.prefs.decky_plugin_order.clone();
         let (tx, rx) = mpsc::channel();
         let task = f.app._rt.spawn(async move {
             let reply = if !available() {
@@ -942,11 +991,12 @@ impl Management {
                 match tokio::time::timeout(Duration::from_secs(20), commit).await {
                     Ok(Ok(result)) => {
                         let catalog = match (scan_local().await, manage::inspect().await) {
-                            (Ok(local), Ok(state)) => Some(Catalog {
+                            (Ok(local), Ok(state)) => Some(Catalog::new(
                                 local,
                                 state,
-                                staging: scan_staging().await,
-                            }),
+                                scan_staging().await,
+                                &saved_order,
+                            )),
                             _ => None,
                         };
                         StageReply::Committed {
@@ -1213,7 +1263,7 @@ impl Management {
             && self
                 .catalog
                 .as_ref()
-                .is_some_and(|c| c.state.plugins().iter().any(|p| controls::selected_id(p) == id))
+                .is_some_and(|c| c.entries().iter().any(|p| controls::selected_id(p) == id))
         {
             // Resolve the moved row against the new snapshot, never the old index.
             rows.focus.current = Some(id);
@@ -1260,7 +1310,23 @@ impl Management {
                     ) {
                         self.moved_row = self.selected?.id(self.catalog.as_ref()?);
                     }
-                    self.launch(f, ctx, Some(review.plan));
+                    match review.plan {
+                        PendingChange::Loader(plan) => {
+                            self.launch(f, ctx, Some(plan));
+                        }
+                        PendingChange::AuroraOrder(new_order) => {
+                            f.app.prefs.decky_plugin_order = new_order;
+                            if let Some(catalog) = &mut self.catalog {
+                                catalog.apply_saved_order(&f.app.prefs.decky_plugin_order);
+                            }
+                            self.selected = None;
+                            self.list = None;
+                            self.refresh_error = None;
+                            self.notice = Notice::Verified;
+                            self.suppress = true;
+                            ctx.request_repaint();
+                        }
+                    }
                     Some(Navigation::Focus(BACK))
                 }
             };
@@ -1327,7 +1393,7 @@ impl Management {
                 let runtime_index = self.selected.and_then(Selection::runtime);
                 if matches!(choice, Choice::Plugin(_))
                     && runtime_index
-                        .and_then(|i| catalog.state.plugins().get(i))
+                        .and_then(|i| catalog.entries().get(i))
                         .is_some_and(|e| staging::is_npu_locked(&e.name))
                 {
                     self.notice = Notice::ReadOnlyLocked;
@@ -1335,7 +1401,7 @@ impl Management {
                     self.list = None;
                     return Some(Navigation::Focus(BACK));
                 }
-                match catalog.prepare(choice, runtime_index) {
+                match catalog.prepare(choice, runtime_index, &f.app.prefs.decky_plugin_order) {
                     Ok(plan) => {
                         self.review = Some(Review {
                             plan,
