@@ -3983,8 +3983,7 @@ mod linux {
         if super::STANDALONE_ARM {
             let pair = super::arm_guest_steamclient_pair()
                 .or_else(|| {
-                    super::runtime_config::load(app_id)
-                        .arm_guest_steamclient
+                    super::runtime_config::arm_guest_steamclient_opted_in(app_id)
                         .then(super::runtime_config::verified_guest_pair)
                         .flatten()
                         .map(|(dll32, dll64)| super::ArmGuestSteamclientPair { dll32, dll64 })
