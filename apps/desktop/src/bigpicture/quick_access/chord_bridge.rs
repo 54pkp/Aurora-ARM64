@@ -1334,4 +1334,49 @@ mod tests {
             true
         ));
     }
+
+    #[test]
+    fn guide_x_keyboard_chord_opens_and_switches_to_game_keyboard_not_guide_menu() {
+        let mut lc = QamOverlayLifecycle::new(CompositorBackend::SwayVulkan);
+        let t0 = Instant::now();
+
+        lc.on_event(LifecycleEvent::GameEnteredFullscreen { game_window: 88 });
+        // Direct Guide+X opens GameKeyboard directly (never GuideMenu).
+        assert_eq!(
+            lc.on_event(LifecycleEvent::ChordTriggered {
+                trigger: ChordTrigger::Keyboard,
+                now: t0,
+            }),
+            LifecycleAction::OpenLayer {
+                kind: OverlayKind::GameKeyboard,
+            }
+        );
+        assert_eq!(lc.active_overlay(), Some(OverlayKind::GameKeyboard));
+        lc.on_event(LifecycleEvent::LayerMapped);
+        // Switching from GameKeyboard to GuideMenu and back via Guide+X stays distinct.
+        assert_eq!(
+            lc.on_event(LifecycleEvent::ChordTriggered {
+                trigger: ChordTrigger::Guide,
+                now: t0 + Duration::from_millis(50),
+            }),
+            LifecycleAction::SwitchOverlay {
+                kind: OverlayKind::GuideMenu,
+            }
+        );
+        assert_eq!(
+            lc.on_event(LifecycleEvent::ChordTriggered {
+                trigger: ChordTrigger::Keyboard,
+                now: t0 + CHORD_DEBOUNCE + Duration::from_millis(10),
+            }),
+            LifecycleAction::SwitchOverlay {
+                kind: OverlayKind::GameKeyboard,
+            }
+        );
+        assert_eq!(lc.active_overlay(), Some(OverlayKind::GameKeyboard));
+        assert_eq!(lc.on_event(LifecycleEvent::DismissRequested), LifecycleAction::CloseLayer);
+        assert_eq!(
+            lc.on_event(LifecycleEvent::LayerDestroyed),
+            LifecycleAction::RestoreGameFocus { game_window: 88 }
+        );
+    }
 }

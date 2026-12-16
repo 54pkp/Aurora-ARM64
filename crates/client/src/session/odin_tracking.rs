@@ -262,7 +262,12 @@ impl Views {
                 seen.insert((id, pid));
                 if !placeholder && visible && is_main(pid) {
                     game |= match node["shell"].as_str() {
-                        Some("xdg_shell") => fullscreen,
+                        Some("xdg_shell") => {
+                            fullscreen
+                                || (!floating
+                                    && node["type"] == "con"
+                                    && has_surface_at_least(node, 320, 200))
+                        }
                         Some("xwayland") if is_normal_xwayland(node) => {
                             fullscreen
                                 || (matches!(node["type"].as_str(), Some("con" | "floating_con"))
@@ -720,6 +725,68 @@ mod tests {
         assert_eq!(
             wayland_views.inspect_for_app(APP_ID, &wayland_game, &members, |_| true),
             Windows::Game
+        );
+    }
+
+    #[test]
+    fn native_wayland_game_is_verified_even_when_transiently_non_fullscreen() {
+        const VVVVVV_APP_ID: u32 = 70300;
+        let members = BTreeSet::from([8123]);
+
+        // Native Wayland game (e.g. VVVVVV) that briefly dropped fullscreen_mode
+        // 1 -> 0 into a 960x1080 tiled split must still verify as Windows::Game
+        // so --odin-menu-guard attaches reliably.
+        let mut views = Views::default();
+        let tiled_wayland = tree(json!({
+            "type": "con",
+            "id": 201,
+            "shell": "xdg_shell",
+            "app_id": "VVVVVV",
+            "pid": 8123,
+            "fullscreen_mode": 0,
+            "visible": true,
+            "rect": {"width": 960, "height": 1080},
+            "geometry": {"width": 0, "height": 0}
+        }));
+        assert_eq!(
+            views.inspect_for_app(VVVVVV_APP_ID, &tiled_wayland, &members, |pid| pid == 8123),
+            Windows::Game
+        );
+
+        // Floating native Wayland dialogs remain rejected even if large.
+        let mut floating_views = Views::default();
+        let floating_dialog = json!({
+            "type": "root",
+            "nodes": [],
+            "floating_nodes": [{
+                "type": "floating_con",
+                "id": 202,
+                "shell": "xdg_shell",
+                "pid": 8123,
+                "fullscreen_mode": 0,
+                "visible": true,
+                "rect": {"width": 800, "height": 600}
+            }]
+        });
+        assert_eq!(
+            floating_views.inspect_for_app(VVVVVV_APP_ID, &floating_dialog, &members, |_| true),
+            Windows::Other
+        );
+
+        // Small non-fullscreen native splash/helper (< 320x200) remains rejected.
+        let mut small_views = Views::default();
+        let small_wayland = tree(json!({
+            "type": "con",
+            "id": 203,
+            "shell": "xdg_shell",
+            "pid": 8123,
+            "fullscreen_mode": 0,
+            "visible": true,
+            "rect": {"width": 200, "height": 150}
+        }));
+        assert_eq!(
+            small_views.inspect_for_app(VVVVVV_APP_ID, &small_wayland, &members, |_| true),
+            Windows::Other
         );
     }
 

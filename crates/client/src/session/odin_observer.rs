@@ -97,6 +97,21 @@ fn verified_reply<T>(before: Scope, after: Scope, reply: T) -> Option<T> {
     (before != Scope::Unknown && before == after).then_some(reply)
 }
 
+/// Polling interval for the launch observer. Keep initial pre-start polling
+/// tight through FEX/Proton startup so transient fullscreen transitions cannot
+/// slip between polls, then relax to 1s once the game is verified and running.
+fn poll_delay_ms(unknown: bool, started: bool, scope: Scope, elapsed: Duration) -> u64 {
+    if unknown || (started && scope == Scope::Active) {
+        1000
+    } else if scope == Scope::Empty || (!started && elapsed < Duration::from_secs(15)) {
+        100
+    } else if !started {
+        200
+    } else {
+        400
+    }
+}
+
 impl Probe {
     /// Called before spawn. Do not adopt a previous launch of the same title.
     pub(super) fn prepare(app_id: AppId) -> Result<Option<Self>, &'static str> {
@@ -336,13 +351,7 @@ impl Probe {
                 }
                 None => {}
             }
-            let delay = if unknown || (state.started() && scope == Scope::Active) {
-                1000
-            } else if scope == Scope::Empty || start.elapsed() < Duration::from_secs(5) {
-                100
-            } else {
-                400
-            };
+            let delay = poll_delay_ms(unknown, state.started(), scope, start.elapsed());
             std::thread::sleep(Duration::from_millis(delay));
         }
         // If the account session went away first, retain normal child
@@ -484,6 +493,16 @@ mod scope_edges {
             let checked = verified_reply(Scope::Empty, after, Windows::Empty).unwrap_or(Windows::Unknown);
             assert_eq!(state.observe(Duration::from_millis(ms), exited, Scope::Empty, checked, false), expected);
         }
+    }
+
+    #[test]
+    fn initial_observation_cadence_stays_tight_until_game_is_verified() {
+        assert_eq!(poll_delay_ms(false, false, Scope::Active, Duration::from_secs(0)), 100);
+        assert_eq!(poll_delay_ms(false, false, Scope::Active, Duration::from_secs(14)), 100);
+        assert_eq!(poll_delay_ms(false, false, Scope::Active, Duration::from_secs(15)), 200);
+        assert_eq!(poll_delay_ms(false, false, Scope::Empty, Duration::from_secs(20)), 100);
+        assert_eq!(poll_delay_ms(false, true, Scope::Active, Duration::from_secs(2)), 1000);
+        assert_eq!(poll_delay_ms(true, false, Scope::Unknown, Duration::from_secs(1)), 1000);
     }
 }
 

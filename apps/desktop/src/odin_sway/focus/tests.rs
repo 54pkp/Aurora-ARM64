@@ -871,3 +871,50 @@ async fn xwayland_game_ipc_issues_border_none_and_fullscreen_enable() {
         done = timeout(Duration::from_secs(2), scenario) => done.unwrap(),
     }
 }
+
+#[test]
+fn refocusing_a_previously_fullscreen_game_from_aurora_restores_fullscreen() {
+    let now = Instant::now();
+    let launcher = View { id: 7, pid: APP };
+    let mut watch = Watch::new(APP, process);
+    watch.event(&event("new", MAIN, 0), now);
+    watch.event(&event("fullscreen_mode", MAIN, 1), now);
+
+    // User switches focus to Aurora; Sway exits fullscreen and tiles both half-screen.
+    assert_eq!(watch.event(&event("focus", launcher, 0), now), None);
+    assert_eq!(watch.event(&event("fullscreen_mode", MAIN, 0), now), None);
+
+    // User switches focus back to the game: RefocusGame must trigger.
+    let why = watch.event(&event("focus", MAIN, 0), now).unwrap();
+    assert_eq!(why, Reason::RefocusGame { game: MAIN });
+
+    // Half-screen tiled tree (960x1080 each) qualifies for fullscreen restore.
+    let mut half_screen = tree();
+    half_screen["nodes"].as_array_mut().unwrap().pop(); // remove AUX
+    half_screen["nodes"][1]["focused"] = json!(true);
+    half_screen["nodes"][1]["geometry"] = json!({"width": 960, "height": 1080});
+    half_screen["nodes"][1]["rect"] = json!({"width": 960, "height": 1080});
+    assert_eq!(watch.select(&half_screen, why, now), Some(MAIN));
+
+    // Works for native Wayland games as well as XWayland games.
+    let mut wayland_half = half_screen.clone();
+    wayland_half["nodes"][1]["shell"] = json!("xdg_shell");
+    wayland_half["nodes"][1]["window_properties"] = Value::Null;
+    assert_eq!(watch.select(&wayland_half, why, now), Some(MAIN));
+
+    // Never promotes when focus is still on Aurora or game is already fullscreen.
+    let mut launcher_focused = half_screen.clone();
+    launcher_focused["nodes"][0]["focused"] = json!(true);
+    launcher_focused["nodes"][1]["focused"] = json!(false);
+    assert_eq!(watch.select(&launcher_focused, why, now), None);
+
+    let mut already_fs = half_screen.clone();
+    already_fs["nodes"][1]["fullscreen_mode"] = json!(1);
+    assert_eq!(watch.select(&already_fs, why, now), None);
+
+    // A game that was never fullscreen does not auto-fullscreen on focus switch.
+    let mut windowed = Watch::new(APP, process);
+    windowed.event(&event("new", MAIN, 0), now);
+    windowed.event(&event("focus", launcher, 0), now);
+    assert_eq!(windowed.event(&event("focus", MAIN, 0), now), None);
+}

@@ -7,7 +7,7 @@
 //! decision to bring it back is made from the current tree, never from a
 //! remembered focus event, and a launcher is only moved without focusing it
 //! when the focused workspace is somewhere else.
-use super::{STARTUP, View, Watch, eligible};
+use super::{STARTUP, View, Watch, eligible, eligible_known_launcher};
 use serde_json::Value;
 use std::time::Instant;
 
@@ -224,6 +224,17 @@ fn native(v: &Value) -> Option<View> {
         .then_some(View::from(v)?)
 }
 
+/// Restoration filter for an already-identified launcher window. Unlike initial
+/// discovery (`native`), `urgent=true` must not strand the launcher on workspace 9001.
+fn restorable_launcher(v: &Value) -> Option<View> {
+    (eligible_known_launcher(v)
+        && v["shell"] == "xdg_shell"
+        && v["fullscreen_mode"] == 0
+        && v["window"].is_null()
+        && children(v)?.is_empty())
+        .then_some(View::from(v)?)
+}
+
 /// A floating toplevel belonging to the game's own launch is a dialog, not a
 /// second game window. Its geometry and class are irrelevant.
 fn dialog(v: &Value) -> Option<View> {
@@ -434,7 +445,7 @@ impl Pair {
         if visible {
             return Plan::Done;
         }
-        if !sole_view(launcher_ws, self.launcher) || native(launcher.view) != Some(self.launcher) {
+        if !sole_view(launcher_ws, self.launcher) || restorable_launcher(launcher.view) != Some(self.launcher) {
             return Plan::Wait;
         }
         let Some(home) = home else {
@@ -472,7 +483,7 @@ impl Pair {
         if launcher.view["fullscreen_mode"] == 1 {
             return Plan::Done;
         }
-        if native(launcher.view) != Some(self.launcher) {
+        if restorable_launcher(launcher.view) != Some(self.launcher) {
             return Plan::Done;
         }
         let Some(home) = workspace["name"].as_str().filter(|name| safe_name(name)).map(str::to_owned) else {
@@ -823,6 +834,44 @@ mod tests {
         assert_eq!(pair.plan(&on_home(false, false)), Plan::ShowHome { home: "1".into() });
         assert_eq!(pair.plan(&on_home(true, true)), Plan::Done);
         assert_eq!(pair.plan(&on_home(false, true)), Plan::ShowHome { home: "1".into() });
+    }
+
+    #[test]
+    fn urgent_flag_does_not_strand_a_known_parked_launcher_but_still_blocks_initial_discovery() {
+        let now = Instant::now();
+        // Initial launcher discovery still excludes urgent=true.
+        let watch = ready(now);
+        let mut urgent_split = split(Some(GAME), vec![]);
+        urgent_split["nodes"][1]["nodes"][0]["nodes"][0]["urgent"] = json!(true);
+        assert_eq!(watch.split_pair(&urgent_split, GAME, now), None);
+
+        // Once the launcher is already identified and parked on workspace 9001,
+        // urgent=true on the launcher (or its workspace) must NOT block restore.
+        let pair = pair(now);
+        let mut urgent_parked = parked();
+        urgent_parked["nodes"][1]["nodes"][1]["urgent"] = json!(true);
+        urgent_parked["nodes"][1]["nodes"][1]["nodes"][0]["urgent"] = json!(true);
+        assert_eq!(
+            pair.plan(&urgent_parked),
+            Plan::Move { from: PARK.into(), to: "1".into() }
+        );
+
+        // After moving back to workspace 1, urgent=true still allows fullscreen restore.
+        let mut urgent_home = on_home(false, false);
+        urgent_home["nodes"][1]["nodes"][0]["nodes"][0]["urgent"] = json!(true);
+        assert_eq!(
+            pair.plan(&urgent_home),
+            Plan::ShowHome { home: "1".into() }
+        );
+
+        // Identity, sticky, floating, and other-window guards remain enforced even when urgent=true.
+        let mut sticky_parked = urgent_parked.clone();
+        sticky_parked["nodes"][1]["nodes"][1]["nodes"][0]["sticky"] = json!(true);
+        assert_eq!(pair.plan(&sticky_parked), Plan::Wait);
+
+        let mut busy_home = urgent_parked.clone();
+        busy_home["nodes"][1]["nodes"][0]["nodes"] = json!([view(20, 401, "Other", true, true, 0, 0)]);
+        assert_eq!(pair.plan(&busy_home), Plan::Wait);
     }
 
     #[test]

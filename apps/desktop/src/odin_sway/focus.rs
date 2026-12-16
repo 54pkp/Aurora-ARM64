@@ -98,6 +98,7 @@ struct Mapped {
     process: Process,
     mapped: Instant,
     fullscreen: bool,
+    ever_fullscreen: bool,
     // Only the companion which actually interrupted a fullscreen game may
     // restore it. A game may deliberately switch to a window between maps.
     covered: Option<View>,
@@ -115,6 +116,7 @@ fn recent(game: &Mapped, console: &Mapped, now: Instant) -> bool {
 pub(super) enum Reason {
     Console { game: View, console: View },
     Return { game: View },
+    RefocusGame { game: View },
     XwaylandGame { game: View },
     SteamHandoffGame { game: View },
 }
@@ -124,6 +126,7 @@ impl Reason {
         match self {
             Self::Console { game, .. }
             | Self::Return { game }
+            | Self::RefocusGame { game }
             | Self::XwaylandGame { game }
             | Self::SteamHandoffGame { game } => game,
         }
@@ -135,6 +138,7 @@ pub(super) struct Watch<F> {
     identify: F,
     mapped: HashMap<u64, Mapped>,
     returning: Option<View>,
+    launcher_focused: bool,
     // Test-only seam: parking needs a live cgroup on Linux. The IPC flow
     // tests inject a lease so the event loop and restore policy can run
     // without systemd or compositor access.
@@ -151,6 +155,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
             identify,
             mapped: HashMap::new(),
             returning: None,
+            launcher_focused: false,
             #[cfg(test)]
             pin_override: None,
             #[cfg(test)]
@@ -173,6 +178,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 // The launcher took focus during IPC debounce. A later
                 // game focus is not permission to replay an old correction.
                 self.returning = None;
+                self.launcher_focused = true;
                 for w in self.mapped.values_mut() {
                     w.covered = None;
                     w.split_spent = true;
@@ -209,6 +215,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                         process,
                         mapped: now,
                         fullscreen: false,
+                        ever_fullscreen: false,
                         covered,
                         corrected: false,
                         split_spent: false,
@@ -254,10 +261,24 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 }
                 return None;
             }
+            "focus" => {
+                let from_launcher = std::mem::take(&mut self.launcher_focused);
+                if from_launcher
+                    && window["fullscreen_mode"] == 0
+                    && let Some(w) = self.mapped.get_mut(&view.id).filter(|w| w.view == view)
+                    && !w.process.console
+                    && w.ever_fullscreen
+                {
+                    w.fullscreen = false;
+                    return Some(Reason::RefocusGame { game: view });
+                }
+                return None;
+            }
             "fullscreen_mode" => {
                 let previous = self.mapped.get_mut(&view.id).filter(|w| w.view == view)?;
                 if window["fullscreen_mode"] == 1 {
                     previous.fullscreen = true;
+                    previous.ever_fullscreen = true;
                     previous.xwayland_promoted = true;
                     self.returning = None;
                     // Once the interrupted game has recovered, closing its
@@ -319,6 +340,9 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
     /// window sizing. Never promote a floating surface, transient, secondary
     /// workspace or unknown window. The stock policy remains in those cases.
     pub(super) fn select(&self, root: &Value, reason: Reason, now: Instant) -> Option<View> {
+        if let Reason::RefocusGame { game } = reason {
+            return self.select_refocus_game(root, game);
+        }
         if let Reason::XwaylandGame { game } = reason {
             return self.select_xwayland_game(root, game);
         }
@@ -336,7 +360,10 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 Some(console)
             }
             Reason::Return { .. } if self.returning == Some(game) => None,
-            Reason::Return { .. } | Reason::XwaylandGame { .. } | Reason::SteamHandoffGame { .. } => return None,
+            Reason::Return { .. }
+            | Reason::RefocusGame { .. }
+            | Reason::XwaylandGame { .. }
+            | Reason::SteamHandoffGame { .. } => return None,
         };
         let mut views = Vec::new();
         scene(root, None, &mut views)?;
@@ -383,6 +410,57 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                 return None;
             }
         } else if focused? != game || console.is_some() {
+            return None;
+        }
+        Some(game)
+    }
+
+    /// Restore fullscreen when switching focus back from Aurora to a running
+    /// game window that was tiled half-screen alongside the launcher.
+    fn select_refocus_game(&self, root: &Value, game: View) -> Option<View> {
+        let main = self.still_owned(game)?;
+        if main.process.console || !main.ever_fullscreen {
+            return None;
+        }
+        let mut views = Vec::new();
+        scene(root, None, &mut views)?;
+        if views.len() != 2 {
+            return None;
+        }
+        let (workspace, _) = *views.first()?;
+        let output = workspace["output"].as_str()?;
+        if !matches!(output, "DSI-1" | "HEADLESS-1") || size(&workspace["rect"])? != (1920, 1080) {
+            return None;
+        }
+        let mut launcher = false;
+        let mut target = None;
+        let mut focused = None;
+        for (ws, view) in views {
+            if !std::ptr::eq(ws, workspace) {
+                return None;
+            }
+            let key = View::from(view)?;
+            if view["focused"].as_bool()? && (view["visible"] != true || focused.replace(key).is_some()) {
+                return None;
+            }
+            if key.pid == self.launcher
+                && !launcher
+                && eligible_known_launcher(view)
+                && view["shell"] == "xdg_shell"
+                && view["app_id"] == self.launcher_app_id()
+            {
+                if view["fullscreen_mode"] != 0 {
+                    return None;
+                }
+                launcher = true;
+            } else if key == game && target.is_none() && eligible(view) {
+                target = Some(view);
+            } else {
+                return None;
+            }
+        }
+        let target = target?;
+        if !launcher || focused != Some(game) || target["fullscreen_mode"] != 0 || is_placeholder_surface(target) {
             return None;
         }
         Some(game)
@@ -516,7 +594,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
                     w.xwayland_promoted = true;
                 }
             }
-            Reason::Return { .. } | Reason::SteamHandoffGame { .. } => {}
+            Reason::Return { .. } | Reason::RefocusGame { .. } | Reason::SteamHandoffGame { .. } => {}
         }
     }
 }
@@ -528,8 +606,12 @@ fn size(value: &Value) -> Option<(u64, u64)> {
     ))
 }
 
-fn eligible(v: &Value) -> bool {
-    if v["type"] != "con" || v["sticky"] == true || v["urgent"] == true || !matches!(v["fullscreen_mode"].as_u64(), Some(0 | 1)) {
+fn eligible_inner(v: &Value, allow_urgent: bool) -> bool {
+    if v["type"] != "con"
+        || v["sticky"] == true
+        || (!allow_urgent && v["urgent"] == true)
+        || !matches!(v["fullscreen_mode"].as_u64(), Some(0 | 1))
+    {
         return false;
     }
     match v["shell"].as_str() {
@@ -543,6 +625,16 @@ fn eligible(v: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+fn eligible(v: &Value) -> bool {
+    eligible_inner(v, false)
+}
+
+/// Restoring an already-identified launcher window must not be blocked if Sway
+/// or an attention hint marked it `urgent=true` while hidden.
+fn eligible_known_launcher(v: &Value) -> bool {
+    eligible_inner(v, true)
 }
 
 fn raw_size(value: &Value) -> Option<(u64, u64)> {

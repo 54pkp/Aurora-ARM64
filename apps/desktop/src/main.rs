@@ -87,7 +87,8 @@ fn main() -> eframe::Result {
     tune_malloc();
     // Hold the private directory through GUI shutdown, including eframe's own saves.
     let preview = client::store::begin_demo_preview(std::env::args_os().skip(1))
-        .map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
+        .map_err(|e| eframe::Error::AppCreation(Box::new(e)))?
+        .map(PreviewCleanup::new);
     if preview.is_some() {
         store::disable_for_preview().map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
     }
@@ -144,6 +145,131 @@ fn main() -> eframe::Result {
         odin_session::verify_window(cc)?;
         Ok(Box::new(app::SteamApp::new(cc, link)))
     }))
+}
+
+/// Keeps the offline preview directory alive until GUI shutdown and removes it
+/// on normal exit (`Drop`) as well as Unix termination signals (`SIGTERM`,
+/// `SIGINT`, `SIGHUP`) via an async-signal-safe self-pipe watcher thread.
+struct PreviewCleanup {
+    dir: Option<tempfile::TempDir>,
+    #[cfg(unix)]
+    signal_write_fd: Option<std::os::fd::RawFd>,
+}
+
+impl PreviewCleanup {
+    fn new(dir: tempfile::TempDir) -> Self {
+        #[cfg(unix)]
+        let signal_write_fd = install_preview_signal_cleanup(dir.path().to_path_buf());
+        Self {
+            dir: Some(dir),
+            #[cfg(unix)]
+            signal_write_fd,
+        }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.dir.as_ref().expect("preview directory still active").path()
+    }
+}
+
+impl Drop for PreviewCleanup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(fd) = self.signal_write_fd.take() {
+            PREVIEW_SIG_WRITE_FD.store(-1, std::sync::atomic::Ordering::Release);
+            // SAFETY: `fd` is owned by this guard and closed at most once.
+            unsafe {
+                libc::close(fd);
+            }
+        }
+        if let Some(dir) = self.dir.take() {
+            let path = dir.path().to_path_buf();
+            if dir.close().is_err() {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+static PREVIEW_SIG_WRITE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(unix)]
+extern "C" fn on_preview_termination_signal(sig: libc::c_int) {
+    let fd = PREVIEW_SIG_WRITE_FD.load(std::sync::atomic::Ordering::Acquire);
+    if fd >= 0 {
+        let byte = sig as u8;
+        // SAFETY: `write` is async-signal-safe per POSIX.1-2008.
+        unsafe {
+            let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn install_preview_signal_cleanup(path: std::path::PathBuf) -> Option<std::os::fd::RawFd> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: valid 2-element array for pipe().
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let (read_fd, write_fd) = (fds[0], fds[1]);
+    // SAFETY: fcntl on newly created pipe descriptors.
+    unsafe {
+        let _ = libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        let _ = libc::fcntl(write_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        let flags = libc::fcntl(write_fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    PREVIEW_SIG_WRITE_FD.store(write_fd, std::sync::atomic::Ordering::Release);
+
+    let spawn = std::thread::Builder::new().name("preview-cleanup".into()).spawn(move || {
+        let mut sig_byte = 0u8;
+        // SAFETY: `read_fd` is owned exclusively by this thread.
+        let n = loop {
+            let r = unsafe { libc::read(read_fd, &mut sig_byte as *mut u8 as *mut libc::c_void, 1) };
+            if r < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break r;
+        };
+        unsafe {
+            libc::close(read_fd);
+        }
+        if n == 1 {
+            let _ = std::fs::remove_dir_all(&path);
+            let sig = sig_byte as libc::c_int;
+            // SAFETY: restore default disposition and re-raise so the parent
+            // observes the true signal termination status.
+            unsafe {
+                libc::signal(sig, libc::SIG_DFL);
+                libc::raise(sig);
+                libc::_exit(128 + sig);
+            }
+        }
+    });
+    if spawn.is_err() {
+        PREVIEW_SIG_WRITE_FD.store(-1, std::sync::atomic::Ordering::Release);
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+        return None;
+    }
+
+    // SAFETY: installing a POSIX async-signal-safe handler for termination signals.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_preview_termination_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = libc::SA_RESETHAND;
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            let _ = libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+    Some(write_fd)
 }
 
 /// glibc's malloc raises its mmap threshold (up to 32 MiB) each time a big
@@ -251,5 +377,26 @@ mod log_tests {
         assert!(super::open_log_file(&dir).is_none());
         assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod preview_cleanup_tests {
+    use super::PreviewCleanup;
+
+    #[test]
+    fn preview_cleanup_removes_populated_preview_dir_on_drop() {
+        let dir = tempfile::Builder::new().prefix("aurora-preview-test-").tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let guard = PreviewCleanup::new(dir);
+        assert_eq!(guard.path(), path.as_path());
+        let nested = path.join("data");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(path.join("preview.ron"), b"()").unwrap();
+        std::fs::write(nested.join("draft.txt"), b"draft").unwrap();
+        assert!(path.is_dir());
+
+        drop(guard);
+        assert!(!path.exists(), "preview dir should be removed on drop");
     }
 }

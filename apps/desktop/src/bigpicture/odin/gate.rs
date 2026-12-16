@@ -124,15 +124,30 @@ impl Gate {
     }
 
     pub fn event(&mut self, action: &str, value: f64, now: Instant) -> Step {
-        let Some(key) = Key::from_action(action) else {
-            return Step::Ignore;
-        };
         if !value.is_finite() || !(0.0..=1.0).contains(&value) {
             return Step::Ignore;
         }
+        // InputPlumber profiles can emit `ui_osk` directly for a Guide+X chord
+        // once capture is active. Never accept it while idle (no Guide hold),
+        // so play inputs or stray D-Bus signals cannot acquire capture.
+        if action == "ui_osk" {
+            if self.captured
+                && !self.draining
+                && self.held & Key::Guide.mask() != 0
+                && value >= 0.5
+                && !self.guide_chord
+            {
+                self.guide_chord = true;
+                return self.send_chord(ChordTrigger::Keyboard, Key::Keyboard, now);
+            }
+            return Step::Ignore;
+        }
+        let Some(key) = Key::from_action(action) else {
+            return Step::Ignore;
+        };
         let down = key.is_down(value, self.held | self.blocked);
         let mask = key.mask();
-        if down && self.blocked & Key::Guide.mask() != 0 && matches!(key, Key::South | Key::East | Key::West) {
+        if down && self.blocked & Key::Guide.mask() != 0 && matches!(key, Key::South | Key::East | Key::West | Key::North) {
             self.blocked |= mask;
         }
         if self.blocked & mask != 0 {
@@ -203,7 +218,7 @@ impl Gate {
             return Step::Ignore;
         }
         if self.held & Key::Guide.mask() != 0 {
-            if !self.guide_chord && matches!(key, Key::South | Key::West) {
+            if !self.guide_chord && matches!(key, Key::South | Key::West | Key::North) {
                 self.guide_chord = true;
                 let (trigger, emitted) = if key == Key::South {
                     (ChordTrigger::QuickAccess, Key::Quick)
@@ -544,12 +559,18 @@ impl MultiPadRouter {
         let Some(pad_idx) = self.pads.iter().position(|p| p.active_stream_id == stream_id) else {
             return Step::Ignore;
         };
-        let Some(key) = Key::from_action(action) else {
-            return Step::Ignore;
-        };
         if !value.is_finite() || !(0.0..=1.0).contains(&value) {
             return Step::Ignore;
         }
+        if action == "ui_osk" {
+            if self.pads[pad_idx].held & Key::Guide.mask() != 0 {
+                return self.gate.event(action, value, now);
+            }
+            return Step::Ignore;
+        }
+        let Some(key) = Key::from_action(action) else {
+            return Step::Ignore;
+        };
         let down = key.is_down(value, self.pads[pad_idx].held);
         let mask = key.mask();
         let other_held = self.other_pads_held_mask(pad_idx);
@@ -1144,6 +1165,26 @@ mod tests {
             assert_eq!(g.event(partner_action, 0.0, t_close + RELEASE_DRAIN_LIMIT + Duration::from_millis(15)), Step::Ignore);
             assert!(!g.is_captured());
             assert_eq!(g.deadline(), None);
+        }
+    }
+
+    #[test]
+    fn guide_x_triggers_osk_for_ui_action_ui_context_and_ui_osk_without_opening_guide_menu() {
+        for chord_action in ["ui_action", "ui_context", "ui_osk"] {
+            let mut g = Gate::default();
+            let t = Instant::now();
+            // Idle press before Guide never acquires capture.
+            assert_eq!(g.event(chord_action, 1.0, t), Step::Ignore);
+            assert!(!g.is_captured());
+
+            // Guide + X opens OSK (Key::Keyboard), and releasing Guide never falls back to Key::Guide.
+            assert_eq!(g.event("ui_guide", 1.0, t), Step::Acquire);
+            assert_eq!(g.event(chord_action, 1.0, t), Step::Key(Key::Keyboard));
+            g.mapped();
+            assert_eq!(g.event(chord_action, 0.0, t), Step::Ignore);
+            assert_eq!(g.event("ui_guide", 0.0, t), Step::Ignore);
+            assert_eq!(g.closed(t), Step::Release);
+            assert!(!g.is_captured());
         }
     }
 }
