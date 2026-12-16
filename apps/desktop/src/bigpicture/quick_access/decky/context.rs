@@ -8,10 +8,35 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const MAX_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const ODIN3_NPU_POWER_PLUGIN: &str = "Odin3 NPU Power";
 // EProtoAppType in crates/proto/protos/enums.proto.
 pub(super) const GAME: u32 = 1;
 pub(super) const DEMO: u32 = 8;
 pub(super) const SHORTCUT: u32 = 0x4000_0000;
+
+/// Only `Odin3 NPU Power` is locked strictly read-only by host policy; all
+/// other third-party Decky plugins receive standardized runtime context
+/// without plugin-specific hardcoding.
+pub(super) fn is_strictly_read_only_plugin(plugin_name: &str) -> bool {
+    plugin_name == ODIN3_NPU_POWER_PLUGIN
+}
+
+/// Enforce host read-only policy on an outbound Decky context snapshot.
+pub(super) fn enforce_plugin_policy(data: &mut Value, plugin_name: &str) {
+    if is_strictly_read_only_plugin(plugin_name)
+        && let Some(obj) = data.as_object_mut()
+    {
+        obj.insert("readOnly".to_owned(), Value::Bool(true));
+    }
+}
+
+/// Map a Steam language name or BCP-47 tag to a standardized locale code
+/// (e.g. `"schinese"` -> `"zh-CN"`, `"english"` -> `"en"`).
+pub(super) fn locale_for_language(language: &str) -> &'static str {
+    i18n::Lang::from_code(language.trim())
+        .unwrap_or_else(i18n::language)
+        .code()
+}
 
 /// An explicit allowlist. Never serialize a client model or shortcut directly.
 #[derive(Clone, Copy, Serialize)]
@@ -301,6 +326,79 @@ pub(super) fn account_snapshot(state: &client::State) -> Option<Value> {
     }))
 }
 
+fn valid_steam_id_str(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 20
+        && raw.as_bytes()[0].is_ascii_digit()
+        && raw.as_bytes()[0] != b'0'
+        && raw.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Build a sanitized, read-only Decky `loginStore` payload from an allowlisted
+/// account object. Returns `None` when logged out or invalid.
+pub(super) fn login_store_from_account(account: Option<&Value>) -> Option<Value> {
+    let obj = account?.as_object()?;
+    let account_name = safe_account_name(obj.get("accountName")?.as_str()?)?;
+    let steam_id = obj
+        .get("steamId")
+        .and_then(Value::as_str)
+        .filter(|s| valid_steam_id_str(s))?;
+    Some(json!({
+        "m_strAccountName": account_name,
+        "accountName": account_name,
+        "strAccountName": account_name,
+        "m_steamid": steam_id,
+    }))
+}
+
+/// Project the standardized Decky `MainRunningApp` object from a sanitized
+/// snapshot. Returns `None` when idle, ambiguous, logged out, or invalid.
+pub(super) fn main_running_app_from_snapshot(snapshot: &Value) -> Option<Value> {
+    let ctx = RunningGameContext::from_snapshot(snapshot)?;
+    let game = snapshot.get("game")?.as_object()?;
+    let mut out = json!({
+        "appid": ctx.app_id,
+        "display_name": ctx.display_name,
+        "displayName": ctx.display_name,
+    });
+    if let Some(app_type) = game.get("app_type").and_then(Value::as_u64) {
+        out["app_type"] = json!(app_type);
+    }
+    Some(out)
+}
+
+/// Attach standardized Decky runtime context fields (`locale`,
+/// `MainRunningApp`, `RunningApps`, and sanitized `loginStore` when logged in)
+/// to a host snapshot for any third-party Decky plugin.
+pub(super) fn publish_standard_context(data: &mut Value) {
+    let language = data
+        .get("language")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| i18n::language().steam_name());
+    let locale = locale_for_language(language);
+    let main_app = main_running_app_from_snapshot(data);
+    let running_apps = match &main_app {
+        Some(app) => json!([app]),
+        None => json!([]),
+    };
+    let login_store = if data.get("readOnly") == Some(&Value::Bool(true)) {
+        login_store_from_account(data.get("account"))
+    } else {
+        None
+    };
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("locale".to_owned(), json!(locale));
+        obj.insert("MainRunningApp".to_owned(), main_app.unwrap_or(Value::Null));
+        obj.insert("RunningApps".to_owned(), running_apps);
+        if let Some(store) = login_store {
+            obj.insert("loginStore".to_owned(), store);
+        } else {
+            obj.remove("loginStore");
+        }
+    }
+}
+
 pub(super) fn snapshot(f: &mut Frame<'_>, playback: Playback, detail: Option<u32>) -> Value {
     let content = f.view.size();
     let scale = f.s;
@@ -321,6 +419,7 @@ pub(super) fn snapshot(f: &mut Frame<'_>, playback: Playback, detail: Option<u32
     if let Some(account) = account {
         data["account"] = account;
     }
+    publish_standard_context(&mut data);
     data
 }
 
@@ -417,6 +516,11 @@ pub(super) struct GameExitRestore {
 pub(super) fn is_global_home_snapshot(snapshot: &Value) -> bool {
     snapshot.get("readOnly") == Some(&Value::Bool(true))
         && snapshot.get("game").is_some_and(Value::is_null)
+        && snapshot.get("MainRunningApp").is_none_or(Value::is_null)
+        && snapshot
+            .get("RunningApps")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
         && snapshot
             .get("runtime")
             .and_then(|r| r.get("running"))
@@ -427,9 +531,10 @@ pub(super) fn is_global_home_snapshot(snapshot: &Value) -> bool {
 
 /// Immediately restore a clean global/home Decky context snapshot when a
 /// running game exits (`running_app: Some(id) -> None`), clearing `game`,
-/// `viewedAppId`, and any non-allowlisted stale per-app override keys while
-/// preserving safe global fields (`readOnly`, `language`, `screen`, `apps`,
-/// `account`).
+/// `viewedAppId`, `MainRunningApp`, `RunningApps`, and any non-allowlisted
+/// stale per-app override keys while preserving safe global fields
+/// (`readOnly`, `language`, `locale`, `screen`, `apps`, `account`,
+/// `loginStore`).
 #[allow(dead_code)]
 pub(super) fn restore_global_snapshot(previous: &Value) -> Value {
     let language = previous
@@ -455,6 +560,7 @@ pub(super) fn restore_global_snapshot(previous: &Value) -> Value {
             data["account"] = account.clone();
         }
     }
+    publish_standard_context(&mut data);
     data
 }
 
@@ -542,7 +648,45 @@ impl GameScope {
             return snap_game.is_none()
                 && snap_viewed.is_none()
                 && snapshot.get("apps").is_none()
-                && snapshot.get("account").is_none();
+                && snapshot.get("account").is_none()
+                && snapshot.get("loginStore").is_none_or(Value::is_null)
+                && snapshot.get("MainRunningApp").is_none_or(Value::is_null)
+                && snapshot
+                    .get("RunningApps")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty);
+        }
+        if let Some(main_app) = snapshot.get("MainRunningApp") {
+            match main_app {
+                Value::Null => {
+                    if snap_game.is_some() {
+                        return false;
+                    }
+                }
+                Value::Object(obj) => {
+                    if obj.get("appid").and_then(Value::as_u64) != snap_game {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        if let Some(running_apps) = snapshot.get("RunningApps") {
+            let Some(arr) = running_apps.as_array() else {
+                return false;
+            };
+            match snap_game {
+                Some(g) => {
+                    if arr.len() != 1 || arr[0].get("appid").and_then(Value::as_u64) != Some(g) {
+                        return false;
+                    }
+                }
+                None => {
+                    if !arr.is_empty() {
+                        return false;
+                    }
+                }
+            }
         }
         if let Some(game) = snap_game_obj
             && game.get("display_name").and_then(Value::as_str).and_then(title).is_none()
@@ -1532,5 +1676,129 @@ mod tests {
         assert!(restored.get("apps").is_none());
         assert!(restored.get("account").is_none());
         assert!(restored.get("screen").is_none());
+        assert!(restored.get("loginStore").is_none());
+        assert!(restored["MainRunningApp"].is_null());
+        assert_eq!(restored["RunningApps"], json!([]));
+    }
+
+    #[test]
+    fn standard_runtime_context_publishes_main_running_app_running_apps_login_store_and_locale() {
+        let rows = sample();
+        let mut state = client::State::default();
+        state.steam_id = 76561198000054321;
+        state.account = "universal_player".into();
+        state.phase = client::state::Phase::LoggedIn;
+
+        // Running Steam game publishes MainRunningApp, RunningApps, loginStore, and BCP-47 locale.
+        let mut running = build(Some(&rows), Playback::Steam(10), Some(10), json!({}), MAX_BYTES);
+        running["language"] = json!("schinese");
+        running["account"] = account_snapshot(&state).unwrap();
+        publish_standard_context(&mut running);
+
+        assert_eq!(running["locale"], "zh-CN");
+        assert_eq!(
+            running["MainRunningApp"],
+            json!({"appid": 10, "display_name": "Game", "displayName": "Game", "app_type": GAME})
+        );
+        assert_eq!(running["RunningApps"], json!([running["MainRunningApp"]]));
+        assert_eq!(
+            running["loginStore"],
+            json!({
+                "m_strAccountName": "universal_player",
+                "accountName": "universal_player",
+                "strAccountName": "universal_player",
+                "m_steamid": "76561198000054321",
+            })
+        );
+        let scope_running = GameScope::from_state(Playback::Steam(10), Some(10), &state);
+        assert!(scope_running.matches_snapshot(&running));
+
+        // Restoring global state on game exit clears MainRunningApp and RunningApps while preserving locale and loginStore.
+        let restored = restore_global_snapshot(&running);
+        assert!(is_global_home_snapshot(&restored));
+        assert_eq!(restored["locale"], "zh-CN");
+        assert!(restored["MainRunningApp"].is_null());
+        assert_eq!(restored["RunningApps"], json!([]));
+        assert_eq!(restored["loginStore"], running["loginStore"]);
+
+        // Logged-out snapshot omits loginStore and publishes empty RunningApps / null MainRunningApp.
+        let mut logged_out = build(None, Playback::Idle, None, json!({}), MAX_BYTES);
+        logged_out["language"] = json!("english");
+        publish_standard_context(&mut logged_out);
+        assert_eq!(logged_out["locale"], "en");
+        assert!(logged_out["MainRunningApp"].is_null());
+        assert_eq!(logged_out["RunningApps"], json!([]));
+        assert!(logged_out.get("loginStore").is_none());
+
+        state.phase = client::state::Phase::LoggedOut;
+        let scope_out = GameScope::from_state(Playback::Idle, None, &state);
+        assert!(scope_out.matches_snapshot(&logged_out));
+    }
+
+    #[test]
+    fn odin3_npu_power_stays_strictly_read_only_while_other_plugins_are_universal() {
+        assert!(is_strictly_read_only_plugin("Odin3 NPU Power"));
+        for third_party in ["CSS Loader", "PowerTools", "Decky LSFG-VK", "Hueshift", "CustomThirdPartyPlugin"] {
+            assert!(!is_strictly_read_only_plugin(third_party), "{third_party}");
+            let mut snap = json!({"readOnly": false, "language": "english"});
+            enforce_plugin_policy(&mut snap, third_party);
+            assert_eq!(snap["readOnly"], false);
+        }
+
+        let mut npu = json!({"readOnly": false, "language": "schinese"});
+        enforce_plugin_policy(&mut npu, "Odin3 NPU Power");
+        assert_eq!(npu["readOnly"], true);
+    }
+
+    #[test]
+    fn game_scope_rejects_stale_main_running_app_and_running_apps_cross_game_bleed() {
+        let mut state = client::State::default();
+        state.steam_id = 76561198000054321;
+        state.phase = client::state::Phase::LoggedIn;
+
+        let scope_idle = GameScope::from_state(Playback::Idle, None, &state);
+        let stale_main = json!({
+            "readOnly": true,
+            "game": null,
+            "viewedAppId": null,
+            "runtime": {"running": false},
+            "MainRunningApp": {"appid": 10, "display_name": "Game"},
+            "RunningApps": []
+        });
+        assert!(!is_global_home_snapshot(&stale_main));
+        assert!(!scope_idle.matches_snapshot(&stale_main));
+
+        let stale_list = json!({
+            "readOnly": true,
+            "game": null,
+            "viewedAppId": null,
+            "runtime": {"running": false},
+            "MainRunningApp": null,
+            "RunningApps": [{"appid": 10, "display_name": "Game"}]
+        });
+        assert!(!is_global_home_snapshot(&stale_list));
+        assert!(!scope_idle.matches_snapshot(&stale_list));
+
+        let scope_game_20 = GameScope::from_state(Playback::Steam(20), Some(20), &state);
+        let cross_game_bleed = json!({
+            "readOnly": true,
+            "game": {"appid": 20, "display_name": "Game B", "app_type": GAME},
+            "viewedAppId": 20,
+            "runtime": {"running": true},
+            "MainRunningApp": {"appid": 10, "display_name": "Game A"},
+            "RunningApps": [{"appid": 20, "display_name": "Game B"}]
+        });
+        assert!(!scope_game_20.matches_snapshot(&cross_game_bleed));
+
+        state.phase = client::state::Phase::LoggedOut;
+        let scope_out = GameScope::from_state(Playback::Idle, None, &state);
+        let leaked_login_store = json!({
+            "readOnly": true,
+            "game": null,
+            "viewedAppId": null,
+            "runtime": {"running": false},
+            "loginStore": {"m_strAccountName": "leaked", "m_steamid": "76561198000054321"}
+        });
+        assert!(!scope_out.matches_snapshot(&leaked_login_store));
     }
 }

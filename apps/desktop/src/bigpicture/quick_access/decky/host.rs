@@ -76,7 +76,7 @@ pub(super) enum Notice {
     Failure(Fault),
 }
 pub(super) struct Host {
-    actions: mpsc::Sender<Action>,
+    actions: Option<mpsc::Sender<Action>>,
     events: mpsc::Receiver<Notice>,
     frames: Arc<Mutex<Option<ColorImage>>>,
     image: Option<TextureHandle>,
@@ -91,11 +91,25 @@ pub(super) struct Host {
     read_only: bool,
     fixture: bool,
     language: String,
+    plugin_name: String,
+    plugin_version: Option<String>,
+    started_at: Instant,
+    startup_timeout: Duration,
     probe_changed: Option<bool>,
     editor: WebInput,
     keys: Vec<Press>,
     gesture: Option<Instant>,
     pointer: Option<touch::Contact>,
+}
+
+// Non-blocking backstop slightly above renderer::mount_timeout() (12s) so a
+// stalled bundle load or loader handshake never leaves the view stuck forever.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.teardown();
+    }
 }
 
 fn draw_size(width: f32, height: f32) -> [u32; 2] {
@@ -217,8 +231,12 @@ impl Host {
             std::env::var_os("AURORA_ISOLATED_PROBE").as_deref() == Some(std::ffi::OsStr::new("1")),
         );
         let size = draw_size(rows.span.span() / rows.s, (rows.clip.bottom() - rows.y) / rows.s - 82.);
-        let read_only = plugin.name == "Odin3 NPU Power";
+        let read_only = super::context::is_strictly_read_only_plugin(&plugin.name);
+        let mut info = info;
+        super::context::enforce_plugin_policy(&mut info, &plugin.name);
         let language = info["language"].as_str().unwrap_or_default().to_owned();
+        let plugin_name = plugin.name.clone();
+        let plugin_version = plugin.version.clone();
         let plugin = plugin.clone();
         let frames = Arc::new(Mutex::new(None));
         let (actions, recv) = mpsc::channel(40);
@@ -235,7 +253,7 @@ impl Host {
             client.ctx.request_repaint();
         });
         Self {
-            actions,
+            actions: Some(actions),
             events,
             frames,
             image: None,
@@ -250,6 +268,10 @@ impl Host {
             read_only,
             fixture,
             language,
+            plugin_name,
+            plugin_version,
+            started_at: Instant::now(),
+            startup_timeout: STARTUP_TIMEOUT,
             probe_changed: None,
             editor: WebInput::default(),
             keys: Vec::new(),
@@ -258,31 +280,76 @@ impl Host {
         }
     }
     fn send(&mut self, action: Action) {
-        if self.actions.try_send(action).is_err() {
+        let Some(actions) = &self.actions else {
+            self.fail(Fault::Renderer);
+            return;
+        };
+        if actions.try_send(action).is_err() {
             self.fail(Fault::Renderer);
         }
     }
     fn page(&mut self, action: &str, data: Value) {
         self.send(Action::Page(json!({"action":action,"data":data})));
     }
+    fn page_best_effort(&mut self, action: &str, data: Value) {
+        let Some(actions) = &self.actions else {
+            self.fail(Fault::Renderer);
+            return;
+        };
+        match actions.try_send(Action::Page(json!({"action":action,"data":data}))) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => self.fail(Fault::Renderer),
+        }
+    }
     fn sync_language(&mut self, language: &str) {
         if self.fixture || self.language == language {
             return;
         }
+        let Some(actions) = &self.actions else {
+            return;
+        };
         // This is only a caption refresh. On backpressure retry on a later
         // ordinary draw, without polling or treating a full queue as a fault.
         let update = json!({"action":"update","data":{"language":language}});
-        if self.actions.try_send(Action::Page(update)).is_ok() {
-            language.clone_into(&mut self.language);
+        match actions.try_send(Action::Page(update)) {
+            Ok(()) => language.clone_into(&mut self.language),
+            Err(mpsc::error::TrySendError::Full(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => self.fail(Fault::Renderer),
         }
+    }
+    fn teardown(&mut self) {
+        // Close both ends immediately so the background runtime exits its
+        // select loop and tears down its Loader session, bridge sockets, and
+        // renderer child without blocking the UI thread.
+        self.actions = None;
+        self.events.close();
+        while self.events.try_recv().is_ok() {}
+        if let Ok(mut frame) = self.frames.try_lock() {
+            *frame = None;
+        }
+        self.editor.cancel();
+        self.keys.clear();
+        self.image = None;
+        self.reviews.clear();
+        self.focused_review = None;
+        self.save_failed = None;
+        self.bridge = None;
+        self.gesture = None;
+        self.pointer = None;
     }
     fn fail(&mut self, fault: Fault) {
         self.failure.get_or_insert(fault);
-        self.editor.cancel();
-        self.keys.clear();
-        self.events.close();
-        self.image = None;
-        self.reviews.clear();
+        self.teardown();
+    }
+    fn check_startup_timeout(&mut self, now: Instant) -> bool {
+        if self.failure.is_some() || self.image.is_some() || !self.reviews.is_empty() {
+            return false;
+        }
+        if now.saturating_duration_since(self.started_at) >= self.startup_timeout {
+            self.fail(Fault::Loader(super::loader::Failure::Timeout));
+            return true;
+        }
+        false
     }
     fn decide(&mut self, allow: bool) {
         if let Some(r) = self.reviews.pop_front() {
@@ -350,11 +417,11 @@ impl Host {
         if p == Press::A {
             self.gesture = Some(Instant::now());
         }
-        self.page("key", json!(k));
+        self.page_best_effort("key", json!(k));
         true
     }
     fn wheel(&mut self, delta: i32) {
-        self.page(
+        self.page_best_effort(
             "pointer",
             json!({"kind":"wheel","x":self.size[0]/2,"y":self.size[1]/2,"delta":delta.clamp(-400,400)}),
         );
@@ -402,7 +469,10 @@ impl Host {
         }
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Notice::Back => return Some(Navigation::Back),
+                Notice::Back => {
+                    self.teardown();
+                    return Some(Navigation::Back);
+                }
                 Notice::Failure(f) => {
                     self.fail(f);
                     return None;
@@ -424,7 +494,14 @@ impl Host {
             self.fail(Fault::Renderer);
             return None;
         }
-        let next = self.frames.lock().ok().and_then(|mut frame| frame.take());
+        let next = match self.frames.try_lock() {
+            Ok(mut frame) => frame.take(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                ctx.request_repaint();
+                None
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => None,
+        };
         if let Some(frame) = next {
             if let Some(tex) = &mut self.image {
                 tex.set(frame, TextureOptions::LINEAR)
@@ -434,6 +511,9 @@ impl Host {
             if self.probe_changed == Some(false) {
                 self.probe_changed = Some(true);
             }
+        }
+        if self.check_startup_timeout(Instant::now()) {
+            return None;
         }
         let current = self.reviews.front().map(|r| r.id);
         // A failure belongs to the request that produced it. Once a different
@@ -461,7 +541,7 @@ impl Host {
         self.gesture = None;
         if let Some(contact) = self.pointer.take() {
             let [x, y] = contact.last;
-            self.page("pointer", json!({"kind":"cancel","x":x,"y":y}));
+            self.page_best_effort("pointer", json!({"kind":"cancel","x":x,"y":y}));
         }
     }
 
@@ -480,7 +560,8 @@ impl Host {
         // Never enqueue only the beginning of a batch. Keep one slot for
         // cancelling a captured contact if the renderer is falling behind.
         let reserve = usize::from(next.is_some());
-        if batch.events.len() + reserve > self.actions.capacity() {
+        let capacity = self.actions.as_ref().map_or(0, mpsc::Sender::capacity);
+        if batch.events.len() + reserve > capacity {
             self.cancel_touch();
             return;
         }
@@ -489,12 +570,12 @@ impl Host {
             self.gesture = (tap && !self.read_only).then(Instant::now);
         }
         for (kind, [x, y]) in batch.events {
-            self.page("pointer", json!({"kind":kind,"x":x,"y":y}));
+            self.page_best_effort("pointer", json!({"kind":kind,"x":x,"y":y}));
         }
         if let Some(([x, y], delta)) = batch.wheel
-            && self.actions.capacity() > reserve
+            && self.actions.as_ref().map_or(0, mpsc::Sender::capacity) > reserve
         {
-            self.page("pointer", json!({"kind":"wheel","x":x,"y":y,"delta":delta}));
+            self.page_best_effort("pointer", json!({"kind":"wheel","x":x,"y":y,"delta":delta}));
         }
     }
 
@@ -663,6 +744,12 @@ impl Host {
     }
 
     pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, plugin: &Plugin) -> Option<Navigation> {
+        if !self.plugin_name.is_empty()
+            && (plugin.name != self.plugin_name || plugin.version != self.plugin_version)
+        {
+            self.teardown();
+            return Some(Navigation::Back);
+        }
         if let Some(nav) = self.update(rows.ui.ctx()) {
             return Some(nav);
         }
@@ -698,6 +785,11 @@ impl Host {
         }
         let Some(image) = &self.image else {
             rows.note(t!("Opening plugin…"));
+            let remaining = self
+                .startup_timeout
+                .saturating_sub(self.started_at.elapsed())
+                .max(Duration::from_millis(50));
+            rows.ui.ctx().request_repaint_after(remaining);
             return None;
         };
         let space = (rows.clip.bottom() - rows.y - 16. * rows.s).max(rows.s * 120.);
@@ -724,7 +816,7 @@ mod tests {
         let (actions, input) = mpsc::channel(8);
         let (sender, events) = mpsc::channel(8);
         let host = Host {
-            actions,
+            actions: Some(actions),
             events,
             frames: Arc::default(),
             image: None,
@@ -739,6 +831,10 @@ mod tests {
             read_only: false,
             fixture: true,
             language: "schinese".into(),
+            plugin_name: String::new(),
+            plugin_version: None,
+            started_at: Instant::now(),
+            startup_timeout: STARTUP_TIMEOUT,
             probe_changed: None,
             editor: WebInput::default(),
             keys: Vec::new(),
@@ -1348,5 +1444,150 @@ mod tests {
         assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
         h.remember();
         assert!(matches!(input.try_recv(), Ok(Action::Decide(43, false))));
+    }
+
+    #[test]
+    fn clean_teardown_on_close_error_and_back_releases_channels_frames_and_reviews() {
+        let ctx = egui::Context::default();
+
+        // 1. Notice::Back immediately tears down channels, buffered frames, reviews, and bridge state.
+        let (mut h, events, input) = harness();
+        *h.frames.lock().unwrap() = Some(ColorImage::filled([2, 2], Color32::WHITE));
+        h.bridge = Some(BridgeStatus::AuthorizedOnce);
+        h.save_failed = Some(7);
+        h.pointer = Some(touch::Contact::new([10, 10], Rect::EVERYTHING));
+        h.gesture = Some(Instant::now());
+        assert!(
+            events
+                .try_send(Notice::Ask(Review {
+                    id: 1,
+                    method: "set_mode".into(),
+                    args: "[]".into(),
+                    until: Instant::now() + Duration::from_secs(30),
+                    persistent: false,
+                    kind: ReviewKind::Request,
+                }))
+                .is_ok()
+        );
+        assert!(events.try_send(Notice::Back).is_ok());
+        assert!(matches!(h.update(&ctx), Some(Navigation::Back)));
+        assert!(events.is_closed());
+        assert!(input.is_closed());
+        assert!(input.is_empty());
+        assert!(h.frames.lock().unwrap().is_none());
+        assert!(h.reviews.is_empty());
+        assert!(h.focused_review.is_none());
+        assert!(h.save_failed.is_none());
+        assert!(h.bridge.is_none());
+        assert!(h.pointer.is_none());
+        assert!(h.gesture.is_none());
+
+        // 2. Dropping Host cleanly tears down all channels and buffered frames without sending actions.
+        let (h2, events2, input2) = harness();
+        let frames2 = h2.frames.clone();
+        *frames2.lock().unwrap() = Some(ColorImage::filled([2, 2], Color32::BLACK));
+        drop(h2);
+        assert!(events2.is_closed());
+        assert!(input2.is_closed());
+        assert!(input2.is_empty());
+        assert!(frames2.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn startup_timeout_fails_nonblocking_and_tears_down_cleanly() {
+        let ctx = egui::Context::default();
+        let (mut h, events, input) = harness();
+        h.startup_timeout = Duration::ZERO;
+        *h.frames.lock().unwrap() = None;
+
+        assert!(h.update(&ctx).is_none());
+        assert_eq!(h.failure, Some(Fault::Loader(super::super::loader::Failure::Timeout)));
+        assert!(events.is_closed());
+        assert!(input.is_closed());
+        assert!(!h.input(Press::A));
+
+        // Once a frame has been received, startup timeout never triggers spuriously.
+        let (mut h2, events2, _input2) = harness();
+        *h2.frames.lock().unwrap() = Some(ColorImage::filled([2, 2], Color32::WHITE));
+        h2.startup_timeout = Duration::ZERO;
+        assert!(h2.update(&ctx).is_none());
+        assert!(h2.image.is_some());
+        assert!(h2.failure.is_none());
+        assert!(!events2.is_closed());
+    }
+
+    #[test]
+    fn backpressure_drops_transient_input_without_killing_plugin_while_closed_channel_fails() {
+        let (mut h, events, mut input) = harness();
+        // Fill the 8-slot channel completely.
+        for _ in 0..8 {
+            h.page("key", json!("down"));
+        }
+        assert!(h.failure.is_none());
+
+        // Transient wheel/pointer/key events under backpressure are dropped without killing the host.
+        h.wheel(120);
+        h.page_best_effort("key", json!("up"));
+        h.pointer = Some(touch::Contact::new([5, 5], Rect::EVERYTHING));
+        h.cancel_touch();
+        assert!(h.failure.is_none());
+        assert!(!events.is_closed());
+
+        // Drain and drop the receiver to simulate a dead runtime: next input or language sync fails closed.
+        while input.try_recv().is_ok() {}
+        drop(input);
+        h.fixture = false;
+        h.sync_language("english");
+        assert_eq!(h.failure, Some(Fault::Renderer));
+        assert!(events.is_closed());
+        assert!(h.actions.is_none());
+    }
+
+    #[test]
+    fn plugin_identity_mismatch_tears_down_immediately_with_zero_cross_plugin_bleed() {
+        use crate::bigpicture::focus::{Focus, Place};
+        use super::super::inventory::Status;
+
+        let ctx = egui::Context::default();
+        let (mut h, events, input) = harness();
+        h.plugin_name = "PluginA".into();
+        h.plugin_version = Some("1.0.0".into());
+        *h.frames.lock().unwrap() = Some(ColorImage::filled([2, 2], Color32::WHITE));
+
+        let other_plugin = Plugin {
+            name: "PluginB".into(),
+            version: Some("1.0.0".into()),
+            api_version: Some(1),
+            root: false,
+            status: Status::Loaded,
+            loaded_version: Some("1.0.0".into()),
+        };
+
+        let viewport = Rect::from_min_size(pos2(0., 0.), vec2(400., 320.));
+        let mut focus = Focus::default();
+        let mut nav = None;
+        ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            let mut rows = DrawerRows {
+                ui,
+                theme: &Theme::default(),
+                focus: &mut focus,
+                clip: viewport,
+                span: viewport.x_range(),
+                y: 0.,
+                s: 1.,
+                active: true,
+                place: Place::Page,
+                open_style: true,
+            };
+            nav = h.show(&mut rows, &other_plugin);
+        })
+        .textures_delta
+        .clear();
+
+        assert!(matches!(nav, Some(Navigation::Back)));
+        assert!(events.is_closed());
+        assert!(input.is_closed());
+        assert!(h.frames.lock().unwrap().is_none());
+        assert!(h.reviews.is_empty());
     }
 }
