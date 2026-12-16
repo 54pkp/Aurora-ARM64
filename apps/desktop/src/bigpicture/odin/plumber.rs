@@ -94,6 +94,15 @@ pub(super) enum TargetMotion {
     NoMotionTarget,
 }
 
+#[allow(dead_code)]
+impl TargetMotion {
+    /// Returns `true` when at least one active virtual gamepad target exposes
+    /// HID motion (gyro/accelerometer) reports.
+    pub(super) fn is_motion_capable(self) -> bool {
+        matches!(self, Self::Supported | Self::MixedWithXbox360)
+    }
+}
+
 /// Read-only snapshot of InputPlumber's active composite target profile.
 /// Never auto-starts InputPlumber, subscribes to signals, or mutates profiles/targets.
 #[allow(dead_code)]
@@ -173,6 +182,14 @@ impl TargetProfile {
 
     pub(super) fn has_xbox360_target(&self) -> bool {
         self.target_types.iter().any(|t| is_xbox360_target(t))
+    }
+
+    /// Returns `true` when at least one active InputPlumber virtual gamepad
+    /// target supports HID motion reports (`deck-uhid`, `ds5`, `ds5-edge`, etc.),
+    /// and `false` for non-motion targets (`xb360`, `xbox-series`, `xbox-elite`)
+    /// or auxiliary-only profiles.
+    pub(super) fn is_motion_capable_target(&self) -> bool {
+        self.motion.is_motion_capable()
     }
 
     /// Concise summary of active gamepad target device types (excluding keyboard/mouse/dbus).
@@ -266,15 +283,31 @@ struct State {
 
 impl State {
     async fn read(p: &Proxy<'_>) -> Result<Self> {
-        let mut targets: Vec<String> = p.get_property("TargetDevices").await?;
+        let (((mut targets, name), (dbus, mode)), (path, yaml)) = try_join(
+            try_join(
+                try_join(
+                    p.get_property::<Vec<String>>("TargetDevices"),
+                    p.get_property::<String>("Name"),
+                ),
+                try_join(
+                    p.get_property::<Vec<String>>("DbusDevices"),
+                    p.get_property::<u32>("InterceptMode"),
+                ),
+            ),
+            try_join(
+                p.get_property::<String>("ProfilePath"),
+                p.call::<_, _, String>("GetProfileYaml", &()),
+            ),
+        )
+        .await?;
         targets.sort_unstable();
         Ok(Self {
-            name: p.get_property("Name").await?,
+            name,
             targets,
-            dbus: p.get_property("DbusDevices").await?,
-            mode: p.get_property("InterceptMode").await?,
-            path: p.get_property("ProfilePath").await?,
-            yaml: p.call("GetProfileYaml", &()).await?,
+            dbus,
+            mode,
+            path,
+            yaml,
         })
     }
 
@@ -314,6 +347,9 @@ pub(super) const INVALIDATED: u8 = 209;
 pub(super) const RETIRE: u8 = 210;
 const MAX_RECEIPT: usize = 8192;
 
+#[cfg(test)]
+type DropRecoveryHook = Box<dyn FnOnce(String, State, String, bool) + Send>;
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Receipt {
     unique: String,
@@ -321,6 +357,71 @@ pub(super) struct Receipt {
     tag: String,
     #[serde(skip)]
     owns_mode: bool,
+    #[serde(skip)]
+    disarmed: bool,
+    #[cfg(test)]
+    #[serde(skip)]
+    drop_recovery: Option<DropRecoveryHook>,
+}
+
+fn run_sync_recovery(unique: String, original: State, tag: String, owns_mode: bool) -> Result<()> {
+    let work = move || -> std::result::Result<(), String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(async move {
+            let receipt = Receipt {
+                unique,
+                original,
+                tag,
+                owns_mode,
+                disarmed: true,
+                #[cfg(test)]
+                drop_recovery: None,
+            };
+            timeout(Duration::from_secs(4), async move {
+                let bus = Connection::system().await.map_err(|e| e.to_string())?;
+                receipt.recover(bus, STOCK_MAP).await.map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        })
+    };
+    let outcome = if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::Builder::new()
+            .name("odin-receipt-drop".into())
+            .spawn(work)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+            .join()
+            .map_err(|_| -> Box<dyn std::error::Error> { "receipt recovery thread panicked".into() })?
+    } else {
+        work()
+    };
+    outcome.map_err(|e| -> Box<dyn std::error::Error> { e.into() })
+}
+
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        if self.disarmed || !self.owns_mode {
+            return;
+        }
+        self.disarmed = true;
+        self.owns_mode = false;
+        #[cfg(test)]
+        if let Some(hook) = self.drop_recovery.take() {
+            hook(self.unique.clone(), self.original.clone(), self.tag.clone(), true);
+            return;
+        }
+        if let Err(e) = run_sync_recovery(
+            self.unique.clone(),
+            self.original.clone(),
+            self.tag.clone(),
+            true,
+        ) {
+            eprintln!("aurora-menu-input: drop emergency restore: {e}");
+        }
+    }
 }
 
 impl Receipt {
@@ -364,26 +465,25 @@ impl Receipt {
         true
     }
 
-    pub(super) fn rescue(self) -> Result<()> {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async move {
-                timeout(Duration::from_secs(4), async move {
-                    self.recover(Connection::system().await?, STOCK_MAP).await
-                })
-                .await?
-            })
+    pub(super) fn rescue(mut self) -> Result<()> {
+        self.disarmed = true;
+        run_sync_recovery(
+            self.unique.clone(),
+            self.original.clone(),
+            self.tag.clone(),
+            self.owns_mode,
+        )
     }
 
-    async fn recover(self, bus: Connection, stock: &str) -> Result<()> {
+    async fn recover(mut self, bus: Connection, stock: &str) -> Result<()> {
+        self.disarmed = true;
         self.validate(stock)?;
         let active = temporary(&self.original.yaml, &self.tag)?;
         let mut lease = Lease {
             bus,
             active,
-            unique: self.unique,
-            original: self.original,
+            unique: self.unique.clone(),
+            original: self.original.clone(),
             attempted: true,
             owns_mode: self.owns_mode,
             #[cfg(test)]
@@ -391,6 +491,37 @@ impl Receipt {
         };
         lease.restore().await
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterceptAction {
+    /// Device is already in the desired mode under our ownership; skip redundant D-Bus write.
+    NoOp,
+    /// Transition device to the desired `InterceptMode` via D-Bus.
+    Write(u32),
+}
+
+fn plan_intercept_transition(
+    owns_profile: bool,
+    owns_mode: bool,
+    current_mode: u32,
+    want_on: bool,
+) -> Result<InterceptAction> {
+    if !owns_profile {
+        return Err("input ownership changed".into());
+    }
+    let desired = if want_on { ON } else { 0 };
+    if current_mode == desired {
+        if !want_on || owns_mode {
+            return Ok(InterceptAction::NoOp);
+        }
+        return Err("input ownership changed".into());
+    }
+    let expected_prev = if want_on { 0 } else { ON };
+    if current_mode != expected_prev {
+        return Err("input ownership changed".into());
+    }
+    Ok(InterceptAction::Write(desired))
 }
 
 pub(super) struct Lease {
@@ -438,6 +569,9 @@ impl Lease {
             original: self.original.clone(),
             tag: tag.into(),
             owns_mode: false,
+            disarmed: false,
+            #[cfg(test)]
+            drop_recovery: None,
         })
     }
     pub(super) async fn handshake(&self, socket: &mut UnixStream, tag: &str) -> Result<()> {
@@ -460,10 +594,11 @@ impl Lease {
         stock_disk()
     }
     async fn identified(&self) -> Result<State> {
-        if self.unique != owner(&self.bus).await? {
+        let p = proxy(&self.bus, &self.unique).await?;
+        let (current_owner, state) = try_join(owner(&self.bus), State::read(&p)).await?;
+        if self.unique != current_owner {
             return Err("InputPlumber instance changed".into());
         }
-        let state = State::read(&proxy(&self.bus, &self.unique).await?).await?;
         if self.original.name != state.name || self.original.dbus != state.dbus {
             return Err("controller identity changed".into());
         }
@@ -501,10 +636,13 @@ impl Lease {
     }
     async fn capture(&mut self, on: bool, channel: Option<&mut UnixStream>) -> Result<()> {
         let s = if on { self.current().await? } else { self.identified().await? };
-        if !self.owns(&s) || s.mode != if on { 0 } else { ON } {
-            return Err("input ownership changed".into());
-        }
-        let desired = if on { ON } else { 0 };
+        let desired = match plan_intercept_transition(self.owns(&s), self.owns_mode, s.mode, on)? {
+            InterceptAction::NoOp => {
+                self.owns_mode = on;
+                return Ok(());
+            }
+            InterceptAction::Write(desired) => desired,
+        };
         // If killed during the property write the GUI must know which mode
         // we could have acquired. Announce only after checking the old mode.
         if on && let Some(socket) = channel {
@@ -562,7 +700,9 @@ impl Lease {
             }
             if self.owns_mode && s.mode == ON {
                 self.capture(false, None).await?;
-            } else if s.mode != 0 {
+            } else if s.mode == 0 {
+                self.owns_mode = false;
+            } else {
                 return Err("another interceptor is active".into());
             }
             if requested {
@@ -697,6 +837,168 @@ fn transitional_profile_requires_a_known_half_of_the_requested_restore() {
     current.path = original.path.clone();
     current.yaml = "external".into();
     assert!(!original.transitional("tagged", &current));
+}
+
+#[test]
+fn intercept_transition_deduplicates_identical_writes_and_rejects_foreign_owners() {
+    assert_eq!(
+        plan_intercept_transition(true, false, 0, true).unwrap(),
+        InterceptAction::Write(ON)
+    );
+    // Redundant acquire while we already hold ON skips D-Bus write.
+    assert_eq!(
+        plan_intercept_transition(true, true, ON, true).unwrap(),
+        InterceptAction::NoOp
+    );
+    // Never claim another interceptor's active ON mode.
+    assert!(plan_intercept_transition(true, false, ON, true).is_err());
+
+    // Normal release writes 0; redundant releases when already 0 are NoOp.
+    assert_eq!(
+        plan_intercept_transition(true, true, ON, false).unwrap(),
+        InterceptAction::Write(0)
+    );
+    assert_eq!(
+        plan_intercept_transition(true, true, 0, false).unwrap(),
+        InterceptAction::NoOp
+    );
+    assert_eq!(
+        plan_intercept_transition(true, false, 0, false).unwrap(),
+        InterceptAction::NoOp
+    );
+
+    // Foreign modes (e.g. 1 = Pass, 2 = All) and replaced profiles are rejected.
+    assert!(plan_intercept_transition(true, false, 1, true).is_err());
+    assert!(plan_intercept_transition(true, true, 2, false).is_err());
+    assert!(plan_intercept_transition(false, true, ON, false).is_err());
+}
+
+#[test]
+fn receipt_raii_drop_restores_only_when_holding_intercept_mode() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let sample_state = || State {
+        name: "AYN Odin 3".into(),
+        targets: vec!["/org/shadowblip/InputPlumber/devices/target/gamepad0".into()],
+        dbus: vec!["/org/shadowblip/InputPlumber/devices/target/dbus0".into()],
+        mode: 0,
+        path: PATH.into(),
+        yaml: "fixture".into(),
+    };
+
+    // 1. Dropping while owns_mode == true triggers emergency restore once.
+    let restored = Arc::new(AtomicUsize::new(0));
+    {
+        let counter = Arc::clone(&restored);
+        let mut receipt = Receipt {
+            unique: ":1.42".into(),
+            original: sample_state(),
+            tag: "0123456789abcdef01234567".into(),
+            owns_mode: false,
+            disarmed: false,
+            drop_recovery: Some(Box::new(move |unique, _orig, _tag, owns_mode| {
+                assert_eq!(unique, ":1.42");
+                assert!(owns_mode);
+                counter.fetch_add(1, Ordering::SeqCst);
+            })),
+        };
+        assert!(receipt.update(TAKING));
+        assert!(receipt.owns_mode());
+    }
+    assert_eq!(restored.load(Ordering::SeqCst), 1);
+
+    // 2. Dropping after RELEASED (owns_mode == false) does not touch D-Bus.
+    let skipped = Arc::new(AtomicUsize::new(0));
+    {
+        let counter = Arc::clone(&skipped);
+        let mut receipt = Receipt {
+            unique: ":1.42".into(),
+            original: sample_state(),
+            tag: "0123456789abcdef01234567".into(),
+            owns_mode: false,
+            disarmed: false,
+            drop_recovery: Some(Box::new(move |_, _, _, _| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })),
+        };
+        assert!(receipt.update(TAKING));
+        assert!(receipt.update(RELEASED));
+        assert!(!receipt.owns_mode());
+    }
+    assert_eq!(skipped.load(Ordering::SeqCst), 0);
+
+    // 3. Disarmed receipt (already consumed by rescue/recover) never double-restores.
+    let disarmed_calls = Arc::new(AtomicUsize::new(0));
+    {
+        let counter = Arc::clone(&disarmed_calls);
+        let receipt = Receipt {
+            unique: ":1.42".into(),
+            original: sample_state(),
+            tag: "0123456789abcdef01234567".into(),
+            owns_mode: true,
+            disarmed: true,
+            drop_recovery: Some(Box::new(move |_, _, _, _| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            })),
+        };
+        assert!(receipt.owns_mode());
+    }
+    assert_eq!(disarmed_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn motion_capable_target_helper_matches_odin3_inputplumber_targets() {
+    for target in ["deck-uhid", "deck", "ds5", "ds5-edge", "ds4", "switch-pro", "hori-steam", " DS5-Edge "] {
+        assert!(
+            is_motion_capable_target(target),
+            "expected motion-capable target: {target}"
+        );
+    }
+    for target in ["xb360", "xbox-360", "xbox-series", "xbox-elite", "keyboard", "mouse", "dbus", ""] {
+        assert!(
+            !is_motion_capable_target(target),
+            "expected non-motion target: {target}"
+        );
+    }
+
+    let deck = TargetProfile::from_snapshot(
+        "AYN Odin 3".into(),
+        PATH.into(),
+        vec!["deck-uhid".into(), "keyboard".into(), "mouse".into()],
+    );
+    assert!(deck.is_motion_capable_target());
+    assert!(deck.motion.is_motion_capable());
+
+    let ds5_edge = TargetProfile::from_snapshot(
+        "AYN Odin 3".into(),
+        PATH.into(),
+        vec!["ds5-edge".into(), "dbus".into()],
+    );
+    assert!(ds5_edge.is_motion_capable_target());
+
+    let mixed = TargetProfile::from_snapshot(
+        "AYN Odin 3".into(),
+        PATH.into(),
+        vec!["ds5".into(), "xb360".into()],
+    );
+    assert!(mixed.is_motion_capable_target());
+    assert_eq!(mixed.motion, TargetMotion::MixedWithXbox360);
+
+    for non_motion in ["xb360", "xbox-series", "xbox-elite"] {
+        let profile = TargetProfile::from_snapshot(
+            "AYN Odin 3".into(),
+            PATH.into(),
+            vec![non_motion.into(), "keyboard".into(), "mouse".into()],
+        );
+        assert!(
+            !profile.is_motion_capable_target(),
+            "expected snapshot with {non_motion} to report non-motion"
+        );
+        assert!(!profile.motion.is_motion_capable());
+    }
 }
 
 #[cfg(test)]
