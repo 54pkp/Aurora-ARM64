@@ -147,7 +147,6 @@ pub(super) const AUDIO: usize = 12;
 pub(super) const AUDIO: usize = 11;
 
 const ACTIVE_SKIN_CTX_KEY: &str = "aurora_active_skin";
-const SKIN_PREFERENCE_FILENAME: &str = "skin_preference.json";
 const DISPLAY_VIBRANCY_STEPS: [f32; 16] = [
     0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0,
 ];
@@ -180,15 +179,13 @@ fn is_zh_cn() -> bool {
 }
 
 fn skin_preference_path() -> Option<PathBuf> {
-    let dirs = directories::ProjectDirs::from("com", "aurora", "aurora")?;
-    let base = dirs.state_dir().unwrap_or_else(|| dirs.data_local_dir());
-    Some(base.join(SKIN_PREFERENCE_FILENAME))
+    SkinPreferenceStore::default_path()
 }
 
 /// Resolve the active skin from live egui context temp data (falling back to
 /// the lazily loaded [`SkinPreferenceStore`]). Defaults to [`ActiveSkin::AuroraDefault`].
 pub(crate) fn current_active_skin(ctx: &egui::Context, settings: &mut SettingsState) -> ActiveSkin {
-    if let Some(live) = ctx.data(|d| d.get_temp::<ActiveSkin>(Id::from(ACTIVE_SKIN_CTX_KEY))) {
+    if let Some(live) = ctx.data(|d| d.get_temp::<ActiveSkin>(Id::unique(ACTIVE_SKIN_CTX_KEY))) {
         settings.skin_store.set_active_skin(live);
         settings.skin_loaded = true;
         return live;
@@ -226,7 +223,7 @@ pub(crate) fn apply_live_skin_with_path(
     if let Some(path) = path {
         let _ = settings.skin_store.save_to_path(path);
     }
-    ctx.data_mut(|d| d.insert_temp(Id::from(ACTIVE_SKIN_CTX_KEY), next_skin));
+    ctx.data_mut(|d| d.insert_temp(Id::unique(ACTIVE_SKIN_CTX_KEY), next_skin));
     ctx.request_repaint();
 }
 
@@ -3344,14 +3341,14 @@ mod tests {
 
         apply_live_skin_with_path(&ctx, &mut st, ActiveSkin::SteamGameMode, None);
         assert_eq!(
-            ctx.data(|d| d.get_temp::<ActiveSkin>(Id::from(ACTIVE_SKIN_CTX_KEY))),
+            ctx.data(|d| d.get_temp::<ActiveSkin>(Id::unique(ACTIVE_SKIN_CTX_KEY))),
             Some(ActiveSkin::SteamGameMode)
         );
         assert_eq!(current_active_skin(&ctx, &mut st), ActiveSkin::SteamGameMode);
 
         apply_live_skin_with_path(&ctx, &mut st, ActiveSkin::AuroraDefault, None);
         assert_eq!(
-            ctx.data(|d| d.get_temp::<ActiveSkin>(Id::from(ACTIVE_SKIN_CTX_KEY))),
+            ctx.data(|d| d.get_temp::<ActiveSkin>(Id::unique(ACTIVE_SKIN_CTX_KEY))),
             Some(ActiveSkin::AuroraDefault)
         );
         assert_eq!(current_active_skin(&ctx, &mut st), ActiveSkin::AuroraDefault);

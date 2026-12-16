@@ -420,7 +420,7 @@ fn detail_main_button_reflects_failed_and_paused_download_issue() {
 /// Detect whether the Steam Game Mode skin is currently active.
 fn is_steam_skin(ctx: &egui::Context) -> bool {
     ctx.data(|d| {
-        d.get_temp::<super::steam_skin_switch::ActiveSkin>(Id::from("aurora_active_skin"))
+        d.get_temp::<super::steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))
             == Some(super::steam_skin_switch::ActiveSkin::SteamGameMode)
     })
 }
@@ -6920,10 +6920,10 @@ mod steam_skin_screens_tests {
         let ctx = egui::Context::default();
         assert!(!is_steam_skin(&ctx), "AuroraDefault must be active when unset");
 
-        ctx.data_mut(|d| d.insert_temp(Id::from("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         assert!(is_steam_skin(&ctx));
 
-        ctx.data_mut(|d| d.insert_temp(Id::from("aurora_active_skin"), ActiveSkin::AuroraDefault));
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::AuroraDefault));
         assert!(!is_steam_skin(&ctx));
     }
 

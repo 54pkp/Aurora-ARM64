@@ -369,6 +369,8 @@ pub struct BigPicture {
     pub(crate) sys_status: system::SystemStatus,
     /// Live Big Picture visual skin switcher (`AuroraDefault` <-> `SteamGameMode`).
     pub(crate) skin: steam_skin_switch::SteamSkinSwitcher,
+    /// Last `skin.change_revision()` synced with `egui::Context` temp storage.
+    skin_synced_rev: Option<u64>,
     pad: Option<mpsc::Receiver<PadEvent>>,
     last_tuned: Option<(bool, u8, u8)>,
     /// Controller presses waiting for the next frame.
@@ -1391,7 +1393,8 @@ pub fn show_login(app: &mut SteamApp, ui: &mut Ui) {
 /// Draw Big Picture over the whole window.
 pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let mut bp = std::mem::take(&mut app.bigpicture);
-    bp.skin.sync_egui_style(ui.ctx());
+    let _skin_frame_guard = SteamSkinFrameGuard::enter(false);
+    bp.sync_skin_with_ctx(ui.ctx());
     // The launcher drains account events again between App::logic and App::ui.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     bp.guard_launcher(ui.ctx(), true, &app.state);
@@ -1461,6 +1464,47 @@ impl BigPicture {
     /// Returns `true` when `ActiveSkin::SteamGameMode` is active.
     pub(crate) fn is_steam_skin(&self) -> bool {
         self.skin.active_skin().is_steam_game_mode()
+    }
+
+    /// Synchronizes `self.skin` bidirectionally with `egui::Context` temp storage
+    /// (`Id::unique("aurora_active_skin")`), then updates global `egui::Style` and
+    /// the per-frame thread-local skin flag.
+    ///
+    /// - When `settings.rs` toggles the skin via `ctx.data_mut`, this pulls the new
+    ///   skin into `self.skin` so chrome, style patching, and all screens stay in lockstep.
+    /// - When `self.skin` changes directly (or on startup before `ctx` has temp data),
+    ///   this publishes `self.skin.active_skin()` into `ctx` so every screen's
+    ///   `is_steam_skin(ctx)` sees it immediately.
+    pub(crate) fn sync_skin_with_ctx(&mut self, ctx: &egui::Context) {
+        let key = Id::unique("aurora_active_skin");
+        let rev = self.skin.change_revision();
+        let ctx_skin = ctx.data(|d| d.get_temp::<steam_skin_switch::ActiveSkin>(key));
+        match self.skin_synced_rev {
+            Some(prev_rev) if prev_rev != rev => {
+                // `self.skin` changed directly since last sync — push to `ctx`.
+                let active = self.skin.active_skin();
+                ctx.data_mut(|d| d.insert_temp(key, active));
+                self.skin_synced_rev = Some(rev);
+            }
+            _ => match ctx_skin {
+                Some(live) if live != self.skin.active_skin() => {
+                    // `ctx` temp data changed (e.g. via `settings::apply_live_skin`) — pull into `self.skin`.
+                    self.skin.set_skin(live);
+                    self.skin_synced_rev = Some(self.skin.change_revision());
+                }
+                Some(_) => {
+                    self.skin_synced_rev = Some(rev);
+                }
+                None => {
+                    // First frame or fresh context — publish `self.skin` to `ctx`.
+                    let active = self.skin.active_skin();
+                    ctx.data_mut(|d| d.insert_temp(key, active));
+                    self.skin_synced_rev = Some(rev);
+                }
+            },
+        }
+        self.skin.sync_egui_style(ctx);
+        set_frame_steam_skin(self.is_steam_skin());
     }
     fn system_mode_label(&self, demo: bool) -> &'static str {
         ModeLabelsInput::live(self, demo).system_mode()
@@ -1579,7 +1623,7 @@ impl BigPicture {
         self.bind_chat_account(app.state.steam_id);
         self.drafts.select(self.stack.last().and_then(Page::chat_target));
         let ctx = ui.ctx().clone();
-        self.skin.sync_egui_style(&ctx);
+        self.sync_skin_with_ctx(&ctx);
         let _skin_frame_guard = SteamSkinFrameGuard::enter(self.is_steam_skin());
         cloud_conflict::sync_state(self, app, actions, ctx.cumulative_frame_nr());
         let conflict_open = self.cloud_conflict.is_open();
@@ -2001,9 +2045,9 @@ impl BigPicture {
         self.background(ui, &f);
         self.osk.field_rect = None;
         let height = screens::draw(self, &mut content, &mut f, pos);
-        // If Settings toggled the visual skin live during this frame, sync style and frame flag immediately.
-        self.skin.sync_egui_style(&ctx);
-        set_frame_steam_skin(self.is_steam_skin());
+        // If Settings toggled the visual skin live during this frame, sync `self.skin`,
+        // `ctx` temp data, global `egui::Style`, and frame flag immediately.
+        self.sync_skin_with_ctx(&ctx);
         // If Settings toggled A/B swap (or repeat/stick tuning) during this frame,
         // propagate immediately before hint_bar / OSK render so labels stay in lockstep.
         if self.sync_input_tuning(
@@ -3624,5 +3668,36 @@ mod layout_tests {
             assert!(FRAME_STEAM_SKIN.with(std::cell::Cell::get));
         }
         assert!(!FRAME_STEAM_SKIN.with(std::cell::Cell::get));
+
+        // Bidirectional sync with egui::Context temp storage (`aurora_active_skin`).
+        let ctx2 = egui::Context::default();
+        let baseline2 = ctx2.global_style().visuals.panel_fill;
+        let mut bp2 = BigPicture::default();
+        bp2.sync_skin_with_ctx(&ctx2);
+        assert_eq!(
+            ctx2.data(|d| d.get_temp::<steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))),
+            Some(steam_skin_switch::ActiveSkin::AuroraDefault)
+        );
+        // Simulate Settings toggling the skin via ctx temp data.
+        ctx2.data_mut(|d| {
+            d.insert_temp(
+                Id::unique("aurora_active_skin"),
+                steam_skin_switch::ActiveSkin::SteamGameMode,
+            )
+        });
+        bp2.sync_skin_with_ctx(&ctx2);
+        assert!(bp2.is_steam_skin());
+        assert!(FRAME_STEAM_SKIN.with(std::cell::Cell::get));
+        assert_eq!(ctx2.global_style().visuals.panel_fill, Color32::from_rgb(0x14, 0x1A, 0x21));
+        // Direct mutation on `bp2.skin` pushes back into `ctx2` and restores style.
+        bp2.skin.set_skin(steam_skin_switch::ActiveSkin::AuroraDefault);
+        bp2.sync_skin_with_ctx(&ctx2);
+        assert!(!bp2.is_steam_skin());
+        assert!(!FRAME_STEAM_SKIN.with(std::cell::Cell::get));
+        assert_eq!(
+            ctx2.data(|d| d.get_temp::<steam_skin_switch::ActiveSkin>(Id::unique("aurora_active_skin"))),
+            Some(steam_skin_switch::ActiveSkin::AuroraDefault)
+        );
+        assert_eq!(ctx2.global_style().visuals.panel_fill, baseline2);
     }
 }

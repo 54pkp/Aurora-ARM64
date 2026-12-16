@@ -21,7 +21,7 @@ const MIN_MEDIA_ACTION_PILL_HEIGHT: f32 = 42.0;
 
 fn is_steam_skin(ctx: &egui::Context) -> bool {
     ctx.data(|d| {
-        d.get_temp::<ActiveSkin>(egui::Id::from("aurora_active_skin"))
+        d.get_temp::<ActiveSkin>(egui::Id::unique("aurora_active_skin"))
             == Some(ActiveSkin::SteamGameMode)
     })
 }
@@ -2163,11 +2163,11 @@ mod tests {
         let ctx = egui::Context::default();
         assert!(!is_steam_skin(&ctx));
         ctx.data_mut(|d| {
-            d.insert_temp(egui::Id::from("aurora_active_skin"), ActiveSkin::SteamGameMode);
+            d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
         });
         assert!(is_steam_skin(&ctx));
         ctx.data_mut(|d| {
-            d.insert_temp(egui::Id::from("aurora_active_skin"), ActiveSkin::AuroraDefault);
+            d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::AuroraDefault);
         });
         assert!(!is_steam_skin(&ctx));
 

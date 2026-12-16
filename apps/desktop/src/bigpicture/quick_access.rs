@@ -134,7 +134,7 @@ fn loc(zh: &'static str, en: &'static str) -> &'static str {
 
 pub(super) fn is_steam_skin(ctx: &egui::Context) -> bool {
     ctx.data(|d| {
-        d.get_temp::<super::steam_skin_switch::ActiveSkin>(egui::Id::from("aurora_active_skin"))
+        d.get_temp::<super::steam_skin_switch::ActiveSkin>(egui::Id::unique("aurora_active_skin"))
             == Some(super::steam_skin_switch::ActiveSkin::SteamGameMode)
     })
 }
@@ -751,10 +751,10 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if let Some(cue) = drawer.pending_sound.take() {
         play_sound(bp, f, cue);
     }
-    if let Some(cfg) = ui.ctx().data(|d| d.get_temp::<NightModeConfig>(Id::from("aurora_night_mode_config"))) {
+    if let Some(cfg) = ui.ctx().data(|d| d.get_temp::<NightModeConfig>(Id::unique("aurora_night_mode_config"))) {
         drawer.night_mode = cfg;
     }
-    if let Some(eng) = ui.ctx().data(|d| d.get_temp::<DisplayColorEngine>(Id::from("aurora_display_color_engine"))) {
+    if let Some(eng) = ui.ctx().data(|d| d.get_temp::<DisplayColorEngine>(Id::unique("aurora_display_color_engine"))) {
         drawer.display_color = eng;
     }
     let Some((e, animating)) = drawer.position(now, f.app.prefs.bigpicture_instant_menus) else {
@@ -1576,7 +1576,7 @@ fn system_rows(
             night_mode.use_schedule = false;
         }
         let cfg = *night_mode;
-        rows.ui.ctx().data_mut(|d| d.insert_temp(Id::from("aurora_night_mode_config"), cfg));
+        rows.ui.ctx().data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), cfg));
         play_sound(bp, f, Cue::Confirm);
         rows.ui.ctx().request_repaint();
     }
@@ -1885,7 +1885,7 @@ fn performance_rows(
         if next != display_color.settings.preset {
             display_color.settings.apply_preset(next);
             let eng = *display_color;
-            rows.ui.ctx().data_mut(|d| d.insert_temp(Id::from("aurora_display_color_engine"), eng));
+            rows.ui.ctx().data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
             play_sound(bp, f, Cue::Confirm);
             rows.ui.ctx().request_repaint();
         }
@@ -2487,9 +2487,9 @@ fn steam_skin_detection_defaults_to_aurora_and_toggles_cleanly() {
     use super::steam_skin_switch::ActiveSkin;
     let ctx = egui::Context::default();
     assert!(!is_steam_skin(&ctx));
-    ctx.data_mut(|d| d.insert_temp(Id::from("aurora_active_skin"), ActiveSkin::AuroraDefault));
+    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::AuroraDefault));
     assert!(!is_steam_skin(&ctx));
-    ctx.data_mut(|d| d.insert_temp(Id::from("aurora_active_skin"), ActiveSkin::SteamGameMode));
+    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
     assert!(is_steam_skin(&ctx));
 }
 

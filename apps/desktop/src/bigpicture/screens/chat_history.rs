@@ -26,7 +26,7 @@ pub(super) const STEAM_ACCENT_BLUE: egui::Color32 = egui::Color32::from_rgb(0x1A
 #[inline]
 pub(super) fn is_steam_skin(ctx: &egui::Context) -> bool {
     ctx.data(|d| {
-        d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(egui::Id::from("aurora_active_skin"))
+        d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(egui::Id::unique("aurora_active_skin"))
             == Some(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode)
     })
 }
@@ -943,14 +943,14 @@ mod tests {
         assert!(!is_steam_skin(&ctx));
         ctx.data_mut(|d| {
             d.insert_temp(
-                egui::Id::from("aurora_active_skin"),
+                egui::Id::unique("aurora_active_skin"),
                 crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
             );
         });
         assert!(is_steam_skin(&ctx));
         ctx.data_mut(|d| {
             d.insert_temp(
-                egui::Id::from("aurora_active_skin"),
+                egui::Id::unique("aurora_active_skin"),
                 crate::bigpicture::steam_skin_switch::ActiveSkin::AuroraDefault,
             );
         });
