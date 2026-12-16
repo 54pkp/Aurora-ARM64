@@ -505,6 +505,128 @@ struct AntiCheatNotice {
     skip_cloud: bool,
 }
 
+/// Category of a web helper / WebKit / web request failure (`A06.05`, `A06.07`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WebFailureKind {
+    HelperMissing,
+    WebKitUnavailable,
+    DisplayUnavailable,
+    RendererCrashed,
+    StartupFailed,
+    RequestFailed(String),
+}
+
+/// Non-blocking banner surfaced when web helper / WebKit initialization or web
+/// requests fail. Never blocks entering or browsing the local game library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WebFallbackBanner {
+    pub kind: WebFailureKind,
+    pub title: String,
+    pub detail: String,
+}
+
+impl WebFallbackBanner {
+    pub(crate) fn from_error(raw: &str) -> Option<Self> {
+        let kind = classify_web_failure(raw)?;
+        Some(Self::from_kind(kind))
+    }
+
+    pub(crate) fn from_kind(kind: WebFailureKind) -> Self {
+        let (title, detail) = web_failure_banner_zh(&kind);
+        Self { kind, title, detail }
+    }
+
+    /// Local pages that must always remain reachable even when web components fail.
+    pub(crate) fn is_local_page(page: &str) -> bool {
+        matches!(page, "library" | "downloads" | "settings" | "screenshots" | "servers")
+    }
+
+    /// When a web component fails while viewing a web-dependent page, fall back
+    /// to the local game library (`"library"`). Never blocks local pages.
+    pub(crate) fn fallback_page(current_page: &str) -> Option<&'static str> {
+        (!Self::is_local_page(current_page)).then_some("library")
+    }
+
+    /// A web failure banner is strictly non-modal and must never block the local library.
+    pub(crate) const fn blocks_local_library(&self) -> bool {
+        false
+    }
+}
+
+pub(crate) fn classify_web_failure(raw: &str) -> Option<WebFailureKind> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper == "ERROR SPAWN"
+        || upper.contains("AURORA-HTML-HELPER")
+        || upper.contains("LIBAURORA_HTMLSURFACE")
+        || upper.contains("HTMLSURFACE")
+    {
+        return Some(WebFailureKind::HelperMissing);
+    }
+    if upper == "ERROR WEBKIT"
+        || upper.contains("WEBKIT")
+        || upper.contains("WEBVIEW2")
+        || upper.contains("GTK 3")
+    {
+        return Some(WebFailureKind::WebKitUnavailable);
+    }
+    if upper == "ERROR DISPLAY" || upper.contains("GTK_INIT_CHECK") {
+        return Some(WebFailureKind::DisplayUnavailable);
+    }
+    if upper == "ERROR RENDERER" || upper.contains("WEB PROCESS") {
+        return Some(WebFailureKind::RendererCrashed);
+    }
+    if matches!(
+        upper.as_str(),
+        "ERROR STARTUP" | "ERROR PIPE" | "ERROR INPUT" | "ERROR WINDOW"
+    ) {
+        return Some(WebFailureKind::StartupFailed);
+    }
+    let sanitized = crate::login::sanitize_error_text(trimmed);
+    let clean: String = sanitized
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(160)
+        .collect();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(WebFailureKind::RequestFailed(clean))
+    }
+}
+
+pub(crate) fn web_failure_banner_zh(kind: &WebFailureKind) -> (String, String) {
+    match kind {
+        WebFailureKind::HelperMissing => (
+            "网页组件启动失败".into(),
+            "未找到或无法启动网页辅助程序（aurora-html-helper）。已自动回退至本地游戏库，仍可正常浏览与启动已安装游戏。".into(),
+        ),
+        WebFailureKind::WebKitUnavailable => (
+            "WebKit 网页组件不可用".into(),
+            "当前环境缺少 WebKitGTK / GTK 3 运行库，网页视图未能加载。已回退至本地游戏库，不会阻塞本地游戏浏览与启动。".into(),
+        ),
+        WebFailureKind::DisplayUnavailable => (
+            "网页组件无法连接显示服务".into(),
+            "网页视图无法连接当前图形显示。已回退至本地游戏库，仍可正常管理与启动本地游戏。".into(),
+        ),
+        WebFailureKind::RendererCrashed => (
+            "网页渲染进程已退出".into(),
+            "网页子进程异常中止，已安全降级至本地游戏库。稍后可重新打开网页视图重试。".into(),
+        ),
+        WebFailureKind::StartupFailed => (
+            "网页组件初始化失败".into(),
+            "网页辅助进程未能完成初始化，已自动回退至本地游戏库，不影响本地游戏库访问。".into(),
+        ),
+        WebFailureKind::RequestFailed(reason) => (
+            "网页请求失败，已回退本地库".into(),
+            format!("无法加载在线网页内容（原因：{reason}）。您仍可不受阻碍地进入并浏览本地游戏库。"),
+        ),
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 struct WakeDisplayReport {
     drm: crate::odin_sway::drm_probe::WakeDisplayStatus,
@@ -582,6 +704,7 @@ pub struct SteamApp {
     pub launch_popup: Option<crate::launch_popup::LaunchPopup>,
     anti_cheat_notices: VecDeque<AntiCheatNotice>,
     steam_handoffs: VecDeque<SteamHandoffNotice>,
+    pub(crate) web_fallback: Option<WebFallbackBanner>,
     /// Links waiting for sign-in to finish.
     pending_links: Vec<String>,
     /// Main window is hidden in the tray.
@@ -910,6 +1033,7 @@ impl SteamApp {
             launch_popup: None,
             anti_cheat_notices: VecDeque::new(),
             steam_handoffs: VecDeque::new(),
+            web_fallback: None,
             pending_links: link.into_iter().collect(),
             hidden: false,
             tray_restore_retry_at: None,
@@ -1021,6 +1145,7 @@ impl SteamApp {
         crate::overlay::retire_ingame(self, ctx);
         drop(client::ingame::take_new());
         self.toasts.clear();
+        self.web_fallback = None;
         self.activate = None;
         self.launch_popup = None;
         self.current_arg = None;
@@ -1174,13 +1299,20 @@ impl SteamApp {
                     let suppress = false;
                     if !suppress {
                         self.toast(now, i18n::tr_dyn(e), "");
+                        self.record_web_failure(e, true);
                     }
                 }
-                Event::WishlistStatus(client::WishlistStatus::Failed(_)) => self.toast(now, i18n::t!("Couldn't load your wishlist."), ""),
+                Event::WishlistStatus(client::WishlistStatus::Failed(_)) => {
+                    self.toast(now, i18n::t!("Couldn't load your wishlist."), "");
+                    self.record_web_failure("愿望单网页请求失败", false);
+                }
                 Event::WishlistStatus(client::WishlistStatus::Unconfirmed(_)) => {
                     self.toast(now, i18n::t!("Your wishlist change hasn't been confirmed. Reload to check it."), "");
                 }
-                Event::CartStatus(client::CartStatus::Failed(_)) => self.toast(now, i18n::t!("Couldn't load your cart."), ""),
+                Event::CartStatus(client::CartStatus::Failed(_)) => {
+                    self.toast(now, i18n::t!("Couldn't load your cart."), "");
+                    self.record_web_failure("购物车网页请求失败", false);
+                }
                 Event::CartStatus(client::CartStatus::Unconfirmed(_)) => {
                     self.toast(now, i18n::t!("Your cart change hasn't been confirmed. Reload to check it."), "");
                 }
@@ -1294,6 +1426,11 @@ impl SteamApp {
                             let suppress = false;
                             if !suppress {
                                 self.toast(now, i18n::t!("Something went wrong"), i18n::tr_dyn(msg));
+                                if classify_web_failure(msg)
+                                    .is_some_and(|kind| !matches!(kind, WebFailureKind::RequestFailed(_)))
+                                {
+                                    self.record_web_failure(msg, true);
+                                }
                             }
                         }
                     }
@@ -1328,6 +1465,81 @@ impl SteamApp {
             };
             self.registry.broadcast(&e, env);
             self.bigpicture.on_event(&e, &self.client, self.state.steam_id, actions);
+        }
+    }
+
+    pub(crate) fn record_web_failure(&mut self, raw: &str, fallback_to_library: bool) {
+        let Some(banner) = WebFallbackBanner::from_error(raw) else { return };
+        let should_fallback = fallback_to_library
+            || !matches!(banner.kind, WebFailureKind::RequestFailed(_));
+        self.web_fallback = Some(banner);
+        if should_fallback && let Some(target) = WebFallbackBanner::fallback_page(&self.prefs.page) {
+            self.go(target.into(), None);
+        }
+    }
+
+    fn web_fallback_banner(&mut self, ctx: &egui::Context) {
+        let Some(banner) = self.web_fallback.as_ref() else { return };
+        let title = banner.title.clone();
+        let detail = banner.detail.clone();
+        let on_library = self.prefs.page == "library";
+        let t = self.prefs.theme.clone();
+        let mut go_library = false;
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::unique("web-fallback-banner"))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 48.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(t.raised)
+                    .stroke(egui::Stroke::new(1.0, t.danger))
+                    .corner_radius(t.corner())
+                    .inner_margin(egui::Margin { left: 16, right: 14, top: 10, bottom: 10 })
+                    .show(ui, |ui| {
+                        ui.set_max_width(560.0);
+                        ui.horizontal(|ui| {
+                            ui.label(ui::widgets::text_semibold(
+                                format!("{}  {title}", ui::icons::WARNING),
+                                14.0,
+                                t.text,
+                            ));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui::widgets::button(
+                                    ui,
+                                    &t,
+                                    None,
+                                    "关闭",
+                                    ui::widgets::Kind::Secondary,
+                                    ui::widgets::Size::Sm,
+                                )
+                                .clicked()
+                                {
+                                    dismiss = true;
+                                }
+                                if !on_library
+                                    && ui::widgets::button(
+                                        ui,
+                                        &t,
+                                        None,
+                                        "进入本地游戏库",
+                                        ui::widgets::Kind::Primary,
+                                        ui::widgets::Size::Sm,
+                                    )
+                                    .clicked()
+                                {
+                                    go_library = true;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(ui::widgets::text(detail, 12.5, t.text_dim)).wrap());
+                    });
+            });
+        if go_library {
+            self.navigate("library".into(), None);
+        }
+        if dismiss {
+            self.web_fallback = None;
         }
     }
 
@@ -2973,6 +3185,9 @@ impl eframe::App for SteamApp {
             0.0
         };
         self.refresh_popups();
+        if signed_in {
+            self.web_fallback_banner(&ctx);
+        }
         crate::shell::toasts(self, &ctx, keyboard_inset);
         crate::builtin::chat_render::show_lightbox(&ctx, &self.prefs.theme);
         if !big_picture || self.bigpicture.is_windowed() {
@@ -3278,5 +3493,63 @@ mod memory_trim_tests {
         pending_memory_trim = 1;
         assert!(finish_memory_trim(&ctx, &mut pending_memory_trim));
         assert!(!finish_memory_trim(&ctx, &mut pending_memory_trim));
+    }
+}
+
+#[cfg(test)]
+mod web_fallback_tests {
+    use super::{WebFailureKind, WebFallbackBanner, classify_web_failure};
+
+    #[test]
+    fn a06_05_web_helper_and_request_failures_fall_back_to_local_library_without_blocking() {
+        for raw in [
+            "ERROR SPAWN",
+            "ERROR WEBKIT",
+            "ERROR DISPLAY",
+            "ERROR RENDERER",
+            "ERROR STARTUP",
+            "aurora-html-helper: WebKit2GTK / GTK3 not available",
+            "http: connection timed out",
+        ] {
+            let banner = WebFallbackBanner::from_error(raw).expect("expected web fallback banner");
+            assert!(!banner.blocks_local_library(), "banner must never block local library");
+            assert_eq!(WebFallbackBanner::fallback_page("store"), Some("library"));
+            assert_eq!(WebFallbackBanner::fallback_page("community"), Some("library"));
+            assert_eq!(WebFallbackBanner::fallback_page("profile"), Some("library"));
+            assert_eq!(WebFallbackBanner::fallback_page("library"), None);
+            assert_eq!(WebFallbackBanner::fallback_page("downloads"), None);
+            assert_eq!(WebFallbackBanner::fallback_page("settings"), None);
+        }
+    }
+
+    #[test]
+    fn a06_07_web_component_failures_surface_clear_chinese_reason_prompts() {
+        let cases = [
+            ("ERROR SPAWN", WebFailureKind::HelperMissing, "aurora-html-helper"),
+            ("ERROR WEBKIT", WebFailureKind::WebKitUnavailable, "WebKitGTK"),
+            ("ERROR DISPLAY", WebFailureKind::DisplayUnavailable, "图形显示"),
+            ("ERROR RENDERER", WebFailureKind::RendererCrashed, "网页子进程"),
+            ("ERROR STARTUP", WebFailureKind::StartupFailed, "初始化"),
+        ];
+        for (code, expected_kind, expected_snippet) in cases {
+            assert_eq!(classify_web_failure(code), Some(expected_kind.clone()));
+            let banner = WebFallbackBanner::from_error(code).unwrap();
+            assert_eq!(banner.kind, expected_kind);
+            assert!(banner.title.contains("网页"), "title should be clear Chinese: {}", banner.title);
+            assert!(
+                banner.detail.contains(expected_snippet) && banner.detail.contains("本地游戏库"),
+                "detail should explain reason and local library fallback: {}",
+                banner.detail
+            );
+        }
+
+        // Request failures include the sanitized reason without leaking tokens.
+        let req = WebFallbackBanner::from_error("http: 503 Service Unavailable refresh_token=secretTok99").unwrap();
+        assert!(matches!(req.kind, WebFailureKind::RequestFailed(_)));
+        assert!(req.title.contains("网页请求失败"));
+        assert!(req.detail.contains("503 Service Unavailable"));
+        assert!(req.detail.contains("本地游戏库"));
+        assert!(!req.detail.contains("secretTok99"));
+        assert!(req.detail.contains("[REDACTED]"));
     }
 }

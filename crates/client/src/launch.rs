@@ -166,6 +166,84 @@ fn linux_non_host_mode(
     }
 }
 
+/// Classify an ordinary local/environment launch error into a `G02a` diagnostic
+/// that never requests an official Steam handoff or starts the official client.
+pub fn diagnose_ordinary_launch_error(error: &str) -> runtime_config::LaunchFailureDiagnostic {
+    #[cfg(not(windows))]
+    {
+        odin_launch::diagnose_launch_error(error)
+    }
+    #[cfg(windows)]
+    {
+        runtime_config::classify_launch_error_core(error)
+    }
+}
+
+/// Build an actionable offline-launch diagnostic (`G02a.04`) with clear
+/// localized troubleshooting guidance and no official Steam DRM handoff.
+pub fn offline_launch_prompt(app_name: &str) -> runtime_config::LaunchFailureDiagnostic {
+    let name = app_name.trim();
+    let msg = if name.is_empty() {
+        "当前处于离线模式，无法连接所需网络服务。普通本地启动不会切到官方 Steam。".to_string()
+    } else {
+        format!("当前处于离线模式，《{name}》所需的网络服务不可用。普通本地启动不会切到官方 Steam。")
+    };
+    runtime_config::LaunchFailureDiagnostic::ordinary(
+        runtime_config::OrdinaryLaunchFault::OfflineUnavailable,
+        msg,
+        "请检查网络连接后重试，或在离线模式下启动支持纯本地运行的游戏。",
+    )
+}
+
+/// Build an actionable stale/missing compatibility-preference diagnostic (`G02a.06`)
+/// without falsely requesting an official Steam DRM handoff.
+pub fn stale_compat_preference_prompt(saved_tool: Option<&str>) -> runtime_config::LaunchFailureDiagnostic {
+    let cleaned = saved_tool
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
+    match cleaned {
+        Some(tool) => runtime_config::LaunchFailureDiagnostic::ordinary(
+            runtime_config::OrdinaryLaunchFault::MissingCompatTool,
+            format!("已保存的兼容工具「{tool}」已失效或不可用，普通启动错误不会切到官方 Steam。"),
+            "请确认所在游戏库或 SD 卡已挂载，或在「属性 → 兼容性」中重新选择已安装的 Proton 或本地版本。",
+        ),
+        None => runtime_config::LaunchFailureDiagnostic::ordinary(
+            runtime_config::OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions,
+            "已保存的兼容性或启动偏好已失效，普通启动错误不会切到官方 Steam。",
+            "请打开「属性 → 兼容性」重新选择有效的已安装平台或 Proton 版本。",
+        ),
+    }
+}
+
+/// Format an ordinary `G02a` launch diagnostic into clear Chinese troubleshooting
+/// guidance for UI surfaces.
+pub fn localized_launch_guidance_zh(diag: &runtime_config::LaunchFailureDiagnostic) -> String {
+    use runtime_config::OrdinaryLaunchFault;
+    match diag.fault {
+        OrdinaryLaunchFault::OfflineUnavailable => {
+            "当前处于离线状态，所需网络服务不可用。普通本地启动不会切到官方 Steam，请检查网络连接后重试，或选择支持离线运行的游戏。".into()
+        }
+        OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions => {
+            "已保存的兼容性或启动偏好已失效。普通启动错误不会切到官方 Steam，请打开「属性 → 兼容性」重新选择有效的已安装平台或 Proton 版本。".into()
+        }
+        OrdinaryLaunchFault::MissingCompatTool => {
+            "所选的 Proton 兼容工具不可用或已被移除。请确认游戏库/SD 卡已挂载，或在「属性 → 兼容性」中选择其他已安装的 Proton 版本。".into()
+        }
+        OrdinaryLaunchFault::UnmountedLibraryOrManifest => {
+            "游戏库目录或清单不可用。请检查存储设备或 SD 卡连接后，在本地库中验证游戏文件完整性。".into()
+        }
+        OrdinaryLaunchFault::MissingExecutable => {
+            "未找到游戏可执行文件或工作目录无效。请检查安装目录权限并验证游戏文件完整性。".into()
+        }
+        OrdinaryLaunchFault::UnavailablePrefix => {
+            "Proton 前缀目录不可用或无写入权限。请检查存储空间与目录权限后重试。".into()
+        }
+        OrdinaryLaunchFault::ExternalUrlOrNonDrmError => {
+            "无法打开该外部链接或非 DRM 启动目标。请检查链接地址与本地应用设置，Aurora 不会静默启动官方 Steam。".into()
+        }
+    }
+}
+
 /// Whether this launch actively needs controller translation / Steam Input
 /// (non-Xbox enabled pad connected, custom layout chosen, or per-game Enable).
 pub(crate) fn needs_aurora_input_route(app_id: AppId, controller: u8) -> bool {
@@ -6135,6 +6213,49 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
         );
         assert!(matches!(res, Err(ref e) if e.contains("GE-Proton9-Deleted")));
         assert!(!runtime_config::should_request_steam_handoff_for_mode(&res));
+    }
+
+    #[test]
+    fn g02a_04_offline_launch_prompt_guides_user_without_steam_handoff() {
+        let diag = offline_launch_prompt("Hades");
+        assert_eq!(diag.fault, runtime_config::OrdinaryLaunchFault::OfflineUnavailable);
+        assert!(!diag.should_request_steam_handoff);
+        assert!(!diag.may_start_steam_or_host);
+        assert!(!diag.mutates_steam_vdf);
+        let full = diag.full_message();
+        assert!(full.contains("离线") && full.contains("Hades") && full.contains("不会切到官方 Steam"));
+
+        let diagnosed = diagnose_ordinary_launch_error(
+            "Network services are unavailable while offline. Ordinary local launches do not switch to official Steam.",
+        );
+        assert_eq!(diagnosed.fault, runtime_config::OrdinaryLaunchFault::OfflineUnavailable);
+        assert!(!diagnosed.should_request_steam_handoff);
+        let zh = localized_launch_guidance_zh(&diagnosed);
+        assert!(zh.contains("离线") && zh.contains("不会切到官方 Steam"));
+    }
+
+    #[test]
+    fn g02a_06_stale_compat_preference_prompt_guides_user_without_steam_handoff() {
+        let named = stale_compat_preference_prompt(Some("GE-Proton9-Removed"));
+        assert_eq!(named.fault, runtime_config::OrdinaryLaunchFault::MissingCompatTool);
+        assert!(!named.should_request_steam_handoff);
+        assert!(!named.may_start_steam_or_host);
+        assert!(!named.mutates_steam_vdf);
+        let full_named = named.full_message();
+        assert!(full_named.contains("GE-Proton9-Removed") && full_named.contains("兼容性"));
+
+        let generic = stale_compat_preference_prompt(Some("   \n\0  "));
+        assert_eq!(generic.fault, runtime_config::OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions);
+        assert!(!generic.should_request_steam_handoff);
+        assert!(generic.full_message().contains("兼容性"));
+
+        let diagnosed = diagnose_ordinary_launch_error(
+            "The saved compatibility preference is invalid or stale. Open Compatibility and choose a valid tool.",
+        );
+        assert_eq!(diagnosed.fault, runtime_config::OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions);
+        assert!(!diagnosed.should_request_steam_handoff);
+        let zh = localized_launch_guidance_zh(&diagnosed);
+        assert!(zh.contains("兼容性") && zh.contains("不会切到官方 Steam"));
     }
 }
 

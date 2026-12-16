@@ -23,20 +23,39 @@ fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
+/// Non-reversible fingerprint of a QR challenge URL so widget state never
+/// stores the raw challenge string while still rejecting stale challenge reuse.
+fn qr_url_hash(url: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.trim().hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Scrub JWT-shaped tokens and secret key-value fields from runtime error text
 /// so passwords, guard blobs, or refresh/access tokens are never echoed.
 pub(crate) fn sanitize_error_text(message: &str) -> String {
     const SECRET_PREFIXES: &[&str] = &[
         "authorization: bearer ",
         "authorization:",
+        "steamloginsecure=",
         "refresh_token=",
         "access_token=",
+        "twofactorcode=",
         "guard_data=",
+        "guard_code=",
+        "sessionid=",
         "password=",
         "passwd=",
         "secret=",
         "token=",
         "bearer ",
+        "\"refresh_token\":",
+        "\"access_token\":",
+        "\"guard_data\":",
+        "\"password\":",
+        "\"secret\":",
+        "\"token\":",
     ];
 
     let mut out = String::with_capacity(message.len());
@@ -64,19 +83,24 @@ pub(crate) fn sanitize_error_text(message: &str) -> String {
             }
         }
 
-        // Redact key-value or bearer secrets.
+        // Redact key-value, JSON, cookie, or bearer secrets.
         if !prev_alpha
             && let Some(prefix) = SECRET_PREFIXES.iter().copied().find(|p| starts_with_ignore_ascii_case(rest, p))
         {
             let after = &rest[prefix.len()..];
-            let val_len = after
+            let skip = after
+                .char_indices()
+                .find(|(_, c)| !matches!(c, ' ' | '\t' | '"' | '\''))
+                .map_or(after.len(), |(idx, _)| idx);
+            let val_slice = &after[skip..];
+            let val_len = val_slice
                 .char_indices()
                 .find(|(_, c)| c.is_whitespace() || matches!(c, '&' | ';' | ',' | ')' | ']' | '}' | '"' | '\''))
-                .map_or(after.len(), |(idx, _)| idx);
+                .map_or(val_slice.len(), |(idx, _)| idx);
             if val_len > 0 {
-                out.push_str(&rest[..prefix.len()]);
+                out.push_str(&rest[..prefix.len() + skip]);
                 out.push_str("[REDACTED]");
-                i += prefix.len() + val_len;
+                i += prefix.len() + skip + val_len;
                 continue;
             }
         }
@@ -271,6 +295,10 @@ pub struct LoginForm {
     pub(crate) bp_forget_confirm: Option<(String, u64, f64)>,
     /// User unchecked "Remember me": persist zero credentials or offline cache for this sign-in.
     pub(crate) forget_after_login: bool,
+    /// Non-reversible fingerprint of the currently displayed QR challenge URL.
+    last_qr_hash: Option<u64>,
+    /// Fingerprint of an expired/cancelled QR challenge that must not be reused on refresh.
+    retired_qr_hash: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,9 +415,21 @@ impl LoginForm {
         match event {
             Event::LoginCancelled => false,
             // Only an active QR session may accept challenge updates; a stale QR
-            // challenge must never overwrite an in-flight password submission.
-            Event::QrChallenge { .. } => {
-                self.qr.active() && !self.submitted && self.signing_in.is_none() && self.connection_error.is_none()
+            // challenge must never overwrite an in-flight password submission or
+            // reuse an expired/cancelled challenge after refresh.
+            Event::QrChallenge { url } => {
+                let eligible = self.qr.active()
+                    && !self.submitted
+                    && self.signing_in.is_none()
+                    && self.connection_error.is_none();
+                if !eligible {
+                    return false;
+                }
+                let trimmed = url.trim();
+                if !trimmed.is_empty() && self.retired_qr_hash == Some(qr_url_hash(trimmed)) {
+                    return false;
+                }
+                true
             }
             // Auto-login, Retry and remembered offline mode use the regular
             // saved path. Check those results before State::apply too.
@@ -470,6 +510,7 @@ impl LoginForm {
     pub(crate) fn cancel_login(&mut self) -> Command {
         wipe_secret(&mut self.password);
         wipe_secret(&mut self.code);
+        let retired = self.last_qr_hash.take().or(self.retired_qr_hash);
         // Do not immediately request another QR challenge after cancelling Guard.
         *self = Self {
             account: std::mem::take(&mut self.account),
@@ -480,6 +521,7 @@ impl LoginForm {
             forget_after_login: self.forget_after_login,
             offline_once: if self.offline_once.protected() { OfflineOnce::Cancelling } else { OfflineOnce::Normal },
             qr: if self.signing_in.is_none() { LoginQr::Failed(QrFailure::Cancelled) } else { LoginQr::Idle },
+            retired_qr_hash: retired,
             ..Default::default()
         };
         Command::CancelLogin
@@ -490,9 +532,10 @@ impl LoginForm {
             return None;
         }
         let pending = self.qr.active() || self.submitted;
+        let retired = self.last_qr_hash.take().or(self.retired_qr_hash);
         wipe_secret(&mut self.password);
         wipe_secret(&mut self.code);
-        *self = Self { cancelling: pending, ..Default::default() };
+        *self = Self { cancelling: pending, retired_qr_hash: retired, ..Default::default() };
         pending.then_some(Command::CancelLogin)
     }
 
@@ -504,7 +547,7 @@ impl LoginForm {
         }
         match (&self.qr, phase, retry) {
             (LoginQr::Idle, Phase::LoggedOut, false)
-            | (LoginQr::Failed(_), Phase::LoggedOut, true)
+            | (LoginQr::Failed(_), Phase::Qr(_) | Phase::LoggedOut, true)
             | (LoginQr::Unreadable, Phase::Qr(_) | Phase::LoggedOut, true) => {
                 self.qr = LoginQr::Waiting;
                 Some(Command::LoginQr)
@@ -515,13 +558,21 @@ impl LoginForm {
 
     pub(crate) fn receive_qr(&mut self, url: &str) {
         // The event pump has already checked that this form owns the challenge.
-        self.qr = if url.trim().is_empty() {
+        let trimmed = url.trim();
+        self.qr = if trimmed.is_empty() {
+            self.last_qr_hash = None;
             LoginQr::Unreadable
         } else if let Ok(code) = qrcode::QrCode::new(url.as_bytes()) {
+            let hash = qr_url_hash(trimmed);
+            self.last_qr_hash = Some(hash);
+            if self.retired_qr_hash != Some(hash) {
+                self.retired_qr_hash = None;
+            }
             let width = code.width();
             let dark = code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect();
             LoginQr::Ready { dark, width }
         } else {
+            self.last_qr_hash = None;
             LoginQr::Unreadable
         };
     }
@@ -538,6 +589,9 @@ impl LoginForm {
         } else if self.submitted {
             self.password_error = Some(redacted);
         } else {
+            if let Some(hash) = self.last_qr_hash.take() {
+                self.retired_qr_hash = Some(hash);
+            }
             self.qr = LoginQr::Failed(qr_failure(Some(msg), has_saved));
         }
         self.submitted = false;
@@ -561,6 +615,9 @@ impl LoginForm {
     }
 
     pub(crate) fn submit_password(&mut self) -> Command {
+        if let Some(hash) = self.last_qr_hash.take() {
+            self.retired_qr_hash = Some(hash);
+        }
         self.qr = LoginQr::Idle;
         self.submitted = true;
         self.password_error = None;
@@ -1941,5 +1998,107 @@ mod tests {
         assert_eq!(form.offline_once, OfflineOnce::Normal);
         assert_eq!(form.saved_first_row, 0);
         assert!(!form.adding);
+    }
+
+    #[test]
+    fn c01_06_expired_qr_refresh_rejects_stale_challenge_and_accepts_new_one() {
+        let mut form = LoginForm::default();
+        let old_url = "https://s.team/q/1/expired-challenge";
+        let new_url = "https://s.team/q/1/fresh-challenge";
+
+        assert!(matches!(form.request_qr(&Phase::LoggedOut, false), Some(Command::LoginQr)));
+        assert!(form.admit_event(&client::Event::QrChallenge { url: old_url.into() }));
+        form.receive_qr(old_url);
+        assert!(form.qr.visible(&Phase::Qr(old_url.into())));
+
+        // QR expires: automatic retry stays off, explicit refresh requests a new code.
+        form.on_failed("The login session expired, try again", false);
+        assert_eq!(form.qr.failure(), Some(QrFailure::Expired));
+        assert!(form.request_qr(&Phase::LoggedOut, false).is_none());
+        assert!(matches!(form.request_qr(&Phase::LoggedOut, true), Some(Command::LoginQr)));
+
+        // A late/stale challenge carrying the expired URL is rejected.
+        assert!(!form.admit_event(&client::Event::QrChallenge { url: old_url.into() }));
+        assert!(!form.qr.visible(&Phase::Qr(old_url.into())));
+
+        // A genuinely fresh challenge is admitted and rendered.
+        assert!(form.admit_event(&client::Event::QrChallenge { url: new_url.into() }));
+        form.receive_qr(new_url);
+        assert!(form.qr.visible(&Phase::Qr(new_url.into())));
+    }
+
+    #[test]
+    fn c01_07_cancel_login_and_steam_guard_return_cleanly_to_safe_state() {
+        use client::Event;
+        let mut form = LoginForm {
+            account: "alice".into(),
+            password: "MySecretPass!9".into(),
+            code: "ZXCVB".into(),
+            adding: true,
+            show_password: true,
+            ..Default::default()
+        };
+        let _ = form.submit_password();
+        form.code = "QWERT".into();
+
+        // Cancelling during Steam Guard wipes secrets, enters cancelling fence, and blocks late events.
+        assert!(matches!(form.cancel_login(), Command::CancelLogin));
+        assert!(form.cancelling);
+        assert!(!form.submitted);
+        assert!(!form.show_password);
+        assert!(form.password.is_empty());
+        assert!(form.code.is_empty());
+        assert_eq!(form.account, "alice");
+        assert_eq!(form.qr.failure(), Some(QrFailure::Cancelled));
+        assert!(!form.admit_event(&Event::LoggedIn { steam_id: 42, account: "alice".into() }));
+        assert!(!form.admit_event(&Event::LoginFailed("late".into())));
+
+        // Engine acknowledges cancel -> safe state restored, user can retry password or request a new QR.
+        assert!(form.admit_event(&Event::LoginCancelled));
+        assert!(!form.cancelling);
+        assert!(form.request_qr(&Phase::LoggedOut, false).is_none());
+        assert!(matches!(form.request_qr(&Phase::LoggedOut, true), Some(Command::LoginQr)));
+    }
+
+    #[test]
+    fn c01_08_auth_failure_scrubs_json_cookie_and_credential_secrets_and_allows_retry() {
+        let json_err = login_error_text(
+            r#"http: {"refresh_token": "tok_live_987654", "password": "MySecretPass!9", "guard_data": "gd_secret_42"}"#,
+        );
+        assert!(!json_err.contains("tok_live_987654"), "refresh_token leaked: {json_err}");
+        assert!(!json_err.contains("MySecretPass!9"), "password leaked: {json_err}");
+        assert!(!json_err.contains("gd_secret_42"), "guard_data leaked: {json_err}");
+        assert!(json_err.contains("[REDACTED]"));
+
+        let cookie_err = login_error_text("http: Set-Cookie steamLoginSecure=76561198000000001%7C%7Csecret_tok; sessionid=abc12345");
+        assert!(!cookie_err.contains("secret_tok"), "cookie leaked: {cookie_err}");
+        assert!(!cookie_err.contains("abc12345"), "sessionid leaked: {cookie_err}");
+        assert!(cookie_err.contains("[REDACTED]"));
+
+        let mut form = LoginForm {
+            account: "alice".into(),
+            password: "MySecretPass!9".into(),
+            code: "ABCDE".into(),
+            show_password: true,
+            ..Default::default()
+        };
+        let _ = form.submit_password();
+        form.on_failed("http: password=MySecretPass!9 twofactorcode=ABCDE rejected", true);
+        let stored = form.password_error.as_deref().unwrap_or_default();
+        assert!(!stored.contains("MySecretPass!9"));
+        assert!(!stored.contains("ABCDE"));
+        assert!(stored.contains("[REDACTED]"));
+        assert!(!form.submitted);
+        assert!(!form.show_password);
+        assert!(form.password.is_empty());
+        assert!(form.code.is_empty());
+        assert_eq!(form.account, "alice");
+
+        // User can immediately retry without stale error lingering.
+        form.password = "NewPassword!2".into();
+        let retry = form.submit_password();
+        assert!(matches!(retry, Command::LoginPassword { ref account, ref password } if account == "alice" && password == "NewPassword!2"));
+        assert!(form.password_error.is_none());
+        assert!(form.password.is_empty());
     }
 }

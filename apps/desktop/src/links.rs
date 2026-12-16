@@ -129,12 +129,20 @@ pub fn take_page_error(ctx: &egui::Context) -> Option<&'static str> {
     ctx.data_mut(|d| d.remove_temp(page_error_id()))
 }
 
+fn strip_steam_scheme(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim().trim_matches('"');
+    trimmed
+        .get(..8)
+        .is_some_and(|head| head.eq_ignore_ascii_case("steam://"))
+        .then(|| &trimmed[8..])
+}
+
 /// The page in Aurora a Steam web link stands for, if Aurora has one:
 /// profiles (`/profiles/<id>` and custom `/id/<name>` URLs), store pages,
 /// and the community pages the hub shows (workshop, guides, discussions…).
 pub fn in_app(url: &str) -> Option<(String, Option<String>)> {
     let url = url.trim();
-    if let Some(rest) = url.trim_matches('"').strip_prefix("steam://") {
+    if let Some(rest) = strip_steam_scheme(url) {
         let (command, target) = rest.split_once('/')?;
         if command.eq_ignore_ascii_case("url") {
             let (destination, id) = target.trim_end_matches('/').split_once('/')?;
@@ -186,14 +194,62 @@ pub fn in_app(url: &str) -> Option<(String, Option<String>)> {
     Some(view.to_page())
 }
 
-/// Where a link clicked in Steam text goes: a page in Aurora when it has one
-/// (see [`in_app`]), otherwise the browser.
-pub fn web_action(url: &str) -> Option<extensions::Action> {
-    if let Some((page, arg)) = in_app(url) {
-        return Some(extensions::Action::Navigate { page, arg });
+/// Safe destination for an external `steam://` or `https://` link (`G02a.07`).
+/// Never silently spawns the official Steam client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalRoute {
+    /// Handled natively inside Aurora as a page navigation.
+    InAppPage { page: String, arg: Option<String> },
+    /// Handled natively inside Aurora as a parsed `steam://` action.
+    AuroraCommand(Link),
+    /// Validated `http://` / `https://` URL for the user's browser (never `steam://`).
+    Browser(String),
+    /// Rejected or unsupported link; Aurora refuses to hand it to official Steam.
+    Blocked,
+}
+
+/// Classify an external `steam://` or `https://` link into a safe Aurora route
+/// or browser URL without ever silently spawning the official Steam client.
+pub fn route_external_link(raw: &str) -> ExternalRoute {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return ExternalRoute::Blocked;
     }
-    open_http(url);
-    None
+    if let Some((page, arg)) = in_app(trimmed) {
+        return ExternalRoute::InAppPage { page, arg };
+    }
+    if let Some(rest) = strip_steam_scheme(trimmed) {
+        if let Some((command, target)) = rest.split_once('/')
+            && command.eq_ignore_ascii_case("openurl")
+        {
+            return match page_url(target, false) {
+                Some(parsed) => ExternalRoute::Browser(parsed.into()),
+                None => ExternalRoute::Blocked,
+            };
+        }
+        return match parse(trimmed) {
+            Some(link) if link != Link::Show => ExternalRoute::AuroraCommand(link),
+            _ => ExternalRoute::Blocked,
+        };
+    }
+    match page_url(trimmed, false) {
+        Some(parsed) => ExternalRoute::Browser(parsed.into()),
+        None => ExternalRoute::Blocked,
+    }
+}
+
+/// Where a link clicked in Steam text goes: a page in Aurora when it has one
+/// (see [`in_app`]), otherwise the browser for safe `http(s)://` URLs.
+/// Never hands `steam://` links to the OS opener / official Steam client.
+pub fn web_action(url: &str) -> Option<extensions::Action> {
+    match route_external_link(url) {
+        ExternalRoute::InAppPage { page, arg } => Some(extensions::Action::Navigate { page, arg }),
+        ExternalRoute::Browser(safe_url) => {
+            open_http(&safe_url);
+            None
+        }
+        ExternalRoute::AuroraCommand(_) | ExternalRoute::Blocked => None,
+    }
 }
 
 /// Right-clicking empty space on a page offers "Copy page URL" (its address
@@ -296,8 +352,7 @@ fn valid_connect_password(raw: Option<&str>) -> Option<String> {
 }
 
 pub fn parse(url: &str) -> Option<Link> {
-    let rest = url.trim().trim_matches('"');
-    let rest = rest.strip_prefix("steam://")?.trim_end_matches('/');
+    let rest = strip_steam_scheme(url)?.trim_end_matches('/');
     let mut parts = rest.split('/');
     let verb = parts.next()?.to_lowercase();
     let id = || parts.clone().next().and_then(|p| p.parse::<u32>().ok());
@@ -1218,6 +1273,51 @@ mod tests {
         ctx.include_bytes(ui::brand::LOGO_URI, ui::brand::LOGO_SVG);
         let poll = ctx.try_load_image(ui::brand::LOGO_URI, egui::SizeHint::Size { width: 32, height: 32, maintain_aspect_ratio: true });
         assert!(matches!(poll, Ok(egui::load::ImagePoll::Ready { .. })), "expected Aurora SVG logo to decode, got {:?}", poll.err());
+    }
+
+    #[test]
+    fn g02a_07_external_steam_and_https_links_route_safely_without_spawning_official_steam() {
+        // Supported Steam web & steam:// links stay natively inside Aurora.
+        assert_eq!(
+            route_external_link("https://store.steampowered.com/app/570/Dota_2/"),
+            ExternalRoute::InAppPage { page: "store".into(), arg: Some("app:570".into()) }
+        );
+        assert_eq!(
+            route_external_link("STEAM://openurl/https://store.steampowered.com/cart"),
+            ExternalRoute::InAppPage { page: "store".into(), arg: Some("cart".into()) }
+        );
+        assert_eq!(
+            route_external_link("steam://store/620"),
+            ExternalRoute::AuroraCommand(Link::Store(620))
+        );
+        assert_eq!(
+            route_external_link("STEAM://rungameid/570"),
+            ExternalRoute::AuroraCommand(Link::Run(570))
+        );
+
+        // External https:// links (including steam://openurl/https://...) unwrap to the browser, never steam://.
+        assert_eq!(
+            route_external_link("https://example.org/manual"),
+            ExternalRoute::Browser("https://example.org/manual".into())
+        );
+        assert_eq!(
+            route_external_link("steam://openurl/https://example.org/guide"),
+            ExternalRoute::Browser("https://example.org/guide".into())
+        );
+
+        // Unknown steam:// verbs, nested steam://, file://, javascript:, or credentialed URLs are blocked.
+        for blocked in [
+            "steam://unknown/action",
+            "steam://openurl/steam://run/570",
+            "steam://openurl/file:///etc/passwd",
+            "steam://openurl/javascript:alert(1)",
+            "file:///tmp/launch.sh",
+            "javascript:void(0)",
+            "https://user:pass@example.org/",
+            "https://example.org/a\nb",
+        ] {
+            assert_eq!(route_external_link(blocked), ExternalRoute::Blocked, "must block {blocked:?}");
+        }
     }
 }
 
