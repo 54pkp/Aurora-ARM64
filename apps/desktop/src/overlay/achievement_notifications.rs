@@ -8,18 +8,24 @@ use ui::{Theme, icons, widgets as w};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
 const TOAST_DURATION: Duration = Duration::from_secs(5);
+const MAX_QUEUED_TOASTS: usize = 32;
+const MAX_TOAST_TITLE_CHARS: usize = 96;
+const MAX_TOAST_BODY_CHARS: usize = 160;
 
 #[derive(Default)]
 pub(super) struct Notifications {
     session: Option<(AppId, u64)>,
     next_poll: Option<Instant>,
     seen: HashSet<u32>,
+    seen_keys: HashSet<String>,
+    seen_unnamed_stored: bool,
     queue: VecDeque<Achievement>,
     expires: Option<Instant>,
     quiet: bool,
+    private: bool,
 }
 
-fn toast_max_width(viewport_width: f32) -> f32 {
+pub(super) fn toast_max_width(viewport_width: f32) -> f32 {
     if viewport_width.is_finite() && viewport_width > 0.0 {
         (viewport_width - 40.0).clamp(180.0, 310.0)
     } else {
@@ -27,18 +33,68 @@ fn toast_max_width(viewport_width: f32) -> f32 {
     }
 }
 
-fn clean_toast_title(raw: &str) -> String {
-    raw.chars()
+pub(super) fn toast_max_height(viewport_height: f32) -> f32 {
+    if viewport_height.is_finite() && viewport_height > 0.0 {
+        (viewport_height - 44.0).clamp(56.0, 88.0)
+    } else {
+        88.0
+    }
+}
+
+pub(super) fn clean_toast_text(raw: &str, max_chars: usize) -> String {
+    let normalized = raw
+        .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = normalized.chars();
+    let kept: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let mut trimmed: String = kept.chars().take(max_chars.saturating_sub(1)).collect();
+        while trimmed.ends_with(' ') {
+            trimmed.pop();
+        }
+        trimmed.push('…');
+        trimmed
+    } else {
+        kept
+    }
+}
+
+fn clean_toast_title(raw: &str) -> String {
+    clean_toast_text(raw, MAX_TOAST_TITLE_CHARS)
+}
+
+pub(super) fn format_hud_toast(title: &str, body: &str, hide_previews: bool) -> (String, String) {
+    let clean_title = clean_toast_text(title, MAX_TOAST_TITLE_CHARS);
+    let clean_body = if hide_previews && clean_title == i18n::tr_dyn("New chat messages") {
+        String::new()
+    } else {
+        clean_toast_text(body, MAX_TOAST_BODY_CHARS)
+    };
+    (clean_title, clean_body)
+}
+
+fn achievement_dedup_key(achievement: &Achievement) -> Option<String> {
+    let title = clean_toast_title(&achievement.name);
+    if !title.is_empty() {
+        return Some(format!("n:{}", title.to_lowercase()));
+    }
+    let icon = achievement.icon.trim();
+    if !icon.is_empty() {
+        return Some(format!("i:{}", icon.to_ascii_lowercase()));
+    }
+    None
 }
 
 impl Notifications {
     pub(super) fn start(&mut self, app_id: AppId) {
-        *self = Self { quiet: self.quiet, ..Self::default() };
+        *self = Self { quiet: self.quiet, private: self.private, ..Self::default() };
         if app_id == 0 {
             return;
         }
@@ -53,6 +109,7 @@ impl Notifications {
         self.quiet = quiet;
         self.queue.clear();
         self.expires = None;
+        self.next_poll = None;
         if !quiet && let Some((_, since)) = &mut self.session {
             // CheckAchievementUnlocks compares inclusive, whole-second timestamps.
             // Skip the muted interval, including the ambiguous transition second.
@@ -61,7 +118,14 @@ impl Notifications {
         }
     }
 
+    pub(super) fn set_private(&mut self, private: bool) {
+        self.private = private;
+    }
+
     pub(super) fn poll(&mut self, client: &client::Client, ctx: &egui::Context) {
+        if self.quiet {
+            return;
+        }
         let Some((app_id, since)) = self.session else { return };
         let now = Instant::now();
         if self.next_poll.is_none_or(|next| now >= next) {
@@ -79,18 +143,54 @@ impl Notifications {
     }
 
     pub(super) fn enqueue(&mut self, app_id: AppId, since: u64, achievements: &[(u32, Achievement)]) {
-        if !self.quiet && self.session == Some((app_id, since)) {
-            self.queue.extend(achievements.iter().filter_map(|(id, a)| self.seen.insert(*id).then(|| a.clone())));
+        if self.quiet || self.session != Some((app_id, since)) {
+            return;
+        }
+        for (id, a) in achievements {
+            if !self.seen.insert(*id) {
+                continue;
+            }
+            if let Some(key) = achievement_dedup_key(a)
+                && !self.seen_keys.insert(key)
+            {
+                continue;
+            }
+            if self.queue.len() < MAX_QUEUED_TOASTS {
+                self.queue.push_back(a.clone());
+            }
         }
     }
 
     pub(super) fn enqueue_stored(&mut self, app_id: AppId, achievements: &[Achievement]) {
-        if !self.quiet && self.session.is_some_and(|(id, _)| id == app_id) {
-            self.queue.extend(achievements.iter().cloned());
+        if self.quiet || !self.session.is_some_and(|(id, _)| id == app_id) {
+            return;
+        }
+        for a in achievements {
+            match achievement_dedup_key(a) {
+                Some(key) => {
+                    if !self.seen_keys.insert(key) {
+                        continue;
+                    }
+                }
+                None => {
+                    if self.seen_unnamed_stored {
+                        continue;
+                    }
+                    self.seen_unnamed_stored = true;
+                }
+            }
+            if self.queue.len() < MAX_QUEUED_TOASTS {
+                self.queue.push_back(a.clone());
+            }
         }
     }
 
     pub(super) fn update(&mut self, visible: bool, ctx: &egui::Context) {
+        if self.quiet {
+            self.queue.clear();
+            self.expires = None;
+            return;
+        }
         let now = Instant::now();
         if self.expires.is_some_and(|until| now >= until) {
             self.queue.pop_front();
@@ -105,12 +205,25 @@ impl Notifications {
     }
 
     pub(super) fn visible(&self) -> bool {
-        self.expires.is_some() && !self.queue.is_empty()
+        !self.quiet && self.expires.is_some() && !self.queue.is_empty()
+    }
+
+    fn displayed_title(&self, achievement: &Achievement) -> Option<String> {
+        if self.private {
+            return None;
+        }
+        let title = clean_toast_title(&achievement.name);
+        (!title.is_empty()).then_some(title)
     }
 
     pub(super) fn show(&self, ctx: &egui::Context, theme: &Theme) {
+        if self.quiet {
+            return;
+        }
         let Some(achievement) = self.queue.front().filter(|_| self.visible()) else { return };
-        let max_w = toast_max_width(ctx.content_rect().width());
+        let content = ctx.content_rect();
+        let max_w = toast_max_width(content.width());
+        let max_h = toast_max_height(content.height());
         let text_w = (max_w - 76.0).max(100.0);
         egui::Area::new(egui::Id::unique("overlay-achievement-notification"))
             .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -22.0))
@@ -124,16 +237,16 @@ impl Notifications {
                     .inner_margin(Margin::symmetric(12, 9))
                     .show(ui, |ui| {
                         ui.set_max_width(max_w);
+                        ui.set_max_height(max_h);
                         ui.horizontal(|ui| {
                             let (icon, _) = ui.allocate_exact_size(vec2(42.0, 42.0), egui::Sense::hover());
-                            if !w::paint_cover(ui, icon, &achievement.icon, CornerRadius::same(4)) {
+                            if self.private || !w::paint_cover(ui, icon, &achievement.icon, CornerRadius::same(4)) {
                                 ui.painter().text(icon.center(), Align2::CENTER_CENTER, icons::TROPHY, w::font(24.0), theme.accent);
                             }
                             ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
                                 ui.set_max_width(text_w);
                                 ui.add(egui::Label::new(w::text(t!("Achievement unlocked"), 12.0, theme.accent)).truncate());
-                                let title = clean_toast_title(&achievement.name);
-                                if !title.is_empty() {
+                                if let Some(title) = self.displayed_title(achievement) {
                                     ui.add(egui::Label::new(w::text_semibold(title, 15.0, theme.text)).truncate());
                                 }
                             });
@@ -212,7 +325,96 @@ mod tests {
         assert_eq!(toast_max_width(1280.0), 310.0);
         assert_eq!(toast_max_width(0.0), 310.0);
         assert_eq!(toast_max_width(f32::NAN), 310.0);
+        assert_eq!(toast_max_height(720.0), 88.0);
+        assert_eq!(toast_max_height(100.0), 56.0);
+        assert_eq!(toast_max_height(0.0), 88.0);
+        assert_eq!(toast_max_height(f32::NAN), 88.0);
         assert_eq!(clean_toast_title("  Very\n\tLong  Title "), "Very Long Title");
         assert!(clean_toast_title(" \n\t ").is_empty());
+        let huge = clean_toast_title(&"A".repeat(400));
+        assert_eq!(huge.chars().count(), MAX_TOAST_TITLE_CHARS);
+        assert!(huge.ends_with('…'));
+    }
+
+    #[test]
+    fn stored_and_polled_unlocks_deduplicate_across_the_session() {
+        let mut n = Notifications::default();
+        n.start(440);
+        let (_, since) = n.session.unwrap();
+
+        let first = Achievement { name: "First Blood".into(), ..Achievement::default() };
+        let first_dirty = Achievement { name: "  first\nblood  ".into(), ..Achievement::default() };
+        let second = Achievement { name: "Legend".into(), ..Achievement::default() };
+
+        // Stored unlock followed by duplicate stored and polled unlock queues once.
+        n.enqueue_stored(440, &[first.clone(), first_dirty.clone()]);
+        n.enqueue(440, since, &[(10, first_dirty)]);
+        assert_eq!(n.queue.len(), 1);
+
+        // Polled unlock followed by stored unlock for the same achievement queues once.
+        n.enqueue(440, since, &[(11, second.clone())]);
+        n.enqueue_stored(440, &[second]);
+        assert_eq!(n.queue.len(), 2);
+
+        // New game session resets seen tracking.
+        n.start(730);
+        n.enqueue_stored(730, &[first]);
+        assert_eq!(n.queue.len(), 1);
+    }
+
+    #[test]
+    fn privacy_mode_redacts_achievement_and_chat_previews_deterministically() {
+        let mut n = Notifications::default();
+        n.start(570);
+        let secret = Achievement { name: "Secret Boss".into(), icon: "https://example.invalid/boss.png".into(), ..Achievement::default() };
+        n.enqueue_stored(570, &[secret.clone()]);
+        let ctx = egui::Context::default();
+        n.update(true, &ctx);
+        assert_eq!(n.displayed_title(&secret).as_deref(), Some("Secret Boss"));
+
+        n.set_private(true);
+        assert_eq!(n.displayed_title(&secret), None);
+
+        // Render pass under 1080p @ 150% (1280x720 logical) stays bounded and omits redacted title.
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(raw, |ui| {
+            n.show(ui.ctx(), &Theme::default());
+        });
+        let texts: Vec<&str> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(!texts.iter().any(|txt| txt.contains("Secret Boss")));
+
+        // Privacy setting survives session changes.
+        n.start(730);
+        assert_eq!(n.displayed_title(&secret), None);
+
+        // HUD toast redaction clears leaked chat preview body while preserving local feedback.
+        let (chat_title, chat_body) = format_hud_toast(&i18n::tr_dyn("New chat messages"), "Alice: secret", true);
+        assert_eq!(chat_title, i18n::tr_dyn("New chat messages"));
+        assert!(chat_body.is_empty());
+
+        let (shot_title, shot_body) = format_hud_toast("Screenshot saved", "  App\n\t570 ", true);
+        assert_eq!(shot_title, "Screenshot saved");
+        assert_eq!(shot_body, "App 570");
+    }
+
+    #[test]
+    fn queue_stays_bounded_and_quiet_suppresses_updates() {
+        let mut n = Notifications::default();
+        n.start(100);
+        for i in 0..(MAX_QUEUED_TOASTS + 20) {
+            n.enqueue_stored(100, &[Achievement { name: format!("Ach {i}"), ..Achievement::default() }]);
+        }
+        assert_eq!(n.queue.len(), MAX_QUEUED_TOASTS);
+
+        let ctx = egui::Context::default();
+        n.set_quiet(true);
+        n.update(true, &ctx);
+        assert!(!n.visible() && n.queue.is_empty() && n.expires.is_none());
     }
 }

@@ -25,6 +25,8 @@ use std::time::Instant;
 use ui::{Theme, icons, widgets as w};
 
 mod achievement_notifications;
+mod screenshot_receipts;
+mod session_isolation;
 
 /// The overlay's windows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,7 +120,7 @@ fn menu_route(game: Option<AppId>, enabled: bool, session: Option<(AppId, bool)>
 impl Overlay {
     pub(crate) fn menu_route(&self, global: bool) -> OverlayMenu {
         let game = self.game.map(|(id, _)| id);
-        let session = self.ingame.as_ref().map(|s| (s.conn.app_id, !s.conn.is_closed()));
+        let session = self.ingame.as_ref().map(|s| (s.conn.app_id, s.is_alive()));
         menu_route(game, global && self.enabled, session)
     }
 
@@ -184,7 +186,7 @@ pub struct Overlay {
     notes: String,
     search: String,
     show_offline: bool,
-    wins: [WinState; 9],
+    panels: session_isolation::PanelScope,
     tab: Option<u64>,
     pages: Vec<PageTab>,
     next_tab: u64,
@@ -237,7 +239,9 @@ pub struct Overlay {
     screenshots: Vec<client::ingame::LocalScreenshot>,
     screenshots_dirty: bool,
     /// In-flight background screenshot encode/save tasks (off the UI thread).
-    screenshot_saves: Vec<(AppId, tokio::sync::oneshot::Receiver<Result<std::path::PathBuf, String>>)>,
+    screenshot_saves: Vec<(AppId, u32, tokio::sync::oneshot::Receiver<Result<std::path::PathBuf, String>>)>,
+    /// Strictly local screenshot capture receipts for the active session.
+    screenshot_receipts: screenshot_receipts::ReceiptLog,
     /// Pending screenshot request from the overlay UI button.
     take_shot_requested: bool,
     /// App ID whose notes are currently loaded, and debounce timestamp for saving.
@@ -269,11 +273,6 @@ impl Overlay {
         // A game's in-game overlay sent something: run the UI.
         let main = ctx.clone();
         client::ingame::set_waker(move || crate::ingame::wake(&main, std::time::Duration::ZERO));
-        let closed = WinState { open: false, pinned: false, opacity: 0.85 };
-        let mut wins = [closed; 9];
-        // Like Steam: the game overview and friends open by default.
-        wins[Win::Overview as usize].open = true;
-        wins[Win::Friends as usize].open = true;
         Self {
             open: false,
             suspended: false,
@@ -292,7 +291,7 @@ impl Overlay {
             notes: String::new(),
             search: String::new(),
             show_offline: false,
-            wins,
+            panels: session_isolation::PanelScope::new(),
             tab: None,
             pages: Vec::new(),
             next_tab: 0,
@@ -323,6 +322,7 @@ impl Overlay {
             screenshots: Vec::new(),
             screenshots_dirty: true,
             screenshot_saves: Vec::new(),
+            screenshot_receipts: Default::default(),
             take_shot_requested: false,
             notes_app: None,
             editor_epoch: 0,
@@ -349,9 +349,14 @@ impl Overlay {
     /// and the overlay never pops up over other apps.
     pub fn game_started(&mut self, app_id: AppId, enabled: bool) {
         self.flush_notes();
+        let switched = self.panels.begin_game(app_id);
         let same_app = self.game.is_some_and(|(id, _)| id == app_id);
-        if self.game.is_some() && !same_app {
+        if switched || (self.game.is_some() && !same_app) {
             self.retire_game_tools();
+            self.achievements = Default::default();
+            self.chat_with = None;
+            self.group_ui = Default::default();
+            self.screenshot_receipts.clear();
             // close() would focus the previous game. Retire that focus target
             // without forwarding its hotkey or opening over the next game.
             self.open = false;
@@ -361,10 +366,10 @@ impl Overlay {
             self.game_window = 0;
             self.pressed.store(false, Ordering::Relaxed);
         }
-        self.game = Some((app_id, Instant::now()));
+        self.game = (app_id != 0).then(|| (app_id, Instant::now()));
         self.achievement_notifications.start(app_id);
         self.asked = false;
-        self.enabled = enabled;
+        self.enabled = app_id != 0 && enabled;
         self.checked = None;
         self.foreground_check = None;
         self.game_front = false;
@@ -380,9 +385,13 @@ impl Overlay {
         self.screenshots.clear();
         self.screenshots_dirty = true;
         self.take_shot_requested = false;
-        self.notes_app = Some(app_id);
+        self.notes_app = (app_id != 0).then_some(app_id);
         self.notes_dirty = None;
-        self.notes = std::fs::read_to_string(notes_path(app_id)).unwrap_or_default();
+        self.notes = if app_id != 0 {
+            std::fs::read_to_string(notes_path(app_id)).unwrap_or_default()
+        } else {
+            String::new()
+        };
         if !same_app {
             // Preserve a ControllerLayoutRoute event that arrived right before GameStarted.
             self.controller_applied_source = None;
@@ -456,7 +465,9 @@ impl Overlay {
         self.flush_notes();
         self.achievement_notifications = Default::default();
         self.achievement_window_visible = false;
+        self.achievements = Default::default();
         self.game = None;
+        self.enabled = false;
         self.pressed.store(false, Ordering::Relaxed);
         self.foreground_check = None;
         self.game_hypr_addr = None;
@@ -470,18 +481,22 @@ impl Overlay {
         self.ingame = None;
         self.open = false;
         self.suspended = false;
+        self.focused = false;
+        self.had_focus = false;
+        self.game_window = 0;
         self.fps = None;
         self.screenshots.clear();
         self.screenshots_dirty = true;
+        self.screenshot_receipts.clear();
         self.take_shot_requested = false;
         self.retire_game_tools();
+        self.chat_with = None;
+        self.group_ui = Default::default();
         self.notes_app = None;
         self.notes.clear();
         self.controller_route_enabled = None;
         self.controller_applied_source = None;
-        for w in &mut self.wins {
-            w.pinned = false;
-        }
+        self.panels.end_game();
         if self.registered {
             if let Some(m) = &self.manager {
                 let _ = m.unregister(self.hotkey);
@@ -492,6 +507,10 @@ impl Overlay {
 
     pub(crate) fn set_achievement_quiet(&mut self, quiet: bool) {
         self.achievement_notifications.set_quiet(quiet);
+    }
+
+    fn set_achievement_private(&mut self, private: bool) {
+        self.achievement_notifications.set_private(private);
     }
 
     pub fn achievement_unlocked(&mut self, app_id: AppId, since: u64, achievements: &[(u32, model::Achievement)]) {
@@ -524,21 +543,26 @@ impl Overlay {
     }
 
     pub fn toggle(&mut self) {
-        if self.open {
-            self.close();
-        } else {
-            self.open = true;
-            self.suspended = false;
-            self.focused = false;
-            self.had_focus = false;
-            self.hypr_placed = false;
-            self.game_window = foreground_window();
-            #[cfg(target_os = "linux")]
-            if crate::hyprland::is_available() {
-                if let Some(aw) = crate::hyprland::active_window() {
-                    if aw.pid != std::process::id() {
-                        self.game_hypr_addr = Some(aw.address);
-                        self.game_hypr_ws = Some((aw.workspace_id, aw.workspace_name));
+        let session = self.ingame.as_ref().map(|s| (s.conn.app_id, s.is_alive()));
+        match session_isolation::evaluate_manual_toggle(self.open, self.game.map(|(id, _)| id), self.enabled, session) {
+            session_isolation::ToggleDecision::Close => self.close(),
+            session_isolation::ToggleDecision::Ignore(reason) => {
+                tracing::debug!("overlay toggle ignored: {}", reason.message());
+            }
+            session_isolation::ToggleDecision::Allow => {
+                self.open = true;
+                self.suspended = false;
+                self.focused = false;
+                self.had_focus = false;
+                self.hypr_placed = false;
+                self.game_window = foreground_window();
+                #[cfg(target_os = "linux")]
+                if crate::hyprland::is_available() {
+                    if let Some(aw) = crate::hyprland::active_window() {
+                        if aw.pid != std::process::id() {
+                            self.game_hypr_addr = Some(aw.address);
+                            self.game_hypr_ws = Some((aw.workspace_id, aw.workspace_name));
+                        }
                     }
                 }
             }
@@ -610,21 +634,19 @@ impl Overlay {
     }
 
     fn win(&self, w: Win) -> WinState {
-        self.wins[w as usize]
+        self.panels.get(w)
     }
 
     fn win_mut(&mut self, w: Win) -> &mut WinState {
-        &mut self.wins[w as usize]
+        self.panels.get_mut(w)
     }
 
     fn show_panel(&mut self, win: Win) {
-        self.win_mut(win).open = true;
+        self.panels.show_panel(win);
     }
 
     fn close_panel(&mut self, win: Win) {
-        let state = self.win_mut(win);
-        state.open = false;
-        state.pinned = false;
+        self.panels.close_panel(win);
     }
 
     fn retire_game_tools(&mut self) {
@@ -648,6 +670,7 @@ impl Overlay {
         self.suspended = false;
         self.pressed.store(false, Ordering::Relaxed);
         self.screenshot_saves.clear();
+        self.screenshot_receipts.clear();
         self.screenshots.clear();
         self.screenshots_dirty = true;
         self.take_shot_requested = false;
@@ -658,8 +681,6 @@ impl Overlay {
         self.search.clear();
         self.pending.clear();
         self.editor_epoch = self.editor_epoch.wrapping_add(1);
-        self.close_panel(Win::Notes);
-        self.close_panel(Win::Screenshots);
         self.pending_steam_links.clear();
         self.steam_link.clear();
         self.pages.clear();
@@ -669,9 +690,7 @@ impl Overlay {
         self.community = Default::default();
         self.achievements = Default::default();
         self.achievement_notifications = Default::default();
-        for win in [Win::Chat, Win::Community, Win::Achievements, Win::Pages] {
-            self.close_panel(win);
-        }
+        self.panels.clear_for_account();
         if let Some(session) = &self.ingame {
             crate::builtin::chat_render::clear_account_ui(&session.ctx);
         }
@@ -699,7 +718,7 @@ impl Overlay {
     }
 
     pub(crate) fn open_for_game_request(&mut self, ctx: &egui::Context) {
-        if !self.open {
+        if !self.open && self.enabled && self.game.is_some() {
             self.toggle();
         }
         repaint_fallback(ctx);
@@ -717,10 +736,7 @@ impl Overlay {
     }
 
     fn any_pinned(&self) -> bool {
-        Win::ALL.iter().any(|w| {
-            let s = self.win(*w);
-            s.open && s.pinned && (*w != Win::Chat || self.chat_with.is_some())
-        })
+        self.panels.any_pinned(self.enabled, self.chat_with.is_some())
     }
 }
 
@@ -1026,18 +1042,26 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     // already disconnected, associating gallery invalidation with the originating game.
     let now = ctx.input(|i| i.time);
     let mut completed_saves = Vec::new();
-    app.overlay.screenshot_saves.retain_mut(|(origin_app, rx)| match rx.try_recv() {
+    app.overlay.screenshot_saves.retain_mut(|(origin_app, origin_account, rx)| match rx.try_recv() {
         Ok(res) => {
-            completed_saves.push((*origin_app, res));
+            completed_saves.push((*origin_app, *origin_account, res));
             false
         }
         Err(tokio::sync::oneshot::error::TryRecvError::Empty) => true,
-        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => false,
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+            completed_saves.push((*origin_app, *origin_account, Err("screenshot save worker stopped".into())));
+            false
+        }
     });
-    for (origin_app, saved) in completed_saves {
+    let current_account = model::account_id(app.state.steam_id);
+    for (origin_app, origin_account, saved) in completed_saves {
+        let same_account = origin_account != 0 && origin_account == current_account;
         match saved {
-            Ok(_) => {
-                let current = app.overlay.game.is_some_and(|(id, _)| id == origin_app);
+            Ok(path) => {
+                if same_account {
+                    app.overlay.screenshot_receipts.record_saved(origin_app, origin_account, Some(path));
+                }
+                let current = same_account && app.overlay.game.is_some_and(|(id, _)| id == origin_app);
                 app.overlay.screenshots_dirty |= current;
                 let source = if current { String::new() } else {
                     app.state.app_name(origin_app).map(str::to_owned).unwrap_or_else(|| t!("App {id}", id = origin_app))
@@ -1046,6 +1070,9 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             }
             Err(e) => {
                 tracing::warn!("saving streamed screenshot failed: {e}");
+                if same_account {
+                    app.overlay.screenshot_receipts.record_failed(origin_app, origin_account, e.clone());
+                }
                 app.toast(now, t!("Couldn't save screenshot"), e);
             }
         }
@@ -1094,29 +1121,48 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     }
     if !res.alive {
         tracing::info!("in-game overlay connection closed");
+        release_overlay_focus(&s.ctx, true);
         app.overlay.take_shot_requested = false;
         app.overlay.ingame = None;
         app.overlay.open = false;
+        app.overlay.suspended = false;
+        app.overlay.focused = false;
+        app.overlay.had_focus = false;
+        app.overlay.game_window = 0;
         app.overlay.fps = None;
         app.overlay.checked = None;
+        app.overlay.pressed.store(false, Ordering::Relaxed);
         return;
     }
     if let Some(fps) = res.fps {
         app.overlay.fps = Some(fps);
     }
-    match res.opened {
-        // Overlay turned off for this game: don't open.
-        Some(true) if !enabled => s.set_open(false),
-        Some(open) => {
-            if !open && app.overlay.open {
-                release_overlay_focus(&s.ctx, true);
+    if (!enabled || current != Some(origin_app)) && app.overlay.open {
+        release_overlay_focus(&s.ctx, true);
+        app.overlay.open = false;
+        s.set_open(false);
+    }
+    if let Some(open) = res.opened {
+        match session_isolation::evaluate_renderer_toggle(current, origin_app, enabled, open) {
+            session_isolation::ToggleDecision::Allow => {
+                app.overlay.open = true;
+                // No window to focus: the game keeps focus.
+                app.overlay.focused = true;
+                app.overlay.game_window = 0;
             }
-            app.overlay.open = open;
-            // No window to focus: the game keeps focus.
-            app.overlay.focused = true;
-            app.overlay.game_window = 0;
+            session_isolation::ToggleDecision::Close => {
+                if app.overlay.open {
+                    release_overlay_focus(&s.ctx, true);
+                }
+                app.overlay.open = false;
+                app.overlay.focused = true;
+                app.overlay.game_window = 0;
+            }
+            session_isolation::ToggleDecision::Ignore(reason) => {
+                tracing::debug!("renderer overlay toggle rejected: {}", reason.message());
+                s.set_open(false);
+            }
         }
-        None => {}
     }
     deliver_capture(app, ctx, origin_app, res);
 }
@@ -1166,24 +1212,38 @@ pub(crate) fn retire_ingame(app: &mut SteamApp, ctx: &egui::Context) {
 }
 
 fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, res: crate::ingame::PollResult) {
+    let account_id = model::account_id(app.state.steam_id);
     if let Some(ok) = res.screenshot_saved.filter(|_| app.overlay.game.is_some_and(|(id, _)| id == origin_app)) {
         let now = ctx.input(|i| i.time);
         if ok {
             app.overlay.screenshots_dirty = true;
+            app.overlay.screenshot_receipts.record_saved(origin_app, account_id, None);
             app.toast(now, t!("Screenshot saved"), "");
         } else {
+            app.overlay.screenshot_receipts.record_failed(origin_app, account_id, "capture unavailable");
             app.toast(now, t!("Couldn't save screenshot"), "");
         }
     }
     if let Some((w, h, rgb)) = res.screenshot_rgb {
         let app_id = origin_app;
-        let account_id = (app.state.steam_id & 0xFFFF_FFFF) as u32;
+        let logged_in = app.state.phase == client::state::Phase::LoggedIn;
+        let demo = app.demo;
         let steam_root = app.local.steam_root.clone();
         let ctx_clone = ctx.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        app.overlay.screenshot_saves.push((app_id, rx));
+        app.overlay.screenshot_saves.push((app_id, account_id, rx));
         app._rt.spawn_blocking(move || {
-            let res = client::ingame::save_screenshot_rgb(&steam_root, account_id, app_id, w, h, rgb);
+            let res = screenshot_receipts::save_local_screenshot(
+                &steam_root,
+                account_id,
+                app_id,
+                logged_in,
+                demo,
+                w,
+                h,
+                rgb,
+            )
+            .map_err(|e| e.detail());
             let _ = tx.send(res);
             ctx_clone.request_repaint();
         });
@@ -1210,30 +1270,43 @@ fn load_once(app: &mut SteamApp) {
 /// One in-game overlay frame, when one is due: the game's input in, the UI
 /// run, the triangles out to the game.
 fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    let popups = app.refresh_popups();
+    app.overlay.set_achievement_private(app.prefs.hide_chat_previews);
     load_once(app);
     let Some(mut s) = app.overlay.ingame.take() else { return };
-    if std::mem::take(&mut app.overlay.take_shot_requested) {
-        s.take_screenshot();
+    let active_game = app.overlay.game.map(|(id, _)| id);
+    let enabled = app.overlay.enabled && app.prefs.overlay_enabled;
+    let session_ok = s.is_active_for(active_game);
+    if std::mem::take(&mut app.overlay.take_shot_requested) && (!session_ok || !s.take_screenshot()) {
+        let account = model::account_id(app.state.steam_id);
+        let target_app = active_game.unwrap_or(s.conn.app_id);
+        app.overlay.screenshot_receipts.record_failed(target_app, account, "capture connection unavailable");
+        app.toast(
+            ctx.input(|i| i.time),
+            t!("Couldn't save screenshot"),
+            t!("Capture requires an in-game connection."),
+        );
     }
     let t = app.prefs.theme.clone();
     s.theme(&t);
     // Opened or closed here (tray, a game's dialog request): tell the game.
-    s.set_open(app.overlay.open);
-    let active = app.overlay.open;
+    s.set_open_for(active_game, app.overlay.open && enabled);
+    let active = app.overlay.open && enabled && session_ok;
     let fps_visible = app.prefs.fps_counter != crate::builtin::settings::FpsCorner::Off && app.overlay.fps.is_some();
     let has_toasts = !app.toasts.is_empty();
-    let draw = active || app.overlay.any_pinned() || fps_visible || has_toasts || app.overlay.achievement_notifications.visible();
+    let notifications_visible = enabled && popups.steam && app.overlay.achievement_notifications.visible();
+    let draw = active || (enabled && session_ok && app.overlay.any_pinned()) || fps_visible || has_toasts || notifications_visible;
     let mut close = false;
     // The session is taken out of Overlay while drawing. Window content has no capture endpoint.
-    let capture = (!s.conn.is_closed()).then_some(s.conn.app_id);
+    let capture = session_ok.then_some(s.conn.app_id);
     s.run(ctx, draw, |ui| close |= content(app, ui, &t, actions, active, capture));
     if !app.overlay.pending_steam_links.is_empty() {
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
-    if close {
+    if close || !enabled || !session_ok {
         app.overlay.open = false;
     }
-    s.set_open(app.overlay.open);
+    s.set_open_for(active_game, app.overlay.open && enabled);
     app.overlay.ingame = Some(s);
 }
 
@@ -1334,12 +1407,13 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
     // The deferred viewport may already have handled this edge. Never
     // consume a second unregistered press after polling popups.
     let toggled = app.overlay.take_hotkey();
-    if toggled {
+    if toggled && (app.overlay.open || app.prefs.overlay_enabled) {
         app.overlay.toggle();
         repaint_fallback(ctx);
     }
     let popups = app.refresh_popups();
-    let notifications_enabled = app.overlay.enabled && popups.steam;
+    app.overlay.set_achievement_private(app.prefs.hide_chat_previews);
+    let notifications_enabled = app.overlay.enabled && app.prefs.overlay_enabled && popups.steam;
     if notifications_enabled && app.overlay.game.is_some_and(|(id, _)| matches!(app.state.launch_modes.get(&id), Some(client::LaunchMode::HeadlessHost { .. }))) {
         app.overlay.achievement_notifications.poll(&app.client, ctx);
     }
@@ -1695,8 +1769,11 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     });
     fps_hud(app, &ctx, t);
     let popups = app.refresh_popups();
-    toasts_hud(app, &ctx, t);
-    if popups.steam && app.overlay.enabled {
+    app.overlay.set_achievement_private(app.prefs.hide_chat_previews);
+    let notifications_enabled = popups.steam && app.overlay.enabled && app.prefs.overlay_enabled;
+    let achievement_shown = notifications_enabled && app.overlay.achievement_notifications.visible();
+    toasts_hud(app, &ctx, t, achievement_shown);
+    if notifications_enabled {
         app.overlay.achievement_notifications.show(&ctx, t);
     }
     overview_window(app, &ctx, t);
@@ -2157,15 +2234,17 @@ fn page_panel_bounds(mut screen: Rect) -> Rect {
 /// One overlay window, Steam style: a title row with pin and close. While the
 /// overlay is closed only pinned windows show, see-through and click-through.
 fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title: &str, pos: Pos2, size: Vec2, body: impl FnOnce(&mut SteamApp, &mut Ui)) {
-    let s = app.overlay.win(win);
     let active = app.overlay.open;
-    if !s.open || (!active && !s.pinned) {
+    if !app.overlay.panels.is_panel_visible(app.overlay.enabled, active, app.overlay.chat_with.is_some(), win) {
         return;
     }
-    let opacity = if active { 1.0 } else { s.opacity };
-    let (mut close, mut pin, mut level) = (false, false, s.opacity);
+    let s = app.overlay.win(win);
+    let opacity = app.overlay.panels.effective_opacity(active, win);
+    let can_pin = app.overlay.panels.can_pin(app.overlay.enabled, win);
+    let session_id = app.overlay.panels.session_id();
+    let (mut close, mut pin, mut level) = (false, false, session_isolation::sanitize_opacity(s.opacity));
     let mut window = egui::Window::new(title)
-        .id(egui::Id::unique(("ov-window", win as u8)))
+        .id(egui::Id::unique(("ov-window", session_id, win as u8)))
         .title_bar(false)
         .frame(window_frame(t, opacity))
         .default_pos(pos)
@@ -2187,12 +2266,13 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         close = w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked();
-                        if win != Win::Pages {
+                        if can_pin {
                             let tip = if s.pinned { t!("Unpin: hide this window when the overlay closes") } else { t!("Pin: keep this window over the game") };
                             pin = w::icon_button(ui, t, if s.pinned { icons::PUSH_PIN_SLASH } else { icons::PUSH_PIN }, tip, s.pinned, 0).clicked();
                         }
-                        if s.pinned {
-                            ui.add(egui::Slider::new(&mut level, 0.2..=1.0).show_value(false)).on_hover_text(t!("Opacity over the game"));
+                        if can_pin && s.pinned {
+                            ui.add(egui::Slider::new(&mut level, session_isolation::MIN_OPACITY..=session_isolation::MAX_OPACITY).show_value(false))
+                                .on_hover_text(t!("Opacity over the game"));
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(egui::Label::new(w::text_bold(title, 15.0, t.text)).truncate().selectable(false))
@@ -2206,10 +2286,9 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
             }
             body(app, ui);
         });
-    let s = app.overlay.win_mut(win);
-    s.opacity = level;
+    app.overlay.panels.set_opacity(win, level);
     if pin {
-        s.pinned = !s.pinned;
+        app.overlay.panels.set_pinned(app.overlay.enabled, win, !s.pinned);
     }
     if close {
         app.overlay.close_panel(win);
@@ -2671,6 +2750,33 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, captur
             }
         });
         ui.add_space(8.0);
+        if let Some(receipt) = app.overlay.screenshot_receipts.latest_for(id, account) {
+            match &receipt.outcome {
+                screenshot_receipts::ReceiptOutcome::Failed { reason } => {
+                    let detail = achievement_notifications::clean_toast_text(reason, 120);
+                    let text = if detail.is_empty() {
+                        t!("Couldn't save screenshot").to_string()
+                    } else {
+                        format!("{}: {detail}", t!("Couldn't save screenshot"))
+                    };
+                    ui.add(egui::Label::new(w::text(text, 12.0, t.danger)).wrap());
+                    ui.add_space(4.0);
+                }
+                screenshot_receipts::ReceiptOutcome::Saved { path } => {
+                    if receipt.upload == screenshot_receipts::UploadDisposition::LocalOnly
+                        && let Some(name) = path.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str())
+                    {
+                        let label = format!(
+                            "{}: {}",
+                            t!("Screenshot saved"),
+                            achievement_notifications::clean_toast_text(name, 64)
+                        );
+                        ui.add(egui::Label::new(w::text(label, 12.0, t.text_dim)).truncate());
+                        ui.add_space(4.0);
+                    }
+                }
+            }
+        }
         if app.overlay.screenshots.is_empty() {
             let hint = if capture == Some(id) { t!("No screenshots for this game yet. Press F12 while playing to capture one.") } else { t!("No screenshots yet") };
             ui.label(w::text(hint, 13.0, t.text_faint));
@@ -2887,26 +2993,42 @@ mod win_path_tests {
     }
 }
 
-fn toasts_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme) {
+fn toasts_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme, achievement_shown: bool) {
     if app.toasts.is_empty() || app.overlay.ingame.is_none() {
         return;
     }
+    let content = ctx.content_rect();
+    let max_w = achievement_notifications::toast_max_width(content.width());
+    let max_h = achievement_notifications::toast_max_height(content.height());
+    let bottom_y = if achievement_shown { -(22.0 + max_h + 12.0) } else { -16.0 };
     egui::Area::new(egui::Id::unique("ov-toasts-hud"))
-        .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -16.0))
+        .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, bottom_y))
         .interactable(false)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            ui.set_max_width(320.0);
+            ui.set_max_width(max_w);
             for toast in app.toasts.iter().rev().take(3) {
+                let (title, body) = achievement_notifications::format_hud_toast(
+                    &toast.title,
+                    &toast.body,
+                    app.prefs.hide_chat_previews,
+                );
+                if title.is_empty() && body.is_empty() {
+                    continue;
+                }
                 egui::Frame::new()
                     .fill(t.chrome.gamma_multiply(0.94))
                     .stroke(Stroke::new(1.0, t.border))
                     .corner_radius(t.corner_small())
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
-                        ui.label(w::text_semibold(&toast.title, 13.0, t.text));
-                        if !toast.body.is_empty() {
-                            ui.label(w::text(&toast.body, 12.0, t.text_dim));
+                        ui.set_max_width(max_w);
+                        ui.set_max_height(max_h);
+                        if !title.is_empty() {
+                            ui.add(egui::Label::new(w::text_semibold(title, 13.0, t.text)).truncate());
+                        }
+                        if !body.is_empty() {
+                            ui.add(egui::Label::new(w::text(body, 12.0, t.text_dim)).truncate());
                         }
                     });
                 ui.add_space(6.0);

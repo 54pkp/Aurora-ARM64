@@ -9,6 +9,7 @@
 use client::ingame::Conn;
 use client::ingame::wire::{self, FromGame, Input, ToGame};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2};
+use model::AppId;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,71 @@ pub struct PollResult {
 }
 
 const MAX_SCREENSHOT_BYTES: usize = 64 * 1024 * 1024;
+const INITIAL_SCREENSHOT_CAPACITY: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct ScreenshotAssembler {
+    active: Option<ScreenshotStream>,
+}
+
+struct ScreenshotStream {
+    width: u32,
+    height: u32,
+    expected_bytes: usize,
+    rgb: Vec<u8>,
+    failed: bool,
+}
+
+impl ScreenshotAssembler {
+    fn start(&mut self, width: u32, height: u32) {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(3));
+        if let Some(expected_bytes) = expected.filter(|&c| c > 0 && c <= MAX_SCREENSHOT_BYTES) {
+            self.active = Some(ScreenshotStream {
+                width,
+                height,
+                expected_bytes,
+                rgb: Vec::with_capacity(expected_bytes.min(INITIAL_SCREENSHOT_CAPACITY)),
+                failed: false,
+            });
+        } else {
+            self.active = Some(ScreenshotStream {
+                width: 0,
+                height: 0,
+                expected_bytes: 0,
+                rgb: Vec::new(),
+                failed: true,
+            });
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) {
+        let Some(stream) = self.active.as_mut() else { return };
+        if stream.failed {
+            return;
+        }
+        if stream.rgb.len().saturating_add(chunk.len()) <= stream.expected_bytes {
+            stream.rgb.extend_from_slice(chunk);
+        } else {
+            stream.rgb.clear();
+            stream.failed = true;
+        }
+    }
+
+    fn finish(&mut self) -> Option<Result<(u32, u32, Vec<u8>), ()>> {
+        let stream = self.active.take()?;
+        if !stream.failed && stream.expected_bytes > 0 && stream.rgb.len() == stream.expected_bytes {
+            Some(Ok((stream.width, stream.height, stream.rgb)))
+        } else {
+            Some(Err(()))
+        }
+    }
+
+    fn clear(&mut self) {
+        self.active = None;
+    }
+}
 
 pub struct Session {
     pub conn: Conn,
@@ -36,7 +102,8 @@ pub struct Session {
     pixels_per_point: f32,
     theme: Option<ui::Theme>,
     fps: Option<u32>,
-    shot_buf: Option<(u32, u32, Vec<u8>)>,
+    shot_buf: ScreenshotAssembler,
+    disconnected: bool,
 }
 
 impl Session {
@@ -58,7 +125,7 @@ impl Session {
             }
             wake(&main, info.delay);
         });
-        let size = conn.size;
+        let size = (conn.size.0.max(1), conn.size.1.max(1));
         Self {
             conn,
             ctx,
@@ -71,21 +138,36 @@ impl Session {
             pixels_per_point: 1.0,
             theme: Some(theme.clone()),
             fps: None,
-            shot_buf: None,
+            shot_buf: ScreenshotAssembler::default(),
+            disconnected: false,
         }
     }
 
-    pub fn send_config(&self, overlay_mods: u8, overlay_vk: u32, shot_mods: u8, shot_vk: u32) {
-        self.conn.send(&ToGame::Config { overlay_mods, overlay_vk, shot_mods, shot_vk });
+    pub fn is_alive(&self) -> bool {
+        !self.disconnected && !self.conn.is_closed()
     }
 
-    pub fn take_screenshot(&self) {
-        self.conn.send(&ToGame::TakeScreenshot);
+    pub fn is_active_for(&self, active_app: Option<AppId>) -> bool {
+        self.is_alive() && active_app == Some(self.conn.app_id)
+    }
+
+    pub fn send_config(&self, overlay_mods: u8, overlay_vk: u32, shot_mods: u8, shot_vk: u32) {
+        if self.is_alive() {
+            self.conn.send(&ToGame::Config { overlay_mods, overlay_vk, shot_mods, shot_vk });
+        }
+    }
+
+    pub fn take_screenshot(&self) -> bool {
+        self.is_alive() && self.conn.send(&ToGame::TakeScreenshot)
     }
 
     /// Read what the game sent. Returns events and whether the game is still alive.
     pub fn poll(&mut self) -> PollResult {
         let mut res = PollResult { alive: true, opened: None, fps: None, screenshot_saved: None, screenshot_rgb: None };
+        if self.disconnected {
+            res.alive = false;
+            return res;
+        }
         loop {
             match self.conn.from_game.try_recv() {
                 Ok(FromGame::Opened(open)) => {
@@ -94,8 +176,10 @@ impl Session {
                     self.wake_now();
                 }
                 Ok(FromGame::Resize { width, height }) => {
-                    self.size = (width, height);
-                    self.wake_now();
+                    if width > 0 && height > 0 {
+                        self.size = (width, height);
+                        self.wake_now();
+                    }
                 }
                 Ok(FromGame::Input { modifiers, events }) => {
                     if self.input.push(modifiers, events, self.native()) {
@@ -115,34 +199,35 @@ impl Session {
                     return res;
                 }
                 Ok(FromGame::ScreenshotStart { width, height }) => {
-                    let expected = (width as usize).checked_mul(height as usize).and_then(|px| px.checked_mul(3));
-                    if let Some(cap) = expected.filter(|&c| c > 0 && c <= MAX_SCREENSHOT_BYTES) {
-                        self.shot_buf = Some((width, height, Vec::with_capacity(cap)));
-                    } else {
-                        self.shot_buf = None;
-                    }
+                    self.shot_buf.start(width, height);
                 }
                 Ok(FromGame::ScreenshotChunk(chunk)) => {
-                    if let Some((_, _, buf)) = self.shot_buf.as_mut() {
-                        if buf.len().saturating_add(chunk.len()) <= MAX_SCREENSHOT_BYTES {
-                            buf.extend_from_slice(&chunk);
-                        } else {
-                            self.shot_buf = None;
-                        }
-                    }
+                    self.shot_buf.push_chunk(&chunk);
                 }
                 Ok(FromGame::ScreenshotEnd) => {
-                    if let Some((w, h, rgb)) = self.shot_buf.take() {
-                        res.screenshot_rgb = Some((w, h, rgb));
-                        self.wake_now();
-                        // Deliver before another screenshot or disconnect can replace this result.
-                        return res;
+                    match self.shot_buf.finish() {
+                        Some(Ok((w, h, rgb))) => {
+                            res.screenshot_rgb = Some((w, h, rgb));
+                            self.wake_now();
+                            // Deliver before another screenshot or disconnect can replace this result.
+                            return res;
+                        }
+                        Some(Err(())) => {
+                            res.screenshot_saved = Some(false);
+                            self.wake_now();
+                            return res;
+                        }
+                        None => {}
                     }
                 }
                 Ok(FromGame::Hello { .. }) => {}
                 Err(std::sync::mpsc::TryRecvError::Empty) => return res,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.disconnected = true;
+                    self.input.set_open(&self.ctx, false);
+                    self.shot_buf.clear();
                     res.alive = false;
+                    res.opened = None;
                     return res;
                 }
             }
@@ -172,10 +257,25 @@ impl Session {
     /// Tell the game to open or close (the overlay's close button, Esc, a
     /// game asking for a dialog).
     pub fn set_open(&mut self, open: bool) {
+        if !self.is_alive() {
+            if self.input.set_open(&self.ctx, false) {
+                self.wake_now();
+            }
+            return;
+        }
         if self.input.set_open(&self.ctx, open) {
-            self.conn.send(&ToGame::SetOpen(open));
+            if !self.conn.send(&ToGame::SetOpen(open)) && open {
+                self.disconnected = true;
+                self.input.set_open(&self.ctx, false);
+            }
             self.wake_now();
         }
+    }
+
+    /// Only allow opening when this renderer belongs to `active_app`.
+    /// A mismatched or disconnected session always releases game input.
+    pub fn set_open_for(&mut self, active_app: Option<AppId>, open: bool) {
+        self.set_open(open && self.is_active_for(active_app));
     }
 }
 
@@ -240,11 +340,13 @@ impl CapturedInput {
             self.modifiers = m;
             self.events.push(Event::ModifiersChanged(m));
         }
+        let ppp = if ppp.is_finite() && ppp > 0.0 { ppp } else { 1.0 };
         let pos = |x: f32, y: f32| Pos2::new(x / ppp, y / ppp);
         for e in events {
             match e {
-                Input::Move { x, y } => self.events.push(Event::PointerMoved(pos(x, y))),
-                Input::Button { button, down, x, y } => {
+                Input::Move { x, y } if x.is_finite() && y.is_finite() => self.events.push(Event::PointerMoved(pos(x, y))),
+                Input::Move { .. } => {}
+                Input::Button { button, down, x, y } if x.is_finite() && y.is_finite() => {
                     let button = match button {
                         0 => PointerButton::Primary,
                         1 => PointerButton::Secondary,
@@ -255,13 +357,15 @@ impl CapturedInput {
                     self.events.push(Event::PointerMoved(pos(x, y)));
                     self.events.push(Event::PointerButton { pos: pos(x, y), button, pressed: down, modifiers: m });
                 }
-                Input::Wheel { x, y } => self.events.push(Event::MouseWheel {
+                Input::Button { .. } => {}
+                Input::Wheel { x, y } if x.is_finite() && y.is_finite() => self.events.push(Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Line,
                     delta: Vec2::new(x, y),
                     phase: egui::TouchPhase::Move,
                     source: egui::MouseWheelSource::Wheel,
                     modifiers: m,
                 }),
+                Input::Wheel { .. } => {}
                 Input::Key { vk, down, repeat } => {
                     if down && m.ctrl {
                         match vk {
@@ -310,6 +414,10 @@ impl Session {
     /// Run the overlay UI with the game's input and send the frame. `draw`
     /// is false when nothing should show (closed, nothing pinned).
     pub fn run(&mut self, main: &egui::Context, draw: bool, ui: impl FnMut(&mut egui::Ui)) {
+        if !self.is_alive() {
+            self.input.set_open(&self.ctx, false);
+            return;
+        }
         if !draw {
             if !self.sent_empty {
                 self.conn.send(&ToGame::Frame { pixels_per_point: self.pixels_per_point, cursor: wire::cursor::ARROW, set: vec![], free: vec![], meshes: vec![] });
@@ -545,6 +653,64 @@ mod tests {
         assert_eq!(key_from_vk(0x7B), Some(Key::F12));
         assert_eq!(key_from_vk(0x1B), Some(Key::Escape));
         assert_eq!(key_from_vk(0xFF), None);
+    }
+
+    #[test]
+    fn non_finite_pointer_and_scale_values_never_poison_input() {
+        let ctx = egui::Context::default();
+        let mut input = CapturedInput::default();
+        input.set_open(&ctx, true);
+        assert!(input.push(
+            0,
+            vec![
+                Input::Move { x: f32::NAN, y: 10.0 },
+                Input::Button { button: 0, down: true, x: f32::INFINITY, y: 2.0 },
+                Input::Wheel { x: 0.0, y: f32::NEG_INFINITY },
+                Input::Move { x: 24.0, y: 12.0 },
+            ],
+            0.0,
+        ));
+        assert!(matches!(
+            input.take_events().as_slice(),
+            [Event::PointerMoved(p)] if *p == Pos2::new(24.0, 12.0)
+        ));
+    }
+
+    #[test]
+    fn screenshot_assembler_rejects_truncated_oversized_and_invalid_streams() {
+        let mut asm = ScreenshotAssembler::default();
+        // Stray end without start produces no spurious failure.
+        assert!(asm.finish().is_none());
+
+        // Valid exact-size stream succeeds.
+        asm.start(2, 2);
+        asm.push_chunk(&[1, 2, 3, 4, 5, 6]);
+        asm.push_chunk(&[7, 8, 9, 10, 11, 12]);
+        assert_eq!(asm.finish(), Some(Ok((2, 2, (1..=12).collect()))));
+
+        // Truncated stream reports a clean error on end.
+        asm.start(2, 2);
+        asm.push_chunk(&[1, 2, 3]);
+        assert_eq!(asm.finish(), Some(Err(())));
+
+        // Oversized chunk beyond declared dimensions fails cleanly.
+        asm.start(1, 1);
+        asm.push_chunk(&[1, 2, 3, 4]);
+        assert_eq!(asm.finish(), Some(Err(())));
+
+        // Zero or overflowing dimensions fail cleanly on end.
+        asm.start(0, 10);
+        asm.push_chunk(&[1, 2, 3]);
+        assert_eq!(asm.finish(), Some(Err(())));
+
+        asm.start(u32::MAX, u32::MAX);
+        assert_eq!(asm.finish(), Some(Err(())));
+
+        // Disconnect clear drops any half-received capture.
+        asm.start(2, 2);
+        asm.push_chunk(&[1, 2, 3]);
+        asm.clear();
+        assert!(asm.finish().is_none());
     }
 }
 
