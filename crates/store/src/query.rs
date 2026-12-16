@@ -179,28 +179,35 @@ impl StoreClient {
     }
 }
 
+const ITEMS_CHUNK_SIZE: usize = 50;
+const MISSING_RETRY_CHUNK_SIZE: usize = 25;
+const MAX_CHUNK_ATTEMPTS: usize = 2;
+
 impl StoreClient {
+    async fn items_batch(&self, chunk: &[AppId]) -> Result<Vec<QueryItem>> {
+        let input = serde_json::json!({
+            "ids": chunk.iter().map(|id| serde_json::json!({ "appid": id })).collect::<Vec<_>>(),
+            "context": { "language": self.language, "country_code": self.country.to_uppercase() },
+            "data_request": { "include_basic_info": true, "include_assets": true, "include_reviews": true, "include_platforms": true, "include_release": true, "include_tag_count": 12 }
+        });
+        let resp: GetItems = self
+            .http()?
+            .get("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/")
+            .query(&[("input_json", input.to_string())])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(decode_store_items(resp.response.store_items))
+    }
+
     /// Cards (price, art, reviews) for specific apps, e.g. a wishlist.
     pub async fn items(&self, ids: &[AppId]) -> Result<Vec<QueryItem>> {
-        let mut out = Vec::new();
-        for chunk in ids.chunks(100) {
-            let input = serde_json::json!({
-                "ids": chunk.iter().map(|id| serde_json::json!({ "appid": id })).collect::<Vec<_>>(),
-                "context": { "language": self.language, "country_code": self.country.to_uppercase() },
-                "data_request": { "include_basic_info": true, "include_assets": true, "include_reviews": true, "include_platforms": true, "include_release": true, "include_tag_count": 12 }
-            });
-            let resp: GetItems = self
-                .http()?
-                .get("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/")
-                .query(&[("input_json", input.to_string())])
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            out.extend(resp.response.store_items.into_iter().filter(|i| i.appid != 0).map(QueryItem::from));
-        }
-        Ok(out)
+        fetch_items_chunked(ids, ITEMS_CHUNK_SIZE, MISSING_RETRY_CHUNK_SIZE, |batch| async move {
+            self.items_batch(&batch).await
+        })
+        .await
     }
 
     /// Names and art for packages (cart lines are packages, not apps).
@@ -266,24 +273,160 @@ struct RawPackage {
     included_appids: Vec<AppId>,
 }
 
+fn decode_store_items(raw: Vec<RawItem>) -> Vec<QueryItem> {
+    raw.into_iter()
+        .filter_map(|i| {
+            let app_id = i.resolved_app_id();
+            if app_id == 0 || (i.appid == 0 && i.name.is_empty()) {
+                return None;
+            }
+            Some(QueryItem::from(i))
+        })
+        .collect()
+}
+
+async fn fetch_items_chunked<F, Fut>(
+    ids: &[AppId],
+    chunk_size: usize,
+    retry_chunk_size: usize,
+    mut fetch_batch: F,
+) -> Result<Vec<QueryItem>>
+where
+    F: FnMut(Vec<AppId>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<QueryItem>>>,
+{
+    let mut unique = Vec::with_capacity(ids.len());
+    let mut seen_req = std::collections::HashSet::with_capacity(ids.len());
+    for &id in ids {
+        if id != 0 && seen_req.insert(id) {
+            unique.push(id);
+        }
+    }
+    if unique.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let chunk_size = chunk_size.max(1);
+    let retry_chunk_size = retry_chunk_size.max(1);
+    let mut by_id: std::collections::HashMap<AppId, QueryItem> = std::collections::HashMap::with_capacity(unique.len());
+    let mut failed_ids: std::collections::HashSet<AppId> = std::collections::HashSet::new();
+    let mut queue: std::collections::VecDeque<Vec<AppId>> = unique.chunks(chunk_size).map(|c| c.to_vec()).collect();
+    let mut last_err: Option<crate::Error> = None;
+
+    while let Some(batch) = queue.pop_front() {
+        let mut attempt_res = None;
+        for _ in 0..MAX_CHUNK_ATTEMPTS {
+            match fetch_batch(batch.clone()).await {
+                Ok(items) => {
+                    attempt_res = Some(Ok(items));
+                    break;
+                }
+                Err(e) => {
+                    attempt_res = Some(Err(e));
+                }
+            }
+        }
+        match attempt_res.unwrap() {
+            Ok(items) => {
+                for item in items {
+                    if item.app_id != 0 {
+                        by_id.entry(item.app_id).or_insert(item);
+                    }
+                }
+            }
+            Err(e) => {
+                if batch.len() > 1 {
+                    let mid = batch.len() / 2;
+                    let (left, right) = batch.split_at(mid);
+                    queue.push_front(right.to_vec());
+                    queue.push_front(left.to_vec());
+                } else {
+                    if let Some(&id) = batch.first() {
+                        failed_ids.insert(id);
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+    }
+
+    // If the server silently omitted some IDs from larger batches, retry the missing IDs once
+    // in smaller chunks so truncated responses don't leave entries unhydrated.
+    let missing: Vec<AppId> = unique
+        .iter()
+        .copied()
+        .filter(|id| !by_id.contains_key(id) && !failed_ids.contains(id))
+        .collect();
+    if !missing.is_empty() && (!by_id.is_empty() || last_err.is_none()) {
+        for chunk in missing.chunks(retry_chunk_size) {
+            if let Ok(items) = fetch_batch(chunk.to_vec()).await {
+                for item in items {
+                    if item.app_id != 0 {
+                        by_id.entry(item.app_id).or_insert(item);
+                    }
+                }
+            }
+        }
+    }
+
+    if by_id.is_empty() {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
+
+    let mut out = Vec::with_capacity(by_id.len());
+    for id in unique {
+        if let Some(item) = by_id.remove(&id) {
+            out.push(item);
+        }
+    }
+    Ok(out)
+}
+
+fn null_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+fn opt_u64_string_or_num<'de, D>(d: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StrOrNum {
+        Num(u64),
+        Str(String),
+    }
+    Ok(match Option::<StrOrNum>::deserialize(d)? {
+        Some(StrOrNum::Num(n)) => Some(n),
+        Some(StrOrNum::Str(s)) => s.parse::<u64>().ok(),
+        None => None,
+    })
+}
+
 impl From<RawItem> for QueryItem {
     fn from(i: RawItem) -> Self {
+        let app_id = i.resolved_app_id();
         let asset = |file: &Option<String>| -> Option<String> {
             let fmt = i.assets.as_ref()?.asset_url_format.as_deref()?;
             Some(format!("{ASSETS}{}", fmt.replace("${FILENAME}", file.as_deref()?)))
         };
         let assets = i.assets.as_ref();
-        let header = assets.and_then(|a| asset(&a.header)).unwrap_or_else(|| model::art::header(i.appid));
+        let header = assets.and_then(|a| asset(&a.header)).unwrap_or_else(|| model::art::header(app_id));
         let capsule = assets.and_then(|a| asset(&a.main_capsule));
         let bpo = i.best_purchase_option;
-        let parse = |s: &Option<String>| s.as_deref().and_then(|v| v.parse::<u64>().ok());
         let (final_, initial, discount) = match &bpo {
-            Some(b) => (parse(&b.final_price_in_cents), parse(&b.original_price_in_cents), b.discount_pct.unwrap_or(0)),
+            Some(b) => (b.final_price_in_cents, b.original_price_in_cents, b.discount_pct.unwrap_or(0)),
             None => (Some(0), None, 0),
         };
         let reviews = i.reviews.and_then(|r| r.summary_filtered);
         QueryItem {
-            app_id: i.appid,
+            app_id,
             name: i.name,
             header,
             capsule,
@@ -316,7 +459,7 @@ struct Envelope {
 #[derive(Deserialize)]
 struct RawResponse {
     metadata: Option<RawMeta>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     store_items: Vec<RawItem>,
 }
 
@@ -329,18 +472,26 @@ struct RawMeta {
 #[derive(Deserialize)]
 struct RawItem {
     #[serde(default)]
-    appid: AppId,
+    id: AppId,
     #[serde(default)]
+    appid: AppId,
+    #[serde(default, deserialize_with = "null_default")]
     name: String,
     assets: Option<RawAssets>,
     best_purchase_option: Option<RawPurchase>,
     reviews: Option<RawReviews>,
     platforms: Option<RawPlatforms>,
     release: Option<RawRelease>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     tagids: Vec<u32>,
     is_free: Option<bool>,
     related_items: Option<RawRelated>,
+}
+
+impl RawItem {
+    fn resolved_app_id(&self) -> AppId {
+        if self.appid != 0 { self.appid } else { self.id }
+    }
 }
 
 #[derive(Deserialize)]
@@ -406,7 +557,7 @@ mod release_tests {
 
 #[derive(Deserialize)]
 struct RawRelated {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     demo_appid: Vec<AppId>,
 }
 
@@ -420,13 +571,15 @@ struct RawAssets {
 #[derive(Deserialize)]
 struct RawPurchase {
     packageid: Option<u32>,
-    final_price_in_cents: Option<String>,
-    original_price_in_cents: Option<String>,
+    #[serde(default, deserialize_with = "opt_u64_string_or_num")]
+    final_price_in_cents: Option<u64>,
+    #[serde(default, deserialize_with = "opt_u64_string_or_num")]
+    original_price_in_cents: Option<u64>,
     discount_pct: Option<u8>,
     formatted_final_price: Option<String>,
     formatted_original_price: Option<String>,
     user_can_purchase_as_gift: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     active_discounts: Vec<RawDiscount>,
 }
 
@@ -446,7 +599,7 @@ struct RawSummary {
     percent_positive: u32,
     #[serde(default)]
     review_score: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     review_score_label: String,
     #[serde(default)]
     review_count: u64,
@@ -454,11 +607,11 @@ struct RawSummary {
 
 #[derive(Deserialize)]
 struct RawPlatforms {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     windows: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     mac: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     steamos_linux: bool,
 }
 
@@ -473,5 +626,90 @@ mod package_tests {
         let r: GetPackages = serde_json::from_str(json).unwrap();
         let p = &r.response.store_items[0];
         assert_eq!((p.id, p.name.as_str(), p.included_appids.clone()), (244390, "Rust", vec![252490]));
+    }
+
+    #[test]
+    fn decodes_store_items_with_id_fallback_and_null_fields() {
+        let json = r#"{"response":{"store_items":[
+            {"item_type":0,"id":570,"success":1,"name":"Dota 2","tagids":null,"best_purchase_option":{"final_price_in_cents":0,"active_discounts":null}},
+            {"item_type":0,"id":999999,"success":2,"name":""},
+            {"item_type":0,"id":620,"appid":620,"success":1,"name":"Portal 2","reviews":{"summary_filtered":{"review_score_label":null,"percent_positive":98,"review_score":9,"review_count":300000}},"best_purchase_option":{"final_price_in_cents":"999","formatted_final_price":"₹ 480"}}
+        ]}}"#;
+        let parsed: GetItems = serde_json::from_str(json).unwrap();
+        let items = decode_store_items(parsed.response.store_items);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].app_id, 570);
+        assert_eq!(items[0].name, "Dota 2");
+        assert_eq!(items[1].app_id, 620);
+        assert_eq!(items[1].formatted_price.as_deref(), Some("₹ 480"));
+    }
+
+    fn fake_item(id: AppId) -> QueryItem {
+        QueryItem {
+            app_id: id,
+            name: format!("Game {id}"),
+            header: String::new(),
+            capsule: None,
+            price: Price::default(),
+            formatted_price: Some("₹ 356".into()),
+            formatted_original: None,
+            package_id: None,
+            giftable: false,
+            discount_ends: 0,
+            review_label: None,
+            review_percent: 0,
+            review_score: 0,
+            review_count: 0,
+            platforms: (true, false, true),
+            released: 0,
+            tags: vec![],
+            coming_soon: false,
+            release_text: String::new(),
+            is_free: false,
+            demo: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn hydrates_large_389_plus_wishlist_with_retry_bisect_and_missing_pass() {
+        use std::sync::{Arc, Mutex};
+
+        let ids: Vec<AppId> = (1..=412).collect();
+        let poison_id: AppId = 277;
+        let transient_fail_once = Arc::new(Mutex::new(true));
+        let calls = Arc::new(Mutex::new(Vec::<usize>::new()));
+
+        let res = fetch_items_chunked(&ids, ITEMS_CHUNK_SIZE, MISSING_RETRY_CHUNK_SIZE, |batch| {
+            let transient_fail_once = transient_fail_once.clone();
+            let calls = calls.clone();
+            async move {
+                calls.lock().unwrap().push(batch.len());
+                // Simulate a transient error on the first batch.
+                if batch.first() == Some(&1) {
+                    let mut fail = transient_fail_once.lock().unwrap();
+                    if *fail {
+                        *fail = false;
+                        return Err(crate::Error::NotFound(1));
+                    }
+                }
+                // Simulate a poison item failing any batch that contains it.
+                if batch.contains(&poison_id) {
+                    return Err(crate::Error::NotFound(poison_id));
+                }
+                // Simulate Steam silently truncating batches larger than 30 items.
+                let limit = if batch.len() > 30 { 30 } else { batch.len() };
+                Ok(batch.into_iter().take(limit).map(fake_item).collect())
+            }
+        })
+        .await
+        .unwrap();
+
+        // All 411 healthy items hydrated despite transient error, poison item, and >30 truncation.
+        assert_eq!(res.len(), 411);
+        assert!(!res.iter().any(|i| i.app_id == poison_id));
+        assert_eq!(res.first().unwrap().app_id, 1);
+        assert_eq!(res.last().unwrap().app_id, 412);
+        // Every requested batch respected ITEMS_CHUNK_SIZE.
+        assert!(calls.lock().unwrap().iter().all(|&n| n <= ITEMS_CHUNK_SIZE));
     }
 }

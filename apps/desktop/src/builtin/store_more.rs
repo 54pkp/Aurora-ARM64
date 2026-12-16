@@ -539,6 +539,7 @@ impl Store {
         }
         let mut sorted_ids: Vec<AppId> = list.iter().map(|x| x.0).collect();
         sorted_ids.sort_unstable();
+        sorted_ids.dedup();
         if self.wish_items.as_ref().is_none_or(|(k, _)| *k != sorted_ids) {
             let (api, ids2) = (self.api.clone(), sorted_ids.clone());
             let slot = self.fetch(async move { api.items(&ids2).await.map(std::sync::Arc::from) });
@@ -580,7 +581,12 @@ impl Store {
         let items = wishlist_catalog(&rank_of, &items);
         if items.len() < rank_of.len() {
             let missing = rank_of.len() - items.len();
-            ui.add(egui::Label::new(w::text(t!("Store details unavailable for {n} wishlist entries.", n = missing), 13.5, t.text_dim)).wrap());
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::Label::new(w::text(t!("Store details unavailable for {n} wishlist entries.", n = missing), 13.5, t.text_dim)).wrap());
+                if w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                    self.wish_items = None;
+                }
+            });
             if items.is_empty() {
                 self.wish.cancel_ranking();
                 return;

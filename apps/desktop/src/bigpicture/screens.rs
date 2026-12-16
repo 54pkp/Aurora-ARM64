@@ -4340,7 +4340,17 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         for (from, time, text, _) in &messages {
             let job = egui::text::LayoutJob::simple(text.clone(), body.clone(), f.t.text, wrap);
             let g = ui.fonts_mut(|fonts| fonts.layout_job(job));
-            let size = g.size() + vec2(36.0 * s, 24.0 * s);
+            let pieces = ui::steam_text::parse(text, ui::steam_text::Mode::Chat);
+            let mut size = g.size() + vec2(36.0 * s, 24.0 * s);
+            if ui::steam_text::has_inline_media(&pieces) {
+                let pic_only = pieces.iter().all(|p| match p {
+                    ui::steam_text::Piece::Text(t, _) => t.trim().is_empty(),
+                    ui::steam_text::Piece::Emoticon(..) | ui::steam_text::Piece::Emoji(..) => true,
+                    _ => false,
+                }) && pieces.iter().filter(|p| matches!(p, ui::steam_text::Piece::Emoticon(..) | ui::steam_text::Piece::Emoji(..))).count() <= 3;
+                let min_h = if pic_only { (22.0 * s * 2.6).round() + 24.0 * s } else { (22.0 * s * 1.35).round() + 24.0 * s };
+                size.y = size.y.max(min_h);
+            }
             laid.push((total, size, *from == me, g, *time));
             total += size.y + 30.0 * s;
         }
@@ -4453,7 +4463,15 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                 });
             }
             clip.rect_filled(bubble, paint::radius(16.0 * s), if mine { f.t.accent.gamma_multiply(0.55) } else { f.t.raised });
-            clip.galley(bubble.min + vec2(18.0 * s, 12.0 * s), g.clone(), f.t.text);
+            let pieces = ui::steam_text::parse(text, ui::steam_text::Mode::Chat);
+            if ui::steam_text::has_inline_media(&pieces) {
+                let inner = bubble.shrink2(vec2(18.0 * s, 12.0 * s));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+                child.set_clip_rect(child.clip_rect().intersect(area.shrink(2.0)));
+                let _ = ui::steam_text::show_pieces(&mut child, &f.t, &pieces, 22.0 * s, f.t.text);
+            } else {
+                clip.galley(bubble.min + vec2(18.0 * s, 12.0 * s), g.clone(), f.t.text);
+            }
             let (anchor, align) = if mine { (bubble.right_bottom() + vec2(-4.0 * s, 4.0 * s), Align2::RIGHT_TOP) } else { (bubble.left_bottom() + vec2(4.0 * s, 4.0 * s), Align2::LEFT_TOP) };
             clip.text(anchor, align, ui::ago(time), w::font(15.0 * s), f.t.text_faint);
         }

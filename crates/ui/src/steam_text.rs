@@ -752,16 +752,25 @@ fn is_steam_host(host: &str) -> bool {
 /// which looks like a colon but isn't one.
 const EMOTICON_COLON: char = 'ː';
 
+/// Whether parsed pieces contain inline Steam emoticons or stickers.
+pub fn has_inline_media(pieces: &[Piece]) -> bool {
+    pieces.iter().any(|p| matches!(p, Piece::Emoticon(..) | Piece::Sticker(..)))
+}
+
 /// `:name:` or `ːnameː` at the start of `s` (an emoticon): its byte length and name.
 fn emoticon_at(s: &str, prev: Option<char>) -> Option<(usize, &str)> {
-    if prev.is_some_and(|p| p.is_alphanumeric()) {
+    // Allow non-ASCII characters (such as CJK prose) directly before `:emoticon:`,
+    // while still rejecting ASCII `word:token:` or `host:port:` sequences.
+    if prev.is_some_and(|p| p.is_ascii_alphanumeric()) {
         return None;
     }
     let open = s.chars().next()?;
     let inner = &s[open.len_utf8()..];
     let end = inner.find(open)?;
     let name = &inner[..end];
-    let ok = (2..=40).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && name.bytes().any(|b| b.is_ascii_alphabetic());
+    let ok = (2..=64).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        && name.bytes().any(|b| b.is_ascii_alphabetic());
     ok.then_some((open.len_utf8() + end + open.len_utf8(), name))
 }
 
@@ -1138,5 +1147,20 @@ mod tests {
     fn literal_angle_and_square_brackets_stay() {
         assert_eq!(texts(&parse("yanna <3 and [x] and a:b:c", Mode::Markup)), "yanna <3 and [x] and a:b:c");
         assert_eq!(texts(&parse("[noparse][b]raw[/b][/noparse]", Mode::Markup)), "[b]raw[/b]");
+    }
+
+    #[test]
+    fn chat_emoticons_handle_cjk_multiple_hyphens_and_preserve_non_emoticons() {
+        let mixed = parse("你好:steamhappy::steamsad:世界 :csgo-knife:!", Mode::Chat);
+        assert!(has_inline_media(&mixed));
+        assert_eq!(texts(&mixed), "你好<emo steamhappy><emo steamsad>世界 <emo csgo-knife>!");
+
+        let bbcode_like = parse("中文[emoticon]steammocking[/emoticon]结束", Mode::Chat);
+        assert!(has_inline_media(&bbcode_like));
+        assert_eq!(texts(&bbcode_like), "中文<emo steammocking>结束");
+
+        let plain = parse("meeting at 10:30:45 foo:bar:baz https://example.com:8080/a:b:", Mode::Chat);
+        assert!(!has_inline_media(&plain));
+        assert_eq!(texts(&plain), "meeting at 10:30:45 foo:bar:baz https://example.com:8080/a:b:");
     }
 }

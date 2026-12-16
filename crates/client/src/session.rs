@@ -5197,9 +5197,20 @@ impl Online {
     }
 
     fn my_listings(&self, sink: &Sink) {
-        self.with_web(sink, move |web, sink| async move {
-            let result = match web {
-                Ok(w) => crate::market::my_listings(&w).await,
+        let (conn, me, refresh, cache, sink) = (self.conn.clone(), self.me, self.refresh_token.clone(), self.web.clone(), sink.clone());
+        tokio::spawn(async move {
+            let result = match crate::market::web(&conn, me, &refresh, &cache).await {
+                Ok(w) => match crate::market::my_listings_checked(&w).await {
+                    Ok(v) => Ok(v),
+                    Err(crate::market::MyListingsError::Auth(_)) => {
+                        crate::market::invalidate_web(&cache).await;
+                        match crate::market::web(&conn, me, &refresh, &cache).await {
+                            Ok(fresh) => crate::market::my_listings_checked(&fresh).await.map_err(crate::market::MyListingsError::into_message),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Err(e) => Err(e.into_message()),
+                },
                 Err(e) => Err(e),
             };
             sink(Event::MyListings(result));

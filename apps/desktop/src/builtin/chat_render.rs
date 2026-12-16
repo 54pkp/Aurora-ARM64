@@ -190,7 +190,8 @@ fn message_byte_at(galley: &egui::Galley, point: egui::Vec2) -> Option<usize> {
     None
 }
 
-/// Render selectable chat message text with highlighted, clickable `http(s)://` links.
+/// Render selectable chat message text with highlighted, clickable `http(s)://` links
+/// and inline Steam emoticons/stickers.
 pub fn render_message_text(
     ui: &mut Ui,
     t: &Theme,
@@ -198,6 +199,21 @@ pub fn render_message_text(
     _media: &[ChatMedia],
     text_color: Color32,
 ) -> egui::Response {
+    let pieces = ui::steam_text::parse(text, ui::steam_text::Mode::Chat);
+    if ui::steam_text::has_inline_media(&pieces) {
+        let mut clicked = None;
+        let inner = ui.scope(|ui| {
+            clicked = ui::steam_text::show_pieces(ui, t, &pieces, 14.0, text_color);
+        });
+        if let Some(url) = clicked {
+            if links::validate_http_url(&url).is_some() {
+                links::open_http(&url);
+            }
+        }
+        let id = ui.make_persistent_id(("chat-steam-text", text));
+        return ui.interact(inner.response.rect, id, Sense::click());
+    }
+
     let url_hits: Vec<(std::ops::Range<usize>, String)> = model::chat::find_http_urls(text)
         .into_iter()
         .filter(|(_, u)| links::validate_http_url(u).is_some())
@@ -681,6 +697,8 @@ mod tests {
         let mut out = ctx.run_ui(raw, |ui| {
             let r = render_message_text(ui, &t, "see https://example.com/a for info", &media, t.text);
             r.context_menu(|ui| context_menu_items(ui, &t, "see https://example.com/a for info", &media));
+            let emo = render_message_text(ui, &t, "你好:steamhappy::steamsad: test https://example.com/b", &[], t.text);
+            assert!(emo.rect.width() > 0.0 && emo.rect.height() > 0.0);
             render_media(ui, &t, "see https://example.com/a for info", &media);
             show_lightbox(ui.ctx(), &t);
         });

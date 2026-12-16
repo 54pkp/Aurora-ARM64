@@ -149,6 +149,8 @@ impl StoreClient {
         let transport = HTTP.get_or_init(|| {
             Some(reqwest::Client::builder()
                 .user_agent(concat!("Aurora/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(20))
                 .build()
                 .expect("http client"))
         });

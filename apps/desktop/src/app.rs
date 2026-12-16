@@ -2678,7 +2678,7 @@ impl eframe::App for SteamApp {
 
         // Mouse back/forward buttons.
         let (b, f) = ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2)));
-        if !big_picture {
+        if !big_picture && self.activate.is_none() {
             if b {
                 self.go_back();
             }

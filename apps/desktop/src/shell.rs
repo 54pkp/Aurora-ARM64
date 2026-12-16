@@ -977,8 +977,24 @@ fn app_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action
 pub fn activate_dialog(app: &mut SteamApp, ctx: &egui::Context) {
     let t = app.prefs.theme.clone();
     let Some(dlg) = &mut app.activate else { return };
+    if show_activate_dialog(ctx, &t, dlg, |key| {
+        app.client.send(Command::ActivateKey { key });
+    }) {
+        app.activate = None;
+    }
+}
+
+fn show_activate_dialog(
+    ctx: &egui::Context,
+    t: &Theme,
+    dlg: &mut crate::app::Activate,
+    on_activate: impl FnOnce(String),
+) -> bool {
+    let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let mouse_back = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1));
     let mut close = false;
-    ui::widgets::modal(ctx, egui::Id::unique("activate")).show(ctx, |ui| {
+    let mut activate_key: Option<String> = None;
+    let modal = ui::widgets::modal(ctx, egui::Id::unique("activate")).show(ctx, |ui| {
         ui.set_width(460.0);
         ui.label(w::text(icons::KEY, 28.0, t.accent));
         ui.label(w::text_bold(t!("Activate a product on Steam"), 20.0, t.text));
@@ -1004,22 +1020,36 @@ pub fn activate_dialog(app: &mut SteamApp, ctx: &egui::Context) {
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             let ready = dlg.key.trim().len() >= 5 && !dlg.busy;
-            if ui.add_enabled_ui(ready, |ui| w::button(ui, &t, None, t!("Activate"), w::Kind::Primary, w::Size::Md)).inner.clicked() {
-                dlg.busy = true;
-                dlg.result = None;
-                app.client.send(Command::ActivateKey { key: dlg.key.trim().to_string() });
+            if ui.add_enabled_ui(ready, |ui| w::button(ui, t, None, t!("Activate"), w::Kind::Primary, w::Size::Md)).inner.clicked() {
+                activate_key = Some(dlg.key.trim().to_string());
             }
             if dlg.busy {
                 ui.add(egui::Spinner::new().color(t.accent));
             }
-            if w::button(ui, &t, None, t!("Close"), w::Kind::Secondary, w::Size::Md).clicked() {
+            if w::button(ui, t, None, t!("Close"), w::Kind::Secondary, w::Size::Md).clicked() {
                 close = true;
             }
         });
     });
-    if close {
-        app.activate = None;
+    if !modal.any_popup_open && (modal.should_close() || escape_pressed || mouse_back) {
+        ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        });
+        ctx.memory_mut(|m| {
+            if let Some(focused) = m.focused() {
+                m.surrender_focus(focused);
+            }
+        });
+        close = true;
     }
+    if !close {
+        if let Some(key) = activate_key {
+            dlg.busy = true;
+            dlg.result = None;
+            on_activate(key);
+        }
+    }
+    close
 }
 
 fn account_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) {
@@ -1993,5 +2023,61 @@ mod tests {
         let (_, redacted) = notification_preview_text(&state, &chat_notif, true);
         assert!(!redacted.contains("SecretFriend"));
         assert!(!redacted.is_empty());
+    }
+
+    #[test]
+    fn activate_dialog_closes_on_escape_and_back_without_side_effects() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let mut dlg = crate::app::Activate {
+            key: "AAAAA-BBBBB-CCCCC".into(),
+            busy: false,
+            result: None,
+        };
+        let mut activated = Vec::new();
+
+        // First frame opens the modal cleanly without closing.
+        let mut closed = false;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| activated.push(k));
+        });
+        assert!(!closed);
+        assert!(activated.is_empty());
+
+        // Pressing Escape closes the modal cleanly, consumes Esc, and never activates the key.
+        let esc_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(esc_input, |ui| {
+            closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| activated.push(k));
+            assert!(!ui.input(|i| i.key_pressed(egui::Key::Escape)));
+        });
+        assert!(closed);
+        assert!(!dlg.busy);
+        assert!(activated.is_empty());
+        assert!(ctx.memory(|m| m.focused()).is_none());
+
+        // Mouse Back (Extra1) also closes cleanly without side effects.
+        let back_input = egui::RawInput {
+            events: vec![egui::Event::PointerButton {
+                pos: egui::pos2(10.0, 10.0),
+                button: egui::PointerButton::Extra1,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(back_input, |ui| {
+            closed = show_activate_dialog(ui.ctx(), &theme, &mut dlg, |k| activated.push(k));
+        });
+        assert!(closed);
+        assert!(activated.is_empty());
     }
 }

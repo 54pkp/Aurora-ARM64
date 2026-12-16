@@ -35,6 +35,11 @@ fn cached_web_valid(w: &Web, me: SteamId, elapsed: Duration) -> bool {
     me != 0 && w.me == me && elapsed < Duration::from_secs(20 * 60)
 }
 
+/// Drop the cached web session so the next call generates a fresh access token.
+pub async fn invalidate_web(cache: &WebCache) {
+    *cache.lock().await = None;
+}
+
 /// The signed-in web session, made on first use and renewed every 20 minutes.
 pub async fn web(conn: &Connection, me: SteamId, refresh: &str, cache: &WebCache) -> Result<Arc<Web>, String> {
     let mut slot = cache.lock().await;
@@ -538,42 +543,125 @@ pub async fn cancel_buy_order(web: &Web, order: u64) -> Result<(), String> {
     if num(v.get("success").unwrap_or(&Value::Null)) == Some(1) { Ok(()) } else { Err("Steam didn't cancel the order".into()) }
 }
 
-/// Your active listings, ones waiting for confirmation, and buy orders.
-pub async fn my_listings(web: &Web) -> Result<model::MyListings, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MyListingsError {
+    Auth(String),
+    RateLimited(String),
+    Other(String),
+}
+
+impl MyListingsError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Auth(m) | Self::RateLimited(m) | Self::Other(m) => m,
+        }
+    }
+}
+
+fn is_json_success(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(true)) => true,
+        Some(other) => num(other) == Some(1),
+        None => false,
+    }
+}
+
+fn value_entries<'a>(v: &'a Value, key: &str) -> Vec<&'a Value> {
+    match v.get(key) {
+        Some(Value::Array(arr)) => arr.iter().collect(),
+        Some(Value::Object(map)) => map.values().collect(),
+        _ => Vec::new(),
+    }
+}
+
+struct MyListingsPage {
+    active: Vec<model::MyListing>,
+    extra: Vec<model::MyListing>,
+    buy_orders: Vec<model::BuyOrder>,
+    total: u64,
+}
+
+fn parse_my_listings_page(v: &Value, include_extra: bool) -> Result<MyListingsPage, MyListingsError> {
+    if !is_json_success(v.get("success")) {
+        let msg = Some(str_of(v, "message"))
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "Steam didn't return your listings".into());
+        return Err(MyListingsError::Other(msg));
+    }
+    let page = |key: &str, status: model::ListingStatus| -> Vec<model::MyListing> {
+        value_entries(v, key).into_iter().filter_map(|x| listing(x, status)).collect()
+    };
+    let active = page("listings", model::ListingStatus::Active);
+    let mut extra = Vec::new();
+    let mut buy_orders = Vec::new();
+    if include_extra {
+        extra.extend(page("listings_to_confirm", model::ListingStatus::NeedsConfirmation));
+        extra.extend(page("listings_on_hold", model::ListingStatus::OnHold));
+        buy_orders = value_entries(v, "buy_orders").into_iter().filter_map(buy_order).collect();
+    }
+    let total = v
+        .get("total_count")
+        .or_else(|| v.get("num_active_listings"))
+        .and_then(num)
+        .unwrap_or(active.len() as u64);
+    Ok(MyListingsPage { active, extra, buy_orders, total })
+}
+
+fn classify_my_listings_response(status: reqwest::StatusCode, final_url: &str, body: &str) -> Result<Value, MyListingsError> {
+    if status.as_u16() == 429 {
+        return Err(MyListingsError::RateLimited("Steam is limiting market requests. Try again in a minute.".into()));
+    }
+    if matches!(status.as_u16(), 401 | 403) || final_url.contains("/login") {
+        return Err(MyListingsError::Auth("Your Steam web session expired. Try again.".into()));
+    }
+    if !status.is_success() {
+        return Err(MyListingsError::Other(format!("Steam answered {status}")));
+    }
+    let trimmed = body.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('<') {
+        return Err(MyListingsError::Auth("Your Steam web session expired. Try again.".into()));
+    }
+    serde_json::from_str::<Value>(trimmed)
+        .map_err(|_| MyListingsError::Other("Couldn't read your listings. Is the market available on your account?".into()))
+}
+
+/// Your active listings, ones waiting for confirmation, and buy orders (with classified errors).
+pub async fn my_listings_checked(web: &Web) -> Result<model::MyListings, MyListingsError> {
     let mut out = model::MyListings::default();
     let mut start = 0u64;
     loop {
-        let v: Value = web
+        let resp = web
             .http
-            .get(format!("{COMMUNITY}/market/mylistings"))
+            .get(format!("{COMMUNITY}/market/mylistings/"))
+            .header("Referer", format!("{COMMUNITY}/market/"))
+            .header("Accept", "application/json, text/javascript, */*; q=0.01")
+            .header("X-Requested-With", "XMLHttpRequest")
             .query(&[("norender", "1".to_string()), ("start", start.to_string()), ("count", "100".to_string())])
             .send()
             .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|_| "Couldn't read your listings. Is the market available on your account?".to_string())?;
-        if v.get("success").and_then(|s| s.as_bool()) != Some(true) {
-            return Err("Steam didn't return your listings".into());
-        }
-        let page = |key: &str, status: model::ListingStatus| -> Vec<model::MyListing> {
-            v.get(key).and_then(|l| l.as_array()).map(|l| l.iter().filter_map(|x| listing(x, status)).collect()).unwrap_or_default()
-        };
-        let active = page("listings", model::ListingStatus::Active);
-        let n = active.len() as u64;
-        out.listings.extend(active);
+            .map_err(|e| MyListingsError::Other(e.to_string()))?;
+        let status = resp.status();
+        let final_url = resp.url().as_str().to_string();
+        let body = resp.text().await.map_err(|e| MyListingsError::Other(e.to_string()))?;
+        let v = classify_my_listings_response(status, &final_url, &body)?;
+        let parsed = parse_my_listings_page(&v, start == 0)?;
+        let n = parsed.active.len() as u64;
+        out.listings.extend(parsed.active);
         if start == 0 {
-            out.listings.extend(page("listings_to_confirm", model::ListingStatus::NeedsConfirmation));
-            out.listings.extend(page("listings_on_hold", model::ListingStatus::OnHold));
-            out.buy_orders = v.get("buy_orders").and_then(|l| l.as_array()).map(|l| l.iter().filter_map(buy_order).collect()).unwrap_or_default();
+            out.listings.extend(parsed.extra);
+            out.buy_orders = parsed.buy_orders;
         }
-        let total = v.get("total_count").and_then(num).unwrap_or(0);
         start += 100;
-        if n < 100 || start >= total || start >= 2000 {
+        if n < 100 || start >= parsed.total || start >= 2000 {
             break;
         }
     }
     Ok(out)
+}
+
+/// Your active listings, ones waiting for confirmation, and buy orders.
+pub async fn my_listings(web: &Web) -> Result<model::MyListings, String> {
+    my_listings_checked(web).await.map_err(MyListingsError::into_message)
 }
 
 fn listing(x: &Value, status: model::ListingStatus) -> Option<model::MyListing> {
@@ -632,6 +720,114 @@ mod tests {
         assert!(super::matches_request(&serde_json::json!({"ecurrency":"23"}), 23));
         let x = serde_json::json!({"listingid":1, "asset":{}, "buy_orderid":2});
         assert_eq!(super::buy_order(&x).unwrap().currency, 0);
+    }
+
+    #[test]
+    fn parses_realistic_my_listings_payloads_and_classifies_errors() {
+        // 1. Numeric success = 1 with empty listings and empty buy orders.
+        let empty = serde_json::json!({
+            "success": 1,
+            "pagesize": 100,
+            "total_count": 0,
+            "num_active_listings": 0,
+            "listings": [],
+            "listings_on_hold": [],
+            "listings_to_confirm": [],
+            "buy_orders": []
+        });
+        let p = super::parse_my_listings_page(&empty, true).unwrap();
+        assert!(p.active.is_empty() && p.extra.is_empty() && p.buy_orders.is_empty());
+        assert_eq!(p.total, 0);
+
+        // 2. Boolean success = true with active listing, confirmation listing, object-map on-hold, and buy order.
+        let full = serde_json::json!({
+            "success": true,
+            "total_count": 1,
+            "listings": [{
+                "listingid": "445566778899",
+                "original_price": 1200,
+                "fee": 180,
+                "currencyid": 2024,
+                "time_created": 1700000000,
+                "asset": {
+                    "appid": 730,
+                    "amount": "1",
+                    "name": "AK-47 | Redline (Field-Tested)",
+                    "type": "Classified Rifle",
+                    "icon_url": "icon1",
+                    "name_color": "D2D2D2",
+                    "market_hash_name": "AK-47 | Redline (Field-Tested)"
+                }
+            }],
+            "listings_to_confirm": [{
+                "listingid": "99887766",
+                "price": 500,
+                "fee": 75,
+                "currencyid": "2024",
+                "asset": {
+                    "appid": 753,
+                    "name": "Trading Card",
+                    "market_hash_name": "753-Card"
+                }
+            }],
+            "listings_on_hold": {
+                "112233": {
+                    "listingid": "112233",
+                    "price": 300,
+                    "fee": 45,
+                    "currencyid": 2001,
+                    "asset": {
+                        "appid": 440,
+                        "name": "Mann Co. Key",
+                        "market_hash_name": "Mann Co. Supply Crate Key"
+                    }
+                }
+            },
+            "buy_orders": [{
+                "buy_orderid": "777001",
+                "appid": 730,
+                "hash_name": "Operation Bravo Case",
+                "price": "4500",
+                "wallet_currency": 24,
+                "quantity": "2",
+                "quantity_remaining": "1",
+                "description": {
+                    "name": "Operation Bravo Case",
+                    "icon_url": "case_icon"
+                }
+            }]
+        });
+        let p = super::parse_my_listings_page(&full, true).unwrap();
+        assert_eq!(p.active.len(), 1);
+        assert_eq!(p.active[0].listing_id, 445566778899);
+        assert_eq!(p.active[0].you_receive, 1200);
+        assert_eq!(p.active[0].buyer_pays, 1380);
+        assert_eq!(p.active[0].currency, 24);
+        assert_eq!(p.extra.len(), 2);
+        assert_eq!(p.extra[0].status, model::ListingStatus::NeedsConfirmation);
+        assert_eq!(p.extra[1].status, model::ListingStatus::OnHold);
+        assert_eq!(p.buy_orders.len(), 1);
+        assert_eq!(p.buy_orders[0].order_id, 777001);
+        assert_eq!(p.buy_orders[0].price, 4500);
+        assert_eq!(p.buy_orders[0].remaining, 1);
+
+        // 3. Error classification: HTML login page, 401, 429, and success=false.
+        assert!(matches!(
+            super::classify_my_listings_response(reqwest::StatusCode::OK, "https://steamcommunity.com/market/mylistings/", "<!DOCTYPE html><html>Sign In</html>"),
+            Err(super::MyListingsError::Auth(_))
+        ));
+        assert!(matches!(
+            super::classify_my_listings_response(reqwest::StatusCode::UNAUTHORIZED, "https://steamcommunity.com/market/mylistings/", ""),
+            Err(super::MyListingsError::Auth(_))
+        ));
+        assert!(matches!(
+            super::classify_my_listings_response(reqwest::StatusCode::TOO_MANY_REQUESTS, "https://steamcommunity.com/market/mylistings/", ""),
+            Err(super::MyListingsError::RateLimited(_))
+        ));
+        assert!(matches!(
+            super::parse_my_listings_page(&serde_json::json!({"success": false, "message": "Market disabled"}), true),
+            Err(super::MyListingsError::Other(m)) if m == "Market disabled"
+        ));
     }
 
     #[test]
