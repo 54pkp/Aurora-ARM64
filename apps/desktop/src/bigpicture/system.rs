@@ -24,6 +24,7 @@ pub use controls::Target;
 /// System power (lock, sleep, restart, shut down) through logind. Portable
 /// capability/confirmation logic; the live bus is compiled on Linux only.
 pub(crate) mod power;
+pub(crate) mod power_policy;
 pub(crate) use power::PowerMonitor;
 /// P06c.04: Strict system-process protection guard for task termination and cleanup.
 pub(crate) mod process_guard;
