@@ -1,0 +1,704 @@
+//! Skin-aware CSS theme and bounded gamepad focus injection bridge for
+//! third-party `@decky/ui` (DFL) Decky Loader plugins.
+//!
+//! Stage 2 Universal Decky Loader module: ready for host/renderer wiring and
+//! verified by unit tests.
+#![allow(dead_code)]
+
+use std::fmt::Write as _;
+
+/// Minimum supported Decky plugin UI scale percentage.
+pub const MIN_UI_SCALE_PCT: u8 = 100;
+/// Maximum supported Decky plugin UI scale percentage.
+pub const MAX_UI_SCALE_PCT: u8 = 150;
+
+/// Active Big Picture skin injected into Decky plugin web views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DeckySkinTheme {
+    /// Aurora's native deep-teal and mint-cyan palette (`ui::Theme::aurora()`).
+    #[default]
+    AuroraDefault,
+    /// Valve Steam Deck Game Mode (`sp.css`) verified neutral-grey palette.
+    SteamGameMode,
+}
+
+/// Visual and accessibility preferences forwarded to Decky plugin web views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DeckyVisualPrefs {
+    pub skin: DeckySkinTheme,
+    pub reduced_motion: bool,
+    pub high_contrast: bool,
+    /// UI scale percentage, clamped to `100..=150`.
+    pub ui_scale_pct: u8,
+}
+
+impl Default for DeckyVisualPrefs {
+    fn default() -> Self {
+        Self {
+            skin: DeckySkinTheme::AuroraDefault,
+            reduced_motion: false,
+            high_contrast: false,
+            ui_scale_pct: MIN_UI_SCALE_PCT,
+        }
+    }
+}
+
+impl DeckyVisualPrefs {
+    /// Constructs visual preferences with `ui_scale_pct` clamped to `100..=150`.
+    pub const fn new(
+        skin: DeckySkinTheme,
+        reduced_motion: bool,
+        high_contrast: bool,
+        ui_scale_pct: u8,
+    ) -> Self {
+        Self {
+            skin,
+            reduced_motion,
+            high_contrast,
+            ui_scale_pct: clamp_ui_scale_pct(ui_scale_pct),
+        }
+    }
+
+    /// Returns `ui_scale_pct` clamped to `100..=150`, even if the struct was
+    /// constructed via a literal with an out-of-range value.
+    pub const fn clamped_ui_scale_pct(&self) -> u8 {
+        clamp_ui_scale_pct(self.ui_scale_pct)
+    }
+}
+
+const fn clamp_ui_scale_pct(pct: u8) -> u8 {
+    if pct < MIN_UI_SCALE_PCT {
+        MIN_UI_SCALE_PCT
+    } else if pct > MAX_UI_SCALE_PCT {
+        MAX_UI_SCALE_PCT
+    } else {
+        pct
+    }
+}
+
+struct PaletteTokens {
+    greyneutral_2: &'static str,
+    greyneutral_3: &'static str,
+    greyneutral_6: &'static str,
+    bg_dark_soft: &'static str,
+    color_blue: &'static str,
+    accent_secondary: &'static str,
+    focus_ring: &'static str,
+    focus_ink: &'static str,
+    text_primary: &'static str,
+    text_muted: &'static str,
+    border_subtle: &'static str,
+    surface_hover: &'static str,
+}
+
+impl DeckySkinTheme {
+    const fn palette(self) -> PaletteTokens {
+        match self {
+            // Exact verified Steam Deck Game Mode (`sp.css`) neutral-grey tokens.
+            Self::SteamGameMode => PaletteTokens {
+                greyneutral_2: "#0e141b",
+                greyneutral_3: "#141a21",
+                greyneutral_6: "#23262e",
+                bg_dark_soft: "#23262e",
+                color_blue: "#1a9fff",
+                accent_secondary: "#66c0f4",
+                focus_ring: "#ffffff",
+                focus_ink: "#0e141b",
+                text_primary: "#dcdedf",
+                text_muted: "#8b929a",
+                border_subtle: "#3d4450",
+                surface_hover: "#2d323d",
+            },
+            // Aurora native deep-teal and mint-cyan palette (`ui::Theme::aurora()`).
+            Self::AuroraDefault => PaletteTokens {
+                greyneutral_2: "#081112",
+                greyneutral_3: "#0b1718",
+                greyneutral_6: "#0f1e20",
+                bg_dark_soft: "#172d30",
+                color_blue: "#2dd4bf",
+                accent_secondary: "#38bdf8",
+                focus_ring: "#2dd4bf",
+                focus_ink: "#04201c",
+                text_primary: "#edf2f7",
+                text_muted: "#93afae",
+                border_subtle: "#1b3336",
+                surface_hover: "#15292b",
+            },
+        }
+    }
+}
+
+/// Generates a self-contained CSS stylesheet binding `@decky/ui` (DFL) custom
+/// properties, skin palette tokens, UI scaling, gamepad focus rings, and
+/// optional reduced-motion / high-contrast accessibility overrides.
+pub fn generate_decky_theme_css(prefs: &DeckyVisualPrefs) -> String {
+    let palette = prefs.skin.palette();
+    let scale_pct = prefs.clamped_ui_scale_pct();
+    let scale_whole = scale_pct / 100;
+    let scale_frac = scale_pct % 100;
+
+    let focus_ring = if prefs.high_contrast {
+        "#ffffff"
+    } else {
+        palette.focus_ring
+    };
+    let focus_outline_width = if prefs.high_contrast { "4px" } else { "2px" };
+    let focus_outline_offset = if prefs.high_contrast { "3px" } else { "2px" };
+    let focus_shadow = if prefs.high_contrast {
+        "0 0 0 2px var(--gpFocus-Ink), 0 0 0 6px #ffffff"
+    } else {
+        "0 0 0 1px var(--gpFocus-Ink), 0 0 0 3px var(--gpFocus-Ring)"
+    };
+    let border_color = if prefs.high_contrast {
+        "#ffffff"
+    } else {
+        palette.border_subtle
+    };
+    let scroll_behavior = if prefs.reduced_motion {
+        "auto"
+    } else {
+        "smooth"
+    };
+
+    let mut css = String::with_capacity(2048);
+
+    // Core @decky/ui (DFL) + Steam Gamepad UI custom properties.
+    let _ = writeln!(
+        css,
+        ":root {{\n\
+         \x20\x20--color-greyneutral-2: {gn2};\n\
+         \x20\x20--color-greyneutral-3: {gn3};\n\
+         \x20\x20--color-greyneutral-6: {gn6};\n\
+         \x20\x20--gpBackground-DarkHard: {gn2};\n\
+         \x20\x20--gpBackground-DarkMedium: {gn3};\n\
+         \x20\x20--gpBackground-DarkSoft: {bg_soft};\n\
+         \x20\x20--gpSystemDarkestGrey: {gn2};\n\
+         \x20\x20--gpSystemDarkerGrey: {gn3};\n\
+         \x20\x20--gpSystemDarkGrey: {gn6};\n\
+         \x20\x20--gpSystemLightestGrey: {text_primary};\n\
+         \x20\x20--gpSystemLightGrey: {text_muted};\n\
+         \x20\x20--gpColor-Blue: {blue};\n\
+         \x20\x20--gpColor-BlueHi: {accent_secondary};\n\
+         \x20\x20--gpFocus-Ring: {focus_ring};\n\
+         \x20\x20--gpFocus-Ink: {focus_ink};\n\
+         \x20\x20--gpFocus-Outline-Width: {focus_outline_width};\n\
+         \x20\x20--gpFocus-Outline-Offset: {focus_outline_offset};\n\
+         \x20\x20--aurora-surface-hover: {surface_hover};\n\
+         \x20\x20--aurora-border-subtle: {border_color};\n\
+         \x20\x20--aurora-ui-scale-pct: {scale_pct}%;\n\
+         \x20\x20--aurora-ui-scale: {scale_whole}.{scale_frac:02};\n\
+         \x20\x20color-scheme: dark;\n\
+         }}",
+        gn2 = palette.greyneutral_2,
+        gn3 = palette.greyneutral_3,
+        gn6 = palette.greyneutral_6,
+        bg_soft = palette.bg_dark_soft,
+        text_primary = palette.text_primary,
+        text_muted = palette.text_muted,
+        blue = palette.color_blue,
+        accent_secondary = palette.accent_secondary,
+        focus_ring = focus_ring,
+        focus_ink = palette.focus_ink,
+        focus_outline_width = focus_outline_width,
+        focus_outline_offset = focus_outline_offset,
+        surface_hover = palette.surface_hover,
+        border_color = border_color,
+        scale_pct = scale_pct,
+        scale_whole = scale_whole,
+        scale_frac = scale_frac,
+    );
+
+    // Base document styling & UI scale.
+    let _ = writeln!(
+        css,
+        "html, body {{\n\
+         \x20\x20background-color: var(--color-greyneutral-2);\n\
+         \x20\x20color: var(--gpSystemLightestGrey);\n\
+         \x20\x20font-size: {scale_pct}%;\n\
+         \x20\x20scroll-behavior: {scroll_behavior};\n\
+         \x20\x20margin: 0;\n\
+         }}",
+        scale_pct = scale_pct,
+        scroll_behavior = scroll_behavior,
+    );
+
+    // Standardized gamepad focus ring and scroll-margin rules for @decky/ui
+    // and generic interactive elements across any third-party plugin.
+    let _ = writeln!(
+        css,
+        ".Focusable,\n\
+         [data-decky-focus],\n\
+         button,\n\
+         input,\n\
+         select,\n\
+         [tabindex]:not([tabindex=\"-1\"]) {{\n\
+         \x20\x20scroll-margin-block: 24px;\n\
+         \x20\x20scroll-margin-inline: 16px;\n\
+         }}\n\
+         .Focusable:focus,\n\
+         .Focusable:focus-visible,\n\
+         [data-decky-focus]:focus,\n\
+         [data-decky-focus]:focus-visible,\n\
+         button:focus-visible,\n\
+         input:focus-visible,\n\
+         select:focus-visible,\n\
+         [tabindex]:not([tabindex=\"-1\"]):focus-visible {{\n\
+         \x20\x20outline: var(--gpFocus-Outline-Width) solid var(--gpFocus-Ring) !important;\n\
+         \x20\x20outline-offset: var(--gpFocus-Outline-Offset) !important;\n\
+         \x20\x20box-shadow: {focus_shadow} !important;\n\
+         \x20\x20border-radius: 4px;\n\
+         \x20\x20position: relative;\n\
+         \x20\x20z-index: 1;\n\
+         }}",
+        focus_shadow = focus_shadow,
+    );
+
+    if prefs.high_contrast {
+        let _ = writeln!(
+            css,
+            ".Focusable,\n\
+             [data-decky-focus],\n\
+             button,\n\
+             input,\n\
+             select {{\n\
+             \x20\x20border: 1px solid var(--aurora-border-subtle);\n\
+             }}"
+        );
+    }
+
+    if prefs.reduced_motion {
+        let _ = writeln!(
+            css,
+            "*, *::before, *::after {{\n\
+             \x20\x20transition-duration: 0ms !important;\n\
+             \x20\x20animation-duration: 0ms !important;\n\
+             \x20\x20scroll-behavior: auto !important;\n\
+             }}"
+        );
+    }
+
+    css
+}
+
+/// Deterministic, strictly bounded DOM focus walker for gamepad D-pad
+/// navigation inside third-party Decky plugin web views.
+///
+/// Safety invariants:
+/// - Zero `eval` / `Function` constructor usage.
+/// - Zero network calls or external URLs.
+/// - Strictly bounded DOM scan (`MAX_SCAN_NODES = 512`) so large plugin trees
+///   cannot stall the renderer.
+/// - Idempotent installation under `window.__auroraDeckyFocusBridge`.
+const GAMEPAD_FOCUS_POLYFILL_JS: &str = r#"(() => {
+  "use strict";
+  if (window.__auroraDeckyFocusBridge) {
+    return;
+  }
+
+  const MAX_SCAN_NODES = 512;
+  const FOCUS_SELECTOR = '[data-decky-focus], .Focusable, button, input, select, [tabindex]';
+
+  function isVisibleAndFocusable(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.disabled === true) return false;
+    if (el.getAttribute('aria-disabled') === 'true') return false;
+    if (el.getAttribute('aria-hidden') === 'true') return false;
+    if (el.hasAttribute('hidden')) return false;
+    const ti = el.getAttribute('tabindex');
+    if (ti !== null && parseInt(ti, 10) < 0 && !el.hasAttribute('data-decky-focus') && !el.classList.contains('Focusable')) {
+      return false;
+    }
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function collectFocusables() {
+    const raw = document.querySelectorAll(FOCUS_SELECTOR);
+    const limit = raw.length < MAX_SCAN_NODES ? raw.length : MAX_SCAN_NODES;
+    const items = [];
+    for (let i = 0; i < limit; i += 1) {
+      const node = raw[i];
+      if (isVisibleAndFocusable(node)) {
+        items.push(node);
+      }
+    }
+    return items;
+  }
+
+  function focusElement(el) {
+    if (!el) return false;
+    if (!el.hasAttribute('tabindex') && (el.hasAttribute('data-decky-focus') || el.classList.contains('Focusable'))) {
+      el.setAttribute('tabindex', '0');
+    }
+    el.focus({ preventScroll: true });
+    if (typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+    return true;
+  }
+
+  function pickDirectional(current, items, dir) {
+    const curRect = current.getBoundingClientRect();
+    const cx = curRect.left + curRect.width / 2;
+    const cy = curRect.top + curRect.height / 2;
+    let best = null;
+    let bestScore = Infinity;
+
+    for (let i = 0; i < items.length; i += 1) {
+      const cand = items[i];
+      if (cand === current) continue;
+      const r = cand.getBoundingClientRect();
+      const tx = r.left + r.width / 2;
+      const ty = r.top + r.height / 2;
+      const dx = tx - cx;
+      const dy = ty - cy;
+
+      let primary = 0;
+      let cross = 0;
+      if (dir === 'up') {
+        if (dy >= -1) continue;
+        primary = -dy;
+        cross = Math.abs(dx);
+      } else if (dir === 'down') {
+        if (dy <= 1) continue;
+        primary = dy;
+        cross = Math.abs(dx);
+      } else if (dir === 'left') {
+        if (dx >= -1) continue;
+        primary = -dx;
+        cross = Math.abs(dy);
+      } else if (dir === 'right') {
+        if (dx <= 1) continue;
+        primary = dx;
+        cross = Math.abs(dy);
+      } else {
+        continue;
+      }
+
+      const score = primary * primary + cross * cross * 4;
+      if (score < bestScore) {
+        bestScore = score;
+        best = cand;
+      }
+    }
+    return best;
+  }
+
+  function move(dir) {
+    const items = collectFocusables();
+    if (items.length === 0) return false;
+
+    const active = document.activeElement;
+    const activeIdx = items.indexOf(active);
+    if (activeIdx === -1) {
+      return focusElement(items[0]);
+    }
+
+    const spatial = pickDirectional(active, items, dir);
+    if (spatial) {
+      return focusElement(spatial);
+    }
+
+    if (dir === 'down' || dir === 'right') {
+      return focusElement(items[(activeIdx + 1) % items.length]);
+    }
+    if (dir === 'up' || dir === 'left') {
+      return focusElement(items[(activeIdx - 1 + items.length) % items.length]);
+    }
+    return false;
+  }
+
+  function onKeyDown(ev) {
+    let dir = null;
+    if (ev.key === 'ArrowUp') dir = 'up';
+    else if (ev.key === 'ArrowDown') dir = 'down';
+    else if (ev.key === 'ArrowLeft') dir = 'left';
+    else if (ev.key === 'ArrowRight') dir = 'right';
+    if (!dir) return;
+
+    const active = document.activeElement;
+    if (active && active.tagName === 'INPUT') {
+      const kind = (active.getAttribute('type') || 'text').toLowerCase();
+      if ((dir === 'left' || dir === 'right') && (kind === 'range' || kind === 'text' || kind === 'search' || kind === 'number')) {
+        return;
+      }
+    }
+
+    if (move(dir)) {
+      ev.preventDefault();
+    }
+  }
+
+  window.addEventListener('keydown', onKeyDown, true);
+  window.__auroraDeckyFocusBridge = Object.freeze({
+    version: 1,
+    maxScanNodes: MAX_SCAN_NODES,
+    move,
+    focusFirst: () => {
+      const items = collectFocusables();
+      return items.length > 0 ? focusElement(items[0]) : false;
+    },
+  });
+})();
+"#;
+
+/// Returns the deterministic, strictly bounded gamepad focus walker JS polyfill.
+pub const fn generate_gamepad_focus_polyfill_js() -> &'static str {
+    GAMEPAD_FOCUS_POLYFILL_JS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_balanced_braces(src: &str) {
+        let mut depth: i32 = 0;
+        for ch in src.chars() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    assert!(depth >= 0, "closing brace without matching opening brace");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(depth, 0, "unclosed braces remaining: {depth}");
+    }
+
+    fn assert_balanced_js_delimiters(src: &str) {
+        let mut stack: Vec<char> = Vec::new();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+
+        for ch in src.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if in_single {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '\'' {
+                    in_single = false;
+                }
+                continue;
+            }
+            if in_double {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_double = false;
+                }
+                continue;
+            }
+            match ch {
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                '{' | '(' | '[' => stack.push(ch),
+                '}' => assert_eq!(stack.pop(), Some('{'), "mismatched '}}'"),
+                ')' => assert_eq!(stack.pop(), Some('('), "mismatched ')'"),
+                ']' => assert_eq!(stack.pop(), Some('['), "mismatched ']'"),
+                _ => {}
+            }
+        }
+        assert!(!in_single, "unterminated single-quoted JS string");
+        assert!(!in_double, "unterminated double-quoted JS string");
+        assert!(stack.is_empty(), "unclosed JS delimiters: {stack:?}");
+    }
+
+    #[test]
+    fn steam_game_mode_emits_exact_verified_sp_css_tokens() {
+        let prefs = DeckyVisualPrefs::new(DeckySkinTheme::SteamGameMode, false, false, 100);
+        let css = generate_decky_theme_css(&prefs);
+
+        for expected in [
+            "--color-greyneutral-2: #0e141b;",
+            "--color-greyneutral-3: #141a21;",
+            "--color-greyneutral-6: #23262e;",
+            "--gpBackground-DarkSoft: #23262e;",
+            "--gpColor-Blue: #1a9fff;",
+            "--gpFocus-Ring: #ffffff;",
+            "--gpFocus-Ink: #0e141b;",
+        ] {
+            assert!(
+                css.contains(expected),
+                "SteamGameMode CSS missing verified sp.css token: {expected}"
+            );
+        }
+        assert!(css.contains(".Focusable:focus"));
+        assert!(css.contains("scroll-margin-block:"));
+        assert_balanced_braces(&css);
+    }
+
+    #[test]
+    fn aurora_default_binds_native_palette_cleanly() {
+        let prefs = DeckyVisualPrefs::default();
+        assert_eq!(prefs.skin, DeckySkinTheme::AuroraDefault);
+        assert_eq!(prefs.ui_scale_pct, 100);
+
+        let css = generate_decky_theme_css(&prefs);
+        for expected in [
+            "--color-greyneutral-2: #081112;",
+            "--color-greyneutral-3: #0b1718;",
+            "--color-greyneutral-6: #0f1e20;",
+            "--gpBackground-DarkSoft: #172d30;",
+            "--gpColor-Blue: #2dd4bf;",
+            "--gpFocus-Ring: #2dd4bf;",
+            "--gpFocus-Ink: #04201c;",
+        ] {
+            assert!(
+                css.contains(expected),
+                "AuroraDefault CSS missing expected native token: {expected}"
+            );
+        }
+        assert!(!css.contains("#23262e"));
+        assert_balanced_braces(&css);
+    }
+
+    #[test]
+    fn reduced_motion_emits_zero_ms_overrides_only_when_enabled() {
+        let normal = generate_decky_theme_css(&DeckyVisualPrefs::new(
+            DeckySkinTheme::SteamGameMode,
+            false,
+            false,
+            100,
+        ));
+        assert!(!normal.contains("transition-duration: 0ms !important;"));
+        assert!(!normal.contains("animation-duration: 0ms !important;"));
+        assert!(normal.contains("scroll-behavior: smooth;"));
+
+        let reduced = generate_decky_theme_css(&DeckyVisualPrefs::new(
+            DeckySkinTheme::SteamGameMode,
+            true,
+            false,
+            100,
+        ));
+        assert!(reduced.contains("transition-duration: 0ms !important;"));
+        assert!(reduced.contains("animation-duration: 0ms !important;"));
+        assert!(reduced.contains("scroll-behavior: auto;"));
+        assert_balanced_braces(&reduced);
+    }
+
+    #[test]
+    fn high_contrast_bumps_focus_outline_and_ring_contrast() {
+        let standard = generate_decky_theme_css(&DeckyVisualPrefs::new(
+            DeckySkinTheme::AuroraDefault,
+            false,
+            false,
+            100,
+        ));
+        let high = generate_decky_theme_css(&DeckyVisualPrefs::new(
+            DeckySkinTheme::AuroraDefault,
+            false,
+            true,
+            100,
+        ));
+
+        assert!(standard.contains("--gpFocus-Outline-Width: 2px;"));
+        assert!(standard.contains("--gpFocus-Outline-Offset: 2px;"));
+        assert!(high.contains("--gpFocus-Outline-Width: 4px;"));
+        assert!(high.contains("--gpFocus-Outline-Offset: 3px;"));
+        assert!(high.contains("--gpFocus-Ring: #ffffff;"));
+        assert!(high.contains("0 0 0 6px #ffffff"));
+        assert_balanced_braces(&standard);
+        assert_balanced_braces(&high);
+    }
+
+    #[test]
+    fn ui_scale_pct_is_clamped_to_100_through_150() {
+        let too_low = DeckyVisualPrefs {
+            skin: DeckySkinTheme::SteamGameMode,
+            reduced_motion: false,
+            high_contrast: false,
+            ui_scale_pct: 40,
+        };
+        assert_eq!(too_low.clamped_ui_scale_pct(), 100);
+        let low_css = generate_decky_theme_css(&too_low);
+        assert!(low_css.contains("--aurora-ui-scale-pct: 100%;"));
+        assert!(low_css.contains("--aurora-ui-scale: 1.00;"));
+        assert!(low_css.contains("font-size: 100%;"));
+
+        let mid = DeckyVisualPrefs::new(DeckySkinTheme::AuroraDefault, false, false, 125);
+        assert_eq!(mid.ui_scale_pct, 125);
+        let mid_css = generate_decky_theme_css(&mid);
+        assert!(mid_css.contains("--aurora-ui-scale-pct: 125%;"));
+        assert!(mid_css.contains("--aurora-ui-scale: 1.25;"));
+        assert!(mid_css.contains("font-size: 125%;"));
+
+        let too_high = DeckyVisualPrefs {
+            skin: DeckySkinTheme::AuroraDefault,
+            reduced_motion: false,
+            high_contrast: false,
+            ui_scale_pct: 255,
+        };
+        assert_eq!(too_high.clamped_ui_scale_pct(), 150);
+        let high_css = generate_decky_theme_css(&too_high);
+        assert!(high_css.contains("--aurora-ui-scale-pct: 150%;"));
+        assert!(high_css.contains("--aurora-ui-scale: 1.50;"));
+        assert!(high_css.contains("font-size: 150%;"));
+    }
+
+    #[test]
+    fn all_pref_combinations_have_balanced_css_braces() {
+        for skin in [DeckySkinTheme::AuroraDefault, DeckySkinTheme::SteamGameMode] {
+            for reduced_motion in [false, true] {
+                for high_contrast in [false, true] {
+                    for scale in [0u8, 100, 120, 150, 220] {
+                        let prefs = DeckyVisualPrefs {
+                            skin,
+                            reduced_motion,
+                            high_contrast,
+                            ui_scale_pct: scale,
+                        };
+                        let css = generate_decky_theme_css(&prefs);
+                        assert_balanced_braces(&css);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gamepad_focus_polyfill_js_enforces_safety_and_navigation_invariants() {
+        let js = generate_gamepad_focus_polyfill_js();
+        assert!(!js.is_empty());
+        assert!(js.contains("\"use strict\";"));
+        assert!(js.contains("MAX_SCAN_NODES = 512"));
+        assert!(js.contains("data-decky-focus"));
+        assert!(js.contains(".Focusable"));
+        assert!(js.contains("button, input, select, [tabindex]"));
+        assert!(js.contains("scrollIntoView({ block: 'nearest' })"));
+        assert!(js.contains("window.__auroraDeckyFocusBridge"));
+
+        // Strict safety invariants: zero dynamic code execution, zero network I/O,
+        // zero unsafe HTML sinks.
+        for forbidden in [
+            "eval(",
+            "new Function",
+            "Function(",
+            "fetch(",
+            "XMLHttpRequest",
+            "WebSocket",
+            "sendBeacon",
+            "http://",
+            "https://",
+            "ws://",
+            "wss://",
+            "innerHTML",
+            "outerHTML",
+            "document.write",
+            "import(",
+        ] {
+            assert!(
+                !js.contains(forbidden),
+                "gamepad focus polyfill must not contain forbidden primitive: {forbidden}"
+            );
+        }
+
+        assert_balanced_js_delimiters(js);
+    }
+}

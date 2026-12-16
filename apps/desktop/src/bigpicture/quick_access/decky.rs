@@ -16,6 +16,7 @@ mod redaction;
 mod renderer;
 mod services;
 pub(crate) mod standard_api;
+pub(crate) mod theme_bridge;
 
 use super::{DrawerRows, Frame, SectionState, paint, qa_id};
 use egui::{Align2, Id, vec2};
