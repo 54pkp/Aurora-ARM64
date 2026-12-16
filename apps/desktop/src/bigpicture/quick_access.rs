@@ -1268,13 +1268,13 @@ fn notification_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Fra
         let mut mark_read_id: Option<u64> = None;
         let s = rows.s;
         for (idx, n) in data.items.iter().take(15).enumerate() {
-            let (icon, text) = crate::shell::notification_text(&f.app.state, n);
+            let (icon, text) = crate::shell::notification_preview_text(&f.app.state, n, flags.hide_chat_previews);
             let rect = rows.next_rect(82.0);
             let hit = rows.tile(Id::unique(("bp-qa-notification", n.id, idx)), rect);
             if rect.intersects(rows.clip) {
                 let color = if n.read { f.t.text_dim } else { f.t.text };
                 let pic = Rect::from_center_size(rect.left_center() + vec2(38.0 * s, 0.0), vec2(50.0 * s, 50.0 * s));
-                crate::shell::notification_picture_scaled(rows.ui, &f.t, &f.app.state, n, icon, pic, s);
+                crate::shell::notification_picture_scaled(rows.ui, &f.t, &f.app.state, n, icon, pic, s, flags.hide_chat_previews);
                 let p = rows.ui.painter();
                 let x = pic.right() + 16.0 * s;
                 let text_w = (rect.right() - x - 26.0 * s).max(40.0);
@@ -1585,6 +1585,47 @@ mod tests {
             assert!(drawer.position(2.0, false).is_none());
             assert!(drawer.position(1.0, true).is_none());
         }
+    }
+
+    #[test]
+    fn notifications_privacy_redacts_chat_history_without_trapping_gamepad_focus() {
+        let sender = 76561197960265730;
+        let mut state = client::State::default();
+        state.personas.insert(
+            sender,
+            model::Persona {
+                steam_id: sender,
+                name: "HiddenFriend".into(),
+                ..Default::default()
+            },
+        );
+        let chat = model::Notification {
+            id: 55,
+            kind: 13,
+            from: Some(sender),
+            text: Some("private body".into()),
+            ..Default::default()
+        };
+        let (_, visible) = crate::shell::notification_preview_text(&state, &chat, false);
+        assert!(visible.contains("HiddenFriend"));
+        let (_, redacted) = crate::shell::notification_preview_text(&state, &chat, true);
+        assert!(!redacted.contains("HiddenFriend"));
+        assert!(!redacted.contains("private body"));
+        assert_eq!(redacted, i18n::tr_dyn("New chat messages"));
+
+        // Focusing a notification item never traps D-pad, bumper, or Back navigation.
+        let mut drawer = QuickAccess::new(0.0, Section::Notifications);
+        let row_id = Id::unique(("bp-qa-notification", chat.id, 0usize));
+        drawer.sections[Section::Notifications.index()].focus.current = Some(row_id);
+        drawer.input(&[(Press::Move(Dir::Down), false)], 1.0);
+        assert_eq!(drawer.pending.dir, Some(Dir::Down));
+        drawer.input(&[(Press::Rb, false)], 2.0);
+        assert_eq!(drawer.section, Section::Friends);
+        drawer.input(&[(Press::Lb, false)], 3.0);
+        assert_eq!(drawer.section, Section::Notifications);
+        assert_eq!(drawer.sections[Section::Notifications.index()].focus.current, Some(row_id));
+        drawer.input(&[(Press::B, false)], 4.0);
+        assert!(drawer.closing.is_some());
     }
 }
 

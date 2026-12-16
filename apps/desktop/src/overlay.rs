@@ -1090,7 +1090,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         }
         Err(tokio::sync::oneshot::error::TryRecvError::Empty) => true,
         Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-            completed_saves.push((*origin_app, *origin_account, Err("screenshot save worker stopped".into())));
+            completed_saves.push((*origin_app, *origin_account, Err(t!("Screenshot save worker stopped.").into())));
             false
         }
     });
@@ -1273,7 +1273,7 @@ fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, r
             app.overlay.screenshot_receipts.record_saved(origin_app, account_id, None);
             app.toast(now, t!("Screenshot saved"), "");
         } else {
-            app.overlay.screenshot_receipts.record_failed(origin_app, account_id, "capture unavailable");
+            app.overlay.screenshot_receipts.record_failed(origin_app, account_id, t!("Capture unavailable."));
             app.toast(now, t!("Couldn't save screenshot"), "");
         }
     }
@@ -1353,7 +1353,7 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
         return;
     }
     let account = model::account_id(app.state.steam_id);
-    app.overlay.screenshot_receipts.record_failed(app_id, account, "capture connection unavailable");
+    app.overlay.screenshot_receipts.record_failed(app_id, account, t!("Capture requires an in-game connection."));
     app.toast(
         ctx.input(|i| i.time),
         t!("Couldn't save screenshot"),
@@ -1934,6 +1934,9 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     egui::CentralPanel::default().frame(egui::Frame::new().fill(fill)).show(ui, |ui| {
         if active {
             top_strip(app, ui, t);
+            if let Some(notice) = session_isolation::fallback_banner_notice(app.overlay.game.map(|(id, _)| id), capture.is_some()) {
+                fallback_banner(app, ui, t, notice);
+            }
         }
     });
     fps_hud(app, &ctx, t);
@@ -2135,6 +2138,24 @@ fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
             let hint = if app.overlay.game.is_some() { t!("Shift+Tab or Esc to return to the game") } else { t!("Esc to close") };
             ui.add(egui::Label::new(w::text(hint, 11.5, t.text_faint)).truncate()).on_hover_text(hint);
         });
+    });
+}
+
+fn fallback_banner(app: &mut SteamApp, ui: &mut Ui, t: &Theme, notice: &str) {
+    let full = ui.max_rect();
+    let banner = Rect::from_min_size(pos2(full.left(), full.top() + STRIP), vec2(full.width(), 36.0));
+    ui.painter().rect_filled(banner, CornerRadius::ZERO, w::mix(t.chrome, t.away.gamma_multiply(0.18), 0.35));
+    ui.painter().hline(banner.x_range(), banner.bottom() - 0.5, Stroke::new(1.0, t.border));
+    let inner = banner.shrink2(vec2(16.0, 0.0));
+    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)));
+    c.set_clip_rect(c.clip_rect().intersect(inner));
+    if w::button(&mut c, t, Some(icons::PLAY), t!("Return to game"), w::Kind::Secondary, w::Size::Sm).clicked() {
+        app.overlay.close();
+    }
+    c.add_space(12.0);
+    c.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.label(w::text(icons::WARNING, 15.0, t.away));
+        ui.add(egui::Label::new(w::text(notice, 12.5, t.text)).truncate()).on_hover_text(notice);
     });
 }
 
@@ -3177,9 +3198,10 @@ fn toasts_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme, achievement_shown:
         .show(ctx, |ui| {
             ui.set_max_width(max_w);
             for toast in app.toasts.iter().rev().take(3) {
+                let (raw_title, raw_body) = toast.display_parts(app.prefs.hide_chat_previews);
                 let (title, body) = achievement_notifications::format_hud_toast(
-                    &toast.title,
-                    &toast.body,
+                    &raw_title,
+                    &raw_body,
                     app.prefs.hide_chat_previews,
                 );
                 if title.is_empty() && body.is_empty() {

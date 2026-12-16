@@ -568,7 +568,6 @@ pub fn notification_text(state: &client::State, n: &model::Notification) -> (&'s
 
 /// Preview text for a notification, redacting sender details for chat
 /// notifications when privacy mode (`hide_chat_previews`) is enabled.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn notification_preview_text(state: &client::State, n: &model::Notification, private: bool) -> (&'static str, String) {
     if private && n.kind == 13 {
         return (icons::CHATS, t!("New chat messages").to_string());
@@ -683,18 +682,18 @@ fn dispatch_notification(
 
 /// The picture for a notification: which game it's about or who sent it,
 /// with the kind of notification as a small badge, like Steam's.
-fn notification_picture(ui: &Ui, t: &Theme, state: &client::State, n: &model::Notification, icon: &str, rect: Rect) {
-    notification_picture_scaled(ui, t, state, n, icon, rect, 1.0);
+fn notification_picture(ui: &Ui, t: &Theme, state: &client::State, n: &model::Notification, icon: &str, rect: Rect, private: bool) {
+    notification_picture_scaled(ui, t, state, n, icon, rect, 1.0, private);
 }
 
-pub(crate) fn notification_picture_scaled(ui: &Ui, t: &Theme, state: &client::State, n: &model::Notification, icon: &str, rect: Rect, s: f32) {
+pub(crate) fn notification_picture_scaled(ui: &Ui, t: &Theme, state: &client::State, n: &model::Notification, icon: &str, rect: Rect, s: f32, private: bool) {
     let radius = egui::CornerRadius::same((6.0 * s).round().clamp(4.0, 255.0) as u8);
     let game = match n.kind {
         4 if n.app_id == Some(753) => n.source_app,
         _ => n.app_id,
     }
     .filter(|a| *a != 0 && *a != 753);
-    let person = n.from.filter(|id| *id != state.steam_id);
+    let person = if private && n.kind == 13 { None } else { n.from.filter(|id| *id != state.steam_id) };
     // People first where the person is the point; the game otherwise.
     let person_first = matches!(n.kind, 3 | 5 | 9 | 13 | 15 | 16 | 18);
     let draw_person = |id: u64| w::paint_cover(ui, rect, &art::avatar(state.persona(id).avatar_hash.as_deref()), radius);
@@ -781,8 +780,9 @@ fn notifications_popup_inner(
                 return;
             }
             egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
+                let private = app.prefs.hide_chat_previews;
                 for n in data.items.iter().take(40) {
-                    let (icon, text) = notification_text(&app.state, n);
+                    let (icon, text) = notification_preview_text(&app.state, n, private);
                     // Up to two lines of text, then the time.
                     let mut job = egui::text::LayoutJob::simple(text.clone(), w::font_medium(13.0), if n.read { t.text_dim } else { t.text }, ui.available_width() - 86.0);
                     job.wrap.max_rows = 2;
@@ -794,7 +794,7 @@ fn notifications_popup_inner(
                         ui.painter().rect_filled(rect, t.corner_small(), t.surface_hover);
                     }
                     let color = if n.read { t.text_dim } else { t.text };
-                    notification_picture(ui, t, &app.state, n, icon, Rect::from_min_size(rect.min + vec2(6.0, 7.0), vec2(44.0, 44.0)));
+                    notification_picture(ui, t, &app.state, n, icon, Rect::from_min_size(rect.min + vec2(6.0, 7.0), vec2(44.0, 44.0)), private);
                     let p = ui.painter();
                     let text_h = galley.size().y;
                     p.galley(egui::pos2(rect.left() + 60.0, rect.top() + 9.0), galley, color);
@@ -1600,16 +1600,32 @@ pub fn toasts(app: &mut SteamApp, ctx: &egui::Context, keyboard_inset: f32) {
     if let Some(message) = crate::links::take_page_error(ctx) {
         app.toast(now, message, "");
     }
-    app.toasts.retain(|t| t.until > now);
-    if app.toasts.is_empty() {
+    let hide_chat_previews = app.prefs.hide_chat_previews;
+    let t = app.prefs.theme.clone();
+    render_toasts(&mut app.toasts, ctx, &t, keyboard_inset, hide_chat_previews, now);
+}
+
+fn render_toasts(
+    toasts: &mut Vec<crate::app::Toast>,
+    ctx: &egui::Context,
+    t: &Theme,
+    keyboard_inset: f32,
+    hide_chat_previews: bool,
+    now: f64,
+) {
+    toasts.retain(|t| t.until > now);
+    if toasts.is_empty() {
         return;
     }
-    let t = &app.prefs.theme;
+    // Non-interactable foreground overlay so showing or dismissing a toast
+    // never steals or traps keyboard or gamepad focus.
     egui::Area::new(egui::Id::unique("toasts"))
         .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -48.0_f32.max(keyboard_inset + 12.0)))
+        .interactable(false)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            for toast in app.toasts.iter().rev().take(4) {
+            for toast in toasts.iter().rev().take(4) {
+                let (title, body) = toast.display_parts(hide_chat_previews);
                 let card = egui::Frame::new()
                     .fill(t.raised)
                     .stroke(Stroke::new(1.0, t.border))
@@ -1618,9 +1634,9 @@ pub fn toasts(app: &mut SteamApp, ctx: &egui::Context, keyboard_inset: f32) {
                     .inner_margin(Margin { left: 22, right: 16, top: 12, bottom: 12 })
                     .show(ui, |ui| {
                         ui.set_width(320.0);
-                        ui.label(w::text_semibold(&toast.title, 14.0, t.text));
-                        if !toast.body.is_empty() {
-                            ui.add(egui::Label::new(w::text(&toast.body, 13.0, t.text_dim)).wrap());
+                        ui.label(w::text_semibold(title, 14.0, t.text));
+                        if !body.is_empty() {
+                            ui.add(egui::Label::new(w::text(body, 13.0, t.text_dim)).wrap());
                         }
                     });
                 // Accent bar inside the card, sized to it once the text is laid out.
@@ -2023,6 +2039,44 @@ mod tests {
         let (_, redacted) = notification_preview_text(&state, &chat_notif, true);
         assert!(!redacted.contains("SecretFriend"));
         assert!(!redacted.is_empty());
+    }
+
+    #[test]
+    fn live_toast_popups_redact_chat_body_and_never_steal_or_trap_focus() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let editor_id = egui::Id::unique("focused-chat-input");
+        let mut toasts = vec![
+            crate::app::Toast::chat_for_test("SecretSender", "Top secret message", 10.0),
+            crate::app::Toast::feedback_for_test("Screenshot saved", "App 570", 10.0),
+        ];
+
+        // Prime keyboard focus on an underlying widget, then show live toasts with privacy enabled.
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.memory_mut(|m| m.request_focus(editor_id));
+            render_toasts(&mut toasts, ui.ctx(), &theme, 0.0, true, 1.0);
+        });
+        let texts: Vec<&str> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!texts.iter().any(|t| t.contains("SecretSender")));
+        assert!(!texts.iter().any(|t| t.contains("Top secret message")));
+        assert!(texts.iter().any(|t| t.contains(&i18n::tr_dyn("New chat messages"))));
+        assert!(texts.iter().any(|t| t.contains("Screenshot saved")));
+        assert!(texts.iter().any(|t| t.contains("App 570")));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(editor_id));
+
+        // Dismiss/expire all toasts: focus must stay cleanly on the original widget.
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            render_toasts(&mut toasts, ui.ctx(), &theme, 0.0, true, 12.0);
+        });
+        assert!(toasts.is_empty());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(editor_id));
     }
 
     #[test]

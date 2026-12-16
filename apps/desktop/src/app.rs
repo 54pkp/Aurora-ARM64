@@ -326,9 +326,27 @@ impl Toast {
         Self { kind, title, body, until: now + 5.0 }
     }
 
+    pub(crate) fn display_parts(&self, hide_chat_previews: bool) -> (String, String) {
+        if hide_chat_previews && matches!(self.kind, ToastKind::Chat | ToastKind::Steam(13, _)) {
+            (i18n::tr_dyn("New chat messages"), String::new())
+        } else {
+            (self.title.clone(), self.body.clone())
+        }
+    }
+
     fn keep(&self, policy: PopupPolicy, privacy_enabled_now: bool) -> bool {
         policy.allows(self.kind)
             && !(privacy_enabled_now && matches!(self.kind, ToastKind::Chat | ToastKind::Steam(13, _)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chat_for_test(title: impl Into<String>, body: impl Into<String>, until: f64) -> Self {
+        Self { kind: ToastKind::Chat, title: title.into(), body: body.into(), until }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn feedback_for_test(title: impl Into<String>, body: impl Into<String>, until: f64) -> Self {
+        Self { kind: ToastKind::Feedback, title: title.into(), body: body.into(), until }
     }
 }
 

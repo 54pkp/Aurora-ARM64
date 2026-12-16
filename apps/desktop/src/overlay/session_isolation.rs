@@ -19,6 +19,7 @@ pub(super) enum UnsupportedPath {
     DisabledForGame,
     MismatchedSession,
     DisconnectedSession,
+    UnsupportedGraphicsApi,
 }
 
 impl UnsupportedPath {
@@ -26,7 +27,18 @@ impl UnsupportedPath {
         match self {
             Self::DisabledForGame => t!("The overlay is off for this game."),
             Self::MismatchedSession | Self::DisconnectedSession => t!("No matching overlay session is available."),
+            Self::UnsupportedGraphicsApi => t!("No in-game overlay connection. A separate window may appear behind a fullscreen game."),
         }
+    }
+}
+
+/// Return a localized fallback explanation when a running game has no in-game
+/// renderer connection (e.g. unsupported graphics API or external anti-cheat).
+pub(super) fn fallback_banner_notice(active_app: Option<AppId>, has_ingame_renderer: bool) -> Option<&'static str> {
+    if active_app.is_some() && !has_ingame_renderer {
+        Some(UnsupportedPath::UnsupportedGraphicsApi.message())
+    } else {
+        None
     }
 }
 
@@ -335,5 +347,33 @@ mod tests {
         assert!(!UnsupportedPath::DisabledForGame.message().is_empty());
         assert!(!UnsupportedPath::MismatchedSession.message().is_empty());
         assert!(!UnsupportedPath::DisconnectedSession.message().is_empty());
+        assert!(!UnsupportedPath::UnsupportedGraphicsApi.message().is_empty());
+    }
+
+    #[test]
+    fn core_panels_expose_pinning_persist_opacity_and_fallback_notice_tracks_renderer() {
+        let mut scope = PanelScope::new();
+        assert!(fallback_banner_notice(None, false).is_none());
+        assert!(fallback_banner_notice(Some(570), true).is_none());
+        let notice = fallback_banner_notice(Some(570), false).expect("fallback notice when renderer unavailable");
+        assert_eq!(notice, UnsupportedPath::UnsupportedGraphicsApi.message());
+        assert!(!notice.is_empty());
+
+        assert!(scope.begin_game(570));
+        assert!(!scope.can_pin(true, Win::Pages));
+        for (idx, win) in [Win::Overview, Win::Achievements, Win::Notes, Win::Friends, Win::Chat].into_iter().enumerate() {
+            assert!(scope.can_pin(true, win), "{win:?} should be pinnable during an active game");
+            scope.show_panel(win);
+            scope.set_pinned(true, win, true);
+            let opacity = 0.30 + idx as f32 * 0.10;
+            scope.set_opacity(win, opacity);
+            assert_eq!(scope.effective_opacity(true, win), MAX_OPACITY);
+            assert!((scope.effective_opacity(false, win) - opacity).abs() < 1e-6);
+            // Unpinning and re-pinning within the same session preserves the configured opacity.
+            scope.set_pinned(true, win, false);
+            scope.set_pinned(true, win, true);
+            assert!((scope.effective_opacity(false, win) - opacity).abs() < 1e-6);
+        }
+        assert!(scope.any_pinned(true, true));
     }
 }

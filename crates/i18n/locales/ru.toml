@@ -4114,7 +4114,6 @@
 "Removing this task may stop automatic updates for this version." = "После удаления задачи автоматическое обновление до этой версии может быть пропущено."
 "Canceling may delete partial files and stop automatic updates for this version." = "При отмене могут быть удалены недокачанные файлы и пропущено автоматическое обновление до этой версии."
 "Could not get the manifest request code from Steam. Try again later." = "Не удалось получить от Steam код запроса манифеста. Повторите попытку позже."
-
 "Download failed" = "Ошибка загрузки"
 "Download failed (paused)" = "Ошибка загрузки (на паузе)"
 "Confirmation timed out" = "Время ожидания подтверждения истекло"
@@ -4122,3 +4121,8 @@
 "Plugin call failed" = "Ошибка вызова плагина"
 "Per-controller calibration" = "Калибровка для отдельного контроллера"
 "Override deadzones and trigger thresholds only for {name}." = "Переопределить мёртвые зоны и пороги курков только для {name}."
+"Active account and game required." = "Требуется активный аккаунт и запущенная игра."
+"Screenshot folder is unavailable." = "Папка для скриншотов недоступна."
+"Screenshot path is not a regular directory." = "Путь для скриншотов не является обычным каталогом."
+"Screenshot save worker stopped." = "Процесс сохранения скриншотов остановлен."
+"Capture unavailable." = "Захват экрана недоступен."

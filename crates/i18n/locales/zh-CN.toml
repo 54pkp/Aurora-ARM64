@@ -3975,7 +3975,6 @@
 "Removing this task may stop automatic updates for this version." = "移除此任务后，可能会跳过该版本的自动更新。"
 "Canceling may delete partial files and stop automatic updates for this version." = "取消下载可能会删除未完成的文件，并跳过该版本的自动更新。"
 "Could not get the manifest request code from Steam. Try again later." = "无法从 Steam 获取下载清单请求码。请稍后重试。"
-
 "Download failed" = "下载失败"
 "Download failed (paused)" = "暂停中失败"
 "Confirmation timed out" = "确认已超时"
@@ -3983,3 +3982,8 @@
 "Plugin call failed" = "插件调用失败"
 "Per-controller calibration" = "按手柄单独校准"
 "Override deadzones and trigger thresholds only for {name}." = "仅为 {name} 覆盖摇杆死区与扳机阈值。"
+"Active account and game required." = "需要处于已登录账号且正在运行游戏的状态。"
+"Screenshot folder is unavailable." = "截图文件夹不可用。"
+"Screenshot path is not a regular directory." = "截图路径不是常规目录。"
+"Screenshot save worker stopped." = "截图保存任务已意外停止。"
+"Capture unavailable." = "当前无法截取画面。"

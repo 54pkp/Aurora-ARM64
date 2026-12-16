@@ -1,3 +1,4 @@
+use i18n::t;
 use model::AppId;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -80,9 +81,9 @@ pub(super) enum TargetError {
 impl TargetError {
     pub(super) fn detail(&self) -> String {
         match self {
-            Self::SessionUnavailable => "active account and game required".into(),
-            Self::RootUnavailable => "screenshot folder is unavailable".into(),
-            Self::UnsafePath => "screenshot path is not a regular directory".into(),
+            Self::SessionUnavailable => t!("Active account and game required.").into(),
+            Self::RootUnavailable => t!("Screenshot folder is unavailable.").into(),
+            Self::UnsafePath => t!("Screenshot path is not a regular directory.").into(),
             Self::WriteFailed(err) => err.clone(),
         }
     }

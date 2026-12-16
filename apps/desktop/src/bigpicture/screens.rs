@@ -2758,16 +2758,17 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
         }
     }
     if let Some(data) = data.filter(|data| !data.items.is_empty()) {
+        let private = f.app.prefs.hide_chat_previews;
         for (idx, n) in data.items.iter().take(40).enumerate() {
             let id = Id::unique(("bp-notification", n.id, idx));
             let rect = Rect::from_min_size(pos2(left, y), vec2(width, 84.0 * s));
             let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
-            let (icon, label) = crate::shell::notification_text(&f.app.state, n);
+            let (icon, label) = crate::shell::notification_preview_text(&f.app.state, n, private);
             let color = if n.read { f.t.text_dim } else { f.t.text };
             if rect.intersects(ui.clip_rect()) {
                 ui.painter().rect_filled(rect, paint::radius(12.0 * s), w::mix(f.t.surface, f.t.raised, hit.glow));
                 let pic = Rect::from_center_size(pos2(left + 44.0 * s, rect.center().y), vec2(54.0 * s, 54.0 * s));
-                crate::shell::notification_picture_scaled(ui, &f.t, &f.app.state, n, icon, pic, s);
+                crate::shell::notification_picture_scaled(ui, &f.t, &f.app.state, n, icon, pic, s, private);
                 let painter = ui.painter();
                 let x = pic.right() + 18.0 * s;
                 let text_w = (rect.right() - x - 34.0 * s).max(40.0);

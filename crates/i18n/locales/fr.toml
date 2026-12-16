@@ -4005,7 +4005,6 @@
 "Removing this task may stop automatic updates for this version." = "Retirer cette tâche peut empêcher la mise à jour automatique vers cette version."
 "Canceling may delete partial files and stop automatic updates for this version." = "L’annulation peut supprimer les fichiers partiels et empêcher la mise à jour automatique vers cette version."
 "Could not get the manifest request code from Steam. Try again later." = "Impossible d’obtenir le code de requête du manifeste auprès de Steam. Réessayez plus tard."
-
 "Download failed" = "Échec du téléchargement"
 "Download failed (paused)" = "Échec du téléchargement (en pause)"
 "Confirmation timed out" = "Délai de confirmation dépassé"
@@ -4013,3 +4012,8 @@
 "Plugin call failed" = "Échec de l’appel du plugin"
 "Per-controller calibration" = "Calibration par manette"
 "Override deadzones and trigger thresholds only for {name}." = "Remplacer les zones mortes et les seuils de gâchette uniquement pour {name}."
+"Active account and game required." = "Un compte connecté et un jeu actif sont requis."
+"Screenshot folder is unavailable." = "Le dossier des captures d’écran est indisponible."
+"Screenshot path is not a regular directory." = "Le chemin des captures d’écran n’est pas un dossier standard."
+"Screenshot save worker stopped." = "Le processus d’enregistrement des captures d’écran s’est arrêté."
+"Capture unavailable." = "Capture indisponible."
