@@ -2672,12 +2672,13 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
         bp.settings.open_at(super::settings::NOTIFICATIONS);
         bp.open(Page::Settings, f.now);
     }
+    let mut mark_read: Option<Option<u64>> = None;
     let data = f.app.state.notifications.as_ref();
     if data.is_some_and(|data| data.unread > 0) && !f.app.demo && f.app.state.notification_live() {
         let (_, read) = button(bp, ui, f, Id::unique("bp-notifications-mark-all"), pos2(r.right() + 20.0 * s, y), 0.0,
             Some(icons::CHECK), t!("Mark all as read"), Kind::Secondary, None);
         if read.activated {
-            if let Some(cmd) = f.app.state.notification_read(None) { f.app.client.send(cmd); }
+            mark_read = Some(None);
         }
     }
     y += 96.0 * s;
@@ -2713,8 +2714,8 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
         }
     }
     if let Some(data) = data.filter(|data| !data.items.is_empty()) {
-        for n in data.items.iter().take(40) {
-            let id = Id::unique(("bp-notification", n.id));
+        for (idx, n) in data.items.iter().take(40).enumerate() {
+            let id = Id::unique(("bp-notification", n.id, idx));
             let rect = Rect::from_min_size(pos2(left, y), vec2(width, 84.0 * s));
             let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
             let (icon, label) = crate::shell::notification_text(&f.app.state, n);
@@ -2737,7 +2738,7 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
             }
             if hit.activated {
                 if !n.read && !f.app.demo {
-                    if let Some(cmd) = f.app.state.notification_read(Some(n.id)) { f.app.client.send(cmd); }
+                    mark_read = Some(Some(n.id));
                 }
                 crate::shell::open_notification(ui.ctx(), &f.app.state, n, f.actions);
             }
@@ -2747,6 +2748,11 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
         let label = if data.is_some() { t!("You're all caught up.") } else { t!("Notifications unavailable") };
         paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, label, w::font(20.0 * s), f.t.text_dim, width);
         y += 34.0 * s;
+    }
+    if let Some(target) = mark_read {
+        if let Some(cmd) = f.app.state.mark_notification_read(target) {
+            f.app.client.send(cmd);
+        }
     }
     y - top + 24.0 * s
 }

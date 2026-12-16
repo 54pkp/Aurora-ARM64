@@ -566,6 +566,16 @@ pub fn notification_text(state: &client::State, n: &model::Notification) -> (&'s
     (icon, text)
 }
 
+/// Preview text for a notification, redacting sender details for chat
+/// notifications when privacy mode (`hide_chat_previews`) is enabled.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn notification_preview_text(state: &client::State, n: &model::Notification, private: bool) -> (&'static str, String) {
+    if private && n.kind == 13 {
+        return (icons::CHATS, t!("New chat messages").to_string());
+    }
+    notification_text(state, n)
+}
+
 #[derive(Debug)]
 enum NotificationTarget {
     Action(Action),
@@ -710,22 +720,41 @@ pub(crate) fn notification_picture_scaled(ui: &Ui, t: &Theme, state: &client::St
 }
 
 /// The bell: Steam notifications with an unread badge.
-fn notifications_button(app: &SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) {
-    let Some(data) = &app.state.notifications else { return };
+fn notifications_button(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) {
+    let Some(data) = app.state.notifications.clone() else { return };
     let waiting = data.pending_gifts + data.pending_friends + data.confirmations;
     let badge = (data.unread + waiting) as usize;
     let r = w::icon_button_sized(ui, t, icons::BELL, t!("Notifications"), false, badge, CTRL);
-    notifications_popup(app, &r, t, data, actions);
+    if let Some(target) = notifications_popup_inner(app, &r, t, &data, actions) {
+        if let Some(cmd) = app.state.mark_notification_read(target) {
+            app.client.send(cmd);
+        }
+    }
 }
 
 pub(crate) fn notifications_popup(app: &SteamApp, r: &egui::Response, t: &Theme, data: &model::Notifications, actions: &mut Vec<Action>) {
+    if let Some(target) = notifications_popup_inner(app, r, t, data, actions) {
+        if let Some(cmd) = app.state.notification_read(target) {
+            app.client.send(cmd);
+        }
+    }
+}
+
+fn notifications_popup_inner(
+    app: &SteamApp,
+    r: &egui::Response,
+    t: &Theme,
+    data: &model::Notifications,
+    actions: &mut Vec<Action>,
+) -> Option<Option<u64>> {
+    let mut read_request: Option<Option<u64>> = None;
     egui::Popup::from_toggle_button_response(r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(380.0).show(|ui| {
         ui.with_layout(Layout::top_down(Align::Min), |ui| {
             ui.horizontal(|ui| {
                 ui.label(w::text_bold(t!("Notifications"), 16.0, t.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if data.unread > 0 && app.state.notification_live() && ui.link(w::text(t!("Mark all as read"), 12.5, t.accent)).clicked() {
-                        if let Some(cmd) = app.state.notification_read(None) { app.client.send(cmd); }
+                        read_request = Some(None);
                     }
                 });
             });
@@ -775,7 +804,7 @@ pub(crate) fn notifications_popup(app: &SteamApp, r: &egui::Response, t: &Theme,
                     }
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&text).clicked() {
                         if !n.read {
-                            if let Some(cmd) = app.state.notification_read(Some(n.id)) { app.client.send(cmd); }
+                            read_request = Some(Some(n.id));
                         }
                         if open_notification(ui.ctx(), &app.state, n, actions) {
                             egui::Popup::close_all(ui.ctx());
@@ -785,6 +814,7 @@ pub(crate) fn notifications_popup(app: &SteamApp, r: &egui::Response, t: &Theme,
             });
         });
     });
+    read_request
 }
 
 /// Wallet balance in the top bar; click for pending funds and wallet actions.
@@ -1938,5 +1968,30 @@ mod tests {
                 NotificationTarget::None
             ));
         }
+    }
+
+    #[test]
+    fn privacy_mode_redacts_chat_notification_preview_text() {
+        let me = 76561197960265729;
+        let sender = 76561197960265730;
+        let mut state = test_state(me);
+        state.personas.insert(sender, model::Persona {
+            steam_id: sender,
+            name: "SecretFriend".into(),
+            ..Default::default()
+        });
+        let chat_notif = model::Notification {
+            id: 55,
+            kind: 13,
+            from: Some(sender),
+            ..Default::default()
+        };
+
+        let (_, visible) = notification_preview_text(&state, &chat_notif, false);
+        assert!(visible.contains("SecretFriend"));
+
+        let (_, redacted) = notification_preview_text(&state, &chat_notif, true);
+        assert!(!redacted.contains("SecretFriend"));
+        assert!(!redacted.is_empty());
     }
 }

@@ -489,7 +489,7 @@ impl State {
             Event::Notifications(n) => {
                 self.notification_access = None;
                 let mut notifications = n.clone();
-                notifications.items.sort_by_key(|n| std::cmp::Reverse(n.time));
+                dedup_notifications(&mut notifications);
                 self.notifications = Some(notifications);
             }
             Event::NotificationsArrived(_) => {}
@@ -1230,6 +1230,11 @@ impl State {
         self.signed_in_for_notifications() && self.notification_access.as_ref().is_some_and(|ticket| ticket.strong_count() != 0)
     }
 
+    /// True when the current inbox already contains a notification with `id`.
+    pub fn has_notification(&self, id: u64) -> bool {
+        id != 0 && self.notifications.as_ref().is_some_and(|d| d.items.iter().any(|n| n.id == id))
+    }
+
     /// Only an explicit "mark all" may produce an empty ID list.
     pub fn notification_read(&self, id: Option<u64>) -> Option<crate::Command> {
         if !self.notification_live() { return None; }
@@ -1241,6 +1246,33 @@ impl State {
             _ => return None,
         };
         Some(crate::Command::MarkNotificationsRead { ticket, ids })
+    }
+
+    /// Authorize a read command and immediately update local unread state so
+    /// the badge and row indicators clear without waiting for the server refresh.
+    pub fn mark_notification_read(&mut self, id: Option<u64>) -> Option<crate::Command> {
+        let cmd = self.notification_read(id)?;
+        if let Some(data) = &mut self.notifications {
+            match id {
+                Some(target_id) => {
+                    let mut cleared = 0u32;
+                    for item in &mut data.items {
+                        if item.id == target_id && !item.read {
+                            item.read = true;
+                            cleared += 1;
+                        }
+                    }
+                    data.unread = data.unread.saturating_sub(cleared);
+                }
+                None => {
+                    for item in &mut data.items {
+                        item.read = true;
+                    }
+                    data.unread = 0;
+                }
+            }
+        }
+        Some(cmd)
     }
 
     // A disconnected view may still display this account's package and price.
@@ -1789,6 +1821,65 @@ mod market_quote_tests {
     }
 }
 
+/// Sort notifications newest-first and remove duplicate rows by stable ID
+/// (or content key when `id == 0`) so reconnects never duplicate entries or
+/// inflate the unread count.
+fn dedup_notifications(notifications: &mut model::Notifications) {
+    notifications.items.sort_by_key(|n| std::cmp::Reverse(n.time));
+    let mut seen_ids: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    let mut seen_zero: std::collections::HashMap<
+        (i32, u64, Option<model::AppId>, Option<model::SteamId>, Option<String>, String),
+        usize,
+    > = std::collections::HashMap::new();
+    let mut deduped: Vec<model::Notification> = Vec::with_capacity(notifications.items.len());
+    let mut dropped_unread = 0u32;
+
+    for item in notifications.items.drain(..) {
+        let existing_idx = if item.id != 0 {
+            seen_ids.get(&item.id).copied()
+        } else {
+            let key = (
+                item.kind,
+                item.time,
+                item.app_id,
+                item.from,
+                item.text.clone(),
+                item.data.clone(),
+            );
+            seen_zero.get(&key).copied()
+        };
+
+        if let Some(idx) = existing_idx {
+            let kept = &mut deduped[idx];
+            if !kept.read && item.read {
+                kept.read = true;
+                dropped_unread = dropped_unread.saturating_add(1);
+            } else if !item.read {
+                dropped_unread = dropped_unread.saturating_add(1);
+            }
+        } else {
+            let idx = deduped.len();
+            if item.id != 0 {
+                seen_ids.insert(item.id, idx);
+            } else {
+                let key = (
+                    item.kind,
+                    item.time,
+                    item.app_id,
+                    item.from,
+                    item.text.clone(),
+                    item.data.clone(),
+                );
+                seen_zero.insert(key, idx);
+            }
+            deduped.push(item);
+        }
+    }
+
+    notifications.items = deduped;
+    notifications.unread = notifications.unread.saturating_sub(dropped_unread);
+}
+
 #[cfg(test)]
 mod family_tests {
     use super::*;
@@ -1841,6 +1932,7 @@ mod family_tests {
 mod notification_tests {
     use super::*;
     use model::{Notification, Notifications};
+    use std::sync::Arc;
 
     #[test]
     fn stores_notifications_newest_first_with_stable_ties() {
@@ -1853,6 +1945,112 @@ mod notification_tests {
 
         let ids: Vec<_> = state.notifications.unwrap().items.iter().map(|n| n.id).collect();
         assert_eq!(ids, [2, 3, 1, 4]);
+    }
+
+    #[test]
+    fn deduplicates_notifications_by_stable_id_and_fallback_key() {
+        let mut state = State::default();
+        let items = vec![
+            Notification { id: 10, kind: 5, time: 100, read: false, ..Default::default() },
+            Notification { id: 10, kind: 5, time: 90, read: true, ..Default::default() },
+            Notification { id: 11, kind: 13, time: 120, read: false, ..Default::default() },
+            Notification { id: 11, kind: 13, time: 120, read: false, ..Default::default() },
+            Notification { id: 0, kind: 6, time: 50, read: false, text: Some("Sale".into()), ..Default::default() },
+            Notification { id: 0, kind: 6, time: 50, read: false, text: Some("Sale".into()), ..Default::default() },
+        ];
+
+        state.apply(&Event::Notifications(Notifications {
+            unread: 5,
+            items,
+            ..Default::default()
+        }));
+
+        let data = state.notifications.as_ref().unwrap();
+        let ids: Vec<_> = data.items.iter().map(|n| n.id).collect();
+        assert_eq!(ids, [11, 10, 0]);
+        // id=10 merged read=true from its duplicate; id=11 and id=0 remain unread.
+        assert!(!data.items[0].read);
+        assert!(data.items[1].read);
+        assert!(!data.items[2].read);
+        // 5 initial unread minus 1 (id=10 flipped to read) minus 1 (dup id=11) minus 1 (dup id=0) = 2.
+        assert_eq!(data.unread, 2);
+        assert!(state.has_notification(10));
+        assert!(state.has_notification(11));
+        assert!(!state.has_notification(0));
+        assert!(!state.has_notification(99));
+    }
+
+    #[test]
+    fn reconnect_snapshot_does_not_duplicate_unread_notifications() {
+        let mut state = State::default();
+        state.apply(&Event::Link(crate::Link::Online));
+        state.apply(&Event::LoggedIn { steam_id: 42, account: "alice".into() });
+        let snap = Notifications {
+            unread: 2,
+            items: vec![
+                Notification { id: 1, kind: 5, time: 10, read: false, ..Default::default() },
+                Notification { id: 2, kind: 13, time: 20, read: false, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        state.apply(&Event::Notifications(snap.clone()));
+        // Simulate disconnect + same-account reconnect + overlapping snapshot with duplicates.
+        state.apply(&Event::Link(crate::Link::Offline));
+        state.apply(&Event::Link(crate::Link::Online));
+        state.apply(&Event::LoggedIn { steam_id: 42, account: "alice".into() });
+        state.apply(&Event::Notifications(Notifications {
+            unread: 3,
+            items: vec![
+                Notification { id: 2, kind: 13, time: 20, read: false, ..Default::default() },
+                Notification { id: 2, kind: 13, time: 20, read: false, ..Default::default() },
+                Notification { id: 1, kind: 5, time: 10, read: false, ..Default::default() },
+            ],
+            ..Default::default()
+        }));
+
+        let data = state.notifications.as_ref().unwrap();
+        assert_eq!(data.items.len(), 2);
+        assert_eq!(data.unread, 2);
+    }
+
+    #[test]
+    fn mark_single_and_all_read_clear_unread_badge_count() {
+        let mut state = State::default();
+        let owner = 42u64;
+        let ticket = Arc::new(());
+        state.apply(&Event::Link(crate::Link::Online));
+        state.apply(&Event::LoggedIn { steam_id: owner, account: "alice".into() });
+        state.apply(&Event::Notifications(Notifications {
+            unread: 3,
+            items: vec![
+                Notification { id: 1, kind: 5, time: 10, read: false, ..Default::default() },
+                Notification { id: 2, kind: 13, time: 20, read: false, ..Default::default() },
+                Notification { id: 3, kind: 8, time: 30, read: false, ..Default::default() },
+            ],
+            ..Default::default()
+        }));
+        state.apply(&Event::NotificationAccess { owner, ticket: Arc::downgrade(&ticket) });
+
+        // Mark single notification as read immediately decrements unread count.
+        let cmd = state.mark_notification_read(Some(2));
+        assert!(matches!(cmd, Some(crate::Command::MarkNotificationsRead { ref ids, .. }) if ids == &[2]));
+        let data = state.notifications.as_ref().unwrap();
+        assert_eq!(data.unread, 2);
+        assert!(data.items.iter().find(|n| n.id == 2).unwrap().read);
+
+        // Marking the same already-read notification again is a no-op.
+        assert!(state.mark_notification_read(Some(2)).is_none());
+        assert_eq!(state.notifications.as_ref().unwrap().unread, 2);
+
+        // Mark all as read clears every item and sets unread badge count to 0.
+        let cmd_all = state.mark_notification_read(None);
+        assert!(matches!(cmd_all, Some(crate::Command::MarkNotificationsRead { ref ids, .. }) if ids.is_empty()));
+        let data = state.notifications.as_ref().unwrap();
+        assert_eq!(data.unread, 0);
+        assert!(data.items.iter().all(|n| n.read));
+
+        // Subsequent mark-all is a no-op when unread is already 0.
+        assert!(state.mark_notification_read(None).is_none());
     }
 }
 

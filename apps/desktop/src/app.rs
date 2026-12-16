@@ -187,6 +187,10 @@ impl Prefs {
             std::mem::swap(&mut prefs.fps_counter, &mut snapshot.fps_counter);
             std::mem::swap(&mut prefs.fps_high_contrast, &mut snapshot.fps_high_contrast);
             std::mem::swap(&mut prefs.show_whats_new, &mut snapshot.show_whats_new);
+            std::mem::swap(&mut prefs.do_not_disturb, &mut snapshot.do_not_disturb);
+            std::mem::swap(&mut prefs.toast_messages, &mut snapshot.toast_messages);
+            std::mem::swap(&mut prefs.toast_notifications, &mut snapshot.toast_notifications);
+            std::mem::swap(&mut prefs.hide_chat_previews, &mut snapshot.hide_chat_previews);
         };
         swap(self, &mut flags);
         std::mem::swap(&mut self.precompile_shaders, &mut precompile);
@@ -277,11 +281,12 @@ enum ToastKind {
 pub(crate) struct PopupPolicy {
     chat: bool,
     pub(crate) steam: bool,
+    sound: bool,
 }
 
 impl PopupPolicy {
     fn new(quiet: bool, chat: bool, steam: bool) -> Self {
-        Self { chat: chat && !quiet, steam: steam && !quiet }
+        Self { chat: chat && !quiet, steam: steam && !quiet, sound: !quiet }
     }
 
     fn allows(self, kind: ToastKind) -> bool {
@@ -292,6 +297,11 @@ impl PopupPolicy {
             ToastKind::Steam(13, _) => self.steam && self.chat,
             ToastKind::Steam(..) => self.steam,
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn allows_sound(self, kind: ToastKind) -> bool {
+        self.sound && !matches!(kind, ToastKind::Feedback) && self.allows(kind)
     }
 }
 
@@ -320,6 +330,7 @@ impl Toast {
 
 // Deduplicate before spending the three available preview slots. Retain
 // no inbox history after expiry, a privacy change or logout.
+#[cfg(test)]
 fn notification_previews<'a>(
     list: &'a [model::Notification], policy: PopupPolicy, active: &[Toast], now: f64,
 ) -> impl Iterator<Item = &'a model::Notification> + use<'a> {
@@ -331,6 +342,29 @@ fn notification_previews<'a>(
     }
     list.iter().filter(move |n| {
         !n.read && policy.allows(ToastKind::Steam(n.kind, n.id)) && (n.id == 0 || seen.insert(n.id))
+    }).take(3)
+}
+
+// Skip notifications already present in the current account's inbox so
+// reconnect replays never produce duplicate toast popups.
+fn unseen_notification_previews<'a>(
+    list: &'a [model::Notification],
+    state: &'a client::State,
+    policy: PopupPolicy,
+    active: &[Toast],
+    now: f64,
+) -> impl Iterator<Item = &'a model::Notification> + use<'a> {
+    let mut seen = std::collections::HashSet::new();
+    for toast in active {
+        if let ToastKind::Steam(_, id) = toast.kind && id != 0 && toast.until > now {
+            seen.insert(id);
+        }
+    }
+    list.iter().filter(move |n| {
+        !n.read
+            && !state.has_notification(n.id)
+            && policy.allows(ToastKind::Steam(n.kind, n.id))
+            && (n.id == 0 || seen.insert(n.id))
     }).take(3)
 }
 
@@ -386,9 +420,67 @@ mod popup_policy_tests {
                     assert_eq!(policy.allows(ToastKind::Chat), !quiet && chat);
                     assert_eq!(policy.allows(ToastKind::Steam(13, 1)), !quiet && chat && steam);
                     assert_eq!(policy.allows(ToastKind::Steam(5, 2)), !quiet && steam);
+                    assert_eq!(policy.allows_sound(ToastKind::Feedback), false);
+                    assert_eq!(policy.allows_sound(ToastKind::Chat), !quiet && chat);
+                    assert_eq!(policy.allows_sound(ToastKind::Steam(13, 1)), !quiet && chat && steam);
+                    assert_eq!(policy.allows_sound(ToastKind::Steam(5, 2)), !quiet && steam);
                 }
             }
         }
+    }
+
+    #[test]
+    fn reconnect_already_known_notifications_do_not_retoast() {
+        let policy = PopupPolicy::new(false, true, true);
+        let mut state = client::State::default();
+        state.apply(&client::Event::Notifications(model::Notifications {
+            unread: 1,
+            items: vec![model::Notification { id: 7, kind: 5, time: 100, read: false, ..Default::default() }],
+            ..Default::default()
+        }));
+        let arrived = [
+            model::Notification { id: 7, kind: 5, time: 100, read: false, ..Default::default() },
+            model::Notification { id: 8, kind: 8, time: 101, read: false, ..Default::default() },
+            model::Notification { id: 8, kind: 8, time: 101, read: false, ..Default::default() },
+        ];
+        let picked: Vec<u64> = super::unseen_notification_previews(&arrived, &state, policy, &[], 10.0)
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(picked, [8]);
+    }
+
+    #[test]
+    fn do_not_disturb_suppresses_popups_and_sounds_while_keeping_history() {
+        let mut state = client::State::default();
+        state.apply(&client::Event::Notifications(model::Notifications {
+            unread: 1,
+            items: vec![model::Notification { id: 42, kind: 5, time: 200, read: false, ..Default::default() }],
+            ..Default::default()
+        }));
+        let quiet = PopupPolicy::new(true, true, true);
+        assert!(!quiet.allows(ToastKind::Chat));
+        assert!(!quiet.allows(ToastKind::Steam(5, 42)));
+        assert!(!quiet.allows_sound(ToastKind::Chat));
+        assert!(!quiet.allows_sound(ToastKind::Steam(5, 42)));
+        // History remains accessible in state while DND is active.
+        let history = state.notifications.as_ref().unwrap();
+        assert_eq!(history.items.len(), 1);
+        assert_eq!(history.items[0].id, 42);
+    }
+
+    #[test]
+    fn privacy_mode_redacts_chat_and_dm_notification_previews() {
+        let redacted_chat = Toast::preview(ToastKind::Chat, 1.0, true, || ("Alice".into(), "Secret message".into()));
+        assert!(redacted_chat.body.is_empty());
+        assert!(!redacted_chat.title.contains("Alice"));
+
+        let redacted_dm = Toast::preview(ToastKind::Steam(13, 9), 1.0, true, || ("Notification".into(), "New message from Alice".into()));
+        assert!(redacted_dm.body.is_empty());
+        assert!(!redacted_dm.title.contains("Alice"));
+
+        let visible_chat = Toast::preview(ToastKind::Chat, 1.0, false, || ("Alice".into(), "Hello".into()));
+        assert_eq!(visible_chat.title, "Alice");
+        assert_eq!(visible_chat.body, "Hello");
     }
 }
 
@@ -1018,7 +1110,7 @@ impl SteamApp {
                 }
             }
             if let (Event::NotificationsArrived(list), true) = (&e, popups.steam) {
-                for n in notification_previews(list, popups, &self.toasts, now) {
+                for n in unseen_notification_previews(list, &self.state, popups, &self.toasts, now) {
                     let toast = Toast::preview(ToastKind::Steam(n.kind, n.id), now, self.prefs.hide_chat_previews, || {
                         let (_, text) = crate::shell::notification_text(&self.state, n);
                         (i18n::tr_dyn("Notification"), text)
