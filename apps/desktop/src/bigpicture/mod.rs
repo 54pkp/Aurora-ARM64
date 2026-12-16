@@ -7,6 +7,7 @@
 //! LB/RB (Q/E, PageUp/PageDown, Tab) switch tabs, Start (M/F1) opens the
 //! menu, Guide opens the menu and, pressed again there, leaves Big Picture.
 
+pub(crate) mod action_feedback;
 mod chat_drafts;
 pub(crate) mod cloud_conflict;
 pub(crate) mod color_pass;
