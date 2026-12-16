@@ -10,6 +10,7 @@
 mod chat_drafts;
 pub(crate) mod cloud_conflict;
 pub(crate) mod color_pass;
+pub(crate) mod cover_prefetch;
 mod focus;
 pub(crate) mod handoff;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
