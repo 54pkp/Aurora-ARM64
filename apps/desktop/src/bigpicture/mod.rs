@@ -68,6 +68,7 @@ pub(crate) mod startup_scheduler;
 pub(crate) mod system;
 pub(crate) mod theme_tokens;
 pub(crate) mod ui_feedback;
+pub(crate) mod ui_motion;
 
 use crate::app::SteamApp;
 use egui::{Align2, Color32, Id, Rect, Ui, pos2, vec2};
