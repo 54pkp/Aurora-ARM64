@@ -1282,4 +1282,30 @@ mod tests {
         assert!(under_hovered);
         assert!(!ctx.egui_wants_keyboard_input());
     }
+
+    #[test]
+    fn current_locale_helper_renders_levels_0_through_4_with_ring_updates() {
+        let ctx = egui::Context::default();
+        let vp = viewport_1080p();
+        let mut snap = PerfHudSnapshot {
+            native_fps: Some(60.0),
+            ..Default::default()
+        };
+        snap.push_frametime(16.6);
+        snap.push_frametime(16.8);
+        assert_eq!(snap.frametime_history.len(), 2);
+
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(vp),
+                ..Default::default()
+            },
+            |ui| {
+                for level in PerfOverlayLevel::ALL {
+                    let out = paint_perf_hud_current_locale(ui.ctx(), level, &snap, HudCorner::TopRight);
+                    assert_eq!(out.is_some(), level.is_visible(), "level={level:?}");
+                }
+            },
+        );
+    }
 }
