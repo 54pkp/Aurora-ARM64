@@ -33,15 +33,11 @@ pub(super) const EXTERNAL_URL_ERROR: &str =
     "Could not open the requested external URL or non-DRM launch target. Check the launch target and try again.";
 
 pub(super) fn missing_tool_message(name: &str) -> String {
-    format!(
-        "The selected Proton version '{name}' is unavailable. Reconnect its library drive or select another version in Compatibility."
-    )
+    super::proton_preflight::format_missing_compat_tool(name)
 }
 
 pub(super) fn missing_global_message(name: &str) -> String {
-    format!(
-        "The Proton version '{name}' selected in Settings is unavailable. Check Settings or choose a version for this game."
-    )
+    super::proton_preflight::format_missing_compat_tool(name)
 }
 
 pub(super) fn is_external_url(raw: &str) -> bool {
@@ -1491,6 +1487,27 @@ mod tests {
             let global_diag = diagnose_launch_error(&global_msg);
             assert_eq!(global_diag.fault, OrdinaryLaunchFault::MissingCompatTool);
             assert!(!global_diag.should_request_steam_handoff);
+        }
+    }
+
+    #[test]
+    fn g0504_missing_compat_tool_message_round_trips_through_parser() {
+        for name in ["Proton-9.0-ARM64", "GE-Proton9-20 (Custom)", "Missing-Odin-Fixture"] {
+            let local_err = tool(Some(name), None, |_| None, || None).unwrap_err();
+            assert_eq!(
+                local_err,
+                format!("Selected compatibility tool '{name}' is unavailable. Reset to Automatic or choose an installed tool.")
+            );
+            assert_eq!(
+                super::super::proton_preflight::missing_compat_tool_name(&local_err),
+                Some(name)
+            );
+
+            let global_err = tool(None, Some(name), |_| None, || None).unwrap_err();
+            assert_eq!(
+                super::super::proton_preflight::missing_compat_tool_name(&global_err),
+                Some(name)
+            );
         }
     }
 }

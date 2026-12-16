@@ -633,6 +633,22 @@ fn downloads(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
     steam_download_settings(ui, t);
 }
 
+fn apply_steam_prefs_async() {
+    static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let _ = std::thread::Builder::new()
+            .name("steam-prefs-apply".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    client::apply_steam_prefs();
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send(());
+}
+
 /// Steam's own download and shader switches (kept in Steam's config, so the
 /// official client and the windowless host follow them too), plus
 /// compiling shaders before a game starts.
@@ -675,7 +691,7 @@ fn steam_download_settings(ui: &mut Ui, t: &Theme) {
     );
     if dl != client::gameplay_downloads() {
         client::set_gameplay_downloads(dl);
-        client::apply_steam_prefs();
+        apply_steam_prefs_async();
     }
     ui.add_space(12.0);
     ui.label(w::text_semibold(t!("Shader pre-caching"), 15.0, t.text));
@@ -700,7 +716,7 @@ fn steam_download_settings(ui: &mut Ui, t: &Theme) {
         );
         if on != client::shaders::precompile() {
             client::shaders::set_precompile(on);
-            client::apply_steam_prefs();
+            apply_steam_prefs_async();
         }
         if !on {
             steam_switch(ui, S::ShaderBackgroundProcessing, t!("Allow background processing of Vulkan shaders"), t!("Steam compiles downloaded shaders while it's open and idle."));
@@ -1374,7 +1390,7 @@ fn folders(
     if let Some(r) = &ctx.state.restoring {
         ui.add_space(8.0);
         super::storage_ui::restore_progress_card(ui, t, ctx, r);
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
     if let Some(mut dlg) = restore.take()
         && dlg.show(ui, t, ctx, "settings")

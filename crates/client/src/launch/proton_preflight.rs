@@ -9,6 +9,27 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+/// Pre-contracted prefix for missing compatibility tool errors (`G05.04`).
+pub const MISSING_COMPAT_TOOL_PREFIX: &str = "Selected compatibility tool '";
+/// Pre-contracted suffix for missing compatibility tool errors (`G05.04`).
+pub const MISSING_COMPAT_TOOL_SUFFIX: &str =
+    "' is unavailable. Reset to Automatic or choose an installed tool.";
+
+/// Format a missing compatibility tool error using the pre-contracted `G05.04`
+/// template so desktop UI can extract `{name}` via [`missing_compat_tool_name`]
+/// and translate it via `t!()` in all locales.
+pub fn format_missing_compat_tool(name: &str) -> String {
+    format!("{MISSING_COMPAT_TOOL_PREFIX}{name}{MISSING_COMPAT_TOOL_SUFFIX}")
+}
+
+/// Extract the missing compatibility tool name from a formatted `G05.04` error
+/// message so desktop UI can localize it cleanly.
+pub fn missing_compat_tool_name(err: &str) -> Option<&str> {
+    let rest = err.strip_prefix(MISSING_COMPAT_TOOL_PREFIX)?;
+    let name = rest.strip_suffix(MISSING_COMPAT_TOOL_SUFFIX)?;
+    (!name.is_empty()).then_some(name)
+}
+
 /// Standard entry binary candidates searched relative to a compatibility tool
 /// directory when no explicit `entry_binary` is provided.
 const DEFAULT_ENTRY_CANDIDATES: &[&str] = &[
@@ -252,6 +273,19 @@ impl ToolPreflightError {
             Self::EntryNotExecutable { .. } => "G05.03_ENTRY_NOT_EXECUTABLE",
             Self::MissingArm64TranslationLayer { .. } => "G05.04_ARM64_TRANSLATION_MISSING",
             Self::InvalidLaunchOptions { .. } => "G05.03_INVALID_LAUNCH_OPTIONS",
+        }
+    }
+
+    /// Structured error string for UI propagation (`G05.04`).
+    ///
+    /// Missing tool directory / entry binary errors use the pre-contracted
+    /// template so desktop UI can extract `{name}` via
+    /// [`missing_compat_tool_name`] and localize it in all 5 locales.
+    pub fn ui_message(&self) -> String {
+        match self {
+            Self::MissingToolDir { tool_name, .. }
+            | Self::MissingEntryBinary { tool_name, .. } => format_missing_compat_tool(tool_name),
+            _ => self.to_string(),
         }
     }
 
@@ -1366,5 +1400,32 @@ mod tests {
         let pe_x86 = tmp.path().join("x86.exe");
         create_file(&pe_x86, &fake_pe(0x014c), false);
         assert_eq!(detect_binary_arch(&pe_x86), BinaryArch::X86);
+    }
+
+    #[test]
+    fn missing_compat_tool_message_formats_and_parses_exact_name() {
+        let err = ToolPreflightError::MissingToolDir {
+            tool_name: "GE-Proton9-25".to_string(),
+            tool_dir: PathBuf::from("/nonexistent/GE-Proton9-25"),
+        };
+        let msg = err.ui_message();
+        assert_eq!(
+            msg,
+            "Selected compatibility tool 'GE-Proton9-25' is unavailable. Reset to Automatic or choose an installed tool."
+        );
+        assert_eq!(missing_compat_tool_name(&msg), Some("GE-Proton9-25"));
+
+        let missing_entry = ToolPreflightError::MissingEntryBinary {
+            tool_name: "Proton Experimental".to_string(),
+            tool_dir: PathBuf::from("/tmp/proton"),
+            expected_paths: vec![PathBuf::from("/tmp/proton/proton")],
+        };
+        assert_eq!(
+            missing_compat_tool_name(&missing_entry.ui_message()),
+            Some("Proton Experimental")
+        );
+
+        assert_eq!(missing_compat_tool_name(&format_missing_compat_tool("")), None);
+        assert_eq!(missing_compat_tool_name("Unrelated error"), None);
     }
 }

@@ -803,7 +803,22 @@ impl ControllerPage {
 
         let snapshot = client::poll_controllers();
         if !snapshot.controllers.is_empty() {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            let active_input = snapshot.controllers.iter().any(|c| {
+                let l = &c.live;
+                l.buttons != 0
+                    || l.raw_lx.abs() > 0.05_f32
+                    || l.raw_ly.abs() > 0.05_f32
+                    || l.raw_rx.abs() > 0.05_f32
+                    || l.raw_ry.abs() > 0.05_f32
+                    || l.raw_lt > 0.05_f32
+                    || l.raw_rt > 0.05_f32
+            });
+            let cadence = if active_input {
+                Duration::from_millis(33)
+            } else {
+                Duration::from_millis(250)
+            };
+            ui.ctx().request_repaint_after(cadence);
         } else {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }

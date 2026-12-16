@@ -923,7 +923,7 @@ impl Extension for Library {
             || !ctx.state.backing_up.is_empty()
             || ctx.state.restoring.is_some()
         {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
         self.sync_download_sets(ctx.state);
         if self.tile == 0.0 {
@@ -3678,7 +3678,7 @@ impl Library {
                             // would hold up the frame (the stat appears a moment later).
                             let mode = (!soundtrack).then(|| owned.as_ref().and_then(|o| client::launch_mode_peek(o, &g.install_dir))).flatten();
                             if !soundtrack && owned.is_some() && mode.is_none() {
-                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
                             }
                             if !soundtrack && client::STANDALONE_ARM && owned.is_some() {
                                 preview = Some(launch_hint::preview(mode.as_ref()));
