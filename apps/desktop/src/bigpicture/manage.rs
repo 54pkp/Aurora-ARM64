@@ -857,8 +857,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 .as_ref()
                 .and_then(|app| client::launch_mode_peek(app, &g.install_dir))
                 .as_ref()
-                .and_then(|res| res.as_ref().err())
-                .and_then(|err| client::missing_compat_tool_name(err))
+                .and_then(|mode| match mode {
+                    client::LaunchMode::NoSteam { reason } => client::missing_compat_tool_name(reason),
+                    _ => None,
+                })
                 .map(|raw| raw.trim().chars().filter(|c| !c.is_control()).take(96).collect::<String>())
                 .filter(|name| !name.is_empty())
                 && client::app_proton(id).is_some()

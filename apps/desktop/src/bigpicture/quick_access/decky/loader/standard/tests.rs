@@ -11,6 +11,7 @@ fn identity() -> Identity {
     Identity {
         name: NAME.to_owned(),
         version: VERSION.to_owned(),
+        api_version: 1,
         root: false,
     }
 }
@@ -243,6 +244,7 @@ fn npu_read_requires_exact_version_and_active_loader_entry() {
     let plugin = Identity {
         name: NPU.into(),
         version: "0.1.1".into(),
+        api_version: 1,
         root: true,
     };
     let mut list = json!([{"name":NPU,"version":"0.1.2","disabled":false,"load_type":1}]);
@@ -293,6 +295,7 @@ async fn even_native_confirmation_cannot_authorize_an_npu_write() {
         let plugin = Identity {
             name: NPU.into(),
             version: "0.1.1".into(),
+            api_version: 1,
             root: true,
         };
         let (session, mut peer) = pair_with(plugin).await;
@@ -682,6 +685,7 @@ async fn non_root_npu_cannot_be_promoted_by_the_reviewed_read_table() {
         let (mut session, mut peer) = pair_with(Identity {
             name: NPU.into(),
             version: "0.1.1".into(),
+            api_version: 1,
             root: false,
         })
         .await;

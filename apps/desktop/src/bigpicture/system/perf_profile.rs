@@ -735,7 +735,7 @@ impl PerGamePerformanceStore {
             return (Self::default(), PersistenceLoadStatus::CorruptFallback { reason });
         }
 
-        let mut file = match fs::File::open(path) {
+        let file = match fs::File::open(path) {
             Ok(f) => f,
             Err(e) => {
                 let reason = format!("failed to open {}: {e}", path.display());

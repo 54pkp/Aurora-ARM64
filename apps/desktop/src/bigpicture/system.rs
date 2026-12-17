@@ -17,9 +17,9 @@ mod controls;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod telemetry;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub use controls::{Backlight, Output, RadioError, RadioState, SystemMonitor};
+pub use controls::{Backlight, Output, RadioError, SystemMonitor};
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
-pub use controls::Target;
+pub use controls::{RadioState, Target};
 
 /// System power (lock, sleep, restart, shut down) through logind. Portable
 /// capability/confirmation logic; the live bus is compiled on Linux only.

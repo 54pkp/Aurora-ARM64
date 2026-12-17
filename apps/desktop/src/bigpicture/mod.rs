@@ -42,6 +42,7 @@ pub(crate) mod osk_prefs;
 #[cfg(target_os = "linux")]
 pub(crate) mod web_input;
 mod paint;
+pub(crate) use paint::is_steam_skin_ctx;
 pub(crate) mod perf_hud_layout;
 pub(crate) mod pin_modal;
 mod pinyin;

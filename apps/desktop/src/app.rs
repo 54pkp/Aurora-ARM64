@@ -2711,7 +2711,7 @@ impl SteamApp {
             )
         };
         let steam_modal = self.bigpicture.active
-            && (self.bigpicture.is_steam_skin() || crate::bigpicture::paint::is_steam_skin_ctx(ctx));
+            && (self.bigpicture.is_steam_skin() || crate::bigpicture::is_steam_skin_ctx(ctx));
         let (mut exit, mut tray, mut cancel) = (false, false, false);
         if steam_modal {
             let screen = ctx.content_rect();

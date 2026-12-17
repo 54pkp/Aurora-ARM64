@@ -581,7 +581,9 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                 break;
             }
         }
-        refresh = picker.draft.is_none() && row(bp, ui, f, y, visit.with("refresh"), icons::REFRESH, t!("Refresh"), "");
+        if picker.draft.is_none() && row(bp, ui, f, y, visit.with("refresh"), icons::REFRESH, t!("Refresh"), "") {
+            refresh = true;
+        }
         if picker.draft.is_none() && !refresh {
             *y += 12.0 * f.s;
             heading(ui, f, y, t!("Device emulation preset"));

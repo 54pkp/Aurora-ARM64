@@ -17,7 +17,7 @@
 //!   and `Drop`, and `Debug` output is redacted.
 
 use super::{
-    BigPicture, Dir, Frame, Press,
+    Dir, Frame, Press,
     nav_sound::{self, Cue},
     paint,
     steam_skin_modals::SteamModalPalette,

@@ -939,8 +939,16 @@ fn finish_file(path: &Path) -> Result<()> {
     ensure_not_symlink(&part)?;
     ensure_not_symlink(path)?;
     #[cfg(windows)]
-    if path.exists() {
-        fs::remove_file(path)?;
+    {
+        // Verify the staged `.sirpart` exists before unlinking any existing destination
+        // so a missing source never removes an already-verified target file.
+        let part_meta = fs::symlink_metadata(&part)?;
+        if is_symlink_or_reparse(&part_meta) {
+            return Err(Error::Format(format!("refusing symlink target: {}", part.display())));
+        }
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
     }
     fs::rename(&part, path)?;
     Ok(())

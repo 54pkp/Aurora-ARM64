@@ -8,8 +8,7 @@ on:
     paths-ignore:
       - 'README.md'
       - 'README.zh-CN.md'
-      - 'docs/odin3-game-mode.zh-CN.md'
-      - 'docs/odin3-core-coverage.zh-CN.md'
+      - 'docs/**/*.md'
       - '.github/workflows/odin3-decky-webkit.yml'
       - 'tools/odin3-decky-vm/**'
       - '.github/workflows/odin3-wayland-ui.yml'

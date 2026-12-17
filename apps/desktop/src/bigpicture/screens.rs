@@ -574,9 +574,11 @@ fn detail_download_issue_subtitle(
 /// Extract a sanitized missing saved compatibility tool name from a cached
 /// launch-mode preview error (`G02a.06`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn detect_missing_compat_tool(mode: Option<&Result<client::LaunchMode, String>>) -> Option<String> {
-    let err = mode?.as_ref().err()?;
-    let raw = client::missing_compat_tool_name(err)?;
+fn detect_missing_compat_tool(mode: Option<&client::LaunchMode>) -> Option<String> {
+    let client::LaunchMode::NoSteam { reason } = mode? else {
+        return None;
+    };
+    let raw = client::missing_compat_tool_name(reason)?;
     let cleaned: String = raw
         .trim()
         .chars()
@@ -2308,6 +2310,7 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
         {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
+                let _ = dyn_sub;
                 bp.open(Page::DeviceCollections(f.app.state.steam_id, None), f.now);
                 return y - top + 100.0 * s;
             }
@@ -8787,11 +8790,14 @@ mod steam_skin_screens_tests {
 
     #[test]
     fn detect_missing_compat_tool_sanitizes_and_ignores_unrelated_errors() {
-        let missing = Err(client::format_missing_compat_tool("Proton 9.0\n\x07"));
+        let missing = client::LaunchMode::NoSteam {
+            reason: client::format_missing_compat_tool("Proton 9.0\n\x07"),
+        };
         assert_eq!(detect_missing_compat_tool(Some(&missing)).as_deref(), Some("Proton 9.0"));
 
-        let unrelated: Result<client::LaunchMode, String> = Err("generic io error".into());
+        let unrelated = client::LaunchMode::NoSteam { reason: "generic io error".into() };
         assert_eq!(detect_missing_compat_tool(Some(&unrelated)), None);
+        assert_eq!(detect_missing_compat_tool(Some(&client::LaunchMode::Aurora)), None);
         assert_eq!(detect_missing_compat_tool(None), None);
     }
 

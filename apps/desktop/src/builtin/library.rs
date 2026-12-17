@@ -840,7 +840,7 @@ impl Extension for Library {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         {
                             let msg = install_storage::failure(e);
-                            let shown = if msg == e { format_generic_io_error(e) } else { i18n::tr_dyn(&msg) };
+                            let shown = if msg == *e { format_generic_io_error(e) } else { i18n::tr_dyn(&msg) };
                             ctx.toast(shown);
                             ctx.act(extensions::Action::ReloadLocal);
                         }
@@ -863,7 +863,7 @@ impl Extension for Library {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         {
                             let msg = install_storage::failure(e);
-                            let shown = if msg == e { format_generic_io_error(e) } else { i18n::tr_dyn(&msg) };
+                            let shown = if msg == *e { format_generic_io_error(e) } else { i18n::tr_dyn(&msg) };
                             ctx.toast(shown);
                         }
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -881,7 +881,7 @@ impl Extension for Library {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {
                         let msg = install_storage::failure(e);
-                        let shown = if msg == e { format_generic_io_error(e) } else { i18n::tr_dyn(&msg) };
+                        let shown = if msg == *e { format_generic_io_error(e) } else { i18n::tr_dyn(&msg) };
                         ctx.toast(shown);
                     }
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]

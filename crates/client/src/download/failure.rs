@@ -1,6 +1,7 @@
 //! Preserve the reason for putting a download on hold across the worker
 //! boundary. Neither localized messages nor arbitrary server errors are
 //! evidence of a storage problem.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use local::odin_storage::StorageError;
 use std::io;
 
@@ -82,46 +83,70 @@ impl From<StorageError> for Failure {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn storage_reason(error: &io::Error) -> Option<StorageError> {
     if let Some(reason) = error.get_ref().and_then(|e| e.downcast_ref::<StorageError>()) {
         return Some(*reason);
     }
+    match error.raw_os_error()? {
+        libc::EDQUOT | libc::ENOSPC => Some(StorageError::Full),
+        libc::EROFS => Some(StorageError::ReadOnly),
+        libc::EACCES | libc::EPERM => Some(StorageError::PermissionDenied),
+        libc::EXDEV => Some(StorageError::LibraryChanged),
+        libc::EIO | libc::ENODEV | libc::ESTALE | libc::ENXIO => Some(StorageError::Unavailable),
+        _ => None,
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn is_storage_io_error(error: &io::Error) -> bool {
     #[cfg(unix)]
     {
-        match error.raw_os_error()? {
-            libc::EDQUOT | libc::ENOSPC => Some(StorageError::Full),
-            libc::EROFS => Some(StorageError::ReadOnly),
-            libc::EACCES | libc::EPERM => Some(StorageError::PermissionDenied),
-            libc::EXDEV => Some(StorageError::LibraryChanged),
-            libc::EIO | libc::ENODEV | libc::ESTALE | libc::ENXIO => Some(StorageError::Unavailable),
-            _ => None,
-        }
+        matches!(
+            error.raw_os_error(),
+            Some(
+                libc::EDQUOT
+                    | libc::ENOSPC
+                    | libc::EROFS
+                    | libc::EACCES
+                    | libc::EPERM
+                    | libc::EXDEV
+                    | libc::EIO
+                    | libc::ENODEV
+                    | libc::ESTALE
+                    | libc::ENXIO
+            )
+        ) || error.kind() == io::ErrorKind::PermissionDenied
     }
     #[cfg(windows)]
     {
-        match error.raw_os_error() {
-            Some(112 | 39) => Some(StorageError::Full),
-            Some(19) => Some(StorageError::ReadOnly),
-            Some(17) => Some(StorageError::LibraryChanged),
-            Some(5) => Some(StorageError::PermissionDenied),
-            _ if error.kind() == io::ErrorKind::PermissionDenied => Some(StorageError::PermissionDenied),
-            _ => None,
-        }
+        matches!(error.raw_os_error(), Some(112 | 39 | 19 | 17 | 5))
+            || error.kind() == io::ErrorKind::PermissionDenied
     }
     #[cfg(not(any(unix, windows)))]
     {
-        (error.kind() == io::ErrorKind::PermissionDenied).then_some(StorageError::PermissionDenied)
+        error.kind() == io::ErrorKind::PermissionDenied
     }
 }
 
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
-        let reason = storage_reason(&error);
-        Self {
-            message: error.to_string(),
-            kind: if reason.is_some() { FailureKind::Storage } else { FailureKind::Other },
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            storage: reason,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let reason = storage_reason(&error);
+            Self {
+                message: error.to_string(),
+                kind: if reason.is_some() { FailureKind::Storage } else { FailureKind::Other },
+                storage: reason,
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            let is_storage = is_storage_io_error(&error);
+            Self {
+                message: error.to_string(),
+                kind: if is_storage { FailureKind::Storage } else { FailureKind::Other },
+            }
         }
     }
 }
@@ -136,6 +161,7 @@ impl From<depot::Error> for Failure {
                 storage: None,
             };
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (kind, storage_opt) = match &error {
             depot::Error::Cancelled => (FailureKind::Cancelled, None),
             depot::Error::Http(_) | depot::Error::NoServers => (FailureKind::Network, None),
@@ -151,7 +177,20 @@ impl From<depot::Error> for Failure {
             }
         };
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let _ = storage_opt;
+        let kind = match &error {
+            depot::Error::Cancelled => FailureKind::Cancelled,
+            depot::Error::Http(_) | depot::Error::NoServers => FailureKind::Network,
+            depot::Error::Io(io_err) => {
+                if is_storage_io_error(io_err) {
+                    FailureKind::Storage
+                } else {
+                    FailureKind::Other
+                }
+            }
+            depot::Error::Format(_) | depot::Error::Decode(_) | depot::Error::Crypto(_) => {
+                FailureKind::Other
+            }
+        };
         Self {
             message: error.to_string(),
             kind,
@@ -217,7 +256,13 @@ mod classification_tests {
 
     #[test]
     fn classifies_storage_network_and_cancel_failures_deterministically() {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let storage_err = Failure::from(depot::Error::Io(io::Error::other(StorageError::Full)));
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let storage_err = Failure::from(depot::Error::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "storage permission denied",
+        )));
         assert!(storage_err.is_storage());
         assert!(!storage_err.is_transient_network());
         assert!(storage_err.preserves_verified_files());

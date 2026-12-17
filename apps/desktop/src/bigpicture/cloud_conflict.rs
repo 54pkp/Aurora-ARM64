@@ -1031,7 +1031,7 @@ pub(crate) fn show(
         w::font(18.0 * s),
         note_color,
     );
-    y = paint::wrapped(
+    paint::wrapped(
         &np,
         pos2(inner.left() + 26.0 * s, y),
         note_text,
@@ -1039,9 +1039,7 @@ pub(crate) fn show(
         note_color,
         inner.width() - 26.0 * s,
         2,
-    )
-    .bottom()
-        + 12.0 * s;
+    );
 
     // ---- Action buttons (Cancel focused by default) ----
     let mut bx = inner.left();

@@ -345,7 +345,7 @@ pub fn connection_error(app: &mut SteamApp, ui: &mut Ui, t: &Theme, err: &Connec
     // The desktop dialog has only 472 logical points for the translated
     // controls. Wrap the actions and keep raw diagnostics below them.
     let id = ("connection-recovery", app.login.saved_focus, err.offline_ready);
-    let mut choice = (!ui.ctx().wants_keyboard_input()
+    let mut choice = (!ui.ctx().egui_wants_keyboard_input()
         && ui.input(|i| i.key_pressed(egui::Key::Escape)))
     .then(default_connection_choice);
     egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
