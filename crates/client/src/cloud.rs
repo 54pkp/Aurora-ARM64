@@ -1644,6 +1644,13 @@ async fn sync_reviewed_inner(
                 keep_cloud: Vec::new(),
             },
         }
+    } else if keep_local.is_empty()
+        && !conflicts.is_empty()
+        && !local_only.is_empty()
+        && keep_cloud.len() == report.conflicts.len()
+        && report.conflicts.iter().all(|c| keep_cloud.contains(&c.name))
+    {
+        review.resolve_choice(mode, &ConflictChoice::KeepCloud)
     } else {
         let choice = ConflictChoice::PerFile {
             keep_local: keep_local.to_vec(),
@@ -1673,7 +1680,14 @@ async fn sync_reviewed_inner(
             if local_only.iter().any(|(name, _, _, _)| !resolved_local.contains(name)) {
                 return ownership::pause(report, ownership::LOCAL_ONLY);
             }
-            uploads.extend(local_only);
+            // When the user chooses cloud restore for every dual-sided conflict
+            // (keeping zero remote conflicts local), preserve local-only Auto-Cloud
+            // files untouched on disk instead of uploading them unexpectedly.
+            let cloud_restore_only = !resolved_cloud.is_empty()
+                && conflicts.iter().all(|(name, _, _, _, _)| resolved_cloud.contains(*name));
+            if !cloud_restore_only {
+                uploads.extend(local_only);
+            }
             for (name, path, remote, sha, local_size) in conflicts {
                 if resolved_local.contains(name) {
                     // Use exactly the cloud name that was shown and rechecked.
@@ -3331,5 +3345,236 @@ mod tests {
         assert!(validate_mock_cloud_dir(Path::new("/tmp/../etc")).is_none());
         assert!(validate_mock_cloud_dir(Path::new("/tmp")).is_none());
         assert!(validate_mock_cloud_dir(Path::new("/var/home/armada")).is_none());
+    }
+
+    #[tokio::test]
+    async fn mixed_conflict_and_local_only_auto_cloud_use_cloud_with_backup_succeeds() {
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("game");
+        let steam = root.path().join("steam");
+        let mock_root = root.path().join("mock-cloud");
+        std::fs::create_dir_all(game.join("saves")).unwrap();
+        std::fs::create_dir_all(&steam).unwrap();
+        std::fs::create_dir_all(&mock_root).unwrap();
+
+        let app_id: AppId = 990_103;
+        let slot_a_path = game.join("saves/slot_a.sav");
+        let local_b_path = game.join("saves/local_b.sav");
+        let local_a = b"local-version-of-slot-a";
+        let local_b = b"local-only-auto-cloud-b";
+        let cloud_a = b"cloud-version-of-slot-a";
+        std::fs::write(&slot_a_path, local_a).unwrap();
+        std::fs::write(&local_b_path, local_b).unwrap();
+
+        let local_a_sha = hex(&sha1(local_a));
+        let cloud_a_sha = hex(&sha1(cloud_a));
+        let cloud_a_raw = "%GameInstall%saves/slot_a.sav".to_string();
+        let local_b_raw = "%GameInstall%saves/local_b.sav".to_string();
+
+        let blobs_dir = mock_app_dir(&mock_root, app_id).join("blobs");
+        std::fs::create_dir_all(&blobs_dir).unwrap();
+        std::fs::write(blobs_dir.join(&cloud_a_sha), cloud_a).unwrap();
+        mock_save_remote(
+            &mock_root,
+            app_id,
+            &[MockRemoteEntry {
+                raw: cloud_a_raw.clone(),
+                sha: cloud_a_sha.clone(),
+                time: 1_767_225_600,
+                size: cloud_a.len() as u64,
+            }],
+        )
+        .unwrap();
+
+        let t = Target {
+            app_id,
+            steam_id: 76561197960265729,
+            install_dir: game,
+            steam_root: Some(steam),
+            config: Some(CloudConfig {
+                quota: 1024 * 1024,
+                max_files: 16,
+                save_files: vec![model::SaveRule {
+                    root: "GameInstall".into(),
+                    path: "saves".into(),
+                    pattern: "*.sav".into(),
+                    recursive: false,
+                    platforms: vec![],
+                }],
+                root_overrides: vec![],
+            }),
+            cell_id: 0,
+            prefix_user: None,
+        };
+
+        let _ = std::fs::remove_file(snapshot_path(&t));
+        let backup_base = backups_dir(app_id);
+        let _ = std::fs::remove_dir_all(&backup_base);
+
+        // 1) Initial Check observes BOTH File A (remote conflict) and File B (local-only Auto-Cloud).
+        let claim = Ok(crate::offline::Claim::Absent);
+        let mut check_review = Review::new(&t, None, None);
+        let mut check_report = sync_reviewed_inner(
+            CloudTransport::MockLocal(&mock_root),
+            &t,
+            Mode::Check,
+            &[],
+            &[],
+            &|| true,
+            &mut check_review,
+            &claim,
+            false,
+        )
+        .await;
+        let published = check_review
+            .publish(&mut check_report)
+            .expect("mixed check review should publish");
+        assert!(check_report.errors.is_empty(), "check errors: {:?}", check_report.errors);
+        assert!(!check_report.review_changed);
+        assert!(check_report.review.is_some());
+        assert_eq!(check_report.conflicts.len(), 2);
+        assert_eq!(check_report.files.len(), 1);
+        assert_eq!(check_report.files[0].name, cloud_a_raw);
+
+        // 2) Confirming "Use cloud & back up local first" with partitioned PerFile
+        //    (keep_local = [File B], keep_cloud = [File A]) completes atomic backup +
+        //    download of File A while keeping File B intact locally with zero errors.
+        let mut sync_review = Review::new(&t, Some(published), check_report.review.as_ref());
+        let keep_local = vec![local_b_raw.clone()];
+        let keep_cloud = vec![cloud_a_raw.clone()];
+        let sync_report = sync_reviewed_inner(
+            CloudTransport::MockLocal(&mock_root),
+            &t,
+            Mode::Sync,
+            &keep_local,
+            &keep_cloud,
+            &|| true,
+            &mut sync_review,
+            &claim,
+            false,
+        )
+        .await;
+
+        assert!(sync_report.errors.is_empty(), "sync errors: {:?}", sync_report.errors);
+        assert!(!sync_report.review_changed);
+        assert!(sync_report.conflicts.is_empty());
+        assert_eq!(sync_report.downloaded, 1);
+        assert_eq!(sync_report.uploaded, 0);
+        assert_eq!(std::fs::read(&slot_a_path).unwrap(), cloud_a);
+        assert_eq!(std::fs::read(&local_b_path).unwrap(), local_b);
+
+        // Remote mock cloud still holds only File A (File B was not uploaded).
+        let remote_after = mock_load_remote(&mock_root, app_id).unwrap();
+        assert_eq!(remote_after.len(), 1);
+        assert_eq!(remote_after[0].raw, cloud_a_raw);
+
+        // Atomic rollback backup exists and verifies with original local File A SHA-1.
+        let backup_dirs: Vec<PathBuf> = std::fs::read_dir(&backup_base)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        assert_eq!(backup_dirs.len(), 1);
+        let receipt = review::BackupReceipt::load(&backup_dirs[0]).expect("load backup receipt");
+        receipt.verify().expect("verify atomic backup");
+        assert_eq!(receipt.entries.len(), 1);
+        assert_eq!(receipt.entries[0].sha1, local_a_sha);
+
+        let _ = std::fs::remove_file(snapshot_path(&t));
+        let _ = std::fs::remove_dir_all(&backup_base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_cloud_session_mixed_conflict_keep_cloud_preserves_local_only() {
+        let mock_tmp = tempfile::Builder::new()
+            .prefix("aurora-mock-cloud-p1-3-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("game");
+        let steam = root.path().join("steam");
+        std::fs::create_dir_all(game.join("saves")).unwrap();
+        std::fs::create_dir_all(&steam).unwrap();
+
+        let app_id: AppId = 990_104;
+        let slot_a_path = game.join("saves/slot_a.sav");
+        let local_b_path = game.join("saves/local_b.sav");
+        let local_a = b"session-local-slot-a";
+        let local_b = b"session-local-only-b";
+        let cloud_a = b"session-cloud-slot-a";
+        std::fs::write(&slot_a_path, local_a).unwrap();
+        std::fs::write(&local_b_path, local_b).unwrap();
+
+        let cloud_a_sha = hex(&sha1(cloud_a));
+        let cloud_a_raw = "%GameInstall%saves/slot_a.sav".to_string();
+        let local_b_raw = "%GameInstall%saves/local_b.sav".to_string();
+
+        let mut session = MockCloudSession::new(mock_tmp.path()).expect("valid /tmp mock dir");
+        let blobs_dir = mock_app_dir(session.root(), app_id).join("blobs");
+        std::fs::create_dir_all(&blobs_dir).unwrap();
+        std::fs::write(blobs_dir.join(&cloud_a_sha), cloud_a).unwrap();
+        mock_save_remote(
+            session.root(),
+            app_id,
+            &[MockRemoteEntry {
+                raw: cloud_a_raw.clone(),
+                sha: cloud_a_sha,
+                time: 1_767_225_600,
+                size: cloud_a.len() as u64,
+            }],
+        )
+        .unwrap();
+
+        let t = Target {
+            app_id,
+            steam_id: 76561197960265729,
+            install_dir: game,
+            steam_root: Some(steam),
+            config: Some(CloudConfig {
+                quota: 1024 * 1024,
+                max_files: 16,
+                save_files: vec![model::SaveRule {
+                    root: "GameInstall".into(),
+                    path: "saves".into(),
+                    pattern: "*.sav".into(),
+                    recursive: false,
+                    platforms: vec![],
+                }],
+                root_overrides: vec![],
+            }),
+            cell_id: 0,
+            prefix_user: None,
+        };
+
+        let _ = std::fs::remove_file(snapshot_path(&t));
+        let backup_base = backups_dir(app_id);
+        let _ = std::fs::remove_dir_all(&backup_base);
+
+        let check = session.sync(&t, Mode::Check, &[], &[], None).await;
+        assert!(check.errors.is_empty());
+        assert!(!check.review_changed);
+        assert_eq!(check.conflicts.len(), 2);
+        assert!(check.review.is_some());
+
+        let sync = session
+            .sync(
+                &t,
+                Mode::Sync,
+                &[],
+                &[cloud_a_raw.clone(), local_b_raw],
+                check.review.as_ref(),
+            )
+            .await;
+        assert!(sync.errors.is_empty(), "sync errors: {:?}", sync.errors);
+        assert!(!sync.review_changed);
+        assert!(sync.conflicts.is_empty());
+        assert_eq!(sync.downloaded, 1);
+        assert_eq!(sync.uploaded, 0);
+        assert_eq!(std::fs::read(&slot_a_path).unwrap(), cloud_a);
+        assert_eq!(std::fs::read(&local_b_path).unwrap(), local_b);
+
+        let _ = std::fs::remove_file(snapshot_path(&t));
+        let _ = std::fs::remove_dir_all(&backup_base);
     }
 }

@@ -652,11 +652,37 @@ pub(crate) fn playtime_stat(ui: &mut Ui, t: &Theme, state: &client::State, app_i
     }
 }
 
+// Partition conflict names into (remote_conflicts, local_only) by checking
+// `report.files` (unique, non-empty names in stable order).
+pub(crate) fn partition_conflicts(report: &model::CloudReport) -> (Vec<String>, Vec<String>) {
+    let mut remote = Vec::new();
+    let mut local_only = Vec::new();
+    for conflict in &report.conflicts {
+        if conflict.name.is_empty()
+            || remote.contains(&conflict.name)
+            || local_only.contains(&conflict.name)
+        {
+            continue;
+        }
+        if report.files.iter().any(|file| file.name == conflict.name) {
+            remote.push(conflict.name.clone());
+        } else {
+            local_only.push(conflict.name.clone());
+        }
+    }
+    (remote, local_only)
+}
+
 // The remote list, not a zero size or an epoch timestamp, tells us
-// whether a whole-set cloud choice is meaningful.
+// whether at least one conflicting file has a remote copy to restore.
 pub(crate) fn can_restore_cloud(report: &model::CloudReport) -> bool {
-    report.errors.is_empty() && !report.conflicts.is_empty()
-        && report.conflicts.iter().all(|c| !c.name.is_empty() && report.files.iter().any(|file| file.name == c.name))
+    report.errors.is_empty()
+        && !report.conflicts.is_empty()
+        && report.conflicts.iter().all(|c| !c.name.is_empty())
+        && report
+            .conflicts
+            .iter()
+            .any(|c| report.files.iter().any(|file| file.name == c.name))
 }
 
 pub(crate) fn cloud_live(state: &client::State) -> bool {
@@ -802,17 +828,33 @@ fn pending_cloud_exit_and_account_events() {
 }
 
 #[test]
-fn cloud_ownership_offers_restore_only_for_a_complete_remote_set() {
+fn cloud_ownership_offers_restore_when_any_conflict_has_remote_copy() {
     use model::{CloudConflict, CloudFile, CloudReport};
     let mut r = CloudReport::default();
     assert!(!can_restore_cloud(&r));
     for name in ["a", "b"] {
         r.conflicts.push(CloudConflict { name: name.into(), ..Default::default() });
     }
-    r.files.push(CloudFile { name: "a".into(), ..Default::default() });
+    // Pure local-only conflicts: no remote copy -> cannot restore cloud.
     assert!(!can_restore_cloud(&r));
+    assert_eq!(partition_conflicts(&r), (Vec::<String>::new(), vec!["a".into(), "b".into()]));
+
+    // Mixed dual-sided conflict ("a") + local-only Auto-Cloud file ("b") -> restore enabled.
+    r.files.push(CloudFile { name: "a".into(), ..Default::default() });
+    assert!(can_restore_cloud(&r));
+    assert_eq!(partition_conflicts(&r), (vec!["a".into()], vec!["b".into()]));
+
+    // All conflicts have remote copies -> restore enabled.
     r.files.push(CloudFile { name: "b".into(), ..Default::default() });
     assert!(can_restore_cloud(&r));
+    assert_eq!(partition_conflicts(&r), (vec!["a".into(), "b".into()], Vec::<String>::new()));
+
+    // Empty conflict name invalidates restore even when another conflict is remote.
+    let mut empty_name = r.clone();
+    empty_name.conflicts[0].name.clear();
+    assert!(!can_restore_cloud(&empty_name));
+
+    // Non-empty errors block restore.
     r.errors.push((String::new(), String::new()));
     assert!(!can_restore_cloud(&r));
 }
