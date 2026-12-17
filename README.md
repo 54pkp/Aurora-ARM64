@@ -34,7 +34,7 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 
 ### Feature acceptance
 
-**Feature checks passed: 599/842 (71.1%).** 15 failed, 196 blocked, 32 untested. 3 unsupported checks are excluded.
+**Feature checks passed: 605/842 (71.9%).** 9 failed, 196 blocked, 32 untested. 3 unsupported checks are excluded.
 
 | Module | In scope | Passed | Failed | Blocked | Untested | Excluded |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -42,33 +42,33 @@ A standalone game mode for **AYN Odin 3 running Armada Linux**. The goal is to u
 | Wayland, direct scanout and HDR | 108 | 92 | 4 | 7 | 5 | 0 |
 | Accounts, offline mode and Chinese support | 84 | 77 | 0 | 7 | 0 | 0 |
 | Home, library and installation | 97 | 81 | 0 | 15 | 1 | 0 |
-| Game launch, overlay and cloud saves | 112 | 81 | 4 | 23 | 4 | 3 |
+| Game launch, overlay and cloud saves | 112 | 84 | 1 | 23 | 4 | 3 |
 | Controllers and in-game keyboard | 40 | 25 | 2 | 9 | 4 | 0 |
-| System controls, performance and suspend | 82 | 64 | 1 | 15 | 2 | 0 |
-| Store, social features and community | 79 | 66 | 1 | 12 | 0 | 0 |
+| System controls, performance and suspend | 82 | 65 | 0 | 15 | 2 | 0 |
+| Store, social features and community | 79 | 67 | 0 | 12 | 0 | 0 |
 | Decky Loader and plugin UI host | 40 | 35 | 0 | 5 | 0 | 0 |
-| Plugin features and interoperability | 159 | 41 | 2 | 100 | 16 | 0 |
-| **Total** | 842 | 599 | 15 | 196 | 32 | 3 |
+| Plugin features and interoperability | 159 | 42 | 1 | 100 | 16 | 0 |
+| **Total** | 842 | 605 | 9 | 196 | 32 | 3 |
 
 [Feature evidence](docs/odin3-features.zh-CN.md) tracks the latest documented result across builds. Each in-scope check counts once. A saved setting and its effect in a running game are separate checks. Scenario verdicts remain independent.
 
 ### Scenario acceptance
 
-**48/118 acceptance checks passed (40.7%).** 50 in development, 1 untested and 19 with known gaps.
+**56/118 acceptance checks passed (47.5%).** 42 in development, 1 untested and 19 with known gaps.
 
 | Module | Total | Verified | In development | Untested | Known gaps |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Builds, sessions and rollback | 7 | 4 | 2 | 0 | 1 |
-| Wayland, direct scanout and HDR | 23 | 14 | 8 | 0 | 1 |
+| Wayland, direct scanout and HDR | 23 | 15 | 7 | 0 | 1 |
 | Accounts, offline mode and Chinese support | 11 | 8 | 3 | 0 | 0 |
 | Home, library and installation | 11 | 7 | 4 | 0 | 0 |
-| Game launch, overlay and cloud saves | 17 | 5 | 10 | 1 | 1 |
+| Game launch, overlay and cloud saves | 17 | 8 | 7 | 1 | 1 |
 | Controllers and in-game keyboard | 5 | 0 | 5 | 0 | 0 |
-| System controls, performance and suspend | 9 | 4 | 5 | 0 | 0 |
-| Store, social features and community | 8 | 1 | 7 | 0 | 0 |
-| Decky Loader and plugin UI host | 6 | 4 | 2 | 0 | 0 |
+| System controls, performance and suspend | 9 | 5 | 4 | 0 | 0 |
+| Store, social features and community | 8 | 3 | 5 | 0 | 0 |
+| Decky Loader and plugin UI host | 6 | 5 | 1 | 0 | 0 |
 | Plugin features and interoperability | 21 | 1 | 4 | 0 | 16 |
-| **Total** | 118 | 48 | 50 | 1 | 19 |
+| **Total** | 118 | 56 | 42 | 1 | 19 |
 
 Each row of the [acceptance checklist](docs/odin3-game-mode.zh-CN.md) has equal weight. This retains the original verdict for each scenario, including isolated device tests where specified. The 7 historical baselines and build records are excluded. This percentage measures verification coverage. It cannot predict the remaining work or the share of games that will run.
 

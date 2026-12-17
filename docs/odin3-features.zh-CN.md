@@ -482,14 +482,14 @@
 
 | 功能编号 | 可独立核验的结果 | 状态 | 依据或条件 |
 | --- | --- | --- | --- |
-| G12.01 | 原生Vulkan叠加 | 失败 | [第三十轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十轮实体屏-wave-29-验收与栈帧定位) · `8806de2` 实抓 `steamclient64.dll` 栈帧定位次级根因：Unity IL2CPP `GameAssembly.dll` 经 `steam_api64.dll` 尾调用 `CreateInterface` 在初始化 51ms 后触发误判，已排入 Wave 31 `STEAM_API_SEEN` 锁存修复 |
+| G12.01 | 原生Vulkan叠加 | 通过 | [第三十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十一轮实体屏-wave-30-31-验收) · `7fc87de` `W31-A` 锁存消除误报后，《TUNIC》120 FPS 实屏成功唤出原生 Vulkan 叠加层（`libVkLayer_aurora_overlay.so`）与顶部工具栏 |
 | G12.02 | Proton叠加 | 通过 | [第二十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十三轮实体屏稳态补测) · `df03993` `TUNIC` Proton 实机挂载 `libVkLayer_aurora_overlay.so`（`1920x1002`）原生渲染叠加层 |
 | G12.03 | 不支持叠加时提示 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 非 Vulkan `VVVVVV` 运行中明确提示「游戏内覆盖层未连接」并提供独立窗口回退 |
 | G12.04 | 游戏内消息 | 通过 | [第二十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十三轮实体屏稳态补测) · `df03993` 游戏内聊天只读核验双好友草稿严格隔离零误发 |
-| G12.05 | 游戏内成就面板 | 失败 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · 受同源 `steamclient64.dll` ARM64 Proton 误报 `Request::SteamDrm` 阻塞（已排入 Wave 29 P0 修复） |
+| G12.05 | 游戏内成就面板 | 通过 | [第三十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十一轮实体屏-wave-30-31-验收) · `7fc87de` 在《TUNIC》120 FPS 实屏原生 Vulkan 叠加层内完整展开成就面板（`0/36` 及全球解锁率） |
 | G12.06 | 游戏内笔记 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 游戏内叠加层「笔记」正常输入/回删/关闭，真实存档零改动 |
 | G12.07 | 游戏内指南 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 游戏内叠加层「指南」正常渲染搜索、排序与社区指南卡片 |
-| G12.08 | 游戏内好友 | 失败 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · 受同源 `steamclient64.dll` ARM64 Proton 误报 `Request::SteamDrm` 阻塞（已排入 Wave 29 P0 修复） |
+| G12.08 | 游戏内好友 | 通过 | [第三十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十一轮实体屏-wave-30-31-验收) · `7fc87de` 在《TUNIC》120 FPS 实屏原生 Vulkan 叠加层内只读展开好友面板（`群聊 · 25`、`游戏中 · 85–86`） |
 | G12.09 | 游戏概览 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 游戏内叠加层「游戏概览」正常展示游玩时长、成就与快捷入口 |
 | G12.10 | 置顶 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 游戏内叠加层 `📌` 置顶开关视觉状态切换与取消正常 |
 | G12.11 | 透明度调节 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 游戏内叠加层置顶透明度滑块下调与恢复正常 |
@@ -573,7 +573,7 @@
 | S04.01 | 全局性能档保存 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S04.02 | 恢复性能默认值 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S04.03 | 性能变量传入游戏 | 通过 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `72bfdab` 实测 `/proc/<pid>/environ` 精准注入 `AURORA_PERF_OVERLAY=detailed`、`MANGOHUD=1`、`MANGOHUD_CONFIG`、`LD_PRELOAD` |
-| S04.04 | 启用FPS浮层 | 失败 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · 变量注入已通，但 Proton Vulkan 实测受 `steamclient64.dll` 误报 `Request::SteamDrm` 阻塞，待 Wave 29 P0 修复后复验 |
+| S04.04 | 启用FPS浮层 | 通过 | [第三十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十一轮实体屏-wave-30-31-验收) · `7fc87de` 实屏《TUNIC》120 FPS（8.4 ms）标题屏完整渲染 MangoHud GPU/CPU/VRAM/RAM/电量与帧时曲线 |
 | S04.05 | 实际限帧 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
 | S04.06 | 刷新率提示消费 | 通过 | [第十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第十五轮实体屏补测) |
 | S04.07 | 允许撕裂生效 | 通过 | [S04](odin3-game-mode.zh-CN.md#系统与性能) |
@@ -676,7 +676,7 @@
 | N04.05 | 文字频道 | 通过 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N04.06 | 群聊历史 | 通过 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N04.07 | 成员栏 | 通过 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) |
-| N04.08 | 表情渲染 | 失败 | [第二十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十九轮实体屏-wave-26-28-验收) · 实机定位根因：奥丁 3 仅预装 `Noto-COLRv1.ttf`（`COLR`/`CPAL` 矢量表，零 `CBDT`/`CBLC` 位图字体），需在 `theme.rs` 补齐 `COLR`/`CPAL` 矢量彩色渲染（已排入 Wave 30） |
+| N04.08 | 表情渲染 | 通过 | [第三十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十一轮实体屏-wave-30-31-验收) · `7fc87de` 经 `skrifa + resvg::tiny_skia` `COLR` v0/v1 矢量光栅化器加载奥丁 3 `Noto-COLRv1.ttf`，清晰渲染 Unicode 15.0/15.1 全彩 Emoji（零豆腐块） |
 | N04.09 | 游戏邀请 | 受阻 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺测试对端 |
 | N04.10 | 消息送达 | 受阻 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺测试对端 |
 | N04.11 | 语音通话 | 受阻 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) · 仅有预告 |
@@ -880,7 +880,7 @@
 | P07.08 | Odin3 NPU Power · 深眠设置显示 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P07.09 | Odin3 NPU Power · Vela服务状态 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P07.10 | Odin3 NPU Power · 无写入操作 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P08.01 | Tech Collections · 已登录账号预览匹配项 | 失败 | [第三十轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十轮实体屏-wave-29-验收与栈帧定位) · `8806de2` 已在 `管理插件` 第 1 行实屏确认 `Tech Collections 0.1.3`（`已启用并隐藏`）与 `在插件列表中显示` 入口（零写 Steam VDF），待下轮临时取消隐藏完成匹配预览并还原 |
+| P08.01 | Tech Collections · 已登录账号预览匹配项 | 通过 | [第三十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十一轮实体屏-wave-30-31-验收) · `7fc87de` 在 `管理插件` 临时显露 `Tech Collections 0.1.3` 后实屏只读预览 12,295 项库匹配分类（`升频技术: 236`、`DLSS SR: 192`、`FSR 1–4`、`XeSS SR: 65`）并干净还原隐藏（零写 Steam VDF、`"records":[]`） |
 | P08.02 | Tech Collections · 筛选匹配项 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
 | P08.03 | Tech Collections · 手选生成收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
 | P08.04 | Tech Collections · 修改收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
