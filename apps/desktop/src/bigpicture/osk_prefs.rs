@@ -2,11 +2,9 @@
 //! Big Picture / Steam Game Mode (Settings -> Keyboard parity).
 //!
 //! Keeps theme presets, docking / auto-avoid-focus positioning, scale &
-//! opacity, dual-thumb typing, key repeat timing, enabled input languages,
-//! and local-only Pinyin privacy flags in a self-contained, serializable
-//! structure with strict bounds clamping and safe fallback deserialization.
-
-#![allow(dead_code)]
+//! opacity, trackpad sensitivity, hover haptics, and enabled input languages
+//! in a self-contained, serializable structure with strict bounds clamping
+//! and backward-compatible fallback deserialization.
 
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -37,20 +35,6 @@ pub const DEFAULT_TRACKPAD_SENSITIVITY_PCT: u8 = 100;
 pub const OSK_PREFS_FILENAME: &str = "osk_prefs.json";
 /// Maximum size in bytes accepted when loading `osk_prefs.json`.
 const MAX_PREFS_FILE_BYTES: u64 = 64 * 1024;
-
-/// Minimum allowed key repeat initial delay in milliseconds.
-pub const KEY_REPEAT_DELAY_MS_MIN: u16 = 200;
-/// Maximum allowed key repeat initial delay in milliseconds.
-pub const KEY_REPEAT_DELAY_MS_MAX: u16 = 800;
-/// Default key repeat initial delay in milliseconds.
-pub const DEFAULT_KEY_REPEAT_DELAY_MS: u16 = 400;
-
-/// Minimum allowed key repeat interval in milliseconds.
-pub const KEY_REPEAT_INTERVAL_MS_MIN: u16 = 30;
-/// Maximum allowed key repeat interval in milliseconds.
-pub const KEY_REPEAT_INTERVAL_MS_MAX: u16 = 200;
-/// Default key repeat interval in milliseconds.
-pub const DEFAULT_KEY_REPEAT_INTERVAL_MS: u16 = 60;
 
 /// Visual theme preset for the Big Picture on-screen keyboard.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -132,68 +116,24 @@ impl OskPositionMode {
     }
 }
 
-/// Concrete screen edge where the OSK should dock for the current frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ResolvedOskEdge {
-    Top,
-    Bottom,
-}
-
-impl ResolvedOskEdge {
-    pub const ALL: [Self; 2] = [Self::Top, Self::Bottom];
-
-    pub const fn display_name_en(self) -> &'static str {
-        match self {
-            Self::Top => "Top",
-            Self::Bottom => "Bottom",
-        }
-    }
-
-    pub const fn display_name_zh_cn(self) -> &'static str {
-        match self {
-            Self::Top => "顶部",
-            Self::Bottom => "底部",
-        }
-    }
-
-    pub fn display_name(self, lang: i18n::Lang) -> &'static str {
-        match lang {
-            i18n::Lang::SimplifiedChinese => self.display_name_zh_cn(),
-            _ => self.display_name_en(),
-        }
-    }
-}
-
 /// Supported on-screen keyboard input languages / layouts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OskInputLanguage {
     #[default]
     ZhCnPinyin,
     EnUsQwerty,
-    JaJpRomaji,
-    KoKr,
     RuRu,
-    EsEs,
 }
 
 impl OskInputLanguage {
-    pub const ALL: [Self; 6] = [
-        Self::ZhCnPinyin,
-        Self::EnUsQwerty,
-        Self::JaJpRomaji,
-        Self::KoKr,
-        Self::RuRu,
-        Self::EsEs,
-    ];
+    #[cfg(test)]
+    pub const ALL: [Self; 3] = [Self::ZhCnPinyin, Self::EnUsQwerty, Self::RuRu];
 
     pub const fn bcp47(self) -> &'static str {
         match self {
             Self::ZhCnPinyin => "zh-CN",
             Self::EnUsQwerty => "en-US",
-            Self::JaJpRomaji => "ja-JP",
-            Self::KoKr => "ko-KR",
             Self::RuRu => "ru-RU",
-            Self::EsEs => "es-ES",
         }
     }
 
@@ -201,10 +141,7 @@ impl OskInputLanguage {
         match self {
             Self::ZhCnPinyin => "中",
             Self::EnUsQwerty => "EN",
-            Self::JaJpRomaji => "JA",
-            Self::KoKr => "KO",
             Self::RuRu => "RU",
-            Self::EsEs => "ES",
         }
     }
 
@@ -212,10 +149,7 @@ impl OskInputLanguage {
         match self {
             Self::ZhCnPinyin => "Chinese (Pinyin)",
             Self::EnUsQwerty => "English (US QWERTY)",
-            Self::JaJpRomaji => "Japanese (Romaji)",
-            Self::KoKr => "Korean (2-Set)",
             Self::RuRu => "Russian (ЙЦУКЕН)",
-            Self::EsEs => "Spanish (QWERTY)",
         }
     }
 
@@ -223,10 +157,7 @@ impl OskInputLanguage {
         match self {
             Self::ZhCnPinyin => "简体中文（拼音）",
             Self::EnUsQwerty => "英语（美式 QWERTY）",
-            Self::JaJpRomaji => "日语（罗马音）",
-            Self::KoKr => "韩语（标准）",
             Self::RuRu => "俄语（ЙЦУКЕН）",
-            Self::EsEs => "西班牙语（QWERTY）",
         }
     }
 
@@ -246,16 +177,9 @@ pub struct OskPreferences {
     pub position: OskPositionMode,
     pub scale_pct: u8,
     pub opacity_pct: u8,
-    pub dual_thumb_mode: bool,
     pub trackpad_sensitivity_pct: u8,
     pub key_hover_haptics: bool,
-    pub key_repeat_delay_ms: u16,
-    pub key_repeat_interval_ms: u16,
     pub enabled_languages: Vec<OskInputLanguage>,
-    pub active_language: OskInputLanguage,
-    pub pinyin_fuzzy_enabled: bool,
-    /// Keeps Pinyin candidate lookup strictly local (zero cloud keystroke telemetry).
-    pub pinyin_local_only: bool,
 }
 
 impl Default for OskPreferences {
@@ -265,15 +189,9 @@ impl Default for OskPreferences {
             position: OskPositionMode::default(),
             scale_pct: DEFAULT_SCALE_PCT,
             opacity_pct: DEFAULT_OPACITY_PCT,
-            dual_thumb_mode: false,
             trackpad_sensitivity_pct: DEFAULT_TRACKPAD_SENSITIVITY_PCT,
             key_hover_haptics: true,
-            key_repeat_delay_ms: DEFAULT_KEY_REPEAT_DELAY_MS,
-            key_repeat_interval_ms: DEFAULT_KEY_REPEAT_INTERVAL_MS,
             enabled_languages: Self::default_enabled_languages(),
-            active_language: OskInputLanguage::ZhCnPinyin,
-            pinyin_fuzzy_enabled: false,
-            pinyin_local_only: true,
         }
     }
 }
@@ -291,13 +209,6 @@ impl OskPreferences {
         self.trackpad_sensitivity_pct = self
             .trackpad_sensitivity_pct
             .clamp(TRACKPAD_SENSITIVITY_MIN, TRACKPAD_SENSITIVITY_MAX);
-        self.key_repeat_delay_ms = self
-            .key_repeat_delay_ms
-            .clamp(KEY_REPEAT_DELAY_MS_MIN, KEY_REPEAT_DELAY_MS_MAX);
-        self.key_repeat_interval_ms = self
-            .key_repeat_interval_ms
-            .clamp(KEY_REPEAT_INTERVAL_MS_MIN, KEY_REPEAT_INTERVAL_MS_MAX);
-
         self.ensure_valid_languages();
     }
 
@@ -314,14 +225,10 @@ impl OskPreferences {
                 deduped.push(lang);
             }
         }
-        let reset_to_default = deduped.is_empty();
-        if reset_to_default {
+        if deduped.is_empty() {
             deduped = Self::default_enabled_languages();
         }
         self.enabled_languages = deduped;
-        if reset_to_default || !self.enabled_languages.contains(&self.active_language) {
-            self.active_language = self.enabled_languages[0];
-        }
     }
 
     /// Set OSK scale percentage, clamped to `75..=125`.
@@ -340,17 +247,6 @@ impl OskPreferences {
             pct.clamp(TRACKPAD_SENSITIVITY_MIN, TRACKPAD_SENSITIVITY_MAX);
     }
 
-    /// Set key repeat initial delay in milliseconds, clamped to `200..=800`.
-    pub fn set_key_repeat_delay_ms(&mut self, ms: u16) {
-        self.key_repeat_delay_ms = ms.clamp(KEY_REPEAT_DELAY_MS_MIN, KEY_REPEAT_DELAY_MS_MAX);
-    }
-
-    /// Set key repeat interval in milliseconds, clamped to `30..=200`.
-    pub fn set_key_repeat_interval_ms(&mut self, ms: u16) {
-        self.key_repeat_interval_ms =
-            ms.clamp(KEY_REPEAT_INTERVAL_MS_MIN, KEY_REPEAT_INTERVAL_MS_MAX);
-    }
-
     /// Normalized scale multiplier in `0.75..=1.25`.
     pub fn scale_factor(&self) -> f32 {
         f32::from(self.scale_pct.clamp(SCALE_PCT_MIN, SCALE_PCT_MAX)) / 100.0
@@ -359,6 +255,14 @@ impl OskPreferences {
     /// Normalized opacity alpha in `0.60..=1.00`.
     pub fn opacity_alpha(&self) -> f32 {
         f32::from(self.opacity_pct.clamp(OPACITY_PCT_MIN, OPACITY_PCT_MAX)) / 100.0
+    }
+
+    /// Normalized dual-trackpad reticle sensitivity gain in `0.50..=2.00`.
+    pub fn trackpad_sensitivity_factor(&self) -> f32 {
+        f32::from(
+            self.trackpad_sensitivity_pct
+                .clamp(TRACKPAD_SENSITIVITY_MIN, TRACKPAD_SENSITIVITY_MAX),
+        ) / 100.0
     }
 
     /// Enable an input language (preserving existing order, ignoring duplicates).
@@ -380,9 +284,6 @@ impl OskPreferences {
             return false;
         }
         self.enabled_languages.remove(pos);
-        if self.active_language == lang {
-            self.active_language = self.enabled_languages[0];
-        }
         true
     }
 
@@ -395,58 +296,6 @@ impl OskPreferences {
         } else {
             self.enable_language(lang);
             true
-        }
-    }
-
-    /// Replace the enabled language list, deduplicating and guaranteeing at least 1 language.
-    pub fn set_enabled_languages(&mut self, languages: Vec<OskInputLanguage>) {
-        self.enabled_languages = languages;
-        self.ensure_valid_languages();
-    }
-
-    /// Switch directly to `lang`, enabling it if it was not yet enabled.
-    pub fn set_active_language(&mut self, lang: OskInputLanguage) {
-        self.enable_language(lang);
-        self.active_language = lang;
-    }
-
-    /// Advance to the next enabled input language, wrapping cleanly around the list.
-    /// Always enforces the non-empty language guard before cycling.
-    pub fn cycle_next_language(&mut self) -> OskInputLanguage {
-        self.ensure_valid_languages();
-        let next_idx = match self
-            .enabled_languages
-            .iter()
-            .position(|&lang| lang == self.active_language)
-        {
-            Some(idx) => (idx + 1) % self.enabled_languages.len(),
-            None => 0,
-        };
-        self.active_language = self.enabled_languages[next_idx];
-        self.active_language
-    }
-
-    /// Resolve which screen edge the OSK should dock to given the focused text
-    /// field's vertical center fraction (`0.0` = top edge, `1.0` = bottom edge).
-    ///
-    /// For `OskPositionMode::AutoAvoidFocus`, docks `Top` when the focused field
-    /// is in the bottom half (`>= 0.5`) and `Bottom` when in the top half (`< 0.5`).
-    /// Non-finite inputs (`NaN`, `±Inf`) fall back safely to `ResolvedOskEdge::Bottom`.
-    pub fn select_dock_edge(&self, focus_y_fraction: f32) -> ResolvedOskEdge {
-        match self.position {
-            OskPositionMode::DockBottom => ResolvedOskEdge::Bottom,
-            OskPositionMode::DockTop => ResolvedOskEdge::Top,
-            OskPositionMode::AutoAvoidFocus => {
-                if !focus_y_fraction.is_finite() {
-                    return ResolvedOskEdge::Bottom;
-                }
-                let y = focus_y_fraction.clamp(0.0, 1.0);
-                if y >= 0.5 {
-                    ResolvedOskEdge::Top
-                } else {
-                    ResolvedOskEdge::Bottom
-                }
-            }
         }
     }
 
@@ -542,49 +391,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_match_privacy_and_language_requirements() {
+    fn defaults_match_language_and_scale_requirements() {
         let prefs = OskPreferences::default();
         assert_eq!(prefs.theme, OskThemePreset::SteamDeckDefault);
         assert_eq!(prefs.position, OskPositionMode::AutoAvoidFocus);
         assert_eq!(prefs.scale_pct, DEFAULT_SCALE_PCT);
         assert_eq!(prefs.opacity_pct, DEFAULT_OPACITY_PCT);
-        assert!(!prefs.dual_thumb_mode);
-        assert_eq!(prefs.key_repeat_delay_ms, DEFAULT_KEY_REPEAT_DELAY_MS);
-        assert_eq!(prefs.key_repeat_interval_ms, DEFAULT_KEY_REPEAT_INTERVAL_MS);
+        assert_eq!(
+            prefs.trackpad_sensitivity_pct,
+            DEFAULT_TRACKPAD_SENSITIVITY_PCT
+        );
+        assert!(prefs.key_hover_haptics);
         assert_eq!(
             prefs.enabled_languages,
             vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty]
         );
-        assert_eq!(prefs.active_language, OskInputLanguage::ZhCnPinyin);
-        assert!(!prefs.pinyin_fuzzy_enabled);
-        assert!(
-            prefs.pinyin_local_only,
-            "pinyin_local_only must default to true (zero cloud keystroke telemetry)"
-        );
-    }
-
-    #[test]
-    fn cycle_next_language_wraps_cleanly() {
-        let mut prefs = OskPreferences::default();
-        prefs.set_enabled_languages(vec![
-            OskInputLanguage::ZhCnPinyin,
-            OskInputLanguage::EnUsQwerty,
-            OskInputLanguage::JaJpRomaji,
-        ]);
-        assert_eq!(prefs.active_language, OskInputLanguage::ZhCnPinyin);
-
-        assert_eq!(prefs.cycle_next_language(), OskInputLanguage::EnUsQwerty);
-        assert_eq!(prefs.cycle_next_language(), OskInputLanguage::JaJpRomaji);
-        assert_eq!(prefs.cycle_next_language(), OskInputLanguage::ZhCnPinyin);
-    }
-
-    #[test]
-    fn cycle_next_language_single_enabled_is_stable() {
-        let mut prefs = OskPreferences::default();
-        prefs.set_enabled_languages(vec![OskInputLanguage::RuRu]);
-        assert_eq!(prefs.active_language, OskInputLanguage::RuRu);
-        assert_eq!(prefs.cycle_next_language(), OskInputLanguage::RuRu);
-        assert_eq!(prefs.cycle_next_language(), OskInputLanguage::RuRu);
+        assert!((prefs.scale_factor() - 1.0).abs() <= f32::EPSILON);
+        assert!((prefs.opacity_alpha() - 0.92).abs() <= 1e-6);
+        assert!((prefs.trackpad_sensitivity_factor() - 1.0).abs() <= f32::EPSILON);
     }
 
     #[test]
@@ -594,80 +418,39 @@ mod tests {
         // Removing down to 1 language succeeds, removing the last is rejected.
         assert!(prefs.disable_language(OskInputLanguage::ZhCnPinyin));
         assert_eq!(prefs.enabled_languages, vec![OskInputLanguage::EnUsQwerty]);
-        assert_eq!(prefs.active_language, OskInputLanguage::EnUsQwerty);
         assert!(!prefs.disable_language(OskInputLanguage::EnUsQwerty));
         assert_eq!(prefs.enabled_languages, vec![OskInputLanguage::EnUsQwerty]);
 
-        // Passing an empty Vec falls back to default languages.
-        prefs.set_enabled_languages(Vec::new());
+        // Clearing directly is recovered on sanitize.
+        prefs.enabled_languages.clear();
+        prefs.sanitize();
         assert_eq!(
             prefs.enabled_languages,
             vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty]
         );
-        assert_eq!(prefs.active_language, OskInputLanguage::ZhCnPinyin);
-
-        // Even direct field clearing is recovered before cycling.
-        prefs.enabled_languages.clear();
-        let next = prefs.cycle_next_language();
-        assert!(!prefs.enabled_languages.is_empty());
-        assert!(prefs.enabled_languages.contains(&next));
     }
 
     #[test]
     fn deduplicates_enabled_languages_preserving_order() {
-        let mut prefs = OskPreferences::default();
-        prefs.set_enabled_languages(vec![
-            OskInputLanguage::KoKr,
-            OskInputLanguage::EsEs,
-            OskInputLanguage::KoKr,
-            OskInputLanguage::EnUsQwerty,
-            OskInputLanguage::EsEs,
-        ]);
+        let prefs = OskPreferences {
+            enabled_languages: vec![
+                OskInputLanguage::RuRu,
+                OskInputLanguage::EnUsQwerty,
+                OskInputLanguage::RuRu,
+                OskInputLanguage::ZhCnPinyin,
+                OskInputLanguage::EnUsQwerty,
+            ],
+            ..Default::default()
+        }
+        .sanitized();
         assert_eq!(
             prefs.enabled_languages,
             vec![
-                OskInputLanguage::KoKr,
-                OskInputLanguage::EsEs,
+                OskInputLanguage::RuRu,
                 OskInputLanguage::EnUsQwerty,
+                OskInputLanguage::ZhCnPinyin,
             ]
         );
-        assert_eq!(prefs.active_language, OskInputLanguage::KoKr);
-    }
-
-    #[test]
-    fn select_dock_edge_auto_avoid_focus_and_fixed_modes() {
-        let mut prefs = OskPreferences {
-            position: OskPositionMode::AutoAvoidFocus,
-            ..Default::default()
-        };
-        // Field in top half -> dock OSK at bottom.
-        assert_eq!(prefs.select_dock_edge(0.0), ResolvedOskEdge::Bottom);
-        assert_eq!(prefs.select_dock_edge(0.25), ResolvedOskEdge::Bottom);
-        assert_eq!(prefs.select_dock_edge(0.49), ResolvedOskEdge::Bottom);
-        // Field in bottom half -> dock OSK at top.
-        assert_eq!(prefs.select_dock_edge(0.5), ResolvedOskEdge::Top);
-        assert_eq!(prefs.select_dock_edge(0.75), ResolvedOskEdge::Top);
-        assert_eq!(prefs.select_dock_edge(1.0), ResolvedOskEdge::Top);
-        // Out-of-range finite values clamp cleanly; non-finite falls back to Bottom.
-        assert_eq!(prefs.select_dock_edge(-0.5), ResolvedOskEdge::Bottom);
-        assert_eq!(prefs.select_dock_edge(1.5), ResolvedOskEdge::Top);
-        assert_eq!(prefs.select_dock_edge(f32::NAN), ResolvedOskEdge::Bottom);
-        assert_eq!(
-            prefs.select_dock_edge(f32::INFINITY),
-            ResolvedOskEdge::Bottom
-        );
-        assert_eq!(
-            prefs.select_dock_edge(f32::NEG_INFINITY),
-            ResolvedOskEdge::Bottom
-        );
-
-        prefs.position = OskPositionMode::DockBottom;
-        assert_eq!(prefs.select_dock_edge(0.9), ResolvedOskEdge::Bottom);
-        assert_eq!(prefs.select_dock_edge(0.1), ResolvedOskEdge::Bottom);
-
-        prefs.position = OskPositionMode::DockTop;
-        assert_eq!(prefs.select_dock_edge(0.1), ResolvedOskEdge::Top);
-        assert_eq!(prefs.select_dock_edge(0.9), ResolvedOskEdge::Top);
     }
 
     #[test]
@@ -683,80 +466,64 @@ mod tests {
         prefs.set_opacity_pct(150);
         assert_eq!(prefs.opacity_pct, OPACITY_PCT_MAX);
 
-        prefs.set_key_repeat_delay_ms(50);
-        assert_eq!(prefs.key_repeat_delay_ms, KEY_REPEAT_DELAY_MS_MIN);
-        prefs.set_key_repeat_delay_ms(5000);
-        assert_eq!(prefs.key_repeat_delay_ms, KEY_REPEAT_DELAY_MS_MAX);
-
-        prefs.set_key_repeat_interval_ms(1);
-        assert_eq!(prefs.key_repeat_interval_ms, KEY_REPEAT_INTERVAL_MS_MIN);
-        prefs.set_key_repeat_interval_ms(999);
-        assert_eq!(prefs.key_repeat_interval_ms, KEY_REPEAT_INTERVAL_MS_MAX);
+        prefs.set_trackpad_sensitivity_pct(10);
+        assert_eq!(prefs.trackpad_sensitivity_pct, TRACKPAD_SENSITIVITY_MIN);
+        prefs.set_trackpad_sensitivity_pct(250);
+        assert_eq!(prefs.trackpad_sensitivity_pct, TRACKPAD_SENSITIVITY_MAX);
 
         let raw = OskPreferences {
             scale_pct: 5,
             opacity_pct: 200,
-            key_repeat_delay_ms: 10,
-            key_repeat_interval_ms: 900,
+            trackpad_sensitivity_pct: 10,
             ..Default::default()
         }
         .sanitized();
         assert_eq!(raw.scale_pct, SCALE_PCT_MIN);
         assert_eq!(raw.opacity_pct, OPACITY_PCT_MAX);
-        assert_eq!(raw.key_repeat_delay_ms, KEY_REPEAT_DELAY_MS_MIN);
-        assert_eq!(raw.key_repeat_interval_ms, KEY_REPEAT_INTERVAL_MS_MAX);
+        assert_eq!(raw.trackpad_sensitivity_pct, TRACKPAD_SENSITIVITY_MIN);
     }
 
     #[test]
-    fn json_round_trip_clamping_and_fallback() {
+    fn json_round_trip_clamping_legacy_compat_and_fallback() {
         let original = OskPreferences {
             theme: OskThemePreset::OdinDark,
             position: OskPositionMode::DockTop,
             scale_pct: 115,
             opacity_pct: 85,
-            dual_thumb_mode: true,
             trackpad_sensitivity_pct: 140,
             key_hover_haptics: false,
-            key_repeat_delay_ms: 320,
-            key_repeat_interval_ms: 45,
             enabled_languages: vec![
                 OskInputLanguage::ZhCnPinyin,
-                OskInputLanguage::JaJpRomaji,
+                OskInputLanguage::RuRu,
                 OskInputLanguage::EnUsQwerty,
             ],
-            active_language: OskInputLanguage::JaJpRomaji,
-            pinyin_fuzzy_enabled: true,
-            pinyin_local_only: true,
         };
         let json = original.to_json().expect("serialize OskPreferences");
         let restored = OskPreferences::from_json(&json);
         assert_eq!(restored, original);
 
-        // Out-of-range values & empty languages in JSON are clamped and repaired.
-        let messy = r#"{
+        // Legacy fields from older osk_prefs.json schemas are ignored cleanly,
+        // while out-of-range values & empty languages are clamped and repaired.
+        let legacy_messy = r#"{
             "theme": "HighContrast",
             "position": "AutoAvoidFocus",
             "scale_pct": 255,
             "opacity_pct": 10,
+            "dual_thumb_mode": true,
             "key_repeat_delay_ms": 50,
             "key_repeat_interval_ms": 500,
-            "enabled_languages": [],
-            "active_language": "KoKr"
+            "pinyin_fuzzy_enabled": true,
+            "pinyin_local_only": true,
+            "active_language": "ZhCnPinyin",
+            "enabled_languages": []
         }"#;
-        let parsed = OskPreferences::from_json(messy);
+        let parsed = OskPreferences::from_json(legacy_messy);
         assert_eq!(parsed.theme, OskThemePreset::HighContrast);
         assert_eq!(parsed.scale_pct, SCALE_PCT_MAX);
         assert_eq!(parsed.opacity_pct, OPACITY_PCT_MIN);
-        assert_eq!(parsed.key_repeat_delay_ms, KEY_REPEAT_DELAY_MS_MIN);
-        assert_eq!(parsed.key_repeat_interval_ms, KEY_REPEAT_INTERVAL_MS_MAX);
         assert_eq!(
             parsed.enabled_languages,
             vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty]
-        );
-        assert_eq!(parsed.active_language, OskInputLanguage::ZhCnPinyin);
-        assert!(
-            parsed.pinyin_local_only,
-            "omitted pinyin_local_only must default to true"
         );
 
         // Corrupt JSON falls back cleanly to defaults.
@@ -828,10 +595,6 @@ mod tests {
                 pos.display_name(i18n::Lang::SimplifiedChinese),
                 pos.display_name_zh_cn()
             );
-        }
-        for edge in ResolvedOskEdge::ALL {
-            assert!(!edge.display_name_en().is_empty());
-            assert!(!edge.display_name_zh_cn().is_empty());
         }
         for lang in OskInputLanguage::ALL {
             assert!(!lang.bcp47().is_empty());
