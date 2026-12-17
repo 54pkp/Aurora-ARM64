@@ -4657,6 +4657,53 @@ fn toasts_hud(
     );
 }
 
+fn steam_hud_toast_spec(
+    toast: &crate::app::Toast,
+    hide_chat_previews: bool,
+    main_now: f64,
+) -> Option<crate::bigpicture::steam_skin_overlay::SteamToastSpec> {
+    use crate::bigpicture::steam_skin_overlay::{SteamToastKind, SteamToastSpec};
+    let is_feedback = toast.is_feedback();
+    let (title, body) = if is_feedback {
+        let (raw_title, raw_body) = toast.display_parts(false);
+        achievement_notifications::format_hud_toast(&raw_title, &raw_body, false)
+    } else {
+        let (raw_title, raw_body) = toast.display_parts(hide_chat_previews);
+        achievement_notifications::format_hud_toast(&raw_title, &raw_body, hide_chat_previews)
+    };
+    if title.is_empty() && body.is_empty() {
+        return None;
+    }
+    let remaining_ms = toast_remaining_ms(toast.until, main_now);
+    let duration_ms = 4000_u32;
+    let elapsed_ms = duration_ms
+        .saturating_sub(remaining_ms)
+        .clamp(250, duration_ms.saturating_sub(1));
+    let (kind, hide_preview) = if is_feedback {
+        (
+            SteamToastKind::SystemFeedback {
+                title,
+                subtitle: body,
+            },
+            false,
+        )
+    } else {
+        (
+            SteamToastKind::FriendStatus {
+                display_name_redacted: title,
+                status_text: body,
+            },
+            hide_chat_previews,
+        )
+    };
+    Some(SteamToastSpec {
+        kind,
+        elapsed_ms,
+        duration_ms,
+        hide_preview,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_toasts_hud(
     toasts: &[crate::app::Toast],
@@ -4679,7 +4726,7 @@ fn render_toasts_hud(
     let max_h = achievement_notifications::toast_max_height(content.height());
     if steam_skin {
         use crate::bigpicture::steam_skin_overlay::{
-            self, SteamToastKind, SteamToastSpec, TOAST_HEIGHT, TOAST_MARGIN, TOAST_WIDTH,
+            self, TOAST_HEIGHT, TOAST_MARGIN, TOAST_WIDTH,
         };
         let base_bottom_offset = if achievement_shown && corner == ToastCorner::BottomRight {
             max_h + 18.0
@@ -4695,28 +4742,9 @@ fn render_toasts_hud(
             .show(ctx, |ui| {
                 let p = ui.painter();
                 for (idx, toast) in toasts.iter().rev().take(3).enumerate() {
-                    let (raw_title, raw_body) = toast.display_parts(hide_chat_previews);
-                    let (title, body) = achievement_notifications::format_hud_toast(
-                        &raw_title,
-                        &raw_body,
-                        hide_chat_previews,
-                    );
-                    if title.is_empty() && body.is_empty() {
+                    let Some(spec) = steam_hud_toast_spec(toast, hide_chat_previews, main_now)
+                    else {
                         continue;
-                    }
-                    let remaining_ms = toast_remaining_ms(toast.until, main_now);
-                    let duration_ms = 4000_u32;
-                    let elapsed_ms = duration_ms
-                        .saturating_sub(remaining_ms)
-                        .clamp(250, duration_ms.saturating_sub(1));
-                    let spec = SteamToastSpec {
-                        kind: SteamToastKind::FriendStatus {
-                            display_name_redacted: title,
-                            status_text: body,
-                        },
-                        elapsed_ms,
-                        duration_ms,
-                        hide_preview: hide_chat_previews,
                     };
                     let slot_vp = match corner {
                         ToastCorner::BottomRight => {
@@ -5393,5 +5421,40 @@ mod overlay_page_tests {
             session_ctx.data(|d| d.get_temp::<ActiveSkin>(egui::Id::unique("aurora_active_skin"))),
             Some(ActiveSkin::AuroraDefault)
         );
+    }
+
+    #[test]
+    fn steam_hud_toast_routes_feedback_vs_chat_under_hide_previews() {
+        use crate::bigpicture::steam_skin_overlay::SteamToastKind;
+
+        let feedback = crate::app::Toast::feedback_for_test("Screenshot saved", "TUNIC", 504.5);
+        let fb_spec = steam_hud_toast_spec(&feedback, true, 500.0)
+            .expect("feedback toast must produce a SteamToastSpec");
+        assert!(
+            matches!(fb_spec.kind, SteamToastKind::SystemFeedback { .. }),
+            "feedback toast must route to SteamToastKind::SystemFeedback"
+        );
+        assert!(!fb_spec.hide_preview);
+        let (fb_tag, fb_title, fb_body) = fb_spec.resolved_copy();
+        assert_eq!(fb_tag, i18n::t!("Notifications"));
+        assert_ne!(fb_tag, i18n::t!("Friends"));
+        assert_ne!(fb_tag, "好友");
+        assert_eq!(fb_title, "Screenshot saved");
+        assert_eq!(fb_body, "TUNIC");
+
+        let chat = crate::app::Toast::chat_for_test("Alice_Secret", "Secret message", 504.5);
+        let chat_spec = steam_hud_toast_spec(&chat, true, 500.0)
+            .expect("chat toast must produce a SteamToastSpec");
+        assert!(
+            matches!(chat_spec.kind, SteamToastKind::FriendStatus { .. }),
+            "chat toast must remain SteamToastKind::FriendStatus"
+        );
+        assert!(chat_spec.hide_preview);
+        let (chat_tag, chat_title, chat_body) = chat_spec.resolved_copy();
+        assert_eq!(chat_tag, i18n::t!("Friends"));
+        assert_eq!(chat_title, i18n::t!("Friend notification"));
+        assert_eq!(chat_body, i18n::t!("Notification content hidden"));
+        assert!(!chat_title.contains("Alice_Secret"));
+        assert!(!chat_body.contains("Secret message"));
     }
 }
