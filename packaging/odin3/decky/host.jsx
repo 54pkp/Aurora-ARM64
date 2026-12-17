@@ -579,6 +579,18 @@ function openFilePicker(
   max=undefined
 ){
   if(!alive||failed)return unavailable();
+  if(selectionType&&typeof selectionType==="object"){
+    const o=selectionType;
+    selectionType=o.selectionType??(o.bSelectFolder?1:0);
+    startPath=o.startPath??o.strInitialFile??"";
+    includeFiles=o.includeFiles??(selectionType!==1);
+    includeFolders=o.includeFolders??true;
+    filter=o.filter??o.fileRegex;
+    validFileExtensions=o.validFileExtensions;
+    defaultHidden=o.defaultHidden??false;
+    allowAllFiles=o.allowAllFiles??true;
+    max=o.max??o.maxDepth;
+  }
   return request("open_file_picker",{
     selectionType:typeof selectionType==="number"&&Number.isFinite(selectionType)?selectionType:0,
     startPath:typeof startPath==="string"?startPath:"",

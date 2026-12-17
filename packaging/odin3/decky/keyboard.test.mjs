@@ -218,3 +218,40 @@ test("a failed bridge releases the field immediately and permits another request
   cancelWebKeyboard();
   assert.equal(observers.size, 0);
 });
+
+test("HTML5 url, email, number and tel inputs are admitted with null-selection and InvalidStateError safety", () => {
+  for (const type of ["url", "tel"]) {
+    const field = Object.assign(new Field(), {type, value: "https://example.test", selectionStart: 0, selectionEnd: 5});
+    const id = open(field);
+    assert.equal(packets.at(-1).inputType, "text");
+    assert.equal(packets.at(-1).secret, false);
+    const applied = [];
+    finishWebKeyboard({id, value: "https://aurora.test", caret: 19}, v => { applied.push(v); field.value = v; });
+    assert.deepEqual(applied, ["https://aurora.test"]);
+  }
+  for (const [type, initial, updated] of [
+    ["email", "deck@example.test", "odin@example.test"],
+    ["number", "42", "120"],
+  ]) {
+    const field = Object.assign(new Field(), {type, value: initial, selectionStart: null, selectionEnd: null});
+    field.setSelectionRange = () => { throw new DOMException("InvalidStateError", "InvalidStateError"); };
+    const id = open(field);
+    assert.deepEqual(packets.at(-1), {
+      type: "keyboard", id, secret: false, value: initial,
+      selectionStart: 0, selectionEnd: initial.length, maxLength: -1, inputType: "text",
+    });
+    const applied = [];
+    finishWebKeyboard({id, value: updated, caret: updated.length}, v => { applied.push(v); field.value = v; });
+    assert.deepEqual(applied, [updated]);
+  }
+  // Protected-field guards still apply to new HTML5 types.
+  const secretEmail = Object.assign(new Field(), {type: "email", selectionStart: null, selectionEnd: null});
+  secretEmail.attrs.set("autocomplete", "email");
+  Object.defineProperty(secretEmail, "value", {get: () => assert.fail("read protected email value")});
+  const sid = open(secretEmail);
+  assert.equal(packets.at(-1).secret, true);
+  assert.equal(packets.at(-1).inputType, "password");
+  assert.equal(packets.at(-1).value, "");
+  cancelWebKeyboard();
+  assert.ok(sid > 0);
+});

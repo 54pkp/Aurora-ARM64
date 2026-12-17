@@ -93,6 +93,18 @@ mod native_modal {
             name: String,
             appid_count: usize,
         },
+        CollectionRemove {
+            plugin_name: String,
+            name: String,
+            appid_count: usize,
+            delete_collection: bool,
+        },
+        CustomArtwork {
+            plugin_name: String,
+            appid: u32,
+            slot: String,
+            clear: bool,
+        },
         DeckyBackendCall {
             plugin_name: String,
             route: String,
@@ -470,6 +482,15 @@ mod services {
         pub start_path: String,
     }
 
+    #[derive(Clone, Debug, Default)]
+    pub struct CustomArtworkRequest {
+        pub appid: u32,
+        pub asset_type: u8,
+        pub slot: &'static str,
+        pub ext: &'static str,
+        pub bytes: Vec<u8>,
+    }
+
     #[derive(Clone, Debug)]
     pub enum HostServiceAction {
         OpenFilePicker(FilePickerRequest),
@@ -487,6 +508,54 @@ mod services {
         _method: &str,
         _args: &Value,
     ) -> std::result::Result<HostServiceAction, ServiceError> {
+        Err(ServiceError::Unsupported)
+    }
+
+    pub fn parse_set_custom_artwork_args(
+        _args: &Value,
+    ) -> std::result::Result<CustomArtworkRequest, ServiceError> {
+        Err(ServiceError::Unsupported)
+    }
+
+    pub fn parse_clear_custom_artwork_args(
+        _args: &Value,
+    ) -> std::result::Result<(u32, u8, &'static str), ServiceError> {
+        Err(ServiceError::Unsupported)
+    }
+
+    pub fn save_custom_artwork(
+        _req: &CustomArtworkRequest,
+    ) -> std::result::Result<String, ServiceError> {
+        Err(ServiceError::Unsupported)
+    }
+
+    pub fn clear_custom_artwork(
+        _appid: u32,
+        _asset_type: u8,
+    ) -> std::result::Result<bool, ServiceError> {
+        Err(ServiceError::Unsupported)
+    }
+
+    pub fn prune_local_collection_members(
+        _owner: u64,
+        _name: &str,
+        _keep_appids: &[u32],
+    ) -> std::result::Result<usize, ServiceError> {
+        Err(ServiceError::Unsupported)
+    }
+
+    pub fn remove_apps_from_local_collection(
+        _owner: u64,
+        _name: &str,
+        _remove_appids: &[u32],
+    ) -> std::result::Result<(String, usize), ServiceError> {
+        Err(ServiceError::Unsupported)
+    }
+
+    pub fn delete_local_collection(
+        _owner: u64,
+        _name: &str,
+    ) -> std::result::Result<bool, ServiceError> {
         Err(ServiceError::Unsupported)
     }
 

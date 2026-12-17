@@ -120,6 +120,9 @@ pub(super) struct Host {
 // stalled bundle load or loader handshake never leaves the view stuck forever.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const TELEMETRY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+// Bounded recent user-interaction window permitting modal auto-focused inputs
+// without allowing unsolicited background keyboard popups.
+const KEYBOARD_GESTURE_WINDOW: Duration = Duration::from_millis(2500);
 
 impl Drop for Host {
     fn drop(&mut self) {
@@ -613,7 +616,17 @@ impl Host {
             return true;
         }
         let Some(k) = key(p) else { return false };
-        if p == Press::A {
+        if !self.read_only
+            && matches!(
+                p,
+                Press::A
+                    | Press::X
+                    | Press::Y
+                    | Press::Start
+                    | Press::Select
+                    | Press::Move(_)
+            )
+        {
             self.gesture = Some(Instant::now());
         }
         self.page_best_effort("key", json!(k));
@@ -649,7 +662,7 @@ impl Host {
         if v["cancel"] == true
             || (!self.read_only
                 && self.reviews.is_empty()
-                && self.gesture.take().is_some_and(|t| t.elapsed() < Duration::from_millis(1400)))
+                && self.gesture.take().is_some_and(|t| t.elapsed() <= KEYBOARD_GESTURE_WINDOW))
         {
             let was_open = self.editing();
             if let Some(result) = self.editor.message(&v) {
@@ -2059,5 +2072,57 @@ mod tests {
             assert!(h.input(Press::B));
             assert!(matches!(input.try_recv(), Ok(Action::Decide(got, false)) if got == id));
         }
+    }
+
+    #[test]
+    fn modal_autofocus_keyboard_respects_2500ms_gesture_window() {
+        let (mut h, _events, mut input) = harness();
+        let req = |id| {
+            json!({
+                "type": "keyboard",
+                "id": id,
+                "value": "",
+                "secret": false,
+                "inputType": "text",
+                "selectionStart": 0,
+                "selectionEnd": 0,
+                "maxLength": -1
+            })
+        };
+
+        // Unsolicited background request without user interaction is rejected.
+        h.keyboard_request(req(101));
+        assert!(!h.editing());
+        assert!(matches!(
+            input.try_recv(),
+            Ok(Action::Page(v)) if v["action"] == "input" && v["data"]["id"] == 101 && v["data"]["cancel"] == true
+        ));
+
+        // Expired gesture (>2500ms) is rejected.
+        h.gesture = Instant::now().checked_sub(Duration::from_millis(2600));
+        h.keyboard_request(req(102));
+        assert!(!h.editing());
+        assert!(matches!(
+            input.try_recv(),
+            Ok(Action::Page(v)) if v["action"] == "input" && v["data"]["id"] == 102 && v["data"]["cancel"] == true
+        ));
+
+        // Recent gesture within 2500ms admits modal auto-focused input.
+        h.gesture = Instant::now().checked_sub(Duration::from_millis(1800));
+        h.keyboard_request(req(103));
+        assert!(h.editing());
+        assert!(h.gesture.is_none());
+
+        // Read-only panel rejects even with fresh gesture.
+        h.keyboard_request(json!({"type":"keyboard","id":103,"cancel":true}));
+        assert!(!h.editing());
+        h.read_only = true;
+        h.gesture = Some(Instant::now());
+        h.keyboard_request(req(104));
+        assert!(!h.editing());
+        assert!(matches!(
+            input.try_recv(),
+            Ok(Action::Page(v)) if v["action"] == "input" && v["data"]["id"] == 104 && v["data"]["cancel"] == true
+        ));
     }
 }

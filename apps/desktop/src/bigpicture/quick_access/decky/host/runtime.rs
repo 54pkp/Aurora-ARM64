@@ -2820,9 +2820,16 @@ async fn serve<'a>(
                                         Ok(Ok(native_modal::NativeModalOutcome::Confirmed)) => {
                                             let name_copy = name.clone();
                                             match tokio::task::spawn_blocking(move || {
-                                                crate::bigpicture::collections::upsert_local_shelf_collection(
+                                                let (shelf_id, _) =
+                                                    crate::bigpicture::collections::upsert_local_shelf_collection(
+                                                        owner_id, &name, &appids,
+                                                    )
+                                                    .map_err(|_| ())?;
+                                                let count = services::prune_local_collection_members(
                                                     owner_id, &name, &appids,
                                                 )
+                                                .map_err(|_| ())?;
+                                                Ok::<(String, usize), ()>((shelf_id, count))
                                             })
                                             .await
                                             {
@@ -2834,6 +2841,264 @@ async fn serve<'a>(
                                                         "count": count,
                                                         "name": name_copy,
                                                     }))
+                                                }
+                                                _ => Err(CallError::Service(t!("Aurora service unavailable"))),
+                                            }
+                                        }
+                                        _ => Err(CallError::Service(t!("Not approved"))),
+                                    };
+                                    (id, res)
+                                }),
+                            );
+                            continue;
+                        }
+                        if method == "collection_remove_apps" {
+                            if fixture || npu_locked {
+                                reply(write, id, Err(t!("Permission denied"))).await?;
+                                continue;
+                            }
+                            let Some(owner_id) = owner else {
+                                reply(write, id, Err(t!("Not approved"))).await?;
+                                continue;
+                            };
+                            let (name, appids) = match parse_collection_sync_args(&msg["args"]) {
+                                Ok(parsed) => parsed,
+                                Err(err) => {
+                                    reply(write, id, Err(err)).await?;
+                                    continue;
+                                }
+                            };
+                            let Some(hub) = lookup_modal_hub(&client.ctx) else {
+                                reply(write, id, Err(t!("Aurora service unavailable"))).await?;
+                                continue;
+                            };
+                            if calls.len() >= PENDING {
+                                reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            }
+                            let Some(rx) = hub.request(
+                                view_token,
+                                native_modal::NativeModalKind::CollectionRemove {
+                                    plugin_name: plugin_name.to_owned(),
+                                    name: name.clone(),
+                                    appid_count: appids.len(),
+                                    delete_collection: false,
+                                },
+                            ) else {
+                                reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            };
+                            client.ctx.request_repaint();
+                            next_call += 1;
+                            call_ids.insert(id, next_call);
+                            call_gens.insert(next_call, fence.generation());
+                            calls.insert(
+                                next_call,
+                                Box::pin(async move {
+                                    let res = match timeout(REVIEW_MAX, rx).await {
+                                        Ok(Ok(native_modal::NativeModalOutcome::Confirmed)) => {
+                                            let name_copy = name.clone();
+                                            match tokio::task::spawn_blocking(move || {
+                                                services::remove_apps_from_local_collection(
+                                                    owner_id, &name, &appids,
+                                                )
+                                            })
+                                            .await
+                                            {
+                                                Ok(Ok((shelf_id, count))) => {
+                                                    hub.set_status_toast(t!("Updated Aurora local shelf"));
+                                                    Ok(json!({
+                                                        "ok": true,
+                                                        "id": shelf_id,
+                                                        "count": count,
+                                                        "name": name_copy,
+                                                    }))
+                                                }
+                                                _ => Err(CallError::Service(t!("Aurora service unavailable"))),
+                                            }
+                                        }
+                                        _ => Err(CallError::Service(t!("Not approved"))),
+                                    };
+                                    (id, res)
+                                }),
+                            );
+                            continue;
+                        }
+                        if method == "collection_delete_local" {
+                            if fixture || npu_locked {
+                                reply(write, id, Err(t!("Permission denied"))).await?;
+                                continue;
+                            }
+                            let Some(owner_id) = owner else {
+                                reply(write, id, Err(t!("Not approved"))).await?;
+                                continue;
+                            };
+                            let Some(name) = msg["args"]["name"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+                                .map(str::to_owned)
+                            else {
+                                reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                continue;
+                            };
+                            let Some(hub) = lookup_modal_hub(&client.ctx) else {
+                                reply(write, id, Err(t!("Aurora service unavailable"))).await?;
+                                continue;
+                            };
+                            if calls.len() >= PENDING {
+                                reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            }
+                            let Some(rx) = hub.request(
+                                view_token,
+                                native_modal::NativeModalKind::CollectionRemove {
+                                    plugin_name: plugin_name.to_owned(),
+                                    name: name.clone(),
+                                    appid_count: 0,
+                                    delete_collection: true,
+                                },
+                            ) else {
+                                reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            };
+                            client.ctx.request_repaint();
+                            next_call += 1;
+                            call_ids.insert(id, next_call);
+                            call_gens.insert(next_call, fence.generation());
+                            calls.insert(
+                                next_call,
+                                Box::pin(async move {
+                                    let res = match timeout(REVIEW_MAX, rx).await {
+                                        Ok(Ok(native_modal::NativeModalOutcome::Confirmed)) => {
+                                            match tokio::task::spawn_blocking(move || {
+                                                services::delete_local_collection(owner_id, &name)
+                                            })
+                                            .await
+                                            {
+                                                Ok(Ok(deleted)) => {
+                                                    hub.set_status_toast(t!("Deleted Aurora local shelf"));
+                                                    Ok(json!({ "ok": true, "deleted": deleted }))
+                                                }
+                                                _ => Err(CallError::Service(t!("Aurora service unavailable"))),
+                                            }
+                                        }
+                                        _ => Err(CallError::Service(t!("Not approved"))),
+                                    };
+                                    (id, res)
+                                }),
+                            );
+                            continue;
+                        }
+                        if method == "set_custom_artwork" {
+                            if fixture || npu_locked {
+                                reply(write, id, Err(t!("Permission denied"))).await?;
+                                continue;
+                            }
+                            let req = match services::parse_set_custom_artwork_args(&msg["args"]) {
+                                Ok(parsed) => parsed,
+                                Err(_) => {
+                                    reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                    continue;
+                                }
+                            };
+                            let Some(hub) = lookup_modal_hub(&client.ctx) else {
+                                reply(write, id, Err(t!("Aurora service unavailable"))).await?;
+                                continue;
+                            };
+                            if calls.len() >= PENDING {
+                                reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            }
+                            let Some(rx) = hub.request(
+                                view_token,
+                                native_modal::NativeModalKind::CustomArtwork {
+                                    plugin_name: plugin_name.to_owned(),
+                                    appid: req.appid,
+                                    slot: req.slot.to_owned(),
+                                    clear: false,
+                                },
+                            ) else {
+                                reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            };
+                            client.ctx.request_repaint();
+                            next_call += 1;
+                            call_ids.insert(id, next_call);
+                            call_gens.insert(next_call, fence.generation());
+                            calls.insert(
+                                next_call,
+                                Box::pin(async move {
+                                    let res = match timeout(REVIEW_MAX, rx).await {
+                                        Ok(Ok(native_modal::NativeModalOutcome::Confirmed)) => {
+                                            match tokio::task::spawn_blocking(move || {
+                                                services::save_custom_artwork(&req)
+                                            })
+                                            .await
+                                            {
+                                                Ok(Ok(path)) => {
+                                                    hub.set_status_toast(t!("Saved Aurora custom artwork"));
+                                                    Ok(json!({ "ok": true, "path": path }))
+                                                }
+                                                _ => Err(CallError::Service(t!("Aurora service unavailable"))),
+                                            }
+                                        }
+                                        _ => Err(CallError::Service(t!("Not approved"))),
+                                    };
+                                    (id, res)
+                                }),
+                            );
+                            continue;
+                        }
+                        if method == "clear_custom_artwork" {
+                            if fixture || npu_locked {
+                                reply(write, id, Err(t!("Permission denied"))).await?;
+                                continue;
+                            }
+                            let (appid, asset_type, slot) = match services::parse_clear_custom_artwork_args(&msg["args"]) {
+                                Ok(parsed) => parsed,
+                                Err(_) => {
+                                    reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                    continue;
+                                }
+                            };
+                            let Some(hub) = lookup_modal_hub(&client.ctx) else {
+                                reply(write, id, Err(t!("Aurora service unavailable"))).await?;
+                                continue;
+                            };
+                            if calls.len() >= PENDING {
+                                reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            }
+                            let Some(rx) = hub.request(
+                                view_token,
+                                native_modal::NativeModalKind::CustomArtwork {
+                                    plugin_name: plugin_name.to_owned(),
+                                    appid,
+                                    slot: slot.to_owned(),
+                                    clear: true,
+                                },
+                            ) else {
+                                reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            };
+                            client.ctx.request_repaint();
+                            next_call += 1;
+                            call_ids.insert(id, next_call);
+                            call_gens.insert(next_call, fence.generation());
+                            calls.insert(
+                                next_call,
+                                Box::pin(async move {
+                                    let res = match timeout(REVIEW_MAX, rx).await {
+                                        Ok(Ok(native_modal::NativeModalOutcome::Confirmed)) => {
+                                            match tokio::task::spawn_blocking(move || {
+                                                services::clear_custom_artwork(appid, asset_type)
+                                            })
+                                            .await
+                                            {
+                                                Ok(Ok(removed)) => {
+                                                    hub.set_status_toast(t!("Cleared Aurora custom artwork"));
+                                                    Ok(json!({ "ok": true, "removed": removed }))
                                                 }
                                                 _ => Err(CallError::Service(t!("Aurora service unavailable"))),
                                             }

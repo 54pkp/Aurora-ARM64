@@ -45,8 +45,8 @@ const MAX_STAGE_DIRS: usize = 256;
 const MAX_STAGE_FILES: usize = 1024;
 const MAX_STAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STAGE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_ZIP_BYTES: u64 = MAX_STAGE_TOTAL_BYTES;
-const MAX_STORE_CATALOG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ZIP_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_STORE_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STORE_ENTRIES: usize = 256;
 const DECKY_STORE_PLUGINS_URL: &str = "https://plugins.deckbrew.xyz/plugins";
 const DECKY_STORE_CDN_PREFIX: &str = "https://cdn.tzatzikiweeb.moe/file/steam-deck-homebrew/versions/";
@@ -1306,8 +1306,17 @@ fn find_live_plugin_dir(plugins_root: &Path, plugin_name: &str) -> Result<String
 pub(super) struct StorePluginEntry {
     pub name: String,
     pub author: String,
+    pub description: String,
+    pub tags: Vec<String>,
     pub version: String,
     pub download_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StoreUpdateCandidate {
+    pub plugin_name: String,
+    pub installed_version: String,
+    pub available: StorePluginEntry,
 }
 
 /// Validate a remote Decky Store / direct HTTPS `.zip` URL fail-closed.
@@ -1432,6 +1441,10 @@ struct RawStorePlugin {
     #[serde(default)]
     author: Option<String>,
     #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
     versions: Vec<RawStoreVersion>,
 }
 
@@ -1466,6 +1479,9 @@ pub(super) async fn fetch_decky_store_catalog() -> Result<Vec<StorePluginEntry>,
 }
 
 fn parse_store_catalog_json(bytes: &[u8]) -> Result<Vec<StorePluginEntry>, StageError> {
+    if bytes.len() > MAX_STORE_CATALOG_BYTES {
+        return Err(StageError::LimitExceeded("store catalog size"));
+    }
     let raw: Vec<RawStorePlugin> = serde_json::from_slice(bytes)
         .map_err(|_| StageError::CorruptManifest("invalid store catalog json"))?;
     let mut out = Vec::new();
@@ -1504,14 +1520,83 @@ fn parse_store_catalog_json(bytes: &[u8]) -> Result<Vec<StorePluginEntry>, Stage
             .author
             .filter(|a| displayable(a))
             .unwrap_or_else(|| "Unknown".to_owned());
+        let description = plugin
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty() && displayable(d))
+            .map(|d| d.chars().take(160).collect::<String>())
+            .unwrap_or_default();
+        let tags = plugin
+            .tags
+            .into_iter()
+            .filter(|tag| !tag.trim().is_empty() && displayable(tag))
+            .take(8)
+            .collect();
         out.push(StorePluginEntry {
             name: plugin.name,
             author,
+            description,
+            tags,
             version: latest.name.clone(),
             download_url,
         });
     }
     Ok(out)
+}
+
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn is_newer_store_version(installed: &str, latest: &str) -> bool {
+    let inst = installed.trim();
+    let lat = latest.trim();
+    if inst.is_empty() || lat.is_empty() || inst == lat {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (parse_semver_tuple(inst), parse_semver_tuple(lat)) {
+        return b > a;
+    }
+    // Non-semver version strings: flag as update available when distinct.
+    true
+}
+
+/// Compare installed plugins `(name, version)` against the Decky Store catalog,
+/// returning actionable update candidates while unconditionally excluding
+/// `Odin3 NPU Power 0.1.1` and any NPU-locked identifier.
+pub(super) fn compute_available_updates(
+    installed: &[(String, String)],
+    catalog: &[StorePluginEntry],
+) -> Vec<StoreUpdateCandidate> {
+    let mut updates = Vec::new();
+    for (name, installed_version) in installed {
+        if is_npu_locked(name) {
+            continue;
+        }
+        let Some(store_entry) = catalog.iter().find(|entry| {
+            !is_npu_locked(&entry.name) && entry.name.eq_ignore_ascii_case(name)
+        }) else {
+            continue;
+        };
+        if is_newer_store_version(installed_version, &store_entry.version) {
+            updates.push(StoreUpdateCandidate {
+                plugin_name: name.clone(),
+                installed_version: installed_version.clone(),
+                available: store_entry.clone(),
+            });
+        }
+    }
+    updates
 }
 
 /// Compute the deterministic canonical SHA-256 digest for a validated plugin
@@ -3621,13 +3706,37 @@ with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as zf:
         );
 
         let catalog_json = br#"[
-            {"name":"Odin3 NPU Power","author":"Locked","versions":[{"name":"0.2.0","hash":"aaaa1111"}]},
-            {"name":"CSS Loader","author":"DeckThemes","versions":[{"name":"2.1.0","hash":"bbbb2222"}]}
+            {"name":"Odin3 NPU Power","author":"Locked","description":"NPU","versions":[{"name":"0.2.0","hash":"aaaa1111"}]},
+            {"name":"CSS Loader","author":"DeckThemes","description":"Customize Steam UI themes","tags":["UI","Themes"],"versions":[{"name":"2.1.0","hash":"bbbb2222"}]},
+            {"name":"SteamGridDB","author":"SteamGridDB","description":"Custom artwork","tags":["Artwork"],"versions":[{"name":"1.5.0","hash":"cccc3333"}]}
         ]"#;
         let parsed = parse_store_catalog_json(catalog_json).unwrap();
-        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].name, "CSS Loader");
         assert_eq!(parsed[0].version, "2.1.0");
+        assert_eq!(parsed[0].description, "Customize Steam UI themes");
+        assert_eq!(parsed[0].tags, vec!["UI", "Themes"]);
         assert!(parsed[0].download_url.starts_with(DECKY_STORE_CDN_PREFIX));
+
+        // 2 MiB catalog JSON cap enforced fail-closed.
+        let oversized = vec![b' '; MAX_STORE_CATALOG_BYTES + 1];
+        assert_eq!(
+            parse_store_catalog_json(&oversized),
+            Err(StageError::LimitExceeded("store catalog size"))
+        );
+        assert_eq!(MAX_STORE_CATALOG_BYTES, 2 * 1024 * 1024);
+        assert_eq!(MAX_ZIP_BYTES, 32 * 1024 * 1024);
+
+        // Bulk update checker flags outdated plugins, skips up-to-date ones, and never touches Odin3 NPU Power.
+        let installed = vec![
+            ("Odin3 NPU Power".to_owned(), "0.1.1".to_owned()),
+            ("CSS Loader".to_owned(), "2.0.0".to_owned()),
+            ("SteamGridDB".to_owned(), "1.5.0".to_owned()),
+        ];
+        let updates = compute_available_updates(&installed, &parsed);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].plugin_name, "CSS Loader");
+        assert_eq!(updates[0].installed_version, "2.0.0");
+        assert_eq!(updates[0].available.version, "2.1.0");
     }
 }

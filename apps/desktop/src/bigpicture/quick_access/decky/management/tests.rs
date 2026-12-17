@@ -240,3 +240,43 @@ async fn rollback_commit_clears_quarantine_and_uninstall_notice_is_localized() {
     });
     assert!(uninstall_notice.is_some());
 }
+
+#[test]
+fn bulk_update_check_flags_outdated_plugins_and_preserves_npu_immutability() {
+    let store = vec![
+        staging::StorePluginEntry {
+            name: "Odin3 NPU Power".into(),
+            author: "Locked".into(),
+            description: "Should never update".into(),
+            tags: vec![],
+            version: "0.9.9".into(),
+            download_url: "https://plugins.deckbrew.xyz/plugins/npu.zip".into(),
+        },
+        staging::StorePluginEntry {
+            name: "CSS Loader".into(),
+            author: "DeckThemes".into(),
+            description: "Themes".into(),
+            tags: vec!["UI".into()],
+            version: "2.2.0".into(),
+            download_url: "https://plugins.deckbrew.xyz/plugins/css.zip".into(),
+        },
+        staging::StorePluginEntry {
+            name: "TabMaster".into(),
+            author: "Tormak".into(),
+            description: "Library tabs".into(),
+            tags: vec!["Library".into()],
+            version: "1.4.0".into(),
+            download_url: "https://plugins.deckbrew.xyz/plugins/tab.zip".into(),
+        },
+    ];
+    let installed = vec![
+        ("Odin3 NPU Power".into(), "0.1.1".into()),
+        ("CSS Loader".into(), "2.1.0".into()),
+        ("TabMaster".into(), "1.4.0".into()),
+    ];
+    let updates = staging::compute_available_updates(&installed, &store);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].plugin_name, "CSS Loader");
+    assert_eq!(updates[0].installed_version, "2.1.0");
+    assert_eq!(updates[0].available.version, "2.2.0");
+}

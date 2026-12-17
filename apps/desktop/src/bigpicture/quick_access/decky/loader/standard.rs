@@ -9,12 +9,13 @@ use super::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant as StdInstant};
-use tokio::sync::{Mutex, MutexGuard, mpsc, oneshot};
+use tokio::sync::{MutexGuard, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_tungstenite::tungstenite::Message;
@@ -25,6 +26,95 @@ const CALL_TIME: Duration = Duration::from_secs(10);
 const CLOSE_TIME: Duration = Duration::from_millis(300);
 const VERIFY_CACHE_TTL: Duration = Duration::from_secs(30);
 const NPU: &str = "Odin3 NPU Power";
+/// Bounded drop-oldest ring buffer capacity for `decky.emit` bursts.
+pub(in super::super) const EVENT_RING_CAPACITY: usize = 64;
+
+struct EventRingState {
+    queue: VecDeque<Event>,
+    closed: bool,
+    dropped: u64,
+}
+
+/// Bounded drop-oldest ring buffer for `loader/plugin_event` bursts.
+/// Prevents bursty plugins (PowerTools, CSS Loader, Decky Recorder) from
+/// overflowing a fixed channel and killing the Loader WebSocket session,
+/// while preserving fail-closed revocation when the view closes.
+struct EventRing {
+    state: std::sync::Mutex<EventRingState>,
+    notify: Notify,
+    closed_notify: Notify,
+}
+
+impl EventRing {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(EventRingState {
+                queue: VecDeque::with_capacity(EVENT_RING_CAPACITY),
+                closed: false,
+                dropped: 0,
+            }),
+            notify: Notify::new(),
+            closed_notify: Notify::new(),
+        })
+    }
+
+    fn push(&self, event: Event) -> Result<bool, Failure> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Err(Failure::Interrupted);
+        }
+        let mut dropped_oldest = false;
+        while state.queue.len() >= EVENT_RING_CAPACITY {
+            state.queue.pop_front();
+            state.dropped = state.dropped.saturating_add(1);
+            dropped_oldest = true;
+        }
+        state.queue.push_back(event);
+        drop(state);
+        self.notify.notify_one();
+        Ok(dropped_oldest)
+    }
+
+    async fn recv(&self) -> Result<Event, Failure> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.closed {
+                    return Err(Failure::Interrupted);
+                }
+                if let Some(event) = state.queue.pop_front() {
+                    return Ok(event);
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.queue.clear();
+        drop(state);
+        self.notify.notify_waiters();
+        self.closed_notify.notify_waiters();
+    }
+
+    async fn closed(&self) {
+        loop {
+            let notified = self.closed_notify.notified();
+            if self.state.lock().unwrap_or_else(|e| e.into_inner()).closed {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    #[cfg(test)]
+    fn dropped_count(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).dropped
+    }
+}
 
 /// Maximum serialized byte size for reviewable RPC arguments (64 KiB).
 /// Replaces the legacy 512-char hard rejection while keeping previews bounded.
@@ -483,7 +573,7 @@ pub(in super::super) struct Session {
     reads: &'static [(&'static str, &'static str, &'static str)],
     last_confirmation: AtomicU64,
     commands: mpsc::Sender<Call>,
-    events: Mutex<mpsc::Receiver<Event>>,
+    events: Arc<EventRing>,
     worker: JoinHandle<()>,
 }
 
@@ -717,21 +807,11 @@ impl Session {
     }
 
     pub(in super::super) async fn next_event(&self) -> Result<Event, Failure> {
-        let mut events = self.events.lock().await;
-        if events.is_closed() {
-            return Err(Failure::Interrupted);
-        }
-        // recv can still drain a buffered event if the sender closed while
-        // this task was asleep. Never deliver it to an invalidated view.
-        let event = events.recv().await.ok_or(Failure::Interrupted)?;
-        if events.is_closed() {
-            return Err(Failure::Interrupted);
-        }
-        Ok(event)
+        self.events.recv().await
     }
 
     pub(in super::super) async fn close(mut self) {
-        self.events.get_mut().close();
+        self.events.close();
         if timeout(CLOSE_TIME, &mut self.worker).await.is_err() {
             // abort() alone does not guarantee the connection lease is free.
             self.worker.abort();
@@ -782,11 +862,11 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
 ) -> Result<Session, Failure> {
     let identity = Arc::new(identity);
     let (commands, mut rx) = mpsc::channel::<Call>(8);
-    let (tx, events) = mpsc::channel(32);
+    let events = EventRing::new();
     let mut wire = Wire {
         identity: identity.clone(),
         socket,
-        events: tx,
+        events: events.clone(),
         bound: false,
         post_bind_verified_at: None,
     };
@@ -869,7 +949,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
         }
         // Invalidate queued events before waiting for the close handshake.
         drop(rx);
-        drop(wire.events);
+        wire.events.close();
         let _ = timeout(CLOSE_TIME, wire.socket.close(None)).await;
     };
     let worker = tokio::spawn(task.with_subscriber(tracing::subscriber::NoSubscriber::default()));
@@ -877,7 +957,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
         identity,
         reads: &[],
         commands,
-        events: Mutex::new(events),
+        events,
         worker,
         last_confirmation: AtomicU64::new(0),
     })
@@ -886,7 +966,7 @@ async fn start<F: Future<Output = Result<(), Failure>> + Send + 'static>(
 struct Wire {
     identity: Arc<Identity>,
     socket: Socket,
-    events: mpsc::Sender<Event>,
+    events: Arc<EventRing>,
     bound: bool,
     post_bind_verified_at: Option<Instant>,
 }
@@ -981,7 +1061,10 @@ impl Wire {
                 let Value::Array(args) = payload["args"].take() else {
                     return Err(Failure::Invalid);
                 };
-                self.events.try_send(Event { name, args }).map_err(|_| Failure::Interrupted)?;
+                let dropped = self.events.push(Event { name, args })?;
+                if dropped {
+                    tracing::debug!(plugin = %self.identity.name, "decky event ring dropped oldest event");
+                }
             }
             _ => {}
         }

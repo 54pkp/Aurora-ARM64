@@ -1135,7 +1135,10 @@ pub(super) mod native_modal {
     pub(super) const LIVE_LOCK_CTX_KEY: &str = "aurora_decky_live_lock_screen";
     pub(super) const LOCK_SCREEN_CTX_KEY: &str = "aurora_lock_screen_active";
     pub(super) const CANCEL_BUTTON_KEY: &str = "decky-modal-cancel";
-    const MAX_PICKER_ENTRIES: usize = 128;
+    const PICKER_PAGE_SIZE: usize = 64;
+    const MAX_PICKER_SCAN_ENTRIES: usize = 4096;
+    const MAX_REGEX_PATTERN_LEN: usize = 256;
+    const MAX_REGEX_STEPS: usize = 4096;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(super) struct PickerEntry {
@@ -1156,6 +1159,18 @@ pub(super) mod native_modal {
             plugin_name: String,
             name: String,
             appid_count: usize,
+        },
+        CollectionRemove {
+            plugin_name: String,
+            name: String,
+            appid_count: usize,
+            delete_collection: bool,
+        },
+        CustomArtwork {
+            plugin_name: String,
+            appid: u32,
+            slot: String,
+            clear: bool,
         },
         DeckyBackendCall {
             plugin_name: String,
@@ -1182,6 +1197,7 @@ pub(super) mod native_modal {
         pending: Option<PendingModal>,
         focused_view: Option<u64>,
         status_toast: Option<&'static str>,
+        picker_page: usize,
     }
 
     #[derive(Clone, Default)]
@@ -1206,6 +1222,7 @@ pub(super) mod native_modal {
                 reply: tx,
             });
             state.focused_view = None;
+            state.picker_page = 0;
             Some(rx)
         }
 
@@ -1262,6 +1279,7 @@ pub(super) mod native_modal {
 
             let mut resolved: Option<NativeModalOutcome> = None;
             let mut navigate_dir: Option<PathBuf> = None;
+            let picker_page = &mut state.picker_page;
 
             match &mut pending.kind {
                 NativeModalKind::FilePicker {
@@ -1280,18 +1298,12 @@ pub(super) mod native_modal {
                         resolved = Some(NativeModalOutcome::Cancelled);
                     }
 
-                    let folder_flag = if req.include_folders || req.selection_type == 1 {
-                        t!("Include folders")
-                    } else {
-                        ""
-                    };
-                    if !folder_flag.is_empty() {
-                        rows.note(folder_flag);
-                    }
+                    let active_root = allowed_root_for(home_root, current_dir)
+                        .unwrap_or_else(|| home_root.clone());
 
-                    if current_dir != home_root
+                    if current_dir.as_path() != active_root.as_path()
                         && let Some(parent) = current_dir.parent()
-                        && parent.starts_with(home_root.as_path())
+                        && parent.starts_with(active_root.as_path())
                         && modal_row_button(rows, qa_id("decky-picker-up"), icons::ARROW_LEFT, "..", "", false)
                     {
                         navigate_dir = Some(parent.to_path_buf());
@@ -1302,8 +1314,8 @@ pub(super) mod native_modal {
                             rows,
                             qa_id("decky-picker-select-dir"),
                             icons::CHECK,
-                            t!("Include folders"),
-                            &current_dir
+                            t!("Select this folder"),
+                            current_dir
                                 .file_name()
                                 .and_then(|n| n.to_str())
                                 .unwrap_or("~"),
@@ -1318,22 +1330,92 @@ pub(super) mod native_modal {
                         });
                     }
 
-                    for (idx, entry) in entries.iter().enumerate() {
+                    // Quick root switcher between $HOME and verified removable mounts (/run/media/*, /mnt/*).
+                    let removable_roots = discover_removable_roots();
+                    if !removable_roots.is_empty() {
+                        if current_dir.as_path() != home_root.as_path()
+                            && modal_row_button(
+                                rows,
+                                qa_id("decky-picker-root-home"),
+                                icons::FOLDER,
+                                t!("Home folder"),
+                                "~",
+                                false,
+                            )
+                        {
+                            navigate_dir = Some(home_root.clone());
+                        }
+                        for (ridx, root_path) in removable_roots.iter().enumerate() {
+                            if current_dir.as_path() != root_path.as_path() {
+                                let label = root_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("media");
+                                if modal_row_button(
+                                    rows,
+                                    qa_id("decky-picker-root-media").with(ridx),
+                                    icons::FOLDER,
+                                    label,
+                                    &root_path.display().to_string(),
+                                    false,
+                                ) {
+                                    navigate_dir = Some(root_path.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    let total_entries = entries.len();
+                    let total_pages = total_entries.div_ceil(PICKER_PAGE_SIZE).max(1);
+                    if *picker_page >= total_pages {
+                        *picker_page = total_pages.saturating_sub(1);
+                    }
+                    let start_idx = *picker_page * PICKER_PAGE_SIZE;
+                    let end_idx = (start_idx + PICKER_PAGE_SIZE).min(total_entries);
+
+                    if total_pages > 1 {
+                        rows.note(&format!(
+                            "{} / {} ({total_entries})",
+                            *picker_page + 1,
+                            total_pages
+                        ));
+                        if *picker_page > 0
+                            && modal_row_button(
+                                rows,
+                                qa_id("decky-picker-prev"),
+                                icons::ARROW_LEFT,
+                                t!("Previous page"),
+                                "",
+                                false,
+                            )
+                        {
+                            *picker_page = picker_page.saturating_sub(1);
+                            rows.ui.ctx().request_repaint();
+                        }
+                        if *picker_page + 1 < total_pages
+                            && modal_row_button(
+                                rows,
+                                qa_id("decky-picker-next"),
+                                icons::ARROW_RIGHT,
+                                t!("Next page"),
+                                "",
+                                false,
+                            )
+                        {
+                            *picker_page += 1;
+                            rows.ui.ctx().request_repaint();
+                        }
+                    }
+
+                    for (idx, entry) in entries[start_idx..end_idx].iter().enumerate() {
+                        let abs_idx = start_idx + idx;
                         let icon = if entry.is_dir { icons::FOLDER } else { icons::NOTE };
-                        let id = qa_id("decky-picker-entry").with(idx);
+                        let id = qa_id("decky-picker-entry").with(abs_idx);
                         if modal_row_button(rows, id, icon, &entry.name, "", false) {
                             if entry.is_dir {
-                                if req.selection_type == 1 {
-                                    if let Some(canonical) = validate_scoped_path(home_root, &entry.path) {
-                                        let path_str = canonical.to_string_lossy().into_owned();
-                                        resolved = Some(NativeModalOutcome::FilePicked {
-                                            path: path_str.clone(),
-                                            realpath: path_str,
-                                        });
-                                    }
-                                } else {
-                                    navigate_dir = Some(entry.path.clone());
-                                }
+                                // Always descend into subfolders (including folder-picker selection_type == 1).
+                                // Users confirm the active folder via "Select this folder".
+                                navigate_dir = Some(entry.path.clone());
                             } else if let Some(canonical) = validate_scoped_path(home_root, &entry.path) {
                                 let path_str = canonical.to_string_lossy().into_owned();
                                 resolved = Some(NativeModalOutcome::FilePicked {
@@ -1349,6 +1431,7 @@ pub(super) mod native_modal {
                     {
                         *entries = list_scoped_entries(home_root, &valid_dir, req);
                         *current_dir = valid_dir;
+                        *picker_page = 0;
                         rows.ui.ctx().request_repaint();
                     }
                 }
@@ -1371,6 +1454,78 @@ pub(super) mod native_modal {
                         qa_id("decky-modal-confirm-sync"),
                         icons::CHECK,
                         t!("Allow local sync"),
+                        "",
+                        false,
+                    ) {
+                        resolved = Some(NativeModalOutcome::Confirmed);
+                    }
+                }
+                NativeModalKind::CollectionRemove {
+                    plugin_name,
+                    name,
+                    appid_count,
+                    delete_collection,
+                } => {
+                    rows.heading(if *delete_collection {
+                        t!("Allow plugin to delete Aurora local collection?")
+                    } else {
+                        t!("Allow plugin to remove games from Aurora local collection?")
+                    });
+                    rows.note(plugin_name);
+                    rows.note(t!(
+                        "Updates Aurora local shelves only (never modifies Steam VDF)."
+                    ));
+                    if *delete_collection {
+                        rows.note(name);
+                    } else {
+                        rows.note(&format!("{name} (-{appid_count})"));
+                    }
+                    if modal_row_button(rows, qa_id(CANCEL_BUTTON_KEY), icons::BACK, t!("Cancel"), "", false) {
+                        resolved = Some(NativeModalOutcome::Cancelled);
+                    }
+                    if modal_row_button(
+                        rows,
+                        qa_id("decky-modal-confirm-collection-remove"),
+                        icons::CHECK,
+                        if *delete_collection {
+                            t!("Delete local collection")
+                        } else {
+                            t!("Remove from local shelf")
+                        },
+                        "",
+                        false,
+                    ) {
+                        resolved = Some(NativeModalOutcome::Confirmed);
+                    }
+                }
+                NativeModalKind::CustomArtwork {
+                    plugin_name,
+                    appid,
+                    slot,
+                    clear,
+                } => {
+                    rows.heading(if *clear {
+                        t!("Allow plugin to clear Aurora custom artwork?")
+                    } else {
+                        t!("Allow plugin to save Aurora custom artwork?")
+                    });
+                    rows.note(plugin_name);
+                    rows.note(t!(
+                        "Saves strictly to Aurora local custom artwork (never modifies Steam VDF or Steam grid)."
+                    ));
+                    rows.note(&format!("App {appid} · {slot}"));
+                    if modal_row_button(rows, qa_id(CANCEL_BUTTON_KEY), icons::BACK, t!("Cancel"), "", false) {
+                        resolved = Some(NativeModalOutcome::Cancelled);
+                    }
+                    if modal_row_button(
+                        rows,
+                        qa_id("decky-modal-confirm-artwork"),
+                        icons::CHECK,
+                        if *clear {
+                            t!("Clear custom artwork")
+                        } else {
+                            t!("Save custom artwork")
+                        },
                         "",
                         false,
                     ) {
@@ -1437,18 +1592,122 @@ pub(super) mod native_modal {
         std::fs::canonicalize(PathBuf::from(raw)).ok()
     }
 
+    fn path_has_prefix_segment(normalized_lower: &str, prefix: &str) -> bool {
+        normalized_lower == prefix
+            || normalized_lower
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+
     pub(super) fn is_blocked_picker_path(path: &Path) -> bool {
         let normalized = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
         if HostSafetyPolicy::is_forbidden_write_path(&normalized) {
             return true;
         }
-        normalized.contains("/.local/share/steam/config")
+        path_has_prefix_segment(&normalized, "/run/vela-npu/power")
+            || path_has_prefix_segment(&normalized, "/proc")
+            || path_has_prefix_segment(&normalized, "/sys")
+            || path_has_prefix_segment(&normalized, "/dev")
+            || path_has_prefix_segment(&normalized, "/etc")
+            || normalized.contains("/run/vela-npu/power")
+            || normalized.contains("/.local/share/steam/config")
             || normalized.ends_with("/.local/share/steam/config")
             || normalized.contains("/.steam/steam/config")
             || normalized.ends_with("/.steam/steam/config")
-            || normalized.contains("/run/vela-npu/power")
-            || normalized.ends_with("/libraryfolders.vdf")
-            || normalized.ends_with("/loginusers.vdf")
+            || normalized.ends_with(".vdf")
+    }
+
+    /// Returns the verified removable mount root (`/run/media/<user>/<mount>` or `/mnt/<mount>`)
+    /// containing `canonical`, if any.
+    pub(super) fn removable_mount_root(canonical: &Path) -> Option<PathBuf> {
+        let normalized = canonical.to_string_lossy().replace('\\', "/");
+        if let Some(rest) = normalized.strip_prefix("/run/media/") {
+            let mut parts = rest.split('/').filter(|p| !p.is_empty());
+            let user = parts.next()?;
+            let mount = parts.next()?;
+            let root = PathBuf::from(format!("/run/media/{user}/{mount}"));
+            return Some(root);
+        }
+        if let Some(rest) = normalized.strip_prefix("/mnt/") {
+            let mount = rest.split('/').find(|p| !p.is_empty())?;
+            let root = PathBuf::from(format!("/mnt/{mount}"));
+            return Some(root);
+        }
+        None
+    }
+
+    fn allowed_root_for(home_root: &Path, canonical: &Path) -> Option<PathBuf> {
+        if canonical.starts_with(home_root) {
+            return Some(home_root.to_path_buf());
+        }
+        removable_mount_root(canonical).filter(|root| !is_blocked_picker_path(root))
+    }
+
+    pub(super) fn discover_removable_roots() -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        let mut push_if_valid = |p: PathBuf| {
+            if is_blocked_picker_path(&p) {
+                return;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&p)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+                && let Ok(canon) = std::fs::canonicalize(&p)
+                && !is_blocked_picker_path(&canon)
+                && removable_mount_root(&canon).is_some()
+                && !roots.contains(&canon)
+            {
+                roots.push(canon);
+            }
+        };
+
+        if let Ok(user) = std::env::var("USER") {
+            let user_trimmed = user.trim();
+            if !user_trimmed.is_empty() && !user_trimmed.contains(['/', '\\', '\0']) {
+                let media_user = PathBuf::from("/run/media").join(user_trimmed);
+                if let Ok(entries) = std::fs::read_dir(&media_user) {
+                    for entry in entries.flatten().take(32) {
+                        push_if_valid(entry.path());
+                    }
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir("/mnt") {
+            for entry in entries.flatten().take(32) {
+                push_if_valid(entry.path());
+            }
+        }
+        roots.sort();
+        roots
+    }
+
+    fn verify_nofollow_components(root: &Path, candidate: &Path) -> bool {
+        let Ok(rel) = candidate.strip_prefix(root) else {
+            return false;
+        };
+        let mut cursor = root.to_path_buf();
+        for comp in rel.components() {
+            cursor.push(comp);
+            let Ok(meta) = std::fs::symlink_metadata(&cursor) else {
+                return false;
+            };
+            if meta.file_type().is_symlink() {
+                return false;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(candidate)
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
     }
 
     pub(super) fn validate_scoped_path(home_root: &Path, candidate: &Path) -> Option<PathBuf> {
@@ -1464,7 +1723,11 @@ pub(super) mod native_modal {
             return None;
         }
         let canonical = std::fs::canonicalize(candidate).ok()?;
-        if !canonical.starts_with(home_root) || is_blocked_picker_path(&canonical) {
+        if is_blocked_picker_path(&canonical) {
+            return None;
+        }
+        let root = allowed_root_for(home_root, &canonical)?;
+        if !verify_nofollow_components(&root, &canonical) {
             return None;
         }
         Some(canonical)
@@ -1475,23 +1738,361 @@ pub(super) mod native_modal {
         canonical.is_dir().then_some(canonical)
     }
 
-    fn matches_simple_pattern(name: &str, pattern: &str) -> bool {
+    #[derive(Clone, Debug)]
+    enum RxNode {
+        Seq(Vec<RxNode>),
+        Alt(Vec<RxNode>),
+        Lit(char),
+        Any,
+        Class { negated: bool, ranges: Vec<(char, char)> },
+        Repeat { inner: Box<RxNode>, min: usize, max: Option<usize> },
+    }
+
+    fn is_glob_pattern(pat: &str) -> bool {
+        let has_glob_meta = pat.contains('*') || pat.contains('?');
+        let has_regex_meta = pat.contains("\\.")
+            || pat.starts_with('^')
+            || pat.ends_with('$')
+            || pat.contains('(')
+            || pat.contains('|')
+            || pat.contains(".*")
+            || pat.contains(".+");
+        has_glob_meta && !has_regex_meta
+    }
+
+    fn glob_to_regex(pat: &str) -> String {
+        let mut out = String::with_capacity(pat.len() + 8);
+        out.push('^');
+        let mut chars = pat.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '*' => out.push_str(".*"),
+                '?' => out.push('.'),
+                '{' => {
+                    let mut group = String::new();
+                    let mut closed = false;
+                    for gc in chars.by_ref() {
+                        if gc == '}' {
+                            closed = true;
+                            break;
+                        }
+                        group.push(gc);
+                    }
+                    if closed && !group.is_empty() {
+                        out.push('(');
+                        for (i, part) in group.split(',').enumerate() {
+                            if i > 0 {
+                                out.push('|');
+                            }
+                            for pc in part.chars() {
+                                if matches!(pc, '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '|' | '\\') {
+                                    out.push('\\');
+                                }
+                                out.push(pc);
+                            }
+                        }
+                        out.push(')');
+                    } else {
+                        out.push_str("\\{");
+                        out.push_str(&group);
+                    }
+                }
+                '.' | '+' | '^' | '$' | '(' | ')' | '[' | ']' | '|' | '\\' => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                _ => out.push(c),
+            }
+        }
+        out.push('$');
+        out
+    }
+
+    struct RxParser<'a> {
+        chars: Vec<char>,
+        pos: usize,
+        _marker: std::marker::PhantomData<&'a ()>,
+    }
+
+    impl<'a> RxParser<'a> {
+        fn new(s: &'a str) -> Self {
+            Self {
+                chars: s.chars().collect(),
+                pos: 0,
+                _marker: std::marker::PhantomData,
+            }
+        }
+        fn peek(&self) -> Option<char> {
+            self.chars.get(self.pos).copied()
+        }
+        fn next(&mut self) -> Option<char> {
+            let c = self.peek()?;
+            self.pos += 1;
+            Some(c)
+        }
+        fn parse_alt(&mut self, depth: usize) -> Option<RxNode> {
+            if depth > 8 {
+                return None;
+            }
+            let mut branches = vec![self.parse_seq(depth)?];
+            while self.peek() == Some('|') {
+                self.next();
+                if branches.len() >= 32 {
+                    return None;
+                }
+                branches.push(self.parse_seq(depth)?);
+            }
+            if branches.len() == 1 {
+                Some(branches.pop().unwrap())
+            } else {
+                Some(RxNode::Alt(branches))
+            }
+        }
+        fn parse_seq(&mut self, depth: usize) -> Option<RxNode> {
+            let mut items = Vec::new();
+            while let Some(c) = self.peek() {
+                if c == ')' || c == '|' {
+                    break;
+                }
+                let atom = self.parse_atom(depth)?;
+                let node = match self.peek() {
+                    Some('?') => {
+                        self.next();
+                        RxNode::Repeat { inner: Box::new(atom), min: 0, max: Some(1) }
+                    }
+                    Some('*') => {
+                        self.next();
+                        RxNode::Repeat { inner: Box::new(atom), min: 0, max: None }
+                    }
+                    Some('+') => {
+                        self.next();
+                        RxNode::Repeat { inner: Box::new(atom), min: 1, max: None }
+                    }
+                    _ => atom,
+                };
+                items.push(node);
+            }
+            Some(RxNode::Seq(items))
+        }
+        fn parse_atom(&mut self, depth: usize) -> Option<RxNode> {
+            match self.next()? {
+                '(' => {
+                    // Support optional non-capturing `(?:...)` or `(?i)` inline prefix.
+                    if self.peek() == Some('?') {
+                        self.next();
+                        if matches!(self.peek(), Some(':') | Some('i')) {
+                            self.next();
+                            if self.peek() == Some(')') {
+                                self.next();
+                                return Some(RxNode::Seq(Vec::new()));
+                            }
+                            if self.peek() == Some(':') {
+                                self.next();
+                            }
+                        }
+                    }
+                    let inner = self.parse_alt(depth + 1)?;
+                    if self.next() != Some(')') {
+                        return None;
+                    }
+                    Some(inner)
+                }
+                '[' => {
+                    let negated = if self.peek() == Some('^') {
+                        self.next();
+                        true
+                    } else {
+                        false
+                    };
+                    let mut ranges = Vec::new();
+                    while let Some(c) = self.next() {
+                        if c == ']' && !ranges.is_empty() {
+                            return Some(RxNode::Class { negated, ranges });
+                        }
+                        let start = if c == '\\' { self.next()? } else { c };
+                        if self.peek() == Some('-') {
+                            self.next();
+                            if self.peek() == Some(']') {
+                                ranges.push((start, start));
+                                ranges.push(('-', '-'));
+                            } else {
+                                let end = match self.next()? {
+                                    '\\' => self.next()?,
+                                    other => other,
+                                };
+                                ranges.push((start, end));
+                            }
+                        } else {
+                            ranges.push((start, start));
+                        }
+                    }
+                    None
+                }
+                '\\' => {
+                    let esc = self.next()?;
+                    match esc {
+                        'd' => Some(RxNode::Class { negated: false, ranges: vec![('0', '9')] }),
+                        'w' => Some(RxNode::Class {
+                            negated: false,
+                            ranges: vec![('a', 'z'), ('0', '9'), ('_', '_')],
+                        }),
+                        's' => Some(RxNode::Class {
+                            negated: false,
+                            ranges: vec![(' ', ' '), ('\t', '\t')],
+                        }),
+                        other => Some(RxNode::Lit(other)),
+                    }
+                }
+                '.' => Some(RxNode::Any),
+                other => Some(RxNode::Lit(other)),
+            }
+        }
+    }
+
+    fn rx_match_at(
+        node: &RxNode,
+        text: &[char],
+        pos: usize,
+        steps: &mut usize,
+        out: &mut Vec<usize>,
+    ) {
+        if *steps >= MAX_REGEX_STEPS {
+            return;
+        }
+        *steps += 1;
+        match node {
+            RxNode::Lit(expected) => {
+                if text.get(pos) == Some(expected) {
+                    out.push(pos + 1);
+                }
+            }
+            RxNode::Any => {
+                if pos < text.len() {
+                    out.push(pos + 1);
+                }
+            }
+            RxNode::Class { negated, ranges } => {
+                if let Some(&ch) = text.get(pos) {
+                    let hit = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+                    if hit != *negated {
+                        out.push(pos + 1);
+                    }
+                }
+            }
+            RxNode::Seq(items) => {
+                let mut current = vec![pos];
+                for item in items {
+                    let mut next = Vec::new();
+                    for p in current {
+                        rx_match_at(item, text, p, steps, &mut next);
+                        if *steps >= MAX_REGEX_STEPS {
+                            return;
+                        }
+                    }
+                    next.sort_unstable();
+                    next.dedup();
+                    if next.is_empty() {
+                        return;
+                    }
+                    current = next;
+                }
+                out.extend(current);
+            }
+            RxNode::Alt(branches) => {
+                for branch in branches {
+                    rx_match_at(branch, text, pos, steps, out);
+                    if *steps >= MAX_REGEX_STEPS {
+                        return;
+                    }
+                }
+            }
+            RxNode::Repeat { inner, min, max } => {
+                let mut frontier = vec![pos];
+                let mut count = 0usize;
+                let mut collected = Vec::new();
+                if *min == 0 {
+                    collected.push(pos);
+                }
+                while max.is_none_or(|m| count < m) && !frontier.is_empty() && *steps < MAX_REGEX_STEPS {
+                    let mut next = Vec::new();
+                    for p in frontier {
+                        rx_match_at(inner, text, p, steps, &mut next);
+                    }
+                    next.sort_unstable();
+                    next.dedup();
+                    // Guard against zero-width infinite loop.
+                    next.retain(|&p| p > pos || count == 0);
+                    count += 1;
+                    if count >= *min {
+                        collected.extend(&next);
+                    }
+                    if next.is_empty() {
+                        break;
+                    }
+                    frontier = next;
+                }
+                collected.sort_unstable();
+                collected.dedup();
+                out.extend(collected);
+            }
+        }
+    }
+
+    pub(super) fn matches_simple_pattern(name: &str, pattern: &str) -> bool {
         let trimmed = pattern.trim();
         if trimmed.is_empty() || trimmed == ".*" || trimmed == "*" {
             return true;
         }
+        if trimmed.len() > MAX_REGEX_PATTERN_LEN {
+            return false;
+        }
         let lower_name = name.to_ascii_lowercase();
         let lower_pat = trimmed.to_ascii_lowercase();
-        // Support common Decky fileRegex patterns like `\.ya?ml$`, `\.zip$`, `\.json$`, or plain substrings.
-        if let Some(ext_pat) = lower_pat.strip_prefix("\\.").and_then(|s| s.strip_suffix('$')) {
-            if ext_pat == "ya?ml" {
-                return lower_name.ends_with(".yaml") || lower_name.ends_with(".yml");
+        let normalized_pat = if is_glob_pattern(&lower_pat) {
+            glob_to_regex(&lower_pat)
+        } else {
+            lower_pat
+        };
+        let pat_no_ci = normalized_pat.strip_prefix("(?i)").unwrap_or(&normalized_pat);
+        let anchor_start = pat_no_ci.starts_with('^');
+        let pat_body = pat_no_ci.strip_prefix('^').unwrap_or(pat_no_ci);
+        let anchor_end = pat_body.ends_with('$') && !pat_body.ends_with("\\$");
+        let pat_body = if anchor_end {
+            pat_body.strip_suffix('$').unwrap_or(pat_body)
+        } else {
+            pat_body
+        };
+
+        let mut parser = RxParser::new(pat_body);
+        if let Some(ast) = parser.parse_alt(0)
+            && parser.pos == parser.chars.len()
+        {
+            let chars: Vec<char> = lower_name.chars().collect();
+            let mut steps = 0usize;
+            let start_positions: Vec<usize> = if anchor_start {
+                vec![0]
+            } else {
+                (0..=chars.len()).collect()
+            };
+            for start in start_positions {
+                let mut ends = Vec::new();
+                rx_match_at(&ast, &chars, start, &mut steps, &mut ends);
+                if anchor_end {
+                    if ends.contains(&chars.len()) {
+                        return true;
+                    }
+                } else if !ends.is_empty() {
+                    return true;
+                }
+                if steps >= MAX_REGEX_STEPS {
+                    break;
+                }
             }
-            if ext_pat.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-                return lower_name.ends_with(&format!(".{ext_pat}"));
-            }
+            return false;
         }
-        let clean = lower_pat.trim_start_matches('^').trim_end_matches('$').replace("\\.", ".");
+
+        // Fallback: literal substring match for malformed patterns.
+        let clean = pat_body.replace("\\.", ".");
         lower_name.contains(&clean)
     }
 
@@ -1504,10 +2105,7 @@ pub(super) mod native_modal {
             return Vec::new();
         };
         let mut entries = Vec::new();
-        for item in read_dir.flatten() {
-            if entries.len() >= MAX_PICKER_ENTRIES {
-                break;
-            }
+        for item in read_dir.flatten().take(MAX_PICKER_SCAN_ENTRIES) {
             let Ok(ft) = item.file_type() else {
                 continue;
             };
@@ -1561,7 +2159,12 @@ pub(super) mod native_modal {
                 }
             }
         }
-        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
         entries
     }
 }
@@ -1639,6 +2242,76 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let outside_canon = std::fs::canonicalize(outside.path()).unwrap();
         assert!(native_modal::validate_scoped_dir(&home, &outside_canon).is_none());
+
+        // System/hardware paths are unconditionally denied.
+        for blocked in [
+            "/run/vela-npu/power",
+            "/run/vela-npu/power/mode",
+            "/proc/self/cmdline",
+            "/sys/class/power_supply",
+            "/dev/null",
+            "/etc/passwd",
+        ] {
+            assert!(
+                native_modal::is_blocked_picker_path(std::path::Path::new(blocked)),
+                "expected {blocked} to be blocked"
+            );
+        }
+
+        // Removable media root parser admits /run/media/<user>/<mount> and /mnt/<mount>.
+        assert_eq!(
+            native_modal::removable_mount_root(std::path::Path::new("/run/media/odin/sdcard/roms")),
+            Some(std::path::PathBuf::from("/run/media/odin/sdcard"))
+        );
+        assert_eq!(
+            native_modal::removable_mount_root(std::path::Path::new("/mnt/usb0/themes")),
+            Some(std::path::PathBuf::from("/mnt/usb0"))
+        );
+        assert_eq!(
+            native_modal::removable_mount_root(std::path::Path::new("/run/media/odin")),
+            None
+        );
+    }
+
+    #[test]
+    fn native_file_picker_regex_glob_and_sorted_pagination_work_past_128_entries() {
+        // Regex alternation & optional quantifiers.
+        for ok in ["cover.png", "ART.JPG", "hero.jpeg", "banner.webp"] {
+            assert!(native_modal::matches_simple_pattern(ok, r"\.(png|jpe?g|webp)$"));
+        }
+        for bad in ["cover.png.bak", "notes.txt", "archive.zip"] {
+            assert!(!native_modal::matches_simple_pattern(bad, r"\.(png|jpe?g|webp)$"));
+        }
+        for ok in ["bgm.mp3", "click.wav", "theme.OGG"] {
+            assert!(native_modal::matches_simple_pattern(ok, r"\.(mp3|wav|ogg)$"));
+        }
+        assert!(native_modal::matches_simple_pattern("config.yaml", r"\.ya?ml$"));
+        assert!(native_modal::matches_simple_pattern("config.yml", r"\.ya?ml$"));
+        assert!(native_modal::matches_simple_pattern("plugin.ext", "*.ext"));
+        assert!(!native_modal::matches_simple_pattern("plugin.ext2", "*.ext"));
+
+        // >128 files are ALL sorted deterministically without early 128-entry unsorted truncation.
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap();
+        for i in 0..160 {
+            let name = format!("item_{:03}.png", 159 - i);
+            std::fs::write(home.join(name), b"img").unwrap();
+        }
+        let req = services::FilePickerRequest {
+            start_path: home.to_string_lossy().into_owned(),
+            include_files: true,
+            include_folders: true,
+            selection_type: 0,
+            valid_file_extensions: Vec::new(),
+            file_regex: Some(r"\.(png|jpe?g|webp)$".into()),
+            default_hidden: false,
+            allow_all_files: false,
+            max_depth: None,
+        };
+        let entries = native_modal::list_scoped_entries(&home, &home, &req);
+        assert_eq!(entries.len(), 160);
+        assert_eq!(entries[0].name, "item_000.png");
+        assert_eq!(entries[159].name, "item_159.png");
     }
 
     #[test]

@@ -161,6 +161,26 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
         }
         return true;
       },
+      async Delete() {
+        current();
+        const cleanName = validateCollectionName(name);
+        if (readOnlyRow || !canWrite() || !cleanName) {
+          throw bridge.failure("collectionStore.Delete");
+        }
+        await bridge.write(
+          "collection_delete_local",
+          {name: cleanName},
+          result => result === true || (!!result && typeof result === "object" && result.ok === true),
+        );
+        current();
+        if (currentId !== undefined && records) {
+          records.delete(currentId);
+        }
+        staged.clear();
+        removed.clear();
+        currentMembers = new Set();
+        return true;
+      },
     });
   }
 
@@ -202,6 +222,41 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
         }
       }
       return open({id: undefined, name: cleanName, members}, false);
+    },
+    async RemoveAppsFromCollection(name, removals) {
+      ready();
+      const cleanName = validateCollectionName(name);
+      if (!canWrite() || !cleanName || !Array.isArray(removals) || removals.length === 0) {
+        throw bridge.failure("collectionStore.RemoveAppsFromCollection");
+      }
+      const appids = [];
+      for (const item of removals) {
+        const parsed = extractAppId(item);
+        if (!parsed) throw bridge.failure("collectionStore.RemoveAppsFromCollection");
+        appids.push(parsed);
+      }
+      const res = await bridge.write(
+        "collection_remove_apps",
+        {name: cleanName, appids},
+        result => result === true || (!!result && typeof result === "object" && result.ok === true),
+      );
+      if (records) {
+        for (const row of records.values()) {
+          if (row.name.toLowerCase() === cleanName.toLowerCase()) {
+            for (const id of appids) row.members.delete(id);
+          }
+        }
+      }
+      return res;
+    },
+    async DeleteCollection(idOrName) {
+      const map = ready();
+      if (!canWrite() || typeof idOrName !== "string" || !idOrName.trim()) {
+        throw bridge.failure("collectionStore.DeleteCollection");
+      }
+      const row = map.get(idOrName) ?? [...map.values()].find(r => r.name === idOrName);
+      if (!row) throw bridge.failure("collectionStore.DeleteCollection");
+      return open(row, false).Delete();
     },
   });
 

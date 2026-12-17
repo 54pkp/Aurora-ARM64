@@ -24,7 +24,7 @@ function isSecret(node) {
 function eligible(node) {
   if (!visible || readOnly || !node?.isConnected || node.ownerDocument !== document ||
       !(node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) ||
-      !["text", "search", "password", "textarea"].includes(node.type) || node.readOnly ||
+      !["text", "search", "password", "textarea", "url", "email", "number", "tel"].includes(node.type) || node.readOnly ||
       node.closest("[hidden],[inert],:disabled,[aria-hidden=true],[aria-disabled=true],[aria-readonly=true]") ||
       !node.hasAttribute("data-decky-focus") || !node.getClientRects().length) return false;
   const style = getComputedStyle(node);
@@ -67,8 +67,12 @@ export function requestWebKeyboard(node) {
   const {maxLength} = node;
   if (!secret) {
     ({value, selectionStart, selectionEnd} = node);
-    if (!safeText(value) || (maxLength >= 0 && value.length > maxLength) ||
-        !boundary(value, selectionStart) || !boundary(value, selectionEnd) || selectionStart > selectionEnd) return false;
+    if (!safeText(value) || (maxLength >= 0 && value.length > maxLength)) return false;
+    if (selectionStart == null && selectionEnd == null && (node.type === "email" || node.type === "number")) {
+      selectionStart = 0;
+      selectionEnd = value.length;
+    }
+    if (!boundary(value, selectionStart) || !boundary(value, selectionEnd) || selectionStart > selectionEnd) return false;
   }
 
   const id = ++serial;
@@ -111,5 +115,7 @@ export function finishWebKeyboard(reply, change) {
     return;
   }
   change(value);
-  if (!secret && !pending && eligible(node) && node.value === value) node.setSelectionRange(caret, caret);
+  if (!secret && !pending && eligible(node) && node.value === value) {
+    try { node.setSelectionRange(caret, caret); } catch {}
+  }
 }

@@ -193,6 +193,26 @@ export function installServices({context, router, send, on, off, toasts, changed
       ReportSystemKeyEvents: cb => systemKeyEvents.subscribe(cb),
       GetSystemInfo: async () => systemInfo ?? {},
       ReportSystemInfo: async () => systemInfo ?? {},
+      OpenFileDialog(opts = {}) {
+        const options = opts && typeof opts === "object" ? opts : {};
+        const selectFolder = Boolean(options.bSelectFolder ?? options.selectFolder ?? options.selectionType === 1);
+        const startPath = typeof (options.strInitialFile ?? options.startPath) === "string"
+          ? (options.strInitialFile ?? options.startPath)
+          : "";
+        const validFileExtensions = Array.isArray(options.rgFilters)
+          ? options.rgFilters.flatMap(f => Array.isArray(f?.rgExtensions) ? f.rgExtensions : [])
+              .filter(ext => typeof ext === "string" && ext.trim())
+          : (Array.isArray(options.validFileExtensions) ? options.validFileExtensions : []);
+        return bridge.write("open_file_picker", {
+          selectionType: selectFolder ? 1 : 0,
+          startPath,
+          includeFiles: !selectFolder,
+          includeFolders: true,
+          validFileExtensions,
+          defaultHidden: Boolean(options.defaultHidden),
+          allowAllFiles: validFileExtensions.length === 0,
+        }, result => !!result && typeof result === "object" && typeof result.path === "string");
+      },
     }),
     Browser: bridge.api("SteamClient.Browser", {
       OpenURL: value => router.NavigateToExternalWeb(value),
