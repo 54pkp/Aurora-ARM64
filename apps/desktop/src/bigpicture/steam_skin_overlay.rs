@@ -10,9 +10,26 @@
 
 use egui::epaint::Shadow;
 use egui::{Align2, Color32, CornerRadius, Painter, Rect, Stroke, StrokeKind, pos2, vec2};
-use ui::widgets as w;
+use ui::{icons, widgets as w};
 
 use super::paint;
+
+/// Minimum accessible touch/controller target height in logical px.
+pub(crate) const MIN_DRAWER_ITEM_HEIGHT: f32 = 44.0;
+
+#[inline]
+fn rect_is_finite(r: Rect) -> bool {
+    r.min.x.is_finite() && r.min.y.is_finite() && r.max.x.is_finite() && r.max.y.is_finite()
+}
+
+#[inline]
+fn sanitize_viewport(viewport: Rect) -> Rect {
+    let min_x = if viewport.min.x.is_finite() { viewport.min.x } else { 0.0 };
+    let min_y = if viewport.min.y.is_finite() { viewport.min.y } else { 0.0 };
+    let max_x = if viewport.max.x.is_finite() { viewport.max.x.max(min_x) } else { min_x };
+    let max_y = if viewport.max.y.is_finite() { viewport.max.y.max(min_y) } else { min_y };
+    Rect::from_min_max(pos2(min_x, min_y), pos2(max_x, max_y))
+}
 
 // ---------------------------------------------------------------------------
 // SteamOS Game Mode Palette
@@ -52,47 +69,65 @@ pub(crate) const COLOR_BORDER_SUBTLE: Color32 = Color32::from_rgb(0x3d, 0x44, 0x
 /// Nominal logical width of the SteamOS left in-game overlay drawer.
 pub(crate) const DRAWER_WIDTH: f32 = 320.0;
 
-/// Exact SteamOS in-game menu entries below the primary "继续游戏" button.
+/// Exact SteamOS in-game menu entries below the primary "Return to game" button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum OverlayMenuItem {
+    Overview,
     Achievements,
     Guides,
     Notes,
+    Friends,
     ControllerSettings,
     Screenshots,
     ExitGame,
 }
 
 impl OverlayMenuItem {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Overview,
         Self::Achievements,
         Self::Guides,
         Self::Notes,
+        Self::Friends,
         Self::ControllerSettings,
         Self::Screenshots,
         Self::ExitGame,
     ];
 
-    pub(crate) const fn label(self) -> &'static str {
+    /// Localized menu label via `i18n::t!()` (Contract B).
+    pub(crate) fn localized_label(self) -> &'static str {
         match self {
-            Self::Achievements => "成就",
-            Self::Guides => "指南",
-            Self::Notes => "笔记",
-            Self::ControllerSettings => "控制器设置",
-            Self::Screenshots => "屏幕截图",
-            Self::ExitGame => "退出游戏",
+            Self::Overview => i18n::t!("Overview"),
+            Self::Achievements => i18n::t!("Achievements"),
+            Self::Guides => i18n::t!("Guides"),
+            Self::Notes => i18n::t!("Notes"),
+            Self::Friends => i18n::t!("Friends"),
+            Self::ControllerSettings => i18n::t!("Controller settings"),
+            Self::Screenshots => i18n::t!("Screenshots"),
+            Self::ExitGame => i18n::t!("Stop game"),
         }
     }
 
-    pub(crate) const fn badge_glyph(self) -> &'static str {
+    /// Bundled Phosphor icon glyph from `ui::icons::*` — zero tofu / emoji risk (Contract B).
+    pub(crate) const fn icon_glyph(self) -> &'static str {
         match self {
-            Self::Achievements => "★",
-            Self::Guides => "☰",
-            Self::Notes => "✎",
-            Self::ControllerSettings => "🎮",
-            Self::Screenshots => "▣",
-            Self::ExitGame => "⏻",
+            Self::Overview => icons::INFO,
+            Self::Achievements => icons::TROPHY,
+            Self::Guides => icons::BOOKS,
+            Self::Notes => icons::NOTE,
+            Self::Friends => icons::USERS,
+            Self::ControllerSettings => icons::CONTROLLER,
+            Self::Screenshots => icons::CAMERA,
+            Self::ExitGame => icons::POWER,
         }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        self.localized_label()
+    }
+
+    pub(crate) const fn badge_glyph(self) -> &'static str {
+        self.icon_glyph()
     }
 
     pub(crate) const fn is_danger(self) -> bool {
@@ -106,6 +141,33 @@ pub(crate) enum OverlayFocusTarget {
     #[default]
     ResumeGame,
     MenuItem(OverlayMenuItem),
+}
+
+impl OverlayFocusTarget {
+    /// Total focusable targets in the drawer (`ResumeGame` + 8 `OverlayMenuItem` entries).
+    pub(crate) const COUNT: usize = 1 + OverlayMenuItem::ALL.len();
+
+    /// Step focus forward/backward by `delta`, wrapping cleanly between
+    /// `ResumeGame` and `OverlayMenuItem::ALL[0..8]` (Contract B).
+    pub(crate) fn step(self, delta: isize) -> Self {
+        let cur: isize = match self {
+            Self::ResumeGame => 0,
+            Self::MenuItem(item) => {
+                let pos = OverlayMenuItem::ALL
+                    .iter()
+                    .position(|&candidate| candidate == item)
+                    .unwrap_or(0);
+                (pos + 1) as isize
+            }
+        };
+        let len = Self::COUNT as isize;
+        let next = (cur + delta.rem_euclid(len)).rem_euclid(len) as usize;
+        if next == 0 {
+            Self::ResumeGame
+        } else {
+            Self::MenuItem(OverlayMenuItem::ALL[next - 1])
+        }
+    }
 }
 
 /// Specification for rendering the SteamOS in-game left overlay drawer.
@@ -151,6 +213,7 @@ pub(crate) fn compute_ingame_overlay_layout(
     viewport: Rect,
     spec: &InGameOverlaySpec,
 ) -> InGameOverlayLayout {
+    let viewport = sanitize_viewport(viewport);
     let vp_w = viewport.width().max(0.0);
     let vp_h = viewport.height().max(0.0);
     let progress = if spec.slide_progress.is_finite() {
@@ -168,15 +231,15 @@ pub(crate) fn compute_ingame_overlay_layout(
     let inner_w = (panel_w - 2.0 * pad_x).max(0.0);
     let inner_left = panel_rect.left() + pad_x;
 
-    // Distribute vertical budget safely so header, resume button, divider, and 6 menu items
+    // Distribute vertical budget safely so header, resume button, divider, and 8 menu items
     // never overlap even on very short viewports.
     let pad_top = (24.0_f32).min(vp_h * 0.06);
     let pad_bottom = (20.0_f32).min(vp_h * 0.05);
     let usable_h = (vp_h - pad_top - pad_bottom).max(0.0);
 
-    // Nominal heights: header 76, gap 14, resume 48, divider_gap 18, 6 items * (44 + 6 gap) = 294.
-    // Total nominal = 76 + 14 + 48 + 18 + 294 = 450.
-    let nominal_total = 450.0_f32;
+    // Nominal heights: header 76, gap 14, resume 48, divider_gap 18,
+    // 8 items * 44 + 7 * 6 gap = 394. Total nominal = 550.
+    let nominal_total = 550.0_f32;
     let v_scale = if usable_h < nominal_total && nominal_total > 0.0 {
         (usable_h / nominal_total).clamp(0.0, 1.0)
     } else {
@@ -187,7 +250,7 @@ pub(crate) fn compute_ingame_overlay_layout(
     let gap_after_header = 14.0 * v_scale;
     let resume_h = 48.0 * v_scale;
     let divider_pad = 9.0 * v_scale;
-    let item_h = 44.0 * v_scale;
+    let item_h = (MIN_DRAWER_ITEM_HEIGHT * v_scale).max(MIN_DRAWER_ITEM_HEIGHT);
     let item_gap = 6.0 * v_scale;
 
     let mut y = panel_rect.top() + pad_top;
@@ -227,6 +290,7 @@ pub(crate) fn paint_ingame_overlay_drawer(
     viewport: Rect,
     spec: &InGameOverlaySpec,
 ) -> InGameOverlayLayout {
+    let viewport = sanitize_viewport(viewport);
     let layout = compute_ingame_overlay_layout(viewport, spec);
     let progress = if spec.slide_progress.is_finite() {
         spec.slide_progress.clamp(0.0, 1.0)
@@ -280,7 +344,7 @@ pub(crate) fn paint_ingame_overlay_drawer(
                 &panel_painter,
                 pos2(status_pos.x + 14.0, status_pos.y),
                 Align2::LEFT_CENTER,
-                "正在运行",
+                i18n::t!("Running"),
                 w::font_semibold((12.0_f32).min(pill_h * 0.72)),
                 COLOR_STEAM_BLUE,
                 (layout.header_rect.width() - 14.0).max(1.0),
@@ -338,7 +402,7 @@ pub(crate) fn paint_ingame_overlay_drawer(
             &panel_painter,
             layout.resume_rect.center(),
             Align2::CENTER_CENTER,
-            "继续游戏",
+            i18n::t!("Return to game"),
             w::font_bold(font_sz),
             fg,
             (layout.resume_rect.width() - 16.0).max(1.0),
@@ -381,6 +445,15 @@ pub(crate) fn paint_ingame_overlay_drawer(
         if fill != Color32::TRANSPARENT {
             panel_painter.rect_filled(*rect, corner, fill);
         }
+        if is_focused {
+            let border_col = if is_danger { COLOR_FOCUS_WHITE } else { COLOR_STEAM_BLUE };
+            panel_painter.rect_stroke(
+                *rect,
+                corner,
+                Stroke::new(1.5, border_col),
+                StrokeKind::Inside,
+            );
+        }
         if let Some(bar_color) = accent_bar {
             let bar_rect = Rect::from_min_size(
                 pos2(rect.left() + 3.0, rect.top() + rect.height() * 0.2),
@@ -396,7 +469,7 @@ pub(crate) fn paint_ingame_overlay_drawer(
         panel_painter.text(
             pos2(glyph_x, rect.center().y),
             Align2::CENTER_CENTER,
-            item.badge_glyph(),
+            item.icon_glyph(),
             w::font(font_sz),
             fg,
         );
@@ -404,7 +477,7 @@ pub(crate) fn paint_ingame_overlay_drawer(
             &panel_painter,
             pos2(label_x, rect.center().y),
             Align2::LEFT_CENTER,
-            item.label(),
+            item.localized_label(),
             if is_focused { w::font_bold(font_sz) } else { w::font_medium(font_sz) },
             fg,
             (rect.right() - label_x - 10.0).max(1.0),
@@ -559,6 +632,7 @@ pub(crate) fn toast_opacity(elapsed_ms: u32, duration_ms: u32) -> f32 {
 /// Compute the resting bottom-right toast rectangle (`340x76` logical px, `20px` margin),
 /// clamped safely inside `viewport` so it never has negative dimensions or overflows.
 pub(crate) fn compute_toast_rect(viewport: Rect) -> Rect {
+    let viewport = sanitize_viewport(viewport);
     let vp_w = viewport.width().max(0.0);
     let vp_h = viewport.height().max(0.0);
 
@@ -602,6 +676,7 @@ pub(crate) fn paint_steam_toast(
     viewport: Rect,
     spec: &SteamToastSpec,
 ) -> Option<Rect> {
+    let viewport = sanitize_viewport(viewport);
     let alpha = toast_opacity(spec.elapsed_ms, spec.duration_ms);
     if alpha <= 0.001 || !viewport.is_positive() {
         return None;
@@ -673,14 +748,14 @@ pub(crate) fn paint_steam_toast(
     let (glyph, badge_bg, badge_fg) = match &spec.kind {
         SteamToastKind::AchievementUnlock { rare_percent, .. } => {
             if is_rare_achievement(*rare_percent) {
-                ("★", w::mix(COLOR_RARE_GOLD, COLOR_PANEL_BG, 0.72), COLOR_RARE_GOLD)
+                (icons::TROPHY, w::mix(COLOR_RARE_GOLD, COLOR_PANEL_BG, 0.72), COLOR_RARE_GOLD)
             } else {
-                ("★", COLOR_SURFACE_ELEVATED, COLOR_STEAM_BLUE)
+                (icons::TROPHY, COLOR_SURFACE_ELEVATED, COLOR_STEAM_BLUE)
             }
         }
-        SteamToastKind::ScreenshotSaved { .. } => ("▣", COLOR_SURFACE_ELEVATED, COLOR_STEAM_BLUE),
-        SteamToastKind::FriendStatus { .. } => ("●", COLOR_SURFACE_ELEVATED, COLOR_STEAM_BLUE),
-        SteamToastKind::BatteryLow { .. } => ("!", COLOR_SURFACE_ELEVATED, COLOR_WARNING_AMBER),
+        SteamToastKind::ScreenshotSaved { .. } => (icons::CAMERA, COLOR_SURFACE_ELEVATED, COLOR_STEAM_BLUE),
+        SteamToastKind::FriendStatus { .. } => (icons::USER, COLOR_SURFACE_ELEVATED, COLOR_STEAM_BLUE),
+        SteamToastKind::BatteryLow { .. } => (icons::WARNING, COLOR_SURFACE_ELEVATED, COLOR_WARNING_AMBER),
     };
 
     if icon_rect.is_positive() {
@@ -810,6 +885,7 @@ pub(crate) struct ChordSheetLayout {
 
 /// Compute centered, clamped, non-overlapping modal grid geometry for the chord cheat-sheet.
 pub(crate) fn compute_chord_sheet_layout(viewport: Rect) -> ChordSheetLayout {
+    let viewport = sanitize_viewport(viewport);
     let vp_w = viewport.width().max(0.0);
     let vp_h = viewport.height().max(0.0);
 
@@ -949,6 +1025,7 @@ pub(crate) fn paint_chord_sheet(
     viewport: Rect,
     opacity: f32,
 ) -> ChordSheetLayout {
+    let viewport = sanitize_viewport(viewport);
     let layout = compute_chord_sheet_layout(viewport);
     let alpha = if opacity.is_finite() {
         opacity.clamp(0.0, 1.0)
@@ -1175,7 +1252,7 @@ mod tests {
             assert_inside(layout.header_rect, layout.panel_rect, name);
             assert_inside(layout.resume_rect, layout.panel_rect, name);
 
-            assert_eq!(layout.item_rects.len(), 6);
+            assert_eq!(layout.item_rects.len(), 8);
             let mut all_rects = vec![layout.header_rect, layout.resume_rect];
             for (_, r) in &layout.item_rects {
                 assert_non_negative(*r, name);
@@ -1183,7 +1260,23 @@ mod tests {
                 all_rects.push(*r);
             }
 
-            // Ensure zero pairwise overlap among header, resume CTA, and all 6 menu items.
+            // Standard handheld viewports must keep every drawer item >= 44px.
+            if vp.height() >= 700.0 {
+                assert!(
+                    layout.resume_rect.height() >= MIN_DRAWER_ITEM_HEIGHT,
+                    "{name}: resume_rect height {} < 44px",
+                    layout.resume_rect.height()
+                );
+                for (item, r) in &layout.item_rects {
+                    assert!(
+                        r.height() >= MIN_DRAWER_ITEM_HEIGHT,
+                        "{name}: item {item:?} height {} < 44px",
+                        r.height()
+                    );
+                }
+            }
+
+            // Ensure zero pairwise overlap among header, resume CTA, and all 8 menu items.
             for i in 0..all_rects.len() {
                 for j in (i + 1)..all_rects.len() {
                     assert!(
@@ -1215,14 +1308,112 @@ mod tests {
         assert!((open.panel_rect.left() - 0.0).abs() < 0.01);
         assert!((open.panel_rect.width() - 320.0).abs() < 0.01);
 
-        let labels: Vec<&str> = OverlayMenuItem::ALL.iter().map(|i| i.label()).collect();
+        assert_eq!(OverlayMenuItem::ALL.len(), 8);
         assert_eq!(
-            labels,
-            vec!["成就", "指南", "笔记", "控制器设置", "屏幕截图", "退出游戏"]
+            OverlayMenuItem::ALL,
+            [
+                OverlayMenuItem::Overview,
+                OverlayMenuItem::Achievements,
+                OverlayMenuItem::Guides,
+                OverlayMenuItem::Notes,
+                OverlayMenuItem::Friends,
+                OverlayMenuItem::ControllerSettings,
+                OverlayMenuItem::Screenshots,
+                OverlayMenuItem::ExitGame,
+            ]
         );
         for item in OverlayMenuItem::ALL {
+            assert!(!item.localized_label().is_empty(), "{item:?} label empty");
+            assert_eq!(item.label(), item.localized_label());
+            assert_eq!(item.badge_glyph(), item.icon_glyph());
             assert_eq!(item.is_danger(), item == OverlayMenuItem::ExitGame);
         }
+    }
+
+    #[test]
+    fn overlay_focus_target_step_wraps_all_9_targets() {
+        let mut cur = OverlayFocusTarget::ResumeGame;
+        assert_eq!(cur.step(0), OverlayFocusTarget::ResumeGame);
+
+        // Forward full cycle: ResumeGame -> Overview -> ... -> ExitGame -> ResumeGame.
+        for &expected_item in &OverlayMenuItem::ALL {
+            cur = cur.step(1);
+            assert_eq!(cur, OverlayFocusTarget::MenuItem(expected_item));
+        }
+        cur = cur.step(1);
+        assert_eq!(cur, OverlayFocusTarget::ResumeGame);
+
+        // Backward wrap from ResumeGame lands on ExitGame.
+        let prev = OverlayFocusTarget::ResumeGame.step(-1);
+        assert_eq!(prev, OverlayFocusTarget::MenuItem(OverlayMenuItem::ExitGame));
+
+        // Backward full cycle returns to ResumeGame.
+        let mut back = OverlayFocusTarget::ResumeGame;
+        for &expected_item in OverlayMenuItem::ALL.iter().rev() {
+            back = back.step(-1);
+            assert_eq!(back, OverlayFocusTarget::MenuItem(expected_item));
+        }
+        back = back.step(-1);
+        assert_eq!(back, OverlayFocusTarget::ResumeGame);
+
+        // Multi-step and extreme deltas never panic or leave valid target set.
+        assert_eq!(
+            OverlayFocusTarget::ResumeGame.step(OverlayFocusTarget::COUNT as isize),
+            OverlayFocusTarget::ResumeGame
+        );
+        assert_eq!(
+            OverlayFocusTarget::ResumeGame.step(-(OverlayFocusTarget::COUNT as isize)),
+            OverlayFocusTarget::ResumeGame
+        );
+        let _ = OverlayFocusTarget::ResumeGame.step(isize::MAX);
+        let _ = OverlayFocusTarget::ResumeGame.step(isize::MIN);
+    }
+
+    #[test]
+    fn overlay_menu_icons_are_zero_tofu_phosphor_glyphs() {
+        for item in OverlayMenuItem::ALL {
+            let glyph = item.icon_glyph();
+            assert!(!glyph.is_empty(), "{item:?} icon_glyph must not be empty");
+            assert!(
+                !glyph.contains('🎮')
+                    && !glyph.contains('⏻')
+                    && !glyph.contains('★')
+                    && !glyph.contains('☰')
+                    && !glyph.contains('✎')
+                    && !glyph.contains('▣'),
+                "{item:?} icon_glyph must not use tofu-prone emoji/symbols: {glyph:?}"
+            );
+            let mut chars = glyph.chars();
+            let ch = chars.next().expect("non-empty icon");
+            assert!(chars.next().is_none(), "{item:?} icon should be a single glyph");
+            assert!(
+                ('\u{E000}'..='\u{F8FF}').contains(&ch),
+                "{item:?} icon should be a bundled Phosphor PUA codepoint, got U+{:04X}",
+                ch as u32
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_layouts_resilient_to_nan_and_infinite_inputs() {
+        let nan_vp = Rect::from_min_max(pos2(f32::NAN, f32::INFINITY), pos2(f32::NEG_INFINITY, f32::NAN));
+        let mut spec = InGameOverlaySpec::new("Test", "00:10");
+        spec.slide_progress = f32::NAN;
+        let drawer = compute_ingame_overlay_layout(nan_vp, &spec);
+        assert!(rect_is_finite(drawer.panel_rect));
+        assert_non_negative(drawer.panel_rect, "nan drawer");
+        for (_, r) in &drawer.item_rects {
+            assert!(rect_is_finite(*r));
+            assert_non_negative(*r, "nan drawer item");
+        }
+
+        let toast = compute_toast_rect(nan_vp);
+        assert!(rect_is_finite(toast));
+        assert_non_negative(toast, "nan toast");
+
+        let chord = compute_chord_sheet_layout(nan_vp);
+        assert!(rect_is_finite(chord.modal_rect));
+        assert_non_negative(chord.modal_rect, "nan chord modal");
     }
 
     #[test]

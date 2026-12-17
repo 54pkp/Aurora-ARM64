@@ -64,6 +64,26 @@ pub fn scaled_rail_row_height(s: f32) -> f32 {
     let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
     (STANDARD_ROW_HEIGHT * s).max(MIN_TOUCH_TARGET_PX)
 }
+
+/// Compute scaled SteamOS settings content value row height enforcing the `>= 44.0px` floor.
+pub fn scaled_content_row_height(s: f32) -> f32 {
+    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+    (STANDARD_ROW_HEIGHT * s).max(MIN_TOUCH_TARGET_PX)
+}
+
+#[inline]
+fn rect_is_finite(r: Rect) -> bool {
+    r.min.x.is_finite() && r.min.y.is_finite() && r.max.x.is_finite() && r.max.y.is_finite()
+}
+
+#[inline]
+fn sanitize_viewport(viewport: Rect) -> Rect {
+    let min_x = if viewport.min.x.is_finite() { viewport.min.x } else { 0.0 };
+    let min_y = if viewport.min.y.is_finite() { viewport.min.y } else { 0.0 };
+    let max_x = if viewport.max.x.is_finite() { viewport.max.x.max(min_x) } else { min_x };
+    let max_y = if viewport.max.y.is_finite() { viewport.max.y.max(min_y) } else { min_y };
+    Rect::from_min_max(pos2(min_x, min_y), pos2(max_x, max_y))
+}
 /// Horizontal inset inside the category rail.
 pub const RAIL_PADDING_X: f32 = 12.0;
 /// Vertical inset inside the category rail.
@@ -568,9 +588,13 @@ impl SteamSettingsLayout {
 
     /// Compute a full-width content row rectangle inside `content_inner_rect` at `y_offset`.
     pub fn content_row_rect(&self, y_offset: f32, height: Option<f32>) -> Rect {
-        let h = height.unwrap_or(self.row_height).max(0.0);
+        let dy = if y_offset.is_finite() { y_offset } else { 0.0 };
+        let h = height
+            .filter(|v| v.is_finite())
+            .unwrap_or(self.row_height)
+            .max(0.0);
         Rect::from_min_size(
-            pos2(self.content_inner_rect.left(), self.content_inner_rect.top() + y_offset),
+            pos2(self.content_inner_rect.left(), self.content_inner_rect.top() + dy),
             vec2(self.content_inner_rect.width().max(0.0), h),
         )
     }
@@ -584,10 +608,10 @@ impl SteamSettingsLayout {
 /// On very narrow or degenerate viewports, dimensions clamp gracefully so no
 /// rectangle ever has negative width/height or overlaps an adjacent pane.
 pub fn compute_settings_layout(viewport: Rect) -> SteamSettingsLayout {
-    let origin = viewport.min;
-    let total_w = viewport.width().max(0.0);
-    let total_h = viewport.height().max(0.0);
-    let safe_viewport = Rect::from_min_size(origin, vec2(total_w, total_h));
+    let safe_viewport = sanitize_viewport(viewport);
+    let origin = safe_viewport.min;
+    let total_w = safe_viewport.width().max(0.0);
+    let total_h = safe_viewport.height().max(0.0);
 
     let divider_w = if total_w >= DIVIDER_WIDTH {
         DIVIDER_WIDTH
@@ -658,13 +682,13 @@ pub fn compute_settings_layout(viewport: Rect) -> SteamSettingsLayout {
 /// Paint the dual-pane SteamOS background chrome: left rail (`#171d25`),
 /// 1px vertical divider (`#3d4450`), and right content pane (`#141a21`).
 pub fn paint_settings_chrome(painter: &Painter, layout: &SteamSettingsLayout) {
-    if layout.rail_rect.width() > 0.0 && layout.rail_rect.height() > 0.0 {
+    if rect_is_finite(layout.rail_rect) && layout.rail_rect.width() > 0.0 && layout.rail_rect.height() > 0.0 {
         painter.rect_filled(layout.rail_rect, CornerRadius::ZERO, COLOR_RAIL_BG);
     }
-    if layout.divider_rect.width() > 0.0 && layout.divider_rect.height() > 0.0 {
+    if rect_is_finite(layout.divider_rect) && layout.divider_rect.width() > 0.0 && layout.divider_rect.height() > 0.0 {
         painter.rect_filled(layout.divider_rect, CornerRadius::ZERO, COLOR_DIVIDER);
     }
-    if layout.content_rect.width() > 0.0 && layout.content_rect.height() > 0.0 {
+    if rect_is_finite(layout.content_rect) && layout.content_rect.width() > 0.0 && layout.content_rect.height() > 0.0 {
         painter.rect_filled(layout.content_rect, CornerRadius::ZERO, COLOR_CONTENT_BG);
     }
 }
@@ -684,7 +708,7 @@ pub fn paint_settings_rail_row(
     selected: bool,
     focused: bool,
 ) {
-    if !rect.is_positive() {
+    if !rect_is_finite(rect) || !rect.is_positive() {
         return;
     }
 
@@ -780,7 +804,7 @@ pub fn paint_settings_section_header_scaled(
     subtitle: Option<&str>,
     scale: f32,
 ) {
-    if !rect.is_positive() {
+    if !rect_is_finite(rect) || !rect.is_positive() {
         return;
     }
 
@@ -839,7 +863,7 @@ pub fn paint_settings_value_row(
     value: &str,
     focused: bool,
 ) {
-    if !rect.is_positive() {
+    if !rect_is_finite(rect) || !rect.is_positive() {
         return;
     }
 
@@ -941,7 +965,7 @@ pub fn paint_storage_breakdown_bar(
     rect: Rect,
     segments: &[(f32, Color32)],
 ) {
-    if !rect.is_positive() {
+    if !rect_is_finite(rect) || !rect.is_positive() {
         return;
     }
     let rounding = CornerRadius::same(4);
@@ -1277,5 +1301,33 @@ mod tests {
 
         let (t_nan, s_nan, r_nan) = settings_section_header_metrics(f32::NAN);
         assert_eq!((t_nan, s_nan, r_nan), (18.0, 14.0, 1.0));
+    }
+
+    #[test]
+    fn settings_hit_targets_focus_contrast_and_nan_resilience() {
+        use super::super::steam_skin_widgets::contrast_ratio;
+
+        // Crisp white-inverted focus contrast must meet WCAG AAA (>= 7:1).
+        assert!(contrast_ratio(COLOR_FOCUS_TEXT, COLOR_FOCUS_PILL) >= 7.0);
+        assert!(contrast_ratio(COLOR_FOCUS_SECONDARY_TEXT, COLOR_FOCUS_PILL) >= 7.0);
+
+        // Rail and content row heights always enforce >= 44px across scales and NaN.
+        assert!(RAIL_ROW_HEIGHT >= 44.0);
+        assert!(STANDARD_ROW_HEIGHT >= 44.0);
+        for s in [0.67_f32, 1.0, 1.5, 0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(scaled_rail_row_height(s) >= 44.0, "rail height failed for scale {s}");
+            assert!(scaled_content_row_height(s) >= 44.0, "content height failed for scale {s}");
+        }
+
+        // NaN/Inf viewports produce strictly finite, non-negative layout rects.
+        let bad_vp = Rect::from_min_max(pos2(f32::NAN, f32::INFINITY), pos2(f32::NEG_INFINITY, f32::NAN));
+        let layout = compute_settings_layout(bad_vp);
+        assert_layout_invariants(&layout);
+        assert!(rect_is_finite(layout.viewport));
+        assert!(rect_is_finite(layout.rail_rect));
+        assert!(rect_is_finite(layout.content_rect));
+        let row = layout.content_row_rect(f32::NAN, Some(f32::INFINITY));
+        assert!(rect_is_finite(row));
+        assert!(row.height() >= 44.0);
     }
 }

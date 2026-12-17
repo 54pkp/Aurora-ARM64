@@ -43,13 +43,24 @@ pub(crate) const STEAM_BUBBLE_OUTGOING: Color32 = Color32::from_rgb(0x1a, 0x4b, 
 /// Media gallery constants.
 pub(crate) const MEDIA_GRID_COLUMNS: usize = 3;
 pub(crate) const MEDIA_TILE_ASPECT: f32 = 16.0 / 9.0;
+/// Minimum interactive touch/controller target height floor in logical px.
+pub(crate) const MIN_INTERACTIVE_HEIGHT: f32 = 44.0;
 pub(crate) const LOCAL_ONLY_BADGE_TEXT: &str = "仅本地";
 pub(crate) const PRIVACY_REDACTED_PLACEHOLDER: &str = "已隐藏消息内容";
 
-/// Construct a non-negative `Rect` from `min` and `size`, clamping negative dimensions to `0.0`.
+#[inline]
+fn rect_is_finite(r: Rect) -> bool {
+    r.min.x.is_finite() && r.min.y.is_finite() && r.max.x.is_finite() && r.max.y.is_finite()
+}
+
+/// Construct a finite, non-negative `Rect` from `min` and `size`, clamping non-finite or negative values to `0.0`.
 #[inline]
 pub(crate) fn safe_rect(min: Pos2, size: Vec2) -> Rect {
-    Rect::from_min_size(min, vec2(size.x.max(0.0), size.y.max(0.0)))
+    let x = if min.x.is_finite() { min.x } else { 0.0 };
+    let y = if min.y.is_finite() { min.y } else { 0.0 };
+    let w = if size.x.is_finite() { size.x.max(0.0) } else { 0.0 };
+    let h = if size.y.is_finite() { size.y.max(0.0) } else { 0.0 };
+    Rect::from_min_size(pos2(x, y), vec2(w, h))
 }
 
 /// Convert a physical display resolution and UI scale factor (e.g. 1920x1080 @ 1.5, 1280x800 @ 1.0)
@@ -113,7 +124,11 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
 }
 
 pub(crate) fn paint_focus_glow_ring(p: &Painter, rect: Rect, rounding: f32, scale: f32) {
+    if !rect_is_finite(rect) || !rect.is_positive() {
+        return;
+    }
     let s = clamp_scale(scale);
+    let rounding = if rounding.is_finite() { rounding.max(0.0) } else { 0.0 };
     let r = paint::radius(rounding);
     // Soft outer white halo glow.
     for (expand, alpha) in [(5.0 * s, 32u8), (2.5 * s, 76u8)] {
@@ -411,7 +426,9 @@ pub(crate) fn layout_downloads_page(
         let art_rect = safe_rect(inner.min, vec2(art_w, art_h));
 
         let btn_gap = (10.0 * s).min(inner.width() * 0.05);
-        let btn_h = (36.0 * s).min(inner.height());
+        let btn_h = (MIN_INTERACTIVE_HEIGHT * s)
+            .max(MIN_INTERACTIVE_HEIGHT)
+            .min(inner.height());
         let btn_w = (96.0 * s).min((inner.width() * 0.22).max(0.0));
         let cancel_btn = safe_rect(
             pos2(
@@ -473,7 +490,9 @@ pub(crate) fn layout_downloads_page(
             let art_rect = safe_rect(rinner.min, vec2(art_w, art_h));
 
             let act_w = (88.0 * s).min((rinner.width() * 0.25).max(0.0));
-            let act_h = (32.0 * s).min(rinner.height());
+            let act_h = (MIN_INTERACTIVE_HEIGHT * s)
+                .max(MIN_INTERACTIVE_HEIGHT)
+                .min(rinner.height());
             let action_rect = safe_rect(
                 pos2(
                     (rinner.right() - act_w).max(art_rect.right()),
@@ -519,6 +538,9 @@ pub(crate) fn paint_throughput_graph(
     stats: &ThroughputStats,
     scale: f32,
 ) {
+    if !rect_is_finite(layout.outer) || !layout.outer.is_positive() {
+        return;
+    }
     let s = clamp_scale(scale);
     let r = paint::radius(10.0 * s);
     p.rect_filled(layout.outer, r, STEAM_SURFACE_ELEVATED);
@@ -593,6 +615,9 @@ pub(crate) fn paint_active_download_hero(
     focused_btn: Option<usize>,
     scale: f32,
 ) {
+    if !rect_is_finite(layout.container) || !layout.container.is_positive() {
+        return;
+    }
     let s = clamp_scale(scale);
     let r = paint::radius(10.0 * s);
     p.rect_filled(layout.container, r, STEAM_SURFACE);
@@ -627,7 +652,11 @@ pub(crate) fn paint_active_download_hero(
     // Progress bar.
     let bar_r = paint::radius(layout.progress_bar.height() * 0.5);
     p.rect_filled(layout.progress_bar, bar_r, Color32::from_white_alpha(28));
-    let frac = active.progress.clamp(0.0, 1.0);
+    let frac = if active.progress.is_finite() {
+        active.progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let fill_rect = safe_rect(
         layout.progress_bar.min,
         vec2(layout.progress_bar.width() * frac, layout.progress_bar.height()),
@@ -952,7 +981,9 @@ pub(crate) fn layout_friends_chat_page(
         vec2(chat_rect.width() - 2.0 * cpad, chat_rect.height() - 2.0 * cpad),
     );
     let header_h = (48.0 * s).min(c_inner.height() * 0.30);
-    let input_h = (44.0 * s).min((c_inner.height() - header_h).max(0.0) * 0.35);
+    let input_h = (MIN_INTERACTIVE_HEIGHT * s)
+        .max(MIN_INTERACTIVE_HEIGHT)
+        .min((c_inner.height() - header_h).max(0.0));
     let v_gap = (10.0 * s).min((c_inner.height() - header_h - input_h).max(0.0) * 0.25);
 
     let chat_header_rect = safe_rect(c_inner.min, vec2(c_inner.width(), header_h));
@@ -1297,11 +1328,15 @@ pub(crate) fn layout_media_gallery(
     let left = bounds.left() + pad_x;
     let top = bounds.top() + pad_y;
 
-    let header_h = (44.0 * s).min(bounds.height() * 0.30);
+    let header_h = (MIN_INTERACTIVE_HEIGHT * s)
+        .max(MIN_INTERACTIVE_HEIGHT)
+        .min(bounds.height() * 0.30);
     let header_rect = safe_rect(pos2(left, top), vec2(content_w, header_h));
 
     let pill_w = (240.0 * s).min(header_rect.width());
-    let pill_h = (36.0 * s).min(header_rect.height());
+    let pill_h = (MIN_INTERACTIVE_HEIGHT * s)
+        .max(MIN_INTERACTIVE_HEIGHT)
+        .min(header_rect.height());
     let filter_pill_rect = safe_rect(
         pos2(header_rect.left(), header_rect.center().y - pill_h * 0.5),
         vec2(pill_w, pill_h),
@@ -1371,7 +1406,7 @@ pub(crate) fn layout_media_filter_dropdown(
     let s = clamp_scale(scale);
     let bounds = safe_rect(bounds.min, bounds.size());
     let mut out = Vec::with_capacity(option_count);
-    let row_h = 34.0 * s;
+    let row_h = (MIN_INTERACTIVE_HEIGHT * s).max(MIN_INTERACTIVE_HEIGHT);
     let width = filter_pill.width().min(bounds.width()).max(0.0);
     let left = filter_pill.left().clamp(bounds.left(), (bounds.right() - width).max(bounds.left()));
     let mut y = filter_pill.bottom() + 6.0 * s;
@@ -1391,13 +1426,17 @@ pub(crate) fn paint_filter_dropdown_pill(
     focused: bool,
     scale: f32,
 ) {
+    if !rect_is_finite(rect) || !rect.is_positive() {
+        return;
+    }
     let s = clamp_scale(scale);
     let r = paint::radius(rect.height() * 0.5);
     let bg = if focused { STEAM_SURFACE_HOVER } else { STEAM_SURFACE_ELEVATED };
     p.rect_filled(rect, r, bg);
-    p.rect_stroke(rect, r, Stroke::new(1.0, STEAM_BORDER_SUBTLE), StrokeKind::Inside);
     if focused {
         paint_focus_glow_ring(p, rect, rect.height() * 0.5, s);
+    } else {
+        p.rect_stroke(rect, r, Stroke::new(1.0, STEAM_BORDER_SUBTLE), StrokeKind::Inside);
     }
 
     let label = match &filter.selected_game {
@@ -1447,6 +1486,9 @@ pub(crate) fn paint_media_tile_with_texture(
     focused: bool,
     scale: f32,
 ) {
+    if !rect_is_finite(tile.rect) || !tile.rect.is_positive() {
+        return;
+    }
     let s = clamp_scale(scale);
     let rounding = 4.0 * s;
     let r = paint::radius(rounding);
@@ -2046,5 +2088,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn views_hit_targets_meet_44px_floor_and_nan_scale_resilience() {
+        let vp = logical_viewport(1920.0, 1080.0, 1.5); // 1280x720
+        for scale in [0.67_f32, 1.0, 1.5, f32::NAN, -1.0, f32::INFINITY] {
+            let fc = layout_friends_chat_page(
+                vp,
+                &[FriendSectionSpec { status: FriendStatus::Online, collapsed: false, count: 1 }],
+                &[],
+                false,
+                scale,
+            );
+            assert_non_negative(fc.chat_input_rect, "chat_input_rect");
+            assert!(
+                fc.chat_input_rect.height() >= MIN_INTERACTIVE_HEIGHT - 1e-3,
+                "scale={scale}: chat_input_rect height {} < 44px",
+                fc.chat_input_rect.height()
+            );
+
+            let mg = layout_media_gallery(vp, 3, scale);
+            assert_non_negative(mg.filter_pill_rect, "media filter_pill_rect");
+            assert!(
+                mg.filter_pill_rect.height() >= MIN_INTERACTIVE_HEIGHT - 1e-3,
+                "scale={scale}: filter_pill_rect height {} < 44px",
+                mg.filter_pill_rect.height()
+            );
+            let opts = layout_media_filter_dropdown(mg.filter_pill_rect, 3, vp, scale);
+            for opt in opts {
+                assert_non_negative(opt, "media dropdown opt");
+                assert!(
+                    opt.height() >= MIN_INTERACTIVE_HEIGHT - 1e-3,
+                    "scale={scale}: dropdown opt height {} < 44px",
+                    opt.height()
+                );
+            }
+
+            let dl = layout_downloads_page(
+                vp,
+                &[1000.0],
+                &[1000.0],
+                true,
+                [
+                    (DownloadQueueBucket::UpNext, 1),
+                    (DownloadQueueBucket::Scheduled, 0),
+                    (DownloadQueueBucket::Completed, 0),
+                ],
+                scale,
+            );
+            let hero = dl.hero.as_ref().expect("hero");
+            assert!(hero.pause_resume_btn.height() >= MIN_INTERACTIVE_HEIGHT - 1e-3);
+            assert!(hero.cancel_btn.height() >= MIN_INTERACTIVE_HEIGHT - 1e-3);
+            assert!(dl.sections[0].rows[0].action_rect.height() >= MIN_INTERACTIVE_HEIGHT - 1e-3);
+        }
+
+        // NaN bounds produce strictly finite non-negative rects.
+        let nan_bounds = Rect::from_min_max(pos2(f32::NAN, f32::INFINITY), pos2(f32::NEG_INFINITY, f32::NAN));
+        let fc_nan = layout_friends_chat_page(nan_bounds, &[], &[], false, f32::NAN);
+        assert_non_negative(fc_nan.bounds, "nan fc bounds");
+        assert_non_negative(fc_nan.chat_input_rect, "nan fc input");
+        let mg_nan = layout_media_gallery(nan_bounds, 2, f32::NAN);
+        assert_non_negative(mg_nan.bounds, "nan mg bounds");
+        assert_non_negative(mg_nan.filter_pill_rect, "nan mg pill");
     }
 }
