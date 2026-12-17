@@ -3427,6 +3427,7 @@ impl Library {
     /// Mirrors launch_args_for for regular library titles. Steam's launch
     /// options are only used if the user explicitly copies them into Aurora.
     /// Never return the string itself, even for an active game.
+    #[cfg(test)]
     pub(crate) fn empty_user_launch_options(&self, id: AppId) -> bool {
         self.visible_to_plugins(id) && self.games.get(&id).is_none_or(|settings| settings.args.is_empty())
     }
@@ -8256,10 +8257,12 @@ impl Library {
         self.collections_rev
     }
 
+    #[cfg(test)]
     pub(crate) fn favorites(&self) -> &BTreeSet<AppId> {
         &self.favorites
     }
 
+    #[cfg(test)]
     pub(crate) fn hidden(&self) -> &BTreeSet<AppId> {
         &self.hidden
     }

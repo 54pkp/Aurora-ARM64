@@ -301,13 +301,6 @@ pub fn subscribed_for(owner: SteamId, id: u64) -> Option<bool> {
         .and_then(|(_, m)| m.get(&id).copied())
 }
 
-pub fn subscribed(id: u64) -> Option<bool> {
-    if id == 0 {
-        return None;
-    }
-    SUBSCRIBED.lock().unwrap().as_ref().and_then(|(_, m)| m.get(&id).copied())
-}
-
 /// What a view needs from the app while it draws; commands, actions and
 /// pages to open are collected and handed over afterwards.
 pub struct Io<'a> {
