@@ -131,6 +131,7 @@ pub(super) struct GameMenu {
     warm: Option<WarmLayer>,
     retry: BridgeRetry,
     toast_retry: BridgeRetry,
+    pending_text_replies: Vec<game_keyboard::SteamworksTextReply>,
 }
 
 impl GameMenu {
@@ -155,8 +156,10 @@ impl GameMenu {
             drawer.sheet.drafts = Default::default();
             drawer.sheet.chat_layout_cache = None;
             drawer.sheet.osk.reset_focus();
-            if !drawer.closing {
-                drawer.close(None);
+            if !drawer.closing
+                && let Some(reply) = drawer.close(None)
+            {
+                self.pending_text_replies.push(reply);
             }
         }
     }
@@ -178,7 +181,9 @@ impl GameMenu {
                 drawer.warm = false;
             }
             drawer.sheet.system.invalidate_status();
-            drawer.close(None);
+            if let Some(reply) = drawer.close(None) {
+                self.pending_text_replies.push(reply);
+            }
         }
         if let Some(bridge) = &mut self.controller {
             // Re-open input only after the old surface is gone.
@@ -325,6 +330,7 @@ impl Drawer {
         self.events.clear();
     }
 
+    #[must_use]
     fn close(&mut self, submission: Option<game_keyboard::Submission>) -> Option<game_keyboard::SteamworksTextReply> {
         if self.trace { eprintln!("aurora-layer-step: close"); }
         self.drawer_opened_at = None;
@@ -336,12 +342,10 @@ impl Drawer {
         }
         self.revoke_input();
         reset_drawer_sheet_on_close(&mut self.sheet);
-        if submission.is_none()
-            && let Some(ed) = self.editor.as_mut()
-        {
-            ed.dismiss_from_game();
-        }
-        let reply = submission.as_ref().and_then(|s| s.steamworks_reply.clone());
+        let reply = submission
+            .as_ref()
+            .and_then(|s| s.steamworks_reply.clone())
+            .or_else(|| self.editor.as_mut().and_then(game_keyboard::Editor::cancel_steamworks_reply));
         let wayland_commit = submission.as_ref().and_then(|s| s.wayland_commit.clone());
         let vkbd_commit = submission.as_ref().and_then(|s| s.virtual_keyboard_commit.clone());
         self.editor = None;
@@ -551,14 +555,7 @@ impl Drawer {
                         if status == odin_layer::text::Status::Lost && editor.label().is_none() {
                             let sub = editor.take_submission();
                             if let Some(reply) = self.close(sub) {
-                                app.client.send(client::Command::TextInputReply {
-                                    token: reply.token,
-                                    request_id: reply.request_id,
-                                    app_id: reply.app_id,
-                                    floating: reply.floating,
-                                    submitted: reply.submitted,
-                                    text: reply.text,
-                                });
+                                send_steamworks_text_reply(&app.client, reply);
                             }
                         }
                         self.dirty = true;
@@ -603,7 +600,9 @@ impl Drawer {
         let owner = (app.state.steam_id, app.state.phase == client::state::Phase::LoggedIn);
         if self.keyboard_owner.is_some_and(|previous| previous != owner) {
             self.keyboard_owner = None;
-            self.close(None);
+            if let Some(reply) = self.close(None) {
+                send_steamworks_text_reply(&app.client, reply);
+            }
         }
         let was_mapped = self.mapped;
         if !self.receive(main, app) {
@@ -633,7 +632,9 @@ impl Drawer {
             if self.trace {
                 eprintln!("aurora-layer-step: {}", if expired { "map_limit" } else { "key_limit" });
             }
-            self.close(None);
+            if let Some(reply) = self.close(None) {
+                send_steamworks_text_reply(&app.client, reply);
+            }
             return true;
         }
         let Some([w, h]) = self.size else { return true };
@@ -900,14 +901,7 @@ impl Drawer {
         {
             let submission = self.editor.as_mut().and_then(game_keyboard::Editor::take_submission);
             if let Some(reply) = self.close(submission) {
-                app.client.send(client::Command::TextInputReply {
-                    token: reply.token,
-                    request_id: reply.request_id,
-                    app_id: reply.app_id,
-                    floating: reply.floating,
-                    submitted: reply.submitted,
-                    text: reply.text,
-                });
+                send_steamworks_text_reply(&app.client, reply);
             }
             return true;
         }
@@ -970,7 +964,9 @@ impl Drawer {
         });
         if !submitted {
             self.warm = false;
-            self.close(None);
+            if let Some(reply) = self.close(None) {
+                send_steamworks_text_reply(&app.client, reply);
+            }
         } else if self.trace {
             eprintln!("aurora-layer-step: sent_frame");
         }
@@ -1324,11 +1320,32 @@ impl ToastOverlay {
     }
 }
 
+fn send_steamworks_text_reply(client: &client::Client, reply: game_keyboard::SteamworksTextReply) {
+    client.send(client::Command::TextInputReply {
+        token: reply.token,
+        request_id: reply.request_id,
+        app_id: reply.app_id,
+        floating: reply.floating,
+        submitted: reply.submitted,
+        text: reply.text,
+    });
+}
+
+fn flush_pending_text_replies(
+    client: &client::Client,
+    replies: &mut Vec<game_keyboard::SteamworksTextReply>,
+) {
+    for reply in replies.drain(..) {
+        send_steamworks_text_reply(client, reply);
+    }
+}
+
 pub(crate) fn open_game_keyboard_for_request(
     app: &mut SteamApp,
     main: &Context,
     req: SteamworksTextInputRequest,
 ) -> bool {
+    flush_pending_text_replies(&app.client, &mut app.bigpicture.odin.pending_text_replies);
     let app_id = req.app_id;
     tracing::debug!(
         app_id,
@@ -1341,18 +1358,16 @@ pub(crate) fn open_game_keyboard_for_request(
     if let Some(prev) = &mut app.bigpicture.odin.drawer {
         let sub = prev.editor.as_mut().and_then(game_keyboard::Editor::take_submission);
         if let Some(reply) = prev.close(sub) {
-            app.client.send(client::Command::TextInputReply {
-                token: reply.token,
-                request_id: reply.request_id,
-                app_id: reply.app_id,
-                floating: reply.floating,
-                submitted: reply.submitted,
-                text: reply.text,
-            });
+            send_steamworks_text_reply(&app.client, reply);
         }
     }
     match Drawer::open_steamworks_keyboard(main, app, req, bridge_owned) {
         Ok(drawer) => {
+            if bridge_owned
+                && let Some(bridge) = &mut app.bigpicture.odin.controller
+            {
+                bridge.acquire();
+            }
             if let Some(tl) = &mut app.bigpicture.odin.toast_layer
                 && !tl.closing
             {
@@ -1388,10 +1403,19 @@ pub(crate) fn dismiss_game_keyboard_request(app: &mut SteamApp, request_id: u64)
         return;
     }
     if let Some(drawer) = &mut app.bigpicture.odin.drawer {
+        let was_closing = drawer.closing;
+        let bridge_owned = drawer.bridge_owned;
         if let Some(ed) = &mut drawer.editor {
             ed.dismiss_from_game();
         }
-        let _ = drawer.close(None);
+        let reply = drawer.close(None);
+        debug_assert!(reply.is_none(), "game-initiated dismiss must not emit a duplicate TextInputReply");
+        if !was_closing
+            && bridge_owned
+            && let Some(bridge) = &mut app.bigpicture.odin.controller
+        {
+            bridge.notify(plumber::RETIRE);
+        }
     }
     app.bigpicture
         .apply_focus_event(super::focus_arbitrator::FocusEvent::CloseTopOverlay);
@@ -1406,6 +1430,7 @@ pub(crate) fn dismiss_game_keyboard_request(app: &mut SteamApp, request_id: u64)
 }
 
 pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
+    flush_pending_text_replies(&app.client, &mut app.bigpicture.odin.pending_text_replies);
     app.bigpicture.sync_input_tuning(
         app.prefs.bigpicture_swap_ab,
         app.prefs.bigpicture_repeat,
@@ -1441,6 +1466,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         // The same bridge may still hold a queued QuickAccess from the
         // previous title. Require the guard's bus cutoff before dispatch.
         state.invalidate_input(state.paused);
+        flush_pending_text_replies(&app.client, &mut state.pending_text_replies);
         state.game = target;
         state.retry.reset();
         state.toast_retry.reset();
@@ -1578,7 +1604,11 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         }
     }
     if failed {
-        state.drawer = None;
+        if let Some(mut drawer) = state.drawer.take()
+            && let Some(reply) = drawer.close(None)
+        {
+            send_steamworks_text_reply(&app.client, reply);
+        }
         state.toast_layer = None;
         state.warm = None;
         state.controller = None;
@@ -1720,12 +1750,17 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         let had_keys = !drawer.keys.is_empty();
         let bridge_owned = drawer.bridge_owned;
         if !drawer.draw(main, &mut bp, app, &mut actions, probe) {
-            if let Some(mut retired) = layer.drawer.take()
-                && retired.parked
-                && !layer.paused
-                && target != Playback::Idle
-            {
-                layer.warm = retired.take_warm();
+            if let Some(mut retired) = layer.drawer.take() {
+                if let Some(reply) = retired
+                    .editor
+                    .as_mut()
+                    .and_then(game_keyboard::Editor::cancel_steamworks_reply)
+                {
+                    send_steamworks_text_reply(&app.client, reply);
+                }
+                if retired.parked && !layer.paused && target != Playback::Idle {
+                    layer.warm = retired.take_warm();
+                }
             }
             bp.apply_focus_event(super::focus_arbitrator::FocusEvent::CloseTopOverlay);
             if let Some(app_id) = bp
@@ -2255,5 +2290,139 @@ mod tests {
 
         let idle = format_overlay_panel_status_with_recording(false, 0.85, false, 99);
         assert!(!idle.contains(i18n::t!("Recording active")));
+    }
+
+    fn test_steamworks_drawer(req: SteamworksTextInputRequest) -> Drawer {
+        Drawer {
+            runtime: None,
+            warm: false,
+            parked: false,
+            bridge_owned: false,
+            size: None,
+            slot: false,
+            submitted: false,
+            mapped: false,
+            closing: false,
+            dirty: false,
+            events: Vec::new(),
+            keys: Vec::new(),
+            pending_since: None,
+            sheet: Box::new(BigPicture::game_drawer()),
+            keyboard_focus: None,
+            keyboard_owner: None,
+            ime: Default::default(),
+            editor: Some(game_keyboard::Editor::for_steamworks(req)),
+            trace: false,
+            tcg: false,
+            started: Instant::now(),
+            drawer_opened_at: None,
+            last_label: None,
+            damage: damage::Damage::default(),
+        }
+    }
+
+    #[test]
+    fn forced_and_superseded_drawer_close_emits_cancel_reply_while_game_dismiss_does_not() {
+        // 1. Forced close (account change / map_limit / failed submit) emits submitted=false reply once.
+        let mut forced = test_steamworks_drawer(SteamworksTextInputRequest {
+            app_id: 553420,
+            token: "tok-drawer-forced".into(),
+            pid: 55,
+            request_id: 901,
+            floating: false,
+            password: false,
+            multiline: false,
+            description: "Hero".into(),
+            char_max: 24,
+            existing_text: "Fox".into(),
+            rect: None,
+        });
+        let reply = forced.close(None).expect("forced close must emit cancel reply");
+        assert_eq!(reply.token, "tok-drawer-forced");
+        assert_eq!(reply.request_id, 901);
+        assert_eq!(reply.app_id, 553420);
+        assert!(!reply.floating);
+        assert!(!reply.submitted);
+        assert_eq!(reply.text, "Fox");
+        assert!(forced.closing);
+        assert_eq!(forced.close(None), None);
+
+        // 2. Superseded active drawer in open_game_keyboard_for_request emits cancel reply.
+        let mut prev = test_steamworks_drawer(SteamworksTextInputRequest {
+            app_id: 553420,
+            token: "tok-drawer-superseded".into(),
+            pid: 55,
+            request_id: 902,
+            floating: true,
+            password: false,
+            multiline: false,
+            description: String::new(),
+            char_max: 0,
+            existing_text: String::new(),
+            rect: Some((0, 0, 100, 30)),
+        });
+        let sub = prev.editor.as_mut().and_then(game_keyboard::Editor::take_submission);
+        assert!(sub.is_none());
+        let superseded_reply = prev.close(sub).expect("superseded close must emit cancel reply");
+        assert_eq!(superseded_reply.request_id, 902);
+        assert!(superseded_reply.floating);
+        assert!(!superseded_reply.submitted);
+
+        // 3. Game-initiated dismiss (dismiss_game_keyboard_request) must NOT emit a duplicate reply.
+        let mut dismissed = test_steamworks_drawer(SteamworksTextInputRequest {
+            app_id: 553420,
+            token: "tok-drawer-dismiss".into(),
+            pid: 55,
+            request_id: 903,
+            floating: true,
+            password: false,
+            multiline: false,
+            description: String::new(),
+            char_max: 0,
+            existing_text: String::new(),
+            rect: None,
+        });
+        dismissed.editor.as_mut().unwrap().dismiss_from_game();
+        assert_eq!(dismissed.close(None), None);
+
+        // 4. GameMenu::close_for_account_change and invalidate_input queue cancel replies for flush.
+        let mut menu = GameMenu::default();
+        menu.drawer = Some(test_steamworks_drawer(SteamworksTextInputRequest {
+            app_id: 553420,
+            token: "tok-menu-account".into(),
+            pid: 55,
+            request_id: 904,
+            floating: false,
+            password: false,
+            multiline: false,
+            description: String::new(),
+            char_max: 16,
+            existing_text: "Seed".into(),
+            rect: None,
+        }));
+        menu.close_for_account_change();
+        assert_eq!(menu.pending_text_replies.len(), 1);
+        assert_eq!(menu.pending_text_replies[0].request_id, 904);
+        assert!(!menu.pending_text_replies[0].submitted);
+        assert_eq!(menu.pending_text_replies[0].text, "Seed");
+
+        menu.drawer = Some(test_steamworks_drawer(SteamworksTextInputRequest {
+            app_id: 553420,
+            token: "tok-menu-invalidate".into(),
+            pid: 55,
+            request_id: 905,
+            floating: true,
+            password: false,
+            multiline: false,
+            description: String::new(),
+            char_max: 0,
+            existing_text: String::new(),
+            rect: None,
+        }));
+        menu.invalidate_input(true);
+        assert_eq!(menu.pending_text_replies.len(), 2);
+        assert_eq!(menu.pending_text_replies[1].request_id, 905);
+        assert!(menu.pending_text_replies[1].floating);
+        assert!(!menu.pending_text_replies[1].submitted);
     }
 }

@@ -148,6 +148,26 @@ impl Editor {
         self.cancel();
     }
 
+    /// Force-cancel an active Steamworks text-input session and return its
+    /// `submitted: false` (Modal) or `floating: true` (Floating) dismiss reply.
+    ///
+    /// Consumes `self.steamworks` idempotently so a second call (or a call
+    /// after `take_submission()` / `dismiss_from_game()`) always returns `None`.
+    pub(super) fn cancel_steamworks_reply(&mut self) -> Option<SteamworksTextReply> {
+        self.cancel();
+        let sw = self.steamworks.take()?;
+        let floating = sw.session.is_floating();
+        let res = sw.session.cancel();
+        Some(SteamworksTextReply {
+            token: sw.token,
+            request_id: sw.request_id,
+            app_id: res.app_id,
+            floating,
+            submitted: false,
+            text: if floating { String::new() } else { res.text },
+        })
+    }
+
     fn is_steamworks_modal(&self) -> bool {
         self.steamworks.as_ref().is_some_and(|s| !s.session.is_floating())
     }
@@ -915,5 +935,87 @@ mod tests {
         u.change(Status::Unsupported);
         assert!(u.try_enable_fallback(0.0, true));
         assert!(u.can_edit());
+    }
+
+    #[test]
+    fn cancel_steamworks_reply_emits_once_for_modal_and_floating_and_is_idempotent() {
+        use osk::OverlayAction::Char;
+
+        // 1. Modal forced cancel returns submitted=false with original existing_text once.
+        let mut modal = Editor::for_steamworks(SteamworksTextInputRequest {
+            app_id: 553420,
+            token: "tok-forced-modal".into(),
+            pid: 101,
+            request_id: 77,
+            floating: false,
+            password: false,
+            multiline: false,
+            description: "Save name".into(),
+            char_max: 32,
+            existing_text: "Original".into(),
+            rect: None,
+        });
+        assert!(modal.apply_actions(&[Char('!')]));
+        assert!(!modal.closed);
+        assert!(modal.take_submission().is_none());
+
+        let reply = modal.cancel_steamworks_reply().expect("modal cancel reply");
+        assert_eq!(reply.token, "tok-forced-modal");
+        assert_eq!(reply.request_id, 77);
+        assert_eq!(reply.app_id, 553420);
+        assert!(!reply.floating);
+        assert!(!reply.submitted);
+        assert_eq!(reply.text, "Original");
+        assert!(modal.closed);
+        assert!(modal.draft.is_empty());
+        // Idempotent: second cancel or take_submission never double-emits.
+        assert_eq!(modal.cancel_steamworks_reply(), None);
+        assert_eq!(modal.take_submission(), None);
+
+        // 2. Floating forced cancel returns floating=true, submitted=false once.
+        let mut floating = Editor::for_steamworks(SteamworksTextInputRequest {
+            app_id: 553420,
+            token: "tok-forced-float".into(),
+            pid: 101,
+            request_id: 78,
+            floating: true,
+            password: false,
+            multiline: false,
+            description: String::new(),
+            char_max: 0,
+            existing_text: "ignored".into(),
+            rect: Some((0, 0, 200, 40)),
+        });
+        let float_reply = floating.cancel_steamworks_reply().expect("floating cancel reply");
+        assert_eq!(float_reply.token, "tok-forced-float");
+        assert_eq!(float_reply.request_id, 78);
+        assert_eq!(float_reply.app_id, 553420);
+        assert!(float_reply.floating);
+        assert!(!float_reply.submitted);
+        assert!(float_reply.text.is_empty());
+        assert_eq!(floating.cancel_steamworks_reply(), None);
+
+        // 3. Explicit game-initiated dismiss consumes steamworks without emitting a reply.
+        let mut dismissed = Editor::for_steamworks(SteamworksTextInputRequest {
+            app_id: 553420,
+            token: "tok-dismissed".into(),
+            pid: 101,
+            request_id: 79,
+            floating: true,
+            password: false,
+            multiline: false,
+            description: String::new(),
+            char_max: 0,
+            existing_text: String::new(),
+            rect: None,
+        });
+        dismissed.dismiss_from_game();
+        assert_eq!(dismissed.cancel_steamworks_reply(), None);
+        assert_eq!(dismissed.take_submission(), None);
+
+        // 4. Non-Steamworks editor returns None and closes cleanly.
+        let mut plain = Editor::new();
+        assert_eq!(plain.cancel_steamworks_reply(), None);
+        assert!(plain.closed);
     }
 }

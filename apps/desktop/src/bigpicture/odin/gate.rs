@@ -318,6 +318,33 @@ impl Gate {
         }
     }
 
+    /// Programmatically acquire gamepad interception for a host-initiated
+    /// overlay (such as Steamworks `ISteamUtils::ShowGamepadTextInput`).
+    ///
+    /// Moves any currently held buttons to `blocked` until released so their
+    /// key-up cannot synthesize a stale chord, arms a bounded 4s map timeout,
+    /// and returns `Step::Acquire` when transitioning from idle (or
+    /// `Step::Ignore` when interception is already active).
+    pub fn acquire(&mut self, now: Instant) -> Step {
+        let was_captured = self.captured;
+        self.blocked |= self.held;
+        self.held = 0;
+        self.captured = true;
+        self.draining = false;
+        self.guide_chord = false;
+        self.open_sent = true;
+        self.visible = false;
+        self.opening = Some(now + Duration::from_secs(4));
+        self.escape = None;
+        self.awaiting = None;
+        self.repeat = None;
+        if was_captured {
+            Step::Ignore
+        } else {
+            Step::Acquire
+        }
+    }
+
     pub fn ack(&mut self) {
         // A late acknowledgement of the last handled press cannot cancel
         // the release deadline for a key-up that may never arrive.
@@ -1494,6 +1521,58 @@ mod tests {
         assert!(g.draining());
         assert_eq!(g.event("ui_r1", 0.0, t_next + Duration::from_millis(10)), Step::Ignore);
         assert_eq!(g.event("ui_guide", 0.0, t_next + Duration::from_millis(15)), Step::Release);
+        assert!(!g.is_captured());
+        assert_eq!(g.deadline(), None);
+    }
+
+    #[test]
+    fn programmatic_acquire_enters_capture_routes_keys_and_releases_on_close_or_timeout() {
+        let t0 = Instant::now();
+        let mut g = Gate::default();
+
+        // 1. Idle -> programmatic acquire enters capture with bounded 4s map timeout.
+        assert_eq!(g.acquire(t0), Step::Acquire);
+        assert!(g.is_captured());
+        assert!(!g.draining());
+        assert_eq!(g.deadline(), Some(t0 + Duration::from_secs(4)));
+
+        // Buttons before MAPPED are ignored; duplicate acquire is a NoOp.
+        assert_eq!(g.event("ui_down", 1.0, t0 + Duration::from_millis(10)), Step::Ignore);
+        assert_eq!(g.event("ui_down", 0.0, t0 + Duration::from_millis(20)), Step::Ignore);
+        assert_eq!(g.acquire(t0 + Duration::from_millis(30)), Step::Ignore);
+
+        // Once MAPPED arrives, navigation keys flow and RETIRE/CLOSED releases immediately when idle.
+        g.mapped();
+        assert_eq!(g.deadline(), None);
+        assert_eq!(g.event("ui_down", 1.0, t0 + Duration::from_millis(40)), Step::Key(Key::Down));
+        g.ack();
+        assert_eq!(g.event("ui_down", 0.0, t0 + Duration::from_millis(50)), Step::Ignore);
+        assert_eq!(g.closed(t0 + Duration::from_millis(60)), Step::Release);
+        assert!(!g.is_captured());
+        assert_eq!(g.deadline(), None);
+
+        // 2. Programmatic acquire while a previous drawer is draining cancels drain and blocks held Guide.
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(g.event("ui_guide", 1.0, t1), Step::Acquire);
+        assert_eq!(g.closed(t1 + Duration::from_millis(10)), Step::Ignore);
+        assert!(g.draining());
+        assert_eq!(g.acquire(t1 + Duration::from_millis(20)), Step::Ignore);
+        assert!(g.is_captured());
+        assert!(!g.draining());
+        g.mapped();
+        // Releasing the previously held Guide button must not synthesize a Guide tap.
+        assert_eq!(g.event("ui_guide", 0.0, t1 + Duration::from_millis(30)), Step::Ignore);
+        assert_eq!(g.event("ui_accept", 1.0, t1 + Duration::from_millis(40)), Step::Key(Key::South));
+        assert_eq!(g.closed(t1 + Duration::from_millis(50)), Step::Ignore);
+        assert!(g.draining());
+        assert_eq!(g.event("ui_accept", 0.0, t1 + Duration::from_millis(60)), Step::Release);
+        assert!(!g.is_captured());
+
+        // 3. Unmapped programmatic acquire releases cleanly at the 4s deadline.
+        let t2 = t1 + Duration::from_secs(1);
+        assert_eq!(g.acquire(t2), Step::Acquire);
+        assert_eq!(g.due(t2 + Duration::from_secs(4) - Duration::from_millis(1)), Step::Ignore);
+        assert_eq!(g.due(t2 + Duration::from_secs(4)), Step::Release);
         assert!(!g.is_captured());
         assert_eq!(g.deadline(), None);
     }
