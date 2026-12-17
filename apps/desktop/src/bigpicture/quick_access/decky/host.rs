@@ -27,6 +27,7 @@ enum Action {
     Page(Value),
     Decide(u64, bool),
     Remember(u64),
+    TrustSession(u64),
 }
 pub(super) struct Review {
     id: u64,
@@ -72,12 +73,17 @@ pub(super) enum Notice {
     SaveFailed(u64),
     Bridge(BridgeStatus),
     Keyboard(Value),
+    AlwaysRender(bool),
     Back,
     Failure(Fault),
+}
+enum HostUiAction {
+    SetLaunchOptions { appid: u32, options: String },
 }
 pub(super) struct Host {
     actions: Option<mpsc::Sender<Action>>,
     events: mpsc::Receiver<Notice>,
+    ui_actions: mpsc::Receiver<HostUiAction>,
     frames: Arc<Mutex<Option<ColorImage>>>,
     image: Option<TextureHandle>,
     reviews: VecDeque<Review>,
@@ -89,6 +95,8 @@ pub(super) struct Host {
     save_failed: Option<u64>,
     bridge: Option<BridgeStatus>,
     read_only: bool,
+    always_render: bool,
+    paused: bool,
     fixture: bool,
     language: String,
     plugin_name: String,
@@ -242,6 +250,7 @@ impl Host {
         let frames = Arc::new(Mutex::new(None));
         let (actions, recv) = mpsc::channel(40);
         let (send, events) = mpsc::channel(32);
+        let (ui_tx, ui_actions) = mpsc::channel(16);
         let client = runtime::Client {
             events: send,
             frames: frames.clone(),
@@ -251,16 +260,54 @@ impl Host {
         let hooks = runtime::RuntimeHooks {
             service_dispatch: Some(Arc::new(move |method: &str, args: &Value| {
                 match super::services::parse_host_action(method, args) {
-                    Ok(super::services::HostServiceAction::FetchNoCors(req)) => Some(Box::pin(async move {
-                        let resp = super::services::execute_fetch_no_cors(&req)
-                            .await
-                            .map_err(|_| t!("Aurora service unavailable"))?;
-                        Ok(json!({
-                            "status": resp.status,
-                            "headers": resp.headers,
-                            "body": resp.body,
+                    Ok(super::services::HostServiceAction::FetchNoCors(req)) => {
+                        if read_only || isolated {
+                            return Some(Box::pin(async { Err(t!("Permission denied")) }));
+                        }
+                        Some(Box::pin(async move {
+                            let resp = super::services::execute_fetch_no_cors(&req)
+                                .await
+                                .map_err(|_| t!("Aurora service unavailable"))?;
+                            Ok(json!({
+                                "status": resp.status,
+                                "headers": resp.headers,
+                                "body": resp.body,
+                            }))
                         }))
-                    })),
+                    }
+                    Ok(super::services::HostServiceAction::SetCompatTool { appid, tool_name }) => {
+                        if read_only || isolated {
+                            return Some(Box::pin(async { Err(t!("Permission denied")) }));
+                        }
+                        Some(Box::pin(async move {
+                            let applied = tokio::task::spawn_blocking(move || {
+                                if tool_name.is_empty() {
+                                    client::set_app_proton(appid, None);
+                                    return Ok(String::new());
+                                }
+                                let canonical = client::proton_builds()
+                                    .into_iter()
+                                    .find_map(|(name, _)| name.eq_ignore_ascii_case(&tool_name).then_some(name))
+                                    .ok_or(t!("Cannot review this request"))?;
+                                client::set_app_proton(appid, Some(canonical.clone()));
+                                Ok(canonical)
+                            })
+                            .await
+                            .map_err(|_| t!("Aurora service unavailable"))??;
+                            Ok(json!({"ok": true, "appid": appid, "tool_name": applied}))
+                        }))
+                    }
+                    Ok(super::services::HostServiceAction::SetLaunchOptions { appid, options }) => {
+                        if read_only || isolated {
+                            return Some(Box::pin(async { Err(t!("Permission denied")) }));
+                        }
+                        let tx = ui_tx.clone();
+                        Some(Box::pin(async move {
+                            tx.try_send(HostUiAction::SetLaunchOptions { appid, options })
+                                .map_err(|_| t!("Aurora service unavailable"))?;
+                            Ok(json!({"ok": true, "appid": appid}))
+                        }))
+                    }
                     Ok(_) => Some(Box::pin(async { Err(t!("Permission denied")) })),
                     Err(super::services::ServiceError::ForbiddenTarget) => {
                         Some(Box::pin(async { Err(t!("Permission denied")) }))
@@ -337,6 +384,7 @@ impl Host {
         Self {
             actions: Some(actions),
             events,
+            ui_actions,
             frames,
             image: None,
             reviews: VecDeque::default(),
@@ -348,6 +396,8 @@ impl Host {
             save_failed: None,
             bridge: None,
             read_only,
+            always_render: false,
+            paused: false,
             fixture,
             language,
             plugin_name,
@@ -406,6 +456,8 @@ impl Host {
         self.actions = None;
         self.events.close();
         while self.events.try_recv().is_ok() {}
+        self.ui_actions.close();
+        while self.ui_actions.try_recv().is_ok() {}
         if let Ok(mut frame) = self.frames.try_lock() {
             *frame = None;
         }
@@ -416,8 +468,29 @@ impl Host {
         self.focused_review = None;
         self.save_failed = None;
         self.bridge = None;
+        self.always_render = false;
+        self.paused = false;
         self.gesture = None;
         self.pointer = None;
+    }
+    pub(super) fn always_render(&self) -> bool {
+        self.always_render && self.failure.is_none() && !self.fixture
+    }
+    pub(super) fn pause(&mut self) {
+        self.cancel_touch();
+        self.editor.cancel();
+        self.keys.clear();
+        self.gesture = None;
+        if !self.paused && self.failure.is_none() {
+            self.paused = true;
+            self.page_best_effort("visible", Value::Bool(false));
+        }
+    }
+    pub(super) fn resume(&mut self) {
+        if self.paused && self.failure.is_none() {
+            self.paused = false;
+            self.page_best_effort("visible", Value::Bool(true));
+        }
     }
     fn fail(&mut self, fault: Fault) {
         self.failure.get_or_insert(fault);
@@ -446,6 +519,20 @@ impl Host {
         if let Some(r) = self.reviews.pop_front() {
             if r.persistent && r.until > Instant::now() {
                 self.send(Action::Remember(r.id));
+            } else {
+                self.send(Action::Decide(r.id, false));
+            }
+        }
+        self.gesture = None;
+    }
+    fn trust_session(&mut self) {
+        if let Some(r) = self.reviews.pop_front() {
+            if !self.read_only
+                && !super::context::is_strictly_read_only_plugin(&self.plugin_name)
+                && matches!(r.kind, ReviewKind::Request)
+                && r.until > Instant::now()
+            {
+                self.send(Action::TrustSession(r.id));
             } else {
                 self.send(Action::Decide(r.id, false));
             }
@@ -570,6 +657,7 @@ impl Host {
                 Notice::SaveFailed(id) => self.save_failed = Some(id),
                 Notice::Bridge(status) => self.bridge = Some(status),
                 Notice::Keyboard(v) => self.keyboard_request(v),
+                Notice::AlwaysRender(flag) => self.always_render = flag,
             }
         }
         if self.events.is_closed() && self.events.is_empty() {
@@ -785,6 +873,23 @@ impl Host {
                 !persistent,
             )
             && can_activate;
+        let trust_session = if !local
+            && !report_preview
+            && !self.read_only
+            && !super::context::is_strictly_read_only_plugin(name)
+            && ready
+        {
+            rows.note(t!("Trust this plugin for this session"));
+            rows.button(
+                qa_id("decky-trust-session").with(id),
+                icons::CHECK,
+                t!("Trust for session"),
+                t!("This view"),
+                false,
+            ) && can_activate
+        } else {
+            false
+        };
         let remember = if persistent && !report_preview && ready {
             rows.note(if local {
                 t!("Always allow remembers this local read-only connection for this account, plugin version and verified content.")
@@ -806,11 +911,13 @@ impl Host {
         } else {
             false
         };
-        if declined || allow || remember {
+        if declined || allow || trust_session || remember {
             if declined {
                 self.decide(false);
             } else if allow {
                 self.decide(true);
+            } else if trust_session {
+                self.trust_session();
             } else {
                 self.remember();
             }
@@ -823,6 +930,20 @@ impl Host {
                 .max(Duration::from_millis(50)),
         );
         None
+    }
+
+    pub(super) fn drain_ui_actions(&mut self, f: &mut Frame<'_>) {
+        while let Ok(action) = self.ui_actions.try_recv() {
+            match action {
+                HostUiAction::SetLaunchOptions { appid, options } => {
+                    crate::bigpicture::screens::with_library(f.app, &mut Vec::new(), |lib, _| {
+                        if lib.visible_to_plugins(appid) {
+                            lib.set_game_launch_options(appid, options);
+                        }
+                    });
+                }
+            }
+        }
     }
 
     pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, plugin: &Plugin) -> Option<Navigation> {
@@ -905,9 +1026,11 @@ mod tests {
     fn harness() -> (Host, mpsc::Sender<Notice>, mpsc::Receiver<Action>) {
         let (actions, input) = mpsc::channel(8);
         let (sender, events) = mpsc::channel(8);
+        let (_ui_tx, ui_actions) = mpsc::channel(8);
         let host = Host {
             actions: Some(actions),
             events,
+            ui_actions,
             frames: Arc::default(),
             image: None,
             reviews: VecDeque::new(),
@@ -919,6 +1042,8 @@ mod tests {
             save_failed: None,
             bridge: None,
             read_only: false,
+            always_render: false,
+            paused: false,
             fixture: true,
             language: "schinese".into(),
             plugin_name: String::new(),
@@ -1681,5 +1806,70 @@ mod tests {
         assert!(input.is_closed());
         assert!(h.frames.lock().unwrap().is_none());
         assert!(h.reviews.is_empty());
+    }
+
+    #[test]
+    fn trust_session_sends_action_for_normal_plugin_and_denies_for_read_only_or_npu() {
+        let (mut h, events, mut input) = harness();
+        h.plugin_name = "Vela".into();
+        let ctx = egui::Context::default();
+        assert!(
+            events
+                .try_send(Notice::Ask(Review {
+                    id: 10,
+                    method: "get_state".into(),
+                    args: "[]".into(),
+                    until: Instant::now() + Duration::from_secs(30),
+                    persistent: true,
+                    kind: ReviewKind::Request,
+                }))
+                .is_ok()
+        );
+        let _ = h.update(&ctx);
+        h.trust_session();
+        assert!(matches!(input.try_recv(), Ok(Action::TrustSession(10))));
+
+        // Strictly read-only / NPU plugin must never send TrustSession.
+        let (mut npu, npu_events, mut npu_input) = harness();
+        npu.plugin_name = super::super::context::ODIN3_NPU_POWER_PLUGIN.into();
+        npu.read_only = true;
+        assert!(
+            npu_events
+                .try_send(Notice::Ask(Review {
+                    id: 11,
+                    method: "set_npu_power_mode".into(),
+                    args: "[]".into(),
+                    until: Instant::now() + Duration::from_secs(30),
+                    persistent: false,
+                    kind: ReviewKind::Request,
+                }))
+                .is_ok()
+        );
+        let _ = npu.update(&ctx);
+        npu.trust_session();
+        assert!(matches!(npu_input.try_recv(), Ok(Action::Decide(11, false))));
+    }
+
+    #[test]
+    fn always_render_pause_and_resume_toggle_page_visibility() {
+        let (mut h, events, mut input) = harness();
+        h.fixture = false;
+        let ctx = egui::Context::default();
+        assert!(!h.always_render());
+        assert!(events.try_send(Notice::AlwaysRender(true)).is_ok());
+        let _ = h.update(&ctx);
+        assert!(h.always_render());
+
+        h.pause();
+        let Ok(Action::Page(v)) = input.try_recv() else { panic!("expected visible false") };
+        assert_eq!(v, json!({"action": "visible", "data": false}));
+        // Repeated pause is idempotent.
+        h.pause();
+        assert!(input.try_recv().is_err());
+
+        h.resume();
+        let Ok(Action::Page(v)) = input.try_recv() else { panic!("expected visible true") };
+        assert_eq!(v, json!({"action": "visible", "data": true}));
+        assert!(input.try_recv().is_err());
     }
 }

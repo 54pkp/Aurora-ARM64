@@ -42,12 +42,23 @@ pub(super) fn dedicated_session() -> bool {
     cfg!(target_arch = "aarch64") && std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CollectionDisclosure {
+    Allow {
+        owner: u64,
+        name: String,
+        version: String,
+    },
+    Deny,
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     snapshot: Option<Snapshot>,
     management: management::Management,
     pending: Option<(Receiver<Snapshot>, JoinHandle<()>)>,
     detail: Option<(usize, Option<Id>, SectionState)>,
+    collection_disclosure: Option<CollectionDisclosure>,
     host: Option<host::Host>,
     fixture: bool,
     #[cfg(target_arch = "aarch64")]
@@ -68,7 +79,20 @@ pub(super) enum Navigation {
 }
 
 fn ready(p: &Plugin) -> bool {
-    p.status == Status::Loaded && p.version.is_some() && p.loaded_version == p.version && p.api_version == Some(1)
+    p.status == Status::Loaded
+        && p.version.is_some()
+        && p.loaded_version == p.version
+        && matches!(p.api_version, Some(0 | 1))
+}
+
+fn needs_collection_disclosure(plugin: &Plugin, owner: u64, logged_in: bool, isolated: bool) -> bool {
+    !isolated
+        && logged_in
+        && owner != 0
+        && !plugin.root
+        && plugin.version.as_deref().is_some_and(|v| !v.is_empty())
+        && !context::is_strictly_read_only_plugin(&plugin.name)
+        && plugin.name.to_ascii_lowercase().contains("collection")
 }
 
 impl Drop for Panel {
@@ -134,11 +158,31 @@ impl Panel {
     pub(super) fn cancel(&mut self) {
         self.management.close();
         self.detail = None;
+        self.collection_disclosure = None;
         self.host = None;
         self.bound = None;
         self.fixture = false;
         if let Some((_, handle)) = self.pending.take() {
             handle.abort();
+        }
+    }
+
+    pub(super) fn has_always_render_host(&self) -> bool {
+        self.detail.is_some()
+            && !self.management.is_open()
+            && self.host.as_ref().is_some_and(host::Host::always_render)
+    }
+
+    pub(super) fn pause_or_cancel(&mut self) {
+        if self.has_always_render_host() {
+            if let Some(host) = self.host.as_mut() {
+                host.pause();
+            }
+            if let Some((_, handle)) = self.pending.take() {
+                handle.abort();
+            }
+        } else {
+            self.cancel();
         }
     }
 
@@ -268,18 +312,40 @@ impl Panel {
                     return Some(Navigation::Back);
                 }
                 if self.host.is_none() && rows.active {
+                    let logged_in = f.app.state.phase == client::state::Phase::LoggedIn;
+                    let isolated = self.fixture || f.app.demo;
+                    let owner = f.app.state.steam_id;
+                    if needs_collection_disclosure(plugin, owner, logged_in, isolated)
+                        && self.collection_disclosure.is_none()
+                    {
+                        self.bound = Some(current);
+                        return collection_disclosure_sheet(rows, plugin, owner, &mut self.collection_disclosure);
+                    }
                     self.bound = Some(current);
                     let info = if self.fixture {
                         serde_json::json!({"language":"schinese","apps":[],"game":null})
                     } else {
                         context::snapshot(f, target, detail_game)
                     };
-                    // No collection disclosure decision exists in this picker yet.
-                    // Consume a one-view native decision here only after review.
-                    let disclosure = None;
+                    // Consume the one-view native collection disclosure decision
+                    // (strictly read-only on Aurora's local Shelf; zero Steam VDF writes).
+                    let decision = self.collection_disclosure.take();
+                    let disclosure = match &decision {
+                        Some(CollectionDisclosure::Allow { owner, name, version }) => {
+                            Some((*owner, name.as_str(), version.as_str()))
+                        }
+                        _ => None,
+                    };
                     self.host = Some(host::Host::start(f, rows, plugin, info, self.fixture, disclosure));
                 }
-                return self.host.as_mut().and_then(|h| h.show(rows, plugin));
+                if let Some(h) = self.host.as_mut() {
+                    if rows.active {
+                        h.resume();
+                    }
+                    h.drain_ui_actions(f);
+                    return h.show(rows, plugin);
+                }
+                return None;
             }
             if self.host.take().is_some() {
                 return Some(Navigation::Focus("decky-back"));
@@ -335,11 +401,19 @@ impl Panel {
             rows.ui.ctx().request_repaint();
             return None;
         }
+        if installed.hidden_count > 0 {
+            rows.note(t!("Show hidden plugins in Manage plugins"));
+        }
+        let manage_badge = if installed.hidden_count > 0 {
+            t!("Hidden: {count}", count = installed.hidden_count)
+        } else {
+            String::new()
+        };
         if dedicated_session()
             && !self.fixture
             && !self.steam_reserved()
             && std::env::var("AURORA_ISOLATED_PROBE").as_deref() != Ok("1")
-            && rows.button(qa_id("decky-manage"), icons::GEAR, t!("Manage plugins"), "", false)
+            && rows.button(qa_id("decky-manage"), icons::GEAR, t!("Manage plugins"), &manage_badge, false)
             && !returning
         {
             self.bound = Some(current);
@@ -463,6 +537,7 @@ impl Panel {
             return true;
         }
         if let Some((_, expected, list)) = self.detail.take() {
+            self.collection_disclosure = None;
             self.host = None;
             self.bound = None;
             self.fixture = false;
@@ -584,6 +659,43 @@ fn plugin_row(rows: &mut DrawerRows<'_>, plugin: &Plugin) -> bool {
     hit.activated
 }
 
+fn collection_disclosure_sheet(
+    rows: &mut DrawerRows<'_>,
+    plugin: &Plugin,
+    owner: u64,
+    decision: &mut Option<CollectionDisclosure>,
+) -> Option<Navigation> {
+    if rows.button(qa_id("decky-back"), icons::BACK, t!("Back to plugins"), "", false) {
+        return Some(Navigation::Back);
+    }
+    rows.heading(t!("Collection access"));
+    let version = plugin.version.as_deref().unwrap_or_else(|| t!("Unknown"));
+    rows.note(&t!("{name} · {version}", name = &plugin.name, version = version));
+    if rows.button(qa_id("decky-collection-deny"), icons::BACK, t!("Deny"), "", false) {
+        *decision = Some(CollectionDisclosure::Deny);
+        rows.ui.ctx().request_repaint();
+        return None;
+    }
+    if rows.button(
+        qa_id("decky-collection-allow"),
+        icons::CHECK,
+        t!("Allow this view"),
+        t!("This view"),
+        false,
+    ) {
+        if let Some(ver) = plugin.version.as_deref().filter(|v| !v.is_empty()) {
+            *decision = Some(CollectionDisclosure::Allow {
+                owner,
+                name: plugin.name.clone(),
+                version: ver.to_owned(),
+            });
+            rows.ui.ctx().request_repaint();
+        }
+        return None;
+    }
+    None
+}
+
 fn details(rows: &mut DrawerRows<'_>, plugin: &Plugin, runtime: Result<(), Failure>) -> Option<Navigation> {
     if rows.button(qa_id("decky-back"), icons::BACK, t!("Back to plugins"), "", false) {
         return Some(Navigation::Back);
@@ -630,12 +742,31 @@ mod tests {
         p.status = Status::Loaded;
         p.api_version = None;
         assert!(!ready(&p));
+        p.api_version = Some(0);
+        assert!(ready(&p));
+        p.api_version = Some(2);
+        assert!(!ready(&p));
         p.api_version = Some(1);
         p.loaded_version = Some("2".into());
         assert!(!ready(&p));
         p.loaded_version = None;
         p.version = None;
         assert!(!ready(&p));
+    }
+
+    #[test]
+    fn collection_disclosure_gates_only_non_root_non_npu_collection_plugins() {
+        let mut tech = loaded_plugin("Tech Collections");
+        assert!(needs_collection_disclosure(&tech, 76561198000000001, true, false));
+        assert!(!needs_collection_disclosure(&tech, 0, true, false));
+        assert!(!needs_collection_disclosure(&tech, 76561198000000001, false, false));
+        assert!(!needs_collection_disclosure(&tech, 76561198000000001, true, true));
+        tech.root = true;
+        assert!(!needs_collection_disclosure(&tech, 76561198000000001, true, false));
+        let clash = loaded_plugin("Decky Clash ARM64");
+        assert!(!needs_collection_disclosure(&clash, 76561198000000001, true, false));
+        let npu = loaded_plugin("Odin3 NPU Power");
+        assert!(!needs_collection_disclosure(&npu, 76561198000000001, true, false));
     }
 
     fn loaded_plugin(name: &str) -> Plugin {

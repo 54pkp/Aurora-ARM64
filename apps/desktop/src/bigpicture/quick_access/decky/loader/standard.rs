@@ -386,6 +386,7 @@ pub(in super::super) struct Event {
 struct Identity {
     name: String,
     version: String,
+    api_version: u32,
     root: bool,
 }
 
@@ -397,12 +398,14 @@ impl Identity {
         if matches!(plugin.status, Status::Disabled | Status::Missing) {
             return Err(Failure::Unavailable);
         }
-        // The modern backend manifest uses API 1. Frontend connect(2, name)
-        // adds visibility handling and uses the same positional wire format.
+        // Accept both modern (API 1) and legacy (API 0) backend manifests.
+        // Odin3 NPU Power remains pinned to audited API 1 / version 0.1.1.
         let version = plugin.version.as_deref().filter(|v| displayable(v)).ok_or(Failure::Version)?;
-        if plugin.api_version != Some(1)
-            || (HostSafetyPolicy::is_npu_plugin(&plugin.name)
-                && version != HostSafetyPolicy::NPU_AUDITED_VERSION)
+        let Some(api_version @ (0 | 1)) = plugin.api_version else {
+            return Err(Failure::Version);
+        };
+        if (HostSafetyPolicy::is_npu_plugin(&plugin.name)
+            && (api_version != 1 || version != HostSafetyPolicy::NPU_AUDITED_VERSION))
             || plugin.loaded_version.as_deref().is_some_and(|loaded| loaded != version)
         {
             return Err(Failure::Version);
@@ -410,6 +413,7 @@ impl Identity {
         Ok(Self {
             name: plugin.name.clone(),
             version: version.to_owned(),
+            api_version,
             root: plugin.root,
         })
     }
@@ -419,15 +423,22 @@ impl Identity {
     }
 
     fn verify(&self, result: Value) -> Result<(), Failure> {
-        let modern = result
-            .as_array()
-            .is_some_and(|list| list.iter().any(|p| p["name"] == self.name && p["load_type"] == 1));
+        let load_type_ok = result.as_array().is_some_and(|list| {
+            list.iter().any(|p| {
+                p["name"] == self.name
+                    && if self.api_version == 0 {
+                        p["load_type"] == 0 || p["load_type"] == 1
+                    } else {
+                        p["load_type"] == 1
+                    }
+            })
+        });
         let plugins = decode_inventory(result)?;
         let plugin = plugins
             .iter()
             .find(|p| p.name == self.name && !p.disabled)
             .ok_or(Failure::Unavailable)?;
-        if !modern || plugin.version.as_deref() != Some(&self.version) {
+        if !load_type_ok || plugin.version.as_deref() != Some(&self.version) {
             return Err(Failure::Version);
         }
         Ok(())
@@ -1023,6 +1034,35 @@ mod resilience_tests {
         plugin.version = Some("0.1.2".into());
         plugin.loaded_version = Some("0.1.2".into());
         assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+        plugin.version = Some("0.1.1".into());
+        plugin.loaded_version = Some("0.1.1".into());
+        plugin.api_version = Some(0);
+        assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+    }
+
+    #[test]
+    fn legacy_api_version_0_is_accepted_for_non_npu_plugins() {
+        let mut legacy = Plugin {
+            name: "Legacy Decky Plugin".into(),
+            version: Some("1.2.0".into()),
+            api_version: Some(0),
+            root: false,
+            status: Status::Loaded,
+            loaded_version: Some("1.2.0".into()),
+        };
+        let id = Identity::from_plugin(&legacy).expect("api_version 0 accepted");
+        assert!(
+            id.verify(json!([{"name": "Legacy Decky Plugin", "version": "1.2.0", "disabled": false, "load_type": 0}]))
+                .is_ok()
+        );
+        assert!(
+            id.verify(json!([{"name": "Legacy Decky Plugin", "version": "1.2.0", "disabled": false, "load_type": 1}]))
+                .is_ok()
+        );
+        legacy.api_version = Some(2);
+        assert!(matches!(Identity::from_plugin(&legacy), Err(Failure::Version)));
+        legacy.api_version = None;
+        assert!(matches!(Identity::from_plugin(&legacy), Err(Failure::Version)));
     }
 
     #[test]
@@ -1119,6 +1159,7 @@ mod resilience_tests {
         let identity = Identity {
             name: "Vela".into(),
             version: "0.25.1".into(),
+            api_version: 1,
             root: false,
         };
         let list = json!([{"name": "Vela", "version": "0.25.1", "disabled": false, "load_type": 1}]);

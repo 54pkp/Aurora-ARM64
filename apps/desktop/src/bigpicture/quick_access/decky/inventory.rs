@@ -37,6 +37,7 @@ pub(super) struct Inventory {
     pub plugins: Vec<Plugin>,
     // Display only. Never use a manifest's author for identity or permissions.
     pub(super) authors: std::collections::HashMap<String, String>,
+    pub hidden_count: usize,
     pub unreadable: usize,
     pub truncated: bool,
     pub unavailable: bool,
