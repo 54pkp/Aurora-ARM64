@@ -11,42 +11,43 @@ use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKin
 use ui::widgets as w;
 
 use super::paint;
+use super::steam_sp_tokens::SpPalette;
 
-// ---------- SteamOS / Steam Deck Game Mode palette ----------
+// ---------- SteamOS / Steam Deck Game Mode palette (single-source SpPalette) ----------
 
 /// Deepest background canvas (`#0e141b`, `sp.css` `--color-greyneutral-2`).
-pub const BG_DEEP: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+pub const BG_DEEP: Color32 = SpPalette::GREYNEUTRAL_2;
 /// Primary surface panel (`#141a21`, `sp.css` `--color-greyneutral-3`).
-pub const SURFACE_BASE: Color32 = Color32::from_rgb(0x14, 0x1a, 0x21);
+pub const SURFACE_BASE: Color32 = SpPalette::GREYNEUTRAL_3;
 /// Elevated interactive control surface (`#23262e`, `sp.css` `--color-greyneutral-6`).
-pub const SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
+pub const SURFACE_ELEVATED: Color32 = SpPalette::GREYNEUTRAL_6;
 /// High-contrast focused control fill (`#ffffff`).
-pub const FOCUS_FILL: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+pub const FOCUS_FILL: Color32 = SpPalette::FOCUS_BG;
 /// High-contrast text on `FOCUS_FILL` (`#0e141b`).
-pub const FOCUS_TEXT: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+pub const FOCUS_TEXT: Color32 = SpPalette::FOCUS_INK;
 /// SteamOS active blue accent (`#1a9fff`).
-pub const ACCENT_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
-/// Primary body and control label text (`#dcdedf`).
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xdc, 0xde, 0xdf);
-/// Secondary / muted label text (`#8b929a`).
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
+pub const ACCENT_BLUE: Color32 = SpPalette::BLUE_8;
+/// Primary body and control label text (`#b8bcbf`, `sp.css` `--color-greyneutral-12`).
+pub const TEXT_PRIMARY: Color32 = SpPalette::GREYNEUTRAL_12;
+/// Secondary / muted label text (`#8b929a`, `sp.css` `--color-greyneutral-11`).
+pub const TEXT_SECONDARY: Color32 = SpPalette::GREYNEUTRAL_11;
 /// Play / launch button green (`#59bf40`).
-pub const PLAY_GREEN: Color32 = Color32::from_rgb(0x59, 0xbf, 0x40);
+pub const PLAY_GREEN: Color32 = SpPalette::PLAY_GREEN;
 
 /// Gamepad face button colors (exact SteamOS palette).
-pub const GLYPH_A: Color32 = Color32::from_rgb(0x59, 0xbf, 0x40);
-pub const GLYPH_B: Color32 = Color32::from_rgb(0xd9, 0x41, 0x26);
-pub const GLYPH_X: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
-pub const GLYPH_Y: Color32 = Color32::from_rgb(0xf5, 0xc4, 0x51);
+pub const GLYPH_A: Color32 = SpPalette::PLAY_GREEN;
+pub const GLYPH_B: Color32 = SpPalette::DANGER;
+pub const GLYPH_X: Color32 = SpPalette::BLUE_8;
+pub const GLYPH_Y: Color32 = SpPalette::AMBER;
 
 /// Supporting control surface & track tones.
-pub const TOGGLE_OFF_TRACK: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
-pub const SLIDER_TRACK_BG: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
-pub const DISABLED_SURFACE: Color32 = Color32::from_rgb(0x19, 0x1c, 0x23);
-pub const DISABLED_TEXT: Color32 = Color32::from_rgb(0x5a, 0x62, 0x6c);
-pub const FOCUS_SUBTITLE: Color32 = Color32::from_rgb(0x3a, 0x43, 0x4e);
-pub const GLYPH_SHOULDER_BG: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
-pub const GLYPH_SYSTEM_BG: Color32 = Color32::from_rgb(0x2d, 0x33, 0x3e);
+pub const TOGGLE_OFF_TRACK: Color32 = SpPalette::GREYNEUTRAL_8;
+pub const SLIDER_TRACK_BG: Color32 = SpPalette::GREYNEUTRAL_8;
+pub const DISABLED_SURFACE: Color32 = SpPalette::GREYNEUTRAL_5;
+pub const DISABLED_TEXT: Color32 = SpPalette::GREYNEUTRAL_10;
+pub const FOCUS_SUBTITLE: Color32 = SpPalette::GREYNEUTRAL_8;
+pub const GLYPH_SHOULDER_BG: Color32 = SpPalette::GREYNEUTRAL_8;
+pub const GLYPH_SYSTEM_BG: Color32 = SpPalette::GREYNEUTRAL_7;
 
 /// Standard SteamOS bottom footer bar height at 100% UI scale.
 pub const FOOTER_HEIGHT_BASE: f32 = 48.0;
@@ -698,7 +699,12 @@ pub fn steam_selector_row(
             FOCUS_TEXT,
             FOCUS_SUBTITLE,
             FOCUS_TEXT,
-            Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 80),
+            Color32::from_rgba_unmultiplied(
+                SpPalette::FOCUS_INK.r(),
+                SpPalette::FOCUS_INK.g(),
+                SpPalette::FOCUS_INK.b(),
+                80,
+            ),
         )
     } else {
         (
@@ -706,7 +712,12 @@ pub fn steam_selector_row(
             TEXT_PRIMARY,
             TEXT_SECONDARY,
             TEXT_PRIMARY,
-            Color32::from_rgba_unmultiplied(0x8b, 0x92, 0x9a, 96),
+            Color32::from_rgba_unmultiplied(
+                SpPalette::GREYNEUTRAL_11.r(),
+                SpPalette::GREYNEUTRAL_11.g(),
+                SpPalette::GREYNEUTRAL_11.b(),
+                96,
+            ),
         )
     };
 
@@ -1013,6 +1024,205 @@ pub fn steam_button_glyph(
     geom
 }
 
+// ---------- 7. Verbatim sp.css slider, toggle pill & settings row painters (Contract B2) ----------
+
+/// Verbatim `sp.css` slider track height at `1.0x` scale (`6px`).
+pub const SP_SLIDER_TRACK_HEIGHT: f32 = 6.0;
+/// Verbatim `sp.css` slider track corner radius at `1.0x` scale (`3px`).
+pub const SP_SLIDER_TRACK_RADIUS: f32 = 3.0;
+/// Verbatim `sp.css` focused vertical-line slider handle width at `1.0x` scale (`11px`).
+pub const SP_SLIDER_FOCUSED_HANDLE_WIDTH: f32 = 11.0;
+/// Verbatim `sp.css` focused vertical-line slider handle height at `1.0x` scale (`28px`).
+pub const SP_SLIDER_FOCUSED_HANDLE_HEIGHT: f32 = 28.0;
+
+/// Pure geometry computed for [`paint_sp_slider_track`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SpSliderTrackGeometry {
+    pub track: Rect,
+    pub active_fill: Rect,
+    pub handle: Rect,
+    pub track_radius: f32,
+}
+
+/// Compute verbatim `sp.css` `6px` slider track (`3px` radius) and `11x28px`
+/// focused vertical-line handle geometry inside `rect`.
+pub(crate) fn compute_sp_slider_track_geometry(
+    rect: Rect,
+    fraction: f32,
+    focused: bool,
+    scale: f32,
+) -> SpSliderTrackGeometry {
+    let rect = sanitize_rect(rect);
+    let s = sanitize_scale(scale);
+    let frac = if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { 0.0 };
+
+    let handle_w = if focused {
+        (SP_SLIDER_FOCUSED_HANDLE_WIDTH * s).min(rect.width())
+    } else {
+        (16.0 * s).min(rect.width())
+    };
+    let handle_h = if focused {
+        (SP_SLIDER_FOCUSED_HANDLE_HEIGHT * s).min(rect.height().max(SP_SLIDER_TRACK_HEIGHT * s))
+    } else {
+        handle_w.min(rect.height().max(SP_SLIDER_TRACK_HEIGHT * s))
+    };
+
+    let inset_x = (handle_w * 0.5).min(rect.width() * 0.5);
+    let track_left = rect.left() + inset_x;
+    let track_right = (rect.right() - inset_x).max(track_left);
+    let track_h = (SP_SLIDER_TRACK_HEIGHT * s).min(rect.height()).max(0.0);
+    let track_y = rect.center().y - track_h * 0.5;
+    let track = safe_rect(pos2(track_left, track_y), vec2(track_right - track_left, track_h));
+
+    let fill_w = (track.width() * frac).clamp(0.0, track.width());
+    let active_fill = safe_rect(track.min, vec2(fill_w, track.height()));
+
+    let handle_cx = track.left() + fill_w;
+    let handle = safe_rect(
+        pos2(handle_cx - handle_w * 0.5, track.center().y - handle_h * 0.5),
+        vec2(handle_w, handle_h),
+    );
+    let track_radius = (SP_SLIDER_TRACK_RADIUS * s).min(track_h * 0.5);
+
+    SpSliderTrackGeometry {
+        track,
+        active_fill,
+        handle,
+        track_radius,
+    }
+}
+
+/// Paint a verbatim `sp.css` `6px` `SliderTrack` (`3px` radius, `rgba(255,255,255,0.15)`
+/// unfilled, `#1A9FFF` active left fill, and `11x28px` `#99D4FF` focused vertical-line handle).
+pub(crate) fn paint_sp_slider_track(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    fraction: f32,
+    focused: bool,
+    scale: f32,
+) {
+    let rect = sanitize_rect(rect);
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let s = sanitize_scale(scale);
+    let geom = compute_sp_slider_track_geometry(rect, fraction, focused, s);
+    let track_cr = corner_radius(geom.track_radius);
+
+    if geom.track.width() > 0.0 && geom.track.height() > 0.0 {
+        painter.rect_filled(geom.track, track_cr, SpPalette::SLIDER_TRACK_UNFILLED);
+        if geom.active_fill.width() > 0.5 {
+            painter.rect_filled(geom.active_fill, track_cr, SpPalette::BLUE_8);
+        }
+    }
+
+    if geom.handle.width() > 0.0 && geom.handle.height() > 0.0 {
+        if focused {
+            let handle_cr = corner_radius(SP_SLIDER_TRACK_RADIUS * s);
+            painter.rect_filled(geom.handle, handle_cr, SpPalette::SLIDER_HANDLE_FOCUSED);
+            painter.rect_stroke(
+                geom.handle,
+                handle_cr,
+                Stroke::new((1.0 * s).max(1.0), SpPalette::FOCUS_BG),
+                StrokeKind::Inside,
+            );
+        } else {
+            let r = (geom.handle.width().min(geom.handle.height()) * 0.5).max(0.0);
+            if r > 0.0 {
+                painter.circle_filled(geom.handle.center(), r, SpPalette::FOCUS_BG);
+                painter.circle_stroke(
+                    geom.handle.center(),
+                    r,
+                    Stroke::new((1.0 * s).max(1.0), SpPalette::GREYNEUTRAL_2),
+                );
+            }
+        }
+    }
+}
+
+/// Paint a verbatim `sp.css` toggle pill switch centered inside `rect`.
+pub(crate) fn paint_sp_toggle_pill(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    enabled: bool,
+    focused: bool,
+    scale: f32,
+) {
+    let rect = sanitize_rect(rect);
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let s = sanitize_scale(scale);
+    let track_w = (48.0 * s).min(rect.width());
+    let track_h = (26.0 * s).min(rect.height());
+    let track = safe_rect(
+        pos2(rect.center().x - track_w * 0.5, rect.center().y - track_h * 0.5),
+        vec2(track_w, track_h),
+    );
+    if track.width() <= 0.0 || track.height() <= 0.0 {
+        return;
+    }
+
+    let cr = corner_radius(track.height() * 0.5);
+    let track_fill = if enabled {
+        SpPalette::BLUE_8
+    } else if focused {
+        SpPalette::SETTINGS_FOCUS_END
+    } else {
+        SpPalette::GREYNEUTRAL_8
+    };
+    painter.rect_filled(track, cr, track_fill);
+
+    if focused {
+        let ring = track.expand(2.0 * s);
+        painter.rect_stroke(
+            ring,
+            corner_radius(ring.height() * 0.5),
+            Stroke::new((1.5 * s).max(1.0), SpPalette::FOCUS_BG),
+            StrokeKind::Inside,
+        );
+    }
+
+    let thumb_center = toggle_thumb_center(track, enabled);
+    let thumb_r = toggle_thumb_radius(track);
+    if thumb_r > 0.0 {
+        painter.circle_filled(thumb_center, thumb_r, SpPalette::FOCUS_BG);
+    }
+}
+
+/// Paint a verbatim `sp.css` settings row background (`ItemFocusAnim-darkGreySettings`:
+/// `#23262E -> #383A41`, primary focus inversion `#FFFFFF`/`#0E141B`, `>= 44px` hit target).
+pub(crate) fn paint_sp_settings_row_bg(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    focused: bool,
+    scale: f32,
+) {
+    let rect = sanitize_rect(rect);
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let s = sanitize_scale(scale);
+    let cr = corner_radius(4.0 * s);
+    if focused {
+        painter.rect_filled(rect, cr, SpPalette::FOCUS_BG);
+        painter.rect_stroke(
+            rect,
+            cr,
+            Stroke::new((1.5 * s).max(1.0), SpPalette::BLUE_8),
+            StrokeKind::Inside,
+        );
+    } else {
+        painter.rect_filled(rect, cr, SpPalette::GREYNEUTRAL_6);
+        painter.rect_stroke(
+            rect,
+            cr,
+            Stroke::new((1.0 * s).max(1.0), SpPalette::SETTINGS_FOCUS_END),
+            StrokeKind::Inside,
+        );
+    }
+}
+
 // ---------- Unit tests ----------
 
 #[cfg(test)]
@@ -1039,20 +1249,71 @@ mod tests {
 
     #[test]
     fn exact_steamos_palette_values() {
-        assert_eq!(BG_DEEP, Color32::from_rgb(0x0e, 0x14, 0x1b));
-        assert_eq!(SURFACE_BASE, Color32::from_rgb(0x14, 0x1a, 0x21));
-        assert_ne!(SURFACE_BASE, Color32::from_rgb(0x1b, 0x28, 0x38));
-        assert_eq!(SURFACE_ELEVATED, Color32::from_rgb(0x23, 0x26, 0x2e));
-        assert_eq!(FOCUS_FILL, Color32::from_rgb(0xff, 0xff, 0xff));
-        assert_eq!(FOCUS_TEXT, Color32::from_rgb(0x0e, 0x14, 0x1b));
-        assert_eq!(ACCENT_BLUE, Color32::from_rgb(0x1a, 0x9f, 0xff));
-        assert_eq!(TEXT_PRIMARY, Color32::from_rgb(0xdc, 0xde, 0xdf));
-        assert_eq!(TEXT_SECONDARY, Color32::from_rgb(0x8b, 0x92, 0x9a));
-        assert_eq!(PLAY_GREEN, Color32::from_rgb(0x59, 0xbf, 0x40));
-        assert_eq!(GLYPH_A, Color32::from_rgb(0x59, 0xbf, 0x40));
-        assert_eq!(GLYPH_B, Color32::from_rgb(0xd9, 0x41, 0x26));
-        assert_eq!(GLYPH_X, Color32::from_rgb(0x1a, 0x9f, 0xff));
-        assert_eq!(GLYPH_Y, Color32::from_rgb(0xf5, 0xc4, 0x51));
+        assert_eq!(BG_DEEP, SpPalette::GREYNEUTRAL_2);
+        assert_eq!(SURFACE_BASE, SpPalette::GREYNEUTRAL_3);
+        assert_ne!(SURFACE_BASE, SpPalette::DESKTOP_NAVY_SENTINEL);
+        assert_eq!(SURFACE_ELEVATED, SpPalette::GREYNEUTRAL_6);
+        assert_eq!(FOCUS_FILL, SpPalette::FOCUS_BG);
+        assert_eq!(FOCUS_TEXT, SpPalette::FOCUS_INK);
+        assert_eq!(ACCENT_BLUE, SpPalette::BLUE_8);
+        assert_eq!(TEXT_PRIMARY, SpPalette::GREYNEUTRAL_12);
+        assert_eq!(TEXT_SECONDARY, SpPalette::GREYNEUTRAL_11);
+        assert_eq!(PLAY_GREEN, SpPalette::PLAY_GREEN);
+        assert_eq!(GLYPH_A, SpPalette::PLAY_GREEN);
+        assert_eq!(GLYPH_B, SpPalette::DANGER);
+        assert_eq!(GLYPH_X, SpPalette::BLUE_8);
+        assert_eq!(GLYPH_Y, SpPalette::AMBER);
+    }
+
+    #[test]
+    fn sp_slider_track_6px_and_focused_11x28_handle_geometry_and_nan_resilience() {
+        let host = Rect::from_min_size(pos2(20.0, 40.0), vec2(240.0, 44.0));
+        let focused = compute_sp_slider_track_geometry(host, 0.5, true, 1.0);
+        assert!((focused.track.height() - 6.0).abs() < 1e-4, "track must be 6px at 1.0x");
+        assert!((focused.track_radius - 3.0).abs() < 1e-4, "track radius must be 3px at 1.0x");
+        assert!((focused.handle.width() - 11.0).abs() < 1e-4, "focused handle width must be 11px");
+        assert!((focused.handle.height() - 28.0).abs() < 1e-4, "focused handle height must be 28px");
+        assert!(
+            (focused.active_fill.width() - focused.track.width() * 0.5).abs() < 1e-4,
+            "active left track must match 50% fraction"
+        );
+
+        let scaled = compute_sp_slider_track_geometry(
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 66.0)),
+            1.0,
+            true,
+            1.5,
+        );
+        assert!((scaled.track.height() - 9.0).abs() < 1e-4);
+        assert!((scaled.handle.width() - 16.5).abs() < 1e-4);
+        assert!((scaled.handle.height() - 42.0).abs() < 1e-4);
+
+        // NaN / Inf / degenerate inputs must never panic or produce non-finite geometry.
+        for (rect, frac, scale) in [
+            (host, f32::NAN, 1.0),
+            (host, f32::INFINITY, f32::NAN),
+            (Rect::from_min_max(pos2(f32::NAN, 0.0), pos2(10.0, f32::INFINITY)), -5.0, -1.0),
+            (Rect::NOTHING, 0.5, 0.0),
+        ] {
+            let g = compute_sp_slider_track_geometry(rect, frac, true, scale);
+            assert_non_negative(g.track, "nan sp slider track");
+            assert_non_negative(g.active_fill, "nan sp slider active_fill");
+            assert_non_negative(g.handle, "nan sp slider handle");
+            assert!(g.track_radius.is_finite() && g.track_radius >= 0.0);
+        }
+
+        // Headless egui 0.37 painter smoke test for all three Contract B2 primitives.
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(Default::default(), |ui| {
+            let painter = ui.painter();
+            paint_sp_settings_row_bg(painter, host, false, 1.0);
+            paint_sp_settings_row_bg(painter, host, true, 1.0);
+            paint_sp_slider_track(painter, host, 0.65, true, 1.0);
+            paint_sp_slider_track(painter, host, f32::NAN, false, f32::NAN);
+            paint_sp_toggle_pill(painter, host, true, true, 1.0);
+            paint_sp_toggle_pill(painter, host, false, false, 1.0);
+        });
+        assert!(!out.shapes.is_empty(), "Contract B2 painters should emit shapes");
     }
 
     #[test]

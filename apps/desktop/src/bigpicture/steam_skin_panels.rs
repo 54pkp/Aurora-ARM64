@@ -10,6 +10,7 @@
 #![allow(dead_code)]
 
 use super::paint;
+use super::steam_sp_tokens::SpPalette;
 use egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use ui::{icons, widgets as w};
 
@@ -113,29 +114,29 @@ impl Default for SteamSkinPalette {
 }
 
 impl SteamSkinPalette {
-    /// Exact Steam Game Mode (`sp.css`) cool neutral-grey palette.
+    /// Exact Steam Game Mode (`sp.css`) cool neutral-grey palette (single-source `SpPalette`).
     pub const fn steam_deck_dark() -> Self {
         Self {
             backdrop_scrim: Color32::from_rgba_premultiplied(4, 7, 10, 184),
-            qam_panel_bg: Color32::from_rgb(0x23, 0x26, 0x2e),
-            qam_rail_bg: Color32::from_rgb(0x0e, 0x14, 0x1b),
-            qam_rail_divider: Color32::from_rgb(0x3d, 0x44, 0x50),
-            settings_bg: Color32::from_rgb(0x14, 0x1a, 0x21),
-            settings_rail_bg: Color32::from_rgb(0x17, 0x1d, 0x25),
-            focus_fill: Color32::from_rgb(0xff, 0xff, 0xff),
-            focus_text: Color32::from_rgb(0x0e, 0x14, 0x1b),
-            focus_subtext: Color32::from_rgb(0x3d, 0x44, 0x50),
-            accent_blue: Color32::from_rgb(0x1a, 0x9f, 0xff),
-            text_primary: Color32::from_rgb(0xff, 0xff, 0xff),
-            text_secondary: Color32::from_rgb(0x8b, 0x92, 0x9a),
-            text_section: Color32::from_rgb(0x93, 0x9a, 0xa3),
-            divider_hairline: Color32::from_rgb(0x3d, 0x44, 0x50),
-            track_off: Color32::from_rgb(0x48, 0x50, 0x5e),
-            notch_tick: Color32::from_rgb(0x67, 0x70, 0x7b),
-            knob_color: Color32::WHITE,
-            value_pill_bg: Color32::from_rgb(0x2d, 0x32, 0x3d),
-            value_pill_bg_focused: Color32::from_rgb(0xd6, 0xda, 0xe0),
-            active_rail_bg: Color32::from_rgb(0x23, 0x26, 0x2e),
+            qam_panel_bg: SpPalette::GREYNEUTRAL_6,
+            qam_rail_bg: SpPalette::GREYNEUTRAL_2,
+            qam_rail_divider: SpPalette::GREYNEUTRAL_8,
+            settings_bg: SpPalette::GREYNEUTRAL_3,
+            settings_rail_bg: SpPalette::GREYNEUTRAL_4,
+            focus_fill: SpPalette::FOCUS_BG,
+            focus_text: SpPalette::FOCUS_INK,
+            focus_subtext: SpPalette::GREYNEUTRAL_8,
+            accent_blue: SpPalette::BLUE_8,
+            text_primary: SpPalette::HIGH_EMPHASIS,
+            text_secondary: SpPalette::GREYNEUTRAL_11,
+            text_section: SpPalette::GREYNEUTRAL_11,
+            divider_hairline: SpPalette::GREYNEUTRAL_8,
+            track_off: SpPalette::GREYNEUTRAL_9,
+            notch_tick: SpPalette::GREYNEUTRAL_10,
+            knob_color: SpPalette::FOCUS_BG,
+            value_pill_bg: SpPalette::GREYNEUTRAL_7,
+            value_pill_bg_focused: SpPalette::GREYNEUTRAL_12,
+            active_rail_bg: SpPalette::GREYNEUTRAL_6,
         }
     }
 }

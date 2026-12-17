@@ -19,6 +19,8 @@ use egui::{
     StrokeKind, pos2, vec2,
 };
 
+use super::steam_sp_tokens::SpPalette;
+
 /// Reference height (Steam Deck native 1280x800) used to derive UI scale.
 const REFERENCE_HEIGHT: f32 = 800.0;
 
@@ -161,20 +163,25 @@ pub(crate) struct SteamModalPalette {
 impl SteamModalPalette {
     pub(crate) fn steam_deck() -> Self {
         Self {
-            backdrop: Color32::from_rgba_unmultiplied(0x06, 0x0a, 0x0e, 0xb8),
-            card_surface: Color32::from_rgb(0x23, 0x26, 0x2e),
-            card_border: Color32::from_rgb(0x3d, 0x44, 0x50),
-            header_text: Color32::from_rgb(0xff, 0xff, 0xff),
-            body_text: Color32::from_rgb(0xb8, 0xbc, 0xbf),
-            button_fill: Color32::from_rgb(0x2d, 0x32, 0x3d),
-            button_text: Color32::from_rgb(0xff, 0xff, 0xff),
-            button_focused_fill: Color32::from_rgb(0xff, 0xff, 0xff),
-            button_focused_text: Color32::from_rgb(0x0e, 0x14, 0x1b),
-            accent_blue: Color32::from_rgb(0x1a, 0x9f, 0xff),
-            destructive_accent: Color32::from_rgb(0xd9, 0x41, 0x26),
-            warning_surface: Color32::from_rgb(0x1d, 0x1f, 0x23),
-            disabled_fill: Color32::from_rgb(0x1d, 0x1f, 0x23),
-            disabled_text: Color32::from_rgb(0x67, 0x70, 0x7b),
+            backdrop: Color32::from_rgba_unmultiplied(
+                SpPalette::GREYNEUTRAL_1.r(),
+                SpPalette::GREYNEUTRAL_1.g(),
+                SpPalette::GREYNEUTRAL_1.b(),
+                0xb8,
+            ),
+            card_surface: SpPalette::GREYNEUTRAL_6,
+            card_border: SpPalette::GREYNEUTRAL_8,
+            header_text: SpPalette::HIGH_EMPHASIS,
+            body_text: SpPalette::GREYNEUTRAL_12,
+            button_fill: SpPalette::GREYNEUTRAL_7,
+            button_text: SpPalette::HIGH_EMPHASIS,
+            button_focused_fill: SpPalette::FOCUS_BG,
+            button_focused_text: SpPalette::FOCUS_INK,
+            accent_blue: SpPalette::BLUE_8,
+            destructive_accent: SpPalette::DANGER,
+            warning_surface: SpPalette::GREYNEUTRAL_5,
+            disabled_fill: SpPalette::GREYNEUTRAL_5,
+            disabled_text: SpPalette::GREYNEUTRAL_10,
         }
     }
 
@@ -694,20 +701,20 @@ pub(crate) struct OskSteamPalette {
 impl OskSteamPalette {
     pub(crate) fn steam_deck() -> Self {
         Self {
-            deck_bg: Color32::from_rgb(0x23, 0x26, 0x2e),
-            deck_border: Color32::from_rgb(0x3d, 0x44, 0x50),
-            keycap_bg: Color32::from_rgb(0x0e, 0x14, 0x1b),
-            keycap_text: Color32::from_rgb(0xff, 0xff, 0xff),
-            keycap_focused_bg: Color32::from_rgb(0xff, 0xff, 0xff),
-            keycap_focused_text: Color32::from_rgb(0x0e, 0x14, 0x1b),
-            action_key_bg: Color32::from_rgb(0x1a, 0x9f, 0xff),
-            action_key_text: Color32::from_rgb(0x0e, 0x14, 0x1b),
-            modifier_key_bg: Color32::from_rgb(0x3d, 0x44, 0x50),
-            modifier_key_text: Color32::from_rgb(0xff, 0xff, 0xff),
-            pinyin_strip_bg: Color32::from_rgb(0x0e, 0x14, 0x1b),
-            pinyin_candidate_text: Color32::from_rgb(0xb8, 0xbc, 0xbf),
-            pinyin_active_bg: Color32::from_rgb(0x1a, 0x9f, 0xff),
-            pinyin_active_text: Color32::from_rgb(0x0e, 0x14, 0x1b),
+            deck_bg: SpPalette::GREYNEUTRAL_6,
+            deck_border: SpPalette::GREYNEUTRAL_8,
+            keycap_bg: SpPalette::GREYNEUTRAL_2,
+            keycap_text: SpPalette::HIGH_EMPHASIS,
+            keycap_focused_bg: SpPalette::FOCUS_BG,
+            keycap_focused_text: SpPalette::FOCUS_INK,
+            action_key_bg: SpPalette::BLUE_8,
+            action_key_text: SpPalette::FOCUS_INK,
+            modifier_key_bg: SpPalette::GREYNEUTRAL_8,
+            modifier_key_text: SpPalette::HIGH_EMPHASIS,
+            pinyin_strip_bg: SpPalette::GREYNEUTRAL_2,
+            pinyin_candidate_text: SpPalette::GREYNEUTRAL_12,
+            pinyin_active_bg: SpPalette::BLUE_8,
+            pinyin_active_text: SpPalette::FOCUS_INK,
         }
     }
 
@@ -879,13 +886,18 @@ impl SteamToastStyle {
 
     pub(crate) fn steam_deck() -> Self {
         Self {
-            card_bg: Color32::from_rgb(0x23, 0x26, 0x2e),
-            accent_bar: Color32::from_rgb(0x1a, 0x9f, 0xff),
-            achievement_accent_bar: Color32::from_rgb(0xff, 0xc5, 0x3d),
-            title_text: Color32::from_rgb(0xff, 0xff, 0xff),
-            body_text: Color32::from_rgb(0xb8, 0xbc, 0xbf),
-            border: Color32::from_rgb(0x3d, 0x44, 0x50),
-            achievement_border: Color32::from_rgba_unmultiplied(0xff, 0xc5, 0x3d, 0x4d),
+            card_bg: SpPalette::GREYNEUTRAL_6,
+            accent_bar: SpPalette::BLUE_8,
+            achievement_accent_bar: SpPalette::AMBER,
+            title_text: SpPalette::HIGH_EMPHASIS,
+            body_text: SpPalette::GREYNEUTRAL_12,
+            border: SpPalette::GREYNEUTRAL_8,
+            achievement_border: Color32::from_rgba_unmultiplied(
+                SpPalette::AMBER.r(),
+                SpPalette::AMBER.g(),
+                SpPalette::AMBER.b(),
+                0x4d,
+            ),
             interactable: Self::INTERACTABLE,
         }
     }

@@ -10,6 +10,7 @@ use egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2}
 use ui::widgets as w;
 
 use super::paint;
+use super::steam_sp_tokens::SpPalette;
 
 /// Exact SteamOS Game Mode (`sp.css`) neutral-grey palette for Store extra views.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,19 +44,19 @@ pub(crate) struct SteamStoreSkinPalette {
 }
 
 pub(crate) const STEAM_STORE_PALETTE: SteamStoreSkinPalette = SteamStoreSkinPalette {
-    canvas_bg: Color32::from_rgb(0x0e, 0x14, 0x1b),
-    panel_bg: Color32::from_rgb(0x14, 0x1a, 0x21),
-    card_bg: Color32::from_rgb(0x17, 0x1d, 0x25),
-    surface_raised: Color32::from_rgb(0x23, 0x26, 0x2e),
-    border: Color32::from_rgb(0x3d, 0x44, 0x50),
-    focus_fill: Color32::from_rgb(0xff, 0xff, 0xff),
-    focus_ink: Color32::from_rgb(0x0e, 0x14, 0x1b),
-    accent: Color32::from_rgb(0x1a, 0x9f, 0xff),
-    price_green: Color32::from_rgb(0x59, 0xbf, 0x40),
-    discount_bg: Color32::from_rgb(0x5c, 0x7e, 0x10),
-    text_primary: Color32::from_rgb(0xf3, 0xf4, 0xf6),
-    text_secondary: Color32::from_rgb(0xb8, 0xbc, 0xbf),
-    text_muted: Color32::from_rgb(0x8b, 0x92, 0x9a),
+    canvas_bg: SpPalette::GREYNEUTRAL_2,
+    panel_bg: SpPalette::GREYNEUTRAL_3,
+    card_bg: SpPalette::GREYNEUTRAL_4,
+    surface_raised: SpPalette::GREYNEUTRAL_6,
+    border: SpPalette::GREYNEUTRAL_8,
+    focus_fill: SpPalette::FOCUS_BG,
+    focus_ink: SpPalette::FOCUS_INK,
+    accent: SpPalette::BLUE_8,
+    price_green: SpPalette::PLAY_GREEN,
+    discount_bg: SpPalette::STORE_GREEN,
+    text_primary: SpPalette::HIGH_EMPHASIS,
+    text_secondary: SpPalette::GREYNEUTRAL_12,
+    text_muted: SpPalette::GREYNEUTRAL_11,
 };
 
 /// Mandatory read-only banner badge for Community Market views (N07.09 / N07.10).

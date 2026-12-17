@@ -13,38 +13,39 @@ use i18n::Lang;
 use ui::widgets as w;
 
 use super::paint;
+use super::steam_sp_tokens::SpPalette;
 
 // ---------------------------------------------------------------------------
-// Exact SteamOS Game Mode (sp.css) neutral-grey palette
+// Exact SteamOS Game Mode (sp.css) neutral-grey palette (single-source SpPalette)
 // ---------------------------------------------------------------------------
 
 /// Deepest canvas background & high-contrast focus ink (`#0e141b`).
-pub(crate) const SP_BG_DEEP: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+pub(crate) const SP_BG_DEEP: Color32 = SpPalette::GREYNEUTRAL_2;
 /// Right binding-list pane background (`#141a21`).
-pub(crate) const SP_BG_PANE: Color32 = Color32::from_rgb(0x14, 0x1a, 0x21);
+pub(crate) const SP_BG_PANE: Color32 = SpPalette::GREYNEUTRAL_3;
 /// Left input-section rail & header summary surface (`#171d25`).
-pub(crate) const SP_BG_RAIL: Color32 = Color32::from_rgb(0x17, 0x1d, 0x25);
+pub(crate) const SP_BG_RAIL: Color32 = SpPalette::GREYNEUTRAL_4;
 /// Elevated row / pill / tab surface (`#23262e`).
-pub(crate) const SP_SURFACE_CARD: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
+pub(crate) const SP_SURFACE_CARD: Color32 = SpPalette::GREYNEUTRAL_6;
 /// Hairline border / divider / inactive pill outline (`#3d4450`).
-pub(crate) const SP_BORDER: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
+pub(crate) const SP_BORDER: Color32 = SpPalette::GREYNEUTRAL_8;
 /// SteamOS Game Mode focus fill (`#ffffff`).
-pub(crate) const SP_FOCUS_FILL: Color32 = Color32::WHITE;
+pub(crate) const SP_FOCUS_FILL: Color32 = SpPalette::FOCUS_BG;
 /// SteamOS Game Mode focus ink (`#0e141b`).
-pub(crate) const SP_FOCUS_INK: Color32 = SP_BG_DEEP;
+pub(crate) const SP_FOCUS_INK: Color32 = SpPalette::FOCUS_INK;
 /// Active selection / accent indicator (`#1a9fff`).
-pub(crate) const SP_ACCENT_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
+pub(crate) const SP_ACCENT_BLUE: Color32 = SpPalette::BLUE_8;
 /// Active Steam Input / modified badge (`#59bf40`).
-pub(crate) const SP_BADGE_GREEN: Color32 = Color32::from_rgb(0x59, 0xbf, 0x40);
+pub(crate) const SP_BADGE_GREEN: Color32 = SpPalette::PLAY_GREEN;
 
-/// Primary neutral light text on dark SteamOS surfaces.
-pub(crate) const SP_TEXT_PRIMARY: Color32 = Color32::from_rgb(0xdc, 0xde, 0xdf);
-/// Secondary neutral muted text on dark SteamOS surfaces.
-pub(crate) const SP_TEXT_SECONDARY: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
-/// Warning accent for unsupported gyro banner.
-pub(crate) const SP_WARN_AMBER: Color32 = Color32::from_rgb(0xe8, 0xa2, 0x38);
-/// Warning banner surface tint.
-pub(crate) const SP_WARN_BG: Color32 = Color32::from_rgb(0x28, 0x23, 0x1b);
+/// Primary neutral light text on dark SteamOS surfaces (`#b8bcbf`, `--color-greyneutral-12`).
+pub(crate) const SP_TEXT_PRIMARY: Color32 = SpPalette::GREYNEUTRAL_12;
+/// Secondary neutral muted text on dark SteamOS surfaces (`#8b929a`, `--color-greyneutral-11`).
+pub(crate) const SP_TEXT_SECONDARY: Color32 = SpPalette::GREYNEUTRAL_11;
+/// Warning accent for unsupported gyro banner (`#ffc53d`).
+pub(crate) const SP_WARN_AMBER: Color32 = SpPalette::AMBER;
+/// Warning banner surface tint (`#1d1f23`, `--color-greyneutral-5`).
+pub(crate) const SP_WARN_BG: Color32 = SpPalette::GREYNEUTRAL_5;
 
 // ---------------------------------------------------------------------------
 // Layout constants (logical px at 100% scale)
@@ -806,7 +807,7 @@ pub(crate) fn paint_binding_row(
 
     let r = paint::radius(6.0);
     let (fill, primary_ink, secondary_ink) = if focused {
-        (SP_FOCUS_FILL, SP_FOCUS_INK, Color32::from_rgb(0x3a, 0x43, 0x50))
+        (SP_FOCUS_FILL, SP_FOCUS_INK, SpPalette::GREYNEUTRAL_8)
     } else {
         (SP_SURFACE_CARD, SP_TEXT_PRIMARY, SP_TEXT_SECONDARY)
     };
@@ -1132,12 +1133,27 @@ pub(crate) fn paint_radial_menu_preview(
     clipped.circle_filled(
         geom.center,
         geom.outer_radius,
-        Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 208),
+        Color32::from_rgba_unmultiplied(
+            SpPalette::GREYNEUTRAL_2.r(),
+            SpPalette::GREYNEUTRAL_2.g(),
+            SpPalette::GREYNEUTRAL_2.b(),
+            208,
+        ),
     );
 
     // Paint inactive sectors first, then active sector on top for crisp highlight edge
-    let inactive_fill = Color32::from_rgba_unmultiplied(0x23, 0x26, 0x2e, 224);
-    let active_fill = Color32::from_rgba_unmultiplied(0x1a, 0x9f, 0xff, 232);
+    let inactive_fill = Color32::from_rgba_unmultiplied(
+        SpPalette::GREYNEUTRAL_6.r(),
+        SpPalette::GREYNEUTRAL_6.g(),
+        SpPalette::GREYNEUTRAL_6.b(),
+        224,
+    );
+    let active_fill = Color32::from_rgba_unmultiplied(
+        SpPalette::BLUE_8.r(),
+        SpPalette::BLUE_8.g(),
+        SpPalette::BLUE_8.b(),
+        232,
+    );
     let active_stroke = Stroke::new((2.0 * s).clamp(1.5, 3.0), SP_FOCUS_FILL);
     let inactive_stroke = Stroke::new(1.0, SP_BORDER);
 
@@ -1370,7 +1386,12 @@ pub(crate) fn paint_touch_menu_preview(
     );
 
     let tile_r = paint::radius(6.0 * s);
-    let inactive_fill = Color32::from_rgba_unmultiplied(0x23, 0x26, 0x2e, 232);
+    let inactive_fill = Color32::from_rgba_unmultiplied(
+        SpPalette::GREYNEUTRAL_6.r(),
+        SpPalette::GREYNEUTRAL_6.g(),
+        SpPalette::GREYNEUTRAL_6.b(),
+        232,
+    );
     let glyph_font = w::font_bold((12.0 * s).clamp(9.0, 17.0));
     let label_font = w::font_semibold((11.0 * s).clamp(8.5, 15.0));
 
