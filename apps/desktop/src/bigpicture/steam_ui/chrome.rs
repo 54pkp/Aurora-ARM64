@@ -682,6 +682,81 @@ fn paint_avatar_presence_border(p: &Painter, rect: Rect, presence: UserPresence,
     );
 }
 
+/// Determine whether SteamOS global chrome bars (`40px` top & bottom) must paint
+/// solid `#000000` opaque backdrops (`Settings`, `GameManage` Properties modal, drawers,
+/// modals, Gear menu, Library Filter drawer, or high-contrast mode).
+pub(crate) fn is_chrome_opaque(
+    page: &Page,
+    drawer_open: bool,
+    modal_open: bool,
+    high_contrast: bool,
+) -> bool {
+    matches!(page, Page::Settings | Page::GameManage(_)) || drawer_open || modal_open || high_contrast
+}
+
+/// Build the pure contextual SteamOS footer prompt list for M3/M2 screens (testable headlessly).
+fn steam_page_footer_prompts(
+    page: &Page,
+    drawer_open: bool,
+    modal_open: bool,
+    shortcut_picker_open: bool,
+    x_hint: Option<String>,
+    y_hint: Option<String>,
+    back_label: &str,
+) -> Vec<(Press, String)> {
+    let mut hints: Vec<(Press, String)> = Vec::with_capacity(7);
+    let is_properties = matches!(page, Page::GameManage(_));
+    let show_system_left =
+        !drawer_open && !modal_open && !matches!(page, Page::Settings) && !is_properties;
+    if show_system_left {
+        hints.push((Press::Guide, t!("Menu").into()));
+    }
+
+    if !drawer_open && !modal_open && !is_properties {
+        match page {
+            Page::Tab(Tab::Library) => {
+                if shortcut_picker_open {
+                    if let Some(y) = y_hint {
+                        hints.push((Press::Y, y));
+                    }
+                } else {
+                    hints.push((Press::Start, t!("Sort").into()));
+                    hints.push((Press::X, t!("Filters").into()));
+                    hints.push((Press::Y, t!("Search").into()));
+                }
+            }
+            Page::Game(_) => {
+                hints.push((Press::Start, t!("Options").into()));
+            }
+            Page::Tab(Tab::Home) => {
+                hints.push((Press::Start, t!("Options").into()));
+                if let Some(x) = x_hint {
+                    hints.push((Press::X, x));
+                }
+                if let Some(y) = y_hint {
+                    hints.push((Press::Y, y));
+                }
+            }
+            _ => {
+                if let Some(x) = x_hint {
+                    hints.push((Press::X, x));
+                }
+                if let Some(y) = y_hint {
+                    hints.push((Press::Y, y));
+                }
+            }
+        }
+    }
+
+    hints.push((Press::A, t!("Select").into()));
+    hints.push((Press::B, back_label.into()));
+
+    if !drawer_open && !modal_open && !matches!(page, Page::Settings) && !is_properties {
+        hints.push((Press::QuickAccess, t!("Quick Access").into()));
+    }
+    hints
+}
+
 /// Stateful Top Bar entry point called from `BigPicture::top_bar()` when `self.is_steam_skin()`.
 pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, screen: Rect) {
     let s = f.s;
@@ -764,13 +839,14 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         .ctx()
         .data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")))
         .unwrap_or(false);
-    let opaque = matches!(bp.page(), Page::Settings)
-        || bp.quick_access.is_some()
+    let drawer_open = bp.quick_access.is_some()
         || bp.menu.is_some()
-        || bp.cloud_conflict.is_open()
+        || bp.library_filter_drawer.is_some();
+    let modal_open = bp.cloud_conflict.is_open()
         || bp.activate_product.is_open()
         || bp.pin_modal_open()
-        || high_contrast;
+        || bp.game_gear_menu.is_some();
+    let opaque = is_chrome_opaque(&bp.page(), drawer_open, modal_open, high_contrast);
 
     let focus_in_bar = search_hit.focused || dl_focused || bell_hit.focused || av_hit.focused;
     let bg_opacity = if focus_in_bar {
@@ -988,11 +1064,13 @@ pub(crate) fn paint_footer_chrome(
 /// Builds contextual prompts per screen (ignoring Aurora raw text `left` strings so 0 keyboard strings leak).
 pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, screen: Rect) {
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
-    let drawer_open = bp.menu.is_some() || bp.quick_access.is_some();
+    let drawer_open =
+        bp.menu.is_some() || bp.quick_access.is_some() || bp.library_filter_drawer.is_some();
     let conflict_open = bp.cloud_conflict.is_open();
     let activate_open = bp.activate_product.is_open();
     let pin_open = bp.pin_modal_open();
-    let modal_open = conflict_open || activate_open || pin_open;
+    let gear_open = bp.game_gear_menu.is_some();
+    let modal_open = conflict_open || activate_open || pin_open || gear_open;
     let osk_open = bp.osk_open();
 
     let back = if conflict_open || pin_open {
@@ -1003,6 +1081,12 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         } else {
             t!("Cancel")
         }
+    } else if let Some(gear) = &bp.game_gear_menu {
+        if gear.view == super::game_menus::GearMenuView::Root {
+            t!("Close")
+        } else {
+            t!("Back")
+        }
     } else if let Some(menu) = &bp.menu {
         menu.back_label()
     } else if drawer_open || osk_open {
@@ -1011,67 +1095,54 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         t!("Back")
     };
 
-    let mut hints: Vec<(Press, String)> = Vec::with_capacity(7);
-    let show_system_left = !drawer_open && !modal_open && !matches!(bp.page(), Page::Settings);
-    if show_system_left {
-        hints.push((Press::Guide, t!("Menu").into()));
-    }
-
-    if !drawer_open && !modal_open {
-        if matches!(bp.page(), Page::Tab(Tab::Home) | Page::Game(_)) {
-            hints.push((Press::Start, t!("Options").into()));
-        }
-        if let Some(x) = screens::x_hint(bp) {
-            hints.push((Press::X, x));
-        }
-        if let Some(y) = screens::y_hint(bp) {
-            hints.push((Press::Y, y));
-        }
-    }
-
-    let select_idx = hints.len();
-    hints.push((Press::A, t!("Select").into()));
-    hints.push((Press::B, back.into()));
+    let page = bp.page();
+    let hints = steam_page_footer_prompts(
+        &page,
+        drawer_open,
+        modal_open,
+        bp.shortcut_picker.is_some(),
+        screens::x_hint(bp),
+        screens::y_hint(bp),
+        back,
+    );
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut hints = hints;
 
     if !drawer_open && !modal_open {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if matches!(bp.page(), Page::Broadcasts(_, Some(_))) {
-            hints[select_idx].1 = t!("Play / pause").into();
-            hints.push((Press::X, t!("Mute / unmute").into()));
-        } else if let Some(Page::CommunityNews(
-            _,
-            screens::community_news::View::Article {
-                alternate,
-                revealed,
-                ..
-            },
-        )) = bp.stack.last()
-        {
-            if alternate.is_some() {
-                hints[select_idx].1 = if *revealed {
-                    t!("Hide spoilers")
+        if let Some(select_idx) = hints.iter().position(|(p, _)| *p == Press::A) {
+            if matches!(page, Page::Broadcasts(_, Some(_))) {
+                hints[select_idx].1 = t!("Play / pause").into();
+                hints.insert(select_idx, (Press::X, t!("Mute / unmute").into()));
+            } else if let Some(Page::CommunityNews(
+                _,
+                screens::community_news::View::Article {
+                    alternate,
+                    revealed,
+                    ..
+                },
+            )) = bp.stack.last()
+            {
+                if alternate.is_some() {
+                    hints[select_idx].1 = if *revealed {
+                        t!("Hide spoilers")
+                    } else {
+                        t!("Show spoilers")
+                    }
+                    .into();
                 } else {
-                    t!("Show spoilers")
+                    hints.remove(select_idx);
                 }
-                .into();
-            } else {
-                hints.remove(select_idx);
+            } else if matches!(
+                bp.stack.last(),
+                Some(
+                    Page::Broadcasts(_, None)
+                        | Page::CommunityNews(_, screens::community_news::View::Headlines(_))
+                )
+            ) && f.app.state.online()
+            {
+                hints.insert(select_idx, (Press::Y, t!("Refresh").into()));
             }
-        } else if matches!(
-            bp.stack.last(),
-            Some(
-                Page::Broadcasts(_, None)
-                    | Page::CommunityNews(_, screens::community_news::View::Headlines(_))
-            )
-        ) && f.app.state.online()
-        {
-            hints.push((Press::Y, t!("Refresh").into()));
-        }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let _ = select_idx;
-
-        if !matches!(bp.page(), Page::Settings) {
-            hints.push((Press::QuickAccess, t!("Quick Access").into()));
         }
     }
 
@@ -1127,13 +1198,14 @@ pub(crate) fn draw_footer_items(
         .ctx()
         .data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")))
         .unwrap_or(false);
-    let opaque = bp.quick_access.is_some()
+    let drawer_open = bp.quick_access.is_some()
         || bp.menu.is_some()
-        || matches!(bp.page(), Page::Settings)
-        || bp.cloud_conflict.is_open()
+        || bp.library_filter_drawer.is_some();
+    let modal_open = bp.cloud_conflict.is_open()
         || bp.activate_product.is_open()
         || bp.pin_modal_open()
-        || high_contrast;
+        || bp.game_gear_menu.is_some();
+    let opaque = is_chrome_opaque(&bp.page(), drawer_open, modal_open, high_contrast);
 
     let p = ui.painter().with_clip_rect(screen);
     let hit_rects = paint_footer_chrome(&p, bar_rect, &prompts, family, s, opaque);
@@ -1600,5 +1672,72 @@ mod tests {
                 .expect("opaque footer backdrop rect");
             assert_eq!(opaque_fill, Color32::BLACK);
         }
+    }
+
+    #[test]
+    fn m3_chrome_opacity_and_library_detail_properties_footer_prompts_exact() {
+        // Opaque on Settings, GameManage (Properties modal), overlays, and high-contrast.
+        assert!(is_chrome_opaque(&Page::GameManage(570), false, false, false));
+        assert!(is_chrome_opaque(&Page::Tab(Tab::Library), true, false, false));
+        assert!(is_chrome_opaque(&Page::Game(570), false, true, false));
+        assert!(!is_chrome_opaque(&Page::Tab(Tab::Library), false, false, false));
+        assert!(!is_chrome_opaque(&Page::Game(570), false, false, false));
+
+        // Library footer: Menu, Sort, Filters, Search, Select, Back, Quick Access.
+        let lib = steam_page_footer_prompts(
+            &Page::Tab(Tab::Library),
+            false,
+            false,
+            false,
+            None,
+            None,
+            "Back",
+        );
+        let lib_presses: Vec<Press> = lib.iter().map(|(p, _)| *p).collect();
+        assert_eq!(
+            lib_presses,
+            vec![
+                Press::Guide,
+                Press::Start,
+                Press::X,
+                Press::Y,
+                Press::A,
+                Press::B,
+                Press::QuickAccess,
+            ]
+        );
+        assert_eq!(lib[1].1, t!("Sort"));
+        assert_eq!(lib[2].1, t!("Filters"));
+        assert_eq!(lib[3].1, t!("Search"));
+
+        // Game Detail footer: Menu, Options, Select, Back, Quick Access.
+        let detail = steam_page_footer_prompts(
+            &Page::Game(570),
+            false,
+            false,
+            false,
+            Some("Favorite".into()),
+            Some("Manage".into()),
+            "Back",
+        );
+        let detail_presses: Vec<Press> = detail.iter().map(|(p, _)| *p).collect();
+        assert_eq!(
+            detail_presses,
+            vec![Press::Guide, Press::Start, Press::A, Press::B, Press::QuickAccess]
+        );
+        assert_eq!(detail[1].1, t!("Options"));
+
+        // Game Properties modal footer: strictly Select & Back (no Menu / Quick Access).
+        let props = steam_page_footer_prompts(
+            &Page::GameManage(570),
+            false,
+            false,
+            false,
+            None,
+            None,
+            "Back",
+        );
+        let props_presses: Vec<Press> = props.iter().map(|(p, _)| *p).collect();
+        assert_eq!(props_presses, vec![Press::A, Press::B]);
     }
 }

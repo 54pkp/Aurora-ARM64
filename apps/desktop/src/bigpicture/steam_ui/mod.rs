@@ -1,18 +1,28 @@
 //! SteamOS Game Mode 1:1 UI subsystem (`sp.css` / `sp.js` empirical spec).
 //!
-//! M1–M2 modules:
+//! M1–M3 modules:
 //! - [`glyphs`]: Vector-drawn `25px` SteamOS gamepad glyph engine.
 //! - [`primitives`]: Custom `egui::Painter` SteamOS controls (`38x22` toggle,
 //!   `6px + 24px` slim slider, `.FocusRing`, gradient hairline, capsule card,
-//!   tab bar, slide drawer, scroll fades).
+//!   tab bar, slide drawer, scroll fades, buttons, `Field.Classic` rows, modals,
+//!   dropdown overlays).
 //! - [`chrome`]: `40px` Global Top Bar (zero Aurora tabs, `32x32` square avatar)
 //!   and `40px` Global Bottom Action Bar.
 //! - [`home`]: 1:1 SteamOS Home Screen (`460:215` featured + `2:3` carousel,
 //!   `GoToLibrary` tile, `52px` focused label, 3 lower tabs with `LB`/`RB`).
 //! - [`main_menu`]: 1:1 SteamOS `240px` Left Main Menu between `40px` chrome bars.
+//! - [`library`]: 1:1 SteamOS Library (`58px` 8-tab bar, `2:3` two-pass grid,
+//!   `348px` right Slide-Over Filter Drawer, 2×2 Collections collage).
+//! - [`detail`]: 1:1 SteamOS Game Detail (`406px` full-bleed hero, strictly 1
+//!   action row, 4 lower tabs with `LB`/`RB`, Soundtrack-safe).
+//! - [`game_menus`]: 1:1 SteamOS `⚙` Gear Context Menu & 11-tab 2-column
+//!   Game Properties Modal (`PagedSettingsDialog`).
 
 pub(crate) mod chrome;
+pub(crate) mod detail;
+pub(crate) mod game_menus;
 pub(crate) mod glyphs;
 pub(crate) mod home;
+pub(crate) mod library;
 pub(crate) mod main_menu;
 pub(crate) mod primitives;

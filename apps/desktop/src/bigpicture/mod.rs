@@ -50,7 +50,6 @@ pub(crate) mod search_rank;
 mod settings;
 mod shortcuts;
 pub(crate) mod steam_skin;
-pub(crate) mod steam_skin_library;
 pub(crate) mod steam_skin_modals;
 pub(crate) mod steam_skin_panels;
 pub(crate) mod steam_skin_switch;
@@ -58,7 +57,6 @@ pub(crate) mod steam_skin_views;
 pub(crate) mod steam_ui;
 pub(crate) mod steam_skin_overlay;
 pub(crate) mod steam_skin_settings;
-pub(crate) mod steam_skin_detail;
 pub(crate) mod steam_skin_osk;
 pub(crate) mod steam_skin_controller;
 pub(crate) mod steam_skin_store_extra;
@@ -456,6 +454,16 @@ pub struct BigPicture {
     game_backdrop: Option<String>,
     /// Active lower 3-tab selection on the SteamOS Game Mode Home screen (`What's New` / `Friends` / `Recommended`).
     pub(crate) steam_home_tab: steam_ui::home::HomeTab,
+    /// Active top category tab on the SteamOS Game Mode Library screen.
+    pub(crate) steam_library_tab: steam_ui::library::LibraryTab,
+    /// Active drilled-in collection when browsing inside a specific collection in SteamOS Library.
+    pub(crate) steam_library_collection: Option<(steam_ui::library::CollectionKey, String)>,
+    /// Active lower 4-tab selection on the SteamOS Game Mode Game Detail screen.
+    pub(crate) steam_detail_tab: steam_ui::detail::DetailTab,
+    /// Active `⚙` Gear Context Menu overlay on Game Detail (synced with `FocusArbitratorState`).
+    pub(crate) game_gear_menu: Option<steam_ui::game_menus::GameGearMenuState>,
+    /// Active `X` Slide-Over Filter & Sort Drawer overlay on Library (synced with `FocusArbitratorState`).
+    pub(crate) library_filter_drawer: Option<steam_ui::library::LibraryFilterDrawerState>,
     /// Cached ambient blurred hero backdrop URI for SteamOS Home (released on leaving Home).
     pub(crate) home_backdrop: Option<String>,
     /// Outstanding achievement requests, released on reply so evicted lists can reload.
@@ -621,6 +629,8 @@ impl BigPicture {
         self.stack.clear();
         self.menu = None;
         self.quick_access = None;
+        self.game_gear_menu = None;
+        self.library_filter_drawer = None;
         self.guide_chord_sheet = false;
         self.activate_product.close();
         self.close_pin_modal();
@@ -678,7 +688,45 @@ impl BigPicture {
         }
     }
 
+    pub(crate) fn open_game_gear_menu(&mut self, id: AppId, now: f64) {
+        self.close_library_filter_drawer();
+        let had_gear = self.game_gear_menu.is_some();
+        self.game_gear_menu = Some(steam_ui::game_menus::GameGearMenuState::new(id, now));
+        if !had_gear {
+            self.apply_focus_event(focus_arbitrator::FocusEvent::OpenModal);
+        }
+    }
+
+    pub(crate) fn close_game_gear_menu(&mut self) {
+        if self.game_gear_menu.take().is_some() {
+            self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
+        }
+    }
+
+    pub(crate) fn close_library_filter_drawer(&mut self) {
+        if self.library_filter_drawer.take().is_some() {
+            self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
+        }
+    }
+
+    pub(crate) fn toggle_library_filter_drawer(&mut self, now: f64) {
+        if self.library_filter_drawer.is_some() {
+            self.close_library_filter_drawer();
+        } else {
+            self.close_game_gear_menu();
+            self.library_filter_drawer =
+                Some(steam_ui::library::LibraryFilterDrawerState::new(now));
+            self.apply_focus_event(focus_arbitrator::FocusEvent::OpenModal);
+        }
+    }
+
+    pub(crate) fn close_m3_overlays(&mut self) {
+        self.close_game_gear_menu();
+        self.close_library_filter_drawer();
+    }
+
     pub fn open_quick_access(&mut self, ctx: &egui::Context, section: quick_access::Section, now: f64) {
+        self.close_m3_overlays();
         self.support_pending = None;
         self.store_handoff = None;
         self.menu = None;
@@ -693,6 +741,7 @@ impl BigPicture {
     }
 
     pub fn open_menu(&mut self, now: f64) {
+        self.close_m3_overlays();
         self.support_pending = None;
         self.store_handoff = None;
         self.quick_access = None;
@@ -701,6 +750,7 @@ impl BigPicture {
     }
 
     pub(super) fn open_activate_product(&mut self, owner: SteamId, frame: u64) {
+        self.close_m3_overlays();
         self.menu = None;
         self.quick_access = None;
         self.support_pending = None;
@@ -723,6 +773,7 @@ impl BigPicture {
 
     /// Open the fullscreen Family View / Lock Screen PIN modal.
     pub(crate) fn open_pin_modal(&mut self, purpose: pin_modal::PinModalPurpose, now_secs: u64) {
+        self.close_m3_overlays();
         self.menu = None;
         self.quick_access = None;
         self.support_pending = None;
@@ -1171,6 +1222,8 @@ impl BigPicture {
         self.skin.restore_ctx_baseline(ctx);
         self.menu = None;
         self.quick_access = None;
+        self.game_gear_menu = None;
+        self.library_filter_drawer = None;
         self.guide_chord_sheet = false;
         self.cloud_conflict.close();
         self.activate_product.close();
@@ -1402,6 +1455,7 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        self.close_m3_overlays();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             self.manage.dismiss_family();
@@ -1550,6 +1604,15 @@ impl BigPicture {
             self.library_search_open = false;
             self.osk.reset_focus();
             self.focus.current = None;
+            return;
+        }
+        if self.is_steam_skin()
+            && matches!(self.page(), Page::Tab(Tab::Library))
+            && self.steam_library_collection.take().is_some()
+        {
+            self.focus.current = None;
+            let key = format!("{}/page", self.page().key());
+            self.scroll.remove(&key);
             return;
         }
         if shortcuts::close_picker(self) {
@@ -2162,6 +2225,8 @@ pub struct Frame<'a> {
     /// LB/RB shoulder presses forwarded to the active page when not consumed by global tab switching.
     pub(crate) lb: bool,
     pub(crate) rb: bool,
+    /// `☰` Start/Options press forwarded strictly to SteamOS Library (Sort) or Game Detail (Gear Menu).
+    pub(crate) start: bool,
     /// Right-stick vertical scroll delta (positive = down) in logical pixels.
     pub stick_scroll: f32,
 }
@@ -2304,6 +2369,28 @@ impl BigPicture {
         }
     }
 
+    /// Returns `true` when `Press::Start` (`☰` Menu/Options) should be routed into `Frame::start`
+    /// instead of opening the Left Main Menu (strictly SteamOS non-in-game Library & Game Detail;
+    /// `Press::Guide` always opens the Left Main Menu and `AuroraDefault` is untouched).
+    pub(crate) fn should_route_start_to_page(&self, page: &Page) -> bool {
+        self.is_steam_skin()
+            && !self.in_game()
+            && self.menu.is_none()
+            && self.quick_access.is_none()
+            && self.game_gear_menu.is_none()
+            && self.library_filter_drawer.is_none()
+            && !self.cloud_conflict.is_open()
+            && !self.activate_product.is_open()
+            && !self.pin_modal_open()
+            && !self.osk_open()
+            && !self.launch_dialog
+            && match page {
+                Page::Tab(Tab::Library) => self.shortcut_picker.is_none(),
+                Page::Game(_) => true,
+                _ => false,
+            }
+    }
+
     pub(crate) fn ensure_fullscreen(&mut self, ctx: &egui::Context, now: f64) {
         if self.in_game() {
             return;
@@ -2430,7 +2517,10 @@ impl BigPicture {
         self.ensure_fullscreen(&ctx, now);
 
         // ---- input ----
-        let drawer_open = self.menu.is_some() || self.quick_access.is_some();
+        let drawer_open = self.menu.is_some()
+            || self.quick_access.is_some()
+            || self.game_gear_menu.is_some()
+            || self.library_filter_drawer.is_some();
         let page = self.page();
         let chat = matches!(page, Page::Chat(_));
         let was_composing = chat && self.osk.composing();
@@ -2547,7 +2637,8 @@ impl BigPicture {
         let had_user_input = !presses.is_empty();
         let mut dir = None;
         let mut press = false;
-        let (mut x, mut y, mut lt, mut rt, mut lb, mut rb) = (false, false, false, false, false, false);
+        let (mut x, mut y, mut lt, mut rt, mut lb, mut rb, mut start) =
+            (false, false, false, false, false, false, false);
         let mut stick_scroll = 0.0f32;
         let mut osk_input = osk::OskInput::default();
         if let Some(m) = &mut self.menu {
@@ -2581,6 +2672,74 @@ impl BigPicture {
                 self.open_menu(now);
             } else {
                 qa.input(&presses, now);
+            }
+        } else if self.game_gear_menu.is_some() {
+            if presses.iter().any(|(p, _)| *p == Press::Guide) {
+                self.open_menu(now);
+                nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+            } else if presses.iter().any(|(p, _)| *p == Press::QuickAccess) {
+                self.open_quick_access(&ctx, quick_access::Section::System, now);
+                nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+            } else {
+                let mut should_close = false;
+                if let Some(gear) = &mut self.game_gear_menu {
+                    for (p, _) in &presses {
+                        match p {
+                            Press::Move(_) => {
+                                nav_sound::play_with_policy(nav_sound::Cue::FocusMove, nav_sounds);
+                            }
+                            Press::A => {
+                                nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+                            }
+                            Press::B | Press::Start => {
+                                nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
+                            }
+                            _ => {}
+                        }
+                        if gear.handle_press(*p, now) {
+                            should_close = true;
+                            break;
+                        }
+                    }
+                }
+                if should_close {
+                    self.close_game_gear_menu();
+                    ctx.request_repaint();
+                }
+            }
+        } else if self.library_filter_drawer.is_some() {
+            if presses.iter().any(|(p, _)| *p == Press::Guide) {
+                self.open_menu(now);
+                nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+            } else if presses.iter().any(|(p, _)| *p == Press::QuickAccess) {
+                self.open_quick_access(&ctx, quick_access::Section::System, now);
+                nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+            } else {
+                let mut should_close = false;
+                if let Some(drawer) = &mut self.library_filter_drawer {
+                    for (p, _) in &presses {
+                        match p {
+                            Press::Move(_) => {
+                                nav_sound::play_with_policy(nav_sound::Cue::FocusMove, nav_sounds);
+                            }
+                            Press::A => {
+                                nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+                            }
+                            Press::B | Press::X => {
+                                nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
+                            }
+                            _ => {}
+                        }
+                        if drawer.handle_press(*p, now) {
+                            should_close = true;
+                            break;
+                        }
+                    }
+                }
+                if should_close {
+                    self.close_library_filter_drawer();
+                    ctx.request_repaint();
+                }
             }
         } else if osk_active {
             for (p, from_keys) in presses {
@@ -2706,9 +2865,18 @@ impl BigPicture {
                             rb = true;
                         }
                     }
-                    Press::Start | Press::Guide => {
+                    Press::Guide => {
                         self.open_menu(now);
                         nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+                    }
+                    Press::Start => {
+                        if self.should_route_start_to_page(&page) {
+                            start = true;
+                            nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+                        } else {
+                            self.open_menu(now);
+                            nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+                        }
                     }
                     Press::QuickAccess => {
                         self.open_quick_access(&ctx, quick_access::Section::System, now);
@@ -2732,7 +2900,7 @@ impl BigPicture {
             press = false;
             // A back/shoulder press can land on an actionable page.
             // Never replay shortcuts collected for the previous page.
-            (x, y, lt, rt, lb, rb) = (false, false, false, false, false, false);
+            (x, y, lt, rt, lb, rb, start) = (false, false, false, false, false, false, false);
             stick_scroll = 0.0;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2824,7 +2992,10 @@ impl BigPicture {
             }
             dir = None;
         }
-        let drawer_open = self.menu.is_some() || self.quick_access.is_some();
+        let drawer_open = self.menu.is_some()
+            || self.quick_access.is_some()
+            || self.game_gear_menu.is_some()
+            || self.library_filter_drawer.is_some();
         let overlay_blocks_bg = drawer_open || osk_active || conflict_open || activate_open || pin_open;
         let before = self.focus.current;
         if overlay_blocks_bg {
@@ -2916,7 +3087,7 @@ impl BigPicture {
         ));
         let visible_h = page_view.height();
         let pad = side_pad(screen, s, self.deck_mode(), layout_zoom(ui.ctx()));
-        let mut f = Frame { app, actions, t: t.clone(), s, view: page_view, pad, now, x, y, lt, rt, lb, rb, stick_scroll };
+        let mut f = Frame { app, actions, t: t.clone(), s, view: page_view, pad, now, x, y, lt, rt, lb, rb, start, stick_scroll };
 
         self.background(ui, &f);
         self.osk.field_rect = None;
@@ -3012,6 +3183,48 @@ impl BigPicture {
         }
         if self.quick_access.is_some() {
             quick_access::show(self, ui, &mut f, drawer_screen);
+        }
+        if let Some(mut gear) = self.game_gear_menu.take() {
+            let gear_model = screens::build_gear_menu_model(self, &mut f, gear.app_id);
+            let (action, close) = steam_ui::game_menus::draw_gear_menu(
+                &mut gear,
+                ui,
+                drawer_screen,
+                s,
+                now,
+                0.0,
+                &gear_model,
+            );
+            if close {
+                self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
+                ctx.request_repaint();
+            } else {
+                self.game_gear_menu = Some(gear);
+            }
+            if let Some(act) = action {
+                screens::apply_gear_menu_action(self, ui, &mut f, act);
+            }
+        }
+        if let Some(mut drawer) = self.library_filter_drawer.take() {
+            let lib_model = screens::build_library_model(self, ui, &mut f);
+            let (action, close) = steam_ui::library::draw_filter_drawer(
+                &mut drawer,
+                ui,
+                drawer_screen,
+                s,
+                now,
+                0.0,
+                &lib_model,
+            );
+            if close {
+                self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
+                ctx.request_repaint();
+            } else {
+                self.library_filter_drawer = Some(drawer);
+            }
+            if let Some(act) = action {
+                screens::apply_library_action(self, ui, &mut f, act);
+            }
         }
         if self.cloud_conflict.is_open() {
             cloud_conflict::show(self, ui, &mut f, drawer_screen, &conflict_presses);
@@ -4599,10 +4812,11 @@ mod layout_tests {
         let ctx = egui::Context::default();
         let mut instant_progress = 0.0;
         let mut normal_progress = 1.0;
-        let _ = ctx.run_ui(egui::RawInput { time: Some(10.0), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { time: Some(10.0), ..Default::default() }, |ui| {
             instant_progress = motion_since(ui, 10.0, 0.32, true);
             normal_progress = motion_since(ui, 10.0, 0.32, false);
         });
+        out.textures_delta.clear();
         assert_eq!(instant_progress, 1.0);
         assert_eq!(normal_progress, 0.0);
 
@@ -5374,5 +5588,67 @@ mod layout_tests {
         assert_eq!(count_ring_shapes(true, true), 0);
         assert!(count_ring_shapes(false, true) > 0);
         assert!(count_ring_shapes(true, false) > 0);
+    }
+
+    #[test]
+    fn press_start_routes_to_page_only_on_steam_non_ingame_library_and_game() {
+        let mut bp = BigPicture::default();
+        // AuroraDefault: Press::Start always opens Left Main Menu (never routed to page).
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::AuroraDefault);
+        assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Library)));
+        assert!(!bp.should_route_start_to_page(&Page::Game(570)));
+        assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Home)));
+
+        // SteamGameMode non-ingame: Library & Game route Press::Start to Frame::start.
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+        assert!(bp.should_route_start_to_page(&Page::Tab(Tab::Library)));
+        assert!(bp.should_route_start_to_page(&Page::Game(570)));
+        // Other pages still open Left Main Menu.
+        assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Home)));
+        assert!(!bp.should_route_start_to_page(&Page::Settings));
+        assert!(!bp.should_route_start_to_page(&Page::GameManage(570)));
+
+        // When an M3 overlay or Main Menu is open, Press::Start never leaks to background page.
+        bp.open_game_gear_menu(570, 1.0);
+        assert!(!bp.should_route_start_to_page(&Page::Game(570)));
+        bp.close_game_gear_menu();
+        assert!(bp.should_route_start_to_page(&Page::Game(570)));
+
+        // In-game drawer: Press::Start stays mapped to Menu.
+        bp.surface = PictureSurface::Drawer;
+        assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Library)));
+        assert!(!bp.should_route_start_to_page(&Page::Game(570)));
+    }
+
+    #[test]
+    fn m3_overlays_synchronize_focus_arbitrator_without_focus_escape() {
+        use focus_arbitrator::ForegroundLayer;
+
+        let mut bp = BigPicture::default();
+        assert_eq!(bp.focus_arbitrator.active_layer(), ForegroundLayer::LauncherBase);
+
+        // 1. Open & close Game Gear Menu.
+        bp.open_game_gear_menu(570, 10.0);
+        assert!(bp.game_gear_menu.is_some());
+        assert_eq!(bp.focus_arbitrator.active_layer(), ForegroundLayer::ModalDialog);
+        bp.close_game_gear_menu();
+        assert!(bp.game_gear_menu.is_none());
+        assert_eq!(bp.focus_arbitrator.active_layer(), ForegroundLayer::LauncherBase);
+
+        // 2. Toggle Library Filter Drawer on & off.
+        bp.toggle_library_filter_drawer(20.0);
+        assert!(bp.library_filter_drawer.is_some());
+        assert_eq!(bp.focus_arbitrator.active_layer(), ForegroundLayer::ModalDialog);
+        bp.toggle_library_filter_drawer(21.0);
+        assert!(bp.library_filter_drawer.is_none());
+        assert_eq!(bp.focus_arbitrator.active_layer(), ForegroundLayer::LauncherBase);
+
+        // 3. Opening Left Main Menu closes any open M3 overlay cleanly without leaking ModalDialog.
+        bp.open_game_gear_menu(570, 30.0);
+        assert_eq!(bp.focus_arbitrator.active_layer(), ForegroundLayer::ModalDialog);
+        bp.open_menu(31.0);
+        assert!(bp.game_gear_menu.is_none());
+        assert!(bp.library_filter_drawer.is_none());
+        assert_eq!(bp.focus_arbitrator.active_layer(), ForegroundLayer::LeftSteamMenu);
     }
 }

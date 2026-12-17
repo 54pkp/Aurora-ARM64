@@ -1480,7 +1480,7 @@ pub(crate) fn draw_properties(
     match active_tab {
         GamePropertiesTab::General => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if manage::progress::show(bp, ui, f, id, &mut y, width) {
+            if manage::progress_show(bp, ui, f, id, &mut y, width) {
                 f.view = orig_view;
                 f.pad = orig_pad;
                 return (y - top).max(orig_view.height());
@@ -1489,7 +1489,7 @@ pub(crate) fn draw_properties(
             if installed.is_none()
                 && !op_busy
                 && !launch_pending
-                && manage::install::entry(bp, ui, f, id, &mut y, width)
+                && manage::install_entry(bp, ui, f, id, &mut y, width)
             {
                 f.view = orig_view;
                 f.pad = orig_pad;
@@ -1973,7 +1973,7 @@ pub(crate) fn draw_properties(
                     .bottom()
                         + 12.0 * s;
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    manage::family_copy::show(bp, ui, f, fam_key, &mut y, left, width);
+                    manage::family_copy_show(bp, ui, f, fam_key, &mut y, left, width);
                 }
             }
 
@@ -2109,7 +2109,7 @@ pub(crate) fn draw_properties(
             // Linux runtime selector, Proton/Wayland/Device Emulation & `Page::Compatibility` (`runtime_choice`).
             #[cfg(target_os = "linux")]
             if let Some(g) = installed.as_ref().filter(|_| !f.app.demo) {
-                manage::runtime_ui::show(
+                manage::runtime_ui_show(
                     bp,
                     ui,
                     f,
@@ -2203,13 +2203,13 @@ pub(crate) fn draw_properties(
         }
         GamePropertiesTab::InstalledFiles => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if manage::progress::show(bp, ui, f, id, &mut y, width) {
+            if manage::progress_show(bp, ui, f, id, &mut y, width) {
                 f.view = orig_view;
                 f.pad = orig_pad;
                 return (y - top).max(orig_view.height());
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if manage::retry::show(
+            if manage::retry_show(
                 bp,
                 ui,
                 f,
@@ -2305,7 +2305,7 @@ pub(crate) fn draw_properties(
                 // Move install folder.
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if !secondary {
-                    manage::move_ui::show(bp, ui, f, g, op_busy, &mut y, left, width);
+                    manage::move_ui_show(bp, ui, f, g, op_busy, &mut y, left, width);
                 }
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 if !secondary && !bp.manage.move_targets.is_empty() {
@@ -2729,7 +2729,7 @@ pub(crate) fn draw_properties(
                 );
                 y += row_h + 8.0 * s;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if !op_busy && !launch_pending && manage::install::entry(bp, ui, f, id, &mut y, width) {
+                if !op_busy && !launch_pending && manage::install_entry(bp, ui, f, id, &mut y, width) {
                     f.view = orig_view;
                     f.pad = orig_pad;
                     return (y - top).max(orig_view.height());

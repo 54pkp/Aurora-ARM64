@@ -147,7 +147,9 @@ pub(crate) struct LibraryCapsuleItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CollectionKey {
     SteamTag(String),
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     LocalGroup(u64),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Dynamic(String),
 }
 
@@ -415,7 +417,9 @@ fn drawer_clear_filters_id() -> Id {
 fn collection_card_id(key: &CollectionKey) -> Id {
     match key {
         CollectionKey::SteamTag(name) => Id::unique(("bp-steam-lib-col-steam", name.as_str())),
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         CollectionKey::LocalGroup(group_id) => Id::unique(("bp-steam-lib-col-local", *group_id)),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         CollectionKey::Dynamic(name) => Id::unique(("bp-steam-lib-col-dynamic", name.as_str())),
     }
 }
@@ -1472,8 +1476,11 @@ fn paint_collection_collage_card(
         t!("Read-only")
     } else {
         match &card.key {
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             CollectionKey::LocalGroup(_) => t!("Local"),
-            CollectionKey::SteamTag(_) | CollectionKey::Dynamic(_) => t!("Read-only"),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            CollectionKey::Dynamic(_) => t!("Read-only"),
+            CollectionKey::SteamTag(_) => t!("Read-only"),
         }
     };
     paint::line(
@@ -1970,15 +1977,10 @@ pub(crate) fn draw_filter_drawer(
     primitives::sp_section_header(body_ui.painter(), scope_hdr, t!("Install location"), s);
     y = scope_hdr.bottom();
 
-    let mut scopes = vec![
-        InstallScope::All,
-        InstallScope::InstalledLocal,
-        InstallScope::NotInstalled,
-    ];
-    if model.install_scope == InstallScope::InstalledRemote {
-        scopes.insert(2, InstallScope::InstalledRemote);
-    }
-    for scope in scopes {
+    for scope in InstallScope::ALL {
+        if scope == InstallScope::InstalledRemote && model.install_scope != scope {
+            continue;
+        }
         let row_rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
         let selected = model.install_scope == scope;
         if primitives::sp_row_action(

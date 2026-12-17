@@ -1257,6 +1257,78 @@ fn shortcut_error(error: &str) -> String {
     crate::builtin::library::format_shortcut_error(error)
 }
 
+/// Launch (or resume) an imported non-Steam shortcut row, reusing the exact
+/// in-game/running guards and toast error formatting shared with AuroraDefault.
+pub(crate) fn launch_shortcut(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &mut Frame,
+    row: &crate::builtin::library::ShortcutRow,
+) {
+    let viewer = if f.app.demo {
+        0
+    } else {
+        super::identity::viewer(&f.app.state).unwrap_or(0)
+    };
+    if bp.in_game() {
+        if row.running {
+            bp.leave(ui.ctx());
+        } else {
+            bp.open_menu(f.now);
+        }
+    } else if !row.running && viewer != 0 {
+        with_library(f.app, f.actions, |lib, ctx| {
+            if let Err(error) = lib.request_shortcut(row.key, ui.ctx(), ctx) {
+                tracing::warn!(error = %error, "Big Picture shortcut launch failed");
+                ctx.toast(shortcut_error(&error));
+            }
+        });
+    }
+}
+
+/// Open the custom-cover file browser for a non-Steam shortcut row.
+pub(crate) fn open_cover_browser(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &Frame,
+    row: &crate::builtin::library::ShortcutRow,
+) -> bool {
+    let viewer = if f.app.demo {
+        0
+    } else {
+        super::identity::viewer(&f.app.state).unwrap_or(0)
+    };
+    if bp.in_game() || viewer == 0 {
+        return false;
+    }
+    bp.shortcut_picker = Some(Picker::cover_browser(
+        viewer,
+        row.key,
+        row.name.clone(),
+        std::mem::take(&mut bp.library_query),
+    ));
+    bp.library_search_open = false;
+    bp.focus.current = None;
+    *bp.scroller("page") = Default::default();
+    ui.ctx().request_repaint();
+    true
+}
+
+/// Clear a custom cover from an imported non-Steam shortcut row.
+pub(crate) fn clear_shortcut_cover(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Id) {
+    with_library(f.app, f.actions, |lib, ctx| {
+        match apply_cover_update(lib, key, None) {
+            Ok(_) => ctx.toast(t!("Custom cover cleared.")),
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to clear shortcut custom cover");
+                ctx.toast(crate::builtin::library::format_generic_io_error(err));
+            }
+        }
+    });
+    bp.focus.current = Some(key);
+    ui.ctx().request_repaint();
+}
+
 pub(super) fn games(
     bp: &mut BigPicture,
     ui: &mut Ui,

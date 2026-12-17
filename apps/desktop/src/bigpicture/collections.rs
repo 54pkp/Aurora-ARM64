@@ -90,6 +90,55 @@ impl Local {
             }
         }
     }
+
+    /// Snapshot Aurora-local Shelf collections for `(owner, app)` (`(group_key, name, count, is_member)`).
+    /// Reads strictly from Aurora local `Shelf` JSON — NEVER touches Steam VDFs.
+    pub(crate) fn local_collection_entries(
+        &mut self,
+        owner: SteamId,
+        app: AppId,
+    ) -> Vec<(u64, String, usize, bool)> {
+        self.refresh(owner);
+        let Some(shelf) = &self.shelf else {
+            return Vec::new();
+        };
+        shelf
+            .groups()
+            .iter()
+            .enumerate()
+            .map(|(i, group)| {
+                let key = shelf.id(i);
+                (key, group.name.clone(), group.games.len(), app != 0 && group.games.contains(&app))
+            })
+            .collect()
+    }
+
+    /// Toggle `app` membership in Aurora-local collection `key` (`Shelf` JSON ONLY — ZERO Steam VDF writes).
+    pub(crate) fn toggle_local_membership(
+        &mut self,
+        owner: SteamId,
+        key: u64,
+        app: AppId,
+        member: bool,
+    ) -> Result<(), &'static str> {
+        if owner == 0 || app == 0 {
+            return Err(message(Error::Account));
+        }
+        self.refresh(owner);
+        let Some(shelf) = &mut self.shelf else {
+            return Err(message(Error::Storage));
+        };
+        match shelf.apply(owner, Edit::Set(key, app, member)) {
+            Ok(()) => {
+                self.revision = local::revision();
+                Ok(())
+            }
+            Err(err) => {
+                self.retry();
+                Err(message(err))
+            }
+        }
+    }
 }
 
 pub(super) fn reset(bp: &mut BigPicture) {

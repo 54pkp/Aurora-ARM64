@@ -540,6 +540,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         rt,
         lb: false,
         rb: false,
+        start: false,
         stick_scroll: 0.0,
     };
 

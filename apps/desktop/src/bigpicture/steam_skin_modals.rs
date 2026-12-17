@@ -169,32 +169,6 @@ pub(crate) fn steam_surface_theme(base: &ui::Theme) -> ui::Theme {
     t
 }
 
-/// Paint an inline SteamOS confirmation card routed through [`paint_modal_shell`]
-/// (zero backdrop scrim so the parent scroll view stays legible, `#23262e` card
-/// surface, `8px` radius, `1px` `#3d4450` border, and `3px` left accent bar).
-pub(crate) fn paint_inline_confirm_card(
-    painter: &Painter,
-    panel: Rect,
-    scale: f32,
-    destructive: bool,
-    palette: &SteamModalPalette,
-) {
-    if !rect_is_finite(panel) || !panel.is_positive() {
-        return;
-    }
-    paint_modal_shell(painter, panel, panel, scale, 0.0, palette);
-    let s = sanitize_scale(scale);
-    let accent = if destructive {
-        palette.destructive_accent
-    } else {
-        palette.accent_blue
-    };
-    let bar = Rect::from_min_max(
-        panel.min,
-        pos2((panel.left() + 3.0 * s).min(panel.right()), panel.bottom()),
-    );
-    painter.rect_filled(bar, corner_radius(2.0 * s), accent);
-}
 
 /// Paint a download-aware warning banner inside a SteamOS modal card.
 /// Returns the bounding rect occupied by the banner.
@@ -310,22 +284,5 @@ mod tests {
         assert!(wcag_contrast_ratio(steam.text_faint, steam.bg) >= 4.5);
         assert!(wcag_contrast_ratio(steam.on_accent, steam.accent) >= 4.5);
         assert!(wcag_contrast_ratio(steam.away, steam.surface) >= 7.0);
-    }
-
-    #[test]
-    fn inline_confirm_card_paints_preview_and_destructive_variants_safely() {
-        let ctx = egui::Context::default();
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
-        let panel = Rect::from_min_size(pos2(80.0, 120.0), egui::vec2(920.0, 240.0));
-        let palette = SteamModalPalette::steam_deck();
-
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            let painter = ui.painter();
-            paint_inline_confirm_card(painter, panel, 1.5, false, &palette);
-            paint_inline_confirm_card(painter, panel, 1.5, true, &palette);
-            paint_inline_confirm_card(painter, Rect::ZERO, f32::NAN, true, &palette);
-        });
-        out.textures_delta.clear();
-        assert!(!out.shapes.is_empty());
     }
 }
