@@ -270,7 +270,21 @@ pub(super) async fn exercise(case: &str, stale: Option<Stale>, png: bool) -> Con
     // this binary, so the complete production authorization path executes.
     // Drop the last event sender as soon as the server exits. Otherwise
     // a failed startup leaves review() waiting until the watchdog fires.
-    let server = async move { runtime::run(plugin, info, None, false, false, [W, H], rx, &client, None).await };
+    let server = async move {
+        runtime::run_with_hooks(
+            plugin,
+            info,
+            None,
+            false,
+            false,
+            [W, H],
+            rx,
+            &client,
+            None,
+            runtime::RuntimeHooks::default(),
+        )
+        .await
+    };
     let controller = drive(case, tx, events, frames, stale, png);
     let began = Instant::now();
     let (result, control) = tokio::join!(server, controller);

@@ -7,8 +7,6 @@
 //! all other Decky plugins remain unaffected. Quarantine persists until
 //! explicitly cleared via manual user retry or plugin reload.
 
-#![allow(dead_code)]
-
 use super::loader::Failure;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -30,9 +28,16 @@ pub(super) enum RecoveryDecision {
     /// No active failure / ready immediately.
     Ready,
     /// Backoff window elapsed; caller may run one bounded reconnect attempt.
-    RetryNow { attempt: u8 },
+    RetryNow {
+        #[cfg(test)]
+        attempt: u8,
+    },
     /// Waiting for backoff deadline before the next automatic reconnect attempt.
-    Wait { remaining: Duration, attempt: u8 },
+    Wait {
+        remaining: Duration,
+        #[cfg(test)]
+        attempt: u8,
+    },
     /// Automatic retries exhausted or manual-only failure; user must press `"Reconnect Decky"`.
     ManualRequired,
     /// Official Steam owns Decky's frontend slot (`Failure::Steam`). Hard yield:
@@ -50,12 +55,14 @@ pub(super) enum RecoveryDecision {
 pub(super) struct DisconnectRecovery {
     attempts: u8,
     next_retry_at: Option<Instant>,
+    #[cfg(test)]
     last_failure: Option<Failure>,
     yielded_to_steam: bool,
     exhausted: bool,
 }
 
 impl DisconnectRecovery {
+    #[cfg(test)]
     pub(super) const fn new() -> Self {
         Self {
             attempts: 0,
@@ -77,7 +84,10 @@ impl DisconnectRecovery {
     /// Returns `Some(delay)` if a bounded automatic retry was scheduled, or
     /// `None` if hard-yielded to official Steam or manual retry is required.
     pub(super) fn record_failure(&mut self, failure: Failure, now: Instant) -> Option<Duration> {
-        self.last_failure = Some(failure);
+        #[cfg(test)]
+        {
+            self.last_failure = Some(failure);
+        }
         if failure == Failure::Steam {
             self.yielded_to_steam = true;
             self.exhausted = false;
@@ -114,9 +124,11 @@ impl DisconnectRecovery {
         match self.next_retry_at {
             Some(deadline) if now < deadline => RecoveryDecision::Wait {
                 remaining: deadline.saturating_duration_since(now),
+                #[cfg(test)]
                 attempt: self.attempts,
             },
             Some(_) => RecoveryDecision::RetryNow {
+                #[cfg(test)]
                 attempt: self.attempts,
             },
             None => RecoveryDecision::Ready,
@@ -134,7 +146,10 @@ impl DisconnectRecovery {
     pub(super) fn on_manual_reconnect(&mut self) {
         self.attempts = 0;
         self.next_retry_at = None;
-        self.last_failure = None;
+        #[cfg(test)]
+        {
+            self.last_failure = None;
+        }
         self.yielded_to_steam = false;
         self.exhausted = false;
     }
@@ -144,14 +159,17 @@ impl DisconnectRecovery {
         self.on_manual_reconnect();
     }
 
+    #[cfg(test)]
     pub(super) const fn attempts(&self) -> u8 {
         self.attempts
     }
 
+    #[cfg(test)]
     pub(super) const fn is_yielded_to_steam(&self) -> bool {
         self.yielded_to_steam
     }
 
+    #[cfg(test)]
     pub(super) const fn last_failure(&self) -> Option<Failure> {
         self.last_failure
     }
@@ -195,6 +213,7 @@ pub(crate) struct PluginHealth {
 
 impl PluginHealth {
     /// Returns `true` when the plugin is allowed to load or open.
+    #[cfg(test)]
     pub(crate) const fn can_load(self) -> bool {
         !self.quarantined
     }
@@ -321,6 +340,7 @@ impl HealthGuard {
     }
 
     /// Returns `true` if `plugin` is currently quarantined.
+    #[cfg(test)]
     pub(crate) fn is_quarantined(&self, plugin: &str) -> bool {
         self.plugins
             .get(plugin)
@@ -328,11 +348,13 @@ impl HealthGuard {
     }
 
     /// Returns `true` if `plugin` is permitted to load.
+    #[cfg(test)]
     pub(crate) fn can_load(&self, plugin: &str) -> bool {
         !self.is_quarantined(plugin)
     }
 
     /// Returns the actionable zh-CN notice if `plugin` is quarantined.
+    #[cfg(test)]
     pub(crate) fn quarantine_notice(&self, plugin: &str) -> Option<&'static str> {
         self.is_quarantined(plugin).then_some(QUARANTINE_NOTICE_ZH)
     }
@@ -349,11 +371,13 @@ impl HealthGuard {
     }
 
     /// Returns the number of crashes for `plugin` within the sliding window at `now`.
+    #[cfg(test)]
     pub(crate) fn crash_count_at(&mut self, plugin: &str, now: Instant) -> usize {
         self.health_at(plugin, now).crashes_in_window
     }
 
     /// Returns the number of RPC timeouts for `plugin` within the sliding window at `now`.
+    #[cfg(test)]
     pub(crate) fn rpc_timeout_count_at(&mut self, plugin: &str, now: Instant) -> usize {
         self.health_at(plugin, now).rpc_timeouts_in_window
     }
@@ -365,13 +389,6 @@ impl HealthGuard {
         self.plugins
             .remove(plugin)
             .is_some_and(|record| record.quarantined_at.is_some())
-    }
-
-    /// Manually unquarantines `plugin` and clears its fault window.
-    ///
-    /// Returns `true` if `plugin` was quarantined prior to unquarantine.
-    pub(crate) fn unquarantine(&mut self, plugin: &str) -> bool {
-        self.reset_plugin(plugin)
     }
 
     /// Clears quarantine and fault history when the user triggers a manual retry.
@@ -389,6 +406,7 @@ impl HealthGuard {
     }
 
     /// Clears all tracked plugin health state and quarantines.
+    #[cfg(test)]
     pub(crate) fn reset_all(&mut self) {
         self.plugins.clear();
     }

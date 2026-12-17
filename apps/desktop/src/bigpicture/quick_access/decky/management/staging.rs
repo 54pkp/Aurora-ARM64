@@ -15,10 +15,6 @@
 //! - Any plugin version or content digest change automatically invalidates
 //!   prior Always-Allow grants and tracks per-owner epoch cleanup.
 
-// Staged install/upgrade/rollback APIs are exercised by unit tests and ready
-// for confirmation-sheet UI wiring.
-#![allow(dead_code)]
-
 use super::super::grants;
 use super::super::inventory::{MAX_METADATA, MAX_PLUGINS, displayable};
 use serde::{Deserialize, Serialize};
@@ -108,25 +104,32 @@ fn has_npu_token(s: &str) -> bool {
 pub(super) enum StageError {
     ReadOnlyLocked,
     InvalidDirName,
+    #[cfg_attr(not(test), allow(dead_code))]
     CorruptManifest(&'static str),
+    #[cfg_attr(not(test), allow(dead_code))]
     UnsafeFileType(&'static str),
+    #[cfg_attr(not(test), allow(dead_code))]
     LimitExceeded(&'static str),
     DigestMismatch,
     AlreadyInstalled,
     NotInstalled,
     PluginIdentityMismatch,
     DuplicatePluginName,
+    #[cfg_attr(not(test), allow(dead_code))]
     NoChange,
     NoRollbackBackup,
     BackupMissing,
     StateCorrupt,
     PreconditionChanged,
+    #[cfg_attr(not(test), allow(dead_code))]
     Io(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Operation {
+    #[cfg_attr(not(test), allow(dead_code))]
     Install,
+    #[cfg_attr(not(test), allow(dead_code))]
     Upgrade,
     Rollback,
 }
@@ -207,10 +210,15 @@ pub(super) enum GrantInvalidation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CommitOutcome {
+    #[cfg(test)]
     pub operation: Operation,
+    #[cfg(test)]
     pub plugin_name: String,
+    #[cfg(test)]
     pub dir_name: String,
+    #[cfg(test)]
     pub active: PackageIdentity,
+    #[cfg(test)]
     pub backup: Option<BackupRecord>,
     pub grants: GrantInvalidation,
 }
@@ -495,10 +503,15 @@ impl StagedPlan {
         }
 
         Ok(CommitOutcome {
+            #[cfg(test)]
             operation: self.preview.operation,
+            #[cfg(test)]
             plugin_name: self.preview.plugin_name.clone(),
+            #[cfg(test)]
             dir_name: self.preview.dir_name.clone(),
+            #[cfg(test)]
             active: staged_identity,
+            #[cfg(test)]
             backup: created_backup,
             grants: grants_report,
         })
@@ -603,6 +616,7 @@ impl PluginLifecycle {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn preview_install(
         &self,
         source_dir: &Path,
@@ -674,6 +688,7 @@ impl PluginLifecycle {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn preview_upgrade(
         &self,
         source_dir: &Path,
@@ -863,6 +878,7 @@ impl PluginLifecycle {
 
 /// Compute the deterministic canonical SHA-256 digest for a validated plugin
 /// package directory.
+#[cfg(test)]
 pub(super) fn compute_package_digest(package_dir: &Path) -> Result<String, StageError> {
     Ok(inspect_package_dir(package_dir)?.sha256)
 }

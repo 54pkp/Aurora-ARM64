@@ -2,7 +2,6 @@
 //! Plugin WebViews have no entry point into this state machine.
 
 mod controls;
-pub(crate) mod rollback_plan;
 mod staging;
 
 use super::grants;
@@ -16,8 +15,7 @@ use super::{DrawerRows, Frame, Navigation, SectionState, dedicated_session, qa_i
 use controls::{Choice, Selection};
 use egui::Id;
 use i18n::t;
-use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
@@ -119,24 +117,21 @@ struct StageReview {
     shown_at: Option<u64>,
 }
 
-struct RollbackPlanReview {
-    plan: rollback_plan::UpgradePlan,
-    confirm_id: Id,
-    until: Instant,
-    shown_at: Option<u64>,
-}
-
 fn is_zh_cn() -> bool {
     i18n::language() == i18n::Lang::SimplifiedChinese
 }
 
 pub(super) fn is_npu_protected(name: &str) -> bool {
-    staging::is_npu_locked(name) || rollback_plan::is_protected_read_only_plugin(name)
+    staging::is_npu_locked(name)
 }
 
 fn shared_health_guard() -> &'static Mutex<HealthGuard> {
     static GUARD: OnceLock<Mutex<HealthGuard>> = OnceLock::new();
     GUARD.get_or_init(|| Mutex::new(HealthGuard::new()))
+}
+
+fn lock_health_guard() -> MutexGuard<'static, HealthGuard> {
+    shared_health_guard().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Record a WebKit/renderer crash reported by `host/runtime.rs` into the
@@ -150,10 +145,7 @@ pub(super) fn record_runtime_crash(plugin: &str) -> PluginHealth {
             notice: None,
         };
     }
-    match shared_health_guard().lock() {
-        Ok(mut guard) => guard.record_crash(plugin),
-        Err(poisoned) => poisoned.into_inner().record_crash(plugin),
-    }
+    lock_health_guard().record_crash(plugin)
 }
 
 /// Record a backend RPC timeout reported by `host/runtime.rs` into the
@@ -167,63 +159,13 @@ pub(super) fn record_runtime_rpc_timeout(plugin: &str) -> PluginHealth {
             notice: None,
         };
     }
-    match shared_health_guard().lock() {
-        Ok(mut guard) => guard.record_rpc_timeout(plugin),
-        Err(poisoned) => poisoned.into_inner().record_rpc_timeout(plugin),
-    }
+    lock_health_guard().record_rpc_timeout(plugin)
 }
 
 fn selected_plugin_name(catalog: &Catalog, selected: Selection) -> Option<String> {
     match selected {
         Selection::Loader(i) => catalog.entries().get(i).map(|e| e.name.clone()),
         Selection::Local(i) => catalog.local.plugins.get(i).map(|p| p.name.clone()),
-    }
-}
-
-impl RollbackPlanReview {
-    fn show(&mut self, rows: &mut DrawerRows<'_>) -> controls::Decision {
-        if Instant::now() >= self.until {
-            return controls::Decision::Cancel;
-        }
-        let frame_nr = rows.ui.ctx().cumulative_frame_nr();
-        let can_confirm = match self.shown_at {
-            Some(first) => frame_nr > first,
-            None => {
-                self.shown_at = Some(frame_nr);
-                false
-            }
-        };
-        let short_digest = &self.plan.actual_sha256[..self.plan.actual_sha256.len().min(12)];
-        if is_zh_cn() {
-            rows.heading("分阶段升级与自动回滚预览");
-            rows.note(&format!(
-                "插件：{} · 已校验 SHA-256：{}…",
-                self.plan.plugin_name, short_digest
-            ));
-            rows.note("升级前将自动快照当前版本；若校验或加载健康检查失败，将原子回滚且不影响其他插件。");
-        } else {
-            rows.heading("Staged upgrade & rollback preview");
-            rows.note(&format!(
-                "Plugin: {} · Verified SHA-256: {}…",
-                self.plan.plugin_name, short_digest
-            ));
-            rows.note(
-                "Current version will be snapshotted before swap; failed verification or health checks roll back atomically without affecting sibling plugins.",
-            );
-        }
-        let cancel_label = if is_zh_cn() { "取消" } else { "Cancel" };
-        if rows.button(qa_id(CANCEL), icons::BACK, cancel_label, "", false) {
-            return controls::Decision::Cancel;
-        }
-        let confirm_label = if is_zh_cn() {
-            "确认分阶段升级"
-        } else {
-            "Confirm staged upgrade"
-        };
-        if rows.button(self.confirm_id, icons::REFRESH, confirm_label, "", true) && can_confirm {
-            return controls::Decision::Confirm;
-        }
-        controls::Decision::Wait
     }
 }
 
@@ -342,12 +284,9 @@ pub(super) struct Management {
     list: Option<SectionState>,
     review: Option<Review>,
     stage_review: Option<StageReview>,
-    rollback_review: Option<RollbackPlanReview>,
-    rollback_status: Option<String>,
     pending: Option<Pending>,
     stage_pending: Option<StagePending>,
     grants: Grants,
-    health: HealthGuard,
     notice: Notice,
     refresh_error: Option<Failure>,
     moved_row: Option<Id>,
@@ -784,7 +723,6 @@ impl Management {
     pub(super) fn default_focus(&self) -> Id {
         if self.review.is_some()
             || self.stage_review.is_some()
-            || self.rollback_review.is_some()
             || self.grants.review.is_some()
         {
             qa_id(CANCEL)
@@ -793,145 +731,29 @@ impl Management {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn record_plugin_crash(&mut self, plugin: &str) -> PluginHealth {
-        if is_npu_protected(plugin) {
-            return self.health.health(plugin);
-        }
-        let _ = record_runtime_crash(plugin);
-        self.health.record_crash(plugin)
+        record_runtime_crash(plugin)
     }
 
+    #[cfg(test)]
     pub(crate) fn record_plugin_rpc_timeout(&mut self, plugin: &str) -> PluginHealth {
-        if is_npu_protected(plugin) {
-            return self.health.health(plugin);
-        }
-        let _ = record_runtime_rpc_timeout(plugin);
-        self.health.record_rpc_timeout(plugin)
+        record_runtime_rpc_timeout(plugin)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn plugin_health(&mut self, plugin: &str) -> PluginHealth {
-        let local = self.health.health(plugin);
-        if local.quarantined {
-            return local;
-        }
-        if let Ok(mut shared) = shared_health_guard().lock() {
-            let global = shared.health(plugin);
-            if global.quarantined
-                || global.crashes_in_window > local.crashes_in_window
-                || global.rpc_timeouts_in_window > local.rpc_timeouts_in_window
-            {
-                return global;
-            }
-        }
-        local
+        lock_health_guard().health(plugin)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn is_plugin_quarantined(&self, plugin: &str) -> bool {
-        self.health.is_quarantined(plugin)
-            || shared_health_guard()
-                .lock()
-                .is_ok_and(|shared| shared.is_quarantined(plugin))
+        lock_health_guard().is_quarantined(plugin)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn reset_plugin_quarantine(&mut self, plugin: &str) -> bool {
-        let shared_cleared = shared_health_guard()
-            .lock()
-            .is_ok_and(|mut shared| shared.on_user_retry(plugin));
-        self.health.on_user_retry(plugin) || shared_cleared
-    }
-
-    /// Stage and verify a plugin upgrade preview via `rollback_plan.rs`,
-    /// strictly enforcing `Odin3 NPU Power 0.1.1` read-only protection and
-    /// default-Cancel review focus.
-    #[allow(dead_code)]
-    pub(crate) fn preview_staged_upgrade(
-        &mut self,
-        plugins_root: &Path,
-        dir_name: &str,
-        plugin_name: &str,
-        staged_path: &Path,
-        expected_sha256: &str,
-        frame_nr: u64,
-    ) -> Result<&'static str, rollback_plan::UpgradeError> {
-        if is_npu_protected(plugin_name) || is_npu_protected(dir_name) {
-            self.notice = Notice::ReadOnlyLocked;
-            return Err(rollback_plan::UpgradeError::ProtectedReadOnlyPlugin(
-                plugin_name.to_owned(),
-            ));
-        }
-        let plan = rollback_plan::plan_staged_upgrade(
-            plugins_root,
-            dir_name,
-            plugin_name,
-            staged_path,
-            expected_sha256,
-        )?;
-        self.rollback_review = Some(RollbackPlanReview {
-            plan,
-            confirm_id: qa_id("decky-manage-rollback-plan-confirm").with(frame_nr),
-            until: Instant::now() + REVIEW_LIMIT,
-            shown_at: None,
-        });
-        self.rollback_status = None;
-        Ok(CANCEL)
-    }
-
-    /// Execute the active staged upgrade preview with atomic snapshot &
-    /// automatic rollback verification.
-    #[allow(dead_code)]
-    pub(crate) fn execute_staged_upgrade_preview<F>(
-        &mut self,
-        health_check: F,
-    ) -> Result<rollback_plan::RollbackOutcome, rollback_plan::UpgradeError>
-    where
-        F: FnOnce(&Path) -> Result<(), String>,
-    {
-        let Some(review) = self.rollback_review.take() else {
-            return Err(rollback_plan::UpgradeError::InvalidManifest(
-                "no staged upgrade preview pending".to_owned(),
-            ));
-        };
-        let mut plan = review.plan;
-        if is_npu_protected(&plan.plugin_name) || is_npu_protected(&plan.dir_name) {
-            self.notice = Notice::ReadOnlyLocked;
-            return Err(rollback_plan::UpgradeError::ProtectedReadOnlyPlugin(
-                plan.plugin_name,
-            ));
-        }
-        let outcome = rollback_plan::verify_and_finalize_or_rollback(&mut plan, health_check)?;
-        match &outcome {
-            rollback_plan::RollbackOutcome::Finalized {
-                plugin_name,
-                active_version,
-                ..
-            } => {
-                self.health.on_plugin_reload(plugin_name);
-                self.rollback_status = Some(if is_zh_cn() {
-                    format!("插件 {plugin_name} 已升级至 {active_version} 并通过健康校验。")
-                } else {
-                    format!("Plugin {plugin_name} upgraded to {active_version} and verified.")
-                });
-            }
-            rollback_plan::RollbackOutcome::RolledBack {
-                plugin_name,
-                reason,
-                restored_snapshot,
-                ..
-            } => {
-                let prev = restored_snapshot.version.as_deref().unwrap_or("previous");
-                self.rollback_status = Some(if is_zh_cn() {
-                    format!("插件 {plugin_name} 升级校验失败（{reason}），已自动原子回滚至 {prev}。")
-                } else {
-                    format!(
-                        "Plugin {plugin_name} upgrade failed ({reason}); atomically rolled back to {prev}."
-                    )
-                });
-            }
-        }
-        Ok(outcome)
+        lock_health_guard().on_user_retry(plugin)
     }
 
     #[cfg(test)]
@@ -953,8 +775,6 @@ impl Management {
         self.returned = false;
         self.catalog = None;
         self.stage_review = None;
-        self.rollback_review = None;
-        self.rollback_status = None;
         self.suppress = true;
         if !matches!(self.notice, Notice::Unknown | Notice::Queued) {
             self.notice = Notice::Start;
@@ -968,7 +788,6 @@ impl Management {
         } else if (self.selected.is_some() || self.grants.open)
             && self.review.is_none()
             && self.stage_review.is_none()
-            && self.rollback_review.is_none()
             && self.grants.review.is_none()
             && self.list.is_none()
         {
@@ -981,10 +800,7 @@ impl Management {
             return false;
         }
         self.suppress = true;
-        if self.review.take().is_some()
-            || self.stage_review.take().is_some()
-            || self.rollback_review.take().is_some()
-        {
+        if self.review.take().is_some() || self.stage_review.take().is_some() {
             *section = SectionState::default();
             section.focus.current = Some(qa_id(BACK));
             section.focus.by_pointer = false;
@@ -1029,7 +845,6 @@ impl Management {
     pub(super) fn blur(&mut self) {
         self.review = None;
         self.stage_review = None;
-        self.rollback_review = None;
         self.grants.blur();
         self.suppress = true;
         if (self.pending.as_ref().is_some_and(|p| !p.writing)
@@ -1063,8 +878,6 @@ impl Management {
     fn leave(&mut self) {
         self.review = None;
         self.stage_review = None;
-        self.rollback_review = None;
-        self.rollback_status = None;
         self.selected = None;
         self.list = None;
         self.grants.close();
@@ -1143,7 +956,6 @@ impl Management {
         }
         self.review = None;
         self.stage_review = None;
-        self.rollback_review = None;
         self.selected = None;
         let writing = plan.is_some();
         self.refresh_error = None;
@@ -1548,34 +1360,6 @@ impl Management {
         if !protected && self.notice == Notice::Start && !self.has_in_flight() {
             self.launch(f, ctx.clone(), None);
         }
-        if let Some(review) = &mut self.rollback_review {
-            let outcome = review.show(rows);
-            if protected {
-                return None;
-            }
-            return match outcome {
-                controls::Decision::Wait => None,
-                controls::Decision::Cancel => {
-                    self.rollback_review = None;
-                    self.suppress = true;
-                    Some(Navigation::Focus(BACK))
-                }
-                controls::Decision::Confirm => {
-                    match self.execute_staged_upgrade_preview(|_| Ok(())) {
-                        Ok(_) => {}
-                        Err(rollback_plan::UpgradeError::ProtectedReadOnlyPlugin(_)) => {
-                            self.notice = Notice::ReadOnlyLocked;
-                        }
-                        Err(err) => {
-                            self.rollback_status = Some(err.to_string());
-                        }
-                    }
-                    self.suppress = true;
-                    ctx.request_repaint();
-                    Some(Navigation::Focus(BACK))
-                }
-            };
-        }
         if let Some(review) = &mut self.stage_review {
             let outcome = review.show(rows);
             if protected {
@@ -1619,7 +1403,7 @@ impl Management {
                         && let (Some(catalog), Some(selected)) = (&self.catalog, self.selected)
                         && let Some(name) = selected_plugin_name(catalog, selected)
                     {
-                        self.health.on_plugin_reload(&name);
+                        lock_health_guard().on_plugin_reload(&name);
                     }
                     match review.plan {
                         PendingChange::Loader(plan) => {
@@ -1675,7 +1459,7 @@ impl Management {
         }
         let intent = if let (Some(catalog), Some(index)) = (&self.catalog, self.selected) {
             if let Some(plugin_name) = selected_plugin_name(catalog, index) {
-                let health = self.health.health(&plugin_name);
+                let health = lock_health_guard().health(&plugin_name);
                 if health.quarantined {
                     let badge = if is_zh_cn() {
                         format!(
@@ -1703,7 +1487,7 @@ impl Management {
                         false,
                     ) && !blocked
                     {
-                        self.health.on_user_retry(&plugin_name);
+                        lock_health_guard().on_user_retry(&plugin_name);
                         self.suppress = true;
                         ctx.request_repaint();
                         return Some(Navigation::Focus(BACK));
@@ -1725,15 +1509,14 @@ impl Management {
             }
             catalog.details(rows, index)
         } else {
-            if let Some(status) = &self.rollback_status {
-                rows.note(status);
-            }
-            let quarantined: Vec<String> = self
-                .health
-                .quarantined_plugins()
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+            let quarantined: Vec<String> = {
+                let guard = lock_health_guard();
+                guard
+                    .quarantined_plugins()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            };
             if !quarantined.is_empty() {
                 let summary = if is_zh_cn() {
                     format!("已隔离崩溃循环插件：{}", quarantined.join("、"))
@@ -1755,7 +1538,7 @@ impl Management {
                         false,
                     ) && !blocked
                     {
-                        self.health.on_user_retry(&plugin_name);
+                        lock_health_guard().on_user_retry(&plugin_name);
                         self.suppress = true;
                         ctx.request_repaint();
                         return Some(Navigation::Focus(BACK));
@@ -2690,18 +2473,6 @@ mod hardening_tests {
 #[cfg(test)]
 mod health_and_rollback_tests {
     use super::*;
-    use std::fs;
-
-    fn write_bundle(dir: &Path, name: &str, version: &str, js: &str) {
-        fs::create_dir_all(dir.join("dist")).unwrap();
-        fs::write(
-            dir.join("plugin.json"),
-            format!(r#"{{"name":"{name}","api_version":1,"flags":[]}}"#),
-        )
-        .unwrap();
-        fs::write(dir.join("package.json"), format!(r#"{{"version":"{version}"}}"#)).unwrap();
-        fs::write(dir.join("dist/index.js"), js).unwrap();
-    }
 
     #[test]
     fn health_guard_quarantine_isolates_crash_loop_and_resets_cleanly() {
@@ -2721,6 +2492,9 @@ mod health_and_rollback_tests {
             Some(super::super::health_guard::QUARANTINE_NOTICE_ZH)
         );
         assert!(page.is_plugin_quarantined("Crashy"));
+        // Runtime crashes recorded directly via `record_runtime_crash` are visible
+        // through the unified process-wide `HealthGuard`.
+        assert!(lock_health_guard().is_quarantined("Crashy"));
         // Sibling plugin remains completely unaffected.
         assert!(!page.is_plugin_quarantined("Healthy"));
         let rpc = page.record_plugin_rpc_timeout("Healthy");
@@ -2732,92 +2506,15 @@ mod health_and_rollback_tests {
         assert!(!page.reset_plugin_quarantine("Crashy"));
         assert!(!page.is_plugin_quarantined("Crashy"));
         assert_eq!(page.plugin_health("Crashy").crashes_in_window, 0);
+        // Clean up shared guard state for sibling plugin as well.
+        lock_health_guard().on_plugin_reload("Healthy");
     }
 
     #[test]
-    fn rollback_plan_preview_strictly_protects_odin3_npu_power_read_only() {
-        assert!(is_npu_protected(rollback_plan::PROTECTED_PLUGIN_NAME));
+    fn npu_protection_locks_odin3_npu_power_read_only() {
+        assert!(is_npu_protected("Odin3 NPU Power"));
         assert!(is_npu_protected("odin3-npu-power"));
         assert!(is_npu_protected("Odin3 NPU Power 0.1.1"));
         assert!(!is_npu_protected("Alpha"));
-
-        let tmp = tempfile::tempdir().unwrap();
-        let plugins_root = tmp.path().join("plugins");
-        let staged = tmp.path().join("staged-npu");
-        write_bundle(
-            &plugins_root.join("odin3-npu-power"),
-            rollback_plan::PROTECTED_PLUGIN_NAME,
-            rollback_plan::PROTECTED_PLUGIN_VERSION,
-            "export default function npu() { return 0; }",
-        );
-        write_bundle(
-            &staged,
-            rollback_plan::PROTECTED_PLUGIN_NAME,
-            "0.1.2",
-            "export default function npuNew() { return 1; }",
-        );
-        let digest = rollback_plan::compute_bundle_sha256(&staged).unwrap();
-
-        let mut page = Management::default();
-        let err = page
-            .preview_staged_upgrade(
-                &plugins_root,
-                "odin3-npu-power",
-                rollback_plan::PROTECTED_PLUGIN_NAME,
-                &staged,
-                &digest,
-                1,
-            )
-            .unwrap_err();
-        assert!(matches!(err, rollback_plan::UpgradeError::ProtectedReadOnlyPlugin(_)));
-        assert_eq!(page.notice, Notice::ReadOnlyLocked);
-        assert!(page.rollback_review.is_none());
-        assert_eq!(page.default_focus(), qa_id(BACK));
-    }
-
-    #[test]
-    fn rollback_plan_preview_defaults_to_cancel_and_rolls_back_atomically_on_health_failure() {
-        let tmp = tempfile::tempdir().unwrap();
-        let plugins_root = tmp.path().join("plugins");
-        let staged = tmp.path().join("staged-alpha-v2");
-        write_bundle(&plugins_root.join("alpha"), "Alpha", "1.0.0", "export const v = 1;");
-        write_bundle(&plugins_root.join("beta"), "Beta", "2.0.0", "export const b = 2;");
-        write_bundle(&staged, "Alpha", "2.0.0", "export const v = 2;");
-        let digest = rollback_plan::compute_bundle_sha256(&staged).unwrap();
-        let beta_before = rollback_plan::compute_bundle_sha256(&plugins_root.join("beta")).unwrap();
-
-        let mut page = Management::default();
-        let mut section = SectionState::default();
-        page.open(&mut section);
-
-        // Preview defaults to CANCEL focus and Back cancels without mutating live files.
-        let focus = page
-            .preview_staged_upgrade(&plugins_root, "alpha", "Alpha", &staged, &digest, 5)
-            .unwrap();
-        assert_eq!(focus, CANCEL);
-        assert_eq!(page.default_focus(), qa_id(CANCEL));
-        assert!(page.back(&mut section));
-        assert!(page.rollback_review.is_none());
-        assert!(fs::read_to_string(plugins_root.join("alpha/package.json")).unwrap().contains("1.0.0"));
-
-        // Re-preview and execute with a failing health check -> automatic atomic rollback to v1.0.0.
-        page.preview_staged_upgrade(&plugins_root, "alpha", "Alpha", &staged, &digest, 6)
-            .unwrap();
-        let outcome = page
-            .execute_staged_upgrade_preview(|_| Err("post-swap health probe failed".into()))
-            .unwrap();
-        assert!(matches!(
-            outcome,
-            rollback_plan::RollbackOutcome::RolledBack {
-                stage: rollback_plan::UpgradeStage::RolledBack,
-                ..
-            }
-        ));
-        assert!(fs::read_to_string(plugins_root.join("alpha/package.json")).unwrap().contains("1.0.0"));
-        assert_eq!(
-            rollback_plan::compute_bundle_sha256(&plugins_root.join("beta")).unwrap(),
-            beta_before
-        );
-        assert!(page.rollback_status.is_some());
     }
 }

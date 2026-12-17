@@ -10,12 +10,10 @@ mod host;
 mod inventory;
 mod loader;
 mod local_bridge;
-mod lsfg;
 mod management;
 mod redaction;
 mod renderer;
 mod services;
-pub(crate) mod standard_api;
 pub(crate) mod theme_bridge;
 
 use super::{DrawerRows, Frame, SectionState, paint, qa_id};
