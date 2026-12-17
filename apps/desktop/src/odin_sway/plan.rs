@@ -3,33 +3,28 @@
 use super::{Result, Settings};
 use std::{ffi::OsStr, fs, io, os::unix::fs::PermissionsExt, path::Path};
 
-fn only_panel(drm: &Path) -> io::Result<bool> {
+fn dsi_panel_present(drm: &Path) -> io::Result<bool> {
     let mut found = false;
     for entry in fs::read_dir(drm)? {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_str().unwrap_or_default();
-        if !name.starts_with("card") || !name.contains('-') {
+        if name != "card1-DSI-1" {
             continue;
         }
         let path = entry.path();
         let state = fs::read_to_string(path.join("status"))?;
-        if name == "card1-DSI-1" {
-            found = state.trim() == "connected"
-                && fs::read_to_string(path.join("modes"))?
-                    .lines()
-                    .any(|v| v.trim() == "1080x1920");
-        } else if !name.contains("-Writeback-") && state.trim() != "disconnected" {
-            // Do not guess the topology if an external output is ambiguous.
-            return Ok(false);
-        }
+        found = state.trim() == "connected"
+            && fs::read_to_string(path.join("modes"))?
+                .lines()
+                .any(|v| v.trim() == "1080x1920");
     }
     Ok(found)
 }
 
 fn supported(board: &Path, drm: &Path, package: &Path) -> io::Result<bool> {
     let compatible = fs::read(board.join("compatible"))?;
-    if !compatible.split(|v| *v == 0).any(|v| v == b"ayn,odin3") || !only_panel(drm)? {
+    if !compatible.split(|v| *v == 0).any(|v| v == b"ayn,odin3") || !dsi_panel_present(drm)? {
         return Ok(false);
     }
     let driver = fs::read_link(drm.join("card1/device/driver"))?;
@@ -49,13 +44,14 @@ pub(super) fn select(request: Settings, package: &Path) -> Settings {
 }
 
 fn select_if(mut request: Settings, eligible: impl FnOnce() -> bool) -> Settings {
-    // An explicit renderer or lab flag keeps its original meaning.
+    // Explicit --stock or --lab-on/--lab-off flags keep their original meaning.
+    // Otherwise auto-activate per-output DSI-1 inline rotation across 60Hz/120Hz,
+    // 90/270 degree quarter-turns, and --vulkan without requiring --lab-on.
     if !request.headless
         && !request.stock
         && request.lab.is_none()
-        && !request.vulkan
-        && request.transform == 90
-        && request.hz == 120
+        && matches!(request.transform, 90 | 270)
+        && matches!(request.hz, 60 | 120)
         && eligible()
     {
         request.vulkan = true;
@@ -150,10 +146,7 @@ mod tests {
     fn no_implicit_rotation_in_other_modes_or_explicit_controls() {
         for args in [
             vec!["--virtual"],
-            vec!["--drm", "--reverse"],
             vec!["--drm", "--stock"],
-            vec!["--drm", "--60hz"],
-            vec!["--drm", "--vulkan"],
             vec!["--drm", "--lab-off"],
             vec!["--drm", "--lab-on"],
             vec!["--drm", "--stock", "--vulkan"],
@@ -161,14 +154,24 @@ mod tests {
             let s = Settings::parse(&args).unwrap();
             assert_eq!(select_if(s, || panic!("unneeded hardware read")), s);
         }
-        let s = Settings::parse(&["--drm"]).unwrap();
-        assert_eq!(select_if(s, || false), s);
-        let picked = select_if(s, || true);
-        assert_eq!(picked.lab, Some(true));
-        assert!(picked.vulkan);
+        for args in [
+            vec!["--drm"],
+            vec!["--drm", "--vulkan"],
+            vec!["--drm", "--60hz"],
+            vec!["--drm", "--reverse"],
+            vec!["--drm", "--vulkan", "--60hz", "--reverse"],
+        ] {
+            let s = Settings::parse(&args).unwrap();
+            assert_eq!(select_if(s, || false), s, "{args:?}");
+            let picked = select_if(s, || true);
+            assert_eq!(picked.lab, Some(true), "{args:?}");
+            assert!(picked.vulkan, "{args:?}");
+            assert_eq!(picked.hz, s.hz, "{args:?}");
+            assert_eq!(picked.transform, s.transform, "{args:?}");
+        }
     }
     #[test]
-    fn only_matching_odin_and_single_connected_msm_panel_qualify() {
+    fn matching_odin_dsi_panel_qualifies_even_with_external_outputs() {
         use std::os::unix::fs::symlink;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -194,9 +197,13 @@ mod tests {
         assert!(!check());
         write("libexec/sway-rotation/libwlroots-0.20.so", "fixture");
         assert!(check());
+        // External DP output state must not disable per-output DSI-1 inline rotation.
+        for dp_state in ["connected", "unknown"] {
+            write("card1-DP-1/status", dp_state);
+            assert!(check(), "DP-1={dp_state}");
+        }
+        write("card1-DP-1/status", "disconnected\n");
         for (path, value) in [
-            ("card1-DP-1/status", "connected"),
-            ("card1-DP-1/status", "unknown"),
             ("compatible", "ayn,odin30\0"),
             ("card1-DSI-1/status", "disconnected"),
             ("card1-DSI-1/modes", "1920x1080"),

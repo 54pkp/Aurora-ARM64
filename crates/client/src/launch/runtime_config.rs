@@ -1168,7 +1168,17 @@ fn proton_major_version(canonical_lower: &str) -> Option<u32> {
         if token.is_empty()
             || matches!(
                 token,
-                "ge" | "wc" | "valve" | "arm64" | "aarch64" | "x86" | "x64" | "linux" | "custom" | "hotfix"
+                "ge"
+                    | "wc"
+                    | "valve"
+                    | "cachyos"
+                    | "arm64"
+                    | "aarch64"
+                    | "x86"
+                    | "x64"
+                    | "linux"
+                    | "custom"
+                    | "hotfix"
             )
         {
             continue;
@@ -1201,6 +1211,17 @@ pub fn tool_supports_proton_wayland(tool_name: &str, arm64: bool) -> bool {
         return major >= 10;
     }
     arm64
+}
+
+/// Whether a discovered Proton build ships `winewayland.drv` out of the box
+/// (e.g. `proton-cachyos-11.0-arm64`, `GE-Proton11-7-aarch64`, `WC-Proton-GE-10`)
+/// and should default to native Wayland on ARM64 unless explicitly opted out.
+pub fn tool_ships_winewayland_by_default(tool_name: &str, arm64: bool) -> bool {
+    if !tool_supports_proton_wayland(tool_name, arm64) {
+        return false;
+    }
+    let lower = tool_name.trim().to_ascii_lowercase();
+    lower.contains("cachyos") || lower.contains("ge-proton") || lower.contains("proton-ge")
 }
 
 /// Compute the additive Proton Wayland driver environment variables for a game launch.
@@ -1280,7 +1301,23 @@ pub fn build_proton_wayland_env_for_preference(
         return env;
     };
     match preference {
-        ProtonWaylandPreference::GameDefault => env,
+        ProtonWaylandPreference::GameDefault => {
+            let arm64 = find_discovered(discovered_tools, tool_name).is_some_and(|t| t.arm64);
+            let has_wayland = ctx
+                .wayland_display
+                .map(str::trim)
+                .is_some_and(|v| !v.is_empty() && !v.chars().any(char::is_control));
+            if resolution.proton_wayland.is_enabled()
+                && has_wayland
+                && !ctx.gamescope_active
+                && !ctx.steam_input_active
+                && tool_ships_winewayland_by_default(tool_name, arm64)
+            {
+                env.insert(ENV_PROTON_ENABLE_WAYLAND.to_owned(), "1".to_owned());
+                env.insert(ENV_DISABLE_WINE_WAYLAND_OVERLAY.to_owned(), "1".to_owned());
+            }
+            env
+        }
         ProtonWaylandPreference::PreferWayland => {
             let arm64 = find_discovered(discovered_tools, tool_name).is_some_and(|t| t.arm64);
             let has_wayland = ctx
@@ -1549,15 +1586,17 @@ pub fn resolve_runtime(input: &ResolveInput<'_>, prefer_arm64: bool) -> RuntimeR
 
     let proton_wayland = match &effective {
         EffectiveRuntime::WindowsViaProton { tool_name, .. } => {
-            if !input.config.prefer_wayland_proton {
-                ProtonWaylandState::Off
-            } else {
-                let arm64 = find_discovered(input.discovered_tools, tool_name).is_some_and(|t| t.arm64);
+            let arm64 = find_discovered(input.discovered_tools, tool_name).is_some_and(|t| t.arm64);
+            if input.config.prefer_wayland_proton {
                 if tool_supports_proton_wayland(tool_name, arm64) {
                     ProtonWaylandState::Enabled
                 } else {
                     ProtonWaylandState::UnsupportedTool
                 }
+            } else if prefer_arm64 && tool_ships_winewayland_by_default(tool_name, arm64) {
+                ProtonWaylandState::Enabled
+            } else {
+                ProtonWaylandState::Off
             }
         }
         _ => ProtonWaylandState::NotApplicable,
@@ -3356,6 +3395,47 @@ mod tests {
             true,
         );
         assert_eq!(native_res.proton_wayland, ProtonWaylandState::NotApplicable);
+
+        // CachyOS / GE-Proton ARM64 builds ship winewayland.drv and auto-enable on ARM64.
+        assert!(tool_ships_winewayland_by_default("proton-cachyos-11.0-arm64", true));
+        assert!(tool_ships_winewayland_by_default("GE-Proton11-7-aarch64", true));
+        assert!(!tool_ships_winewayland_by_default("proton_11-arm64", true));
+        assert!(!tool_ships_winewayland_by_default("GE-Proton9-20", false));
+
+        tools.push(tool(
+            "proton-cachyos-11.0-arm64",
+            "Proton CachyOS 11.0 (ARM64)",
+            CompatToolOrigin::CustomCompatTool,
+            true,
+        ));
+        let cachy_cfg = AppRuntimeConfig {
+            compat_tool: Some("proton-cachyos-11.0-arm64".into()),
+            prefer_wayland_proton: false,
+            ..AppRuntimeConfig::default()
+        };
+        let cachy_res = resolve_runtime(&windows_input(binary, &cachy_cfg, &tools), true);
+        assert_eq!(cachy_res.proton_wayland, ProtonWaylandState::Enabled);
+
+        let ctx = ProtonWaylandContext {
+            wayland_display: Some("wayland-1"),
+            gamescope_active: false,
+            steam_input_active: false,
+        };
+        let auto_env = build_proton_wayland_env_for_preference(
+            ProtonWaylandPreference::GameDefault,
+            &cachy_res,
+            &tools,
+            &ctx,
+        );
+        assert_eq!(auto_env.get(ENV_PROTON_ENABLE_WAYLAND).map(String::as_str), Some("1"));
+        let opt_out = build_proton_wayland_env_for_preference(
+            ProtonWaylandPreference::UseXwayland,
+            &cachy_res,
+            &tools,
+            &ctx,
+        );
+        assert_eq!(opt_out.get(ENV_PROTON_ENABLE_WAYLAND).map(String::as_str), Some("0"));
+        assert_eq!(opt_out.get("WINE_GRAPHICS_DRIVER").map(String::as_str), Some("x11"));
     }
 
     #[test]

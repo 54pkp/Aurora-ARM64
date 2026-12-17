@@ -307,6 +307,13 @@ fn worker(
     passive: bool,
 ) -> Result<()> {
     use std::io::Read;
+    if passive_toast_suppressed_for_scanout(
+        passive,
+        std::env::var("AURORA_WAYLAND_SESSION").ok().as_deref(),
+        std::env::var("AURORA_TOAST_ALLOW_COMPOSITION").ok().as_deref(),
+    ) {
+        return Ok(());
+    }
     let policy = SurfaceInputPolicy::for_mode(passive, keyboard.is_some());
     let (target, conn) = if let Some(owner) = keyboard {
         Guard::connect(owner)?
@@ -654,6 +661,18 @@ fn worker(
     Ok(())
 }
 
+/// Suppress mapping passive `aurora-game-toast` Wayland `Layer::Overlay`
+/// surfaces during dedicated Odin DRM direct-scanout sessions unless the user
+/// explicitly opts into composited toasts (`AURORA_TOAST_ALLOW_COMPOSITION=1`).
+/// Preserves clean zero-layer idle state for DRM primary-plane promotion.
+fn passive_toast_suppressed_for_scanout(
+    passive: bool,
+    wayland_session: Option<&str>,
+    allow_composition: Option<&str>,
+) -> bool {
+    passive && wayland_session == Some("drm") && allow_composition != Some("1")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SurfaceInputPolicy {
     namespace: &'static str,
@@ -767,7 +786,7 @@ fn mark_teardown(stage: &str) {
 mod tests {
     use super::{
         ActiveBatchAction, Frame, ParkedOutcome, SurfaceInputPolicy, TeardownPlan, Work,
-        classify_active_batch, fold_parked_work,
+        classify_active_batch, fold_parked_work, passive_toast_suppressed_for_scanout,
     };
 
     fn dummy_frame() -> Frame {
@@ -874,5 +893,14 @@ mod tests {
         assert_eq!(classify_active_batch(false, true), ActiveBatchAction::HideWithoutCommit);
         assert_eq!(classify_active_batch(true, false), ActiveBatchAction::ShutdownWithoutCommit);
         assert_eq!(classify_active_batch(true, true), ActiveBatchAction::ShutdownWithoutCommit);
+    }
+
+    #[test]
+    fn passive_toast_surface_is_suppressed_in_drm_direct_scanout_unless_opted_in() {
+        assert!(passive_toast_suppressed_for_scanout(true, Some("drm"), None));
+        assert!(passive_toast_suppressed_for_scanout(true, Some("drm"), Some("0")));
+        assert!(!passive_toast_suppressed_for_scanout(true, Some("drm"), Some("1")));
+        assert!(!passive_toast_suppressed_for_scanout(true, Some("probe"), None));
+        assert!(!passive_toast_suppressed_for_scanout(false, Some("drm"), None));
     }
 }

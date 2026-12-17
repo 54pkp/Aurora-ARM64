@@ -66,11 +66,13 @@
  static bool init_plane(struct wlr_drm_backend *drm,
  		struct wlr_drm_plane *p, const drmModePlane *drm_plane) {
  	uint32_t id = drm_plane->plane_id;
-@@ -175,6 +205,12 @@
+@@ -175,6 +205,14 @@
  	p->id = id;
  	p->props = props;
  	p->initial_crtc_id = drm_plane->crtc_id;
 +	p->odin_rotations = odin_plane_rotations(drm, p);
++	p->odin_fail_streak = 0;
++	p->odin_cooldown_until_ns = 0;
 +	const char *trace = getenv("WLR_ODIN_TRACE_FLIPS");
 +	if (trace && strcmp(trace, "1") == 0 && p->type == DRM_PLANE_TYPE_PRIMARY &&
 +			drm->iface == &atomic_iface && !drm->parent) {
@@ -79,10 +81,18 @@
  
  	for (size_t i = 0; i < drm_plane->count_formats; ++i) {
  		// Force a LINEAR layout for the cursor if the driver doesn't support
-@@ -419,6 +455,28 @@
+@@ -419,6 +457,51 @@
  	assert(wlr_output_is_drm(wlr_output));
  	struct wlr_drm_connector *conn = wl_container_of(wlr_output, conn, output);
  	return conn;
++}
++
++static uint64_t odin_monotonic_ns(void) {
++	struct timespec ts;
++	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
++		return 0;
++	}
++	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 +}
 +
 +static uint32_t odin_drm_rotation(uint32_t flag) {
@@ -101,18 +111,38 @@
 +		return false;
 +	}
 +	struct wlr_drm_connector *conn = get_drm_connector_from_output(output);
-+	return output->width == 1080 && output->height == 1920 && conn->backend->iface == &atomic_iface && !conn->backend->parent &&
-+		!conn->backend->mgpu_renderer.wlr_rend && conn->crtc &&
-+		conn->crtc->primary && conn->crtc->primary->props.rotation &&
-+		(conn->crtc->primary->odin_rotations & odin_drm_rotation(flag));
++	if (output->width != 1080 || output->height != 1920 ||
++			conn->backend->iface != &atomic_iface || conn->backend->parent ||
++			conn->backend->mgpu_renderer.wlr_rend || !conn->crtc ||
++			!conn->crtc->primary || !conn->crtc->primary->props.rotation) {
++		return false;
++	}
++	struct wlr_drm_plane *primary = conn->crtc->primary;
++	if (!(primary->odin_rotations & odin_drm_rotation(flag))) {
++		return false;
++	}
++	if (primary->odin_cooldown_until_ns != 0) {
++		if (odin_monotonic_ns() < primary->odin_cooldown_until_ns) {
++			return false;
++		}
++		primary->odin_cooldown_until_ns = 0;
++		primary->odin_fail_streak = 0;
++		wlr_drm_conn_log(conn, WLR_INFO, "Re-arming Odin rotation after cooldown");
++	}
++	return true;
  }
  
  static void layer_handle_addon_destroy(struct wlr_addon *addon) {
-@@ -578,6 +636,15 @@
+@@ -578,6 +661,20 @@
  		crtc->primary->queued_release_point = 0;
  	}
  
++	if (state->primary_viewport.odin_rotation != 0) {
++		crtc->primary->odin_fail_streak = 0;
++		crtc->primary->odin_cooldown_until_ns = 0;
++	}
 +	if (crtc->primary->viewport.odin_rotation != state->primary_viewport.odin_rotation) {
++		crtc->primary->odin_fail_streak = 0;
 +		wlr_drm_conn_log(conn, WLR_INFO, "Odin primary %"PRIu32
 +			" committed rotation mask 0x%"PRIx32" (%dx%d -> %dx%d)",
 +			crtc->primary->id, state->primary_viewport.odin_rotation ?
@@ -124,7 +154,7 @@
  	crtc->primary->viewport = state->primary_viewport;
  	if (crtc->cursor != NULL) {
  		drm_fb_copy(&crtc->cursor->queued_fb, state->cursor_fb);
-@@ -796,6 +863,8 @@
+@@ -796,6 +893,8 @@
  
  	output_state_get_buffer_src_box(state->base, &state->primary_viewport.src_box);
  	output_state_get_buffer_dst_box(state->base, &state->primary_viewport.dst_box);
@@ -133,7 +163,7 @@
  
  	return true;
  }
-@@ -839,6 +908,13 @@
+@@ -839,6 +938,13 @@
  	const struct wlr_output_state *state = conn_state->base;
  	struct wlr_drm_connector *conn = conn_state->connector;
  	struct wlr_output *output = &conn->output;
@@ -147,21 +177,55 @@
  
  	uint32_t unsupported = state->committed & ~SUPPORTED_OUTPUT_STATE;
  	if (unsupported != 0) {
-@@ -1004,6 +1080,13 @@
+@@ -1004,6 +1110,46 @@
  	}
  
- 	ok = drm_commit(drm, &pending_dev, flags, test_only);
-+	if (!ok && !test_only && (state->committed & OUTPUT_ODIN_ROTATION)) {
-+		// A real commit can still fail after a successful test. Retry once
-+		// through the normal scene renderer on the next frame.
-+		conn->crtc->primary->odin_rotations = 0;
-+		wlr_drm_conn_log(conn, WLR_ERROR, "Disabling Odin rotation after failed commit");
+-	ok = drm_commit(drm, &pending_dev, flags, test_only);
++	if (!test_only && (state->committed & OUTPUT_ODIN_ROTATION)) {
++		// Always validate rotated scanout with DRM_MODE_ATOMIC_TEST_ONLY
++		// before the live commit to guarantee zero panel/DPU errors.
++		if (!drm_commit(drm, &pending_dev, flags, true)) {
++			ok = false;
++			wlr_drm_conn_log(conn, WLR_DEBUG,
++				"Odin rotated scanout rejected by ATOMIC_TEST_ONLY; falling back for frame");
++			wlr_output_schedule_frame(&conn->output);
++			goto out;
++		}
++	}
++	errno = 0;
++	ok = drm_commit(drm, &pending_dev, flags, test_only);
++	int commit_errno = errno;
++	if (!ok && !test_only && (state->committed & OUTPUT_ODIN_ROTATION) &&
++			conn->crtc && conn->crtc->primary) {
++		struct wlr_drm_plane *primary = conn->crtc->primary;
++		if (commit_errno == EBUSY || commit_errno == EAGAIN) {
++			// Transient pageflip/transition contention: fall back to GPU
++			// composition for this single frame without disabling rotation.
++			wlr_drm_conn_log(conn, WLR_DEBUG,
++				"Odin rotated commit hit transient errno=%d; retrying next frame",
++				commit_errno);
++		} else {
++			primary->odin_fail_streak++;
++			if (primary->odin_fail_streak >= 3) {
++				// Bounded 5s cooldown instead of permanent session kill-switch.
++				primary->odin_cooldown_until_ns =
++					odin_monotonic_ns() + 5000000000ULL;
++				primary->odin_fail_streak = 0;
++				wlr_drm_conn_log(conn, WLR_ERROR,
++					"Pausing Odin rotation for 5s after repeated failed commits (errno=%d)",
++					commit_errno);
++			} else {
++				wlr_drm_conn_log(conn, WLR_DEBUG,
++					"Odin rotated commit failed (errno=%d, streak=%u/3); falling back for frame",
++					commit_errno, primary->odin_fail_streak);
++			}
++		}
 +		wlr_output_schedule_frame(&conn->output);
 +	}
  
  out:
  	drm_connector_state_finish(&pending);
-@@ -2079,6 +2162,15 @@
+@@ -2079,6 +2225,15 @@
  		.refresh = mhz_to_nsec(conn->refresh),
  		.flags = present_flags,
  	};
@@ -179,7 +243,7 @@
  	if (drm->session->active) {
 --- a/include/backend/drm/drm.h
 +++ b/include/backend/drm/drm.h
-@@ -16,11 +16,14 @@
+@@ -16,11 +16,16 @@
  #include "backend/drm/renderer.h"
  
  struct wlr_drm_viewport {
@@ -190,6 +254,8 @@
  
  struct wlr_drm_plane {
 +	uint32_t odin_rotations; // Allowed quarter turns, zero unless opted in
++	uint32_t odin_fail_streak; // Consecutive non-transient rotated commit failures
++	uint64_t odin_cooldown_until_ns; // CLOCK_MONOTONIC deadline before re-arming
 +	unsigned odin_trace_left; // Per-plane cap, only in the private probe
  	uint32_t type;
  	uint32_t id;
@@ -240,7 +306,7 @@
  	}
 --- a/types/scene/wlr_scene.c
 +++ b/types/scene/wlr_scene.c
-@@ -2097,8 +2097,46 @@
+@@ -2097,8 +2097,55 @@
  		.height = default_height,
  	};
  
@@ -277,7 +343,16 @@
 +		int width, height;
 +		scene_node_get_size(node, &width, &height);
 +		pixman_box32_t rect = { 0, 0, width, height };
-+		if (!buffer->buffer_is_opaque &&
++		// Fullscreen opaque game clients (Unity, SDL2/3, winewayland.drv)
++		// often present AR24/AB24 swapchains without calling
++		// wl_surface.set_opaque_region. Because direct scanout only runs
++		// when this node is the sole visible surface on the output and
++		// opacity is 1.0, promote fullscreen buffers covering the logical
++		// output and let DRM_MODE_ATOMIC_TEST_ONLY validate the format.
++		int out_w, out_h;
++		wlr_output_effective_resolution(scene_output->output, &out_w, &out_h);
++		bool covers_output = width == out_w && height == out_h;
++		if (!buffer->buffer_is_opaque && !covers_output &&
 +				pixman_region32_contains_rectangle(&buffer->opaque_region, &rect) != PIXMAN_REGION_IN) {
 +			return SCANOUT_INELIGIBLE;
 +		}
@@ -287,17 +362,20 @@
  	}
  
  	const struct wlr_output_image_description *img_desc = output_pending_image_description(scene_output->output, state);
-@@ -2153,6 +2191,21 @@
+@@ -2153,6 +2200,24 @@
  	}
  
  	wlr_output_state_set_buffer(&pending, wlr_buffer);
 +	if (odin_rotation) {
 +		// transform_output_box already produced the physical KMS rectangle.
-+		// Only accept native, pixel-for-pixel fullscreen quarter turns.
++		// Accept native 1:1 and TEST_ONLY-validated hardware-scaled
++		// fullscreen quarter turns within SM8750 msm_dpu inline-rotation
++		// height limits (pre-rotation height <= 1088).
 +		const struct wlr_box *dst = &pending.buffer_dst_box;
 +		if (dst->x || dst->y || dst->width != scene_output->output->width ||
 +				dst->height != scene_output->output->height ||
-+				dst->width != wlr_buffer->height || dst->height != wlr_buffer->width) {
++				wlr_buffer->width <= 0 || wlr_buffer->height <= 0 ||
++				wlr_buffer->height > 1088 || wlr_buffer->width > dst->height) {
 +			wlr_output_state_finish(&pending);
 +			return SCANOUT_INELIGIBLE;
 +		}

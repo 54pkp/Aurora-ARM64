@@ -187,12 +187,20 @@ fn proton_support(dir: &Path, bits: Option<bool>) -> Support {
     }
 }
 
-fn x64_elf(path: &Path) -> bool {
+fn elf_machine(path: &Path) -> Option<[u8; 2]> {
     let mut header = [0; 20];
     super::odin_native::open_regular(path)
         .is_ok_and(|file| file.is_some_and(|mut f| f.read_exact(&mut header).is_ok()))
-        && &header[..7] == b"\x7fELF\x02\x01\x01"
-        && header[18..20] == [62, 0]
+        .then_some(())?;
+    (&header[..7] == b"\x7fELF\x02\x01\x01").then_some([header[18], header[19]])
+}
+
+fn x64_elf(path: &Path) -> bool {
+    elf_machine(path) == Some([62, 0])
+}
+
+fn arm64_elf(path: &Path) -> bool {
+    elf_machine(path) == Some([183, 0])
 }
 
 fn bundled_sdl(exe: &Path) -> bool {
@@ -201,20 +209,93 @@ fn bundled_sdl(exe: &Path) -> bool {
         return false;
     }
     let Ok(base) = base.canonicalize() else { return false };
-    // Require the actual bundled library to advertise both display paths.
+    // Require the actual bundled library (SDL2 or SDL3) to advertise Wayland support.
     // Do not infer a driver from a game name or the presence of FEX alone.
     ["lib64", "lib", ""].iter().any(|dir| {
-        let Ok(p) = base.join(dir).join("libSDL2-2.0.so.0").canonicalize() else {
-            return false;
-        };
-        p.starts_with(&base)
-            && x64_elf(&p)
-            && file_bytes(&p, 16 * 1024 * 1024).is_some_and(|bytes| {
-                contains(&bytes, b"libwayland-client.so.0")
-                    && contains(&bytes, b"SDL_VIDEODRIVER")
-                    && contains(&bytes, b"libX11.so.6")
-            })
+        let sdl2 = base.join(dir).join("libSDL2-2.0.so.0").canonicalize().ok().is_some_and(|p| {
+            p.starts_with(&base)
+                && x64_elf(&p)
+                && file_bytes(&p, 16 * 1024 * 1024).is_some_and(|bytes| {
+                    contains(&bytes, b"libwayland-client.so.0")
+                        && contains(&bytes, b"SDL_VIDEODRIVER")
+                        && contains(&bytes, b"libX11.so.6")
+                })
+        });
+        let sdl3 = base.join(dir).join("libSDL3.so.0").canonicalize().ok().is_some_and(|p| {
+            p.starts_with(&base)
+                && x64_elf(&p)
+                && file_bytes(&p, 16 * 1024 * 1024).is_some_and(|bytes| {
+                    contains(&bytes, b"libwayland-client.so.0")
+                        && (contains(&bytes, b"SDL_VIDEO_DRIVER") || contains(&bytes, b"SDL_VIDEODRIVER"))
+                })
+        });
+        sdl2 || sdl3
     })
+}
+
+fn system_sdl_x64(exe: &Path) -> bool {
+    if !x64_elf(exe) {
+        return false;
+    }
+    // Only fall back to system SDL2/SDL3 detection when no bundled SDL library
+    // sits next to the executable (avoiding broken/X11-only bundled copies).
+    let has_bundled = exe.parent().is_some_and(|base| {
+        ["lib64", "lib", ""].iter().any(|dir| {
+            base.join(dir).join("libSDL2-2.0.so.0").exists()
+                || base.join(dir).join("libSDL3.so.0").exists()
+        })
+    });
+    if has_bundled {
+        return false;
+    }
+    file_bytes(exe, 16 * 1024 * 1024).is_some_and(|bytes| {
+        contains(&bytes, b"libSDL2-2.0.so.0") || contains(&bytes, b"libSDL3.so.0")
+    })
+}
+
+fn native_arm64_sdl(exe: &Path) -> bool {
+    if !arm64_elf(exe) {
+        return false;
+    }
+    if let Some(base) = exe.parent().and_then(|p| p.canonicalize().ok()) {
+        let bundled = ["lib64", "lib", ""].iter().any(|dir| {
+            ["libSDL2-2.0.so.0", "libSDL3.so.0"].iter().any(|lib| {
+                base.join(dir).join(lib).canonicalize().ok().is_some_and(|p| {
+                    p.starts_with(&base)
+                        && arm64_elf(&p)
+                        && file_bytes(&p, 16 * 1024 * 1024)
+                            .is_some_and(|bytes| contains(&bytes, b"libwayland-client.so.0"))
+                })
+            })
+        });
+        if bundled {
+            return true;
+        }
+    }
+    file_bytes(exe, 16 * 1024 * 1024).is_some_and(|bytes| {
+        contains(&bytes, b"libSDL2-2.0.so.0")
+            || contains(&bytes, b"libSDL3.so.0")
+            || contains(&bytes, b"libwayland-client.so.0")
+    })
+}
+
+/// Decouple `PROTON_ENABLE_WAYLAND=1` from `needs_aurora_input_route` when an
+/// Xbox/xb360 gamepad target (e.g. InputPlumber `xb360`) is active and neither
+/// an explicit Steam Input force-enable nor a custom binding requires Aurora's
+/// translation layer.
+fn proton_wayland_blocked_by_input_route(
+    needs_input_route: bool,
+    xbox_enabled: usize,
+    has_custom_binding: bool,
+    explicit_steam_input: bool,
+) -> bool {
+    if !needs_input_route {
+        return false;
+    }
+    if xbox_enabled > 0 && !has_custom_binding && !explicit_steam_input {
+        return false;
+    }
+    true
 }
 
 fn fex_profile() -> Option<PathBuf> {
@@ -264,13 +345,33 @@ fn inspect(id: AppId, plan: &linux::Plan, install_dir: &Path, controller: u8) ->
     if let Some(dir) = plan.proton_dir() {
         let driver = proton_support(dir, super::pe_is_64bit(&exe));
         // Both GE and CachyOS can disable their own Steam Input integration
-        // when enabling the native driver. Keep the player's input route.
-        if driver == Support::ProtonWayland && super::needs_aurora_input_route(id, controller) {
-            return Support::InputRequested;
+        // when enabling the native driver. Keep the player's input route when
+        // translation is genuinely required, but allow Wayland direct scanout
+        // when an xb360/Xbox device serves XInput/evdev directly.
+        if driver == Support::ProtonWayland {
+            let needs_route = super::needs_aurora_input_route(id, controller);
+            let summary = crate::pads::connected_summary();
+            let has_custom =
+                crate::input_config::app_binding(id) != crate::input_config::BindingChoice::Auto;
+            let explicit_si = crate::pads::effective_controller_override(id, controller) == 1;
+            if proton_wayland_blocked_by_input_route(
+                needs_route,
+                summary.xbox_enabled,
+                has_custom,
+                explicit_si,
+            ) {
+                return Support::InputRequested;
+            }
         }
         return driver;
     }
-    if !Path::new("/usr/bin/FEX").is_file() || fex_profile().is_none() || !bundled_sdl(&exe) {
+    if native_arm64_sdl(&exe) {
+        return Support::TranslatedSdl;
+    }
+    if !Path::new("/usr/bin/FEX").is_file()
+        || fex_profile().is_none()
+        || (!bundled_sdl(&exe) && !system_sdl_x64(&exe))
+    {
         return Support::Other;
     }
     match customized(id, &exe) {
@@ -484,7 +585,11 @@ pub(super) fn apply(cmd: &mut Command, app: &OwnedApp, dir: &Path, plan: &linux:
         return;
     }
     let what = inspect(app.app_id, plan, dir, controller);
-    let profile = (what == Support::TranslatedSdl).then(fex_profile).flatten();
+    let exe = plan.exe(dir);
+    let is_arm64_native = what == Support::TranslatedSdl && arm64_elf(&exe);
+    let profile = (what == Support::TranslatedSdl && !is_arm64_native)
+        .then(fex_profile)
+        .flatten();
     let set: Vec<_> = cmd.get_envs().map(|(k, _)| k.to_owned()).collect();
     let user_reserved = |key: &str| {
         opts.env.iter().any(|(k, _)| k == key)
@@ -494,9 +599,19 @@ pub(super) fn apply(cmd: &mut Command, app: &OwnedApp, dir: &Path, plan: &linux:
                 .any(|arg| arg.split_once('=').is_some_and(|(k, _)| k == key))
     };
     isolate_swapchain_env(cmd, route, user_reserved);
-    configure(cmd, route, what, profile.as_deref(), |key| {
-        set.iter().any(|k| k == key) || env::var_os(key).is_some() || user_reserved(key)
-    })
+    let reserved = |key: &str| set.iter().any(|k| k == key) || env::var_os(key).is_some() || user_reserved(key);
+    if is_arm64_native {
+        if !reserved("SDL_VIDEODRIVER") && !reserved("SDL_VIDEO_DRIVER") {
+            let video = if route == Choice::PreferWayland {
+                "wayland,x11"
+            } else {
+                "x11"
+            };
+            cmd.env("SDL_VIDEODRIVER", video).env("SDL_VIDEO_DRIVER", video);
+        }
+        return;
+    }
+    configure(cmd, route, what, profile.as_deref(), reserved)
 }
 
 #[cfg(test)]
@@ -680,6 +795,49 @@ mod tests {
         sample[18] = 183;
         fs::write(&exe, &sample).unwrap();
         assert!(!x64_elf(&exe));
+        assert!(arm64_elf(&exe));
+        assert!(native_arm64_sdl(&exe));
+    }
+
+    #[test]
+    fn bundled_sdl3_and_system_sdl2_x64_are_detected_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sdl3-game");
+        let exe = dir.join("game");
+        let sdl3 = dir.join("lib/libSDL3.so.0");
+        fs::create_dir_all(sdl3.parent().unwrap()).unwrap();
+        let mut x64 = vec![0; 20];
+        x64[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        x64[18] = 62;
+        fs::write(&exe, &x64).unwrap();
+        let mut sdl3_bytes = x64.clone();
+        sdl3_bytes.extend_from_slice(b"libwayland-client.so.0\0SDL_VIDEO_DRIVER\0");
+        fs::write(&sdl3, &sdl3_bytes).unwrap();
+        assert!(bundled_sdl(&exe));
+        assert!(!system_sdl_x64(&exe));
+
+        // System-SDL2 game without bundled libSDL2.
+        let sys_dir = tmp.path().join("sys-sdl2");
+        fs::create_dir_all(&sys_dir).unwrap();
+        let sys_exe = sys_dir.join("game");
+        let mut sys_bytes = x64;
+        sys_bytes.extend_from_slice(b"libSDL2-2.0.so.0\0");
+        fs::write(&sys_exe, &sys_bytes).unwrap();
+        assert!(!bundled_sdl(&sys_exe));
+        assert!(system_sdl_x64(&sys_exe));
+    }
+
+    #[test]
+    fn proton_wayland_decouples_from_input_route_when_xb360_is_active() {
+        // Active xb360 without custom binding or explicit Steam Input force allows Wayland.
+        assert!(!proton_wayland_blocked_by_input_route(true, 1, false, false));
+        // Explicit Steam Input force or custom binding still keeps InputRequested.
+        assert!(proton_wayland_blocked_by_input_route(true, 1, true, false));
+        assert!(proton_wayland_blocked_by_input_route(true, 1, false, true));
+        // No Xbox controller active still keeps InputRequested.
+        assert!(proton_wayland_blocked_by_input_route(true, 0, false, false));
+        // When input route is not needed, never block.
+        assert!(!proton_wayland_blocked_by_input_route(false, 0, false, false));
     }
 
     #[test]

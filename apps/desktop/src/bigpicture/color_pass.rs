@@ -379,6 +379,9 @@ pub enum ColorPassPlan {
     Identity,
     /// HDR or Auto-HDR is active; SDR CTM and Tier 2 overlay are strictly bypassed.
     BypassedForHdr,
+    /// Direct scanout is active without hardware CTM; Tier 2 viewport overlay is
+    /// bypassed so it never forces GPU composition over a fullscreen game.
+    BypassedForDirectScanout,
     /// Tier 1: Hardware 3x3 CTM encoded as 9 row-major Linux DRM s31.32 `u64` values.
     #[cfg(test)]
     Tier1DrmCtm {
@@ -392,6 +395,22 @@ pub enum ColorPassPlan {
         #[cfg(test)]
         saturation_hint: f32,
     },
+}
+
+impl ColorPassPlan {
+    /// Returns `true` when this plan performs zero Tier-2 viewport overlay painting
+    /// (preserving DRM primary-plane direct scanout when neutral, HDR, or scanout-bypassed).
+    pub const fn is_noop(&self) -> bool {
+        match *self {
+            Self::Identity | Self::BypassedForHdr | Self::BypassedForDirectScanout => true,
+            #[cfg(test)]
+            Self::Tier1DrmCtm { .. } => true,
+            Self::Tier2ViewportOverlay {
+                tint_rgba: [_, _, _, a],
+                ..
+            } => a == 0,
+        }
+    }
 }
 
 /// Computes the effective color temperature in Kelvin after applying Night Mode.
@@ -581,6 +600,20 @@ pub fn evaluate_color_pipeline(
     hdr_or_auto_hdr_active: bool,
     compositor_supports_ctm: bool,
 ) -> ColorPassPlan {
+    evaluate_color_pipeline_for_scanout(params, hdr_or_auto_hdr_active, compositor_supports_ctm, false)
+}
+
+/// Evaluates the 2-Tier SDR display color pipeline with direct-scanout awareness.
+///
+/// When `direct_scanout_active` is `true` and the compositor does not support
+/// hardware CTM, Tier 2 viewport tinting is cleanly bypassed
+/// (`ColorPassPlan::BypassedForDirectScanout`) so it never forces GPU composition.
+pub fn evaluate_color_pipeline_for_scanout(
+    params: &DisplayColorParams,
+    hdr_or_auto_hdr_active: bool,
+    compositor_supports_ctm: bool,
+    direct_scanout_active: bool,
+) -> ColorPassPlan {
     // MANDATORY HDR GUARD: never apply SDR CTM or Night Mode overlay while HDR/Auto-HDR is active.
     if hdr_or_auto_hdr_active {
         return ColorPassPlan::BypassedForHdr;
@@ -598,8 +631,9 @@ pub fn evaluate_color_pipeline(
             matrix_s31_32: encode_ctm_s31_32(&ctm),
         };
     }
-    #[cfg(not(test))]
-    let _ = compositor_supports_ctm;
+    if direct_scanout_active && !compositor_supports_ctm {
+        return ColorPassPlan::BypassedForDirectScanout;
+    }
 
     #[cfg(test)]
     let saturation_hint = {
@@ -647,8 +681,12 @@ fn rect_is_finite(r: Rect) -> bool {
 /// click-through `Order::Foreground` layer (`ctx.layer_painter`, zero pointer
 /// hit-testing or focus capture).
 ///
-/// Does nothing for `Identity`, `BypassedForHdr`, `Tier1DrmCtm`, or zero alpha.
+/// Does nothing for `Identity`, `BypassedForHdr`, `BypassedForDirectScanout`,
+/// `Tier1DrmCtm`, or zero alpha.
 pub fn paint_tier2_color_pass(ctx: &egui::Context, plan: &ColorPassPlan) {
+    if plan.is_noop() {
+        return;
+    }
     let ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [r, g, b, a], .. } = *plan else {
         return;
     };
@@ -1108,5 +1146,29 @@ mod tests {
             ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [_, _, _, a], saturation_hint }
                 if a <= MAX_TIER2_TINT_ALPHA && saturation_hint.is_finite()
         ));
+    }
+
+    #[test]
+    fn direct_scanout_bypasses_tier2_overlay_and_stays_noop() {
+        let warm = DisplayColorParams {
+            vibrancy: 1.2,
+            temperature_k: 4500,
+            night_mode_enabled: true,
+            night_mode_strength: 0.7,
+            color_profile: ColorGamutProfile::Boosted,
+        };
+        let bypassed = evaluate_color_pipeline_for_scanout(&warm, false, false, true);
+        assert_eq!(bypassed, ColorPassPlan::BypassedForDirectScanout);
+        assert!(bypassed.is_noop());
+
+        // HDR still takes precedence over direct scanout bypass.
+        assert_eq!(
+            evaluate_color_pipeline_for_scanout(&warm, true, false, true),
+            ColorPassPlan::BypassedForHdr
+        );
+        // Neutral settings stay Identity (also no-op).
+        let neutral = evaluate_color_pipeline_for_scanout(&DisplayColorParams::default(), false, false, true);
+        assert_eq!(neutral, ColorPassPlan::Identity);
+        assert!(neutral.is_noop());
     }
 }
