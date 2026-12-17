@@ -1187,7 +1187,7 @@ impl Management {
                 self.list = None;
                 match result {
                     Ok(outcome) => {
-                        lock_health_guard().on_plugin_reload(&outcome.active.name);
+                        lock_health_guard().on_plugin_reload(&outcome.plugin_name);
                         self.notice = Notice::StageApplied {
                             operation,
                             grants: outcome.grants,

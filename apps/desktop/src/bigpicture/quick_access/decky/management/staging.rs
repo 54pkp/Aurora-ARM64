@@ -212,7 +212,6 @@ pub(super) enum GrantInvalidation {
 pub(super) struct CommitOutcome {
     #[cfg(test)]
     pub operation: Operation,
-    #[cfg(test)]
     pub plugin_name: String,
     #[cfg(test)]
     pub dir_name: String,
@@ -505,7 +504,6 @@ impl StagedPlan {
         Ok(CommitOutcome {
             #[cfg(test)]
             operation: self.preview.operation,
-            #[cfg(test)]
             plugin_name: self.preview.plugin_name.clone(),
             #[cfg(test)]
             dir_name: self.preview.dir_name.clone(),

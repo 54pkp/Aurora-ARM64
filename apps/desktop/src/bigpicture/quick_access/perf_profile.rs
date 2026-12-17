@@ -46,7 +46,6 @@ pub(super) const ACTIVE_PERF_PROFILE_CTX_KEY: &str = "aurora_active_perf_profile
 #[cfg(target_os = "linux")]
 pub(super) const ACTIVE_LAUNCH_OPTIONS_CTX_KEY: &str = "aurora_active_launch_options";
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(150);
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// Minimum accessible touch/controller target height for QAM performance rows.
 #[cfg(test)]
@@ -369,7 +368,6 @@ impl AsyncSaver {
         }
     }
 
-    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn flush(&self) {
         if self.worker.is_none() {
             return;
@@ -520,7 +518,6 @@ impl Panel {
             }
         }
     }
-    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(super) fn invalidate(&mut self) {
         self.saver.flush();
         self.loaded = false;

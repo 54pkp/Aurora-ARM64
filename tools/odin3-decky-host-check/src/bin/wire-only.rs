@@ -3,6 +3,7 @@
 use serde_json::json;
 const NAME: &str = "Aurora API2 Test";
 const VERSION: &str = "0.0.1";
+const SERVICE: &str = "replayed_service";
 type Result<T> = std::result::Result<T, &'static str>;
 mod inventory {
     include!(concat!(env!("OUT_DIR"), "/metadata.rs"));
@@ -30,6 +31,7 @@ async fn main() {
             loaded_version: Some(VERSION.into()),
         };
         for enabled in [false, true] {
+            loader::reset();
             // Each invocation owns the review channel until this iteration ends.
             let (view, _receiver) = tokio::sync::mpsc::channel::<()>(1);
             let s = standard::open(&plugin, view).await.unwrap();
@@ -56,7 +58,8 @@ async fn main() {
                 );
             }
             s.close().await;
-            println!("{}", loader::finish(enabled).await.unwrap());
+            let case = if enabled { "wire_only_approved" } else { "wire_only_rejected" };
+            println!("{}", loader::finish(case, enabled).await.unwrap());
         }
     })
     .await

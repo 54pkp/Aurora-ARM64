@@ -101,6 +101,7 @@ impl SpPalette {
     /// `.SliderTrack` unfilled bar color (`rgba(255, 255, 255, 0.15)`).
     pub const SLIDER_TRACK_UNFILLED: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 38);
     /// `.SliderTrack` focused vertical-line handle (`#99d4ff`).
+    #[cfg(test)]
     pub const SLIDER_HANDLE_FOCUSED: Color32 = Color32::from_rgb(0x99, 0xd4, 0xff);
 
     /// `ItemFocusAnim-darkGreySettings` focused row end color (`#383a41`).

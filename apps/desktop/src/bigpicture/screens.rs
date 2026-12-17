@@ -2363,7 +2363,14 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
     let dynamic_count = if f.app.demo {
         0
     } else {
-        with_library(f.app, f.actions, |lib, ctx| lib.visible_dynamic_collections_for(ctx.state).len()).unwrap_or(0)
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            with_library(f.app, f.actions, |lib, ctx| lib.visible_dynamic_collections_for(ctx.state).len()).unwrap_or(0)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            0
+        }
     };
     let dynamic_chip = dynamic_collection_chip_copy(f.app.demo, dynamic_count);
     if steam_skin {

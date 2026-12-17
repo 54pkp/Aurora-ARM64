@@ -2464,7 +2464,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
     // and clamp undecorated floating windows, so request fullscreen directly so
     // the fallback overlay fills the screen without needing manual maximize.
     let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::vec2(1920.0, 1080.0));
-    let mut builder = egui::ViewportBuilder::default()
+    let builder = egui::ViewportBuilder::default()
         .with_title(format!("{} Overlay", i18n::BRAND))
         .with_decorations(false)
         .with_transparent(true)
@@ -2474,13 +2474,13 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
         .with_mouse_passthrough(!active)
         .with_taskbar(false);
     #[cfg(target_os = "linux")]
-    if crate::hyprland::is_available() {
+    let builder = if crate::hyprland::is_available() {
         // Fixed-size Wayland toplevels map as floating in Hyprland. This also
         // avoids its tiled-window fullscreen policy during the initial map.
-        builder = builder.with_resizable(false);
+        builder.with_resizable(false)
     } else {
-        builder = builder.with_fullscreen(true);
-    }
+        builder.with_fullscreen(true)
+    };
     // Give the transparent overlay its own frames while the main window is
     // minimized or behind the game.
     app.overlay.fallback_vp_active = true;

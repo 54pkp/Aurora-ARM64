@@ -18,6 +18,7 @@ pub mod read_cache;
 pub mod ingame;
 pub mod ipc;
 pub use launch::STANDALONE_ARM;
+pub use launch::armada_session;
 pub use launch::device_emulation;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use launch::{compatibility_build, odin_display, previous_shortcut_prefix};
