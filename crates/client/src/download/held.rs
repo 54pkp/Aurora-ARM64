@@ -27,6 +27,10 @@ pub enum CancelTarget {
     Active { job: u64, paused: bool },
 }
 
+/// Pre-contracted user-facing summary key for a download paused after an error.
+pub const PAUSED_FAILURE_SUMMARY: &str =
+    "Download paused after an error. Resume or review in Downloads.";
+
 #[derive(Clone, Debug)]
 pub enum Reason {
     Saved,
@@ -36,6 +40,19 @@ pub enum Reason {
     Storage(String),
     NotReady,
     ReleaseChanged,
+}
+
+impl Reason {
+    pub fn is_paused_failure(&self) -> bool {
+        matches!(self, Self::PausedFailure(_))
+    }
+
+    pub fn paused_failure_detail(&self) -> Option<&str> {
+        match self {
+            Self::PausedFailure(detail) => detail.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -453,10 +470,23 @@ impl Queue {
                 continue;
             };
             let reason = match item.get("held") {
+                None if item.get("paused_failure").and_then(Value::as_bool) == Some(true) => {
+                    Reason::PausedFailure(
+                        item.get("pause_storage")
+                            .or_else(|| item.get("pause_error"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    )
+                }
+                None if item.get("paused").and_then(Value::as_bool) == Some(true) => Reason::Paused,
                 None if req.target.as_ref().is_some_and(Target::restorable) => Reason::Saved,
                 None => Reason::Storage(StorageError::ConfirmationRequired.to_string()),
                 Some(value) if value == "paused_failed" => Reason::PausedFailure(
-                    item.get("pause_storage").and_then(Value::as_str).map(str::to_owned)),
+                    item.get("pause_storage")
+                        .or_else(|| item.get("pause_error"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                ),
                 Some(value) if value == "paused" => Reason::Paused,
                 Some(value) if value == "version" => Reason::ReleaseChanged,
                 Some(value) if value == "waiting" => Reason::NotReady,
@@ -1223,5 +1253,112 @@ mod tests {
         assert_eq!(reloaded.rows.len(), 1);
         assert_eq!(reloaded.rows[0].request.app_id, 17);
         assert!(matches!(reloaded.rows[0].reason, Reason::Paused));
+    }
+
+    #[test]
+    fn paused_failure_preserves_internal_and_sd_target_libraries_across_restart() {
+        let mk_lib_req = |app_id: AppId, library: &str, mount_point: &str, folder: &str| -> InstallRequest {
+            serde_json::from_value(serde_json::json!({
+                "app_id": app_id,
+                "library": library,
+                "steam_root": "/home/odin/.local/share/Steam",
+                "branch": "public",
+                "language": "english",
+                "skip_dlc": [],
+                "target": {
+                    "library": {
+                        "root": library,
+                        "canonical": library,
+                        "boot": "fixture-boot",
+                        "mount": 4,
+                        "unique_mount": 9,
+                        "mount_point": mount_point,
+                        "device": 2,
+                        "root_inode": 11,
+                        "apps_inode": 12
+                    },
+                    "folder": folder,
+                    "update": false
+                }
+            }))
+            .unwrap()
+        };
+
+        let mut q = live();
+        let mut internal_req = mk_lib_req(
+            17,
+            "/home/odin/.local/share/Steam",
+            "/home/odin",
+            "InternalGame",
+        );
+        let mut sd_req = mk_lib_req(
+            42,
+            "/run/media/odin/SDCARD/SteamLibrary",
+            "/run/media/odin/SDCARD",
+            "SdGame",
+        );
+        let internal_app = app("public", 101);
+        let mut sd_app = app("public", 202);
+        sd_app.app_id = 42;
+
+        // Internal game fails while manually paused with a transient network/403 error (storage = None).
+        assert!(q.dispatch(&mut internal_req, &internal_app));
+        q.manual_control(17, true);
+        q.complete(17, Some(&internal_req), Err(None));
+
+        // SD card game fails while manually paused with StorageError::Unavailable (e.g. card unmounted).
+        assert!(q.dispatch(&mut sd_req, &sd_app));
+        q.manual_control(42, true);
+        q.complete(42, Some(&sd_req), Err(Some(StorageError::Unavailable)));
+
+        let bytes = q.encode(None, false, &VecDeque::new()).unwrap();
+        let mut reloaded = Queue::load(Ok(bytes.clone()));
+        assert!(!reloaded.unreadable && !reloaded.damaged);
+        reloaded.catalog_ready = true;
+        let mut restored_queue = VecDeque::new();
+        reloaded.restore(&mut restored_queue, |_| true);
+        assert!(restored_queue.is_empty(), "PausedFailure rows must stay held after restart");
+        assert_eq!(reloaded.rows.len(), 2);
+
+        let internal_row = reloaded.rows.iter().find(|r| r.request.app_id == 17).unwrap();
+        assert!(internal_row.reason.is_paused_failure());
+        assert_eq!(internal_row.reason.paused_failure_detail(), None);
+        assert_eq!(internal_row.request.library, std::path::Path::new("/home/odin/.local/share/Steam"));
+        assert!(!internal_row.request.target.as_ref().unwrap().is_removable());
+
+        let sd_row = reloaded.rows.iter().find(|r| r.request.app_id == 42).unwrap();
+        assert!(sd_row.reason.is_paused_failure());
+        assert_eq!(
+            sd_row.reason.paused_failure_detail(),
+            Some(StorageError::Unavailable.to_string().as_str())
+        );
+        assert_eq!(
+            sd_row.request.library,
+            std::path::Path::new("/run/media/odin/SDCARD/SteamLibrary")
+        );
+        let sd_target = sd_row.request.target.as_ref().unwrap();
+        assert!(sd_target.is_removable());
+        assert_eq!(
+            sd_target.location(),
+            (
+                std::path::Path::new("/run/media/odin/SDCARD/SteamLibrary"),
+                std::path::Path::new("/run/media/odin/SDCARD")
+            )
+        );
+
+        // Also verify cross-compatibility with download::decode_queue.
+        let decoded = super::super::decode_queue(&bytes).unwrap();
+        assert_eq!(decoded.len(), 2);
+        let sd_persisted = decoded.iter().find(|e| e.request.app_id == 42).unwrap();
+        assert!(sd_persisted.paused);
+        assert!(sd_persisted.paused_failure);
+        assert_eq!(
+            sd_persisted.pause_error.as_deref(),
+            Some(StorageError::Unavailable.to_string().as_str())
+        );
+        assert_eq!(
+            sd_persisted.request.library,
+            std::path::Path::new("/run/media/odin/SDCARD/SteamLibrary")
+        );
     }
 }

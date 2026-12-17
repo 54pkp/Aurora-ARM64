@@ -28,14 +28,38 @@ impl Target {
         (self.library.canonical_root(), self.library.mount_point())
     }
 
+    pub fn library_root(&self) -> &Path {
+        self.library.root()
+    }
+
+    /// Whether this target sits on removable media (e.g. microSD under `/run/media`, `/media`, or `/mnt`).
+    pub fn is_removable(&self) -> bool {
+        odin_storage::is_removable_path(self.library.root())
+            || odin_storage::is_removable_path(self.library.mount_point())
+    }
+
+    /// Enforce strict dual-library pinning: never let an SD/external install
+    /// request resolve to `request.steam_root` (internal storage) or a mismatched library.
+    pub(super) fn verify_no_fallback(&self, request: &InstallRequest) -> Result<(), StorageError> {
+        if self.library.root() != request.library {
+            return Err(StorageError::LibraryChanged);
+        }
+        if request.library != request.steam_root
+            && (self.library.canonical_root() == request.steam_root
+                || self.library.canonical_root().starts_with(&request.steam_root))
+        {
+            return Err(StorageError::LibraryChanged);
+        }
+        Ok(())
+    }
+
     /// Refresh only the identity of the original, explicitly reviewed library.
     /// Never infer a different install mode, directory, or fallback location.
     pub(super) fn review(request: &InstallRequest) -> Result<Self, StorageError> {
         let old = request.target.as_ref().ok_or(StorageError::ConfirmationRequired)?;
-        if old.library.root() != request.library {
-            return Err(StorageError::LibraryChanged);
-        }
-        let (library, _) = odin_storage::preview(&request.library, Some(old.library.mount_point()))?;
+        old.verify_no_fallback(request)?;
+        let preview = odin_storage::preview(&request.library, Some(old.library.mount_point()));
+        let (library, _) = odin_storage::ensure_no_fallback_target(&request.library, preview, &request.steam_root)?;
         if library.canonical_root() != old.library.canonical_root() || library.mount_point() != old.library.mount_point() {
             return Err(StorageError::LibraryChanged);
         }
@@ -140,7 +164,9 @@ fn inspect(root: &Path, id: AppId, target: &Target) -> Result<Placement, Storage
 }
 
 pub(super) fn open(req: &InstallRequest) -> Result<Placement, StorageError> {
-    inspect(&req.library, req.app_id, req.target.as_ref().ok_or(StorageError::ConfirmationRequired)?)
+    let target = req.target.as_ref().ok_or(StorageError::ConfirmationRequired)?;
+    target.verify_no_fallback(req)?;
+    inspect(&req.library, req.app_id, target)
 }
 
 // O_PATH pins steamapps but cannot itself be locked. Reopen through
@@ -161,8 +187,9 @@ pub(crate) fn reserve_library(id: &LibraryId) -> Result<std::sync::Arc<File>, St
 }
 
 pub(super) fn open_writer(req: &InstallRequest) -> Result<(Placement, std::sync::Arc<File>), StorageError> {
-    let expected = req.target.as_ref().map(|t| &t.library);
-    let checked = odin_storage::recheck(&req.library, expected)?;
+    let target = req.target.as_ref().ok_or(StorageError::ConfirmationRequired)?;
+    target.verify_no_fallback(req)?;
+    let checked = odin_storage::recheck(&req.library, Some(&target.library))?;
     let writer = lock_directory(checked.steamapps())?;
     // Revalidate the install receipt and manifest under the lock. All paths
     // passed to blocking workers must use the descriptor shared with them.
@@ -336,5 +363,73 @@ mod tests {
         assert_eq!(additional(8192, Some((8192, 4096)), 4096), 4096);
         assert_eq!(additional(8192, Some((4096, 4096)), 4096), 8192);
         assert_eq!(additional(8192, None, 4096), 8192);
+    }
+
+    #[test]
+    fn verify_no_fallback_preserves_dual_libraries_and_rejects_internal_redirect() {
+        let mk_req = |library: &str, canonical: &str, mount_point: &str| -> InstallRequest {
+            serde_json::from_value(serde_json::json!({
+                "app_id": 620,
+                "library": library,
+                "steam_root": "/home/odin/.local/share/Steam",
+                "branch": "public",
+                "language": "english",
+                "skip_dlc": [],
+                "target": {
+                    "library": {
+                        "root": library,
+                        "canonical": canonical,
+                        "boot": "boot-1",
+                        "mount": 10,
+                        "unique_mount": 20,
+                        "mount_point": mount_point,
+                        "device": 3,
+                        "root_inode": 100,
+                        "apps_inode": 101
+                    },
+                    "folder": "Portal 2",
+                    "update": false
+                }
+            }))
+            .unwrap()
+        };
+
+        let internal = mk_req(
+            "/home/odin/.local/share/Steam",
+            "/home/odin/.local/share/Steam",
+            "/home/odin",
+        );
+        let internal_target = internal.target.as_ref().unwrap();
+        assert!(internal_target.verify_no_fallback(&internal).is_ok());
+        assert!(!internal_target.is_removable());
+
+        let sd = mk_req(
+            "/run/media/odin/SDCARD/SteamLibrary",
+            "/run/media/odin/SDCARD/SteamLibrary",
+            "/run/media/odin/SDCARD",
+        );
+        let sd_target = sd.target.as_ref().unwrap();
+        assert!(sd_target.verify_no_fallback(&sd).is_ok());
+        assert!(sd_target.is_removable());
+        assert_eq!(sd_target.library_root(), Path::new("/run/media/odin/SDCARD/SteamLibrary"));
+
+        // Redirecting an SD card request into internal storage must fail with LibraryChanged.
+        let redirected = mk_req(
+            "/run/media/odin/SDCARD/SteamLibrary",
+            "/home/odin/.local/share/Steam/redirected",
+            "/run/media/odin/SDCARD",
+        );
+        assert_eq!(
+            redirected.target.as_ref().unwrap().verify_no_fallback(&redirected),
+            Err(StorageError::LibraryChanged)
+        );
+
+        // Mismatched request.library vs target.library.root must fail with LibraryChanged.
+        let mut mismatched = sd.clone();
+        mismatched.library = PathBuf::from("/home/odin/.local/share/Steam");
+        assert_eq!(
+            mismatched.target.as_ref().unwrap().verify_no_fallback(&mismatched),
+            Err(StorageError::LibraryChanged)
+        );
     }
 }

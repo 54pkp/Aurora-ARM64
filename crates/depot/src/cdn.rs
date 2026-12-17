@@ -62,10 +62,15 @@ pub struct Cdn {
     requests: AtomicUsize,
     auth: Option<Arc<dyn AuthTokenProvider>>,
     tokens: Mutex<HashMap<(u32, String), CachedToken>>,
+    /// Per-`(depot, host)` cooldown after HTTP 401/403 persists past a fresh
+    /// auth-token refresh, preventing tight retry loops against a broken edge.
+    auth_cooldown: Mutex<HashMap<(u32, String), Instant>>,
     #[cfg(test)]
     scheme: &'static str,
     #[cfg(test)]
     retry_backoff: Duration,
+    #[cfg(test)]
+    auth_cooldown_duration: Duration,
 }
 
 /// Servers that share the requests while being measured.
@@ -76,6 +81,37 @@ const MAX_POOL: usize = 12;
 const SLOW_LEADER_BPS: f64 = 2.0 * 1_048_576.0;
 /// Downloads smaller than this say more about latency than speed.
 const MIN_SAMPLE: usize = 64 << 10;
+/// How long to bypass a `(depot, host)` pair after HTTP 401/403 persists past token refresh.
+const AUTH_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Canonical user-facing notice key when CDN authorization fails and Aurora
+/// fails over to another content server.
+pub const CDN_AUTH_EXPIRED_NOTICE: &str = "CDN authorization expired. Retrying on another server…";
+
+impl Error {
+    /// Returns `true` when this error is an HTTP 401/403 CDN authorization rejection.
+    pub fn is_auth_forbidden(&self) -> bool {
+        matches!(self, Self::Http(err) if access_denied(err.status()))
+    }
+}
+
+/// Classify whether a [`depot::Error`] represents an HTTP 401/403 CDN auth rejection.
+pub fn is_auth_forbidden(error: &Error) -> bool {
+    error.is_auth_forbidden()
+}
+
+/// Return the canonical localized notice key when `error` is a CDN 401/403 rejection.
+pub fn auth_retry_notice(error: &Error) -> Option<&'static str> {
+    error.is_auth_forbidden().then_some(CDN_AUTH_EXPIRED_NOTICE)
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn sanitize_log_detail(detail: &str) -> &str {
+    detail.split(['?', '&', '\r', '\n']).next().unwrap_or("")
+}
 
 pub fn valid_host(host: &str) -> bool {
     !host.is_empty()
@@ -129,10 +165,13 @@ impl Cdn {
             requests: AtomicUsize::new(0),
             auth: None,
             tokens: Mutex::new(HashMap::new()),
+            auth_cooldown: Mutex::new(HashMap::new()),
             #[cfg(test)]
             scheme: "https",
             #[cfg(test)]
             retry_backoff: Duration::from_millis(250),
+            #[cfg(test)]
+            auth_cooldown_duration: AUTH_COOLDOWN,
         }
     }
 
@@ -163,8 +202,10 @@ impl Cdn {
             requests: AtomicUsize::new(0),
             auth: None,
             tokens: Mutex::new(HashMap::new()),
+            auth_cooldown: Mutex::new(HashMap::new()),
             scheme: "http",
             retry_backoff: Duration::ZERO,
+            auth_cooldown_duration: AUTH_COOLDOWN,
         }
     }
 
@@ -197,8 +238,49 @@ impl Cdn {
         }
     }
 
+    fn auth_cooldown_duration(&self) -> Duration {
+        #[cfg(test)]
+        {
+            self.auth_cooldown_duration
+        }
+        #[cfg(not(test))]
+        {
+            AUTH_COOLDOWN
+        }
+    }
+
+    pub fn is_in_auth_cooldown(&self, depot: u32, host: &str) -> bool {
+        let now = Instant::now();
+        let mut map = lock_unpoisoned(&self.auth_cooldown);
+        let key = (depot, host.to_string());
+        match map.get(&key) {
+            Some(&until) if now < until => true,
+            Some(_) => {
+                map.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn mark_auth_cooldown(&self, depot: u32, host: &str) {
+        let until = Instant::now() + self.auth_cooldown_duration();
+        let mut map = lock_unpoisoned(&self.auth_cooldown);
+        let now = Instant::now();
+        map.retain(|_, &mut exp| exp > now);
+        map.insert((depot, host.to_string()), until);
+    }
+
+    fn clear_auth_cooldown(&self, depot: u32, host: &str) {
+        lock_unpoisoned(&self.auth_cooldown).remove(&(depot, host.to_string()));
+    }
+
+    fn invalidate_token(&self, depot: u32, host: &str) {
+        lock_unpoisoned(&self.tokens).remove(&(depot, host.to_string()));
+    }
+
     fn cached_token(&self, depot: u32, host: &str) -> Option<String> {
-        let mut tokens = self.tokens.lock().unwrap();
+        let mut tokens = lock_unpoisoned(&self.tokens);
         let key = (depot, host.to_string());
         if let Some(entry) = tokens.get(&key) {
             if !entry.is_expired() {
@@ -215,7 +297,7 @@ impl Cdn {
             Ok(Some(auth)) => {
                 let query = format_auth_query(&auth.token)?;
                 {
-                    let mut tokens = self.tokens.lock().unwrap();
+                    let mut tokens = lock_unpoisoned(&self.tokens);
                     tokens.insert(
                         (depot, host.to_string()),
                         CachedToken { query: query.clone(), expiration_time: auth.expiration_time },
@@ -228,25 +310,26 @@ impl Cdn {
                 }
             }
             Ok(None) => {
-                self.tokens.lock().unwrap().remove(&(depot, host.to_string()));
+                self.invalidate_token(depot, host);
                 None
             }
             Err(e) => {
-                tracing::debug!("CDN auth token fetch failed for depot {depot} on {host}: {e}");
+                let detail = sanitize_log_detail(&e);
+                tracing::debug!(depot, host, detail, "CDN auth token fetch failed");
                 None
             }
         }
     }
 
     pub fn server_count(&self) -> usize {
-        self.servers.lock().unwrap().len()
+        lock_unpoisoned(&self.servers).len()
     }
 
     /// Starting order: the servers that answer a tiny request quickest first
     /// (Steam just takes the directory's order). Download speed takes over
     /// once chunks arrive (see [`Cdn::record`]).
     pub async fn rank(&self) {
-        let list: Vec<Server> = self.servers.lock().unwrap().iter().take(8).map(|s| s.0.clone()).collect();
+        let list: Vec<Server> = lock_unpoisoned(&self.servers).iter().take(8).map(|s| s.0.clone()).collect();
         let scheme = self.scheme();
         let mut timed: Vec<(Server, f64)> = futures_util::future::join_all(list.into_iter().map(|s| {
             let http = self.http.clone();
@@ -265,7 +348,7 @@ impl Cdn {
         if !timed.is_empty() {
             timed.sort_by(|a, b| a.1.total_cmp(&b.1));
             tracing::info!("fastest content server: {} ({:.0} ms)", timed[0].0.host, timed[0].1);
-            let mut servers = self.servers.lock().unwrap();
+            let mut servers = lock_unpoisoned(&self.servers);
             let rest: Vec<(Server, f64)> = servers.drain(..).filter(|s| !timed.iter().any(|t| t.0.host == s.0.host)).collect();
             // Only an order: speeds start unmeasured.
             servers.extend(timed.into_iter().map(|(s, _)| (s, 0.0)));
@@ -275,22 +358,44 @@ impl Cdn {
 
     #[cfg(test)]
     fn pick(&self, attempt: usize) -> Result<Server> {
-        self.pick_unvisited(attempt, &[])
+        self.pick_unvisited(0, attempt, &[])
     }
 
-    fn pick_unvisited(&self, attempt: usize, tried: &[String]) -> Result<Server> {
+    fn pick_unvisited(&self, depot: u32, attempt: usize, tried: &[String]) -> Result<Server> {
         let n = self.requests.fetch_add(1, Ordering::Relaxed);
-        let servers = self.servers.lock().unwrap();
+        let now = Instant::now();
+        let cooled_down: std::collections::HashSet<String> = {
+            let mut map = lock_unpoisoned(&self.auth_cooldown);
+            map.retain(|_, &mut exp| exp > now);
+            map.iter()
+                .filter_map(|((d, host), _)| (*d == depot).then(|| host.clone()))
+                .collect()
+        };
+        let servers = lock_unpoisoned(&self.servers);
         if servers.is_empty() {
             return Err(Error::NoServers);
         }
+        let is_healthy = |s: &Server| !cooled_down.contains(&s.host);
         if attempt > 0 {
             if !tried.is_empty() {
+                if let Some((s, _)) = servers
+                    .iter()
+                    .find(|(s, _)| is_healthy(s) && !tried.iter().any(|h| h == &s.host))
+                {
+                    return Ok(s.clone());
+                }
                 if let Some((s, _)) = servers.iter().find(|(s, _)| !tried.iter().any(|h| h == &s.host)) {
                     return Ok(s.clone());
                 }
             }
-            return Ok(servers[attempt % servers.len()].0.clone());
+            let len = servers.len();
+            if let Some(i) = (0..len)
+                .map(|offset| (attempt + offset) % len)
+                .find(|&i| is_healthy(&servers[i].0))
+            {
+                return Ok(servers[i].0.clone());
+            }
+            return Ok(servers[attempt % len].0.clone());
         }
         let base_pool = servers.len().min(POOL);
         let pool = if servers[..base_pool].iter().all(|s| s.1 > 0.0) && servers[0].1 < SLOW_LEADER_BPS {
@@ -300,17 +405,26 @@ impl Cdn {
         };
         // Spread requests over unmeasured servers in the active pool so already-measured
         // slow servers aren't re-hit while unmeasured candidates remain.
-        let unmeasured: Vec<usize> =
-            servers[..pool].iter().enumerate().filter_map(|(i, s)| (s.1 == 0.0).then_some(i)).collect();
+        let unmeasured: Vec<usize> = servers[..pool]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (s, speed))| (*speed == 0.0 && is_healthy(s)).then_some(i))
+            .collect();
         if !unmeasured.is_empty() {
             return Ok(servers[unmeasured[n % unmeasured.len()]].0.clone());
         }
-        // All servers in the active pool are measured: send 1 in 8 requests to a
-        // non-leader server so speed changes are noticed.
-        if pool > 1 && n % 8 == 0 {
-            return Ok(servers[1 + ((n / 8) % (pool - 1))].0.clone());
+        let candidate = if pool > 1 && n % 8 == 0 {
+            &servers[1 + ((n / 8) % (pool - 1))].0
+        } else {
+            &servers[0].0
+        };
+        if is_healthy(candidate) {
+            return Ok(candidate.clone());
         }
-        Ok(servers[0].0.clone())
+        if let Some((healthy, _)) = servers.iter().find(|(s, _)| is_healthy(s)) {
+            return Ok(healthy.clone());
+        }
+        Ok(candidate.clone())
     }
 
     /// A download of `bytes` from `host` took `took`: update its average
@@ -320,7 +434,7 @@ impl Cdn {
             return;
         }
         let speed = bytes as f64 / took.as_secs_f64().max(0.001);
-        let mut servers = self.servers.lock().unwrap();
+        let mut servers = lock_unpoisoned(&self.servers);
         let Some(s) = servers.iter_mut().find(|s| s.0.host == host) else { return };
         s.1 = if s.1 == 0.0 { speed } else { s.1 * 0.8 + speed * 0.2 };
         let leader = servers[0].0.host.clone();
@@ -332,7 +446,7 @@ impl Cdn {
     }
 
     fn demote(&self, host: &str) {
-        let mut servers = self.servers.lock().unwrap();
+        let mut servers = lock_unpoisoned(&self.servers);
         if let Some(i) = servers.iter().position(|s| s.0.host == host) {
             let mut s = servers.remove(i);
             // Measured as hopeless, so speed sorting keeps it last.
@@ -349,11 +463,11 @@ impl Cdn {
         let mut tried: Vec<String> = Vec::new();
         let max_attempts = self.server_count().clamp(1, 8);
         for attempt in 0..max_attempts {
-            let s = self.pick_unvisited(attempt, &tried)?;
+            let s = self.pick_unvisited(depot, attempt, &tried)?;
             tried.push(s.host.clone());
             let mut refreshed_token = false;
             let mut auth_query = self.cached_token(depot, &s.host);
-            let server_err = loop {
+            let (server_err, immediate_failover) = loop {
                 let url = self.build_url(&s.host, path, auth_query.as_deref());
                 let start = Instant::now();
                 match self.http.get(&url).send().await.and_then(|r| r.error_for_status()) {
@@ -380,27 +494,35 @@ impl Cdn {
                             }
                         }
                         if let Some(e) = stream_err {
-                            break e;
+                            break (e, false);
                         } else {
+                            self.clear_auth_cooldown(depot, &s.host);
                             self.record(&s.host, buf.len(), start.elapsed());
                             return Ok(buf);
                         }
                     }
                     Err(e) => {
-                        if access_denied(e.status()) && !refreshed_token {
-                            refreshed_token = true;
-                            if let Some(fresh) = self.refresh_token(depot, &s.host, auth_query.as_deref()).await {
-                                auth_query = Some(fresh);
-                                continue;
+                        if access_denied(e.status()) {
+                            if !refreshed_token {
+                                refreshed_token = true;
+                                self.invalidate_token(depot, &s.host);
+                                if let Some(fresh) = self.refresh_token(depot, &s.host, auth_query.as_deref()).await {
+                                    auth_query = Some(fresh);
+                                    continue;
+                                }
                             }
+                            self.invalidate_token(depot, &s.host);
+                            self.mark_auth_cooldown(depot, &s.host);
+                            tracing::warn!(depot, host = %s.host, "{CDN_AUTH_EXPIRED_NOTICE}");
+                            break (http_error(e), true);
                         }
-                        break http_error(e);
+                        break (http_error(e), false);
                     }
                 }
             };
             last = Some(server_err);
             self.demote(&s.host);
-            if attempt + 1 < max_attempts {
+            if attempt + 1 < max_attempts && !immediate_failover {
                 tokio::time::sleep(self.retry_delay(attempt)).await;
             }
         }
@@ -486,6 +608,7 @@ mod tests {
                     let (status, body) = handler(target);
                     let reason = match status {
                         200 => "OK",
+                        401 => "Unauthorized",
                         403 => "Forbidden",
                         _ => "Error",
                     };
@@ -695,5 +818,79 @@ mod tests {
         assert_eq!(c.pick(4).unwrap().host, "e");
         assert_eq!(c.pick(5).unwrap().host, "f");
         assert_eq!(c.pick(6).unwrap().host, "a");
+    }
+
+    #[tokio::test]
+    async fn forbidden_host_enters_depot_cooldown_and_fails_over_immediately() {
+        let bad_hits = Arc::new(AtomicUsize::new(0));
+        let bad_hits_srv = bad_hits.clone();
+        let bad_host = spawn_mock_cdn(move |_| {
+            bad_hits_srv.fetch_add(1, Ordering::SeqCst);
+            (403, Vec::new())
+        })
+        .await;
+        let good_host = spawn_mock_cdn(|_| (200, b"chunk-ok".to_vec())).await;
+        let auth = MockAuth::new(vec![
+            Some(AuthToken { token: "?st=rejected-token".into(), expiration_time: None }),
+            Some(AuthToken { token: "?st=unused-second-token".into(), expiration_time: None }),
+        ]);
+        let mut cdn = Cdn::new_http_for_test(vec![
+            Server { host: bad_host.clone(), https: true, load: 0.0 },
+            Server { host: good_host.clone(), https: true, load: 5.0 },
+        ])
+        .with_auth_provider(auth.clone());
+        // Even with a large retry_backoff, 403 failover must be immediate.
+        cdn.retry_backoff = Duration::from_secs(5);
+
+        let start = Instant::now();
+        let first = cdn.chunk(77, &[0x01, 0x02]).await.unwrap();
+        assert_eq!(first, b"chunk-ok");
+        assert!(start.elapsed() < Duration::from_secs(2), "403 failover should not sleep");
+        assert!(cdn.is_in_auth_cooldown(77, &bad_host));
+        assert!(!cdn.is_in_auth_cooldown(77, &good_host));
+        // Cooldown is scoped per depot: another depot is unaffected.
+        assert!(!cdn.is_in_auth_cooldown(88, &bad_host));
+        // Rejected token was evicted from cache.
+        assert!(cdn.cached_token(77, &bad_host).is_none());
+        let hits_after_first = bad_hits.load(Ordering::SeqCst);
+        assert_eq!(hits_after_first, 2, "initial 403 + one refreshed retry before failover");
+
+        // Subsequent chunks for the same depot bypass the cooled-down host completely.
+        for i in 0..4u8 {
+            let chunk = cdn.chunk(77, &[i, 0xaa]).await.unwrap();
+            assert_eq!(chunk, b"chunk-ok");
+        }
+        assert_eq!(bad_hits.load(Ordering::SeqCst), hits_after_first);
+        assert_eq!(auth.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn all_servers_forbidden_is_classified_as_auth_forbidden_without_leaking_tokens() {
+        let host1 = spawn_mock_cdn(|_| (403, Vec::new())).await;
+        let host2 = spawn_mock_cdn(|_| (401, Vec::new())).await;
+        let auth = MockAuth::new(vec![
+            Some(AuthToken { token: "?st=secret-alpha".into(), expiration_time: None }),
+            Some(AuthToken { token: "?st=secret-beta".into(), expiration_time: None }),
+        ]);
+        let cdn = Cdn::new_http_for_test(vec![
+            Server { host: host1.clone(), https: true, load: 0.0 },
+            Server { host: host2.clone(), https: true, load: 1.0 },
+        ])
+        .with_auth_provider(auth);
+
+        let err = cdn.manifest(99, 123, 555666777).await.unwrap_err();
+        assert!(err.is_auth_forbidden());
+        assert!(is_auth_forbidden(&err));
+        assert_eq!(auth_retry_notice(&err), Some(CDN_AUTH_EXPIRED_NOTICE));
+        assert!(!Error::NoServers.is_auth_forbidden());
+        assert_eq!(auth_retry_notice(&Error::NoServers), None);
+
+        let text = format!("{err} | {err:?}");
+        assert!(!text.contains("secret-alpha"), "{text}");
+        assert!(!text.contains("secret-beta"), "{text}");
+        assert!(!text.contains("555666777"), "{text}");
+        assert!(!text.contains(&host1), "{text}");
+        assert!(!text.contains(&host2), "{text}");
+        assert_eq!(sanitize_log_detail("rpc failed?st=secret&e=1"), "rpc failed");
     }
 }

@@ -369,6 +369,13 @@ pub fn apply_active_throttle(progress: &depot::Progress, ctx: &ThrottleContext) 
     apply_throttle_to_progress(progress, &policy, ctx)
 }
 
+/// Pre-contracted user-facing notice key when a download is paused after an error.
+pub const PAUSED_FAILURE_NOTICE: &str =
+    "Download paused after an error. Resume or review in Downloads.";
+
+/// Pre-contracted user-facing notice key when persisted queue entries are restored on startup.
+pub const QUEUE_RESTORED_NOTICE_KEY: &str = "Download queue restored ({n})";
+
 /// Persisted entry for an unfinished download (active or queued) across restarts.
 /// Backward-compatible with legacy JSON arrays of plain `InstallRequest` objects.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -378,6 +385,12 @@ pub struct PersistedDownload {
     /// Whether the user paused this download before Aurora exited.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    /// Whether this paused download also recorded an error before restart (`L08.06`/`L08.13`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused_failure: bool,
+    /// Optional storage/failure detail preserved alongside a paused-failure entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_error: Option<String>,
 }
 
 /// Encode active and queued downloads into JSON bytes for local persistence.
@@ -388,20 +401,48 @@ pub fn encode_queue<'a>(
 ) -> Result<Vec<u8>, serde_json::Error> {
     let mut list = Vec::new();
     if let Some((req, paused)) = active {
-        list.push(PersistedDownload { request: req.clone(), paused });
+        list.push(PersistedDownload {
+            request: req.clone(),
+            paused,
+            paused_failure: false,
+            pause_error: None,
+        });
     }
     for req in queue {
         if list.iter().any(|item| item.request.app_id == req.app_id) {
             continue;
         }
-        list.push(PersistedDownload { request: req.clone(), paused: false });
+        list.push(PersistedDownload {
+            request: req.clone(),
+            paused: false,
+            paused_failure: false,
+            pause_error: None,
+        });
+    }
+    serde_json::to_vec_pretty(&list)
+}
+
+/// Encode explicit [`PersistedDownload`] entries (including `PausedFailure` state and
+/// dual-library targets) into JSON bytes, deduplicated by `app_id`.
+pub fn encode_persisted_queue(entries: &[PersistedDownload]) -> Result<Vec<u8>, serde_json::Error> {
+    let mut list: Vec<PersistedDownload> = Vec::new();
+    for entry in entries {
+        if list.iter().any(|existing| existing.request.app_id == entry.request.app_id) {
+            continue;
+        }
+        let mut normalized = entry.clone();
+        if normalized.paused_failure {
+            normalized.paused = true;
+        }
+        list.push(normalized);
     }
     serde_json::to_vec_pretty(&list)
 }
 
 /// Decode persisted downloads from JSON bytes.
-/// Accepts both `PersistedDownload` entries (with `"paused": true` or `"held": "paused"`)
-/// and legacy plain `InstallRequest` entries, ignoring malformed items safely.
+/// Accepts `PersistedDownload` entries (including `"paused": true`, `"paused_failure": true`,
+/// `"held": "paused"`, and `"held": "paused_failed"`) as well as legacy plain `InstallRequest`
+/// entries, ignoring malformed items safely.
 pub fn decode_queue(bytes: &[u8]) -> Option<Vec<PersistedDownload>> {
     let items: Vec<serde_json::Value> = serde_json::from_slice(bytes).ok()?;
     let mut out = Vec::new();
@@ -409,9 +450,24 @@ pub fn decode_queue(bytes: &[u8]) -> Option<Vec<PersistedDownload>> {
         if item.get("skip_auto").is_some() {
             continue;
         }
-        let held_paused = item.get("held").and_then(|v| v.as_str()) == Some("paused");
+        let held = item.get("held").and_then(|v| v.as_str()).map(str::to_owned);
+        let pause_storage = item
+            .get("pause_storage")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
         if let Ok(mut entry) = serde_json::from_value::<PersistedDownload>(item) {
-            if held_paused {
+            match held.as_deref() {
+                Some("paused") => entry.paused = true,
+                Some("paused_failed") => {
+                    entry.paused = true;
+                    entry.paused_failure = true;
+                    if entry.pause_error.is_none() {
+                        entry.pause_error = pause_storage;
+                    }
+                }
+                _ => {}
+            }
+            if entry.paused_failure {
                 entry.paused = true;
             }
             if !out.iter().any(|existing: &PersistedDownload| existing.request.app_id == entry.request.app_id) {
@@ -706,67 +762,65 @@ pub(crate) fn validate_install_library(req: &InstallRequest) -> Result<PathBuf, 
         || !req.library.is_absolute()
         || req.library.components().any(|c| matches!(c, Component::ParentDir))
     {
-        return Err(format!("Invalid install library path: {}", req.library.display()).into());
+        return Err(Failure::storage_message(format!(
+            "Invalid install library path: {}",
+            req.library.display()
+        )));
     }
     let meta = std::fs::metadata(&req.library).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            Failure::from(format!(
+            Failure::storage_message(format!(
                 "Selected install library is unavailable or unmounted: {} (will not fall back to internal storage)",
                 req.library.display()
             ))
         } else if e.kind() == std::io::ErrorKind::PermissionDenied {
-            Failure::from(format!(
+            Failure::storage_message(format!(
                 "Permission denied for selected install library: {} (will not fall back to internal storage)",
                 req.library.display()
             ))
         } else {
-            Failure::from(format!(
+            Failure::storage_message(format!(
                 "Selected install library is unavailable: {} ({e})",
                 req.library.display()
             ))
         }
     })?;
     if !meta.is_dir() {
-        return Err(format!(
+        return Err(Failure::storage_message(format!(
             "Selected install library is not a directory: {} (will not fall back to internal storage)",
             req.library.display()
-        )
-        .into());
+        )));
     }
     if meta.permissions().readonly() {
-        return Err(format!(
+        return Err(Failure::storage_message(format!(
             "Selected install library is read-only: {} (will not fall back to internal storage)",
             req.library.display()
-        )
-        .into());
+        )));
     }
     if req.library != req.steam_root {
         if let (Ok(canon_lib), Ok(canon_root)) = (std::fs::canonicalize(&req.library), std::fs::canonicalize(&req.steam_root)) {
             if canon_lib == canon_root || canon_lib.starts_with(&canon_root) {
-                return Err(format!(
+                return Err(Failure::storage_message(format!(
                     "Selected install library {} resolves inside internal storage {}; refusing silent redirect",
                     req.library.display(),
                     req.steam_root.display()
-                )
-                .into());
+                )));
             }
         }
     }
     let steamapps = req.library.join("steamapps");
     if let Ok(apps_meta) = std::fs::metadata(&steamapps) {
         if !apps_meta.is_dir() {
-            return Err(format!(
+            return Err(Failure::storage_message(format!(
                 "Selected install library steamapps is not a directory: {}",
                 steamapps.display()
-            )
-            .into());
+            )));
         }
         if apps_meta.permissions().readonly() {
-            return Err(format!(
+            return Err(Failure::storage_message(format!(
                 "Selected install library is read-only: {} (will not fall back to internal storage)",
                 steamapps.display()
-            )
-            .into());
+            )));
         }
     }
     Ok(steamapps.join("common"))
@@ -797,7 +851,7 @@ pub(crate) async fn run_tracked(
     let folder = install_folder_name(&app)?;
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let common = validate_install_library(&req)?;
-    let dir = depot::install::resolve_inside(&common, &folder).map_err(|e| e.to_string())?;
+    let dir = depot::install::resolve_inside(&common, &folder)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let old = installed_manifests(&placement.apps, req.app_id);
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -845,12 +899,12 @@ pub(crate) async fn run_tracked(
             }
         };
         let code = request_code(&conn, app.app_id, d.id, gid, &req.branch).await?;
-        let raw = cdn.manifest(d.id, gid, code).await.map_err(|e| e.to_string())?;
-        let mut manifest = depot::Manifest::from_cdn(&raw).map_err(|e| e.to_string())?;
+        let raw = cdn.manifest(d.id, gid, code).await?;
+        let mut manifest = depot::Manifest::from_cdn(&raw)?;
         if !matches_manifest(&manifest, d.id, gid) {
             return Err("Depot manifest identity mismatch".into());
         }
-        manifest.decrypt_names(&key).map_err(|e| e.to_string())?;
+        manifest.decrypt_names(&key)?;
         let old_manifest = old
             .iter()
             .find(|(dep, _)| *dep == d.id)
@@ -1673,6 +1727,7 @@ mod cancel_tests {
 
         // 1. Unmounted / missing SD card fails cleanly and never redirects to internal storage.
         let err = validate_install_library(&mk_req(missing_sd.clone())).unwrap_err();
+        assert!(err.is_storage());
         assert!(err.message.contains("unmounted") || err.message.contains("unavailable"));
         assert!(!missing_sd.exists(), "must not create missing SD card directory");
 
@@ -1755,6 +1810,86 @@ mod cancel_tests {
         assert!(decoded[1].paused);
 
         assert!(decode_queue(b"{not-an-array").is_none());
+    }
+
+    #[test]
+    fn persisted_queue_preserves_dual_library_targets_and_paused_failure_across_restart() {
+        let internal_root = PathBuf::from("/home/odin/.local/share/Steam");
+        let sd_lib = PathBuf::from("/run/media/odin/SDCARD/SteamLibrary");
+        let mk_req = |app_id: AppId, library: PathBuf| InstallRequest {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            target: None,
+            app_id,
+            library,
+            steam_root: internal_root.clone(),
+            branch: "public".into(),
+            language: "english".into(),
+            skip_dlc: vec![],
+            add_dlc: vec![],
+            platform: "windows".into(),
+        };
+
+        let internal_entry = PersistedDownload {
+            request: mk_req(100, internal_root.clone()),
+            paused: false,
+            paused_failure: true,
+            pause_error: None,
+        };
+        let sd_entry = PersistedDownload {
+            request: mk_req(200, sd_lib.clone()),
+            paused: true,
+            paused_failure: true,
+            pause_error: Some("The selected library is unavailable".into()),
+        };
+        let queued_sd = PersistedDownload {
+            request: mk_req(300, sd_lib.clone()),
+            paused: false,
+            paused_failure: false,
+            pause_error: None,
+        };
+
+        let bytes = encode_persisted_queue(&[internal_entry, sd_entry.clone(), queued_sd]).unwrap();
+        let decoded = decode_queue(&bytes).unwrap();
+        assert_eq!(decoded.len(), 3);
+
+        assert_eq!(decoded[0].request.app_id, 100);
+        assert_eq!(decoded[0].request.library, internal_root);
+        assert!(decoded[0].paused, "paused_failure implies paused");
+        assert!(decoded[0].paused_failure);
+        assert_eq!(decoded[0].pause_error, None);
+
+        assert_eq!(decoded[1].request.app_id, 200);
+        assert_eq!(decoded[1].request.library, sd_lib);
+        assert_ne!(decoded[1].request.library, decoded[1].request.steam_root);
+        assert!(decoded[1].paused);
+        assert!(decoded[1].paused_failure);
+        assert_eq!(decoded[1].pause_error.as_deref(), Some("The selected library is unavailable"));
+
+        assert_eq!(decoded[2].request.app_id, 300);
+        assert_eq!(decoded[2].request.library, sd_lib);
+        assert!(!decoded[2].paused);
+        assert!(!decoded[2].paused_failure);
+
+        // Also verify Odin held-queue `"held": "paused_failed"` + `"pause_storage"` format decodes identically.
+        let held_json = serde_json::json!([
+            {
+                "app_id": 400,
+                "library": "/run/media/odin/SDCARD/SteamLibrary",
+                "steam_root": "/home/odin/.local/share/Steam",
+                "branch": "public",
+                "language": "english",
+                "skip_dlc": [],
+                "held": "paused_failed",
+                "pause_storage": "The selected library is full"
+            }
+        ]);
+        let decoded_held = decode_queue(held_json.to_string().as_bytes()).unwrap();
+        assert_eq!(decoded_held.len(), 1);
+        assert_eq!(decoded_held[0].request.app_id, 400);
+        assert_eq!(decoded_held[0].request.library, sd_lib);
+        assert!(decoded_held[0].paused);
+        assert!(decoded_held[0].paused_failure);
+        assert_eq!(decoded_held[0].pause_error.as_deref(), Some("The selected library is full"));
     }
 }
 
