@@ -4,7 +4,7 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {fileURLToPath} from "node:url";
 import {Script} from "node:vm";
-import {buildSync} from "esbuild";
+import {build, buildSync} from "esbuild";
 
 const decky = fileURLToPath(new URL(".", import.meta.url));
 const hostScript = new Script(buildSync({
@@ -46,21 +46,68 @@ class FakeElement {
     this.children.splice(this.children.indexOf(child), 1);
     child.parentNode = null;
   }
+  get id() { return this.getAttribute("id") ?? ""; }
+  set id(v) { this.setAttribute("id", v); }
+  get className() { return this.getAttribute("class") ?? ""; }
+  set className(v) { this.setAttribute("class", v); }
   get tabIndex() { return Number(this.getAttribute("tabindex") ?? -1); }
   set tabIndex(i) { this.setAttribute("tabindex", i); }
   setAttribute(k, v) { this.attrs.set(k, String(v)); }
   removeAttribute(k) { this.attrs.delete(k); }
   getAttribute(k) { return this.attrs.get(k) ?? null; }
   hasAttribute(k) { return this.attrs.has(k); }
-  matches() { return false; }
-  closest() { return null; }
-  querySelectorAll() { return []; }
-  querySelector() { return null; }
+  matches(sel) {
+    if (!sel) return false;
+    return sel.split(",").some(part => {
+      const s = part.trim();
+      if (s.startsWith("#")) return this.id === s.slice(1);
+      const [tagPart, ...classes] = s.split(".");
+      if (tagPart && this.tagName.toLowerCase() !== tagPart.toLowerCase()) return false;
+      const own = this.className.split(/\s+/);
+      return classes.every(c => own.includes(c));
+    });
+  }
+  closest(sel) {
+    for (let el = this; el; el = el.parentNode) {
+      if (el.nodeType === 1 && el.matches?.(sel)) return el;
+    }
+    return null;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const visit = node => {
+      for (const child of node.children) {
+        if (child.nodeType === 1) {
+          if (child.matches(sel)) out.push(child);
+          visit(child);
+        }
+      }
+    };
+    visit(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; }
   getClientRects() { return this.isConnected ? [{left: 0, top: 0, right: 100, bottom: 32, width: 100, height: 32}] : []; }
   scrollIntoView() {}
-  addEventListener() {}
-  removeEventListener() {}
-  dispatchEvent() { return true; }
+  addEventListener(type, cb) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    this.listeners.get(type).add(cb);
+  }
+  removeEventListener(type, cb) {
+    this.listeners.get(type)?.delete(cb);
+  }
+  dispatchEvent(event) {
+    const evt = event && typeof event === "object" ? event : {type: String(event)};
+    evt.target ??= this;
+    evt.currentTarget = this;
+    evt.preventDefault ??= () => { evt.defaultPrevented = true; };
+    for (const cb of [...(this.listeners.get(evt.type) ?? [])]) cb.call(this, evt);
+    if (evt.bubbles && this.parentNode) this.parentNode.dispatchEvent(evt);
+    return !evt.defaultPrevented;
+  }
+  click() {
+    this.dispatchEvent({type: "click", bubbles: true, cancelable: true});
+  }
   focus() {}
 }
 
@@ -73,16 +120,26 @@ class FakeStorage {
   get length() { return this.#map.size; }
 }
 
-async function bootHost(t, {storage = null, exposeHeaders = true} = {}) {
+async function bootHost(t, {
+  storage = null,
+  exposeHeaders = true,
+  pluginFactory = null,
+  bootExtra = {},
+  script = hostScript,
+  customSetTimeout = null,
+  customClearTimeout = null,
+} = {}) {
   const document = new FakeElement("#document");
   document.nodeType = 9;
   document.createElement = name => new FakeElement(name, document);
   document.createTextNode = value => Object.assign(document.createElement("#text"), {nodeValue: value});
   document.head = document.createElement("head");
   document.body = document.activeElement = document.createElement("body");
+  document.appendChild(document.head);
   document.appendChild(document.body);
   const rootEl = document.body.appendChild(document.createElement("main"));
-  document.getElementById = id => id === "root" ? rootEl : null;
+  rootEl.id = "root";
+  document.getElementById = id => document.querySelector("#" + id);
 
   const localStorage = new FakeStorage();
   const packets = [];
@@ -91,9 +148,16 @@ async function bootHost(t, {storage = null, exposeHeaders = true} = {}) {
     static revokeObjectURL() {}
   };
   const env = {
-    console, queueMicrotask, setTimeout, clearTimeout, setImmediate, performance,
+    console, queueMicrotask,
+    setTimeout: customSetTimeout ?? setTimeout,
+    clearTimeout: customClearTimeout ?? clearTimeout,
+    setImmediate, performance,
     AbortController, EventTarget, URL: URLCtor, Blob: class {},
-    CustomEvent: class {}, FocusEvent: class {}, Event: class {}, PointerEvent: class {}, MouseEvent: class {},
+    CustomEvent: class { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
+    FocusEvent: class { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
+    Event: class { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
+    PointerEvent: class { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
+    MouseEvent: class { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
     HTMLInputElement: class {}, HTMLTextAreaElement: class {}, HTMLIFrameElement: class {},
     getComputedStyle: () => ({visibility: "visible"}),
     addEventListener() {}, removeEventListener() {},
@@ -101,7 +165,7 @@ async function bootHost(t, {storage = null, exposeHeaders = true} = {}) {
     MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } },
     require(id) {
       assert.equal(id, "fixture:host");
-      return () => ({content: "ok"});
+      return pluginFactory ? pluginFactory(env) : (() => ({content: "ok"}));
     },
     webkit: {messageHandlers: {aurora: {postMessage: raw => packets.push(JSON.parse(raw))}}},
   };
@@ -111,14 +175,14 @@ async function bootHost(t, {storage = null, exposeHeaders = true} = {}) {
   env.navigator = {userAgent: "Host fixture"};
   document.defaultView = env;
 
-  hostScript.runInNewContext(env);
+  script.runInNewContext(env);
   const bridge = env.AuroraDecky;
   t.after(() => bridge.dispose());
-  await bridge.boot({name: "fixture", source: "", language: "english", storage});
+  await bridge.boot({name: "fixture", source: "", language: "english", storage, ...bootExtra});
   await settle();
   const api = env.__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit.connect(2, "fixture");
   return {
-    bridge, api, localStorage, packets,
+    bridge, api, env, document, rootEl, localStorage, packets,
     sent: type => packets.filter(p => p.type === type),
   };
 }
@@ -208,4 +272,279 @@ test("storage_sync hydrates initial entries and emits identical val and value fi
   bridge.dispose();
   localStorage.setItem("after_dispose", "nope");
   assert.equal(sent("storage_sync").length, 4);
+});
+
+test("DKY-01 openFilePicker and openFilePickerV2 use exact 9-arg positional order and RegExp filter serialization", async t => {
+  const {bridge, api, sent} = await bootHost(t);
+
+  // 4-arg call: openFilePicker(0, "/home/deck", true, true) MUST set includeFolders: true
+  const p1 = api.openFilePicker(0, "/home/deck", true, true);
+  const req1 = sent("service").at(-1);
+  assert.equal(req1.method, "open_file_picker");
+  assert.deepEqual(req1.args, {
+    selectionType: 0,
+    startPath: "/home/deck",
+    includeFiles: true,
+    includeFolders: true,
+    defaultHidden: false,
+    allowAllFiles: true,
+  });
+  bridge.reply({id: req1.id, result: {path: "/home/deck/config.yaml", realpath: "/home/deck/config.yaml"}});
+  assert.deepEqual({...await p1}, {path: "/home/deck/config.yaml", realpath: "/home/deck/config.yaml"});
+
+  // Full 9-arg call with RegExp filter
+  const p2 = api.openFilePicker(1, "/home/deck/docs", false, true, /\.ya?ml$/i, ["yaml", "yml", 42], true, false, 3);
+  const req2 = sent("service").at(-1);
+  assert.deepEqual(req2.args, {
+    selectionType: 1,
+    startPath: "/home/deck/docs",
+    includeFiles: false,
+    includeFolders: true,
+    fileRegex: "\\.ya?ml$",
+    validFileExtensions: ["yaml", "yml"],
+    defaultHidden: true,
+    allowAllFiles: false,
+    max: 3,
+  });
+  bridge.reply({id: req2.id, result: {path: "/home/deck/docs"}});
+  await p2;
+
+  // openFilePickerV2 aligns identically with openFilePicker
+  const p3 = api.openFilePickerV2(0, "/home/deck", true, true, "^clash.*", ["json"], true, false, 2);
+  const req3 = sent("service").at(-1);
+  assert.deepEqual(req3.args, {
+    selectionType: 0,
+    startPath: "/home/deck",
+    includeFiles: true,
+    includeFolders: true,
+    fileRegex: "^clash.*",
+    validFileExtensions: ["json"],
+    defaultHidden: true,
+    allowAllFiles: false,
+    max: 2,
+  });
+  bridge.reply({id: req3.id, result: {path: "/home/deck/clash.json"}});
+  await p3;
+});
+
+test("DKY-03 renders plugin.title fallback and prefers plugin.titleView when present", async t => {
+  const first = await bootHost(t, {
+    pluginFactory: env => () => ({
+      title: env.React.createElement("span", {className: "legacy-title"}, "Legacy Title"),
+      content: env.React.createElement("div", null, "Body"),
+    }),
+  });
+  const titleEl1 = first.rootEl.querySelector(".plugin-title-view");
+  assert.ok(titleEl1, "plugin.title should render in .plugin-title-view when titleView is absent");
+  assert.equal(titleEl1.textContent, "Legacy Title");
+
+  const second = await bootHost(t, {
+    pluginFactory: env => () => ({
+      title: "Fallback Title",
+      titleView: env.React.createElement("span", {className: "custom-title"}, "TitleView Wins"),
+      content: env.React.createElement("div", null, "Body"),
+    }),
+  });
+  const titleEl2 = second.rootEl.querySelector(".plugin-title-view");
+  assert.ok(titleEl2);
+  assert.equal(titleEl2.textContent, "TitleView Wins");
+});
+
+test("DKY-03 sub-route navigation within same prefix preserves React state without remounting Boundary", async t => {
+  let mounts = 0;
+  let otherMounts = 0;
+  const {env, rootEl} = await bootHost(t, {
+    pluginFactory: env => api => {
+      const {React} = env;
+      function ClashPage() {
+        const [count] = React.useState(() => ++mounts);
+        return React.createElement("div", {className: "clash-page"}, `mount=${count} path=${env.Router.currentPath}`);
+      }
+      function OtherPage() {
+        const [count] = React.useState(() => ++otherMounts);
+        return React.createElement("div", {className: "other-page"}, `other=${count}`);
+      }
+      api.routerHook.addRoute("/decky-clash", ClashPage);
+      api.routerHook.addRoute("/other", OtherPage);
+      return {content: React.createElement("div", null, "Quick Panel")};
+    },
+  });
+
+  env.Router.Navigate("/decky-clash/manage");
+  assert.equal(mounts, 1);
+  assert.equal(rootEl.querySelector(".clash-page")?.textContent, "mount=1 path=/decky-clash/manage");
+
+  env.Router.Navigate("/decky-clash/upgrade");
+  assert.equal(mounts, 1, "switching sub-routes under the same registered prefix must NOT remount Boundary");
+  assert.equal(rootEl.querySelector(".clash-page")?.textContent, "mount=1 path=/decky-clash/upgrade");
+
+  env.Router.Navigate("/other");
+  assert.equal(otherMounts, 1, "switching to a different registered route mounts cleanly");
+  assert.equal(rootEl.querySelector(".other-page")?.textContent, "other=1");
+});
+
+test("DKY-03 interactive JSX toaster.toast supports ReactNode title/body/icon, duration clamp, dismiss, click and gamepad accept", async t => {
+  const scheduled = [];
+  const {api, env, rootEl} = await bootHost(t, {
+    customSetTimeout(fn, ms) {
+      if (typeof ms === "number" && ms >= 500) {
+        scheduled.push({fn, ms});
+        return {unref() {}};
+      }
+      return setTimeout(fn, ms);
+    },
+    customClearTimeout(id) {
+      if (id && typeof id.unref === "function") return;
+      clearTimeout(id);
+    },
+  });
+
+  // ReactNode title/body/icon + duration clamp below 1000ms
+  const handle = api.toaster.toast({
+    title: env.React.createElement("strong", null, "Update"),
+    body: env.React.createElement("em", null, "Ready"),
+    icon: env.React.createElement("span", {className: "toast-ico"}, "★"),
+    duration: 250,
+  });
+  await settle();
+  const toastEl = rootEl.querySelector(".aurora-toast");
+  assert.ok(toastEl, "toast should render inside React tree");
+  assert.equal(toastEl.tagName, "DIV");
+  assert.equal(toastEl.querySelector(".toast-ico")?.textContent, "★");
+  assert.equal(toastEl.querySelector(".aurora-toast-title")?.textContent, "Update");
+  assert.equal(toastEl.querySelector(".aurora-toast-body")?.textContent, "Ready");
+  assert.equal(scheduled.at(-1).ms, 1000, "duration below 1000ms must clamp to 1000ms");
+
+  handle.dismiss();
+  await settle();
+  assert.equal(rootEl.querySelector(".aurora-toast"), null, "dismiss() must hide toast immediately");
+
+  // Interactive onClick toast + duration clamp above 15000ms + gamepad accept
+  let clicked = 0;
+  api.toaster.toast({
+    title: "Clickable",
+    body: "Press A",
+    duration: 90000,
+    onClick: () => { clicked++; },
+  });
+  await settle();
+  assert.equal(scheduled.at(-1).ms, 15000, "duration above 15000ms must clamp to 15000ms");
+  const btn = rootEl.querySelector("button.aurora-toast-interactive");
+  assert.ok(btn, "onClick toast must render as an interactive button");
+  btn.dispatchEvent(new env.CustomEvent("aurora-gamepad", {detail: {key: "accept"}, cancelable: true}));
+  await settle();
+  assert.equal(clicked, 1, "gamepad accept must invoke toast onClick");
+  assert.equal(rootEl.querySelector(".aurora-toast"), null, "activating toast must dismiss it");
+});
+
+test("DKY-04 exposes frozen DeckyPluginLoader.deckyState and allowlisted DeckyBackend.call routes", async t => {
+  const {bridge, env, sent} = await bootHost(t, {
+    bootExtra: {plugins: [{name: "fixture", version: "1.0.0"}, {name: "other", version: "2.0.0"}]},
+  });
+
+  const state = env.DeckyPluginLoader.deckyState;
+  assert.ok(state, "DeckyPluginLoader.deckyState must exist");
+  assert.ok(Object.isFrozen(state), "deckyState must be frozen/read-only");
+  assert.equal(state.activePlugin, "fixture");
+  assert.equal(state.plugins.length, 2);
+  assert.equal(typeof state.setActivePlugin, "function");
+  state.setActivePlugin("other");
+  assert.equal(state.activePlugin, "fixture", "setActivePlugin is a safe read-only no-op");
+
+  for (const route of [
+    "loader/get_plugins",
+    "utilities/get_user_info",
+    "utilities/install_plugin",
+    "loader/reload_plugin",
+  ]) {
+    const pending = env.DeckyBackend.call(route, "arg1", 2);
+    const req = sent("service").at(-1);
+    assert.equal(req.method, "decky_backend_call");
+    assert.deepEqual(req.args, {route, args: ["arg1", 2]});
+    bridge.reply({id: req.id, result: {ok: true, route}});
+    assert.deepEqual({...await pending}, {ok: true, route});
+  }
+
+  const beforeDenied = sent("service").length;
+  await assert.rejects(() => env.DeckyBackend.call("utilities/execute_shell", "rm -rf /"), /not available/);
+  await assert.rejects(() => env.DeckyBackend.call("loader/uninstall_plugin", "fixture"), /not available/);
+  assert.equal(sent("service").length, beforeDenied, "non-allowlisted routes must never message host");
+});
+
+test("DKY-06 applies bounded themeCss into #aurora-theme on boot and live update", async t => {
+  const {bridge, document} = await bootHost(t, {
+    bootExtra: {themeCss: ":root{--decky-accent:#ff00aa;}"},
+  });
+  const styleEl = document.getElementById("aurora-theme");
+  assert.ok(styleEl, "#aurora-theme style element must be created on boot");
+  assert.equal(styleEl.tagName, "STYLE");
+  assert.equal(styleEl.textContent, ":root{--decky-accent:#ff00aa;}");
+
+  bridge.update({themeCss: ":root{--decky-accent:#00ffaa;}"});
+  assert.equal(document.querySelectorAll("#aurora-theme").length, 1, "must reuse existing #aurora-theme element");
+  assert.equal(styleEl.textContent, ":root{--decky-accent:#00ffaa;}");
+
+  const huge = "a".repeat(40000);
+  bridge.update({themeCss: huge});
+  assert.equal(styleEl.textContent.length, 32768, "themeCss must be bounded to 32768 chars");
+
+  bridge.update({themeCss: 12345});
+  assert.equal(styleEl.textContent.length, 32768, "non-string themeCss must be ignored");
+});
+
+test("DKY-02 wires installLoopbackFetch, forwards http_chunk/http_close bridge frames, and disposes cleanly", async t => {
+  const mockTransportPlugin = {
+    name: "mock-loopback-transport",
+    setup(build) {
+      build.onResolve({filter: /^\.\/transport\.js$/}, () => ({path: "mock-transport", namespace: "mock"}));
+      build.onLoad({filter: /.*/, namespace: "mock"}, () => ({
+        contents: `
+          export function installTransport(global, warn, localBridge) {
+            global.__wsReceived = [];
+            return {
+              receive(data) { global.__wsReceived.push(data); },
+              dispose() { global.__wsDisposed = true; },
+            };
+          }
+          export function installLoopbackFetch(global, opts) {
+            global.__loopbackOpts = opts;
+            global.__httpFrames = [];
+            global.__httpDisposed = false;
+            return {
+              handleBridge(data) { global.__httpFrames.push(data); },
+              dispose() { global.__httpDisposed = true; },
+            };
+          }
+        `,
+        loader: "js",
+      }));
+    },
+  };
+  const mockedScript = new Script((await build({
+    absWorkingDir: decky, entryPoints: ["host.jsx"], bundle: true, write: false,
+    platform: "browser", jsx: "automatic", loader: {".css": "text"}, target: "safari17",
+    supported: {"dynamic-import": false}, define: {"process.env.NODE_ENV": '"production"'},
+    plugins: [mockTransportPlugin],
+  })).outputFiles[0].text, {filename: "host-loopback-fixture.js"});
+
+  const {bridge, env, sent} = await bootHost(t, {script: mockedScript});
+  assert.equal(typeof env.__loopbackOpts?.request, "function");
+  assert.equal(typeof env.__loopbackOpts?.warn, "function");
+
+  bridge.bridge({kind: "http_chunk", id: 7, data: '{"ok":true}\n'});
+  bridge.bridge({kind: "http_close", id: 7});
+  bridge.bridge({id: 1, event: "message", data: "ws-msg"});
+
+  assert.deepEqual([...env.__httpFrames], [
+    {kind: "http_chunk", id: 7, data: '{"ok":true}\n'},
+    {kind: "http_close", id: 7},
+  ]);
+  assert.deepEqual([...env.__wsReceived], [{id: 1, event: "message", data: "ws-msg"}]);
+
+  env.__loopbackOpts.warn();
+  assert.equal(sent("warning").at(-1)?.code, "loopback_fetch_unavailable");
+
+  bridge.dispose();
+  assert.equal(env.__httpDisposed, true, "dispose() must call httpFetch.dispose()");
+  assert.equal(env.__wsDisposed, true, "dispose() must call transport.dispose()");
 });
