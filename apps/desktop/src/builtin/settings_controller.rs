@@ -802,25 +802,10 @@ impl ControllerPage {
         let before = cfg.clone();
 
         let snapshot = client::poll_controllers();
-        if !snapshot.controllers.is_empty() {
-            let active_input = snapshot.controllers.iter().any(|c| {
-                let l = &c.live;
-                l.buttons != 0
-                    || l.raw_lx.abs() > 0.05_f32
-                    || l.raw_ly.abs() > 0.05_f32
-                    || l.raw_rx.abs() > 0.05_f32
-                    || l.raw_ry.abs() > 0.05_f32
-                    || l.raw_lt > 0.05_f32
-                    || l.raw_rt > 0.05_f32
-            });
-            let cadence = if active_input {
-                Duration::from_millis(33)
-            } else {
-                Duration::from_millis(250)
-            };
+        let visible = ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true));
+        let active_input = has_active_controller_input(&snapshot.controllers);
+        if let Some(cadence) = controller_poll_cadence(visible, !snapshot.controllers.is_empty(), active_input) {
             ui.ctx().request_repaint_after(cadence);
-        } else {
-            ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
 
         self.detected_controllers_ui(ui, t, &snapshot, &cfg);
@@ -2770,6 +2755,32 @@ fn motion_axis_group(ui: &mut Ui, t: &Theme, title: &str, vals: [f32; 3], scale:
     }
 }
 
+fn has_active_controller_input(controllers: &[DetectedController]) -> bool {
+    controllers.iter().any(|c| {
+        let l = &c.live;
+        l.buttons != 0
+            || l.raw_lx.abs() > 0.15_f32
+            || l.raw_ly.abs() > 0.15_f32
+            || l.raw_rx.abs() > 0.15_f32
+            || l.raw_ry.abs() > 0.15_f32
+            || l.raw_lt > 0.10_f32
+            || l.raw_rt > 0.10_f32
+    })
+}
+
+fn controller_poll_cadence(visible: bool, has_controllers: bool, active_input: bool) -> Option<Duration> {
+    if !visible {
+        return None;
+    }
+    Some(if !has_controllers {
+        Duration::from_millis(1000)
+    } else if active_input {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_millis(500)
+    })
+}
+
 #[cfg(test)]
 mod controller_hardening_tests {
     use super::*;
@@ -3064,5 +3075,26 @@ mod controller_hardening_tests {
         assert_eq!(client::controller_settings().calibration_for(&key_a).left_deadzone, 0.32);
 
         client::set_controller_settings(ControllerSettings::default());
+    }
+
+    #[test]
+    fn controller_poll_cadence_suppresses_unfocused_and_idle_drift() {
+        assert_eq!(controller_poll_cadence(false, false, false), None);
+        assert_eq!(controller_poll_cadence(false, true, true), None);
+        assert_eq!(controller_poll_cadence(true, false, false), Some(Duration::from_millis(1000)));
+        assert_eq!(controller_poll_cadence(true, true, false), Some(Duration::from_millis(500)));
+        assert_eq!(controller_poll_cadence(true, true, true), Some(Duration::from_millis(50)));
+
+        let mut pad = make_pad("ds5", "DualSense", 0x054c, 0x0ce6, "SDL3", true, true);
+        pad.live.raw_lx = 0.08;
+        pad.live.raw_lt = 0.05;
+        assert!(!has_active_controller_input(std::slice::from_ref(&pad)));
+
+        pad.live.raw_lx = 0.25;
+        assert!(has_active_controller_input(std::slice::from_ref(&pad)));
+
+        pad.live.raw_lx = 0.0;
+        pad.live.buttons = 1;
+        assert!(has_active_controller_input(std::slice::from_ref(&pad)));
     }
 }
