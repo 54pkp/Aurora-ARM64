@@ -701,7 +701,12 @@ fn is_benign_npu_read_method(method: &str) -> bool {
         return false;
     }
     let lower = method.to_ascii_lowercase();
-    if lower.contains("power") || lower.contains("clock") || lower.contains("mode") || lower.contains("profile") {
+    if !lower.contains("update")
+        || lower.contains("power")
+        || lower.contains("clock")
+        || lower.contains("mode")
+        || lower.contains("profile")
+    {
         return false;
     }
     const READ_PREFIXES: &[&str] = &[
