@@ -298,7 +298,7 @@ pub(super) fn storage_row(
     if state.steam_id == 0 || state.phase != client::state::Phase::LoggedIn || f.app.demo || f.app.exiting {
         return false;
     }
-    let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, *y), vec2(width, 58.0 * f.s));
+    let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, *y), vec2(width, (58.0 * f.s).max(44.0)));
     let hit = compact_row(
         bp, ui, f, Id::unique(("manage-recovery-storage", state.steam_id, id)),
         rect, icons::DRIVES, t!("Open storage settings"), "",
@@ -352,7 +352,18 @@ pub(super) fn show(
             .unwrap_or_else(|| i18n::tr(key).to_owned()),
         Summary::Queued(n) => t!("Queued · position {n}", n = n),
         Summary::Paused => t!("Paused").to_owned(),
-        Summary::PausedFailure | Summary::Review => held
+        Summary::PausedFailure => {
+            let detail = held.map(|row| crate::builtin::downloads::held_ui::hold_reason(&row.reason));
+            match detail {
+                Some(msg) if !msg.trim().is_empty() => format!(
+                    "{}  ·  {}",
+                    t!("Download paused after an error. Resume or review in Downloads."),
+                    msg
+                ),
+                _ => t!("Download paused after an error. Resume or review in Downloads.").to_owned(),
+            }
+        }
+        Summary::Review => held
             .map(|row| crate::builtin::downloads::held_ui::hold_reason(&row.reason))
             .unwrap_or_else(|| t!("Review the pending task in Downloads first.").to_owned()),
         Summary::Waiting => t!("Waiting for the library or automatic downloads").to_owned(),
@@ -401,7 +412,7 @@ pub(super) fn show(
     if !summary.opens_downloads() {
         return false;
     }
-    let row = Rect::from_min_size(pos2(left, *y), vec2(width, 58.0 * s));
+    let row = Rect::from_min_size(pos2(left, *y), vec2(width, (58.0 * s).max(44.0)));
     let hit = compact_row(
         bp,
         ui,
@@ -729,4 +740,15 @@ fn progress_fraction_clamps_and_handles_large_transfers() {
     assert_eq!(Summary::Moving((0, 0)).progress_fraction(), None);
     assert_eq!(Summary::Incomplete.progress_fraction(), None);
     assert_eq!(Summary::Queued(1).progress_fraction(), None);
+}
+
+#[cfg(test)]
+#[test]
+fn progress_fraction_clamps_extreme_u64_and_paused_failure_hides_bar() {
+    assert_eq!(Summary::Transfer("Downloading", (u64::MAX, u64::MAX)).progress_fraction(), Some(1.0));
+    assert_eq!(Summary::Transfer("Downloading", (u64::MAX, 100)).progress_fraction(), Some(1.0));
+    assert_eq!(Summary::Transfer("Downloading", (0, u64::MAX)).progress_fraction(), Some(0.0));
+    assert_eq!(Summary::PausedFailure.progress_fraction(), None);
+    assert_eq!(Summary::PausedFailure.bytes(), None);
+    assert!(Summary::PausedFailure.opens_downloads());
 }

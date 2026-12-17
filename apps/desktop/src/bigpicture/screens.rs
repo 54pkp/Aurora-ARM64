@@ -451,6 +451,150 @@ fn main_button(a: MainAction, target: GameButton, waiting_for_steam: bool) -> (S
     }
 }
 
+/// Decide whether to display the read-only Dynamic Collections discovery chip/row
+/// in Big Picture Library (`L03.09`).
+fn dynamic_collection_chip_copy(demo: bool, dynamic_count: usize) -> Option<(String, &'static str)> {
+    if demo || dynamic_count == 0 {
+        return None;
+    }
+    Some((
+        t!("Dynamic collections ({n})", n = dynamic_count),
+        t!("Dynamic collection rules are read-only in Aurora"),
+    ))
+}
+
+fn is_cancelled_download_msg(error: Option<&str>) -> bool {
+    error.map(str::trim).is_some_and(|s| {
+        s.eq_ignore_ascii_case("cancelled")
+            || s.eq_ignore_ascii_case("canceled")
+            || s.eq_ignore_ascii_case("download canceled.")
+            || s.eq_ignore_ascii_case("download cancelled.")
+    })
+}
+
+/// Ensure Game Detail primary button NEVER reverts to a misleading `"Install"`
+/// CTA while a failed, paused, or held download job sits in `state` (`L08.06`).
+fn reconcile_detail_download_action(
+    action: MainAction,
+    state: &client::State,
+    id: AppId,
+) -> MainAction {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let held_action = state
+        .held
+        .rows
+        .iter()
+        .find(|row| row.request.app_id == id)
+        .map(|row| match &row.reason {
+            client::download::held::Reason::Saved => MainAction::Queued,
+            client::download::held::Reason::Paused => MainAction::DownloadIssue {
+                paused: true,
+                failed: false,
+            },
+            client::download::held::Reason::PausedFailure(_) => MainAction::DownloadIssue {
+                paused: true,
+                failed: true,
+            },
+            _ => MainAction::DownloadIssue {
+                paused: false,
+                failed: true,
+            },
+        })
+        .or_else(|| {
+            state
+                .held
+                .paused
+                .as_ref()
+                .filter(|(app, _)| *app == id)
+                .map(|_| MainAction::DownloadIssue {
+                    paused: true,
+                    failed: true,
+                })
+        });
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let held_action: Option<MainAction> = None;
+
+    match action {
+        MainAction::DownloadIssue { paused, failed } => {
+            if let Some(MainAction::DownloadIssue {
+                paused: h_paused,
+                failed: h_failed,
+            }) = held_action
+            {
+                MainAction::DownloadIssue {
+                    paused: paused || h_paused,
+                    failed: failed || h_failed,
+                }
+            } else {
+                MainAction::DownloadIssue { paused, failed }
+            }
+        }
+        MainAction::Install | MainAction::Update | MainAction::StorePage => {
+            if let Some(resolved) = held_action {
+                return resolved;
+            }
+            if state.download_queue.contains(&id) {
+                return MainAction::Queued;
+            }
+            if let Some(d) = state.downloads.get(&id)
+                && d.phase == model::DownloadPhase::Failed
+                && !is_cancelled_download_msg(d.error.as_deref())
+            {
+                return MainAction::DownloadIssue {
+                    paused: d.paused,
+                    failed: true,
+                };
+            }
+            action
+        }
+        other => other,
+    }
+}
+
+/// Localized subtitle for Game Detail mirroring the Downloads queue status
+/// whenever a download is paused after an error or failed (`L08.06`).
+fn detail_download_issue_subtitle(
+    action: MainAction,
+    state: &client::State,
+    id: AppId,
+) -> Option<&'static str> {
+    let resolved = reconcile_detail_download_action(action, state, id);
+    match resolved {
+        MainAction::DownloadIssue { failed: true, .. } => {
+            Some(t!("Download paused after an error. Resume or review in Downloads."))
+        }
+        MainAction::DownloadIssue {
+            paused: true,
+            failed: false,
+        } => Some(t!("Paused")),
+        _ => None,
+    }
+}
+
+/// Extract a sanitized missing saved compatibility tool name from a cached
+/// launch-mode preview error (`G02a.06`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn detect_missing_compat_tool(mode: Option<&Result<client::LaunchMode, String>>) -> Option<String> {
+    let err = mode?.as_ref().err()?;
+    let raw = client::missing_compat_tool_name(err)?;
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(96)
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Build ordered `(title, body, pinned)` preview rows for `paint_game_notes_card`
+/// from cached `local::notes::GameNotes` (pinned first, newest updated first).
+fn game_notes_preview_rows(doc: &local::notes::GameNotes) -> Vec<(&str, &str, bool)> {
+    doc.sorted_notes()
+        .into_iter()
+        .map(|n| (n.title.as_str(), n.body.as_str(), n.pinned))
+        .collect()
+}
+
 #[test]
 fn detail_main_button_reflects_failed_and_paused_download_issue() {
     let (install_label, _, _, _) = main_button(MainAction::Install, GameButton::Normal, false);
@@ -613,7 +757,7 @@ fn cached_game_notes(ui: &Ui, steam_id: u64, app_id: AppId) -> std::sync::Arc<lo
     }
     let loaded = if steam_id != 0 && app_id != 0 {
         local::notes::NotesStore::default_store()
-            .and_then(|store| store.load(steam_id, app_id))
+            .and_then(|store| store.load_or_recover(steam_id, app_id).map(|(doc, _)| doc))
             .unwrap_or_else(|_| local::notes::GameNotes::empty(steam_id, app_id))
     } else {
         local::notes::GameNotes::empty(steam_id, app_id)
@@ -1932,6 +2076,12 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
     };
 
     let old = view.filters;
+    let dynamic_count = if f.app.demo {
+        0
+    } else {
+        with_library(f.app, f.actions, |lib, ctx| lib.visible_dynamic_collections_for(ctx.state).len()).unwrap_or(0)
+    };
+    let dynamic_chip = dynamic_collection_chip_copy(f.app.demo, dynamic_count);
     if steam_skin {
         use super::steam_skin_library as ssl;
         let (n_installed, n_all, n_favorites, first_collection) = {
@@ -2085,6 +2235,43 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
         }
         y += bar_h + 14.0 * s;
         x = left;
+        if let Some((ref dyn_title, dyn_sub)) = dynamic_chip {
+            let row_h = (52.0 * s).max(44.0);
+            let row_rect = Rect::from_min_size(pos2(left, y), vec2((right - left).max(160.0), row_h));
+            let hit = compact_row(
+                bp,
+                ui,
+                f,
+                Id::unique("bp-lib-dynamic-collections"),
+                row_rect,
+                icons::TAG,
+                dyn_title,
+                t!("Read only"),
+            );
+            y = row_rect.bottom() + 6.0 * s;
+            y = paint::wrapped(
+                ui.painter(),
+                pos2(left + 4.0 * s, y),
+                dyn_sub,
+                w::font(16.0 * s),
+                ssl::STEAM_TEXT_SECONDARY,
+                (right - left - 8.0 * s).max(120.0),
+                2,
+            )
+            .bottom()
+                + 12.0 * s;
+            if hit.activated {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    bp.open(Page::DeviceCollections(f.app.state.steam_id, None), f.now);
+                    return y - top + 100.0 * s;
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                {
+                    f.actions.push(Action::Toast(dyn_sub.to_owned()));
+                }
+            }
+        }
     } else {
         for (value, icon, label) in &chips {
             let on = current == *value;
@@ -2105,6 +2292,29 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
             && place_chip(bp, ui, f, Id::unique("bp-device-collections"), Some(icons::TAG), t!("Collections on this device"), Kind::Secondary, &mut x, &mut y) {
             bp.open(Page::DeviceCollections(f.app.state.steam_id, None), f.now);
             return y - top + 100.0 * s;
+        }
+        if let Some((ref dyn_title, dyn_sub)) = dynamic_chip
+            && place_chip(
+                bp,
+                ui,
+                f,
+                Id::unique("bp-lib-dynamic-collections"),
+                Some(icons::TAG),
+                dyn_title,
+                Kind::Secondary,
+                &mut x,
+                &mut y,
+            )
+        {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                bp.open(Page::DeviceCollections(f.app.state.steam_id, None), f.now);
+                return y - top + 100.0 * s;
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            {
+                f.actions.push(Action::Toast(dyn_sub.to_owned()));
+            }
         }
         if pages > 1 {
             let label = format!("{} · {}/{}", t!("Collections"), view.collection_page + 1, pages);
@@ -2219,6 +2429,21 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
         }
     }
     y += 96.0 * s;
+    if !steam_skin
+        && let Some((_, dyn_sub)) = dynamic_chip
+    {
+        y = paint::wrapped(
+            ui.painter(),
+            pos2(left, y),
+            dyn_sub,
+            w::font(18.0 * s),
+            f.t.text_dim,
+            (right - left).max(120.0),
+            2,
+        )
+        .bottom()
+            + 12.0 * s;
+    }
     let had_query = !bp.library_query.trim().is_empty();
     y = library_search_box(bp, ui, f, y);
     let searching = !bp.library_query.trim().is_empty();
@@ -2952,6 +3177,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     }
 
     let action = with_library(f.app, f.actions, |lib, cx| lib.action_for_copy(cx, id, installed.as_ref())).unwrap_or(MainAction::StorePage);
+    let action = reconcile_detail_download_action(action, &f.app.state, id);
     if f.y {
         bp.open(Page::GameManage(id), f.now);
     }
@@ -2984,11 +3210,15 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
                 MainAction::Play => ssd::PrimaryActionKind::Play,
                 MainAction::Install => ssd::PrimaryActionKind::Install,
                 MainAction::Update => ssd::PrimaryActionKind::Update,
-                MainAction::Busy { .. } | MainAction::Finishing => ssd::PrimaryActionKind::ResumeDownload,
+                MainAction::Busy { .. }
+                | MainAction::DownloadIssue { .. }
+                | MainAction::Queued => ssd::PrimaryActionKind::ResumeDownload,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                MainAction::Finishing => ssd::PrimaryActionKind::ResumeDownload,
                 _ => ssd::PrimaryActionKind::Install,
             }
         };
-        let btn_h = 56.0 * s;
+        let btn_h = (56.0 * s).max(44.0);
         let btn_w = (224.0 * s).max(paint::pill_width(ui, true, &label, s * 0.9));
         let rect = Rect::from_min_size(pos2(left, y + 8.0 * s), vec2(btn_w, btn_h));
         let hit = bp.focus.item(ui, main_id, rect, ui.clip_rect(), Place::Page);
@@ -3137,6 +3367,25 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     }
     y += 72.0 * s + 44.0 * s;
 
+    if let Some(issue_sub) = detail_download_issue_subtitle(action, &f.app.state, id) {
+        let accent = if matches!(action, MainAction::DownloadIssue { failed: true, .. }) {
+            f.t.away
+        } else {
+            f.t.text_dim
+        };
+        y = paint::wrapped(
+            ui.painter(),
+            pos2(left, y),
+            issue_sub,
+            w::font_medium(20.0 * s),
+            accent,
+            (right - left).max(120.0),
+            3,
+        )
+        .bottom()
+            + 16.0 * s;
+    }
+
     if !f.app.demo {
         if let Some(badge) = super::identity::borrowed_badge(&f.app.state, id) {
             let pill_text = format!("{} {}", icons::USERS, badge.pill);
@@ -3211,6 +3460,53 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         let text = format!("{} · {}", t!("Launch preview"), hint);
         let note = paint::wrapped(ui.painter(), pos2(left, y), &text, w::font(20.0 * s), f.t.text_dim, right - left, usize::MAX);
         y = note.bottom() + 18.0 * s;
+        #[cfg(target_os = "linux")]
+        if let Some(missing_tool) = detect_missing_compat_tool(mode.as_ref())
+            && !bp.in_game()
+            && f.app.state.launching.is_none()
+            && f.app.state.playing.is_none()
+        {
+            let reset_key = Id::unique(("bp-game-reset-compat", f.app.state.steam_id, id));
+            let reset_rect = Rect::from_min_size(
+                pos2(left, y),
+                vec2((right - left).min(950.0 * s), (56.0 * s).max(44.0)),
+            );
+            let reset_hit = compact_row(
+                bp,
+                ui,
+                f,
+                reset_key,
+                reset_rect,
+                icons::REFRESH,
+                t!("Reset compatibility preference"),
+                &missing_tool,
+            );
+            y = reset_rect.bottom() + 16.0 * s;
+            if reset_hit.activated
+                && ui.is_enabled()
+                && !bp.launch_dialog
+                && bp.menu.is_none()
+                && bp.quick_access.is_none()
+                && super::handoff::focused(ui.ctx())
+            {
+                match client::runtime_config::set_compat_tool(id, None) {
+                    Ok(_) => {
+                        bp.compat_cache = None;
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        {
+                            client::odin_display::forget_launch_preview(id, &game.install_dir);
+                            bp.odin_display_cache = None;
+                        }
+                        let _ = client::launch_mode_peek(app, &game.install_dir);
+                        f.actions.push(Action::Toast(t!("Reset compatibility preference").into()));
+                        ui.ctx().request_repaint();
+                    }
+                    Err(err) => {
+                        f.actions.push(Action::Toast(compat_tool_save_error(&err)));
+                    }
+                }
+            }
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if action == MainAction::Play && !bp.in_game() && f.app.state.launching.is_none() && f.app.state.playing.is_none() {
             // An external library or a missing tool can return while the cached
@@ -3412,11 +3708,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         };
 
         let notes_doc = cached_game_notes(ui, f.app.state.steam_id, id);
-        let sorted_notes = notes_doc.sorted_notes();
-        let note_rows: Vec<(&str, &str, bool)> = sorted_notes
-            .iter()
-            .map(|n| (n.title.as_str(), n.body.as_str(), n.pinned))
-            .collect();
+        let note_rows = game_notes_preview_rows(&notes_doc);
 
         let card_h = 112.0 * s;
         let full_w = (right - left).max(200.0);
@@ -3435,6 +3727,40 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             let notes_rect = Rect::from_min_size(pos2(left, y), vec2(full_w, card_h));
             ssd::paint_game_notes_card(&p, notes_rect, &note_rows, zh);
             y += card_h + 20.0 * s;
+        }
+    } else if !f.app.demo && f.app.state.steam_id != 0 {
+        let notes_doc = cached_game_notes(ui, f.app.state.steam_id, id);
+        let note_rows = game_notes_preview_rows(&notes_doc);
+        if let Some((first_title, first_body, _)) = note_rows.first() {
+            let summary = if !first_title.trim().is_empty() {
+                first_title.trim()
+            } else {
+                first_body.trim()
+            };
+            if !summary.is_empty() {
+                let header = format!("{}  {} ({})", icons::NOTE, t!("Game notes"), note_rows.len());
+                paint::line(
+                    &p,
+                    pos2(left, y),
+                    Align2::LEFT_TOP,
+                    &header,
+                    w::font_semibold(19.0 * s),
+                    f.t.text,
+                    (right - left).max(120.0),
+                );
+                y += 28.0 * s;
+                y = paint::wrapped(
+                    &p,
+                    pos2(left, y),
+                    summary,
+                    w::font(18.0 * s),
+                    f.t.text_dim,
+                    (right - left).max(120.0),
+                    2,
+                )
+                .bottom()
+                    + 18.0 * s;
+            }
         }
     }
     if !list.is_empty() {
@@ -3575,6 +3901,36 @@ fn compatibility_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         let text = t!("The saved compatibility choice is unavailable for this installation.");
         let warning = paint::wrapped(ui.painter(), pos2(left, y), text, w::font(20.0 * s), f.t.text_dim, width, usize::MAX);
         y = warning.bottom() + 16.0 * s;
+        if let Some(saved) = current.as_deref() {
+            let reset_rect = Rect::from_min_size(pos2(left, y), vec2(width.min(950.0 * s), (52.0 * s).max(44.0)));
+            let reset_hit = compact_row(
+                bp,
+                ui,
+                f,
+                Id::unique(("bp-compatibility-reset", id)),
+                reset_rect,
+                icons::REFRESH,
+                t!("Reset compatibility preference"),
+                saved,
+            );
+            y = reset_rect.bottom() + 14.0 * s;
+            if reset_hit.activated {
+                match client::runtime_config::set_compat_tool(id, None) {
+                    Ok(_) => {
+                        bp.compat_cache = None;
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        {
+                            bp.odin_display_cache = None;
+                        }
+                        f.actions.push(Action::Toast(t!("Reset compatibility preference").into()));
+                        ui.ctx().request_repaint();
+                    }
+                    Err(err) => {
+                        f.actions.push(Action::Toast(compat_tool_save_error(&err)));
+                    }
+                }
+            }
+        }
     } else if builds.is_empty() && !matches!(native, Some((_, false))) {
         let text = t!("No installed Proton versions found.");
         paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, text, w::font(20.0 * s), f.t.text_dim, width);
@@ -8355,5 +8711,112 @@ mod steam_skin_screens_tests {
         let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "read-only fs");
         let msg = compat_tool_save_error(&err);
         assert!(msg.contains("read-only fs"), "unexpected message: {msg}");
+    }
+
+    #[test]
+    fn dynamic_collection_chip_visibility_and_copy() {
+        assert_eq!(dynamic_collection_chip_copy(false, 0), None);
+        assert_eq!(dynamic_collection_chip_copy(true, 3), None);
+        let (title, subtitle) = dynamic_collection_chip_copy(false, 3).expect("visible when count > 0");
+        assert!(title.contains('3'), "expected count in title: {title}");
+        assert!(!subtitle.is_empty());
+    }
+
+    #[test]
+    fn detail_download_parity_never_reverts_to_install_on_failed_paused_or_held() {
+        let id = 420u32;
+        let mut state = client::State::default();
+
+        // Failed (non-cancelled) download must never revert to Install.
+        state.downloads.insert(
+            id,
+            model::DownloadStatus {
+                app_id: id,
+                phase: model::DownloadPhase::Failed,
+                paused: true,
+                error: Some("HTTP 403".into()),
+                ..Default::default()
+            },
+        );
+        let resolved = reconcile_detail_download_action(MainAction::Install, &state, id);
+        assert_eq!(resolved, MainAction::DownloadIssue { paused: true, failed: true });
+        let (btn_label, _, _, _) = main_button(resolved, GameButton::Normal, false);
+        let (install_label, _, _, _) = main_button(MainAction::Install, GameButton::Normal, false);
+        assert_ne!(btn_label, install_label);
+        assert!(detail_download_issue_subtitle(MainAction::Install, &state, id).is_some());
+
+        // Failed unpaused download also stays DownloadIssue.
+        state.downloads.get_mut(&id).unwrap().paused = false;
+        assert_eq!(
+            reconcile_detail_download_action(MainAction::Install, &state, id),
+            MainAction::DownloadIssue { paused: false, failed: true }
+        );
+        assert!(detail_download_issue_subtitle(MainAction::Install, &state, id).is_some());
+
+        // Explicit user cancellation does not trigger a failure issue.
+        state.downloads.get_mut(&id).unwrap().error = Some("cancelled".into());
+        assert_eq!(
+            reconcile_detail_download_action(MainAction::Install, &state, id),
+            MainAction::Install
+        );
+        assert_eq!(detail_download_issue_subtitle(MainAction::Install, &state, id), None);
+
+        // Queued job never reverts to Install.
+        state.downloads.clear();
+        state.download_queue.push(id);
+        assert_eq!(
+            reconcile_detail_download_action(MainAction::Install, &state, id),
+            MainAction::Queued
+        );
+
+        // Paused without failure shows paused subtitle.
+        state.download_queue.clear();
+        let paused_only = MainAction::DownloadIssue { paused: true, failed: false };
+        assert!(detail_download_issue_subtitle(paused_only, &state, id).is_some());
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            state.held.paused = Some((id, local::odin_storage::StorageError::Unavailable));
+            assert_eq!(
+                reconcile_detail_download_action(MainAction::Install, &state, id),
+                MainAction::DownloadIssue { paused: true, failed: true }
+            );
+            assert!(detail_download_issue_subtitle(MainAction::Install, &state, id).is_some());
+        }
+    }
+
+    #[test]
+    fn detect_missing_compat_tool_sanitizes_and_ignores_unrelated_errors() {
+        let missing = Err(client::format_missing_compat_tool("Proton 9.0\n\x07"));
+        assert_eq!(detect_missing_compat_tool(Some(&missing)).as_deref(), Some("Proton 9.0"));
+
+        let unrelated: Result<client::LaunchMode, String> = Err("generic io error".into());
+        assert_eq!(detect_missing_compat_tool(Some(&unrelated)), None);
+        assert_eq!(detect_missing_compat_tool(None), None);
+    }
+
+    #[test]
+    fn game_notes_preview_rows_orders_pinned_first() {
+        let mut doc = local::notes::GameNotes::empty(76561198000000001, 570);
+        doc.notes.push(local::notes::NoteEntry {
+            id: 1,
+            title: "Regular".into(),
+            body: "body 1".into(),
+            pinned: false,
+            created_at: 10,
+            updated_at: 20,
+        });
+        doc.notes.push(local::notes::NoteEntry {
+            id: 2,
+            title: "Pinned".into(),
+            body: "body 2".into(),
+            pinned: true,
+            created_at: 5,
+            updated_at: 10,
+        });
+        let rows = game_notes_preview_rows(&doc);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], ("Pinned", "body 2", true));
+        assert_eq!(rows[1], ("Regular", "body 1", false));
     }
 }
