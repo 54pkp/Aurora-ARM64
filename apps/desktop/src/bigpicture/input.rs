@@ -158,6 +158,7 @@ impl super::BigPicture {
     fn discard_root_input(&mut self) {
         drop(self.quick_access.take());
         self.menu = None;
+        self.guide_chord_sheet = false;
         self.cloud_conflict.close();
         self.queued.clear();
         self.drafts.cancel_confirmation();
@@ -251,6 +252,8 @@ pub enum PadEvent {
     ConfirmDown(bool, Option<Instant>),
     /// How many controllers are connected now.
     Connected(usize),
+    /// Whether a controller is holding Guide long enough to display the shortcut chord sheet.
+    GuideChordSheet(bool),
 }
 
 // XInput / client::pads button bits.
@@ -448,6 +451,9 @@ struct HeldDirections {
     /// Guide button held: Guide + A emits QuickAccess, Guide + X emits ToggleOsk.
     guide_down: bool,
     guide_chorded: bool,
+    /// Deadline after holding Guide for `CHORD_SHEET_HOLD_DELAY` to show the shortcut chord sheet.
+    guide_sheet_deadline: Option<Instant>,
+    guide_sheet_shown: bool,
     /// Deterministic Steam Deck Guide chord recognizer (`Guide+LB`, `Guide+B` hold, `Guide+LS`).
     chords: GuideChordRecognizer,
     chord_origin: Option<Instant>,
@@ -456,6 +462,7 @@ struct HeldDirections {
     next_guide_ls: Option<Instant>,
 }
 
+const CHORD_SHEET_HOLD_DELAY: Duration = Duration::from_millis(550);
 const SCROLL_REPEAT: Duration = Duration::from_millis(65);
 const TRIGGER_PRESS_THRESHOLD: f32 = 0.45;
 const TRIGGER_RELEASE_THRESHOLD: f32 = 0.20;
@@ -606,6 +613,8 @@ impl HeldDirections {
             if down != 0 && down & !blocked.buttons == 0 {
                 blocked.buttons = (blocked.buttons & sample.buttons) | BTN_GUIDE;
                 self.guide_down = false;
+                self.guide_sheet_deadline = None;
+                self.guide_sheet_shown = false;
             }
         }
 
@@ -616,6 +625,8 @@ impl HeldDirections {
                 blocked.buttons |= BTN_GUIDE;
                 // Guide may have arrived a frame before its chord partner.
                 self.guide_down = false;
+                self.guide_sheet_deadline = None;
+                self.guide_sheet_shown = false;
             }
             if blocked.buttons & BTN_GUIDE != 0 {
                 // Never turn an invalidated Guide chord into a bare A or X.
@@ -736,6 +747,8 @@ impl HeldDirections {
             };
             if ls_dir != 0 {
                 self.guide_chorded = true;
+                self.guide_sheet_deadline = None;
+                self.guide_sheet_shown = false;
                 raw_stick = [false; 4];
                 if self.guide_ls_dir != ls_dir {
                     self.guide_ls_dir = ls_dir;
@@ -833,12 +846,16 @@ impl HeldDirections {
             if pressed {
                 self.guide_down = true;
                 self.guide_chorded = false;
+                self.guide_sheet_deadline = Some(now + CHORD_SHEET_HOLD_DELAY);
+                self.guide_sheet_shown = false;
                 self.guide_b_deadline = None;
                 return None;
             }
-            let emit_guide = self.guide_down && !self.guide_chorded;
+            let emit_guide = self.guide_down && !self.guide_chorded && !self.guide_sheet_shown;
             self.guide_down = false;
             self.guide_chorded = false;
+            self.guide_sheet_deadline = None;
+            self.guide_sheet_shown = false;
             self.guide_b_deadline = None;
             self.guide_ls_dir = 0;
             self.next_guide_ls = None;
@@ -858,6 +875,8 @@ impl HeldDirections {
                                 return None;
                             }
                             self.guide_chorded = true;
+                            self.guide_sheet_deadline = None;
+                            self.guide_sheet_shown = false;
                             let _ = action;
                             return Some(Press::ToggleMagnifier);
                         }
@@ -869,6 +888,8 @@ impl HeldDirections {
                         return None;
                     }
                     self.guide_chorded = true;
+                    self.guide_sheet_deadline = None;
+                    self.guide_sheet_shown = false;
                     return Some(if physical_quick || mapped == Some(Press::A) {
                         Press::QuickAccess
                     } else if bit == BTN_RB {
@@ -908,6 +929,8 @@ impl HeldDirections {
             let fired = self.chords.tick(now_ms);
             if fired.contains(&GuideChordAction::ForceCloseActiveGame) || self.guide_down {
                 self.guide_chorded = true;
+                self.guide_sheet_deadline = None;
+                self.guide_sheet_shown = false;
                 out.push(Press::ForceQuitPrompt);
             }
         }
@@ -920,9 +943,19 @@ impl HeldDirections {
                 Some(at) if now >= at => {
                     self.next_guide_ls = Some(now + interval);
                     self.guide_chorded = true;
+                    self.guide_sheet_deadline = None;
+                    self.guide_sheet_shown = false;
                     out.push(Press::BrightnessStep(self.guide_ls_dir));
                 }
                 Some(_) => {}
+            }
+        }
+        if let Some(deadline) = self.guide_sheet_deadline
+            && now >= deadline
+        {
+            self.guide_sheet_deadline = None;
+            if self.guide_down && !self.guide_chorded {
+                self.guide_sheet_shown = true;
             }
         }
         out
@@ -976,6 +1009,7 @@ impl HeldDirections {
             .chain(self.next_scroll)
             .chain(self.guide_b_deadline)
             .chain(self.next_guide_ls)
+            .chain(self.guide_sheet_deadline)
             .min()
     }
 }
@@ -1069,6 +1103,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
     let mut connected: Option<usize> = None;
     let mut touches = PadTouches::default();
     let mut confirm = ConfirmHold::default();
+    let mut sheet_sent = false;
     let mut presses = Vec::new();
     'reader: loop {
         // Block until a sample arrives or an actual repeat is due.
@@ -1088,6 +1123,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 connected = None;
                 touches = PadTouches::default();
                 confirm = ConfirmHold::default();
+                sheet_sent = false;
             }
             // SDL sends changes only. Remember the last raw state even while
             // paused, never assume the first frame after wake is a baseline.
@@ -1096,6 +1132,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             {
                 held.clear();
                 held.extend(raw.pads.iter().map(|p| (p.id, HeldDirections::baseline(*p))));
+                sheet_sent = false;
                 continue;
             }
             frame.map(|(_, raw)| raw)
@@ -1206,6 +1243,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                             state.guide_b_deadline = None;
                             state.guide_ls_dir = 0;
                             state.next_guide_ls = None;
+                            state.guide_sheet_deadline = None;
+                            state.guide_sheet_shown = false;
                         }
                     }
                     if !active {
@@ -1266,6 +1305,9 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 // End of the producer is a cancellation, never a release.
+                if sheet_sent {
+                    send(PadEvent::GuideChordSheet(false));
+                }
                 if confirm.owner.is_some() {
                     send(PadEvent::ConfirmDown(false, None));
                 }
@@ -1297,6 +1339,13 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         return;
                     }
                 }
+            }
+        }
+        let any_shown = active && held.values().any(|s| s.guide_sheet_shown);
+        if any_shown != sheet_sent {
+            sheet_sent = any_shown;
+            if !send(PadEvent::GuideChordSheet(any_shown)) {
+                return;
             }
         }
     }
@@ -2459,6 +2508,113 @@ mod tests {
         assert_eq!(fired, [Press::ForceQuitPrompt]);
         held.update_sample_with_swap(&client::LauncherPadSample { id: 1, ..Default::default() }, &mut out, false);
         assert!(out.is_empty(), "bare Guide must not fire after ForceQuitPrompt chord");
+    }
+
+    #[test]
+    fn hold_guide_chord_sheet_deadline_suppresses_tap_and_cancels_on_chord() {
+        let mut held = HeldDirections::default();
+        let mut out = Vec::new();
+
+        // 1. Quick Guide tap (< 550ms) emits Press::Guide and clears deadline.
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ..Default::default() },
+            &mut out,
+            false,
+        );
+        assert!(out.is_empty());
+        let deadline = held.guide_sheet_deadline.expect("Guide press must arm chord sheet deadline");
+        assert_eq!(held.next_deadline(), Some(deadline));
+        assert!(!held.guide_sheet_shown);
+        // Before 550ms, due_chords must not show the chord sheet.
+        assert!(held.due_chords(deadline - Duration::from_millis(1)).is_empty());
+        assert!(!held.guide_sheet_shown);
+        // Releasing before 550ms emits Press::Guide and clears deadline.
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, ..Default::default() },
+            &mut out,
+            false,
+        );
+        assert_eq!(out, [Press::Guide]);
+        assert!(!held.guide_sheet_shown);
+        assert_eq!(held.guide_sheet_deadline, None);
+        assert_eq!(held.next_deadline(), None);
+
+        // 2. Holding Guide >= 550ms shows the chord sheet and suppresses bare Press::Guide on release.
+        out.clear();
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ..Default::default() },
+            &mut out,
+            false,
+        );
+        let deadline = held.guide_sheet_deadline.expect("Guide press must arm deadline");
+        assert!(held.due_chords(deadline).is_empty());
+        assert!(held.guide_sheet_shown);
+        assert_eq!(held.guide_sheet_deadline, None);
+        assert_eq!(held.next_deadline(), None);
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, ..Default::default() },
+            &mut out,
+            false,
+        );
+        assert!(out.is_empty(), "releasing Guide after showing chord sheet must suppress bare Press::Guide");
+        assert!(!held.guide_sheet_shown);
+
+        // 3. Pressing any chord while sheet is visible immediately hides it and fires the chord.
+        for (partner_bit, expected) in [
+            (BTN_A, Press::QuickAccess),
+            (BTN_X, Press::ToggleOsk),
+            (BTN_RB, Press::Screenshot),
+            (BTN_LB, Press::ToggleMagnifier),
+            (BTN_BACK, Press::SaveClip),
+        ] {
+            out.clear();
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ..Default::default() },
+                &mut out,
+                false,
+            );
+            let deadline = held.guide_sheet_deadline.unwrap();
+            let _ = held.due_chords(deadline);
+            assert!(held.guide_sheet_shown);
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE | partner_bit, ..Default::default() },
+                &mut out,
+                false,
+            );
+            assert_eq!(out, [expected]);
+            assert!(!held.guide_sheet_shown, "chord {expected:?} must hide chord sheet immediately");
+            assert_eq!(held.guide_sheet_deadline, None);
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, ..Default::default() },
+                &mut out,
+                false,
+            );
+            assert_eq!(out, [expected], "Guide release after chord must not emit bare Guide");
+        }
+
+        // 4. Chord pressed before 550ms cancels the pending deadline so sheet never appears.
+        out.clear();
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ..Default::default() },
+            &mut out,
+            false,
+        );
+        let deadline = held.guide_sheet_deadline.unwrap();
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ly: 0.9, ..Default::default() },
+            &mut out,
+            false,
+        );
+        assert_eq!(out, [Press::BrightnessStep(1)]);
+        assert_eq!(held.guide_sheet_deadline, None);
+        assert!(!held.guide_sheet_shown);
+        let _ = held.due_chords(deadline + CHORD_SHEET_HOLD_DELAY);
+        assert!(!held.guide_sheet_shown);
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, ..Default::default() },
+            &mut out,
+            false,
+        );
     }
 }
 

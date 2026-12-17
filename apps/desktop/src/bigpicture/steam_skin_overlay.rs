@@ -820,50 +820,6 @@ pub(crate) struct ChordEntry {
     pub action_label: &'static str,
 }
 
-/// Exact Steam Deck / Odin 3 hold-Guide shortcut chords.
-pub(crate) const GUIDE_CHORDS: [ChordEntry; 8] = [
-    ChordEntry {
-        key_glyph: "A",
-        round_glyph: true,
-        action_label: "Quick Access",
-    },
-    ChordEntry {
-        key_glyph: "X",
-        round_glyph: true,
-        action_label: "On-screen keyboard",
-    },
-    ChordEntry {
-        key_glyph: "RB",
-        round_glyph: false,
-        action_label: "Screenshot",
-    },
-    ChordEntry {
-        key_glyph: "Select",
-        round_glyph: false,
-        action_label: "Save 30s clip",
-    },
-    ChordEntry {
-        key_glyph: "LB",
-        round_glyph: false,
-        action_label: "Toggle magnifier",
-    },
-    ChordEntry {
-        key_glyph: "D-pad",
-        round_glyph: false,
-        action_label: "Brightness / Quick navigation",
-    },
-    ChordEntry {
-        key_glyph: "Start",
-        round_glyph: false,
-        action_label: "Open in-game menu",
-    },
-    ChordEntry {
-        key_glyph: "Hold B",
-        round_glyph: false,
-        action_label: "Force quit current game",
-    },
-];
-
 /// Resolve hold-Guide shortcut chord entries adapted to `family`
 /// (including `Guide + Select` -> `Save 30s clip` and face/shoulder glyph parity).
 pub(crate) fn guide_chords_for_family(family: paint::GlyphFamily) -> [ChordEntry; 8] {
@@ -920,12 +876,38 @@ pub(crate) fn guide_chords_for_family(family: paint::GlyphFamily) -> [ChordEntry
     ]
 }
 
-fn localized_chord_copy(entry: &ChordEntry) -> (&'static str, &'static str) {
-    let key = match entry.key_glyph {
-        "D-pad" => i18n::t!("D-pad"),
-        "Hold B" => i18n::t!("Hold B"),
+fn localized_chord_key(key_glyph: &'static str, zh_cn: bool) -> &'static str {
+    match key_glyph {
+        "D-pad" => {
+            if zh_cn {
+                "十字键"
+            } else {
+                i18n::t!("D-pad")
+            }
+        }
+        "Hold B" => {
+            if zh_cn {
+                "长按 B"
+            } else {
+                i18n::t!("Hold B")
+            }
+        }
+        "Hold A" if zh_cn => "长按 A",
+        "Hold ○" if zh_cn => "长按 ○",
+        "Hold Esc" if zh_cn => "长按 Esc",
+        "Select" if zh_cn => "选择键",
+        "View" if zh_cn => "视图键",
+        "Share" if zh_cn => "分享键",
+        "Start" if zh_cn => "开始键",
+        "Menu" if zh_cn => "菜单键",
+        "Options" if zh_cn => "选项键",
         other => other,
-    };
+    }
+}
+
+fn localized_chord_copy(entry: &ChordEntry) -> (&'static str, &'static str) {
+    let zh_cn = i18n::language() == i18n::Lang::SimplifiedChinese;
+    let key = localized_chord_key(entry.key_glyph, zh_cn);
     let action = match entry.action_label {
         "Quick Access" => i18n::t!("Quick Access"),
         "On-screen keyboard" => i18n::t!("On-screen keyboard"),
@@ -960,10 +942,6 @@ pub(crate) struct ChordSheetLayout {
 }
 
 /// Compute centered, clamped, non-overlapping modal grid geometry for the chord cheat-sheet.
-pub(crate) fn compute_chord_sheet_layout(viewport: Rect) -> ChordSheetLayout {
-    compute_chord_sheet_layout_with_entries(viewport, &GUIDE_CHORDS)
-}
-
 fn compute_chord_sheet_layout_with_entries(
     viewport: Rect,
     entries: &[ChordEntry],
@@ -1511,7 +1489,8 @@ mod tests {
         assert!(rect_is_finite(toast));
         assert_non_negative(toast, "nan toast");
 
-        let chord = compute_chord_sheet_layout(nan_vp);
+        let xbox_chords = guide_chords_for_family(paint::GlyphFamily::Xbox);
+        let chord = compute_chord_sheet_layout_with_entries(nan_vp, &xbox_chords);
         assert!(rect_is_finite(chord.modal_rect));
         assert_non_negative(chord.modal_rect, "nan chord modal");
     }
@@ -1701,8 +1680,9 @@ mod tests {
             ("tiny-200x160", viewport(200.0, 160.0), 1usize),
         ];
 
+        let xbox_chords = guide_chords_for_family(paint::GlyphFamily::Xbox);
         for (name, vp, expected_cols) in viewports {
-            let layout = compute_chord_sheet_layout(vp);
+            let layout = compute_chord_sheet_layout_with_entries(vp, &xbox_chords);
             assert_eq!(layout.columns, expected_cols, "{name} column count");
             assert_non_negative(layout.modal_rect, name);
             assert_inside(layout.modal_rect, vp, name);
@@ -1730,7 +1710,7 @@ mod tests {
         }
 
         // Verify all required SteamOS hold-Guide chords are present.
-        let keys: Vec<&str> = GUIDE_CHORDS.iter().map(|c| c.key_glyph).collect();
+        let keys: Vec<&str> = xbox_chords.iter().map(|c| c.key_glyph).collect();
         assert_eq!(keys, vec!["A", "X", "RB", "Select", "LB", "D-pad", "Start", "Hold B"]);
     }
 
@@ -1771,5 +1751,61 @@ mod tests {
         assert_eq!(ps[3].key_glyph, "Share");
         assert_eq!(ps[3].action_label, "Save 30s clip");
         assert_eq!(ps[7].key_glyph, "Hold ○");
+    }
+
+    #[test]
+    fn localized_chord_copy_covers_all_families_in_en_and_zh() {
+        let families = [
+            (
+                paint::GlyphFamily::Xbox,
+                ["A", "X", "RB", "Select", "LB", "D-pad", "Start", "Hold B"],
+                ["A", "X", "RB", "选择键", "LB", "十字键", "开始键", "长按 B"],
+            ),
+            (
+                paint::GlyphFamily::SteamDeck,
+                ["A", "X", "RB", "View", "LB", "D-pad", "Menu", "Hold B"],
+                ["A", "X", "RB", "视图键", "LB", "十字键", "菜单键", "长按 B"],
+            ),
+            (
+                paint::GlyphFamily::Nintendo,
+                ["B", "Y", "R", "-", "L", "D-pad", "+", "Hold A"],
+                ["B", "Y", "R", "-", "L", "十字键", "+", "长按 A"],
+            ),
+            (
+                paint::GlyphFamily::PlayStation,
+                ["×", "□", "R1", "Share", "L1", "D-pad", "Options", "Hold ○"],
+                ["×", "□", "R1", "分享键", "L1", "十字键", "选项键", "长按 ○"],
+            ),
+            (
+                paint::GlyphFamily::Keyboard,
+                ["Enter", "/", "E", "Tab", "Q", "D-pad", "M", "Hold Esc"],
+                ["Enter", "/", "E", "Tab", "Q", "十字键", "M", "长按 Esc"],
+            ),
+        ];
+
+        for (family, expected_en, expected_zh) in families {
+            let entries = guide_chords_for_family(family);
+            for (idx, entry) in entries.iter().enumerate() {
+                assert_eq!(entry.key_glyph, expected_en[idx], "{family:?} raw key[{idx}]");
+                assert_eq!(
+                    localized_chord_key(entry.key_glyph, true),
+                    expected_zh[idx],
+                    "{family:?} zh key[{idx}]"
+                );
+                let (key, action) = localized_chord_copy(entry);
+                assert!(!key.is_empty(), "{family:?} localized key[{idx}]");
+                assert!(!action.is_empty(), "{family:?} localized action[{idx}]");
+            }
+            // In EN mode (zh_cn = false), non-i18n family labels stay in English.
+            for (idx, entry) in entries.iter().enumerate() {
+                if !matches!(entry.key_glyph, "D-pad" | "Hold B") {
+                    assert_eq!(
+                        localized_chord_key(entry.key_glyph, false),
+                        expected_en[idx],
+                        "{family:?} en key[{idx}]"
+                    );
+                }
+            }
+        }
     }
 }
