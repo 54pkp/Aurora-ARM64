@@ -134,9 +134,67 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  steamclient-linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain for Linux x86_64 steamclient.so
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          key: steamclient-linux-x64
+      - name: Build odin-standalone Linux x86_64 steamclient.so
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,nodelete"
+        run: cargo build --release --locked --lib -p steamclient --no-default-features --features odin-standalone
+      - name: Verify Linux x86_64 ELF headers, exports, and stage steamclient.so
+        run: |
+          so="target/release/libsteamclient.so"
+          readelf -h "$so" | grep -E 'Machine: +Advanced Micro Devices X86-64$'
+          readelf -h "$so" | grep -E 'Type: +DYN'
+          exports=$(nm -D --defined-only "$so")
+          for sym in CreateInterface Steam_BGetCallback Steam_FreeLastCallback Steam_GetAPICallResult Steam_ReleaseThreadLocalMemory; do
+            printf '%s\n' "$exports" | grep -Eq " (T|W) ${sym}\$"
+          done
+          mkdir -p dist-linux-x64
+          install -m 755 "$so" dist-linux-x64/steamclient.so
+          python3 -I -B -c '
+          import hashlib, importlib.util
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location("odin3_client", Path("tools/odin3_client.py").resolve())
+          client = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(client)
+          dst = Path("dist-linux-x64/steamclient.so")
+          data = dst.read_bytes()
+          client.validate_linux_elf(data, 62)
+          sha = hashlib.sha256(data).hexdigest()
+          Path("dist-linux-x64/steamclient-x64.sha256").write_text(
+              f"{sha}  steamclient.so\n", encoding="ascii", newline="\n"
+          )
+          '
+      - name: Upload odin-standalone Linux x86_64 steamclient.so
+        uses: actions/upload-artifact@v7
+        with:
+          name: odin3-steamclient-linux-x64
+          path: |
+            dist-linux-x64/steamclient.so
+            dist-linux-x64/steamclient-x64.sha256
+          retention-days: 1
+          if-no-files-found: error
+
   linux-arm64:
-    needs: [steamclient-guest-cache, steamclient-guest]
-    if: always() && needs.steamclient-guest-cache.result == 'success' && (needs.steamclient-guest.result == 'success' || needs.steamclient-guest.result == 'skipped')
+    needs: [steamclient-guest-cache, steamclient-guest, steamclient-linux-x64]
+    if: always() && needs.steamclient-guest-cache.result == 'success' && (needs.steamclient-guest.result == 'success' || needs.steamclient-guest.result == 'skipped') && needs.steamclient-linux-x64.result == 'success'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
@@ -213,6 +271,15 @@ jobs:
           cache-on-failure: true
       - name: Compile Aurora and Linux helpers
         run: cargo build --release --locked -p aurora -p vk_overlay -p html_shim -p html_helper
+      - name: Compile odin-standalone Linux ARM64 steamclient.so
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,nodelete"
+        run: cargo build --release --locked --lib -p steamclient --no-default-features --features odin-standalone
+      - name: Download verified odin-standalone Linux x86_64 steamclient.so
+        uses: actions/download-artifact@v8
+        with:
+          name: odin3-steamclient-linux-x64
+          path: ${{ runner.temp }}/odin3-linux-x64
       - name: Download verified odin-standalone guest DLL pair
         if: needs.steamclient-guest.result == 'success'
         uses: actions/download-artifact@v8
@@ -291,14 +358,43 @@ jobs:
           assert digests["steamclient32.dll"] != digests["steamclient64.dll"], "identical 32/64 guest digests"
           ' "$RUNNER_TEMP/odin3-guest-pair"
           install -m 644 "$RUNNER_TEMP/odin3-guest-pair/steamclient32.dll" "$RUNNER_TEMP/odin3-guest-pair/steamclient64.dll" "dist/$name/"
+          arm_so="target/release/libsteamclient.so"
+          readelf -h "$arm_so" | grep -E 'Machine: +AArch64$'
+          readelf -h "$arm_so" | grep -E 'Type: +DYN'
+          arm_exports=$(nm -D --defined-only "$arm_so")
+          for sym in CreateInterface Steam_BGetCallback Steam_FreeLastCallback Steam_GetAPICallResult Steam_ReleaseThreadLocalMemory; do
+            printf '%s\n' "$arm_exports" | grep -Eq " (T|W) ${sym}\$"
+          done
+          (cd "$RUNNER_TEMP/odin3-linux-x64" && sha256sum -c steamclient-x64.sha256)
+          python3 -I -B -c '
+          import hashlib, importlib.util, sys
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location("odin3_client", Path("tools/odin3_client.py").resolve())
+          client = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(client)
+          digests = {}
+          for label, machine, path in (
+              ("aarch64", 183, Path(sys.argv[1])),
+              ("x86_64", 62, Path(sys.argv[2])),
+          ):
+              data = path.read_bytes()
+              client.validate_linux_elf(data, machine)
+              digests[label] = hashlib.sha256(data).hexdigest()
+          assert digests["aarch64"] != digests["x86_64"], "identical aarch64/x86_64 Linux guest digests"
+          ' "$arm_so" "$RUNNER_TEMP/odin3-linux-x64/steamclient.so"
+          install -d -m 755 "dist/$name/libexec/steamclient/aarch64" "dist/$name/libexec/steamclient/x86_64"
+          install -m 755 "$arm_so" "dist/$name/libexec/steamclient/aarch64/steamclient.so"
+          install -m 755 "$RUNNER_TEMP/odin3-linux-x64/steamclient.so" "dist/$name/libexec/steamclient/x86_64/steamclient.so"
           cd dist
           tar -czf "$name.tar.gz" "$name"
           python3 -I -B ../tools/odin3-bundle.py --check-aurora "$name.tar.gz"
           tar -tzf "$name.tar.gz" > "$RUNNER_TEMP/archive-list.txt"
-          if grep -Ei '/(steam|steamhost|steamwebhelper|steamclient\.so|steamclient\.dll)$' "$RUNNER_TEMP/archive-list.txt"; then exit 1; fi
+          if grep -Ei '/(steam|steamhost|steamwebhelper|steamclient\.so|steamclient\.dll)$' "$RUNNER_TEMP/archive-list.txt" | grep -Evx "$name/libexec/steamclient/(aarch64|x86_64)/steamclient\.so"; then exit 1; fi
           if grep -Ei '\.dll(/|$)' "$RUNNER_TEMP/archive-list.txt" | grep -Evx "$name/steamclient(32|64)\.dll"; then exit 1; fi
           grep -Fx "$name/steamclient32.dll" "$RUNNER_TEMP/archive-list.txt"
           grep -Fx "$name/steamclient64.dll" "$RUNNER_TEMP/archive-list.txt"
+          grep -Fx "$name/libexec/steamclient/aarch64/steamclient.so" "$RUNNER_TEMP/archive-list.txt"
+          grep -Fx "$name/libexec/steamclient/x86_64/steamclient.so" "$RUNNER_TEMP/archive-list.txt"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
           box="$RUNNER_TEMP/odin3-bundle-check-ci"
           mkdir -m 700 "$box"

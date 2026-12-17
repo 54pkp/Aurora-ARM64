@@ -598,6 +598,76 @@ class Check(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 check.main(bad_args)
 
+    def test_linux_guest_steamclient_pair_admission_and_rejections(self):
+        arm_path = "libexec/steamclient/aarch64/steamclient.so"
+        x64_path = "libexec/steamclient/x86_64/steamclient.so"
+        arm_elf = elf(machine=183, kind=3) + b"arm64-guest"
+        x64_elf = elf(machine=62, kind=3) + b"x86_64-guest"
+
+        # Valid paired admission in both CI and private archives (with and without Windows guests).
+        for private in (False, True):
+            with self.subTest(private=private):
+                data = fixture(private=private)
+                data[arm_path] = (0o755, arm_elf)
+                data[x64_path] = (0o755, x64_elf)
+                digest = synthesize(self.dir, data, private=private)
+                result = self.verify(sha256=digest)
+                self.assertEqual(result["linux_guest_pair"], "elf64-static-headers")
+                self.assertEqual(result["primary_elf_headers"], 7 if private else 5)
+                self.assertFalse(result["executed"])
+
+                # Also works alongside CI Windows guest DLLs under --allow-ci-guests.
+                both = guests(private=private)
+                both[arm_path] = (0o644, arm_elf)
+                both[x64_path] = (0o755, x64_elf)
+                both_digest = synthesize(self.dir, both, private=private)
+                both_res = self.verify(sha256=both_digest, allow_ci_guests=True)
+                self.assertEqual(both_res["linux_guest_pair"], "elf64-static-headers")
+                self.assertEqual(both_res["guest_pair"], "ci-standalone-static-headers")
+
+        # Partial pair is rejected.
+        for omit in (arm_path, x64_path):
+            with self.subTest(omit=omit):
+                data = fixture(private=False)
+                data[arm_path] = (0o755, arm_elf)
+                data[x64_path] = (0o755, x64_elf)
+                del data[omit]
+                synthesize(self.dir, data, private=False)
+                with self.assertRaisesRegex(CheckError, "missing-component"):
+                    self.verify()
+
+        # Swapped architectures are rejected.
+        swapped = fixture(private=False)
+        swapped[arm_path] = (0o755, x64_elf)
+        swapped[x64_path] = (0o755, arm_elf)
+        synthesize(self.dir, swapped, private=False)
+        with self.assertRaisesRegex(CheckError, "wrong-elf-target"):
+            self.verify()
+
+        # Non-ET_DYN, wrong mode, symlink, truncated ELF, host-matching digest, and top-level steamclient.so.
+        for label, mutate, pattern in (
+            ("non-et-dyn-arm", lambda d: d.__setitem__(arm_path, (0o755, elf(machine=183, kind=2) + b"x")), "wrong-elf-target"),
+            ("non-et-dyn-x64", lambda d: d.__setitem__(x64_path, (0o755, elf(machine=62, kind=2) + b"x")), "wrong-elf-target"),
+            ("wrong-mode", lambda d: d.__setitem__(arm_path, (0o700, arm_elf)), "wrong-mode"),
+            ("symlink", lambda d: d.__setitem__(arm_path, (0o755, "../../../aurora")), "empty-or-wrong-type"),
+            ("truncated", lambda d: d.__setitem__(x64_path, (0o755, elf(machine=62, kind=3)[:64])), "bad-elf-table"),
+            ("matches-host", lambda d: d.__setitem__(arm_path, (0o755, d["aurora"][1])), "linux-guest-matches-host"),
+            ("top-level-so", lambda d: d.__setitem__("steamclient.so", (0o755, arm_elf)), "unexpected-component"),
+        ):
+            with self.subTest(case=label):
+                data = fixture(private=False)
+                data[arm_path] = (0o755, arm_elf)
+                data[x64_path] = (0o755, x64_elf)
+                mutate(data)
+                synthesize(self.dir, data, private=False)
+                with self.assertRaisesRegex(CheckError, pattern):
+                    self.verify()
+
+        # Empty libexec/steamclient directories without the pair are rejected.
+        synthesize(self.dir, fixture(private=False), private=False, extra_dirs={"libexec/steamclient": {}})
+        with self.assertRaisesRegex(CheckError, "unexpected-directory"):
+            self.verify()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,10 @@ import tarfile
 from pathlib import Path, PurePosixPath
 
 NAMES = ("steamclient32.dll", "steamclient64.dll")
+LINUX_GUESTS = {
+    "libexec/steamclient/aarch64/steamclient.so": 183,
+    "libexec/steamclient/x86_64/steamclient.so": 62,
+}
 
 
 def require(condition, code):
@@ -55,6 +59,24 @@ def validate(data, bits):
             "client type or bitness")
     require(1 <= count <= 96 and size >= minimum and off+24+size+40*count <= len(data),
             "client section table")
+
+
+def validate_linux_elf(data, machine):
+    require(machine in (62, 183), "client ELF machine")
+    require(64 <= len(data) <= 128 * 1024 * 1024 and data[:7] == b"\x7fELF\x02\x01\x01",
+            "client ELF header")
+    kind, cpu, version = struct.unpack_from("<HHI", data, 16)
+    require(kind == 3 and cpu == machine and version == 1, "client ELF type or arch")
+    phoff = struct.unpack_from("<Q", data, 32)[0]
+    ehsize, phentsize, phnum = struct.unpack_from("<HHH", data, 52)
+    require(
+        ehsize == 64
+        and phentsize == 56
+        and phoff >= ehsize
+        and 0 < phnum < 65535
+        and phoff + phentsize * phnum <= len(data),
+        "client ELF program table",
+    )
 
 
 def host_inputs(env):

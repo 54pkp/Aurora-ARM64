@@ -71,6 +71,36 @@ AURORA_GUEST_FILES = {
     "steamclient32.dll": 32,
     "steamclient64.dll": 64,
 }
+LINUX_GUEST_DIRS = (
+    "libexec/steamclient",
+    "libexec/steamclient/aarch64",
+    "libexec/steamclient/x86_64",
+)
+AURORA_LINUX_GUEST_FILES = {
+    "libexec/steamclient/aarch64/steamclient.so": 183,
+    "libexec/steamclient/x86_64/steamclient.so": 62,
+}
+
+
+def validate_guest_elf(data, machine):
+    """Static ELF64 ET_DYN header verification matching odin3_client.validate_linux_elf."""
+    require(machine in (62, 183), "invalid Linux guest ELF arch")
+    require(
+        64 <= len(data) <= 128 * 1024 * 1024 and data[:7] == b"\x7fELF\x02\x01\x01",
+        "invalid Linux guest ELF header",
+    )
+    kind, cpu, version = struct.unpack_from("<HHI", data, 16)
+    require(kind == 3 and cpu == machine and version == 1, "invalid Linux guest ELF type or arch")
+    phoff = struct.unpack_from("<Q", data, 32)[0]
+    ehsize, phentsize, phnum = struct.unpack_from("<HHH", data, 52)
+    require(
+        ehsize == 64
+        and phentsize == 56
+        and phoff >= ehsize
+        and 0 < phnum < 65535
+        and phoff + phentsize * phnum <= len(data),
+        "invalid Linux guest ELF program table",
+    )
 
 
 def validate_guest_pe(data, bits):
@@ -105,7 +135,7 @@ def aurora_payload(archive, legacy_no_decky=False):
         rel = "/".join(parts[1:])
         require(rel not in seen, "duplicate Aurora member")
         seen.add(rel)
-        if rel in ("", "libexec", DECKY):
+        if rel in ("", "libexec", DECKY, *LINUX_GUEST_DIRS):
             require(member.isdir(), "expected Aurora directory")
         elif rel in DECKY_FILES:
             require(
@@ -118,6 +148,13 @@ def aurora_payload(archive, legacy_no_decky=False):
                 and 64 <= member.size <= 128 * 1024 * 1024
                 and member.mode == 0o644,
                 f"invalid Aurora guest DLL or mode: {rel}",
+            )
+        elif rel in AURORA_LINUX_GUEST_FILES:
+            require(
+                member.isfile()
+                and 64 <= member.size <= 128 * 1024 * 1024
+                and member.mode in (0o644, 0o755),
+                f"invalid Aurora Linux guest SO or mode: {rel}",
             )
         else:
             require(rel in AURORA_FILES and member.isfile(), "unexpected Aurora file")
@@ -135,10 +172,21 @@ def aurora_payload(archive, legacy_no_decky=False):
         not guests_present or guests_present == set(AURORA_GUEST_FILES),
         "incomplete guest DLL pair in Aurora component",
     )
+    linux_dirs_present = seen & set(LINUX_GUEST_DIRS)
+    linux_guests_present = seen & set(AURORA_LINUX_GUEST_FILES)
+    require(
+        (not linux_guests_present and not linux_dirs_present)
+        or (
+            linux_guests_present == set(AURORA_LINUX_GUEST_FILES)
+            and linux_dirs_present == set(LINUX_GUEST_DIRS)
+        ),
+        "incomplete Linux guest steamclient pair in Aurora component",
+    )
 
 
 def check_aurora(path):
     guest_digests = {}
+    linux_guest_digests = {}
     with tarfile.open(path, mode="r|gz") as archive:
         for member in aurora_payload(archive):
             parts = PurePosixPath(member.name).parts
@@ -147,11 +195,21 @@ def check_aurora(path):
                 raw = archive.extractfile(member).read()
                 validate_guest_pe(raw, AURORA_GUEST_FILES[rel])
                 guest_digests[rel] = hashlib.sha256(raw).hexdigest()
+            elif rel in AURORA_LINUX_GUEST_FILES:
+                raw = archive.extractfile(member).read()
+                validate_guest_elf(raw, AURORA_LINUX_GUEST_FILES[rel])
+                linux_guest_digests[rel] = hashlib.sha256(raw).hexdigest()
     if guest_digests:
         require(
             set(guest_digests) == set(AURORA_GUEST_FILES)
             and guest_digests["steamclient32.dll"] != guest_digests["steamclient64.dll"],
             "invalid guest DLL pair in Aurora component",
+        )
+    if linux_guest_digests:
+        require(
+            set(linux_guest_digests) == set(AURORA_LINUX_GUEST_FILES)
+            and len(set(linux_guest_digests.values())) == len(AURORA_LINUX_GUEST_FILES),
+            "invalid Linux guest steamclient pair in Aurora component",
         )
 
 
@@ -175,6 +233,7 @@ def add(
                 aurora_payload(archive, legacy_no_decky) if prefix == AURORA else archive
             )
             guest_digests = {}
+            linux_guest_digests = {}
             for member in members:
                 p = PurePosixPath(member.name)
                 require(
@@ -208,10 +267,18 @@ def add(
                     and new.parts[0] == "Aurora"
                     and new.parts[1] in AURORA_GUEST_FILES
                 )
+                rel_path = "/".join(rel)
+                is_aurora_linux_guest = (
+                    prefix == AURORA
+                    and dest == ""
+                    and not webkit
+                    and rel_path in AURORA_LINUX_GUEST_FILES
+                    and new == PurePosixPath("Aurora", rel_path)
+                )
                 require(
                     new.name.lower()
-                    not in {"steamhost", "steam", "steamclient.so", "steamwebhelper",
-                            "steamclient.dll"}
+                    not in {"steamhost", "steam", "steamwebhelper", "steamclient.dll"}
+                    and (is_aurora_linux_guest or new.name.lower() != "steamclient.so")
                     and (
                         is_aurora_guest
                         or (
@@ -254,6 +321,17 @@ def add(
                     out.addfile(info, io.BytesIO(raw))
                     recorded[new] = info
                     continue
+                if is_aurora_linux_guest:
+                    # Validate Linux ELF64 guest steamclient.so pair in the Aurora
+                    # component and always preserve both in the assembled bundle
+                    # (never stripped by --client-evidence or --no-ci-guests).
+                    raw = archive.extractfile(member).read()
+                    validate_guest_elf(raw, AURORA_LINUX_GUEST_FILES[rel_path])
+                    linux_guest_digests[rel_path] = hashlib.sha256(raw).hexdigest()
+                    info.size = len(raw)
+                    out.addfile(info, io.BytesIO(raw))
+                    recorded[new] = info
+                    continue
                 data = archive.extractfile(member) if member.isfile() else None
                 out.addfile(info, data)
                 recorded[new] = info
@@ -262,6 +340,12 @@ def add(
                     set(guest_digests) == set(AURORA_GUEST_FILES)
                     and guest_digests["steamclient32.dll"] != guest_digests["steamclient64.dll"],
                     "invalid guest DLL pair in Aurora component",
+                )
+            if linux_guest_digests:
+                require(
+                    set(linux_guest_digests) == set(AURORA_LINUX_GUEST_FILES)
+                    and len(set(linux_guest_digests.values())) == len(AURORA_LINUX_GUEST_FILES),
+                    "invalid Linux guest steamclient pair in Aurora component",
                 )
 
 
