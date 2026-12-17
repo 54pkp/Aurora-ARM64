@@ -1,31 +1,59 @@
 import {appId} from "./bridge.js";
 
+const MAX_COLLECTION_NAME_LEN = 128;
+const MAX_COLLECTIONS = 256;
+const MAX_SYNC_APPIDS = 4096;
+
+function validateCollectionName(raw) {
+  if (typeof raw !== "string" || /\p{Cc}/u.test(raw)) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || [...trimmed].length > MAX_COLLECTION_NAME_LEN) return undefined;
+  return trimmed;
+}
+
+function extractAppId(entry) {
+  if (entry && typeof entry === "object" && Object.hasOwn(entry, "appid")) {
+    return appId(entry.appid);
+  }
+  return appId(entry);
+}
+
 // Only a complete, account-bound projection may back the collection API.
-// A shelf ID is an opaque string (including "0"), never a numeric owner ID.
+// Individual apps with empty display_name and malformed collection rows are
+// skipped instead of discarding the entire collectionStore.
 function snapshot(data, scope) {
-  if (typeof scope !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(scope) || /^\d+$/.test(scope) ||
+  if (typeof scope !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(scope) ||
       !Object.hasOwn(data, "accountScope") || data.accountScope !== scope ||
       !Object.hasOwn(data, "apps") || !Object.hasOwn(data, "collections") || !Array.isArray(data.apps) ||
-      !Array.isArray(data.collections) || data.collections.length > 64) return;
+      !Array.isArray(data.collections) || data.collections.length > MAX_COLLECTIONS) return;
   const visible = new Set(), names = new Set(), records = new Map();
   for (const app of data.apps) {
     if (!app || !Object.hasOwn(app, "appid") || !Object.hasOwn(app, "display_name")) return;
     const id = app.appid;
     if (!Number.isInteger(id) || !appId(id) || visible.has(id) || app.hidden || app.private ||
         (app.app_type !== undefined && !Number.isInteger(app.app_type)) ||
-        typeof app.display_name !== "string" || !app.display_name.trim()) return;
+        typeof app.display_name !== "string") return;
+    if (!app.display_name.trim()) continue;
     visible.add(id);
   }
   for (const row of data.collections) {
-    if (!row || !Object.hasOwn(row, "id") || !Object.hasOwn(row, "name") || !Object.hasOwn(row, "appids")) return;
+    if (!row || typeof row !== "object" ||
+        !Object.hasOwn(row, "id") || !Object.hasOwn(row, "name") || !Object.hasOwn(row, "appids")) continue;
     const {id, name, dynamic, appids} = row;
     if (typeof id !== "string" || !id || id.trim() !== id || /\p{Cc}/u.test(id) || records.has(id) ||
         typeof name !== "string" || !name || name.trim() !== name || /\p{Cc}/u.test(name) ||
-        [...name].length > 40 || names.has(name.toLowerCase()) ||
-        (dynamic !== undefined && dynamic !== false) || !Array.isArray(appids)) return;
+        [...name].length > MAX_COLLECTION_NAME_LEN || names.has(name.toLowerCase()) ||
+        (dynamic !== undefined && dynamic !== false) || !Array.isArray(appids)) continue;
     const members = new Set(appids);
-    if (members.size !== appids.length) return;
-    for (const value of members) if (!visible.has(value)) return;
+    if (members.size !== appids.length) continue;
+    let validMembers = true;
+    for (const value of members) {
+      if (!Number.isInteger(value) || !visible.has(value)) {
+        validMembers = false;
+        break;
+      }
+    }
+    if (!validMembers) continue;
     names.add(name.toLowerCase());
     records.set(id, {id, name, members});
   }
@@ -39,8 +67,13 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
     return records;
   }
 
-  function open({id, name, members}) {
+  function canWrite() {
+    return active && bridge.live !== false && bridge.readOnly !== true;
+  }
+
+  function open({id, name, members}, readOnlyRow = false) {
     const source = records;
+    const staged = new Set();
     function current() {
       if (source !== records) throw bridge.failure("collectionStore");
     }
@@ -51,11 +84,40 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
       apps: Object.freeze({
         has(value) {
           current();
-          return members.has(value);
+          return members.has(value) || staged.has(value);
         },
       }),
-      AddApps() { throw bridge.failure("collectionStore.AddApps"); },
-      async Save() { throw bridge.failure("collectionStore.Save"); },
+      AddApps(additions) {
+        current();
+        if (readOnlyRow || !canWrite() || !Array.isArray(additions)) {
+          throw bridge.failure("collectionStore.AddApps");
+        }
+        const validated = [];
+        for (const item of additions) {
+          const parsed = extractAppId(item);
+          if (!parsed) throw bridge.failure("collectionStore.AddApps");
+          validated.push(parsed);
+        }
+        const combined = new Set([...members, ...staged, ...validated]);
+        if (combined.size > MAX_SYNC_APPIDS) {
+          throw bridge.failure("collectionStore.AddApps");
+        }
+        for (const parsed of validated) staged.add(parsed);
+      },
+      async Save() {
+        current();
+        const cleanName = validateCollectionName(name);
+        if (readOnlyRow || !canWrite() || !cleanName) {
+          throw bridge.failure("collectionStore.Save");
+        }
+        const appids = [...new Set([...members, ...staged])];
+        if (appids.length > MAX_SYNC_APPIDS) {
+          throw bridge.failure("collectionStore.Save");
+        }
+        const ok = await bridge.write("collection_sync_local", {name: cleanName, appids});
+        if (ok !== true) throw bridge.failure("collectionStore.Save");
+        return true;
+      },
     });
   }
 
@@ -68,15 +130,36 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
       return row && open(row);
     },
     GetUserCollectionsByName(name) {
-      return [...ready().values()].filter(row => row.name === name).map(open);
+      return [...ready().values()].filter(row => row.name === name).map(row => open(row));
     },
-    NewUnsavedCollection() { throw bridge.failure("collectionStore.NewUnsavedCollection"); },
+    NewUnsavedCollection(name, _filter, initialApps = []) {
+      ready();
+      const cleanName = validateCollectionName(name);
+      if (!canWrite() || !cleanName) {
+        throw bridge.failure("collectionStore.NewUnsavedCollection");
+      }
+      if (initialApps !== undefined && initialApps !== null && !Array.isArray(initialApps)) {
+        throw bridge.failure("collectionStore.NewUnsavedCollection");
+      }
+      const members = new Set();
+      if (Array.isArray(initialApps)) {
+        for (const item of initialApps) {
+          const parsed = extractAppId(item);
+          if (!parsed) throw bridge.failure("collectionStore.NewUnsavedCollection");
+          members.add(parsed);
+          if (members.size > MAX_SYNC_APPIDS) {
+            throw bridge.failure("collectionStore.NewUnsavedCollection");
+          }
+        }
+      }
+      return open({id: undefined, name: cleanName, members}, false);
+    },
   });
 
   return {
     store,
     // Local adapter only. Do not advertise a new SteamUI or Decky method.
-    preview() { return Object.freeze([...ready().values()].map(open)); },
+    preview() { return Object.freeze([...ready().values()].map(row => open(row, true))); },
     get account() { return records ? scope : undefined; },
     update(data) {
       if (!active) return;

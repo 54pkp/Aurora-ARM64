@@ -216,11 +216,6 @@ test("collections withhold preview and identity on invalid or partial snapshots"
     {apps: [game]}, {collections: []}, {apps: null}, {collections: null},
     {...snapshot, apps: [game, game]}, {...snapshot, apps: [{...game, hidden: true}]},
     {...snapshot, apps: [{...game, private: true}]}, {...snapshot, apps: [{...game, appid: "11"}]},
-    {...snapshot, apps: [shortcut]}, {...snapshot, collections: [group, group]},
-    {...snapshot, collections: [group, {...group, id: "1", name: "LIBRARY"}]},
-    ...[{dynamic: true}, {name: " "}, {name: "x".repeat(41)}, {id: "\0aurora/1/0"},
-      {appids: [0]}, {appids: ["11"]}, {appids: [11, 11]}, {appids: [11, 99]}]
-      .map(fields => ({...snapshot, collections: [{...group, ...fields}]})),
   ]) {
     services.update(invalid);
     unavailable();
@@ -229,6 +224,36 @@ test("collections withhold preview and identity on invalid or partial snapshots"
   }
   services.update({...snapshot, apps: [], collections: []});
   assert.deepEqual(window.collectionStore.allGamesCollection.allApps, []);
+  assert.deepEqual(calls, []);
+});
+
+test("collections filter malformed rows and empty display_name apps while supporting 128-char names", t => {
+  const {services, collectionStore: store, calls} = setup(t, snapshot);
+  const longName = "X".repeat(128);
+  const longRow = {id: "long-1", name: longName, appids: [game.appid]};
+  services.update({
+    ...snapshot,
+    apps: [game, {appid: 777, display_name: ""}, {appid: 778, display_name: "   "}, shortcut],
+    collections: [
+      group,
+      group, // duplicate id
+      {...group, id: "1", name: "LIBRARY"}, // duplicate case-insensitive name
+      {...group, id: "2", dynamic: true},
+      {...group, id: "3", name: " "},
+      {...group, id: "4", name: "x".repeat(129)},
+      {...group, id: "\0aurora/1/0", name: "BadId"},
+      {...group, id: "5", name: "ZeroApp", appids: [0]},
+      {...group, id: "6", name: "StrApp", appids: ["11"]},
+      {...group, id: "7", name: "DupApp", appids: [11, 11]},
+      {...group, id: "8", name: "MissingApp", appids: [11, 99]},
+      longRow,
+    ],
+  });
+  assert.equal(store.GetCollection(group.id).apps.has(11), true);
+  assert.equal(store.GetCollection("long-1").displayName, longName);
+  assert.equal(store.GetCollection("1"), undefined);
+  assert.equal(store.GetCollection("4"), undefined);
+  assert.equal(store.GetCollection("8"), undefined);
   assert.deepEqual(calls, []);
 });
 
@@ -259,8 +284,13 @@ test("collections revoke cached handles across replacement, logout and disposal"
   assert.deepEqual(calls, []);
 });
 
-test("collections do not expose invalid scopes or inherited account fields", t => {
-  for (const accountScope of [undefined, null, true, 42, "", "  ", "12345", "user@example.invalid", "a\0b"]) {
+test("collections accept valid numeric-only scopes and reject invalid scopes or inherited account fields", t => {
+  const numeric = setup(t, {...snapshot, accountScope: "12345"});
+  assert.equal(numeric.loginStore.m_strAccountName, "12345");
+  assert.equal(numeric.collectionStore.GetCollection(group.id).apps.has(11), true);
+  numeric.services.dispose();
+
+  for (const accountScope of [undefined, null, true, 42, "", "  ", "user@example.invalid", "a\0b", "a".repeat(129)]) {
     const {services, calls} = setup(t, {...snapshot, accountScope});
     unavailable();
     assert.deepEqual(calls, []);
@@ -283,29 +313,75 @@ test("collections reject late reads from an old view and still clean up globals"
 });
 
 test("collections keep opaque shelf IDs lossless and reject oversized shelves", t => {
-  const groups = Array.from({length: 65}, (_, i) => ({
+  const groups = Array.from({length: 257}, (_, i) => ({
     id: String(9007199254740992n + BigInt(i)), name: "Group " + i, appids: [],
   }));
-  const {services, collectionStore: store, calls} = setup(t, {...snapshot, collections: groups.slice(0, 64)});
+  const {services, collectionStore: store, calls} = setup(t, {...snapshot, collections: groups.slice(0, 256)});
   const row = store.GetCollection(groups[1].id);
   assert.equal(row.displayName, "Group 1");
   assert.equal(row.apps.has(11), false);
+  assert.equal(store.GetCollection(groups[255].id).displayName, "Group 255");
   services.update({...snapshot, collections: groups});
   unavailable();
   assert.throws(() => row.apps.has(11));
   assert.deepEqual(calls, []);
 });
 
-test("collections reject draft creation, additions and saving even with a permissive mock", async t => {
-  const {collectionStore: store, services, calls} = setup(t, snapshot, () => true);
+test("collections support confirmation-gated local sync via NewUnsavedCollection, AddApps and Save", async t => {
+  let allow = true;
+  const {collectionStore: store, services, calls} = setup(t, snapshot, method => {
+    assert.equal(method, "collection_sync_local");
+    return allow;
+  });
+
+  // 1. Draft creation + AddApps deduplication + Save -> collection_sync_local
+  const draft = store.NewUnsavedCollection("  Tech Picks  ", undefined, [game]);
+  assert.equal(draft.displayName, "Tech Picks");
+  assert.equal(draft.bIsDynamic, false);
+  assert.equal(draft.apps.has(game.appid), true);
+  assert.equal(draft.apps.has(shortcut.appid), false);
+  draft.AddApps([shortcut, game.appid]);
+  assert.equal(draft.apps.has(shortcut.appid), true);
+  assert.equal(await draft.Save(), true);
+  assert.deepEqual(calls.at(-1), ["collection_sync_local", {
+    name: "Tech Picks",
+    appids: [game.appid, shortcut.appid],
+  }]);
+
+  // 2. Existing collection AddApps + Save (does not mutate independent handle)
   const row = store.GetCollection("0");
-  assert.throws(() => store.NewUnsavedCollection("New", undefined, [game]));
-  assert.throws(() => row.AddApps([shortcut]));
-  await assert.rejects(row.Save());
-  assert.equal(row.apps.has(shortcut.appid), false);
+  const sibling = store.GetCollection("0");
+  row.AddApps([shortcut]);
+  assert.equal(row.apps.has(shortcut.appid), true);
+  assert.equal(sibling.apps.has(shortcut.appid), false);
+  assert.equal(await row.Save(), true);
+  assert.deepEqual(calls.at(-1), ["collection_sync_local", {
+    name: group.name,
+    appids: [game.appid, shortcut.appid],
+  }]);
+
+  // 3. User denial fails cleanly via bridge.failure
+  allow = false;
+  await assert.rejects(draft.Save());
+
+  // 4. Name and appid validation fail closed without RPCs
+  const before = calls.length;
+  for (const badName of ["", "   ", "x".repeat(129), "bad\0name", "line\nbreak", 123, null]) {
+    assert.throws(() => store.NewUnsavedCollection(badName, undefined, [game]));
+  }
+  assert.throws(() => store.NewUnsavedCollection("BadApps", undefined, [{appid: 0}]));
+  assert.throws(() => draft.AddApps(["not-an-id"]));
+  assert.throws(() => draft.AddApps("not-an-array"));
+  assert.equal(calls.length, before);
+
+  // 5. Read-only mode and revoked sessions block all writes
+  services.update({readOnly: true});
+  assert.throws(() => store.NewUnsavedCollection("Blocked", undefined, [game]));
+  assert.throws(() => draft.AddApps([game]));
+  await assert.rejects(draft.Save());
   services.update({accountScope: null});
   await assert.rejects(row.Save());
-  assert.deepEqual(calls, []);
+  assert.equal(calls.length, before);
 });
 
 test("shortcut creation and controller configuration use explicit arguments", async t => {
@@ -546,4 +622,36 @@ test("GameSessions, System, SystemNetworkStore and Browser stubs expose snapshot
 
   sub1.unregister();
   sub2.unregister();
+});
+
+test("window.securitystore tracks lockScreenActive live and window.App exposes init flags", async t => {
+  const {services, securitystore, App, calls} = setup(t, {lockScreenActive: true});
+  assert.equal(securitystore.IsLockScreenActive(), true);
+  assert.equal(securitystore.BIsLockScreenActive(), true);
+  assert.equal(securitystore.IsScreenLocked(), true);
+  assert.equal(App.BFinishedInitBeforeLogin(), true);
+  assert.equal(App.BFinishedInitStageOne(), true);
+  await App.WaitForServicesInitialized();
+
+  // Read-only securitystore cannot be mutated.
+  assert.throws(() => { securitystore.IsLockScreenActive = () => false; });
+
+  // Unrelated updates preserve lockScreenActive.
+  services.update({language: "english"});
+  assert.equal(securitystore.IsLockScreenActive(), true);
+
+  // Live unlock & re-lock updates propagate immediately.
+  services.update({lockScreenActive: false});
+  assert.equal(securitystore.IsLockScreenActive(), false);
+  assert.equal(securitystore.BIsLockScreenActive(), false);
+  assert.equal(securitystore.IsScreenLocked(), false);
+
+  services.update({lockScreenActive: 1});
+  assert.equal(securitystore.IsLockScreenActive(), true);
+
+  // Disposal removes globals and rejects late WaitForServicesInitialized.
+  services.dispose();
+  assert.equal(window.securitystore, undefined);
+  await assert.rejects(App.WaitForServicesInitialized());
+  assert.deepEqual(calls, []);
 });
