@@ -78,6 +78,7 @@ pub(crate) enum TransitionKind {
     GameLaunch,
     GameExit,
     DisplayModeChange,
+    OverlayDrawerClose,
 }
 
 /// Coarse presentation health classification derived from watchdog telemetry.
@@ -152,6 +153,7 @@ pub(crate) struct ScanoutWatchdog {
     safe_refresh_60hz_active: bool,
     #[allow(dead_code)]
     last_healthy_present_ms: Option<u64>,
+    last_observed_ms: Option<u64>,
     active_transition: Option<(TransitionKind, u64)>,
     transition_deadline_tripped: bool,
     rolling_present_ms: VecDeque<f32>,
@@ -193,6 +195,7 @@ impl ScanoutWatchdog {
             blank_frame_recoveries: 0,
             safe_refresh_60hz_active: config.target_refresh_hz <= 60,
             last_healthy_present_ms: None,
+            last_observed_ms: None,
             active_transition: None,
             transition_deadline_tripped: false,
             rolling_present_ms: VecDeque::with_capacity(capacity),
@@ -216,14 +219,41 @@ impl ScanoutWatchdog {
         self.begin_transition(TransitionKind::DisplayModeChange, now_ms);
     }
 
+    /// Arms the blank-frame / direct-scanout recovery deadline (`<= 1500ms`)
+    /// when an in-game overlay drawer closes back to direct scanout (`W15.03`).
+    #[allow(dead_code)]
+    pub(crate) fn begin_overlay_drawer_close(&mut self, now_ms: u64) {
+        self.begin_transition(TransitionKind::OverlayDrawerClose, now_ms);
+    }
+
+    /// Returns the currently armed transition kind, if any.
+    #[allow(dead_code)]
+    pub(crate) fn active_transition_kind(&self) -> Option<TransitionKind> {
+        self.active_transition.map(|(kind, _)| kind)
+    }
+
+    /// Clamps timestamps monotonically so backwards clock jitter never underflows
+    /// or falsely trips recovery deadlines.
+    fn monotonic_now(&mut self, now_ms: u64) -> u64 {
+        let clamped = match self.last_observed_ms {
+            Some(prev) if now_ms < prev => prev,
+            _ => now_ms,
+        };
+        self.last_observed_ms = Some(clamped);
+        clamped
+    }
+
     fn begin_transition(&mut self, kind: TransitionKind, now_ms: u64) {
+        let now_ms = self.monotonic_now(now_ms);
         self.active_transition = Some((kind, now_ms));
         self.transition_deadline_tripped = false;
     }
 
-    /// Checks whether an armed game-launch / game-exit / display transition has
-    /// exceeded the blank-frame recovery deadline without a healthy present.
+    /// Checks whether an armed game-launch / game-exit / display / drawer-close
+    /// transition has exceeded the blank-frame recovery deadline without a
+    /// healthy present.
     pub(crate) fn poll_deadline(&mut self, now_ms: u64) -> SwapchainRecoveryAction {
+        let now_ms = self.monotonic_now(now_ms);
         let Some((kind, started_ms)) = self.active_transition else {
             return SwapchainRecoveryAction::None;
         };
@@ -245,6 +275,7 @@ impl ScanoutWatchdog {
         outcome: PresentOutcome,
         now_ms: u64,
     ) -> SwapchainRecoveryAction {
+        let now_ms = self.monotonic_now(now_ms);
         self.total_presents = self.total_presents.saturating_add(1);
 
         match outcome {
@@ -973,5 +1004,42 @@ mod tests {
         assert!(report.zero_panel_dpu_errors());
         assert!(report.findings.is_empty());
         assert_eq!(classify_kernel_dmesg_line("   "), None);
+    }
+
+    #[test]
+    fn overlay_drawer_close_enforces_1500ms_deadline_and_handles_clock_jitter() {
+        let mut wd = ScanoutWatchdog::new(WatchdogConfig {
+            blank_frame_deadline_ms: 9_999,
+            ..WatchdogConfig::default()
+        });
+
+        wd.begin_overlay_drawer_close(2_000);
+        assert_eq!(
+            wd.active_transition_kind(),
+            Some(TransitionKind::OverlayDrawerClose)
+        );
+        assert!(wd.health_summary().transition_pending);
+
+        // Backwards monotonic clock jitter must never underflow or falsely trip.
+        assert_eq!(wd.poll_deadline(1_500), SwapchainRecoveryAction::None);
+        assert_eq!(wd.poll_deadline(3_499), SwapchainRecoveryAction::None);
+
+        // At <= 1500ms deadline without a direct-scanout present, requests repaint.
+        assert_eq!(
+            wd.poll_deadline(3_500),
+            SwapchainRecoveryAction::RequestCompositorRepaint
+        );
+        assert_eq!(wd.health_summary().blank_frame_recoveries, 1);
+
+        // Backwards jitter right after re-arm must not double-trip.
+        assert_eq!(wd.poll_deadline(3_100), SwapchainRecoveryAction::None);
+
+        // Next healthy present clears OverlayDrawerClose transition cleanly.
+        assert_eq!(
+            wd.record_present(PresentOutcome::Ok { present_ms: 8.0 }, 3_550),
+            SwapchainRecoveryAction::None
+        );
+        assert_eq!(wd.active_transition_kind(), None);
+        assert_eq!(wd.health_summary().health, PresentationHealth::Healthy);
     }
 }

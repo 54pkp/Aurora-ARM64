@@ -16,6 +16,11 @@
 /// Default cooldown (in milliseconds) between rapid scroll ticks (`FocusMove` / `SliderTick`).
 pub const DEFAULT_SCROLL_COOLDOWN_MS: u64 = 45;
 
+/// Default burst-suppression cooldown (in milliseconds) for identical consecutive
+/// non-scroll events (e.g., rapid `BoundaryBump` or `ToastArrive` bursts).
+/// `ScreenshotShutter` always bypasses this cooldown.
+pub const DEFAULT_SAME_EVENT_BURST_MS: u64 = 30;
+
 /// Maximum supported haptic intensity tier (`0 = Off`, `1 = Light`, `2 = Medium`, `3 = Strong`).
 pub const MAX_HAPTICS_LEVEL: u8 = 3;
 
@@ -245,7 +250,9 @@ pub const fn scale_haptic(base: HapticPulse, haptics_level: u8) -> Option<Haptic
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiFeedbackRouter {
     scroll_cooldown_ms: u64,
+    same_event_burst_ms: u64,
     last_scroll_ms: Option<u64>,
+    last_same_event: Option<(UiFeedbackEvent, u64)>,
 }
 
 impl Default for UiFeedbackRouter {
@@ -255,11 +262,13 @@ impl Default for UiFeedbackRouter {
 }
 
 impl UiFeedbackRouter {
-    /// Creates a router with the default 45 ms rapid-scroll cooldown.
+    /// Creates a router with the default 45 ms rapid-scroll cooldown and 30 ms same-event burst guard.
     pub const fn new() -> Self {
         Self {
             scroll_cooldown_ms: DEFAULT_SCROLL_COOLDOWN_MS,
+            same_event_burst_ms: DEFAULT_SAME_EVENT_BURST_MS,
             last_scroll_ms: None,
+            last_same_event: None,
         }
     }
 
@@ -267,7 +276,9 @@ impl UiFeedbackRouter {
     pub const fn with_scroll_cooldown_ms(scroll_cooldown_ms: u64) -> Self {
         Self {
             scroll_cooldown_ms,
+            same_event_burst_ms: DEFAULT_SAME_EVENT_BURST_MS,
             last_scroll_ms: None,
+            last_same_event: None,
         }
     }
 
@@ -279,6 +290,27 @@ impl UiFeedbackRouter {
     /// Clears rate-limiter timestamps (e.g. when entering or leaving Big Picture).
     pub fn reset(&mut self) {
         self.last_scroll_ms = None;
+        self.last_same_event = None;
+    }
+
+    /// Routes an [`super::action_feedback::ImmediateAck`] through the burst-safe
+    /// audio/haptic router so async action acknowledgments share identical cooldown
+    /// and mute/haptic policies with navigation cues.
+    pub fn route_action_ack(
+        &mut self,
+        ack: super::action_feedback::ImmediateAck,
+        now_ms: u64,
+        ui_sounds_enabled: bool,
+        haptics_level: u8,
+        do_not_disturb: bool,
+    ) -> FeedbackOutput {
+        self.route(
+            ack.ui_feedback_event(),
+            now_ms,
+            ui_sounds_enabled,
+            haptics_level,
+            do_not_disturb,
+        )
     }
 
     /// Routes a [`UiFeedbackEvent`] at timestamp `now_ms` into a coordinated
@@ -309,6 +341,16 @@ impl UiFeedbackRouter {
                 return FeedbackOutput::NONE;
             }
             self.last_scroll_ms = Some(now_ms);
+        } else if event != UiFeedbackEvent::ScreenshotShutter {
+            if matches!(
+                self.last_same_event,
+                Some((last_ev, last_ms))
+                    if last_ev == event
+                        && now_ms.saturating_sub(last_ms) < self.same_event_burst_ms
+            ) {
+                return FeedbackOutput::NONE;
+            }
+            self.last_same_event = Some((event, now_ms));
         }
 
         let cue = sound_cue_for(event);
@@ -566,5 +608,63 @@ mod tests {
             router.route(UiFeedbackEvent::ScreenshotShutter, 1_010, false, 0, true);
         assert_eq!(shot_no_haptic.sound, Some(SoundCueId::ScreenshotShutter));
         assert_eq!(shot_no_haptic.haptic, None);
+    }
+
+    #[test]
+    fn identical_non_scroll_burst_is_throttled_while_distinct_events_pass() {
+        let mut router = UiFeedbackRouter::new();
+        let first = router.route(UiFeedbackEvent::BoundaryBump, 1_000, true, 2, false);
+        assert_eq!(first.sound, Some(SoundCueId::BoundaryBump));
+        assert!(first.haptic.is_some());
+
+        // Identical BoundaryBump within 30ms burst window is suppressed.
+        assert_eq!(
+            router.route(UiFeedbackEvent::BoundaryBump, 1_015, true, 2, false),
+            FeedbackOutput::NONE
+        );
+        // Distinct event (Confirm) immediately passes without waiting.
+        let confirm = router.route(UiFeedbackEvent::Confirm, 1_020, true, 2, false);
+        assert_eq!(confirm.sound, Some(SoundCueId::ConfirmChime));
+        assert!(confirm.haptic.is_some());
+
+        // After 30ms burst window, identical event fires again cleanly.
+        let second_confirm = router.route(UiFeedbackEvent::Confirm, 1_050, true, 2, false);
+        assert_eq!(second_confirm.sound, Some(SoundCueId::ConfirmChime));
+    }
+
+    #[test]
+    fn action_ack_routes_consistently_with_burst_protection() {
+        let mut router = UiFeedbackRouter::new();
+        let busy1 = router.route_action_ack(
+            super::super::action_feedback::ImmediateAck::busy_guard(),
+            2_000,
+            true,
+            2,
+            false,
+        );
+        assert_eq!(busy1.sound, Some(SoundCueId::BoundaryBump));
+        assert!(busy1.haptic.is_some());
+
+        // Rapid duplicate busy_guard within burst window is suppressed.
+        assert_eq!(
+            router.route_action_ack(
+                super::super::action_feedback::ImmediateAck::busy_guard(),
+                2_010,
+                true,
+                2,
+                false,
+            ),
+            FeedbackOutput::NONE
+        );
+
+        let ok = router.route_action_ack(
+            super::super::action_feedback::ImmediateAck::succeeded(),
+            2_015,
+            true,
+            2,
+            false,
+        );
+        assert_eq!(ok.sound, Some(SoundCueId::ConfirmChime));
+        assert!(ok.haptic.is_some());
     }
 }

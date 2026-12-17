@@ -1,7 +1,7 @@
 //! Stage 5 QoL — Handheld scene layout, default focus policy, and ergonomics verifier.
 //!
 //! Enforces handheld usability, minimum hit-target ergonomics, safe default focus
-//! anchors, and bounded back-navigation focus restoration across all 13 Big Picture
+//! anchors, and bounded back-navigation focus restoration across all 17 Big Picture
 //! scenes at 1080p@150% (Odin 3, 1280x720 logical) and 800p@100% (1280x800 logical).
 
 #![allow(dead_code)]
@@ -77,7 +77,7 @@ impl HandheldViewportProfile {
     }
 }
 
-/// All 13 Big Picture scenes subject to handheld ergonomics and focus policy checks.
+/// All 17 Big Picture scenes subject to handheld ergonomics and focus policy checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BigPictureScene {
     Home,
@@ -93,11 +93,15 @@ pub(crate) enum BigPictureScene {
     ManageProperties,
     OnScreenKeyboard,
     ConfirmModal,
+    FamilyPinModal,
+    DynamicCollections,
+    InGameOverlayDrawer,
+    ExitDownloadConfirm,
 }
 
 impl BigPictureScene {
-    /// Complete ordered list of all 13 Big Picture scenes.
-    pub(crate) const ALL: [Self; 13] = [
+    /// Complete ordered list of all 17 Big Picture scenes.
+    pub(crate) const ALL: [Self; 17] = [
         Self::Home,
         Self::Library,
         Self::GameDetail,
@@ -111,6 +115,10 @@ impl BigPictureScene {
         Self::ManageProperties,
         Self::OnScreenKeyboard,
         Self::ConfirmModal,
+        Self::FamilyPinModal,
+        Self::DynamicCollections,
+        Self::InGameOverlayDrawer,
+        Self::ExitDownloadConfirm,
     ];
 
     /// Stable canonical identifier for diagnostics and deterministic `egui::Id` derivation.
@@ -129,6 +137,10 @@ impl BigPictureScene {
             Self::ManageProperties => "manage_properties",
             Self::OnScreenKeyboard => "on_screen_keyboard",
             Self::ConfirmModal => "confirm_modal",
+            Self::FamilyPinModal => "family_pin_modal",
+            Self::DynamicCollections => "dynamic_collections",
+            Self::InGameOverlayDrawer => "in_game_overlay_drawer",
+            Self::ExitDownloadConfirm => "exit_download_confirm",
         }
     }
 
@@ -140,7 +152,23 @@ impl BigPictureScene {
                 | Self::RightQam
                 | Self::OnScreenKeyboard
                 | Self::ConfirmModal
+                | Self::FamilyPinModal
+                | Self::InGameOverlayDrawer
+                | Self::ExitDownloadConfirm
         )
+    }
+
+    /// Returns `true` for confirmation modals that MUST enforce Cancel-first default focus.
+    pub(crate) const fn is_confirm_modal(self) -> bool {
+        matches!(self, Self::ConfirmModal | Self::ExitDownloadConfirm)
+    }
+
+    /// Minimum interactive control height (in logical px) enforced for `self`.
+    pub(crate) const fn min_hit_target_px(self) -> f32 {
+        match self {
+            Self::FamilyPinModal => 48.0,
+            _ => MIN_BUTTON_HEIGHT_PX,
+        }
     }
 
     /// Derive a deterministic `egui::Id` for a `(scene, anchor)` pair.
@@ -311,6 +339,43 @@ pub(crate) fn audit_controls_batch(
     out
 }
 
+/// Audit a scene's interactive controls against its handheld viewport profile and
+/// scene-specific minimum hit-target floor (`>= 44px`, or `>= 48px` for PIN keypad cells).
+pub(crate) fn audit_scene_controls(
+    scene: BigPictureScene,
+    profile: HandheldViewportProfile,
+    controls: &[(Rect, bool)],
+) -> Vec<(usize, ErgonomicViolation)> {
+    let viewport = profile.logical_rect();
+    let scene_min = scene.min_hit_target_px();
+    let mut out = Vec::new();
+    for (idx, &(rect, is_icon_only)) in controls.iter().enumerate() {
+        let mut violations = audit_control_rect(rect, viewport, is_icon_only);
+        if !is_icon_only
+            && rect_is_finite(rect)
+            && rect.width() >= 0.0
+            && rect.height() >= 0.0
+            && scene_min > MIN_BUTTON_HEIGHT_PX
+            && (rect.width() < scene_min || rect.height() < scene_min)
+            && !violations
+                .iter()
+                .any(|v| matches!(v, ErgonomicViolation::UndersizedHitTarget { .. }))
+        {
+            violations.push(ErgonomicViolation::UndersizedHitTarget {
+                width: rect.width(),
+                height: rect.height(),
+                min_width: scene_min,
+                min_height: scene_min,
+                is_icon_only: false,
+            });
+        }
+        for violation in violations {
+            out.push((idx, violation));
+        }
+    }
+    out
+}
+
 /// Safe default focus anchor for each Big Picture scene.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum FocusAnchor {
@@ -338,8 +403,14 @@ pub(crate) enum FocusAnchor {
     PropertiesFirstTab,
     /// OnScreenKeyboard: home/center key on the active layout plane.
     OskHomeKey,
-    /// ConfirmModal: ALWAYS the safe Cancel / Keep option, never destructive confirm.
+    /// ConfirmModal / ExitDownloadConfirm: ALWAYS the safe Cancel / Stay option, never destructive confirm.
     ModalCancelSafe,
+    /// FamilyPinModal: first numeric keypad cell (non-destructive entry; B/Esc always cancels).
+    PinKeypadFirstDigit,
+    /// DynamicCollections: first read-only dynamic collection row in Library Collections.
+    DynamicCollectionFirstRow,
+    /// InGameOverlayDrawer: safe Resume Game action at the top of the in-game drawer.
+    OverlayDrawerResumeGame,
 }
 
 impl FocusAnchor {
@@ -359,6 +430,9 @@ impl FocusAnchor {
             Self::PropertiesFirstTab => "properties_first_tab",
             Self::OskHomeKey => "osk_home_key",
             Self::ModalCancelSafe => "modal_cancel_safe",
+            Self::PinKeypadFirstDigit => "pin_keypad_first_digit",
+            Self::DynamicCollectionFirstRow => "dynamic_collection_first_row",
+            Self::OverlayDrawerResumeGame => "overlay_drawer_resume_game",
         }
     }
 
@@ -381,12 +455,13 @@ pub(crate) enum ConfirmDialogKind {
     SignOutAccount,
     ShutdownOrRestart,
     ExitBigPicture,
+    ExitWithActiveDownloads,
     GenericDestructive,
 }
 
 impl ConfirmDialogKind {
     /// Complete list of confirmation dialog kinds.
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::UninstallGame,
         Self::DeleteScreenshot,
         Self::ClearDownloadCache,
@@ -396,6 +471,7 @@ impl ConfirmDialogKind {
         Self::SignOutAccount,
         Self::ShutdownOrRestart,
         Self::ExitBigPicture,
+        Self::ExitWithActiveDownloads,
         Self::GenericDestructive,
     ];
 }
@@ -421,6 +497,10 @@ impl DefaultFocusPolicy {
             BigPictureScene::ManageProperties => FocusAnchor::PropertiesFirstTab,
             BigPictureScene::OnScreenKeyboard => FocusAnchor::OskHomeKey,
             BigPictureScene::ConfirmModal => FocusAnchor::ModalCancelSafe,
+            BigPictureScene::FamilyPinModal => FocusAnchor::PinKeypadFirstDigit,
+            BigPictureScene::DynamicCollections => FocusAnchor::DynamicCollectionFirstRow,
+            BigPictureScene::InGameOverlayDrawer => FocusAnchor::OverlayDrawerResumeGame,
+            BigPictureScene::ExitDownloadConfirm => FocusAnchor::ModalCancelSafe,
         }
     }
 
@@ -449,8 +529,8 @@ impl DefaultFocusPolicy {
     where
         F: Fn(Id) -> bool,
     {
-        if scene == BigPictureScene::ConfirmModal {
-            return Self::default_focus_id(BigPictureScene::ConfirmModal);
+        if scene.is_confirm_modal() {
+            return Self::default_focus_id(scene);
         }
         if let Some(id) = candidate {
             if is_alive(id) {
@@ -559,7 +639,7 @@ impl FocusBreadcrumbStack {
         F: Fn(BigPictureScene, Id) -> bool,
     {
         let entry = self.entries.pop_back()?;
-        if entry.scene != BigPictureScene::ConfirmModal && is_id_valid(entry.scene, entry.focus_id)
+        if !entry.scene.is_confirm_modal() && is_id_valid(entry.scene, entry.focus_id)
         {
             Some(RestoredFocus {
                 scene: entry.scene,
@@ -607,8 +687,8 @@ mod tests {
     }
 
     #[test]
-    fn all_13_scenes_have_unique_ids_and_safe_default_anchors() {
-        assert_eq!(BigPictureScene::ALL.len(), 13);
+    fn all_17_scenes_have_unique_ids_and_safe_default_anchors() {
+        assert_eq!(BigPictureScene::ALL.len(), 17);
 
         let mut names = HashSet::new();
         let mut focus_ids = HashSet::new();
@@ -882,8 +962,13 @@ mod tests {
     fn breadcrumb_stack_enforces_bounded_depth_16_and_sanitizes_scroll() {
         let mut stack = FocusBreadcrumbStack::new();
 
+        let non_modal_scenes: Vec<BigPictureScene> = BigPictureScene::ALL
+            .iter()
+            .copied()
+            .filter(|s| !s.is_confirm_modal())
+            .collect();
         for i in 0..25usize {
-            let scene = BigPictureScene::ALL[i % (BigPictureScene::ALL.len() - 1)];
+            let scene = non_modal_scenes[i % non_modal_scenes.len()];
             let scroll = if i == 24 { f32::NAN } else if i == 23 { -50.0 } else { i as f32 * 10.0 };
             stack.push(scene, Id::unique(("depth_item", i)), scroll);
             assert!(stack.len() <= MAX_BREADCRUMB_DEPTH);
@@ -912,5 +997,75 @@ mod tests {
         }
         assert_eq!(popped_count, MAX_BREADCRUMB_DEPTH);
         assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn wave22_scenes_enforce_hit_targets_and_cancel_default_focus() {
+        // 1. ExitDownloadConfirm unconditionally forces ModalCancelSafe ("Stay in Aurora")
+        //    even if a destructive "Exit anyway" button is passed as candidate.
+        assert_eq!(
+            DefaultFocusPolicy::default_anchor(BigPictureScene::ExitDownloadConfirm),
+            FocusAnchor::ModalCancelSafe
+        );
+        let cancel_exit_id =
+            DefaultFocusPolicy::default_focus_id(BigPictureScene::ExitDownloadConfirm);
+        let exit_anyway_id = Id::unique("exit_anyway_destructive");
+        assert_eq!(
+            DefaultFocusPolicy::resolve_focus_id(
+                BigPictureScene::ExitDownloadConfirm,
+                Some(exit_anyway_id),
+                |_| true
+            ),
+            cancel_exit_id
+        );
+
+        // 2. FamilyPinModal, DynamicCollections, and InGameOverlayDrawer all have safe
+        //    non-destructive defaults and enforce >= 44px (>= 48px for PIN keypad cells).
+        assert_eq!(
+            DefaultFocusPolicy::default_anchor(BigPictureScene::FamilyPinModal),
+            FocusAnchor::PinKeypadFirstDigit
+        );
+        assert_eq!(
+            DefaultFocusPolicy::default_anchor(BigPictureScene::DynamicCollections),
+            FocusAnchor::DynamicCollectionFirstRow
+        );
+        assert_eq!(
+            DefaultFocusPolicy::default_anchor(BigPictureScene::InGameOverlayDrawer),
+            FocusAnchor::OverlayDrawerResumeGame
+        );
+
+        let pin_cell_ok = Rect::from_min_size(pos2(400.0, 200.0), vec2(64.0, 48.0));
+        let pin_cell_small = Rect::from_min_size(pos2(400.0, 200.0), vec2(64.0, 44.0));
+        assert!(audit_scene_controls(
+            BigPictureScene::FamilyPinModal,
+            HandheldViewportProfile::ODIN3_1080P_150,
+            &[(pin_cell_ok, false)],
+        )
+        .is_empty());
+        assert!(!audit_scene_controls(
+            BigPictureScene::FamilyPinModal,
+            HandheldViewportProfile::ODIN3_1080P_150,
+            &[(pin_cell_small, false)],
+        )
+        .is_empty());
+
+        for scene in [
+            BigPictureScene::DynamicCollections,
+            BigPictureScene::InGameOverlayDrawer,
+            BigPictureScene::ExitDownloadConfirm,
+        ] {
+            let row_ok = Rect::from_min_size(pos2(40.0, 120.0), vec2(320.0, 44.0));
+            let row_short = Rect::from_min_size(pos2(40.0, 120.0), vec2(320.0, 40.0));
+            assert!(
+                audit_scene_controls(scene, HandheldViewportProfile::ODIN3_1080P_150, &[(row_ok, false)])
+                    .is_empty(),
+                "{scene:?} 44px row must pass"
+            );
+            assert!(
+                !audit_scene_controls(scene, HandheldViewportProfile::ODIN3_1080P_150, &[(row_short, false)])
+                    .is_empty(),
+                "{scene:?} 40px row must fail >=44px audit"
+            );
+        }
     }
 }
