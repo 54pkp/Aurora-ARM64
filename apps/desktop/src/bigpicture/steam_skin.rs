@@ -373,11 +373,17 @@ impl SteamSkinTokens {
 
     /// Compute the 2:3 vertical cover height for a given logical tile width.
     pub fn cover_height_for_width(&self, width: f32) -> f32 {
+        if !width.is_finite() || width <= 0.0 {
+            return 0.0;
+        }
         width / self.library.cover_aspect_ratio
     }
 
     /// Compute the 2:3 vertical cover width for a given logical tile height.
     pub fn cover_width_for_height(&self, height: f32) -> f32 {
+        if !height.is_finite() || height <= 0.0 {
+            return 0.0;
+        }
         height * self.library.cover_aspect_ratio
     }
 
@@ -405,7 +411,7 @@ impl Default for SteamSkinTokens {
 
 /// Clamp and sanitize a UI scale factor so invalid inputs never break egui geometry.
 fn sanitize_scale(scale: f32) -> f32 {
-    if scale.is_finite() { scale.clamp(0.5, 3.0) } else { 1.0 }
+    if scale.is_finite() && scale > 0.0 { scale.clamp(0.5, 3.0) } else { 1.0 }
 }
 
 fn corner_radius(px: f32) -> CornerRadius {
@@ -494,7 +500,8 @@ pub fn apply_steam_skin_visuals(style: &mut Style, scale: f32) {
     style.visuals = v;
     style.spacing.item_spacing = vec2(layout.item_spacing[0] * s, layout.item_spacing[1] * s);
     style.spacing.button_padding = vec2(layout.button_padding[0] * s, layout.button_padding[1] * s);
-    style.spacing.interact_size = vec2(layout.interact_min_height * s, layout.interact_min_height * s);
+    let min_interact = (layout.interact_min_height * s).max(layout.interact_min_height);
+    style.spacing.interact_size = vec2(min_interact, min_interact);
     style.spacing.menu_margin = scaled_margin(layout.menu_margin, s);
     style.spacing.scroll.bar_width = (layout.scroll_bar_width * s).max(2.0);
     style.spacing.scroll.floating = true;
@@ -741,5 +748,19 @@ mod tests {
         assert!(heading > body);
         assert!(body >= button);
         assert!(button > small);
+    }
+
+    #[test]
+    fn apply_steam_skin_visuals_preserves_44px_interact_floor_across_scales() {
+        for scale in [0.67_f32, 1.0, 1.5, 0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let mut style = Style::default();
+            apply_steam_skin_visuals(&mut style, scale);
+            assert!(
+                style.spacing.interact_size.x >= 44.0 && style.spacing.interact_size.y >= 44.0,
+                "scale={scale:?}: interact_size {:?} must remain >= 44px",
+                style.spacing.interact_size
+            );
+            assert!(style.spacing.interact_size.x.is_finite() && style.spacing.interact_size.y.is_finite());
+        }
     }
 }

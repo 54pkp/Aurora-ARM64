@@ -27,6 +27,38 @@ pub const SIDEBAR_BASE_WIDTH: f32 = 320.0;
 /// Base (100% scale) height of the bottom button prompt footer bar.
 pub const FOOTER_BASE_HEIGHT: f32 = 48.0;
 
+/// Clamp and sanitize a UI scale factor so `NaN`, `Inf`, or `<= 0.0` never corrupt geometry.
+#[inline]
+fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    }
+}
+
+/// Returns `true` when `rect` has strictly positive, finite coordinates.
+#[inline]
+fn rect_is_valid(rect: Rect) -> bool {
+    rect.is_positive()
+        && rect.min.x.is_finite()
+        && rect.min.y.is_finite()
+        && rect.max.x.is_finite()
+        && rect.max.y.is_finite()
+}
+
+/// Returns `true` when a footer button glyph string contains zero tofu-prone emoji,
+/// replacement characters, or control characters.
+pub fn footer_glyph_is_tofu_safe(glyph: &str) -> bool {
+    !glyph.is_empty()
+        && glyph.chars().all(|c| {
+            !c.is_control()
+                && c != '\u{FFFD}'
+                && !('\u{2600}'..='\u{27BF}').contains(&c)
+                && (c as u32) < 0x1F000
+        })
+}
+
 /// Steam Game Mode chrome palette tokens calibrated to verified Odin 3 `sp.css`.
 pub mod palette {
     use egui::Color32;
@@ -327,7 +359,10 @@ pub fn paint_contextual_footer_bar(
     left_text: &str,
     scale: f32,
 ) -> Vec<(usize, Rect)> {
-    let s = scale.clamp(0.5, 4.0);
+    if !rect_is_valid(m.bar_rect) {
+        return Vec::new();
+    }
+    let s = sanitize_scale(scale);
     p.rect_filled(m.bar_rect, CornerRadius::ZERO, palette::FOOTER_BG);
     p.hline(
         m.bar_rect.x_range(),
@@ -335,7 +370,7 @@ pub fn paint_contextual_footer_bar(
         Stroke::new(1.0, palette::HAIRLINE),
     );
 
-    if !m.prompts_rect.is_positive() {
+    if !rect_is_valid(m.prompts_rect) {
         return Vec::new();
     }
 
@@ -480,7 +515,16 @@ pub struct ChromeLayout {
 /// - `sidebar.panel_rect`: left band between header and footer (`320 * scale` px, capped to 45% width)
 /// - `content_rect`: remaining right area between header and footer
 pub fn compute_chrome_layout(screen_rect: Rect, scale: f32) -> ChromeLayout {
-    let s = if scale.is_finite() { scale.clamp(0.5, 4.0) } else { 1.0 };
+    let s = sanitize_scale(scale);
+    let screen_rect = if screen_rect.min.x.is_finite()
+        && screen_rect.min.y.is_finite()
+        && screen_rect.max.x.is_finite()
+        && screen_rect.max.y.is_finite()
+    {
+        screen_rect
+    } else {
+        Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))
+    };
 
     let header_h = (HEADER_BASE_HEIGHT * s)
         .max(paint::MIN_HIT_TARGET_PX + 8.0 * s)
@@ -533,15 +577,17 @@ fn compute_header_metrics(bar_rect: Rect, s: f32) -> HeaderMetrics {
     let max_item_h = (bar_rect.height() - 8.0 * s).max(1.0);
 
     // Right status cluster laid out from right to left so items never clip.
-    let avatar_d = (34.0 * s).min(max_item_h);
+    // All focusable/touchable header buttons enforce >= 44px height (clamped cleanly
+    // to bar height only on degenerate viewports).
+    let avatar_d = (36.0 * s).max(paint::MIN_HIT_TARGET_PX).min(max_item_h);
     let clock_w = 58.0 * s;
     let clock_h = (28.0 * s).min(max_item_h);
     let battery_w = 76.0 * s;
     let battery_h = (28.0 * s).min(max_item_h);
     let wifi_w = (24.0 * s).min(max_item_h);
-    let bell_d = (34.0 * s).min(max_item_h);
+    let bell_d = (36.0 * s).max(paint::MIN_HIT_TARGET_PX).min(max_item_h);
     let search_w = (144.0 * s).min((bar_rect.width() * 0.16).max(60.0 * s));
-    let search_h = (32.0 * s).min(max_item_h);
+    let search_h = (36.0 * s).max(paint::MIN_HIT_TARGET_PX).min(max_item_h);
 
     let mut rx = bar_rect.right() - pad_x;
 
@@ -603,7 +649,7 @@ fn compute_sidebar_metrics(panel_rect: Rect, s: f32) -> SidebarMetrics {
     let count = SidebarSection::ALL.len() as f32;
     let avail_h = (panel_rect.height() - pad_y * 2.0).max(0.0);
 
-    let raw_item_h = 48.0 * s;
+    let raw_item_h = (48.0 * s).max(paint::MIN_HIT_TARGET_PX);
     let raw_gap = 6.0 * s;
     let total_raw = raw_item_h * count + raw_gap * (count - 1.0);
     let fit = if total_raw > avail_h && total_raw > 0.0 {
@@ -714,7 +760,10 @@ impl Default for SidebarState {
 
 /// Paint the translucent SteamOS top status header bar.
 pub fn paint_top_header(p: &Painter, m: &HeaderMetrics, state: &HeaderState<'_>, scale: f32) {
-    let s = scale.clamp(0.5, 4.0);
+    if !rect_is_valid(m.bar_rect) {
+        return;
+    }
+    let s = sanitize_scale(scale);
     p.rect_filled(m.bar_rect, CornerRadius::ZERO, palette::HEADER_BG);
     p.hline(
         m.bar_rect.x_range(),
@@ -762,7 +811,9 @@ pub fn paint_top_header(p: &Painter, m: &HeaderMetrics, state: &HeaderState<'_>,
             (palette::PILL_BG, palette::TEXT_DIM)
         };
         p.rect_filled(r, pill_r, bg);
-        p.rect_stroke(r, pill_r, Stroke::new(1.0, palette::HAIRLINE), StrokeKind::Inside);
+        if !state.search_focused {
+            p.rect_stroke(r, pill_r, Stroke::new(1.0, palette::HAIRLINE), StrokeKind::Inside);
+        }
         let icon_pos = pos2(r.left() + 14.0 * s, r.center().y);
         p.text(icon_pos, Align2::LEFT_CENTER, icons::SEARCH, w::font(15.0 * s), fg);
         paint::line(
@@ -838,7 +889,10 @@ pub fn paint_top_header(p: &Painter, m: &HeaderMetrics, state: &HeaderState<'_>,
 
 /// Paint a crisp vector Wi-Fi signal icon (`strength` in `0..=4`).
 pub fn paint_wifi_icon(p: &Painter, rect: Rect, strength: u8, scale: f32) {
-    let s = scale.clamp(0.5, 4.0);
+    if !rect_is_valid(rect) {
+        return;
+    }
+    let s = sanitize_scale(scale);
     let bars = 4usize;
     let gap = 2.0 * s;
     let bar_w = ((rect.width() - gap * (bars as f32 - 1.0)) / bars as f32).max(2.0);
@@ -869,7 +923,10 @@ pub fn paint_wifi_icon(p: &Painter, rect: Rect, strength: u8, scale: f32) {
 
 /// Paint battery icon with charge fill, optional charging bolt, and percentage text.
 pub fn paint_battery_indicator(p: &Painter, rect: Rect, percent: u8, charging: bool, scale: f32) {
-    let s = scale.clamp(0.5, 4.0);
+    if !rect_is_valid(rect) {
+        return;
+    }
+    let s = sanitize_scale(scale);
     let pct = percent.min(100);
     let fill_color = if charging {
         palette::BATTERY_CHARGING
@@ -931,7 +988,10 @@ pub fn paint_user_avatar(
     focused: bool,
     scale: f32,
 ) {
-    let s = scale.clamp(0.5, 4.0);
+    if !rect_is_valid(rect) {
+        return;
+    }
+    let s = sanitize_scale(scale);
     let radius = rect.width().min(rect.height()) * 0.5;
     let center = rect.center();
 
@@ -977,7 +1037,10 @@ pub fn paint_avatar_ring_overlay(
     focused: bool,
     scale: f32,
 ) {
-    let s = scale.clamp(0.5, 4.0);
+    if !rect_is_valid(rect) {
+        return;
+    }
+    let s = sanitize_scale(scale);
     let radius = rect.width().min(rect.height()) * 0.5;
     let center = rect.center();
     let ring_w = if focused { 2.6 * s } else { 2.0 * s };
@@ -995,7 +1058,10 @@ pub fn paint_avatar_ring_overlay(
 
 /// Paint a crisp vector Bluetooth rune icon for the top header status cluster.
 pub fn paint_bluetooth_icon(p: &Painter, rect: Rect, active: bool, scale: f32) {
-    let s = scale.clamp(0.5, 4.0);
+    if !rect_is_valid(rect) {
+        return;
+    }
+    let s = sanitize_scale(scale);
     let color = if active { palette::ACCENT_BLUE } else { palette::TEXT_DIM };
     let stroke = Stroke::new((1.5 * s).clamp(1.0, 2.5), color);
     let cx = rect.center().x;
@@ -1026,10 +1092,10 @@ pub fn paint_download_pill(
     focused: bool,
     scale: f32,
 ) {
-    if !rect.is_positive() {
+    if !rect_is_valid(rect) {
         return;
     }
-    let s = scale.clamp(0.5, 4.0);
+    let s = sanitize_scale(scale);
     let r = paint::radius(4.0 * s);
     let (bg, fg) = if focused {
         (palette::SIDEBAR_FOCUS_BG, palette::SIDEBAR_FOCUS_FG)
@@ -1037,17 +1103,19 @@ pub fn paint_download_pill(
         (palette::PILL_BG, palette::TEXT_PRIMARY)
     };
     p.rect_filled(rect, r, bg);
-    let frac = progress.clamp(0.0, 1.0);
+    let frac = if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 };
     if !focused && frac > 0.005 {
         let fill_rect = Rect::from_min_size(rect.min, vec2(rect.width() * frac, rect.height()));
         p.with_clip_rect(fill_rect).rect_filled(rect, r, palette::ACCENT_BLUE.gamma_multiply(0.45));
     }
-    p.rect_stroke(
-        rect,
-        r,
-        Stroke::new(1.0, if focused { palette::SIDEBAR_FOCUS_BG } else { palette::ACCENT_BLUE.gamma_multiply(0.75) }),
-        StrokeKind::Inside,
-    );
+    if !focused {
+        p.rect_stroke(
+            rect,
+            r,
+            Stroke::new(1.0, palette::ACCENT_BLUE.gamma_multiply(0.75)),
+            StrokeKind::Inside,
+        );
+    }
     let icon_pos = pos2(rect.left() + 10.0 * s, rect.center().y);
     p.text(
         icon_pos,
@@ -1069,7 +1137,10 @@ pub fn paint_download_pill(
 
 /// Paint the left Steam Menu sidebar (`320px` base width) with white-inverted focus pill.
 pub fn paint_sidebar(p: &Painter, m: &SidebarMetrics, state: &SidebarState, scale: f32) {
-    let s = scale.clamp(0.5, 4.0);
+    if !rect_is_valid(m.panel_rect) {
+        return;
+    }
+    let s = sanitize_scale(scale);
     p.rect_filled(m.panel_rect, CornerRadius::ZERO, palette::SIDEBAR_BG);
     p.vline(
         m.panel_rect.right() - 0.5,
@@ -1133,7 +1204,10 @@ pub fn paint_footer_bar(
     prompts: &[FooterPromptItem],
     scale: f32,
 ) {
-    let s = scale.clamp(0.5, 4.0);
+    if !rect_is_valid(m.bar_rect) {
+        return;
+    }
+    let s = sanitize_scale(scale);
     p.rect_filled(m.bar_rect, CornerRadius::ZERO, palette::FOOTER_BG);
     p.hline(
         m.bar_rect.x_range(),
@@ -1141,7 +1215,7 @@ pub fn paint_footer_bar(
         Stroke::new(1.0, palette::HAIRLINE),
     );
 
-    if prompts.is_empty() || !m.prompts_rect.is_positive() {
+    if prompts.is_empty() || !rect_is_valid(m.prompts_rect) {
         return;
     }
 
@@ -1194,8 +1268,8 @@ pub fn footer_prompt_rects(
     prompts: &[FooterPromptItem],
     scale: f32,
 ) -> Vec<(FooterAction, Rect)> {
-    let s = scale.clamp(0.5, 4.0);
-    if prompts.is_empty() || !m.prompts_rect.is_positive() {
+    let s = sanitize_scale(scale);
+    if prompts.is_empty() || !rect_is_valid(m.prompts_rect) {
         return Vec::new();
     }
 
@@ -1235,7 +1309,10 @@ pub fn footer_prompt_rects(
 
 /// Paint a single circular or pill button glyph badge.
 pub fn paint_prompt_badge(p: &Painter, rect: Rect, glyph: &str, shape: GlyphShape, scale: f32) {
-    let s = scale.clamp(0.5, 4.0);
+    if !rect_is_valid(rect) {
+        return;
+    }
+    let s = sanitize_scale(scale);
     let stroke = Stroke::new(1.0 * s, Color32::from_white_alpha(120));
     match shape {
         GlyphShape::Circle => {
@@ -1529,5 +1606,124 @@ mod tests {
             _ => false,
         });
         assert!(!has_monogram_without, "skip_avatar_paint must suppress monogram behind real avatar image");
+    }
+
+    #[test]
+    fn header_and_sidebar_hit_targets_meet_44px_across_scales() {
+        let cases = [
+            (Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0)), 0.67_f32),
+            (Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0)), 1.0_f32),
+            (Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0)), 1.5_f32),
+            (Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0)), f32::NAN),
+            (Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0)), 0.0_f32),
+            (Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0)), -1.0_f32),
+        ];
+
+        for (screen, scale) in cases {
+            let layout = compute_chrome_layout(screen, scale);
+            assert!(layout.scale.is_finite() && layout.scale >= 0.5);
+
+            let h = &layout.header;
+            for (idx, rect) in h.tab_rects.iter().enumerate() {
+                assert!(
+                    rect.height() >= paint::MIN_HIT_TARGET_PX - 1e-3,
+                    "scale={scale:?}: header tab[{idx}] height {:.2} < 44px",
+                    rect.height()
+                );
+            }
+            assert!(
+                h.search_pill_rect.height() >= paint::MIN_HIT_TARGET_PX - 1e-3,
+                "scale={scale:?}: search pill height {:.2} < 44px",
+                h.search_pill_rect.height()
+            );
+            assert!(
+                h.bell_rect.height() >= paint::MIN_HIT_TARGET_PX - 1e-3
+                    && h.bell_rect.width() >= paint::MIN_HIT_TARGET_PX - 1e-3,
+                "scale={scale:?}: bell button {:?} < 44px",
+                h.bell_rect.size()
+            );
+            assert!(
+                h.avatar_rect.height() >= paint::MIN_HIT_TARGET_PX - 1e-3
+                    && h.avatar_rect.width() >= paint::MIN_HIT_TARGET_PX - 1e-3,
+                "scale={scale:?}: avatar button {:?} < 44px",
+                h.avatar_rect.size()
+            );
+            assert!(
+                layout.footer.height >= paint::MIN_HIT_TARGET_PX - 1e-3,
+                "scale={scale:?}: footer height {:.2} < 44px",
+                layout.footer.height
+            );
+            for (idx, rect) in layout.sidebar.item_rects.iter().enumerate() {
+                assert!(
+                    rect.height() >= paint::MIN_HIT_TARGET_PX - 1e-3,
+                    "scale={scale:?}: sidebar item[{idx}] height {:.2} < 44px",
+                    rect.height()
+                );
+            }
+
+            // Header sub-elements and top-level chrome bands must never overlap.
+            assert_non_overlapping(&[
+                ("tab_strip", h.tab_strip_rect),
+                ("search_pill", h.search_pill_rect),
+                ("bell", h.bell_rect),
+                ("wifi", h.wifi_rect),
+                ("battery", h.battery_rect),
+                ("clock", h.clock_rect),
+                ("avatar", h.avatar_rect),
+            ]);
+            assert_non_overlapping(&[
+                ("header", layout.header.bar_rect),
+                ("sidebar", layout.sidebar.panel_rect),
+                ("content", layout.content_rect),
+                ("footer", layout.footer.bar_rect),
+            ]);
+        }
+
+        // Degenerate tiny viewport clamps cleanly to bar height without overlap.
+        let tiny = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 140.0));
+        let tiny_layout = compute_chrome_layout(tiny, 1.0);
+        assert!(tiny_layout.header.bar_rect.contains_rect(tiny_layout.header.search_pill_rect));
+        assert!(tiny_layout.header.bar_rect.contains_rect(tiny_layout.header.bell_rect));
+        assert!(tiny_layout.header.bar_rect.contains_rect(tiny_layout.header.avatar_rect));
+    }
+
+    #[test]
+    fn footer_glyphs_are_tofu_safe_and_painters_survive_nan_scale() {
+        for swap_ab in [false, true] {
+            for item in default_footer_prompts(swap_ab) {
+                assert!(footer_glyph_is_tofu_safe(item.glyph), "unsafe glyph: {:?}", item.glyph);
+            }
+            for use_zh in [false, true] {
+                for item in localized_footer_prompts(swap_ab, use_zh) {
+                    assert!(footer_glyph_is_tofu_safe(item.glyph), "unsafe glyph: {:?}", item.glyph);
+                }
+            }
+            for pad_mode in [false, true] {
+                for item in i18n_footer_prompts(swap_ab, pad_mode) {
+                    assert!(footer_glyph_is_tofu_safe(item.glyph), "unsafe glyph: {:?}", item.glyph);
+                }
+            }
+        }
+        for glyph in ["A", "B", "X", "Y", "LB", "RB", "Start", "Select"] {
+            assert!(footer_glyph_is_tofu_safe(glyph), "canonical glyph must be tofu-safe: {glyph}");
+        }
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let layout = compute_chrome_layout(screen, f32::NAN);
+        let prompts = default_footer_prompts(false);
+        let header_state = HeaderState::default();
+        let sidebar_state = SidebarState::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            paint_top_header(p, &layout.header, &header_state, f32::NAN);
+            paint_sidebar(p, &layout.sidebar, &sidebar_state, f32::NAN);
+            paint_footer_bar(p, &layout.footer, &prompts, f32::NAN);
+            paint_download_pill(p, layout.header.search_pill_rect, "50%", f32::NAN, false, f32::NAN);
+            paint_bluetooth_icon(p, layout.header.wifi_rect, true, f32::NAN);
+            let _ = footer_prompt_rects(p, &layout.footer, &prompts, f32::NAN);
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
     }
 }
