@@ -539,10 +539,35 @@ fn has_outline_glyphs(bytes: &[u8], index: u32) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
-const LINUX_FONT_CACHE_FILE: &str = "linux-fonts-v2.tsv";
+const LINUX_FONT_CACHE_FILE: &str = "linux-fonts-v3.tsv";
 
 #[cfg(any(target_os = "linux", test))]
 const BITMAP_EMOJI_RASTERIZER_KEY: &str = "aurora::ui::bitmap_emoji";
+
+#[cfg(any(target_os = "linux", test))]
+const MAX_COLR_LAYER_DEPTH: usize = 32;
+
+/// Whether the face at `index` contains color emoji tables (`CBDT`/`CBLC`/`sbix`
+/// bitmaps or `COLR`+`CPAL` vector color glyphs).
+///
+/// Vector color emoji fonts such as `Noto-COLRv1.ttf` also contain a `glyf` table
+/// for layer outlines (`has_outline_glyphs == true`), so checking color tables
+/// explicitly is required to route them to the color emoji rasterizer and keep
+/// them out of monochrome `FontDefinitions`.
+#[cfg(any(target_os = "linux", test))]
+fn has_color_emoji_tables(bytes: &[u8], index: u32) -> bool {
+    use skrifa::MetadataProvider as _;
+    use skrifa::raw::TableProvider as _;
+    skrifa::FontRef::from_index(bytes, index).ok().is_some_and(|f| {
+        !f.bitmap_strikes().is_empty()
+            || (f.colr().is_ok() && !f.color_palettes().is_empty())
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_color_emoji_face(is_emoji: bool, bytes: &[u8], index: u32) -> bool {
+    is_emoji && (has_color_emoji_tables(bytes, index) || !has_outline_glyphs(bytes, index))
+}
 
 #[cfg(any(target_os = "linux", test))]
 fn clamped_bitmap_dims(src_w: u32, src_h: u32, font_size_px: f32) -> Option<(u32, u32)> {
@@ -607,16 +632,13 @@ fn resolve_bitmap_emoji_glyph(font: &skrifa::FontRef<'_>, cluster: &str) -> Opti
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn rasterize_bitmap_emoji_face(
-    bytes: &[u8],
-    index: u32,
-    cluster: &str,
+fn rasterize_bitmap_strike_glyph(
+    font: &skrifa::FontRef<'_>,
+    gid: skrifa::GlyphId,
     font_size_px: f32,
 ) -> Option<egui::RasterizedGlyph> {
     use skrifa::MetadataProvider as _;
 
-    let font = skrifa::FontRef::from_index(bytes, index).ok()?;
-    let gid = resolve_bitmap_emoji_glyph(&font, cluster)?;
     let glyph = font
         .bitmap_strikes()
         .glyph_for_size(skrifa::instance::Size::new(font_size_px), gid)?;
@@ -651,6 +673,612 @@ fn rasterize_bitmap_emoji_face(
         },
         advance_px: font_size_px,
     })
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct TinySkiaPen {
+    pb: resvg::tiny_skia::PathBuilder,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl skrifa::outline::OutlinePen for TinySkiaPen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.pb.move_to(x, y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.pb.line_to(x, y);
+    }
+
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.pb.quad_to(cx0, cy0, x, y);
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.pb.cubic_to(cx0, cy0, cx1, cy1, x, y);
+    }
+
+    fn close(&mut self) {
+        self.pb.close();
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_colr_glyph_path(
+    font: &skrifa::FontRef<'_>,
+    glyph_id: skrifa::GlyphId,
+) -> Option<resvg::tiny_skia::Path> {
+    use skrifa::MetadataProvider as _;
+    let outline = font.outline_glyphs().get(glyph_id)?;
+    let mut pen = TinySkiaPen {
+        pb: resvg::tiny_skia::PathBuilder::new(),
+    };
+    let settings = skrifa::outline::DrawSettings::unhinted(
+        skrifa::instance::Size::unscaled(),
+        skrifa::instance::LocationRef::default(),
+    );
+    outline.draw(settings, &mut pen).ok()?;
+    pen.pb.finish()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn skrifa_to_ts_transform(t: skrifa::color::Transform) -> resvg::tiny_skia::Transform {
+    resvg::tiny_skia::Transform::from_row(t.xx, t.yx, t.xy, t.yy, t.dx, t.dy)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_cpal_color(
+    palette: &[skrifa::color::Color],
+    palette_index: u16,
+    alpha: f32,
+) -> Option<resvg::tiny_skia::Color> {
+    let a_mul = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 0.0 };
+    let (r, g, b, a) = if palette_index == 0xFFFF {
+        (255u8, 255u8, 255u8, 255u8)
+    } else {
+        let c = palette.get(palette_index as usize)?;
+        (c.red, c.green, c.blue, c.alpha)
+    };
+    let final_a = ((f32::from(a) / 255.0) * a_mul).clamp(0.0, 1.0);
+    resvg::tiny_skia::Color::from_rgba(
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+        final_a,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn extend_to_spread_mode(extend: skrifa::color::Extend) -> resvg::tiny_skia::SpreadMode {
+    use resvg::tiny_skia::SpreadMode;
+    use skrifa::color::Extend;
+    match extend {
+        Extend::Pad | Extend::Unknown => SpreadMode::Pad,
+        Extend::Repeat => SpreadMode::Repeat,
+        Extend::Reflect => SpreadMode::Reflect,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn composite_mode_to_blend(mode: skrifa::color::CompositeMode) -> resvg::tiny_skia::BlendMode {
+    use resvg::tiny_skia::BlendMode;
+    use skrifa::color::CompositeMode;
+    match mode {
+        CompositeMode::Clear => BlendMode::Clear,
+        CompositeMode::Src => BlendMode::Source,
+        CompositeMode::Dest => BlendMode::Destination,
+        CompositeMode::SrcOver | CompositeMode::Unknown => BlendMode::SourceOver,
+        CompositeMode::DestOver => BlendMode::DestinationOver,
+        CompositeMode::SrcIn => BlendMode::SourceIn,
+        CompositeMode::DestIn => BlendMode::DestinationIn,
+        CompositeMode::SrcOut => BlendMode::SourceOut,
+        CompositeMode::DestOut => BlendMode::DestinationOut,
+        CompositeMode::SrcAtop => BlendMode::SourceAtop,
+        CompositeMode::DestAtop => BlendMode::DestinationAtop,
+        CompositeMode::Xor => BlendMode::Xor,
+        CompositeMode::Plus => BlendMode::Plus,
+        CompositeMode::Screen => BlendMode::Screen,
+        CompositeMode::Overlay => BlendMode::Overlay,
+        CompositeMode::Darken => BlendMode::Darken,
+        CompositeMode::Lighten => BlendMode::Lighten,
+        CompositeMode::ColorDodge => BlendMode::ColorDodge,
+        CompositeMode::ColorBurn => BlendMode::ColorBurn,
+        CompositeMode::HardLight => BlendMode::HardLight,
+        CompositeMode::SoftLight => BlendMode::SoftLight,
+        CompositeMode::Difference => BlendMode::Difference,
+        CompositeMode::Exclusion => BlendMode::Exclusion,
+        CompositeMode::Multiply => BlendMode::Multiply,
+        CompositeMode::HslHue => BlendMode::Hue,
+        CompositeMode::HslSaturation => BlendMode::Saturation,
+        CompositeMode::HslColor => BlendMode::Color,
+        CompositeMode::HslLuminosity => BlendMode::Luminosity,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn collect_gradient_stops(
+    palette: &[skrifa::color::Color],
+    stops: &[skrifa::color::ColorStop],
+) -> Vec<(f32, resvg::tiny_skia::Color)> {
+    let mut out: Vec<(f32, resvg::tiny_skia::Color)> = stops
+        .iter()
+        .filter_map(|s| {
+            if !s.offset.is_finite() {
+                return None;
+            }
+            let color = resolve_cpal_color(palette, s.palette_index, s.alpha)?;
+            Some((s.offset, color))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn brush_to_shader(
+    palette: &[skrifa::color::Color],
+    brush: skrifa::color::Brush<'_>,
+    shader_ts: resvg::tiny_skia::Transform,
+) -> Option<resvg::tiny_skia::Shader<'static>> {
+    use resvg::tiny_skia as ts;
+    use skrifa::color::Brush;
+
+    match brush {
+        Brush::Solid { palette_index, alpha } => {
+            let color = resolve_cpal_color(palette, palette_index, alpha)?;
+            Some(ts::Shader::SolidColor(color))
+        }
+        Brush::LinearGradient {
+            p0,
+            p1,
+            color_stops,
+            extend,
+        } => {
+            let stops = collect_gradient_stops(palette, color_stops);
+            let first_color = stops.first()?.1;
+            if stops.len() == 1
+                || !p0.x.is_finite()
+                || !p0.y.is_finite()
+                || !p1.x.is_finite()
+                || !p1.y.is_finite()
+            {
+                return Some(ts::Shader::SolidColor(first_color));
+            }
+            let ts_stops: Vec<ts::GradientStop> = stops
+                .iter()
+                .map(|&(pos, color)| ts::GradientStop::new(pos.clamp(0.0, 1.0), color))
+                .collect();
+            ts::LinearGradient::new(
+                ts::Point::from_xy(p0.x, p0.y),
+                ts::Point::from_xy(p1.x, p1.y),
+                ts_stops,
+                extend_to_spread_mode(extend),
+                shader_ts,
+            )
+            .or(Some(ts::Shader::SolidColor(first_color)))
+        }
+        Brush::RadialGradient {
+            c0,
+            r0,
+            c1,
+            r1,
+            color_stops,
+            extend,
+        } => {
+            let mut stops = collect_gradient_stops(palette, color_stops);
+            let first_color = stops.first()?.1;
+            if stops.len() == 1
+                || !c0.x.is_finite()
+                || !c0.y.is_finite()
+                || !c1.x.is_finite()
+                || !c1.y.is_finite()
+            {
+                return Some(ts::Shader::SolidColor(first_color));
+            }
+            let mut r0 = if r0.is_finite() { r0.max(0.0) } else { 0.0 };
+            let mut r1 = if r1.is_finite() { r1.max(0.0) } else { 0.0 };
+            let mut start = ts::Point::from_xy(c0.x, c0.y);
+            let mut end = ts::Point::from_xy(c1.x, c1.y);
+            if r0 == 0.0 && r1 == 0.0 {
+                return Some(ts::Shader::SolidColor(first_color));
+            }
+            if r0 > r1 {
+                std::mem::swap(&mut start, &mut end);
+                std::mem::swap(&mut r0, &mut r1);
+                for stop in &mut stops {
+                    stop.0 = 1.0 - stop.0;
+                }
+                stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+            }
+            let fallback_color = stops.last().map(|s| s.1).unwrap_or(first_color);
+            if r1 <= 0.0 || (r0 > 0.0 && (r1 - r0).abs() < 1e-6) {
+                return Some(ts::Shader::SolidColor(fallback_color));
+            }
+            let mut ts_stops = Vec::with_capacity(stops.len() + 1);
+            if r0 > 0.0 {
+                let first_mapped = ((r0 + stops[0].0 * (r1 - r0)) / r1).clamp(0.0, 1.0);
+                if matches!(extend, skrifa::color::Extend::Pad | skrifa::color::Extend::Unknown)
+                    && first_mapped > 0.0
+                {
+                    ts_stops.push(ts::GradientStop::new(0.0, stops[0].1));
+                }
+                for &(offset, color) in &stops {
+                    let pos = ((r0 + offset * (r1 - r0)) / r1).clamp(0.0, 1.0);
+                    ts_stops.push(ts::GradientStop::new(pos, color));
+                }
+            } else {
+                for &(offset, color) in &stops {
+                    ts_stops.push(ts::GradientStop::new(offset.clamp(0.0, 1.0), color));
+                }
+            }
+            ts::RadialGradient::new(
+                start,
+                end,
+                r1,
+                ts_stops,
+                extend_to_spread_mode(extend),
+                shader_ts,
+            )
+            .or(Some(ts::Shader::SolidColor(fallback_color)))
+        }
+        Brush::SweepGradient { color_stops, .. } => {
+            // tiny-skia 0.11 does not provide a native SweepGradient shader;
+            // fall back cleanly to the representative stop color without panicking.
+            let stops = collect_gradient_stops(palette, color_stops);
+            let mid = stops.get(stops.len() / 2).or_else(|| stops.first())?;
+            Some(ts::Shader::SolidColor(mid.1))
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct ColrPainter<'a, 'b> {
+    font: &'a skrifa::FontRef<'b>,
+    palette: &'a [skrifa::color::Color],
+    width: u32,
+    height: u32,
+    transforms: Vec<resvg::tiny_skia::Transform>,
+    clips: Vec<resvg::tiny_skia::Mask>,
+    layers: Vec<(resvg::tiny_skia::Pixmap, resvg::tiny_skia::BlendMode)>,
+    overflow_layers: usize,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl<'a, 'b> ColrPainter<'a, 'b> {
+    fn new(
+        font: &'a skrifa::FontRef<'b>,
+        palette: &'a [skrifa::color::Color],
+        width: u32,
+        height: u32,
+        root_ts: resvg::tiny_skia::Transform,
+    ) -> Option<Self> {
+        let root = resvg::tiny_skia::Pixmap::new(width, height)?;
+        Some(Self {
+            font,
+            palette,
+            width,
+            height,
+            transforms: vec![root_ts],
+            clips: Vec::new(),
+            layers: vec![(root, resvg::tiny_skia::BlendMode::SourceOver)],
+            overflow_layers: 0,
+        })
+    }
+
+    fn current_transform(&self) -> resvg::tiny_skia::Transform {
+        self.transforms
+            .last()
+            .copied()
+            .unwrap_or_else(resvg::tiny_skia::Transform::identity)
+    }
+
+    fn push_clip_path(&mut self, path: Option<resvg::tiny_skia::Path>) {
+        let Some(mut mask) = resvg::tiny_skia::Mask::new(self.width, self.height) else {
+            return;
+        };
+        if let Some(path) = path {
+            mask.fill_path(
+                &path,
+                resvg::tiny_skia::FillRule::Winding,
+                true,
+                self.current_transform(),
+            );
+            if let Some(prev) = self.clips.last() {
+                for (dst_a, &src_a) in mask.data_mut().iter_mut().zip(prev.data().iter()) {
+                    *dst_a = ((u16::from(*dst_a) * u16::from(src_a) + 127) / 255) as u8;
+                }
+            }
+        }
+        self.clips.push(mask);
+    }
+
+    fn into_pixmap(mut self) -> Option<resvg::tiny_skia::Pixmap> {
+        while self.layers.len() > 1 {
+            use skrifa::color::ColorPainter as _;
+            self.pop_layer();
+        }
+        self.layers.pop().map(|(pm, _)| pm)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl skrifa::color::ColorPainter for ColrPainter<'_, '_> {
+    fn push_transform(&mut self, transform: skrifa::color::Transform) {
+        let ts = skrifa_to_ts_transform(transform);
+        let next = self.current_transform().pre_concat(ts);
+        self.transforms.push(next);
+    }
+
+    fn pop_transform(&mut self) {
+        if self.transforms.len() > 1 {
+            self.transforms.pop();
+        }
+    }
+
+    fn push_clip_glyph(&mut self, glyph_id: skrifa::GlyphId) {
+        let path = build_colr_glyph_path(self.font, glyph_id);
+        self.push_clip_path(path);
+    }
+
+    fn push_clip_box(&mut self, clip_box: skrifa::raw::types::BoundingBox<f32>) {
+        let path = if clip_box.x_min.is_finite()
+            && clip_box.y_min.is_finite()
+            && clip_box.x_max.is_finite()
+            && clip_box.y_max.is_finite()
+            && clip_box.x_max > clip_box.x_min
+            && clip_box.y_max > clip_box.y_min
+        {
+            resvg::tiny_skia::Rect::from_ltrb(
+                clip_box.x_min,
+                clip_box.y_min,
+                clip_box.x_max,
+                clip_box.y_max,
+            )
+            .map(resvg::tiny_skia::PathBuilder::from_rect)
+        } else {
+            None
+        };
+        self.push_clip_path(path);
+    }
+
+    fn pop_clip(&mut self) {
+        self.clips.pop();
+    }
+
+    fn fill(&mut self, brush: skrifa::color::Brush<'_>) {
+        let current_ts = self.current_transform();
+        let Some(shader) = brush_to_shader(self.palette, brush, current_ts) else {
+            return;
+        };
+        let Some(rect) =
+            resvg::tiny_skia::Rect::from_xywh(0.0, 0.0, self.width as f32, self.height as f32)
+        else {
+            return;
+        };
+        let paint = resvg::tiny_skia::Paint {
+            shader,
+            anti_alias: true,
+            ..Default::default()
+        };
+        if let Some((dst, _)) = self.layers.last_mut() {
+            dst.fill_rect(
+                rect,
+                &paint,
+                resvg::tiny_skia::Transform::identity(),
+                self.clips.last(),
+            );
+        }
+    }
+
+    fn fill_glyph(
+        &mut self,
+        glyph_id: skrifa::GlyphId,
+        brush_transform: Option<skrifa::color::Transform>,
+        brush: skrifa::color::Brush<'_>,
+    ) {
+        let Some(path) = build_colr_glyph_path(self.font, glyph_id) else {
+            return;
+        };
+        // `Pixmap::fill_path` already transforms `paint.shader` by `current_ts`,
+        // so pass only `brush_transform` (never `current_ts.pre_concat(...)`).
+        let shader_ts = brush_transform
+            .map(skrifa_to_ts_transform)
+            .unwrap_or_else(resvg::tiny_skia::Transform::identity);
+        let Some(shader) = brush_to_shader(self.palette, brush, shader_ts) else {
+            return;
+        };
+        let paint = resvg::tiny_skia::Paint {
+            shader,
+            anti_alias: true,
+            ..Default::default()
+        };
+        let current_ts = self.current_transform();
+        if let Some((dst, _)) = self.layers.last_mut() {
+            dst.fill_path(
+                &path,
+                &paint,
+                resvg::tiny_skia::FillRule::Winding,
+                current_ts,
+                self.clips.last(),
+            );
+        }
+    }
+
+    fn push_layer(&mut self, composite_mode: skrifa::color::CompositeMode) {
+        if self.layers.len() >= MAX_COLR_LAYER_DEPTH {
+            self.overflow_layers += 1;
+            return;
+        }
+        if let Some(layer) = resvg::tiny_skia::Pixmap::new(self.width, self.height) {
+            self.layers
+                .push((layer, composite_mode_to_blend(composite_mode)));
+        } else {
+            self.overflow_layers += 1;
+        }
+    }
+
+    fn pop_layer(&mut self) {
+        if self.overflow_layers > 0 {
+            self.overflow_layers -= 1;
+            return;
+        }
+        if self.layers.len() <= 1 {
+            return;
+        }
+        if let Some((src, blend_mode)) = self.layers.pop()
+            && let Some((dst, _)) = self.layers.last_mut()
+        {
+            let paint = resvg::tiny_skia::PixmapPaint {
+                opacity: 1.0,
+                blend_mode,
+                quality: resvg::tiny_skia::FilterQuality::Nearest,
+            };
+            dst.draw_pixmap(
+                0,
+                0,
+                src.as_ref(),
+                &paint,
+                resvg::tiny_skia::Transform::identity(),
+                None,
+            );
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn colr_glyph_bounds(
+    font: &skrifa::FontRef<'_>,
+    color_glyph: &skrifa::color::ColorGlyph<'_>,
+    gid: skrifa::GlyphId,
+) -> Option<(f32, f32, f32, f32)> {
+    use skrifa::MetadataProvider as _;
+    let loc = skrifa::instance::LocationRef::default();
+    let unscaled = skrifa::instance::Size::unscaled();
+    if let Some(bb) = color_glyph.bounding_box(loc, unscaled)
+        && bb.x_min.is_finite()
+        && bb.y_min.is_finite()
+        && bb.x_max.is_finite()
+        && bb.y_max.is_finite()
+        && bb.x_max > bb.x_min
+        && bb.y_max > bb.y_min
+    {
+        return Some((bb.x_min, bb.y_min, bb.x_max, bb.y_max));
+    }
+    let metrics = font.metrics(unscaled, loc);
+    let upem = f32::from(metrics.units_per_em);
+    if !upem.is_finite() || upem <= 0.0 {
+        return None;
+    }
+    let adv = font
+        .glyph_metrics(unscaled, loc)
+        .advance_width(gid)
+        .filter(|a| a.is_finite() && *a > 0.0)
+        .unwrap_or(upem);
+    let (y_min, y_max) = if metrics.ascent.is_finite()
+        && metrics.descent.is_finite()
+        && metrics.ascent > metrics.descent
+    {
+        (metrics.descent, metrics.ascent)
+    } else {
+        (0.0, upem)
+    };
+    Some((0.0, y_min, adv, y_max))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn pixmap_to_safe_color_image(pixmap: &resvg::tiny_skia::Pixmap) -> Option<egui::ColorImage> {
+    let w = pixmap.width() as usize;
+    let h = pixmap.height() as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let src = pixmap.data();
+    let mut safe = Vec::with_capacity(src.len());
+    let mut any_opaque = false;
+    for px in src.chunks_exact(4) {
+        let a = px[3];
+        if a == 0 {
+            // Zero RGB whenever alpha == 0 so egui_glow's LCD coverage detector
+            // (`a == 0 && rgb > 0`) can never false-trigger on color emoji texels.
+            safe.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            any_opaque = true;
+            safe.extend_from_slice(&[px[0].min(a), px[1].min(a), px[2].min(a), a]);
+        }
+    }
+    if !any_opaque {
+        return None;
+    }
+    Some(egui::ColorImage::from_rgba_premultiplied([w, h], &safe))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn rasterize_colr_emoji_glyph(
+    font: &skrifa::FontRef<'_>,
+    gid: skrifa::GlyphId,
+    font_size_px: f32,
+) -> Option<egui::RasterizedGlyph> {
+    use skrifa::MetadataProvider as _;
+
+    if !font_size_px.is_finite() || font_size_px <= 0.0 {
+        return None;
+    }
+    let color_glyph = font.color_glyphs().get(gid)?;
+    let palette = font.color_palettes().get(0)?;
+    let (x_min, y_min, x_max, y_max) = colr_glyph_bounds(font, &color_glyph, gid)?;
+    let bw = x_max - x_min;
+    let bh = y_max - y_min;
+    let max_extent = bw.max(bh);
+    if !max_extent.is_finite() || max_extent <= 0.0 {
+        return None;
+    }
+    let max_dim = egui::MAX_GLYPH_SIZE.min(256) as u32;
+    let target_px = font_size_px.round().clamp(1.0, max_dim as f32);
+    let scale = target_px / max_extent;
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let dst_w = ((bw * scale).ceil() as u32).clamp(1, max_dim);
+    let dst_h = ((bh * scale).ceil() as u32).clamp(1, max_dim);
+    let fit_scale = scale.min(dst_w as f32 / bw).min(dst_h as f32 / bh);
+    // Maps Y-up font units (x_min, y_max) -> (0, 0) and (x_max, y_min) -> (dst_w, dst_h).
+    let root_ts = resvg::tiny_skia::Transform::from_row(
+        fit_scale,
+        0.0,
+        0.0,
+        -fit_scale,
+        -x_min * fit_scale,
+        y_max * fit_scale,
+    );
+
+    let mut painter = ColrPainter::new(font, palette.colors(), dst_w, dst_h, root_ts)?;
+    color_glyph
+        .paint(skrifa::instance::LocationRef::default(), &mut painter)
+        .ok()?;
+    let pixmap = painter.into_pixmap()?;
+    let image = pixmap_to_safe_color_image(&pixmap)?;
+    let h = image.size[1];
+    Some(egui::RasterizedGlyph {
+        bitmap: egui::GlyphBitmap {
+            image,
+            offset_px: egui::vec2(0.0, -(h as f32 * 0.85)),
+            is_color: true,
+        },
+        advance_px: font_size_px,
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn rasterize_bitmap_emoji_face(
+    bytes: &[u8],
+    index: u32,
+    cluster: &str,
+    font_size_px: f32,
+) -> Option<egui::RasterizedGlyph> {
+    let font = skrifa::FontRef::from_index(bytes, index).ok()?;
+    let gid = resolve_bitmap_emoji_glyph(&font, cluster)?;
+    rasterize_bitmap_strike_glyph(&font, gid, font_size_px)
+        .or_else(|| rasterize_colr_emoji_glyph(&font, gid, font_size_px))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -939,9 +1567,14 @@ mod linux_fonts {
                 true,
                 false,
             ),
-            // Noto Color Emoji
+            // Noto Color Emoji (vector COLR v0/v1 and bitmap CBDT/CBLC)
             (
                 &[
+                    "google-noto-color-emoji-fonts/Noto-COLRv1.ttf",
+                    "noto/Noto-COLRv1.ttf",
+                    "truetype/noto/Noto-COLRv1.ttf",
+                    "google-noto-emoji-fonts/Noto-COLRv1.ttf",
+                    "Noto-COLRv1.ttf",
                     "noto/NotoColorEmoji.ttf",
                     "truetype/noto/NotoColorEmoji.ttf",
                     "google-noto-color-emoji-fonts/NotoColorEmoji.ttf",
@@ -1043,7 +1676,7 @@ mod linux_fonts {
             ("Noto Sans Symbols 2", &["noto sans symbols 2"], false),
             ("Noto Emoji", &["noto emoji"], true),
             ("Symbola", &["symbola"], true),
-            ("Noto Color Emoji", &["noto color emoji", "emoji"], true),
+            ("Noto Color Emoji", &["noto color emoji", "colrv1", "emoji"], true),
         ];
 
         let missing = AtomicBool::new(false);
@@ -1160,6 +1793,7 @@ mod linux_fonts {
         ("dejavusans", false),
         ("notoemoji", true),
         ("symbola", true),
+        ("notocolrv1", true),
         ("notocoloremoji", true),
     ];
 
@@ -1389,10 +2023,11 @@ pub fn install_fonts_for_theme(
             if !valid_font_header(bytes, f.index) {
                 continue;
             }
-            // Keep bitmap-only emoji fonts (e.g. NotoColorEmoji.ttf) out of
-            // FontDefinitions so they never shadow outline fallbacks, and feed
-            // them to the FontPriority::Lowest bitmap emoji GlyphRasterizer.
-            if f.is_emoji && !has_outline_glyphs(bytes, f.index) {
+            // Keep color emoji fonts (bitmap-only NotoColorEmoji.ttf and
+            // vector COLR/CPAL Noto-COLRv1.ttf) out of FontDefinitions so
+            // epaint never matches their cmap ahead of our FontPriority::Lowest
+            // color emoji GlyphRasterizer.
+            if is_color_emoji_face(f.is_emoji, bytes, f.index) {
                 bitmap_emoji_faces.push((bytes, f.index));
                 continue;
             }
@@ -1959,8 +2594,8 @@ mod tests {
     }
 
     #[test]
-    fn linux_font_cache_file_is_v2() {
-        assert_eq!(LINUX_FONT_CACHE_FILE, "linux-fonts-v2.tsv");
+    fn linux_font_cache_file_is_v3() {
+        assert_eq!(LINUX_FONT_CACHE_FILE, "linux-fonts-v3.tsv");
     }
 
     #[test]
@@ -2118,6 +2753,398 @@ mod tests {
         assert!(probed.iter().any(|f| f.path.ends_with("NotoSansSymbols2-Regular.ttf") && !f.is_emoji));
         assert!(probed.iter().any(|f| f.path.ends_with("FreeSans.ttf") && !f.is_emoji));
         assert!(probed.iter().any(|f| f.path.ends_with("NotoColorEmoji.ttf") && f.is_emoji));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn build_synthetic_colr_sfnt(colr: Vec<u8>) -> Vec<u8> {
+        // CPAL v0: 1 palette with 2 BGRA entries:
+        //   0 -> orange-red (B=30, G=80, R=255, A=255)
+        //   1 -> bright blue (B=255, G=180, R=20, A=255)
+        let mut cpal = Vec::with_capacity(22);
+        cpal.extend_from_slice(&0u16.to_be_bytes()); // version
+        cpal.extend_from_slice(&2u16.to_be_bytes()); // numPaletteEntries
+        cpal.extend_from_slice(&1u16.to_be_bytes()); // numPalettes
+        cpal.extend_from_slice(&2u16.to_be_bytes()); // numColorRecords
+        cpal.extend_from_slice(&14u32.to_be_bytes()); // colorRecordsArrayOffset
+        cpal.extend_from_slice(&0u16.to_be_bytes()); // colorRecordIndices[0]
+        cpal.extend_from_slice(&[30, 80, 255, 255]); // entry 0 (BGRA)
+        cpal.extend_from_slice(&[255, 180, 20, 255]); // entry 1 (BGRA)
+
+        // cmap Format 12 mapping U+1F680 (🚀) -> GID 1.
+        let mut cmap = Vec::with_capacity(40);
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+        cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID (Windows)
+        cmap.extend_from_slice(&10u16.to_be_bytes()); // encodingID (Unicode full)
+        cmap.extend_from_slice(&12u32.to_be_bytes()); // subtableOffset
+        cmap.extend_from_slice(&12u16.to_be_bytes()); // format 12
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // reserved
+        cmap.extend_from_slice(&28u32.to_be_bytes()); // length
+        cmap.extend_from_slice(&0u32.to_be_bytes()); // language
+        cmap.extend_from_slice(&1u32.to_be_bytes()); // numGroups
+        cmap.extend_from_slice(&0x1F680u32.to_be_bytes()); // startCharCode
+        cmap.extend_from_slice(&0x1F680u32.to_be_bytes()); // endCharCode
+        cmap.extend_from_slice(&1u32.to_be_bytes()); // startGlyphID
+
+        // glyf: GID 0 (.notdef) empty, GID 1 (base emoji) empty,
+        // GID 2 = 800x800 square contour from (100, 100) to (900, 900).
+        let mut glyf = Vec::with_capacity(36);
+        glyf.extend_from_slice(&1i16.to_be_bytes()); // numberOfContours
+        glyf.extend_from_slice(&100i16.to_be_bytes()); // xMin
+        glyf.extend_from_slice(&100i16.to_be_bytes()); // yMin
+        glyf.extend_from_slice(&900i16.to_be_bytes()); // xMax
+        glyf.extend_from_slice(&900i16.to_be_bytes()); // yMax
+        glyf.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0]
+        glyf.extend_from_slice(&0u16.to_be_bytes()); // instructionLength
+        glyf.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]); // 4 on-curve points, 16-bit deltas
+        for dx in [100i16, 800, 0, -800] {
+            glyf.extend_from_slice(&dx.to_be_bytes());
+        }
+        for dy in [100i16, 0, 800, 0] {
+            glyf.extend_from_slice(&dy.to_be_bytes());
+        }
+        while glyf.len() % 4 != 0 {
+            glyf.push(0);
+        }
+
+        // loca (32-bit offsets for 3 glyphs: GID 0 empty, GID 1 empty, GID 2 = 0..glyf.len()).
+        let mut loca = Vec::with_capacity(16);
+        for off in [0u32, 0, 0, glyf.len() as u32] {
+            loca.extend_from_slice(&off.to_be_bytes());
+        }
+
+        // head (54 bytes, unitsPerEm = 1000, indexToLocFormat = 1 for 32-bit loca).
+        let mut head = Vec::with_capacity(54);
+        head.extend_from_slice(&1u16.to_be_bytes()); // majorVersion
+        head.extend_from_slice(&0u16.to_be_bytes()); // minorVersion
+        head.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // fontRevision
+        head.extend_from_slice(&0u32.to_be_bytes()); // checksumAdjustment
+        head.extend_from_slice(&0x5F0F_3CF5u32.to_be_bytes()); // magicNumber
+        head.extend_from_slice(&0u16.to_be_bytes()); // flags
+        head.extend_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+        head.extend_from_slice(&0i64.to_be_bytes()); // created
+        head.extend_from_slice(&0i64.to_be_bytes()); // modified
+        head.extend_from_slice(&0i16.to_be_bytes()); // xMin
+        head.extend_from_slice(&0i16.to_be_bytes()); // yMin
+        head.extend_from_slice(&1000i16.to_be_bytes()); // xMax
+        head.extend_from_slice(&1000i16.to_be_bytes()); // yMax
+        head.extend_from_slice(&0u16.to_be_bytes()); // macStyle
+        head.extend_from_slice(&8u16.to_be_bytes()); // lowestRecPPEM
+        head.extend_from_slice(&2i16.to_be_bytes()); // fontDirectionHint
+        head.extend_from_slice(&1i16.to_be_bytes()); // indexToLocFormat (long)
+        head.extend_from_slice(&0i16.to_be_bytes()); // glyphDataFormat
+
+        // hhea (36 bytes, ascender = 900, descender = -100, numberOfHMetrics = 3).
+        let mut hhea = Vec::with_capacity(36);
+        hhea.extend_from_slice(&1u16.to_be_bytes()); // majorVersion
+        hhea.extend_from_slice(&0u16.to_be_bytes()); // minorVersion
+        hhea.extend_from_slice(&900i16.to_be_bytes()); // ascender
+        hhea.extend_from_slice(&(-100i16).to_be_bytes()); // descender
+        hhea.extend_from_slice(&0i16.to_be_bytes()); // lineGap
+        hhea.extend_from_slice(&1000u16.to_be_bytes()); // advanceWidthMax
+        hhea.extend_from_slice(&0i16.to_be_bytes()); // minLeftSideBearing
+        hhea.extend_from_slice(&0i16.to_be_bytes()); // minRightSideBearing
+        hhea.extend_from_slice(&1000i16.to_be_bytes()); // xMaxExtent
+        hhea.extend_from_slice(&1i16.to_be_bytes()); // caretSlopeRise
+        hhea.extend_from_slice(&0i16.to_be_bytes()); // caretSlopeRun
+        hhea.extend_from_slice(&0i16.to_be_bytes()); // caretOffset
+        hhea.extend_from_slice(&[0u8; 8]); // reserved
+        hhea.extend_from_slice(&0i16.to_be_bytes()); // metricDataFormat
+        hhea.extend_from_slice(&3u16.to_be_bytes()); // numberOfHMetrics
+
+        // hmtx (3 glyphs x (advanceWidth = 1000, lsb = 0)).
+        let mut hmtx = Vec::with_capacity(12);
+        for _ in 0..3 {
+            hmtx.extend_from_slice(&1000u16.to_be_bytes());
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+        }
+
+        // maxp v1.0 (32 bytes, 3 glyphs).
+        let mut maxp = Vec::with_capacity(32);
+        maxp.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // version 1.0
+        maxp.extend_from_slice(&3u16.to_be_bytes()); // numGlyphs
+        maxp.extend_from_slice(&4u16.to_be_bytes()); // maxPoints
+        maxp.extend_from_slice(&1u16.to_be_bytes()); // maxContours
+        maxp.extend_from_slice(&[0u8; 22]); // remaining TrueType maxp fields
+
+        // Assemble SFNT with tables sorted strictly by ASCII tag.
+        let tables: [([u8; 4], Vec<u8>); 9] = [
+            (*b"COLR", colr),
+            (*b"CPAL", cpal),
+            (*b"cmap", cmap),
+            (*b"glyf", glyf),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"maxp", maxp),
+        ];
+        let mut sfnt = Vec::new();
+        sfnt.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]); // sfntVersion
+        sfnt.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+        sfnt.extend_from_slice(&128u16.to_be_bytes()); // searchRange (8 * 16)
+        sfnt.extend_from_slice(&3u16.to_be_bytes()); // entrySelector (log2(8))
+        sfnt.extend_from_slice(&16u16.to_be_bytes()); // rangeShift (9*16 - 128)
+
+        let mut offset = 12usize + tables.len() * 16;
+        for (tag, data) in &tables {
+            sfnt.extend_from_slice(tag);
+            sfnt.extend_from_slice(&0u32.to_be_bytes()); // checkSum
+            sfnt.extend_from_slice(&(offset as u32).to_be_bytes());
+            sfnt.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            sfnt.extend_from_slice(data);
+            while sfnt.len() % 4 != 0 {
+                sfnt.push(0);
+            }
+        }
+        sfnt
+    }
+
+    fn synthetic_colr_v0_font() -> Vec<u8> {
+        // COLR v0: GID 1 -> single layer GID 2 with palette index 0 (orange-red).
+        let mut colr = Vec::with_capacity(24);
+        colr.extend_from_slice(&0u16.to_be_bytes()); // version = 0
+        colr.extend_from_slice(&1u16.to_be_bytes()); // numBaseGlyphRecords
+        colr.extend_from_slice(&14u32.to_be_bytes()); // baseGlyphRecordsOffset
+        colr.extend_from_slice(&20u32.to_be_bytes()); // layerRecordsOffset
+        colr.extend_from_slice(&1u16.to_be_bytes()); // numLayerRecords
+        // BaseGlyphRecord[0]: GID 1, firstLayerIndex = 0, numLayers = 1
+        colr.extend_from_slice(&1u16.to_be_bytes());
+        colr.extend_from_slice(&0u16.to_be_bytes());
+        colr.extend_from_slice(&1u16.to_be_bytes());
+        // LayerRecord[0]: GID 2, paletteIndex = 0
+        colr.extend_from_slice(&2u16.to_be_bytes());
+        colr.extend_from_slice(&0u16.to_be_bytes());
+        build_synthetic_colr_sfnt(colr)
+    }
+
+    fn synthetic_colr_v1_font() -> Vec<u8> {
+        let push_u24 = |buf: &mut Vec<u8>, v: u32| {
+            buf.push(((v >> 16) & 0xFF) as u8);
+            buf.push(((v >> 8) & 0xFF) as u8);
+            buf.push((v & 0xFF) as u8);
+        };
+
+        // Paint graph (relative to BaseGlyphList at offset 34):
+        // BaseGlyphList (10 bytes): numRecords=1, record[0]=(GID 1, paintOffset=10)
+        // PaintTransform (7 bytes, format 12): paintOffset=31, transformOffset=7
+        // Affine2x3 (24 bytes): identity matrix (1.0, 0, 0, 1.0, 0, 0)
+        // PaintGlyph (6 bytes, format 10): paintOffset=6, glyphID=2
+        // PaintLinearGradient (16 bytes, format 4): colorLineOffset=16, p0=(100,500), p1=(900,500), p2=(100,900)
+        // ColorLine (15 bytes): extend=Pad(0), numStops=2, stop0=(0.0, idx=0, 1.0), stop1=(1.0, idx=1, 1.0)
+        let mut paint_blob = Vec::new();
+        // BaseGlyphList
+        paint_blob.extend_from_slice(&1u32.to_be_bytes()); // numBaseGlyphPaintRecords
+        paint_blob.extend_from_slice(&1u16.to_be_bytes()); // glyphID = 1
+        paint_blob.extend_from_slice(&10u32.to_be_bytes()); // paintOffset relative to BaseGlyphList
+        // PaintTransform (format 12)
+        paint_blob.push(12); // format
+        push_u24(&mut paint_blob, 31); // paintOffset -> PaintGlyph (7 + 24)
+        push_u24(&mut paint_blob, 7); // transformOffset -> Affine2x3
+        // Affine2x3 (6 x Fixed 16.16)
+        paint_blob.extend_from_slice(&0x0001_0000i32.to_be_bytes()); // xx = 1.0
+        paint_blob.extend_from_slice(&0i32.to_be_bytes()); // yx = 0.0
+        paint_blob.extend_from_slice(&0i32.to_be_bytes()); // xy = 0.0
+        paint_blob.extend_from_slice(&0x0001_0000i32.to_be_bytes()); // yy = 1.0
+        paint_blob.extend_from_slice(&0i32.to_be_bytes()); // dx = 0.0
+        paint_blob.extend_from_slice(&0i32.to_be_bytes()); // dy = 0.0
+        // PaintGlyph (format 10)
+        paint_blob.push(10); // format
+        push_u24(&mut paint_blob, 6); // paintOffset -> PaintLinearGradient
+        paint_blob.extend_from_slice(&2u16.to_be_bytes()); // glyphID = 2
+        // PaintLinearGradient (format 4)
+        paint_blob.push(4); // format
+        push_u24(&mut paint_blob, 16); // colorLineOffset -> ColorLine
+        paint_blob.extend_from_slice(&100i16.to_be_bytes()); // x0
+        paint_blob.extend_from_slice(&500i16.to_be_bytes()); // y0
+        paint_blob.extend_from_slice(&900i16.to_be_bytes()); // x1
+        paint_blob.extend_from_slice(&500i16.to_be_bytes()); // y1
+        paint_blob.extend_from_slice(&100i16.to_be_bytes()); // x2
+        paint_blob.extend_from_slice(&900i16.to_be_bytes()); // y2
+        // ColorLine
+        paint_blob.push(0); // extend = Pad
+        paint_blob.extend_from_slice(&2u16.to_be_bytes()); // numStops = 2
+        paint_blob.extend_from_slice(&0i16.to_be_bytes()); // stopOffset = 0.0 (F2Dot14)
+        paint_blob.extend_from_slice(&0u16.to_be_bytes()); // paletteIndex = 0 (orange-red)
+        paint_blob.extend_from_slice(&0x4000i16.to_be_bytes()); // alpha = 1.0 (F2Dot14)
+        paint_blob.extend_from_slice(&0x4000i16.to_be_bytes()); // stopOffset = 1.0 (F2Dot14)
+        paint_blob.extend_from_slice(&1u16.to_be_bytes()); // paletteIndex = 1 (blue)
+        paint_blob.extend_from_slice(&0x4000i16.to_be_bytes()); // alpha = 1.0 (F2Dot14)
+
+        let base_glyph_list_offset = 34u32;
+        let clip_list_offset = base_glyph_list_offset + paint_blob.len() as u32;
+
+        // COLR v1 header (34 bytes)
+        let mut colr = Vec::with_capacity(clip_list_offset as usize + 21);
+        colr.extend_from_slice(&1u16.to_be_bytes()); // version = 1
+        colr.extend_from_slice(&0u16.to_be_bytes()); // numBaseGlyphRecords
+        colr.extend_from_slice(&0u32.to_be_bytes()); // baseGlyphRecordsOffset
+        colr.extend_from_slice(&0u32.to_be_bytes()); // layerRecordsOffset
+        colr.extend_from_slice(&0u16.to_be_bytes()); // numLayerRecords
+        colr.extend_from_slice(&base_glyph_list_offset.to_be_bytes());
+        colr.extend_from_slice(&0u32.to_be_bytes()); // layerListOffset
+        colr.extend_from_slice(&clip_list_offset.to_be_bytes());
+        colr.extend_from_slice(&0u32.to_be_bytes()); // varIndexMapOffset
+        colr.extend_from_slice(&0u32.to_be_bytes()); // itemVariationStoreOffset
+        colr.extend_from_slice(&paint_blob);
+
+        // ClipList (12 bytes) + ClipBoxFormat1 (9 bytes)
+        colr.push(1); // format = 1
+        colr.extend_from_slice(&1u32.to_be_bytes()); // numClips = 1
+        colr.extend_from_slice(&1u16.to_be_bytes()); // startGlyphID = 1
+        colr.extend_from_slice(&1u16.to_be_bytes()); // endGlyphID = 1
+        push_u24(&mut colr, 12); // clipBoxOffset relative to ClipList
+        colr.push(1); // ClipBoxFormat1
+        colr.extend_from_slice(&0i16.to_be_bytes()); // xMin
+        colr.extend_from_slice(&0i16.to_be_bytes()); // yMin
+        colr.extend_from_slice(&1000i16.to_be_bytes()); // xMax
+        colr.extend_from_slice(&1000i16.to_be_bytes()); // yMax
+
+        build_synthetic_colr_sfnt(colr)
+    }
+
+    #[test]
+    fn synthetic_colr_v0_cpal_rasterizes_color_emoji_and_routes_out_of_monochrome() {
+        let font_bytes = synthetic_colr_v0_font();
+        assert!(valid_font_header(&font_bytes, 0));
+        // COLR fonts carry glyf outlines, so they must be routed via has_color_emoji_tables.
+        assert!(has_outline_glyphs(&font_bytes, 0));
+        assert!(has_color_emoji_tables(&font_bytes, 0));
+        assert!(is_color_emoji_face(true, &font_bytes, 0));
+        assert!(!is_color_emoji_face(false, &font_bytes, 0));
+        assert!(!has_color_emoji_tables(INTER_REGULAR, 0));
+        assert!(!is_color_emoji_face(true, INTER_REGULAR, 0));
+
+        let faces = [(font_bytes.as_slice(), 0u32)];
+        let family = FontFamily::Proportional;
+        let req = |cluster: &'static str, font_size_px: f32| egui::GlyphRasterizerRequest {
+            cluster,
+            family: &family,
+            font_size_px,
+            subpixel_offset_px: 0.0,
+        };
+
+        let glyph = rasterize_bitmap_emoji_from_faces(&faces, &req("🚀", 20.0)).unwrap();
+        assert!(glyph.bitmap.is_color);
+        assert!(glyph.bitmap.image.size[0] >= 1 && glyph.bitmap.image.size[0] <= 20);
+        assert!(glyph.bitmap.image.size[1] >= 1 && glyph.bitmap.image.size[1] <= 20);
+        assert_eq!(glyph.advance_px, 20.0);
+        assert!(
+            glyph
+                .bitmap
+                .image
+                .pixels
+                .iter()
+                .all(|p| p.a() > 0 || (p.r() == 0 && p.g() == 0 && p.b() == 0)),
+            "transparent pixels must have zero RGB for egui_glow LCD safety"
+        );
+        assert!(
+            glyph
+                .bitmap
+                .image
+                .pixels
+                .iter()
+                .any(|p| p.a() > 0 && p.r() > p.b()),
+            "expected orange-red CPAL layer pixels"
+        );
+
+        // Max glyph dimension clamping prevents oversized atlas allocations.
+        let max_dim = egui::MAX_GLYPH_SIZE.min(256);
+        let big = rasterize_bitmap_emoji_from_faces(&faces, &req("🚀", 500.0)).unwrap();
+        assert!(big.bitmap.image.size[0] <= max_dim);
+        assert!(big.bitmap.image.size[1] <= max_dim);
+
+        // Non-emoji ASCII characters are never shadowed.
+        assert!(rasterize_bitmap_emoji_from_faces(&faces, &req("A", 20.0)).is_none());
+    }
+
+    #[test]
+    fn synthetic_colr_v1_gradient_transform_clipbox_rasterizes_color_emoji() {
+        let font_bytes = synthetic_colr_v1_font();
+        assert!(valid_font_header(&font_bytes, 0));
+        assert!(has_outline_glyphs(&font_bytes, 0));
+        assert!(has_color_emoji_tables(&font_bytes, 0));
+        assert!(is_color_emoji_face(true, &font_bytes, 0));
+
+        let faces = [(font_bytes.as_slice(), 0u32)];
+        let family = FontFamily::Proportional;
+        let req = |cluster: &'static str, font_size_px: f32| egui::GlyphRasterizerRequest {
+            cluster,
+            family: &family,
+            font_size_px,
+            subpixel_offset_px: 0.0,
+        };
+
+        let glyph = rasterize_bitmap_emoji_from_faces(&faces, &req("🚀", 24.0)).unwrap();
+        assert!(glyph.bitmap.is_color);
+        assert_eq!(glyph.bitmap.image.size, [24, 24]);
+        assert!(
+            glyph
+                .bitmap
+                .image
+                .pixels
+                .iter()
+                .all(|p| p.a() > 0 || (p.r() == 0 && p.g() == 0 && p.b() == 0)),
+            "transparent pixels must have zero RGB for egui_glow LCD safety"
+        );
+        // Linear gradient transitions from orange-red (left) to blue (right).
+        assert!(
+            glyph
+                .bitmap
+                .image
+                .pixels
+                .iter()
+                .any(|p| p.a() > 0 && p.r() > p.b()),
+            "expected orange-red start stop pixels"
+        );
+        assert!(
+            glyph
+                .bitmap
+                .image
+                .pixels
+                .iter()
+                .any(|p| p.a() > 0 && p.b() > p.r()),
+            "expected blue end stop pixels"
+        );
+
+        // Variation selector falls back cleanly; ASCII is never shadowed.
+        assert!(rasterize_bitmap_emoji_from_faces(&faces, &req("🚀\u{FE0F}", 24.0)).is_some());
+        assert!(rasterize_bitmap_emoji_from_faces(&faces, &req("A", 24.0)).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_known_font_paths_discovers_noto_colrv1_and_fc_match_accepts_it() {
+        let tmp = std::env::temp_dir().join(format!("aurora-colrv1-probe-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dummy_ttf = b"\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00";
+
+        let colrv1 = tmp.join("google-noto-color-emoji-fonts/Noto-COLRv1.ttf");
+        std::fs::create_dir_all(colrv1.parent().unwrap()).unwrap();
+        std::fs::write(&colrv1, dummy_ttf).unwrap();
+
+        let (probed, _) = linux_fonts::probe_known_font_paths_in(&[tmp.clone()]);
+        assert_eq!(probed.len(), 1);
+        assert!(probed[0].is_emoji);
+        assert!(probed[0].path.ends_with("Noto-COLRv1.ttf"));
+
+        let discovered = linux_fonts::discover_fonts_in_dirs(&[tmp.clone()], 4);
+        assert_eq!(discovered.len(), 1);
+        assert!(discovered[0].is_emoji);
+        assert!(discovered[0].path.ends_with("Noto-COLRv1.ttf"));
+
+        let parsed = linux_fonts::parse_fc_match_line(
+            "/usr/share/fonts/google-noto-color-emoji-fonts/Noto-COLRv1.ttf\t0\tNoto Color Emoji",
+            Some(&["noto color emoji", "colrv1", "emoji"]),
+            true,
+        )
+        .unwrap();
+        assert!(parsed.is_emoji);
+        assert!(parsed.path.ends_with("Noto-COLRv1.ttf"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
