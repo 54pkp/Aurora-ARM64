@@ -75,6 +75,26 @@ impl PerfOverlayLevel {
         }
     }
 
+    pub(crate) fn from_profile_level(level: client::perf_profile::OverlayLevel) -> Self {
+        match level {
+            client::perf_profile::OverlayLevel::Off => Self::Off,
+            client::perf_profile::OverlayLevel::Fps => Self::FpsOnly,
+            client::perf_profile::OverlayLevel::HorizontalBar => Self::HorizontalBar,
+            client::perf_profile::OverlayLevel::Detailed => Self::DetailVertical,
+            client::perf_profile::OverlayLevel::Full => Self::FullVertical,
+        }
+    }
+
+    pub(crate) fn to_profile_level(self) -> client::perf_profile::OverlayLevel {
+        match self {
+            Self::Off => client::perf_profile::OverlayLevel::Off,
+            Self::FpsOnly => client::perf_profile::OverlayLevel::Fps,
+            Self::HorizontalBar => client::perf_profile::OverlayLevel::HorizontalBar,
+            Self::DetailVertical => client::perf_profile::OverlayLevel::Detailed,
+            Self::FullVertical => client::perf_profile::OverlayLevel::Full,
+        }
+    }
+
     pub(crate) const fn next(self) -> Self {
         match self {
             Self::Off => Self::FpsOnly,
@@ -657,12 +677,19 @@ pub(crate) fn compute_perf_hud_layout(
         || !viewport.min.y.is_finite()
         || !viewport.max.x.is_finite()
         || !viewport.max.y.is_finite()
+        || !viewport.width().is_finite()
+        || !viewport.height().is_finite()
     {
         return None;
     }
 
     let l = labels_for(locale);
-    let scale = (viewport.height() / 1080.0).clamp(0.65, 2.0);
+    let raw_scale = viewport.height() / 1080.0;
+    let scale = if raw_scale.is_finite() {
+        raw_scale.clamp(0.65, 2.0)
+    } else {
+        1.0
+    };
     let margin = (14.0 * scale).round();
     let pad_x = (12.0 * scale).round();
     let pad_y = (8.0 * scale).round();
@@ -879,9 +906,14 @@ pub(crate) fn paint_perf_hud_current_locale(
 }
 
 fn paint_layout_contents(ui: &mut Ui, layout: &PerfHudLayout, snapshot: &PerfHudSnapshot) {
+    let scale = if layout.scale.is_finite() {
+        layout.scale.clamp(0.5, 3.0)
+    } else {
+        1.0
+    };
     ui.set_min_size(layout.panel_rect.size());
     let p = ui.painter();
-    let radius = CornerRadius::same((8.0 * layout.scale).clamp(4.0, 14.0) as u8);
+    let radius = CornerRadius::same((8.0 * scale).clamp(4.0, 14.0) as u8);
     let bg = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
     let border = Color32::from_rgba_unmultiplied(255, 255, 255, 32);
     p.rect_filled(layout.panel_rect, radius, bg);
@@ -970,6 +1002,15 @@ fn paint_layout_contents(ui: &mut Ui, layout: &PerfHudLayout, snapshot: &PerfHud
 }
 
 fn paint_sparkline(p: &egui::Painter, plot_rect: Rect, history: &FrametimeRing, scale: f32) {
+    if !plot_rect.is_positive()
+        || !plot_rect.min.x.is_finite()
+        || !plot_rect.min.y.is_finite()
+        || !plot_rect.max.x.is_finite()
+        || !plot_rect.max.y.is_finite()
+    {
+        return;
+    }
+    let scale = if scale.is_finite() { scale.clamp(0.5, 3.0) } else { 1.0 };
     let plot_radius = CornerRadius::same((4.0 * scale).clamp(2.0, 6.0) as u8);
     p.rect_filled(plot_rect, plot_radius, Color32::from_rgba_unmultiplied(6, 9, 13, 190));
     p.rect_stroke(
@@ -1307,5 +1348,40 @@ mod tests {
                 }
             },
         );
+    }
+
+    #[test]
+    fn contract_f_five_level_profile_overlay_roundtrip() {
+        assert_eq!(PerfOverlayLevel::ALL.len(), 5);
+        assert_eq!(client::perf_profile::OverlayLevel::ALL.len(), 5);
+        for level in PerfOverlayLevel::ALL {
+            let profile_level = level.to_profile_level();
+            assert_eq!(PerfOverlayLevel::from_profile_level(profile_level), level);
+            assert_eq!(level.as_u8(), profile_level.as_u8());
+        }
+        for profile_level in client::perf_profile::OverlayLevel::ALL {
+            let hud_level = PerfOverlayLevel::from_profile_level(profile_level);
+            assert_eq!(hud_level.to_profile_level(), profile_level);
+        }
+    }
+
+    #[test]
+    fn non_finite_or_degenerate_viewports_return_none_safely() {
+        let snap = sample_snapshot();
+        let bad_viewports = [
+            Rect::from_min_size(pos2(f32::NAN, 0.0), vec2(1920.0, 1080.0)),
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(f32::INFINITY, 1080.0)),
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(0.0, 1080.0)),
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, -10.0)),
+            Rect::from_min_max(pos2(-f32::MAX, -f32::MAX), pos2(f32::MAX, f32::MAX)),
+        ];
+        for vp in bad_viewports {
+            for level in PerfOverlayLevel::ALL {
+                assert!(
+                    compute_perf_hud_layout(level, &snap, vp, HudCorner::TopLeft, HudLocale::En).is_none(),
+                    "expected None for bad viewport {vp:?} at level {level:?}"
+                );
+            }
+        }
     }
 }

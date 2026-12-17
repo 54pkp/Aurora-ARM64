@@ -12,6 +12,7 @@
 //!   Auto-HDR, Armada Control, LSFG-VK, and Vela variables untouched, and
 //!   never touches Odin 3 NPU Power settings (100% read-only invariant).
 
+use super::super::perf_hud_layout::{HudLocale, PerfOverlayLevel};
 use super::super::steam_skin_panels::SteamSkinPalette;
 use super::super::system::armada_power::{
     self, ArmadaPowerError, ArmadaPowerProfile, ArmadaPowerTelemetry, ArgvCommand,
@@ -25,7 +26,7 @@ pub use client::perf_profile::{
     FpsLimit, GameProfileEntry, LoadStatus, MANAGED_AURORA_PERF_KEYS, MAX_SHARPNESS, MIN_SHARPNESS, OverlayLevel,
     PROFILES_FILENAME, PROTECTED_AUTO_HDR_VARS, PROTECTED_PLUGIN_VARS, PerformanceProfile, ProfileScope, ProfileStore,
     RefreshTarget, SCHEMA_VERSION, ScalingFilter, apply_profile_to_command_with, apply_to_command, build_runtime_env,
-    clamp_sharpness, clear_runtime_overrides, default_profiles_path, is_protected_env_key, load_from_path,
+    clamp_sharpness, clear_runtime_overrides, default_profiles_path, export_env, is_protected_env_key, load_from_path,
     merge_runtime_env, save_to_path, transition_runtime_env,
 };
 use egui::{Align2, pos2, vec2};
@@ -64,11 +65,7 @@ fn refresh_target_label(target: RefreshTarget) -> &'static str {
 }
 
 fn overlay_level_label(level: OverlayLevel) -> &'static str {
-    match level {
-        OverlayLevel::Off => t!("Off"),
-        OverlayLevel::Fps => "FPS",
-        OverlayLevel::Detailed => t!("Detailed"),
-    }
+    PerfOverlayLevel::from_profile_level(level).label(HudLocale::current())
 }
 
 fn scaling_filter_label(filter: ScalingFilter) -> &'static str {
@@ -114,7 +111,7 @@ impl Drop for AsyncSaver {
     fn drop(&mut self) {
         if let Some(handle) = self.worker.take() {
             {
-                let mut st = self.shared.0.lock().unwrap();
+                let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
                 st.flush_now = true;
                 st.shutdown = true;
                 st.wake_ctx = None;
@@ -129,13 +126,13 @@ fn saver_worker(shared: Arc<(Mutex<SaverState>, Condvar)>) {
     let (lock, cv) = &*shared;
     loop {
         let task = {
-            let mut st = lock.lock().unwrap();
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if st.pending.is_none() {
                     if st.shutdown {
                         return;
                     }
-                    st = cv.wait(st).unwrap();
+                    st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
                 if st.flush_now || st.shutdown {
@@ -147,7 +144,7 @@ fn saver_worker(shared: Arc<(Mutex<SaverState>, Condvar)>) {
                 {
                     let (guard, _) = cv
                         .wait_timeout(st, deadline.saturating_duration_since(now))
-                        .unwrap();
+                        .unwrap_or_else(|e| e.into_inner());
                     st = guard;
                     continue;
                 }
@@ -162,7 +159,7 @@ fn saver_worker(shared: Arc<(Mutex<SaverState>, Condvar)>) {
         };
         let result = save_to_path(&path, &store);
         let wake = {
-            let mut st = lock.lock().unwrap();
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             st.flushed_gen = st.flushed_gen.max(seq);
             match result {
                 Ok(()) => {
@@ -216,7 +213,7 @@ impl AsyncSaver {
         }
         self.next_gen = self.next_gen.saturating_add(1);
         let seq = self.next_gen;
-        let mut st = self.shared.0.lock().unwrap();
+        let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         st.pending = Some((path, store, seq));
         st.deadline = Some(Instant::now() + SAVE_DEBOUNCE);
         if let Some(ctx) = ctx {
@@ -230,7 +227,7 @@ impl AsyncSaver {
         if self.worker.is_none() {
             return;
         }
-        let mut st = self.shared.0.lock().unwrap();
+        let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         if st.pending.is_some() {
             st.flush_now = true;
             self.shared.1.notify_all();
@@ -243,7 +240,7 @@ impl AsyncSaver {
             return;
         }
         let target = self.next_gen;
-        let mut st = self.shared.0.lock().unwrap();
+        let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         if st.pending.is_none() && st.flushed_gen >= target {
             return;
         }
@@ -254,7 +251,11 @@ impl AsyncSaver {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
-            let (guard, timeout) = self.shared.1.wait_timeout(st, rem).unwrap();
+            let (guard, timeout) = self
+                .shared
+                .1
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
             st = guard;
             if timeout.timed_out() {
                 break;
@@ -266,7 +267,7 @@ impl AsyncSaver {
         if self.worker.is_none() {
             return (false, false);
         }
-        let st = self.shared.0.lock().unwrap();
+        let st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         let failed = st.last_error.is_some_and(|e| st.last_ok.is_none_or(|ok| e > ok));
         let succeeded = st.last_ok.is_some();
         (failed, succeeded)
@@ -635,12 +636,19 @@ impl Panel {
             step,
             qa_id("perf-profile-overlay"),
             icons::EYE,
-            t!("Performance overlay"),
+            t!("Performance overlay level"),
             overlay_level_label(profile.overlay_level),
         );
         if overlay_delta != 0 {
             let next = stepped(&OverlayLevel::ALL, profile.overlay_level, overlay_delta);
             changed |= self.store.update_active(active_app, |p| p.overlay_level = next);
+        }
+        let hud_level = PerfOverlayLevel::from_profile_level(self.store.active_profile(active_app).overlay_level);
+        rows.ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::unique("aurora_perf_overlay_level"), hud_level);
+        });
+        if hud_level.is_visible() {
+            rows.note(t!("Native FPS & frame-time HUD"));
         }
 
         let scaling_delta = qa_choice(
@@ -1322,5 +1330,38 @@ mod tests {
                 cmd.args
             );
         }
+    }
+
+    #[test]
+    fn s04_04_five_level_overlay_stepper_syncs_per_game_and_roundtrips() {
+        let mut store = ProfileStore::default();
+        assert_eq!(OverlayLevel::ALL.len(), 5);
+        for level in OverlayLevel::ALL {
+            let hud = PerfOverlayLevel::from_profile_level(level);
+            assert_eq!(hud.to_profile_level(), level);
+            assert!(!overlay_level_label(level).trim().is_empty());
+        }
+
+        // Stepping forward across all 5 levels cycles cleanly and stays isolated to per-game scope.
+        assert!(store.set_per_game_enabled(70300, true));
+        let mut cur = store.active_profile(Some(70300)).overlay_level;
+        assert_eq!(cur, OverlayLevel::Off);
+        for expected in [
+            OverlayLevel::Fps,
+            OverlayLevel::HorizontalBar,
+            OverlayLevel::Detailed,
+            OverlayLevel::Full,
+            OverlayLevel::Off,
+        ] {
+            cur = stepped(&OverlayLevel::ALL, cur, 1);
+            assert_eq!(cur, expected);
+            store.update_active(Some(70300), |p| p.overlay_level = cur);
+            assert_eq!(
+                PerfOverlayLevel::from_profile_level(store.active_profile(Some(70300)).overlay_level),
+                PerfOverlayLevel::from_profile_level(expected)
+            );
+        }
+        // Global profile was never mutated by per-game overlay stepping.
+        assert_eq!(store.global.overlay_level, OverlayLevel::Off);
     }
 }
