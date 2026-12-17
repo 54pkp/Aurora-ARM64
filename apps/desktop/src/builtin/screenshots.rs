@@ -6,6 +6,9 @@
 use egui::{Align, Color32, CornerRadius, Layout, Margin, Rect, Sense, Stroke, TextureHandle, TextureOptions, Ui, vec2};
 use extensions::{Ctx, Extension, Manifest, PageSpec};
 use i18n::t;
+use local::media_manager::{
+    LocalMediaItem, MediaFilter, MediaKind, MediaSortOrder, ShareMediaAction, ShareMediaOutcome,
+};
 use model::AppId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -23,12 +26,13 @@ enum ShotSort {
     Name,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ShotEntry {
     app_id: AppId,
     name: String,
     path: PathBuf,
     modified: u64,
+    kind: MediaKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +71,71 @@ fn visible(shots: &[ShotEntry], game: Option<AppId>, path: &Path) -> bool {
     shots.iter().any(|s| game.is_none_or(|id| id == s.app_id) && s.path == path)
 }
 
+fn filter_entries(
+    shots: &[ShotEntry],
+    filter_app: Option<AppId>,
+    filter_kind: Option<MediaKind>,
+    sort: ShotSort,
+) -> Vec<ShotEntry> {
+    let media_items: Vec<LocalMediaItem> = shots
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| {
+            LocalMediaItem::new(
+                idx.to_string(),
+                Some(s.app_id),
+                String::new(),
+                s.kind,
+                s.path.clone(),
+                s.modified,
+                0,
+            )
+        })
+        .collect();
+    let media_sort = match sort {
+        ShotSort::Newest => MediaSortOrder::NewestFirst,
+        ShotSort::Oldest => MediaSortOrder::OldestFirst,
+        ShotSort::Name => MediaSortOrder::OldestFirst,
+    };
+    let filter = MediaFilter {
+        app_id: filter_app,
+        favorites_only: false,
+        kind: filter_kind,
+        sort: media_sort,
+    };
+    let mut out: Vec<ShotEntry> = local::media_manager::query_media(&media_items, &filter)
+        .into_iter()
+        .filter_map(|item| item.id.parse::<usize>().ok().and_then(|idx| shots.get(idx)).cloned())
+        .collect();
+    match sort {
+        ShotSort::Newest => out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.name.cmp(&a.name))),
+        ShotSort::Oldest => out.sort_by(|a, b| a.modified.cmp(&b.modified).then_with(|| a.name.cmp(&b.name))),
+        ShotSort::Name => out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+    }
+    out
+}
+
+fn remove_sibling_thumbnail(path: &Path) {
+    let Some((dir, name)) = path.parent().zip(path.file_name()) else {
+        return;
+    };
+    let thumbs_dir = dir.join("thumbnails");
+    let Ok(dir_meta) = std::fs::symlink_metadata(&thumbs_dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
+    let thumb = thumbs_dir.join(name);
+    let Ok(file_meta) = std::fs::symlink_metadata(&thumb) else {
+        return;
+    };
+    if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+        return;
+    }
+    let _ = std::fs::remove_file(&thumb);
+}
+
 enum DecodeResult {
     Thumb { key: PathBuf, image: Result<egui::ColorImage, String> },
     Full { key: PathBuf, serial: u64, image: Result<egui::ColorImage, String> },
@@ -83,12 +152,14 @@ pub struct Screenshots {
     unavailable: bool,
     serial: u64,
     filter_app: Option<AppId>,
+    filter_kind: Option<MediaKind>,
     sort: ShotSort,
     thumbs: HashMap<PathBuf, Option<TextureHandle>>,
     in_flight: HashSet<PathBuf>,
     viewer: Option<PathBuf>,
     viewer_tex: Option<(PathBuf, TextureHandle)>,
     viewer_err: Option<String>,
+    confirm_delete: Option<(PathBuf, String, u64)>,
 }
 
 impl Screenshots {
@@ -105,12 +176,14 @@ impl Screenshots {
             unavailable: false,
             serial: 0,
             filter_app: None,
+            filter_kind: None,
             sort: ShotSort::Newest,
             thumbs: HashMap::new(),
             in_flight: HashSet::new(),
             viewer: None,
             viewer_tex: None,
             viewer_err: None,
+            confirm_delete: None,
         }
     }
 
@@ -122,11 +195,63 @@ impl Screenshots {
         self.shots.clear();
         self.thumbs.clear();
         self.in_flight.clear();
+        self.confirm_delete = None;
         self.close_viewer();
     }
 
     fn backup_path(&self, path: &Path) -> bool {
         visible(&self.shots, self.filter_app, path) && Folder::image(&self.root, path).is_ok()
+    }
+
+    fn share_copy_path(&self, path: &Path) -> Option<String> {
+        if !self.backup_path(path) {
+            return None;
+        }
+        match local::media_manager::prepare_share_media(
+            std::slice::from_ref(&self.root),
+            path,
+            ShareMediaAction::CopyFilePath,
+        ) {
+            Ok(ShareMediaOutcome::CopiedFilePath(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    fn share_open_folder(&self, path: &Path) -> Option<PathBuf> {
+        if !self.backup_path(path) {
+            return None;
+        }
+        match local::media_manager::prepare_share_media(
+            std::slice::from_ref(&self.root),
+            path,
+            ShareMediaAction::OpenContainingFolder,
+        ) {
+            Ok(ShareMediaOutcome::ContainingFolder(dir)) => Some(dir),
+            _ => None,
+        }
+    }
+
+    fn can_delete(&self, path: &Path) -> bool {
+        let is_shared = self.scope.as_ref().is_none_or(|s| s.shared);
+        !is_shared && self.backup_path(path)
+    }
+
+    fn delete_confirmed(&mut self, path: &Path) -> bool {
+        if !self.can_delete(path) {
+            return false;
+        }
+        if local::media_manager::delete_media_item(std::slice::from_ref(&self.root), path).is_ok() {
+            remove_sibling_thumbnail(path);
+            self.shots.retain(|s| s.path != path);
+            self.thumbs.remove(path);
+            self.in_flight.remove(path);
+            if self.viewer.as_deref() == Some(path) {
+                self.close_viewer();
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn close_viewer(&mut self) {
@@ -337,11 +462,15 @@ fn scan(root: &Path, album: &Path, shared: bool) -> std::io::Result<Vec<ShotEntr
             if !file.file_type()?.is_file() { continue; }
             let path = dir.path.join(file.file_name());
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            if !matches!(ext.as_str(), "jpg" | "jpeg" | "png") { continue; }
+            let kind = match ext.as_str() {
+                "jpg" | "jpeg" | "png" => MediaKind::Screenshot,
+                "mp4" | "webm" | "mkv" => MediaKind::Clip,
+                _ => continue,
+            };
             let name = file.file_name().to_string_lossy().into_owned();
             let modified = file.metadata()?.modified().ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
-            out.push(ShotEntry { app_id, path, name, modified });
+            out.push(ShotEntry { app_id, path, name, modified, kind });
         }
     }
     Ok(out)
@@ -388,10 +517,15 @@ impl Extension for Screenshots {
 
         let mut open_shot: Option<PathBuf> = None;
         let mut reload_now = false;
+        let mut request_delete: Option<(PathBuf, String)> = None;
+        let frame_nr = ui.ctx().cumulative_frame_nr();
+        let allow_delete = self.scope.as_ref().is_some_and(|s| !s.shared);
 
         egui::Frame::new().inner_margin(Margin::same(22)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(w::text_bold(format!("{}  {}", icons::CAMERA, t!("Screenshots")), 20.0, t.text));
+                ui.add_space(10.0);
+                w::pill(ui, t!("Local media only (never modifies Steam VDF)"), t.text_dim, t.surface);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if w::button(ui, &t, Some(icons::REFRESH), t!("Refresh"), w::Kind::Primary, w::Size::Sm).clicked() {
                         reload_now = true;
@@ -406,6 +540,19 @@ impl Extension for Screenshots {
                 }
                 if owner.is_some() && w::chip(ui, &t, t!("Shared local screenshots"), shared).clicked() && !shared {
                     self.reload(Scope::new(owner, &ctx.local.steam_root, true));
+                }
+                ui.add_space(12.0);
+                if w::chip(ui, &t, t!("All media"), self.filter_kind.is_none()).clicked() {
+                    self.filter_kind = None;
+                    self.close_viewer();
+                }
+                if w::chip(ui, &t, t!("Screenshots"), self.filter_kind == Some(MediaKind::Screenshot)).clicked() {
+                    self.filter_kind = Some(MediaKind::Screenshot);
+                    self.close_viewer();
+                }
+                if w::chip(ui, &t, t!("Game clips"), self.filter_kind == Some(MediaKind::Clip)).clicked() {
+                    self.filter_kind = Some(MediaKind::Clip);
+                    self.close_viewer();
                 }
             });
             if self.scope.as_ref().is_some_and(|s| s.shared) {
@@ -463,17 +610,7 @@ impl Extension for Screenshots {
             if previous != self.filter_app {
                 self.close_viewer();
             }
-            let mut visible: Vec<ShotEntry> = self
-                .shots
-                .iter()
-                .filter(|s| self.filter_app.is_none_or(|id| id == s.app_id))
-                .cloned()
-                .collect();
-            match self.sort {
-                ShotSort::Newest => visible.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.name.cmp(&a.name))),
-                ShotSort::Oldest => visible.sort_by(|a, b| a.modified.cmp(&b.modified).then_with(|| a.name.cmp(&b.name))),
-                ShotSort::Name => visible.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-            }
+            let visible = filter_entries(&self.shots, self.filter_app, self.filter_kind, self.sort);
 
             if self.unavailable { return; }
             if visible.is_empty() {
@@ -490,7 +627,9 @@ impl Extension for Screenshots {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         for shot in row {
-                            self.request_thumb(&shot.path);
+                            if shot.kind == MediaKind::Screenshot {
+                                self.request_thumb(&shot.path);
+                            }
                             let game_name = ctx
                                 .state
                                 .app_name(shot.app_id)
@@ -504,28 +643,44 @@ impl Extension for Screenshots {
                                 .show(ui, |ui| {
                                     ui.set_width(card_w - 16.0);
                                     let (img_rect, img_resp) = ui.allocate_exact_size(vec2(card_w - 16.0, img_h), Sense::click());
-                                    match self.thumbs.get(&shot.path).and_then(|o| o.as_ref()) {
-                                        Some(tex) => {
-                                            ui.painter().rect_filled(img_rect, CornerRadius::same(4), t.raised);
-                                            let ts = tex.size_vec2();
-                                            let scale = (img_rect.width() / ts.x.max(1.0)).min(img_rect.height() / ts.y.max(1.0)).min(1.0);
-                                            let dst = Rect::from_center_size(img_rect.center(), ts * scale);
-                                            ui.painter().image(
-                                                tex.id(),
-                                                dst,
-                                                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                                Color32::WHITE,
-                                            );
+                                    if shot.kind == MediaKind::Clip {
+                                        ui.painter().rect_filled(img_rect, CornerRadius::same(4), t.raised);
+                                        ui.painter().text(
+                                            img_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            format!("{}  {}", icons::PLAY, t!("Game clips")),
+                                            w::font_semibold(14.0),
+                                            t.accent,
+                                        );
+                                        if img_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                            if let Some(dir) = self.share_open_folder(&shot.path) {
+                                                let _ = open::that_detached(dir);
+                                            }
                                         }
-                                        None if self.thumbs.contains_key(&shot.path) => {
-                                            ui.painter().text(img_rect.center(), egui::Align2::CENTER_CENTER, t!("Preview unavailable"), w::font(13.0), t.text_dim);
+                                    } else {
+                                        match self.thumbs.get(&shot.path).and_then(|o| o.as_ref()) {
+                                            Some(tex) => {
+                                                ui.painter().rect_filled(img_rect, CornerRadius::same(4), t.raised);
+                                                let ts = tex.size_vec2();
+                                                let scale = (img_rect.width() / ts.x.max(1.0)).min(img_rect.height() / ts.y.max(1.0)).min(1.0);
+                                                let dst = Rect::from_center_size(img_rect.center(), ts * scale);
+                                                ui.painter().image(
+                                                    tex.id(),
+                                                    dst,
+                                                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                                    Color32::WHITE,
+                                                );
+                                            }
+                                            None if self.thumbs.contains_key(&shot.path) => {
+                                                ui.painter().text(img_rect.center(), egui::Align2::CENTER_CENTER, t!("Preview unavailable"), w::font(13.0), t.text_dim);
+                                            }
+                                            None => {
+                                                w::skeleton(ui, &t, img_rect, CornerRadius::same(4));
+                                            }
                                         }
-                                        None => {
-                                            w::skeleton(ui, &t, img_rect, CornerRadius::same(4));
+                                        if img_resp.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
+                                            open_shot = Some(shot.path.clone());
                                         }
-                                    }
-                                    if img_resp.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
-                                        open_shot = Some(shot.path.clone());
                                     }
                                     ui.add_space(6.0);
                                     ui.add(egui::Label::new(w::text_semibold(&game_name, 13.0, t.text)).truncate());
@@ -533,8 +688,17 @@ impl Extension for Screenshots {
                                         let when = if shot.modified > 0 { ui::date(shot.modified) } else { shot.name.clone() };
                                         ui.add(egui::Label::new(w::text(when, 11.5, t.text_dim)).truncate());
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if allow_delete && w::icon_button(ui, &t, icons::TRASH, t!("Delete"), false, 0).clicked() {
+                                                request_delete = Some((shot.path.clone(), shot.name.clone()));
+                                            }
+                                            if w::icon_button(ui, &t, icons::COPY, t!("Copy path"), false, 0).clicked() {
+                                                if let Some(p) = self.share_copy_path(&shot.path) {
+                                                    ui.ctx().copy_text(p);
+                                                    ctx.toast(t!("Screenshot path copied"));
+                                                }
+                                            }
                                             if w::icon_button(ui, &t, icons::FOLDER, t!("Open folder"), false, 0).clicked() {
-                                                if self.backup_path(&shot.path) && let Some(dir) = shot.path.parent() {
+                                                if let Some(dir) = self.share_open_folder(&shot.path) {
                                                     let _ = open::that_detached(dir);
                                                 }
                                             }
@@ -552,6 +716,12 @@ impl Extension for Screenshots {
             });
         });
 
+        if let Some((path, name)) = request_delete {
+            if self.can_delete(&path) {
+                self.confirm_delete = Some((path, name, frame_nr));
+            }
+        }
+
         if reload_now {
             if let Some(scope) = self.scope.clone() { self.reload(scope); }
             ui.ctx().request_repaint();
@@ -561,23 +731,68 @@ impl Extension for Screenshots {
             self.request_full(&path);
         }
 
+        // Confirm-gated local delete modal (Cancel is first and default-focused).
+        if let Some((del_path, del_name, opened_frame)) = self.confirm_delete.clone() {
+            let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let mut confirm = false;
+            let modal = ui::widgets::modal(ui.ctx(), egui::Id::unique(("shot-delete-confirm", opened_frame))).show(ui.ctx(), |ui| {
+                ui.set_width(440.0);
+                ui.label(w::text(icons::TRASH, 26.0, t.danger));
+                ui.label(w::text_bold(t!("Delete this screenshot?"), 18.0, t.text));
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(w::text(&del_name, 13.5, t.text)).truncate());
+                ui.add(egui::Label::new(w::text(t!("This permanently deletes the screenshot file from this device."), 13.0, t.text_dim)).wrap());
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let cancel_btn = w::button(ui, &t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md);
+                    if frame_nr == opened_frame {
+                        cancel_btn.request_focus();
+                    }
+                    if cancel_btn.clicked() {
+                        cancel = true;
+                    }
+                    if w::button(ui, &t, Some(icons::TRASH), t!("Confirm delete"), w::Kind::Danger, w::Size::Md).clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+            if cancel || modal.should_close() {
+                self.confirm_delete = None;
+            } else if confirm {
+                let ok = self.delete_confirmed(&del_path);
+                self.confirm_delete = None;
+                if ok {
+                    ctx.toast(t!("Screenshot deleted"));
+                } else {
+                    ctx.toast(t!("Couldn't delete screenshot"));
+                }
+            }
+        }
+
         // Lightbox preview modal
         if let Some(view_path) = self.viewer.clone() {
             let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let mut lightbox_delete: Option<(PathBuf, String)> = None;
             ui::widgets::modal(ui.ctx(), egui::Id::unique("screenshot-viewer-modal")).show(ui.ctx(), |ui| {
                 ui.set_width(820.0);
                 ui.horizontal(|ui| {
                     let name = view_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    ui.label(w::text_semibold(name, 14.5, t.text));
+                    ui.label(w::text_semibold(&name, 14.5, t.text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if w::button(ui, &t, Some(icons::X), t!("Close"), w::Kind::Secondary, w::Size::Sm).clicked() {
                             close = true;
                         }
+                        if allow_delete && w::button(ui, &t, Some(icons::TRASH), t!("Delete"), w::Kind::Danger, w::Size::Sm).clicked() {
+                            lightbox_delete = Some((view_path.clone(), name.clone()));
+                        }
                         if w::button(ui, &t, Some(icons::COPY), t!("Copy path"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                            if self.backup_path(&view_path) { ui.ctx().copy_text(view_path.display().to_string()); }
+                            if let Some(p) = self.share_copy_path(&view_path) {
+                                ui.ctx().copy_text(p);
+                                ctx.toast(t!("Screenshot path copied"));
+                            }
                         }
                         if w::button(ui, &t, Some(icons::FOLDER), t!("Open folder"), w::Kind::Primary, w::Size::Sm).clicked() {
-                            if self.backup_path(&view_path) && let Some(dir) = view_path.parent() {
+                            if let Some(dir) = self.share_open_folder(&view_path) {
                                 let _ = open::that_detached(dir);
                             }
                         }
@@ -609,6 +824,11 @@ impl Extension for Screenshots {
                     }
                 }
             });
+            if let Some((path, name)) = lightbox_delete
+                && self.can_delete(&path)
+            {
+                self.confirm_delete = Some((path, name, frame_nr));
+            }
             if close {
                 self.close_viewer();
             }
@@ -646,11 +866,72 @@ mod screenshot_scope_tests {
         let (_, folder) = local.album(|| base().join("config")).unwrap();
         let path = folder.join("42/photo.png");
         assert_eq!(path, base().join("config/screenshots/42/photo.png"));
-        let shots = [ShotEntry { app_id: 42, name: "photo.png".into(), path: path.clone(), modified: 0 }];
+        let shots = [ShotEntry { app_id: 42, name: "photo.png".into(), path: path.clone(), modified: 0, kind: MediaKind::Screenshot }];
         assert!(visible(&shots, game_filter(Some(" 42 ")), &path));
         assert!(!visible(&shots, game_filter(Some("43")), &path));
         assert!(!visible(&shots, None, &base().join("elsewhere/photo.png")));
         assert!(visible(&shots, None, &path));
+    }
+
+    #[test]
+    fn filter_entries_separates_all_screenshots_and_clips_via_media_manager() {
+        let shots = [
+            ShotEntry { app_id: 42, name: "a.png".into(), path: base().join("42/a.png"), modified: 100, kind: MediaKind::Screenshot },
+            ShotEntry { app_id: 42, name: "b.mp4".into(), path: base().join("42/b.mp4"), modified: 200, kind: MediaKind::Clip },
+            ShotEntry { app_id: 730, name: "c.jpg".into(), path: base().join("730/c.jpg"), modified: 150, kind: MediaKind::Screenshot },
+        ];
+        let all = filter_entries(&shots, None, None, ShotSort::Newest);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].name, "b.mp4");
+
+        let only_shots = filter_entries(&shots, None, Some(MediaKind::Screenshot), ShotSort::Name);
+        assert_eq!(only_shots.len(), 2);
+        assert!(only_shots.iter().all(|s| s.kind == MediaKind::Screenshot));
+
+        let only_clips = filter_entries(&shots, Some(42), Some(MediaKind::Clip), ShotSort::Newest);
+        assert_eq!(only_clips.len(), 1);
+        assert_eq!(only_clips[0].name, "b.mp4");
+    }
+
+    #[test]
+    fn shared_legacy_screenshots_are_strictly_read_only_and_owned_delete_works() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let root = std::env::temp_dir().join(format!("aurora-desktop-shots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("userdata/7/760/remote/42/screenshots");
+        let thumbs = dir.join("thumbnails");
+        std::fs::create_dir_all(&thumbs).unwrap();
+        let shot = dir.join("20261217120000_1.png");
+        let thumb = thumbs.join("20261217120000_1.png");
+        std::fs::write(&shot, b"fake-png").unwrap();
+        std::fs::write(&thumb, b"fake-thumb").unwrap();
+
+        let mut gallery = Screenshots::new(rt.handle().clone(), egui::Context::default());
+        gallery.root = root.clone();
+        gallery.shots = vec![ShotEntry {
+            app_id: 42,
+            name: "20261217120000_1.png".into(),
+            path: shot.clone(),
+            modified: 100,
+            kind: MediaKind::Screenshot,
+        }];
+
+        // Shared scope MUST refuse deletion even when file exists.
+        gallery.scope = Some(Scope::new(Some(7), &root, true));
+        assert!(!gallery.can_delete(&shot));
+        assert!(!gallery.delete_confirmed(&shot));
+        assert!(shot.exists());
+
+        // Owned scope allows validated local share and confirm-gated delete.
+        gallery.scope = Some(Scope::new(Some(7), &root, false));
+        assert!(gallery.share_copy_path(&shot).is_some());
+        assert!(gallery.can_delete(&shot));
+        assert!(gallery.delete_confirmed(&shot));
+        assert!(!shot.exists());
+        assert!(!thumb.exists());
+        assert!(gallery.shots.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

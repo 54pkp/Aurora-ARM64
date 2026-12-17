@@ -21,11 +21,12 @@ pub enum PropTab {
     Dlc,
     Controller,
     Workshop,
+    Notes,
     Privacy,
     Customization,
 }
 
-const TABS: [(PropTab, &str); 9] = [
+const TABS: [(PropTab, &str); 10] = [
     (PropTab::General, "General"),
     (PropTab::Updates, "Updates"),
     (PropTab::Files, "Installed files"),
@@ -33,9 +34,250 @@ const TABS: [(PropTab, &str); 9] = [
     (PropTab::Dlc, "DLC"),
     (PropTab::Controller, "Controller"),
     (PropTab::Workshop, "Workshop"),
+    (PropTab::Notes, "Game notes"),
     (PropTab::Privacy, "Privacy"),
     (PropTab::Customization, "Customization"),
 ];
+
+const NOTES_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(600);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum NotesSaveStatus {
+    #[default]
+    Idle,
+    Dirty,
+    Saved,
+    Failed,
+}
+
+#[derive(Default)]
+pub(super) struct PropsNotesState {
+    loaded_key: Option<(u64, AppId)>,
+    game_notes: Option<local::notes::GameNotes>,
+    selected_id: Option<u64>,
+    draft_title: String,
+    draft_body: String,
+    dirty: bool,
+    dirty_since: Option<std::time::Instant>,
+    status: NotesSaveStatus,
+    corrupt_recovered: bool,
+}
+
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_owned()
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl PropsNotesState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn ensure_loaded(&mut self, store: &local::notes::NotesStore, steam_id: u64, app_id: AppId) {
+        if self.loaded_key == Some((steam_id, app_id)) {
+            return;
+        }
+        self.reset();
+        self.loaded_key = Some((steam_id, app_id));
+        if steam_id == 0 || app_id == 0 {
+            self.game_notes = Some(local::notes::GameNotes::empty(steam_id, app_id));
+            return;
+        }
+        match store.load_or_recover(steam_id, app_id) {
+            Ok((notes, backup)) => {
+                self.corrupt_recovered = backup.is_some();
+                if let Some(first) = notes.notes.first() {
+                    self.selected_id = Some(first.id);
+                    self.draft_title = first.title.clone();
+                    self.draft_body = first.body.clone();
+                }
+                self.game_notes = Some(notes);
+                self.status = NotesSaveStatus::Idle;
+            }
+            Err(_) => {
+                self.game_notes = Some(local::notes::GameNotes::empty(steam_id, app_id));
+                self.status = NotesSaveStatus::Failed;
+            }
+        }
+    }
+
+    fn sync_draft_into_notes(&mut self) {
+        let Some(notes) = self.game_notes.as_mut() else {
+            return;
+        };
+        let title = truncate_utf8_bytes(&self.draft_title, local::notes::MAX_TITLE_BYTES);
+        let body = truncate_utf8_bytes(&self.draft_body, local::notes::MAX_BODY_BYTES);
+        self.draft_title = title.clone();
+        self.draft_body = body.clone();
+        let now = now_unix_secs();
+        if let Some(sel) = self.selected_id
+            && let Some(entry) = notes.notes.iter_mut().find(|n| n.id == sel)
+        {
+            entry.title = title;
+            entry.body = body;
+            entry.updated_at = now;
+            return;
+        }
+        if (!title.is_empty() || !body.is_empty()) && notes.notes.len() < local::notes::MAX_NOTES_PER_GAME {
+            let id = notes.next_id.max(1);
+            notes.next_id = id.saturating_add(1);
+            notes.notes.push(local::notes::NoteEntry {
+                id,
+                title,
+                body,
+                pinned: false,
+                created_at: now,
+                updated_at: now,
+            });
+            notes.normalize_order();
+            self.selected_id = Some(id);
+        }
+    }
+
+    fn mark_dirty(&mut self, now: std::time::Instant) {
+        self.sync_draft_into_notes();
+        self.dirty = true;
+        self.dirty_since = Some(now);
+        self.status = NotesSaveStatus::Dirty;
+    }
+
+    fn should_flush(&self, now: std::time::Instant) -> bool {
+        self.dirty
+            && self
+                .dirty_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= NOTES_DEBOUNCE)
+    }
+
+    fn remaining_debounce(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        if !self.dirty {
+            return None;
+        }
+        let elapsed = self
+            .dirty_since
+            .map(|since| now.saturating_duration_since(since))
+            .unwrap_or(NOTES_DEBOUNCE);
+        Some(NOTES_DEBOUNCE.saturating_sub(elapsed))
+    }
+
+    fn flush_save(&mut self, store: &local::notes::NotesStore) -> bool {
+        self.sync_draft_into_notes();
+        let Some(notes) = self.game_notes.as_ref() else {
+            self.dirty = false;
+            self.dirty_since = None;
+            return false;
+        };
+        if notes.steam_id == 0 || notes.app_id == 0 {
+            self.dirty = false;
+            self.dirty_since = None;
+            self.status = NotesSaveStatus::Failed;
+            return false;
+        }
+        match store.save(notes) {
+            Ok(()) => {
+                self.dirty = false;
+                self.dirty_since = None;
+                self.status = NotesSaveStatus::Saved;
+                true
+            }
+            Err(_) => {
+                self.dirty = false;
+                self.dirty_since = None;
+                self.status = NotesSaveStatus::Failed;
+                false
+            }
+        }
+    }
+
+    fn select_note(&mut self, note_id: u64) {
+        if self.selected_id == Some(note_id) {
+            return;
+        }
+        if self.dirty {
+            self.sync_draft_into_notes();
+        }
+        if let Some(entry) = self.game_notes.as_ref().and_then(|n| n.get(note_id)) {
+            self.selected_id = Some(entry.id);
+            self.draft_title = entry.title.clone();
+            self.draft_body = entry.body.clone();
+        }
+    }
+
+    fn create_note(&mut self, store: &local::notes::NotesStore) -> bool {
+        if self.dirty {
+            let _ = self.flush_save(store);
+        }
+        let Some(notes) = self.game_notes.as_mut() else {
+            return false;
+        };
+        if notes.notes.len() >= local::notes::MAX_NOTES_PER_GAME {
+            self.status = NotesSaveStatus::Failed;
+            return false;
+        }
+        let now = now_unix_secs();
+        let id = notes.next_id.max(1);
+        notes.next_id = id.saturating_add(1);
+        notes.notes.push(local::notes::NoteEntry {
+            id,
+            title: String::new(),
+            body: String::new(),
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+        });
+        notes.normalize_order();
+        self.selected_id = Some(id);
+        self.draft_title.clear();
+        self.draft_body.clear();
+        self.flush_save(store)
+    }
+
+    fn toggle_selected_pinned(&mut self, store: &local::notes::NotesStore) -> bool {
+        let Some(sel) = self.selected_id else {
+            return false;
+        };
+        self.sync_draft_into_notes();
+        if let Some(notes) = self.game_notes.as_mut() {
+            if let Some(entry) = notes.notes.iter_mut().find(|n| n.id == sel) {
+                entry.pinned = !entry.pinned;
+                entry.updated_at = now_unix_secs();
+            }
+            notes.normalize_order();
+        }
+        self.flush_save(store)
+    }
+
+    fn delete_selected(&mut self, store: &local::notes::NotesStore) -> bool {
+        let Some(sel) = self.selected_id else {
+            return false;
+        };
+        if let Some(notes) = self.game_notes.as_mut() {
+            notes.notes.retain(|n| n.id != sel);
+            if let Some(first) = notes.notes.first() {
+                self.selected_id = Some(first.id);
+                self.draft_title = first.title.clone();
+                self.draft_body = first.body.clone();
+            } else {
+                self.selected_id = None;
+                self.draft_title.clear();
+                self.draft_body.clear();
+            }
+        }
+        self.flush_save(store)
+    }
+}
 
 #[derive(Default)]
 pub struct Props {
@@ -54,6 +296,7 @@ pub struct Props {
     pub ws_selected: std::collections::BTreeSet<u64>,
     pub ws_confirm: bool,
     pub dlc_search: String,
+    pub(super) notes: PropsNotesState,
     pub(super) storage_dialog: Option<super::super::storage_ui::StorageDialog>,
 }
 
@@ -152,7 +395,14 @@ impl Library {
                         let r = ui.add(egui::Button::selectable(current == tab, w::text_medium(i18n::tr_dyn(label), 14.0, t.text)).min_size(vec2(ui.available_width(), 34.0)));
                         if r.clicked() {
                             if let Some(p) = &mut self.props {
-                                if p.tab != tab { p.browser = Default::default(); }
+                                if p.tab != tab {
+                                    if p.tab == PropTab::Notes && p.notes.dirty
+                                        && let Ok(store) = local::notes::NotesStore::default_store()
+                                    {
+                                        let _ = p.notes.flush_save(&store);
+                                    }
+                                    p.browser = Default::default();
+                                }
                                 p.tab = tab;
                             }
                         }
@@ -174,6 +424,7 @@ impl Library {
                         PropTab::Controller => self.tab_controller(ui, t, ctx, app_id),
                         PropTab::Dlc => self.tab_dlc(ui, t, ctx, app_id, installed.as_ref(), owned.as_ref()),
                         PropTab::Workshop => self.tab_workshop(ui, t, ctx, app_id, installed.as_ref()),
+                        PropTab::Notes => self.tab_notes(ui, t, ctx, app_id),
                         PropTab::Privacy => self.tab_privacy(ui, t, app_id),
                         PropTab::Customization => self.tab_custom(ui, t, app_id),
                     }
@@ -195,6 +446,12 @@ impl Library {
             }
         });
         if close {
+            if let Some(p) = &mut self.props
+                && p.notes.dirty
+                && let Ok(store) = local::notes::NotesStore::default_store()
+            {
+                let _ = p.notes.flush_save(&store);
+            }
             self.props = None;
         }
     }
@@ -1100,6 +1357,135 @@ impl Library {
         }
     }
 
+    fn tab_notes(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId) {
+        let steam_id = ctx.state.steam_id;
+        let store = match local::notes::NotesStore::default_store() {
+            Ok(store) => store,
+            Err(_) => {
+                ui.label(w::text(t!("Failed to save notes"), 13.5, t.danger));
+                return;
+            }
+        };
+        let Some(props) = self.props.as_mut() else { return };
+        let notes_state = &mut props.notes;
+        notes_state.ensure_loaded(&store, steam_id, app);
+
+        let now = std::time::Instant::now();
+        if notes_state.should_flush(now) {
+            let _ = notes_state.flush_save(&store);
+        } else if let Some(wait) = notes_state.remaining_debounce(now) {
+            ui.ctx().request_repaint_after(wait.max(std::time::Duration::from_millis(50)));
+        }
+
+        let has_selection = notes_state.selected_id.is_some();
+        let selected_pinned = notes_state
+            .selected_id
+            .and_then(|sel| notes_state.game_notes.as_ref().and_then(|g| g.get(sel)))
+            .is_some_and(|n| n.pinned);
+        let note_summaries: Vec<(u64, String, bool)> = notes_state
+            .game_notes
+            .as_ref()
+            .map(|g| {
+                g.sorted_notes()
+                    .into_iter()
+                    .map(|n| {
+                        let label = if n.title.trim().is_empty() {
+                            t!("Untitled").to_owned()
+                        } else {
+                            n.title.clone()
+                        };
+                        (n.id, label, n.pinned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            if w::button(ui, t, Some(icons::PLUS), t!("Notes"), w::Kind::Primary, w::Size::Sm).clicked() {
+                let _ = notes_state.create_note(&store);
+            }
+            if ui
+                .add_enabled_ui(notes_state.dirty || has_selection, |ui| {
+                    w::button(ui, t, Some(icons::CHECK), t!("Save"), w::Kind::Secondary, w::Size::Sm)
+                })
+                .inner
+                .clicked()
+            {
+                let _ = notes_state.flush_save(&store);
+            }
+            if has_selection {
+                let pin_icon = if selected_pinned { icons::PUSH_PIN } else { icons::PUSH_PIN_SLASH };
+                if w::button(ui, t, Some(pin_icon), t!("Pinned"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                    let _ = notes_state.toggle_selected_pinned(&store);
+                }
+                if w::button(ui, t, Some(icons::TRASH), t!("Delete"), w::Kind::Danger, w::Size::Sm).clicked() {
+                    let _ = notes_state.delete_selected(&store);
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                match notes_state.status {
+                    NotesSaveStatus::Dirty => {
+                        ui.label(w::text(t!("Saving…"), 12.5, t.text_dim));
+                    }
+                    NotesSaveStatus::Saved => {
+                        ui.label(w::text(t!("Saved to local notes"), 12.5, t.play));
+                    }
+                    NotesSaveStatus::Failed => {
+                        ui.label(w::text(t!("Failed to save notes"), 12.5, t.danger));
+                    }
+                    NotesSaveStatus::Idle => {}
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+        if note_summaries.is_empty() {
+            ui.label(w::text(t!("No notes for this game yet"), 13.5, t.text_dim));
+            ui.add_space(6.0);
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for (note_id, label, pinned) in &note_summaries {
+                    let display = if *pinned {
+                        format!("{} {}", icons::PUSH_PIN, label)
+                    } else {
+                        label.clone()
+                    };
+                    if w::chip(ui, t, &display, notes_state.selected_id == Some(*note_id)).clicked() {
+                        notes_state.select_note(*note_id);
+                    }
+                }
+            });
+            ui.add_space(8.0);
+        }
+
+        w::panel(t).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title_resp = ui
+                .add(
+                    egui::TextEdit::singleline(&mut notes_state.draft_title)
+                        .hint_text(t!("Untitled"))
+                        .desired_width(f32::INFINITY)
+                        .margin(vec2(10.0, 8.0)),
+                )
+                .with_edit_menu();
+            ui.add_space(8.0);
+            let body_resp = ui
+                .add(
+                    egui::TextEdit::multiline(&mut notes_state.draft_body)
+                        .hint_text(t!("Write a note for yourself…"))
+                        .desired_rows(12)
+                        .desired_width(f32::INFINITY)
+                        .margin(vec2(10.0, 8.0)),
+                )
+                .with_edit_menu();
+            if title_resp.changed() || body_resp.changed() {
+                notes_state.mark_dirty(now);
+            }
+        });
+    }
+
     fn tab_privacy(&mut self, ui: &mut Ui, t: &Theme, app: AppId) {
         let mut hidden = self.hidden.contains(&app);
         section(ui, t, t!("Hide in library"), t!("Hidden games only show when you turn on “Show hidden games”."), |ui| {
@@ -1332,4 +1718,101 @@ fn install_custom_art(src: &std::path::Path, app: AppId, kind: &str) -> Result<(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod props_notes_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempNotesDir(std::path::PathBuf);
+
+    impl TempNotesDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "aurora-props-notes-{tag}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp notes dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempNotesDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn notes_dirty_debounce_and_atomic_save_state_transitions() {
+        let dir = TempNotesDir::new("dirty-save");
+        let store = local::notes::NotesStore::new(&dir.0);
+        let steam_id = 76561198000000042;
+        let app_id = 730;
+
+        let mut state = PropsNotesState::default();
+        state.ensure_loaded(&store, steam_id, app_id);
+        assert_eq!(state.status, NotesSaveStatus::Idle);
+        assert!(!state.dirty);
+        assert!(state.game_notes.as_ref().unwrap().is_empty());
+
+        let t0 = std::time::Instant::now();
+        state.draft_title = "Boss route".into();
+        state.draft_body = "Parry on phase 2".into();
+        state.mark_dirty(t0);
+        assert!(state.dirty);
+        assert_eq!(state.status, NotesSaveStatus::Dirty);
+        assert!(!state.should_flush(t0 + std::time::Duration::from_millis(200)));
+        assert!(state.should_flush(t0 + NOTES_DEBOUNCE));
+
+        assert!(state.flush_save(&store));
+        assert!(!state.dirty);
+        assert_eq!(state.status, NotesSaveStatus::Saved);
+
+        // Reload in a fresh state verifies persistence & account/app scoping.
+        let mut reloaded = PropsNotesState::default();
+        reloaded.ensure_loaded(&store, steam_id, app_id);
+        assert_eq!(reloaded.status, NotesSaveStatus::Idle);
+        assert_eq!(reloaded.draft_title, "Boss route");
+        assert_eq!(reloaded.draft_body, "Parry on phase 2");
+
+        // Pin & delete transitions persist cleanly.
+        assert!(reloaded.toggle_selected_pinned(&store));
+        assert!(reloaded.game_notes.as_ref().unwrap().notes[0].pinned);
+        assert!(reloaded.delete_selected(&store));
+        assert!(reloaded.game_notes.as_ref().unwrap().is_empty());
+        assert_eq!(reloaded.status, NotesSaveStatus::Saved);
+    }
+
+    #[test]
+    fn notes_save_failure_and_corrupt_recovery_transitions() {
+        let dir = TempNotesDir::new("fail-recover");
+        let store = local::notes::NotesStore::new(&dir.0);
+
+        // Invalid steam_id == 0 transitions cleanly to Failed without panicking.
+        let mut bad = PropsNotesState::default();
+        bad.ensure_loaded(&store, 0, 730);
+        bad.draft_body = "unsavable".into();
+        bad.mark_dirty(std::time::Instant::now());
+        assert!(!bad.flush_save(&store));
+        assert!(!bad.dirty);
+        assert_eq!(bad.status, NotesSaveStatus::Failed);
+
+        // Corrupt JSON is quarantined by load_or_recover and starts clean.
+        let steam_id = 76561198000000099;
+        let app_id = 570;
+        let path = store.game_path(steam_id, app_id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{not valid json").unwrap();
+
+        let mut recovered = PropsNotesState::default();
+        recovered.ensure_loaded(&store, steam_id, app_id);
+        assert!(recovered.corrupt_recovered);
+        assert_eq!(recovered.status, NotesSaveStatus::Idle);
+        assert!(recovered.game_notes.as_ref().unwrap().is_empty());
+    }
 }
