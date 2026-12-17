@@ -205,7 +205,7 @@ pub struct LibraryGeometry {
     pub tab_strip_pill_padding_y: f32,
     /// Corner radius for tab pills (`18.0`).
     pub tab_strip_pill_radius: f32,
-    /// Total height of the tab strip bar (`40.0`).
+    /// Total height of the tab strip bar (`44.0`).
     pub tab_strip_height: f32,
 }
 
@@ -251,7 +251,7 @@ pub struct LayoutTokens {
     pub item_spacing: [f32; 2],
     /// Default widget `button_padding` (`[16.0, 9.0]`).
     pub button_padding: [f32; 2],
-    /// Minimum touch / gamepad interactive row height (`40.0`).
+    /// Minimum touch / gamepad interactive row height (`44.0`).
     pub interact_min_height: f32,
     /// Popup menu inner margin (`12.0`).
     pub menu_margin: f32,
@@ -337,7 +337,7 @@ impl SteamSkinTokens {
                 tab_strip_pill_padding_x: 16.0,
                 tab_strip_pill_padding_y: 8.0,
                 tab_strip_pill_radius: 18.0,
-                tab_strip_height: 40.0,
+                tab_strip_height: 44.0,
             },
             detail: GameDetailGeometry {
                 hero_banner_height: 360.0,
@@ -359,7 +359,7 @@ impl SteamSkinTokens {
                 pill_radius: 18.0,
                 item_spacing: [10.0, 10.0],
                 button_padding: [16.0, 9.0],
-                interact_min_height: 40.0,
+                interact_min_height: 44.0,
                 menu_margin: 12.0,
                 scroll_bar_width: 6.0,
                 heading_size: 26.0,

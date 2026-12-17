@@ -15,6 +15,7 @@
 #![allow(dead_code)]
 
 use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
+use i18n::t;
 use ui::{icons, widgets as w};
 
 use super::paint;
@@ -108,6 +109,18 @@ impl HeaderTab {
             Self::Media => "媒体",
             Self::Downloads => "下载",
             Self::Friends => "好友",
+        }
+    }
+
+    /// Localized tab label across all supported locales via `i18n::t!()`.
+    pub fn localized_label(self) -> &'static str {
+        match self {
+            Self::Home => t!("Home"),
+            Self::Library => t!("Library"),
+            Self::Store => t!("Store"),
+            Self::Media => t!("Screenshots"),
+            Self::Downloads => t!("Downloads"),
+            Self::Friends => t!("Friends"),
         }
     }
 
@@ -267,6 +280,151 @@ pub fn localized_footer_prompts(swap_ab: bool, use_zh: bool) -> [FooterPromptIte
     ]
 }
 
+/// Build locale-aware (`i18n::t!()`) Steam Game Mode footer prompts across all 5 locales,
+/// respecting both `swap_ab` and `pad_mode` (gamepad circles/pills vs keyboard key caps).
+pub fn i18n_footer_prompts(swap_ab: bool, pad_mode: bool) -> [FooterPromptItem; 6] {
+    if !pad_mode {
+        return [
+            FooterPromptItem::new(FooterAction::Select, "Enter", t!("Select"), GlyphShape::Pill),
+            FooterPromptItem::new(FooterAction::Back, "Esc", t!("Back"), GlyphShape::Pill),
+            FooterPromptItem::new(FooterAction::Search, "X", t!("Search"), GlyphShape::Pill),
+            FooterPromptItem::new(FooterAction::Filter, "Y", t!("Filter"), GlyphShape::Pill),
+            FooterPromptItem::new(FooterAction::Menu, "M", t!("Menu"), GlyphShape::Pill),
+            FooterPromptItem::new(FooterAction::QuickAccess, "F2", t!("Quick Access"), GlyphShape::Pill),
+        ];
+    }
+    let (select_glyph, back_glyph) = if swap_ab { ("B", "A") } else { ("A", "B") };
+    [
+        FooterPromptItem::new(FooterAction::Select, select_glyph, t!("Select"), GlyphShape::Circle),
+        FooterPromptItem::new(FooterAction::Back, back_glyph, t!("Back"), GlyphShape::Circle),
+        FooterPromptItem::new(FooterAction::Search, "X", t!("Search"), GlyphShape::Circle),
+        FooterPromptItem::new(FooterAction::Filter, "Y", t!("Filter"), GlyphShape::Circle),
+        FooterPromptItem::new(FooterAction::Menu, "≡", t!("Menu"), GlyphShape::Pill),
+        FooterPromptItem::new(FooterAction::QuickAccess, "···", t!("Quick Access"), GlyphShape::Pill),
+    ]
+}
+
+/// Contextual footer prompt item with owned/borrowed label for split left/right Steam footer rendering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextualPrompt<'a> {
+    pub glyph: &'a str,
+    pub label: &'a str,
+    pub shape: GlyphShape,
+    /// When `true`, renders on the left side of the footer (e.g. `STEAM Menu`).
+    pub align_left: bool,
+    /// Index into caller's `hints` slice so pointer clicks map back to the exact `Press`.
+    pub hint_index: usize,
+}
+
+/// Paint a split Steam Game Mode footer bar:
+/// - Left side: `STEAM Menu` prompt (when present) + optional contextual `left_text` hint.
+/// - Right side: contextual page prompts (`A`/`B`/`X`/`Y`/`QAM`).
+/// Returns `(hint_index, hit_rect)` for every rendered prompt.
+pub fn paint_contextual_footer_bar(
+    p: &Painter,
+    m: &FooterMetrics,
+    prompts: &[ContextualPrompt<'_>],
+    left_text: &str,
+    scale: f32,
+) -> Vec<(usize, Rect)> {
+    let s = scale.clamp(0.5, 4.0);
+    p.rect_filled(m.bar_rect, CornerRadius::ZERO, palette::FOOTER_BG);
+    p.hline(
+        m.bar_rect.x_range(),
+        m.bar_rect.top() + 0.5,
+        Stroke::new(1.0, palette::HAIRLINE),
+    );
+
+    if !m.prompts_rect.is_positive() {
+        return Vec::new();
+    }
+
+    let badge_h = (26.0 * s).min(m.prompts_rect.height());
+    let badge_font = w::font_bold(13.0 * s);
+    let label_font = w::font_medium(14.0 * s);
+    let badge_label_gap = 8.0 * s;
+    let item_gap = 20.0 * s;
+    let cy = m.prompts_rect.center().y;
+    let clipped = p.with_clip_rect(m.prompts_rect);
+
+    let measure = |item: &ContextualPrompt<'_>| -> (f32, f32, f32) {
+        let bw = match item.shape {
+            GlyphShape::Circle => badge_h,
+            GlyphShape::Pill => (paint::text_width(p, item.glyph, badge_font.clone()) + 14.0 * s).max(badge_h),
+        };
+        let lw = paint::text_width(p, item.label, label_font.clone());
+        (bw, lw, bw + badge_label_gap + lw)
+    };
+
+    let mut hit_rects = Vec::with_capacity(prompts.len());
+
+    // 1. Left-aligned prompts (e.g. STEAM Menu) + optional contextual left hint text.
+    let mut lx = m.prompts_rect.left();
+    for item in prompts.iter().filter(|it| it.align_left) {
+        let (bw, lw, w_item) = measure(item);
+        let badge_rect = Rect::from_min_size(pos2(lx, cy - badge_h * 0.5), vec2(bw, badge_h));
+        paint_prompt_badge(&clipped, badge_rect, item.glyph, item.shape, s);
+        let label_x = badge_rect.right() + badge_label_gap;
+        clipped.text(
+            pos2(label_x, cy),
+            Align2::LEFT_CENTER,
+            item.label,
+            label_font.clone(),
+            palette::TEXT_IDLE,
+        );
+        let rect = Rect::from_min_size(pos2(lx, cy - badge_h * 0.5), vec2(w_item, badge_h))
+            .intersect(m.prompts_rect);
+        hit_rects.push((item.hint_index, rect));
+        lx = label_x + lw + item_gap;
+    }
+
+    // 2. Right-aligned prompts (contextual + A / B / QAM).
+    let right_items: Vec<_> = prompts.iter().filter(|it| !it.align_left).collect();
+    let mut right_widths = Vec::with_capacity(right_items.len());
+    let mut total_right_w = 0.0_f32;
+    for (idx, item) in right_items.iter().enumerate() {
+        let m_item = measure(item);
+        total_right_w += m_item.2;
+        if idx + 1 < right_items.len() {
+            total_right_w += item_gap;
+        }
+        right_widths.push(m_item);
+    }
+
+    let right_start = (m.prompts_rect.right() - total_right_w).max(lx);
+    if !left_text.is_empty() && right_start > lx + 12.0 * s {
+        paint::line(
+            &clipped,
+            pos2(lx, cy),
+            Align2::LEFT_CENTER,
+            left_text,
+            label_font.clone(),
+            palette::TEXT_DIM,
+            (right_start - lx - 12.0 * s).max(1.0),
+        );
+    }
+
+    let mut rx = right_start;
+    for (item, (bw, lw, w_item)) in right_items.into_iter().zip(right_widths.into_iter()) {
+        let badge_rect = Rect::from_min_size(pos2(rx, cy - badge_h * 0.5), vec2(bw, badge_h));
+        paint_prompt_badge(&clipped, badge_rect, item.glyph, item.shape, s);
+        let label_x = badge_rect.right() + badge_label_gap;
+        clipped.text(
+            pos2(label_x, cy),
+            Align2::LEFT_CENTER,
+            item.label,
+            label_font.clone(),
+            palette::TEXT_IDLE,
+        );
+        let rect = Rect::from_min_size(pos2(rx, cy - badge_h * 0.5), vec2(w_item, badge_h))
+            .intersect(m.prompts_rect);
+        hit_rects.push((item.hint_index, rect));
+        rx = label_x + lw + item_gap;
+    }
+
+    hit_rects
+}
+
 /// Pure layout geometry for the top status header bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeaderMetrics {
@@ -324,8 +482,12 @@ pub struct ChromeLayout {
 pub fn compute_chrome_layout(screen_rect: Rect, scale: f32) -> ChromeLayout {
     let s = if scale.is_finite() { scale.clamp(0.5, 4.0) } else { 1.0 };
 
-    let header_h = (HEADER_BASE_HEIGHT * s).min(screen_rect.height() * 0.25);
-    let footer_h = (FOOTER_BASE_HEIGHT * s).min(screen_rect.height() * 0.25);
+    let header_h = (HEADER_BASE_HEIGHT * s)
+        .max(paint::MIN_HIT_TARGET_PX + 8.0 * s)
+        .min(screen_rect.height() * 0.25);
+    let footer_h = (FOOTER_BASE_HEIGHT * s)
+        .max(paint::MIN_HIT_TARGET_PX)
+        .min(screen_rect.height() * 0.25);
     let sidebar_w = (SIDEBAR_BASE_WIDTH * s).min(screen_rect.width() * 0.45);
 
     let header_bar = Rect::from_min_max(
@@ -403,7 +565,7 @@ fn compute_header_metrics(bar_rect: Rect, s: f32) -> HeaderMetrics {
     // Left 6-tab strip occupies the remaining horizontal space before search_pill_rect.
     let tab_left = bar_rect.left() + pad_x;
     let tab_right = (search_pill_rect.left() - gap * 1.5).max(tab_left);
-    let tab_h = (36.0 * s).min(max_item_h);
+    let tab_h = (36.0 * s).max(paint::MIN_HIT_TARGET_PX).min(max_item_h);
     let tab_strip_rect = Rect::from_min_max(
         pos2(tab_left, cy - tab_h * 0.5),
         pos2(tab_right, cy + tab_h * 0.5),
@@ -582,7 +744,7 @@ pub fn paint_top_header(p: &Painter, m: &HeaderMetrics, state: &HeaderState<'_>,
         } else {
             palette::TEXT_DIM
         };
-        let label = if state.use_zh_labels { tab.zh_label() } else { tab.label() };
+        let label = tab.localized_label();
         paint::line(p, rect.center(), Align2::CENTER_CENTER, label, tab_font.clone(), fg, rect.width() - 12.0 * s);
     }
 
@@ -801,6 +963,104 @@ pub fn paint_user_avatar(
     let dot_pos = pos2(center.x + radius * 0.68, center.y + radius * 0.68);
     p.circle_filled(dot_pos, dot_r + 1.2 * s, palette::HEADER_BG);
     p.circle_filled(dot_pos, dot_r, presence.ring_color());
+}
+
+/// Paint only the circular status ring and presence dot on top of a real avatar image.
+pub fn paint_avatar_ring_overlay(
+    p: &Painter,
+    rect: Rect,
+    presence: UserPresence,
+    focused: bool,
+    scale: f32,
+) {
+    let s = scale.clamp(0.5, 4.0);
+    let radius = rect.width().min(rect.height()) * 0.5;
+    let center = rect.center();
+    let ring_w = if focused { 2.6 * s } else { 2.0 * s };
+    let ring_color = if focused {
+        palette::SIDEBAR_FOCUS_BG
+    } else {
+        presence.ring_color()
+    };
+    p.circle_stroke(center, (radius - ring_w * 0.5).max(0.0), Stroke::new(ring_w, ring_color));
+    let dot_r = 4.0 * s;
+    let dot_pos = pos2(center.x + radius * 0.68, center.y + radius * 0.68);
+    p.circle_filled(dot_pos, dot_r + 1.2 * s, palette::HEADER_BG);
+    p.circle_filled(dot_pos, dot_r, presence.ring_color());
+}
+
+/// Paint a crisp vector Bluetooth rune icon for the top header status cluster.
+pub fn paint_bluetooth_icon(p: &Painter, rect: Rect, active: bool, scale: f32) {
+    let s = scale.clamp(0.5, 4.0);
+    let color = if active { palette::ACCENT_BLUE } else { palette::TEXT_DIM };
+    let stroke = Stroke::new((1.5 * s).clamp(1.0, 2.5), color);
+    let cx = rect.center().x;
+    let top = rect.top() + 3.0 * s;
+    let bot = rect.bottom() - 3.0 * s;
+    let cy = rect.center().y;
+    let dx = (rect.width() * 0.30).max(3.0 * s);
+    let dy = ((bot - top) * 0.25).max(3.0 * s);
+    let pts = [
+        pos2(cx - dx * 0.85, cy - dy),
+        pos2(cx + dx, cy + dy),
+        pos2(cx, bot),
+        pos2(cx, top),
+        pos2(cx + dx, cy - dy),
+        pos2(cx - dx * 0.85, cy + dy),
+    ];
+    for pair in pts.windows(2) {
+        p.line_segment([pair[0], pair[1]], stroke);
+    }
+}
+
+/// Paint an active download progress pill inside the Steam top header bar.
+pub fn paint_download_pill(
+    p: &Painter,
+    rect: Rect,
+    label: &str,
+    progress: f32,
+    focused: bool,
+    scale: f32,
+) {
+    if !rect.is_positive() {
+        return;
+    }
+    let s = scale.clamp(0.5, 4.0);
+    let r = paint::radius(4.0 * s);
+    let (bg, fg) = if focused {
+        (palette::SIDEBAR_FOCUS_BG, palette::SIDEBAR_FOCUS_FG)
+    } else {
+        (palette::PILL_BG, palette::TEXT_PRIMARY)
+    };
+    p.rect_filled(rect, r, bg);
+    let frac = progress.clamp(0.0, 1.0);
+    if !focused && frac > 0.005 {
+        let fill_rect = Rect::from_min_size(rect.min, vec2(rect.width() * frac, rect.height()));
+        p.with_clip_rect(fill_rect).rect_filled(rect, r, palette::ACCENT_BLUE.gamma_multiply(0.45));
+    }
+    p.rect_stroke(
+        rect,
+        r,
+        Stroke::new(1.0, if focused { palette::SIDEBAR_FOCUS_BG } else { palette::ACCENT_BLUE.gamma_multiply(0.75) }),
+        StrokeKind::Inside,
+    );
+    let icon_pos = pos2(rect.left() + 10.0 * s, rect.center().y);
+    p.text(
+        icon_pos,
+        Align2::LEFT_CENTER,
+        icons::DOWNLOAD,
+        w::font(13.0 * s),
+        if focused { fg } else { palette::ACCENT_BLUE },
+    );
+    paint::line(
+        p,
+        pos2(rect.left() + 26.0 * s, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        w::font_semibold(12.5 * s),
+        fg,
+        (rect.width() - 34.0 * s).max(1.0),
+    );
 }
 
 /// Paint the left Steam Menu sidebar (`320px` base width) with white-inverted focus pill.
@@ -1198,5 +1458,37 @@ mod tests {
         );
         assert_eq!(swapped[0].action, FooterAction::Select);
         assert_eq!(swapped[1].action, FooterAction::Back);
+    }
+
+    #[test]
+    fn contextual_footer_splits_left_and_right_and_respects_pad_mode() {
+        let kb = i18n_footer_prompts(false, false);
+        assert_eq!(kb[0].glyph, "Enter");
+        assert_eq!(kb[1].glyph, "Esc");
+        assert_eq!(kb[4].glyph, "M");
+        assert_eq!(kb[5].glyph, "F2");
+
+        let pad = i18n_footer_prompts(true, true);
+        assert_eq!(pad[0].glyph, "B");
+        assert_eq!(pad[1].glyph, "A");
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let layout = compute_chrome_layout(screen, 1.0);
+        let prompts = [
+            ContextualPrompt { glyph: "≡", label: "Menu", shape: GlyphShape::Pill, align_left: true, hint_index: 0 },
+            ContextualPrompt { glyph: "A", label: "Select", shape: GlyphShape::Circle, align_left: false, hint_index: 1 },
+            ContextualPrompt { glyph: "B", label: "Back", shape: GlyphShape::Circle, align_left: false, hint_index: 2 },
+        ];
+        let mut rects = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            rects = paint_contextual_footer_bar(ui.painter(), &layout.footer, &prompts, "LB / RB  Switch tabs", 1.0);
+        });
+        out.textures_delta.clear();
+        assert_eq!(rects.len(), 3);
+        let menu_rect = rects.iter().find(|(idx, _)| *idx == 0).unwrap().1;
+        let select_rect = rects.iter().find(|(idx, _)| *idx == 1).unwrap().1;
+        assert!(menu_rect.center().x < layout.footer.bar_rect.center().x, "Menu prompt should sit on the left");
+        assert!(select_rect.center().x > layout.footer.bar_rect.center().x, "Select prompt should sit on the right");
     }
 }

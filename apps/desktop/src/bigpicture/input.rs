@@ -6,6 +6,10 @@
 //! `client::pads` on both Windows and Linux (no `gilrs` split-brain).
 
 use client::LauncherPadFrame;
+use client::pads::chords::{
+    DEFAULT_FORCE_CLOSE_HOLD_MS, DEFAULT_REPEAT_INTERVAL_MS, GamepadButton, GuideChordAction,
+    GuideChordRecognizer,
+};
 use egui::{Key, Modifiers};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -191,12 +195,19 @@ pub enum Press {
     /// Right-stick vertical scroll tick: positive scrolls down, negative scrolls up.
     Scroll(i8),
     Start,
+    Select,
     Guide,
     QuickAccess,
     /// Guide + X (or hardware keyboard toggle): show/hide the overlay OSK.
     ToggleOsk,
     /// Guide + RB: capture a local screenshot of the active game.
     Screenshot,
+    /// Guide + LS vertical: step display brightness (+1 up, -1 down).
+    BrightnessStep(i8),
+    /// Guide + LB: toggle screen magnifier.
+    ToggleMagnifier,
+    /// Guide + B sustained hold: prompt to force-quit active game.
+    ForceQuitPrompt,
 }
 
 /// What the last input came from: hints show buttons or keys to match.
@@ -246,6 +257,7 @@ const BTN_DPAD_DOWN: u16 = 0x0002;
 const BTN_DPAD_LEFT: u16 = 0x0004;
 const BTN_DPAD_RIGHT: u16 = 0x0008;
 const BTN_START: u16 = 0x0010;
+const BTN_BACK: u16 = 0x0020;
 const BTN_LSTICK: u16 = 0x0040;
 const BTN_RSTICK: u16 = 0x0080;
 const BTN_LB: u16 = 0x0100;
@@ -386,12 +398,13 @@ fn button_press(bit: u16, swap: bool) -> Option<Press> {
         BTN_LSTICK => Press::L3,
         BTN_RSTICK => Press::R3,
         BTN_START => Press::Start,
+        BTN_BACK => Press::Select,
         BTN_GUIDE => Press::Guide,
         _ => return None,
     })
 }
 
-const TRACKED_BUTTONS: [u16; 10] = [
+const TRACKED_BUTTONS: [u16; 11] = [
     BTN_GUIDE,
     BTN_A,
     BTN_B,
@@ -402,6 +415,7 @@ const TRACKED_BUTTONS: [u16; 10] = [
     BTN_LSTICK,
     BTN_RSTICK,
     BTN_START,
+    BTN_BACK,
 ];
 
 #[derive(Default)]
@@ -432,6 +446,12 @@ struct HeldDirections {
     /// Guide button held: Guide + A emits QuickAccess, Guide + X emits ToggleOsk.
     guide_down: bool,
     guide_chorded: bool,
+    /// Deterministic Steam Deck Guide chord recognizer (`Guide+LB`, `Guide+B` hold, `Guide+LS`).
+    chords: GuideChordRecognizer,
+    chord_origin: Option<Instant>,
+    guide_b_deadline: Option<Instant>,
+    guide_ls_dir: i8,
+    next_guide_ls: Option<Instant>,
 }
 
 const SCROLL_REPEAT: Duration = Duration::from_millis(65);
@@ -697,12 +717,48 @@ impl HeldDirections {
 
         // Left stick (+Y is up).
         let (on, off) = stick_edges(STICK_LEVEL.load(Ordering::Relaxed));
-        let raw_stick = [
+        let mut raw_stick = [
             sample.ly > if self.stick[0] || self.suppressed_dirs[0] { off } else { on },
             -sample.ly > if self.stick[1] || self.suppressed_dirs[1] { off } else { on },
             -sample.lx > if self.stick[2] || self.suppressed_dirs[2] { off } else { on },
             sample.lx > if self.stick[3] || self.suppressed_dirs[3] { off } else { on },
         ];
+        // Guide + Left Stick vertical adjusts brightness without moving UI focus.
+        if self.guide_down {
+            let ls_dir = if sample.ly > if self.guide_ls_dir == 1 { off } else { on } {
+                1
+            } else if -sample.ly > if self.guide_ls_dir == -1 { off } else { on } {
+                -1
+            } else {
+                0
+            };
+            if ls_dir != 0 {
+                self.guide_chorded = true;
+                raw_stick = [false; 4];
+                if self.guide_ls_dir != ls_dir {
+                    self.guide_ls_dir = ls_dir;
+                    self.next_guide_ls = None;
+                    let now_ms = self.chord_now_ms(Instant::now());
+                    let btn = if ls_dir > 0 { GamepadButton::DpadUp } else { GamepadButton::DpadDown };
+                    let _ = self.chords.on_button(btn, true, now_ms);
+                    out.push(Press::BrightnessStep(ls_dir));
+                }
+            } else if self.guide_ls_dir != 0 {
+                let prev = self.guide_ls_dir;
+                self.guide_ls_dir = 0;
+                self.next_guide_ls = None;
+                let now_ms = self.chord_now_ms(Instant::now());
+                let btn = if prev > 0 { GamepadButton::DpadUp } else { GamepadButton::DpadDown };
+                let _ = self.chords.on_button(btn, false, now_ms);
+            }
+        } else if self.guide_ls_dir != 0 {
+            let prev = self.guide_ls_dir;
+            self.guide_ls_dir = 0;
+            self.next_guide_ls = None;
+            let now_ms = self.chord_now_ms(Instant::now());
+            let btn = if prev > 0 { GamepadButton::DpadUp } else { GamepadButton::DpadDown };
+            let _ = self.chords.on_button(btn, false, now_ms);
+        }
 
         for i in 0..4 {
             if self.suppressed_dirs[i] {
@@ -762,16 +818,28 @@ impl HeldDirections {
         }
     }
 
+    fn chord_now_ms(&mut self, now: Instant) -> u64 {
+        let origin = *self.chord_origin.get_or_insert(now);
+        u64::try_from(now.saturating_duration_since(origin).as_millis()).unwrap_or(u64::MAX)
+    }
+
     fn update_button(&mut self, bit: u16, pressed: bool, swap: bool) -> Option<Press> {
+        let now = Instant::now();
+        let now_ms = self.chord_now_ms(now);
         if bit == BTN_GUIDE {
+            let _ = self.chords.on_button(GamepadButton::Guide, pressed, now_ms);
             if pressed {
                 self.guide_down = true;
                 self.guide_chorded = false;
+                self.guide_b_deadline = None;
                 return None;
             }
             let emit_guide = self.guide_down && !self.guide_chorded;
             self.guide_down = false;
             self.guide_chorded = false;
+            self.guide_b_deadline = None;
+            self.guide_ls_dir = 0;
+            self.next_guide_ls = None;
             return emit_guide.then_some(Press::Guide);
         }
         if self.guide_down {
@@ -779,7 +847,21 @@ impl HeldDirections {
             // InputPlumber can encode hardware QuickAccess as Guide+South
             // regardless of the user's swap preference.
             let physical_quick = cfg!(all(target_os = "linux", target_arch = "aarch64")) && bit == BTN_A;
-            if physical_quick || mapped == Some(Press::A) || mapped == Some(Press::X) || bit == BTN_RB {
+            if physical_quick || mapped == Some(Press::A) || mapped == Some(Press::X) || bit == BTN_RB || bit == BTN_LB {
+                if let Some(gb) = GamepadButton::from_xinput_bit(bit) {
+                    let action = self.chords.on_button(gb, pressed, now_ms);
+                    if bit == BTN_LB {
+                        if pressed {
+                            if self.guide_chorded {
+                                return None;
+                            }
+                            self.guide_chorded = true;
+                            let _ = action;
+                            return Some(Press::ToggleMagnifier);
+                        }
+                        return None;
+                    }
+                }
                 if pressed {
                     if self.guide_chorded {
                         return None;
@@ -795,8 +877,51 @@ impl HeldDirections {
                 }
                 return None;
             }
+            // Guide + B sustained hold triggers ForceQuitPrompt via GuideChordRecognizer.
+            if mapped == Some(Press::B) {
+                let _ = self.chords.on_button(GamepadButton::B, pressed, now_ms);
+                if pressed {
+                    self.guide_b_deadline = Some(now + Duration::from_millis(DEFAULT_FORCE_CLOSE_HOLD_MS));
+                } else {
+                    self.guide_b_deadline = None;
+                }
+                return None;
+            }
+        } else if bit == BTN_B && !pressed && self.guide_b_deadline.take().is_some() {
+            let _ = self.chords.on_button(GamepadButton::B, false, now_ms);
+            return None;
         }
         pressed.then(|| button_press(bit, swap)).flatten()
+    }
+
+    fn due_chords(&mut self, now: Instant) -> Vec<Press> {
+        let mut out = Vec::new();
+        if let Some(deadline) = self.guide_b_deadline
+            && now >= deadline
+        {
+            self.guide_b_deadline = None;
+            let now_ms = self.chord_now_ms(now);
+            let fired = self.chords.tick(now_ms);
+            if fired.contains(&GuideChordAction::ForceCloseActiveGame) || self.guide_down {
+                self.guide_chorded = true;
+                out.push(Press::ForceQuitPrompt);
+            }
+        }
+        if self.guide_down && self.guide_ls_dir != 0 {
+            let interval = Duration::from_millis(DEFAULT_REPEAT_INTERVAL_MS);
+            match self.next_guide_ls {
+                None => {
+                    self.next_guide_ls = Some(now + interval);
+                }
+                Some(at) if now >= at => {
+                    self.next_guide_ls = Some(now + interval);
+                    self.guide_chorded = true;
+                    out.push(Press::BrightnessStep(self.guide_ls_dir));
+                }
+                Some(_) => {}
+            }
+        }
+        out
     }
 
     fn due(&mut self, now: Instant, first: Duration, repeat: Duration) -> impl Iterator<Item = Dir> + '_ {
@@ -841,7 +966,13 @@ impl HeldDirections {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        self.next.into_iter().flatten().chain(self.next_scroll).min()
+        self.next
+            .into_iter()
+            .flatten()
+            .chain(self.next_scroll)
+            .chain(self.guide_b_deadline)
+            .chain(self.next_guide_ls)
+            .min()
     }
 }
 
@@ -1150,6 +1281,11 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             }
             if let Some(scroll) = state.due_scroll(now) {
                 if !send(PadEvent::Press(Press::Scroll(scroll))) {
+                    return;
+                }
+            }
+            for chord in state.due_chords(now) {
+                if !send(PadEvent::Press(chord)) {
                     return;
                 }
             }
@@ -2240,6 +2376,37 @@ mod tests {
         assert!(held.next_deadline().is_some());
         held.update_sample_with_swap(&client::LauncherPadSample { id: 1, ly: 0.0, ..Default::default() }, &mut out, false);
         assert_eq!(held.next_deadline(), None);
+    }
+
+    #[test]
+    fn guide_chords_wire_magnifier_brightness_and_force_quit_without_breaking_existing() {
+        let mut held = HeldDirections::default();
+        let mut out = Vec::new();
+
+        // 1. Guide + LB emits ToggleMagnifier and suppresses bare Guide on release.
+        held.update_sample_with_swap(&client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ..Default::default() }, &mut out, false);
+        held.update_sample_with_swap(&client::LauncherPadSample { id: 1, buttons: BTN_GUIDE | BTN_LB, ..Default::default() }, &mut out, false);
+        held.update_sample_with_swap(&client::LauncherPadSample { id: 1, ..Default::default() }, &mut out, false);
+        assert_eq!(out, [Press::ToggleMagnifier]);
+
+        // 2. Guide + LS up emits BrightnessStep(+1) without arming directional focus movement.
+        out.clear();
+        held.update_sample_with_swap(&client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ..Default::default() }, &mut out, false);
+        held.update_sample_with_swap(&client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ly: 0.9, ..Default::default() }, &mut out, false);
+        held.update_sample_with_swap(&client::LauncherPadSample { id: 1, ..Default::default() }, &mut out, false);
+        assert_eq!(out, [Press::BrightnessStep(1)]);
+        assert!(!held.stick.contains(&true));
+
+        // 3. Guide + B held >= 1500ms emits ForceQuitPrompt via GuideChordRecognizer.
+        out.clear();
+        held.update_sample_with_swap(&client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ..Default::default() }, &mut out, false);
+        held.update_sample_with_swap(&client::LauncherPadSample { id: 1, buttons: BTN_GUIDE | BTN_B, ..Default::default() }, &mut out, false);
+        assert!(out.is_empty());
+        let deadline = held.guide_b_deadline.expect("Guide+B hold arms deadline");
+        let fired = held.due_chords(deadline + Duration::from_millis(10));
+        assert_eq!(fired, [Press::ForceQuitPrompt]);
+        held.update_sample_with_swap(&client::LauncherPadSample { id: 1, ..Default::default() }, &mut out, false);
+        assert!(out.is_empty(), "bare Guide must not fire after ForceQuitPrompt chord");
     }
 }
 

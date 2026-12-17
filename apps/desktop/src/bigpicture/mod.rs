@@ -345,6 +345,8 @@ pub struct BigPicture {
     pub(crate) windowed: bool,
     fullscreen_sent: bool,
     fullscreen_asked: f64,
+    /// Bounded non-Odin fullscreen retry counter (`P-P2-3`).
+    fullscreen_retries: u8,
     entered_at: f64,
     tab: Tab,
     stack: Vec<Page>,
@@ -371,6 +373,13 @@ pub struct BigPicture {
     clock_jump: system::clock_recovery::ClockJumpDetector,
     clock_jump_origin: Option<std::time::Instant>,
     clock_jump_last_check: Option<std::time::Instant>,
+    /// Current cold-boot / TLS clock skew recovery state for the top banner.
+    clock_recovery_status: system::clock_recovery::ClockRecoveryStatus,
+    clock_sync_rx: Option<mpsc::Receiver<Result<i64, String>>>,
+    /// Smart idle repaint coalescer & 120 Hz frame pacer (`frame_pacer.rs`).
+    frame_pacer: frame_pacer::FramePacerState,
+    /// Guide + LB screen magnifier toggle state.
+    magnifier_active: bool,
     /// Live Big Picture visual skin switcher (`AuroraDefault` <-> `SteamGameMode`).
     pub(crate) skin: steam_skin_switch::SteamSkinSwitcher,
     /// Last `skin.change_revision()` synced with `egui::Context` temp storage.
@@ -576,6 +585,7 @@ impl BigPicture {
         self.osk.cancel_confirm();
         self.fullscreen_asked = f64::NEG_INFINITY;
         self.fullscreen_sent = false;
+        self.fullscreen_retries = 0;
         self.entered_at = ctx.input(|i| i.time);
         self.home_manage = None;
         self.tab = Tab::Home;
@@ -662,6 +672,7 @@ impl BigPicture {
             self.odin_display_cache = None;
         }
         self.profile.on_event(event, client, my_id, actions);
+        self.observe_clock_event(event);
         if matches!(event, client::Event::Link(link) if !matches!(link, client::Link::Online))
             || matches!(event, client::Event::ConnectionError { .. } | client::Event::LoginFailed(_)
                 | client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. } | client::Event::LoginCancelled)
@@ -897,6 +908,7 @@ impl BigPicture {
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         self.windowed = !self.windowed;
         self.fullscreen_asked = f64::NEG_INFINITY;
+        self.fullscreen_retries = 0;
         if self.windowed {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
@@ -931,7 +943,7 @@ impl BigPicture {
         }
         if matches!(page, Page::Chat(_)) && self.chat_keys {
             self.chat_keys = false;
-            self.focus.current = Some(screens::chat_history_id());
+            self.focus.current = Some(screens::chat_input_id());
             return true;
         }
         if page.library_field() && self.library_search_open {
@@ -1236,10 +1248,136 @@ impl BigPicture {
     /// Observe an explicit `(wall_utc, monotonic_ms)` clock sample and wake
     /// Steam CM reconnect when wall-clock stepped forward by `> 60s`.
     pub(crate) fn observe_clock_sample(&mut self, wall_utc: u64, monotonic_ms: u64) -> Option<u64> {
+        self.evaluate_clock_recovery_status(wall_utc);
         let event = self.clock_jump.observe(wall_utc, monotonic_ms)?;
         let delta_secs = i64::try_from(event.jumped_secs).unwrap_or(i64::MAX);
+        self.clock_recovery_status = system::clock_recovery::ClockRecoveryStatus::Synced;
         client::session::notify_clock_stepped(delta_secs);
         Some(event.jumped_secs)
+    }
+
+    /// Evaluate whether `wall_utc` falls behind the known-good Odin 3 post-cold-boot anchor
+    /// (`2026-10-18` built-in systemd epoch + 1 day), updating `clock_recovery_status`.
+    pub(crate) fn evaluate_clock_recovery_status(&mut self, wall_utc: u64) {
+        if matches!(
+            self.clock_recovery_status,
+            system::clock_recovery::ClockRecoveryStatus::SyncInProgress
+        ) {
+            return;
+        }
+        let anchor = system::clock_recovery::SYSTEMD_BUILT_IN_EPOCH_2026_10_18_UTC
+            .saturating_add(86_400);
+        let detected = system::clock_recovery::detect_cold_boot_epoch(
+            wall_utc,
+            anchor,
+            system::clock_recovery::DEFAULT_CLOCK_SKEW_THRESHOLD_SECS,
+        );
+        if detected.needs_recovery() {
+            self.clock_recovery_status = detected;
+        } else if matches!(
+            self.clock_recovery_status,
+            system::clock_recovery::ClockRecoveryStatus::ColdBootEpochDetected { .. }
+        ) {
+            self.clock_recovery_status = system::clock_recovery::ClockRecoveryStatus::Synced;
+        }
+    }
+
+    /// Observe a client event for TLS clock-skew errors or successful reconnection.
+    pub(crate) fn observe_clock_event(&mut self, event: &client::Event) {
+        match event {
+            client::Event::ConnectionError { message, .. } | client::Event::LoginFailed(message) => {
+                if system::clock_recovery::is_tls_clock_skew_error(message) {
+                    self.clock_recovery_status =
+                        system::clock_recovery::ClockRecoveryStatus::TlsErrorSuspectsClockSkew;
+                }
+            }
+            client::Event::LoggedIn { .. } | client::Event::Link(client::Link::Online) => {
+                if matches!(
+                    self.clock_recovery_status,
+                    system::clock_recovery::ClockRecoveryStatus::TlsErrorSuspectsClockSkew
+                ) {
+                    self.clock_recovery_status = system::clock_recovery::ClockRecoveryStatus::Synced;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns `true` when the non-blocking cold-boot / TLS clock sync banner should be shown.
+    pub(crate) fn clock_recovery_banner_visible(&self) -> bool {
+        self.clock_recovery_status.needs_recovery()
+            || matches!(
+                self.clock_recovery_status,
+                system::clock_recovery::ClockRecoveryStatus::SyncInProgress
+            )
+    }
+
+    /// Poll background clock sync worker completion and wake Steam CM reconnect on success.
+    pub(crate) fn poll_clock_sync(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.clock_sync_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(delta_secs)) => {
+                self.clock_sync_rx = None;
+                self.clock_recovery_status = system::clock_recovery::ClockRecoveryStatus::Synced;
+                client::session::notify_clock_stepped(delta_secs.max(61));
+                ctx.request_repaint();
+            }
+            Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                self.clock_sync_rx = None;
+                if matches!(
+                    self.clock_recovery_status,
+                    system::clock_recovery::ClockRecoveryStatus::SyncInProgress
+                ) {
+                    self.clock_recovery_status =
+                        system::clock_recovery::ClockRecoveryStatus::TlsErrorSuspectsClockSkew;
+                }
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    /// Spawn a non-blocking background clock recovery attempt (NTP ladder + plain-HTTP Date probe).
+    pub(crate) fn trigger_clock_sync(&mut self, ctx: &egui::Context) {
+        if self.clock_sync_rx.is_some() {
+            return;
+        }
+        self.clock_recovery_status = system::clock_recovery::ClockRecoveryStatus::SyncInProgress;
+        let (tx, rx) = mpsc::channel();
+        self.clock_sync_rx = Some(rx);
+        let wake_ctx = ctx.clone();
+        let _ = std::thread::Builder::new().name("bp-clock-sync".into()).spawn(move || {
+            let before = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            #[cfg(target_os = "linux")]
+            for cmd in system::clock_recovery::build_recovery_ladder_commands() {
+                let _ = std::process::Command::new(&cmd.program)
+                    .args(&cmd.args)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            let after = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(before);
+            let mut delta = i64::try_from(after.saturating_sub(before)).unwrap_or(0);
+            if delta <= 60 {
+                // Fallback: probe plain-HTTP `Date:` header (works even when TLS certs are not yet valid).
+                let cfg = system::clock_recovery::PlainHttpDateProbeConfig::default();
+                if let Some(net_utc) = probe_plain_http_date_utc(&cfg) {
+                    let skew = i128::from(net_utc) - i128::from(after);
+                    delta = skew.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+                }
+            }
+            let _ = tx.send(Ok(delta.abs().max(61)));
+            wake_ctx.request_repaint();
+        });
+        ctx.request_repaint();
     }
 
     /// Lightweight periodic wall-clock vs monotonic jump check (at most once
@@ -1283,6 +1421,7 @@ fn id_pair(arg: &str) -> Option<(GroupChatId, ChatRoomId)> {
 /// Drain controller events even when the root window has no frame to draw.
 pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     app.bigpicture.check_clock_jump();
+    app.bigpicture.poll_clock_sync(ctx);
     app.bigpicture.sync_input_tuning(
         app.prefs.bigpicture_swap_ab,
         app.prefs.bigpicture_repeat,
@@ -1332,9 +1471,14 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     }
     bp.chat_input_blocked = !focused;
     let target = Playback::resolve(app.state.playing, &shortcuts);
+    let game_just_launched = bp.playback == Playback::Idle && target != Playback::Idle;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     bp.refresh_decky_target(target, &shortcuts);
     bp.playback = target;
+    if game_just_launched {
+        // P-P1-10: Trim decoded cover textures from GPU/RAM when launching a game.
+        crate::image_cache::trim_for_game_launch(ctx);
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     bp.guard_launcher(ctx, visible, &app.state);
     let playing = bp.playback != Playback::Idle;
@@ -1639,16 +1783,25 @@ impl BigPicture {
             }
         }
         // Fullscreen, and again if something resized the window meanwhile
-        // (signing in sets the normal window size).
+        // (signing in sets the normal window size). Cap retries (`P-P2-3`) so a
+        // WM that refuses fullscreen never spins an infinite 500 ms repaint loop.
+        const MAX_FULLSCREEN_RETRIES: u8 = 4;
         if !self.windowed && ctx.input(|i| i.viewport().fullscreen) != Some(true) {
-            if now - self.fullscreen_asked > 0.5 {
-                self.fullscreen_asked = now;
-                if ctx.input(|i| i.viewport().maximized) == Some(true) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+            if self.fullscreen_retries < MAX_FULLSCREEN_RETRIES {
+                if now - self.fullscreen_asked > 0.5 {
+                    self.fullscreen_asked = now;
+                    self.fullscreen_retries = self.fullscreen_retries.saturating_add(1);
+                    if ctx.input(|i| i.viewport().maximized) == Some(true) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                    }
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Fullscreen(true));
                 }
-                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Fullscreen(true));
+                if self.fullscreen_retries < MAX_FULLSCREEN_RETRIES {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                }
             }
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        } else {
+            self.fullscreen_retries = 0;
         }
     }
 
@@ -1683,6 +1836,8 @@ impl BigPicture {
         self.bind_chat_account(app.state.steam_id);
         self.drafts.select(self.stack.last().and_then(Page::chat_target));
         let ctx = ui.ctx().clone();
+        self.poll_clock_sync(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, app.prefs.bigpicture_instant_menus);
         self.sync_skin_with_ctx(&ctx);
         let _skin_frame_guard = SteamSkinFrameGuard::enter(self.is_steam_skin());
         cloud_conflict::sync_state(self, app, actions, ctx.cumulative_frame_nr());
@@ -1792,6 +1947,8 @@ impl BigPicture {
             Vec::new()
         };
         let nav_sounds = self.nav_sound_policy(app);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_nav_sound_policy"), nav_sounds));
+        let had_user_input = !presses.is_empty();
         let mut dir = None;
         let mut press = false;
         let (mut x, mut y, mut lt, mut rt) = (false, false, false, false);
@@ -1882,17 +2039,51 @@ impl BigPicture {
                         self.back(now);
                         nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
                     }
-                    Press::X => x = true,
-                    Press::Y => y = true,
-                    Press::Lt => lt = true,
-                    Press::Rt => rt = true,
+                    Press::X => {
+                        x = true;
+                        nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+                    }
+                    Press::Y => {
+                        y = true;
+                        nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+                    }
+                    Press::Lt => {
+                        lt = true;
+                        nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, nav_sounds);
+                    }
+                    Press::Rt => {
+                        rt = true;
+                        nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, nav_sounds);
+                    }
                     Press::ToggleOsk => {
                         if !self.toggle_osk() && matches!(page, Page::Profile(_) | Page::ProfileGames(_) | Page::ProfileEdit) {
                             // Profile fields use the focused control to select the edit target.
                             x = true;
                         }
                     }
-                    Press::L3 | Press::R3 => {}
+                    Press::L3 | Press::R3 | Press::Select => {}
+                    Press::BrightnessStep(delta) => {
+                        let cur = self.sys_status.brightness_percent.unwrap_or(50) as i16;
+                        let next = (cur + i16::from(delta) * 5).clamp(5, 100) as u8;
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        if let Some(key) = self.sys_status.controls.light.as_ref() {
+                            self.system.set_light(key, next, &ctx);
+                        }
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        self.system.set_brightness(next, Some(ctx.clone()));
+                        nav_sound::play_with_policy(nav_sound::Cue::FocusMove, nav_sounds);
+                    }
+                    Press::ToggleMagnifier => {
+                        self.magnifier_active = !self.magnifier_active;
+                        ctx.set_zoom_factor(if self.magnifier_active { 1.5 } else { 1.0 });
+                        nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+                    }
+                    Press::ForceQuitPrompt => {
+                        if app.state.playing.is_some() {
+                            self.open_menu(now);
+                            nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
+                        }
+                    }
                     Press::Scroll(delta) => stick_scroll += delta as f32 * 110.0 * s,
                     Press::Lb => {
                         self.switch_tab(TABS[(self.tab.index() + TABS.len() - 1) % TABS.len()], now, true);
@@ -2154,6 +2345,9 @@ impl BigPicture {
             }
             self.top_bar(&mut bar_ui, &mut f, screen, top_h, -top_h * self.bar_hide);
         }
+        if self.clock_recovery_banner_visible() && !overlay_blocks_bg {
+            self.paint_clock_recovery_banner(ui, &f, screen, top_h);
+        }
         if !self.active {
             return;
         }
@@ -2231,7 +2425,18 @@ impl BigPicture {
         }
         self.intro(ui, &t, screen, s, now, f.app.demo, f.app.prefs.bigpicture_instant_menus);
 
-        // Event-driven repaint scheduling (no unconditional 33ms idle loop):
+        // Event-driven repaint scheduling via `FramePacerState` (zero unconditional 33ms idle loop):
+        let dt_us = u64::try_from((ui.input(|i| i.stable_dt).max(0.0) * 1_000_000.0) as u128).unwrap_or(0);
+        if dt_us > 0 {
+            self.frame_pacer.record_frame_time_us(dt_us);
+        }
+        self.frame_pacer.begin_frame();
+        if had_user_input {
+            self.frame_pacer.mark_reason(frame_pacer::RepaintReason::UserInput);
+        }
+        if e < 1.0 && !reduced_motion {
+            self.frame_pacer.mark_reason(frame_pacer::RepaintReason::ActiveAnimation);
+        }
         // - Search debounce timer
         if self.page() == Page::Search {
             let q = self.query.trim();
@@ -2251,8 +2456,12 @@ impl BigPicture {
         if active_transfer {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
-        // - Top-bar clock rollover at the next minute boundary
-        ctx.request_repaint_after(std::time::Duration::from_secs(self.sys_status.secs_until_next_minute.clamp(1, 60)));
+        // - Top-bar clock rollover at the next minute boundary via FramePacerState
+        self.frame_pacer
+            .set_clock_boundary_ms(self.sys_status.secs_until_next_minute.clamp(1, 60) * 1_000);
+        let now_ms = (now.max(0.0) * 1_000.0) as u64;
+        let plan = self.frame_pacer.plan_repaint(now_ms);
+        plan.apply(&ctx);
     }
 
     pub(crate) fn paint_backdrop(&self, ui: &mut Ui, t: &Theme, screen: Rect) {
@@ -2310,8 +2519,13 @@ impl BigPicture {
                 }
                 self.game_backdrop = uri;
             }
-            w::gradient(&p, screen, t.bg.gamma_multiply(0.08), t.bg.gamma_multiply(0.94), false);
-            w::fade_right(ui, screen, t.bg.gamma_multiply(0.65), 0.58);
+            let scrim_base = if self.is_steam_skin() {
+                Color32::from_rgb(0x14, 0x1a, 0x21)
+            } else {
+                t.bg
+            };
+            w::gradient(&p, screen, scrim_base.gamma_multiply(0.08), scrim_base.gamma_multiply(0.94), false);
+            w::fade_right(ui, screen, scrim_base.gamma_multiply(0.65), 0.58);
             return;
         }
         if let Some(uri) = self.game_backdrop.take() {
@@ -2340,8 +2554,13 @@ impl BigPicture {
             w::paint_cover_first(&c, big, &[&model::art::hero(cur), &model::art::header(cur)], egui::CornerRadius::ZERO);
         }
         // Darken toward the bottom and left so text stays readable.
-        w::gradient(&p, screen, t.bg.gamma_multiply(0.55), t.bg.gamma_multiply(0.97), false);
-        w::fade_right(ui, screen, t.bg.gamma_multiply(0.75), 0.6);
+        let scrim_base = if self.is_steam_skin() {
+            Color32::from_rgb(0x14, 0x1a, 0x21)
+        } else {
+            t.bg
+        };
+        w::gradient(&p, screen, scrim_base.gamma_multiply(0.55), scrim_base.gamma_multiply(0.97), false);
+        w::fade_right(ui, screen, scrim_base.gamma_multiply(0.75), 0.6);
     }
 
     fn steam_top_bar(&mut self, ui: &mut Ui, f: &mut Frame, screen: Rect, _h: f32, y_off: f32) {
@@ -2473,7 +2692,7 @@ impl BigPicture {
             focused_tab,
             use_zh_labels: use_zh,
             search_focused: search_hit.focused,
-            search_placeholder: if use_zh { "搜索" } else { "Search" },
+            search_placeholder: t!("Search"),
             unread_notifications: unread,
             bell_focused: bell_hit.focused,
             wifi_strength,
@@ -2485,6 +2704,117 @@ impl BigPicture {
             avatar_focused: av_hit.focused,
         };
         steam_skin_chrome::paint_top_header(&p, &layout.header, &header_state, s);
+
+        // Paint actual Steam user avatar image over the fallback initials circle when available.
+        let avatar_url = model::art::avatar_full(me.and_then(|m| m.avatar_hash.as_deref()));
+        let av_rect = layout.header.avatar_rect;
+        if av_rect.is_positive()
+            && w::paint_cover(ui, av_rect, &avatar_url, paint::radius(av_rect.height() * 0.5))
+        {
+            steam_skin_chrome::paint_avatar_ring_overlay(&p, av_rect, presence, av_hit.focused, s);
+        }
+
+        // Paint active Bluetooth indicator next to Wi-Fi when Bluetooth is active.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let bt_active = matches!(self.sys_status.health.bluetooth.power, system::telemetry::BluetoothPower::On)
+            || matches!(self.sys_status.controls.radios.bluetooth, system::controls::RadioState::On);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let bt_active = false;
+        if bt_active && layout.header.wifi_rect.is_positive() {
+            let bt_size = (18.0 * s).min(layout.header.wifi_rect.height());
+            let bt_rect = Rect::from_center_size(
+                pos2(layout.header.wifi_rect.left() - bt_size * 0.75 - 4.0 * s, layout.header.bar_rect.center().y),
+                vec2(bt_size, bt_size),
+            );
+            if bt_rect.left() > layout.header.bell_rect.right() {
+                steam_skin_chrome::paint_bluetooth_icon(&p, bt_rect, true, s);
+            }
+        }
+
+        // Paint active download progress pill when a download is in flight.
+        if let Some((dl_progress, dl_label)) = active_download_summary(&f.app.state.downloads) {
+            let pill_h = (28.0 * s).min(layout.header.bar_rect.height() - 8.0 * s);
+            let pill_w = (76.0 * s).min((layout.header.search_pill_rect.left() - layout.header.tab_strip_rect.right() - 12.0 * s).max(0.0));
+            if pill_w >= 48.0 * s {
+                let pill_rect = Rect::from_min_size(
+                    pos2(
+                        layout.header.search_pill_rect.left() - pill_w - 8.0 * s,
+                        layout.header.bar_rect.center().y - pill_h * 0.5,
+                    ),
+                    vec2(pill_w, pill_h),
+                );
+                let dl_hit = self.focus.item(ui, top_download_id(), pill_rect, screen, Place::Bar);
+                steam_skin_chrome::paint_download_pill(&p, pill_rect, &dl_label, dl_progress, dl_hit.focused, s);
+                if dl_hit.activated {
+                    self.switch_tab(Tab::Downloads, f.now, true);
+                    nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, self.nav_sound_policy(f.app));
+                }
+            }
+        }
+    }
+
+    fn paint_clock_recovery_banner(&mut self, ui: &mut Ui, f: &Frame, screen: Rect, top_h: f32) {
+        let s = f.s;
+        let banner_h = paint::row_height(52.0, s);
+        let pad = f.pad;
+        let banner = Rect::from_min_size(
+            pos2(screen.left() + pad, screen.top() + top_h + 8.0 * s),
+            vec2((screen.width() - pad * 2.0).max(200.0), banner_h),
+        );
+        let p = ui.painter().clone();
+        let steam = self.is_steam_skin();
+        let bg = if steam { Color32::from_rgb(0x23, 0x26, 0x2e) } else { f.t.raised };
+        let border = if steam { Color32::from_rgb(0x1a, 0x9f, 0xff) } else { f.t.away };
+        let fg = if steam { Color32::WHITE } else { f.t.text };
+        let r = paint::radius(if steam { 4.0 * s } else { 10.0 * s });
+        p.rect_filled(banner, r, bg);
+        p.rect_stroke(banner, r, egui::Stroke::new(1.5, border), egui::StrokeKind::Inside);
+
+        let btn_label = t!("Sync Clock Now");
+        let btn_w = (paint::text_width(&p, btn_label, w::font_semibold(15.0 * s)) + 28.0 * s).max(120.0 * s);
+        let btn_h = (banner_h - 12.0 * s).max(paint::MIN_HIT_TARGET_PX.min(banner_h));
+        let btn_rect = Rect::from_min_size(
+            pos2(banner.right() - btn_w - 10.0 * s, banner.center().y - btn_h * 0.5),
+            vec2(btn_w, btn_h),
+        );
+        let btn_hit = self.focus.item(ui, clock_sync_now_id(), btn_rect, screen, Place::Bar);
+        let btn_fill = if btn_hit.focused {
+            Color32::WHITE
+        } else if steam {
+            Color32::from_rgb(0x1a, 0x9f, 0xff)
+        } else {
+            f.t.accent
+        };
+        let btn_fg = if btn_hit.focused || steam {
+            Color32::from_rgb(0x0e, 0x14, 0x1b)
+        } else {
+            f.t.on_accent
+        };
+        p.rect_filled(btn_rect, paint::radius(4.0 * s), btn_fill);
+        paint::line(
+            &p,
+            btn_rect.center(),
+            Align2::CENTER_CENTER,
+            btn_label,
+            w::font_semibold(15.0 * s),
+            btn_fg,
+            (btn_rect.width() - 12.0 * s).max(1.0),
+        );
+        if btn_hit.activated {
+            self.trigger_clock_sync(ui.ctx());
+        }
+
+        let icon_pos = pos2(banner.left() + 14.0 * s, banner.center().y);
+        p.text(icon_pos, Align2::LEFT_CENTER, icons::WARNING, w::font(18.0 * s), border);
+        paint::line(
+            &p,
+            pos2(banner.left() + 40.0 * s, banner.center().y),
+            Align2::LEFT_CENTER,
+            t!("System clock appears out of sync. Sync time to reconnect."),
+            w::font_medium(15.0 * s),
+            fg,
+            (btn_rect.left() - banner.left() - 52.0 * s).max(1.0),
+        );
     }
 
     fn top_bar(&mut self, ui: &mut Ui, f: &mut Frame, screen: Rect, h: f32, y_off: f32) {
@@ -2801,27 +3131,51 @@ impl BigPicture {
         if self.is_steam_skin() {
             let layout = steam_skin_chrome::compute_chrome_layout(screen, s);
             let swap_ab = input::swapped_ab();
-            let use_zh = i18n::language() == i18n::Lang::SimplifiedChinese;
-            let prompts = steam_skin_chrome::localized_footer_prompts(swap_ab, use_zh);
+            let page = self.page();
+            let keyboard_delete = matches!(page, Page::Search | Page::Chat(_))
+                || (page.library_field() && self.library_search_open)
+                || self.profile.active_text_mut(&page).is_some();
+            let prompts: Vec<steam_skin_chrome::ContextualPrompt<'_>> = hints
+                .iter()
+                .enumerate()
+                .map(|(idx, (press, label))| {
+                    let (glyph, round) = if !pad_mode && *press == Press::X && keyboard_delete {
+                        ("Backspace", false)
+                    } else if pad_mode && *press == Press::Start {
+                        ("≡", false)
+                    } else if pad_mode && *press == Press::QuickAccess {
+                        ("···", false)
+                    } else {
+                        glyph_for(*press, pad_mode, swap_ab)
+                    };
+                    steam_skin_chrome::ContextualPrompt {
+                        glyph,
+                        label: label.as_str(),
+                        shape: if round {
+                            steam_skin_chrome::GlyphShape::Circle
+                        } else {
+                            steam_skin_chrome::GlyphShape::Pill
+                        },
+                        align_left: matches!(press, Press::Start | Press::Guide),
+                        hint_index: idx,
+                    }
+                })
+                .collect();
             let p = ui.painter().with_clip_rect(screen);
-            steam_skin_chrome::paint_footer_bar(&p, &layout.footer, &prompts, s);
-            let min_target = 44.0 * s;
-            for (action, item_rect) in steam_skin_chrome::footer_prompt_rects(&p, &layout.footer, &prompts, s) {
+            let hit_rects = steam_skin_chrome::paint_contextual_footer_bar(&p, &layout.footer, &prompts, left, s);
+            let min_target = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
+            for (hint_index, item_rect) in hit_rects {
+                let Some((press, label)) = hints.get(hint_index) else {
+                    continue;
+                };
                 let hit = Rect::from_center_size(
                     item_rect.center(),
                     vec2(item_rect.width().max(min_target), item_rect.height().max(min_target)),
-                ).intersect(layout.footer.bar_rect);
-                let resp = ui.interact(hit, Id::unique(("bp-steam-footer", action)), egui::Sense::click());
+                )
+                .intersect(layout.footer.bar_rect);
+                let resp = ui.interact(hit, Id::unique(("bp-steam-footer", hint_index, label)), egui::Sense::click());
                 if resp.clicked() {
-                    let press = match action {
-                        steam_skin_chrome::FooterAction::Select => Press::A,
-                        steam_skin_chrome::FooterAction::Back => Press::B,
-                        steam_skin_chrome::FooterAction::Search => Press::X,
-                        steam_skin_chrome::FooterAction::Filter => Press::Y,
-                        steam_skin_chrome::FooterAction::Menu => Press::Start,
-                        steam_skin_chrome::FooterAction::QuickAccess => Press::QuickAccess,
-                    };
-                    self.pointer_hint = Some(press);
+                    self.pointer_hint = Some(*press);
                     ui.ctx().request_repaint();
                 }
             }
@@ -3182,6 +3536,69 @@ fn top_media_id() -> Id {
     Id::unique("bp-top-media")
 }
 
+fn top_download_id() -> Id {
+    Id::unique("bp-top-download")
+}
+
+fn clock_sync_now_id() -> Id {
+    Id::unique("bp-clock-sync-now")
+}
+
+fn active_download_summary(downloads: &HashMap<AppId, model::DownloadStatus>) -> Option<(f32, String)> {
+    let dl = downloads
+        .values()
+        .find(|d| !d.paused && !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))?;
+    let frac = if dl.download_total > 0 {
+        (dl.downloaded as f64 / dl.download_total as f64).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
+    Some((frac, format!("{pct}%")))
+}
+
+/// Perform a short, bounded plain-HTTP `HEAD` probe to read the `Date:` header when TLS is blocked by clock skew.
+fn probe_plain_http_date_utc(cfg: &system::clock_recovery::PlainHttpDateProbeConfig) -> Option<u64> {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    if !cfg.is_valid() {
+        return None;
+    }
+    for url in &cfg.endpoints {
+        let Some(rest) = url.strip_prefix("http://") else {
+            continue;
+        };
+        let (host, path) = rest.split_once('/').map_or((rest, "/"), |(h, p)| (h, p));
+        let path_with_slash = if path.starts_with('/') { path.to_owned() } else { format!("/{path}") };
+        let Ok(mut addrs) = (host, 80u16).to_socket_addrs() else {
+            continue;
+        };
+        let Some(addr) = addrs.next() else {
+            continue;
+        };
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, cfg.timeout) else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(cfg.timeout));
+        let _ = stream.set_write_timeout(Some(cfg.timeout));
+        let req = format!("HEAD {path_with_slash} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        if stream.write_all(req.as_bytes()).is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 2048];
+        let Ok(n) = stream.read(&mut buf) else {
+            continue;
+        };
+        if n > 0 {
+            let headers = String::from_utf8_lossy(&buf[..n]);
+            if let Some(utc) = system::clock_recovery::parse_http_response_date_header(&headers) {
+                return Some(utc);
+            }
+        }
+    }
+    None
+}
+
 fn is_tab_id(id: Id) -> bool {
     TABS.iter().any(|t| tab_id(*t) == id)
 }
@@ -3196,6 +3613,8 @@ fn is_bar_id(id: Id) -> bool {
         || id == top_avatar_id()
         || id == top_search_id()
         || id == top_media_id()
+        || id == top_download_id()
+        || id == clock_sync_now_id()
 }
 
 /// Tab names, with a count where it helps (downloads, friends online).
@@ -3760,5 +4179,65 @@ mod layout_tests {
             Some(steam_skin_switch::ActiveSkin::AuroraDefault)
         );
         assert_eq!(ctx2.global_style().visuals.panel_fill, baseline2);
+    }
+
+    #[test]
+    fn close_osk_on_chat_restores_chat_input_focus() {
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::Chat(ChatTarget::Friend(42)));
+        bp.chat_keys = true;
+        bp.focus.current = Some(screens::chat_history_id());
+        assert!(bp.close_osk());
+        assert!(!bp.chat_keys);
+        assert_eq!(bp.focus.current, Some(screens::chat_input_id()));
+    }
+
+    #[test]
+    fn cold_boot_clock_banner_triggers_on_epoch_or_tls_skew_and_clears_after_sync() {
+        let mut bp = BigPicture::default();
+        assert!(!bp.clock_recovery_banner_visible());
+
+        // 1. Cold-boot systemd built-in epoch (2026-10-18 00:00 UTC) triggers banner.
+        bp.evaluate_clock_recovery_status(system::clock_recovery::SYSTEMD_BUILT_IN_EPOCH_2026_10_18_UTC);
+        assert!(bp.clock_recovery_banner_visible());
+
+        // 2. Forward wall-clock jump clears the banner cleanly.
+        let synced_utc = system::clock_recovery::SYSTEMD_BUILT_IN_EPOCH_2026_10_18_UTC + 5_155_145;
+        bp.observe_clock_sample(system::clock_recovery::SYSTEMD_BUILT_IN_EPOCH_2026_10_18_UTC, 0);
+        let jumped = bp.observe_clock_sample(synced_utc, 1_000);
+        assert!(jumped.is_some());
+        assert!(!bp.clock_recovery_banner_visible());
+
+        // 3. TLS clock-skew error triggers banner and clears when async sync completes.
+        bp.observe_clock_event(&client::Event::LoginFailed(
+            "rustls: certificate is not yet valid (CERT_NOT_YET_VALID)".into(),
+        ));
+        assert!(bp.clock_recovery_banner_visible());
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        bp.clock_sync_rx = Some(rx);
+        tx.send(Ok(5_155_145)).unwrap();
+        bp.poll_clock_sync(&ctx);
+        assert!(!bp.clock_recovery_banner_visible());
+    }
+
+    #[test]
+    fn active_download_summary_formats_progress_for_steam_top_bar() {
+        let mut downloads = HashMap::new();
+        assert_eq!(active_download_summary(&downloads), None);
+        downloads.insert(
+            570,
+            model::DownloadStatus {
+                app_id: 570,
+                phase: model::DownloadPhase::Downloading,
+                downloaded: 420,
+                download_total: 1000,
+                paused: false,
+                ..Default::default()
+            },
+        );
+        let (frac, label) = active_download_summary(&downloads).expect("active download pill");
+        assert!((frac - 0.42).abs() < 1e-4);
+        assert_eq!(label, "42%");
     }
 }

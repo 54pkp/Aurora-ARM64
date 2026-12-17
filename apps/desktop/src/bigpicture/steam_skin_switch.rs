@@ -714,7 +714,7 @@ impl SkinStylePatch {
         // Handheld / 10-foot gamepad ergonomics matching Steam Game Mode.
         s.item_spacing = vec2(10.0, 10.0);
         s.button_padding = vec2(16.0, 10.0);
-        s.interact_size = vec2(44.0, 40.0);
+        s.interact_size = vec2(44.0, 44.0);
         s.menu_margin = Margin::same(12);
         s.scroll.bar_width = 8.0;
         s.scroll.floating = true;
@@ -1096,7 +1096,7 @@ mod tests {
         assert_eq!(style.visuals.window_fill, steam_palette::BG_PANEL);
         assert_eq!(style.spacing.item_spacing, vec2(10.0, 10.0));
         assert_eq!(style.spacing.button_padding, vec2(16.0, 10.0));
-        assert_eq!(style.spacing.interact_size, vec2(44.0, 40.0));
+        assert_eq!(style.spacing.interact_size, vec2(44.0, 44.0));
 
         // Applying SteamGameMode repeatedly is idempotent and does not corrupt baseline.
         let steam_snapshot = style.clone();
@@ -1147,7 +1147,7 @@ mod tests {
         assert!(switcher.is_surface_skinned(SteamSkinSurface::HomeCarousel));
         assert!(switcher.is_surface_skinned(SteamSkinSurface::ToastNotifications));
         assert_eq!(ctx.global_style().visuals.panel_fill, steam_palette::BG_BASE);
-        assert_eq!(ctx.global_style().spacing.interact_size, vec2(44.0, 40.0));
+        assert_eq!(ctx.global_style().spacing.interact_size, vec2(44.0, 44.0));
 
         // Live toggle back -> AuroraDefault restores exact egui::Context baseline.
         let restored = switcher.toggle_and_apply_ctx(&ctx);
