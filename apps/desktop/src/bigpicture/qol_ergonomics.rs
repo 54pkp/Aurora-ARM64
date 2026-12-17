@@ -1,7 +1,7 @@
 //! Stage 5 QoL — Handheld scene layout, default focus policy, and ergonomics verifier.
 //!
 //! Enforces handheld usability, minimum hit-target ergonomics, safe default focus
-//! anchors, and bounded back-navigation focus restoration across all 17 Big Picture
+//! anchors, and bounded back-navigation focus restoration across all 24 Big Picture
 //! scenes at 1080p@150% (Odin 3, 1280x720 logical) and 800p@100% (1280x800 logical).
 
 #![allow(dead_code)]
@@ -77,7 +77,7 @@ impl HandheldViewportProfile {
     }
 }
 
-/// All 17 Big Picture scenes subject to handheld ergonomics and focus policy checks.
+/// All 24 Big Picture scenes subject to handheld ergonomics and focus policy checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BigPictureScene {
     Home,
@@ -97,11 +97,18 @@ pub(crate) enum BigPictureScene {
     DynamicCollections,
     InGameOverlayDrawer,
     ExitDownloadConfirm,
+    Wishlist,
+    LibraryFilterDrawer,
+    SettingsKeyboard,
+    SettingsGameRecording,
+    OverlayTimer,
+    DeckyFilePicker,
+    DeckyCollectionSyncConfirm,
 }
 
 impl BigPictureScene {
-    /// Complete ordered list of all 17 Big Picture scenes.
-    pub(crate) const ALL: [Self; 17] = [
+    /// Complete ordered list of all 24 Big Picture scenes.
+    pub(crate) const ALL: [Self; 24] = [
         Self::Home,
         Self::Library,
         Self::GameDetail,
@@ -119,6 +126,13 @@ impl BigPictureScene {
         Self::DynamicCollections,
         Self::InGameOverlayDrawer,
         Self::ExitDownloadConfirm,
+        Self::Wishlist,
+        Self::LibraryFilterDrawer,
+        Self::SettingsKeyboard,
+        Self::SettingsGameRecording,
+        Self::OverlayTimer,
+        Self::DeckyFilePicker,
+        Self::DeckyCollectionSyncConfirm,
     ];
 
     /// Stable canonical identifier for diagnostics and deterministic `egui::Id` derivation.
@@ -141,6 +155,13 @@ impl BigPictureScene {
             Self::DynamicCollections => "dynamic_collections",
             Self::InGameOverlayDrawer => "in_game_overlay_drawer",
             Self::ExitDownloadConfirm => "exit_download_confirm",
+            Self::Wishlist => "wishlist",
+            Self::LibraryFilterDrawer => "library_filter_drawer",
+            Self::SettingsKeyboard => "settings_keyboard",
+            Self::SettingsGameRecording => "settings_game_recording",
+            Self::OverlayTimer => "overlay_timer",
+            Self::DeckyFilePicker => "decky_file_picker",
+            Self::DeckyCollectionSyncConfirm => "decky_collection_sync_confirm",
         }
     }
 
@@ -155,12 +176,22 @@ impl BigPictureScene {
                 | Self::FamilyPinModal
                 | Self::InGameOverlayDrawer
                 | Self::ExitDownloadConfirm
+                | Self::LibraryFilterDrawer
+                | Self::OverlayTimer
+                | Self::DeckyFilePicker
+                | Self::DeckyCollectionSyncConfirm
         )
     }
 
-    /// Returns `true` for confirmation modals that MUST enforce Cancel-first default focus.
+    /// Returns `true` for confirmation modals and gated pickers that MUST enforce Cancel-first default focus.
     pub(crate) const fn is_confirm_modal(self) -> bool {
-        matches!(self, Self::ConfirmModal | Self::ExitDownloadConfirm)
+        matches!(
+            self,
+            Self::ConfirmModal
+                | Self::ExitDownloadConfirm
+                | Self::DeckyFilePicker
+                | Self::DeckyCollectionSyncConfirm
+        )
     }
 
     /// Minimum interactive control height (in logical px) enforced for `self`.
@@ -411,6 +442,16 @@ pub(crate) enum FocusAnchor {
     DynamicCollectionFirstRow,
     /// InGameOverlayDrawer: safe Resume Game action at the top of the in-game drawer.
     OverlayDrawerResumeGame,
+    /// Wishlist: first wishlist item row or filter bar (never Remove from wishlist).
+    WishlistFirstItem,
+    /// LibraryFilterDrawer: first non-destructive filter toggle in the Filter & Sort drawer.
+    LibraryFilterFirstOption,
+    /// SettingsKeyboard: first interactive keyboard preference control.
+    SettingsKeyboardFirstControl,
+    /// SettingsGameRecording: first interactive Game Recording setting control.
+    SettingsRecordingFirstControl,
+    /// OverlayTimer: non-destructive Start/Pause timer control in Timer & Clock overlay.
+    OverlayTimerPrimaryControl,
 }
 
 impl FocusAnchor {
@@ -433,6 +474,11 @@ impl FocusAnchor {
             Self::PinKeypadFirstDigit => "pin_keypad_first_digit",
             Self::DynamicCollectionFirstRow => "dynamic_collection_first_row",
             Self::OverlayDrawerResumeGame => "overlay_drawer_resume_game",
+            Self::WishlistFirstItem => "wishlist_first_item",
+            Self::LibraryFilterFirstOption => "library_filter_first_option",
+            Self::SettingsKeyboardFirstControl => "settings_keyboard_first_control",
+            Self::SettingsRecordingFirstControl => "settings_recording_first_control",
+            Self::OverlayTimerPrimaryControl => "overlay_timer_primary_control",
         }
     }
 
@@ -456,12 +502,16 @@ pub(crate) enum ConfirmDialogKind {
     ShutdownOrRestart,
     ExitBigPicture,
     ExitWithActiveDownloads,
+    DeckyLocalCollectionSync,
+    DeckyBackendManagementAction,
+    ExportTrimmedClip,
+    DiscardOrStopRecording,
     GenericDestructive,
 }
 
 impl ConfirmDialogKind {
     /// Complete list of confirmation dialog kinds.
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 15] = [
         Self::UninstallGame,
         Self::DeleteScreenshot,
         Self::ClearDownloadCache,
@@ -472,6 +522,10 @@ impl ConfirmDialogKind {
         Self::ShutdownOrRestart,
         Self::ExitBigPicture,
         Self::ExitWithActiveDownloads,
+        Self::DeckyLocalCollectionSync,
+        Self::DeckyBackendManagementAction,
+        Self::ExportTrimmedClip,
+        Self::DiscardOrStopRecording,
         Self::GenericDestructive,
     ];
 }
@@ -501,6 +555,13 @@ impl DefaultFocusPolicy {
             BigPictureScene::DynamicCollections => FocusAnchor::DynamicCollectionFirstRow,
             BigPictureScene::InGameOverlayDrawer => FocusAnchor::OverlayDrawerResumeGame,
             BigPictureScene::ExitDownloadConfirm => FocusAnchor::ModalCancelSafe,
+            BigPictureScene::Wishlist => FocusAnchor::WishlistFirstItem,
+            BigPictureScene::LibraryFilterDrawer => FocusAnchor::LibraryFilterFirstOption,
+            BigPictureScene::SettingsKeyboard => FocusAnchor::SettingsKeyboardFirstControl,
+            BigPictureScene::SettingsGameRecording => FocusAnchor::SettingsRecordingFirstControl,
+            BigPictureScene::OverlayTimer => FocusAnchor::OverlayTimerPrimaryControl,
+            BigPictureScene::DeckyFilePicker => FocusAnchor::ModalCancelSafe,
+            BigPictureScene::DeckyCollectionSyncConfirm => FocusAnchor::ModalCancelSafe,
         }
     }
 
@@ -687,8 +748,8 @@ mod tests {
     }
 
     #[test]
-    fn all_17_scenes_have_unique_ids_and_safe_default_anchors() {
-        assert_eq!(BigPictureScene::ALL.len(), 17);
+    fn all_24_scenes_have_unique_ids_and_safe_default_anchors() {
+        assert_eq!(BigPictureScene::ALL.len(), 24);
 
         let mut names = HashSet::new();
         let mut focus_ids = HashSet::new();
@@ -1066,6 +1127,125 @@ mod tests {
                     .is_empty(),
                 "{scene:?} 40px row must fail >=44px audit"
             );
+        }
+    }
+
+    #[test]
+    fn wave23_scenes_enforce_hit_targets_and_cancel_default_focus() {
+        let wave23_scenes = [
+            BigPictureScene::Wishlist,
+            BigPictureScene::LibraryFilterDrawer,
+            BigPictureScene::SettingsKeyboard,
+            BigPictureScene::SettingsGameRecording,
+            BigPictureScene::OverlayTimer,
+            BigPictureScene::DeckyFilePicker,
+            BigPictureScene::DeckyCollectionSyncConfirm,
+        ];
+
+        assert_eq!(BigPictureScene::ALL.len(), 24);
+        for scene in wave23_scenes {
+            assert!(
+                BigPictureScene::ALL.contains(&scene),
+                "{scene:?} must be registered in BigPictureScene::ALL"
+            );
+            assert!(
+                scene.min_hit_target_px() >= MIN_BUTTON_HEIGHT_PX,
+                "{scene:?} must enforce >= 44px hit target floor"
+            );
+        }
+
+        // 1. DeckyFilePicker & DeckyCollectionSyncConfirm MUST strictly enforce Cancel-default
+        //    non-destructive focus even when a live Confirm/Allow/Select ID is supplied.
+        for modal_scene in [
+            BigPictureScene::DeckyFilePicker,
+            BigPictureScene::DeckyCollectionSyncConfirm,
+        ] {
+            assert!(modal_scene.is_overlay(), "{modal_scene:?} must be an overlay");
+            assert!(
+                modal_scene.is_confirm_modal(),
+                "{modal_scene:?} must enforce confirm-modal Cancel-first policy"
+            );
+            assert_eq!(
+                DefaultFocusPolicy::default_anchor(modal_scene),
+                FocusAnchor::ModalCancelSafe
+            );
+            let cancel_id = DefaultFocusPolicy::default_focus_id(modal_scene);
+            let allow_id = Id::unique(("wave23_confirm_action", modal_scene.as_str()));
+            assert_eq!(
+                DefaultFocusPolicy::resolve_focus_id(modal_scene, Some(allow_id), |_| true),
+                cancel_id,
+                "{modal_scene:?} must override non-cancel candidate with ModalCancelSafe"
+            );
+
+            // Breadcrumb restoration onto a confirm modal must also fall back to ModalCancelSafe.
+            let mut stack = FocusBreadcrumbStack::new();
+            stack.push(modal_scene, allow_id, 64.0);
+            let restored = stack
+                .pop_restored(|_, _| true)
+                .expect("modal breadcrumb restored");
+            assert_eq!(restored.focus_id, cancel_id);
+            assert_eq!(restored.scroll_offset, 0.0);
+            assert!(restored.used_fallback);
+        }
+
+        // 2. Wave 23 Decky & clip-trim/recording confirmations must always default to Cancel.
+        for kind in [
+            ConfirmDialogKind::DeckyLocalCollectionSync,
+            ConfirmDialogKind::DeckyBackendManagementAction,
+            ConfirmDialogKind::ExportTrimmedClip,
+            ConfirmDialogKind::DiscardOrStopRecording,
+        ] {
+            assert!(ConfirmDialogKind::ALL.contains(&kind));
+            assert_eq!(
+                DefaultFocusPolicy::confirm_modal_anchor(kind),
+                FocusAnchor::ModalCancelSafe
+            );
+        }
+
+        // 3. Non-modal Wave 23 scenes map to explicit safe non-destructive anchors.
+        assert_eq!(
+            DefaultFocusPolicy::default_anchor(BigPictureScene::Wishlist),
+            FocusAnchor::WishlistFirstItem
+        );
+        assert_eq!(
+            DefaultFocusPolicy::default_anchor(BigPictureScene::LibraryFilterDrawer),
+            FocusAnchor::LibraryFilterFirstOption
+        );
+        assert_eq!(
+            DefaultFocusPolicy::default_anchor(BigPictureScene::SettingsKeyboard),
+            FocusAnchor::SettingsKeyboardFirstControl
+        );
+        assert_eq!(
+            DefaultFocusPolicy::default_anchor(BigPictureScene::SettingsGameRecording),
+            FocusAnchor::SettingsRecordingFirstControl
+        );
+        assert_eq!(
+            DefaultFocusPolicy::default_anchor(BigPictureScene::OverlayTimer),
+            FocusAnchor::OverlayTimerPrimaryControl
+        );
+
+        // 4. All 7 Wave 23 scenes enforce >= 44px hit targets on both Odin 3 1080p@150% and 800p@100%.
+        for profile in [
+            HandheldViewportProfile::ODIN3_1080P_150,
+            HandheldViewportProfile::DECK_800P_100,
+        ] {
+            for scene in wave23_scenes {
+                let row_ok = Rect::from_min_size(pos2(40.0, 120.0), vec2(320.0, 44.0));
+                let row_short = Rect::from_min_size(pos2(40.0, 120.0), vec2(320.0, 40.0));
+                assert!(
+                    audit_scene_controls(scene, profile, &[(row_ok, false)]).is_empty(),
+                    "{scene:?} 44px row must pass on {}",
+                    profile.name
+                );
+                let violations = audit_scene_controls(scene, profile, &[(row_short, false)]);
+                assert!(
+                    violations
+                        .iter()
+                        .any(|(_, v)| matches!(v, ErgonomicViolation::UndersizedHitTarget { .. })),
+                    "{scene:?} 40px row must fail >=44px audit on {}",
+                    profile.name
+                );
+            }
         }
     }
 }
