@@ -651,7 +651,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                assert!(!draw(ui, &Theme::default(), f32::NAN, &pad, &view, bad_cal, false, false));
+                assert!(!draw_with_gyro(ui, &Theme::default(), f32::NAN, &pad, &view, bad_cal, false, false, None).0);
             },
         );
         assert!(output.shapes.len() > 40);

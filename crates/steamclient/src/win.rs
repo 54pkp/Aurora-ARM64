@@ -157,7 +157,7 @@ pub fn module_of(addr: usize) -> Option<String> {
 pub fn caller_modules() -> (Option<String>, Vec<Option<String>>) {
     let mut frames = [std::ptr::null_mut::<c_void>(); 24];
     let n = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
-    let ours = module_of(caller_modules as usize);
+    let ours = module_of(caller_modules as *const () as usize);
     let mods = frames[..n.min(frames.len())]
         .iter()
         .map(|&f| module_of(f as usize))
