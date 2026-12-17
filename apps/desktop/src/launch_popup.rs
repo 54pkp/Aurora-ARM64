@@ -221,6 +221,11 @@ fn popup_pill_button(
 /// launcher pad events. Keep the error visible until explicitly dismissed.
 pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: bool) {
     let Some(LaunchPopup { app_id, name, stage: Stage::Failed(error), .. }) = &app.launch_popup else { return };
+    if is_stale_or_cancelled_launch_error(error) {
+        app.launch_popup = None;
+        ctx.request_repaint();
+        return;
+    }
     let t = app.prefs.theme.clone();
     let policy = nav_policy(app);
     let screen = ctx.content_rect();
@@ -315,6 +320,36 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
+/// Returns `true` when `msg` represents an expired, duplicate, or cancelled
+/// launch/handoff request (`G03.04` / `G03.05` / `G04.06`) that should
+/// auto-dismiss any pending launch popup instead of blocking Big Picture focus.
+fn is_stale_or_cancelled_launch_error(msg: &str) -> bool {
+    let lower = msg.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.contains("launch request expired")
+        || lower.contains("already handled")
+        || lower.contains("duplicate launch")
+        || lower.contains("launch cancelled")
+        || lower.contains("launch canceled")
+        || lower.contains("handoff cancelled")
+        || lower.contains("handoff canceled")
+        || lower.contains("handoff expired")
+}
+
+/// Auto-dismisses a stale/cancelled `LaunchPopup` when an expired/duplicate
+/// launch or handoff cancellation error arrives (`G03.04` / `G03.05` / `G04.06`).
+pub(crate) fn dismiss_if_stale_or_cancelled(app: &mut SteamApp, msg: &str) -> bool {
+    if !is_stale_or_cancelled_launch_error(msg) {
+        return false;
+    }
+    if app.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, Stage::Launching)) {
+        app.launch_popup = None;
+    }
+    true
+}
+
 pub(crate) fn expire_progress(app: &mut SteamApp, now: f64) {
     if app.launch_popup.as_ref()
         .and_then(|p| progress_deadline(p, app.state.launching, app.state.playing))
@@ -329,6 +364,7 @@ pub(crate) fn expire_progress(app: &mut SteamApp, now: f64) {
 fn progress_deadline(p: &LaunchPopup, launching: Option<AppId>, playing: Option<AppId>) -> Option<f64> {
     match p.stage {
         Stage::Launching if launching == Some(p.app_id) => None,
+        Stage::Launching if launching.is_none() && playing.is_some_and(|id| id != p.app_id) => Some(0.0),
         Stage::Launching => Some(p.since + 45.0),
         Stage::Running(at) if playing == Some(p.app_id) => Some(at + 2.5),
         Stage::Running(_) => Some(0.0),
@@ -595,5 +631,31 @@ mod tests {
         assert!(focus.sync(false, 12));
         assert_eq!(focus.current, ProgressAction::Close);
         assert!(!focus.move_dir(1, false));
+    }
+
+    #[test]
+    fn stale_and_cancelled_launch_errors_auto_clear_without_blocking_focus() {
+        for msg in [
+            "Launch request expired or already handled.",
+            "Launch cancelled by user",
+            "launch canceled",
+            "Steam handoff expired before confirmation",
+            "Duplicate launch request ignored",
+        ] {
+            assert!(is_stale_or_cancelled_launch_error(msg), "expected stale/cancel classification for: {msg}");
+        }
+        for normal in [
+            "",
+            "Missing executable",
+            "Proton runtime failed to initialize",
+            "Steam didn't start the game.",
+        ] {
+            assert!(!is_stale_or_cancelled_launch_error(normal), "unexpected stale/cancel classification for: {normal}");
+        }
+
+        // A stale Launching popup auto-expires immediately once another game is running.
+        let popup = LaunchPopup::new(42, "Stale Game".into(), 10.0);
+        assert_eq!(progress_deadline(&popup, None, Some(99)), Some(0.0));
+        assert_eq!(progress_deadline(&popup, Some(42), Some(99)), None);
     }
 }
