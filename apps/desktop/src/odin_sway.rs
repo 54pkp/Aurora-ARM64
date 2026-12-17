@@ -219,6 +219,9 @@ impl Settings {
                  seat * hide_cursor 500\n\
                  seat * hide_cursor when-typing enable\n\
                  bindsym --no-repeat F12 nop aurora-screenshot\n\
+                 bindsym --no-repeat Mod4+1 nop aurora-guide\n\
+                 bindsym --no-repeat Mod4+2 nop aurora-qam\n\
+                 bindsym --no-repeat Mod4+x nop aurora-osk\n\
                  output {panel} mode 1080x1920@{}Hz transform {} scale 1\n\
                  exec exec \"$AURORA_SWAY_EXECUTABLE\" --odin-sway-ready\n",
             self.hz, self.transform
@@ -706,6 +709,17 @@ mod tests {
         for args in [vec!["--drm"], vec!["--virtual"]] {
             let cfg = Settings::parse(&args).unwrap().config();
             assert!(cfg.contains("bindsym --no-repeat F12 nop aurora-screenshot\n"), "{cfg}");
+        }
+    }
+
+    #[test]
+    fn generated_sway_configs_bind_mod4_overlay_chords() {
+        for args in [vec!["--drm"], vec!["--virtual"]] {
+            let cfg = Settings::parse(&args).unwrap().config();
+            assert!(cfg.contains("bindsym --no-repeat Mod4+1 nop aurora-guide\n"), "{cfg}");
+            assert!(cfg.contains("bindsym --no-repeat Mod4+2 nop aurora-qam\n"), "{cfg}");
+            assert!(cfg.contains("bindsym --no-repeat Mod4+x nop aurora-osk\n"), "{cfg}");
+            assert!(!command_toggles_dpms(&cfg), "{cfg}");
         }
     }
 
