@@ -45,6 +45,11 @@ const MAX_STAGE_DIRS: usize = 256;
 const MAX_STAGE_FILES: usize = 1024;
 const MAX_STAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STAGE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ZIP_BYTES: u64 = MAX_STAGE_TOTAL_BYTES;
+const MAX_STORE_CATALOG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STORE_ENTRIES: usize = 256;
+const DECKY_STORE_PLUGINS_URL: &str = "https://plugins.deckbrew.xyz/plugins";
+const DECKY_STORE_CDN_PREFIX: &str = "https://cdn.tzatzikiweeb.moe/file/steam-deck-homebrew/versions/";
 const MAX_FLAGS: usize = 32;
 const MAX_CLEARED_OWNERS: usize = 64;
 const TREE_DIGEST_DOMAIN: &[u8] = b"aurora.decky.stage.tree.v1\0";
@@ -104,34 +109,28 @@ fn has_npu_token(s: &str) -> bool {
 pub(super) enum StageError {
     ReadOnlyLocked,
     InvalidDirName,
-    #[cfg_attr(not(test), allow(dead_code))]
     CorruptManifest(&'static str),
-    #[cfg_attr(not(test), allow(dead_code))]
     UnsafeFileType(&'static str),
-    #[cfg_attr(not(test), allow(dead_code))]
     LimitExceeded(&'static str),
     DigestMismatch,
     AlreadyInstalled,
     NotInstalled,
     PluginIdentityMismatch,
     DuplicatePluginName,
-    #[cfg_attr(not(test), allow(dead_code))]
     NoChange,
     NoRollbackBackup,
     BackupMissing,
     StateCorrupt,
     PreconditionChanged,
-    #[cfg_attr(not(test), allow(dead_code))]
     Io(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Operation {
-    #[cfg_attr(not(test), allow(dead_code))]
     Install,
-    #[cfg_attr(not(test), allow(dead_code))]
     Upgrade,
     Rollback,
+    Uninstall,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,7 +212,6 @@ pub(super) struct CommitOutcome {
     #[cfg(test)]
     pub operation: Operation,
     pub plugin_name: String,
-    #[cfg(test)]
     pub dir_name: String,
     #[cfg(test)]
     pub active: PackageIdentity,
@@ -279,7 +277,6 @@ impl StagedPlan {
         if !valid_dir_name(&self.preview.dir_name) {
             return Err(StageError::InvalidDirName);
         }
-        let staged_dir = self.staged_dir.as_ref().ok_or(StageError::PreconditionChanged)?.clone();
 
         let _guard = STAGE_LOCK.lock().map_err(|_| StageError::PreconditionChanged)?;
         let locked = open_locked_staging_dir(&self.staging_root, true, true)?
@@ -289,13 +286,22 @@ impl StagedPlan {
         verify_plugins_root(&self.plugins_root)?;
 
         let mut state = load_state_locked(&locked.dir)?;
-        let staged_identity = inspect_package_dir(&staged_dir)?;
-        if staged_identity != self.preview.target {
-            return Err(StageError::DigestMismatch);
-        }
-        if is_npu_locked(&staged_identity.name) {
-            return Err(StageError::ReadOnlyLocked);
-        }
+        let staged_identity = if self.preview.operation == Operation::Uninstall {
+            self.preview.target.clone()
+        } else {
+            let staged_dir = self
+                .staged_dir
+                .as_ref()
+                .ok_or(StageError::PreconditionChanged)?;
+            let identity = inspect_package_dir(staged_dir)?;
+            if identity != self.preview.target {
+                return Err(StageError::DigestMismatch);
+            }
+            if is_npu_locked(&identity.name) {
+                return Err(StageError::ReadOnlyLocked);
+            }
+            identity
+        };
 
         let live_dir = self.plugins_root.join(&self.preview.dir_name);
         let superseded_backup_id = state
@@ -307,6 +313,7 @@ impl StagedPlan {
         // after the directory swap/rename already mutated the plugins root.
         enum Undo {
             RemoveLive,
+            RestoreLive(PathBuf),
             SwapBackup(PathBuf),
             SwapDisplaced(PathBuf),
         }
@@ -420,6 +427,34 @@ impl StagedPlan {
                 let undo = Undo::SwapDisplaced(staged_owned.clone());
                 (undo, Some(staged_owned), None)
             }
+            Operation::Uninstall => {
+                let expected_current = self
+                    .preview
+                    .current
+                    .as_ref()
+                    .ok_or(StageError::PreconditionChanged)?;
+                match fs::symlink_metadata(&live_dir) {
+                    Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                        return Err(StageError::UnsafeFileType("live plugin directory"));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => return Err(StageError::NotInstalled),
+                    Err(err) => return Err(io_err(err)),
+                }
+                check_live_not_npu_locked(&live_dir)?;
+                let live_identity = inspect_package_dir(&live_dir)?;
+                if &live_identity != expected_current {
+                    return Err(StageError::PreconditionChanged);
+                }
+                if is_npu_locked(&live_identity.name) {
+                    return Err(StageError::ReadOnlyLocked);
+                }
+                let displaced = self.staging_root.join(WORK_DIR).join(unique_token("uninstall"));
+                fs::rename(&live_dir, &displaced).map_err(io_err)?;
+                sync_dir_best_effort(&self.plugins_root);
+                let undo = Undo::RestoreLive(displaced.clone());
+                (undo, Some(displaced), None)
+            }
         };
 
         let prev_record = state.plugins.get(&self.preview.plugin_name);
@@ -447,20 +482,24 @@ impl StagedPlan {
             (GrantInvalidation::NotRequired, false)
         };
 
-        let updated_record = PluginRecord {
-            plugin_name: self.preview.plugin_name.clone(),
-            dir_name: self.preview.dir_name.clone(),
-            active: staged_identity.clone(),
-            backup: created_backup.clone(),
-            transition_count,
-            grant_epoch,
-            pending_grant_invalidation,
-            cleared_owner_epochs,
-            updated_unix_secs: now_unix_secs(),
-        };
-        state
-            .plugins
-            .insert(self.preview.plugin_name.clone(), updated_record);
+        if self.preview.operation == Operation::Uninstall {
+            state.plugins.remove(&self.preview.plugin_name);
+        } else {
+            let updated_record = PluginRecord {
+                plugin_name: self.preview.plugin_name.clone(),
+                dir_name: self.preview.dir_name.clone(),
+                active: staged_identity.clone(),
+                backup: created_backup.clone(),
+                transition_count,
+                grant_epoch,
+                pending_grant_invalidation,
+                cleared_owner_epochs,
+                updated_unix_secs: now_unix_secs(),
+            };
+            state
+                .plugins
+                .insert(self.preview.plugin_name.clone(), updated_record);
+        }
 
         if let Err(err) = save_state_locked(&locked.dir, &state) {
             // Best-effort compensating rollback so the live tree matches the
@@ -469,6 +508,11 @@ impl StagedPlan {
                 Undo::RemoveLive => {
                     let _ = fs::remove_dir_all(&live_dir);
                     sync_dir_best_effort(&self.plugins_root);
+                }
+                Undo::RestoreLive(displaced) => {
+                    if fs::rename(&displaced, &live_dir).is_ok() {
+                        sync_dir_best_effort(&self.plugins_root);
+                    }
                 }
                 Undo::SwapBackup(backup_dir) => {
                     let fallback_tmp = self.staging_root.join(WORK_DIR).join(unique_token("undo"));
@@ -505,7 +549,6 @@ impl StagedPlan {
             #[cfg(test)]
             operation: self.preview.operation,
             plugin_name: self.preview.plugin_name.clone(),
-            #[cfg(test)]
             dir_name: self.preview.dir_name.clone(),
             #[cfg(test)]
             active: staged_identity,
@@ -614,7 +657,6 @@ impl PluginLifecycle {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn preview_install(
         &self,
         source_dir: &Path,
@@ -686,7 +728,6 @@ impl PluginLifecycle {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn preview_upgrade(
         &self,
         source_dir: &Path,
@@ -872,11 +913,609 @@ impl PluginLifecycle {
             backup_id: Some(backup.backup_id.clone()),
         })
     }
+
+    pub(super) fn find_plugin_dir(&self, plugin_name: &str) -> Result<String, StageError> {
+        if is_npu_locked(plugin_name) {
+            return Err(StageError::ReadOnlyLocked);
+        }
+        if !displayable(plugin_name) {
+            return Err(StageError::CorruptManifest("invalid plugin name"));
+        }
+        verify_plugins_root(&self.plugins_root)?;
+        find_live_plugin_dir(&self.plugins_root, plugin_name)
+    }
+
+    pub(super) fn preview_uninstall(&self, plugin_name: &str) -> Result<StagedPlan, StageError> {
+        if is_npu_locked(plugin_name) {
+            return Err(StageError::ReadOnlyLocked);
+        }
+        if !displayable(plugin_name) {
+            return Err(StageError::CorruptManifest("invalid plugin name"));
+        }
+
+        let _guard = STAGE_LOCK.lock().map_err(|_| StageError::PreconditionChanged)?;
+        let locked = open_locked_staging_dir(&self.staging_root, true, true)?
+            .ok_or(StageError::PreconditionChanged)?;
+        ensure_private_subdir(&self.staging_root, WORK_DIR)?;
+        ensure_private_subdir(&self.staging_root, BACKUPS_DIR)?;
+        verify_plugins_root(&self.plugins_root)?;
+
+        let state = load_state_locked(&locked.dir)?;
+        let dir_name = if let Some(record) = state.plugins.get(plugin_name) {
+            validate_target_dir_name(&record.dir_name)?;
+            let candidate = self.plugins_root.join(&record.dir_name);
+            if fs::symlink_metadata(&candidate).is_ok() {
+                record.dir_name.clone()
+            } else {
+                find_live_plugin_dir(&self.plugins_root, plugin_name)?
+            }
+        } else {
+            find_live_plugin_dir(&self.plugins_root, plugin_name)?
+        };
+        validate_target_dir_name(&dir_name)?;
+
+        let live_dir = self.plugins_root.join(&dir_name);
+        match fs::symlink_metadata(&live_dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(StageError::UnsafeFileType("live plugin directory"));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Err(StageError::NotInstalled),
+            Err(err) => return Err(io_err(err)),
+        }
+        check_live_not_npu_locked(&live_dir)?;
+        let live_identity = inspect_package_dir(&live_dir)?;
+        if is_npu_locked(&live_identity.name) {
+            return Err(StageError::ReadOnlyLocked);
+        }
+        if live_identity.name != plugin_name {
+            return Err(StageError::PluginIdentityMismatch);
+        }
+
+        let requests_root = live_identity.root;
+        Ok(StagedPlan {
+            preview: StagePreview {
+                operation: Operation::Uninstall,
+                plugin_name: live_identity.name.clone(),
+                dir_name,
+                current: Some(live_identity.clone()),
+                target: live_identity,
+                will_create_backup: false,
+                will_invalidate_grants: true,
+                requests_root,
+                root_escalated: false,
+            },
+            plugins_root: self.plugins_root.clone(),
+            staging_root: self.staging_root.clone(),
+            staged_dir: None,
+            backup_id: None,
+        })
+    }
+
+    pub(super) fn preview_install_zip(&self, zip_path: &Path) -> Result<StagedPlan, StageError> {
+        let extracted = self.extract_zip_to_staging_work(zip_path)?;
+        let digest = compute_package_digest(&extracted.package_root)?;
+        self.preview_install(&extracted.package_root, &extracted.dir_name, &digest)
+    }
+
+    pub(super) fn preview_upgrade_zip(
+        &self,
+        zip_path: &Path,
+        target_dir_name: &str,
+    ) -> Result<StagedPlan, StageError> {
+        validate_target_dir_name(target_dir_name)?;
+        let extracted = self.extract_zip_to_staging_work(zip_path)?;
+        let digest = compute_package_digest(&extracted.package_root)?;
+        self.preview_upgrade(&extracted.package_root, target_dir_name, &digest)
+    }
+
+    pub(super) fn allocate_download_zip_path(&self) -> Result<PathBuf, StageError> {
+        let _guard = STAGE_LOCK.lock().map_err(|_| StageError::PreconditionChanged)?;
+        let _locked = open_locked_staging_dir(&self.staging_root, true, true)?
+            .ok_or(StageError::PreconditionChanged)?;
+        ensure_private_subdir(&self.staging_root, WORK_DIR)?;
+        Ok(self
+            .staging_root
+            .join(WORK_DIR)
+            .join(format!("{}.zip", unique_token("dl"))))
+    }
+
+    fn extract_zip_to_staging_work(&self, zip_path: &Path) -> Result<ExtractedPackage, StageError> {
+        let norm = zip_path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        if norm.contains("/run/vela-npu/power") {
+            return Err(StageError::ReadOnlyLocked);
+        }
+        // Rust pre-check: non-symlink regular file, nlink == 1, size <= MAX_ZIP_BYTES.
+        let _zip_file = open_regular_readonly(zip_path, MAX_ZIP_BYTES)?;
+
+        let work_dir = {
+            let _guard = STAGE_LOCK.lock().map_err(|_| StageError::PreconditionChanged)?;
+            let _locked = open_locked_staging_dir(&self.staging_root, true, true)?
+                .ok_or(StageError::PreconditionChanged)?;
+            ensure_private_subdir(&self.staging_root, WORK_DIR)?;
+            let dir = self.staging_root.join(WORK_DIR).join(unique_token("zip"));
+            DirBuilder::new().mode(0o700).create(&dir).map_err(io_err)?;
+            dir
+        };
+
+        let guard = WorkDirGuard(Some(work_dir.clone()));
+        extract_zip_with_python(zip_path, &work_dir)?;
+        let (package_root, raw_dir_name) = locate_extracted_package_root(&work_dir, zip_path)?;
+        let identity = inspect_package_dir(&package_root)?;
+        if is_npu_locked(&identity.name) {
+            return Err(StageError::ReadOnlyLocked);
+        }
+        let dir_name = if valid_dir_name(&raw_dir_name) && !is_npu_locked(&raw_dir_name) {
+            raw_dir_name
+        } else {
+            let sanitized = sanitize_dir_name(&identity.name);
+            validate_target_dir_name(&sanitized)?;
+            sanitized
+        };
+        validate_target_dir_name(&dir_name)?;
+
+        Ok(ExtractedPackage {
+            _work: guard,
+            package_root,
+            dir_name,
+        })
+    }
+}
+
+struct WorkDirGuard(Option<PathBuf>);
+
+impl Drop for WorkDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+struct ExtractedPackage {
+    _work: WorkDirGuard,
+    package_root: PathBuf,
+    dir_name: String,
+}
+
+const SAFE_ZIP_EXTRACT_PY: &str = r#"
+import os, stat, sys, zipfile, zlib
+
+zip_path, out_dir = sys.argv[1], sys.argv[2]
+max_files = int(sys.argv[3])
+max_dirs = int(sys.argv[4])
+max_file_bytes = int(sys.argv[5])
+max_total_bytes = int(sys.argv[6])
+max_depth = int(sys.argv[7])
+
+root_real = os.path.realpath(out_dir)
+
+def check_path(raw):
+    if "\x00" in raw or "\\" in raw or raw.startswith("/") or ":" in raw:
+        sys.exit(10)
+    trimmed = raw.rstrip("/")
+    if not trimmed:
+        sys.exit(10)
+    parts = trimmed.split("/")
+    if len(parts) > max_depth + 1:
+        sys.exit(12)
+    for part in parts:
+        if part in ("", ".", ".."):
+            sys.exit(10)
+    target = os.path.realpath(os.path.join(root_real, *parts))
+    if not target.startswith(root_real + os.sep):
+        sys.exit(10)
+    cur = root_real
+    for part in parts[:-1]:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            sys.exit(11)
+    return parts, target
+
+try:
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = zf.infolist()
+        if not infos:
+            sys.exit(13)
+        if len(infos) > max_files + max_dirs + 64:
+            sys.exit(12)
+        file_count = 0
+        dir_count = 0
+        total_bytes = 0
+        created_dirs = set()
+        for info in infos:
+            unix_mode = (info.external_attr >> 16) & 0xFFFF
+            file_type = stat.S_IFMT(unix_mode)
+            if file_type == stat.S_IFLNK:
+                sys.exit(11)
+            if file_type != 0 and file_type not in (stat.S_IFREG, stat.S_IFDIR):
+                sys.exit(11)
+            parts, target = check_path(info.filename)
+            if info.is_dir():
+                if target not in created_dirs:
+                    dir_count += 1
+                    if dir_count > max_dirs:
+                        sys.exit(12)
+                    os.makedirs(target, mode=0o755, exist_ok=True)
+                    created_dirs.add(target)
+                continue
+            file_count += 1
+            if file_count > max_files:
+                sys.exit(12)
+            if info.file_size > max_file_bytes:
+                sys.exit(12)
+            parent = os.path.dirname(target)
+            if parent != root_real and parent not in created_dirs:
+                dir_count += 1
+                if dir_count > max_dirs:
+                    sys.exit(12)
+                os.makedirs(parent, mode=0o755, exist_ok=True)
+                created_dirs.add(parent)
+            mode = 0o755 if (unix_mode & 0o111) else 0o644
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            fd = os.open(target, flags, mode)
+            written = 0
+            try:
+                with os.fdopen(fd, "wb") as dst, zf.open(info, "r") as src:
+                    while True:
+                        chunk = src.read(16384)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        total_bytes += len(chunk)
+                        if written > max_file_bytes or total_bytes > max_total_bytes:
+                            sys.exit(12)
+                        dst.write(chunk)
+            except SystemExit:
+                raise
+            except Exception:
+                sys.exit(13)
+            os.chmod(target, mode)
+except SystemExit:
+    raise
+except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError):
+    sys.exit(13)
+except OSError:
+    sys.exit(13)
+"#;
+
+fn extract_zip_with_python(zip_path: &Path, extract_dir: &Path) -> Result<(), StageError> {
+    let status = std::process::Command::new("python3")
+        .arg("-I")
+        .arg("-B")
+        .arg("-c")
+        .arg(SAFE_ZIP_EXTRACT_PY)
+        .arg(zip_path)
+        .arg(extract_dir)
+        .arg(MAX_STAGE_FILES.to_string())
+        .arg(MAX_STAGE_DIRS.to_string())
+        .arg(MAX_STAGE_FILE_BYTES.to_string())
+        .arg(MAX_STAGE_TOTAL_BYTES.to_string())
+        .arg(MAX_STAGE_DEPTH.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(io_err)?;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(10) => Err(StageError::UnsafeFileType("zip path traversal")),
+        Some(11) => Err(StageError::UnsafeFileType("symlink or special file in zip")),
+        Some(12) => Err(StageError::LimitExceeded("zip extraction limit")),
+        Some(13) => Err(StageError::CorruptManifest("invalid zip archive")),
+        _ => Err(StageError::CorruptManifest("zip extraction failed")),
+    }
+}
+
+fn locate_extracted_package_root(
+    extract_dir: &Path,
+    zip_path: &Path,
+) -> Result<(PathBuf, String), StageError> {
+    if fs::symlink_metadata(extract_dir.join("plugin.json"))
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
+        let stem = zip_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("plugin")
+            .to_owned();
+        return Ok((extract_dir.to_path_buf(), stem));
+    }
+    let mut top_dirs = Vec::new();
+    for item in fs::read_dir(extract_dir).map_err(io_err)? {
+        let item = item.map_err(io_err)?;
+        let name = item.file_name();
+        if name.as_bytes() == b"__MACOSX" || name.as_bytes().starts_with(b".") {
+            continue;
+        }
+        let ft = item.file_type().map_err(io_err)?;
+        if ft.is_symlink() {
+            return Err(StageError::UnsafeFileType("symlink in zip root"));
+        }
+        if ft.is_dir() {
+            top_dirs.push((item.path(), name.to_string_lossy().into_owned()));
+        }
+    }
+    if top_dirs.len() == 1 {
+        let (dir, name) = top_dirs.pop().unwrap();
+        if fs::symlink_metadata(dir.join("plugin.json"))
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        {
+            return Ok((dir, name));
+        }
+    }
+    Err(StageError::CorruptManifest("missing plugin.json in zip archive"))
+}
+
+fn sanitize_dir_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len().min(64));
+    for ch in name.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+            out.push(ch.to_ascii_lowercase());
+        } else if ch.is_whitespace() && !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches(['-', '.', '_']).to_owned();
+    if trimmed.is_empty() {
+        "decky-plugin".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+fn find_live_plugin_dir(plugins_root: &Path, plugin_name: &str) -> Result<String, StageError> {
+    let mut count = 0usize;
+    let mut found: Option<String> = None;
+    for item in fs::read_dir(plugins_root).map_err(io_err)? {
+        count += 1;
+        if count > MAX_PLUGINS * 4 {
+            return Err(StageError::LimitExceeded("plugins directory entries"));
+        }
+        let item = item.map_err(io_err)?;
+        let leaf = item.file_name();
+        if leaf.as_bytes().starts_with(b".") {
+            continue;
+        }
+        let ft = item.file_type().map_err(io_err)?;
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let manifest_path = item.path().join("plugin.json");
+        if let Ok(bytes) = read_regular_bounded(&manifest_path, MAX_METADATA)
+            && let Ok(raw) = serde_json::from_slice::<RawNameOnly>(&bytes)
+            && raw.name == plugin_name
+        {
+            let dir_str = leaf
+                .to_str()
+                .ok_or(StageError::InvalidDirName)?
+                .to_owned();
+            if found.is_some() {
+                return Err(StageError::DuplicatePluginName);
+            }
+            found = Some(dir_str);
+        }
+    }
+    found.ok_or(StageError::NotInstalled)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StorePluginEntry {
+    pub name: String,
+    pub author: String,
+    pub version: String,
+    pub download_url: String,
+}
+
+/// Validate a remote Decky Store / direct HTTPS `.zip` URL fail-closed.
+pub(super) fn validate_store_zip_url(raw: &str) -> Result<(), StageError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
+        return Err(StageError::CorruptManifest("invalid download url"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("/run/vela-npu/power") {
+        return Err(StageError::ReadOnlyLocked);
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .ok_or(StageError::CorruptManifest("only https urls are allowed"))?;
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => return Err(StageError::CorruptManifest("missing url path")),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err(StageError::CorruptManifest("credentials in url are forbidden"));
+    }
+    let host_raw = authority.split(':').next().unwrap_or("");
+    let host = host_raw.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host == "::1"
+        || host == "0.0.0.0"
+        || host.ends_with(".local")
+        || host.starts_with("127.")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.starts_with("169.254.")
+        || host.starts_with("172.16.")
+        || host.starts_with("172.17.")
+        || host.starts_with("172.18.")
+        || host.starts_with("172.19.")
+        || host.starts_with("172.2")
+        || host.starts_with("172.30.")
+        || host.starts_with("172.31.")
+    {
+        return Err(StageError::UnsafeFileType("private or loopback download host"));
+    }
+    let path_only = path_and_query
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let allowed_host = host == "plugins.deckbrew.xyz"
+        || host.ends_with(".deckbrew.xyz")
+        || host == "cdn.tzatzikiweeb.moe"
+        || host == "github.com"
+        || host.ends_with(".githubusercontent.com");
+    if !allowed_host && !path_only.ends_with(".zip") {
+        return Err(StageError::CorruptManifest("download url must be a .zip package"));
+    }
+    Ok(())
+}
+
+/// Bounded HTTPS `.zip` downloader reusing workspace `reqwest`.
+pub(super) async fn download_zip_bounded(url: &str, dest_path: &Path) -> Result<u64, StageError> {
+    validate_store_zip_url(url)?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| StageError::Io(e.to_string()))?;
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| StageError::Io(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(StageError::Io(format!("http status {}", resp.status())));
+    }
+    if let Some(len) = resp.content_length()
+        && len > MAX_ZIP_BYTES
+    {
+        return Err(StageError::LimitExceeded("remote zip size"));
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o600)
+        .open(dest_path)
+        .map_err(io_err)?;
+    let mut total = 0u64;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| StageError::Io(e.to_string()))?
+    {
+        total = total.saturating_add(chunk.len() as u64);
+        if total > MAX_ZIP_BYTES {
+            drop(file);
+            let _ = fs::remove_file(dest_path);
+            return Err(StageError::LimitExceeded("remote zip size"));
+        }
+        if let Err(err) = file.write_all(&chunk) {
+            drop(file);
+            let _ = fs::remove_file(dest_path);
+            return Err(io_err(err));
+        }
+    }
+    file.sync_all().map_err(io_err)?;
+    Ok(total)
+}
+
+#[derive(Deserialize)]
+struct RawStoreVersion {
+    name: String,
+    #[serde(default)]
+    hash: Option<String>,
+    #[serde(default)]
+    artifact: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawStorePlugin {
+    name: String,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    versions: Vec<RawStoreVersion>,
+}
+
+/// Fetch bounded Decky Store plugin catalog (`plugins.deckbrew.xyz`),
+/// unconditionally excluding any NPU-locked plugin entry.
+pub(super) async fn fetch_decky_store_catalog() -> Result<Vec<StorePluginEntry>, StageError> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| StageError::Io(e.to_string()))?;
+    let mut resp = client
+        .get(DECKY_STORE_PLUGINS_URL)
+        .send()
+        .await
+        .map_err(|e| StageError::Io(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(StageError::Io(format!("http status {}", resp.status())));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| StageError::Io(e.to_string()))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_STORE_CATALOG_BYTES {
+            return Err(StageError::LimitExceeded("store catalog size"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    parse_store_catalog_json(&body)
+}
+
+fn parse_store_catalog_json(bytes: &[u8]) -> Result<Vec<StorePluginEntry>, StageError> {
+    let raw: Vec<RawStorePlugin> = serde_json::from_slice(bytes)
+        .map_err(|_| StageError::CorruptManifest("invalid store catalog json"))?;
+    let mut out = Vec::new();
+    for plugin in raw {
+        if out.len() >= MAX_STORE_ENTRIES {
+            break;
+        }
+        if !displayable(&plugin.name) || is_npu_locked(&plugin.name) {
+            continue;
+        }
+        let Some(latest) = plugin.versions.first() else {
+            continue;
+        };
+        if !displayable(&latest.name) {
+            continue;
+        }
+        let download_url = if let Some(artifact) = latest
+            .artifact
+            .as_deref()
+            .filter(|u| validate_store_zip_url(u).is_ok())
+        {
+            artifact.to_owned()
+        } else if let Some(hash) = latest
+            .hash
+            .as_deref()
+            .filter(|h| !h.is_empty() && h.len() <= 128 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            format!("{DECKY_STORE_CDN_PREFIX}{hash}.zip")
+        } else {
+            continue;
+        };
+        if validate_store_zip_url(&download_url).is_err() {
+            continue;
+        }
+        let author = plugin
+            .author
+            .filter(|a| displayable(a))
+            .unwrap_or_else(|| "Unknown".to_owned());
+        out.push(StorePluginEntry {
+            name: plugin.name,
+            author,
+            version: latest.name.clone(),
+            download_url,
+        });
+    }
+    Ok(out)
 }
 
 /// Compute the deterministic canonical SHA-256 digest for a validated plugin
 /// package directory.
-#[cfg(test)]
 pub(super) fn compute_package_digest(package_dir: &Path) -> Result<String, StageError> {
     Ok(inspect_package_dir(package_dir)?.sha256)
 }
@@ -2806,5 +3445,189 @@ mod tests {
             GrantInvalidation::NotRequired
         );
         assert!(!absent.path().join(".aurora-stage").exists());
+    }
+
+    #[test]
+    fn atomic_uninstall_removes_plugin_revokes_grants_restores_on_save_failure_and_blocks_npu() {
+        let (tmp, lifecycle) = setup_homebrew();
+        let store = MockGrantStore::new();
+        let owner = 76561198000000099u64;
+
+        let src_v1 = tmp.path().join("src-uninstall-v1");
+        write_plugin_fixture(&src_v1, "DeckyDemo", "1.0.0", false, "export default 1;");
+        let digest_v1 = compute_package_digest(&src_v1).unwrap();
+        lifecycle
+            .preview_install(&src_v1, "deckydemo", &digest_v1)
+            .unwrap()
+            .commit_with_grants(Some(owner), &store)
+            .unwrap();
+
+        store.insert(owner, "DeckyDemo", "1.0.0", "run", &"1".repeat(64));
+        store.insert(owner, "OtherPlugin", "1.0.0", "run", &"2".repeat(64));
+
+        // Compensating rollback restores live dir if state persistence fails.
+        let plan_fail = lifecycle.preview_uninstall("DeckyDemo").unwrap();
+        assert_eq!(plan_fail.preview().operation, Operation::Uninstall);
+        assert!(plan_fail.preview().will_invalidate_grants);
+        arm_save_failure();
+        assert!(plan_fail.commit_with_grants(Some(owner), &store).is_err());
+        assert!(tmp.path().join("plugins/deckydemo/dist/index.js").exists());
+
+        // Successful uninstall removes plugin directory, state record, and only its grants.
+        let plan_ok = lifecycle.preview_uninstall("DeckyDemo").unwrap();
+        let outcome = plan_ok.commit_with_grants(Some(owner), &store).unwrap();
+        assert_eq!(outcome.operation, Operation::Uninstall);
+        assert_eq!(outcome.plugin_name, "DeckyDemo");
+        assert_eq!(outcome.dir_name, "deckydemo");
+        assert_eq!(store.count_for(owner, "DeckyDemo"), 0);
+        assert_eq!(store.count_for(owner, "OtherPlugin"), 1);
+        assert!(!tmp.path().join("plugins/deckydemo").exists());
+        assert!(!lifecycle.load_state().unwrap().plugins.contains_key("DeckyDemo"));
+
+        // Odin3 NPU Power is unconditionally refused for uninstall.
+        let npu_live = tmp.path().join("plugins/odin3-npu-power");
+        write_plugin_fixture(&npu_live, ODIN3_NPU_POWER, "0.1.1", false, "export default 0;");
+        assert_eq!(
+            lifecycle.preview_uninstall(ODIN3_NPU_POWER).err(),
+            Some(StageError::ReadOnlyLocked)
+        );
+        assert_eq!(
+            lifecycle.find_plugin_dir(ODIN3_NPU_POWER).err(),
+            Some(StageError::ReadOnlyLocked)
+        );
+        assert!(npu_live.join("dist/index.js").exists());
+    }
+
+    fn build_zip_with_python(zip_path: &Path, script: &str) {
+        let status = std::process::Command::new("python3")
+            .arg("-I")
+            .arg("-B")
+            .arg("-c")
+            .arg(script)
+            .arg(zip_path)
+            .status()
+            .expect("python3 must be available to build test zip");
+        assert!(status.success(), "python3 test zip builder failed");
+    }
+
+    #[test]
+    fn safe_zip_extraction_installs_upgrades_and_rejects_zip_slip_symlinks_and_npu() {
+        let (tmp, lifecycle) = setup_homebrew();
+        let store = MockGrantStore::new();
+
+        // 1. Valid v1 ZIP installs cleanly.
+        let zip_v1 = tmp.path().join("demo-v1.zip");
+        build_zip_with_python(
+            &zip_v1,
+            r#"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as zf:
+    zf.writestr("demo-zip/plugin.json", '{"name":"ZipDemo","api_version":2,"author":"QA","flags":[]}')
+    zf.writestr("demo-zip/package.json", '{"version":"1.0.0"}')
+    zf.writestr("demo-zip/dist/index.js", 'export default "v1";')
+"#,
+        );
+        let install_plan = lifecycle.preview_install_zip(&zip_v1).unwrap();
+        assert_eq!(install_plan.preview().operation, Operation::Install);
+        assert_eq!(install_plan.preview().plugin_name, "ZipDemo");
+        let installed = install_plan.commit_with_grants(Some(5), &store).unwrap();
+        assert_eq!(installed.dir_name, "demo-zip");
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("plugins/demo-zip/dist/index.js")).unwrap(),
+            "export default \"v1\";"
+        );
+
+        // 2. Valid v2 ZIP upgrades atomically and preserves v1 backup.
+        let zip_v2 = tmp.path().join("demo-v2.zip");
+        build_zip_with_python(
+            &zip_v2,
+            r#"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as zf:
+    zf.writestr("demo-zip/plugin.json", '{"name":"ZipDemo","api_version":2,"author":"QA","flags":[]}')
+    zf.writestr("demo-zip/package.json", '{"version":"2.0.0"}')
+    zf.writestr("demo-zip/dist/index.js", 'export default "v2";')
+"#,
+        );
+        let upgrade_plan = lifecycle.preview_upgrade_zip(&zip_v2, "demo-zip").unwrap();
+        assert_eq!(upgrade_plan.preview().operation, Operation::Upgrade);
+        assert_eq!(upgrade_plan.preview().target.version, "2.0.0");
+        let upgraded = upgrade_plan.commit_with_grants(Some(5), &store).unwrap();
+        assert!(upgraded.backup.is_some());
+
+        // 3. Zip-slip traversal (`../escape.txt`) is rejected fail-closed.
+        let zip_slip = tmp.path().join("slip.zip");
+        build_zip_with_python(
+            &zip_slip,
+            r#"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as zf:
+    zf.writestr("../escape.txt", "evil")
+"#,
+        );
+        assert!(matches!(
+            lifecycle.preview_install_zip(&zip_slip),
+            Err(StageError::UnsafeFileType(_))
+        ));
+
+        // 4. Symlink entry inside ZIP is rejected fail-closed.
+        let zip_symlink = tmp.path().join("symlink.zip");
+        build_zip_with_python(
+            &zip_symlink,
+            r#"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as zf:
+    info = zipfile.ZipInfo("demo/leak.txt")
+    info.create_system = 3
+    info.external_attr = (0o120777 << 16)
+    zf.writestr(info, "/etc/passwd")
+"#,
+        );
+        assert!(matches!(
+            lifecycle.preview_install_zip(&zip_symlink),
+            Err(StageError::UnsafeFileType(_))
+        ));
+
+        // 5. ZIP containing Odin3 NPU Power is unconditionally refused.
+        let zip_npu = tmp.path().join("npu.zip");
+        build_zip_with_python(
+            &zip_npu,
+            r#"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as zf:
+    zf.writestr("safe/plugin.json", '{"name":"Odin3 NPU Power","api_version":1,"flags":[]}')
+    zf.writestr("safe/package.json", '{"version":"0.2.0"}')
+    zf.writestr("safe/dist/index.js", 'export default 0;')
+"#,
+        );
+        assert_eq!(
+            lifecycle.preview_install_zip(&zip_npu).err(),
+            Some(StageError::ReadOnlyLocked)
+        );
+    }
+
+    #[test]
+    fn store_zip_url_and_catalog_filter_validate_https_and_exclude_npu() {
+        assert!(validate_store_zip_url("https://plugins.deckbrew.xyz/plugins/123.zip").is_ok());
+        assert!(validate_store_zip_url("https://cdn.tzatzikiweeb.moe/file/steam-deck-homebrew/versions/abcd.zip").is_ok());
+        assert!(validate_store_zip_url("https://example.org/releases/plugin.zip").is_ok());
+        assert!(validate_store_zip_url("http://plugins.deckbrew.xyz/a.zip").is_err());
+        assert!(validate_store_zip_url("https://127.0.0.1/a.zip").is_err());
+        assert!(validate_store_zip_url("https://localhost/a.zip").is_err());
+        assert!(validate_store_zip_url("https://user:pass@plugins.deckbrew.xyz/a.zip").is_err());
+        assert_eq!(
+            validate_store_zip_url("https://example.org/run/vela-npu/power/a.zip"),
+            Err(StageError::ReadOnlyLocked)
+        );
+
+        let catalog_json = br#"[
+            {"name":"Odin3 NPU Power","author":"Locked","versions":[{"name":"0.2.0","hash":"aaaa1111"}]},
+            {"name":"CSS Loader","author":"DeckThemes","versions":[{"name":"2.1.0","hash":"bbbb2222"}]}
+        ]"#;
+        let parsed = parse_store_catalog_json(catalog_json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "CSS Loader");
+        assert_eq!(parsed[0].version, "2.1.0");
+        assert!(parsed[0].download_url.starts_with(DECKY_STORE_CDN_PREFIX));
     }
 }

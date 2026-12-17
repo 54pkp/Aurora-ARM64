@@ -24,8 +24,12 @@ pub(super) enum Intent {
     Select(Selection),
     Refresh,
     Grants,
+    InstallLocalZip,
+    InstallStore,
     Review(Choice),
+    Update,
     Rollback,
+    Uninstall,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +171,7 @@ pub(super) fn message(notice: Notice) -> Option<&'static str> {
                 staging::Operation::Install => t!("Plugin installed. Refresh to verify Loader state."),
                 staging::Operation::Upgrade => t!("Plugin upgraded. Previous version backed up for rollback."),
                 staging::Operation::Rollback => t!("Plugin rolled back to the verified backup."),
+                staging::Operation::Uninstall => t!("Plugin uninstalled. Saved permissions cleared."),
             },
         },
         Notice::StageFailed(failure) => stage_failure_message(failure),
@@ -206,6 +211,24 @@ pub(super) fn list(
     }
     if show_grants && rows.button(qa_id(GRANTS_BTN), icons::GEAR, t!("Saved permissions"), "", false) {
         return Some(Intent::Grants);
+    }
+    if rows.button(
+        qa_id("decky-manage-install-zip"),
+        icons::PACKAGE,
+        t!("Install plugin (Local ZIP)"),
+        "",
+        false,
+    ) {
+        return Some(Intent::InstallLocalZip);
+    }
+    if rows.button(
+        qa_id("decky-manage-install-store"),
+        icons::STORE,
+        t!("Install plugin (Store)"),
+        "",
+        false,
+    ) {
+        return Some(Intent::InstallStore);
     }
     let catalog = catalog?;
     if let Some(record) = catalog.local.version.as_deref().filter(|v| displayable(v)) {
@@ -638,6 +661,53 @@ impl Catalog {
         )
     }
 
+    pub(super) fn uninstall_target(&self, selected: Selection) -> Result<String, staging::StageError> {
+        if !self.complete() {
+            return Err(staging::StageError::PreconditionChanged);
+        }
+        let name = match selected {
+            Selection::Loader(index) => self
+                .entries()
+                .get(index)
+                .map(|e| e.name.as_str())
+                .ok_or(staging::StageError::NotInstalled)?,
+            Selection::Local(index) => self
+                .local
+                .plugins
+                .get(index)
+                .map(|p| p.name.as_str())
+                .ok_or(staging::StageError::NotInstalled)?,
+        };
+        if staging::is_npu_locked(name) {
+            return Err(staging::StageError::ReadOnlyLocked);
+        }
+        if !displayable(name) {
+            return Err(staging::StageError::CorruptManifest("invalid plugin name"));
+        }
+        Ok(name.to_owned())
+    }
+
+    pub(super) fn update_target(&self, selected: Option<usize>) -> Result<String, staging::StageError> {
+        let index = selected.ok_or(staging::StageError::NotInstalled)?;
+        let entry = self
+            .entries()
+            .get(index)
+            .ok_or(staging::StageError::NotInstalled)?;
+        if staging::is_npu_locked(&entry.name) {
+            return Err(staging::StageError::ReadOnlyLocked);
+        }
+        if !self.complete() {
+            return Err(staging::StageError::PreconditionChanged);
+        }
+        let (_, plugin) = self
+            .plugin(index)
+            .map_err(|_| staging::StageError::PreconditionChanged)?;
+        if staging::is_npu_locked(&plugin.name) {
+            return Err(staging::StageError::ReadOnlyLocked);
+        }
+        Ok(entry.name.clone())
+    }
+
     pub(super) fn details(&self, rows: &mut DrawerRows<'_>, selected: Selection) -> Option<Intent> {
         rows.note(t!("Details reflect the last refresh. Refresh to check for changes."));
         if rows.button(
@@ -660,6 +730,17 @@ impl Catalog {
                     rows.note(t!(
                         "Odin3 NPU Power is strictly read-only. Write and lifecycle controls are disabled."
                     ));
+                } else if self.complete()
+                    && displayable(&p.name)
+                    && rows.button(
+                        local_id(p).with("uninstall"),
+                        icons::TRASH,
+                        t!("Uninstall plugin"),
+                        "",
+                        true,
+                    )
+                {
+                    return Some(Intent::Uninstall);
                 }
                 return None;
             }
@@ -751,6 +832,15 @@ impl Catalog {
                 {
                     rows.note(&t!("Verified package #{hash}", hash = short_hash(&record.active.sha256)));
                 }
+                if rows.button(
+                    selected_id(entry).with("update"),
+                    icons::DOWNLOAD,
+                    t!("Update plugin"),
+                    "",
+                    false,
+                ) {
+                    return Some(Intent::Update);
+                }
                 if let Some(backup_ver) = controls.rollback_version.as_deref() {
                     rows.note(&t!("Rollback backup available: {version}", version = backup_ver));
                     if rows.button(
@@ -764,6 +854,15 @@ impl Catalog {
                     }
                 } else if self.staging_record(&entry.name).is_some() {
                     rows.note(t!("No rollback backup saved yet."));
+                }
+                if rows.button(
+                    selected_id(entry).with("uninstall"),
+                    icons::TRASH,
+                    t!("Uninstall plugin"),
+                    "",
+                    true,
+                ) {
+                    return Some(Intent::Uninstall);
                 }
             }
         }
@@ -898,6 +997,7 @@ impl StageReview {
             staging::Operation::Install => (t!("Confirm install"), t!("Install plugin"), icons::DOWNLOAD),
             staging::Operation::Upgrade => (t!("Confirm upgrade"), t!("Upgrade plugin"), icons::DOWNLOAD),
             staging::Operation::Rollback => (t!("Confirm rollback"), t!("Roll back plugin"), icons::RESTORE),
+            staging::Operation::Uninstall => (t!("Confirm uninstall"), t!("Uninstall plugin"), icons::TRASH),
         };
         rows.heading(heading);
         let name = if displayable(&preview.plugin_name) {
@@ -910,7 +1010,9 @@ impl StageReview {
         } else {
             t!("Unknown")
         };
-        let identity = if let Some(current_pkg) = &preview.current {
+        let identity = if preview.operation == staging::Operation::Uninstall {
+            t!("{name} · {version}", name = name, version = target_ver)
+        } else if let Some(current_pkg) = &preview.current {
             let from_ver = if displayable(&current_pkg.version) {
                 current_pkg.version.as_str()
             } else {
@@ -921,6 +1023,10 @@ impl StageReview {
             t!("{name} · {version}", name = name, version = target_ver)
         };
         detail_text(rows, &identity);
+        rows.note(&t!(
+            "Verified package #{hash}",
+            hash = short_hash(&preview.target.sha256)
+        ));
         if preview.root_escalated {
             rows.note(t!("This version newly requests root access."));
         } else if preview.requests_root {

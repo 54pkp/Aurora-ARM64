@@ -178,3 +178,65 @@ fn decky_plugin_order_persists_in_aurora_prefs_and_merges_new_plugins_at_end() {
     let local_names: Vec<&str> = inv.plugins.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(local_names, ["Alpha", "Gamma", "Beta", "00-New", "Delta"]);
 }
+
+#[tokio::test]
+async fn rollback_commit_clears_quarantine_and_uninstall_notice_is_localized() {
+    let plugin = "QuarantinedRollbackTarget";
+    let _ = clear_plugin_quarantine(plugin);
+    for _ in 0..super::super::health_guard::MAX_CRASHES {
+        let _ = record_runtime_crash(plugin);
+    }
+    assert!(plugin_is_quarantined(plugin));
+
+    let mut page = Management::default();
+    let mut section = SectionState::default();
+    page.open(&mut section);
+
+    let (tx, rx) = mpsc::channel();
+    let task = tokio::spawn(std::future::pending::<()>());
+    page.stage_pending = Some(StagePending {
+        task,
+        rx,
+        writing: true,
+        downloading: false,
+    });
+    tx.send(StageReply::Committed {
+        operation: staging::Operation::Rollback,
+        result: Ok(staging::CommitOutcome {
+            operation: staging::Operation::Rollback,
+            plugin_name: plugin.to_owned(),
+            dir_name: "quarantined-rollback".to_owned(),
+            active: staging::PackageIdentity {
+                name: plugin.to_owned(),
+                version: "1.0.0".to_owned(),
+                api_version: 1,
+                root: false,
+                author: None,
+                sha256: "a".repeat(64),
+                file_count: 3,
+                total_bytes: 128,
+            },
+            backup: None,
+            grants: staging::GrantInvalidation::Cleared { revoked: 0 },
+        }),
+        catalog: None,
+    })
+    .unwrap();
+
+    assert_eq!(page.collect_stage(1), Some(BACK));
+    assert!(!plugin_is_quarantined(plugin));
+    assert!(plugin_can_load(plugin));
+    assert_eq!(
+        page.notice,
+        Notice::StageApplied {
+            operation: staging::Operation::Rollback,
+            grants: staging::GrantInvalidation::Cleared { revoked: 0 },
+        }
+    );
+
+    let uninstall_notice = controls::message(Notice::StageApplied {
+        operation: staging::Operation::Uninstall,
+        grants: staging::GrantInvalidation::Cleared { revoked: 1 },
+    });
+    assert!(uninstall_notice.is_some());
+}

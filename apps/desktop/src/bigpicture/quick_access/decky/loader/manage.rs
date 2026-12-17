@@ -398,6 +398,119 @@ impl Target {
     }
 }
 
+/// Post-commit Decky Loader synchronization operations dispatched strictly
+/// after a native staged disk commit succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in super::super) enum PostCommitSync {
+    Import,
+    Reload,
+    Uninstall,
+}
+
+fn has_npu_token(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 3 {
+        if !bytes[i..i + 3].eq_ignore_ascii_case(b"npu") {
+            continue;
+        }
+        let starts_token = i == 0
+            || !bytes[i - 1].is_ascii_alphabetic()
+            || (bytes[i].is_ascii_uppercase() && bytes[i - 1].is_ascii_lowercase())
+            || (bytes[i] == b'N' && bytes[i + 1] == b'p' && bytes[i + 2] == b'u');
+        let ends_token = i + 3 == bytes.len()
+            || !bytes[i + 3].is_ascii_alphabetic()
+            || (bytes[i + 3].is_ascii_uppercase() && bytes[i + 2].is_ascii_lowercase());
+        if starts_token || ends_token {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_npu_protected_target(value: &str) -> bool {
+    super::standard::HostSafetyPolicy::is_npu_plugin(value)
+        || value.trim().eq_ignore_ascii_case("Odin3 NPU Power")
+        || has_npu_token(value)
+        || super::standard::HostSafetyPolicy::is_forbidden_write_path(value)
+}
+
+/// Build the Decky Loader v3.3.1 JSON-RPC frame for post-commit lifecycle sync,
+/// unconditionally denying `Odin3 NPU Power` and `/run/vela-npu/power/`.
+pub(in super::super) fn post_commit_sync_message(
+    op: PostCommitSync,
+    plugin_name: &str,
+    dir_name: &str,
+    id: u64,
+) -> Result<Value, Failure> {
+    if is_npu_protected_target(plugin_name) || is_npu_protected_target(dir_name) {
+        return Err(Failure::Rejected);
+    }
+    if !valid_label(plugin_name)
+        || !valid_label(dir_name)
+        || dir_name.contains('/')
+        || dir_name.contains('\\')
+        || dir_name.contains("..")
+    {
+        return Err(Failure::Invalid);
+    }
+    let route = match op {
+        PostCommitSync::Import => "loader/import_plugin",
+        PostCommitSync::Reload => "loader/reload_plugin",
+        PostCommitSync::Uninstall => "utilities/uninstall_plugin",
+    };
+    Ok(json!({
+        "type": 0,
+        "id": id,
+        "route": route,
+        "args": [plugin_name],
+    }))
+}
+
+/// Notify Decky Loader over a short-lived WebSocket connection after an atomic
+/// staged disk commit succeeds. Unconditionally refuses `Odin3 NPU Power`.
+pub(in super::super) async fn sync_after_stage_commit(
+    op: PostCommitSync,
+    plugin_name: &str,
+    dir_name: &str,
+) -> Result<(), Failure> {
+    let _ = post_commit_sync_message(op, plugin_name, dir_name, 0)?;
+    let plugin_name = plugin_name.to_owned();
+    let dir_name = dir_name.to_owned();
+    protected(async move {
+        let mut ws = timeout(READ_TIMEOUT, connect()).await.map_err(|_| Failure::Timeout)??;
+        let id = request_id();
+        let payload = post_commit_sync_message(op, &plugin_name, &dir_name, id)?.to_string();
+        if payload.len() > LIMIT {
+            close(&mut ws).await;
+            return Err(Failure::Invalid);
+        }
+        let result = timeout(WRITE_TIMEOUT, async {
+            ws.send(Message::Text(payload.into()))
+                .await
+                .map_err(|_| Failure::Interrupted)?;
+            let mut wire = Wire {
+                socket: &mut ws,
+                expected: None,
+                observed: false,
+            };
+            loop {
+                if wire.receive(Some(id)).await?.is_some() {
+                    return Ok(());
+                }
+            }
+        })
+        .await
+        .map_err(|_| Failure::Timeout)
+        .and_then(|inner| inner);
+        close(&mut ws).await;
+        result
+    })
+    .await
+}
+
 /// Allowlisted `DeckyBackend.call` routes that may be invoked from the trusted
 /// host runtime after native user confirmation (Contract A4).
 pub(in super::super) const ALLOWLISTED_BACKEND_ROUTES: &[&str] = &[
