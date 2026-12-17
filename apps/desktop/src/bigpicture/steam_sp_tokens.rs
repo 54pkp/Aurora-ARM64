@@ -699,4 +699,21 @@ mod tests {
         assert_eq!(mesh.vertices[4].pos, pos2(110.0, 27.0));
         assert_eq!(mesh.vertices[5].pos, pos2(210.0, 27.0));
     }
+
+    #[test]
+    fn gradient_divider_ignores_non_finite_rects_without_panicking() {
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(Default::default(), |ui| {
+            let painter = ui.painter();
+            paint_steam_gradient_divider(
+                painter,
+                Rect::from_min_size(pos2(f32::NAN, 10.0), egui::vec2(100.0, 2.0)),
+            );
+            paint_steam_gradient_divider(
+                painter,
+                Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(f32::INFINITY, 2.0)),
+            );
+        });
+        assert!(output.shapes.is_empty(), "non-finite divider rects must emit zero shapes");
+    }
 }

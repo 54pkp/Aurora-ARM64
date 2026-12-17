@@ -25,7 +25,7 @@ use egui::{
 };
 use ui::{icons, widgets as w};
 
-use super::paint::{line, radius, text_width};
+use super::paint::{MIN_HIT_TARGET_PX, line, radius, text_width};
 
 // ---------------------------------------------------------------------------
 // SteamOS / Steam Deck Game Mode Palette & Geometry Constants
@@ -92,10 +92,17 @@ pub struct ViewportMetrics {
 impl ViewportMetrics {
     /// Create metrics from physical pixel dimensions and `pixels_per_point`.
     pub fn from_physical(physical_width: f32, physical_height: f32, scale_factor: f32) -> Self {
+        let w = if physical_width.is_finite() { physical_width.max(1.0) } else { 1280.0 };
+        let h = if physical_height.is_finite() { physical_height.max(1.0) } else { 720.0 };
+        let sf = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
         Self {
-            physical_width: physical_width.max(1.0),
-            physical_height: physical_height.max(1.0),
-            scale_factor: scale_factor.max(0.25),
+            physical_width: w,
+            physical_height: h,
+            scale_factor: sf,
         }
     }
 
@@ -123,22 +130,47 @@ impl ViewportMetrics {
     }
 }
 
+/// Clamp and sanitize a UI scale factor so `NaN`, `Inf`, or `<= 0.0` never corrupt geometry.
+#[inline]
+fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    }
+}
+
+/// Returns `true` when `rect` has strictly positive, finite coordinates.
+#[inline]
+fn rect_is_valid(rect: Rect) -> bool {
+    rect.is_positive()
+        && rect.min.x.is_finite()
+        && rect.min.y.is_finite()
+        && rect.max.x.is_finite()
+        && rect.max.y.is_finite()
+}
+
 /// Uniformly scale `rect` around its center by `factor`.
 #[inline]
 pub fn scale_rect_from_center(rect: Rect, factor: f32) -> Rect {
-    let f = factor.max(0.01);
+    let f = if factor.is_finite() && factor > 0.0 {
+        factor.clamp(0.01, 10.0)
+    } else {
+        1.0
+    };
     Rect::from_center_size(rect.center(), rect.size() * f)
 }
 
 /// Linearly interpolate between `a` and `b`.
 #[inline]
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t.clamp(0.0, 1.0)
+    let safe_t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    a + (b - a) * safe_t
 }
 
 /// Paint a smooth vertical linear gradient across `rect` from `top` to `bottom`.
 pub fn paint_vertical_gradient(painter: &Painter, rect: Rect, top: Color32, bottom: Color32) {
-    if !rect.is_positive() {
+    if !rect_is_valid(rect) {
         return;
     }
     let mut mesh = Mesh::default();
@@ -154,10 +186,14 @@ pub fn paint_vertical_gradient(painter: &Painter, rect: Rect, top: Color32, bott
 /// Paint the SteamOS / Steam Deck Game Mode focus ring: a single crisp `2.5px`
 /// white border paired with a subtle outer drop-glow shadow.
 pub fn paint_steam_focus_ring(painter: &Painter, rect: Rect, rounding: f32, strength: f32) {
-    let s = strength.clamp(0.0, 1.0);
-    if s <= 0.01 || !rect.is_positive() {
+    if !strength.is_finite() || !rect_is_valid(rect) {
         return;
     }
+    let s = strength.clamp(0.0, 1.0);
+    if s <= 0.01 {
+        return;
+    }
+    let safe_rounding = if rounding.is_finite() { rounding.max(0.0) } else { 0.0 };
     // Subtle outer drop-glow shadow (no second rect_stroke that could look like a double border).
     let halo_shadow = Shadow {
         offset: [0, 0],
@@ -165,13 +201,13 @@ pub fn paint_steam_focus_ring(painter: &Painter, rect: Rect, rounding: f32, stre
         spread: 3,
         color: Color32::from_rgba_unmultiplied(185, 224, 255, (72.0 * s) as u8),
     };
-    painter.add(halo_shadow.as_shape(rect, radius(rounding)));
+    painter.add(halo_shadow.as_shape(rect, radius(safe_rounding)));
 
     // Single primary crisp 2.5px white SteamOS focus frame.
     let ring_width = FOCUS_RING_WIDTH + 0.5;
     painter.rect_stroke(
         rect.expand(1.0),
-        radius(rounding + 1.0),
+        radius(safe_rounding + 1.0),
         Stroke::new(ring_width, STEAM_TEXT_PRIMARY.gamma_multiply(s)),
         StrokeKind::Outside,
     );
@@ -184,7 +220,7 @@ pub fn paint_blurred_scrim_backdrop(
     art_urls: &[&str],
     accent_tint: Color32,
 ) {
-    if !rect.is_positive() {
+    if !rect_is_valid(rect) {
         return;
     }
     let painter = ui.painter();
@@ -330,10 +366,15 @@ pub fn compute_recent_carousel_layout(
     focus_expand_t: f32,
     config: &RecentCarouselConfig,
 ) -> RecentCarouselLayout {
-    let vw = viewport.width().max(320.0);
-    let vh = viewport.height().max(240.0);
-    let safe_vp = Rect::from_min_size(viewport.min, vec2(vw, vh));
-    let s = config.ui_scale.max(0.5);
+    let origin = if viewport.min.x.is_finite() && viewport.min.y.is_finite() {
+        viewport.min
+    } else {
+        pos2(0.0, 0.0)
+    };
+    let vw = if viewport.width().is_finite() { viewport.width().max(320.0) } else { 1280.0 };
+    let vh = if viewport.height().is_finite() { viewport.height().max(240.0) } else { 720.0 };
+    let safe_vp = Rect::from_min_size(origin, vec2(vw, vh));
+    let s = sanitize_scale(config.ui_scale);
 
     let side_margin = (config.side_margin * s).min(vw * 0.12);
     let top_offset = (config.top_offset * s).min(vh * 0.25);
@@ -373,7 +414,7 @@ pub fn compute_recent_carousel_layout(
     }
 
     let focused_idx = focused_index.min(card_count - 1);
-    let expand_t = focus_expand_t.clamp(0.0, 1.0);
+    let expand_t = if focus_expand_t.is_finite() { focus_expand_t.clamp(0.0, 1.0) } else { 0.0 };
     let portrait_w = row_h * CAPSULE_PORTRAIT_RATIO;
     let hero_ratio = lerp(CAPSULE_PORTRAIT_RATIO, config.hero_aspect.ratio(), expand_t);
     let hero_w = row_h * hero_ratio;
@@ -464,11 +505,12 @@ pub fn paint_recent_carousel_card(
     focus_strength: f32,
     rounding: f32,
 ) {
-    if !card.base_rect.is_positive() {
+    if !rect_is_valid(card.base_rect) {
         return;
     }
     let painter = ui.painter();
-    let r = radius(rounding);
+    let safe_rounding = if rounding.is_finite() { rounding.max(0.0) } else { 0.0 };
+    let r = radius(safe_rounding);
 
     // Elevation shadow.
     let drop = Shadow {
@@ -546,8 +588,9 @@ pub fn paint_recent_carousel_card(
         painter.circle_filled(card.badge_rect.center(), 4.5, STEAM_INSTALL_BLUE);
     }
 
-    if focus_strength > 0.01 {
-        paint_steam_focus_ring(painter, card.base_rect, rounding, focus_strength);
+    let safe_focus = if focus_strength.is_finite() { focus_strength.clamp(0.0, 1.0) } else { 0.0 };
+    if safe_focus > 0.01 {
+        paint_steam_focus_ring(painter, card.base_rect, safe_rounding, safe_focus);
     }
 }
 
@@ -697,8 +740,13 @@ pub struct LibraryGridItemState<'a> {
 /// (`1280x800` logical) produce exactly **5 columns** with `48px` side margins
 /// and `20px` column gaps (`~220.8px` card width).
 pub fn responsive_library_columns(content_width: f32, col_gap: f32, ui_scale: f32) -> usize {
-    let s = ui_scale.max(0.5);
-    let gap = col_gap.max(4.0);
+    let s = sanitize_scale(ui_scale);
+    let gap = if col_gap.is_finite() { col_gap.max(4.0) } else { 16.0 };
+    let content_width = if content_width.is_finite() && content_width > 0.0 {
+        content_width
+    } else {
+        1184.0
+    };
     let mut target_card_w = 220.0 * s;
     // On wide high-PPI surfaces (e.g. 1920x1080 with Big Picture scale s ~= 2.07),
     // cap target_card_w so >= 5 columns fit cleanly instead of collapsing to 4.
@@ -718,20 +766,29 @@ pub fn compute_library_grid_layout(
     focused_index: Option<usize>,
     config: &LibraryGridConfig,
 ) -> LibraryGridLayout {
-    let vw = viewport.width().max(320.0);
-    let vh = viewport.height().max(240.0);
-    let safe_vp = Rect::from_min_size(viewport.min, vec2(vw, vh));
-    let s = config.ui_scale.max(0.5);
+    let origin = if viewport.min.x.is_finite() && viewport.min.y.is_finite() {
+        viewport.min
+    } else {
+        pos2(0.0, 0.0)
+    };
+    let vw = if viewport.width().is_finite() { viewport.width().max(320.0) } else { 1280.0 };
+    let vh = if viewport.height().is_finite() { viewport.height().max(240.0) } else { 720.0 };
+    let safe_vp = Rect::from_min_size(origin, vec2(vw, vh));
+    let s = sanitize_scale(config.ui_scale);
 
     let side_margin = (config.side_margin * s).min(vw * 0.12);
     let content_w = (vw - side_margin * 2.0).max(200.0);
     let top_offset = (config.top_offset * s).min(vh * 0.25);
-    let tab_bar_h = (config.tab_bar_height * s).max(28.0);
+    let tab_bar_h = (config.tab_bar_height * s).max(MIN_HIT_TARGET_PX);
     let tab_gap = (config.tab_gap * s).max(4.0);
     let grid_top_gap = (config.grid_top_gap * s).max(8.0);
     let col_gap = (config.col_gap * s).max(8.0);
     let row_gap = (config.row_gap * s).max(8.0);
-    let focus_zoom = config.focus_zoom.max(1.0);
+    let focus_zoom = if config.focus_zoom.is_finite() {
+        config.focus_zoom.clamp(1.0, 2.0)
+    } else {
+        GRID_FOCUS_ZOOM
+    };
 
     let tab_bar_rect = Rect::from_min_size(
         pos2(safe_vp.left() + side_margin, safe_vp.top() + top_offset),
@@ -881,6 +938,9 @@ pub fn paint_deck_compat_badge(
     radius_px: f32,
     compat: DeckCompatBadge,
 ) {
+    if !radius_px.is_finite() || radius_px <= 0.0 || !center.x.is_finite() || !center.y.is_finite() {
+        return;
+    }
     let (bg, glyph, fg) = match compat {
         DeckCompatBadge::Verified => (STEAM_DECK_VERIFIED, icons::CHECK, STEAM_BG_DARK),
         DeckCompatBadge::Playable => (STEAM_DECK_PLAYABLE, icons::INFO, STEAM_BG_DARK),
@@ -906,14 +966,15 @@ pub fn paint_library_grid_cell(
     focus_t: f32,
     rounding: f32,
 ) {
-    if !cell.base_rect.is_positive() {
+    if !rect_is_valid(cell.base_rect) {
         return;
     }
-    let t = focus_t.clamp(0.0, 1.0);
+    let t = if focus_t.is_finite() { focus_t.clamp(0.0, 1.0) } else { 0.0 };
     let zoom = lerp(1.0, cell.focused_rect.width() / cell.base_rect.width().max(1.0), t);
     let shown = scale_rect_from_center(cell.base_rect, zoom);
     let painter = ui.painter();
-    let r = radius(rounding);
+    let safe_rounding = if rounding.is_finite() { rounding.max(0.0) } else { 0.0 };
+    let r = radius(safe_rounding);
 
     // Elevation shadow.
     let drop = Shadow {
@@ -986,7 +1047,7 @@ pub fn paint_library_grid_cell(
     }
 
     if t > 0.01 {
-        paint_steam_focus_ring(painter, shown, rounding, t);
+        paint_steam_focus_ring(painter, shown, safe_rounding, t);
     }
 }
 
@@ -1113,13 +1174,22 @@ pub fn compute_game_detail_layout(
     viewport: Rect,
     config: &GameDetailConfig,
 ) -> GameDetailLayout {
-    let vw = viewport.width().max(480.0);
-    let vh = viewport.height().max(320.0);
-    let safe_vp = Rect::from_min_size(viewport.min, vec2(vw, vh));
-    let s = config.ui_scale.max(0.5);
+    let origin = if viewport.min.x.is_finite() && viewport.min.y.is_finite() {
+        viewport.min
+    } else {
+        pos2(0.0, 0.0)
+    };
+    let vw = if viewport.width().is_finite() { viewport.width().max(480.0) } else { 1280.0 };
+    let vh = if viewport.height().is_finite() { viewport.height().max(320.0) } else { 720.0 };
+    let safe_vp = Rect::from_min_size(origin, vec2(vw, vh));
+    let s = sanitize_scale(config.ui_scale);
 
     let side_margin = (config.side_margin * s).min(vw * 0.1);
-    let hero_fraction = config.hero_height_fraction.clamp(0.2, 0.6);
+    let hero_fraction = if config.hero_height_fraction.is_finite() {
+        config.hero_height_fraction.clamp(0.2, 0.6)
+    } else {
+        DETAIL_HERO_HEIGHT_FRACTION
+    };
     let hero_h = (vh * hero_fraction).max(120.0);
     let hero_rect = Rect::from_min_size(safe_vp.min, vec2(vw, hero_h));
 
@@ -1146,14 +1216,18 @@ pub fn compute_game_detail_layout(
     );
     let strip_cy = action_strip_rect.center().y;
 
-    let cta_h = (config.cta_height * s).min(strip_h - 8.0).max(34.0);
+    let cta_h = (config.cta_height * s)
+        .max(MIN_HIT_TARGET_PX)
+        .min((strip_h - 8.0).max(MIN_HIT_TARGET_PX.min(strip_h)));
     let cta_w = (config.cta_width * s).min(vw * 0.28).max(120.0);
     let cta_rect = Rect::from_min_size(
         pos2(safe_vp.left() + side_margin, strip_cy - cta_h * 0.5),
         vec2(cta_w, cta_h),
     );
 
-    let icon_size = (config.icon_button_size * s).min(strip_h - 10.0).max(30.0);
+    let icon_size = (config.icon_button_size * s)
+        .max(MIN_HIT_TARGET_PX)
+        .min((strip_h - 10.0).max(MIN_HIT_TARGET_PX.min(strip_h)));
     let icon_gap = (config.icon_button_gap * s).max(6.0);
     let icons_total_w = icon_size * 4.0 + icon_gap * 3.0;
     let icons_start_x = safe_vp.right() - side_margin - icons_total_w;
@@ -1664,5 +1738,109 @@ mod tests {
         assert_eq!(strokes.len(), 1, "must draw exactly one crisp white focus stroke");
         assert!((strokes[0].0 - (FOCUS_RING_WIDTH + 0.5)).abs() < 1e-4);
         assert_eq!(strokes[0].1, STEAM_TEXT_PRIMARY);
+    }
+
+    #[test]
+    fn library_tabs_and_detail_controls_meet_44px_across_scales() {
+        let vp = ViewportMetrics::handheld_1080p_150().logical_rect();
+        for scale in [0.67_f32, 1.0, 1.5, 0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let grid_cfg = LibraryGridConfig {
+                ui_scale: scale,
+                ..Default::default()
+            };
+            let grid = compute_library_grid_layout(vp, LibraryCategory::AllGames, 10, Some(0), &grid_cfg);
+            assert!(
+                grid.tab_bar_rect.height() >= MIN_HIT_TARGET_PX - 1e-3,
+                "scale={scale:?}: library tab bar height {:.2} < 44px",
+                grid.tab_bar_rect.height()
+            );
+            for tab in &grid.tabs {
+                assert!(is_positive_rect(tab.rect));
+                assert!(
+                    tab.rect.height() >= MIN_HIT_TARGET_PX - 1e-3,
+                    "scale={scale:?}: library tab {:?} height {:.2} < 44px",
+                    tab.category,
+                    tab.rect.height()
+                );
+            }
+            let base_rects: Vec<Rect> = grid.cells.iter().map(|c| c.base_rect).collect();
+            assert_no_overlaps(&base_rects, "scaled library grid cells");
+
+            let detail_cfg = GameDetailConfig {
+                ui_scale: scale,
+                ..Default::default()
+            };
+            let detail = compute_game_detail_layout(vp, &detail_cfg);
+            assert!(
+                detail.cta_rect.height() >= MIN_HIT_TARGET_PX - 1e-3,
+                "scale={scale:?}: detail CTA height {:.2} < 44px",
+                detail.cta_rect.height()
+            );
+            for (action, rect) in detail.icon_button_rects {
+                assert!(
+                    rect.height() >= MIN_HIT_TARGET_PX - 1e-3
+                        && rect.width() >= MIN_HIT_TARGET_PX - 1e-3,
+                    "scale={scale:?}: detail icon {action:?} size {:?} < 44px",
+                    rect.size()
+                );
+            }
+
+            let carousel_cfg = RecentCarouselConfig {
+                ui_scale: scale,
+                ..Default::default()
+            };
+            let carousel = compute_recent_carousel_layout(vp, 5, 0, f32::NAN, &carousel_cfg);
+            assert_eq!(carousel.cards.len(), 5);
+            for card in &carousel.cards {
+                assert!(is_positive_rect(card.base_rect));
+            }
+        }
+    }
+
+    #[test]
+    fn focused_library_capsule_emits_single_white_focus_stroke_and_survives_nan() {
+        let ctx = egui::Context::default();
+        let vp = ViewportMetrics::handheld_1080p_150().logical_rect();
+        let layout = compute_library_grid_layout(
+            vp,
+            LibraryCategory::AllGames,
+            1,
+            Some(0),
+            &LibraryGridConfig::default(),
+        );
+        let item = LibraryGridItemState {
+            title: "Portal 2",
+            cover_urls: &[],
+            installed: true,
+            has_update: false,
+            deck_compat: DeckCompatBadge::Verified,
+        };
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |ui| {
+            paint_library_grid_cell(ui, &layout.cells[0], &item, 1.0, 4.0);
+        });
+        out.textures_delta.clear();
+        let strokes: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some((r.stroke.width, r.stroke.color)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(strokes.len(), 1, "focused library capsule must have strictly 1 white focus stroke (no double border)");
+        assert_eq!(strokes[0].1, STEAM_TEXT_PRIMARY);
+
+        // Non-finite focus_t and rounding must not panic or emit stray focus strokes.
+        let mut nan_out = ctx.run_ui(egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |ui| {
+            paint_library_grid_cell(ui, &layout.cells[0], &item, f32::NAN, f32::NAN);
+            paint_steam_focus_ring(ui.painter(), layout.cells[0].base_rect, f32::NAN, f32::NAN);
+        });
+        nan_out.textures_delta.clear();
+        let nan_strokes = nan_out
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0))
+            .count();
+        assert_eq!(nan_strokes, 0, "NaN focus strength must not emit a focus border");
     }
 }

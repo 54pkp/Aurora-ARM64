@@ -1187,4 +1187,56 @@ mod tests {
         assert_eq!(steam_palette::ACCENT_BLUE, Color32::from_rgb(0x1A, 0x9F, 0xFF));
         assert_eq!(steam_palette::PLAY_GREEN, Color32::from_rgb(0x59, 0xBF, 0x40));
     }
+
+    #[test]
+    fn aurora_default_leaves_legacy_theme_tokens_unmodified() {
+        let ctx = egui::Context::default();
+        let legacy = custom_aurora_baseline_style();
+        ctx.global_style_mut(|s| {
+            *s = legacy.clone();
+        });
+
+        let mut switcher = SteamSkinSwitcher::default();
+        assert_eq!(switcher.active_skin(), ActiveSkin::AuroraDefault);
+        assert!(switcher.active_skin().is_aurora_default());
+        assert!(!switcher.active_skin().is_steam_game_mode());
+        assert!(!switcher.style_patch().has_baseline());
+
+        // Applying or syncing AuroraDefault must leave every legacy visual, spacing,
+        // and text_style token 100% untouched.
+        switcher.sync_egui_style(&ctx);
+        assert!(!switcher.set_skin_and_apply_ctx(&ctx, ActiveSkin::AuroraDefault));
+        switcher.restore_ctx_baseline(&ctx);
+        assert!(!switcher.style_patch().has_baseline());
+        assert_style_visuals_and_spacing_eq(&ctx.global_style(), &legacy);
+        assert_eq!(ctx.global_style().text_styles, legacy.text_styles);
+
+        let mut style = legacy.clone();
+        assert!(!switcher.set_skin_and_apply_style(&mut style, ActiveSkin::AuroraDefault));
+        assert_style_visuals_and_spacing_eq(&style, &legacy);
+        assert_eq!(style.text_styles, legacy.text_styles);
+
+        // Every one of the 13 surfaces reports skin_active == false under AuroraDefault.
+        for surface in SteamSkinSurface::ALL {
+            assert!(!switcher.is_surface_skinned(surface));
+        }
+
+        // Cross-check canonical sp.css palette parity across steam_skin, steam_sp_tokens, and switch.
+        let sp_tokens = super::super::steam_skin::SteamSkinTokens::steam_game_mode();
+        assert_eq!(steam_palette::BG_MENU, super::super::steam_sp_tokens::SpPalette::GREYNEUTRAL_2);
+        assert_eq!(steam_palette::BG_BASE, super::super::steam_sp_tokens::SpPalette::GREYNEUTRAL_3);
+        assert_eq!(steam_palette::BG_PANEL, super::super::steam_sp_tokens::SpPalette::GREYNEUTRAL_6);
+        assert_eq!(steam_palette::BG_HOVER, super::super::steam_sp_tokens::SpPalette::GREYNEUTRAL_7);
+        assert_eq!(steam_palette::BORDER_SUBTLE, super::super::steam_sp_tokens::SpPalette::GREYNEUTRAL_8);
+        assert_eq!(steam_palette::ACCENT_BLUE, super::super::steam_sp_tokens::SpPalette::BLUE_8);
+        assert_eq!(steam_palette::PLAY_GREEN, super::super::steam_sp_tokens::SpPalette::PLAY_GREEN);
+        assert_eq!(steam_palette::FOCUS_WHITE, super::super::steam_sp_tokens::SpPalette::FOCUS_BG);
+        assert_eq!(steam_palette::BG_BASE, sp_tokens.surfaces.canvas);
+        assert_eq!(steam_palette::BG_PANEL, sp_tokens.surfaces.elevated_card);
+        assert_eq!(steam_palette::BG_HOVER, sp_tokens.surfaces.elevated_card_hover);
+        assert_eq!(steam_palette::BORDER_SUBTLE, sp_tokens.surfaces.divider);
+        assert_eq!(steam_palette::ACCENT_BLUE, sp_tokens.interactive.install_blue);
+        assert_eq!(steam_palette::PLAY_GREEN, sp_tokens.interactive.play_green);
+        assert_eq!(steam_palette::FOCUS_WHITE, sp_tokens.interactive.focused_button_fill);
+    }
 }
