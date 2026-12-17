@@ -11,6 +11,7 @@ use super::system::power::{
 use super::{BigPicture, Frame, Page, Tab, paint, quick_access};
 use client::Command;
 use egui::{Align2, Color32, CornerRadius, Id, Rangef, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use extensions::Action;
 use i18n::t;
 use model::{AppId, DownloadPhase, DownloadStatus, Persona, PersonaState, SteamId};
 use ui::{Theme, icons, widgets as w};
@@ -451,6 +452,25 @@ fn menu_id(key: &str) -> Id {
     Id::unique(("bp-menu", key))
 }
 
+/// Gate switching from Big Picture to Desktop Mode behind Family View PIN.
+///
+/// Returns `true` when `RestrictedSurface::DesktopSwitch` is locked, emitting
+/// the localized prompt toast and opening the `Unlock` PIN modal instead of
+/// leaving Big Picture unguarded. Never gates in-game "Return to game".
+fn gate_desktop_switch(bp: &mut BigPicture, actions: &mut Vec<Action>, now_secs: u64) -> bool {
+    if bp.in_game() {
+        return false;
+    }
+    if !bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::DesktopSwitch) {
+        return false;
+    }
+    actions.push(Action::Toast(
+        t!("Enter PIN to switch to Desktop").to_owned(),
+    ));
+    bp.open_pin_modal(super::pin_modal::PinModalPurpose::Unlock, now_secs);
+    true
+}
+
 pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let Some(mut menu) = bp.menu.take() else {
         return;
@@ -596,6 +616,12 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     }
     match action.filter(|_| active) {
         Some(MenuAction::View(view)) => {
+            if matches!(view, View::ConfirmLeave { .. })
+                && gate_desktop_switch(bp, f.actions, super::pin_modal::current_unix_secs())
+            {
+                ui.ctx().request_repaint();
+                return;
+            }
             if view == View::SystemPower {
                 bp.power.probe();
             }
@@ -661,6 +687,10 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         }
         Some(MenuAction::Fullscreen) => bp.toggle_fullscreen(ui.ctx()),
         Some(MenuAction::Leave) => {
+            if gate_desktop_switch(bp, f.actions, super::pin_modal::current_unix_secs()) {
+                ui.ctx().request_repaint();
+                return;
+            }
             bp.leave(ui.ctx());
             ui.ctx().request_repaint();
             return;
@@ -3271,5 +3301,57 @@ mod power_tests {
                 viewport.bottom()
             );
         }
+    }
+
+    #[test]
+    fn desktop_switch_is_gated_by_family_pin_when_locked() {
+        use super::super::system::family_pin::{
+            LockScreenPolicy, PinCode, PinLockController, PinLockRecord, PinVerifyOutcome,
+        };
+
+        let mut bp = BigPicture::default();
+        let mut actions = Vec::new();
+
+        // Unconfigured PIN allows switching to Desktop unblocked.
+        assert!(!gate_desktop_switch(&mut bp, &mut actions, 100));
+        assert!(actions.is_empty());
+        assert!(!bp.pin_modal_open());
+
+        // Configure and lock PIN with Desktop switch protection enabled.
+        let code = PinCode::from_digits("2580").expect("valid pin");
+        let rec = PinLockRecord::with_salt(&code, "0011223344556677", LockScreenPolicy::default());
+        bp.pin_controller = Some(PinLockController::from_record(rec));
+        bp.menu = Some(Menu::new(0.0));
+
+        assert!(gate_desktop_switch(&mut bp, &mut actions, 200));
+        assert!(bp.pin_modal_open());
+        assert!(bp.menu.is_none());
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Toast(msg)] if msg == t!("Enter PIN to switch to Desktop")
+        ));
+
+        // Disabling both lock_on_desktop_switch and restrict_store_and_settings allows switch.
+        bp.close_pin_modal();
+        actions.clear();
+        bp.pin_controller_mut().set_policy(LockScreenPolicy {
+            lock_on_wake: true,
+            lock_on_login: true,
+            lock_on_desktop_switch: false,
+            restrict_store_and_settings: false,
+        });
+        assert!(!gate_desktop_switch(&mut bp, &mut actions, 201));
+        assert!(actions.is_empty());
+        assert!(!bp.pin_modal_open());
+
+        // Re-enable policy, then unlock with PIN -> Desktop switch proceeds cleanly.
+        bp.pin_controller_mut().set_policy(LockScreenPolicy::default());
+        assert_eq!(
+            bp.pin_controller_mut().verify_pin(&code, 202),
+            PinVerifyOutcome::Unlocked
+        );
+        assert!(!gate_desktop_switch(&mut bp, &mut actions, 203));
+        assert!(actions.is_empty());
+        assert!(!bp.pin_modal_open());
     }
 }

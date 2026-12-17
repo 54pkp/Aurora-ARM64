@@ -58,9 +58,36 @@ enum ConfigureStage {
     ConfirmSecond { first_digits: Vec<PinInputKey> },
 }
 
-/// Focusable cell in the 3x4 numeric keypad + Confirm row.
+/// Input mode for the Family View PIN modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PinInputMode {
+    /// Traditional 3x4 numeric keypad (`0..=9`).
+    #[default]
+    Numeric,
+    /// Steam Deck Quick-PIN gamepad button sequence (`A/B/X/Y/LB/RB/LT/RT`).
+    QuickPin,
+}
+
+impl PinInputMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Numeric => t!("Numeric keypad (0-9)"),
+            Self::QuickPin => t!("Quick-PIN (Gamepad buttons)"),
+        }
+    }
+
+    pub(crate) const fn toggled(self) -> Self {
+        match self {
+            Self::Numeric => Self::QuickPin,
+            Self::QuickPin => Self::Numeric,
+        }
+    }
+}
+
+/// Focusable cell in the 3x4 numeric keypad + mode switch + Confirm row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeypadCell {
+    SwitchMode,
     Digit(u8), // 0..=9
     Backspace,
     Cancel,
@@ -75,8 +102,14 @@ impl KeypadCell {
         [Self::Backspace, Self::Digit(0), Self::Cancel],
     ];
 
+    const QUICK_PIN_GRID: [[PinInputKey; 4]; 2] = [
+        [PinInputKey::A, PinInputKey::B, PinInputKey::X, PinInputKey::Y],
+        [PinInputKey::Lb, PinInputKey::Rb, PinInputKey::Lt, PinInputKey::Rt],
+    ];
+
     fn coords(self) -> (usize, usize) {
         match self {
+            Self::SwitchMode => (5, 1),
             Self::Digit(1) => (0, 0),
             Self::Digit(2) => (0, 1),
             Self::Digit(3) => (0, 2),
@@ -97,13 +130,17 @@ impl KeypadCell {
     fn move_dir(self, dir: Dir) -> Self {
         let (row, col) = self.coords();
         match (self, dir) {
+            (Self::SwitchMode, Dir::Down) => Self::Digit(2),
+            (Self::SwitchMode, Dir::Left) => Self::Digit(1),
+            (Self::SwitchMode, Dir::Right) => Self::Digit(3),
+            (Self::SwitchMode, Dir::Up) => Self::SwitchMode,
             (Self::Confirm, Dir::Up) => Self::Digit(0),
             (Self::Confirm, Dir::Left) => Self::Backspace,
             (Self::Confirm, Dir::Right) => Self::Cancel,
             (Self::Confirm, Dir::Down) => Self::Confirm,
             (_, Dir::Up) => {
                 if row == 0 {
-                    Self::GRID[0][col]
+                    Self::SwitchMode
                 } else {
                     Self::GRID[row - 1][col]
                 }
@@ -149,6 +186,7 @@ enum PinFeedback {
 /// Native fullscreen gamepad PIN entry modal for Family View / Lock Screen.
 pub(crate) struct PinLockModal {
     purpose: PinModalPurpose,
+    input_mode: PinInputMode,
     stage: ConfigureStage,
     digits: Vec<PinInputKey>,
     focus: KeypadCell,
@@ -156,12 +194,16 @@ pub(crate) struct PinLockModal {
     opened_frame: Option<u64>,
     pending_presses: Vec<(Press, bool)>,
     feedback: Option<PinFeedback>,
+    persist_to_disk: bool,
+    persist_path: Option<std::path::PathBuf>,
+    status_notice: Option<&'static str>,
 }
 
 impl fmt::Debug for PinLockModal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PinLockModal")
             .field("purpose", &self.purpose)
+            .field("input_mode", &self.input_mode)
             .field("digits_len", &self.digits.len())
             .field("digits", &"<redacted>")
             .field("confirm_stage", &matches!(self.stage, ConfigureStage::ConfirmSecond { .. }))
@@ -183,6 +225,7 @@ impl PinLockModal {
     pub(crate) fn open(purpose: PinModalPurpose, now_secs: u64) -> Self {
         Self {
             purpose,
+            input_mode: PinInputMode::Numeric,
             stage: ConfigureStage::EnterFirst,
             digits: Vec::with_capacity(MAX_PIN_LEN),
             focus: KeypadCell::Digit(1),
@@ -190,6 +233,45 @@ impl PinLockModal {
             opened_frame: None,
             pending_presses: Vec::new(),
             feedback: None,
+            persist_to_disk: !cfg!(test),
+            persist_path: None,
+            status_notice: None,
+        }
+    }
+
+    pub(crate) fn input_mode(&self) -> PinInputMode {
+        self.input_mode
+    }
+
+    /// Toggle between Numeric (`0-9`) and Steam Deck Quick-PIN (`A/B/X/Y/LB/RB/LT/RT`) modes.
+    pub(crate) fn toggle_input_mode(&mut self) {
+        self.input_mode = self.input_mode.toggled();
+        self.focus = KeypadCell::Digit(1);
+    }
+
+    pub(crate) fn set_input_mode(&mut self, mode: PinInputMode) {
+        self.input_mode = mode;
+        self.focus = KeypadCell::Digit(1);
+    }
+
+    /// Last localized status notice emitted by the modal (e.g. after saving a PIN).
+    pub(crate) fn status_notice(&self) -> Option<&'static str> {
+        self.status_notice
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_persist_path(&mut self, path: std::path::PathBuf) {
+        self.persist_path = Some(path);
+        self.persist_to_disk = true;
+    }
+
+    fn persist_controller(&self, ctrl: &PinLockController) -> bool {
+        if let Some(path) = &self.persist_path {
+            ctrl.save_to_path(path).is_ok()
+        } else if self.persist_to_disk {
+            ctrl.save_to_disk().is_ok()
+        } else {
+            false
         }
     }
 
@@ -245,29 +327,36 @@ impl PinLockModal {
         self.digits.clear();
     }
 
-    /// Push a numeric digit (`0..=9`) into the entry buffer if below [`MAX_PIN_LEN`].
-    pub(crate) fn push_digit(&mut self, digit: u8, ctrl: &PinLockController, now_secs: u64) -> bool {
-        if digit > 9 || self.is_in_cooldown(ctrl, now_secs) {
+    /// Push any valid [`PinInputKey`] (numeric digit `0..=9` or Quick-PIN button)
+    /// into the entry buffer if below [`MAX_PIN_LEN`].
+    pub(crate) fn push_key(
+        &mut self,
+        key: PinInputKey,
+        ctrl: &PinLockController,
+        now_secs: u64,
+    ) -> bool {
+        if !key.is_valid() || self.is_in_cooldown(ctrl, now_secs) {
             return false;
         }
         if self.digits.len() >= MAX_PIN_LEN {
             return false;
         }
-        if let Some(key) = PinInputKey::digit(digit) {
-            self.digits.push(key);
-            if matches!(
-                self.feedback,
-                Some(PinFeedback::WrongAttempts { .. } | PinFeedback::ConfirmMismatch)
-            ) {
-                self.feedback = None;
-            }
-            if self.digits.len() == MAX_PIN_LEN {
-                self.focus = KeypadCell::Confirm;
-            }
-            true
-        } else {
-            false
+        self.digits.push(key);
+        if matches!(
+            self.feedback,
+            Some(PinFeedback::WrongAttempts { .. } | PinFeedback::ConfirmMismatch)
+        ) {
+            self.feedback = None;
         }
+        if self.digits.len() == MAX_PIN_LEN {
+            self.focus = KeypadCell::Confirm;
+        }
+        true
+    }
+
+    /// Push a numeric digit (`0..=9`) into the entry buffer if below [`MAX_PIN_LEN`].
+    pub(crate) fn push_digit(&mut self, digit: u8, ctrl: &PinLockController, now_secs: u64) -> bool {
+        PinInputKey::digit(digit).is_some_and(|key| self.push_key(key, ctrl, now_secs))
     }
 
     /// Remove the last entered digit. Returns `true` if a digit was removed.
@@ -321,7 +410,12 @@ impl PinLockModal {
             PinModalPurpose::Unlock => {
                 self.wipe_draft();
                 match ctrl.verify_pin(&code, now_secs) {
-                    PinVerifyOutcome::Unlocked | PinVerifyOutcome::NotConfigured => {
+                    PinVerifyOutcome::Unlocked => {
+                        let _ = self.persist_controller(ctrl);
+                        self.feedback = None;
+                        PinModalOutcome::Unlocked
+                    }
+                    PinVerifyOutcome::NotConfigured => {
                         self.feedback = None;
                         PinModalOutcome::Unlocked
                     }
@@ -329,12 +423,14 @@ impl PinLockModal {
                         attempts_until_cooldown,
                         ..
                     } => {
+                        let _ = self.persist_controller(ctrl);
                         self.feedback = Some(PinFeedback::WrongAttempts {
                             remaining: attempts_until_cooldown,
                         });
                         PinModalOutcome::Pending
                     }
                     PinVerifyOutcome::WrongPinCooldown { cooldown_secs, .. } => {
+                        let _ = self.persist_controller(ctrl);
                         self.feedback = Some(PinFeedback::Cooldown {
                             remaining_secs: cooldown_secs.max(1),
                         });
@@ -353,6 +449,7 @@ impl PinLockModal {
                 match ctrl.verify_pin(&code, now_secs) {
                     PinVerifyOutcome::Unlocked | PinVerifyOutcome::NotConfigured => {
                         ctrl.clear_pin();
+                        let _ = self.persist_controller(ctrl);
                         self.feedback = None;
                         PinModalOutcome::Disabled
                     }
@@ -360,12 +457,14 @@ impl PinLockModal {
                         attempts_until_cooldown,
                         ..
                     } => {
+                        let _ = self.persist_controller(ctrl);
                         self.feedback = Some(PinFeedback::WrongAttempts {
                             remaining: attempts_until_cooldown,
                         });
                         PinModalOutcome::Pending
                     }
                     PinVerifyOutcome::WrongPinCooldown { cooldown_secs, .. } => {
+                        let _ = self.persist_controller(ctrl);
                         self.feedback = Some(PinFeedback::Cooldown {
                             remaining_secs: cooldown_secs.max(1),
                         });
@@ -392,6 +491,8 @@ impl PinLockModal {
                     let matched = *first_digits == self.digits;
                     if matched {
                         ctrl.set_pin(&code);
+                        let _ = self.persist_controller(ctrl);
+                        self.status_notice = Some(t!("PIN saved securely on this device"));
                         self.wipe_draft();
                         self.feedback = None;
                         PinModalOutcome::Configured
@@ -413,6 +514,13 @@ impl PinLockModal {
         ctrl: &mut PinLockController,
         now_secs: u64,
     ) -> (PinModalOutcome, Option<Cue>) {
+        if matches!(press, Press::Select) {
+            self.toggle_input_mode();
+            return (PinModalOutcome::Pending, Some(Cue::FocusMove));
+        }
+        if self.input_mode == PinInputMode::QuickPin {
+            return self.apply_quick_pin_press(press, ctrl, now_secs);
+        }
         match press {
             Press::Move(dir) => {
                 self.focus = self.focus.move_dir(dir);
@@ -446,6 +554,55 @@ impl PinLockModal {
         }
     }
 
+    fn apply_quick_pin_press(
+        &mut self,
+        press: Press,
+        ctrl: &mut PinLockController,
+        now_secs: u64,
+    ) -> (PinModalOutcome, Option<Cue>) {
+        let quick_key = match press {
+            Press::A => Some(PinInputKey::A),
+            Press::B => Some(PinInputKey::B),
+            Press::X => Some(PinInputKey::X),
+            Press::Y => Some(PinInputKey::Y),
+            Press::Lb => Some(PinInputKey::Lb),
+            Press::Rb => Some(PinInputKey::Rb),
+            Press::Lt => Some(PinInputKey::Lt),
+            Press::Rt => Some(PinInputKey::Rt),
+            _ => None,
+        };
+        if let Some(key) = quick_key {
+            let ok = self.push_key(key, ctrl, now_secs);
+            return (
+                PinModalOutcome::Pending,
+                Some(if ok { Cue::Confirm } else { Cue::Back }),
+            );
+        }
+        match press {
+            Press::Start => {
+                if self.digits.len() >= MIN_PIN_LEN {
+                    let outcome = self.submit(ctrl, now_secs);
+                    let cue = match outcome {
+                        PinModalOutcome::Pending => Cue::Back,
+                        _ => Cue::Confirm,
+                    };
+                    (outcome, Some(cue))
+                } else {
+                    (PinModalOutcome::Pending, Some(Cue::Back))
+                }
+            }
+            Press::L3 => {
+                let outcome = self.handle_back();
+                (outcome, Some(Cue::Back))
+            }
+            Press::R3 | Press::Guide => {
+                self.wipe_draft();
+                (PinModalOutcome::Cancelled, Some(Cue::Back))
+            }
+            _ => (PinModalOutcome::Pending, None),
+        }
+    }
+
     fn activate_cell(
         &mut self,
         cell: KeypadCell,
@@ -453,6 +610,10 @@ impl PinLockModal {
         now_secs: u64,
     ) -> (PinModalOutcome, Option<Cue>) {
         match cell {
+            KeypadCell::SwitchMode => {
+                self.toggle_input_mode();
+                (PinModalOutcome::Pending, Some(Cue::FocusMove))
+            }
             KeypadCell::Digit(d) => {
                 let ok = self.push_digit(d, ctrl, now_secs);
                 (
@@ -539,10 +700,13 @@ impl PinLockModal {
             }
         }
 
-        // 2. Also accept direct physical keyboard digits (0-9) and Backspace when armed.
+        // 2. Also accept direct physical keyboard digits (0-9), Backspace, Tab (mode switch),
+        //    and Escape (cancel in Quick-PIN mode) when armed.
         if armed {
             let mut key_digits = Vec::new();
             let mut key_backspace = false;
+            let mut key_toggle_mode = false;
+            let mut key_escape_cancel = false;
             ctx.input(|i| {
                 for ev in &i.events {
                     let egui::Event::Key {
@@ -573,6 +737,14 @@ impl PinLockModal {
                             key_backspace = true;
                             None
                         }
+                        egui::Key::Tab => {
+                            key_toggle_mode = true;
+                            None
+                        }
+                        egui::Key::Escape if self.input_mode == PinInputMode::QuickPin => {
+                            key_escape_cancel = true;
+                            None
+                        }
                         _ => None,
                     };
                     if let Some(d) = digit {
@@ -580,6 +752,17 @@ impl PinLockModal {
                     }
                 }
             });
+            if key_toggle_mode {
+                self.toggle_input_mode();
+                nav_sound::play_with_policy(Cue::FocusMove, nav_policy);
+                ctx.request_repaint();
+            }
+            if key_escape_cancel {
+                self.wipe_draft();
+                nav_sound::play_with_policy(Cue::Back, nav_policy);
+                ctx.request_repaint();
+                return PinModalOutcome::Cancelled;
+            }
             for d in key_digits {
                 let ok = self.push_digit(d, ctrl, now_secs);
                 nav_sound::play_with_policy(if ok { Cue::Confirm } else { Cue::Back }, nav_policy);
@@ -620,14 +803,18 @@ impl PinLockModal {
         p.rect_filled(screen, CornerRadius::ZERO, backdrop_col);
 
         let cell_h = (52.0 * s).max(MIN_KEYPAD_CELL_PX);
+        let mode_h = (48.0 * s).max(MIN_KEYPAD_CELL_PX);
         let gap = (10.0 * s).max(6.0);
         let pad = (24.0 * s).max(16.0);
         let max_card_w = (screen.width() - pad * 2.0).max(260.0);
         let card_w = (440.0 * s).min(max_card_w);
-        let keypad_h = cell_h * 4.0 + gap * 3.0;
+        let keypad_h = match self.input_mode {
+            PinInputMode::Numeric => cell_h * 4.0 + gap * 3.0,
+            PinInputMode::QuickPin => cell_h * 3.0 + gap * 2.0,
+        };
         let confirm_h = (50.0 * s).max(MIN_KEYPAD_CELL_PX);
         let header_block_h = 132.0 * s;
-        let desired_h = pad * 2.0 + header_block_h + keypad_h + gap * 1.5 + confirm_h;
+        let desired_h = pad * 2.0 + header_block_h + mode_h + gap + keypad_h + gap * 1.5 + confirm_h;
         let max_card_h = (screen.height() - pad * 2.0).max(240.0);
         let card_h = desired_h.min(max_card_h);
         let card = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
@@ -698,7 +885,7 @@ impl PinLockModal {
         }
         y = dots_y + dot_r + 12.0 * s;
 
-        // Feedback line (wrong attempts remaining / cooldown countdown / confirm mismatch).
+        // Feedback line (wrong attempts remaining / cooldown countdown / confirm mismatch / saved notice).
         let feedback_text: Option<(String, Color32)> = match self.feedback {
             Some(PinFeedback::WrongAttempts { remaining }) => Some((
                 t!("Incorrect PIN. {n} attempts remaining.", n = remaining),
@@ -717,6 +904,9 @@ impl PinLockModal {
             Some(PinFeedback::ConfirmStepPrompt) => {
                 Some((t!("Enter your 4-6 digit PIN to unlock").to_owned(), accent))
             }
+            None if matches!(self.purpose, PinModalPurpose::ConfigureNew) => {
+                Some((t!("PIN saved securely on this device").to_owned(), body_fg))
+            }
             None => None,
         };
         if let Some((msg, col)) = feedback_text {
@@ -732,81 +922,226 @@ impl PinLockModal {
         }
         y += 28.0 * s;
 
-        // 3x4 numeric keypad grid (>= 48px cells).
-        let available_keypad_h = (inner.bottom() - y - confirm_h - gap * 1.5).max(cell_h * 2.0);
-        let eff_cell_h = ((available_keypad_h - gap * 3.0) / 4.0)
-            .min(cell_h)
-            .max(MIN_KEYPAD_CELL_PX);
-        let cell_w = ((inner.width() - gap * 2.0) / 3.0).max(MIN_KEYPAD_CELL_PX);
         let cell_radius = CornerRadius::same(if steam { 6 } else { 10 });
         let locked_out = cooldown_secs > 0;
-
         let mut clicked_cell: Option<KeypadCell> = None;
-        for (r_idx, row) in KeypadCell::GRID.iter().enumerate() {
-            for (c_idx, &cell) in row.iter().enumerate() {
-                let rect = Rect::from_min_size(
-                    pos2(
-                        inner.left() + c_idx as f32 * (cell_w + gap),
-                        y + r_idx as f32 * (eff_cell_h + gap),
-                    ),
-                    vec2(cell_w, eff_cell_h),
-                );
-                let enabled = match cell {
-                    KeypadCell::Digit(_) => !locked_out && self.digits.len() < MAX_PIN_LEN,
-                    KeypadCell::Backspace => !self.digits.is_empty(),
-                    KeypadCell::Cancel => true,
-                    KeypadCell::Confirm => !locked_out && self.digits.len() >= MIN_PIN_LEN,
-                };
-                let resp = ui.interact(rect, cell.id(), Sense::click());
-                if resp.hovered() && enabled {
-                    self.focus = cell;
+        let mut clicked_quick_key: Option<PinInputKey> = None;
+
+        // Input mode switcher bar (>= 48px height, toggles Numeric 0-9 <-> Quick-PIN gamepad buttons).
+        let mode_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), mode_h));
+        let mode_resp = ui.interact(mode_rect, KeypadCell::SwitchMode.id(), Sense::click());
+        if mode_resp.hovered() && self.input_mode == PinInputMode::Numeric {
+            self.focus = KeypadCell::SwitchMode;
+        }
+        if mode_resp.clicked() && armed {
+            clicked_cell = Some(KeypadCell::SwitchMode);
+        }
+        let mode_focused = self.input_mode == PinInputMode::Numeric
+            && self.focus == KeypadCell::SwitchMode;
+        let (m_fill, m_fg) = if mode_focused {
+            (focus_fill, focus_fg)
+        } else {
+            (btn_fill, btn_fg)
+        };
+        p.rect_filled(mode_rect, cell_radius, m_fill);
+        if mode_focused {
+            p.rect_stroke(
+                mode_rect,
+                cell_radius,
+                Stroke::new(2.0, accent),
+                StrokeKind::Outside,
+            );
+        } else {
+            p.rect_stroke(
+                mode_rect,
+                cell_radius,
+                Stroke::new(1.0, card_border),
+                StrokeKind::Inside,
+            );
+        }
+        let mode_label = format!("{}  ·  {}", self.input_mode.label(), t!("Switch input mode"));
+        paint::line(
+            &p,
+            mode_rect.center(),
+            Align2::CENTER_CENTER,
+            &mode_label,
+            w::font_semibold(14.5 * s),
+            m_fg,
+            mode_rect.width() - 16.0 * s,
+        );
+        y += mode_h + gap;
+
+        let confirm_y = match self.input_mode {
+            PinInputMode::Numeric => {
+                // 3x4 numeric keypad grid (>= 48px cells).
+                let available_keypad_h =
+                    (inner.bottom() - y - confirm_h - gap * 1.5).max(cell_h * 2.0);
+                let eff_cell_h = ((available_keypad_h - gap * 3.0) / 4.0)
+                    .min(cell_h)
+                    .max(MIN_KEYPAD_CELL_PX);
+                let cell_w = ((inner.width() - gap * 2.0) / 3.0).max(MIN_KEYPAD_CELL_PX);
+
+                for (r_idx, row) in KeypadCell::GRID.iter().enumerate() {
+                    for (c_idx, &cell) in row.iter().enumerate() {
+                        let rect = Rect::from_min_size(
+                            pos2(
+                                inner.left() + c_idx as f32 * (cell_w + gap),
+                                y + r_idx as f32 * (eff_cell_h + gap),
+                            ),
+                            vec2(cell_w, eff_cell_h),
+                        );
+                        let enabled = match cell {
+                            KeypadCell::SwitchMode => true,
+                            KeypadCell::Digit(_) => !locked_out && self.digits.len() < MAX_PIN_LEN,
+                            KeypadCell::Backspace => !self.digits.is_empty(),
+                            KeypadCell::Cancel => true,
+                            KeypadCell::Confirm => !locked_out && self.digits.len() >= MIN_PIN_LEN,
+                        };
+                        let resp = ui.interact(rect, cell.id(), Sense::click());
+                        if resp.hovered() && enabled {
+                            self.focus = cell;
+                        }
+                        if resp.clicked() && armed {
+                            self.focus = cell;
+                            clicked_cell = Some(cell);
+                        }
+                        let focused = self.focus == cell;
+                        let (fill, fg) = if !enabled && !focused {
+                            (disabled_fill, disabled_fg)
+                        } else if focused {
+                            (focus_fill, focus_fg)
+                        } else {
+                            (btn_fill, btn_fg)
+                        };
+                        p.rect_filled(rect, cell_radius, fill);
+                        if focused {
+                            p.rect_stroke(
+                                rect,
+                                cell_radius,
+                                Stroke::new(2.0, accent),
+                                StrokeKind::Outside,
+                            );
+                        }
+                        let label: &str = match cell {
+                            KeypadCell::SwitchMode => t!("Switch input mode"),
+                            KeypadCell::Digit(d) => PinInputKey::Digit(d).label(),
+                            KeypadCell::Backspace => icons::ARROW_LEFT,
+                            KeypadCell::Cancel => t!("Cancel"),
+                            KeypadCell::Confirm => t!("Confirm"),
+                        };
+                        let font = match cell {
+                            KeypadCell::Digit(_) => w::font_bold(22.0 * s),
+                            KeypadCell::Backspace => w::font(20.0 * s),
+                            _ => w::font_semibold(16.0 * s),
+                        };
+                        paint::line(
+                            &p,
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            label,
+                            font,
+                            fg,
+                            rect.width() - 8.0 * s,
+                        );
+                    }
                 }
-                if resp.clicked() && armed {
-                    self.focus = cell;
-                    clicked_cell = Some(cell);
+                y + 4.0 * eff_cell_h + 3.0 * gap + gap * 1.25
+            }
+            PinInputMode::QuickPin => {
+                // 2x4 Steam Deck Quick-PIN button grid (A/B/X/Y, LB/RB/LT/RT) + utility row (>= 48px cells).
+                let available_keypad_h =
+                    (inner.bottom() - y - confirm_h - gap * 1.5).max(cell_h * 2.0);
+                let eff_cell_h = ((available_keypad_h - gap * 2.0) / 3.0)
+                    .min(cell_h)
+                    .max(MIN_KEYPAD_CELL_PX);
+                let q_cell_w = ((inner.width() - gap * 3.0) / 4.0).max(MIN_KEYPAD_CELL_PX);
+                let can_push = !locked_out && self.digits.len() < MAX_PIN_LEN;
+
+                for (r_idx, row) in KeypadCell::QUICK_PIN_GRID.iter().enumerate() {
+                    for (c_idx, &key) in row.iter().enumerate() {
+                        let rect = Rect::from_min_size(
+                            pos2(
+                                inner.left() + c_idx as f32 * (q_cell_w + gap),
+                                y + r_idx as f32 * (eff_cell_h + gap),
+                            ),
+                            vec2(q_cell_w, eff_cell_h),
+                        );
+                        let resp = ui.interact(
+                            rect,
+                            Id::unique(("bp-pin-quick", r_idx, c_idx)),
+                            Sense::click(),
+                        );
+                        if resp.clicked() && armed && can_push {
+                            clicked_quick_key = Some(key);
+                        }
+                        let (fill, fg) = if !can_push {
+                            (disabled_fill, disabled_fg)
+                        } else if resp.hovered() {
+                            (focus_fill, focus_fg)
+                        } else {
+                            (btn_fill, btn_fg)
+                        };
+                        p.rect_filled(rect, cell_radius, fill);
+                        p.rect_stroke(
+                            rect,
+                            cell_radius,
+                            Stroke::new(if resp.hovered() { 2.0 } else { 1.0 }, if resp.hovered() { accent } else { card_border }),
+                            StrokeKind::Inside,
+                        );
+                        paint::line(
+                            &p,
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            key.label(),
+                            w::font_bold(19.0 * s),
+                            fg,
+                            rect.width() - 8.0 * s,
+                        );
+                    }
                 }
-                let focused = self.focus == cell;
-                let (fill, fg) = if !enabled && !focused {
-                    (disabled_fill, disabled_fg)
-                } else if focused {
-                    (focus_fill, focus_fg)
-                } else {
-                    (btn_fill, btn_fg)
-                };
-                p.rect_filled(rect, cell_radius, fill);
-                if focused {
-                    p.rect_stroke(
-                        rect,
-                        cell_radius,
-                        Stroke::new(2.0, accent),
-                        StrokeKind::Outside,
+
+                // Utility row: Backspace + Cancel (>= 48px height).
+                let util_y = y + 2.0 * (eff_cell_h + gap);
+                let util_w = ((inner.width() - gap) * 0.5).max(MIN_KEYPAD_CELL_PX);
+                for (idx, (cell, label, enabled)) in [
+                    (KeypadCell::Backspace, icons::ARROW_LEFT, !self.digits.is_empty()),
+                    (KeypadCell::Cancel, t!("Cancel"), true),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let rect = Rect::from_min_size(
+                        pos2(inner.left() + idx as f32 * (util_w + gap), util_y),
+                        vec2(util_w, eff_cell_h),
+                    );
+                    let resp = ui.interact(rect, cell.id(), Sense::click());
+                    if resp.clicked() && armed {
+                        clicked_cell = Some(cell);
+                    }
+                    let (fill, fg) = if !enabled {
+                        (disabled_fill, disabled_fg)
+                    } else if resp.hovered() {
+                        (focus_fill, focus_fg)
+                    } else {
+                        (btn_fill, btn_fg)
+                    };
+                    p.rect_filled(rect, cell_radius, fill);
+                    paint::line(
+                        &p,
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        w::font_semibold(16.0 * s),
+                        fg,
+                        rect.width() - 8.0 * s,
                     );
                 }
-                let label: &str = match cell {
-                    KeypadCell::Digit(d) => PinInputKey::Digit(d).label(),
-                    KeypadCell::Backspace => icons::ARROW_LEFT,
-                    KeypadCell::Cancel => t!("Cancel"),
-                    KeypadCell::Confirm => t!("Confirm"),
-                };
-                let font = match cell {
-                    KeypadCell::Digit(_) => w::font_bold(22.0 * s),
-                    KeypadCell::Backspace => w::font(20.0 * s),
-                    _ => w::font_semibold(16.0 * s),
-                };
-                paint::line(
-                    &p,
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    label,
-                    font,
-                    fg,
-                    rect.width() - 8.0 * s,
-                );
-            }
-        }
 
-        // Full-width Confirm button below the 3x4 keypad (>= 48px height).
-        let confirm_y = y + 4.0 * eff_cell_h + 3.0 * gap + gap * 1.25;
+                y + 3.0 * eff_cell_h + 2.0 * gap + gap * 1.25
+            }
+        };
+
+        // Full-width Confirm button below the keypad (>= 48px height).
         let confirm_rect = Rect::from_min_size(
             pos2(inner.left(), confirm_y),
             vec2(inner.width(), confirm_h),
@@ -820,7 +1155,8 @@ impl PinLockModal {
             self.focus = KeypadCell::Confirm;
             clicked_cell = Some(KeypadCell::Confirm);
         }
-        let confirm_focused = self.focus == KeypadCell::Confirm;
+        let confirm_focused = self.input_mode == PinInputMode::Numeric
+            && self.focus == KeypadCell::Confirm;
         let (c_fill, c_fg) = if !confirm_enabled {
             (disabled_fill, disabled_fg)
         } else if confirm_focused {
@@ -847,6 +1183,13 @@ impl PinLockModal {
             c_fg,
             confirm_rect.width() - 12.0 * s,
         );
+
+        if let Some(key) = clicked_quick_key {
+            let ok = self.push_key(key, ctrl, now_secs);
+            nav_sound::play_with_policy(if ok { Cue::Confirm } else { Cue::Back }, nav_policy);
+            ctx.request_repaint();
+            return PinModalOutcome::Pending;
+        }
 
         if let Some(cell) = clicked_cell {
             let (outcome, cue) = self.activate_cell(cell, ctrl, now_secs);
@@ -1034,5 +1377,129 @@ mod tests {
         assert!(!ctrl.is_configured());
         assert_eq!(ctrl.state(), PinLockState::Unlocked);
         assert_eq!(modal.entered_len(), 0);
+    }
+
+    #[test]
+    fn quick_pin_mode_toggle_and_button_sequence_entry() {
+        let mut ctrl = PinLockController::unconfigured();
+        let mut modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 1_000);
+        assert_eq!(modal.input_mode(), PinInputMode::Numeric);
+
+        // Navigate up from top keypad row to SwitchMode and press A to enter Quick-PIN mode.
+        let (out, _) = modal.apply_press(Press::Move(Dir::Up), &mut ctrl, 1_000);
+        assert_eq!(out, PinModalOutcome::Pending);
+        assert_eq!(modal.focused_cell(), KeypadCell::SwitchMode);
+        let (out, _) = modal.apply_press(Press::A, &mut ctrl, 1_000);
+        assert_eq!(out, PinModalOutcome::Pending);
+        assert_eq!(modal.input_mode(), PinInputMode::QuickPin);
+
+        // Select toggles back to Numeric and again to QuickPin.
+        let _ = modal.apply_press(Press::Select, &mut ctrl, 1_000);
+        assert_eq!(modal.input_mode(), PinInputMode::Numeric);
+        let _ = modal.apply_press(Press::Select, &mut ctrl, 1_000);
+        assert_eq!(modal.input_mode(), PinInputMode::QuickPin);
+
+        // Enter 4-button Quick-PIN sequence: LB, A, X, RT, then Start to advance.
+        for p in [Press::Lb, Press::A, Press::X, Press::Rt] {
+            let (outcome, _) = modal.apply_press(p, &mut ctrl, 1_001);
+            assert_eq!(outcome, PinModalOutcome::Pending);
+        }
+        assert_eq!(modal.entered_len(), 4);
+        let (outcome, _) = modal.apply_press(Press::Start, &mut ctrl, 1_001);
+        assert_eq!(outcome, PinModalOutcome::Pending);
+        assert!(matches!(modal.stage, ConfigureStage::ConfirmSecond { .. }));
+
+        // Confirm with the exact same Quick-PIN button sequence (testing L3 backspace too).
+        let _ = modal.apply_press(Press::Lb, &mut ctrl, 1_002);
+        let _ = modal.apply_press(Press::Y, &mut ctrl, 1_002); // mistake
+        let (back_out, _) = modal.apply_press(Press::L3, &mut ctrl, 1_002); // backspace
+        assert_eq!(back_out, PinModalOutcome::Pending);
+        assert_eq!(modal.entered_len(), 1);
+        for p in [Press::A, Press::X, Press::Rt] {
+            let _ = modal.apply_press(p, &mut ctrl, 1_002);
+        }
+        let (outcome, _) = modal.apply_press(Press::Start, &mut ctrl, 1_002);
+        assert_eq!(outcome, PinModalOutcome::Configured);
+        assert!(ctrl.is_configured());
+        assert_eq!(
+            modal.status_notice(),
+            Some(t!("PIN saved securely on this device"))
+        );
+
+        // Lock and unlock using the configured Quick-PIN sequence.
+        ctrl.lock();
+        assert_eq!(ctrl.state(), PinLockState::Locked);
+        let mut unlock = PinLockModal::open(PinModalPurpose::Unlock, 1_010);
+        unlock.set_input_mode(PinInputMode::QuickPin);
+        for p in [Press::Lb, Press::A, Press::X, Press::Rt] {
+            let (o, _) = unlock.apply_press(p, &mut ctrl, 1_010);
+            assert_eq!(o, PinModalOutcome::Pending);
+        }
+        let (outcome, _) = unlock.apply_press(Press::Start, &mut ctrl, 1_010);
+        assert_eq!(outcome, PinModalOutcome::Unlocked);
+        assert_eq!(ctrl.state(), PinLockState::Unlocked);
+
+        // R3 cancels cleanly in Quick-PIN mode.
+        let mut cancel_modal = PinLockModal::open(PinModalPurpose::Unlock, 1_020);
+        cancel_modal.set_input_mode(PinInputMode::QuickPin);
+        let _ = cancel_modal.apply_press(Press::B, &mut ctrl, 1_020);
+        let (cancelled, _) = cancel_modal.apply_press(Press::R3, &mut ctrl, 1_020);
+        assert_eq!(cancelled, PinModalOutcome::Cancelled);
+        assert_eq!(cancel_modal.entered_len(), 0);
+    }
+
+    #[test]
+    fn pin_modal_persists_configure_disable_and_lockout_to_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("aurora").join("family_pin.json");
+
+        // 1. ConfigureNew auto-persists salted hash to disk.
+        let mut ctrl = PinLockController::unconfigured();
+        let mut cfg_modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 2_000);
+        cfg_modal.set_persist_path(path.clone());
+        for d in [1, 3, 5, 7] {
+            assert!(cfg_modal.push_digit(d, &ctrl, 2_000));
+        }
+        assert_eq!(cfg_modal.submit(&mut ctrl, 2_000), PinModalOutcome::Pending);
+        for d in [1, 3, 5, 7] {
+            assert!(cfg_modal.push_digit(d, &ctrl, 2_001));
+        }
+        assert_eq!(cfg_modal.submit(&mut ctrl, 2_001), PinModalOutcome::Configured);
+        assert!(path.is_file());
+
+        let mut reloaded = PinLockController::load_from_path(&path, 2_002);
+        assert!(reloaded.is_configured());
+        assert_eq!(reloaded.state(), PinLockState::Locked);
+
+        // 2. Three failed unlock attempts auto-persist exponential cooldown lockout.
+        let mut unlock_modal = PinLockModal::open(PinModalPurpose::Unlock, 2_002);
+        unlock_modal.set_persist_path(path.clone());
+        for attempt_t in [2_002u64, 2_003, 2_004] {
+            for d in [0, 0, 0, 0] {
+                assert!(unlock_modal.push_digit(d, &reloaded, attempt_t));
+            }
+            assert_eq!(
+                unlock_modal.submit(&mut reloaded, attempt_t),
+                PinModalOutcome::Pending
+            );
+        }
+        assert!(matches!(reloaded.state(), PinLockState::CooldownUntil(2_009)));
+        let after_lockout = PinLockController::load_from_path(&path, 2_005);
+        assert_eq!(after_lockout.failed_attempts(), 3);
+        assert_eq!(after_lockout.state(), PinLockState::CooldownUntil(2_009));
+
+        // 3. VerifyToDisable after cooldown auto-persists cleared PIN.
+        let mut disable_modal = PinLockModal::open(PinModalPurpose::VerifyToDisable, 2_010);
+        disable_modal.set_persist_path(path.clone());
+        for d in [1, 3, 5, 7] {
+            assert!(disable_modal.push_digit(d, &reloaded, 2_010));
+        }
+        assert_eq!(
+            disable_modal.submit(&mut reloaded, 2_010),
+            PinModalOutcome::Disabled
+        );
+        let after_disable = PinLockController::load_from_path(&path, 2_011);
+        assert!(!after_disable.is_configured());
+        assert_eq!(after_disable.state(), PinLockState::Unlocked);
     }
 }

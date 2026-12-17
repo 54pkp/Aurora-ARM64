@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,8 +29,10 @@ pub(crate) const PIN_RECORD_VERSION: u32 = 1;
 const HASH_DOMAIN: &[u8] = b"aurora.bigpicture.family_pin.v1:";
 const SHA256_HEX_LEN: usize = 64;
 const SALT_BYTES: usize = 16;
+const MAX_PIN_FILE_BYTES: u64 = 64 * 1024;
 
 static SALT_COUNTER: AtomicU64 = AtomicU64::new(1);
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// A single PIN input key: numeric digit `0..=9` or Steam Deck quick-PIN button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -224,6 +228,8 @@ pub(crate) enum RestrictedSurface {
     Settings,
     Community,
     DesktopMode,
+    DesktopSwitch,
+    WakeLogin,
     Library,
 }
 
@@ -508,6 +514,131 @@ impl PinLockController {
         Self::from_record(PinLockRecord::default())
     }
 
+    /// Resolve the Aurora-local Family View PIN store path:
+    /// `$XDG_CONFIG_HOME/aurora/family_pin.json` (never touches Steam VDFs).
+    pub(crate) fn default_store_path() -> Option<PathBuf> {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return Some(PathBuf::from(xdg).join("aurora").join("family_pin.json"));
+        }
+        if let Some(base) = directories::BaseDirs::new() {
+            return Some(base.config_dir().join("aurora").join("family_pin.json"));
+        }
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join(".config").join("aurora").join("family_pin.json"))
+    }
+
+    /// Load a persisted [`PinLockController`] from `path` at `now_secs`.
+    ///
+    /// Falls back safely to [`Self::unconfigured`] when the file is missing,
+    /// oversized, a symlink, unreadable, or corrupt JSON.
+    pub(crate) fn load_from_path(path: &Path, now_secs: u64) -> Self {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return Self::unconfigured();
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PIN_FILE_BYTES {
+            return Self::unconfigured();
+        }
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::unconfigured();
+        };
+        match PinLockRecord::from_json(&raw) {
+            Ok(record) => Self::from_record_at(record, now_secs),
+            Err(_) => Self::unconfigured(),
+        }
+    }
+
+    /// Load a persisted [`PinLockController`] from [`Self::default_store_path`] at `now_secs`.
+    ///
+    /// Falls back safely to [`Self::unconfigured`] on missing or corrupt files.
+    pub(crate) fn load_from_disk(now_secs: u64) -> Self {
+        let Some(path) = Self::default_store_path() else {
+            return Self::unconfigured();
+        };
+        Self::load_from_path(&path, now_secs)
+    }
+
+    /// Atomically persist the salted SHA-256 PIN record, policy, and brute-force
+    /// cooldown state to `path` with POSIX `0600` permissions on Unix.
+    ///
+    /// Never writes plaintext PIN digits and refuses to write through symlinks.
+    pub(crate) fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write Family View PIN record through a symlink",
+            ));
+        }
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+
+        let json = self
+            .record
+            .to_json_pretty()
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("family_pin.json");
+        let pid = std::process::id();
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = opts.open(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(json.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        Ok(())
+    }
+
+    /// Atomically persist the Family View PIN record to [`Self::default_store_path`]
+    /// (`$XDG_CONFIG_HOME/aurora/family_pin.json`) with POSIX `0600` permissions on Linux.
+    pub(crate) fn save_to_disk(&self) -> std::io::Result<()> {
+        let path = Self::default_store_path().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "unable to resolve XDG config path for family_pin.json",
+            )
+        })?;
+        self.save_to_path(&path)
+    }
+
     pub(crate) fn record(&self) -> &PinLockRecord {
         &self.record
     }
@@ -675,9 +806,12 @@ impl PinLockController {
             RestrictedSurface::Store
             | RestrictedSurface::Settings
             | RestrictedSurface::Community => !self.record.policy.restrict_store_and_settings,
-            RestrictedSurface::DesktopMode => {
+            RestrictedSurface::DesktopMode | RestrictedSurface::DesktopSwitch => {
                 !(self.record.policy.lock_on_desktop_switch
                     || self.record.policy.restrict_store_and_settings)
+            }
+            RestrictedSurface::WakeLogin => {
+                !(self.record.policy.lock_on_wake || self.record.policy.lock_on_login)
             }
         }
     }
@@ -1281,5 +1415,117 @@ mod tests {
         assert_eq!(ctrl4.verify_pin(&correct, 1_025), PinVerifyOutcome::Unlocked);
         assert_eq!(ctrl4.record().failed_attempts(), 0);
         assert_eq!(ctrl4.record().cooldown_until_secs(), None);
+    }
+
+    #[test]
+    fn disk_persistence_round_trip_atomic_0600_and_zero_plaintext_pin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("aurora").join("family_pin.json");
+
+        let pin = PinCode::from_digits("7391").unwrap();
+        let wrong = PinCode::from_digits("0000").unwrap();
+        let policy = LockScreenPolicy {
+            lock_on_wake: true,
+            lock_on_login: true,
+            lock_on_desktop_switch: true,
+            restrict_store_and_settings: true,
+        };
+        let mut ctrl = PinLockController::from_record(PinLockRecord::new_with_pin(&pin, policy));
+        ctrl.verify_pin(&wrong, 1_000);
+        ctrl.verify_pin(&wrong, 1_001);
+        assert_eq!(ctrl.failed_attempts(), 2);
+
+        ctrl.save_to_path(&path).expect("atomic save_to_path");
+        assert!(path.is_file());
+
+        // Atomic write must leave no temporary sibling files behind.
+        let parent_entries: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(parent_entries, vec!["family_pin.json".to_string()]);
+
+        // Zero plaintext PIN in serialized file on disk.
+        let raw = std::fs::read_to_string(&path).expect("read persisted file");
+        assert!(!raw.contains("7391"));
+        assert!(raw.contains("\"pin_salt_hex\""));
+        assert!(raw.contains("\"pin_hash_hex\""));
+
+        // Verify strict 0600 POSIX permissions on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mode = std::fs::metadata(&path).expect("metadata").mode() & 0o777;
+            assert_eq!(mode, 0o600, "family_pin.json must be 0600 on Unix");
+        }
+
+        // Reload from disk and verify PIN, policy, and failed_attempts survive restart.
+        let mut reloaded = PinLockController::load_from_path(&path, 1_002);
+        assert!(reloaded.is_configured());
+        assert_eq!(reloaded.policy(), policy);
+        assert_eq!(reloaded.failed_attempts(), 2);
+        assert_eq!(reloaded.state(), PinLockState::Locked);
+        assert_eq!(reloaded.verify_pin(&pin, 1_002), PinVerifyOutcome::Unlocked);
+        assert_eq!(reloaded.failed_attempts(), 0);
+
+        // Overwrite atomically after clearing PIN and verify reload is unconfigured.
+        reloaded.clear_pin();
+        reloaded.save_to_path(&path).expect("atomic overwrite after clear");
+        let after_clear = PinLockController::load_from_path(&path, 1_010);
+        assert!(!after_clear.is_configured());
+        assert_eq!(after_clear.state(), PinLockState::Unlocked);
+    }
+
+    #[test]
+    fn corrupt_or_missing_disk_file_falls_back_to_unconfigured() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Missing file -> unconfigured.
+        let missing = dir.path().join("does_not_exist.json");
+        let ctrl_missing = PinLockController::load_from_path(&missing, 500);
+        assert!(!ctrl_missing.is_configured());
+        assert_eq!(ctrl_missing.state(), PinLockState::Unlocked);
+
+        // Corrupt JSON -> unconfigured.
+        let corrupt = dir.path().join("corrupt.json");
+        std::fs::write(&corrupt, "{not valid json!!!").expect("write corrupt");
+        let ctrl_corrupt = PinLockController::load_from_path(&corrupt, 500);
+        assert!(!ctrl_corrupt.is_configured());
+        assert_eq!(ctrl_corrupt.state(), PinLockState::Unlocked);
+
+        // Oversized file -> unconfigured.
+        let huge = dir.path().join("huge.json");
+        std::fs::write(&huge, vec![b' '; (MAX_PIN_FILE_BYTES as usize) + 16]).expect("write huge");
+        let ctrl_huge = PinLockController::load_from_path(&huge, 500);
+        assert!(!ctrl_huge.is_configured());
+        assert_eq!(ctrl_huge.state(), PinLockState::Unlocked);
+    }
+
+    #[test]
+    fn desktop_switch_and_wake_login_surfaces_respect_policy() {
+        let pin = PinCode::from_digits("2468").unwrap();
+        let mut ctrl = PinLockController::from_record(PinLockRecord::new_with_pin(
+            &pin,
+            LockScreenPolicy::default(),
+        ));
+
+        assert!(!ctrl.can_access_surface(RestrictedSurface::DesktopSwitch));
+        assert!(!ctrl.can_access_surface(RestrictedSurface::WakeLogin));
+
+        // Disabling wake/login lock unlocks WakeLogin while DesktopSwitch remains gated.
+        ctrl.set_policy(LockScreenPolicy {
+            lock_on_wake: false,
+            lock_on_login: false,
+            lock_on_desktop_switch: true,
+            restrict_store_and_settings: false,
+        });
+        assert!(!ctrl.can_access_surface(RestrictedSurface::DesktopSwitch));
+        assert!(ctrl.can_access_surface(RestrictedSurface::WakeLogin));
+
+        // Unlocking grants access to both surfaces.
+        assert_eq!(ctrl.verify_pin(&pin, 100), PinVerifyOutcome::Unlocked);
+        assert!(ctrl.can_access_surface(RestrictedSurface::DesktopSwitch));
+        assert!(ctrl.can_access_surface(RestrictedSurface::WakeLogin));
     }
 }
