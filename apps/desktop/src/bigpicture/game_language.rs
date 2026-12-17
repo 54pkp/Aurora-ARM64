@@ -2,9 +2,10 @@
 //! Only an explicit confirmation queues content. Reading this page never installs it.
 use super::paint;
 use super::screens::{compact_row, heading, with_library};
+use super::steam_skin::SpPalette;
 use super::{BigPicture, Frame, Page};
 use client::game_language::{choices, in_game_only};
-use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
 use model::{AppId, InstallState, InstalledGame, OwnedApp};
 use std::path::PathBuf;
@@ -147,7 +148,7 @@ impl Update {
 
 fn paragraph(ui: &Ui, f: &Frame, y: &mut f32, width: f32, text: &str) {
     let color = if f.is_steam_skin() {
-        Color32::from_rgb(0xb8, 0xbc, 0xbf)
+        SpPalette::GREYNEUTRAL_12
     } else {
         f.t.text_dim
     };
@@ -161,6 +162,40 @@ fn paragraph(ui: &Ui, f: &Frame, y: &mut f32, width: f32, text: &str) {
         usize::MAX,
     );
     *y = line.bottom() + 16.0 * f.s;
+}
+
+fn steam_lang_row_colors(
+    focused: bool,
+    selected: bool,
+) -> (egui::Color32, egui::Color32, egui::Color32, egui::Color32, egui::Color32) {
+    if focused {
+        (
+            SpPalette::FOCUS_BG,
+            SpPalette::FOCUS_INK,
+            SpPalette::GREYNEUTRAL_6,
+            SpPalette::FOCUS_BG,
+            SpPalette::FOCUS_INK,
+        )
+    } else {
+        let icon_color = if selected {
+            SpPalette::BLUE_8
+        } else {
+            SpPalette::GREYNEUTRAL_11
+        };
+        (
+            SpPalette::GREYNEUTRAL_6,
+            SpPalette::HIGH_EMPHASIS,
+            SpPalette::BLUE_8,
+            SpPalette::GREYNEUTRAL_8,
+            icon_color,
+        )
+    }
+}
+
+fn suppress_outer_ring_if_steam(bp: &mut BigPicture, steam_skin: bool, focused: bool) {
+    if steam_skin && focused {
+        bp.focus.hide_ring();
+    }
 }
 
 fn lang_row(
@@ -179,23 +214,10 @@ fn lang_row(
     }
     let s = f.s;
     let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
+    suppress_outer_ring_if_steam(bp, f.is_steam_skin(), hit.focused);
     let p = ui.painter();
     let r = paint::radius(4.0 * s);
-    let (fill, ink, sub_ink, border) = if hit.focused {
-        (
-            Color32::WHITE,
-            Color32::from_rgb(0x0e, 0x14, 0x1b),
-            Color32::from_rgb(0x23, 0x26, 0x2e),
-            Color32::WHITE,
-        )
-    } else {
-        (
-            Color32::from_rgb(0x23, 0x26, 0x2e),
-            Color32::from_rgb(0xdc, 0xde, 0xdf),
-            Color32::from_rgb(0x1a, 0x9f, 0xff),
-            Color32::from_rgb(0x3d, 0x44, 0x50),
-        )
-    };
+    let (fill, ink, sub_ink, border, icon_color) = steam_lang_row_colors(hit.focused, selected);
     p.rect_filled(rect, r, fill);
     p.rect_stroke(rect, r, Stroke::new(1.0, border), StrokeKind::Inside);
     if selected && !hit.focused {
@@ -203,7 +225,7 @@ fn lang_row(
             pos2(rect.left(), rect.top() + 6.0 * s),
             vec2(3.5 * s, (rect.height() - 12.0 * s).max(4.0)),
         );
-        p.rect_filled(accent, paint::radius(1.5), Color32::from_rgb(0x1a, 0x9f, 0xff));
+        p.rect_filled(accent, paint::radius(1.5), SpPalette::BLUE_8);
     }
     let cy = rect.center().y;
     let icon_x = rect.left() + 18.0 * s;
@@ -212,13 +234,7 @@ fn lang_row(
         Align2::LEFT_CENTER,
         icon,
         w::font(18.0 * s),
-        if hit.focused {
-            ink
-        } else if selected {
-            Color32::from_rgb(0x1a, 0x9f, 0xff)
-        } else {
-            Color32::from_rgb(0x8b, 0x92, 0x9a)
-        },
+        icon_color,
     );
     let status_w = if status.is_empty() {
         0.0
@@ -694,5 +710,72 @@ mod tests {
         assert!(!deliberate_activate(true, true, false, false, false));
         assert!(deliberate_activate(true, true, false, true, false));
         assert!(deliberate_activate(true, true, false, false, true));
+    }
+
+    #[test]
+    fn steam_skin_lang_row_uses_sp_palette_and_suppresses_outer_ring_only_in_steam_skin() {
+        assert_eq!(
+            steam_lang_row_colors(true, false),
+            (
+                SpPalette::FOCUS_BG,
+                SpPalette::FOCUS_INK,
+                SpPalette::GREYNEUTRAL_6,
+                SpPalette::FOCUS_BG,
+                SpPalette::FOCUS_INK,
+            )
+        );
+        assert_eq!(
+            steam_lang_row_colors(false, true),
+            (
+                SpPalette::GREYNEUTRAL_6,
+                SpPalette::HIGH_EMPHASIS,
+                SpPalette::BLUE_8,
+                SpPalette::GREYNEUTRAL_8,
+                SpPalette::BLUE_8,
+            )
+        );
+        assert_eq!(
+            steam_lang_row_colors(false, false),
+            (
+                SpPalette::GREYNEUTRAL_6,
+                SpPalette::HIGH_EMPHASIS,
+                SpPalette::BLUE_8,
+                SpPalette::GREYNEUTRAL_8,
+                SpPalette::GREYNEUTRAL_11,
+            )
+        );
+
+        let count_ring_shapes = |steam_skin: bool, focused_target: bool| -> usize {
+            let ctx = egui::Context::default();
+            if steam_skin {
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        Id::unique("aurora_active_skin"),
+                        crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+                    );
+                });
+            }
+            let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(320.0, 200.0));
+            let id = Id::unique("lang-row-ring-test");
+            let bounds = Rect::from_min_size(pos2(16.0, 40.0), vec2(280.0, 54.0));
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(id);
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                let hit = bp.focus.item(ui, id, bounds, screen, crate::bigpicture::focus::Place::Page);
+                suppress_outer_ring_if_steam(&mut bp, steam_skin, hit.focused && focused_target);
+                bp.focus.paint_ring(ui, &ui::Theme::default(), 1.0, 8.0, screen);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(&shape.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0))
+                .count()
+        };
+
+        assert_eq!(count_ring_shapes(true, true), 0);
+        assert!(count_ring_shapes(false, true) > 0);
+        assert!(count_ring_shapes(true, false) > 0);
     }
 }

@@ -298,6 +298,17 @@ pub(super) fn draw_draft_preview(
     strip_h + gap
 }
 
+fn apply_cell_focus_ring(bp: &mut BigPicture, cell: Rect, s: f32, steam_skin: bool, focused: bool) {
+    if !focused {
+        return;
+    }
+    if steam_skin {
+        bp.focus.hide_ring();
+    } else {
+        bp.focus.ring_around(cell, 10.0 * s);
+    }
+}
+
 /// Draw the 6-column focusable emoticon & emoji picker tray above the composer.
 /// Returns `(consumed_height, picked_token)`.
 #[allow(clippy::too_many_arguments)]
@@ -387,6 +398,7 @@ pub(super) fn draw_tray(
         let y = grid_top + row as f32 * (cell_h + gap);
         let cell = Rect::from_min_size(pos2(x, y), vec2(cell_w, cell_h));
         let hit = bp.focus.item(ui, item_id(idx), cell, ui.clip_rect(), Place::Page);
+        apply_cell_focus_ring(bp, cell, s, steam_skin, hit.focused);
 
         if steam_skin {
             let cell_fill = if hit.focused {
@@ -405,9 +417,6 @@ pub(super) fn draw_tray(
             }
         } else {
             p.rect_filled(cell, cell_rad, w::mix(f.t.surface, f.t.surface_hover, hit.glow));
-            if hit.focused {
-                bp.focus.ring_around(cell, 10.0 * s);
-            }
         }
 
         let fg = if steam_skin && hit.focused {
@@ -570,5 +579,41 @@ mod tests {
         let side = (22.0_f32 * 2.6).round();
         assert_eq!(min.x, side * 2.0 + 36.0);
         assert_eq!(min.y, side + 24.0);
+    }
+
+    #[test]
+    fn steam_skin_emoticon_cell_suppresses_outer_ring_only_when_steam_and_focused() {
+        let count_ring_shapes = |steam_skin: bool, focused_target: bool| -> usize {
+            let ctx = egui::Context::default();
+            if steam_skin {
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        Id::unique("aurora_active_skin"),
+                        crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+                    );
+                });
+            }
+            let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(320.0, 200.0));
+            let id = item_id(0);
+            let cell = Rect::from_min_size(pos2(16.0, 40.0), vec2(52.0, 52.0));
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(id);
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                let hit = bp.focus.item(ui, id, cell, screen, Place::Page);
+                apply_cell_focus_ring(&mut bp, cell, 1.0, steam_skin, hit.focused && focused_target);
+                bp.focus.paint_ring(ui, &ui::Theme::default(), 1.0, 10.0, screen);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(&shape.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0))
+                .count()
+        };
+
+        assert_eq!(count_ring_shapes(true, true), 0);
+        assert!(count_ring_shapes(false, true) > 0);
+        assert!(count_ring_shapes(true, false) > 0);
     }
 }
