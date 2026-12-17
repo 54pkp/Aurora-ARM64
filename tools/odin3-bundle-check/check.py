@@ -13,13 +13,16 @@ if __name__ == "__main__":
     # python3 -I intentionally omits the script directory. Only add our own.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from archive_guard import ArchiveError, inspect_archive, open_local_file
-from policy import CI, GUESTS, PRIVATE, CheckError, budget, layout, require
+from archive_guard import Archive, ArchiveError, inspect_archive, open_local_file
+from policy import (
+    CI, GUESTS, PRIVATE, CheckError, budget, check_guest, check_regular, layout, require
+)
 
 SCHEMA = "odin3-bundle-check-v1"
 
 
-def verify(sandbox, filename, *, sha256=None, available_bytes=None, guest_pins=None):
+def verify(sandbox, filename, *, sha256=None, available_bytes=None, guest_pins=None,
+           allow_ci_guests=False):
     """Check exactly two files in an explicitly designated offline workspace."""
     root = Path(sandbox)
     require(root.is_absolute() and ".." not in root.parts and
@@ -29,6 +32,8 @@ def verify(sandbox, filename, *, sha256=None, available_bytes=None, guest_pins=N
             "invalid-archive-name")
     require(sha256 is None or re.fullmatch(r"[0-9a-f]{64}", sha256),
             "invalid-sha256-pin")
+    require(type(allow_ci_guests) is bool, "invalid-guest-option")
+    require(not (allow_ci_guests and guest_pins is not None), "conflicting-guest-options")
     extended_headers = ()
     if guest_pins is not None:
         require(sha256 is not None, "guest-bundle-pin-required")
@@ -37,6 +42,8 @@ def verify(sandbox, filename, *, sha256=None, available_bytes=None, guest_pins=N
                 and len(set(guest_pins)) == 3, "invalid-guest-pins")
         guest_pins = tuple(guest_pins)
         extended_headers = tuple(PRIVATE + "/" + name for name in GUESTS)
+    elif allow_ci_guests:
+        extended_headers = tuple(CI + "/" + name for name in GUESTS)
     require(available_bytes is None or
             (type(available_bytes) is int and 0 <= available_bytes < 2**63),
             "invalid-space-limit")
@@ -48,7 +55,37 @@ def verify(sandbox, filename, *, sha256=None, available_bytes=None, guest_pins=N
         expected = sidecar[:64].decode("ascii")
         require(sha256 is None or sha256 == expected, "pin-mismatch")
         archive = inspect_archive(root / filename, expected, extended_headers=extended_headers)
-        profile = layout(archive, guest_pins=guest_pins, archive_pin=sha256)
+        layout_archive = archive
+        ci_guest_pair = False
+        if allow_ci_guests:
+            guest_paths = tuple(CI + "/" + name for name in GUESTS)
+            present = [path for path in guest_paths if path in archive.members]
+            if present:
+                require(len(present) == len(GUESTS), "missing-component")
+                m32 = archive.members[guest_paths[0]]
+                m64 = archive.members[guest_paths[1]]
+                for member, bits in ((m32, 32), (m64, 64)):
+                    check_regular(member, "data")
+                    check_guest(member, bits)
+                require(m32.sha256 != m64.sha256, "duplicate-guest-digest")
+                aurora_member = archive.members.get(CI + "/aurora")
+                if aurora_member is not None:
+                    require(aurora_member.sha256 not in (m32.sha256, m64.sha256),
+                            "guest-matches-host")
+                stripped = {
+                    name: member for name, member in archive.members.items()
+                    if name not in guest_paths
+                }
+                layout_archive = Archive(
+                    archive.sha256,
+                    archive.compressed_bytes,
+                    archive.expanded_bytes,
+                    stripped,
+                )
+                ci_guest_pair = True
+        profile = layout(layout_archive, guest_pins=guest_pins, archive_pin=sha256)
+        if ci_guest_pair:
+            profile["guest_pair"] = "ci-standalone-static-headers"
         # An optional cap can simulate less space, never manufacture extra room.
         free = shutil.disk_usage(root).free
         if available_bytes is not None:
@@ -79,11 +116,18 @@ def main(argv=None):
     p.add_argument("--guest-pins", nargs=3, action="append",
                    metavar=("AURORA_EXE_SHA256", "GUEST32_SHA256", "GUEST64_SHA256"),
                    help="private pair only, requires --sha256. First pin is Aurora/aurora, not host.json")
+    p.add_argument("--allow-ci-guests", action="store_true",
+                   help="allow verified top-level steamclient32.dll + steamclient64.dll pair in CI archive")
     p.add_argument("--available-bytes", type=int, help="cap the sandbox free-space estimate")
     args = p.parse_args(argv)
     if args.guest_pins is not None and len(args.guest_pins) != 1:
         p.error("pass --guest-pins only once")
-    if args.trial and any(x is not None for x in (args.file, args.sha256, args.available_bytes, args.guest_pins)):
+    if args.allow_ci_guests and args.guest_pins is not None:
+        p.error("--allow-ci-guests cannot be combined with --guest-pins")
+    if args.trial and (
+        any(x is not None for x in (args.file, args.sha256, args.available_bytes, args.guest_pins))
+        or args.allow_ci_guests
+    ):
         p.error("--trial takes no package or space options")
     result = {"schema": SCHEMA, "ok": False, "executed": False}
     try:
@@ -93,7 +137,8 @@ def main(argv=None):
         else:
             data = verify(args.sandbox, args.file if args.file is not None else CI + ".tar.gz",
                           sha256=args.sha256, available_bytes=args.available_bytes,
-                          guest_pins=args.guest_pins[0] if args.guest_pins else None)
+                          guest_pins=args.guest_pins[0] if args.guest_pins else None,
+                          allow_ci_guests=args.allow_ci_guests)
         result.update(data, ok=True)
     except CheckError as e:
         result.update(error=e.code, **e.details)
