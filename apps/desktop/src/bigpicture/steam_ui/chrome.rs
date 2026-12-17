@@ -1,0 +1,1604 @@
+//! SteamOS Game Mode global top bar (`40px`) and bottom action footer (`40px`).
+//!
+//! Matches empirical Odin 3 / SteamOS `sp.css` (`mod 30557`, `mod 61651`,
+//! `mod 11555`, `mod 35552`) measurements:
+//! - Strictly `40px` logical top bar with ZERO Aurora navigation tabs — left
+//!   flex-grow Search / Title container + right status cluster strictly L→R:
+//!   `[Download*] [Bell] [Recording*] [BT*] [Wi-Fi] [Battery % + 22px Icon*] [Clock] [32×32 Square Avatar]`.
+//! - Hero-page transparent-to-scrolled backdrop fade (`0.0 -> rgba(0,0,0,0.5)`),
+//!   opaque `#000000` on Settings / QAM / Main Menu / Modals / High-Contrast,
+//!   and forced visible backdrop when focus enters the top bar.
+//! - Strictly `40px` logical bottom action bar with `1px` center-peaked gradient
+//!   top hairline and crisp `25px` vector gamepad glyphs (zero leaked keyboard
+//!   strings in gamepad mode).
+
+use egui::{
+    Align2, Color32, CornerRadius, FontFamily, FontId, Id, Painter, Pos2, Rect, Sense, Stroke,
+    StrokeKind, Ui, pos2, vec2,
+};
+use i18n::t;
+use ui::{icons, widgets as w};
+
+use super::super::focus::Place;
+use super::super::input::Press;
+use super::super::paint::{self, GlyphFamily};
+use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
+use super::super::{BigPicture, Frame, Page, Tab, nav_sound, quick_access, screens};
+use super::glyphs::{self, GlyphStyle, SteamGlyph};
+use super::primitives;
+
+// ---------- Canonical Focus IDs (SSoT — shared by `mod.rs::is_bar_id` and `AuroraDefault`) ----------
+
+pub(crate) fn top_search_id() -> Id {
+    Id::unique("bp-top-search")
+}
+
+pub(crate) fn top_download_id() -> Id {
+    Id::unique("bp-top-download")
+}
+
+pub(crate) fn top_bell_id() -> Id {
+    Id::unique("bp-top-bell")
+}
+
+pub(crate) fn top_avatar_id() -> Id {
+    Id::unique("bp-top-avatar")
+}
+
+// ---------- Bar Height Helpers (used by `mod.rs::frame`, `mod.rs::toast_metrics`, `chrome.rs`) ----------
+
+/// Scaled logical height of the `40px` SteamOS Top Bar, clamped to `25%` of `screen.height()`.
+pub(crate) fn header_height(screen: Rect, scale: f32) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    let base = SpMetrics::HEADER_HEIGHT * s;
+    let max_h = if screen.height().is_finite() && screen.height() > 0.0 {
+        screen.height() * 0.25
+    } else {
+        base
+    };
+    base.min(max_h).max(0.0)
+}
+
+/// Scaled logical height of the `40px` SteamOS Bottom Action Bar, clamped to `25%` of `screen.height()`.
+pub(crate) fn footer_height(screen: Rect, scale: f32) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    let base = SpMetrics::FOOTER_HEIGHT * s;
+    let max_h = if screen.height().is_finite() && screen.height() > 0.0 {
+        screen.height() * 0.25
+    } else {
+        base
+    };
+    base.min(max_h).max(0.0)
+}
+
+// ---------- Pure Top Bar Geometry & Painter (headlessly unit-testable) ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum UserPresence {
+    #[default]
+    Online,
+    InGame,
+    Away,
+    Offline,
+}
+
+impl UserPresence {
+    const fn accent_color(self) -> Color32 {
+        match self {
+            Self::Online => SpPalette::FRIEND_ONLINE,
+            Self::InGame => SpPalette::FRIEND_IN_GAME,
+            Self::Away => SpPalette::AMBER,
+            Self::Offline => SpPalette::FRIEND_OFFLINE,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TopBarLayout {
+    pub bar_rect: Rect,
+    pub search_rect: Rect,
+    pub download_rect: Option<Rect>,
+    pub bell_rect: Rect,
+    pub recording_rect: Option<Rect>,
+    pub bt_rect: Option<Rect>,
+    pub wifi_rect: Rect,
+    pub battery_rect: Option<Rect>,
+    pub clock_rect: Rect,
+    pub avatar_rect: Rect,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TopBarState<'a> {
+    /// Normalized backdrop opacity `0.0..=1.0` (`0.0` transparent at Hero top; `1.0` = `rgba(0,0,0,0.5)`).
+    pub bg_opacity: f32,
+    /// When `true` (Settings / QAM / Menu / Modal / High-Contrast), paints solid `#000000`.
+    pub opaque: bool,
+    /// Optional subpage title displayed on the left when search is not focused (e.g. `None` on Home/Library/Detail).
+    pub page_title: Option<&'a str>,
+    pub search_focused: bool,
+    pub search_placeholder: &'a str,
+    pub download_summary: Option<(f32, &'a str)>,
+    pub download_focused: bool,
+    pub unread_notifications: usize,
+    pub bell_focused: bool,
+    pub is_recording: bool,
+    pub bluetooth_active: bool,
+    /// Wi-Fi signal strength `0..=4` (`0` draws disconnected slash).
+    pub wifi_strength: u8,
+    /// Host battery percentage `Some(0..=100)` when a battery is present.
+    pub battery_percent: Option<u8>,
+    pub battery_charging: bool,
+    pub clock_text: &'a str,
+    pub avatar_initials: &'a str,
+    pub presence: UserPresence,
+    pub avatar_focused: bool,
+    /// When `true`, skips drawing fallback monogram because caller painted real texture cover.
+    pub skip_avatar_fill: bool,
+}
+
+/// Compute pure, strictly non-overlapping `40px` Top Bar layout with ZERO Aurora nav tabs
+/// and right status cluster strictly L→R:
+/// `[Download*] [Bell] [Recording*] [BT*] [Wi-Fi] [Battery*] [Clock] [32×32 Square Avatar]`.
+pub(crate) fn compute_top_bar_layout(
+    screen: Rect,
+    scale: f32,
+    has_download: bool,
+    is_recording: bool,
+    has_bluetooth: bool,
+    has_battery: bool,
+) -> TopBarLayout {
+    let s = primitives::sanitize_scale(scale);
+    let safe_screen = if primitives::rect_is_finite(screen) {
+        screen
+    } else {
+        Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))
+    };
+
+    let bar_h = header_height(safe_screen, s);
+    let bar_rect = Rect::from_min_max(
+        safe_screen.min,
+        pos2(safe_screen.right(), safe_screen.top() + bar_h),
+    );
+    let cy = bar_rect.center().y;
+    let pad_right = (10.0 * s).min(bar_rect.width() * 0.04);
+    let pad_left = (bar_rect.width() * SpMetrics::PAGE_GUTTER_VW)
+        .clamp(8.0 * s, (bar_rect.width() * 0.08).max(8.0 * s));
+    let gap = (10.0 * s).min(bar_rect.width() * 0.015);
+
+    let mut rx = bar_rect.right() - pad_right;
+
+    // 8. Square 32×32px User Avatar (.CurrentUserAvatar).
+    let avatar_side = (SpMetrics::AVATAR_SIZE * s).min(bar_h).max(1.0);
+    let avatar_rect = Rect::from_min_size(
+        pos2(rx - avatar_side, cy - avatar_side * 0.5),
+        vec2(avatar_side, avatar_side),
+    );
+    rx = avatar_rect.left() - gap;
+
+    // 7. Tabular-nums Clock (.Clock).
+    let clock_w = (58.0 * s).min((bar_rect.width() * 0.12).max(24.0 * s));
+    let clock_h = (24.0 * s).min(bar_h).max(1.0);
+    let clock_rect = Rect::from_min_size(
+        pos2(rx - clock_w, cy - clock_h * 0.5),
+        vec2(clock_w, clock_h),
+    );
+    rx = clock_rect.left() - gap;
+
+    // 6. Optional Host Battery (% + 22px Icon).
+    let battery_rect = if has_battery {
+        let bat_w = (82.0 * s).min((bar_rect.width() * 0.14).max(40.0 * s));
+        let bat_h = (SpMetrics::HEADER_BATTERY_HEIGHT * s).min(bar_h).max(1.0);
+        let r = Rect::from_min_size(pos2(rx - bat_w, cy - bat_h * 0.5), vec2(bat_w, bat_h));
+        rx = r.left() - gap;
+        Some(r)
+    } else {
+        None
+    };
+
+    // 5. Wi-Fi Signal Icon (18px glyph in 22px slot).
+    let wifi_size = (SpMetrics::HEADER_ICON_SIZE * s + 4.0 * s).min(bar_h).max(1.0);
+    let wifi_rect = Rect::from_min_size(
+        pos2(rx - wifi_size, cy - wifi_size * 0.5),
+        vec2(wifi_size, wifi_size),
+    );
+    rx = wifi_rect.left() - gap;
+
+    // 4. Optional Bluetooth Indicator.
+    let bt_rect = if has_bluetooth {
+        let bt_size = (SpMetrics::HEADER_ICON_SIZE * s).min(bar_h).max(1.0);
+        let r = Rect::from_min_size(pos2(rx - bt_size, cy - bt_size * 0.5), vec2(bt_size, bt_size));
+        rx = r.left() - gap;
+        Some(r)
+    } else {
+        None
+    };
+
+    // 3. Optional Game Recording Indicator.
+    let recording_rect = if is_recording {
+        let rec_w = (22.0 * s).min(bar_h).max(1.0);
+        let rec_h = (SpMetrics::HEADER_ICON_SIZE * s).min(bar_h).max(1.0);
+        let r = Rect::from_min_size(pos2(rx - rec_w, cy - rec_h * 0.5), vec2(rec_w, rec_h));
+        rx = r.left() - gap;
+        Some(r)
+    } else {
+        None
+    };
+
+    // 2. Notification Bell (.NotificationsIcon).
+    let bell_side = (SpMetrics::AVATAR_SIZE * s).min(bar_h).max(1.0);
+    let bell_rect = Rect::from_min_size(
+        pos2(rx - bell_side, cy - bell_side * 0.5),
+        vec2(bell_side, bell_side),
+    );
+    rx = bell_rect.left() - gap;
+
+    // 1. Optional Download Progress Capsule (.HeaderDownloadContainer).
+    let download_rect = if has_download {
+        let dl_w = (72.0 * s).min((bar_rect.width() * 0.12).max(48.0 * s));
+        let dl_h = (28.0 * s).min((bar_h - 4.0 * s).max(1.0)).max(1.0);
+        let r = Rect::from_min_size(pos2(rx - dl_w, cy - dl_h * 0.5), vec2(dl_w, dl_h));
+        rx = r.left() - gap;
+        Some(r)
+    } else {
+        None
+    };
+
+    // Left flex-grow Search / Title Container (.SearchAndTitleContainer).
+    let search_h = (SpMetrics::AVATAR_SIZE * s).min(bar_h).max(1.0);
+    let search_right = (rx - 4.0 * s).max(bar_rect.left() + 1.0);
+    let search_left = (bar_rect.left() + pad_left).min((search_right - 1.0).max(bar_rect.left()));
+    let search_rect = Rect::from_min_max(
+        pos2(search_left, cy - search_h * 0.5),
+        pos2(search_right.max(search_left + 1.0), cy + search_h * 0.5),
+    )
+    .intersect(bar_rect);
+
+    TopBarLayout {
+        bar_rect,
+        search_rect,
+        download_rect,
+        bell_rect,
+        recording_rect,
+        bt_rect,
+        wifi_rect,
+        battery_rect,
+        clock_rect,
+        avatar_rect,
+    }
+}
+
+#[inline]
+fn tabular_status_font(scale: f32) -> FontId {
+    FontId::new(SpTypography::HEADER_STATUS * scale, FontFamily::Monospace)
+}
+
+/// Pure painter for the SteamOS `40px` Top Bar.
+pub(crate) fn paint_top_bar_chrome(
+    p: &Painter,
+    layout: &TopBarLayout,
+    state: &TopBarState<'_>,
+    scale: f32,
+) {
+    if !primitives::rect_is_finite(layout.bar_rect) {
+        return;
+    }
+    let s = primitives::sanitize_scale(scale);
+
+    // 1. Dynamic backdrop: solid `#000000` when opaque, else scroll-faded `rgba(0,0,0,0.5)`.
+    if state.opaque {
+        p.rect_filled(layout.bar_rect, CornerRadius::ZERO, SpPalette::FOOTER_QAM_BG);
+    } else {
+        let op = if state.bg_opacity.is_finite() {
+            state.bg_opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if op > 0.001 {
+            let bg = if op >= 0.999 {
+                SpPalette::BAR_TRANSLUCENT_BG
+            } else {
+                let a = (f32::from(SpPalette::BAR_TRANSLUCENT_BG.a()) * op)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                Color32::from_rgba_unmultiplied(0, 0, 0, a)
+            };
+            p.rect_filled(layout.bar_rect, CornerRadius::ZERO, bg);
+        }
+    }
+
+    // 2. Left Search / Title container.
+    if layout.search_rect.is_positive() {
+        paint_search_bar(
+            p,
+            layout.search_rect,
+            state.search_focused,
+            state.search_placeholder,
+            state.page_title,
+            s,
+        );
+    }
+
+    // 3. Optional Download progress capsule.
+    if let (Some(dl_rect), Some((progress, label))) = (layout.download_rect, state.download_summary)
+        && dl_rect.is_positive()
+    {
+        paint_download_capsule(p, dl_rect, label, progress, state.download_focused, s);
+    }
+
+    // 4. Notification bell cell.
+    if layout.bell_rect.is_positive() {
+        paint_bell_cell(p, layout.bell_rect, state.unread_notifications, state.bell_focused, s);
+    }
+
+    // 5. Optional Game Recording indicator.
+    if state.is_recording
+        && let Some(rec_rect) = layout.recording_rect
+        && rec_rect.is_positive()
+    {
+        paint_recording_indicator(p, rec_rect, s);
+    }
+
+    // 6. Optional Bluetooth indicator.
+    if state.bluetooth_active
+        && let Some(bt_rect) = layout.bt_rect
+        && bt_rect.is_positive()
+    {
+        paint_bluetooth_icon(p, bt_rect, s);
+    }
+
+    // 7. Wi-Fi signal bars.
+    if layout.wifi_rect.is_positive() {
+        paint_wifi_icon(p, layout.wifi_rect, state.wifi_strength, s);
+    }
+
+    // 8. Optional Host Battery (% + 22px icon).
+    if let (Some(bat_rect), Some(pct)) = (layout.battery_rect, state.battery_percent)
+        && bat_rect.is_positive()
+    {
+        paint_battery_indicator(p, bat_rect, pct, state.battery_charging, s);
+    }
+
+    // 9. Tabular-nums clock.
+    if layout.clock_rect.is_positive() {
+        paint::line(
+            p,
+            layout.clock_rect.center(),
+            Align2::CENTER_CENTER,
+            state.clock_text,
+            tabular_status_font(s),
+            SpPalette::HIGH_EMPHASIS,
+            layout.clock_rect.width(),
+        );
+    }
+
+    // 10. Square 32×32px user avatar with 2px micro-radius & focused cell inversion.
+    if layout.avatar_rect.is_positive() {
+        let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+        if state.avatar_focused {
+            let focus_cell = layout.avatar_rect.expand(2.0 * s).intersect(layout.bar_rect);
+            p.rect_filled(focus_cell, r_sm, SpPalette::FOCUS_BG);
+        }
+        if !state.skip_avatar_fill {
+            paint_avatar_fallback(p, layout.avatar_rect, state.avatar_initials, s);
+            paint_avatar_presence_border(p, layout.avatar_rect, state.presence, s);
+        }
+    }
+}
+
+fn paint_search_bar(
+    p: &Painter,
+    rect: Rect,
+    focused: bool,
+    placeholder: &str,
+    page_title: Option<&str>,
+    s: f32,
+) {
+    let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+    let cy = rect.center().y;
+    let icon_font = w::font(SpMetrics::HEADER_ICON_SIZE * s);
+
+    if focused {
+        p.rect_filled(rect, r_sm, SpPalette::FOCUS_BG);
+        let icon_pos = pos2(rect.left() + 10.0 * s, cy);
+        p.text(icon_pos, Align2::LEFT_CENTER, icons::SEARCH, icon_font, SpPalette::FOCUS_INK);
+        let text_x = rect.left() + 34.0 * s;
+        let max_w = (rect.right() - text_x - 10.0 * s).max(1.0);
+        paint::line(
+            p,
+            pos2(text_x, cy),
+            Align2::LEFT_CENTER,
+            placeholder,
+            w::font_medium(SpTypography::HEADER_SEARCH * s),
+            SpPalette::GREYNEUTRAL_11,
+            max_w,
+        );
+    } else {
+        if let Some(title) = page_title
+            && !title.is_empty()
+        {
+            let max_w = (rect.width() - 34.0 * s).max(1.0);
+            paint::line(
+                p,
+                pos2(rect.left(), cy),
+                Align2::LEFT_CENTER,
+                title,
+                w::font_semibold(SpTypography::HEADER_SEARCH * s),
+                SpPalette::FIELD_LABEL,
+                max_w,
+            );
+        }
+        let icon_pos = pos2(rect.right() - 8.0 * s, cy);
+        p.text(icon_pos, Align2::RIGHT_CENTER, icons::SEARCH, icon_font, SpPalette::HIGH_EMPHASIS);
+    }
+}
+
+fn paint_download_capsule(
+    p: &Painter,
+    rect: Rect,
+    label: &str,
+    progress: f32,
+    focused: bool,
+    s: f32,
+) {
+    let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+    let (bg, fg) = if focused {
+        (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
+    } else {
+        (SpPalette::SURFACE_TRANSLUCENT_15, SpPalette::HIGH_EMPHASIS)
+    };
+    p.rect_filled(rect, r_sm, bg);
+
+    let frac = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if !focused && frac > 0.005 {
+        let fill_rect = Rect::from_min_size(rect.min, vec2(rect.width() * frac, rect.height()));
+        p.with_clip_rect(fill_rect)
+            .rect_filled(rect, r_sm, SpPalette::BLUE_8.gamma_multiply(0.55));
+    }
+    if !focused {
+        p.rect_stroke(
+            rect,
+            r_sm,
+            Stroke::new(1.0, SpPalette::BLUE_8.gamma_multiply(0.75)),
+            StrokeKind::Inside,
+        );
+    }
+
+    let cy = rect.center().y;
+    p.text(
+        pos2(rect.left() + 8.0 * s, cy),
+        Align2::LEFT_CENTER,
+        icons::DOWNLOAD,
+        w::font(13.0 * s),
+        if focused { fg } else { SpPalette::BLUE_8 },
+    );
+    paint::line(
+        p,
+        pos2(rect.left() + 24.0 * s, cy),
+        Align2::LEFT_CENTER,
+        label,
+        w::font_bold((SpTypography::BADGE_TINY + 1.5) * s),
+        fg,
+        (rect.width() - 30.0 * s).max(1.0),
+    );
+}
+
+fn paint_bell_cell(p: &Painter, rect: Rect, unread: usize, focused: bool, s: f32) {
+    let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+    let fg = if focused {
+        p.rect_filled(rect, r_sm, SpPalette::FOCUS_BG);
+        SpPalette::FOCUS_INK
+    } else if unread > 0 {
+        SpPalette::HIGH_EMPHASIS
+    } else {
+        SpPalette::FIELD_LABEL
+    };
+
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        icons::BELL,
+        w::font(SpMetrics::HEADER_ICON_SIZE * s),
+        fg,
+    );
+
+    if unread > 0 {
+        let dot_pos = pos2(rect.center().x + 6.5 * s, rect.center().y - 6.5 * s);
+        let dot_r = (3.5 * s).clamp(2.5, 6.0);
+        p.circle_filled(dot_pos, dot_r, SpPalette::BLUE_8);
+    }
+}
+
+fn paint_recording_indicator(p: &Painter, rect: Rect, s: f32) {
+    let c = rect.center();
+    let outer_r = (6.5 * s).min(rect.width().min(rect.height()) * 0.45);
+    let inner_r = (4.0 * s).min(outer_r * 0.7);
+    p.circle_filled(c, outer_r, SpPalette::DESTRUCTIVE_RED.gamma_multiply(0.35));
+    p.circle_filled(c, inner_r, SpPalette::DESTRUCTIVE_RED);
+}
+
+fn paint_bluetooth_icon(p: &Painter, rect: Rect, s: f32) {
+    let stroke = Stroke::new((1.5 * s).clamp(1.0, 2.5), SpPalette::FIELD_LABEL);
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+    let top = rect.top() + 2.5 * s;
+    let bot = rect.bottom() - 2.5 * s;
+    let dx = (rect.width() * 0.30).max(2.5 * s);
+    let dy = ((bot - top) * 0.25).max(2.5 * s);
+    let pts = [
+        pos2(cx - dx * 0.85, cy - dy),
+        pos2(cx + dx, cy + dy),
+        pos2(cx, bot),
+        pos2(cx, top),
+        pos2(cx + dx, cy - dy),
+        pos2(cx - dx * 0.85, cy + dy),
+    ];
+    for pair in pts.windows(2) {
+        p.line_segment([pair[0], pair[1]], stroke);
+    }
+}
+
+fn paint_wifi_icon(p: &Painter, rect: Rect, strength: u8, s: f32) {
+    let bars = 4usize;
+    let gap = 2.0 * s;
+    let bar_w = ((rect.width() - gap * (bars as f32 - 1.0)) / bars as f32).max(2.0);
+    let bottom = rect.bottom() - 3.0 * s;
+    let max_h = (rect.height() - 6.0 * s).max(4.0);
+
+    for i in 0..bars {
+        let frac = (i as f32 + 1.0) / bars as f32;
+        let h = max_h * (0.30 + 0.70 * frac);
+        let x = rect.left() + i as f32 * (bar_w + gap);
+        let r = Rect::from_min_max(pos2(x, bottom - h), pos2(x + bar_w, bottom));
+        let active = (i as u8) < strength.min(4);
+        let color = if active {
+            SpPalette::HIGH_EMPHASIS
+        } else {
+            SpPalette::GREYNEUTRAL_11.gamma_multiply(0.35)
+        };
+        p.rect_filled(r, primitives::corner_radius(1.0 * s), color);
+    }
+
+    if strength == 0 {
+        p.line_segment(
+            [
+                pos2(rect.left() + 2.0 * s, rect.bottom() - 2.0 * s),
+                pos2(rect.right() - 2.0 * s, rect.top() + 2.0 * s),
+            ],
+            Stroke::new((1.5 * s).clamp(1.0, 2.5), SpPalette::DESTRUCTIVE_RED),
+        );
+    }
+}
+
+fn paint_battery_indicator(p: &Painter, rect: Rect, percent: u8, charging: bool, s: f32) {
+    let pct = percent.min(100);
+    let (fill_color, text_color) = if charging {
+        (SpPalette::PLAY_GREEN, SpPalette::HIGH_EMPHASIS)
+    } else if pct <= 10 {
+        (SpPalette::DESTRUCTIVE_RED, SpPalette::DESTRUCTIVE_RED)
+    } else if pct <= 20 {
+        (SpPalette::BATTERY_LOW_YELLOW, SpPalette::BATTERY_LOW_YELLOW)
+    } else {
+        (SpPalette::HIGH_EMPHASIS, SpPalette::HIGH_EMPHASIS)
+    };
+
+    let cy = rect.center().y;
+    let icon_h = (SpMetrics::HEADER_BATTERY_HEIGHT * s).min(rect.height());
+    let body_h = (icon_h * 0.62).clamp(8.0 * s, icon_h);
+    let body_w = (body_h * 1.75).min(rect.width() * 0.42);
+    let cap_w = (2.5 * s).max(1.5);
+    let cap_h = (body_h * 0.44).max(3.0 * s);
+
+    let cap_right = rect.right() - 2.0 * s;
+    let cap = Rect::from_min_size(pos2(cap_right - cap_w, cy - cap_h * 0.5), vec2(cap_w, cap_h));
+    let body = Rect::from_min_size(
+        pos2(cap.left() - 1.0 * s - body_w, cy - body_h * 0.5),
+        vec2(body_w, body_h),
+    );
+
+    // Tabular-nums percentage to the left of the battery icon.
+    let pct_right = body.left() - 5.0 * s;
+    let max_label_w = (pct_right - rect.left()).max(1.0);
+    let label = format!("{pct}%");
+    paint::line(
+        p,
+        pos2(pct_right, cy),
+        Align2::RIGHT_CENTER,
+        &label,
+        tabular_status_font(s),
+        text_color,
+        max_label_w,
+    );
+
+    // Battery outline + terminal cap + charge level fill.
+    let r_body = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+    p.rect_stroke(
+        body,
+        r_body,
+        Stroke::new((1.4 * s).clamp(1.0, 2.5), SpPalette::FIELD_LABEL),
+        StrokeKind::Inside,
+    );
+    p.rect_filled(cap, primitives::corner_radius(1.0 * s), SpPalette::FIELD_LABEL);
+
+    let inner = body.shrink(2.2 * s);
+    if inner.is_positive() && pct > 0 {
+        let level_w = (inner.width() * (f32::from(pct) / 100.0)).max(1.5 * s);
+        let level = Rect::from_min_size(inner.min, vec2(level_w, inner.height()));
+        p.rect_filled(level, primitives::corner_radius(1.0 * s), fill_color);
+    }
+
+    // Crisp vector charging bolt overlaid inside the battery body (zero font/emoji dependency).
+    if charging {
+        let bx = body.center().x;
+        let by = body.center().y;
+        let bw = body.width() * 0.16;
+        let bh = body.height() * 0.34;
+        let bolt = [
+            pos2(bx + bw * 0.45, by - bh),
+            pos2(bx - bw, by + bh * 0.12),
+            pos2(bx + bw * 0.15, by + bh * 0.12),
+            pos2(bx - bw * 0.45, by + bh),
+        ];
+        let bolt_stroke = Stroke::new((1.6 * s).clamp(1.0, 2.5), SpPalette::FOCUS_INK);
+        for pair in bolt.windows(2) {
+            p.line_segment([pair[0], pair[1]], bolt_stroke);
+        }
+    }
+}
+
+fn paint_avatar_fallback(p: &Painter, rect: Rect, initials: &str, s: f32) {
+    let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+    p.rect_filled(rect, r_sm, SpPalette::GREYNEUTRAL_7);
+    if !initials.is_empty() {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            initials,
+            w::font_bold(13.0 * s),
+            SpPalette::HIGH_EMPHASIS,
+        );
+    } else {
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            icons::USER,
+            w::font(15.0 * s),
+            SpPalette::HIGH_EMPHASIS,
+        );
+    }
+}
+
+fn paint_avatar_presence_border(p: &Painter, rect: Rect, presence: UserPresence, s: f32) {
+    let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+    let border_w = (2.0 * s).clamp(1.0, 3.0);
+    p.rect_stroke(
+        rect,
+        r_sm,
+        Stroke::new(border_w, presence.accent_color()),
+        StrokeKind::Inside,
+    );
+}
+
+/// Stateful Top Bar entry point called from `BigPicture::top_bar()` when `self.is_steam_skin()`.
+pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, screen: Rect) {
+    let s = f.s;
+    let dl_summary = super::super::active_download_summary(&f.app.state.downloads);
+    let is_recording = super::super::system::recording::RecordingManager::global()
+        .try_lock()
+        .ok()
+        .is_some_and(|m| m.is_recording());
+    let bt_active = bp.sys_status.bluetooth_active();
+    let battery_percent = bp.sys_status.battery_percent;
+
+    let layout = compute_top_bar_layout(
+        screen,
+        s,
+        dl_summary.is_some(),
+        is_recording,
+        bt_active,
+        battery_percent.is_some(),
+    );
+
+    // Register strictly the 4 canonical SteamOS focus targets (0 Aurora nav tabs).
+    let search_hit = bp.focus.item(ui, top_search_id(), layout.search_rect, screen, Place::Bar);
+    if search_hit.focused {
+        bp.focus.hide_ring();
+    }
+    if search_hit.activated {
+        bp.open(Page::Search, f.now);
+    }
+
+    let mut dl_focused = false;
+    if let Some(dl_rect) = layout.download_rect {
+        let dl_hit = bp.focus.item(ui, top_download_id(), dl_rect, screen, Place::Bar);
+        dl_focused = dl_hit.focused;
+        if dl_hit.focused {
+            bp.focus.hide_ring();
+        }
+        if dl_hit.activated {
+            bp.switch_tab(Tab::Downloads, f.now, true);
+            nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, bp.nav_sound_policy(f.app));
+        }
+    }
+
+    let bell_hit = bp.focus.item(ui, top_bell_id(), layout.bell_rect, screen, Place::Bar);
+    if bell_hit.focused {
+        bp.focus.hide_ring();
+    }
+    if bell_hit.activated {
+        bp.open_quick_access(&ui.ctx().clone(), quick_access::Section::Notifications, f.now);
+    }
+
+    let av_hit = bp.focus.item(ui, top_avatar_id(), layout.avatar_rect, screen, Place::Bar);
+    if av_hit.focused {
+        bp.focus.hide_ring();
+    }
+    if av_hit.activated && f.app.state.steam_id != 0 {
+        bp.open(Page::Profile(f.app.state.steam_id), f.now);
+    }
+
+    // Animate right-to-left white search expansion over `SpMotion::SEARCH_EXPAND_SECS` (`160ms`).
+    let expand_secs = if paint::is_reduced_motion_ctx(ui.ctx()) {
+        0.0
+    } else {
+        SpMotion::SEARCH_EXPAND_SECS
+    };
+    let expand_t = ui
+        .ctx()
+        .animate_bool_with_time(top_search_id().with("expand"), search_hit.focused, expand_secs)
+        .clamp(0.0, 1.0);
+    let mut paint_layout = layout;
+    if search_hit.focused && expand_t < 0.999 {
+        let min_w = (36.0 * s).min(layout.search_rect.width());
+        let cur_w = min_w + (layout.search_rect.width() - min_w) * expand_t;
+        paint_layout.search_rect = Rect::from_min_max(
+            pos2(layout.search_rect.right() - cur_w, layout.search_rect.top()),
+            layout.search_rect.max,
+        );
+    }
+
+    let high_contrast = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")))
+        .unwrap_or(false);
+    let opaque = matches!(bp.page(), Page::Settings)
+        || bp.quick_access.is_some()
+        || bp.menu.is_some()
+        || bp.cloud_conflict.is_open()
+        || bp.activate_product.is_open()
+        || bp.pin_modal_open()
+        || high_contrast;
+
+    let focus_in_bar = search_hit.focused || dl_focused || bell_hit.focused || av_hit.focused;
+    let bg_opacity = if focus_in_bar {
+        1.0
+    } else {
+        (bp.header_bg_opacity / super::super::DEFAULT_HEADER_BG_OPACITY).clamp(0.0, 1.0)
+    };
+
+    let unread = f
+        .app
+        .state
+        .notifications
+        .as_ref()
+        .map_or(0usize, |d| d.unread as usize)
+        + f.app.state.total_unread();
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let wifi_strength: u8 = if let Some(sig) = bp.sys_status.health.wifi_details.signal {
+        if sig == 0 {
+            0
+        } else {
+            ((u16::from(sig) + 24) / 25).min(4) as u8
+        }
+    } else if f.app.state.online() {
+        4
+    } else {
+        0
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let wifi_strength: u8 = if f.app.state.online() { 4 } else { 0 };
+
+    let me = f.app.state.me();
+    let initials: String = me
+        .and_then(|m| m.name.chars().find(|c| !c.is_whitespace()))
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "U".to_string());
+    let presence = if f.app.state.playing.is_some() || me.is_some_and(|m| m.in_game()) {
+        UserPresence::InGame
+    } else if let Some(m) = me {
+        match m.state {
+            model::PersonaState::Offline | model::PersonaState::Invisible => UserPresence::Offline,
+            model::PersonaState::Away | model::PersonaState::Snooze => UserPresence::Away,
+            _ => UserPresence::Online,
+        }
+    } else if f.app.state.online() {
+        UserPresence::Online
+    } else {
+        UserPresence::Offline
+    };
+
+    let clock_text = if bp.sys_status.clock.is_empty() {
+        "12:00"
+    } else {
+        bp.sys_status.clock.as_str()
+    };
+
+    let download_summary = dl_summary.as_ref().map(|(frac, label)| (*frac, label.as_str()));
+    let state = TopBarState {
+        bg_opacity,
+        opaque,
+        page_title: None,
+        search_focused: search_hit.focused,
+        search_placeholder: t!("Search games"),
+        download_summary,
+        download_focused: dl_focused,
+        unread_notifications: unread,
+        bell_focused: bell_hit.focused,
+        is_recording,
+        bluetooth_active: bt_active,
+        wifi_strength,
+        battery_percent,
+        battery_charging: bp.sys_status.battery_charging,
+        clock_text,
+        avatar_initials: &initials,
+        presence,
+        avatar_focused: av_hit.focused,
+        skip_avatar_fill: true,
+    };
+
+    let p = ui.painter().clone();
+    paint_top_bar_chrome(&p, &paint_layout, &state, s);
+
+    // Paint real square 32×32px avatar texture (fallback to `#2d323d` square + initials when unloaded).
+    let avatar_url = model::art::avatar_full(me.and_then(|m| m.avatar_hash.as_deref()));
+    let av_rect = layout.avatar_rect;
+    if av_rect.is_positive() {
+        let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+        if !w::paint_cover(ui, av_rect, &avatar_url, cr) {
+            paint_avatar_fallback(&p, av_rect, &initials, s);
+        }
+        paint_avatar_presence_border(&p, av_rect, presence, s);
+    }
+}
+
+// ---------- Pure Bottom Action Bar Geometry & Painter (headlessly unit-testable) ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FooterPrompt<'a> {
+    pub glyph: SteamGlyph,
+    pub label: &'a str,
+    pub align_left: bool,
+    pub flashed: bool,
+    pub hint_index: usize,
+}
+
+/// Pure painter for the `40px` SteamOS `.BasicFooter` / `.QuickAccessFooter`:
+/// translucent `rgba(0,0,0,0.5)` (or `#000000` when `opaque`) + `sp_gradient_divider` top hairline,
+/// left prompts (`STEAM Menu`) and right contextual prompts rendered exclusively via
+/// `glyphs::paint_prompt_item`. Returns `(hint_index, visual_rect)` pairs for pointer click mapping.
+pub(crate) fn paint_footer_chrome(
+    p: &Painter,
+    bar_rect: Rect,
+    prompts: &[FooterPrompt<'_>],
+    family: GlyphFamily,
+    scale: f32,
+    opaque: bool,
+) -> Vec<(usize, Rect)> {
+    if !primitives::rect_is_finite(bar_rect) {
+        return Vec::new();
+    }
+    let s = primitives::sanitize_scale(scale);
+
+    // 1. Backdrop (`#000000` when opaque, `rgba(0,0,0,0.5)` translucent otherwise).
+    let fill = if opaque {
+        SpPalette::FOOTER_QAM_BG
+    } else {
+        SpPalette::BAR_TRANSLUCENT_BG
+    };
+    p.rect_filled(bar_rect, CornerRadius::ZERO, fill);
+
+    // 2. Top 1px center-peaked gradient hairline (`rgba(255,255,255,0.05)` peak).
+    let hairline_rect = Rect::from_min_max(
+        bar_rect.min,
+        pos2(bar_rect.right(), (bar_rect.top() + 1.0).min(bar_rect.bottom())),
+    );
+    primitives::sp_gradient_divider(p, hairline_rect, SpPalette::FOOTER_TOP_HAIRLINE);
+
+    // 3. Safe horizontal padding (`padding: 0 calc(12px + 1.4vw - 8px)`).
+    let pad_x = (bar_rect.width() * (SpMetrics::PAGE_GUTTER_VW * 0.5) + 4.0 * s)
+        .clamp(8.0 * s, (bar_rect.width() * 0.08).max(8.0 * s));
+    let inner = Rect::from_min_max(
+        pos2(bar_rect.left() + pad_x, bar_rect.top()),
+        pos2(bar_rect.right() - pad_x, bar_rect.bottom()),
+    );
+    if !inner.is_positive() {
+        return Vec::new();
+    }
+
+    let cy = bar_rect.center().y;
+    let item_gap = 12.0 * s;
+    let flash_radius = primitives::corner_radius(SpMetrics::RADIUS_MD * s);
+    let clipped = p.with_clip_rect(inner);
+    let mut hit_rects = Vec::with_capacity(prompts.len());
+
+    // 4. Left-aligned prompts (e.g. `[STEAM] MENU`).
+    let mut lx = inner.left();
+    for item in prompts.iter().filter(|it| it.align_left) {
+        let style = if item.flashed {
+            GlyphStyle::PressedFlash
+        } else {
+            GlyphStyle::FooterLight
+        };
+        if item.flashed {
+            let w_item = glyphs::measure_prompt_item(p, item.glyph, item.label, family, s);
+            let pill_h = (SpMetrics::FOOTER_GLYPH_HEIGHT * s + 6.0 * s).min(bar_rect.height());
+            let pill = Rect::from_min_size(pos2(lx, cy - pill_h * 0.5), vec2(w_item, pill_h));
+            clipped.rect_filled(pill, flash_radius, SpPalette::SURFACE_TRANSLUCENT_15);
+        }
+        let visual =
+            glyphs::paint_prompt_item(&clipped, pos2(lx, cy), item.glyph, item.label, family, style, s);
+        hit_rects.push((item.hint_index, visual.intersect(bar_rect)));
+        lx = visual.right() + item_gap;
+    }
+
+    // 5. Right-aligned contextual prompts (`.FooterLegend { justify-content: flex-end }`).
+    let right_items: Vec<&FooterPrompt<'_>> = prompts.iter().filter(|it| !it.align_left).collect();
+    if !right_items.is_empty() {
+        let widths: Vec<f32> = right_items
+            .iter()
+            .map(|it| glyphs::measure_prompt_item(p, it.glyph, it.label, family, s))
+            .collect();
+        let gaps_total = item_gap * (right_items.len().saturating_sub(1) as f32);
+        let total_right_w: f32 = widths.iter().sum::<f32>() + gaps_total;
+        let mut rx = (inner.right() - total_right_w).max(lx);
+
+        for (item, w_item) in right_items.into_iter().zip(widths.into_iter()) {
+            let style = if item.flashed {
+                GlyphStyle::PressedFlash
+            } else {
+                GlyphStyle::FooterLight
+            };
+            if item.flashed {
+                let pill_h = (SpMetrics::FOOTER_GLYPH_HEIGHT * s + 6.0 * s).min(bar_rect.height());
+                let pill = Rect::from_min_size(pos2(rx, cy - pill_h * 0.5), vec2(w_item, pill_h));
+                clipped.rect_filled(pill, flash_radius, SpPalette::SURFACE_TRANSLUCENT_15);
+            }
+            let visual = glyphs::paint_prompt_item(
+                &clipped,
+                pos2(rx, cy),
+                item.glyph,
+                item.label,
+                family,
+                style,
+                s,
+            );
+            hit_rects.push((item.hint_index, visual.intersect(bar_rect)));
+            rx = visual.right() + item_gap;
+        }
+    }
+
+    hit_rects
+}
+
+/// Stateful Bottom Action Bar entry point called from `BigPicture::hint_bar()` when `self.is_steam_skin()`.
+/// Builds contextual prompts per screen (ignoring Aurora raw text `left` strings so 0 keyboard strings leak).
+pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, screen: Rect) {
+    let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
+    let drawer_open = bp.menu.is_some() || bp.quick_access.is_some();
+    let conflict_open = bp.cloud_conflict.is_open();
+    let activate_open = bp.activate_product.is_open();
+    let pin_open = bp.pin_modal_open();
+    let modal_open = conflict_open || activate_open || pin_open;
+    let osk_open = bp.osk_open();
+
+    let back = if conflict_open || pin_open {
+        t!("Cancel")
+    } else if activate_open {
+        if bp.activate_product.is_activated() {
+            t!("Close")
+        } else {
+            t!("Cancel")
+        }
+    } else if let Some(menu) = &bp.menu {
+        menu.back_label()
+    } else if drawer_open || osk_open {
+        t!("Close")
+    } else {
+        t!("Back")
+    };
+
+    let mut hints: Vec<(Press, String)> = Vec::with_capacity(7);
+    let show_system_left = !drawer_open && !modal_open && !matches!(bp.page(), Page::Settings);
+    if show_system_left {
+        hints.push((Press::Guide, t!("Menu").into()));
+    }
+
+    if !drawer_open && !modal_open {
+        if matches!(bp.page(), Page::Tab(Tab::Home) | Page::Game(_)) {
+            hints.push((Press::Start, t!("Options").into()));
+        }
+        if let Some(x) = screens::x_hint(bp) {
+            hints.push((Press::X, x));
+        }
+        if let Some(y) = screens::y_hint(bp) {
+            hints.push((Press::Y, y));
+        }
+    }
+
+    let select_idx = hints.len();
+    hints.push((Press::A, t!("Select").into()));
+    hints.push((Press::B, back.into()));
+
+    if !drawer_open && !modal_open {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if matches!(bp.page(), Page::Broadcasts(_, Some(_))) {
+            hints[select_idx].1 = t!("Play / pause").into();
+            hints.push((Press::X, t!("Mute / unmute").into()));
+        } else if let Some(Page::CommunityNews(
+            _,
+            screens::community_news::View::Article {
+                alternate,
+                revealed,
+                ..
+            },
+        )) = bp.stack.last()
+        {
+            if alternate.is_some() {
+                hints[select_idx].1 = if *revealed {
+                    t!("Hide spoilers")
+                } else {
+                    t!("Show spoilers")
+                }
+                .into();
+            } else {
+                hints.remove(select_idx);
+            }
+        } else if matches!(
+            bp.stack.last(),
+            Some(
+                Page::Broadcasts(_, None)
+                    | Page::CommunityNews(_, screens::community_news::View::Headlines(_))
+            )
+        ) && f.app.state.online()
+        {
+            hints.push((Press::Y, t!("Refresh").into()));
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = select_idx;
+
+        if !matches!(bp.page(), Page::Settings) {
+            hints.push((Press::QuickAccess, t!("Quick Access").into()));
+        }
+    }
+
+    draw_footer_items(bp, ui, f.s, screen, pad_mode, f.now, &hints);
+}
+
+/// Stateful entry point called from `BigPicture::draw_hint_bar_items()` when `self.is_steam_skin()`
+/// (covers `login.rs:578` and any explicit hint slice caller).
+pub(crate) fn draw_footer_items(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    s: f32,
+    screen: Rect,
+    pad_mode: bool,
+    now: f64,
+    hints: &[(Press, String)],
+) {
+    let bar_h = footer_height(screen, s);
+    let bar_rect = Rect::from_min_max(pos2(screen.left(), screen.bottom() - bar_h), screen.max);
+    let family = bp.active_glyph_family(pad_mode);
+    let page = bp.page();
+    let keyboard_delete = matches!(page, Page::Search | Page::Chat(_))
+        || (page.library_field() && bp.library_search_open)
+        || bp.profile.active_text_mut(&page).is_some();
+    let flash_press = bp
+        .flash
+        .filter(|(_, at)| (0.0..0.3).contains(&(now - at)))
+        .map(|(press, _)| press);
+    let has_guide = hints.iter().any(|(p, _)| *p == Press::Guide);
+
+    let prompts: Vec<FooterPrompt<'_>> = hints
+        .iter()
+        .enumerate()
+        .map(|(idx, (press, label))| {
+            let glyph = if !pad_mode && *press == Press::X && keyboard_delete {
+                SteamGlyph::KeyCap("Backspace")
+            } else {
+                SteamGlyph::from_press(*press, family)
+            };
+            let align_left =
+                matches!(press, Press::Guide) || (*press == Press::Start && !has_guide);
+            FooterPrompt {
+                glyph,
+                label: label.as_str(),
+                align_left,
+                flashed: flash_press == Some(*press),
+                hint_index: idx,
+            }
+        })
+        .collect();
+
+    let high_contrast = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")))
+        .unwrap_or(false);
+    let opaque = bp.quick_access.is_some()
+        || bp.menu.is_some()
+        || matches!(bp.page(), Page::Settings)
+        || bp.cloud_conflict.is_open()
+        || bp.activate_product.is_open()
+        || bp.pin_modal_open()
+        || high_contrast;
+
+    let p = ui.painter().with_clip_rect(screen);
+    let hit_rects = paint_footer_chrome(&p, bar_rect, &prompts, family, s, opaque);
+
+    let min_target = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    for (hint_index, item_rect) in hit_rects {
+        let Some((press, label)) = hints.get(hint_index) else {
+            continue;
+        };
+        let hit = Rect::from_center_size(
+            item_rect.center(),
+            vec2(item_rect.width().max(min_target), item_rect.height().max(min_target)),
+        )
+        .intersect(bar_rect);
+        let resp = ui.interact(
+            hit,
+            Id::unique(("bp-steam-footer", hint_index, label)),
+            Sense::click(),
+        );
+        if resp.clicked() {
+            bp.pointer_hint = Some(if bp.in_game() && *press == Press::Guide {
+                Press::Start
+            } else {
+                *press
+            });
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_shapes<'a>(clipped: &'a [egui::epaint::ClippedShape]) -> Vec<&'a egui::Shape> {
+        fn push_shape<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+            match shape {
+                egui::Shape::Vec(v) => {
+                    for child in v {
+                        push_shape(child, out);
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        let mut out = Vec::new();
+        for c in clipped {
+            push_shape(&c.shape, &mut out);
+        }
+        out
+    }
+
+    fn overlap_area(a: Rect, b: Rect) -> f32 {
+        let inter = a.intersect(b);
+        if inter.is_positive() {
+            inter.width() * inter.height()
+        } else {
+            0.0
+        }
+    }
+
+    fn sample_top_state() -> TopBarState<'static> {
+        TopBarState {
+            bg_opacity: 1.0,
+            opaque: false,
+            page_title: None,
+            search_focused: false,
+            search_placeholder: "Search games",
+            download_summary: Some((0.42, "42%")),
+            download_focused: false,
+            unread_notifications: 3,
+            bell_focused: false,
+            is_recording: true,
+            bluetooth_active: true,
+            wifi_strength: 4,
+            battery_percent: Some(85),
+            battery_charging: false,
+            clock_text: "14:30",
+            avatar_initials: "A",
+            presence: UserPresence::Online,
+            avatar_focused: false,
+            skip_avatar_fill: false,
+        }
+    }
+
+    #[test]
+    fn top_bar_is_40px_zero_aurora_tabs_square_32px_avatar_and_non_overlapping() {
+        // Canonical focus IDs must all be distinct.
+        let ids = [
+            top_search_id(),
+            top_download_id(),
+            top_bell_id(),
+            top_avatar_id(),
+        ];
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                assert_ne!(ids[i], ids[j], "top bar focus IDs must be distinct");
+            }
+        }
+
+        let cases = [
+            (Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0)), 1.0_f32),
+            (Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0)), 1.0_f32),
+            (Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0)), 1.5_f32),
+            (Rect::from_min_size(pos2(32.0, 16.0), vec2(1920.0, 1080.0)), 1.5_f32),
+        ];
+
+        for (screen, scale) in cases {
+            assert!((header_height(screen, scale) - 40.0 * scale).abs() < 1e-4);
+            let layout = compute_top_bar_layout(screen, scale, true, true, true, true);
+            assert!((layout.bar_rect.height() - 40.0 * scale).abs() < 1e-4);
+            assert!(screen.contains_rect(layout.bar_rect));
+
+            // Avatar is strictly square 32×32 * scale.
+            assert!((layout.avatar_rect.width() - 32.0 * scale).abs() < 1e-4);
+            assert!((layout.avatar_rect.height() - 32.0 * scale).abs() < 1e-4);
+
+            // Strict L→R ordering and zero overlap across all 9 slots.
+            let ordered: [(&str, Rect); 9] = [
+                ("search", layout.search_rect),
+                ("download", layout.download_rect.expect("download rect")),
+                ("bell", layout.bell_rect),
+                ("recording", layout.recording_rect.expect("recording rect")),
+                ("bt", layout.bt_rect.expect("bt rect")),
+                ("wifi", layout.wifi_rect),
+                ("battery", layout.battery_rect.expect("battery rect")),
+                ("clock", layout.clock_rect),
+                ("avatar", layout.avatar_rect),
+            ];
+            for (name, r) in &ordered {
+                assert!(r.is_positive(), "{name} must have positive area");
+                assert!(layout.bar_rect.contains_rect(*r), "{name} must stay inside bar_rect");
+            }
+            for pair in ordered.windows(2) {
+                let (na, ra) = pair[0];
+                let (nb, rb) = pair[1];
+                assert!(
+                    ra.right() <= rb.left() + 1e-3,
+                    "expected `{na}` (right={:.2}) strictly left of `{nb}` (left={:.2})",
+                    ra.right(),
+                    rb.left()
+                );
+                assert!(
+                    overlap_area(ra, rb) <= 1e-4,
+                    "`{na}` and `{nb}` must not overlap"
+                );
+            }
+        }
+
+        // Paint at 1280×800 @ 1.0x and inspect shapes.
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let layout = compute_top_bar_layout(screen, 1.0, true, true, true, true);
+        let state = sample_top_state();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                paint_top_bar_chrome(ui.painter(), &layout, &state, 1.0);
+            },
+        );
+        out.textures_delta.clear();
+        let shapes = collect_shapes(&out.shapes);
+
+        // Square 32×32 avatar with CornerRadius::same(2), NEVER circular.
+        let has_square_avatar = shapes.iter().any(|s| match s {
+            egui::Shape::Rect(r) => {
+                r.rect == layout.avatar_rect && r.corner_radius == CornerRadius::same(2)
+            }
+            _ => false,
+        });
+        assert!(has_square_avatar, "avatar must paint as 32×32 square with 2px radius");
+        let has_circular_avatar = shapes.iter().any(|s| match s {
+            egui::Shape::Circle(c) => {
+                (c.center - layout.avatar_rect.center()).length() < 1.0 && c.radius >= 10.0
+            }
+            _ => false,
+        });
+        assert!(!has_circular_avatar, "avatar must NOT be circular");
+
+        // Zero Aurora top nav tabs painted.
+        let forbidden_tabs = [
+            "Home",
+            "Library",
+            "Store",
+            "Screenshots",
+            "Downloads",
+            "Friends",
+            "主页",
+            "库",
+            "商店",
+            "截图",
+            "下载",
+            "好友",
+        ];
+        for shape in &shapes {
+            if let egui::Shape::Text(t) = shape {
+                let txt = t.galley.job.text.trim();
+                for forbidden in forbidden_tabs {
+                    assert!(
+                        !txt.eq_ignore_ascii_case(forbidden),
+                        "Aurora nav tab `{forbidden}` must not appear in SteamOS top bar (found `{txt}`)"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn top_bar_scroll_fade_transparent_translucent_and_opaque() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let layout = compute_top_bar_layout(screen, 1.0, false, false, false, true);
+
+        // 1. Hero top (bg_opacity = 0.0, opaque = false): emits NO backdrop rect.
+        let mut state_hero = sample_top_state();
+        state_hero.bg_opacity = 0.0;
+        state_hero.opaque = false;
+        let mut out_hero = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_hero, 1.0),
+        );
+        out_hero.textures_delta.clear();
+        let hero_bg = collect_shapes(&out_hero.shapes).iter().any(|s| match s {
+            egui::Shape::Rect(r) => r.rect == layout.bar_rect,
+            _ => false,
+        });
+        assert!(!hero_bg, "bg_opacity = 0.0 must emit no top bar backdrop rect");
+
+        // 2. Mid-scroll (bg_opacity = 0.5, opaque = false): emits partial alpha translucent backdrop.
+        let mut state_mid = sample_top_state();
+        state_mid.bg_opacity = 0.5;
+        state_mid.opaque = false;
+        let mut out_mid = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_mid, 1.0),
+        );
+        out_mid.textures_delta.clear();
+        let mid_fill = collect_shapes(&out_mid.shapes)
+            .into_iter()
+            .find_map(|s| match s {
+                egui::Shape::Rect(r) if r.rect == layout.bar_rect => Some(r.fill),
+                _ => None,
+            })
+            .expect("mid-scroll top bar must paint partial-alpha backdrop rect");
+        assert!(
+            mid_fill.a() > 0 && mid_fill.a() < SpPalette::BAR_TRANSLUCENT_BG.a(),
+            "mid-scroll alpha {} must sit strictly between 0 and {}",
+            mid_fill.a(),
+            SpPalette::BAR_TRANSLUCENT_BG.a()
+        );
+
+        // 3. Scrolled (bg_opacity = 1.0, opaque = false): emits SpPalette::BAR_TRANSLUCENT_BG.
+        let mut state_scrolled = sample_top_state();
+        state_scrolled.bg_opacity = 1.0;
+        state_scrolled.opaque = false;
+        let mut out_scrolled = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_scrolled, 1.0),
+        );
+        out_scrolled.textures_delta.clear();
+        let scrolled_fill = collect_shapes(&out_scrolled.shapes)
+            .into_iter()
+            .find_map(|s| match s {
+                egui::Shape::Rect(r) if r.rect == layout.bar_rect => Some(r.fill),
+                _ => None,
+            })
+            .expect("scrolled top bar must paint backdrop rect");
+        assert_eq!(scrolled_fill, SpPalette::BAR_TRANSLUCENT_BG);
+
+        // 3. Opaque (Settings / QAM / Menu / Modal / High-Contrast): emits #000000 even when bg_opacity = 0.0.
+        let mut state_opaque = sample_top_state();
+        state_opaque.bg_opacity = 0.0;
+        state_opaque.opaque = true;
+        let mut out_opaque = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_opaque, 1.0),
+        );
+        out_opaque.textures_delta.clear();
+        let opaque_fill = collect_shapes(&out_opaque.shapes)
+            .into_iter()
+            .find_map(|s| match s {
+                egui::Shape::Rect(r) if r.rect == layout.bar_rect => Some(r.fill),
+                _ => None,
+            })
+            .expect("opaque top bar must paint #000000 backdrop rect");
+        assert_eq!(opaque_fill, Color32::BLACK);
+
+        // 4. Focused search emits #ffffff expanded search bar with 2px micro-radius.
+        let mut state_search = sample_top_state();
+        state_search.search_focused = true;
+        state_search.bg_opacity = f32::NAN; // Also verifies NaN safety.
+        let mut out_search = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| paint_top_bar_chrome(ui.painter(), &layout, &state_search, f32::NAN),
+        );
+        out_search.textures_delta.clear();
+        let has_white_search = collect_shapes(&out_search.shapes).iter().any(|s| match s {
+            egui::Shape::Rect(r) => {
+                r.rect == layout.search_rect
+                    && r.fill == SpPalette::FOCUS_BG
+                    && r.corner_radius == CornerRadius::same(2)
+            }
+            _ => false,
+        });
+        assert!(has_white_search, "focused search must paint #ffffff expanded bar");
+    }
+
+    #[test]
+    fn footer_bar_is_40px_25px_glyphs_and_zero_keyboard_strings_in_gamepad_mode() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let bar_h = footer_height(screen, 1.0);
+        assert!((bar_h - 40.0).abs() < 1e-4, "footer bar height must be 40.0px");
+        assert!((SpMetrics::FOOTER_GLYPH_HEIGHT - 25.0).abs() < 1e-4);
+
+        let bar_rect = Rect::from_min_max(pos2(0.0, screen.bottom() - bar_h), screen.max);
+        let gamepad_families = [
+            GlyphFamily::SteamDeck,
+            GlyphFamily::Xbox,
+            GlyphFamily::PlayStation,
+            GlyphFamily::Nintendo,
+        ];
+        let forbidden_keys = ["M", "Q", "E", "Q / E", "Enter", "Esc", "F2", "Tab", "Backspace"];
+
+        for family in gamepad_families {
+            let prompts = [
+                FooterPrompt {
+                    glyph: SteamGlyph::from_press(Press::Guide, family),
+                    label: "Menu",
+                    align_left: true,
+                    flashed: false,
+                    hint_index: 0,
+                },
+                FooterPrompt {
+                    glyph: SteamGlyph::from_press(Press::Start, family),
+                    label: "Options",
+                    align_left: false,
+                    flashed: false,
+                    hint_index: 1,
+                },
+                FooterPrompt {
+                    glyph: SteamGlyph::from_press(Press::A, family),
+                    label: "Select",
+                    align_left: false,
+                    flashed: true,
+                    hint_index: 2,
+                },
+                FooterPrompt {
+                    glyph: SteamGlyph::from_press(Press::B, family),
+                    label: "Back",
+                    align_left: false,
+                    flashed: false,
+                    hint_index: 3,
+                },
+                FooterPrompt {
+                    glyph: SteamGlyph::from_press(Press::QuickAccess, family),
+                    label: "Quick Access",
+                    align_left: false,
+                    flashed: false,
+                    hint_index: 4,
+                },
+            ];
+
+            // Translucent mode (`opaque = false`).
+            let mut rects = Vec::new();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    rects = paint_footer_chrome(ui.painter(), bar_rect, &prompts, family, 1.0, false);
+                },
+            );
+            out.textures_delta.clear();
+            assert_eq!(rects.len(), prompts.len());
+
+            // Left vs right alignment + 25px glyph vertical span.
+            let menu_rect = rects.iter().find(|(i, _)| *i == 0).unwrap().1;
+            let select_rect = rects.iter().find(|(i, _)| *i == 2).unwrap().1;
+            assert!(menu_rect.center().x < bar_rect.center().x, "Menu prompt must align left");
+            assert!(select_rect.center().x > bar_rect.center().x, "Select prompt must align right");
+            for (_, r) in &rects {
+                assert!(
+                    r.height() >= SpMetrics::FOOTER_GLYPH_HEIGHT - 1e-3
+                        && r.height() <= bar_rect.height() + 1e-3,
+                    "footer prompt visual rect height {:.2} must house 25px glyph inside 40px bar",
+                    r.height()
+                );
+            }
+
+            let shapes = collect_shapes(&out.shapes);
+            let bg_fill = shapes
+                .iter()
+                .find_map(|s| match s {
+                    egui::Shape::Rect(r) if r.rect == bar_rect => Some(r.fill),
+                    _ => None,
+                })
+                .expect("translucent footer backdrop rect");
+            assert_eq!(bg_fill, SpPalette::BAR_TRANSLUCENT_BG);
+
+            let has_top_hairline_mesh = shapes.iter().any(|s| match s {
+                egui::Shape::Mesh(m) => {
+                    !m.vertices.is_empty()
+                        && m.vertices.iter().all(|v| {
+                            v.pos.y >= bar_rect.top() - 0.5 && v.pos.y <= bar_rect.top() + 2.5
+                        })
+                }
+                _ => false,
+            });
+            assert!(
+                has_top_hairline_mesh,
+                "footer must emit 1px center-peaked top gradient hairline mesh"
+            );
+
+            // Strictly 0 raw keyboard strings in emitted Shape::Text under gamepad mode.
+            for shape in &shapes {
+                if let egui::Shape::Text(t) = shape {
+                    let txt = t.galley.job.text.trim();
+                    for key in forbidden_keys {
+                        assert!(
+                            !txt.eq_ignore_ascii_case(key),
+                            "keyboard key `{key}` must never appear in gamepad footer for {family:?} (found `{txt}`)"
+                        );
+                    }
+                }
+            }
+
+            // Opaque mode (`opaque = true` -> `#000000`).
+            let mut out_opaque = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = paint_footer_chrome(ui.painter(), bar_rect, &prompts, family, 1.0, true);
+                },
+            );
+            out_opaque.textures_delta.clear();
+            let opaque_fill = collect_shapes(&out_opaque.shapes)
+                .into_iter()
+                .find_map(|s| match s {
+                    egui::Shape::Rect(r) if r.rect == bar_rect => Some(r.fill),
+                    _ => None,
+                })
+                .expect("opaque footer backdrop rect");
+            assert_eq!(opaque_fill, Color32::BLACK);
+        }
+    }
+}
