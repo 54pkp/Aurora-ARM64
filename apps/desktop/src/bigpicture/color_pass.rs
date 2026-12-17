@@ -19,6 +19,49 @@
 
 use egui::{Color32, CornerRadius, Id, LayerId, Order, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Process-wide live output HDR state reported by Sway `OutputSummary` (`hdr == Some(true)`).
+static LIVE_OUTPUT_HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Process-wide live fullscreen DRM direct-scanout state reported by compositor feedback.
+static LIVE_DIRECT_SCANOUT_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Process-wide compositor hardware-CTM capability override (e.g. Gamescope / tests).
+static LIVE_COMPOSITOR_SUPPORTS_CTM: AtomicBool = AtomicBool::new(false);
+
+/// Updates whether the active display output is currently scanning out HDR.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn set_live_output_hdr_active(active: bool) {
+    LIVE_OUTPUT_HDR_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Returns `true` when the active display output was reported as HDR.
+pub(crate) fn live_output_hdr_active() -> bool {
+    LIVE_OUTPUT_HDR_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Updates whether fullscreen DRM direct scanout is currently active on the display.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn set_live_direct_scanout_active(active: bool) {
+    LIVE_DIRECT_SCANOUT_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Returns `true` when fullscreen DRM direct scanout is currently active.
+pub(crate) fn live_direct_scanout_active() -> bool {
+    LIVE_DIRECT_SCANOUT_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Overrides compositor hardware-CTM support in tests.
+#[cfg(test)]
+pub(crate) fn set_live_compositor_supports_ctm(supported: bool) {
+    LIVE_COMPOSITOR_SUPPORTS_CTM.store(supported, Ordering::Release);
+}
+
+/// Returns `true` when the active compositor supports Tier-1 hardware DRM CTM
+/// (e.g. Gamescope or an explicitly enabled CTM-capable compositor).
+pub(crate) fn live_compositor_supports_ctm() -> bool {
+    LIVE_COMPOSITOR_SUPPORTS_CTM.load(Ordering::Acquire)
+        || std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
 
 /// Minimum allowed vibrancy multiplier (desaturated).
 pub const VIBRANCY_MIN: f32 = 0.5;
@@ -383,7 +426,6 @@ pub enum ColorPassPlan {
     /// bypassed so it never forces GPU composition over a fullscreen game.
     BypassedForDirectScanout,
     /// Tier 1: Hardware 3x3 CTM encoded as 9 row-major Linux DRM s31.32 `u64` values.
-    #[cfg(test)]
     Tier1DrmCtm {
         matrix_s31_32: [u64; 9],
     },
@@ -403,7 +445,6 @@ impl ColorPassPlan {
     pub const fn is_noop(&self) -> bool {
         match *self {
             Self::Identity | Self::BypassedForHdr | Self::BypassedForDirectScanout => true,
-            #[cfg(test)]
             Self::Tier1DrmCtm { .. } => true,
             Self::Tier2ViewportOverlay {
                 tint_rgba: [_, _, _, a],
@@ -552,7 +593,6 @@ pub fn compute_ctm_3x3(params: &DisplayColorParams) -> [[f32; 3]; 3] {
 /// - Bits 62..0: unsigned 31.32 fixed-point magnitude (`round(|v| * 2^32)`).
 ///
 /// Non-finite `NaN` encodes to `0`. Signed `-0.0` normalizes to `0` (no stray sign bit).
-#[cfg(test)]
 pub fn encode_drm_s31_32(v: f32) -> u64 {
     const SIGN_BIT: u64 = 1u64 << 63;
     const MAX_MAGNITUDE: u64 = SIGN_BIT - 1;
@@ -575,7 +615,6 @@ pub fn encode_drm_s31_32(v: f32) -> u64 {
 }
 
 /// Encodes a 3x3 row-major CTM into the 9-element row-major Linux DRM s31.32 array.
-#[cfg(test)]
 pub fn encode_ctm_s31_32(ctm: &[[f32; 3]; 3]) -> [u64; 9] {
     [
         encode_drm_s31_32(ctm[0][0]),
@@ -595,6 +634,7 @@ pub fn encode_ctm_s31_32(ctm: &[[f32; 3]; 3]) -> [u64; 9] {
 /// Enforces the mandatory HDR guard first: when `hdr_or_auto_hdr_active` is `true`,
 /// returns `ColorPassPlan::BypassedForHdr` regardless of compositor capabilities
 /// or Night Mode state.
+#[cfg(test)]
 pub fn evaluate_color_pipeline(
     params: &DisplayColorParams,
     hdr_or_auto_hdr_active: bool,
@@ -624,7 +664,6 @@ pub fn evaluate_color_pipeline_for_scanout(
         return ColorPassPlan::Identity;
     }
 
-    #[cfg(test)]
     if compositor_supports_ctm {
         let ctm = compute_ctm_3x3(&p);
         return ColorPassPlan::Tier1DrmCtm {
@@ -684,6 +723,11 @@ fn rect_is_finite(r: Rect) -> bool {
 /// Does nothing for `Identity`, `BypassedForHdr`, `BypassedForDirectScanout`,
 /// `Tier1DrmCtm`, or zero alpha.
 pub fn paint_tier2_color_pass(ctx: &egui::Context, plan: &ColorPassPlan) {
+    if let ColorPassPlan::Tier1DrmCtm { matrix_s31_32 } = *plan {
+        // Tier 1 hardware CTM is applied by the compositor; Tier 2 overlay stays inactive.
+        let _ = matrix_s31_32;
+        return;
+    }
     if plan.is_noop() {
         return;
     }
@@ -1170,5 +1214,27 @@ mod tests {
         let neutral = evaluate_color_pipeline_for_scanout(&DisplayColorParams::default(), false, false, true);
         assert_eq!(neutral, ColorPassPlan::Identity);
         assert!(neutral.is_noop());
+
+        // Tier-1 hardware CTM takes precedence over Tier-2 direct-scanout bypass when supported.
+        let tier1 = evaluate_color_pipeline_for_scanout(&warm, false, true, true);
+        assert!(matches!(tier1, ColorPassPlan::Tier1DrmCtm { .. }));
+        assert!(tier1.is_noop());
+    }
+
+    #[test]
+    fn live_hdr_and_direct_scanout_state_round_trip() {
+        set_live_output_hdr_active(true);
+        assert!(live_output_hdr_active());
+        set_live_output_hdr_active(false);
+        assert!(!live_output_hdr_active());
+
+        set_live_direct_scanout_active(true);
+        assert!(live_direct_scanout_active());
+        set_live_direct_scanout_active(false);
+        assert!(!live_direct_scanout_active());
+
+        set_live_compositor_supports_ctm(true);
+        assert!(live_compositor_supports_ctm());
+        set_live_compositor_supports_ctm(false);
     }
 }

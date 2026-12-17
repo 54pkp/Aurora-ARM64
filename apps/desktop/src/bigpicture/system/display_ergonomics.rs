@@ -82,6 +82,12 @@ impl BacklightCurve {
         Self::new(ODIN3_MAX_BRIGHTNESS)
     }
 
+    /// Computes the minimum safe non-zero backlight floor (`>= 1%` of `max_brightness`,
+    /// e.g. `41` for `max_brightness = 4095`).
+    pub(crate) const fn safe_min_visible_floor(max_brightness: u32) -> u32 {
+        safe_min_visible_floor(max_brightness)
+    }
+
     /// Creates a curve with an explicit floor and gamma, enforcing that
     /// `min_visible` is at least `safe_min_visible_floor(max_brightness)` and
     /// never exceeds `max_brightness`, and that `gamma` is finite and clamped.

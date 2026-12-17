@@ -337,6 +337,18 @@ pub struct QuickAccess {
     // Block the return frame, including pointer clicks on the underlying list.
     protect_decky: bool,
     stop: StopConfirmation,
+    last_wake_epoch: u64,
+}
+
+fn current_wake_epoch() -> u64 {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        crate::odin_resume::recovery::global_wake_epoch()
+    }
+    #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+    {
+        0
+    }
 }
 
 impl QuickAccess {
@@ -385,7 +397,10 @@ impl QuickAccess {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             panel_calibration: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            selected_refresh: panel_refresh::ODIN3_LAUNCHER_BASELINE_RATE,
+            selected_refresh: panel_refresh::PanelRefreshStore::global()
+                .lock()
+                .map(|s| s.current_target_rate())
+                .unwrap_or(panel_refresh::ODIN3_LAUNCHER_BASELINE_RATE),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             controls: host_controls::Panel::default(),
             perf_profile: perf_profile::Panel::default(),
@@ -396,6 +411,7 @@ impl QuickAccess {
             pending: PendingInput::default(),
             protect_decky: false,
             stop: StopConfirmation::default(),
+            last_wake_epoch: current_wake_epoch(),
         }
     }
 
@@ -953,6 +969,20 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let active = active && !header_close && tab_clicked.is_none() && steam_tab_clicked.is_none();
 
     let playing = f.app.state.playing;
+    #[cfg(target_os = "linux")]
+    super::system::panel_refresh::reconcile_active_game_refresh_background(playing);
+    let wake_epoch = current_wake_epoch();
+    if wake_epoch != drawer.last_wake_epoch {
+        drawer.last_wake_epoch = wake_epoch;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            drawer.color.invalidate();
+            if let Ok(store) = panel_refresh::PanelRefreshStore::global().lock() {
+                drawer.selected_refresh = store.effective_rate(playing);
+            }
+        }
+        drawer.perf_profile.invalidate();
+    }
     let download = if playing.is_none() {
         active_downloads(&f.app.state).min_by_key(|d| (d.paused, d.app_id)).cloned()
     } else {
@@ -2274,8 +2304,12 @@ fn panel_rate_row(
     frame: &Frame<'_>,
 ) {
     use crate::odin_sway::feedback::Request;
-    use panel_refresh::RefreshApplier;
     use std::sync::{Arc, OnceLock};
+
+    let playing = frame.app.state.playing;
+    if let Ok(store) = panel_refresh::PanelRefreshStore::global().lock() {
+        *selected_refresh = store.effective_rate(playing);
+    }
 
     const ODIN_RATES: [OdinRefreshRate; 2] = [OdinRefreshRate::Hz60, OdinRefreshRate::Hz120];
     let delta = qa_choice(
@@ -2290,11 +2324,17 @@ fn panel_rate_row(
         let next = stepped(&ODIN_RATES, *selected_refresh, delta);
         if next != *selected_refresh {
             *selected_refresh = next;
+            if let Ok(mut store) = panel_refresh::PanelRefreshStore::global().lock() {
+                let _ = if let Some(app_id) = playing {
+                    store.set_game_override(app_id, next)
+                } else {
+                    store.set_baseline(next)
+                };
+            }
             let ctx = rows.ui.ctx().clone();
             frame.app._rt.spawn(async move {
                 let _ = tokio::task::spawn_blocking(move || {
-                    let mut applier = panel_refresh::SwayRefreshApplier::odin3();
-                    let _ = applier.apply_rate(next);
+                    let _ = panel_refresh::apply_odin3_refresh_rate(next);
                 })
                 .await;
                 ctx.request_repaint();

@@ -331,6 +331,19 @@ pub struct SettingsState {
     charge_limit_loaded: bool,
     /// P-P1-4: Async picture cache clear in flight.
     cache_clearing: bool,
+    /// W06.07: Last observed process-wide wake epoch for immediate Night Mode re-evaluation.
+    last_wake_epoch: u64,
+}
+
+fn current_wake_epoch() -> u64 {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        crate::odin_resume::recovery::global_wake_epoch()
+    }
+    #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+    {
+        0
+    }
 }
 
 impl SettingsState {
@@ -402,13 +415,24 @@ impl SettingsState {
             .dock_machine
             .as_ref()
             .is_some_and(|d| d.active_plan().auto_hdr_preserved);
-        let hdr_or_auto_hdr_active =
-            self.color_engine.hdr_guard.is_hdr_protected() || env_hdr || dock_hdr;
+        let hdr_or_auto_hdr_active = self.color_engine.hdr_guard.is_hdr_protected()
+            || env_hdr
+            || dock_hdr
+            || color_pass::live_output_hdr_active();
 
+        let wake_epoch = current_wake_epoch();
+        let woke_recently = wake_epoch != self.last_wake_epoch;
+        if woke_recently {
+            self.last_wake_epoch = wake_epoch;
+        }
+        let minute_of_day = if woke_recently {
+            Some(super::system::local_minute_of_day())
+        } else {
+            super::system::parse_hm_to_minute_of_day(clock_hm)
+        };
         let night_active = self.night_mode.enabled
             && (!self.night_mode.use_schedule
-                || super::system::parse_hm_to_minute_of_day(clock_hm)
-                    .is_some_and(|m| self.night_mode.schedule.is_active_at(m)));
+                || minute_of_day.is_some_and(|m| self.night_mode.schedule.is_active_at(m)));
         let night_mode_strength = if night_active {
             let k = f32::from(self.night_mode.clamped_kelvin());
             let span = (color_pass::TEMPERATURE_DEFAULT_K - color_pass::TEMPERATURE_MIN_K) as f32;
@@ -419,7 +443,12 @@ impl SettingsState {
         let params = self
             .color_engine
             .to_pass_params(night_active, night_mode_strength);
-        color_pass::evaluate_color_pipeline(&params, hdr_or_auto_hdr_active, false)
+        color_pass::evaluate_color_pipeline_for_scanout(
+            &params,
+            hdr_or_auto_hdr_active,
+            color_pass::live_compositor_supports_ctm(),
+            color_pass::live_direct_scanout_active(),
+        )
     }
 }
 
@@ -1266,10 +1295,8 @@ fn start_panel_cal_probe(
 fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRate) {
     #[cfg(target_os = "linux")]
     {
-        use panel_refresh::RefreshApplier as _;
         f.app._rt.spawn_blocking(move || {
-            let mut applier = panel_refresh::SwayRefreshApplier::odin3();
-            let _ = applier.apply_rate(rate);
+            let _ = panel_refresh::apply_odin3_refresh_rate(rate);
         });
     }
     #[cfg(not(target_os = "linux"))]
@@ -3332,10 +3359,13 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     plan.audio_sink,
                 ),
             };
-            let refresh_rate = bp
-                .settings
-                .panel_refresh_rate
+            #[cfg(target_os = "linux")]
+            panel_refresh::reconcile_active_game_refresh_background(f.app.state.playing);
+            let refresh_rate = panel_refresh::PanelRefreshStore::global()
+                .lock()
+                .map(|s| s.baseline())
                 .unwrap_or(panel_refresh::ODIN3_LAUNCHER_BASELINE_RATE);
+            bp.settings.panel_refresh_rate = Some(refresh_rate);
             let is_120hz = refresh_rate == panel_refresh::OdinRefreshRate::Hz120;
             let cal_status_text = match bp.settings.panel_cal_cache.as_ref().and_then(|(_, c)| c.as_ref()) {
                 Some(st) if st.supported => format!(
@@ -3378,10 +3408,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     !is_120hz,
                     is_120hz,
                     step_act(|bp, f, _, delta| {
-                        let cur = bp
-                            .settings
-                            .panel_refresh_rate
-                            .unwrap_or(panel_refresh::ODIN3_LAUNCHER_BASELINE_RATE);
+                        let cur = panel_refresh::PanelRefreshStore::global()
+                            .lock()
+                            .map(|s| s.baseline())
+                            .unwrap_or_else(|_| {
+                                bp.settings
+                                    .panel_refresh_rate
+                                    .unwrap_or(panel_refresh::ODIN3_LAUNCHER_BASELINE_RATE)
+                            });
                         let rates = [
                             panel_refresh::OdinRefreshRate::Hz60,
                             panel_refresh::OdinRefreshRate::Hz120,
@@ -3389,6 +3423,9 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         let idx = rates.iter().position(|r| *r == cur).unwrap_or(1);
                         let next = rates[step_index(rates.len(), idx, delta, delta > 1)];
                         bp.settings.panel_refresh_rate = Some(next);
+                        if let Ok(mut store) = panel_refresh::PanelRefreshStore::global().lock() {
+                            let _ = store.set_baseline(next);
+                        }
                         spawn_panel_refresh(f, next);
                     }),
                 ),
