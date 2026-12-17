@@ -352,9 +352,11 @@ mod live {
                     // A full sleep/wake pair may have been queued during setup.
                     if let Some(action) = state.snapshot(session.saw_prepare || session.preparing) {
                         if let Some(immediate) = debouncer.on_action(action, std::time::Instant::now()) {
-                            let _ = quiesce_rx.borrow_and_update();
+                            if immediate == Action::PrepareForSleep && session.inhibitor.is_some() {
+                                let _ = quiesce_rx.borrow_and_update();
+                            }
                             emit(immediate);
-                            if immediate == Action::PrepareForSleep {
+                            if immediate == Action::PrepareForSleep && session.inhibitor.is_some() {
                                 let _ = timeout(PRE_SLEEP_QUIESCE_LIMIT, quiesce_rx.changed()).await;
                                 session.release_inhibitor();
                             }
@@ -362,9 +364,11 @@ mod live {
                     }
                     if let Some(action) = state.signal(session.preparing) {
                         if let Some(immediate) = debouncer.on_action(action, std::time::Instant::now()) {
-                            let _ = quiesce_rx.borrow_and_update();
+                            if immediate == Action::PrepareForSleep && session.inhibitor.is_some() {
+                                let _ = quiesce_rx.borrow_and_update();
+                            }
                             emit(immediate);
-                            if immediate == Action::PrepareForSleep {
+                            if immediate == Action::PrepareForSleep && session.inhibitor.is_some() {
                                 let _ = timeout(PRE_SLEEP_QUIESCE_LIMIT, quiesce_rx.changed()).await;
                                 session.release_inhibitor();
                             }
@@ -404,11 +408,11 @@ mod live {
                                 }
                                 if let Some(action) = state.signal(preparing) {
                                     if let Some(immediate) = debouncer.on_action(action, std::time::Instant::now()) {
-                                        if immediate == Action::PrepareForSleep {
+                                        if immediate == Action::PrepareForSleep && session.inhibitor.is_some() {
                                             let _ = quiesce_rx.borrow_and_update();
                                         }
                                         emit(immediate);
-                                        if immediate == Action::PrepareForSleep {
+                                        if immediate == Action::PrepareForSleep && session.inhibitor.is_some() {
                                             let _ = timeout(PRE_SLEEP_QUIESCE_LIMIT, quiesce_rx.changed()).await;
                                             session.release_inhibitor();
                                         }
@@ -466,12 +470,15 @@ mod live {
         }
     }
 
+    const INHIBIT_LIMIT: Duration = Duration::from_millis(500);
+
     struct Session {
         conn: Connection,
         stream: MessageStream,
         owner: OwnedUniqueName,
         preparing: bool,
         saw_prepare: bool,
+        use_inhibitor: bool,
         inhibitor: Option<zbus::zvariant::OwnedFd>,
     }
 
@@ -479,8 +486,9 @@ mod live {
         conn: &Connection,
         owner: &str,
     ) -> Option<zbus::zvariant::OwnedFd> {
-        let reply = conn
-            .call_method(
+        let reply = timeout(
+            INHIBIT_LIMIT,
+            conn.call_method(
                 Some(owner),
                 LOGIN_PATH,
                 Some(MANAGER),
@@ -491,9 +499,11 @@ mod live {
                     "Release controller intercept and quiesce input",
                     "delay",
                 ),
-            )
-            .await
-            .ok()?;
+            ),
+        )
+        .await
+        .ok()?
+        .ok()?;
         if reply.header().sender().map(|s| s.as_str()) != Some(owner) {
             return None;
         }
@@ -581,7 +591,8 @@ mod live {
             }
             let value: zbus::zvariant::OwnedValue = reply.body().deserialize()?;
             let preparing = bool::try_from(value).map_err(|_| unavailable())?;
-            let inhibitor = if !preparing {
+            let use_inhibitor = matches!(endpoint, Endpoint::System);
+            let inhibitor = if use_inhibitor && !preparing {
                 acquire_delay_inhibitor(&conn, owner.as_str()).await
             } else {
                 None
@@ -592,6 +603,7 @@ mod live {
                 owner,
                 preparing,
                 saw_prepare: false,
+                use_inhibitor,
                 inhibitor,
             };
             loop {
@@ -614,7 +626,7 @@ mod live {
         }
 
         async fn reacquire_inhibitor(&mut self) {
-            if self.inhibitor.is_none() {
+            if self.use_inhibitor && self.inhibitor.is_none() {
                 self.inhibitor = acquire_delay_inhibitor(&self.conn, self.owner.as_str()).await;
             }
         }

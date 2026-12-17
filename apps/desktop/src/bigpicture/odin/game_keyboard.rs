@@ -511,7 +511,7 @@ impl Editor {
         let header = if self.too_long {
             t!("Text too long")
         } else if let Some(desc) = custom_desc {
-            desc.to_string()
+            desc
         } else {
             t!("Game keyboard")
         };
@@ -519,7 +519,7 @@ impl Editor {
             p,
             pos2(box_.left() + 30.0 * s, box_.center().y),
             Align2::LEFT_CENTER,
-            &header,
+            header,
             w::font_semibold(24.0 * s),
             t.text,
             box_.width() * 0.30,

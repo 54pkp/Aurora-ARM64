@@ -493,7 +493,7 @@ fn create_virtual_keyboard(
 ) -> Option<ZwpVirtualKeyboardV1> {
     let manager = globals.bind::<ZwpVirtualKeyboardManagerV1, _, _>(q, 1..=1, ()).ok()?;
     let vkbd = manager.create_virtual_keyboard(seat, q, ());
-    manager.destroy();
+    drop(manager);
     let mut file = tempfile::tempfile().ok()?;
     let bytes = XKB_KEYMAP_US.as_bytes();
     file.write_all(bytes).ok()?;

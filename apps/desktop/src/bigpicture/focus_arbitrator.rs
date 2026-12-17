@@ -161,7 +161,6 @@ impl FocusArbitratorState {
     }
 
     /// Returns the running game's `app_id`, if an `InGameActive` layer is present.
-    #[cfg(test)]
     pub(crate) fn active_game_app_id(&self) -> Option<u32> {
         self.stack.iter().rev().find_map(|layer| match *layer {
             ForegroundLayer::InGameActive { app_id } => Some(app_id),
@@ -216,7 +215,7 @@ impl FocusArbitratorState {
     /// Returns the running game `app_id` if an overlay/QAM/Menu/OSK is currently
     /// stacked above it (for emitting `GameOverlayActivated_t`, k_iCallback = 331).
     pub(crate) fn overlay_active_for_game(&self) -> Option<u32> {
-        let app_id = self.running_game_app_id()?;
+        let app_id = self.active_game_app_id()?;
         self.active_layer().is_overlay().then_some(app_id)
     }
 
