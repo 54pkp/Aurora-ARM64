@@ -1,5 +1,6 @@
-//! Read-only sleep notifications for the dedicated Odin session.
-//! No delay inhibitor: always invalidate held input again on wake.
+//! Sleep notifications and `logind` delay inhibitor for the dedicated Odin session.
+//! Holds a `"sleep"` `"delay"` inhibitor so pre-sleep neutral pad flush and
+//! InputPlumber `InterceptMode == 0` confirmation complete cleanly before freeze.
 mod input;
 pub(crate) mod recovery;
 mod state;
@@ -129,6 +130,21 @@ impl TransitionTracker {
     }
 }
 
+/// Minimum `CLOCK_BOOTTIME - CLOCK_MONOTONIC` jump (ms) treated as an unannounced
+/// suspend/resume cycle when `PrepareForSleep` was not emitted (e.g. `fake-suspend`).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const CLOCK_JUMP_THRESHOLD_MS: i64 = 1_500;
+
+/// Returns `true` when `CLOCK_BOOTTIME - CLOCK_MONOTONIC` jumped forward by at least
+/// `CLOCK_JUMP_THRESHOLD_MS`, indicating the kernel suspended without a `PrepareForSleep` edge.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn detect_suspend_clock_jump(prev_offset_ms: Option<i64>, current_offset_ms: Option<i64>) -> bool {
+    match (prev_offset_ms, current_offset_ms) {
+        (Some(prev), Some(curr)) => curr.saturating_sub(prev) >= CLOCK_JUMP_THRESHOLD_MS,
+        _ => false,
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[allow(unused_imports)]
 pub(crate) use live::{Monitor, start};
@@ -160,12 +176,35 @@ mod live {
     const OWNER_MATCH: &str = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.login1'";
     const SETUP_LIMIT: Duration = Duration::from_secs(4);
     const MAX_RETRY: Duration = Duration::from_secs(30);
+    const PRE_SLEEP_QUIESCE_LIMIT: Duration = Duration::from_millis(450);
+    const CLOCK_JUMP_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+    fn clock_suspend_offset_ms() -> Option<i64> {
+        let mut boot = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let mut mono = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: both timespec pointers are valid stack allocations.
+        let rc_boot = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut boot) };
+        let rc_mono = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut mono) };
+        if rc_boot != 0 || rc_mono != 0 {
+            return None;
+        }
+        let boot_ms = boot
+            .tv_sec
+            .saturating_mul(1000)
+            .saturating_add(boot.tv_nsec / 1_000_000);
+        let mono_ms = mono
+            .tv_sec
+            .saturating_mul(1000)
+            .saturating_add(mono.tv_nsec / 1_000_000);
+        Some(boot_ms.saturating_sub(mono_ms))
+    }
 
     /// Keep this handle with the GUI. Dropping it cancels setup, idle reads or
     /// delayed retries. The dedicated bus socket owns both match rules.
     pub(crate) struct Monitor {
         task: JoinHandle<()>,
         pending: watch::Receiver<InputStamp>,
+        quiesce_tx: watch::Sender<u64>,
         tracker: TransitionTracker,
     }
 
@@ -197,6 +236,13 @@ mod live {
 
         pub(crate) fn has_pending(&self) -> bool {
             self.pending.has_changed().unwrap_or(false)
+        }
+
+        /// Signal that pre-sleep neutral pad flush and InputPlumber `PAUSE`
+        /// confirmation have finished so the `logind` sleep delay inhibitor fd
+        /// can be released immediately.
+        pub(crate) fn complete_pre_sleep_quiesce(&self) {
+            self.quiesce_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
         }
 
         /// For owners that must await completion before replacing a monitor.
@@ -274,11 +320,18 @@ mod live {
         mut notify: impl FnMut(Action) + Send + 'static,
     ) -> Monitor {
         let (tx, pending) = watch::channel(InputStamp::default());
+        let (quiesce_tx, mut quiesce_rx) = watch::channel(0u64);
+        let check_clock_jump = matches!(endpoint, Endpoint::System);
         let task = handle.spawn(async move {
             let mut state = State::default();
             let mut debouncer = WakeDebouncer::default();
             let mut retry = Duration::from_secs(1);
             let mut warned = false;
+            let mut last_clock_offset = if check_clock_jump {
+                clock_suspend_offset_ms()
+            } else {
+                None
+            };
             let mut emit = |action| {
                 tx.send_modify(|stamp| stamp.invalidate(action));
                 notify(action);
@@ -289,35 +342,90 @@ mod live {
                     // A full sleep/wake pair may have been queued during setup.
                     if let Some(action) = state.snapshot(session.saw_prepare || session.preparing) {
                         if let Some(immediate) = debouncer.on_action(action, std::time::Instant::now()) {
+                            let _ = quiesce_rx.borrow_and_update();
                             emit(immediate);
+                            if immediate == Action::PrepareForSleep {
+                                let _ = timeout(PRE_SLEEP_QUIESCE_LIMIT, quiesce_rx.changed()).await;
+                                session.release_inhibitor();
+                            }
                         }
                     }
                     if let Some(action) = state.signal(session.preparing) {
                         if let Some(immediate) = debouncer.on_action(action, std::time::Instant::now()) {
+                            let _ = quiesce_rx.borrow_and_update();
                             emit(immediate);
+                            if immediate == Action::PrepareForSleep {
+                                let _ = timeout(PRE_SLEEP_QUIESCE_LIMIT, quiesce_rx.changed()).await;
+                                session.release_inhibitor();
+                            }
                         }
                     }
+                    if !session.preparing {
+                        session.reacquire_inhibitor().await;
+                    }
+                    enum LoopTick {
+                        Signal(Result<bool>),
+                        Debounce,
+                        ClockCheck,
+                    }
                     loop {
-                        let next_signal = match debouncer.remaining(std::time::Instant::now()) {
+                        let tick = match debouncer.remaining(std::time::Instant::now()) {
                             Some(wait) => tokio::select! {
                                 biased;
-                                res = session.next() => Some(res),
-                                _ = sleep(wait) => None,
+                                res = session.next() => LoopTick::Signal(res),
+                                _ = sleep(wait) => LoopTick::Debounce,
                             },
-                            None => Some(session.next().await),
+                            None if check_clock_jump => tokio::select! {
+                                biased;
+                                res = session.next() => LoopTick::Signal(res),
+                                _ = sleep(CLOCK_JUMP_POLL_INTERVAL) => LoopTick::ClockCheck,
+                            },
+                            None => LoopTick::Signal(session.next().await),
                         };
-                        match next_signal {
-                            Some(Ok(preparing)) => {
-                                if let Some(action) = state.signal(preparing) {
-                                    if let Some(immediate) = debouncer.on_action(action, std::time::Instant::now()) {
-                                        emit(immediate);
+                        match tick {
+                            LoopTick::Signal(Ok(preparing)) => {
+                                if !preparing {
+                                    // Immediately re-acquire the delay inhibitor fd on wake
+                                    // before debounce completes so back-to-back sleeps stay guarded.
+                                    session.reacquire_inhibitor().await;
+                                    if check_clock_jump {
+                                        last_clock_offset = clock_suspend_offset_ms();
                                     }
                                 }
+                                if let Some(action) = state.signal(preparing) {
+                                    if let Some(immediate) = debouncer.on_action(action, std::time::Instant::now()) {
+                                        if immediate == Action::PrepareForSleep {
+                                            let _ = quiesce_rx.borrow_and_update();
+                                        }
+                                        emit(immediate);
+                                        if immediate == Action::PrepareForSleep {
+                                            let _ = timeout(PRE_SLEEP_QUIESCE_LIMIT, quiesce_rx.changed()).await;
+                                            session.release_inhibitor();
+                                        }
+                                    }
+                                } else if preparing {
+                                    // Bounced sleep while already in sleep state: release inhibitor immediately.
+                                    session.release_inhibitor();
+                                }
                             }
-                            Some(Err(_)) => break,
-                            None => {
+                            LoopTick::Signal(Err(_)) => break,
+                            LoopTick::Debounce => {
                                 if let Some(settled) = debouncer.poll_settled(std::time::Instant::now()) {
+                                    session.reacquire_inhibitor().await;
                                     emit(settled);
+                                }
+                            }
+                            LoopTick::ClockCheck => {
+                                let current_offset = clock_suspend_offset_ms();
+                                if !debouncer.sleeping_emitted
+                                    && super::detect_suspend_clock_jump(last_clock_offset, current_offset)
+                                {
+                                    eprintln!("aurora-resume: monotonic/boottime clock jump detected; synthesizing wake recovery");
+                                    last_clock_offset = current_offset;
+                                    session.reacquire_inhibitor().await;
+                                    emit(Action::Resume);
+                                } else if current_offset.is_some() {
+                                    last_clock_offset = current_offset;
                                 }
                             }
                         }
@@ -343,15 +451,43 @@ mod live {
         Monitor {
             task,
             pending,
+            quiesce_tx,
             tracker: TransitionTracker::default(),
         }
     }
 
     struct Session {
+        conn: Connection,
         stream: MessageStream,
         owner: OwnedUniqueName,
         preparing: bool,
         saw_prepare: bool,
+        inhibitor: Option<zbus::zvariant::OwnedFd>,
+    }
+
+    async fn acquire_delay_inhibitor(
+        conn: &Connection,
+        owner: &str,
+    ) -> Option<zbus::zvariant::OwnedFd> {
+        let reply = conn
+            .call_method(
+                Some(owner),
+                LOGIN_PATH,
+                Some(MANAGER),
+                "Inhibit",
+                &(
+                    "sleep",
+                    "Aurora",
+                    "Release controller intercept and quiesce input",
+                    "delay",
+                ),
+            )
+            .await
+            .ok()?;
+        if reply.header().sender().map(|s| s.as_str()) != Some(owner) {
+            return None;
+        }
+        reply.body().deserialize::<zbus::zvariant::OwnedFd>().ok()
     }
 
     type Result<T> = zbus::Result<T>;
@@ -435,11 +571,18 @@ mod live {
             }
             let value: zbus::zvariant::OwnedValue = reply.body().deserialize()?;
             let preparing = bool::try_from(value).map_err(|_| unavailable())?;
+            let inhibitor = if !preparing {
+                acquire_delay_inhibitor(&conn, owner.as_str()).await
+            } else {
+                None
+            };
             let mut session = Self {
+                conn,
                 stream,
                 owner,
                 preparing,
                 saw_prepare: false,
+                inhibitor,
             };
             loop {
                 let msg = session.read().await?;
@@ -453,6 +596,16 @@ mod live {
                 {
                     session.saw_prepare = true;
                 }
+            }
+        }
+
+        fn release_inhibitor(&mut self) {
+            self.inhibitor = None;
+        }
+
+        async fn reacquire_inhibitor(&mut self) {
+            if self.inhibitor.is_none() {
+                self.inhibitor = acquire_delay_inhibitor(&self.conn, self.owner.as_str()).await;
             }
         }
 
@@ -653,5 +806,23 @@ mod transition_tests {
         );
         assert_eq!(debouncer.remaining(t0 + Duration::from_millis(100)), None);
         assert_eq!(debouncer.poll_settled(t0 + Duration::from_secs(5)), None);
+    }
+
+    #[test]
+    fn clock_jump_fallback_detects_unannounced_suspend_only_above_threshold() {
+        use super::{CLOCK_JUMP_THRESHOLD_MS, detect_suspend_clock_jump};
+        assert!(!detect_suspend_clock_jump(None, Some(5_000)));
+        assert!(!detect_suspend_clock_jump(Some(1_000), None));
+        assert!(!detect_suspend_clock_jump(Some(1_000), Some(1_000)));
+        assert!(!detect_suspend_clock_jump(
+            Some(1_000),
+            Some(1_000 + CLOCK_JUMP_THRESHOLD_MS - 1)
+        ));
+        assert!(detect_suspend_clock_jump(
+            Some(1_000),
+            Some(1_000 + CLOCK_JUMP_THRESHOLD_MS)
+        ));
+        assert!(detect_suspend_clock_jump(Some(1_000), Some(15_000)));
+        assert!(!detect_suspend_clock_jump(Some(5_000), Some(4_000)));
     }
 }

@@ -704,6 +704,7 @@ pub(crate) fn web_failure_banner_zh(kind: &WebFailureKind) -> (String, String) {
 struct WakeDisplayReport {
     drm: crate::odin_sway::drm_probe::WakeDisplayStatus,
     sway: Option<crate::odin_sway::feedback::OutputSummary>,
+    controller_health: Option<crate::odin_resume::recovery::ControllerDbusHealth>,
 }
 
 struct PendingThemeTexture {
@@ -3024,7 +3025,12 @@ impl SteamApp {
             } else {
                 None
             };
-            let _ = tx.send(WakeDisplayReport { drm, sway });
+            let controller_health = if !demo {
+                crate::odin_resume::recovery::check_inputplumber_wake_health().await
+            } else {
+                None
+            };
+            let _ = tx.send(WakeDisplayReport { drm, sway, controller_health });
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
     }
@@ -3057,7 +3063,11 @@ impl SteamApp {
                 self.bigpicture.pads = client::connected_pad_summary().total;
             }
             PadRefreshAction::LiveResyncOnly => {
-                // Keep active virtual pads intact; InputPlumber bridge already received RESYNC.
+                // Keep active virtual pads intact; run non-destructive SoftReprobe to
+                // recover any stale evdev/hidraw fds without tearing down VirtualXboxPad.
+                if !self.demo {
+                    client::pads::soft_reprobe_controllers();
+                }
                 self.bigpicture.invalidate_pad_inventory();
                 self.bigpicture.pads = client::connected_pad_summary().total;
             }
@@ -3161,6 +3171,11 @@ impl SteamApp {
         match action {
             crate::odin_resume::Action::PrepareForSleep => {
                 self.pending_wake_focus_restore = false;
+                if !self.demo {
+                    client::pads::flush_neutral_for_sleep();
+                }
+                let pre_sleep_pads = Self::connected_pad_snapshots();
+                self.resume_recovery.begin_sleep_pads(&pre_sleep_pads);
                 let effects = self.resume_recovery.on_prepare_for_sleep(current.as_snapshot());
                 let reset = self.resume_recovery.last_controller_reset();
                 debug_assert!(!effects.display.allow_dpms_toggle);
@@ -3170,12 +3185,16 @@ impl SteamApp {
                     launcher_hidden = effects.snapshot.launcher_hidden,
                     pause_network_popups = effects.pause_network_popups,
                     display_mode = ?effects.display.mode,
+                    pre_sleep_pads = pre_sleep_pads.len(),
                     cleared_buttons = reset.cleared_buttons_mask,
                     disarmed_chord = reset.disarmed_chord,
                     awaiting_release = reset.awaiting_release_mask,
                     dpms_toggles = self.resume_recovery.dpms_toggles(),
-                    "Odin prepare-for-sleep snapshot captured; network popups paused"
+                    "Odin prepare-for-sleep snapshot captured; neutral pad flushed and PAUSE confirmed"
                 );
+                if let Some(monitor) = &self.resume {
+                    monitor.complete_pre_sleep_quiesce();
+                }
             }
             crate::odin_resume::Action::Resume => {
                 self.bigpicture.apply_focus_event(
@@ -3225,8 +3244,26 @@ impl SteamApp {
                     sway_connector = ?report.sway.as_ref().and_then(|s| s.active_connector.as_deref()),
                     sway_refresh_mhz = ?report.sway.as_ref().and_then(|s| s.refresh_mhz),
                     dpms_writes = report.drm.dpms_writes_performed,
-                    "Odin post-wake read-only DRM/output status verified"
+                    ip_enabled = ?report.controller_health.as_ref().map(|h| h.enabled),
+                    ip_intercept_mode = ?report.controller_health.as_ref().map(|h| h.intercept_mode),
+                    ip_targets = ?report.controller_health.as_ref().map(|h| h.target_devices.len()),
+                    ip_healthy = ?report.controller_health.as_ref().map(|h| h.is_healthy()),
+                    "Odin post-wake read-only DRM/output and InputPlumber status verified"
                 );
+                if let Some(health) = report.controller_health
+                    && !health.is_healthy()
+                {
+                    tracing::warn!(
+                        enabled = health.enabled,
+                        intercept_mode = health.intercept_mode,
+                        targets = ?health.target_devices,
+                        "Odin post-wake InputPlumber health check degraded; triggering non-destructive resync"
+                    );
+                    self.bigpicture.invalidate_input(ctx, false);
+                    if !self.demo {
+                        client::pads::soft_reprobe_controllers();
+                    }
+                }
             }
         }
 

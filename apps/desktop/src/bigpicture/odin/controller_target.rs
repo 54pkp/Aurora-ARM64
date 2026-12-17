@@ -97,6 +97,13 @@ impl ArmadaControllerTarget {
         }
     }
 
+    /// Target device vector for `CompositeDevice.SetTargetDevices`, preserving
+    /// `"xb360"` when `--odin-controller-guard` is active so Aurora never
+    /// silently drops `"xb360"` from `["deck-uhid", "keyboard", "mouse", "xb360"]`.
+    pub fn dbus_target_vec(self, preserve_xb360: bool) -> Vec<String> {
+        preserve_xb360_in_targets(self.dbus_target_array(), preserve_xb360)
+    }
+
     /// Whether this virtual target exposes native HID gyro/motion sensors.
     #[cfg(test)]
     pub const fn is_motion_capable(self) -> bool {
@@ -180,13 +187,38 @@ impl fmt::Display for ArmadaControllerTarget {
     }
 }
 
+/// Preserve `"xb360"` in a target list when `--odin-controller-guard` is active,
+/// preventing per-game target switches or restores from silently dropping `"xb360"`
+/// from `["deck-uhid", "keyboard", "mouse", "xb360"]`.
+pub fn preserve_xb360_in_targets(targets: &[&str], preserve_xb360: bool) -> Vec<String> {
+    let mut out: Vec<String> = targets.iter().map(|s| (*s).to_owned()).collect();
+    if preserve_xb360
+        && !out.iter().any(|t| t.eq_ignore_ascii_case("xb360"))
+    {
+        out.push("xb360".to_owned());
+    }
+    out
+}
+
 /// Build the exact `busctl --system call ... SetTargetDevices as <N> <targets...>`
 /// argument vector for switching an InputPlumber composite device to `target`.
+#[cfg(test)]
 pub fn build_set_target_devices_argv(
     composite_path: &str,
     target: ArmadaControllerTarget,
 ) -> Vec<String> {
     build_set_target_devices_argv_from_slice(composite_path, target.dbus_target_array())
+}
+
+/// Build `busctl --system call ... SetTargetDevices` preserving `"xb360"` when
+/// `--odin-controller-guard` is active.
+pub fn build_set_target_devices_argv_preserving_xb360(
+    composite_path: &str,
+    target: ArmadaControllerTarget,
+    preserve_xb360: bool,
+) -> Vec<String> {
+    let targets = target.dbus_target_vec(preserve_xb360);
+    build_set_target_devices_argv_from_slice(composite_path, &targets)
 }
 
 /// Build the exact `busctl --system call ... SetTargetDevices as <N> <targets...>`
@@ -410,6 +442,7 @@ impl TargetSwitchGuard {
     /// Convenience constructor when the previous state is a known
     /// [`ArmadaControllerTarget`], automatically capturing its exact D-Bus
     /// target array.
+    #[cfg(test)]
     pub fn from_previous_target<F>(
         composite_path: impl Into<String>,
         previous_target: ArmadaControllerTarget,
@@ -419,13 +452,30 @@ impl TargetSwitchGuard {
     where
         F: FnOnce(&str, &[String]) + Send + 'static,
     {
+        Self::from_previous_target_preserving_xb360(
+            composite_path,
+            previous_target,
+            game_target,
+            false,
+            on_restore,
+        )
+    }
+
+    /// Construct a guard from a known previous [`ArmadaControllerTarget`], preserving
+    /// `"xb360"` in the restored target array when `--odin-controller-guard` is active.
+    pub fn from_previous_target_preserving_xb360<F>(
+        composite_path: impl Into<String>,
+        previous_target: ArmadaControllerTarget,
+        game_target: ArmadaControllerTarget,
+        preserve_xb360: bool,
+        on_restore: F,
+    ) -> Self
+    where
+        F: FnOnce(&str, &[String]) + Send + 'static,
+    {
         Self::with_restore_hook(
             composite_path,
-            previous_target
-                .dbus_target_array()
-                .iter()
-                .copied()
-                .map(str::to_owned),
+            previous_target.dbus_target_vec(preserve_xb360),
             game_target,
             on_restore,
         )
@@ -891,5 +941,47 @@ controller_type=deck-uhid
         );
         let restored = guard.finish();
         assert_eq!(restored, vec!["deck-uhid", "keyboard", "mouse"]);
+    }
+
+    #[test]
+    fn preserving_xb360_never_drops_xb360_from_deck_uhid_or_restore_targets() {
+        assert_eq!(
+            ArmadaControllerTarget::DeckUhid.dbus_target_vec(true),
+            vec!["deck-uhid", "keyboard", "mouse", "xb360"]
+        );
+        assert_eq!(
+            ArmadaControllerTarget::Ds5.dbus_target_vec(true),
+            vec!["ds5", "keyboard", "mouse", "xb360"]
+        );
+        // Xb360 already includes "xb360" and must not duplicate it.
+        assert_eq!(
+            ArmadaControllerTarget::Xb360.dbus_target_vec(true),
+            vec!["xb360", "keyboard", "mouse", "touchpad"]
+        );
+        let argv = build_set_target_devices_argv_preserving_xb360(
+            DEFAULT_COMPOSITE_DEVICE_PATH,
+            ArmadaControllerTarget::DeckUhid,
+            true,
+        );
+        assert_eq!(argv[8], "4");
+        assert_eq!(&argv[9..], &["deck-uhid", "keyboard", "mouse", "xb360"]);
+
+        let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_ref = Arc::clone(&calls);
+        let guard = TargetSwitchGuard::from_previous_target_preserving_xb360(
+            DEFAULT_COMPOSITE_DEVICE_PATH,
+            ArmadaControllerTarget::DeckUhid,
+            ArmadaControllerTarget::Ds5,
+            true,
+            move |_path, targets| {
+                calls_ref.lock().unwrap().push(targets.to_vec());
+            },
+        );
+        let restored = guard.finish();
+        assert_eq!(restored, vec!["deck-uhid", "keyboard", "mouse", "xb360"]);
+        assert_eq!(
+            calls.lock().unwrap()[0],
+            vec!["deck-uhid", "keyboard", "mouse", "xb360"]
+        );
     }
 }

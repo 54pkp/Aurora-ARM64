@@ -1414,7 +1414,12 @@ mod live {
             // handler. The menu never offers it, and the portable PowerMonitor
             // also refuses it before reaching this point.
             PowerAction::Lock => Err(Failure::Blocked(Blocked::LockHandlerMissing)),
-            PowerAction::Sleep => interactive_power(connection, owner, "Suspend").await,
+            PowerAction::Sleep => {
+                // Flush neutral controller state before asking logind to suspend so no
+                // held button or stick axis stays latched if freeze races UI quiesce.
+                client::pads::flush_neutral_for_sleep();
+                interactive_power(connection, owner, "Suspend").await
+            }
             PowerAction::Restart => interactive_power(connection, owner, "Reboot").await,
             PowerAction::ShutDown => interactive_power(connection, owner, "PowerOff").await,
         }
