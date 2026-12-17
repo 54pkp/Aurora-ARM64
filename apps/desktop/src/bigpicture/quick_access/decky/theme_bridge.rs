@@ -2,7 +2,7 @@
 //! third-party `@decky/ui` (DFL) Decky Loader plugins.
 
 use crate::bigpicture::steam_skin_switch::ActiveSkin;
-use crate::bigpicture::steam_sp_tokens::SpPalette;
+use crate::bigpicture::steam_skin::SpPalette;
 use egui::Color32;
 use std::fmt::Write as _;
 

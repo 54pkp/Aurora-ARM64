@@ -7,7 +7,7 @@ use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, S
 use ui::{Theme, widgets as w};
 
 use super::focus::Hit;
-use super::steam_sp_tokens::SpPalette;
+use super::steam_skin::SpPalette;
 
 /// Minimum comfortable logical hit-target dimension for handheld controls (Odin 3 1080p@150%).
 pub const MIN_HIT_TARGET_PX: f32 = 44.0;

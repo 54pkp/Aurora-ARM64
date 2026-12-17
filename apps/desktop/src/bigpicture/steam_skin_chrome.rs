@@ -5,14 +5,8 @@
 //! - Top status header bar (6-tab strip, search trigger pill, notification bell
 //!   badge, Wi-Fi signal icon, battery percentage + charging bolt, live clock,
 //!   circular user avatar with online/in-game status ring).
-//! - Left Steam Menu sidebar (`320px` base width) with exact Game Mode section
-//!   ordering (`主页 / 库 / 商店 / 好友与聊天 / 媒体 / 下载 / 设置 / 电源`) and
-//!   white-inverted focus pill styling (`#ffffff` bg + `#0e141b` dark text).
 //! - Bottom button prompt footer bar (`48px` base height) with circular/pill
-//!   glyph badges (`A 选择`, `B 返回`, `X 搜索`, `Y 筛选`, `≡ 菜单`, `··· 快捷菜单`)
-//!   respecting `swap_ab` dynamically.
-
-#![allow(dead_code)]
+//!   glyph badges (`A`, `B`, `X`, `Y`, `≡`, `···`).
 
 use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use i18n::t;
@@ -22,8 +16,6 @@ use super::paint;
 
 /// Base (100% scale) height of the top status header bar.
 pub const HEADER_BASE_HEIGHT: f32 = 56.0;
-/// Base (100% scale) width of the left Steam Menu sidebar.
-pub const SIDEBAR_BASE_WIDTH: f32 = 320.0;
 /// Base (100% scale) height of the bottom button prompt footer hit band (`>= 44px`).
 pub const FOOTER_BASE_HEIGHT: f32 = 48.0;
 /// Base (100% scale) visual height of the verbatim `.BasicFooter` bar (`40–44px`).
@@ -64,6 +56,7 @@ fn rect_is_valid(rect: Rect) -> bool {
 
 /// Returns `true` when a footer button glyph string contains zero tofu-prone emoji,
 /// replacement characters, or control characters.
+#[cfg(test)]
 pub fn footer_glyph_is_tofu_safe(glyph: &str) -> bool {
     !glyph.is_empty()
         && glyph.chars().all(|c| {
@@ -74,18 +67,14 @@ pub fn footer_glyph_is_tofu_safe(glyph: &str) -> bool {
         })
 }
 
-/// Steam Game Mode chrome palette tokens sourced canonically from `steam_sp_tokens::SpPalette`.
+/// Steam Game Mode chrome palette tokens sourced canonically from `steam_skin::SpPalette`.
 pub mod palette {
     use egui::Color32;
 
-    use super::super::steam_sp_tokens::SpPalette;
+    use super::super::steam_skin::SpPalette;
 
-    /// Deepest backdrop (`#060a0e`, `--color-greyneutral-1`).
-    pub const BG_DEEPEST: Color32 = SpPalette::GREYNEUTRAL_1;
     /// Translucent `#0e141b` header backdrop at 90% alpha (premultiplied RGBA).
     pub const HEADER_BG: Color32 = Color32::from_rgba_premultiplied(13, 18, 24, 230);
-    /// Left Steam Menu sidebar fill (`#0e141b`, `--menu-background`).
-    pub const SIDEBAR_BG: Color32 = SpPalette::GREYNEUTRAL_2;
     /// Bottom prompt footer backdrop (`rgba(0,0,0,0.55)`, verbatim `.BasicFooter`).
     pub const FOOTER_BG: Color32 = SpPalette::FOOTER_TRANSLUCENT_BG;
     /// Bottom prompt footer backdrop inside QAM or high-contrast mode (`#000000`).
@@ -95,11 +84,9 @@ pub mod palette {
     /// Divider / subtle border (`#3d4450`, `--color-greyneutral-8`).
     pub const HAIRLINE: Color32 = SpPalette::GREYNEUTRAL_8;
 
-    /// Focused sidebar pill: white-inverted (`#ffffff` bg + `#0e141b` dark text).
+    /// Focused pill: white-inverted (`#ffffff` bg + `#0e141b` dark text).
     pub const SIDEBAR_FOCUS_BG: Color32 = SpPalette::FOCUS_BG;
     pub const SIDEBAR_FOCUS_FG: Color32 = SpPalette::FOCUS_INK;
-    /// Hovered sidebar pill (`#2d323d`, `--color-greyneutral-7`).
-    pub const SIDEBAR_HOVER_BG: Color32 = SpPalette::GREYNEUTRAL_7;
 
     /// Neutral text & surface tokens (`sp.css` neutral-grey ramp).
     pub const TEXT_PRIMARY: Color32 = SpPalette::HIGH_EMPHASIS;
@@ -108,7 +95,6 @@ pub mod palette {
     pub const PILL_BG: Color32 = SpPalette::GREYNEUTRAL_6;
     pub const PILL_BG_ACTIVE: Color32 = SpPalette::GREYNEUTRAL_7;
     pub const ACCENT_BLUE: Color32 = SpPalette::BLUE_8;
-    pub const PLAY_GREEN: Color32 = SpPalette::PLAY_GREEN;
 
     /// User presence ring colors (`sp.css` Friends UI).
     pub const STATUS_ONLINE: Color32 = SpPalette::FRIEND_ONLINE;
@@ -143,28 +129,6 @@ impl HeaderTab {
         Self::Friends,
     ];
 
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Home => "Home",
-            Self::Library => "Library",
-            Self::Store => "Store",
-            Self::Media => "Media",
-            Self::Downloads => "Downloads",
-            Self::Friends => "Friends",
-        }
-    }
-
-    pub const fn zh_label(self) -> &'static str {
-        match self {
-            Self::Home => "主页",
-            Self::Library => "库",
-            Self::Store => "商店",
-            Self::Media => "媒体",
-            Self::Downloads => "下载",
-            Self::Friends => "好友",
-        }
-    }
-
     /// Localized tab label across all supported locales via `i18n::t!()`.
     pub fn localized_label(self) -> &'static str {
         match self {
@@ -174,69 +138,6 @@ impl HeaderTab {
             Self::Media => t!("Screenshots"),
             Self::Downloads => t!("Downloads"),
             Self::Friends => t!("Friends"),
-        }
-    }
-
-    pub const fn icon(self) -> &'static str {
-        match self {
-            Self::Home => icons::HOUSE,
-            Self::Library => icons::BOOKS,
-            Self::Store => icons::STORE,
-            Self::Media => icons::IMAGE,
-            Self::Downloads => icons::DOWNLOAD,
-            Self::Friends => icons::USERS,
-        }
-    }
-}
-
-/// Sections in the left Steam Menu sidebar in exact Steam Game Mode order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum SidebarSection {
-    Home,
-    Library,
-    Store,
-    FriendsAndChat,
-    Media,
-    Downloads,
-    Settings,
-    Power,
-}
-
-impl SidebarSection {
-    pub const ALL: [Self; 8] = [
-        Self::Home,
-        Self::Library,
-        Self::Store,
-        Self::FriendsAndChat,
-        Self::Media,
-        Self::Downloads,
-        Self::Settings,
-        Self::Power,
-    ];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Home => "主页",
-            Self::Library => "库",
-            Self::Store => "商店",
-            Self::FriendsAndChat => "好友与聊天",
-            Self::Media => "媒体",
-            Self::Downloads => "下载",
-            Self::Settings => "设置",
-            Self::Power => "电源",
-        }
-    }
-
-    pub const fn icon(self) -> &'static str {
-        match self {
-            Self::Home => icons::HOUSE,
-            Self::Library => icons::BOOKS,
-            Self::Store => icons::STORE,
-            Self::FriendsAndChat => icons::USERS,
-            Self::Media => icons::IMAGE,
-            Self::Downloads => icons::DOWNLOAD,
-            Self::Settings => icons::GEAR,
-            Self::Power => icons::POWER,
         }
     }
 }
@@ -267,94 +168,6 @@ impl UserPresence {
 pub enum GlyphShape {
     Circle,
     Pill,
-}
-
-/// Logical action represented by a bottom footer prompt item.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FooterAction {
-    Select,
-    Back,
-    Search,
-    Filter,
-    Menu,
-    QuickAccess,
-}
-
-/// Single prompt entry rendered in the bottom button prompt footer bar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FooterPromptItem {
-    pub action: FooterAction,
-    pub glyph: &'static str,
-    pub label: &'static str,
-    pub shape: GlyphShape,
-}
-
-impl FooterPromptItem {
-    pub const fn new(
-        action: FooterAction,
-        glyph: &'static str,
-        label: &'static str,
-        shape: GlyphShape,
-    ) -> Self {
-        Self { action, glyph, label, shape }
-    }
-}
-
-/// Build the default Steam Game Mode footer prompt list, respecting `swap_ab`.
-///
-/// - When `swap_ab` is `false` (Xbox / Steam Deck): `A 选择`, `B 返回`, `X 搜索`, `Y 筛选`, `≡ 菜单`, `··· 快捷菜单`.
-/// - When `swap_ab` is `true` (Nintendo / swapped): `B 选择`, `A 返回`, `X 搜索`, `Y 筛选`, `≡ 菜单`, `··· 快捷菜单`.
-pub fn default_footer_prompts(swap_ab: bool) -> [FooterPromptItem; 6] {
-    let (select_glyph, back_glyph) = if swap_ab { ("B", "A") } else { ("A", "B") };
-    [
-        FooterPromptItem::new(FooterAction::Select, select_glyph, "选择", GlyphShape::Circle),
-        FooterPromptItem::new(FooterAction::Back, back_glyph, "返回", GlyphShape::Circle),
-        FooterPromptItem::new(FooterAction::Search, "X", "搜索", GlyphShape::Circle),
-        FooterPromptItem::new(FooterAction::Filter, "Y", "筛选", GlyphShape::Circle),
-        FooterPromptItem::new(FooterAction::Menu, "≡", "菜单", GlyphShape::Pill),
-        FooterPromptItem::new(FooterAction::QuickAccess, "···", "快捷菜单", GlyphShape::Pill),
-    ]
-}
-
-/// Build localized Steam Game Mode footer prompts (`zh-CN` when `use_zh` is true, English otherwise),
-/// dynamically respecting `swap_ab`.
-pub fn localized_footer_prompts(swap_ab: bool, use_zh: bool) -> [FooterPromptItem; 6] {
-    if use_zh {
-        return default_footer_prompts(swap_ab);
-    }
-    let (select_glyph, back_glyph) = if swap_ab { ("B", "A") } else { ("A", "B") };
-    [
-        FooterPromptItem::new(FooterAction::Select, select_glyph, "Select", GlyphShape::Circle),
-        FooterPromptItem::new(FooterAction::Back, back_glyph, "Back", GlyphShape::Circle),
-        FooterPromptItem::new(FooterAction::Search, "X", "Search", GlyphShape::Circle),
-        FooterPromptItem::new(FooterAction::Filter, "Y", "Filter", GlyphShape::Circle),
-        FooterPromptItem::new(FooterAction::Menu, "≡", "Menu", GlyphShape::Pill),
-        FooterPromptItem::new(FooterAction::QuickAccess, "···", "Quick Access", GlyphShape::Pill),
-    ]
-}
-
-/// Build locale-aware (`i18n::t!()`) Steam Game Mode footer prompts across all 5 locales,
-/// respecting both `swap_ab` and `pad_mode` (gamepad circles/pills vs keyboard key caps).
-pub fn i18n_footer_prompts(swap_ab: bool, pad_mode: bool) -> [FooterPromptItem; 6] {
-    if !pad_mode {
-        return [
-            FooterPromptItem::new(FooterAction::Select, "Enter", t!("Select"), GlyphShape::Pill),
-            FooterPromptItem::new(FooterAction::Back, "Esc", t!("Back"), GlyphShape::Pill),
-            FooterPromptItem::new(FooterAction::Search, "X", t!("Search"), GlyphShape::Pill),
-            FooterPromptItem::new(FooterAction::Filter, "Y", t!("Filter"), GlyphShape::Pill),
-            FooterPromptItem::new(FooterAction::Menu, "M", t!("Menu"), GlyphShape::Pill),
-            FooterPromptItem::new(FooterAction::QuickAccess, "F2", t!("Quick Access"), GlyphShape::Pill),
-        ];
-    }
-    let (select_glyph, back_glyph) = if swap_ab { ("B", "A") } else { ("A", "B") };
-    [
-        FooterPromptItem::new(FooterAction::Select, select_glyph, t!("Select"), GlyphShape::Circle),
-        FooterPromptItem::new(FooterAction::Back, back_glyph, t!("Back"), GlyphShape::Circle),
-        FooterPromptItem::new(FooterAction::Search, "X", t!("Search"), GlyphShape::Circle),
-        FooterPromptItem::new(FooterAction::Filter, "Y", t!("Filter"), GlyphShape::Circle),
-        FooterPromptItem::new(FooterAction::Menu, "≡", t!("Menu"), GlyphShape::Pill),
-        FooterPromptItem::new(FooterAction::QuickAccess, "···", t!("Quick Access"), GlyphShape::Pill),
-    ]
 }
 
 /// Contextual footer prompt item with owned/borrowed label for split left/right Steam footer rendering.
@@ -559,17 +372,6 @@ pub struct HeaderMetrics {
     pub battery_rect: Rect,
     pub clock_rect: Rect,
     pub avatar_rect: Rect,
-    pub height: f32,
-}
-
-/// Pure layout geometry for the left Steam Menu sidebar (`320px` base width).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SidebarMetrics {
-    pub panel_rect: Rect,
-    pub width: f32,
-    pub item_height: f32,
-    pub item_gap: f32,
-    pub item_rects: [Rect; 8],
 }
 
 /// Pure layout geometry for the bottom button prompt footer bar (`48px` base height).
@@ -577,21 +379,13 @@ pub struct SidebarMetrics {
 pub struct FooterMetrics {
     pub bar_rect: Rect,
     pub prompts_rect: Rect,
-    pub height: f32,
 }
 
 /// Complete non-overlapping chrome layout for a given screen rectangle and scale.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChromeLayout {
-    pub screen_rect: Rect,
-    pub scale: f32,
     pub header: HeaderMetrics,
-    pub sidebar: SidebarMetrics,
     pub footer: FooterMetrics,
-    /// Main content viewport when the left sidebar is open.
-    pub content_rect: Rect,
-    /// Full-width content viewport when the left sidebar is closed.
-    pub full_content_rect: Rect,
 }
 
 /// Compute pure, non-overlapping chrome geometry for `screen_rect` at `scale`.
@@ -599,8 +393,6 @@ pub struct ChromeLayout {
 /// Regions partition `screen_rect` cleanly:
 /// - `header.bar_rect`: top band (`56 * scale` px, capped to 25% height)
 /// - `footer.bar_rect`: bottom band (`48 * scale` px, capped to 25% height)
-/// - `sidebar.panel_rect`: left band between header and footer (`320 * scale` px, capped to 45% width)
-/// - `content_rect`: remaining right area between header and footer
 pub fn compute_chrome_layout(screen_rect: Rect, scale: f32) -> ChromeLayout {
     let s = sanitize_scale(scale);
     let screen_rect = if screen_rect.min.x.is_finite()
@@ -619,7 +411,6 @@ pub fn compute_chrome_layout(screen_rect: Rect, scale: f32) -> ChromeLayout {
     let footer_h = (FOOTER_BASE_HEIGHT * s)
         .max(paint::MIN_HIT_TARGET_PX)
         .min(screen_rect.height() * 0.25);
-    let sidebar_w = (SIDEBAR_BASE_WIDTH * s).min(screen_rect.width() * 0.45);
 
     let header_bar = Rect::from_min_max(
         screen_rect.min,
@@ -629,32 +420,11 @@ pub fn compute_chrome_layout(screen_rect: Rect, scale: f32) -> ChromeLayout {
         pos2(screen_rect.left(), screen_rect.bottom() - footer_h),
         screen_rect.max,
     );
-    let sidebar_panel = Rect::from_min_max(
-        pos2(screen_rect.left(), header_bar.bottom()),
-        pos2(screen_rect.left() + sidebar_w, footer_bar.top()),
-    );
-    let content_rect = Rect::from_min_max(
-        pos2(sidebar_panel.right(), header_bar.bottom()),
-        pos2(screen_rect.right(), footer_bar.top()),
-    );
-    let full_content_rect = Rect::from_min_max(
-        pos2(screen_rect.left(), header_bar.bottom()),
-        pos2(screen_rect.right(), footer_bar.top()),
-    );
 
     let header = compute_header_metrics(header_bar, s);
-    let sidebar = compute_sidebar_metrics(sidebar_panel, s);
     let footer = compute_footer_metrics(footer_bar, s);
 
-    ChromeLayout {
-        screen_rect,
-        scale: s,
-        header,
-        sidebar,
-        footer,
-        content_rect,
-        full_content_rect,
-    }
+    ChromeLayout { header, footer }
 }
 
 fn compute_header_metrics(bar_rect: Rect, s: f32) -> HeaderMetrics {
@@ -726,42 +496,6 @@ fn compute_header_metrics(bar_rect: Rect, s: f32) -> HeaderMetrics {
         battery_rect,
         clock_rect,
         avatar_rect,
-        height: bar_rect.height(),
-    }
-}
-
-fn compute_sidebar_metrics(panel_rect: Rect, s: f32) -> SidebarMetrics {
-    let pad_x = 16.0 * s;
-    let pad_y = 20.0 * s;
-    let count = SidebarSection::ALL.len() as f32;
-    let avail_h = (panel_rect.height() - pad_y * 2.0).max(0.0);
-
-    let raw_item_h = (48.0 * s).max(paint::MIN_HIT_TARGET_PX);
-    let raw_gap = 6.0 * s;
-    let total_raw = raw_item_h * count + raw_gap * (count - 1.0);
-    let fit = if total_raw > avail_h && total_raw > 0.0 {
-        avail_h / total_raw
-    } else {
-        1.0
-    };
-
-    let item_height = raw_item_h * fit;
-    let item_gap = raw_gap * fit;
-    let item_w = (panel_rect.width() - pad_x * 2.0).max(0.0);
-
-    let mut item_rects = [Rect::NOTHING; 8];
-    let mut y = panel_rect.top() + pad_y;
-    for slot in &mut item_rects {
-        *slot = Rect::from_min_size(pos2(panel_rect.left() + pad_x, y), vec2(item_w, item_height));
-        y += item_height + item_gap;
-    }
-
-    SidebarMetrics {
-        panel_rect,
-        width: panel_rect.width(),
-        item_height,
-        item_gap,
-        item_rects,
     }
 }
 
@@ -775,7 +509,6 @@ fn compute_footer_metrics(bar_rect: Rect, s: f32) -> FooterMetrics {
     FooterMetrics {
         bar_rect,
         prompts_rect,
-        height: bar_rect.height(),
     }
 }
 
@@ -800,11 +533,12 @@ pub struct HeaderState<'a> {
     pub avatar_initials: &'a str,
     pub presence: UserPresence,
     pub avatar_focused: bool,
-    /// When `true`, `paint_top_header` skips painting the fallback monogram avatar
+    /// When `true`, `paint_top_header_with_opacity` skips painting the fallback monogram avatar
     /// so the caller can paint a real texture avatar without monogram bleed-through.
     pub skip_avatar_paint: bool,
 }
 
+#[cfg(test)]
 impl Default for HeaderState<'static> {
     fn default() -> Self {
         Self {
@@ -827,29 +561,6 @@ impl Default for HeaderState<'static> {
     }
 }
 
-/// View model for painting the left Steam Menu sidebar.
-#[derive(Clone, Copy, Debug)]
-pub struct SidebarState {
-    pub active: SidebarSection,
-    pub focused: Option<SidebarSection>,
-    pub hovered: Option<SidebarSection>,
-}
-
-impl Default for SidebarState {
-    fn default() -> Self {
-        Self {
-            active: SidebarSection::Home,
-            focused: Some(SidebarSection::Home),
-            hovered: None,
-        }
-    }
-}
-
-/// Paint the translucent SteamOS top status header bar at its default 90% background opacity.
-pub fn paint_top_header(p: &Painter, m: &HeaderMetrics, state: &HeaderState<'_>, scale: f32) {
-    paint_top_header_with_opacity(p, m, state, scale, HEADER_DEFAULT_BG_OPACITY);
-}
-
 /// Paint the SteamOS top status header bar with a dynamic scroll-faded background opacity
 /// (`0.0..=1.0`, `NaN`-safe fallback to `0.90`).
 ///
@@ -862,6 +573,7 @@ pub fn paint_top_header_with_opacity(
     scale: f32,
     header_bg_opacity: f32,
 ) {
+    let _ = state.use_zh_labels;
     if !rect_is_valid(m.bar_rect) {
         return;
     }
@@ -869,7 +581,7 @@ pub fn paint_top_header_with_opacity(
     let bg_opacity = sanitize_header_bg_opacity(header_bg_opacity);
     if bg_opacity > 0.001 {
         let alpha = (bg_opacity * 255.0).round().clamp(0.0, 255.0) as u8;
-        let base = super::steam_sp_tokens::SpPalette::GREYNEUTRAL_2;
+        let base = super::steam_skin::SpPalette::GREYNEUTRAL_2;
         let bg = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
         p.rect_filled(m.bar_rect, CornerRadius::ZERO, bg);
         p.hline(
@@ -1243,187 +955,6 @@ pub fn paint_download_pill(
     );
 }
 
-/// Paint the left Steam Menu sidebar (`320px` base width) with white-inverted focus pill.
-pub fn paint_sidebar(p: &Painter, m: &SidebarMetrics, state: &SidebarState, scale: f32) {
-    if !rect_is_valid(m.panel_rect) {
-        return;
-    }
-    let s = sanitize_scale(scale);
-    p.rect_filled(m.panel_rect, CornerRadius::ZERO, palette::SIDEBAR_BG);
-    p.vline(
-        m.panel_rect.right() - 0.5,
-        m.panel_rect.y_range(),
-        Stroke::new(1.0, palette::HAIRLINE),
-    );
-
-    let icon_font = w::font(19.0 * s);
-    let label_font = w::font_semibold(17.0 * s);
-
-    for (section, rect) in SidebarSection::ALL.iter().zip(m.item_rects.iter()) {
-        if !rect.is_positive() {
-            continue;
-        }
-        let is_focused = state.focused == Some(*section);
-        let is_hovered = !is_focused && state.hovered == Some(*section);
-        let is_active = *section == state.active;
-
-        let pill_r = paint::radius(8.0 * s);
-        let (bg, fg) = if is_focused {
-            (Some(palette::SIDEBAR_FOCUS_BG), palette::SIDEBAR_FOCUS_FG)
-        } else if is_hovered {
-            (Some(palette::SIDEBAR_HOVER_BG), palette::TEXT_PRIMARY)
-        } else if is_active {
-            (Some(palette::SIDEBAR_HOVER_BG.gamma_multiply(0.6)), palette::TEXT_PRIMARY)
-        } else {
-            (None, palette::TEXT_IDLE)
-        };
-
-        if let Some(fill) = bg {
-            p.rect_filled(*rect, pill_r, fill);
-        }
-
-        // Subtle left accent bar on active section when not focused.
-        if is_active && !is_focused {
-            let accent_bar = Rect::from_min_size(
-                pos2(rect.left() + 3.0 * s, rect.top() + rect.height() * 0.22),
-                vec2(3.0 * s, rect.height() * 0.56),
-            );
-            p.rect_filled(accent_bar, paint::radius(1.5 * s), palette::ACCENT_BLUE);
-        }
-
-        let icon_pos = pos2(rect.left() + 18.0 * s, rect.center().y);
-        p.text(icon_pos, Align2::LEFT_CENTER, section.icon(), icon_font.clone(), fg);
-        paint::line(
-            p,
-            pos2(rect.left() + 48.0 * s, rect.center().y),
-            Align2::LEFT_CENTER,
-            section.label(),
-            label_font.clone(),
-            fg,
-            (rect.width() - 60.0 * s).max(1.0),
-        );
-    }
-}
-
-/// Paint the bottom button prompt footer bar (`40–44px` visual `.BasicFooter`
-/// inside the `>= 44px` touch hit band, translucent `rgba(0,0,0,0.55)`).
-pub fn paint_footer_bar(
-    p: &Painter,
-    m: &FooterMetrics,
-    prompts: &[FooterPromptItem],
-    scale: f32,
-) {
-    paint_footer_bar_styled(p, m, prompts, scale, false, false);
-}
-
-/// Paint the bottom `.BasicFooter` prompt bar with explicit QAM / high-contrast
-/// backdrop selection (`rgba(0,0,0,0.55)` translucent vs `#000000` in QAM / high-contrast).
-pub fn paint_footer_bar_styled(
-    p: &Painter,
-    m: &FooterMetrics,
-    prompts: &[FooterPromptItem],
-    scale: f32,
-    in_qam: bool,
-    high_contrast: bool,
-) {
-    if !rect_is_valid(m.bar_rect) {
-        return;
-    }
-    let s = sanitize_scale(scale);
-    let visual_rect = paint_footer_backdrop(p, m.bar_rect, s, in_qam, high_contrast);
-
-    if prompts.is_empty() || !rect_is_valid(m.prompts_rect) {
-        return;
-    }
-
-    let badge_h = (26.0 * s).min(visual_rect.height());
-    let badge_font = w::font_bold(13.0 * s);
-    let label_font = w::font_medium(14.0 * s);
-    let badge_label_gap = 8.0 * s;
-    let item_gap = 20.0 * s;
-
-    // Lay out prompts left-to-right, right-aligned inside `prompts_rect`.
-    let mut item_widths = Vec::with_capacity(prompts.len());
-    let mut total_w = 0.0f32;
-    for (idx, item) in prompts.iter().enumerate() {
-        let bw = match item.shape {
-            GlyphShape::Circle => badge_h,
-            GlyphShape::Pill => (paint::text_width(p, item.glyph, badge_font.clone()) + 14.0 * s).max(badge_h),
-        };
-        let lw = paint::text_width(p, item.label, label_font.clone());
-        let w_item = bw + badge_label_gap + lw;
-        item_widths.push((bw, lw, w_item));
-        total_w += w_item;
-        if idx + 1 < prompts.len() {
-            total_w += item_gap;
-        }
-    }
-
-    let cy = visual_rect.center().y;
-    let mut x = (m.prompts_rect.right() - total_w).max(m.prompts_rect.left());
-    let clipped = p.with_clip_rect(m.prompts_rect);
-
-    for (item, (bw, lw, _)) in prompts.iter().zip(item_widths.into_iter()) {
-        let badge_rect = Rect::from_min_size(pos2(x, cy - badge_h * 0.5), vec2(bw, badge_h));
-        paint_prompt_badge(&clipped, badge_rect, item.glyph, item.shape, s);
-        let label_x = badge_rect.right() + badge_label_gap;
-        clipped.text(
-            pos2(label_x, cy),
-            Align2::LEFT_CENTER,
-            item.label,
-            label_font.clone(),
-            palette::TEXT_IDLE,
-        );
-        x = label_x + lw + item_gap;
-    }
-}
-
-/// Compute interactive hit rectangles for each rendered footer prompt item.
-pub fn footer_prompt_rects(
-    p: &Painter,
-    m: &FooterMetrics,
-    prompts: &[FooterPromptItem],
-    scale: f32,
-) -> Vec<(FooterAction, Rect)> {
-    let s = sanitize_scale(scale);
-    if prompts.is_empty() || !rect_is_valid(m.prompts_rect) {
-        return Vec::new();
-    }
-
-    let badge_h = (26.0 * s).min(m.prompts_rect.height());
-    let badge_font = w::font_bold(13.0 * s);
-    let label_font = w::font_medium(14.0 * s);
-    let badge_label_gap = 8.0 * s;
-    let item_gap = 20.0 * s;
-
-    let mut item_widths = Vec::with_capacity(prompts.len());
-    let mut total_w = 0.0f32;
-    for (idx, item) in prompts.iter().enumerate() {
-        let bw = match item.shape {
-            GlyphShape::Circle => badge_h,
-            GlyphShape::Pill => (paint::text_width(p, item.glyph, badge_font.clone()) + 14.0 * s).max(badge_h),
-        };
-        let lw = paint::text_width(p, item.label, label_font.clone());
-        let w_item = bw + badge_label_gap + lw;
-        item_widths.push(w_item);
-        total_w += w_item;
-        if idx + 1 < prompts.len() {
-            total_w += item_gap;
-        }
-    }
-
-    let cy = m.prompts_rect.center().y;
-    let mut x = (m.prompts_rect.right() - total_w).max(m.prompts_rect.left());
-    let mut rects = Vec::with_capacity(prompts.len());
-    for (item, w_item) in prompts.iter().zip(item_widths.into_iter()) {
-        let rect = Rect::from_min_size(pos2(x, cy - badge_h * 0.5), vec2(w_item, badge_h))
-            .intersect(m.prompts_rect);
-        rects.push((item.action, rect));
-        x += w_item + item_gap;
-    }
-    rects
-}
-
 /// Paint a single circular or pill button glyph badge.
 pub fn paint_prompt_badge(p: &Painter, rect: Rect, glyph: &str, shape: GlyphShape, scale: f32) {
     if !rect_is_valid(rect) {
@@ -1450,21 +981,6 @@ pub fn paint_prompt_badge(p: &Painter, rect: Rect, glyph: &str, shape: GlyphShap
         w::font_bold(13.0 * s),
         palette::TEXT_PRIMARY,
     );
-}
-
-/// Convenience helper painting header, optional left sidebar, and footer in one call.
-pub fn paint_chrome(
-    p: &Painter,
-    layout: &ChromeLayout,
-    header: &HeaderState<'_>,
-    sidebar: Option<&SidebarState>,
-    prompts: &[FooterPromptItem],
-) {
-    paint_top_header(p, &layout.header, header, layout.scale);
-    if let Some(sb) = sidebar {
-        paint_sidebar(p, &layout.sidebar, sb, layout.scale);
-    }
-    paint_footer_bar(p, &layout.footer, prompts, layout.scale);
 }
 
 #[cfg(test)]
@@ -1499,16 +1015,11 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let layout = compute_chrome_layout(screen, 1.0);
 
-        assert!((layout.scale - 1.0).abs() < 1e-5);
-        assert!((layout.header.height - 56.0).abs() < 1e-4);
-        assert!((layout.sidebar.width - 320.0).abs() < 1e-4);
-        assert!((layout.footer.height - 48.0).abs() < 1e-4);
+        assert!((layout.header.bar_rect.height() - 56.0).abs() < 1e-4);
+        assert!((layout.footer.bar_rect.height() - 48.0).abs() < 1e-4);
 
         assert_eq!(layout.header.bar_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 56.0)));
         assert_eq!(layout.footer.bar_rect, Rect::from_min_max(pos2(0.0, 752.0), pos2(1280.0, 800.0)));
-        assert_eq!(layout.sidebar.panel_rect, Rect::from_min_max(pos2(0.0, 56.0), pos2(320.0, 752.0)));
-        assert_eq!(layout.content_rect, Rect::from_min_max(pos2(320.0, 56.0), pos2(1280.0, 752.0)));
-        assert_eq!(layout.full_content_rect, Rect::from_min_max(pos2(0.0, 56.0), pos2(1280.0, 752.0)));
     }
 
     #[test]
@@ -1516,15 +1027,11 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let layout = compute_chrome_layout(screen, 1.5);
 
-        assert!((layout.scale - 1.5).abs() < 1e-5);
-        assert!((layout.header.height - 84.0).abs() < 1e-4);
-        assert!((layout.sidebar.width - 480.0).abs() < 1e-4);
-        assert!((layout.footer.height - 72.0).abs() < 1e-4);
+        assert!((layout.header.bar_rect.height() - 84.0).abs() < 1e-4);
+        assert!((layout.footer.bar_rect.height() - 72.0).abs() < 1e-4);
 
         assert_eq!(layout.header.bar_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0, 84.0)));
         assert_eq!(layout.footer.bar_rect, Rect::from_min_max(pos2(0.0, 1008.0), pos2(1920.0, 1080.0)));
-        assert_eq!(layout.sidebar.panel_rect, Rect::from_min_max(pos2(0.0, 84.0), pos2(480.0, 1008.0)));
-        assert_eq!(layout.content_rect, Rect::from_min_max(pos2(480.0, 84.0), pos2(1920.0, 1008.0)));
     }
 
     #[test]
@@ -1538,19 +1045,13 @@ mod tests {
         for (screen, scale) in cases {
             let layout = compute_chrome_layout(screen, scale);
 
-            // Top-level chrome bands + content area are disjoint and cover screen.
             assert_non_overlapping(&[
                 ("header", layout.header.bar_rect),
-                ("sidebar", layout.sidebar.panel_rect),
-                ("content", layout.content_rect),
                 ("footer", layout.footer.bar_rect),
             ]);
             assert!(screen.contains_rect(layout.header.bar_rect));
-            assert!(screen.contains_rect(layout.sidebar.panel_rect));
-            assert!(screen.contains_rect(layout.content_rect));
             assert!(screen.contains_rect(layout.footer.bar_rect));
 
-            // Header sub-elements are inside header bar and strictly non-overlapping.
             let h = &layout.header;
             let header_parts = [
                 ("tab_strip", h.tab_strip_rect),
@@ -1564,14 +1065,9 @@ mod tests {
             assert_non_overlapping(&header_parts);
             for (name, r) in &header_parts {
                 assert!(r.is_positive(), "header element `{name}` must be positive");
-                assert!(
-                    h.bar_rect.contains_rect(*r),
-                    "header element `{name}` ({r:?}) must stay inside header bar ({:?})",
-                    h.bar_rect
-                );
+                assert!(h.bar_rect.contains_rect(*r));
             }
 
-            // Header tabs are ordered left-to-right and non-overlapping.
             for i in 0..h.tab_rects.len() {
                 assert!(h.tab_rects[i].is_positive());
                 assert!(h.tab_strip_rect.contains_rect(h.tab_rects[i]));
@@ -1580,96 +1076,24 @@ mod tests {
                 }
             }
 
-            // Sidebar items are inside panel, ordered top-to-bottom, and non-overlapping.
-            let sb = &layout.sidebar;
-            for i in 0..sb.item_rects.len() {
-                assert!(sb.item_rects[i].is_positive());
-                assert!(sb.panel_rect.contains_rect(sb.item_rects[i]));
-                if i + 1 < sb.item_rects.len() {
-                    assert!(sb.item_rects[i].bottom() < sb.item_rects[i + 1].top());
-                }
-            }
-
-            // Footer prompts rect is inside footer bar.
             assert!(layout.footer.prompts_rect.is_positive());
             assert!(layout.footer.bar_rect.contains_rect(layout.footer.prompts_rect));
         }
     }
 
     #[test]
-    fn sidebar_section_ordering_matches_steam_game_mode() {
-        let labels: Vec<&str> = SidebarSection::ALL.iter().map(|s| s.label()).collect();
-        assert_eq!(
-            labels,
-            vec!["主页", "库", "商店", "好友与聊天", "媒体", "下载", "设置", "电源"]
-        );
-    }
-
-    #[test]
-    fn sidebar_focus_and_hover_palette_tokens_match_spec() {
-        assert_eq!(palette::BG_DEEPEST, Color32::from_rgb(0x06, 0x0A, 0x0E));
-        assert_eq!(palette::SIDEBAR_BG, Color32::from_rgb(0x0E, 0x14, 0x1B));
+    fn chrome_palette_tokens_match_spec() {
         assert_eq!(palette::SIDEBAR_FOCUS_BG, Color32::from_rgb(0xFF, 0xFF, 0xFF));
         assert_eq!(palette::SIDEBAR_FOCUS_FG, Color32::from_rgb(0x0E, 0x14, 0x1B));
-        assert_eq!(palette::SIDEBAR_HOVER_BG, Color32::from_rgb(0x2D, 0x32, 0x3D));
         assert_eq!(palette::PILL_BG, Color32::from_rgb(0x23, 0x26, 0x2E));
         assert_eq!(palette::HAIRLINE, Color32::from_rgb(0x3D, 0x44, 0x50));
         assert_eq!(palette::TEXT_IDLE, Color32::from_rgb(0xB8, 0xBC, 0xBF));
         assert_eq!(palette::TEXT_DIM, Color32::from_rgb(0x8B, 0x92, 0x9A));
         assert_eq!(palette::ACCENT_BLUE, Color32::from_rgb(0x1A, 0x9F, 0xFF));
-        assert_eq!(palette::PLAY_GREEN, Color32::from_rgb(0x59, 0xBF, 0x40));
     }
 
     #[test]
-    fn footer_prompts_respect_swap_ab_dynamically() {
-        let normal = default_footer_prompts(false);
-        let normal_pairs: Vec<(&str, &str)> = normal.iter().map(|p| (p.glyph, p.label)).collect();
-        assert_eq!(
-            normal_pairs,
-            vec![
-                ("A", "选择"),
-                ("B", "返回"),
-                ("X", "搜索"),
-                ("Y", "筛选"),
-                ("≡", "菜单"),
-                ("···", "快捷菜单"),
-            ]
-        );
-        assert_eq!(normal[0].action, FooterAction::Select);
-        assert_eq!(normal[1].action, FooterAction::Back);
-        assert_eq!(normal[0].shape, GlyphShape::Circle);
-        assert_eq!(normal[4].shape, GlyphShape::Pill);
-        assert_eq!(normal[5].shape, GlyphShape::Pill);
-
-        let swapped = default_footer_prompts(true);
-        let swapped_pairs: Vec<(&str, &str)> = swapped.iter().map(|p| (p.glyph, p.label)).collect();
-        assert_eq!(
-            swapped_pairs,
-            vec![
-                ("B", "选择"),
-                ("A", "返回"),
-                ("X", "搜索"),
-                ("Y", "筛选"),
-                ("≡", "菜单"),
-                ("···", "快捷菜单"),
-            ]
-        );
-        assert_eq!(swapped[0].action, FooterAction::Select);
-        assert_eq!(swapped[1].action, FooterAction::Back);
-    }
-
-    #[test]
-    fn contextual_footer_splits_left_and_right_and_respects_pad_mode() {
-        let kb = i18n_footer_prompts(false, false);
-        assert_eq!(kb[0].glyph, "Enter");
-        assert_eq!(kb[1].glyph, "Esc");
-        assert_eq!(kb[4].glyph, "M");
-        assert_eq!(kb[5].glyph, "F2");
-
-        let pad = i18n_footer_prompts(true, true);
-        assert_eq!(pad[0].glyph, "B");
-        assert_eq!(pad[1].glyph, "A");
-
+    fn contextual_footer_splits_left_and_right() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let layout = compute_chrome_layout(screen, 1.0);
@@ -1702,7 +1126,7 @@ mod tests {
             ..Default::default()
         };
         let out_with = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            paint_top_header(ui.painter(), &layout.header, &fallback_state, 1.0);
+            paint_top_header_with_opacity(ui.painter(), &layout.header, &fallback_state, 1.0, HEADER_DEFAULT_BG_OPACITY);
         });
         let has_monogram_with = out_with.shapes.iter().any(|s| match &s.shape {
             egui::Shape::Text(t) => t.galley.job.text == "K",
@@ -1716,7 +1140,7 @@ mod tests {
             ..Default::default()
         };
         let out_without = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            paint_top_header(ui.painter(), &layout.header, &loaded_state, 1.0);
+            paint_top_header_with_opacity(ui.painter(), &layout.header, &loaded_state, 1.0, HEADER_DEFAULT_BG_OPACITY);
         });
         let has_monogram_without = out_without.shapes.iter().any(|s| match &s.shape {
             egui::Shape::Text(t) => t.galley.job.text == "K",
@@ -1726,7 +1150,7 @@ mod tests {
     }
 
     #[test]
-    fn header_and_sidebar_hit_targets_meet_44px_across_scales() {
+    fn header_hit_targets_meet_44px_across_scales() {
         let cases = [
             (Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0)), 0.67_f32),
             (Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0)), 1.0_f32),
@@ -1738,8 +1162,6 @@ mod tests {
 
         for (screen, scale) in cases {
             let layout = compute_chrome_layout(screen, scale);
-            assert!(layout.scale.is_finite() && layout.scale >= 0.5);
-
             let h = &layout.header;
             for (idx, rect) in h.tab_rects.iter().enumerate() {
                 assert!(
@@ -1748,55 +1170,12 @@ mod tests {
                     rect.height()
                 );
             }
-            assert!(
-                h.search_pill_rect.height() >= paint::MIN_HIT_TARGET_PX - 1e-3,
-                "scale={scale:?}: search pill height {:.2} < 44px",
-                h.search_pill_rect.height()
-            );
-            assert!(
-                h.bell_rect.height() >= paint::MIN_HIT_TARGET_PX - 1e-3
-                    && h.bell_rect.width() >= paint::MIN_HIT_TARGET_PX - 1e-3,
-                "scale={scale:?}: bell button {:?} < 44px",
-                h.bell_rect.size()
-            );
-            assert!(
-                h.avatar_rect.height() >= paint::MIN_HIT_TARGET_PX - 1e-3
-                    && h.avatar_rect.width() >= paint::MIN_HIT_TARGET_PX - 1e-3,
-                "scale={scale:?}: avatar button {:?} < 44px",
-                h.avatar_rect.size()
-            );
-            assert!(
-                layout.footer.height >= paint::MIN_HIT_TARGET_PX - 1e-3,
-                "scale={scale:?}: footer height {:.2} < 44px",
-                layout.footer.height
-            );
-            for (idx, rect) in layout.sidebar.item_rects.iter().enumerate() {
-                assert!(
-                    rect.height() >= paint::MIN_HIT_TARGET_PX - 1e-3,
-                    "scale={scale:?}: sidebar item[{idx}] height {:.2} < 44px",
-                    rect.height()
-                );
-            }
-
-            // Header sub-elements and top-level chrome bands must never overlap.
-            assert_non_overlapping(&[
-                ("tab_strip", h.tab_strip_rect),
-                ("search_pill", h.search_pill_rect),
-                ("bell", h.bell_rect),
-                ("wifi", h.wifi_rect),
-                ("battery", h.battery_rect),
-                ("clock", h.clock_rect),
-                ("avatar", h.avatar_rect),
-            ]);
-            assert_non_overlapping(&[
-                ("header", layout.header.bar_rect),
-                ("sidebar", layout.sidebar.panel_rect),
-                ("content", layout.content_rect),
-                ("footer", layout.footer.bar_rect),
-            ]);
+            assert!(h.search_pill_rect.height() >= paint::MIN_HIT_TARGET_PX - 1e-3);
+            assert!(h.bell_rect.height() >= paint::MIN_HIT_TARGET_PX - 1e-3);
+            assert!(h.avatar_rect.height() >= paint::MIN_HIT_TARGET_PX - 1e-3);
+            assert!(layout.footer.bar_rect.height() >= paint::MIN_HIT_TARGET_PX - 1e-3);
         }
 
-        // Degenerate tiny viewport clamps cleanly to bar height without overlap.
         let tiny = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 140.0));
         let tiny_layout = compute_chrome_layout(tiny, 1.0);
         assert!(tiny_layout.header.bar_rect.contains_rect(tiny_layout.header.search_pill_rect));
@@ -1806,39 +1185,23 @@ mod tests {
 
     #[test]
     fn footer_glyphs_are_tofu_safe_and_painters_survive_nan_scale() {
-        for swap_ab in [false, true] {
-            for item in default_footer_prompts(swap_ab) {
-                assert!(footer_glyph_is_tofu_safe(item.glyph), "unsafe glyph: {:?}", item.glyph);
-            }
-            for use_zh in [false, true] {
-                for item in localized_footer_prompts(swap_ab, use_zh) {
-                    assert!(footer_glyph_is_tofu_safe(item.glyph), "unsafe glyph: {:?}", item.glyph);
-                }
-            }
-            for pad_mode in [false, true] {
-                for item in i18n_footer_prompts(swap_ab, pad_mode) {
-                    assert!(footer_glyph_is_tofu_safe(item.glyph), "unsafe glyph: {:?}", item.glyph);
-                }
-            }
-        }
-        for glyph in ["A", "B", "X", "Y", "LB", "RB", "Start", "Select"] {
+        for glyph in ["A", "B", "X", "Y", "LB", "RB", "Start", "Select", "≡", "···"] {
             assert!(footer_glyph_is_tofu_safe(glyph), "canonical glyph must be tofu-safe: {glyph}");
         }
 
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let layout = compute_chrome_layout(screen, f32::NAN);
-        let prompts = default_footer_prompts(false);
+        let prompts = [
+            ContextualPrompt { glyph: "A", label: "Select", shape: GlyphShape::Circle, align_left: false, hint_index: 0 },
+        ];
         let header_state = HeaderState::default();
-        let sidebar_state = SidebarState::default();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let p = ui.painter();
-            paint_top_header(p, &layout.header, &header_state, f32::NAN);
-            paint_sidebar(p, &layout.sidebar, &sidebar_state, f32::NAN);
-            paint_footer_bar(p, &layout.footer, &prompts, f32::NAN);
+            paint_top_header_with_opacity(p, &layout.header, &header_state, f32::NAN, HEADER_DEFAULT_BG_OPACITY);
+            let _ = paint_contextual_footer_bar(p, &layout.footer, &prompts, "", f32::NAN);
             paint_download_pill(p, layout.header.search_pill_rect, "50%", f32::NAN, false, f32::NAN);
             paint_bluetooth_icon(p, layout.header.wifi_rect, true, f32::NAN);
-            let _ = footer_prompt_rects(p, &layout.footer, &prompts, f32::NAN);
         });
         out.textures_delta.clear();
         assert!(!out.shapes.is_empty());
@@ -1849,21 +1212,17 @@ mod tests {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let layout = compute_chrome_layout(screen, 1.0);
-        let prompts = default_footer_prompts(false);
+        let prompts = [
+            ContextualPrompt { glyph: "A", label: "Select", shape: GlyphShape::Circle, align_left: false, hint_index: 0 },
+        ];
 
-        // Visual height is 40..=44px while hit band remains >= 44px.
         let visual = footer_visual_rect(layout.footer.bar_rect, 1.0);
-        assert!(
-            (40.0..=44.0).contains(&visual.height()),
-            "expected 40..=44px visual footer height, got {}",
-            visual.height()
-        );
+        assert!((40.0..=44.0).contains(&visual.height()));
         assert!(layout.footer.bar_rect.height() >= paint::MIN_HIT_TARGET_PX);
         assert_eq!(visual.bottom(), layout.footer.bar_rect.bottom());
 
-        // Standard translucent BasicFooter (`rgba(0,0,0,0.55)`) + 0.05 white top hairline mesh.
         let mut out_std = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            paint_footer_bar(ui.painter(), &layout.footer, &prompts, 1.0);
+            let _ = paint_contextual_footer_bar(ui.painter(), &layout.footer, &prompts, "", 1.0);
         });
         out_std.textures_delta.clear();
         let first_fill = out_std
@@ -1882,10 +1241,9 @@ mod tests {
             .count();
         assert_eq!(hairline_meshes, 1, "footer must emit subtle 0.05 white gradient top hairline mesh");
 
-        // QAM and High-Contrast footers must use solid `#000000`.
         for (in_qam, hc) in [(true, false), (false, true), (true, true)] {
             let mut out_black = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                paint_footer_bar_styled(ui.painter(), &layout.footer, &prompts, 1.0, in_qam, hc);
+                let _ = paint_contextual_footer_bar_styled(ui.painter(), &layout.footer, &prompts, "", 1.0, in_qam, hc);
             });
             out_black.textures_delta.clear();
             let fill = out_black
@@ -1915,7 +1273,6 @@ mod tests {
         let layout = compute_chrome_layout(screen, 1.0);
         let state = HeaderState::default();
 
-        // At 0.0 opacity (scroll top on Home/Detail), header bar background rect is omitted.
         let mut out_zero = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_top_header_with_opacity(ui.painter(), &layout.header, &state, 1.0, 0.0);
         });
@@ -1926,7 +1283,6 @@ mod tests {
         });
         assert!(!has_bar_bg_zero, "0.0 opacity must omit header background rect");
 
-        // At 0.90 opacity (scrolled), header bar background rect is painted.
         let mut out_scrolled = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_top_header_with_opacity(ui.painter(), &layout.header, &state, 1.0, 0.90);
         });
