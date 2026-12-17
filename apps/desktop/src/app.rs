@@ -286,11 +286,57 @@ pub(crate) struct PopupPolicy {
     chat: bool,
     pub(crate) steam: bool,
     sound: bool,
+    pub(crate) achievements: bool,
+    pub(crate) screenshots: bool,
+    pub(crate) hide_chat_previews: bool,
+    pub(crate) corner: crate::bigpicture::system::notif_rules::ToastCorner,
 }
 
 impl PopupPolicy {
+    #[cfg(test)]
     fn new(quiet: bool, chat: bool, steam: bool) -> Self {
-        Self { chat: chat && !quiet, steam: steam && !quiet, sound: !quiet }
+        Self {
+            chat: chat && !quiet,
+            steam: steam && !quiet,
+            sound: !quiet,
+            achievements: steam && !quiet,
+            screenshots: true,
+            hide_chat_previews: false,
+            corner: crate::bigpicture::system::notif_rules::ToastCorner::BottomRight,
+        }
+    }
+
+    pub(crate) fn from_flags_and_rules(
+        quiet: bool,
+        chat: bool,
+        steam: bool,
+        hide_chat_previews: bool,
+        in_game: bool,
+        rules: &crate::bigpicture::system::notif_rules::NotificationPolicy,
+    ) -> Self {
+        use crate::bigpicture::system::notif_rules::NotificationCategory;
+        let effective_quiet = quiet || rules.effective_dnd(in_game);
+        let chat_allowed = chat
+            && !effective_quiet
+            && rules.allows_category(NotificationCategory::ChatMessage, in_game);
+        let steam_allowed = steam && !effective_quiet;
+        let achievements = steam
+            && !quiet
+            && rules.allows_category(NotificationCategory::AchievementUnlocked, in_game);
+        let screenshots = rules.allows_category(NotificationCategory::ScreenshotSaved, in_game);
+        let sound = !effective_quiet
+            && (rules.allows_sound(NotificationCategory::ChatMessage, in_game)
+                || rules.allows_sound(NotificationCategory::GameInvite, in_game)
+                || rules.allows_sound(NotificationCategory::AchievementUnlocked, in_game));
+        Self {
+            chat: chat_allowed,
+            steam: steam_allowed,
+            sound,
+            achievements,
+            screenshots,
+            hide_chat_previews: hide_chat_previews || rules.hide_chat_previews,
+            corner: rules.corner,
+        }
     }
 
     fn allows(self, kind: ToastKind) -> bool {
@@ -332,6 +378,10 @@ impl Toast {
         } else {
             (self.title.clone(), self.body.clone())
         }
+    }
+
+    pub(crate) fn is_feedback(&self) -> bool {
+        matches!(self.kind, ToastKind::Feedback)
     }
 
     fn keep(&self, policy: PopupPolicy, privacy_enabled_now: bool) -> bool {
@@ -503,6 +553,44 @@ mod popup_policy_tests {
         let visible_chat = Toast::preview(ToastKind::Chat, 1.0, false, || ("Alice".into(), "Hello".into()));
         assert_eq!(visible_chat.title, "Alice");
         assert_eq!(visible_chat.body, "Hello");
+    }
+
+    #[test]
+    fn popup_policy_enforces_notif_rules_auto_dnd_corner_and_categories() {
+        use crate::bigpicture::system::notif_rules::{
+            CategoryNotifRule, NotificationCategory, NotificationPolicy, ToastCorner,
+        };
+        let mut rules = NotificationPolicy::default();
+        rules.auto_dnd_in_game = true;
+        rules.corner = ToastCorner::TopRight;
+        rules.rules.insert(
+            NotificationCategory::AchievementUnlocked,
+            CategoryNotifRule {
+                show_toast: false,
+                play_sound: false,
+                show_in_game: false,
+            },
+        );
+
+        let out_of_game = PopupPolicy::from_flags_and_rules(false, true, true, false, false, &rules);
+        assert!(out_of_game.allows(ToastKind::Chat));
+        assert!(out_of_game.allows(ToastKind::Steam(5, 1)));
+        assert!(!out_of_game.achievements);
+        assert!(out_of_game.screenshots);
+        assert_eq!(out_of_game.corner, ToastCorner::TopRight);
+
+        let in_game = PopupPolicy::from_flags_and_rules(false, true, true, false, true, &rules);
+        assert!(!in_game.allows(ToastKind::Chat));
+        assert!(!in_game.allows(ToastKind::Steam(5, 1)));
+        assert!(in_game.allows(ToastKind::Feedback));
+        assert!(!in_game.achievements);
+        assert!(in_game.screenshots);
+        assert_eq!(in_game.corner, ToastCorner::TopRight);
+
+        let fb = Toast::feedback_for_test("Screenshot saved", "", 10.0);
+        let chat = Toast::chat_for_test("Alice", "Hi", 10.0);
+        assert!(fb.is_feedback());
+        assert!(!chat.is_feedback());
     }
 }
 
@@ -1219,15 +1307,24 @@ impl SteamApp {
     // Apply the same snapshot before previews, drawing and persistence.
     pub(crate) fn refresh_popups(&mut self) -> PopupPolicy {
         let flags = *self.flags.lock().unwrap();
+        let in_game = self.state.playing.is_some() || self.overlay.game.is_some();
+        let rules = crate::bigpicture::system::notif_rules::live_policy();
         self.prefs.do_not_disturb = flags.do_not_disturb;
         self.prefs.toast_messages = flags.toast_messages;
         self.prefs.toast_notifications = flags.toast_notifications;
-        let policy = PopupPolicy::new(flags.do_not_disturb, flags.toast_messages, flags.toast_notifications);
+        let policy = PopupPolicy::from_flags_and_rules(
+            flags.do_not_disturb,
+            flags.toast_messages,
+            flags.toast_notifications,
+            flags.hide_chat_previews,
+            in_game,
+            &rules,
+        );
         // Remove already visible details before either renderer reads the queue.
-        let newly_private = flags.hide_chat_previews && !self.prefs.hide_chat_previews;
-        self.prefs.hide_chat_previews = flags.hide_chat_previews;
+        let newly_private = policy.hide_chat_previews && !self.prefs.hide_chat_previews;
+        self.prefs.hide_chat_previews = policy.hide_chat_previews;
         self.toasts.retain(|t| t.keep(policy, newly_private));
-        self.overlay.set_achievement_quiet(!policy.steam);
+        self.overlay.set_achievement_quiet(!policy.achievements);
         policy
     }
 

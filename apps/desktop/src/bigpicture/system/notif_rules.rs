@@ -4,8 +4,14 @@
 //! persisted by `Settings -> Notifications`.
 
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
+
+const NOTIF_RULES_FILENAME: &str = "notif_rules.json";
+const LIVE_POLICY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Steam Game Mode notification categories configurable under Settings -> Notifications.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -135,6 +141,88 @@ impl NotificationPolicy {
             .copied()
             .unwrap_or_else(|| category.default_rule())
     }
+
+    /// True when Do-Not-Disturb is currently active (either globally or via
+    /// `auto_dnd_in_game` while a game is running).
+    #[must_use]
+    pub fn effective_dnd(&self, in_game: bool) -> bool {
+        self.do_not_disturb || (in_game && self.auto_dnd_in_game)
+    }
+
+    /// True when a toast for `category` should be shown under this policy.
+    #[must_use]
+    pub fn allows_category(&self, category: NotificationCategory, in_game: bool) -> bool {
+        let rule = self.rule_for(category);
+        if !rule.show_toast || (in_game && !rule.show_in_game) {
+            return false;
+        }
+        if self.effective_dnd(in_game) {
+            return match category {
+                NotificationCategory::LowBattery => self.critical_battery_bypasses_dnd,
+                NotificationCategory::ScreenshotSaved => true,
+                _ => false,
+            };
+        }
+        true
+    }
+
+    /// True when a notification sound for `category` is permitted under this policy.
+    #[must_use]
+    pub fn allows_sound(&self, category: NotificationCategory, in_game: bool) -> bool {
+        self.allows_category(category, in_game)
+            && self.rule_for(category).play_sound
+            && !self.effective_dnd(in_game)
+    }
+}
+
+struct LivePolicyCache {
+    policy: NotificationPolicy,
+    last_check: Instant,
+    last_mtime: Option<SystemTime>,
+    loaded_once: bool,
+}
+
+impl Default for LivePolicyCache {
+    fn default() -> Self {
+        Self {
+            policy: NotificationPolicy::default(),
+            last_check: Instant::now(),
+            last_mtime: None,
+            loaded_once: false,
+        }
+    }
+}
+
+static LIVE_POLICY: OnceLock<Mutex<LivePolicyCache>> = OnceLock::new();
+
+/// Load `NotificationPolicy` from `path`, falling back to defaults if absent or invalid.
+#[must_use]
+pub(crate) fn load_policy_from_path(path: &Path) -> NotificationPolicy {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<NotificationPolicy>(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Return the live cached `NotificationPolicy` from `$XDG_CONFIG_HOME/aurora/notif_rules.json`,
+/// refreshing within `<= 250 ms` whenever Settings persists an update.
+#[must_use]
+pub(crate) fn live_policy() -> NotificationPolicy {
+    let lock = LIVE_POLICY.get_or_init(|| Mutex::new(LivePolicyCache::default()));
+    let mut cache = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if cache.loaded_once && now.duration_since(cache.last_check) < LIVE_POLICY_POLL_INTERVAL {
+        return cache.policy.clone();
+    }
+    cache.last_check = now;
+    let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
+    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    if !cache.loaded_once || mtime != cache.last_mtime {
+        cache.policy = load_policy_from_path(&path);
+        cache.last_mtime = mtime;
+        cache.loaded_once = true;
+    }
+    cache.policy.clone()
 }
 
 #[cfg(test)]
@@ -191,5 +279,55 @@ mod tests {
         assert!(shot.show_toast);
         assert!(shot.play_sound);
         assert!(shot.show_in_game);
+    }
+
+    #[test]
+    fn auto_dnd_in_game_and_critical_battery_and_category_rules() {
+        let mut policy = NotificationPolicy::default();
+        policy.auto_dnd_in_game = true;
+        policy.critical_battery_bypasses_dnd = true;
+        policy.corner = ToastCorner::TopRight;
+
+        // Out of game: passive notifications allowed.
+        assert!(!policy.effective_dnd(false));
+        assert!(policy.allows_category(NotificationCategory::ChatMessage, false));
+        assert!(policy.allows_category(NotificationCategory::AchievementUnlocked, false));
+
+        // In game: auto_dnd_in_game suppresses passive toasts, while LowBattery & ScreenshotSaved bypass.
+        assert!(policy.effective_dnd(true));
+        assert!(!policy.allows_category(NotificationCategory::ChatMessage, true));
+        assert!(!policy.allows_category(NotificationCategory::AchievementUnlocked, true));
+        assert!(policy.allows_category(NotificationCategory::LowBattery, true));
+        assert!(policy.allows_category(NotificationCategory::ScreenshotSaved, true));
+
+        // Explicitly disabling ScreenshotSaved.show_toast suppresses it even out of DND.
+        policy.rules.insert(
+            NotificationCategory::ScreenshotSaved,
+            CategoryNotifRule {
+                show_toast: false,
+                play_sound: false,
+                show_in_game: false,
+            },
+        );
+        assert!(!policy.allows_category(NotificationCategory::ScreenshotSaved, true));
+        assert!(!policy.allows_category(NotificationCategory::ScreenshotSaved, false));
+
+        // Disabling critical_battery_bypasses_dnd suppresses LowBattery under DND.
+        policy.critical_battery_bypasses_dnd = false;
+        assert!(!policy.allows_category(NotificationCategory::LowBattery, true));
+    }
+
+    #[test]
+    fn load_policy_from_path_reads_persisted_json_and_falls_back_on_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notif_rules.json");
+        assert_eq!(load_policy_from_path(&path), NotificationPolicy::default());
+
+        let mut custom = NotificationPolicy::default();
+        custom.auto_dnd_in_game = true;
+        custom.corner = ToastCorner::BottomLeft;
+        std::fs::write(&path, serde_json::to_string(&custom).unwrap()).unwrap();
+        let loaded = load_policy_from_path(&path);
+        assert_eq!(loaded, custom);
     }
 }

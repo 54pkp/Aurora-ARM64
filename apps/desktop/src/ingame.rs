@@ -331,7 +331,7 @@ impl Session {
         }
     }
 
-    fn wake_now(&self) {
+    pub(crate) fn wake_now(&self) {
         self.wake_gate.wake_now();
     }
 

@@ -87,18 +87,25 @@ pub(crate) struct Host {
 
 impl Host {
     pub fn open(repaint: egui::Context, keyboard: Option<Owner>, trace: bool) -> io::Result<Self> {
-        Self::spawn(repaint, keyboard, trace, false, false)
+        Self::spawn(repaint, keyboard, trace, false, false, false)
     }
 
     pub fn open_warm(repaint: egui::Context, trace: bool) -> io::Result<Self> {
-        Self::spawn(repaint, None, trace, true, false)
+        Self::spawn(repaint, None, trace, true, false, false)
     }
 
     /// Open a strictly passive overlay surface (no keyboard focus, no seat
     /// listeners, and an empty `wl_region` input mask) so in-game toasts never
     /// intercept game touch or pointer input.
     pub fn open_passive(repaint: egui::Context, trace: bool) -> io::Result<Self> {
-        Self::spawn(repaint, None, trace, false, true)
+        Self::spawn(repaint, None, trace, false, true, false)
+    }
+
+    /// Open a strictly passive overlay surface for explicit user-initiated
+    /// feedback toasts (e.g. screenshot receipt) that may briefly surface during
+    /// DRM direct scanout and tear down immediately upon expiry.
+    pub fn open_passive_feedback(repaint: egui::Context, trace: bool) -> io::Result<Self> {
+        Self::spawn(repaint, None, trace, false, true, true)
     }
 
     fn spawn(
@@ -107,6 +114,7 @@ impl Host {
         trace: bool,
         warm: bool,
         passive: bool,
+        allow_scanout_bypass: bool,
     ) -> io::Result<Self> {
         let (sender, events) = mpsc::channel();
         let (frames, receiver) = mpsc::sync_channel(8);
@@ -127,7 +135,7 @@ impl Host {
         };
         std::thread::Builder::new().name("odin-layer".into()).spawn(move || {
             let mut state = state;
-            if let Err(e) = worker(&mut state, socket, receiver, keyboard, warm, passive) {
+            if let Err(e) = worker(&mut state, socket, receiver, keyboard, warm, passive, allow_scanout_bypass) {
                 if keyboard.is_some() {
                     eprintln!("aurora-layer: private game keyboard unavailable");
                 } else {
@@ -312,13 +320,16 @@ fn worker(
     keyboard: Option<Owner>,
     warm: bool,
     passive: bool,
+    allow_scanout_bypass: bool,
 ) -> Result<()> {
     use std::io::Read;
-    if passive_toast_suppressed_for_scanout(
-        passive,
-        std::env::var("AURORA_WAYLAND_SESSION").ok().as_deref(),
-        std::env::var("AURORA_TOAST_ALLOW_COMPOSITION").ok().as_deref(),
-    ) {
+    if !allow_scanout_bypass
+        && passive_toast_suppressed_for_scanout(
+            passive,
+            std::env::var("AURORA_WAYLAND_SESSION").ok().as_deref(),
+            std::env::var("AURORA_TOAST_ALLOW_COMPOSITION").ok().as_deref(),
+        )
+    {
         return Ok(());
     }
     let policy = SurfaceInputPolicy::for_mode(passive, keyboard.is_some());

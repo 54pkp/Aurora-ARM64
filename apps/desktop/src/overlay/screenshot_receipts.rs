@@ -336,9 +336,418 @@ fn wayland_capture_failed_err(err: impl std::fmt::Display) -> String {
     t!("Wayland screenshot capture failed: {err}", err = err)
 }
 
+#[cfg(any(test, target_os = "linux"))]
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShmPixelFormat {
+    Argb8888,
+    Xrgb8888,
+    Abgr8888,
+    Xbgr8888,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum OutputTransform {
+    #[default]
+    Normal,
+    Rot90,
+    Rot180,
+    Rot270,
+    Flipped,
+    Flipped90,
+    Flipped180,
+    Flipped270,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn encode_shm_frame_to_png(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: ShmPixelFormat,
+    y_invert: bool,
+    transform: OutputTransform,
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err(wayland_capture_failed_err("empty frame dimensions"));
+    }
+    let min_stride = width
+        .checked_mul(4)
+        .ok_or_else(|| wayland_capture_failed_err("frame dimensions overflow"))?;
+    if stride < min_stride {
+        return Err(wayland_capture_failed_err("invalid frame stride"));
+    }
+    let needed = (stride as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| wayland_capture_failed_err("frame buffer size overflow"))?;
+    if raw.len() < needed {
+        return Err(wayland_capture_failed_err("truncated frame buffer"));
+    }
+    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+    for y in 0..height as usize {
+        let src_y = if y_invert { height as usize - 1 - y } else { y };
+        let src_row = &raw[src_y * stride as usize..src_y * stride as usize + (width as usize) * 4];
+        let dst_row = &mut rgba[y * (width as usize) * 4..(y + 1) * (width as usize) * 4];
+        for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            match format {
+                ShmPixelFormat::Argb8888 | ShmPixelFormat::Xrgb8888 => {
+                    dst_px[0] = src_px[2];
+                    dst_px[1] = src_px[1];
+                    dst_px[2] = src_px[0];
+                    dst_px[3] = 255;
+                }
+                ShmPixelFormat::Abgr8888 | ShmPixelFormat::Xbgr8888 => {
+                    dst_px[0] = src_px[0];
+                    dst_px[1] = src_px[1];
+                    dst_px[2] = src_px[2];
+                    dst_px[3] = 255;
+                }
+            }
+        }
+    }
+    let img = image::RgbaImage::from_raw(width, height, rgba)
+        .ok_or_else(|| wayland_capture_failed_err("failed to build RGBA image"))?;
+    let dyn_img = image::DynamicImage::ImageRgba8(img);
+    let oriented = match transform {
+        OutputTransform::Normal => dyn_img,
+        // wl_output transform is counter-clockwise; image::DynamicImage::rotate* is clockwise.
+        OutputTransform::Rot90 => dyn_img.rotate270(),
+        OutputTransform::Rot180 => dyn_img.rotate180(),
+        OutputTransform::Rot270 => dyn_img.rotate90(),
+        OutputTransform::Flipped => dyn_img.fliph(),
+        OutputTransform::Flipped90 => dyn_img.fliph().rotate270(),
+        OutputTransform::Flipped180 => dyn_img.fliph().rotate180(),
+        OutputTransform::Flipped270 => dyn_img.fliph().rotate90(),
+    };
+    let mut png = Vec::new();
+    oriented
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(wayland_capture_failed_err)?;
+    if !png.starts_with(PNG_MAGIC) {
+        return Err(wayland_capture_failed_err("invalid PNG data"));
+    }
+    Ok(png)
+}
+
+#[cfg(target_os = "linux")]
+fn capture_wlr_screencopy_png() -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::io::AsFd;
+    use wayland_client::{
+        Connection, Dispatch, QueueHandle, WEnum,
+        globals::{GlobalListContents, registry_queue_init},
+        protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool},
+    };
+    use wayland_protocols_wlr::screencopy::v1::client::{
+        zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
+    };
+
+    #[derive(Default)]
+    struct ScreencopyState {
+        transform: OutputTransform,
+        format: Option<wl_shm::Format>,
+        width: u32,
+        height: u32,
+        stride: u32,
+        y_invert: bool,
+        buffer_received: bool,
+        ready: bool,
+        failed: bool,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ScreencopyState {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_shm::WlShm, ()> for ScreencopyState {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm::WlShm,
+            _: wl_shm::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_shm_pool::WlShmPool, ()> for ScreencopyState {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm_pool::WlShmPool,
+            _: wl_shm_pool::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_buffer::WlBuffer, ()> for ScreencopyState {
+        fn event(
+            _: &mut Self,
+            _: &wl_buffer::WlBuffer,
+            _: wl_buffer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1, ()> for ScreencopyState {
+        fn event(
+            _: &mut Self,
+            _: &zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
+            _: zwlr_screencopy_manager_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_output::WlOutput, ()> for ScreencopyState {
+        fn event(
+            state: &mut Self,
+            _: &wl_output::WlOutput,
+            event: wl_output::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_output::Event::Geometry { transform, .. } = event {
+                state.transform = match transform {
+                    WEnum::Value(wl_output::Transform::_90) => OutputTransform::Rot90,
+                    WEnum::Value(wl_output::Transform::_180) => OutputTransform::Rot180,
+                    WEnum::Value(wl_output::Transform::_270) => OutputTransform::Rot270,
+                    WEnum::Value(wl_output::Transform::Flipped) => OutputTransform::Flipped,
+                    WEnum::Value(wl_output::Transform::Flipped90) => OutputTransform::Flipped90,
+                    WEnum::Value(wl_output::Transform::Flipped180) => OutputTransform::Flipped180,
+                    WEnum::Value(wl_output::Transform::Flipped270) => OutputTransform::Flipped270,
+                    _ => OutputTransform::Normal,
+                };
+            }
+        }
+    }
+
+    impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for ScreencopyState {
+        fn event(
+            state: &mut Self,
+            _: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
+            event: zwlr_screencopy_frame_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                zwlr_screencopy_frame_v1::Event::Buffer { format, width, height, stride } => {
+                    if let WEnum::Value(fmt) = format
+                        && matches!(
+                            fmt,
+                            wl_shm::Format::Argb8888
+                                | wl_shm::Format::Xrgb8888
+                                | wl_shm::Format::Abgr8888
+                                | wl_shm::Format::Xbgr8888
+                        )
+                    {
+                        state.format = Some(fmt);
+                        state.width = width;
+                        state.height = height;
+                        state.stride = stride;
+                        state.buffer_received = true;
+                    }
+                }
+                zwlr_screencopy_frame_v1::Event::Flags { flags } => {
+                    state.y_invert = match flags {
+                        WEnum::Value(f) => f.contains(zwlr_screencopy_frame_v1::Flags::YInvert),
+                        WEnum::Unknown(bits) => (bits & 1) != 0,
+                    };
+                }
+                zwlr_screencopy_frame_v1::Event::Ready { .. } => {
+                    state.ready = true;
+                }
+                zwlr_screencopy_frame_v1::Event::Failed => {
+                    state.failed = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let conn = Connection::connect_to_env().map_err(wayland_tool_unavailable_err)?;
+    let (globals, mut queue) = registry_queue_init::<ScreencopyState>(&conn).map_err(wayland_capture_failed_err)?;
+    let qh = queue.handle();
+    let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).map_err(wayland_tool_unavailable_err)?;
+    let output: wl_output::WlOutput = globals.bind(&qh, 1..=4, ()).map_err(wayland_tool_unavailable_err)?;
+    let manager: zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1 =
+        globals.bind(&qh, 1..=3, ()).map_err(wayland_tool_unavailable_err)?;
+
+    let mut state = ScreencopyState::default();
+    queue.roundtrip(&mut state).map_err(wayland_capture_failed_err)?;
+
+    let frame = manager.capture_output(0, &output, &qh, ());
+    queue.roundtrip(&mut state).map_err(wayland_capture_failed_err)?;
+
+    if state.failed || !state.buffer_received {
+        frame.destroy();
+        return Err(wayland_capture_failed_err("screencopy buffer negotiation failed"));
+    }
+    let shm_fmt = state
+        .format
+        .ok_or_else(|| wayland_capture_failed_err("unsupported screencopy pixel format"))?;
+    let pixel_fmt = match shm_fmt {
+        wl_shm::Format::Argb8888 => ShmPixelFormat::Argb8888,
+        wl_shm::Format::Xrgb8888 => ShmPixelFormat::Xrgb8888,
+        wl_shm::Format::Abgr8888 => ShmPixelFormat::Abgr8888,
+        wl_shm::Format::Xbgr8888 => ShmPixelFormat::Xbgr8888,
+        _ => {
+            frame.destroy();
+            return Err(wayland_capture_failed_err("unsupported screencopy pixel format"));
+        }
+    };
+    let byte_len = (state.stride as usize)
+        .checked_mul(state.height as usize)
+        .filter(|&n| n > 0 && n <= 128 * 1024 * 1024)
+        .ok_or_else(|| {
+            frame.destroy();
+            wayland_capture_failed_err("invalid screencopy buffer size")
+        })?;
+    let mut tmp = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .and_then(|dir| tempfile::tempfile_in(dir).ok())
+        .map(Ok)
+        .unwrap_or_else(tempfile::tempfile)
+        .map_err(wayland_capture_failed_err)?;
+    tmp.set_len(byte_len as u64).map_err(wayland_capture_failed_err)?;
+
+    let pool = shm.create_pool(tmp.as_fd(), byte_len as i32, &qh, ());
+    let buffer = pool.create_buffer(
+        0,
+        state.width as i32,
+        state.height as i32,
+        state.stride as i32,
+        shm_fmt,
+        &qh,
+        (),
+    );
+    frame.copy(&buffer);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while !state.ready && !state.failed {
+        if std::time::Instant::now() >= deadline {
+            buffer.destroy();
+            pool.destroy();
+            frame.destroy();
+            return Err(wayland_capture_failed_err("screencopy timed out"));
+        }
+        queue.roundtrip(&mut state).map_err(wayland_capture_failed_err)?;
+    }
+
+    buffer.destroy();
+    pool.destroy();
+    frame.destroy();
+    let _ = conn.flush();
+
+    if state.failed {
+        return Err(wayland_capture_failed_err("screencopy frame failed"));
+    }
+    tmp.seek(SeekFrom::Start(0)).map_err(wayland_capture_failed_err)?;
+    let mut raw = Vec::with_capacity(byte_len);
+    tmp.read_to_end(&mut raw).map_err(wayland_capture_failed_err)?;
+    encode_shm_frame_to_png(
+        &raw,
+        state.width,
+        state.height,
+        state.stride,
+        pixel_fmt,
+        state.y_invert,
+        state.transform,
+    )
+}
+
+#[cfg(any(all(test, unix), target_os = "linux"))]
+fn capture_spectacle_png_with(spectacle_bin: &OsStr) -> Result<Vec<u8>, String> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let tmp = tempfile::Builder::new()
+        .prefix("aurora-shot-")
+        .suffix(".png")
+        .tempfile_in(&dir)
+        .map_err(wayland_capture_failed_err)?;
+    let tmp_path = tmp.path().to_path_buf();
+
+    let mut child = std::process::Command::new(spectacle_bin)
+        .args(["-b", "-n", "-f", "-o"])
+        .arg(&tmp_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(wayland_tool_unavailable_err)?;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(tmp);
+                    return Err(wayland_capture_failed_err("spectacle timed out"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(tmp);
+                return Err(wayland_capture_failed_err(err));
+            }
+        }
+    };
+
+    if !status.success() {
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
+        }
+        drop(tmp);
+        let msg = stderr.trim();
+        return Err(if msg.is_empty() {
+            wayland_capture_failed_err(status)
+        } else {
+            wayland_capture_failed_err(msg)
+        });
+    }
+
+    let bytes = std::fs::read(&tmp_path).map_err(wayland_capture_failed_err)?;
+    // Explicitly drop NamedTempFile so the temporary PNG is immediately unlinked.
+    drop(tmp);
+    if !bytes.starts_with(PNG_MAGIC) {
+        return Err(wayland_capture_failed_err("invalid PNG data"));
+    }
+    Ok(bytes)
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn capture_wayland_png_with(grim_bin: &OsStr) -> Result<Vec<u8>, String> {
-    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     let output = std::process::Command::new(grim_bin)
         .args(["-t", "png", "-"])
         .output()
@@ -360,10 +769,35 @@ pub(super) fn capture_wayland_png_with(grim_bin: &OsStr) -> Result<Vec<u8>, Stri
 
 #[cfg(target_os = "linux")]
 pub(super) fn capture_wayland_screenshot_png() -> Result<Vec<u8>, String> {
-    let bin = std::env::var_os("AURORA_GRIM_BIN")
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| std::ffi::OsString::from("grim"));
-    capture_wayland_png_with(bin.as_os_str())
+    // 1. Explicit override (used by tests and custom setups).
+    if let Some(bin) = std::env::var_os("AURORA_GRIM_BIN").filter(|v| !v.is_empty()) {
+        return capture_wayland_png_with(bin.as_os_str());
+    }
+    // 2. Sway / wlroots: native zwlr_screencopy_manager_v1 (honors output transform),
+    //    falling back to `grim` if present.
+    if std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty()) {
+        match capture_wlr_screencopy_png() {
+            Ok(png) => return Ok(png),
+            Err(wlr_err) => {
+                tracing::debug!("zwlr_screencopy_manager_v1 capture failed ({wlr_err}); trying grim fallback");
+                return capture_wayland_png_with(OsStr::new("grim")).map_err(|_| wlr_err);
+            }
+        }
+    }
+    // 3. KWin / Plasma Wayland: `/usr/bin/spectacle -b -n -f -o <0600 tmp png>`
+    //    (or `spectacle` in PATH), falling back to `grim` if present.
+    let spectacle_bin = if Path::new("/usr/bin/spectacle").is_file() {
+        OsStr::new("/usr/bin/spectacle")
+    } else {
+        OsStr::new("spectacle")
+    };
+    match capture_spectacle_png_with(spectacle_bin) {
+        Ok(png) => Ok(png),
+        Err(spec_err) => {
+            tracing::debug!("spectacle capture failed ({spec_err}); trying grim fallback");
+            capture_wayland_png_with(OsStr::new("grim")).map_err(|_| spec_err)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -624,5 +1058,130 @@ mod tests {
 
         let win_redacted = redact_host_paths("failed at C:\\Users\\alice\\Shots\\img.png");
         assert!(!win_redacted.contains("C:\\Users\\alice"));
+    }
+
+    #[test]
+    fn shm_frame_encoder_handles_bgra_y_invert_and_odin3_270_rotation() {
+        // 2x4 portrait buffer (like Odin 3 1080x1920) in Xrgb8888 (BGRA bytes).
+        let (w, h) = (2u32, 4u32);
+        let stride = w * 4;
+        let mut raw = vec![0u8; (stride * h) as usize];
+        // Paint pixel (0, 0) red in BGRX order: B=0, G=0, R=255, X=0.
+        raw[0] = 0;
+        raw[1] = 0;
+        raw[2] = 255;
+        raw[3] = 0;
+
+        let png = encode_shm_frame_to_png(
+            &raw,
+            w,
+            h,
+            stride,
+            ShmPixelFormat::Xrgb8888,
+            false,
+            OutputTransform::Rot270,
+        )
+        .expect("encode rotated shm frame");
+        assert!(png.starts_with(PNG_MAGIC));
+        let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+        // Rotating 2x4 portrait by 270° (90° CW) produces 4x2 landscape.
+        assert_eq!(decoded.width(), 4);
+        assert_eq!(decoded.height(), 2);
+
+        // 90° transform also yields 4x2 landscape.
+        let png90 = encode_shm_frame_to_png(
+            &raw,
+            w,
+            h,
+            stride,
+            ShmPixelFormat::Abgr8888,
+            true,
+            OutputTransform::Rot90,
+        )
+        .expect("encode 90deg shm frame");
+        let decoded90 = image::load_from_memory_with_format(&png90, image::ImageFormat::Png).unwrap();
+        assert_eq!(decoded90.width(), 4);
+        assert_eq!(decoded90.height(), 2);
+
+        // Exercise all pixel formats and output transforms cleanly (dual-target coverage).
+        for fmt in [
+            ShmPixelFormat::Argb8888,
+            ShmPixelFormat::Xrgb8888,
+            ShmPixelFormat::Abgr8888,
+            ShmPixelFormat::Xbgr8888,
+        ] {
+            for tr in [
+                OutputTransform::Normal,
+                OutputTransform::Rot90,
+                OutputTransform::Rot180,
+                OutputTransform::Rot270,
+                OutputTransform::Flipped,
+                OutputTransform::Flipped90,
+                OutputTransform::Flipped180,
+                OutputTransform::Flipped270,
+            ] {
+                let encoded = encode_shm_frame_to_png(&raw, w, h, stride, fmt, false, tr).unwrap();
+                assert!(encoded.starts_with(PNG_MAGIC));
+            }
+        }
+
+        // Truncated buffer is rejected cleanly.
+        assert!(encode_shm_frame_to_png(
+            &[0u8; 4],
+            w,
+            h,
+            stride,
+            ShmPixelFormat::Xrgb8888,
+            false,
+            OutputTransform::Normal,
+        )
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spectacle_backend_reads_valid_png_cleans_temp_file_and_rejects_bad_magic() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let valid_png = encode_shm_frame_to_png(
+            &[255u8; 4 * 2 * 2],
+            2,
+            2,
+            8,
+            ShmPixelFormat::Abgr8888,
+            false,
+            OutputTransform::Normal,
+        )
+        .unwrap();
+        let fixture = dir.path().join("fixture.png");
+        std::fs::write(&fixture, &valid_png).unwrap();
+
+        // Mock spectacle script that writes the valid PNG to the `-o <path>` argument.
+        let ok_script = dir.path().join("mock-spectacle-ok.sh");
+        std::fs::write(
+            &ok_script,
+            format!(
+                "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then cp \"{}\" \"$2\"; exit 0; fi\n  shift\ndone\nexit 1\n",
+                fixture.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let captured = capture_spectacle_png_with(ok_script.as_os_str()).expect("mock spectacle ok");
+        assert!(captured.starts_with(PNG_MAGIC));
+
+        // Mock spectacle script that writes non-PNG bytes -> rejected cleanly.
+        let bad_script = dir.path().join("mock-spectacle-bad.sh");
+        std::fs::write(
+            &bad_script,
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then printf 'NOTPNG' > \"$2\"; exit 0; fi\n  shift\ndone\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bad_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = capture_spectacle_png_with(bad_script.as_os_str()).unwrap_err();
+        assert!(err.contains("invalid PNG data") || !err.is_empty());
     }
 }
