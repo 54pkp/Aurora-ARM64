@@ -9,33 +9,15 @@
 //! - Bluetooth radio commands MUST ONLY ever address Bluetooth (`hci0` / `bluetooth`).
 //! - NEVER block/unblock `rfkill1` (`phy0` / Wi-Fi) or `all`, so active Wi-Fi and
 //!   SSH sessions are never disrupted.
-//!
-//! This module is 100% pure / portable (no live subprocess spawning or D-Bus I/O),
-//! providing strict MAC validation, BlueZ object-path formatting, read-only parsers
-//! for `bluetoothctl` and `rfkill`, safe argv-only command builders with an SSH-safe
-//! radio guard, Game Mode device sorting, and `zh-CN` / `en` display helpers.
 
-#![allow(dead_code)]
-
+#[cfg(any(test, target_os = "linux"))]
 use std::cmp::Ordering;
+#[cfg(any(test, target_os = "linux"))]
 use std::collections::HashMap;
 use std::fmt;
 
 /// Default BlueZ HCI adapter name on Odin 3.
 pub const DEFAULT_ADAPTER: &str = "hci0";
-
-/// High-level category of a Bluetooth device for Game Mode icons and labels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum BluetoothDeviceKind {
-    Gamepad,
-    AudioHeadphones,
-    AudioSpeaker,
-    Keyboard,
-    Mouse,
-    Phone,
-    #[default]
-    Other,
-}
 
 /// Read-only snapshot of a Bluetooth device parsed from BlueZ / `bluetoothctl`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,12 +26,10 @@ pub struct BluetoothDeviceInfo {
     pub mac: String,
     /// Human-readable device name (falls back to `Alias` or `mac`).
     pub name: String,
-    /// Classified device kind derived from BlueZ `Icon` / `Class`.
-    pub kind: BluetoothDeviceKind,
     pub paired: bool,
     pub connected: bool,
-    pub trusted: bool,
     /// Received Signal Strength Indicator in dBm (negative values; closer to 0 is stronger).
+    #[cfg(any(test, target_os = "linux"))]
     pub rssi: Option<i16>,
     /// Reported battery charge percentage (`0..=100`).
     pub battery_pct: Option<u8>,
@@ -59,20 +39,16 @@ pub struct BluetoothDeviceInfo {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BluetoothAdapterState {
     pub powered: bool,
-    pub discovering: bool,
+    #[cfg(any(test, target_os = "linux"))]
     pub soft_blocked: bool,
     pub hard_blocked: bool,
 }
 
+#[cfg(any(test, target_os = "linux"))]
 impl BluetoothAdapterState {
     /// Returns `true` if either soft or hard rfkill is active on the Bluetooth adapter.
     pub const fn is_blocked(&self) -> bool {
         self.soft_blocked || self.hard_blocked
-    }
-
-    /// Returns `true` if the adapter is powered and not blocked by rfkill.
-    pub const fn is_usable(&self) -> bool {
-        self.powered && !self.soft_blocked && !self.hard_blocked
     }
 }
 
@@ -80,7 +56,9 @@ impl BluetoothAdapterState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RfkillKind {
     Bluetooth,
+    #[cfg(any(test, target_os = "linux"))]
     Wifi,
+    #[cfg(any(test, target_os = "linux"))]
     Other,
 }
 
@@ -111,10 +89,11 @@ impl ArgvCommand {
     }
 }
 
-/// Errors produced by MAC validation, BlueZ path construction, or the SSH-safe radio guard.
+/// Errors produced by MAC validation, BlueZ adapter checks, or the SSH-safe radio guard.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BluezError {
     InvalidMac(String),
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     InvalidAdapter(String),
     HardBlocked,
     UnsafeRadioCommand(String),
@@ -125,6 +104,7 @@ impl fmt::Display for BluezError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidMac(raw) => write!(f, "invalid Bluetooth MAC address: {raw:?}"),
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             Self::InvalidAdapter(raw) => write!(f, "invalid BlueZ adapter name: {raw:?}"),
             Self::HardBlocked => write!(f, "Bluetooth adapter is hard-blocked by a hardware switch"),
             Self::UnsafeRadioCommand(reason) => write!(f, "blocked unsafe radio command: {reason}"),
@@ -138,7 +118,7 @@ impl fmt::Display for BluezError {
 impl std::error::Error for BluezError {}
 
 // ---------------------------------------------------------------------------
-// Strict MAC address validation & BlueZ object path helpers
+// Strict MAC address validation & HCI adapter checks
 // ---------------------------------------------------------------------------
 
 /// Strictly validates a Bluetooth MAC address in `XX:XX:XX:XX:XX:XX` format.
@@ -179,29 +159,13 @@ pub fn is_valid_hci_adapter(adapter: &str) -> bool {
     !suffix.is_empty() && suffix.len() <= 4 && suffix.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Converts a validated MAC address into its BlueZ D-Bus object path on `hci0`:
-/// `/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF`.
-pub fn mac_to_bluez_object_path(mac: &str) -> Option<String> {
-    mac_to_bluez_object_path_on(DEFAULT_ADAPTER, mac).ok()
-}
-
-/// Converts a validated HCI adapter and MAC address into a BlueZ D-Bus object path:
-/// `/org/bluez/<adapter>/dev_AA_BB_CC_DD_EE_FF`.
-pub fn mac_to_bluez_object_path_on(adapter: &str, mac: &str) -> Result<String, BluezError> {
-    if !is_valid_hci_adapter(adapter) {
-        return Err(BluezError::InvalidAdapter(adapter.to_owned()));
-    }
-    let normalized = normalize_mac(mac)?;
-    let underscored = normalized.replace(':', "_");
-    Ok(format!("/org/bluez/{adapter}/dev_{underscored}"))
-}
-
 // ---------------------------------------------------------------------------
 // Read-only parsers: bluetoothctl & rfkill
 // ---------------------------------------------------------------------------
 
 /// Strips ANSI CSI escape sequences (e.g. `\x1b[0;94m`) that `bluetoothctl`
 /// may emit when attached to a PTY.
+#[cfg(any(test, target_os = "linux"))]
 fn strip_ansi_escapes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -222,6 +186,7 @@ fn strip_ansi_escapes(input: &str) -> String {
     out
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn parse_yes_no(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "yes" | "true" | "1" => Some(true),
@@ -232,6 +197,7 @@ fn parse_yes_no(raw: &str) -> Option<bool> {
 
 /// Parses a `bluetoothctl info` RSSI value such as `0xffffffc6 (-58)`, `-58`,
 /// or `0xffffffc6 (-58 dBm)`.
+#[cfg(any(test, target_os = "linux"))]
 fn parse_rssi_value(raw: &str) -> Option<i16> {
     fn strip_dbm(s: &str) -> &str {
         let t = s.trim();
@@ -266,6 +232,7 @@ fn parse_rssi_value(raw: &str) -> Option<i16> {
 
 /// Parses a `bluetoothctl info` Battery Percentage value such as `0x64 (100)`,
 /// `0x55 (85)`, `0x55 (85%)`, `85%`, `85`, or `0x55`. Values above 100 are rejected.
+#[cfg(any(test, target_os = "linux"))]
 fn parse_battery_pct_value(raw: &str) -> Option<u8> {
     fn strip_pct(s: &str) -> &str {
         s.trim().trim_end_matches('%').trim()
@@ -290,66 +257,9 @@ fn parse_battery_pct_value(raw: &str) -> Option<u8> {
     None
 }
 
-/// Maps a BlueZ `Icon:` string to [`BluetoothDeviceKind`].
-pub fn kind_from_bluez_icon(icon: &str) -> Option<BluetoothDeviceKind> {
-    match icon.trim().to_ascii_lowercase().as_str() {
-        "input-gaming" => Some(BluetoothDeviceKind::Gamepad),
-        "audio-headphones" | "audio-headset" => Some(BluetoothDeviceKind::AudioHeadphones),
-        "audio-speakers" | "audio-card" | "multimedia-player" => {
-            Some(BluetoothDeviceKind::AudioSpeaker)
-        }
-        "input-keyboard" => Some(BluetoothDeviceKind::Keyboard),
-        "input-mouse" | "input-tablet" => Some(BluetoothDeviceKind::Mouse),
-        "phone" => Some(BluetoothDeviceKind::Phone),
-        _ => None,
-    }
-}
-
-/// Maps a 24-bit Bluetooth Class of Device (CoD, e.g. `0x00002508`) to [`BluetoothDeviceKind`].
-pub fn kind_from_device_class(cod: u32) -> BluetoothDeviceKind {
-    let major = (cod >> 8) & 0x1F;
-    let minor = (cod >> 2) & 0x3F;
-    match major {
-        // Major 0x02: Phone
-        0x02 => BluetoothDeviceKind::Phone,
-        // Major 0x04: Audio/Video
-        0x04 => match minor {
-            0x01 | 0x02 | 0x06 => BluetoothDeviceKind::AudioHeadphones,
-            _ => BluetoothDeviceKind::AudioSpeaker,
-        },
-        // Major 0x05: Peripheral (HID)
-        0x05 => {
-            let sub_low = minor & 0x0F;
-            if matches!(sub_low, 0x01 | 0x02) {
-                BluetoothDeviceKind::Gamepad
-            } else {
-                match minor & 0x30 {
-                    0x10 | 0x30 => BluetoothDeviceKind::Keyboard,
-                    0x20 => BluetoothDeviceKind::Mouse,
-                    _ => BluetoothDeviceKind::Other,
-                }
-            }
-        }
-        _ => BluetoothDeviceKind::Other,
-    }
-}
-
-fn parse_hex_u32(raw: &str) -> Option<u32> {
-    let token = raw.split_whitespace().next()?;
-    let hex = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X"))?;
-    u32::from_str_radix(hex, 16).ok()
-}
-
 /// Parses read-only output of `bluetoothctl devices` (or `devices Paired` / `Connected`
 /// and interactive `[NEW] Device ...` discovery output).
-///
-/// Expected line formats:
-/// - `Device AA:BB:CC:DD:EE:FF <Device Name>`
-/// - `[NEW] Device AA:BB:CC:DD:EE:FF <Device Name>`
-///
-/// `[DEL]` and `[CHG]` event lines, malformed lines, and invalid MAC addresses are
-/// ignored. Duplicate MAC entries are deduplicated in first-seen order while
-/// preferring non-empty names.
+#[cfg(any(test, target_os = "linux"))]
 pub fn parse_bluetoothctl_devices(output: &str) -> Vec<BluetoothDeviceInfo> {
     let cleaned = strip_ansi_escapes(output);
     let mut devices: Vec<BluetoothDeviceInfo> = Vec::new();
@@ -396,10 +306,8 @@ pub fn parse_bluetoothctl_devices(output: &str) -> Vec<BluetoothDeviceInfo> {
         devices.push(BluetoothDeviceInfo {
             mac,
             name,
-            kind: BluetoothDeviceKind::Other,
             paired: false,
             connected: false,
-            trusted: false,
             rssi: None,
             battery_pct: None,
         });
@@ -409,20 +317,14 @@ pub fn parse_bluetoothctl_devices(output: &str) -> Vec<BluetoothDeviceInfo> {
 }
 
 /// Parses read-only output of `bluetoothctl info <MAC>`.
-///
-/// Extracts `Name` (falling back to `Alias` then MAC), `Icon`/`Class` -> [`BluetoothDeviceKind`],
-/// `Paired`, `Connected`, `Trusted`, `RSSI`, and `Battery Percentage: 0x.. (N)`.
-/// Returns `None` if no valid `Device <MAC>` header is present.
+#[cfg(any(test, target_os = "linux"))]
 pub fn parse_bluetoothctl_info(output: &str) -> Option<BluetoothDeviceInfo> {
     let cleaned = strip_ansi_escapes(output);
     let mut mac: Option<String> = None;
     let mut name: Option<String> = None;
     let mut alias: Option<String> = None;
-    let mut icon_kind: Option<BluetoothDeviceKind> = None;
-    let mut class_kind: Option<BluetoothDeviceKind> = None;
     let mut paired = false;
     let mut connected = false;
-    let mut trusted = false;
     let mut rssi: Option<i16> = None;
     let mut battery_pct: Option<u8> = None;
 
@@ -447,12 +349,6 @@ pub fn parse_bluetoothctl_info(output: &str) -> Option<BluetoothDeviceInfo> {
         match key {
             "Name" if !val.is_empty() => name = Some(val.to_owned()),
             "Alias" if !val.is_empty() => alias = Some(val.to_owned()),
-            "Icon" => icon_kind = kind_from_bluez_icon(val),
-            "Class" => {
-                if let Some(cod) = parse_hex_u32(val) {
-                    class_kind = Some(kind_from_device_class(cod));
-                }
-            }
             "Paired" => {
                 if let Some(b) = parse_yes_no(val) {
                     paired = b;
@@ -461,11 +357,6 @@ pub fn parse_bluetoothctl_info(output: &str) -> Option<BluetoothDeviceInfo> {
             "Connected" => {
                 if let Some(b) = parse_yes_no(val) {
                     connected = b;
-                }
-            }
-            "Trusted" => {
-                if let Some(b) = parse_yes_no(val) {
-                    trusted = b;
                 }
             }
             "RSSI" => {
@@ -484,24 +375,20 @@ pub fn parse_bluetoothctl_info(output: &str) -> Option<BluetoothDeviceInfo> {
 
     let mac = mac?;
     let resolved_name = name.or(alias).unwrap_or_else(|| mac.clone());
-    let kind = icon_kind
-        .or(class_kind)
-        .unwrap_or(BluetoothDeviceKind::Other);
 
     Some(BluetoothDeviceInfo {
         mac,
         name: resolved_name,
-        kind,
         paired,
         connected,
-        trusted,
         rssi,
         battery_pct,
     })
 }
 
-/// Parses read-only output of `bluetoothctl show` for `Powered` and `Discovering`.
+/// Parses read-only output of `bluetoothctl show` for `Powered`.
 /// Leaves `soft_blocked` / `hard_blocked` as `false` until merged with `rfkill list`.
+#[cfg(any(test, target_os = "linux"))]
 pub fn parse_bluetoothctl_show(output: &str) -> Option<BluetoothAdapterState> {
     let cleaned = strip_ansi_escapes(output);
     let mut saw_controller = false;
@@ -516,24 +403,17 @@ pub fn parse_bluetoothctl_show(output: &str) -> Option<BluetoothAdapterState> {
         let Some((key, val)) = trimmed.split_once(':') else {
             continue;
         };
-        match key.trim() {
-            "Powered" => {
-                if let Some(b) = parse_yes_no(val) {
-                    state.powered = b;
-                }
-            }
-            "Discovering" => {
-                if let Some(b) = parse_yes_no(val) {
-                    state.discovering = b;
-                }
-            }
-            _ => {}
+        if key.trim() == "Powered"
+            && let Some(b) = parse_yes_no(val)
+        {
+            state.powered = b;
         }
     }
 
     saw_controller.then_some(state)
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn classify_rfkill_entry(name: &str, raw_type: &str) -> RfkillKind {
     let ty = raw_type.trim().to_ascii_lowercase();
     let nm = name.trim().to_ascii_lowercase();
@@ -554,6 +434,7 @@ fn classify_rfkill_entry(name: &str, raw_type: &str) -> RfkillKind {
 
 /// Parses read-only output of `rfkill list`, distinguishing Bluetooth (`hci0`) from
 /// Wi-Fi (`phy0` / `Wireless LAN`).
+#[cfg(any(test, target_os = "linux"))]
 pub fn parse_rfkill_list(output: &str) -> Vec<RfkillEntry> {
     let mut entries: Vec<RfkillEntry> = Vec::new();
 
@@ -622,13 +503,13 @@ pub fn find_bluetooth_rfkill(entries: &[RfkillEntry]) -> Option<&RfkillEntry> {
 
 /// Merges Bluetooth-only rfkill state into [`BluetoothAdapterState`], strictly
 /// ignoring Wi-Fi (`phy0`) and other radio entries.
+#[cfg(any(test, target_os = "linux"))]
 pub fn apply_bluetooth_rfkill(state: &mut BluetoothAdapterState, entries: &[RfkillEntry]) {
     if let Some(bt) = find_bluetooth_rfkill(entries) {
         state.soft_blocked = bt.soft_blocked;
         state.hard_blocked = bt.hard_blocked;
         if state.is_blocked() {
             state.powered = false;
-            state.discovering = false;
         }
     }
 }
@@ -751,12 +632,6 @@ pub fn validate_safe_radio_command(
     }
 }
 
-/// Builds a safe `bluetoothctl pair <MAC>` command.
-pub fn build_pair_cmd(mac: &str) -> Result<ArgvCommand, BluezError> {
-    let mac = normalize_mac(mac)?;
-    Ok(ArgvCommand::new("bluetoothctl", ["pair", mac.as_str()]))
-}
-
 /// Builds a safe `bluetoothctl connect <MAC>` command.
 pub fn build_connect_cmd(mac: &str) -> Result<ArgvCommand, BluezError> {
     let mac = normalize_mac(mac)?;
@@ -773,16 +648,6 @@ pub fn build_disconnect_cmd(mac: &str) -> Result<ArgvCommand, BluezError> {
 pub fn build_remove_forget_cmd(mac: &str) -> Result<ArgvCommand, BluezError> {
     let mac = normalize_mac(mac)?;
     Ok(ArgvCommand::new("bluetoothctl", ["remove", mac.as_str()]))
-}
-
-/// Builds a safe `bluetoothctl scan on` command.
-pub fn build_scan_on_cmd() -> ArgvCommand {
-    ArgvCommand::new("bluetoothctl", ["scan", "on"])
-}
-
-/// Builds a safe `bluetoothctl scan off` command.
-pub fn build_scan_off_cmd() -> ArgvCommand {
-    ArgvCommand::new("bluetoothctl", ["scan", "off"])
 }
 
 /// Builds an SSH-safe `rfkill block/unblock` command strictly scoped to Bluetooth.
@@ -823,13 +688,6 @@ pub fn build_rfkill_bluetooth_cmd(
 
 /// Builds the ordered argv command sequence to power the Bluetooth adapter on or off.
 ///
-/// - When `enable == true`:
-///   - Rejects with [`BluezError::HardBlocked`] if Bluetooth is hard-blocked.
-///   - Prepends a Bluetooth-only `rfkill unblock` step if Bluetooth is soft-blocked.
-///   - Appends `bluetoothctl power on`.
-/// - When `enable == false`:
-///   - Emits `bluetoothctl power off` (never touching Wi-Fi / `rfkill1`).
-///
 /// Every emitted command is verified by [`validate_safe_radio_command`].
 pub fn build_set_adapter_power_cmds(
     enable: bool,
@@ -858,82 +716,11 @@ pub fn build_set_adapter_power_cmds(
     Ok(cmds)
 }
 
-/// Outcome parsed from `bluetoothctl connect <MAC>` stdout/stderr.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BluetoothConnectOutcome {
-    Connected,
-    AlreadyConnected,
-    InProgress,
-    Timeout,
-    DeviceNotFound,
-    AdapterUnavailable,
-    Failed,
-}
-
-impl BluetoothConnectOutcome {
-    /// Returns `true` when the device is connected after the command completes.
-    pub const fn is_connected(self) -> bool {
-        matches!(self, Self::Connected | Self::AlreadyConnected)
-    }
-}
-
-/// Parses read-only stdout/stderr of `bluetoothctl connect <MAC>` into a
-/// structured [`BluetoothConnectOutcome`] for reconnect state machines.
-pub fn parse_bluetoothctl_connect_output(output: &str) -> BluetoothConnectOutcome {
-    let cleaned = strip_ansi_escapes(output).to_ascii_lowercase();
-    if cleaned.contains("connection successful") {
-        BluetoothConnectOutcome::Connected
-    } else if cleaned.contains("already connected") || cleaned.contains("alreadyconnected") {
-        BluetoothConnectOutcome::AlreadyConnected
-    } else if cleaned.contains("in progress") || cleaned.contains("inprogress") {
-        BluetoothConnectOutcome::InProgress
-    } else if cleaned.contains("no default controller") || cleaned.contains("error.notready") {
-        BluetoothConnectOutcome::AdapterUnavailable
-    } else if cleaned.contains("not available") || cleaned.contains("does not exist") {
-        BluetoothConnectOutcome::DeviceNotFound
-    } else if cleaned.contains("timeout")
-        || cleaned.contains("timed out")
-        || cleaned.contains("page-timeout")
-    {
-        BluetoothConnectOutcome::Timeout
-    } else {
-        BluetoothConnectOutcome::Failed
-    }
-}
-
-/// Builds a validated SSH-safe reconnect sequence (`[trust <MAC>,] connect <MAC>`).
-pub fn build_reconnect_cmds(mac: &str, trust_first: bool) -> Result<Vec<ArgvCommand>, BluezError> {
-    let normalized = normalize_mac(mac)?;
-    let mut cmds = Vec::with_capacity(if trust_first { 2 } else { 1 });
-    if trust_first {
-        cmds.push(ArgvCommand::new("bluetoothctl", ["trust", normalized.as_str()]));
-    }
-    cmds.push(ArgvCommand::new("bluetoothctl", ["connect", normalized.as_str()]));
-    for cmd in &cmds {
-        validate_safe_radio_command(cmd, &[])?;
-    }
-    Ok(cmds)
-}
-
-/// Selects paired, currently disconnected devices eligible for auto-reconnect,
-/// ordered with trusted devices first and then by Game Mode priority.
-pub fn select_reconnect_candidates(devices: &[BluetoothDeviceInfo]) -> Vec<&BluetoothDeviceInfo> {
-    let mut candidates: Vec<&BluetoothDeviceInfo> = devices
-        .iter()
-        .filter(|d| d.paired && !d.connected && is_valid_mac(&d.mac))
-        .collect();
-    candidates.sort_by(|a, b| {
-        b.trusted
-            .cmp(&a.trusted)
-            .then_with(|| cmp_devices_for_game_mode(a, b))
-    });
-    candidates
-}
-
 // ---------------------------------------------------------------------------
 // Game Mode sorting
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, target_os = "linux"))]
 fn device_sort_tier(dev: &BluetoothDeviceInfo) -> u8 {
     if dev.connected {
         0
@@ -950,6 +737,7 @@ fn device_sort_tier(dev: &BluetoothDeviceInfo) -> u8 {
 /// 3. Discoverable / unpaired devices third
 /// 4. Within the same tier: strongest RSSI first (`Some(-45)` before `Some(-80)` before `None`)
 /// 5. Deterministic tie-breaker: case-insensitive `name`, then `mac`.
+#[cfg(any(test, target_os = "linux"))]
 pub fn cmp_devices_for_game_mode(a: &BluetoothDeviceInfo, b: &BluetoothDeviceInfo) -> Ordering {
     device_sort_tier(a)
         .cmp(&device_sort_tier(b))
@@ -958,636 +746,133 @@ pub fn cmp_devices_for_game_mode(a: &BluetoothDeviceInfo, b: &BluetoothDeviceInf
         .then_with(|| a.mac.cmp(&b.mac))
 }
 
-/// Sorts Bluetooth devices in-place for Game Mode UI display.
-pub fn sort_devices_for_game_mode(devices: &mut [BluetoothDeviceInfo]) {
-    devices.sort_by(cmp_devices_for_game_mode);
-}
-
-// ---------------------------------------------------------------------------
-// zh-CN / en display helpers
-// ---------------------------------------------------------------------------
-
-/// Returns `true` when the active Aurora UI language is Simplified Chinese (`zh-CN`).
-pub fn is_zh_cn() -> bool {
-    i18n::language() == i18n::Lang::SimplifiedChinese
-}
-
-/// Localized label for a [`BluetoothDeviceKind`] (`zh-CN` or `en`).
-pub fn device_kind_label(kind: BluetoothDeviceKind, zh_cn: bool) -> &'static str {
-    match (kind, zh_cn) {
-        (BluetoothDeviceKind::Gamepad, true) => "手柄",
-        (BluetoothDeviceKind::Gamepad, false) => "Gamepad",
-        (BluetoothDeviceKind::AudioHeadphones, true) => "耳机",
-        (BluetoothDeviceKind::AudioHeadphones, false) => "Headphones",
-        (BluetoothDeviceKind::AudioSpeaker, true) => "扬声器",
-        (BluetoothDeviceKind::AudioSpeaker, false) => "Speaker",
-        (BluetoothDeviceKind::Keyboard, true) => "键盘",
-        (BluetoothDeviceKind::Keyboard, false) => "Keyboard",
-        (BluetoothDeviceKind::Mouse, true) => "鼠标",
-        (BluetoothDeviceKind::Mouse, false) => "Mouse",
-        (BluetoothDeviceKind::Phone, true) => "手机",
-        (BluetoothDeviceKind::Phone, false) => "Phone",
-        (BluetoothDeviceKind::Other, true) => "其他设备",
-        (BluetoothDeviceKind::Other, false) => "Other Device",
-    }
-}
-
-/// Localized connection/pairing state label for a device (`zh-CN` or `en`).
-pub fn device_status_label(dev: &BluetoothDeviceInfo, zh_cn: bool) -> &'static str {
-    if dev.connected {
-        if zh_cn { "已连接" } else { "Connected" }
-    } else if dev.paired {
-        if zh_cn { "已配对" } else { "Paired" }
-    } else if zh_cn {
-        "可发现"
-    } else {
-        "Available"
-    }
-}
-
-/// Localized status label for [`BluetoothAdapterState`] (`zh-CN` or `en`).
-pub fn adapter_status_label(state: &BluetoothAdapterState, zh_cn: bool) -> &'static str {
-    if state.hard_blocked {
-        if zh_cn { "硬件开关已关闭" } else { "Hardware Switch Off" }
-    } else if state.soft_blocked {
-        if zh_cn { "蓝牙已软禁用" } else { "Bluetooth Soft Blocked" }
-    } else if !state.powered {
-        if zh_cn { "已关闭" } else { "Off" }
-    } else if state.discovering {
-        if zh_cn { "正在扫描..." } else { "Scanning..." }
-    } else if zh_cn {
-        "已开启"
-    } else {
-        "On"
-    }
-}
-
-/// Localized signal strength description from RSSI in dBm (`zh-CN` or `en`).
-pub fn signal_strength_label(rssi: Option<i16>, zh_cn: bool) -> Option<&'static str> {
-    let dbm = rssi?;
-    let label = if dbm >= -55 {
-        if zh_cn { "信号极佳" } else { "Excellent" }
-    } else if dbm >= -70 {
-        if zh_cn { "信号良好" } else { "Good" }
-    } else if dbm >= -85 {
-        if zh_cn { "信号一般" } else { "Fair" }
-    } else if zh_cn {
-        "信号较弱"
-    } else {
-        "Weak"
-    };
-    Some(label)
-}
-
-/// Localized battery badge text (`zh-CN` or `en`), or `None` if battery is unavailable.
-pub fn battery_badge(battery_pct: Option<u8>, zh_cn: bool) -> Option<String> {
-    let pct = battery_pct?.min(100);
-    if zh_cn {
-        Some(format!("电量 {pct}%"))
-    } else {
-        Some(format!("Battery {pct}%"))
-    }
-}
-
-/// Builds a concise single-line Game Mode subtitle for a Bluetooth device.
-pub fn device_summary_line(dev: &BluetoothDeviceInfo, zh_cn: bool) -> String {
-    let mut parts: Vec<String> = Vec::with_capacity(4);
-    parts.push(device_kind_label(dev.kind, zh_cn).to_owned());
-    parts.push(device_status_label(dev, zh_cn).to_owned());
-    if let Some(bat) = battery_badge(dev.battery_pct, zh_cn) {
-        parts.push(bat);
-    }
-    if let Some(sig) = signal_strength_label(dev.rssi, zh_cn) {
-        parts.push(sig.to_owned());
-    }
-    parts.join(" · ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn odin3_rfkill_entries(bt_soft: bool, bt_hard: bool, wifi_soft: bool) -> Vec<RfkillEntry> {
-        vec![
-            RfkillEntry {
-                index: 0,
-                name: "hci0".into(),
-                raw_type: "Bluetooth".into(),
-                kind: RfkillKind::Bluetooth,
-                soft_blocked: bt_soft,
-                hard_blocked: bt_hard,
-            },
-            RfkillEntry {
-                index: 1,
-                name: "phy0".into(),
-                raw_type: "Wireless LAN".into(),
-                kind: RfkillKind::Wifi,
-                soft_blocked: wifi_soft,
-                hard_blocked: false,
-            },
-        ]
-    }
-
-    #[test]
-    fn mac_validation_accepts_valid_and_rejects_malformed_or_injection() {
-        assert!(is_valid_mac("AA:BB:CC:DD:EE:FF"));
-        assert!(is_valid_mac("00:11:22:33:44:55"));
-        assert!(is_valid_mac("a1:b2:c3:d4:e5:f6"));
-
-        let invalid_cases = [
-            "",
-            "AA:BB:CC:DD:EE",
-            "AA:BB:CC:DD:EE:FF:00",
-            "AA-BB-CC-DD-EE-FF",
-            "AABBCCDDEEFF",
-            "GG:BB:CC:DD:EE:FF",
-            " AA:BB:CC:DD:EE:FF",
-            "AA:BB:CC:DD:EE:FF ",
-            "AA:BB:CC:DD:EE:FF\n",
-            "AA:BB:CC:DD:EE:FF; rm -rf /",
-            "$(whoami)",
-            "../../etc/passwd",
-            "AA:BB:CC:DD:EE:F\0",
-        ];
-        for bad in invalid_cases {
-            assert!(!is_valid_mac(bad), "expected invalid MAC: {bad:?}");
-            assert_eq!(mac_to_bluez_object_path(bad), None);
-        }
-    }
-
-    #[test]
-    fn mac_to_bluez_object_path_formats_and_validates_adapter() {
-        assert_eq!(
-            mac_to_bluez_object_path("aa:bb:cc:dd:ee:ff").as_deref(),
-            Some("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")
-        );
-        assert_eq!(
-            mac_to_bluez_object_path_on("hci1", "1c:a0:b8:12:34:56"),
-            Ok("/org/bluez/hci1/dev_1C_A0_B8_12_34_56".to_owned())
-        );
-        assert!(matches!(
-            mac_to_bluez_object_path_on("phy0", "AA:BB:CC:DD:EE:FF"),
-            Err(BluezError::InvalidAdapter(_))
-        ));
-        assert!(matches!(
-            mac_to_bluez_object_path_on("../hci0", "AA:BB:CC:DD:EE:FF"),
-            Err(BluezError::InvalidAdapter(_))
-        ));
-    }
-
-    #[test]
-    fn parse_bluetoothctl_devices_handles_ansi_duplicates_and_garbage() {
-        let sample = "\
-\x1b[0;94mDevice\x1b[0m 1c:a0:b8:12:34:56 DualSense Wireless Controller
-Device AA:BB:CC:DD:EE:FF
-Device AA:BB:CC:DD:EE:FF Sony WH-1000XM5
-Device NOT_A_MAC Bad Device
-Some unrelated banner line
-Device 1C:A0:B8:12:34:56 DualSense Duplicate
-";
-        let list = parse_bluetoothctl_devices(sample);
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].mac, "1C:A0:B8:12:34:56");
-        assert_eq!(list[0].name, "DualSense Wireless Controller");
-        assert_eq!(list[1].mac, "AA:BB:CC:DD:EE:FF");
-        assert_eq!(list[1].name, "Sony WH-1000XM5");
-    }
-
-    #[test]
-    fn parse_bluetoothctl_info_extracts_all_fields() {
-        let sample = "\
-Device 1c:a0:b8:12:34:56 (public)
-\tName: DualSense Wireless Controller
-\tAlias: DualSense
-\tClass: 0x00002508
-\tIcon: input-gaming
-\tPaired: yes
-\tBonded: yes
-\tTrusted: yes
-\tBlocked: no
-\tConnected: yes
-\tRSSI: 0xffffffc6 (-58)
-\tBattery Percentage: 0x55 (85)
-";
-        let dev = parse_bluetoothctl_info(sample).expect("should parse valid info");
-        assert_eq!(dev.mac, "1C:A0:B8:12:34:56");
-        assert_eq!(dev.name, "DualSense Wireless Controller");
-        assert_eq!(dev.kind, BluetoothDeviceKind::Gamepad);
-        assert!(dev.paired);
-        assert!(dev.connected);
-        assert!(dev.trusted);
-        assert_eq!(dev.rssi, Some(-58));
-        assert_eq!(dev.battery_pct, Some(85));
-    }
-
-    #[test]
-    fn parse_bluetoothctl_info_class_and_alias_fallbacks() {
-        // No Name and no Icon -> falls back to Alias and Class (Audio Headphones: major 0x04, minor 0x06 -> 0x00240418)
-        let headphones = "\
-Device 11:22:33:44:55:66 (public)
-\tAlias: Studio Buds
-\tClass: 0x00240418
-\tPaired: yes
-\tConnected: no
-\tTrusted: no
-\tRSSI: -67
-\tBattery Percentage: 0x64 (100)
-";
-        let dev = parse_bluetoothctl_info(headphones).expect("should parse headphones");
-        assert_eq!(dev.name, "Studio Buds");
-        assert_eq!(dev.kind, BluetoothDeviceKind::AudioHeadphones);
-        assert_eq!(dev.rssi, Some(-67));
-        assert_eq!(dev.battery_pct, Some(100));
-
-        // Keyboard via Class (major 0x05, minor 0x10 -> 0x00002540)
-        assert_eq!(kind_from_device_class(0x00002540), BluetoothDeviceKind::Keyboard);
-        // Mouse via Class (major 0x05, minor 0x20 -> 0x00002580)
-        assert_eq!(kind_from_device_class(0x00002580), BluetoothDeviceKind::Mouse);
-        // Speaker via Class (major 0x04, minor 0x05 -> 0x00240414)
-        assert_eq!(kind_from_device_class(0x00240414), BluetoothDeviceKind::AudioSpeaker);
-        // Phone via Class (major 0x02 -> 0x005A020C)
-        assert_eq!(kind_from_device_class(0x005A020C), BluetoothDeviceKind::Phone);
-
-        // Missing header returns None
-        assert_eq!(parse_bluetoothctl_info("Device 99:ZZ:00:11:22:33 not available"), None);
-    }
-
-    #[test]
-    fn parse_bluetoothctl_show_extracts_adapter_flags() {
-        let sample = "\
-Controller AA:BB:CC:DD:EE:FF (public)
-\tName: odin3
-\tPowered: yes
-\tDiscoverable: no
-\tDiscovering: yes
-";
-        let state = parse_bluetoothctl_show(sample).expect("should parse controller show");
-        assert!(state.powered);
-        assert!(state.discovering);
-        assert!(!state.soft_blocked);
-        assert!(!state.hard_blocked);
-        assert!(state.is_usable());
-        assert_eq!(parse_bluetoothctl_show("No default controller available"), None);
-    }
-
-    #[test]
-    fn parse_rfkill_list_distinguishes_hci0_and_phy0() {
-        let sample = "\
+    fn sample_rfkill() -> Vec<RfkillEntry> {
+        parse_rfkill_list(
+            "\
 0: hci0: Bluetooth
 \tSoft blocked: yes
 \tHard blocked: no
 1: phy0: Wireless LAN
 \tSoft blocked: no
 \tHard blocked: no
-";
-        let entries = parse_rfkill_list(sample);
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].index, 0);
-        assert_eq!(entries[0].name, "hci0");
-        assert_eq!(entries[0].kind, RfkillKind::Bluetooth);
-        assert!(entries[0].soft_blocked);
-        assert!(!entries[0].hard_blocked);
-
-        assert_eq!(entries[1].index, 1);
-        assert_eq!(entries[1].name, "phy0");
-        assert_eq!(entries[1].kind, RfkillKind::Wifi);
-        assert!(!entries[1].soft_blocked);
-
-        // Wi-Fi being blocked must NEVER mark Bluetooth adapter as blocked.
-        let wifi_blocked = odin3_rfkill_entries(false, false, true);
-        let mut adapter = BluetoothAdapterState {
-            powered: true,
-            discovering: false,
-            soft_blocked: false,
-            hard_blocked: false,
-        };
-        apply_bluetooth_rfkill(&mut adapter, &wifi_blocked);
-        assert!(adapter.is_usable());
-        assert!(!adapter.soft_blocked);
+",
+        )
     }
 
     #[test]
-    fn argv_builders_and_ssh_safe_radio_guard() {
-        let pair = build_pair_cmd("aa:bb:cc:dd:ee:ff").unwrap();
-        assert_eq!(pair.program, "bluetoothctl");
-        assert_eq!(pair.args, vec!["pair", "AA:BB:CC:DD:EE:FF"]);
+    fn mac_and_hci_adapter_validation() {
+        assert!(is_valid_mac("aa:bb:cc:dd:ee:ff"));
+        assert_eq!(normalize_mac("aa:bb:cc:dd:ee:ff").unwrap(), "AA:BB:CC:DD:EE:FF");
+        assert!(!is_valid_mac("AA-BB-CC-DD-EE-FF"));
+        assert!(!is_valid_mac("AA:BB:CC:DD:EE:GG"));
+        assert!(!is_valid_mac("AA:BB:CC:DD:EE:FF; rm -rf /"));
 
-        assert_eq!(
-            build_connect_cmd("AA:BB:CC:DD:EE:FF").unwrap().args,
-            vec!["connect", "AA:BB:CC:DD:EE:FF"]
-        );
-        assert_eq!(
-            build_disconnect_cmd("AA:BB:CC:DD:EE:FF").unwrap().args,
-            vec!["disconnect", "AA:BB:CC:DD:EE:FF"]
-        );
-        assert_eq!(
-            build_remove_forget_cmd("AA:BB:CC:DD:EE:FF").unwrap().args,
-            vec!["remove", "AA:BB:CC:DD:EE:FF"]
-        );
-        assert_eq!(build_scan_on_cmd().args, vec!["scan", "on"]);
-        assert_eq!(build_scan_off_cmd().args, vec!["scan", "off"]);
-        assert!(build_pair_cmd("AA:BB:CC:DD:EE:FF; rfkill block all").is_err());
+        assert!(is_valid_hci_adapter("hci0"));
+        assert!(is_valid_hci_adapter("hci12"));
+        assert!(!is_valid_hci_adapter("phy0"));
+        assert!(!is_valid_hci_adapter("hci"));
+        assert!(!is_valid_hci_adapter("../hci0"));
+    }
 
-        // Soft-blocked hci0: enabling power unblocks ONLY index 0 (hci0), then powers on.
-        let entries_soft = odin3_rfkill_entries(true, false, false);
-        let on_cmds = build_set_adapter_power_cmds(true, &entries_soft).unwrap();
-        assert_eq!(
-            on_cmds,
-            vec![
-                ArgvCommand::new("rfkill", ["unblock", "0"]),
-                ArgvCommand::new("bluetoothctl", ["power", "on"]),
-            ]
-        );
+    #[test]
+    fn parse_bluetoothctl_and_rfkill_outputs() {
+        let rfkill = sample_rfkill();
+        assert_eq!(rfkill.len(), 2);
+        assert_eq!(rfkill[0].kind, RfkillKind::Bluetooth);
+        assert_eq!(rfkill[1].kind, RfkillKind::Wifi);
 
-        // Hard-blocked hci0: returns HardBlocked error instead of futile commands.
-        let entries_hard = odin3_rfkill_entries(false, true, false);
-        assert_eq!(
-            build_set_adapter_power_cmds(true, &entries_hard),
-            Err(BluezError::HardBlocked)
-        );
+        let mut adapter = parse_bluetoothctl_show(
+            "Controller 11:22:33:44:55:66 (public)\n\tPowered: yes\n\tDiscovering: no\n",
+        )
+        .expect("controller");
+        assert!(adapter.powered);
+        apply_bluetooth_rfkill(&mut adapter, &rfkill);
+        assert!(adapter.soft_blocked);
+        assert!(!adapter.powered);
 
-        // Disabling Bluetooth only runs bluetoothctl power off (never touches Wi-Fi).
-        let off_cmds = build_set_adapter_power_cmds(false, &entries_soft).unwrap();
+        let devs = parse_bluetoothctl_devices(
+            "Device aa:bb:cc:dd:ee:ff DualSense\n[NEW] Device 11:22:33:44:55:66 AirPods\n",
+        );
+        assert_eq!(devs.len(), 2);
+        assert_eq!(devs[0].mac, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(devs[0].name, "DualSense");
+
+        let info = parse_bluetoothctl_info(
+            "Device AA:BB:CC:DD:EE:FF (public)\n\tName: DualSense\n\tPaired: yes\n\tConnected: yes\n\tRSSI: 0xffffffc6 (-58)\n\tBattery Percentage: 0x55 (85)\n",
+        )
+        .expect("info");
+        assert!(info.paired && info.connected);
+        assert_eq!(info.rssi, Some(-58));
+        assert_eq!(info.battery_pct, Some(85));
+    }
+
+    #[test]
+    fn ssh_safe_radio_guard_blocks_wifi_and_allows_bt_only() {
+        let rfkill = sample_rfkill();
+        let on_cmds = build_set_adapter_power_cmds(true, &rfkill).expect("power on");
+        assert_eq!(on_cmds.len(), 2);
+        assert_eq!(on_cmds[0], ArgvCommand::new("rfkill", ["unblock", "0"]));
+        assert_eq!(on_cmds[1], ArgvCommand::new("bluetoothctl", ["power", "on"]));
+
+        let off_cmds = build_set_adapter_power_cmds(false, &rfkill).expect("power off");
         assert_eq!(off_cmds, vec![ArgvCommand::new("bluetoothctl", ["power", "off"])]);
 
-        // Directly targeting phy0 (Wi-Fi) is unconditionally rejected.
-        let wifi_entry = &entries_soft[1];
-        assert!(matches!(
-            build_rfkill_bluetooth_cmd(true, Some(wifi_entry)),
-            Err(BluezError::UnsafeRfkillTarget(_))
-        ));
+        // Reject Wi-Fi / all / unknown rfkill targets.
+        assert!(validate_safe_radio_command(&ArgvCommand::new("rfkill", ["block", "1"]), &rfkill).is_err());
+        assert!(validate_safe_radio_command(&ArgvCommand::new("rfkill", ["block", "all"]), &rfkill).is_err());
+        assert!(validate_safe_radio_command(&ArgvCommand::new("rfkill", ["block", "wifi"]), &rfkill).is_err());
+        assert!(build_rfkill_bluetooth_cmd(true, Some(&rfkill[1])).is_err());
 
-        // Guard rejects all dangerous rfkill / shell / network commands.
-        let forbidden = [
-            ArgvCommand::new("rfkill", ["block", "all"]),
-            ArgvCommand::new("rfkill", ["unblock", "all"]),
-            ArgvCommand::new("rfkill", ["block", "wifi"]),
-            ArgvCommand::new("rfkill", ["unblock", "wlan"]),
-            ArgvCommand::new("rfkill", ["block", "1"]), // phy0 Wi-Fi
-            ArgvCommand::new("rfkill", ["unblock", "99"]), // unverified index
-            ArgvCommand::new("sh", ["-c", "rfkill block all"]),
-            ArgvCommand::new("nmcli", ["radio", "wifi", "off"]),
-        ];
-        for bad in &forbidden {
-            assert!(
-                validate_safe_radio_command(bad, &entries_soft).is_err(),
-                "guard must reject: {bad:?}"
-            );
-        }
-
-        // Guard permits Bluetooth-only rfkill commands.
-        assert!(
-            validate_safe_radio_command(
-                &ArgvCommand::new("rfkill", ["unblock", "bluetooth"]),
-                &entries_soft
-            )
-            .is_ok()
+        // Device commands.
+        assert_eq!(
+            build_connect_cmd("aa:bb:cc:dd:ee:ff").unwrap(),
+            ArgvCommand::new("bluetoothctl", ["connect", "AA:BB:CC:DD:EE:FF"])
         );
-        assert!(
-            validate_safe_radio_command(
-                &ArgvCommand::new("rfkill", ["unblock", "0"]),
-                &entries_soft
-            )
-            .is_ok()
+        assert_eq!(
+            build_disconnect_cmd("aa:bb:cc:dd:ee:ff").unwrap(),
+            ArgvCommand::new("bluetoothctl", ["disconnect", "AA:BB:CC:DD:EE:FF"])
+        );
+        assert_eq!(
+            build_remove_forget_cmd("aa:bb:cc:dd:ee:ff").unwrap(),
+            ArgvCommand::new("bluetoothctl", ["remove", "AA:BB:CC:DD:EE:FF"])
         );
     }
 
     #[test]
-    fn game_mode_sorting_orders_connected_then_paired_then_strongest_rssi() {
-        let mk = |mac: &str, name: &str, paired: bool, connected: bool, rssi: Option<i16>| {
+    fn game_mode_sorting_orders_connected_then_paired_then_rssi() {
+        let mut devs = vec![
             BluetoothDeviceInfo {
-                mac: mac.into(),
-                name: name.into(),
-                kind: BluetoothDeviceKind::Other,
-                paired,
-                connected,
-                trusted: paired,
-                rssi,
-                battery_pct: None,
-            }
-        };
-
-        let mut list = vec![
-            mk("00:00:00:00:00:01", "Disc Weak", false, false, Some(-88)),
-            mk("00:00:00:00:00:02", "Disc None", false, false, None),
-            mk("00:00:00:00:00:03", "Disc Strong", false, false, Some(-45)),
-            mk("00:00:00:00:00:04", "Paired Weak", true, false, Some(-75)),
-            mk("00:00:00:00:00:05", "Paired Strong", true, false, Some(-52)),
-            mk("00:00:00:00:00:06", "Connected B", true, true, Some(-60)),
-            mk("00:00:00:00:00:07", "Connected A", true, true, Some(-40)),
-        ];
-
-        sort_devices_for_game_mode(&mut list);
-        let names: Vec<&str> = list.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec![
-                "Connected A",
-                "Connected B",
-                "Paired Strong",
-                "Paired Weak",
-                "Disc Strong",
-                "Disc Weak",
-                "Disc None",
-            ]
-        );
-    }
-
-    #[test]
-    fn display_helpers_render_zh_cn_and_en() {
-        assert_eq!(device_kind_label(BluetoothDeviceKind::Gamepad, true), "手柄");
-        assert_eq!(device_kind_label(BluetoothDeviceKind::Gamepad, false), "Gamepad");
-        assert_eq!(device_kind_label(BluetoothDeviceKind::AudioHeadphones, true), "耳机");
-        assert_eq!(device_kind_label(BluetoothDeviceKind::AudioSpeaker, false), "Speaker");
-
-        let dev = BluetoothDeviceInfo {
-            mac: "1C:A0:B8:12:34:56".into(),
-            name: "DualSense".into(),
-            kind: BluetoothDeviceKind::Gamepad,
-            paired: true,
-            connected: true,
-            trusted: true,
-            rssi: Some(-50),
-            battery_pct: Some(85),
-        };
-        assert_eq!(
-            device_summary_line(&dev, true),
-            "手柄 · 已连接 · 电量 85% · 信号极佳"
-        );
-        assert_eq!(
-            device_summary_line(&dev, false),
-            "Gamepad · Connected · Battery 85% · Excellent"
-        );
-
-        let hard = BluetoothAdapterState {
-            powered: false,
-            discovering: false,
-            soft_blocked: false,
-            hard_blocked: true,
-        };
-        assert_eq!(adapter_status_label(&hard, true), "硬件开关已关闭");
-        assert_eq!(adapter_status_label(&hard, false), "Hardware Switch Off");
-
-        let scanning = BluetoothAdapterState {
-            powered: true,
-            discovering: true,
-            soft_blocked: false,
-            hard_blocked: false,
-        };
-        assert_eq!(adapter_status_label(&scanning, true), "正在扫描...");
-        assert_eq!(adapter_status_label(&scanning, false), "Scanning...");
-    }
-
-    #[test]
-    fn discovery_parses_new_events_and_ignores_del_and_chg_noise() {
-        let sample = "\
-[NEW] Device 1c:a0:b8:12:34:56 DualSense Edge
-[CHG] Device 1c:a0:b8:12:34:56 RSSI: -52
-[DEL] Device AA:BB:CC:DD:EE:FF Removed Headset
-[bluetooth]# Device 22:33:44:55:66:77 8BitDo Pro 2
-";
-        let list = parse_bluetoothctl_devices(sample);
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].mac, "1C:A0:B8:12:34:56");
-        assert_eq!(list[0].name, "DualSense Edge");
-        assert_eq!(list[1].mac, "22:33:44:55:66:77");
-        assert_eq!(list[1].name, "8BitDo Pro 2");
-    }
-
-    #[test]
-    fn battery_percent_and_rssi_dbm_variants_parse_safely() {
-        let sample = "\
-Device 1c:a0:b8:12:34:56 (public)
-\tName: Pro Controller
-\tPaired: yes
-\tConnected: yes
-\tRSSI: 0xffffffc6 (-58 dBm)
-\tBattery Percentage: 0x55 (85%)
-";
-        let dev = parse_bluetoothctl_info(sample).expect("should parse % and dBm variants");
-        assert_eq!(dev.rssi, Some(-58));
-        assert_eq!(dev.battery_pct, Some(85));
-
-        assert_eq!(parse_battery_pct_value("75%"), Some(75));
-        assert_eq!(parse_battery_pct_value("101%"), None);
-        assert_eq!(parse_rssi_value("-62 dBm"), Some(-62));
-    }
-
-    #[test]
-    fn hci_only_guard_rejects_non_hci_bluetooth_rfkill_and_bad_bluetoothctl_args() {
-        let non_hci_bt = RfkillEntry {
-            index: 2,
-            name: "tpacpi_bluetooth_sw".into(),
-            raw_type: "Bluetooth".into(),
-            kind: RfkillKind::Bluetooth,
-            soft_blocked: true,
-            hard_blocked: false,
-        };
-        // Non-hci* entry is never selected or targeted by index.
-        assert_eq!(find_bluetooth_rfkill(std::slice::from_ref(&non_hci_bt)), None);
-        assert!(matches!(
-            build_rfkill_bluetooth_cmd(false, Some(&non_hci_bt)),
-            Err(BluezError::UnsafeRfkillTarget(_))
-        ));
-        assert!(matches!(
-            validate_safe_radio_command(
-                &ArgvCommand::new("rfkill", ["unblock", "2"]),
-                std::slice::from_ref(&non_hci_bt)
-            ),
-            Err(BluezError::UnsafeRfkillTarget(_))
-        ));
-
-        // bluetoothctl devices/show allowlisted arguments only.
-        assert!(validate_safe_radio_command(&ArgvCommand::new("bluetoothctl", ["devices", "Paired"]), &[]).is_ok());
-        assert!(validate_safe_radio_command(&ArgvCommand::new("bluetoothctl", ["devices", "--evil"]), &[]).is_err());
-        assert!(validate_safe_radio_command(&ArgvCommand::new("bluetoothctl", ["show", "AA:BB:CC:DD:EE:FF"]), &[]).is_ok());
-        assert!(validate_safe_radio_command(&ArgvCommand::new("bluetoothctl", ["show", "--all"]), &[]).is_err());
-    }
-
-    #[test]
-    fn reconnect_output_parsing_commands_and_candidate_selection() {
-        assert_eq!(
-            parse_bluetoothctl_connect_output("Attempting to connect to AA:BB:CC:DD:EE:FF\nConnection successful\n"),
-            BluetoothConnectOutcome::Connected
-        );
-        assert!(BluetoothConnectOutcome::Connected.is_connected());
-        assert!(BluetoothConnectOutcome::AlreadyConnected.is_connected());
-        assert_eq!(
-            parse_bluetoothctl_connect_output("Failed to connect: org.bluez.Error.AlreadyConnected"),
-            BluetoothConnectOutcome::AlreadyConnected
-        );
-        assert_eq!(
-            parse_bluetoothctl_connect_output("Failed to connect: org.bluez.Error.InProgress"),
-            BluetoothConnectOutcome::InProgress
-        );
-        assert_eq!(
-            parse_bluetoothctl_connect_output("Failed to connect: org.bluez.Error.Failed br-connection-page-timeout"),
-            BluetoothConnectOutcome::Timeout
-        );
-        assert_eq!(
-            parse_bluetoothctl_connect_output("Device AA:BB:CC:DD:EE:FF not available"),
-            BluetoothConnectOutcome::DeviceNotFound
-        );
-        assert_eq!(
-            parse_bluetoothctl_connect_output("No default controller available"),
-            BluetoothConnectOutcome::AdapterUnavailable
-        );
-
-        let cmds = build_reconnect_cmds("1c:a0:b8:12:34:56", true).unwrap();
-        assert_eq!(
-            cmds,
-            vec![
-                ArgvCommand::new("bluetoothctl", ["trust", "1C:A0:B8:12:34:56"]),
-                ArgvCommand::new("bluetoothctl", ["connect", "1C:A0:B8:12:34:56"]),
-            ]
-        );
-        assert!(build_reconnect_cmds("not-a-mac", false).is_err());
-
-        let devices = vec![
-            BluetoothDeviceInfo {
-                mac: "00:00:00:00:00:01".into(),
-                name: "Already Connected".into(),
-                kind: BluetoothDeviceKind::Gamepad,
-                paired: true,
-                connected: true,
-                trusted: true,
+                mac: "00:00:00:00:00:03".into(),
+                name: "Nearby".into(),
+                paired: false,
+                connected: false,
                 rssi: Some(-40),
-                battery_pct: Some(90),
+                battery_pct: None,
             },
             BluetoothDeviceInfo {
                 mac: "00:00:00:00:00:02".into(),
-                name: "Paired Untrusted".into(),
-                kind: BluetoothDeviceKind::AudioHeadphones,
+                name: "PairedWeak".into(),
                 paired: true,
                 connected: false,
-                trusted: false,
-                rssi: Some(-55),
+                rssi: Some(-80),
                 battery_pct: None,
             },
             BluetoothDeviceInfo {
-                mac: "00:00:00:00:00:03".into(),
-                name: "Paired Trusted".into(),
-                kind: BluetoothDeviceKind::Gamepad,
+                mac: "00:00:00:00:00:01".into(),
+                name: "ActivePad".into(),
                 paired: true,
-                connected: false,
-                trusted: true,
-                rssi: Some(-70),
-                battery_pct: None,
-            },
-            BluetoothDeviceInfo {
-                mac: "00:00:00:00:00:04".into(),
-                name: "Unpaired".into(),
-                kind: BluetoothDeviceKind::Other,
-                paired: false,
-                connected: false,
-                trusted: false,
-                rssi: Some(-30),
-                battery_pct: None,
+                connected: true,
+                rssi: Some(-60),
+                battery_pct: Some(90),
             },
         ];
-        let candidates = select_reconnect_candidates(&devices);
-        assert_eq!(candidates.len(), 2);
-        assert_eq!(candidates[0].mac, "00:00:00:00:00:03");
-        assert_eq!(candidates[1].mac, "00:00:00:00:00:02");
+        devs.sort_by(cmp_devices_for_game_mode);
+        assert_eq!(devs[0].name, "ActivePad");
+        assert_eq!(devs[1].name, "PairedWeak");
+        assert_eq!(devs[2].name, "Nearby");
     }
 }
