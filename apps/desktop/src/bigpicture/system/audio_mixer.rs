@@ -20,6 +20,8 @@ pub const MIN_SAFE_VOLUME_PCT: u8 = 50;
 pub const MAX_SAFE_VOLUME_PCT: u8 = 150;
 /// Default safe volume ceiling in [`AudioUiPrefs`].
 pub const DEFAULT_SAFE_VOLUME_PCT: u8 = 100;
+/// Maximum accepted length for a PipeWire/PulseAudio sink or source identifier.
+const MAX_AUDIO_ID_LEN: usize = 256;
 
 /// Hardware category of an audio output sink.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -62,10 +64,13 @@ impl AudioDeviceKind {
         }
     }
 
-    /// Whether this output kind represents personal headphones/earbuds that should
-    /// trigger speaker auto-mute when disconnected.
+    /// Whether this output kind represents personal headphones/earbuds/headsets that
+    /// should trigger speaker auto-mute when disconnected.
     pub const fn is_personal_headphone(self) -> bool {
-        matches!(self, Self::WiredHeadphones | Self::BluetoothA2dp)
+        matches!(
+            self,
+            Self::WiredHeadphones | Self::BluetoothA2dp | Self::BluetoothHandsfree
+        )
     }
 }
 
@@ -350,8 +355,10 @@ pub fn parse_wpctl_status(raw: &str) -> WpctlStatusSnapshot {
             if trimmed.eq_ignore_ascii_case("Audio") {
                 top = TopSection::Audio;
                 sub = AudioSubSection::None;
-            } else if trimmed.eq_ignore_ascii_case("Video")
+            } else if top == TopSection::Audio
+                || trimmed.eq_ignore_ascii_case("Video")
                 || trimmed.eq_ignore_ascii_case("Settings")
+                || trimmed.eq_ignore_ascii_case("Clients")
             {
                 top = TopSection::Other;
                 sub = AudioSubSection::None;
@@ -382,14 +389,20 @@ pub fn parse_wpctl_status(raw: &str) -> WpctlStatusSnapshot {
             continue;
         }
 
-        if matches!(sub, AudioSubSection::Sinks | AudioSubSection::Sources | AudioSubSection::Streams)
-            && let Some(entry) = parse_wpctl_node_line(cleaned)
-        {
-            match sub {
-                AudioSubSection::Sinks => snap.sinks.push(entry),
-                AudioSubSection::Sources => snap.sources.push(entry),
-                AudioSubSection::Streams => snap.streams.push(entry),
-                AudioSubSection::None | AudioSubSection::Other => {}
+        if matches!(sub, AudioSubSection::Sinks | AudioSubSection::Sources | AudioSubSection::Streams) {
+            // WirePlumber lists per-port stream links directly under Streams
+            // (e.g. `90. output_FL > Built-in Audio:playback_FL [active]`).
+            // Skip those link lines so only real audio streams are returned.
+            if sub == AudioSubSection::Streams && is_wpctl_stream_link_line(cleaned) {
+                continue;
+            }
+            if let Some(entry) = parse_wpctl_node_line(cleaned) {
+                match sub {
+                    AudioSubSection::Sinks => snap.sinks.push(entry),
+                    AudioSubSection::Sources => snap.sources.push(entry),
+                    AudioSubSection::Streams => snap.streams.push(entry),
+                    AudioSubSection::None | AudioSubSection::Other => {}
+                }
             }
         }
     }
@@ -402,6 +415,13 @@ fn strip_wpctl_tree_prefix(line: &str) -> &str {
         c.is_whitespace() || matches!(c, '│' | '├' | '└' | '─' | '|' | '+' | '`')
     })
     .trim()
+}
+
+fn is_wpctl_stream_link_line(cleaned: &str) -> bool {
+    let Some((_, after_dot)) = cleaned.split_once('.') else {
+        return false;
+    };
+    after_dot.contains(" > ") || after_dot.contains(" < ")
 }
 
 fn parse_wpctl_node_line(line: &str) -> Option<WpctlNodeEntry> {
@@ -421,7 +441,10 @@ fn parse_wpctl_node_line(line: &str) -> Option<WpctlNodeEntry> {
     let (name_part, vol_pct, muted) = if let Some(vol_idx) = after_dot.rfind("[vol:") {
         let name = after_dot[..vol_idx].trim();
         let vol_block = after_dot[vol_idx + 5..].trim();
-        let vol_inner = vol_block.strip_suffix(']').unwrap_or(vol_block).trim();
+        let vol_inner = vol_block
+            .split_once(']')
+            .map_or(vol_block, |(inner, _)| inner)
+            .trim();
         let (v, m) = parse_wpctl_vol_block(vol_inner);
         (name, v, m)
     } else {
@@ -444,7 +467,8 @@ fn parse_wpctl_node_line(line: &str) -> Option<WpctlNodeEntry> {
 fn parse_wpctl_vol_block(inner: &str) -> (Option<u8>, bool) {
     let mut vol: Option<u8> = None;
     let mut muted = false;
-    for token in inner.split_whitespace() {
+    for raw_token in inner.split_whitespace() {
+        let token = raw_token.trim_matches(|c| c == ',' || c == ';');
         if token.eq_ignore_ascii_case("MUTED") {
             muted = true;
         } else if vol.is_none()
@@ -485,6 +509,8 @@ pub fn parse_pactl_list_sinks(
         let mut description = String::new();
         let mut muted = false;
         let mut volume_pct: u8 = 0;
+        let mut volume_buf = String::new();
+        let mut in_volume = false;
         let mut active_port = String::new();
         let mut in_properties = false;
 
@@ -499,7 +525,16 @@ pub fn parse_pactl_list_sinks(
         for line in block.body.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
+                in_volume = false;
                 continue;
+            }
+            if in_volume {
+                if is_pactl_volume_continuation(line, trimmed) {
+                    volume_buf.push(' ');
+                    volume_buf.push_str(trimmed);
+                    continue;
+                }
+                in_volume = false;
             }
             if trimmed == "Properties:" {
                 in_properties = true;
@@ -536,12 +571,15 @@ pub fn parse_pactl_list_sinks(
             } else if let Some(val) = trimmed.strip_prefix("Mute:") {
                 muted = parse_pactl_bool(val);
             } else if let Some(val) = trimmed.strip_prefix("Volume:") {
-                if let Some(pct) = parse_pactl_volume_pct(val) {
-                    volume_pct = pct;
-                }
+                volume_buf.clear();
+                volume_buf.push_str(val);
+                in_volume = true;
             } else if let Some(val) = trimmed.strip_prefix("Active Port:") {
                 active_port = val.trim().to_string();
             }
+        }
+        if let Some(pct) = parse_pactl_volume_pct(&volume_buf) {
+            volume_pct = pct;
         }
 
         let id = if !name.is_empty() {
@@ -619,13 +657,24 @@ pub fn parse_pactl_list_sources(
         let mut prop_nick = String::new();
         let mut muted = false;
         let mut gain_pct: u8 = 0;
+        let mut volume_buf = String::new();
+        let mut in_volume = false;
         let mut is_monitor = false;
         let mut in_properties = false;
 
         for line in block.body.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
+                in_volume = false;
                 continue;
+            }
+            if in_volume {
+                if is_pactl_volume_continuation(line, trimmed) {
+                    volume_buf.push(' ');
+                    volume_buf.push_str(trimmed);
+                    continue;
+                }
+                in_volume = false;
             }
             if trimmed == "Properties:" {
                 in_properties = true;
@@ -655,15 +704,18 @@ pub fn parse_pactl_list_sources(
             } else if let Some(val) = trimmed.strip_prefix("Mute:") {
                 muted = parse_pactl_bool(val);
             } else if let Some(val) = trimmed.strip_prefix("Volume:") {
-                if let Some(pct) = parse_pactl_volume_pct(val) {
-                    gain_pct = pct;
-                }
+                volume_buf.clear();
+                volume_buf.push_str(val);
+                in_volume = true;
             } else if let Some(val) = trimmed.strip_prefix("Monitor of Sink:") {
                 let v = val.trim();
                 if !v.is_empty() && !v.eq_ignore_ascii_case("n/a") {
                     is_monitor = true;
                 }
             }
+        }
+        if let Some(pct) = parse_pactl_volume_pct(&volume_buf) {
+            gain_pct = pct;
         }
 
         if is_monitor || name.ends_with(".monitor") {
@@ -712,6 +764,8 @@ pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
 
         let mut muted = false;
         let mut volume_pct: u8 = 100;
+        let mut volume_buf = String::new();
+        let mut in_volume = false;
         let mut app_name = String::new();
         let mut media_name = String::new();
         let mut binary_name = String::new();
@@ -721,7 +775,16 @@ pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
         for line in block.body.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
+                in_volume = false;
                 continue;
+            }
+            if in_volume {
+                if is_pactl_volume_continuation(line, trimmed) {
+                    volume_buf.push(' ');
+                    volume_buf.push_str(trimmed);
+                    continue;
+                }
+                in_volume = false;
             }
             if trimmed == "Properties:" {
                 in_properties = true;
@@ -758,15 +821,19 @@ pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
 
             if let Some(val) = trimmed.strip_prefix("Mute:") {
                 muted = parse_pactl_bool(val);
-            } else if let Some(val) = trimmed.strip_prefix("Volume:")
-                && let Some(pct) = parse_pactl_volume_pct(val)
-            {
-                volume_pct = pct;
+            } else if let Some(val) = trimmed.strip_prefix("Volume:") {
+                volume_buf.clear();
+                volume_buf.push_str(val);
+                in_volume = true;
             }
+        }
+        if let Some(pct) = parse_pactl_volume_pct(&volume_buf) {
+            volume_pct = pct;
         }
 
         if app_id.is_none() {
             app_id = extract_steam_app_id_hint(&app_name)
+                .or_else(|| extract_steam_app_id_hint(&media_name))
                 .or_else(|| extract_steam_app_id_hint(&binary_name));
         }
 
@@ -838,6 +905,12 @@ fn parse_pactl_bool(val: &str) -> bool {
     )
 }
 
+fn is_pactl_volume_continuation(raw_line: &str, trimmed: &str) -> bool {
+    (raw_line.starts_with("\t\t") || raw_line.starts_with("\t ") || raw_line.starts_with("        "))
+        && trimmed.contains('%')
+        && !trimmed.starts_with("balance ")
+}
+
 fn parse_pactl_volume_pct(val: &str) -> Option<u8> {
     let mut sum: u32 = 0;
     let mut count: u32 = 0;
@@ -869,7 +942,14 @@ fn first_non_empty<'a>(candidates: &[&'a str]) -> &'a str {
 
 fn extract_steam_app_id_hint(text: &str) -> Option<u32> {
     let lower = text.to_ascii_lowercase();
-    for marker in ["steam_app_", "steamappid=", "steam_app_id="] {
+    for marker in [
+        "steam_app_",
+        "steamappid=",
+        "steam_app_id=",
+        "compatdata/",
+        "compatdata\\",
+        "appid=",
+    ] {
         if let Some(idx) = lower.find(marker) {
             let tail = &lower[idx + marker.len()..];
             let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -922,6 +1002,8 @@ fn classify_output_device_kind(
 
     if port_l.contains("hdmi")
         || port_l.contains("displayport")
+        || port_l.contains("display-port")
+        || port_l.contains("dp-output")
         || id_l.contains("hdmi")
         || id_l.contains("displayport")
         || name_l.contains("hdmi")
@@ -985,7 +1067,7 @@ fn validate_audio_target_id(id: &str) -> Result<&str, AudioCommandError> {
     if trimmed.is_empty() {
         return Err(AudioCommandError::EmptyTargetId);
     }
-    if trimmed != id || trimmed.starts_with('-') {
+    if trimmed != id || trimmed.len() > MAX_AUDIO_ID_LEN || trimmed.starts_with('-') {
         return Err(AudioCommandError::InvalidTargetId);
     }
     let valid = trimmed.bytes().all(|b| {
@@ -1134,12 +1216,27 @@ impl HeadphoneUnplugGuard {
         self.last_active_kind
     }
 
+    /// Last observed active output sink ID.
+    pub fn last_active_sink_id(&self) -> Option<&str> {
+        self.last_active_sink_id.as_deref()
+    }
+
+    /// Observe the default output from an [`AudioMixerSnapshot`].
+    pub fn observe_snapshot(
+        &mut self,
+        snapshot: &AudioMixerSnapshot,
+        auto_mute_on_unplug: bool,
+    ) -> Option<ArgvCommand> {
+        self.observe_active_output(snapshot.default_output(), auto_mute_on_unplug)
+    }
+
     /// Observe the currently active default output device.
     ///
     /// Returns `Some(ArgvCommand)` to mute built-in speakers when:
     /// 1. `auto_mute_on_unplug` is `true`,
-    /// 2. the previous active output was [`AudioDeviceKind::WiredHeadphones`] or
-    ///    [`AudioDeviceKind::BluetoothA2dp`],
+    /// 2. the previous active output was personal audio
+    ///    ([`AudioDeviceKind::WiredHeadphones`], [`AudioDeviceKind::BluetoothA2dp`],
+    ///    or [`AudioDeviceKind::BluetoothHandsfree`]),
     /// 3. the new active output is [`AudioDeviceKind::BuiltInSpeakers`], and
     /// 4. the new output is not already muted.
     pub fn observe_active_output(
@@ -1630,5 +1727,145 @@ Sink Input #203
             assert!(!codec.display_name(false).is_empty());
             assert!(!codec.display_name(true).is_empty());
         }
+    }
+
+    #[test]
+    fn parse_wpctl_status_skips_stream_port_links_and_stops_at_clients() {
+        let sample = r#"
+PipeWire 'pipewire-0' [1.2.0, odin@odin3]
+
+Audio
+ ├─ Sinks:
+ │  *   46. Built-in Audio Stereo              [vol: 0.72, MUTED] [active]
+ │
+ └─ Streams:
+        88. Hades II                           [vol: 0.90] [active]
+             90. output_FL       > Built-in Audio:playback_FL  [active]
+             91. output_FR       > Built-in Audio:playback_FR  [active]
+        95. Discord
+             96. input_FL        < Built-in Mic:capture_FL     [init]
+
+Clients
+ ├─ 101. WirePlumber
+ └─ 102. pipewire-pulse
+"#;
+
+        let snap = parse_wpctl_status(sample);
+        assert_eq!(snap.sinks.len(), 1);
+        assert_eq!(snap.sinks[0].volume_pct, Some(72));
+        assert!(snap.sinks[0].muted);
+
+        assert_eq!(snap.streams.len(), 2);
+        assert_eq!(snap.streams[0].id, "88");
+        assert_eq!(snap.streams[0].friendly_name, "Hades II");
+        assert_eq!(snap.streams[0].volume_pct, Some(90));
+        assert_eq!(snap.streams[1].id, "95");
+        assert_eq!(snap.streams[1].friendly_name, "Discord");
+        assert_eq!(snap.streams[1].volume_pct, None);
+    }
+
+    #[test]
+    fn parse_pactl_wrapped_volume_and_proton_compatdata_stream_hints() {
+        let sink_sample = r#"Sink #60
+	Name: alsa_output.platform-sound.surround51
+	Description: Surround Test
+	Mute: no
+	Volume: front-left: 39322 /  60% / -13.31 dB,   front-right: 39322 /  60% / -13.31 dB,
+	        front-center: 52429 /  80% / -5.81 dB,   lfe: 52429 /  80% / -5.81 dB
+	        balance 0.00
+	Active Port: dp-output-0
+"#;
+        let sinks = parse_pactl_list_sinks(sink_sample, None);
+        assert_eq!(sinks.len(), 1);
+        assert_eq!(sinks[0].volume_pct, 70);
+        assert_eq!(sinks[0].device_kind, AudioDeviceKind::HdmiDisplayPort);
+
+        let stream_sample = r#"Sink Input #305
+	Mute: no
+	Volume: front-left: 52429 /  80% / -5.81 dB,
+	        front-right: 65536 / 100% / 0.00 dB
+	Properties:
+		application.name = "Wine Preloader"
+		media.name = "Audio Stream"
+		application.process.arg0 = "/home/odin/.local/share/Steam/steamapps/compatdata/1245620/pfx/drive_c/game.exe"
+		application.process.binary = "wine64-preloader"
+"#;
+        let streams = parse_pactl_list_sink_inputs(stream_sample);
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].volume_pct, 90);
+        assert_eq!(streams[0].app_id, Some(1245620));
+    }
+
+    #[test]
+    fn headphone_unplug_guard_handles_bt_handsfree_and_same_sink_port_switch() {
+        let mut guard = HeadphoneUnplugGuard::new();
+
+        // Bluetooth HFP/HSP headset disconnect -> BuiltInSpeakers auto-mutes.
+        let bt_hfp = AudioOutputDevice {
+            id: "bluez_output.11_22.1".into(),
+            friendly_name: "AirPods Pro HFP".into(),
+            device_kind: AudioDeviceKind::BluetoothHandsfree,
+            volume_pct: 65,
+            muted: false,
+            is_default: true,
+            bluetooth_codec: Some(BluetoothAudioCodec::Sbc),
+        };
+        let speakers = AudioOutputDevice {
+            id: "alsa_output.platform-sound.stereo".into(),
+            friendly_name: "Built-in Speakers".into(),
+            device_kind: AudioDeviceKind::BuiltInSpeakers,
+            volume_pct: 80,
+            muted: false,
+            is_default: true,
+            bluetooth_codec: None,
+        };
+        assert_eq!(guard.observe_active_output(Some(&bt_hfp), true), None);
+        let cmd = guard
+            .observe_active_output(Some(&speakers), true)
+            .expect("expected auto-mute on Bluetooth HFP disconnect");
+        assert_eq!(
+            cmd.args,
+            vec!["set-sink-mute", "alsa_output.platform-sound.stereo", "1"]
+        );
+
+        // Same-sink ALSA UCM port switch: WiredHeadphones -> BuiltInSpeakers on identical sink ID.
+        let same_sink_hp = AudioOutputDevice {
+            id: "alsa_output.platform-sound.stereo".into(),
+            friendly_name: "3.5mm Headphones".into(),
+            device_kind: AudioDeviceKind::WiredHeadphones,
+            volume_pct: 60,
+            muted: false,
+            is_default: true,
+            bluetooth_codec: None,
+        };
+        let snap_hp = AudioMixerSnapshot {
+            outputs: vec![same_sink_hp],
+            inputs: Vec::new(),
+            streams: Vec::new(),
+        };
+        let snap_spk = AudioMixerSnapshot {
+            outputs: vec![speakers],
+            inputs: Vec::new(),
+            streams: Vec::new(),
+        };
+        assert_eq!(guard.observe_snapshot(&snap_hp, true), None);
+        assert_eq!(
+            guard.last_active_sink_id(),
+            Some("alsa_output.platform-sound.stereo")
+        );
+        let cmd_ucm = guard
+            .observe_snapshot(&snap_spk, true)
+            .expect("expected auto-mute on same-sink UCM headphone unplug");
+        assert_eq!(
+            cmd_ucm.args,
+            vec!["set-sink-mute", "alsa_output.platform-sound.stereo", "1"]
+        );
+
+        // Oversized sink ID is rejected.
+        let oversized = "a".repeat(MAX_AUDIO_ID_LEN + 1);
+        assert_eq!(
+            set_default_sink(&oversized),
+            Err(AudioCommandError::InvalidTargetId)
+        );
     }
 }

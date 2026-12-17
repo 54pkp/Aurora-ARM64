@@ -230,13 +230,22 @@ fn parse_yes_no(raw: &str) -> Option<bool> {
     }
 }
 
-/// Parses a `bluetoothctl info` RSSI value such as `0xffffffc6 (-58)` or `-58`.
+/// Parses a `bluetoothctl info` RSSI value such as `0xffffffc6 (-58)`, `-58`,
+/// or `0xffffffc6 (-58 dBm)`.
 fn parse_rssi_value(raw: &str) -> Option<i16> {
-    let trimmed = raw.trim();
+    let strip_dbm = |s: &str| -> &str {
+        let t = s.trim();
+        t.strip_suffix("dBm")
+            .or_else(|| t.strip_suffix("dbm"))
+            .or_else(|| t.strip_suffix("DBM"))
+            .unwrap_or(t)
+            .trim()
+    };
+    let trimmed = strip_dbm(raw);
     if let Some(start) = trimmed.rfind('(')
         && let Some(end_rel) = trimmed[start + 1..].find(')')
     {
-        let inner = trimmed[start + 1..start + 1 + end_rel].trim();
+        let inner = strip_dbm(&trimmed[start + 1..start + 1 + end_rel]);
         if let Ok(val) = inner.parse::<i16>() {
             return Some(val);
         }
@@ -256,18 +265,19 @@ fn parse_rssi_value(raw: &str) -> Option<i16> {
 }
 
 /// Parses a `bluetoothctl info` Battery Percentage value such as `0x64 (100)`,
-/// `0x55 (85)`, `85`, or `0x55`. Values above 100 are rejected.
+/// `0x55 (85)`, `0x55 (85%)`, `85%`, `85`, or `0x55`. Values above 100 are rejected.
 fn parse_battery_pct_value(raw: &str) -> Option<u8> {
+    let strip_pct = |s: &str| -> &str { s.trim().trim_end_matches('%').trim() };
     let trimmed = raw.trim();
     if let Some(start) = trimmed.rfind('(')
         && let Some(end_rel) = trimmed[start + 1..].find(')')
     {
-        let inner = trimmed[start + 1..start + 1 + end_rel].trim();
+        let inner = strip_pct(&trimmed[start + 1..start + 1 + end_rel]);
         if let Ok(val) = inner.parse::<u8>() {
             return (val <= 100).then_some(val);
         }
     }
-    if let Ok(val) = trimmed.parse::<u8>() {
+    if let Ok(val) = strip_pct(trimmed).parse::<u8>() {
         return (val <= 100).then_some(val);
     }
     if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X"))
@@ -328,29 +338,45 @@ fn parse_hex_u32(raw: &str) -> Option<u32> {
     u32::from_str_radix(hex, 16).ok()
 }
 
-/// Parses read-only output of `bluetoothctl devices` (or `devices Paired` / `Connected`).
+/// Parses read-only output of `bluetoothctl devices` (or `devices Paired` / `Connected`
+/// and interactive `[NEW] Device ...` discovery output).
 ///
-/// Expected line format: `Device AA:BB:CC:DD:EE:FF <Device Name>`.
-/// Malformed lines or invalid MAC addresses are ignored. Duplicate MAC entries
-/// are deduplicated in first-seen order while preferring non-empty names.
+/// Expected line formats:
+/// - `Device AA:BB:CC:DD:EE:FF <Device Name>`
+/// - `[NEW] Device AA:BB:CC:DD:EE:FF <Device Name>`
+///
+/// `[DEL]` and `[CHG]` event lines, malformed lines, and invalid MAC addresses are
+/// ignored. Duplicate MAC entries are deduplicated in first-seen order while
+/// preferring non-empty names.
 pub fn parse_bluetoothctl_devices(output: &str) -> Vec<BluetoothDeviceInfo> {
     let cleaned = strip_ansi_escapes(output);
     let mut devices: Vec<BluetoothDeviceInfo> = Vec::new();
     let mut index_by_mac: HashMap<String, usize> = HashMap::new();
 
     for raw_line in cleaned.lines() {
-        let line = raw_line.trim();
+        let mut line = raw_line.trim();
+        if let Some(after_prompt) = line.strip_prefix("[bluetooth]#") {
+            line = after_prompt.trim_start();
+        }
+        if line.starts_with("[DEL]") || line.starts_with("[CHG]") {
+            continue;
+        }
+        if let Some(after_new) = line.strip_prefix("[NEW]") {
+            line = after_new.trim_start();
+        }
         let Some(rest) = line.strip_prefix("Device ") else {
             continue;
         };
         let rest = rest.trim_start();
-        let (mac_token, name_part) = match rest.find(char::is_whitespace) {
+        let (mac_token, name_raw) = match rest.find(char::is_whitespace) {
             Some(pos) => (&rest[..pos], rest[pos..].trim()),
             None => (rest, ""),
         };
         let Ok(mac) = normalize_mac(mac_token) else {
             continue;
         };
+        let clean_name: String = name_raw.chars().filter(|c| !c.is_control()).collect();
+        let name_part = clean_name.trim();
         let name = if name_part.is_empty() {
             mac.clone()
         } else {
@@ -578,13 +604,18 @@ pub fn parse_rfkill_list(output: &str) -> Vec<RfkillEntry> {
     entries
 }
 
-/// Finds the primary Bluetooth rfkill entry (preferring `hci0`, otherwise the first
-/// `RfkillKind::Bluetooth` entry). Never returns a Wi-Fi (`phy0`) entry.
+/// Finds the primary Bluetooth `hci*` rfkill entry (preferring `hci0`, otherwise
+/// the first `RfkillKind::Bluetooth` entry with a valid `hci*` adapter name).
+/// Never returns a Wi-Fi (`phy0`) or non-`hci*` entry.
 pub fn find_bluetooth_rfkill(entries: &[RfkillEntry]) -> Option<&RfkillEntry> {
     entries
         .iter()
         .find(|e| e.kind == RfkillKind::Bluetooth && e.name == DEFAULT_ADAPTER)
-        .or_else(|| entries.iter().find(|e| e.kind == RfkillKind::Bluetooth))
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|e| e.kind == RfkillKind::Bluetooth && is_valid_hci_adapter(&e.name))
+        })
 }
 
 /// Merges Bluetooth-only rfkill state into [`BluetoothAdapterState`], strictly
@@ -644,7 +675,7 @@ pub fn validate_safe_radio_command(
             }
             if let Ok(index) = target.parse::<u32>() {
                 if let Some(entry) = rfkill_entries.iter().find(|e| e.index == index) {
-                    if entry.kind == RfkillKind::Bluetooth {
+                    if entry.kind == RfkillKind::Bluetooth && is_valid_hci_adapter(&entry.name) {
                         return Ok(());
                     }
                     return Err(BluezError::UnsafeRfkillTarget(format!(
@@ -681,7 +712,32 @@ pub fn validate_safe_radio_command(
                     }
                     Ok(())
                 }
-                "devices" | "show" => Ok(()),
+                "devices" => {
+                    if cmd.args.len() == 1
+                        || (cmd.args.len() == 2
+                            && matches!(
+                                cmd.args[1].as_str(),
+                                "Paired" | "Bonded" | "Trusted" | "Connected"
+                            ))
+                    {
+                        Ok(())
+                    } else {
+                        Err(BluezError::UnsafeRadioCommand(format!(
+                            "disallowed bluetoothctl devices arguments: {:?}",
+                            cmd.args
+                        )))
+                    }
+                }
+                "show" => {
+                    if cmd.args.len() == 1 || (cmd.args.len() == 2 && is_valid_mac(&cmd.args[1])) {
+                        Ok(())
+                    } else {
+                        Err(BluezError::UnsafeRadioCommand(format!(
+                            "disallowed bluetoothctl show arguments: {:?}",
+                            cmd.args
+                        )))
+                    }
+                }
                 other => Err(BluezError::UnsafeRadioCommand(format!(
                     "disallowed bluetoothctl subcommand: {other:?}"
                 ))),
@@ -740,7 +796,7 @@ pub fn build_rfkill_bluetooth_cmd(
     let action = if block { "block" } else { "unblock" };
     let target = match bt_entry {
         Some(entry) => {
-            if entry.kind != RfkillKind::Bluetooth {
+            if entry.kind != RfkillKind::Bluetooth || !is_valid_hci_adapter(&entry.name) {
                 return Err(BluezError::UnsafeRfkillTarget(format!(
                     "{} ({}: {})",
                     entry.index, entry.name, entry.raw_type
@@ -798,6 +854,78 @@ pub fn build_set_adapter_power_cmds(
         validate_safe_radio_command(cmd, rfkill_entries)?;
     }
     Ok(cmds)
+}
+
+/// Outcome parsed from `bluetoothctl connect <MAC>` stdout/stderr.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BluetoothConnectOutcome {
+    Connected,
+    AlreadyConnected,
+    InProgress,
+    Timeout,
+    DeviceNotFound,
+    AdapterUnavailable,
+    Failed,
+}
+
+impl BluetoothConnectOutcome {
+    /// Returns `true` when the device is connected after the command completes.
+    pub const fn is_connected(self) -> bool {
+        matches!(self, Self::Connected | Self::AlreadyConnected)
+    }
+}
+
+/// Parses read-only stdout/stderr of `bluetoothctl connect <MAC>` into a
+/// structured [`BluetoothConnectOutcome`] for reconnect state machines.
+pub fn parse_bluetoothctl_connect_output(output: &str) -> BluetoothConnectOutcome {
+    let cleaned = strip_ansi_escapes(output).to_ascii_lowercase();
+    if cleaned.contains("connection successful") {
+        BluetoothConnectOutcome::Connected
+    } else if cleaned.contains("already connected") || cleaned.contains("alreadyconnected") {
+        BluetoothConnectOutcome::AlreadyConnected
+    } else if cleaned.contains("in progress") || cleaned.contains("inprogress") {
+        BluetoothConnectOutcome::InProgress
+    } else if cleaned.contains("no default controller") || cleaned.contains("error.notready") {
+        BluetoothConnectOutcome::AdapterUnavailable
+    } else if cleaned.contains("not available") || cleaned.contains("does not exist") {
+        BluetoothConnectOutcome::DeviceNotFound
+    } else if cleaned.contains("timeout")
+        || cleaned.contains("timed out")
+        || cleaned.contains("page-timeout")
+    {
+        BluetoothConnectOutcome::Timeout
+    } else {
+        BluetoothConnectOutcome::Failed
+    }
+}
+
+/// Builds a validated SSH-safe reconnect sequence (`[trust <MAC>,] connect <MAC>`).
+pub fn build_reconnect_cmds(mac: &str, trust_first: bool) -> Result<Vec<ArgvCommand>, BluezError> {
+    let normalized = normalize_mac(mac)?;
+    let mut cmds = Vec::with_capacity(if trust_first { 2 } else { 1 });
+    if trust_first {
+        cmds.push(ArgvCommand::new("bluetoothctl", ["trust", normalized.as_str()]));
+    }
+    cmds.push(ArgvCommand::new("bluetoothctl", ["connect", normalized.as_str()]));
+    for cmd in &cmds {
+        validate_safe_radio_command(cmd, &[])?;
+    }
+    Ok(cmds)
+}
+
+/// Selects paired, currently disconnected devices eligible for auto-reconnect,
+/// ordered with trusted devices first and then by Game Mode priority.
+pub fn select_reconnect_candidates(devices: &[BluetoothDeviceInfo]) -> Vec<&BluetoothDeviceInfo> {
+    let mut candidates: Vec<&BluetoothDeviceInfo> = devices
+        .iter()
+        .filter(|d| d.paired && !d.connected && is_valid_mac(&d.mac))
+        .collect();
+    candidates.sort_by(|a, b| {
+        b.trusted
+            .cmp(&a.trusted)
+            .then_with(|| cmp_devices_for_game_mode(a, b))
+    });
+    candidates
 }
 
 // ---------------------------------------------------------------------------
@@ -1306,5 +1434,158 @@ Controller AA:BB:CC:DD:EE:FF (public)
         };
         assert_eq!(adapter_status_label(&scanning, true), "正在扫描...");
         assert_eq!(adapter_status_label(&scanning, false), "Scanning...");
+    }
+
+    #[test]
+    fn discovery_parses_new_events_and_ignores_del_and_chg_noise() {
+        let sample = "\
+[NEW] Device 1c:a0:b8:12:34:56 DualSense Edge
+[CHG] Device 1c:a0:b8:12:34:56 RSSI: -52
+[DEL] Device AA:BB:CC:DD:EE:FF Removed Headset
+[bluetooth]# Device 22:33:44:55:66:77 8BitDo Pro 2
+";
+        let list = parse_bluetoothctl_devices(sample);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].mac, "1C:A0:B8:12:34:56");
+        assert_eq!(list[0].name, "DualSense Edge");
+        assert_eq!(list[1].mac, "22:33:44:55:66:77");
+        assert_eq!(list[1].name, "8BitDo Pro 2");
+    }
+
+    #[test]
+    fn battery_percent_and_rssi_dbm_variants_parse_safely() {
+        let sample = "\
+Device 1c:a0:b8:12:34:56 (public)
+\tName: Pro Controller
+\tPaired: yes
+\tConnected: yes
+\tRSSI: 0xffffffc6 (-58 dBm)
+\tBattery Percentage: 0x55 (85%)
+";
+        let dev = parse_bluetoothctl_info(sample).expect("should parse % and dBm variants");
+        assert_eq!(dev.rssi, Some(-58));
+        assert_eq!(dev.battery_pct, Some(85));
+
+        assert_eq!(parse_battery_pct_value("75%"), Some(75));
+        assert_eq!(parse_battery_pct_value("101%"), None);
+        assert_eq!(parse_rssi_value("-62 dBm"), Some(-62));
+    }
+
+    #[test]
+    fn hci_only_guard_rejects_non_hci_bluetooth_rfkill_and_bad_bluetoothctl_args() {
+        let non_hci_bt = RfkillEntry {
+            index: 2,
+            name: "tpacpi_bluetooth_sw".into(),
+            raw_type: "Bluetooth".into(),
+            kind: RfkillKind::Bluetooth,
+            soft_blocked: true,
+            hard_blocked: false,
+        };
+        // Non-hci* entry is never selected or targeted by index.
+        assert_eq!(find_bluetooth_rfkill(std::slice::from_ref(&non_hci_bt)), None);
+        assert!(matches!(
+            build_rfkill_bluetooth_cmd(false, Some(&non_hci_bt)),
+            Err(BluezError::UnsafeRfkillTarget(_))
+        ));
+        assert!(matches!(
+            validate_safe_radio_command(
+                &ArgvCommand::new("rfkill", ["unblock", "2"]),
+                std::slice::from_ref(&non_hci_bt)
+            ),
+            Err(BluezError::UnsafeRfkillTarget(_))
+        ));
+
+        // bluetoothctl devices/show allowlisted arguments only.
+        assert!(validate_safe_radio_command(&ArgvCommand::new("bluetoothctl", ["devices", "Paired"]), &[]).is_ok());
+        assert!(validate_safe_radio_command(&ArgvCommand::new("bluetoothctl", ["devices", "--evil"]), &[]).is_err());
+        assert!(validate_safe_radio_command(&ArgvCommand::new("bluetoothctl", ["show", "AA:BB:CC:DD:EE:FF"]), &[]).is_ok());
+        assert!(validate_safe_radio_command(&ArgvCommand::new("bluetoothctl", ["show", "--all"]), &[]).is_err());
+    }
+
+    #[test]
+    fn reconnect_output_parsing_commands_and_candidate_selection() {
+        assert_eq!(
+            parse_bluetoothctl_connect_output("Attempting to connect to AA:BB:CC:DD:EE:FF\nConnection successful\n"),
+            BluetoothConnectOutcome::Connected
+        );
+        assert!(BluetoothConnectOutcome::Connected.is_connected());
+        assert!(BluetoothConnectOutcome::AlreadyConnected.is_connected());
+        assert_eq!(
+            parse_bluetoothctl_connect_output("Failed to connect: org.bluez.Error.AlreadyConnected"),
+            BluetoothConnectOutcome::AlreadyConnected
+        );
+        assert_eq!(
+            parse_bluetoothctl_connect_output("Failed to connect: org.bluez.Error.InProgress"),
+            BluetoothConnectOutcome::InProgress
+        );
+        assert_eq!(
+            parse_bluetoothctl_connect_output("Failed to connect: org.bluez.Error.Failed br-connection-page-timeout"),
+            BluetoothConnectOutcome::Timeout
+        );
+        assert_eq!(
+            parse_bluetoothctl_connect_output("Device AA:BB:CC:DD:EE:FF not available"),
+            BluetoothConnectOutcome::DeviceNotFound
+        );
+        assert_eq!(
+            parse_bluetoothctl_connect_output("No default controller available"),
+            BluetoothConnectOutcome::AdapterUnavailable
+        );
+
+        let cmds = build_reconnect_cmds("1c:a0:b8:12:34:56", true).unwrap();
+        assert_eq!(
+            cmds,
+            vec![
+                ArgvCommand::new("bluetoothctl", ["trust", "1C:A0:B8:12:34:56"]),
+                ArgvCommand::new("bluetoothctl", ["connect", "1C:A0:B8:12:34:56"]),
+            ]
+        );
+        assert!(build_reconnect_cmds("not-a-mac", false).is_err());
+
+        let devices = vec![
+            BluetoothDeviceInfo {
+                mac: "00:00:00:00:00:01".into(),
+                name: "Already Connected".into(),
+                kind: BluetoothDeviceKind::Gamepad,
+                paired: true,
+                connected: true,
+                trusted: true,
+                rssi: Some(-40),
+                battery_pct: Some(90),
+            },
+            BluetoothDeviceInfo {
+                mac: "00:00:00:00:00:02".into(),
+                name: "Paired Untrusted".into(),
+                kind: BluetoothDeviceKind::AudioHeadphones,
+                paired: true,
+                connected: false,
+                trusted: false,
+                rssi: Some(-55),
+                battery_pct: None,
+            },
+            BluetoothDeviceInfo {
+                mac: "00:00:00:00:00:03".into(),
+                name: "Paired Trusted".into(),
+                kind: BluetoothDeviceKind::Gamepad,
+                paired: true,
+                connected: false,
+                trusted: true,
+                rssi: Some(-70),
+                battery_pct: None,
+            },
+            BluetoothDeviceInfo {
+                mac: "00:00:00:00:00:04".into(),
+                name: "Unpaired".into(),
+                kind: BluetoothDeviceKind::Other,
+                paired: false,
+                connected: false,
+                trusted: false,
+                rssi: Some(-30),
+                battery_pct: None,
+            },
+        ];
+        let candidates = select_reconnect_candidates(&devices);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].mac, "00:00:00:00:00:03");
+        assert_eq!(candidates[1].mac, "00:00:00:00:00:02");
     }
 }

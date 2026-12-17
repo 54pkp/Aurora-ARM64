@@ -268,6 +268,194 @@ pub(crate) fn build_odin3_sway_mode_cmd(rate: OdinRefreshRate) -> String {
     )
 }
 
+/// Single display mode parsed from `swaymsg -t get_outputs` (`refresh` is in millihertz).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SwayOutputMode {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) refresh_mhz: u32,
+}
+
+impl SwayOutputMode {
+    /// Round millihertz (e.g. `59997`, `60004`, `119982`, `120000`) to nearest integer Hz.
+    pub(crate) const fn rounded_hz(self) -> u32 {
+        self.refresh_mhz.saturating_add(500) / 1000
+    }
+
+    /// Map this mode to a discrete [`OdinRefreshRate`] (`60Hz` or `120Hz`) if exact after rounding.
+    pub(crate) const fn as_odin_rate(self) -> Option<OdinRefreshRate> {
+        OdinRefreshRate::from_hz(self.rounded_hz())
+    }
+}
+
+/// Parsed output descriptor from `swaymsg -t get_outputs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SwayOutputInfo {
+    pub(crate) name: String,
+    pub(crate) active: bool,
+    pub(crate) current_mode: Option<SwayOutputMode>,
+    pub(crate) modes: Vec<SwayOutputMode>,
+}
+
+impl SwayOutputInfo {
+    /// Currently active [`OdinRefreshRate`], if `current_mode` maps to 60Hz or 120Hz.
+    pub(crate) fn current_odin_rate(&self) -> Option<OdinRefreshRate> {
+        self.current_mode.and_then(SwayOutputMode::as_odin_rate)
+    }
+
+    /// Supported [`OdinRefreshRate`] values advertised by this output's `modes` list,
+    /// deduplicated and sorted ascending. Never fabricates unadvertised rates.
+    pub(crate) fn supported_odin_rates(&self) -> Vec<OdinRefreshRate> {
+        let hz_list: Vec<u32> = self
+            .modes
+            .iter()
+            .map(|m| m.rounded_hz())
+            .collect();
+        filter_supported_odin_rates(&hz_list)
+    }
+
+    /// Resolve `requested` against this output's advertised modes with safe fallback:
+    /// 1. `requested` if advertised,
+    /// 2. `Hz60` if advertised (universal safe fallback),
+    /// 3. `Hz120` if advertised,
+    /// 4. `current_odin_rate()` if present.
+    pub(crate) fn resolve_rate_or_fallback(
+        &self,
+        requested: OdinRefreshRate,
+    ) -> Option<OdinRefreshRate> {
+        let supported = self.supported_odin_rates();
+        if supported.contains(&requested) {
+            return Some(requested);
+        }
+        if supported.contains(&OdinRefreshRate::Hz60) {
+            return Some(OdinRefreshRate::Hz60);
+        }
+        if supported.contains(&OdinRefreshRate::Hz120) {
+            return Some(OdinRefreshRate::Hz120);
+        }
+        self.current_odin_rate()
+    }
+
+    /// Resolve `requested` (with fallback) and build a validated Sway IPC mode command.
+    pub(crate) fn build_mode_cmd_with_fallback(
+        &self,
+        requested: OdinRefreshRate,
+    ) -> Result<(OdinRefreshRate, String), &'static str> {
+        validate_sway_output_name(&self.name)?;
+        let resolved = self
+            .resolve_rate_or_fallback(requested)
+            .ok_or("output does not advertise a supported 60Hz or 120Hz mode")?;
+
+        let (width, height) = self
+            .modes
+            .iter()
+            .find(|m| {
+                m.as_odin_rate() == Some(resolved)
+                    && self
+                        .current_mode
+                        .is_none_or(|cur| cur.width == m.width && cur.height == m.height)
+            })
+            .or_else(|| self.modes.iter().find(|m| m.as_odin_rate() == Some(resolved)))
+            .or(self.current_mode.as_ref())
+            .map_or((ODIN3_NATIVE_WIDTH, ODIN3_NATIVE_HEIGHT), |m| {
+                (m.width, m.height)
+            });
+
+        let cmd = build_sway_output_mode_cmd(&self.name, width, height, resolved.as_hz())?;
+        Ok((resolved, cmd))
+    }
+}
+
+fn parse_sway_output_mode(val: &Value) -> Option<SwayOutputMode> {
+    let obj = val.as_object()?;
+    let width = u32::try_from(obj.get("width")?.as_u64()?).ok()?;
+    let height = u32::try_from(obj.get("height")?.as_u64()?).ok()?;
+    let refresh_mhz = u32::try_from(obj.get("refresh")?.as_u64()?).ok()?;
+    if width == 0
+        || height == 0
+        || width > MAX_SANE_DIMENSION_PX
+        || height > MAX_SANE_DIMENSION_PX
+    {
+        return None;
+    }
+    let hz = refresh_mhz.saturating_add(500) / 1000;
+    if hz == 0 || hz > MAX_SANE_REFRESH_HZ {
+        return None;
+    }
+    Some(SwayOutputMode {
+        width,
+        height,
+        refresh_mhz,
+    })
+}
+
+/// Safely parse `swaymsg -t get_outputs` JSON into validated [`SwayOutputInfo`] entries.
+///
+/// Entries with missing or unsafe output names (failing [`validate_sway_output_name`])
+/// and malformed/out-of-range modes are skipped without failing the whole snapshot.
+pub(crate) fn parse_sway_outputs_json(raw: &str) -> Result<Vec<SwayOutputInfo>, &'static str> {
+    let root: Value =
+        serde_json::from_str(raw).map_err(|_| "invalid swaymsg get_outputs JSON")?;
+    let arr = root
+        .as_array()
+        .ok_or("swaymsg get_outputs root must be a JSON array")?;
+
+    let mut outputs = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(name) = obj.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if validate_sway_output_name(name).is_err() {
+            continue;
+        }
+        let active = obj.get("active").and_then(Value::as_bool).unwrap_or(false);
+        let current_mode = obj.get("current_mode").and_then(parse_sway_output_mode);
+        let modes = obj
+            .get("modes")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(parse_sway_output_mode)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        outputs.push(SwayOutputInfo {
+            name: name.to_owned(),
+            active,
+            current_mode,
+            modes,
+        });
+    }
+
+    Ok(outputs)
+}
+
+/// Select the primary Odin 3 output from parsed `swaymsg -t get_outputs` entries:
+/// prefers active `DSI-1`, then any `DSI-1`, then first active output, then first output.
+pub(crate) fn find_primary_odin_output(outputs: &[SwayOutputInfo]) -> Option<&SwayOutputInfo> {
+    outputs
+        .iter()
+        .find(|o| o.name == ODIN3_SWAY_OUTPUT && o.active)
+        .or_else(|| outputs.iter().find(|o| o.name == ODIN3_SWAY_OUTPUT))
+        .or_else(|| outputs.iter().find(|o| o.active))
+        .or_else(|| outputs.first())
+}
+
+/// Resolve a requested [`OdinRefreshRate`] against parsed Sway outputs, falling back
+/// safely to [`OdinRefreshRate::Hz60`] when no output or matching mode is advertised.
+pub(crate) fn resolve_odin3_refresh_rate(
+    requested: OdinRefreshRate,
+    outputs: &[SwayOutputInfo],
+) -> OdinRefreshRate {
+    find_primary_odin_output(outputs)
+        .and_then(|o| o.resolve_rate_or_fallback(requested))
+        .unwrap_or(OdinRefreshRate::Hz60)
+}
+
 /// Backend interface for applying a discrete [`OdinRefreshRate`].
 pub(crate) trait RefreshApplier {
     fn apply_rate(&mut self, rate: OdinRefreshRate) -> Result<(), &'static str>;
@@ -685,6 +873,107 @@ mod tests {
         assert_eq!(
             retry_mock.recorded(),
             vec![OdinRefreshRate::Hz60, OdinRefreshRate::Hz120]
+        );
+    }
+
+    #[test]
+    fn parse_sway_outputs_json_extracts_dsi1_modes_and_skips_unsafe_names() {
+        let raw = r#"[
+            {
+                "name": "DSI-1; exec pwn",
+                "active": true,
+                "current_mode": {"width": 1080, "height": 1920, "refresh": 120000},
+                "modes": [{"width": 1080, "height": 1920, "refresh": 120000}]
+            },
+            {
+                "name": "HDMI-A-1",
+                "active": false,
+                "current_mode": null,
+                "modes": [
+                    {"width": 1920, "height": 1080, "refresh": 60000}
+                ]
+            },
+            {
+                "name": "DSI-1",
+                "active": true,
+                "current_mode": {"width": 1080, "height": 1920, "refresh": 119982},
+                "modes": [
+                    {"width": 1080, "height": 1920, "refresh": 119982},
+                    {"width": 1080, "height": 1920, "refresh": 60004},
+                    {"width": 0, "height": 1920, "refresh": 60000},
+                    {"width": 1080, "height": 1920, "refresh": 9999999}
+                ]
+            }
+        ]"#;
+
+        let outputs = parse_sway_outputs_json(raw).expect("valid Sway outputs JSON must parse");
+        assert_eq!(outputs.len(), 2);
+
+        let primary = find_primary_odin_output(&outputs).expect("DSI-1 must be selected");
+        assert_eq!(primary.name, "DSI-1");
+        assert_eq!(primary.current_odin_rate(), Some(OdinRefreshRate::Hz120));
+        assert_eq!(
+            primary.supported_odin_rates(),
+            vec![OdinRefreshRate::Hz60, OdinRefreshRate::Hz120]
+        );
+        assert_eq!(
+            primary.build_mode_cmd_with_fallback(OdinRefreshRate::Hz60),
+            Ok((
+                OdinRefreshRate::Hz60,
+                "output DSI-1 mode 1080x1920@60Hz".to_owned()
+            ))
+        );
+        assert_eq!(
+            primary.build_mode_cmd_with_fallback(OdinRefreshRate::Hz120),
+            Ok((
+                OdinRefreshRate::Hz120,
+                "output DSI-1 mode 1080x1920@120Hz".to_owned()
+            ))
+        );
+
+        assert!(parse_sway_outputs_json("{}").is_err());
+        assert!(parse_sway_outputs_json("not json").is_err());
+    }
+
+    #[test]
+    fn sway_output_fallback_handles_60hz_only_120hz_only_and_empty_outputs() {
+        // 60Hz-only docked HDMI display: requesting 120Hz safely falls back to 60Hz.
+        let docked_60 = r#"[{
+            "name": "HDMI-A-1",
+            "active": true,
+            "current_mode": {"width": 1920, "height": 1080, "refresh": 59997},
+            "modes": [{"width": 1920, "height": 1080, "refresh": 59997}]
+        }]"#;
+        let outputs_60 = parse_sway_outputs_json(docked_60).unwrap();
+        assert_eq!(
+            resolve_odin3_refresh_rate(OdinRefreshRate::Hz120, &outputs_60),
+            OdinRefreshRate::Hz60
+        );
+        assert_eq!(
+            outputs_60[0].build_mode_cmd_with_fallback(OdinRefreshRate::Hz120),
+            Ok((
+                OdinRefreshRate::Hz60,
+                "output HDMI-A-1 mode 1920x1080@60Hz".to_owned()
+            ))
+        );
+
+        // 120Hz-only output: requesting 60Hz falls back to 120Hz.
+        let panel_120_only = r#"[{
+            "name": "DSI-1",
+            "active": true,
+            "current_mode": {"width": 1080, "height": 1920, "refresh": 120000},
+            "modes": [{"width": 1080, "height": 1920, "refresh": 120000}]
+        }]"#;
+        let outputs_120 = parse_sway_outputs_json(panel_120_only).unwrap();
+        assert_eq!(
+            resolve_odin3_refresh_rate(OdinRefreshRate::Hz60, &outputs_120),
+            OdinRefreshRate::Hz120
+        );
+
+        // Empty/headless outputs safely fall back to 60Hz.
+        assert_eq!(
+            resolve_odin3_refresh_rate(OdinRefreshRate::Hz120, &[]),
+            OdinRefreshRate::Hz60
         );
     }
 }

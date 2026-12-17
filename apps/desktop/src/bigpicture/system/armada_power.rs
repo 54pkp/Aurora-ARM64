@@ -189,25 +189,39 @@ pub fn is_forbidden_npu_path(path: &Path) -> bool {
 
 /// Returns `true` if a raw path/argument string targets [`FORBIDDEN_NPU_PREFIX`].
 pub fn is_forbidden_npu_str(raw: &str) -> bool {
-    let norm = normalize_posix_lexical(raw.trim());
-    let prefix = FORBIDDEN_NPU_PREFIX.trim_end_matches('/');
+    let norm = normalize_posix_lexical(raw.trim()).to_ascii_lowercase();
+    let prefix = FORBIDDEN_NPU_PREFIX
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
     if norm == prefix {
         return true;
     }
-    if let Some(rest) = norm.strip_prefix(prefix) {
-        return rest.starts_with('/');
+    if let Some(rest) = norm.strip_prefix(prefix.as_str()) {
+        return is_npu_path_boundary(rest);
     }
     // Also catch embedded references such as `--path=/run/vela-npu/power/foo`
-    // while avoiding false positives on sibling names like `power_status`.
+    // or quoted `"/run/vela-npu/power"` while avoiding false positives on
+    // sibling names like `power_status`.
     let mut search = norm.as_str();
-    while let Some(idx) = search.find(prefix) {
+    while let Some(idx) = search.find(prefix.as_str()) {
         let after = &search[idx + prefix.len()..];
-        if after.is_empty() || after.starts_with('/') {
+        if is_npu_path_boundary(after) {
             return true;
         }
         search = after;
     }
     false
+}
+
+fn is_npu_path_boundary(after: &str) -> bool {
+    match after.chars().next() {
+        None => true,
+        Some(c) => {
+            c == '/'
+                || c.is_ascii_whitespace()
+                || matches!(c, '"' | '\'' | ':' | '=' | ';' | ',' | ')' | ']')
+        }
+    }
 }
 
 /// Runtime safety guard that MUST be checked before any filesystem write
@@ -242,10 +256,10 @@ impl ArmadaPowerProfile {
     }
 
     pub fn parse_dbus(value: &str) -> Result<Self, ArmadaPowerError> {
-        match value.trim() {
-            "Eco" | "eco" => Ok(Self::Eco),
-            "Balanced" | "balanced" => Ok(Self::Balanced),
-            "Performance" | "performance" => Ok(Self::Performance),
+        match value.trim().to_ascii_lowercase().as_str() {
+            "eco" => Ok(Self::Eco),
+            "balanced" => Ok(Self::Balanced),
+            "performance" => Ok(Self::Performance),
             other => Err(ArmadaPowerError::UnknownEnumValue {
                 kind: "ArmadaPowerProfile",
                 value: other.to_string(),
@@ -675,7 +689,9 @@ impl ArmadaPowerTelemetry {
         let mut available_profiles = Vec::new();
         if let Some(s) = raw.available_profiles {
             for item in parse_busctl_string_array(s)? {
-                if let Ok(p) = ArmadaPowerProfile::parse_dbus(&item) {
+                if let Ok(p) = ArmadaPowerProfile::parse_dbus(&item)
+                    && !available_profiles.contains(&p)
+                {
                     available_profiles.push(p);
                 }
             }
@@ -697,6 +713,59 @@ impl ArmadaPowerTelemetry {
             available_profiles,
             suggested_default_profile,
         })
+    }
+
+    /// Returns `true` if `profile` is permitted by `available_profiles`
+    /// (when `available_profiles` is empty, all standard profiles are considered available).
+    pub fn is_profile_available(&self, profile: ArmadaPowerProfile) -> bool {
+        self.available_profiles.is_empty() || self.available_profiles.contains(&profile)
+    }
+
+    /// Validate a requested profile against `available_profiles`, falling back to
+    /// `suggested_default_profile`, then `Balanced`, then the first available profile.
+    pub fn validated_profile(&self, requested: ArmadaPowerProfile) -> ArmadaPowerProfile {
+        if self.is_profile_available(requested) {
+            return requested;
+        }
+        if let Some(default_prof) = self.suggested_default_profile
+            && self.is_profile_available(default_prof)
+        {
+            return default_prof;
+        }
+        if self.is_profile_available(ArmadaPowerProfile::Balanced) {
+            return ArmadaPowerProfile::Balanced;
+        }
+        self.available_profiles
+            .first()
+            .copied()
+            .unwrap_or(ArmadaPowerProfile::Balanced)
+    }
+
+    /// Return a sanitized SoC temperature in degrees Celsius.
+    ///
+    /// Normalizes millidegree values (`200.0 < t <= 150_000.0` -> `t / 1000.0`)
+    /// and drops non-finite or implausible sensor readings outside `-40.0..=150.0` °C.
+    pub fn sanitized_temperature_c(&self) -> Option<f32> {
+        let raw = self.temperature_c?;
+        if !raw.is_finite() {
+            return None;
+        }
+        let celsius = if raw > 200.0 && raw <= 150_000.0 {
+            raw / 1000.0
+        } else {
+            raw
+        };
+        if (-40.0..=150.0).contains(&celsius) {
+            Some(celsius)
+        } else {
+            None
+        }
+    }
+
+    /// Convert raw 8-bit `fan_pwm` (`0..=255`) into a clamped `0..=100` percentage.
+    pub fn fan_pwm_percent(&self) -> Option<u8> {
+        let pwm = self.fan_pwm?.min(255);
+        Some(((pwm * 100 + 127) / 255) as u8)
     }
 }
 
@@ -782,8 +851,11 @@ impl VPowerSnapshot {
     }
 
     /// Read and parse a [`VPowerSnapshot`] from a directory containing the
-    /// `/run/vpower/*` files (read-only).
+    /// `/run/vpower/*` files (read-only). Never touches [`FORBIDDEN_NPU_PREFIX`].
     pub fn read_from_dir(dir: &Path) -> Self {
+        if is_forbidden_npu_path(dir) {
+            return Self::default();
+        }
         let ac_status = read_small_text(&dir.join("ac_status"), MAX_VPOWER_FILE_BYTES);
         let battery_percent = read_small_text(&dir.join("battery_percent"), MAX_VPOWER_FILE_BYTES);
         let battery_status = read_small_text(&dir.join("battery_status"), MAX_VPOWER_FILE_BYTES);
@@ -875,7 +947,7 @@ impl ArgvCommand {
                 reason: "program must not be empty".to_string(),
             });
         }
-        if prog.contains('\0') || prog.contains('\n') || prog.contains('\r') {
+        if prog.chars().any(char::is_control) {
             return Err(ArmadaPowerError::InvalidCommand {
                 reason: "program contains forbidden control character".to_string(),
             });
@@ -887,7 +959,19 @@ impl ArgvCommand {
             .to_ascii_lowercase();
         if matches!(
             prog_basename.as_str(),
-            "sh" | "bash" | "zsh" | "dash" | "fish" | "cmd" | "cmd.exe" | "powershell" | "pwsh"
+            "sh" | "bash"
+                | "zsh"
+                | "dash"
+                | "ash"
+                | "ksh"
+                | "csh"
+                | "tcsh"
+                | "fish"
+                | "busybox"
+                | "cmd"
+                | "cmd.exe"
+                | "powershell"
+                | "pwsh"
         ) {
             return Err(ArmadaPowerError::InvalidCommand {
                 reason: format!("shell invocation is forbidden: {prog_basename}"),
@@ -899,7 +983,7 @@ impl ArgvCommand {
             });
         }
         for arg in &self.args {
-            if arg.contains('\0') || arg.contains('\n') || arg.contains('\r') {
+            if arg.chars().any(char::is_control) {
                 return Err(ArmadaPowerError::InvalidCommand {
                     reason: "argument contains forbidden control character".to_string(),
                 });
@@ -995,6 +1079,23 @@ pub fn cmd_set_profile(profile: ArmadaPowerProfile) -> ArgvCommand {
             profile.as_dbus_str().to_string(),
         ],
     )
+}
+
+/// Build `busctl --system set-property` for `org.armada.Power1.Profile`,
+/// validating that `profile` is present in `available` when `available` is non-empty.
+pub fn cmd_set_profile_validated(
+    profile: ArmadaPowerProfile,
+    available: &[ArmadaPowerProfile],
+) -> Result<ArgvCommand, ArmadaPowerError> {
+    if !available.is_empty() && !available.contains(&profile) {
+        return Err(ArmadaPowerError::UnknownEnumValue {
+            kind: "AvailableArmadaPowerProfile",
+            value: profile.as_dbus_str().to_string(),
+        });
+    }
+    let cmd = cmd_set_profile(profile);
+    cmd.validate()?;
+    Ok(cmd)
 }
 
 /// Build `busctl --system set-property` for `org.armada.Power1.CpuScalingGovernor`.
@@ -1108,9 +1209,19 @@ pub fn cmd_set_wifi_power_management_state(state: WifiPowerManagementState) -> A
     )
 }
 
-/// Parse a `busctl get-property` string reply such as `s "Balanced"`.
-pub fn parse_busctl_string(raw: &str) -> Result<String, ArmadaPowerError> {
+/// Strip an optional D-Bus variant prefix (`v `) returned by `Properties.Get`.
+fn strip_busctl_variant_prefix(raw: &str) -> &str {
     let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("v ") {
+        rest.trim_start()
+    } else {
+        trimmed
+    }
+}
+
+/// Parse a `busctl get-property` string reply such as `s "Balanced"` or `v s "Balanced"`.
+pub fn parse_busctl_string(raw: &str) -> Result<String, ArmadaPowerError> {
+    let trimmed = strip_busctl_variant_prefix(raw);
     let rest = trimmed
         .strip_prefix("s ")
         .ok_or_else(|| ArmadaPowerError::BusctlParse {
@@ -1134,7 +1245,8 @@ pub fn parse_busctl_string(raw: &str) -> Result<String, ArmadaPowerError> {
 
 /// Parse a `busctl get-property` unsigned integer reply (`u`, `y`, `q`, `t`).
 pub fn parse_busctl_u32(raw: &str) -> Result<u32, ArmadaPowerError> {
-    let mut parts = raw.split_whitespace();
+    let trimmed = strip_busctl_variant_prefix(raw);
+    let mut parts = trimmed.split_whitespace();
     let sig = parts.next();
     let val = parts.next();
     if !matches!(sig, Some("u" | "y" | "q" | "t")) || parts.next().is_some() {
@@ -1156,7 +1268,8 @@ pub fn parse_busctl_u32(raw: &str) -> Result<u32, ArmadaPowerError> {
 
 /// Parse a `busctl get-property` signed integer reply (`i`, `n`, `x`).
 pub fn parse_busctl_i32(raw: &str) -> Result<i32, ArmadaPowerError> {
-    let mut parts = raw.split_whitespace();
+    let trimmed = strip_busctl_variant_prefix(raw);
+    let mut parts = trimmed.split_whitespace();
     let sig = parts.next();
     let val = parts.next();
     if !matches!(sig, Some("i" | "n" | "x")) || parts.next().is_some() {
@@ -1178,7 +1291,8 @@ pub fn parse_busctl_i32(raw: &str) -> Result<i32, ArmadaPowerError> {
 
 /// Parse a `busctl get-property` numeric temperature/float reply (`d`, `i`, `u`, `n`, `q`).
 pub fn parse_busctl_f32(raw: &str) -> Result<f32, ArmadaPowerError> {
-    let mut parts = raw.split_whitespace();
+    let trimmed = strip_busctl_variant_prefix(raw);
+    let mut parts = trimmed.split_whitespace();
     let sig = parts.next();
     let val = parts.next();
     if !matches!(sig, Some("d" | "i" | "u" | "n" | "q")) || parts.next().is_some() {
@@ -1209,7 +1323,7 @@ pub fn parse_busctl_f32(raw: &str) -> Result<f32, ArmadaPowerError> {
 /// Parse a `busctl get-property` string-array reply such as
 /// `as 3 "Eco" "Balanced" "Performance"`.
 pub fn parse_busctl_string_array(raw: &str) -> Result<Vec<String>, ArmadaPowerError> {
-    let trimmed = raw.trim();
+    let trimmed = strip_busctl_variant_prefix(raw);
     let rest = trimmed
         .strip_prefix("as ")
         .ok_or_else(|| ArmadaPowerError::BusctlParse {
@@ -1229,6 +1343,12 @@ pub fn parse_busctl_string_array(raw: &str) -> Result<Vec<String>, ArmadaPowerEr
                 expected: "string array count",
                 raw: raw.to_string(),
             })?;
+    if expected_count > 1024 {
+        return Err(ArmadaPowerError::BusctlParse {
+            expected: "string array count <= 1024",
+            raw: raw.to_string(),
+        });
+    }
 
     let mut out = Vec::with_capacity(expected_count.min(32));
     for _ in 0..expected_count {
@@ -1621,5 +1741,81 @@ mod tests {
         let cmd_json = serde_json::to_string(&cmd).unwrap();
         let cmd_back: ArgvCommand = serde_json::from_str(&cmd_json).unwrap();
         assert_eq!(cmd_back, cmd);
+    }
+
+    #[test]
+    fn npu_guard_blocks_quoted_uppercase_and_vpower_redirection() {
+        assert!(is_forbidden_npu_str(r#""/run/vela-npu/power""#));
+        assert!(is_forbidden_npu_str("/RUN/VELA-NPU/POWER/limit"));
+        assert!(is_forbidden_npu_str("--target=/run/vela-npu/foo/../power"));
+        assert!(!is_forbidden_npu_str("/run/vela-npu/power_status"));
+        assert!(!is_forbidden_npu_str("/run/vpower/battery_percent"));
+
+        let quoted_cmd = ArgvCommand::new("busctl", vec![r#""/run/vela-npu/power""#.into()]);
+        assert!(matches!(
+            quoted_cmd.validate(),
+            Err(ArmadaPowerError::ForbiddenNpuWrite { .. })
+        ));
+
+        let busybox_cmd = ArgvCommand::new("busybox", vec!["sh".into()]);
+        assert!(matches!(
+            busybox_cmd.validate(),
+            Err(ArmadaPowerError::InvalidCommand { .. })
+        ));
+
+        // Reading VPowerSnapshot from forbidden NPU prefix returns default without touching it.
+        let snap = VPowerSnapshot::read_from_dir(Path::new(FORBIDDEN_NPU_PREFIX));
+        assert_eq!(snap, VPowerSnapshot::default());
+    }
+
+    #[test]
+    fn telemetry_profile_validation_variant_busctl_and_sensor_sanitization() {
+        assert_eq!(parse_busctl_string(r#"v s "Balanced""#).unwrap(), "Balanced");
+        assert_eq!(parse_busctl_u32("v u 640").unwrap(), 640);
+        assert_eq!(parse_busctl_i32("v i -5").unwrap(), -5);
+        assert_eq!(parse_busctl_f32("v d 51.5").unwrap(), 51.5);
+        assert_eq!(
+            parse_busctl_string_array(r#"v as 2 "Eco" "Balanced""#).unwrap(),
+            vec!["Eco", "Balanced"]
+        );
+        assert!(parse_busctl_string_array(r#"as 2048 "Eco""#).is_err());
+
+        let raw = ArmadaBusctlRawOutputs {
+            fan_pwm: Some("u 128"),
+            temperature: Some("d 58500"),
+            profile: Some(r#"s "ECO""#),
+            available_profiles: Some(r#"as 3 "Eco" "Balanced" "Eco""#),
+            suggested_default_profile: Some(r#"s "Balanced""#),
+            ..ArmadaBusctlRawOutputs::default()
+        };
+        let tel = ArmadaPowerTelemetry::from_busctl_outputs(&raw).unwrap();
+        assert_eq!(tel.profile, Some(ArmadaPowerProfile::Eco));
+        assert_eq!(
+            tel.available_profiles,
+            vec![ArmadaPowerProfile::Eco, ArmadaPowerProfile::Balanced]
+        );
+        assert!(tel.is_profile_available(ArmadaPowerProfile::Eco));
+        assert!(!tel.is_profile_available(ArmadaPowerProfile::Performance));
+        assert_eq!(
+            tel.validated_profile(ArmadaPowerProfile::Performance),
+            ArmadaPowerProfile::Balanced
+        );
+        assert_eq!(tel.sanitized_temperature_c(), Some(58.5));
+        assert_eq!(tel.fan_pwm_percent(), Some(50));
+
+        assert!(
+            cmd_set_profile_validated(ArmadaPowerProfile::Eco, &tel.available_profiles).is_ok()
+        );
+        assert!(matches!(
+            cmd_set_profile_validated(ArmadaPowerProfile::Performance, &tel.available_profiles),
+            Err(ArmadaPowerError::UnknownEnumValue { .. })
+        ));
+
+        // Implausible sensor reading is dropped by sanitized_temperature_c.
+        let glitch = ArmadaPowerTelemetry {
+            temperature_c: Some(-100.0),
+            ..ArmadaPowerTelemetry::default()
+        };
+        assert_eq!(glitch.sanitized_temperature_c(), None);
     }
 }
