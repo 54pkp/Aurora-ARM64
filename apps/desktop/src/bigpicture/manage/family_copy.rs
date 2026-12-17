@@ -376,7 +376,12 @@ impl BigPicture {
 }
 
 fn note(ui: &Ui, f: &Frame, y: &mut f32, left: f32, width: f32, text: &str) {
-    *y = paint::wrapped(ui.painter(), pos2(left, *y), text, w::font(19.0 * f.s), f.t.text_dim, width, usize::MAX)
+    let color = if f.is_steam_skin() {
+        crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_12
+    } else {
+        f.t.text_dim
+    };
+    *y = paint::wrapped(ui.painter(), pos2(left, *y), text, w::font(19.0 * f.s), color, width, usize::MAX)
         .bottom()
         + 12.0 * f.s;
 }

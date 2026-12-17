@@ -786,20 +786,17 @@ pub(crate) fn show(
         .unwrap_or_else(|| format!("App {app_id}"));
 
     let s = f.s;
-    let t = &f.t;
     let steam_skin = f.is_steam_skin();
+    let steam_theme = steam_skin.then(|| super::steam_skin_modals::steam_surface_theme(&f.t));
+    let t = steam_theme.as_ref().unwrap_or(&f.t);
+    let modal_palette = super::steam_skin_modals::SteamModalPalette::steam_deck();
     let p = ui.painter();
 
-    // Dim full screen behind the review card.
-    p.rect_filled(
-        screen,
-        0.0,
-        if steam_skin {
-            Color32::from_rgba_unmultiplied(0x06, 0x0a, 0x0e, 210)
-        } else {
-            Color32::from_black_alpha(204)
-        },
-    );
+    // Dim full screen behind the review card (SteamGameMode paints scrim + card
+    // together via `steam_skin_modals::paint_modal_shell` below).
+    if !steam_skin {
+        p.rect_filled(screen, 0.0, Color32::from_black_alpha(204));
+    }
 
     let max_card_w = (screen.width() - 2.0 * f.pad).max(320.0 * s);
     let card_w = max_card_w.min(980.0 * s);
@@ -854,26 +851,19 @@ pub(crate) fn show(
         pos2(screen.center().x, screen.center().y - 16.0 * s),
         vec2(card_w, total_h),
     );
-    let card_r = paint::radius(if steam_skin { 4.0 * s } else { 18.0 * s });
-    paint::shadow(p, card, if steam_skin { 4.0 * s } else { 18.0 * s }, s, 0.9, Color32::from_black_alpha(220));
-    p.rect_filled(
-        card,
-        card_r,
-        if steam_skin { Color32::from_rgb(0x23, 0x26, 0x2e) } else { t.raised },
-    );
-    p.rect_stroke(
-        card,
-        card_r,
-        Stroke::new(
-            if steam_skin { 1.0 } else { 1.5 * s },
-            if steam_skin {
-                Color32::from_rgb(0x3d, 0x44, 0x50)
-            } else {
-                t.away.gamma_multiply(0.65)
-            },
-        ),
-        StrokeKind::Inside,
-    );
+    if steam_skin {
+        super::steam_skin_modals::paint_modal_shell(p, screen, card, s, 1.0, &modal_palette);
+    } else {
+        let card_r = paint::radius(18.0 * s);
+        paint::shadow(p, card, 18.0 * s, s, 0.9, Color32::from_black_alpha(220));
+        p.rect_filled(card, card_r, t.raised);
+        p.rect_stroke(
+            card,
+            card_r,
+            Stroke::new(1.5 * s, t.away.gamma_multiply(0.65)),
+            StrokeKind::Inside,
+        );
+    }
 
     let inner = card.shrink(inner_pad);
     let mut y = inner.top();
@@ -960,7 +950,7 @@ pub(crate) fn show(
             (t!("Total size"), ui::bytes(summary.local_total_bytes)),
             (t!("Drive location"), summary.drive.label().to_string()),
         ],
-        if steam_skin { Color32::from_rgb(0x1a, 0x9f, 0xff) } else { t.accent },
+        if steam_skin { super::steam_skin::SpPalette::BLUE_8 } else { t.accent },
     );
 
     let cloud_files_val = if summary.cloud_file_count == 0 {
@@ -988,7 +978,7 @@ pub(crate) fn show(
             (t!("Storage"), t!("Steam Cloud").to_string()),
         ],
         if summary.can_use_cloud {
-            if steam_skin { Color32::from_rgb(0x1a, 0x9f, 0xff) } else { t.accent_2 }
+            if steam_skin { super::steam_skin::SpPalette::BLUE_8 } else { t.accent_2 }
         } else {
             t.away
         },
@@ -1015,7 +1005,7 @@ pub(crate) fn show(
             lp.rect_filled(
                 row,
                 paint::radius(if steam_skin { 4.0 * s } else { 8.0 * s }),
-                if steam_skin { Color32::from_rgb(0x14, 0x1a, 0x21) } else { t.surface },
+                if steam_skin { super::steam_skin::SpPalette::GREYNEUTRAL_3 } else { t.surface },
             );
             let short = file_display_name(&c.name, 42);
             let name_w = (row.width() * 0.34).max(120.0 * s);
@@ -1161,14 +1151,14 @@ pub(crate) fn show(
         if steam_skin {
             let r = paint::radius(4.0 * s);
             let (fill, ink, border) = if is_focused {
-                (Color32::WHITE, Color32::from_rgb(0x0e, 0x14, 0x1b), Color32::WHITE)
+                (modal_palette.button_focused_fill, modal_palette.button_focused_text, modal_palette.button_focused_fill)
             } else if action == ConflictAction::KeepLocalUpload {
-                (Color32::from_rgb(0x1a, 0x9f, 0xff), Color32::WHITE, Color32::from_rgb(0x1a, 0x9f, 0xff))
+                (modal_palette.accent_blue, modal_palette.button_focused_text, modal_palette.accent_blue)
             } else {
                 (
-                    Color32::from_rgb(0x2d, 0x32, 0x3d),
-                    Color32::from_rgb(0xdc, 0xde, 0xdf),
-                    Color32::from_rgb(0x3d, 0x44, 0x50),
+                    modal_palette.button_fill,
+                    modal_palette.button_text,
+                    modal_palette.card_border,
                 )
             };
             ui.painter().rect_filled(rect, r, fill);
@@ -1302,7 +1292,7 @@ fn paint_meta_card(
     p.rect_filled(
         rect,
         r,
-        if steam_skin { Color32::from_rgb(0x14, 0x1a, 0x21) } else { t.surface },
+        if steam_skin { super::steam_skin::SpPalette::GREYNEUTRAL_3 } else { t.surface },
     );
     p.rect_stroke(
         rect,
@@ -1310,7 +1300,7 @@ fn paint_meta_card(
         Stroke::new(
             if steam_skin { 1.0 } else { 1.0 * s },
             if steam_skin {
-                Color32::from_rgb(0x3d, 0x44, 0x50)
+                super::steam_skin::SpPalette::GREYNEUTRAL_8
             } else {
                 accent.gamma_multiply(0.45)
             },
@@ -2071,5 +2061,32 @@ mod tests {
                 keep_cloud: vec!["saves/slot1.sav".into(), "profile.dat".into()],
             }
         );
+    }
+
+    #[test]
+    fn steam_modal_shell_preserves_cancel_first_and_light_theme_contrast() {
+        use crate::bigpicture::steam_skin::wcag_contrast_ratio;
+        use crate::bigpicture::steam_skin_modals::{SteamModalPalette, steam_surface_theme};
+
+        let mut modal = CloudConflictModal::default();
+        modal.open(
+            76561198000000001,
+            440,
+            PathBuf::from("/home/user/.local/share/Steam/steamapps/common/TF2"),
+            sample_report(true),
+            None,
+        );
+        let session = modal.session.as_ref().expect("conflict modal must open");
+        assert_eq!(session.focused, ConflictAction::Cancel, "Cancel must always be default-focused");
+
+        // SteamGameMode surface theme from Light AuroraDefault meets WCAG AA on modal card.
+        let light = ui::Theme::daylight();
+        let steam_t = steam_surface_theme(&light);
+        let pal = SteamModalPalette::steam_deck();
+        assert!(!light.dark, "AuroraDefault Light theme must remain untouched");
+        assert!(wcag_contrast_ratio(steam_t.text, pal.card_surface) >= 7.0);
+        assert!(wcag_contrast_ratio(steam_t.text_dim, pal.card_surface) >= 4.5);
+        assert!(wcag_contrast_ratio(pal.button_focused_text, pal.button_focused_fill) >= 15.0);
+        assert!(wcag_contrast_ratio(pal.button_focused_text, pal.accent_blue) >= 4.5);
     }
 }

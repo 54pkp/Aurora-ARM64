@@ -332,6 +332,14 @@ pub(super) fn show(
         state
     });
 
+    let (c_text, c_away) = if f.is_steam_skin() {
+        (
+            crate::bigpicture::steam_skin::SpPalette::HIGH_EMPHASIS,
+            crate::bigpicture::steam_skin::SpPalette::AMBER,
+        )
+    } else {
+        (f.t.text, f.t.away)
+    };
     let title_active = st.playing == Some(id) || st.launching == Some(id);
     let soundtrack = is_soundtrack_app(st, &f.app.local, id);
     let busy = busy || title_active || soundtrack || f.app.exiting || f.app.demo || worker;
@@ -343,7 +351,7 @@ pub(super) fn show(
             pos2(f.view.left() + f.pad, *y),
             t!("Go online to retry the download."),
             w::font(18.0 * f.s),
-            f.t.away,
+            c_away,
             width,
             usize::MAX,
         ).bottom() + 10.0 * f.s;
@@ -398,7 +406,7 @@ pub(super) fn show(
                 pos2(left, *y),
                 t!("Check the library and installation folder before trying again."),
                 w::font(18.0 * s),
-                f.t.away,
+                c_away,
                 width,
                 usize::MAX,
             )
@@ -413,7 +421,7 @@ pub(super) fn show(
                 pos2(left, *y),
                 &g.install_dir.display().to_string(),
                 w::font(18.0 * s),
-                f.t.text,
+                c_text,
                 width,
                 usize::MAX,
             )
@@ -428,7 +436,7 @@ pub(super) fn show(
             pos2(left, *y),
             hint,
             w::font(18.0 * s),
-            f.t.away,
+            c_away,
             width,
             usize::MAX,
         )

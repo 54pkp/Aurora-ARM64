@@ -393,12 +393,18 @@ pub(super) fn show(
     if let Some((done, total)) = bytes {
         text.push_str(&format!("  ·  {} / {}", ui::bytes(done), ui::bytes(total)));
     }
+    let steam_skin = f.is_steam_skin();
+    let c_text = if steam_skin {
+        crate::bigpicture::steam_skin::SpPalette::HIGH_EMPHASIS
+    } else {
+        f.t.text
+    };
     *y = paint::wrapped(
         ui.painter(),
         pos2(left, *y),
         &text,
         w::font_medium(21.0 * s),
-        f.t.text,
+        c_text,
         width,
         usize::MAX,
     )
@@ -406,7 +412,12 @@ pub(super) fn show(
         + 12.0 * s;
     if let Some(frac) = fraction {
         let bar = Rect::from_min_size(pos2(left, *y), vec2(width, 9.0 * s));
-        paint::bar(ui, &f.t, bar, frac, false);
+        if steam_skin {
+            let steam_t = crate::bigpicture::steam_skin_modals::steam_surface_theme(&f.t);
+            paint::bar(ui, &steam_t, bar, frac, false);
+        } else {
+            paint::bar(ui, &f.t, bar, frac, false);
+        }
         *y = bar.bottom() + 12.0 * s;
     }
     if !summary.opens_downloads() {

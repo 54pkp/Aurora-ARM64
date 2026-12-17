@@ -141,6 +141,61 @@ pub(crate) fn paint_modal_shell(
     );
 }
 
+/// Build a canonical dark SteamOS Game Mode [`ui::Theme`] derived strictly from
+/// [`SpPalette`] tokens while preserving non-palette metadata from `base`.
+/// Call ONLY when `ActiveSkin::SteamGameMode` is active; never mutate `app.prefs.theme`.
+pub(crate) fn steam_surface_theme(base: &ui::Theme) -> ui::Theme {
+    let mut t = base.clone();
+    t.dark = true;
+    t.bg = SpPalette::GREYNEUTRAL_3;
+    t.chrome = SpPalette::GREYNEUTRAL_2;
+    t.surface = SpPalette::GREYNEUTRAL_6;
+    t.surface_hover = SpPalette::GREYNEUTRAL_7;
+    t.raised = SpPalette::GREYNEUTRAL_7;
+    t.border = SpPalette::GREYNEUTRAL_8;
+    t.text = SpPalette::HIGH_EMPHASIS;
+    t.text_dim = SpPalette::GREYNEUTRAL_12;
+    t.text_faint = SpPalette::GREYNEUTRAL_11;
+    t.accent = SpPalette::BLUE_8;
+    t.accent_2 = SpPalette::BLUE_9;
+    t.on_accent = SpPalette::FOCUS_INK;
+    t.play = SpPalette::PLAY_GREEN;
+    t.online = SpPalette::FRIEND_ONLINE;
+    t.in_game = SpPalette::FRIEND_IN_GAME;
+    t.away = SpPalette::AMBER;
+    t.danger = SpPalette::DANGER;
+    t.discount = SpPalette::STORE_GREEN;
+    t.radius = 4;
+    t
+}
+
+/// Paint an inline SteamOS confirmation card routed through [`paint_modal_shell`]
+/// (zero backdrop scrim so the parent scroll view stays legible, `#23262e` card
+/// surface, `8px` radius, `1px` `#3d4450` border, and `3px` left accent bar).
+pub(crate) fn paint_inline_confirm_card(
+    painter: &Painter,
+    panel: Rect,
+    scale: f32,
+    destructive: bool,
+    palette: &SteamModalPalette,
+) {
+    if !rect_is_finite(panel) || !panel.is_positive() {
+        return;
+    }
+    paint_modal_shell(painter, panel, panel, scale, 0.0, palette);
+    let s = sanitize_scale(scale);
+    let accent = if destructive {
+        palette.destructive_accent
+    } else {
+        palette.accent_blue
+    };
+    let bar = Rect::from_min_max(
+        panel.min,
+        pos2((panel.left() + 3.0 * s).min(panel.right()), panel.bottom()),
+    );
+    painter.rect_filled(bar, corner_radius(2.0 * s), accent);
+}
+
 /// Paint a download-aware warning banner inside a SteamOS modal card.
 /// Returns the bounding rect occupied by the banner.
 pub(crate) fn paint_download_warning_banner(
@@ -218,6 +273,57 @@ mod tests {
             // Non-finite inputs must not panic.
             paint_modal_shell(painter, Rect::from_min_size(pos2(f32::NAN, 0.0), egui::vec2(100.0, 100.0)), card, f32::NAN, f32::NAN, &palette);
             let _ = paint_download_warning_banner(painter, Rect::ZERO, "ignored", f32::NAN, &palette);
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn steam_surface_theme_overrides_light_aurora_with_wcag_aa_and_preserves_base() {
+        let light = ui::Theme::daylight();
+        let light_snapshot = light.clone();
+        let steam = steam_surface_theme(&light);
+
+        // Base AuroraDefault Light theme is never mutated.
+        assert_eq!(light, light_snapshot);
+        assert!(!light.dark);
+
+        // Derived SteamGameMode theme is dark and uses canonical SpPalette tokens.
+        assert!(steam.dark);
+        assert_eq!(steam.bg, SpPalette::GREYNEUTRAL_3);
+        assert_eq!(steam.surface, SpPalette::GREYNEUTRAL_6);
+        assert_eq!(steam.border, SpPalette::GREYNEUTRAL_8);
+        assert_eq!(steam.text, SpPalette::HIGH_EMPHASIS);
+        assert_eq!(steam.text_dim, SpPalette::GREYNEUTRAL_12);
+        assert_eq!(steam.text_faint, SpPalette::GREYNEUTRAL_11);
+        assert_eq!(steam.accent, SpPalette::BLUE_8);
+        assert_eq!(steam.on_accent, SpPalette::FOCUS_INK);
+        assert_eq!(steam.away, SpPalette::AMBER);
+        assert_eq!(steam.danger, SpPalette::DANGER);
+        assert_eq!(steam.radius, 4);
+
+        // WCAG AA (>= 4.5:1) contrast on primary dark canvas and elevated modal surface.
+        assert!(wcag_contrast_ratio(steam.text, steam.bg) >= 7.0);
+        assert!(wcag_contrast_ratio(steam.text, steam.surface) >= 7.0);
+        assert!(wcag_contrast_ratio(steam.text_dim, steam.bg) >= 7.0);
+        assert!(wcag_contrast_ratio(steam.text_dim, steam.surface) >= 4.5);
+        assert!(wcag_contrast_ratio(steam.text_faint, steam.bg) >= 4.5);
+        assert!(wcag_contrast_ratio(steam.on_accent, steam.accent) >= 4.5);
+        assert!(wcag_contrast_ratio(steam.away, steam.surface) >= 7.0);
+    }
+
+    #[test]
+    fn inline_confirm_card_paints_preview_and_destructive_variants_safely() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let panel = Rect::from_min_size(pos2(80.0, 120.0), egui::vec2(920.0, 240.0));
+        let palette = SteamModalPalette::steam_deck();
+
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let painter = ui.painter();
+            paint_inline_confirm_card(painter, panel, 1.5, false, &palette);
+            paint_inline_confirm_card(painter, panel, 1.5, true, &palette);
+            paint_inline_confirm_card(painter, Rect::ZERO, f32::NAN, true, &palette);
         });
         out.textures_delta.clear();
         assert!(!out.shapes.is_empty());
