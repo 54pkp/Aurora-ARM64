@@ -10,6 +10,7 @@ use client::ingame::Conn;
 use client::ingame::wire::{self, FromGame, Input, ToGame};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2};
 use model::AppId;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -88,6 +89,80 @@ impl ScreenshotAssembler {
     }
 }
 
+#[derive(Clone)]
+struct WakeGate {
+    alive: Arc<AtomicBool>,
+    wake_at: Arc<Mutex<Option<Instant>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WakeStatus {
+    Idle,
+    Due,
+    Defer(Duration),
+}
+
+impl WakeGate {
+    fn new() -> Self {
+        Self {
+            alive: Arc::new(AtomicBool::new(true)),
+            wake_at: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    /// Record an earliest repaint timestamp if this session is still alive.
+    /// Returns `false` once deactivated so stale egui contexts never busy-wake
+    /// the main window after game exit.
+    fn schedule(&self, at: Instant) -> bool {
+        if !self.is_alive() {
+            return false;
+        }
+        let mut slot = self.wake_at.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_alive() {
+            *slot = None;
+            return false;
+        }
+        if slot.is_none_or(|s| at < s) {
+            *slot = Some(at);
+        }
+        true
+    }
+
+    fn wake_now(&self) -> bool {
+        self.schedule(Instant::now())
+    }
+
+    fn clear(&self) {
+        *self.wake_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn deactivate(&self) {
+        self.alive.store(false, Ordering::Release);
+        self.clear();
+    }
+
+    fn check_due(&self, last_run: Option<Instant>, now: Instant) -> WakeStatus {
+        if !self.is_alive() {
+            return WakeStatus::Idle;
+        }
+        let Some(at) = *self.wake_at.lock().unwrap_or_else(|e| e.into_inner()) else {
+            return WakeStatus::Idle;
+        };
+        // At most ~60 frames a second.
+        let earliest = last_run.map(|t| t + Duration::from_millis(15)).unwrap_or(now);
+        let at = at.max(earliest);
+        if at <= now {
+            WakeStatus::Due
+        } else {
+            WakeStatus::Defer(at - now)
+        }
+    }
+}
+
 pub struct Session {
     pub conn: Conn,
     pub ctx: egui::Context,
@@ -95,7 +170,7 @@ pub struct Session {
     input: CapturedInput,
     started: Instant,
     /// When the overlay's UI wants to run again (egui's repaint requests).
-    wake_at: Arc<Mutex<Option<Instant>>>,
+    wake_gate: WakeGate,
     last_run: Option<Instant>,
     /// The last frame sent drew nothing.
     sent_empty: bool,
@@ -114,16 +189,14 @@ impl Session {
         crate::image_cache::ImageCache::install(&ctx, rt.handle().clone());
         theme.apply(&ctx);
         no_animations(&ctx);
-        let wake_at: Arc<Mutex<Option<Instant>>> = Arc::default();
-        let (w, main) = (wake_at.clone(), main.clone());
-        // Images loading, animations, the clock: run again when it asks.
+        let wake_gate = WakeGate::new();
+        let (wg, main) = (wake_gate.clone(), main.clone());
+        // Images loading, animations, the clock: run again when it asks,
+        // unless the renderer session has already disconnected or exited.
         ctx.set_request_repaint_callback(move |info| {
-            let at = Instant::now() + info.delay;
-            let mut slot = w.lock().unwrap();
-            if slot.is_none_or(|s| at < s) {
-                *slot = Some(at);
+            if wg.schedule(Instant::now() + info.delay) {
+                wake(&main, info.delay);
             }
-            wake(&main, info.delay);
         });
         let size = (conn.size.0.max(1), conn.size.1.max(1));
         Self {
@@ -132,7 +205,7 @@ impl Session {
             size,
             input: CapturedInput::default(),
             started: Instant::now(),
-            wake_at,
+            wake_gate,
             last_run: None,
             sent_empty: false,
             pixels_per_point: 1.0,
@@ -141,6 +214,15 @@ impl Session {
             shot_buf: ScreenshotAssembler::default(),
             disconnected: false,
         }
+    }
+
+    fn mark_disconnected(&mut self) {
+        self.disconnected = true;
+        self.wake_gate.deactivate();
+        self.input.set_open(&self.ctx, false);
+        self.shot_buf.clear();
+        self.fps = None;
+        self.sent_empty = true;
     }
 
     pub fn is_alive(&self) -> bool {
@@ -164,7 +246,8 @@ impl Session {
     /// Read what the game sent. Returns events and whether the game is still alive.
     pub fn poll(&mut self) -> PollResult {
         let mut res = PollResult { alive: true, opened: None, fps: None, screenshot_saved: None, screenshot_rgb: None };
-        if self.disconnected {
+        if self.disconnected || self.conn.is_closed() {
+            self.mark_disconnected();
             res.alive = false;
             return res;
         }
@@ -223,9 +306,7 @@ impl Session {
                 Ok(FromGame::Hello { .. }) => {}
                 Err(std::sync::mpsc::TryRecvError::Empty) => return res,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.disconnected = true;
-                    self.input.set_open(&self.ctx, false);
-                    self.shot_buf.clear();
+                    self.mark_disconnected();
                     res.alive = false;
                     res.opened = None;
                     return res;
@@ -251,22 +332,20 @@ impl Session {
     }
 
     fn wake_now(&self) {
-        *self.wake_at.lock().unwrap() = Some(Instant::now());
+        self.wake_gate.wake_now();
     }
 
     /// Tell the game to open or close (the overlay's close button, Esc, a
     /// game asking for a dialog).
     pub fn set_open(&mut self, open: bool) {
         if !self.is_alive() {
-            if self.input.set_open(&self.ctx, false) {
-                self.wake_now();
-            }
+            self.mark_disconnected();
             return;
         }
         if self.input.set_open(&self.ctx, open) {
-            if !self.conn.send(&ToGame::SetOpen(open)) && open {
-                self.disconnected = true;
-                self.input.set_open(&self.ctx, false);
+            if !self.conn.send(&ToGame::SetOpen(open)) {
+                self.mark_disconnected();
+                return;
             }
             self.wake_now();
         }
@@ -395,34 +474,43 @@ impl CapturedInput {
     }
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.wake_gate.deactivate();
+        self.shot_buf.clear();
+    }
+}
+
 impl Session {
     /// Whether the UI should run now; if not yet, asks the main window to
     /// come back in time.
     fn due(&self, main: &egui::Context) -> bool {
-        let Some(at) = *self.wake_at.lock().unwrap() else { return false };
-        let now = Instant::now();
-        // At most ~60 frames a second.
-        let earliest = self.last_run.map(|t| t + Duration::from_millis(15)).unwrap_or(now);
-        let at = at.max(earliest);
-        if at <= now {
-            return true;
+        match self.wake_gate.check_due(self.last_run, Instant::now()) {
+            WakeStatus::Idle => false,
+            WakeStatus::Due => true,
+            WakeStatus::Defer(delay) => {
+                wake(main, delay);
+                false
+            }
         }
-        wake(main, at - now);
-        false
     }
 
     /// Run the overlay UI with the game's input and send the frame. `draw`
     /// is false when nothing should show (closed, nothing pinned).
     pub fn run(&mut self, main: &egui::Context, draw: bool, ui: impl FnMut(&mut egui::Ui)) {
         if !self.is_alive() {
-            self.input.set_open(&self.ctx, false);
+            self.mark_disconnected();
             return;
         }
         if !draw {
             if !self.sent_empty {
-                self.conn.send(&ToGame::Frame { pixels_per_point: self.pixels_per_point, cursor: wire::cursor::ARROW, set: vec![], free: vec![], meshes: vec![] });
+                if !self.conn.send(&ToGame::Frame { pixels_per_point: self.pixels_per_point, cursor: wire::cursor::ARROW, set: vec![], free: vec![], meshes: vec![] }) {
+                    self.mark_disconnected();
+                    return;
+                }
                 self.sent_empty = true;
             }
+            self.wake_gate.clear();
             self.input.events.clear();
             return;
         }
@@ -433,7 +521,7 @@ impl Session {
         if !self.due(main) {
             return;
         }
-        *self.wake_at.lock().unwrap() = None;
+        self.wake_gate.clear();
         self.last_run = Some(Instant::now());
         let (w, h) = (self.size.0.max(1) as f32, self.size.1.max(1) as f32);
         // Sized for the game's resolution, like it was a 1080p screen.
@@ -472,11 +560,9 @@ impl Session {
         if let Some(info) = out.viewport_output.get(&egui::ViewportId::ROOT) {
             if info.repaint_delay < Duration::from_secs(3600) {
                 let at = Instant::now() + info.repaint_delay;
-                let mut slot = self.wake_at.lock().unwrap();
-                if slot.is_none_or(|s| at < s) {
-                    *slot = Some(at);
+                if self.wake_gate.schedule(at) {
+                    wake(main, info.repaint_delay.max(Duration::from_millis(15)));
                 }
-                wake(main, info.repaint_delay.max(Duration::from_millis(15)));
             }
         }
         let cursor = cursor(out.platform_output.cursor_icon);
@@ -518,7 +604,9 @@ impl Session {
                 _ => None,
             })
             .collect();
-        self.conn.send(&ToGame::Frame { pixels_per_point: out.pixels_per_point, cursor, set, free, meshes });
+        if !self.conn.send(&ToGame::Frame { pixels_per_point: out.pixels_per_point, cursor, set, free, meshes }) {
+            self.mark_disconnected();
+        }
     }
 }
 
@@ -711,6 +799,30 @@ mod tests {
         asm.push_chunk(&[1, 2, 3]);
         asm.clear();
         assert!(asm.finish().is_none());
+    }
+
+    #[test]
+    fn wake_gate_suppresses_repaints_after_disconnect_without_busy_waking() {
+        let gate = WakeGate::new();
+        let cb_handle = gate.clone();
+        let now = Instant::now();
+
+        assert!(gate.is_alive());
+        assert_eq!(gate.check_due(None, now), WakeStatus::Idle);
+
+        // Active session accepts repaint schedules and throttles to ~60Hz.
+        assert!(cb_handle.schedule(now));
+        assert_eq!(gate.check_due(None, now), WakeStatus::Due);
+        assert!(matches!(gate.check_due(Some(now), now), WakeStatus::Defer(d) if d == Duration::from_millis(15)));
+
+        // Deactivating on disconnect/exit clears pending wakes and rejects
+        // any late repaint callbacks from background image loaders.
+        gate.deactivate();
+        assert!(!gate.is_alive());
+        assert_eq!(gate.check_due(None, now + Duration::from_secs(1)), WakeStatus::Idle);
+        assert!(!cb_handle.schedule(now));
+        assert!(!gate.wake_now());
+        assert_eq!(gate.check_due(None, now + Duration::from_secs(1)), WakeStatus::Idle);
     }
 }
 

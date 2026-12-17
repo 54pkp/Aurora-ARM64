@@ -68,8 +68,17 @@ mod layer {
         height: u32,
         renderer: Option<OverlayRenderer>,
         init_failed: bool,
+        retired: bool,
     }
     unsafe impl Send for SwapchainState {}
+
+    fn retire_swapchain_entry(entry: &Mutex<SwapchainState>) {
+        let mut s = entry.lock().unwrap_or_else(|e| e.into_inner());
+        s.retired = true;
+        if let Some(mut r) = s.renderer.take() {
+            r.destroy();
+        }
+    }
 
     struct FpsTracker {
         frames: u32,
@@ -396,6 +405,9 @@ mod layer {
     }
 
     unsafe extern "C" fn hooked_destroy_device(device: VkDevice, p_allocator: *const c_void) {
+        if device.is_null() {
+            return;
+        }
         let key = unsafe { dispatch_key(device) };
         // Remove matching swapchains under the map lock, then destroy their renderers outside it.
         let removed: Vec<Arc<Mutex<SwapchainState>>> = {
@@ -407,10 +419,7 @@ mod layer {
             keys.into_iter().filter_map(|k| sws.remove(&k).map(|(_, entry)| entry)).collect()
         };
         for entry in removed {
-            let mut s = entry.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(mut r) = s.renderer.take() {
-                r.destroy();
-            }
+            retire_swapchain_entry(&entry);
         }
         QUEUES.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, info| info.device_key != key);
         let state = DEVICES.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
@@ -488,26 +497,55 @@ mod layer {
             }
         }
 
+        let old_sw = ci.oldSwapchain;
         let res = unsafe { create_fn(device, &ci, p_allocator, p_swapchain) };
         if res == VK_SUCCESS && !p_swapchain.is_null() {
             let sw = unsafe { *p_swapchain };
-            SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).insert(
-                sw,
-                (
-                    dev_key,
-                    Arc::new(Mutex::new(SwapchainState {
-                        device,
-                        device_key: dev_key,
-                        surface: ci.surface,
-                        format: ci.imageFormat,
-                        can_copy_src: (ci.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0,
-                        width: ci.imageExtent.width,
-                        height: ci.imageExtent.height,
-                        renderer: None,
-                        init_failed: false,
-                    })),
-                ),
-            );
+            let (old_entry, replaced_entry) = {
+                let mut sws = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner());
+                let old_entry = if old_sw != 0 && old_sw != sw {
+                    sws.remove(&old_sw).map(|(_, entry)| entry)
+                } else {
+                    None
+                };
+                let replaced_entry = sws
+                    .insert(
+                        sw,
+                        (
+                            dev_key,
+                            Arc::new(Mutex::new(SwapchainState {
+                                device,
+                                device_key: dev_key,
+                                surface: ci.surface,
+                                format: ci.imageFormat,
+                                can_copy_src: (ci.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0,
+                                width: ci.imageExtent.width,
+                                height: ci.imageExtent.height,
+                                renderer: None,
+                                init_failed: false,
+                                retired: false,
+                            })),
+                        ),
+                    )
+                    .map(|(_, entry)| entry);
+                (old_entry, replaced_entry)
+            };
+            if let Some(entry) = old_entry {
+                retire_swapchain_entry(&entry);
+            }
+            if let Some(entry) = replaced_entry {
+                retire_swapchain_entry(&entry);
+            }
+        } else if old_sw != 0 {
+            // Per Vulkan spec, oldSwapchain is retired even if creation fails.
+            let old_entry = SWAPCHAINS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&old_sw)
+                .map(|(_, entry)| entry);
+            if let Some(entry) = old_entry {
+                retire_swapchain_entry(&entry);
+            }
         }
         res
     }
@@ -517,12 +555,12 @@ mod layer {
         swapchain: VkSwapchainKHR,
         p_allocator: *const c_void,
     ) {
+        if swapchain == 0 {
+            return;
+        }
         let removed = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).remove(&swapchain);
         if let Some((_, entry)) = removed {
-            let mut s = entry.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(mut r) = s.renderer.take() {
-                r.destroy();
-            }
+            retire_swapchain_entry(&entry);
         }
         let dev_key = unsafe { dispatch_key(device) };
         let f = DEVICES.lock().unwrap_or_else(|e| e.into_inner()).get(&dev_key).and_then(|s| s.dd.destroy_swapchain);
@@ -543,13 +581,30 @@ mod layer {
             return unsafe { present_fn(queue, p_present_info) };
         }
 
-        let modified = catch_unwind(AssertUnwindSafe(|| unsafe {
-            let pi = *p_present_info;
-            if pi.swapchainCount == 0 || pi.pSwapchains.is_null() || pi.pImageIndices.is_null() {
+        let pi = unsafe { *p_present_info };
+        if pi.swapchainCount == 0 || pi.pSwapchains.is_null() || pi.pImageIndices.is_null() {
+            return unsafe { present_fn(queue, p_present_info) };
+        }
+        let sw_handle = unsafe { *pi.pSwapchains };
+        let img_idx = unsafe { *pi.pImageIndices };
+
+        let Some(sw_entry) = SWAPCHAINS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&sw_handle)
+            .map(|(_, entry)| entry.clone())
+        else {
+            return unsafe { present_fn(queue, p_present_info) };
+        };
+
+        // Keep the per-swapchain lock held across `present_fn` whenever we
+        // chain `done_sem` so concurrent `vkDestroySwapchainKHR` /
+        // `vkDestroyDevice` cannot destroy `slot.done_sem` mid-present.
+        let mut sw = sw_entry.lock().unwrap_or_else(|e| e.into_inner());
+        let done_sem = catch_unwind(AssertUnwindSafe(|| unsafe {
+            if sw.retired {
                 return None;
             }
-            let sw_handle = *pi.pSwapchains;
-            let img_idx = *pi.pImageIndices;
 
             let wait_sems: &[VkSemaphore] = if pi.waitSemaphoreCount > 0 && !pi.pWaitSemaphores.is_null() {
                 std::slice::from_raw_parts(pi.pWaitSemaphores, pi.waitSemaphoreCount as usize)
@@ -563,13 +618,6 @@ mod layer {
                 .get(&(queue as usize))
                 .filter(|i| i.device_key == dev_key)
                 .map(|i| i.family)?;
-
-            let sw_entry = SWAPCHAINS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&sw_handle)
-                .map(|(_, entry)| entry.clone())?;
-            let mut sw = sw_entry.lock().unwrap_or_else(|e| e.into_inner());
 
             if sw.device_key != dev_key || sw.renderer.as_ref().is_some_and(|r| r.queue_family != queue_family)
                 || !DEVICES.lock().unwrap_or_else(|e| e.into_inner()).get(&dev_key)?
@@ -642,16 +690,20 @@ mod layer {
                 Some(Err(())) => net::shared().send(FromGame::Screenshot(false)),
                 None => {}
             }
-            done_sem.map(|sem| (pi, sem))
+            done_sem
         }))
         .ok()
         .flatten();
 
-        if let Some((mut pi, done_sem)) = modified {
-            pi.waitSemaphoreCount = 1;
-            pi.pWaitSemaphores = &done_sem;
-            unsafe { present_fn(queue, &pi) }
+        if let Some(done_sem) = done_sem {
+            let mut modified_pi = pi;
+            modified_pi.waitSemaphoreCount = 1;
+            modified_pi.pWaitSemaphores = &done_sem;
+            let res = unsafe { present_fn(queue, &modified_pi) };
+            drop(sw);
+            res
         } else {
+            drop(sw);
             unsafe { present_fn(queue, p_present_info) }
         }
     }

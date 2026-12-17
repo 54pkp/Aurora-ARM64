@@ -316,10 +316,31 @@ impl Shared {
         self.frame.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Clear transient overlay state on disconnect/reconnect so a new session
+    /// or swapchain never inherits stale frames, pending screenshot requests,
+    /// or half-uploaded texture atlases.
+    pub(crate) fn reset_connection_state(&self) {
+        self.set_open_local(false);
+        self.shot_requested.store(false, Ordering::Release);
+        *self.frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        {
+            let mut st = self.tex.lock().unwrap_or_else(|e| e.into_inner());
+            let had_textures = !st.shadow.is_empty() || !st.ops.is_empty() || st.resync;
+            st.shadow.clear();
+            st.ops.clear();
+            st.resync = false;
+            if had_textures {
+                st.ops.push(TexOp::ClearAll);
+            }
+        }
+        *self.out_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// Cleanly release overlay state when the last Vulkan instance shuts down.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.set_open_local(false);
+        self.shot_requested.store(false, Ordering::Release);
         *self.frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
         {
             let mut st = self.tex.lock().unwrap_or_else(|e| e.into_inner());
@@ -382,6 +403,10 @@ fn start_client() {
             };
             let mut writer = stream;
 
+            // Clear any stale screenshot requests or texture queues accumulated
+            // while disconnected before starting a fresh session handshake.
+            shared().reset_connection_state();
+
             let (width, height) = *shared().size.lock().unwrap_or_else(|e| e.into_inner());
             let (tx, rx) = mpsc::channel::<FromGame>();
             let hello = FromGame::Hello { token: token.clone(), pid: std::process::id(), width: width.max(128), height: height.max(128) };
@@ -430,10 +455,9 @@ fn start_client() {
                 }
             }
 
-            // Disconnected: release grabs & stale frames before any reconnect attempt.
-            shared().set_open_local(false);
-            *shared().frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *shared().out_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            // Disconnected: release grabs, pending screenshots, stale frames,
+            // and texture shadow/queues before any reconnect attempt.
+            shared().reset_connection_state();
             if let Ok(h) = tx_join {
                 let _ = h.join();
             }
@@ -442,4 +466,78 @@ fn start_client() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_tex(id: u64, rgba: Vec<u8>) -> TexSet {
+        TexSet {
+            id,
+            pos: None,
+            size: [1, 1],
+            linear: true,
+            rgba,
+        }
+    }
+
+    #[test]
+    fn reconnect_reset_clears_stale_textures_frame_and_screenshot_request() {
+        let s = Shared::new();
+        s.set_open_local(true);
+        s.request_screenshot();
+        *s.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(Frame {
+            pixels_per_point: 1.0,
+            meshes: Vec::new(),
+        }));
+        s.apply_and_queue_tex_ops(vec![sample_tex(0, vec![1, 2, 3, 255])], vec![]);
+
+        // Disconnect / reconnect reset must clear all transient state and queue
+        // a single ClearAll so any live swapchain drops old GPU textures.
+        s.reset_connection_state();
+        assert!(!s.is_open());
+        assert!(!s.take_screenshot_request());
+        assert!(s.current_frame().is_none());
+
+        // Snapshot for a newly created swapchain must not inherit old textures.
+        let snap = s.snapshot_tex_ops();
+        assert_eq!(snap.len(), 1);
+        assert!(matches!(snap[0], TexOp::ClearAll));
+
+        // Live swapchain drains the single ClearAll, then sees an empty queue.
+        let drained = s.drain_tex_ops();
+        assert_eq!(drained.len(), 1);
+        assert!(matches!(drained[0], TexOp::ClearAll));
+        assert!(s.drain_tex_ops().is_empty());
+
+        // Fresh textures uploaded after reconnect populate the snapshot cleanly.
+        s.apply_and_queue_tex_ops(vec![sample_tex(2, vec![9, 8, 7, 255])], vec![]);
+        let snap_after = s.snapshot_tex_ops();
+        assert_eq!(snap_after.len(), 2);
+        assert!(matches!(snap_after[0], TexOp::ClearAll));
+        assert!(matches!(&snap_after[1], TexOp::Set(t) if t.id == 2 && t.rgba == [9, 8, 7, 255]));
+    }
+
+    #[test]
+    fn shutdown_clears_all_overlay_state() {
+        let s = Shared::new();
+        s.set_open_local(true);
+        s.request_screenshot();
+        *s.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(Frame {
+            pixels_per_point: 1.0,
+            meshes: Vec::new(),
+        }));
+        s.apply_and_queue_tex_ops(vec![sample_tex(1, vec![4, 5, 6, 255])], vec![]);
+
+        s.shutdown();
+        assert!(s.is_shutdown());
+        assert!(!s.is_open());
+        assert!(!s.take_screenshot_request());
+        assert!(s.current_frame().is_none());
+        assert!(s.drain_tex_ops().is_empty());
+        let snap = s.snapshot_tex_ops();
+        assert_eq!(snap.len(), 1);
+        assert!(matches!(snap[0], TexOp::ClearAll));
+    }
 }
