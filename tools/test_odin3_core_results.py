@@ -38,6 +38,17 @@ class Results(unittest.TestCase):
             extra = fixture(["extra", *reversed(required)], ["ignored_other"])
             self.check(suite, extra.replace(b"\n", b"\r\n"), 0)
 
+    def test_should_panic_row_is_accepted(self):
+        required = gate.REQUIRED["aurora"]
+        rows = [f"running {len(required) + 1} tests"]
+        rows.extend(f"test {n} ... ok" for n in required)
+        rows.append("test odin_resume::transition_tests::rejects_bad_addr - should panic ... ok")
+        rows.append(
+            f"\ntest result: ok. {len(required) + 1} passed; 0 failed; 0 ignored; "
+            "0 measured; 10 filtered out; finished in 0.02s\n"
+        )
+        self.check("aurora", ("\n" + "\n".join(rows) + "\n").encode(), 0)
+
     def test_drop_each_required_even_when_count_unchanged(self):
         for suite, required in gate.REQUIRED.items():
             for name in required:

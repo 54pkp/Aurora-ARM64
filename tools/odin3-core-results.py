@@ -51,7 +51,7 @@ REQUIRED = {
         "ipc::odin_guest_accepts_only_the_host_loopback_format"
     ]
 }
-ROW = re.compile(rb"test (\S+) \.\.\. (ok|FAILED|ignored(?:, .*)?)")
+ROW = re.compile(rb"test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored(?:, .*)?)")
 END = re.compile(rb"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; \d+ measured; \d+ filtered out; finished in .+")
 
 
