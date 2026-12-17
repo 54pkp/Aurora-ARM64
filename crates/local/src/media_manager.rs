@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -206,6 +208,7 @@ pub fn query_media(items: &[LocalMediaItem], filter: &MediaFilter) -> Vec<LocalM
                 b.captured_epoch_secs
                     .cmp(&a.captured_epoch_secs)
                     .then_with(|| a.id.cmp(&b.id))
+                    .then_with(|| a.file_path.cmp(&b.file_path))
             });
         }
         MediaSortOrder::OldestFirst => {
@@ -213,6 +216,7 @@ pub fn query_media(items: &[LocalMediaItem], filter: &MediaFilter) -> Vec<LocalM
                 a.captured_epoch_secs
                     .cmp(&b.captured_epoch_secs)
                     .then_with(|| a.id.cmp(&b.id))
+                    .then_with(|| a.file_path.cmp(&b.file_path))
             });
         }
         MediaSortOrder::LargestFirst => {
@@ -221,6 +225,7 @@ pub fn query_media(items: &[LocalMediaItem], filter: &MediaFilter) -> Vec<LocalM
                     .cmp(&a.size_bytes)
                     .then_with(|| b.captured_epoch_secs.cmp(&a.captured_epoch_secs))
                     .then_with(|| a.id.cmp(&b.id))
+                    .then_with(|| a.file_path.cmp(&b.file_path))
             });
         }
         MediaSortOrder::ByGame => {
@@ -228,9 +233,11 @@ pub fn query_media(items: &[LocalMediaItem], filter: &MediaFilter) -> Vec<LocalM
                 a.game_name
                     .to_ascii_lowercase()
                     .cmp(&b.game_name.to_ascii_lowercase())
+                    .then_with(|| a.game_name.cmp(&b.game_name))
                     .then_with(|| a.app_id.cmp(&b.app_id))
                     .then_with(|| b.captured_epoch_secs.cmp(&a.captured_epoch_secs))
                     .then_with(|| a.id.cmp(&b.id))
+                    .then_with(|| a.file_path.cmp(&b.file_path))
             });
         }
     }
@@ -288,6 +295,7 @@ pub fn group_by_game(items: &[LocalMediaItem]) -> Vec<GameMediaSummary> {
         a.game_name
             .to_ascii_lowercase()
             .cmp(&b.game_name.to_ascii_lowercase())
+            .then_with(|| a.game_name.cmp(&b.game_name))
             .then_with(|| a.app_id.cmp(&b.app_id))
     });
     summaries
@@ -311,7 +319,7 @@ fn extension_matches(path: &Path, allowed: &[&str]) -> bool {
 
 fn contains_traversal_or_invalid_component(path: &Path) -> bool {
     let raw = path.as_os_str().to_string_lossy();
-    if raw.is_empty() || raw.contains('\0') {
+    if raw.is_empty() || raw.contains('\0') || raw.chars().any(|c| c.is_control()) {
         return true;
     }
     if raw.split(['/', '\\']).any(|seg| seg == "..") {
@@ -320,8 +328,8 @@ fn contains_traversal_or_invalid_component(path: &Path) -> bool {
     path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
-fn symlink_within_allowed_roots(allowed_roots: &[PathBuf], target: &Path) -> bool {
-    for root in allowed_roots {
+fn symlink_within_allowed_roots(roots: &[PathBuf], target: &Path) -> bool {
+    for root in roots {
         if let Ok(rel) = target.strip_prefix(root) {
             let mut current = root.clone();
             for comp in rel.components() {
@@ -338,8 +346,8 @@ fn symlink_within_allowed_roots(allowed_roots: &[PathBuf], target: &Path) -> boo
 }
 
 /// Strictly validate that `target` is an existing regular media file inside one
-/// of `allowed_roots`, blocking path traversal (`..`), symlinks escaping the
-/// allowed roots, and non-media extensions.
+/// of `allowed_roots`, blocking path traversal (`..`), symlinks or reparse
+/// points (both escaping and in-root), and non-media extensions.
 pub fn validate_scoped_media_path(
     allowed_roots: &[PathBuf],
     target: &Path,
@@ -379,14 +387,16 @@ pub fn validate_scoped_media_path(
     })?;
 
     let involves_symlink = crate::is_symlink_or_reparse(&symlink_meta)
-        || symlink_within_allowed_roots(allowed_roots, target);
+        || symlink_within_allowed_roots(allowed_roots, target)
+        || symlink_within_allowed_roots(&canonical_roots, target);
+
+    if involves_symlink {
+        return Err(MediaError::SymlinkEscape(target.to_path_buf()));
+    }
 
     let canonical_target = match fs::canonicalize(target) {
         Ok(canon) => canon,
         Err(source) => {
-            if involves_symlink {
-                return Err(MediaError::SymlinkEscape(target.to_path_buf()));
-            }
             if source.kind() == std::io::ErrorKind::NotFound {
                 return Err(MediaError::NotFound(target.to_path_buf()));
             }
@@ -402,16 +412,16 @@ pub fn validate_scoped_media_path(
         .any(|root| canonical_target.starts_with(root) && canonical_target != *root);
 
     if !inside_allowed {
-        if involves_symlink {
-            return Err(MediaError::SymlinkEscape(target.to_path_buf()));
-        }
         return Err(MediaError::OutsideAllowedRoots(target.to_path_buf()));
     }
 
-    let target_meta = fs::metadata(&canonical_target).map_err(|source| MediaError::Io {
+    let target_meta = fs::symlink_metadata(&canonical_target).map_err(|source| MediaError::Io {
         path: canonical_target.clone(),
         source,
     })?;
+    if crate::is_symlink_or_reparse(&target_meta) {
+        return Err(MediaError::SymlinkEscape(target.to_path_buf()));
+    }
     if !target_meta.is_file() {
         return Err(MediaError::NotAFile(canonical_target));
     }
@@ -491,7 +501,7 @@ pub fn scan_screenshot_dir(root: &Path) -> Result<Vec<LocalMediaItem>, MediaErro
     if contains_traversal_or_invalid_component(root) {
         return Err(MediaError::PathTraversal(root.to_path_buf()));
     }
-    let root_meta = fs::metadata(root).map_err(|source| {
+    let root_meta = fs::symlink_metadata(root).map_err(|source| {
         if source.kind() == std::io::ErrorKind::NotFound {
             MediaError::NotFound(root.to_path_buf())
         } else {
@@ -501,6 +511,9 @@ pub fn scan_screenshot_dir(root: &Path) -> Result<Vec<LocalMediaItem>, MediaErro
             }
         }
     })?;
+    if crate::is_symlink_or_reparse(&root_meta) {
+        return Err(MediaError::SymlinkEscape(root.to_path_buf()));
+    }
     if !root_meta.is_dir() {
         return Err(MediaError::NotADirectory(root.to_path_buf()));
     }
@@ -510,13 +523,29 @@ pub fn scan_screenshot_dir(root: &Path) -> Result<Vec<LocalMediaItem>, MediaErro
         source,
     })?;
 
+    #[cfg(unix)]
+    let mut visited_dirs: HashSet<(u64, u64)> = {
+        use std::os::unix::fs::MetadataExt;
+        let mut set = HashSet::new();
+        set.insert((root_meta.dev(), root_meta.ino()));
+        set
+    };
+
     let mut items = Vec::new();
-    scan_dir_recursive(&canonical_root, &canonical_root, 0, &mut items)?;
+    scan_dir_recursive(
+        &canonical_root,
+        &canonical_root,
+        0,
+        #[cfg(unix)]
+        &mut visited_dirs,
+        &mut items,
+    )?;
 
     items.sort_by(|a, b| {
         b.captured_epoch_secs
             .cmp(&a.captured_epoch_secs)
             .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.file_path.cmp(&b.file_path))
     });
     Ok(items)
 }
@@ -525,6 +554,7 @@ fn scan_dir_recursive(
     root: &Path,
     dir: &Path,
     depth: usize,
+    #[cfg(unix)] visited_dirs: &mut HashSet<(u64, u64)>,
     out: &mut Vec<LocalMediaItem>,
 ) -> Result<(), MediaError> {
     if depth > MAX_SCAN_DEPTH {
@@ -558,7 +588,21 @@ fn scan_dir_recursive(
             {
                 continue;
             }
-            scan_dir_recursive(root, &path, depth + 1, out)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if !visited_dirs.insert((meta.dev(), meta.ino())) {
+                    continue;
+                }
+            }
+            scan_dir_recursive(
+                root,
+                &path,
+                depth + 1,
+                #[cfg(unix)]
+                visited_dirs,
+                out,
+            )?;
             continue;
         }
 
@@ -602,7 +646,12 @@ fn scan_dir_recursive(
 fn find_sibling_thumbnail(screenshot_path: &Path) -> Option<PathBuf> {
     let parent = screenshot_path.parent()?;
     let file_name = screenshot_path.file_name()?;
-    let candidate = parent.join("thumbnails").join(file_name);
+    let thumbs_dir = parent.join("thumbnails");
+    let thumbs_meta = fs::symlink_metadata(&thumbs_dir).ok()?;
+    if crate::is_symlink_or_reparse(&thumbs_meta) || !thumbs_meta.is_dir() {
+        return None;
+    }
+    let candidate = thumbs_dir.join(file_name);
     let meta = fs::symlink_metadata(&candidate).ok()?;
     if crate::is_symlink_or_reparse(&meta) || !meta.is_file() {
         return None;
@@ -1255,5 +1304,111 @@ mod tests {
         );
         // Random text
         assert_eq!(parse_screenshot_timestamp_secs("my_screenshot.png"), None);
+    }
+
+    #[test]
+    fn delete_and_validate_reject_in_root_symlinks_to_preserve_targets() {
+        let tmp = TempMediaDir::new("in-root-symlink");
+        let allowed = tmp.path().join("screenshots");
+        fs::create_dir_all(&allowed).unwrap();
+
+        let real_shot = tmp.write_file("screenshots/440/real.png", b"real-png");
+        let alias_link = allowed.join("440").join("alias.png");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_shot, &alias_link).expect("create in-root symlink");
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(&real_shot, &alias_link).is_err() {
+                return;
+            }
+        }
+
+        let roots = vec![allowed];
+        assert!(matches!(
+            validate_scoped_media_path(&roots, &alias_link),
+            Err(MediaError::SymlinkEscape(_))
+        ));
+        assert!(matches!(
+            delete_media_item(&roots, &alias_link),
+            Err(MediaError::SymlinkEscape(_))
+        ));
+        assert!(real_shot.exists(), "real screenshot must never be deleted via symlink");
+    }
+
+    #[test]
+    fn scan_screenshot_dir_rejects_symlink_root_and_ignores_symlinked_thumbnails() {
+        let tmp = TempMediaDir::new("scan-symlinks");
+        let real_root = tmp.path().join("real_shots");
+        let link_root = tmp.path().join("link_shots");
+        let outside_thumbs = tmp.path().join("outside_thumbs");
+        let shot = tmp.write_file("real_shots/440/20260415120000_1.png", b"png");
+        tmp.write_file("outside_thumbs/20260415120000_1.png", b"thumb");
+
+        let thumbs_link = shot.parent().unwrap().join("thumbnails");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_root, &link_root).expect("symlink root");
+            std::os::unix::fs::symlink(&outside_thumbs, &thumbs_link).expect("symlink thumbs");
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&real_root, &link_root).is_err()
+                || std::os::windows::fs::symlink_dir(&outside_thumbs, &thumbs_link).is_err()
+            {
+                return;
+            }
+        }
+
+        assert!(matches!(
+            scan_screenshot_dir(&link_root),
+            Err(MediaError::SymlinkEscape(_))
+        ));
+
+        let items = scan_screenshot_dir(&real_root).expect("scan real root");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].thumbnail_path, None);
+    }
+
+    #[test]
+    fn query_media_tie_breaking_is_permutation_invariant_across_all_sort_modes() {
+        let base = vec![
+            LocalMediaItem::new(
+                "same",
+                Some(440),
+                "alpha",
+                MediaKind::Screenshot,
+                PathBuf::from("/shots/b.png"),
+                1_700_000_000,
+                1000,
+            ),
+            LocalMediaItem::new(
+                "same",
+                Some(440),
+                "Alpha",
+                MediaKind::Screenshot,
+                PathBuf::from("/shots/a.png"),
+                1_700_000_000,
+                1000,
+            ),
+        ];
+        let mut reversed = base.clone();
+        reversed.reverse();
+
+        for sort in [
+            MediaSortOrder::NewestFirst,
+            MediaSortOrder::OldestFirst,
+            MediaSortOrder::LargestFirst,
+            MediaSortOrder::ByGame,
+        ] {
+            let filter = MediaFilter {
+                sort,
+                ..Default::default()
+            };
+            assert_eq!(query_media(&base, &filter), query_media(&reversed, &filter));
+        }
     }
 }

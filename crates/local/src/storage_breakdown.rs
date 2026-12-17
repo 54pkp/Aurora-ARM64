@@ -7,8 +7,15 @@
 
 use model::{AppId, InstalledGame};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Maximum directory nesting depth when summing library storage categories.
+/// Guards against pathological or synthetic directory loops on platforms without
+/// `(dev, ino)` cycle detection.
+const MAX_DIR_WALK_DEPTH: usize = 64;
 
 /// Default extra free-space headroom required when moving a game (256 MiB).
 pub const DEFAULT_MOVE_SAFETY_MARGIN_BYTES: u64 = 256 * 1024 * 1024;
@@ -57,13 +64,20 @@ impl LibraryStorageBreakdown {
 /// Compute the per-category storage breakdown for one Steam library root.
 ///
 /// Missing category folders count as `0` bytes. Symlinks and Windows reparse
-/// points are never followed.
+/// points are never followed, including at `<library>` or `<library>/steamapps`.
 pub fn library_storage_breakdown(library: &Path) -> LibraryStorageBreakdown {
     let steamapps = library.join("steamapps");
-    let games_bytes = dir_size_no_symlinks(&steamapps.join("common"));
-    let soundtracks_bytes = dir_size_no_symlinks(&steamapps.join("music"));
-    let shader_cache_bytes = dir_size_no_symlinks(&steamapps.join("shadercache"));
-    let compat_prefixes_bytes = dir_size_no_symlinks(&steamapps.join("compatdata"));
+    let (games_bytes, soundtracks_bytes, shader_cache_bytes, compat_prefixes_bytes) =
+        if is_real_dir(library) && is_real_dir(&steamapps) {
+            (
+                dir_size_no_symlinks(&steamapps.join("common")),
+                dir_size_no_symlinks(&steamapps.join("music")),
+                dir_size_no_symlinks(&steamapps.join("shadercache")),
+                dir_size_no_symlinks(&steamapps.join("compatdata")),
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
     let free_space_bytes = free_space_for_library(library);
 
     LibraryStorageBreakdown {
@@ -82,7 +96,8 @@ pub fn libraries_storage_breakdown(libraries: &[PathBuf]) -> Vec<LibraryStorageB
 }
 
 /// Recursively sum regular file sizes under `root` without following symlinks
-/// or Windows reparse points.
+/// or Windows reparse points, and with cycle/depth guards so symlink loops or
+/// bind-mount cycles can never recurse infinitely.
 pub fn dir_size_no_symlinks(root: &Path) -> u64 {
     let Ok(root_meta) = fs::symlink_metadata(root) else {
         return 0;
@@ -91,13 +106,27 @@ pub fn dir_size_no_symlinks(root: &Path) -> u64 {
         return 0;
     }
 
+    #[cfg(unix)]
+    let mut visited_dirs: HashSet<(u64, u64)> = {
+        use std::os::unix::fs::MetadataExt;
+        let mut set = HashSet::new();
+        set.insert((root_meta.dev(), root_meta.ino()));
+        set
+    };
+
     let mut total: u64 = 0;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            // Fast pass: skip obvious symlinks from directory entry type without an extra lstat.
+            if let Ok(ft) = entry.file_type() {
+                if ft.is_symlink() {
+                    continue;
+                }
+            }
             let path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
@@ -107,8 +136,15 @@ pub fn dir_size_no_symlinks(root: &Path) -> u64 {
             }
             if meta.is_file() {
                 total = total.saturating_add(meta.len());
-            } else if meta.is_dir() {
-                stack.push(path);
+            } else if meta.is_dir() && depth < MAX_DIR_WALK_DEPTH {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if !visited_dirs.insert((meta.dev(), meta.ino())) {
+                        continue;
+                    }
+                }
+                stack.push((path, depth + 1));
             }
         }
     }
@@ -588,5 +624,78 @@ mod tests {
                 available_bytes: 5119,
             }
         );
+    }
+
+    #[test]
+    fn dir_size_skips_symlink_cycles_and_symlinked_files() {
+        let tmp = TempDir::new("symlink-cycle");
+        let root = tmp.path().join("compatdata/1234/pfx");
+        let outside = tmp.path().join("outside");
+        write_bytes(&root.join("user.reg"), 640);
+        write_bytes(&outside.join("huge.bin"), 8192);
+
+        let loop_link = root.join("dosdevices/z_loop");
+        let file_link = root.join("linked.bin");
+        fs::create_dir_all(loop_link.parent().unwrap()).expect("create dosdevices");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&root, &loop_link).expect("create dir cycle symlink");
+            std::os::unix::fs::symlink(outside.join("huge.bin"), &file_link)
+                .expect("create file symlink");
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&root, &loop_link).is_err()
+                || std::os::windows::fs::symlink_file(outside.join("huge.bin"), &file_link).is_err()
+            {
+                return;
+            }
+        }
+
+        // Must terminate without infinite recursion and count only real files under root.
+        assert_eq!(dir_size_no_symlinks(&root), 640);
+    }
+
+    #[test]
+    fn library_storage_breakdown_refuses_symlinked_steamapps() {
+        let tmp = TempDir::new("symlink-steamapps");
+        let real_steamapps = tmp.path().join("real_steamapps");
+        write_bytes(&real_steamapps.join("common/Game/data.bin"), 4096);
+
+        let lib = tmp.path().join("LibSymlink");
+        fs::create_dir_all(&lib).expect("create lib dir");
+        let link_steamapps = lib.join("steamapps");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_steamapps, &link_steamapps)
+                .expect("create steamapps symlink");
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&real_steamapps, &link_steamapps).is_err() {
+                return;
+            }
+        }
+
+        let breakdown = library_storage_breakdown(&lib);
+        assert_eq!(breakdown.games_bytes, 0);
+        assert_eq!(breakdown.used_bytes(), 0);
+    }
+
+    #[test]
+    fn dir_size_respects_max_walk_depth_guard() {
+        let tmp = TempDir::new("max-depth");
+        let root = tmp.path().join("deep");
+        let mut cursor = root.clone();
+        for i in 0..=(MAX_DIR_WALK_DEPTH + 4) {
+            cursor = cursor.join(format!("d{i}"));
+        }
+        // Place one file near the top and one past the depth guard.
+        write_bytes(&root.join("d0/top.bin"), 128);
+        write_bytes(&cursor.join("too_deep.bin"), 2048);
+
+        assert_eq!(dir_size_no_symlinks(&root), 128);
     }
 }

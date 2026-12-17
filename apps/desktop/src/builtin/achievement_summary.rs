@@ -197,12 +197,17 @@ pub(crate) fn summarize_achievements(
     let hidden_locked_count = entries.iter().filter(|e| e.is_description_masked()).count();
     let is_perfect_game = total_count > 0 && unlocked_count == total_count;
 
-    let completion_percent = if total_count == 0 {
+    let completion_percent = if total_count == 0 || unlocked_count == 0 {
         0.0
     } else if unlocked_count == total_count {
         100.0
     } else {
-        ((unlocked_count as f64 / total_count as f64) * 100.0).clamp(0.0, 100.0) as f32
+        let raw = ((unlocked_count as f64 / total_count as f64) * 100.0) as f32;
+        if raw >= 100.0 {
+            f32::from_bits(100.0_f32.to_bits() - 1)
+        } else {
+            raw.clamp(0.0, 100.0)
+        }
     };
 
     let mut rarest: Option<(&AchievementEntry, f32)> = None;
@@ -250,7 +255,11 @@ pub(crate) fn sort_achievements(
         AchievementSort::UnlockedRecent => b
             .unlocked
             .cmp(&a.unlocked)
-            .then_with(|| b.unlock_time.cmp(&a.unlock_time))
+            .then_with(|| {
+                let tb = b.unlocked.then_some(b.unlock_time).flatten();
+                let ta = a.unlocked.then_some(a.unlock_time).flatten();
+                tb.cmp(&ta)
+            })
             .then_with(|| cmp_text_tiebreak(a, b)),
         AchievementSort::RarestFirst => cmp_optional_percent(
             a.sanitized_global_percent(),
@@ -568,5 +577,97 @@ mod tests {
         assert_eq!(converted.unlock_time, None);
         assert_eq!(converted.global_percent, None);
         assert!(converted.is_description_masked());
+    }
+
+    #[test]
+    fn all_hidden_locked_and_all_hidden_perfect_edge_cases() {
+        let all_hidden_locked = vec![
+            entry("h1", "Secret I", "", true, false, None, Some(2.5)),
+            entry("h2", "Secret II", "Hidden spoiler", true, false, None, Some(0.3)),
+        ];
+        let locked_summary = summarize_achievements(&all_hidden_locked, SyncFreshness::CachedOffline);
+        assert_eq!(locked_summary.total_count, 2);
+        assert_eq!(locked_summary.unlocked_count, 0);
+        assert_eq!(locked_summary.completion_percent, 0.0);
+        assert!(!locked_summary.is_perfect_game);
+        assert_eq!(locked_summary.hidden_locked_count, 2);
+        assert_eq!(locked_summary.rarest_unlocked, None);
+        // Empty description on a locked hidden achievement must still display the masked label.
+        assert_eq!(
+            all_hidden_locked[0].display_description_for(i18n::Lang::English),
+            HIDDEN_DESCRIPTION_EN
+        );
+        assert_eq!(
+            all_hidden_locked[0].display_description_for(i18n::Lang::SimplifiedChinese),
+            HIDDEN_DESCRIPTION_ZH
+        );
+
+        let all_hidden_unlocked = vec![
+            entry("h1", "Secret I", "First secret", true, true, Some(10), Some(2.5)),
+            entry("h2", "Secret II", "Second secret", true, true, Some(20), Some(0.3)),
+        ];
+        let perfect_summary =
+            summarize_achievements(&all_hidden_unlocked, SyncFreshness::LiveSynced);
+        assert_eq!(perfect_summary.total_count, 2);
+        assert_eq!(perfect_summary.unlocked_count, 2);
+        assert_eq!(perfect_summary.completion_percent, 100.0);
+        assert!(perfect_summary.is_perfect_game);
+        assert_eq!(perfect_summary.hidden_locked_count, 0);
+        assert_eq!(
+            perfect_summary.rarest_unlocked,
+            Some(RarestAchievement {
+                id: "h2".into(),
+                name: "Secret II".into(),
+                global_percent: 0.3,
+            })
+        );
+        assert_eq!(
+            all_hidden_unlocked[1].display_description_for(i18n::Lang::English),
+            "Second secret"
+        );
+    }
+
+    #[test]
+    fn single_achievement_and_rarest_zero_tie_and_stale_locked_timestamp() {
+        // 0/1 -> 0%, not perfect; 1/1 -> 100%, perfect.
+        let one_locked = vec![entry("only", "Only One", "Desc", false, false, None, Some(10.0))];
+        let s0 = summarize_achievements(&one_locked, SyncFreshness::LiveSynced);
+        assert_eq!(s0.completion_percent, 0.0);
+        assert!(!s0.is_perfect_game);
+
+        let one_unlocked = vec![entry("only", "Only One", "Desc", false, true, Some(1), Some(10.0))];
+        let s1 = summarize_achievements(&one_unlocked, SyncFreshness::LiveSynced);
+        assert_eq!(s1.completion_percent, 100.0);
+        assert!(s1.is_perfect_game);
+
+        // -0.0 and 0.0 tie deterministically by name/id regardless of input order.
+        let tied = vec![
+            entry("z_id", "Zeta", "d", false, true, Some(1), Some(-0.0)),
+            entry("a_id", "Alpha", "d", false, true, Some(2), Some(0.0)),
+        ];
+        let mut tied_rev = tied.clone();
+        tied_rev.reverse();
+        assert_eq!(
+            summarize_achievements(&tied, SyncFreshness::LiveSynced).rarest_unlocked,
+            summarize_achievements(&tied_rev, SyncFreshness::LiveSynced).rarest_unlocked
+        );
+        assert_eq!(
+            summarize_achievements(&tied, SyncFreshness::LiveSynced)
+                .rarest_unlocked
+                .unwrap()
+                .id,
+            "a_id"
+        );
+
+        // Locked entry with stale unlock_time must not jump ahead of alphabetically earlier locked entry.
+        let stale_locked = vec![
+            entry("b_id", "Beta", "d", false, false, Some(999_999), None),
+            entry("a_id", "Alpha", "d", false, false, None, None),
+        ];
+        let sorted_ids: Vec<_> = sort_achievements(&stale_locked, AchievementSort::UnlockedRecent)
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(sorted_ids, vec!["a_id", "b_id"]);
     }
 }

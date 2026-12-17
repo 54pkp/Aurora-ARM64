@@ -7,8 +7,13 @@
 use model::InstalledGame;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+#[cfg(unix)]
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Maximum directory nesting depth when enumerating a soundtrack folder.
+const MAX_SOUNDTRACK_DEPTH: usize = 32;
 
 /// Supported audio container/codec formats for Steam soundtrack enumeration.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -179,14 +184,28 @@ pub fn enumerate_soundtrack_tracks(soundtrack_dir: &Path) -> Result<SoundtrackAl
         return Err(SoundtrackError::MissingDirectory(soundtrack_dir.to_path_buf()));
     }
 
-    let mut discovered: Vec<(Vec<String>, SoundtrackTrack)> = Vec::new();
-    let mut stack: Vec<(PathBuf, Vec<String>)> = vec![(soundtrack_dir.to_path_buf(), Vec::new())];
+    #[cfg(unix)]
+    let mut visited_dirs: HashSet<(u64, u64)> = {
+        use std::os::unix::fs::MetadataExt;
+        let mut set = HashSet::new();
+        set.insert((root_meta.dev(), root_meta.ino()));
+        set
+    };
 
-    while let Some((dir, rel_segments)) = stack.pop() {
+    let mut discovered: Vec<(Vec<String>, SoundtrackTrack)> = Vec::new();
+    let mut stack: Vec<(PathBuf, Vec<String>, usize)> =
+        vec![(soundtrack_dir.to_path_buf(), Vec::new(), 0)];
+
+    while let Some((dir, rel_segments, depth)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            if let Ok(ft) = entry.file_type() {
+                if ft.is_symlink() {
+                    continue;
+                }
+            }
             let path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
@@ -196,9 +215,19 @@ pub fn enumerate_soundtrack_tracks(soundtrack_dir: &Path) -> Result<SoundtrackAl
             }
             let file_name = entry.file_name().to_string_lossy().into_owned();
             if meta.is_dir() {
+                if depth >= MAX_SOUNDTRACK_DEPTH {
+                    continue;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if !visited_dirs.insert((meta.dev(), meta.ino())) {
+                        continue;
+                    }
+                }
                 let mut child_segments = rel_segments.clone();
                 child_segments.push(file_name);
-                stack.push((path, child_segments));
+                stack.push((path, child_segments, depth + 1));
                 continue;
             }
             if !meta.is_file() {
@@ -249,6 +278,7 @@ pub fn enumerate_soundtrack_tracks(soundtrack_dir: &Path) -> Result<SoundtrackAl
                     .cmp(&b.track_number.unwrap_or(u32::MAX))
             })
             .then_with(|| natural_cmp(&a.title, &b.title))
+            .then_with(|| a.title.cmp(&b.title))
             .then_with(|| a.format.cmp(&b.format))
             .then_with(|| a.relative_path.cmp(&b.relative_path))
     });
@@ -351,7 +381,7 @@ fn parse_filename_disc_track(stem: &str) -> (Option<u32>, Option<u32>) {
 
 fn compare_groups(a: &[String], b: &[String]) -> Ordering {
     for (sa, sb) in a.iter().zip(b.iter()) {
-        let ord = natural_cmp(sa, sb);
+        let ord = natural_cmp(sa, sb).then_with(|| sa.cmp(sb));
         if ord != Ordering::Equal {
             return ord;
         }
@@ -584,5 +614,68 @@ mod tests {
         assert!(!album.is_launchable());
         assert_eq!(album.len(), 1);
         assert_eq!(album.tracks[0].relative_path, "01 - RealTrack.ogg");
+    }
+
+    #[test]
+    fn sorts_mixed_numbered_unnumbered_and_grouped_format_subfolders_deterministically() {
+        let tmp = TempDir::new("mixed-ordering");
+        let ost_dir = tmp.path().join("Lib/steamapps/music/Mixed OST");
+
+        write_file(&ost_dir.join("Bonus 10.mp3"), b"b10");
+        write_file(&ost_dir.join("Bonus 2.mp3"), b"b2");
+        write_file(&ost_dir.join("Track 10.mp3"), b"t10");
+        write_file(&ost_dir.join("Track 2.mp3"), b"t2");
+        write_file(&ost_dir.join("Track 01.flac"), b"t1f");
+        write_file(&ost_dir.join("Track 01.mp3"), b"t1m");
+        write_file(&ost_dir.join("FLAC/Disc 2/01 - Encore.flac"), b"fd2");
+        write_file(&ost_dir.join("FLAC/Disc 1/01 - Opening.flac"), b"fd1");
+        write_file(&ost_dir.join("MP3/Disc 1/01 - Opening.mp3"), b"md1");
+
+        let album = enumerate_soundtrack_tracks(&ost_dir).expect("enumerate mixed ost");
+        let rels: Vec<&str> = album.tracks.iter().map(|t| t.relative_path.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec![
+                "Track 01.mp3",
+                "Track 01.flac",
+                "Track 2.mp3",
+                "Track 10.mp3",
+                "Bonus 2.mp3",
+                "Bonus 10.mp3",
+                "FLAC/Disc 1/01 - Opening.flac",
+                "FLAC/Disc 2/01 - Encore.flac",
+                "MP3/Disc 1/01 - Opening.mp3",
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_soundtrack_dir_and_symlink_cycles_are_handled_safely() {
+        let tmp = TempDir::new("empty-and-symlink");
+        let empty_ost = tmp.path().join("Lib/steamapps/music/Empty OST");
+        fs::create_dir_all(&empty_ost).expect("create empty ost");
+        let empty_album = enumerate_soundtrack_tracks(&empty_ost).expect("enumerate empty ost");
+        assert!(empty_album.is_empty());
+        assert_eq!(empty_album.total_bytes(), 0);
+
+        let cyclic_ost = tmp.path().join("Lib/steamapps/music/Cyclic OST");
+        write_file(&cyclic_ost.join("01 - Safe.mp3"), b"safe");
+        let loop_link = cyclic_ost.join("Disc 1/loop_self");
+        fs::create_dir_all(loop_link.parent().unwrap()).expect("create disc dir");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&cyclic_ost, &loop_link).expect("create symlink loop");
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&cyclic_ost, &loop_link).is_err() {
+                return;
+            }
+        }
+
+        let album = enumerate_soundtrack_tracks(&cyclic_ost).expect("enumerate cyclic ost");
+        assert_eq!(album.len(), 1);
+        assert_eq!(album.tracks[0].relative_path, "01 - Safe.mp3");
     }
 }
