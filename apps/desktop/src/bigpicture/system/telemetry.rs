@@ -1,7 +1,20 @@
 //! Read-only Odin telemetry. No service, account or wireless profile identifiers.
 use super::SystemStatus;
 use i18n::t;
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Read-only Armada charging/battery ETA helper binary on Odin 3.
+pub(crate) const ARMADA_CHARGING_ETA_BIN: &str = "/usr/libexec/armada/armada-steam-charging-eta";
+const CHARGING_ETA_CACHE_TTL: Duration = Duration::from_secs(15);
+const CHARGING_ETA_TIMEOUT: Duration = Duration::from_millis(800);
+const CHARGING_ETA_POLL_STEP: Duration = Duration::from_millis(25);
+const CHARGING_ETA_MAX_BYTES: u64 = 512;
+const CHARGING_ETA_MAX_SECS: u32 = 604_800; // 7 days upper bound
+const CHARGING_ETA_MAX_MINS: u32 = CHARGING_ETA_MAX_SECS / 60;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Charge {
@@ -340,6 +353,34 @@ impl SystemStatus {
                 }
             }
         }
+    }
+
+    pub(crate) fn airplane_mode_is_on(&self) -> Option<bool> {
+        match self.controls.radios.airplane_mode {
+            super::controls::RadioState::On => Some(true),
+            super::controls::RadioState::Off => Some(false),
+            super::controls::RadioState::Unavailable => None,
+            super::controls::RadioState::Unknown => {
+                if self.health.wifi_details.airplane_mode {
+                    Some(true)
+                } else if self.health.wifi != Wifi::Unknown || self.health.bluetooth.power != BluetoothPower::Unknown {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Non-blocking charging/remaining battery ETA in seconds from
+    /// `/usr/libexec/armada/armada-steam-charging-eta`, falling back to sysfs
+    /// `Details.seconds` when unavailable. Never blocks the UI thread.
+    pub(crate) fn charging_eta_secs(&self, ctx: Option<&egui::Context>) -> Option<u32> {
+        let sysfs_fallback = match self.health.battery {
+            Battery::Present { details, .. } if !details.fault => details.seconds,
+            _ => None,
+        };
+        read_armada_charging_eta_async(ctx).or(sysfs_fallback)
     }
 
     /// A connectivity glyph, not an estimate of signal strength or Internet access.
@@ -804,5 +845,278 @@ fn minute_at(secs: u64) -> (u64, u64) {
     (secs / 60, 60 - secs % 60)
 }
 
+fn validate_eta_secs(secs: u64) -> Option<u32> {
+    if secs == 0
+        || secs == 65_535
+        || secs == u64::from(u32::MAX)
+        || secs > u64::from(CHARGING_ETA_MAX_SECS)
+    {
+        return None;
+    }
+    u32::try_from(secs).ok()
+}
+
+fn validate_eta_mins(mins: u64) -> Option<u32> {
+    if mins == 0
+        || mins == 65_535
+        || mins == u64::from(u32::MAX)
+        || mins > u64::from(CHARGING_ETA_MAX_MINS)
+    {
+        return None;
+    }
+    validate_eta_secs(mins.saturating_mul(60))
+}
+
+/// Pure parser for `/usr/libexec/armada/armada-steam-charging-eta` stdout.
+///
+/// Accepts plain integer minutes (`"45"`), suffixed forms (`"45m"`, `"45 min"`,
+/// `"1h 30m"`, `"2h"`, `"1:30"`), and simple `key=value` / JSON payloads
+/// (`minutes=45`, `eta_secs=2700`, `{"minutes": 45}`), returning seconds.
+/// Rejects empty, malformed, negative, zero, oversized, and 16/32-bit
+/// wraparound sentinel values (`65535`, `4294967295`).
+pub(crate) fn parse_charging_eta_output(raw: &str) -> Option<u32> {
+    if raw.len() > CHARGING_ETA_MAX_BYTES as usize {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t') {
+        return None;
+    }
+    let first_line = trimmed.lines().next()?.trim();
+    if first_line.is_empty() {
+        return None;
+    }
+    let lower = first_line.to_ascii_lowercase();
+    if matches!(lower.as_str(), "n/a" | "na" | "none" | "unknown" | "--" | "-" | "unavailable" | "full") {
+        return None;
+    }
+
+    // JSON object payload (e.g. {"minutes":45} or {"eta_secs":2700})
+    if first_line.starts_with('{') && first_line.ends_with('}') {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(first_line) {
+            for key in ["eta_secs", "seconds", "remaining_secs"] {
+                if let Some(secs) = val.get(key).and_then(|v| v.as_u64()) {
+                    return validate_eta_secs(secs);
+                }
+            }
+            for key in ["eta_minutes", "minutes", "eta_mins", "mins"] {
+                if let Some(mins) = val.get(key).and_then(|v| v.as_u64()) {
+                    return validate_eta_mins(mins);
+                }
+            }
+            return None;
+        }
+        return None;
+    }
+
+    // key=value payload (e.g. "minutes=45" or "eta_secs=2700")
+    if let Some((k, v)) = lower.split_once('=') {
+        let k = k.trim();
+        let v = v.trim();
+        let num = v.parse::<u64>().ok()?;
+        return match k {
+            "s" | "sec" | "secs" | "seconds" | "eta_secs" | "remaining_secs" => validate_eta_secs(num),
+            "m" | "min" | "mins" | "minutes" | "eta_minutes" | "eta_mins" => validate_eta_mins(num),
+            _ => None,
+        };
+    }
+
+    // Plain integer minutes (e.g. "45")
+    if let Ok(mins) = lower.parse::<u64>() {
+        return validate_eta_mins(mins);
+    }
+
+    // H:MM format (e.g. "1:30")
+    if let Some((h_str, m_str)) = lower.split_once(':') {
+        if !m_str.contains(':') && m_str.len() == 2 {
+            let h = h_str.trim().parse::<u64>().ok()?;
+            let m = m_str.trim().parse::<u64>().ok()?;
+            if m < 60 {
+                return validate_eta_mins(h.saturating_mul(60).saturating_add(m));
+            }
+        }
+        return None;
+    }
+
+    // Suffixed human-readable forms: "1h 30m", "1h30m", "2h", "45m", "45 min", "90s"
+    let compact: String = lower.split_whitespace().collect();
+    if let Some(secs_str) = compact
+        .strip_suffix("seconds")
+        .or_else(|| compact.strip_suffix("secs"))
+        .or_else(|| compact.strip_suffix("sec"))
+        .or_else(|| compact.strip_suffix('s'))
+        && let Ok(secs) = secs_str.parse::<u64>()
+    {
+        return validate_eta_secs(secs);
+    }
+    if let Some((h_part, rest)) = compact.split_once('h') {
+        let h = h_part.parse::<u64>().ok()?;
+        let rest = rest.trim_start_matches("rs").trim_start_matches('r');
+        let m = if rest.is_empty() {
+            0
+        } else {
+            let m_str = rest
+                .strip_suffix("minutes")
+                .or_else(|| rest.strip_suffix("mins"))
+                .or_else(|| rest.strip_suffix("min"))
+                .or_else(|| rest.strip_suffix('m'))?;
+            m_str.parse::<u64>().ok()?
+        };
+        if m < 60 {
+            return validate_eta_mins(h.saturating_mul(60).saturating_add(m));
+        }
+        return None;
+    }
+    if let Some(m_str) = compact
+        .strip_suffix("minutes")
+        .or_else(|| compact.strip_suffix("mins"))
+        .or_else(|| compact.strip_suffix("min"))
+        .or_else(|| compact.strip_suffix('m'))
+        && let Ok(mins) = m_str.parse::<u64>()
+    {
+        return validate_eta_mins(mins);
+    }
+
+    None
+}
+
+#[derive(Default)]
+struct ChargingEtaCache {
+    last_probe: Option<Instant>,
+    in_flight: bool,
+    eta_secs: Option<u32>,
+}
+
+static CHARGING_ETA_CACHE: OnceLock<Mutex<ChargingEtaCache>> = OnceLock::new();
+
+fn run_charging_eta_helper_blocking() -> Option<u32> {
+    let bin = Path::new(ARMADA_CHARGING_ETA_BIN);
+    if !bin.is_file() {
+        return None;
+    }
+    let mut child = Command::new(bin)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + CHARGING_ETA_TIMEOUT;
+    let exited_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(CHARGING_ETA_POLL_STEP);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !exited_ok {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(128);
+    child
+        .stdout
+        .take()?
+        .take(CHARGING_ETA_MAX_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > CHARGING_ETA_MAX_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(buf).ok()?;
+    parse_charging_eta_output(&text)
+}
+
+/// Asynchronous off-thread reader for `/usr/libexec/armada/armada-steam-charging-eta`.
+/// Returns the last cached reading immediately without ever blocking the UI thread,
+/// spawning at most one bounded-timeout background probe per TTL window.
+pub(crate) fn read_armada_charging_eta_async(ctx: Option<&egui::Context>) -> Option<u32> {
+    let lock = CHARGING_ETA_CACHE.get_or_init(|| Mutex::new(ChargingEtaCache::default()));
+    let (cached, should_spawn) = {
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = st
+            .last_probe
+            .is_none_or(|t| t.elapsed() >= CHARGING_ETA_CACHE_TTL);
+        let spawn = stale && !st.in_flight && Path::new(ARMADA_CHARGING_ETA_BIN).is_file();
+        if spawn {
+            st.in_flight = true;
+        }
+        (st.eta_secs, spawn)
+    };
+    if should_spawn {
+        let wake_ctx = ctx.cloned();
+        let spawned = std::thread::Builder::new()
+            .name("armada-charging-eta".into())
+            .spawn(move || {
+                let result = run_charging_eta_helper_blocking();
+                if let Some(lock) = CHARGING_ETA_CACHE.get() {
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.eta_secs = result;
+                    st.last_probe = Some(Instant::now());
+                    st.in_flight = false;
+                }
+                if let Some(c) = wake_ctx {
+                    c.request_repaint();
+                }
+            });
+        if spawned.is_err() {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.in_flight = false;
+            st.last_probe = Some(Instant::now());
+        }
+    }
+    cached
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod charging_eta_tests {
+    use super::*;
+
+    #[test]
+    fn parse_charging_eta_accepts_valid_minutes_and_formatted_durations() {
+        assert_eq!(parse_charging_eta_output("45"), Some(2700));
+        assert_eq!(parse_charging_eta_output(" 90 \n"), Some(5400));
+        assert_eq!(parse_charging_eta_output("45m"), Some(2700));
+        assert_eq!(parse_charging_eta_output("45 min"), Some(2700));
+        assert_eq!(parse_charging_eta_output("1h 30m"), Some(5400));
+        assert_eq!(parse_charging_eta_output("2h"), Some(7200));
+        assert_eq!(parse_charging_eta_output("1:30"), Some(5400));
+        assert_eq!(parse_charging_eta_output("minutes=35"), Some(2100));
+        assert_eq!(parse_charging_eta_output("eta_secs=1800"), Some(1800));
+        assert_eq!(parse_charging_eta_output("{\"minutes\": 25}"), Some(1500));
+        assert_eq!(parse_charging_eta_output("{\"eta_secs\": 3600}"), Some(3600));
+    }
+
+    #[test]
+    fn parse_charging_eta_rejects_empty_malformed_and_wraparound_sentinels() {
+        assert_eq!(parse_charging_eta_output(""), None);
+        assert_eq!(parse_charging_eta_output("   \n"), None);
+        assert_eq!(parse_charging_eta_output("0"), None);
+        assert_eq!(parse_charging_eta_output("-15"), None);
+        assert_eq!(parse_charging_eta_output("N/A"), None);
+        assert_eq!(parse_charging_eta_output("unknown"), None);
+        assert_eq!(parse_charging_eta_output("--"), None);
+        assert_eq!(parse_charging_eta_output("65535"), None);
+        assert_eq!(parse_charging_eta_output("4294967295"), None);
+        assert_eq!(parse_charging_eta_output("eta_secs=65535"), None);
+        assert_eq!(parse_charging_eta_output("eta_secs=4294967295"), None);
+        assert_eq!(parse_charging_eta_output("99999999"), None);
+        assert_eq!(parse_charging_eta_output("1:75"), None);
+        assert_eq!(parse_charging_eta_output("garbage text"), None);
+        let oversized = "1".repeat(600);
+        assert_eq!(parse_charging_eta_output(&oversized), None);
+    }
+}

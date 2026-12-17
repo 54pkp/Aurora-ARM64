@@ -8,10 +8,12 @@ use super::menu::{
 };
 use super::nav_sound::{self, Cue};
 use super::steam_skin_panels::{self, SteamSkinPalette};
+use super::steam_skin_widgets;
 use super::system::color_adjust::{
     ColorPreset, DisplayColorEngine, MAX_TEMPERATURE_K, MAX_VIBRANCY, MIN_TEMPERATURE_K, MIN_VIBRANCY,
 };
 use super::system::display_ergonomics::{HDR_NIGHT_MODE_BYPASS_NOTICE, NightModeConfig};
+use super::system::recording::RecordingManager;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use super::system::panel_refresh::{self, OdinRefreshRate};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -328,6 +330,8 @@ pub struct QuickAccess {
     controls: host_controls::Panel,
     perf_profile: perf_profile::Panel,
     perf_status: perf_status::Panel,
+    recording: RecordingManager,
+    recording_notice: Option<String>,
     opened: f64,
     closing: Option<f64>,
     pending: PendingInput,
@@ -387,6 +391,8 @@ impl QuickAccess {
             controls: host_controls::Panel::default(),
             perf_profile: perf_profile::Panel::default(),
             perf_status: perf_status::Panel::default(),
+            recording: RecordingManager::load_or_default(),
+            recording_notice: None,
             opened: now,
             closing: None,
             pending: PendingInput::default(),
@@ -965,7 +971,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         download.as_ref().map_or(0.0, |d| if d.verifying() { 82.0 * s } else { 146.0 * s })
     };
     let pinned = banner_height > 0.0 && content_pane.bottom() - banner_top - banner_height >= 140.0 * s;
-    let footer = (16.0 * s).min((content_pane.bottom() - banner_top) * 0.1);
+    let footer = qam_footer_height(content_pane.bottom() - banner_top, s, steam_skin);
     let body_top = banner_top + if pinned { banner_height } else { 0.0 };
     let viewport = Rect::from_min_max(pos2(content_pane.left(), body_top), pos2(content_pane.right(), content_pane.bottom() - footer));
     let body_clip = viewport.intersect(screen);
@@ -1027,7 +1033,17 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             Section::System => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 drawer.controls.show(&mut rows, bp, f, step);
-                system_rows(&mut rows, bp, f, step, steam_skin, &palette, &mut drawer.night_mode)
+                system_rows(
+                    &mut rows,
+                    bp,
+                    f,
+                    step,
+                    steam_skin,
+                    &palette,
+                    &mut drawer.night_mode,
+                    &mut drawer.recording,
+                    &mut drawer.recording_notice,
+                )
             }
             Section::Performance => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1116,6 +1132,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             16.0 * s,
             palette.qam_panel_bg,
         );
+        let footer_rect = Rect::from_min_max(
+            pos2(content_pane.left(), content_pane.bottom() - footer),
+            pos2(panel.right(), content_pane.bottom()),
+        );
+        paint_steam_qam_footer(&ui.painter().with_clip_rect(screen), footer_rect, &theme, &palette, pad_mode, s);
     }
     #[cfg(target_os = "linux")]
     let fallback_focus = if decky_subpage {
@@ -1633,15 +1654,7 @@ pub(super) fn qa_toggle(
         let rect = rows.next_rect(48.0);
         let clip = if rows.active { rows.clip } else { Rect::NOTHING };
         let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
-        steam_skin_panels::paint_qam_toggle_row(
-            rows.ui.painter(),
-            rect,
-            label,
-            if on { 1.0 } else { 0.0 },
-            hit.focused,
-            rows.s,
-            &palette,
-        );
+        paint_steam_sp_toggle_row(rows.ui.painter(), rect, label, on, hit.focused, rows.s, &palette);
         (rect, hit.activated)
     } else {
         let rect = rows.next_rect(56.0);
@@ -1683,18 +1696,18 @@ fn qa_notch_slider(
         let clip = if rows.active { rows.clip } else { Rect::NOTHING };
         let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
         let palette = SteamSkinPalette::steam_deck_dark();
-        let geom = steam_skin_panels::paint_notch_slider(
+        let frac = selected as f32 / (count - 1) as f32;
+        let bar = paint_steam_sp_slider_row(
             rows.ui.painter(),
             rect,
             label,
             value_text,
-            count,
-            selected,
+            frac,
             hit.focused,
             s,
             &palette,
         );
-        (hit, geom.track_rect)
+        (hit, bar)
     } else {
         let hit = rows.tile(item, rect);
         let p = rows.ui.painter();
@@ -1775,16 +1788,117 @@ fn toggle_row(
     let rect = rows.next_rect(48.0);
     let clip = if rows.active { rows.clip } else { Rect::NOTHING };
     let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
-    steam_skin_panels::paint_qam_toggle_row(
-        rows.ui.painter(),
-        rect,
-        label,
-        if on { 1.0 } else { 0.0 },
-        hit.focused,
-        rows.s,
-        palette,
-    );
+    paint_steam_sp_toggle_row(rows.ui.painter(), rect, label, on, hit.focused, rows.s, palette);
     hit.activated
+}
+
+fn paint_steam_sp_toggle_row(
+    p: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    on: bool,
+    focused: bool,
+    s: f32,
+    palette: &SteamSkinPalette,
+) {
+    let bg = if focused { palette.focus_fill } else { palette.value_pill_bg };
+    let fg = if focused { palette.focus_text } else { palette.text_primary };
+    p.rect_filled(rect, paint::radius(4.0 * s), bg);
+    let pad = 12.0 * s;
+    let inner = Rect::from_min_max(pos2(rect.left() + pad, rect.top()), pos2(rect.right() - pad, rect.bottom()));
+    let pill = steam_skin_widgets::toggle_track_rect(inner, s);
+    let label_max_w = (pill.left() - inner.left() - 10.0 * s).max(20.0);
+    paint::line(
+        p,
+        pos2(inner.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        w::font_semibold(16.0 * s),
+        fg,
+        label_max_w,
+    );
+    steam_skin_widgets::paint_sp_toggle_pill(p, pill, on, focused, s);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_steam_sp_slider_row(
+    p: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    value_text: &str,
+    fraction: f32,
+    focused: bool,
+    s: f32,
+    palette: &SteamSkinPalette,
+) -> Rect {
+    let bg = if focused { palette.focus_fill } else { palette.value_pill_bg };
+    let fg = if focused { palette.focus_text } else { palette.text_primary };
+    let val_fg = if focused { palette.focus_subtext } else { palette.text_secondary };
+    p.rect_filled(rect, paint::radius(4.0 * s), bg);
+    let pad = 12.0 * s;
+    let header_y = rect.top() + 20.0 * s;
+    paint::line(
+        p,
+        pos2(rect.left() + pad, header_y),
+        Align2::LEFT_CENTER,
+        label,
+        w::font_semibold(16.0 * s),
+        fg,
+        (rect.width() - pad * 2.0 - 72.0 * s).max(24.0),
+    );
+    p.text(
+        pos2(rect.right() - pad, header_y),
+        Align2::RIGHT_CENTER,
+        value_text,
+        w::font_medium(15.0 * s),
+        val_fg,
+    );
+    let track_h = (6.0 * s).max(4.0);
+    let bar = Rect::from_min_size(
+        pos2(rect.left() + pad, rect.bottom() - 18.0 * s - track_h * 0.5),
+        vec2((rect.width() - pad * 2.0).max(1.0), track_h),
+    );
+    steam_skin_widgets::paint_sp_slider_track(p, bar, fraction.clamp(0.0, 1.0), focused, s);
+    bar
+}
+
+fn paint_steam_qam_footer(
+    p: &egui::Painter,
+    rect: Rect,
+    theme: &Theme,
+    palette: &SteamSkinPalette,
+    pad_mode: bool,
+    s: f32,
+) {
+    // Verbatim sp.css .QuickAccessFooter solid #000000 background under SteamGameMode.
+    p.rect_filled(rect, 0.0, Color32::BLACK);
+    p.line_segment(
+        [rect.left_top(), rect.right_top()],
+        Stroke::new(1.0 * s, palette.divider_hairline),
+    );
+    let hint_scale = (s * 0.72).clamp(0.55, 1.35);
+    let (accept_key, back_key) = if pad_mode { ("A", "B") } else { ("Enter", "Esc") };
+    let mut x = rect.left() + 14.0 * s;
+    let cy = rect.center().y;
+    for (glyph, label) in [(accept_key, t!("Select")), (back_key, t!("Back"))] {
+        let g = paint::glyph(p, theme, pos2(x, cy), glyph, false, hint_scale, 0.0);
+        x = g.right() + 6.0 * s;
+        let text_w = (rect.right() - x - 12.0 * s).max(0.0);
+        if text_w > 12.0 {
+            paint::line(p, pos2(x, cy), Align2::LEFT_CENTER, label, w::font_medium(14.5 * s), palette.text_secondary, text_w);
+            x += (label.len() as f32 * 7.5 * s).min(text_w) + 18.0 * s;
+        }
+    }
+}
+
+fn qam_footer_height(avail_h: f32, s: f32, steam_skin: bool) -> f32 {
+    if steam_skin {
+        (steam_skin_panels::QAM_FOOTER_HEIGHT * s)
+            .max(40.0)
+            .min((avail_h * 0.25).max(0.0))
+    } else {
+        (16.0 * s).min((avail_h * 0.1).max(0.0))
+    }
 }
 
 fn section_caption(rows: &mut DrawerRows<'_>, steam_skin: bool, palette: &SteamSkinPalette, title: &str) {
@@ -1839,6 +1953,7 @@ fn legacy_device_rows(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &Frame<
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn system_rows(
     rows: &mut DrawerRows<'_>,
     bp: &mut BigPicture,
@@ -1847,9 +1962,75 @@ fn system_rows(
     steam_skin: bool,
     palette: &SteamSkinPalette,
     night_mode: &mut NightModeConfig,
+    recording: &mut RecordingManager,
+    recording_notice: &mut Option<String>,
 ) -> bool {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     legacy_device_rows(rows, bp, f, step);
+    let shared = f.app.shared_flags();
+    let flags = *shared.lock().unwrap_or_else(|e| e.into_inner());
+    if toggle_row(
+        rows,
+        steam_skin,
+        palette,
+        qa_id("quick-dnd"),
+        icons::BELL,
+        t!("Do Not Disturb"),
+        flags.do_not_disturb,
+    ) {
+        shared.lock().unwrap_or_else(|e| e.into_inner()).do_not_disturb = !flags.do_not_disturb;
+        play_sound(bp, f, Cue::Confirm);
+        f.app.refresh_popups();
+        rows.ui.ctx().request_repaint();
+    }
+    if qa_button(
+        rows,
+        qa_id("reorder-controllers"),
+        icons::CONTROLLER,
+        t!("Reorder controllers"),
+        icons::CARET_RIGHT,
+        false,
+    ) {
+        play_sound(bp, f, Cue::Confirm);
+        bp.open_settings_at(settings::CONTROLLER, f.now);
+        return true;
+    }
+    rows.separator();
+    section_caption(rows, steam_skin, palette, t!("Game Recording"));
+    let now_unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if recording.is_recording() {
+        let elapsed = recording.elapsed_secs(now_unix_secs);
+        let badge = format!("{} · {}:{:02}", t!("Recording active"), elapsed / 60, elapsed % 60);
+        if qa_button(rows, qa_id("recording-toggle"), icons::STOP, t!("Stop recording"), &badge, true) {
+            play_sound(bp, f, Cue::Confirm);
+            match recording.stop_and_save() {
+                Ok(_) => *recording_notice = None,
+                Err(err) => *recording_notice = Some(err.to_owned()),
+            }
+            rows.ui.ctx().request_repaint();
+        }
+    } else if qa_button(rows, qa_id("recording-toggle"), icons::PLAY, t!("Start recording"), "", false) {
+        play_sound(bp, f, Cue::Confirm);
+        match recording.start_manual(f.app.state.playing, now_unix_secs) {
+            Ok(()) => *recording_notice = None,
+            Err(err) => *recording_notice = Some(err.to_owned()),
+        }
+        rows.ui.ctx().request_repaint();
+    }
+    if qa_button(rows, qa_id("recording-save-30s"), icons::DOWNLOAD, t!("Save 30s clip"), "", false) {
+        play_sound(bp, f, Cue::Confirm);
+        match recording.save_recent_clip(30, f.app.state.playing) {
+            Ok(_) => *recording_notice = None,
+            Err(err) => *recording_notice = Some(err.to_owned()),
+        }
+        rows.ui.ctx().request_repaint();
+    }
+    if let Some(notice) = recording_notice.as_deref() {
+        rows.note(notice);
+    }
+    rows.separator();
     section_caption(rows, steam_skin, palette, t!("Display"));
     let hdr_active = hdr_env_active();
     let nm_eval = night_mode.evaluate(0, hdr_active);
@@ -1970,19 +2151,18 @@ fn level(
         let hit = writable.then(|| rows.focus.item(rows.ui, item, rect, clip, rows.place));
         let focused = hit.as_ref().is_some_and(|h| h.focused);
         let palette = SteamSkinPalette::steam_deck_dark();
-        let selected_notch = ((usize::from(current.unwrap_or(0).min(100)) + 5) / 10).min(10);
-        let geom = steam_skin_panels::paint_notch_slider(
+        let frac = f32::from(current.unwrap_or(0).min(100)) / 100.0;
+        let bar = paint_steam_sp_slider_row(
             rows.ui.painter(),
             rect,
             label,
             &value,
-            11,
-            selected_notch,
+            frac,
             focused,
             s,
             &palette,
         );
-        (hit, geom.track_rect)
+        (hit, bar)
     } else {
         let hit = writable.then(|| rows.tile(item, rect));
         let p = rows.ui.painter();
@@ -3060,4 +3240,13 @@ fn steam_qam_banner_top_gives_12s_clearance_below_header() {
     assert!((steam_top - (tabs_bottom + 12.0 * s)).abs() < 1e-3);
     assert!((aurora_top - (tabs_bottom + 24.0 * s)).abs() < 1e-3);
     assert_eq!(qam_banner_top(1070.0, 1080.0, s, true), 1080.0);
+}
+
+#[cfg(test)]
+#[test]
+fn steam_qam_footer_reserves_40px_floor_while_aurora_default_stays_unchanged() {
+    let steam_h = qam_footer_height(600.0, 1.0, true);
+    assert!(steam_h >= 40.0, "SteamGameMode QAM footer must be >= 40px, got {steam_h}");
+    let aurora_h = qam_footer_height(600.0, 1.0, false);
+    assert!((aurora_h - 16.0).abs() < 1e-3, "AuroraDefault QAM footer must stay untouched at 16px");
 }

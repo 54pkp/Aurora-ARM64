@@ -1038,18 +1038,18 @@ fn run(shared: Shared, mut host: impl Backend) {
     let (lock, cv) = &*shared;
     loop {
         let job = {
-            let mut state = lock.lock().unwrap();
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             while !state.shutdown && (state.queued.empty() || !state.current()) {
-                state = cv.wait(state).unwrap();
+                state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
             }
             if state.shutdown {
                 return;
             }
             state.next()
         };
-        let result = execute(&mut host, &job, || lock.lock().unwrap().running());
+        let result = execute(&mut host, &job, || lock.lock().unwrap_or_else(|e| e.into_inner()).running());
         let ctx = {
-            let mut state = lock.lock().unwrap();
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             if state.shutdown {
                 return;
             }
@@ -1066,18 +1066,18 @@ fn run_fast(shared: Shared, mut host: impl Backend) {
     let (lock, cv) = &*shared;
     loop {
         let job = {
-            let mut state = lock.lock().unwrap();
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             while !state.shutdown && (!state.has_fast_work() || !state.current()) {
-                state = cv.wait(state).unwrap();
+                state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
             }
             if state.shutdown {
                 return;
             }
             state.next_fast()
         };
-        let result = execute(&mut host, &job, || lock.lock().unwrap().running_fast());
+        let result = execute(&mut host, &job, || lock.lock().unwrap_or_else(|e| e.into_inner()).running_fast());
         let ctx = {
-            let mut state = lock.lock().unwrap();
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             if state.shutdown {
                 return;
             }
@@ -1098,18 +1098,18 @@ fn run_slow(shared: Shared, mut host: impl Backend) {
     let (lock, cv) = &*shared;
     loop {
         let (job, audio_gen, light_gen) = {
-            let mut state = lock.lock().unwrap();
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             while !state.shutdown && (!state.has_slow_work() || !state.current()) {
-                state = cv.wait(state).unwrap();
+                state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
             }
             if state.shutdown {
                 return;
             }
             state.next_slow()
         };
-        let result = execute(&mut host, &job, || lock.lock().unwrap().running());
+        let result = execute(&mut host, &job, || lock.lock().unwrap_or_else(|e| e.into_inner()).running());
         let ctx = {
-            let mut state = lock.lock().unwrap();
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             if state.shutdown {
                 return;
             }
@@ -1142,7 +1142,7 @@ impl Default for SystemMonitor {
 
 impl Drop for SystemMonitor {
     fn drop(&mut self) {
-        let mut state = self.shared.0.lock().unwrap();
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         state.shutdown = true;
         state.queued = Job::default();
         state.active_fast = Job::default();
@@ -1155,7 +1155,7 @@ impl SystemMonitor {
     /// Bind once at launcher construction, before the first snapshot.
     pub(crate) fn bind_resume(&self, input: crate::odin_resume::Input) {
         let stamp = input.stamp();
-        self.shared.0.lock().unwrap().resume = Some((input, stamp));
+        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).resume = Some((input, stamp));
     }
 
     pub fn is_steam_deck(&self) -> bool {
@@ -1181,7 +1181,7 @@ impl SystemMonitor {
                 .iter()
                 .any(|k| std::env::var_os(k).is_some());
         if probe_or_demo {
-            self.shared.0.lock().unwrap().unavailable = true;
+            self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).unavailable = true;
             return;
         }
         // Defer DMI/input/EDID hardware discovery onto a one-shot async thread so
@@ -1212,7 +1212,7 @@ impl SystemMonitor {
                     }
                 } else {
                     let ctx = {
-                        let mut s = shared.0.lock().unwrap();
+                        let mut s = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                         s.unavailable = true;
                         s.queued = Job::default();
                         std::mem::take(&mut s.wake)
@@ -1224,13 +1224,13 @@ impl SystemMonitor {
             })
             .is_err();
         if failed {
-            self.shared.0.lock().unwrap().unavailable = true;
+            self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).unavailable = true;
         }
     }
 
     fn update(&mut self, ctx: Option<&egui::Context>, f: impl FnOnce(&mut State)) {
         self.start();
-        let mut s = self.shared.0.lock().unwrap();
+        let mut s = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         if s.unavailable || s.shutdown || !s.current() {
             return;
         }
@@ -1310,7 +1310,7 @@ impl SystemMonitor {
             }
         });
         let (mut status, retry) = {
-            let state = self.shared.0.lock().unwrap();
+            let state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             if !state.current() {
                 return SystemStatus { clock: "--:--".into(), secs_until_next_minute: 60, ..Default::default() };
             }
@@ -1345,7 +1345,7 @@ impl SystemMonitor {
     /// Ignore both cached data and in-flight samples across suspend. The
     /// next visible snapshot will request a fresh read without opening UI.
     pub fn invalidate_status(&self) {
-        let mut state = self.shared.0.lock().unwrap();
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         // Workers own active/active_fast until complete(). Once emptied,
         // old jobs cannot publish data or initiate another queued write.
         state.active = Job::default();
@@ -1509,10 +1509,143 @@ impl SystemMonitor {
         self.queue_radio(RadioRequest::Bluetooth(enable), ctx);
     }
 
-    #[allow(dead_code)]
     pub fn set_airplane_mode(&mut self, enable: bool, ctx: &egui::Context) {
         self.queue_radio(RadioRequest::Airplane(enable), ctx);
     }
+
+    /// Triggers a bounded, strictly `hci*`-only Bluetooth quick-connect off-thread
+    /// so paired Bluetooth peripherals reconnect without ever touching Wi-Fi (`phy0`)
+    /// or blocking the UI thread.
+    pub fn quick_connect_bluetooth(&mut self, adapter: &str, mac: Option<&str>, ctx: &egui::Context) -> bool {
+        use super::bluez_manager;
+        if !bluez_manager::is_valid_hci_adapter(adapter) {
+            return false;
+        }
+        let prevalidated_cmd = match mac {
+            Some(addr) => match build_hci_quick_connect_cmd(adapter, addr) {
+                Ok(cmd) => Some(cmd),
+                Err(_) => return false,
+            },
+            None => None,
+        };
+        let wake = ctx.clone();
+        let shared = Arc::clone(&self.shared);
+        let adapter_owned = adapter.to_owned();
+        std::thread::Builder::new()
+            .name("bp-bt-quick-conn".into())
+            .spawn(move || {
+                let cmd_opt = match prevalidated_cmd {
+                    Some(cmd) => Some(cmd),
+                    None => pick_first_paired_bt_connect_cmd(&adapter_owned),
+                };
+                if let Some(cmd) = cmd_opt {
+                    let _ = run_bounded_bt_cmd(&cmd, Duration::from_secs(3));
+                }
+                {
+                    let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if !st.shutdown && !st.unavailable {
+                        st.queued.read_radios = true;
+                        st.queued.read_sysfs = true;
+                        if !st.wake.contains(&wake) {
+                            st.wake.push(wake.clone());
+                        }
+                        shared.1.notify_all();
+                    }
+                }
+                wake.request_repaint_of(egui::ViewportId::ROOT);
+            })
+            .is_ok()
+    }
+}
+
+/// Validates that `adapter` is strictly `hci*` and `mac` is a valid Bluetooth MAC,
+/// returning a guarded `bluetoothctl connect <MAC>` argv command. Never touches Wi-Fi.
+pub(crate) fn build_hci_quick_connect_cmd(
+    adapter: &str,
+    mac: &str,
+) -> Result<super::bluez_manager::ArgvCommand, super::bluez_manager::BluezError> {
+    use super::bluez_manager;
+    if !bluez_manager::is_valid_hci_adapter(adapter) {
+        return Err(bluez_manager::BluezError::InvalidAdapter(adapter.to_owned()));
+    }
+    let cmd = bluez_manager::build_connect_cmd(mac)?;
+    bluez_manager::validate_safe_radio_command(&cmd, &[])?;
+    Ok(cmd)
+}
+
+fn run_bounded_bt_cmd(cmd: &super::bluez_manager::ArgvCommand, timeout: Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let program = if cmd.program == "bluetoothctl" && std::path::Path::new("/usr/bin/bluetoothctl").is_file() {
+        "/usr/bin/bluetoothctl"
+    } else {
+        cmd.program.as_str()
+    };
+    let mut child = Command::new(program)
+        .args(&cmd.args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    let exited_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !exited_ok {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(512);
+    child.stdout.take()?.take(32 * 1024).read_to_end(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+fn pick_first_paired_bt_connect_cmd(adapter: &str) -> Option<super::bluez_manager::ArgvCommand> {
+    use super::bluez_manager;
+    if !bluez_manager::is_valid_hci_adapter(adapter) {
+        return None;
+    }
+    let paired_cmd = bluez_manager::ArgvCommand::new("bluetoothctl", ["devices", "Paired"]);
+    bluez_manager::validate_safe_radio_command(&paired_cmd, &[]).ok()?;
+    let paired_out = run_bounded_bt_cmd(&paired_cmd, Duration::from_millis(1200))?;
+    let paired = bluez_manager::parse_bluetoothctl_devices(&paired_out);
+
+    let connected_cmd = bluez_manager::ArgvCommand::new("bluetoothctl", ["devices", "Connected"]);
+    let connected_macs: std::collections::HashSet<String> =
+        if bluez_manager::validate_safe_radio_command(&connected_cmd, &[]).is_ok() {
+            run_bounded_bt_cmd(&connected_cmd, Duration::from_millis(1200))
+                .map(|out| {
+                    bluez_manager::parse_bluetoothctl_devices(&out)
+                        .into_iter()
+                        .map(|d| d.mac)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            std::collections::HashSet::new()
+        };
+
+    let candidate = paired
+        .into_iter()
+        .find(|d| !connected_macs.contains(&d.mac))?;
+    build_hci_quick_connect_cmd(adapter, &candidate.mac).ok()
 }
 
 #[test]
@@ -1956,4 +2089,18 @@ fn headphone_unplug_passive_refresh_queues_speaker_auto_mute() {
         state.queued.audio,
         Some(Request::Levels { ref target, volume: None, mute: true }) if *target == speakers.target
     ));
+}
+
+#[test]
+fn hci_quick_connect_cmd_enforces_hci_only_adapter_and_valid_mac() {
+    let ok = build_hci_quick_connect_cmd("hci0", "aa:bb:cc:dd:ee:ff").expect("hci0 + valid MAC must succeed");
+    assert_eq!(ok.program, "bluetoothctl");
+    assert_eq!(ok.args, vec!["connect", "AA:BB:CC:DD:EE:FF"]);
+
+    // Wi-Fi / non-hci adapters and invalid MACs are strictly rejected.
+    assert!(build_hci_quick_connect_cmd("phy0", "AA:BB:CC:DD:EE:FF").is_err());
+    assert!(build_hci_quick_connect_cmd("all", "AA:BB:CC:DD:EE:FF").is_err());
+    assert!(build_hci_quick_connect_cmd("", "AA:BB:CC:DD:EE:FF").is_err());
+    assert!(build_hci_quick_connect_cmd("hci0", "not-a-mac").is_err());
+    assert!(build_hci_quick_connect_cmd("hci0", "AA:BB:CC:DD:EE:FF; rm -rf /").is_err());
 }
