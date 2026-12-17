@@ -61,8 +61,11 @@ pub(crate) const STEAM_STORE_PALETTE: SteamStoreSkinPalette = SteamStoreSkinPale
 /// Mandatory read-only banner badge for Community Market views (N07.09 / N07.10).
 pub(crate) const READ_ONLY_MARKET_BADGE: &str = "只读浏览 · 不触发交易";
 
+/// High-contrast Steam lime-white ink (`>= 4.5:1` WCAG AA) on `#5c7e10` discount badges.
+const DISCOUNT_BADGE_TEXT: Color32 = Color32::from_rgb(0xf5, 0xff, 0xcc);
+
 fn sanitize_scale(scale: f32) -> f32 {
-    if scale.is_finite() {
+    if scale.is_finite() && scale > 0.0 {
         scale.clamp(0.5, 3.0)
     } else {
         1.0
@@ -461,7 +464,7 @@ pub(crate) fn paint_discovery_card(
                 Align2::CENTER_CENTER,
                 &format!("-{pct}%"),
                 w::font_bold(14.0 * s),
-                pal.price_green,
+                DISCOUNT_BADGE_TEXT,
                 (disc_rect.width() - 4.0 * s).max(1.0),
             );
             price_left = disc_rect.right() + 8.0 * s;
@@ -503,6 +506,15 @@ pub(crate) fn paint_discovery_card(
             w::font_semibold(13.0 * s),
             spec.compat.badge_accent(),
             (layout.compat_pill.width() - 14.0 * s).max(1.0),
+        );
+    }
+
+    // Subtle sp.css hairline above the Discovery action strip.
+    if rect_is_valid(layout.action_strip) && layout.action_strip.top() > layout.header_bar.bottom() + 4.0 * s {
+        let sep_y = (layout.action_strip.top() - 6.0 * s).max(layout.header_bar.bottom());
+        p.line_segment(
+            [pos2(layout.action_strip.left(), sep_y), pos2(layout.action_strip.right(), sep_y)],
+            Stroke::new(1.0 * s, pal.border.gamma_multiply(0.75)),
         );
     }
 
@@ -751,7 +763,7 @@ pub(crate) fn compute_market_layout(
 
     let total_h = inner.height();
     let header_h = (36.0 * s).min(total_h * 0.14);
-    let tab_h = (34.0 * s).min(total_h * 0.13);
+    let tab_h = (44.0 * s).min(total_h * 0.14);
     let spark_h = (140.0 * s).min(total_h * 0.32);
     let table_hdr_h = (28.0 * s).min(total_h * 0.10);
 
@@ -820,7 +832,7 @@ pub(crate) fn compute_market_layout(
         let row_gap = (6.0 * s).min(rows_container_rect.height() * 0.04);
         let total_gaps = row_gap * visible_rows.saturating_sub(1) as f32;
         let max_row_h = ((rows_container_rect.height() - total_gaps).max(0.0)) / visible_rows as f32;
-        let row_h = (42.0 * s).min(max_row_h);
+        let row_h = (44.0 * s).min(max_row_h);
         let mut ry = rows_container_rect.top();
         for _ in 0..visible_rows {
             let r_bottom = (ry + row_h).min(rows_container_rect.bottom());
@@ -1123,6 +1135,14 @@ pub(crate) fn paint_market_view(
             Stroke::new(if active || focused { 1.5 * s } else { 1.0 * s }, if active || focused { pal.accent } else { pal.border }),
             StrokeKind::Inside,
         );
+        if active && !focused {
+            let bar_h = (3.0 * s).min(rect.height() * 0.25);
+            let bar = Rect::from_min_max(
+                pos2(rect.left() + 8.0 * s, (rect.bottom() - bar_h).max(rect.top())),
+                pos2((rect.right() - 8.0 * s).max(rect.left() + 8.0 * s), rect.bottom()),
+            );
+            p.rect_filled(bar, paint::radius(1.5 * s), pal.accent);
+        }
         paint::line(
             p,
             rect.center(),
@@ -1181,6 +1201,10 @@ pub(crate) fn paint_market_view(
                 status_col.width().max(1.0),
             );
         }
+        p.line_segment(
+            [layout.table_header_rect.left_bottom(), layout.table_header_rect.right_bottom()],
+            Stroke::new(1.0 * s, pal.border),
+        );
     }
 
     // Listing rows
@@ -1579,5 +1603,49 @@ mod tests {
         );
         let zero = compute_market_layout(Rect::ZERO, 1.0, 5);
         assert_eq!(zero, MarketLayout::empty());
+    }
+
+    fn wcag_contrast(a: Color32, b: Color32) -> f32 {
+        fn lum(c: Color32) -> f32 {
+            fn ch(v: u8) -> f32 {
+                let s = v as f32 / 255.0;
+                if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            }
+            0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+        }
+        let (la, lb) = (lum(a), lum(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn store_extra_wcag_contrast_hit_targets_and_non_finite_scale_guards() {
+        let pal = &STEAM_STORE_PALETTE;
+        assert!(wcag_contrast(pal.discount_bg, DISCOUNT_BADGE_TEXT) >= 4.5);
+        assert!(wcag_contrast(pal.panel_bg, pal.price_green) >= 7.0);
+        assert!(wcag_contrast(pal.surface_raised, pal.accent) >= 4.5);
+        assert!(wcag_contrast(pal.focus_fill, pal.focus_ink) >= 15.0);
+        assert!(wcag_contrast(pal.card_bg, pal.text_primary) >= 14.0);
+        assert!(wcag_contrast(pal.card_bg, pal.text_muted) >= 4.5);
+
+        // Standard 800p@100% Discovery action buttons and Market tabs/rows meet >= 44px hit targets.
+        let vp_800 = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let disc = compute_discovery_layout(vp_800, 1.0);
+        for btn in &disc.action_rects {
+            assert!(btn.height() >= 44.0, "discovery action height {} must be >= 44px", btn.height());
+        }
+        let mkt = compute_market_layout(vp_800, 1.0, 6);
+        for tab in &mkt.tab_rects {
+            assert!(tab.height() >= 44.0, "market tab height {} must be >= 44px", tab.height());
+        }
+        for row in &mkt.row_rects {
+            assert!(row.height() >= 44.0, "market row height {} must be >= 44px", row.height());
+        }
+
+        // Non-finite / non-positive scale sanitizes safely to 1.0.
+        assert_eq!(sanitize_scale(f32::NAN), 1.0);
+        assert_eq!(sanitize_scale(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_scale(-3.0), 1.0);
+        assert_eq!(sanitize_scale(0.0), 1.0);
     }
 }

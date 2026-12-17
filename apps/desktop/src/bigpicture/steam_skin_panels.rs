@@ -128,14 +128,14 @@ impl SteamSkinPalette {
             accent_blue: Color32::from_rgb(0x1a, 0x9f, 0xff),
             text_primary: Color32::from_rgb(0xff, 0xff, 0xff),
             text_secondary: Color32::from_rgb(0x8b, 0x92, 0x9a),
-            text_section: Color32::from_rgb(0x67, 0x70, 0x7b),
+            text_section: Color32::from_rgb(0x93, 0x9a, 0xa3),
             divider_hairline: Color32::from_rgb(0x3d, 0x44, 0x50),
             track_off: Color32::from_rgb(0x48, 0x50, 0x5e),
             notch_tick: Color32::from_rgb(0x67, 0x70, 0x7b),
             knob_color: Color32::WHITE,
             value_pill_bg: Color32::from_rgb(0x2d, 0x32, 0x3d),
             value_pill_bg_focused: Color32::from_rgb(0xd6, 0xda, 0xe0),
-            active_rail_bg: Color32::from_rgb(0x17, 0x1d, 0x25),
+            active_rail_bg: Color32::from_rgb(0x23, 0x26, 0x2e),
         }
     }
 }
@@ -143,7 +143,15 @@ impl SteamSkinPalette {
 // ── Shared scale & geometry utilities ─────────────────────────────────────────
 
 fn sanitize_scale(scale: f32) -> f32 {
-    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.25, 4.0)
+    } else {
+        1.0
+    }
+}
+
+fn rect_is_finite(r: Rect) -> bool {
+    r.min.x.is_finite() && r.min.y.is_finite() && r.max.x.is_finite() && r.max.y.is_finite()
 }
 
 /// Returns `true` if two rectangles have strictly positive overlapping area.
@@ -284,21 +292,22 @@ impl QamSkinLayout {
 /// Computes the exact Steam Deck Game Mode Right QAM Sidebar geometry for
 /// `screen` at UI `scale` (e.g. `1.0` at 1280x800, `1.5` at 1920x1080).
 pub fn compute_qam_layout(screen: Rect, scale: f32) -> QamSkinLayout {
+    let safe_screen = if rect_is_finite(screen) { screen } else { Rect::ZERO };
     let s = sanitize_scale(scale);
-    let screen_w = screen.width().max(0.0);
-    let screen_h = screen.height().max(0.0);
+    let screen_w = safe_screen.width().max(0.0);
+    let screen_h = safe_screen.height().max(0.0);
 
     let panel_w = (QAM_TOTAL_WIDTH * s).min(screen_w);
     let rail_w = (QAM_RAIL_WIDTH * s).min(panel_w);
     let pane_w = (panel_w - rail_w).max(0.0);
 
-    let panel_left = screen.right() - panel_w;
-    let rail_left = screen.right() - rail_w;
+    let panel_left = safe_screen.right() - panel_w;
+    let rail_left = safe_screen.right() - rail_w;
 
-    let backdrop_rect = Rect::from_min_max(screen.min, pos2(panel_left, screen.bottom()));
-    let panel_rect = Rect::from_min_max(pos2(panel_left, screen.top()), screen.max);
-    let content_pane_rect = Rect::from_min_max(pos2(panel_left, screen.top()), pos2(rail_left, screen.bottom()));
-    let rail_rect = Rect::from_min_max(pos2(rail_left, screen.top()), screen.max);
+    let backdrop_rect = Rect::from_min_max(safe_screen.min, pos2(panel_left, safe_screen.bottom()));
+    let panel_rect = Rect::from_min_max(pos2(panel_left, safe_screen.top()), safe_screen.max);
+    let content_pane_rect = Rect::from_min_max(pos2(panel_left, safe_screen.top()), pos2(rail_left, safe_screen.bottom()));
+    let rail_rect = Rect::from_min_max(pos2(rail_left, safe_screen.top()), safe_screen.max);
 
     let header_h = (QAM_HEADER_HEIGHT * s).min(screen_h);
     let footer_h = (QAM_FOOTER_HEIGHT * s).min((screen_h - header_h).max(0.0));
@@ -335,7 +344,7 @@ pub fn compute_qam_layout(screen: Rect, scale: f32) -> QamSkinLayout {
     });
 
     QamSkinLayout {
-        screen,
+        screen: safe_screen,
         scale: s,
         backdrop_rect,
         panel_rect,
@@ -494,6 +503,9 @@ pub fn paint_qam_section_header(
     scale: f32,
     palette: &SteamSkinPalette,
 ) {
+    if !rect_is_finite(rect) || rect.width() <= 0.5 || rect.height() <= 0.5 {
+        return;
+    }
     let s = sanitize_scale(scale);
     paint::line(
         painter,
@@ -504,8 +516,9 @@ pub fn paint_qam_section_header(
         palette.text_section,
         rect.width().max(1.0),
     );
+    let hairline_y = (rect.bottom() - 1.0 * s).max(rect.top());
     painter.line_segment(
-        [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+        [pos2(rect.left(), hairline_y), pos2(rect.right(), hairline_y)],
         Stroke::new(1.0 * s, palette.divider_hairline),
     );
 }
@@ -639,13 +652,17 @@ pub fn paint_qam_shell(
     painter.rect_filled(layout.content_pane_rect, 0.0, palette.qam_panel_bg);
     painter.rect_filled(layout.rail_rect, 0.0, palette.qam_rail_bg);
 
-    // 3. Subtle hairline dividing the control pane and icon rail.
+    // 3. Crisp drawer outer left border & hairline dividing the control pane and icon rail.
+    painter.line_segment(
+        [pos2(layout.panel_rect.left(), layout.panel_rect.top()), pos2(layout.panel_rect.left(), layout.panel_rect.bottom())],
+        Stroke::new(1.0 * s, palette.qam_rail_divider),
+    );
     painter.line_segment(
         [pos2(layout.rail_divider_x, layout.panel_rect.top()), pos2(layout.rail_divider_x, layout.panel_rect.bottom())],
         Stroke::new(1.0 * s, palette.qam_rail_divider),
     );
 
-    // 4. Control pane header title & bottom hairline.
+    // 4. Control pane header title, header bottom hairline, and footer top hairline.
     let pad_x = QAM_CONTENT_PAD_X * s;
     paint::line(
         painter,
@@ -663,6 +680,15 @@ pub fn paint_qam_shell(
         ],
         Stroke::new(1.0 * s, palette.divider_hairline),
     );
+    if layout.footer_rect.height() > 0.5 {
+        painter.line_segment(
+            [
+                pos2(layout.footer_rect.left() + pad_x, layout.footer_rect.top()),
+                pos2(layout.footer_rect.right() - pad_x, layout.footer_rect.top()),
+            ],
+            Stroke::new(1.0 * s, palette.divider_hairline),
+        );
+    }
 
     // 5. Right-edge vertical icon tab rail buttons.
     for hit in &layout.tab_hitboxes {
@@ -783,12 +809,16 @@ pub fn paint_qam_action_row(
 ) {
     let s = sanitize_scale(scale);
     let bg = if focused { palette.focus_fill } else { palette.value_pill_bg };
-    painter.rect_filled(row_rect, paint::radius(4.0 * s), bg);
+    let r = paint::radius(4.0 * s);
+    painter.rect_filled(row_rect, r, bg);
+    if !focused {
+        painter.rect_stroke(row_rect, r, Stroke::new(1.0 * s, palette.divider_hairline), StrokeKind::Inside);
+    }
     let pad_x = 12.0 * s;
     let fg = if focused {
         if danger { Color32::from_rgb(0xc6, 0x28, 0x28) } else { palette.focus_text }
     } else if danger {
-        Color32::from_rgb(0xe9, 0x3d, 0x82)
+        Color32::from_rgb(0xff, 0x73, 0x61)
     } else {
         palette.text_primary
     };
@@ -1042,16 +1072,17 @@ impl SettingsDualPaneLayout {
 
 /// Computes the exact SteamOS Settings Dual-Pane geometry for `screen` at UI `scale`.
 pub fn compute_settings_layout(screen: Rect, scale: f32) -> SettingsDualPaneLayout {
+    let safe_screen = if rect_is_finite(screen) { screen } else { Rect::ZERO };
     let s = sanitize_scale(scale);
-    let screen_w = screen.width().max(0.0);
-    let screen_h = screen.height().max(0.0);
+    let screen_w = safe_screen.width().max(0.0);
+    let screen_h = safe_screen.height().max(0.0);
 
     let top_h = (SETTINGS_TOP_BAR_HEIGHT * s).min(screen_h);
     let footer_h = (SETTINGS_FOOTER_HEIGHT * s).min((screen_h - top_h).max(0.0));
 
-    let top_bar_rect = Rect::from_min_size(screen.min, vec2(screen_w, top_h));
-    let footer_rect = Rect::from_min_size(pos2(screen.left(), screen.bottom() - footer_h), vec2(screen_w, footer_h));
-    let body_rect = Rect::from_min_max(pos2(screen.left(), top_bar_rect.bottom()), pos2(screen.right(), footer_rect.top()));
+    let top_bar_rect = Rect::from_min_size(safe_screen.min, vec2(screen_w, top_h));
+    let footer_rect = Rect::from_min_size(pos2(safe_screen.left(), safe_screen.bottom() - footer_h), vec2(screen_w, footer_h));
+    let body_rect = Rect::from_min_max(pos2(safe_screen.left(), top_bar_rect.bottom()), pos2(safe_screen.right(), footer_rect.top()));
 
     let rail_w = (SETTINGS_RAIL_WIDTH * s).min(screen_w);
     let divider_x = body_rect.left() + rail_w;
@@ -1079,7 +1110,7 @@ pub fn compute_settings_layout(screen: Rect, scale: f32) -> SettingsDualPaneLayo
     });
 
     SettingsDualPaneLayout {
-        screen,
+        screen: safe_screen,
         scale: s,
         top_bar_rect,
         footer_rect,
@@ -1135,9 +1166,10 @@ pub fn paint_settings_shell(
     );
 
     // Clipped left category navigation rail items.
+    let scroll = if rail_scroll_offset.is_finite() { rail_scroll_offset } else { 0.0 };
     let rail_painter = painter.with_clip_rect(layout.nav_rail_rect.intersect(painter.clip_rect()));
     for hit in &layout.category_hitboxes {
-        let rect = hit.rect.translate(vec2(0.0, -rail_scroll_offset));
+        let rect = hit.rect.translate(vec2(0.0, -scroll));
         if !rect.intersects(layout.nav_rail_rect) {
             continue;
         }
@@ -1532,5 +1564,51 @@ mod tests {
         for pair in slots.windows(2) {
             assert!(!rects_strictly_overlap(pair[0].rect, pair[1].rect));
         }
+    }
+
+    fn wcag_contrast(a: Color32, b: Color32) -> f32 {
+        fn lum(c: Color32) -> f32 {
+            fn ch(v: u8) -> f32 {
+                let s = v as f32 / 255.0;
+                if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            }
+            0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+        }
+        let (la, lb) = (lum(a), lum(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn panels_palette_wcag_contrast_and_active_rail_differentiation() {
+        let p = SteamSkinPalette::steam_deck_dark();
+        assert_ne!(
+            p.active_rail_bg, p.settings_rail_bg,
+            "active settings rail item must visually lift off settings_rail_bg"
+        );
+        assert_eq!(p.active_rail_bg, p.qam_panel_bg);
+        assert!(wcag_contrast(p.qam_panel_bg, p.text_primary) >= 14.0);
+        assert!(wcag_contrast(p.qam_panel_bg, p.text_secondary) >= 4.5);
+        assert!(wcag_contrast(p.qam_panel_bg, p.text_section) >= 4.5);
+        assert!(wcag_contrast(p.settings_bg, p.text_section) >= 4.5);
+        assert!(wcag_contrast(p.focus_fill, p.focus_text) >= 15.0);
+        assert!(wcag_contrast(p.focus_fill, p.focus_subtext) >= 7.0);
+        // Danger action row colors (unfocused & focused) meet WCAG AA.
+        assert!(wcag_contrast(p.value_pill_bg, Color32::from_rgb(0xff, 0x73, 0x61)) >= 4.5);
+        assert!(wcag_contrast(p.focus_fill, Color32::from_rgb(0xc6, 0x28, 0x28)) >= 4.5);
+    }
+
+    #[test]
+    fn panels_guard_non_finite_scale_and_viewport() {
+        let bad_screen = Rect::from_min_size(pos2(f32::NAN, 0.0), vec2(f32::INFINITY, 800.0));
+        let qam = compute_qam_layout(bad_screen, f32::NAN);
+        assert!(qam.is_valid());
+        assert_eq!(qam.scale, 1.0);
+        assert!(rect_is_finite(qam.panel_rect));
+
+        let settings = compute_settings_layout(bad_screen, -1.5);
+        assert!(settings.is_valid());
+        assert_eq!(settings.scale, 1.0);
+        assert!(rect_is_finite(settings.nav_rail_rect));
     }
 }

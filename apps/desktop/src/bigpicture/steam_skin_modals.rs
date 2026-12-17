@@ -25,16 +25,38 @@ const REFERENCE_HEIGHT: f32 = 800.0;
 /// Compute a clamped Steam Game Mode scale factor for a given screen rect.
 /// - `1280x800` (Steam Deck native) -> `1.0`
 /// - `1920x1080` (1080p TV / desktop) -> `1.35`
+/// - Non-finite or non-positive heights safely fall back to `1.0`.
 pub(crate) fn ui_scale(screen: Rect) -> f32 {
-    (screen.height() / REFERENCE_HEIGHT).clamp(0.75, 1.5)
+    let h = screen.height();
+    if h.is_finite() && h > 0.0 {
+        (h / REFERENCE_HEIGHT).clamp(0.75, 1.5)
+    } else {
+        1.0
+    }
+}
+
+fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 3.0)
+    } else {
+        1.0
+    }
+}
+
+fn rect_is_finite(rect: Rect) -> bool {
+    rect.min.x.is_finite()
+        && rect.min.y.is_finite()
+        && rect.max.x.is_finite()
+        && rect.max.y.is_finite()
 }
 
 fn corner_radius(r: f32) -> CornerRadius {
-    CornerRadius::same(r.clamp(0.0, 255.0).round() as u8)
+    let clamped = if r.is_finite() { r.clamp(0.0, 255.0).round() as u8 } else { 0 };
+    CornerRadius::same(clamped)
 }
 
 fn ease_out_cubic(t: f32) -> f32 {
-    let clamped = t.clamp(0.0, 1.0);
+    let clamped = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
     1.0 - (1.0 - clamped).powi(3)
 }
 
@@ -400,7 +422,8 @@ pub(crate) struct ModalLayout {
 
 /// Compute centered modal card and full-width vertical button stack geometry.
 pub(crate) fn compute_modal_layout(screen: Rect, spec: &SteamModalSpec) -> ModalLayout {
-    let s = ui_scale(screen);
+    let safe_screen = if rect_is_finite(screen) { screen } else { Rect::ZERO };
+    let s = ui_scale(safe_screen);
     let margin = 24.0 * s;
     let pad_x = 24.0 * s;
     let pad_y = 24.0 * s;
@@ -419,13 +442,13 @@ pub(crate) fn compute_modal_layout(screen: Rect, spec: &SteamModalSpec) -> Modal
         (n as f32) * btn_h + ((n - 1) as f32) * btn_gap
     };
 
-    let max_card_w = (screen.width() - margin * 2.0).max(240.0);
+    let max_card_w = (safe_screen.width() - margin * 2.0).max(240.0);
     let card_w = (460.0 * s).min(max_card_w);
     let natural_h = pad_y * 2.0 + header_h + body_gap + body_h + stack_gap + buttons_total_h;
-    let max_card_h = (screen.height() - margin * 2.0).max(160.0);
+    let max_card_h = (safe_screen.height() - margin * 2.0).max(160.0);
     let card_h = natural_h.min(max_card_h);
 
-    let card_rect = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
+    let card_rect = Rect::from_center_size(safe_screen.center(), vec2(card_w, card_h));
     let inner_left = card_rect.left() + pad_x;
     let inner_w = (card_rect.width() - pad_x * 2.0).max(1.0);
 
@@ -455,7 +478,7 @@ pub(crate) fn compute_modal_layout(screen: Rect, spec: &SteamModalSpec) -> Modal
     }
 
     ModalLayout {
-        backdrop_rect: screen,
+        backdrop_rect: safe_screen,
         card_rect,
         header_rect,
         body_rect,
@@ -476,14 +499,19 @@ pub(crate) fn paint_modal_shell(
     extent: f32,
     palette: &SteamModalPalette,
 ) {
-    let scrim = palette.backdrop.gamma_multiply(extent.clamp(0.0, 1.0));
+    if !rect_is_finite(screen) || !rect_is_finite(card_rect) {
+        return;
+    }
+    let s = sanitize_scale(scale);
+    let ext = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
+    let scrim = palette.backdrop.gamma_multiply(ext);
     painter.rect_filled(screen, CornerRadius::ZERO, scrim);
-    let card_r = corner_radius(8.0 * scale);
+    let card_r = corner_radius(8.0 * s);
     painter.rect_filled(card_rect, card_r, palette.card_surface);
     painter.rect_stroke(
         card_rect,
         card_r,
-        Stroke::new(1.0 * scale, palette.card_border),
+        Stroke::new(1.0 * s, palette.card_border),
         StrokeKind::Inside,
     );
 }
@@ -497,26 +525,30 @@ pub(crate) fn paint_download_warning_banner(
     scale: f32,
     palette: &SteamModalPalette,
 ) -> Rect {
-    let r = corner_radius(4.0 * scale);
+    if !rect_is_finite(rect) || rect.width() <= 0.5 || rect.height() <= 0.5 {
+        return rect;
+    }
+    let s = sanitize_scale(scale);
+    let r = corner_radius(4.0 * s);
     painter.rect_filled(rect, r, palette.warning_surface);
     painter.rect_stroke(
         rect,
         r,
-        Stroke::new(1.0 * scale, palette.destructive_accent.gamma_multiply(0.65)),
+        Stroke::new(1.0 * s, palette.destructive_accent.gamma_multiply(0.65)),
         StrokeKind::Inside,
     );
     let bar = Rect::from_min_max(
         rect.min,
-        pos2(rect.left() + 3.0 * scale, rect.bottom()),
+        pos2(rect.left() + 3.0 * s, rect.bottom()),
     );
-    painter.rect_filled(bar, corner_radius(2.0 * scale), palette.destructive_accent);
-    let pad_x = 12.0 * scale;
-    let pad_y = 8.0 * scale;
+    painter.rect_filled(bar, corner_radius(2.0 * s), palette.destructive_accent);
+    let pad_x = 12.0 * s;
+    let pad_y = 8.0 * s;
     let _ = paint_wrapped(
         painter,
         pos2(rect.left() + pad_x, rect.top() + pad_y),
         text,
-        FontId::proportional(14.0 * scale),
+        FontId::proportional(14.0 * s),
         palette.header_text,
         (rect.width() - pad_x * 2.0).max(20.0),
         3,
@@ -561,15 +593,33 @@ pub(crate) fn paint_steam_modal(
         );
     }
 
+    // 3b. Subtle sp.css hairline separating header/body copy from the action stack.
+    if let Some(first_btn) = layout.button_rects.first() {
+        let header_block_bottom = layout.body_rect.map_or(layout.header_rect.bottom(), |r| r.bottom());
+        let sep_y = (header_block_bottom + first_btn.top()) * 0.5;
+        painter.line_segment(
+            [pos2(layout.header_rect.left(), sep_y), pos2(layout.header_rect.right(), sep_y)],
+            Stroke::new(1.0 * s, palette.card_border),
+        );
+    }
+
     // 4. Full-width vertical button stack with white-inverted focused pill.
     let pill_r = corner_radius(layout.button_radius);
     for (i, (button, &rect)) in spec.buttons.iter().zip(layout.button_rects.iter()).enumerate() {
         let focused = i == focus_index && button.enabled;
         let (fill, fg) = palette.button_colors(button.role, focused, button.enabled);
         painter.rect_filled(rect, pill_r, fill);
+        if !focused {
+            painter.rect_stroke(
+                rect,
+                pill_r,
+                Stroke::new(1.0 * s, palette.card_border),
+                StrokeKind::Inside,
+            );
+        }
 
-        // Subtle left danger indicator on unfocused destructive items.
-        if button.role == ModalButtonRole::Destructive && !focused && button.enabled {
+        // Destructive indicator remains legible in both unfocused and focused states.
+        if button.role == ModalButtonRole::Destructive && button.enabled {
             let dot_r = 3.5 * s;
             painter.circle_filled(
                 pos2(rect.left() + 18.0 * s, rect.center().y),
@@ -699,21 +749,28 @@ pub(crate) fn paint_osk_keycap(
     scale: f32,
     palette: &OskSteamPalette,
 ) {
+    if !rect_is_finite(rect) || rect.width() <= 0.5 || rect.height() <= 0.5 {
+        return;
+    }
+    let s = sanitize_scale(scale);
     let (bg, fg) = palette.keycap_colors(role, focused);
-    let r = corner_radius(6.0 * scale);
+    let r = corner_radius(6.0 * s);
     painter.rect_filled(rect, r, bg);
+    if !focused && role != OskKeyRole::Action {
+        painter.rect_stroke(rect, r, Stroke::new(1.0 * s, palette.deck_border), StrokeKind::Inside);
+    }
     paint_single_line(
         painter,
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(17.0 * scale),
+        FontId::proportional(17.0 * s),
         fg,
-        (rect.width() - 8.0 * scale).max(1.0),
+        (rect.width() - 8.0 * s).max(1.0),
     );
 }
 
-/// Paint the `#141820` Pinyin candidate strip with `#1a9fff` active candidate pill.
+/// Paint the `#0e141b` Pinyin candidate strip with `#1a9fff` active candidate pill.
 pub(crate) fn paint_osk_pinyin_strip(
     painter: &Painter,
     rect: Rect,
@@ -723,12 +780,20 @@ pub(crate) fn paint_osk_pinyin_strip(
     scale: f32,
     palette: &OskSteamPalette,
 ) {
+    if !rect_is_finite(rect) || rect.width() <= 0.5 || rect.height() <= 0.5 {
+        return;
+    }
+    let s = sanitize_scale(scale);
     painter.rect_filled(rect, CornerRadius::ZERO, palette.pinyin_strip_bg);
+    painter.line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0 * s, palette.deck_border),
+    );
 
-    let pad_x = 12.0 * scale;
+    let pad_x = 12.0 * s;
     let mut cursor_x = rect.left() + pad_x;
     let center_y = rect.center().y;
-    let font = FontId::proportional(15.5 * scale);
+    let font = FontId::proportional(15.5 * s);
 
     if !preedit.is_empty() {
         let preedit_rect = paint_single_line(
@@ -738,15 +803,15 @@ pub(crate) fn paint_osk_pinyin_strip(
             preedit,
             font.clone(),
             palette.pinyin_active_bg,
-            (rect.width() * 0.25).max(40.0 * scale),
+            (rect.width() * 0.25).max(40.0 * s),
         );
-        cursor_x = preedit_rect.right() + 14.0 * scale;
+        cursor_x = preedit_rect.right() + 14.0 * s;
     }
 
-    let chip_h = (rect.height() - 10.0 * scale).max(20.0);
+    let chip_h = (rect.height() - 10.0 * s).max(20.0);
     let chip_r = corner_radius(chip_h * 0.5);
-    let chip_pad = 12.0 * scale;
-    let chip_gap = 6.0 * scale;
+    let chip_pad = 12.0 * s;
+    let chip_gap = 6.0 * s;
 
     for (i, candidate) in candidates.iter().enumerate() {
         let galley = painter.layout_no_wrap((*candidate).to_owned(), font.clone(), palette.pinyin_candidate_text);
@@ -767,7 +832,7 @@ pub(crate) fn paint_osk_pinyin_strip(
             candidate,
             font.clone(),
             fg,
-            (chip_rect.width() - 8.0 * scale).max(1.0),
+            (chip_rect.width() - 8.0 * s).max(1.0),
         );
         cursor_x = chip_rect.right() + chip_gap;
     }
@@ -867,20 +932,22 @@ pub(crate) fn compute_toast_layout(
     slide_progress: f32,
     keyboard_inset: f32,
 ) -> ToastLayout {
-    let s = ui_scale(screen);
+    let safe_screen = if rect_is_finite(screen) { screen } else { Rect::ZERO };
+    let s = ui_scale(safe_screen);
+    let safe_inset = if keyboard_inset.is_finite() { keyboard_inset.max(0.0) } else { 0.0 };
     let margin_right = 20.0 * s;
-    let margin_bottom = 24.0 * s + keyboard_inset.max(0.0);
+    let margin_bottom = 24.0 * s + safe_inset;
     let stack_gap = 10.0 * s;
 
-    let card_w = (340.0 * s).min((screen.width() - margin_right * 2.0).max(200.0));
+    let card_w = (340.0 * s).min((safe_screen.width() - margin_right * 2.0).max(200.0));
     let card_h = 76.0 * s;
 
     let eased = ease_out_cubic(slide_progress);
     let slide_offset = (1.0 - eased) * (card_w + margin_right);
 
-    let resting_left = screen.right() - margin_right - card_w;
+    let resting_left = safe_screen.right() - margin_right - card_w;
     let card_left = resting_left + slide_offset;
-    let card_bottom = screen.bottom() - margin_bottom - (stack_index as f32) * (card_h + stack_gap);
+    let card_bottom = safe_screen.bottom() - margin_bottom - (stack_index as f32) * (card_h + stack_gap);
     let card_top = card_bottom - card_h;
 
     let card_rect = Rect::from_min_size(pos2(card_left, card_top), vec2(card_w, card_h));
@@ -1231,5 +1298,41 @@ mod tests {
         assert_eq!(style.accent_color(ToastKind::Achievement), Color32::from_rgb(0xff, 0xc5, 0x3d));
         assert!(!SteamToastStyle::INTERACTABLE);
         assert!(!style.interactable);
+    }
+
+    #[test]
+    fn modal_and_toast_guard_non_finite_inputs_and_wcag_contrast() {
+        let bad_screen = Rect::from_min_size(pos2(f32::NAN, 0.0), vec2(f32::INFINITY, f32::NAN));
+        assert_eq!(ui_scale(bad_screen), 1.0);
+        assert_eq!(sanitize_scale(f32::NAN), 1.0);
+        assert_eq!(sanitize_scale(-2.0), 1.0);
+        assert_eq!(sanitize_scale(f32::INFINITY), 1.0);
+        assert_eq!(corner_radius(f32::NAN), CornerRadius::ZERO);
+        assert_eq!(ease_out_cubic(f32::NAN), 0.0);
+
+        let spec = SteamModalSpec::power_menu();
+        let layout = compute_modal_layout(bad_screen, &spec);
+        assert!(rect_is_finite(layout.card_rect));
+        assert!(layout.scale.is_finite());
+
+        let toast = compute_toast_layout(bad_screen, 0, f32::NAN, f32::INFINITY);
+        assert!(rect_is_finite(toast.card_rect));
+        assert!(toast.scale.is_finite());
+
+        // Modal WCAG AA+ contrast checks across card, buttons, and toast text.
+        let p = SteamModalPalette::steam_deck();
+        assert!(contrast_ratio(p.card_surface, p.header_text) >= 14.0);
+        assert!(contrast_ratio(p.card_surface, p.body_text) >= 7.0);
+        assert!(contrast_ratio(p.button_fill, p.button_text) >= 10.0);
+        assert!(contrast_ratio(p.button_focused_fill, p.button_focused_text) >= 15.0);
+        assert!(contrast_ratio(p.warning_surface, p.header_text) >= 14.0);
+
+        // Standard 800p / 1080p modal buttons meet >= 44px hit-target floor.
+        for screen in [screen_800p(), screen_1080p()] {
+            let l = compute_modal_layout(screen, &spec);
+            for btn in &l.button_rects {
+                assert!(btn.height() >= 44.0, "modal button height {} must be >= 44px", btn.height());
+            }
+        }
     }
 }
