@@ -59,3 +59,103 @@ async fn queues(conn: &Connection) -> Vec<(String, Vec<AppId>)> {
     }
     out
 }
+
+/// Ranked candidate for the Home "Play next" shelf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayNextCandidate {
+    pub app_id: model::AppId,
+    pub score: u32,
+}
+
+/// Pure, deterministic "Play next" ranking over owned games `(app_id, playtime_mins, installed)`.
+///
+/// Prioritizes unplayed and barely-started games alongside locally installed
+/// titles ready to launch immediately, with zero blocking I/O.
+pub fn build_play_next_candidates(
+    owned: &[(model::AppId, u32, bool)],
+    limit: usize,
+) -> Vec<PlayNextCandidate> {
+    if limit == 0 || owned.is_empty() {
+        return Vec::new();
+    }
+
+    let mut dedup = std::collections::HashMap::<model::AppId, (u32, bool)>::with_capacity(owned.len());
+    for &(app_id, playtime_mins, installed) in owned {
+        if app_id == 0 {
+            continue;
+        }
+        dedup
+            .entry(app_id)
+            .and_modify(|(mins, inst)| {
+                *mins = (*mins).max(playtime_mins);
+                *inst |= installed;
+            })
+            .or_insert((playtime_mins, installed));
+    }
+
+    let mut candidates: Vec<PlayNextCandidate> = dedup
+        .into_iter()
+        .map(|(app_id, (playtime_mins, installed))| {
+            let novelty: u32 = match playtime_mins {
+                0 => 100,
+                1..=30 => 80,
+                31..=120 => 60,
+                121..=600 => 30,
+                _ => 10,
+            };
+            let installed_bonus: u32 = if installed { 50 } else { 0 };
+            PlayNextCandidate {
+                app_id,
+                score: novelty.saturating_add(installed_bonus),
+            }
+        })
+        .collect();
+
+    candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.app_id.cmp(&b.app_id)));
+    candidates.truncate(limit);
+    candidates
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn play_next_ranks_installed_and_unplayed_games_deterministically() {
+        let owned = [
+            (500, 900, false), // heavily played, uninstalled -> 10
+            (400, 0, false),   // unplayed, uninstalled -> 100
+            (300, 15, true),   // barely tried, installed -> 130
+            (200, 0, true),    // unplayed, installed -> 150
+            (100, 0, true),    // unplayed, installed -> 150 (tie-breaks ahead of 200)
+            (0, 0, true),      // invalid app_id 0 ignored
+        ];
+
+        let ranked = build_play_next_candidates(&owned, 4);
+        assert_eq!(
+            ranked,
+            vec![
+                PlayNextCandidate { app_id: 100, score: 150 },
+                PlayNextCandidate { app_id: 200, score: 150 },
+                PlayNextCandidate { app_id: 300, score: 130 },
+                PlayNextCandidate { app_id: 400, score: 100 },
+            ]
+        );
+
+        // Input order must not affect deterministic output.
+        let mut reversed = owned.to_vec();
+        reversed.reverse();
+        assert_eq!(build_play_next_candidates(&reversed, 4), ranked);
+    }
+
+    #[test]
+    fn play_next_handles_empty_zero_limit_and_duplicate_app_ids() {
+        assert!(build_play_next_candidates(&[], 10).is_empty());
+        assert!(build_play_next_candidates(&[(42, 0, true)], 0).is_empty());
+
+        // Duplicate entries merge installed=true and max playtime_mins.
+        let dupes = [(42, 0, false), (42, 20, true)];
+        let ranked = build_play_next_candidates(&dupes, 5);
+        assert_eq!(ranked, vec![PlayNextCandidate { app_id: 42, score: 130 }]);
+    }
+}

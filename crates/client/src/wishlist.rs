@@ -21,6 +21,101 @@ pub struct Ranked {
     pub added: u64,
 }
 
+/// Filter applied to the user's wishlist view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WishlistFilter {
+    #[default]
+    All,
+    OnSale,
+}
+
+impl WishlistFilter {
+    pub const ALL: [Self; 2] = [Self::All, Self::OnSale];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::OnSale,
+            Self::OnSale => Self::All,
+        }
+    }
+}
+
+/// Sort order applied to the user's wishlist view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WishlistSort {
+    #[default]
+    Rank,
+    Discount,
+    Name,
+    Added,
+}
+
+impl WishlistSort {
+    pub const ALL: [Self; 4] = [Self::Rank, Self::Discount, Self::Name, Self::Added];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Rank => Self::Discount,
+            Self::Discount => Self::Name,
+            Self::Name => Self::Added,
+            Self::Added => Self::Rank,
+        }
+    }
+}
+
+/// Lightweight wishlist view-model row for pure filtering and sorting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WishlistEntry {
+    pub app_id: AppId,
+    /// 1 is the top rank; 0 means not ranked yet (sorts after ranked items).
+    pub priority: u32,
+    /// Discount percentage in `0..=100` (`> 0` is treated as on sale).
+    pub discount_percent: u8,
+    /// Display title used for alphabetical sorting.
+    pub name: String,
+    /// Unix timestamp (seconds) when the item was added.
+    pub added: u64,
+}
+
+/// Purely filter and sort wishlist entries with deterministic tie-breaking.
+pub fn filter_and_sort(
+    entries: &[WishlistEntry],
+    filter: WishlistFilter,
+    sort_mode: WishlistSort,
+) -> Vec<WishlistEntry> {
+    let mut out: Vec<WishlistEntry> = entries
+        .iter()
+        .filter(|entry| match filter {
+            WishlistFilter::All => true,
+            WishlistFilter::OnSale => entry.discount_percent > 0,
+        })
+        .cloned()
+        .collect();
+
+    let rank_key = |e: &WishlistEntry| (e.priority == 0, e.priority, e.added, e.app_id);
+    match sort_mode {
+        WishlistSort::Rank => out.sort_by_key(rank_key),
+        WishlistSort::Discount => out.sort_by(|a, b| {
+            b.discount_percent
+                .cmp(&a.discount_percent)
+                .then_with(|| rank_key(a).cmp(&rank_key(b)))
+        }),
+        WishlistSort::Name => out.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.app_id.cmp(&b.app_id))
+        }),
+        WishlistSort::Added => out.sort_by(|a, b| {
+            b.added
+                .cmp(&a.added)
+                .then_with(|| (a.priority == 0, a.priority, a.app_id).cmp(&(b.priority == 0, b.priority, b.app_id)))
+        }),
+    }
+    out
+}
+
 /// Steam's order: by priority (unranked last), then oldest first, then by app.
 pub fn sort(items: &mut [Ranked]) {
     items.sort_by_key(|i| (i.priority == 0, i.priority, i.added, i.app_id));
@@ -143,5 +238,38 @@ mod tests {
         // Duplicate updates in one reorder payload collapse to the latest priority per app.
         let body = reorder_body(&[(10, 1), (20, 2), (10, 3)]);
         assert_eq!(body.to_string(), r#"{"m":"Reorder","mp":[[{"appid":20,"priority":2},{"appid":10,"priority":3}]]}"#);
+    }
+
+    #[test]
+    fn filter_and_sort_handles_discount_rank_name_and_added_orders() {
+        let entries = vec![
+            WishlistEntry { app_id: 100, priority: 2, discount_percent: 25, name: "zeta".into(), added: 1000 },
+            WishlistEntry { app_id: 200, priority: 1, discount_percent: 0, name: "Alpha".into(), added: 500 },
+            WishlistEntry { app_id: 300, priority: 0, discount_percent: 75, name: "beta".into(), added: 2000 },
+            WishlistEntry { app_id: 400, priority: 0, discount_percent: 25, name: "Gamma".into(), added: 1500 },
+        ];
+
+        // Rank order: priority 1, priority 2, then unranked oldest first.
+        let by_rank = filter_and_sort(&entries, WishlistFilter::All, WishlistSort::Rank);
+        assert_eq!(by_rank.iter().map(|e| e.app_id).collect::<Vec<_>>(), [200, 100, 400, 300]);
+
+        // OnSale filter excludes 0% discount (app_id 200) and sorts by highest discount first,
+        // breaking 25% ties by rank (100 @ priority 2 ahead of 400 @ unranked).
+        let on_sale_discount = filter_and_sort(&entries, WishlistFilter::OnSale, WishlistSort::Discount);
+        assert_eq!(on_sale_discount.iter().map(|e| e.app_id).collect::<Vec<_>>(), [300, 100, 400]);
+
+        // Case-insensitive Name sort across all entries.
+        let by_name = filter_and_sort(&entries, WishlistFilter::All, WishlistSort::Name);
+        assert_eq!(by_name.iter().map(|e| e.app_id).collect::<Vec<_>>(), [200, 300, 400, 100]);
+
+        // Added sort: newest first.
+        let by_added = filter_and_sort(&entries, WishlistFilter::All, WishlistSort::Added);
+        assert_eq!(by_added.iter().map(|e| e.app_id).collect::<Vec<_>>(), [300, 400, 100, 200]);
+
+        // Cycling helpers wrap cleanly.
+        assert_eq!(WishlistFilter::All.next(), WishlistFilter::OnSale);
+        assert_eq!(WishlistFilter::OnSale.next(), WishlistFilter::All);
+        assert_eq!(WishlistSort::Rank.next(), WishlistSort::Discount);
+        assert_eq!(WishlistSort::Added.next(), WishlistSort::Rank);
     }
 }

@@ -8,28 +8,32 @@ use egui::text::LayoutJob;
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use ui::{icons, widgets as w};
 
-/// SteamOS Game Mode exact `sp.css` neutral-grey palette tokens for the detail header.
-pub const STEAM_PLAY_GREEN: Color32 = Color32::from_rgb(0x59, 0xbf, 0x40);
-pub const STEAM_ACTION_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
-pub const STEAM_UPDATE_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
-pub const STEAM_RESUME_BLUE: Color32 = Color32::from_rgb(0x3b, 0x9e, 0xff);
-pub const STEAM_UNAVAILABLE_BG: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
+use super::steam_sp_tokens::SpPalette;
 
-pub const STEAM_VIEWPORT_BG: Color32 = Color32::from_rgb(0x14, 0x1a, 0x21);
-pub const STEAM_STRIP_BG: Color32 = Color32::from_rgb(0x14, 0x1a, 0x21);
-pub const STEAM_CARD_BG: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
-pub const STEAM_BORDER: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
-pub const STEAM_ICON_BTN_BG: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
-pub const STEAM_ICON_BTN_FOCUS_BG: Color32 = Color32::from_rgb(0x2d, 0x32, 0x3d);
-pub const STEAM_TEXT_PRIMARY: Color32 = Color32::WHITE;
-pub const STEAM_TEXT_ON_ACCENT: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
-pub const STEAM_TEXT_MUTED: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
-pub const STEAM_TEXT_DIM: Color32 = Color32::from_rgb(0x67, 0x70, 0x7b);
-pub const STEAM_FAVORITE_GOLD: Color32 = Color32::from_rgb(0xff, 0xc5, 0x3d);
-pub const STEAM_WARNING_AMBER: Color32 = Color32::from_rgb(0xff, 0xc5, 0x3d);
-pub const STEAM_ERROR_RED: Color32 = Color32::from_rgb(0xd9, 0x41, 0x26);
+/// SteamOS Game Mode exact `sp.css` neutral-grey palette tokens for the detail header,
+/// consolidated onto [`SpPalette`] as single source of truth.
+pub const STEAM_PLAY_GREEN: Color32 = SpPalette::PLAY_GREEN;
+pub const STEAM_ACTION_BLUE: Color32 = SpPalette::BLUE_8;
+pub const STEAM_UPDATE_BLUE: Color32 = SpPalette::BLUE_8;
+pub const STEAM_RESUME_BLUE: Color32 = SpPalette::BLUE_9;
+pub const STEAM_UNAVAILABLE_BG: Color32 = SpPalette::GREYNEUTRAL_8;
+
+pub const STEAM_VIEWPORT_BG: Color32 = SpPalette::GREYNEUTRAL_3;
+pub const STEAM_STRIP_BG: Color32 = SpPalette::GREYNEUTRAL_3;
+pub const STEAM_CARD_BG: Color32 = SpPalette::GREYNEUTRAL_6;
+pub const STEAM_BORDER: Color32 = SpPalette::GREYNEUTRAL_8;
+pub const STEAM_ICON_BTN_BG: Color32 = SpPalette::GREYNEUTRAL_6;
+pub const STEAM_ICON_BTN_FOCUS_BG: Color32 = SpPalette::GREYNEUTRAL_7;
+pub const STEAM_TEXT_PRIMARY: Color32 = SpPalette::HIGH_EMPHASIS;
+pub const STEAM_TEXT_ON_ACCENT: Color32 = SpPalette::FOCUS_INK;
+pub const STEAM_TEXT_MUTED: Color32 = SpPalette::GREYNEUTRAL_11;
+pub const STEAM_TEXT_DIM: Color32 = SpPalette::GREYNEUTRAL_10;
+pub const STEAM_FAVORITE_GOLD: Color32 = SpPalette::AMBER;
+pub const STEAM_WARNING_AMBER: Color32 = SpPalette::AMBER;
+pub const STEAM_ERROR_RED: Color32 = SpPalette::DANGER;
+/// WCAG AA lightened tint of [`SpPalette::DANGER`] for legible error text on [`SpPalette::GREYNEUTRAL_3`].
 pub const STEAM_ERROR_TEXT: Color32 = Color32::from_rgb(0xf2, 0x6b, 0x52);
-pub const STEAM_PROTON_CYAN: Color32 = Color32::from_rgb(0x57, 0xcb, 0xde);
+pub const STEAM_PROTON_CYAN: Color32 = SpPalette::FRIEND_ONLINE;
 pub const STEAM_MIN_HIT_TARGET: f32 = 44.0;
 
 /// Layout constants matching SteamOS Game Mode proportions.
@@ -102,7 +106,7 @@ impl PrimaryActionKind {
         match self {
             // WCAG AA+ dark ink (#0e141b) on vibrant #59bf40 / #1a9fff / #3b9eff CTAs,
             // and #b8bcbf (--color-greyneutral-12) on #3d4450 unavailable surface.
-            Self::Unavailable => Color32::from_rgb(0xb8, 0xbc, 0xbf),
+            Self::Unavailable => SpPalette::GREYNEUTRAL_12,
             _ => STEAM_TEXT_ON_ACCENT,
         }
     }
@@ -284,6 +288,25 @@ impl GameDetailSubTab {
 
     pub fn prev(self) -> Self {
         Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    /// Step forward or backward by `delta` tabs with wrap-around.
+    pub fn step(self, delta: isize) -> Self {
+        let len = Self::ALL.len() as i128;
+        let idx = (self.index() as i128 + delta as i128).rem_euclid(len) as usize;
+        Self::ALL[idx]
+    }
+
+    /// Localized tab label via `i18n::t!()` for the active application language.
+    pub fn localized_label(self) -> &'static str {
+        match self {
+            Self::Activity => i18n::t!("Activity"),
+            Self::Friends => i18n::t!("Friends"),
+            Self::Achievements => i18n::t!("Achievements"),
+            Self::Dlc => i18n::t!("DLC"),
+            Self::Media => i18n::t!("Media"),
+            Self::Guides => i18n::t!("Guides"),
+        }
     }
 
     pub fn label(self, zh_cn: bool) -> &'static str {
@@ -1134,7 +1157,25 @@ mod tests {
         for t in GameDetailSubTab::ALL {
             assert!(!t.label(true).is_empty());
             assert!(!t.label(false).is_empty());
+            assert!(!t.localized_label().is_empty());
         }
+    }
+
+    #[test]
+    fn subtab_step_wraps_arbitrarily_without_overflow() {
+        assert_eq!(GameDetailSubTab::Activity.step(0), GameDetailSubTab::Activity);
+        assert_eq!(GameDetailSubTab::Activity.step(1), GameDetailSubTab::Friends);
+        assert_eq!(GameDetailSubTab::Activity.step(-1), GameDetailSubTab::Guides);
+        assert_eq!(GameDetailSubTab::Guides.step(1), GameDetailSubTab::Activity);
+        assert_eq!(GameDetailSubTab::Activity.step(6), GameDetailSubTab::Activity);
+        assert_eq!(GameDetailSubTab::Activity.step(-6), GameDetailSubTab::Activity);
+        assert_eq!(GameDetailSubTab::Friends.step(7), GameDetailSubTab::Achievements);
+        assert_eq!(GameDetailSubTab::Friends.step(-7), GameDetailSubTab::Activity);
+        assert_eq!(GameDetailSubTab::Dlc.step(14), GameDetailSubTab::Guides);
+        assert_eq!(GameDetailSubTab::Dlc.step(-14), GameDetailSubTab::Friends);
+        // Extreme deltas must not panic or overflow.
+        let _ = GameDetailSubTab::Activity.step(isize::MAX);
+        let _ = GameDetailSubTab::Activity.step(isize::MIN);
     }
 
     #[test]
@@ -1169,14 +1210,22 @@ mod tests {
 
     #[test]
     fn detail_palette_matches_sp_css_neutral_grey_spec() {
-        assert_eq!(STEAM_VIEWPORT_BG, Color32::from_rgb(0x14, 0x1a, 0x21));
-        assert_eq!(STEAM_STRIP_BG, Color32::from_rgb(0x14, 0x1a, 0x21));
-        assert_eq!(STEAM_CARD_BG, Color32::from_rgb(0x23, 0x26, 0x2e));
-        assert_eq!(STEAM_ICON_BTN_BG, Color32::from_rgb(0x23, 0x26, 0x2e));
-        assert_eq!(STEAM_BORDER, Color32::from_rgb(0x3d, 0x44, 0x50));
-        assert_eq!(STEAM_PLAY_GREEN, Color32::from_rgb(0x59, 0xbf, 0x40));
-        assert_eq!(STEAM_ACTION_BLUE, Color32::from_rgb(0x1a, 0x9f, 0xff));
-        assert_eq!(STEAM_TEXT_PRIMARY, Color32::WHITE);
+        assert_eq!(STEAM_VIEWPORT_BG, SpPalette::GREYNEUTRAL_3);
+        assert_eq!(STEAM_STRIP_BG, SpPalette::GREYNEUTRAL_3);
+        assert_eq!(STEAM_CARD_BG, SpPalette::GREYNEUTRAL_6);
+        assert_eq!(STEAM_ICON_BTN_BG, SpPalette::GREYNEUTRAL_6);
+        assert_eq!(STEAM_ICON_BTN_FOCUS_BG, SpPalette::GREYNEUTRAL_7);
+        assert_eq!(STEAM_BORDER, SpPalette::GREYNEUTRAL_8);
+        assert_eq!(STEAM_PLAY_GREEN, SpPalette::PLAY_GREEN);
+        assert_eq!(STEAM_ACTION_BLUE, SpPalette::BLUE_8);
+        assert_eq!(STEAM_RESUME_BLUE, SpPalette::BLUE_9);
+        assert_eq!(STEAM_TEXT_PRIMARY, SpPalette::HIGH_EMPHASIS);
+        assert_eq!(STEAM_TEXT_ON_ACCENT, SpPalette::FOCUS_INK);
+        assert_eq!(STEAM_TEXT_MUTED, SpPalette::GREYNEUTRAL_11);
+        assert_eq!(STEAM_TEXT_DIM, SpPalette::GREYNEUTRAL_10);
+        assert_eq!(STEAM_FAVORITE_GOLD, SpPalette::AMBER);
+        assert_eq!(STEAM_ERROR_RED, SpPalette::DANGER);
+        assert_eq!(STEAM_PROTON_CYAN, SpPalette::FRIEND_ONLINE);
     }
 
     fn wcag_contrast(a: Color32, b: Color32) -> f32 {

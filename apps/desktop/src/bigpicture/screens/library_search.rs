@@ -3,7 +3,215 @@
 //! the caller and are never added to the dictionary.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::sync::OnceLock;
+
+/// Installation location filter for the Steam Library Filter & Sort drawer.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LibraryInstallScope {
+    #[default]
+    All,
+    InstalledLocal,
+    InstalledRemote,
+    NotInstalled,
+}
+
+#[allow(dead_code)]
+impl LibraryInstallScope {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::All,
+        Self::InstalledLocal,
+        Self::InstalledRemote,
+        Self::NotInstalled,
+    ];
+
+    pub(crate) fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub(crate) fn localized_label(self) -> &'static str {
+        match self {
+            Self::All => i18n::t!("All"),
+            Self::InstalledLocal => i18n::t!("Installed locally"),
+            Self::InstalledRemote => i18n::t!("Installed remotely"),
+            Self::NotInstalled => i18n::t!("Not installed"),
+        }
+    }
+}
+
+/// Steam Game Mode library sort modes (including Release Date and Review Score).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LibrarySortMode {
+    #[default]
+    Title,
+    Recent,
+    Playtime,
+    Size,
+    ReleaseDate,
+    ReviewScore,
+}
+
+#[allow(dead_code)]
+impl LibrarySortMode {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Title,
+        Self::Recent,
+        Self::Playtime,
+        Self::Size,
+        Self::ReleaseDate,
+        Self::ReviewScore,
+    ];
+
+    pub(crate) fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub(crate) fn localized_label(self) -> &'static str {
+        match self {
+            Self::Title => i18n::t!("Name"),
+            Self::Recent => i18n::t!("Recent"),
+            Self::Playtime => i18n::t!("Playtime"),
+            Self::Size => i18n::t!("Size"),
+            Self::ReleaseDate => i18n::t!("Sort by release date"),
+            Self::ReviewScore => i18n::t!("Sort by review score"),
+        }
+    }
+
+    /// Deterministically compare two library entries under this sort mode.
+    pub(crate) fn cmp_entries(self, a: &LibrarySortKey<'_>, b: &LibrarySortKey<'_>) -> Ordering {
+        use crate::bigpicture::search_rank::cmp_normalized;
+
+        let tiebreak = || {
+            cmp_normalized(a.title, b.title)
+                .then_with(|| a.title.cmp(b.title))
+                .then_with(|| a.app_id.cmp(&b.app_id))
+        };
+
+        match self {
+            Self::Title => tiebreak(),
+            Self::Recent => b.last_played.cmp(&a.last_played).then_with(tiebreak),
+            Self::Playtime => b.playtime_mins.cmp(&a.playtime_mins).then_with(tiebreak),
+            Self::Size => b.size_bytes.cmp(&a.size_bytes).then_with(tiebreak),
+            Self::ReleaseDate => b.release_date.cmp(&a.release_date).then_with(tiebreak),
+            Self::ReviewScore => b.review_score.cmp(&a.review_score).then_with(tiebreak),
+        }
+    }
+}
+
+/// Borrowed per-game metadata evaluated by [`LibraryFilterState::matches`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LibraryFacetEntry<'a> {
+    /// Steam Deck compatibility category (`3` = Verified, `2` = Playable, `1` = Unsupported).
+    pub deck_compat: Option<u8>,
+    /// Whether the game declares full controller support.
+    pub controller_full: bool,
+    /// Whether the game is installed locally on this device.
+    pub installed_local: bool,
+    /// Whether the game is installed on a remote streaming host.
+    pub installed_remote: bool,
+    /// Genre / tag labels associated with the game.
+    pub genres_and_tags: &'a [&'a str],
+}
+
+/// Borrowed per-game sort keys evaluated by [`LibrarySortMode::cmp_entries`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LibrarySortKey<'a> {
+    pub app_id: model::AppId,
+    pub title: &'a str,
+    pub last_played: u64,
+    pub playtime_mins: u32,
+    pub size_bytes: u64,
+    pub release_date: u64,
+    pub review_score: Option<u8>,
+}
+
+/// Multi-facet filter and sort state for the Steam Library Filter & Sort drawer.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LibraryFilterState {
+    pub deck_verified_only: bool,
+    pub deck_playable_or_verified: bool,
+    pub controller_full: bool,
+    pub install_scope: LibraryInstallScope,
+    pub genre_tag: Option<String>,
+    pub sort_mode: LibrarySortMode,
+}
+
+#[allow(dead_code)]
+impl LibraryFilterState {
+    /// Number of active filter facets (excluding `sort_mode`).
+    pub(crate) fn active_filter_count(&self) -> usize {
+        usize::from(self.deck_verified_only)
+            + usize::from(self.deck_playable_or_verified)
+            + usize::from(self.controller_full)
+            + usize::from(self.install_scope != LibraryInstallScope::All)
+            + usize::from(self.genre_tag.as_deref().is_some_and(|t| !t.trim().is_empty()))
+    }
+
+    /// Clear all active filter facets while preserving the chosen `sort_mode`.
+    pub(crate) fn clear_filters(&mut self) {
+        self.deck_verified_only = false;
+        self.deck_playable_or_verified = false;
+        self.controller_full = false;
+        self.install_scope = LibraryInstallScope::All;
+        self.genre_tag = None;
+    }
+
+    /// Pure multi-facet predicate checking whether `entry` satisfies all active filters.
+    pub(crate) fn matches(&self, entry: &LibraryFacetEntry<'_>) -> bool {
+        if self.deck_verified_only && entry.deck_compat != Some(3) {
+            return false;
+        }
+        if self.deck_playable_or_verified && !matches!(entry.deck_compat, Some(2 | 3)) {
+            return false;
+        }
+        if self.controller_full && !entry.controller_full {
+            return false;
+        }
+        match self.install_scope {
+            LibraryInstallScope::All => {}
+            LibraryInstallScope::InstalledLocal => {
+                if !entry.installed_local {
+                    return false;
+                }
+            }
+            LibraryInstallScope::InstalledRemote => {
+                if !entry.installed_remote {
+                    return false;
+                }
+            }
+            LibraryInstallScope::NotInstalled => {
+                if entry.installed_local || entry.installed_remote {
+                    return false;
+                }
+            }
+        }
+        if let Some(tag) = self.genre_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let matched = if tag.is_ascii() {
+                entry
+                    .genres_and_tags
+                    .iter()
+                    .any(|candidate| candidate.trim().eq_ignore_ascii_case(tag))
+            } else {
+                let needle = tag.to_lowercase();
+                entry
+                    .genres_and_tags
+                    .iter()
+                    .any(|candidate| candidate.trim().to_lowercase() == needle)
+            };
+            if !matched {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) fn usable_title(title: &str) -> bool {
@@ -861,5 +1069,146 @@ mod tests {
         assert_eq!(large[0].0, 7001); // Exact
         assert_eq!(large[1].0, 4001); // Prefix
         assert_eq!(large[2].0, 9001); // Substring
+    }
+
+    #[test]
+    fn library_filter_state_multi_facet_matching_and_clear_filters() {
+        let mut filter = LibraryFilterState::default();
+        assert_eq!(filter.active_filter_count(), 0);
+
+        let verified_local = LibraryFacetEntry {
+            deck_compat: Some(3),
+            controller_full: true,
+            installed_local: true,
+            installed_remote: false,
+            genres_and_tags: &["Action", "Roguelike"],
+        };
+        let playable_remote = LibraryFacetEntry {
+            deck_compat: Some(2),
+            controller_full: true,
+            installed_local: false,
+            installed_remote: true,
+            genres_and_tags: &["RPG", "角色扮演"],
+        };
+        let unsupported_uninstalled = LibraryFacetEntry {
+            deck_compat: Some(1),
+            controller_full: false,
+            installed_local: false,
+            installed_remote: false,
+            genres_and_tags: &["Strategy"],
+        };
+
+        // Empty filter matches everything.
+        assert!(filter.matches(&verified_local));
+        assert!(filter.matches(&playable_remote));
+        assert!(filter.matches(&unsupported_uninstalled));
+
+        // Deck Verified only.
+        filter.deck_verified_only = true;
+        assert_eq!(filter.active_filter_count(), 1);
+        assert!(filter.matches(&verified_local));
+        assert!(!filter.matches(&playable_remote));
+        assert!(!filter.matches(&unsupported_uninstalled));
+
+        // Playable or Verified + Controller Full + Remote scope + Unicode genre tag.
+        filter.deck_verified_only = false;
+        filter.deck_playable_or_verified = true;
+        filter.controller_full = true;
+        filter.install_scope = LibraryInstallScope::InstalledRemote;
+        filter.genre_tag = Some(" 角色扮演 ".to_string());
+        filter.sort_mode = LibrarySortMode::ReviewScore;
+        assert_eq!(filter.active_filter_count(), 4);
+        assert!(!filter.matches(&verified_local));
+        assert!(filter.matches(&playable_remote));
+        assert!(!filter.matches(&unsupported_uninstalled));
+
+        // NotInstalled scope.
+        filter.clear_filters();
+        assert_eq!(filter.active_filter_count(), 0);
+        // clear_filters preserves sort_mode.
+        assert_eq!(filter.sort_mode, LibrarySortMode::ReviewScore);
+
+        filter.install_scope = LibraryInstallScope::NotInstalled;
+        assert_eq!(filter.active_filter_count(), 1);
+        assert!(!filter.matches(&verified_local));
+        assert!(!filter.matches(&playable_remote));
+        assert!(filter.matches(&unsupported_uninstalled));
+
+        // Blank genre_tag does not count as active or filter out entries.
+        filter.install_scope = LibraryInstallScope::All;
+        filter.genre_tag = Some("   ".to_string());
+        assert_eq!(filter.active_filter_count(), 0);
+        assert!(filter.matches(&verified_local));
+
+        // Case-insensitive ASCII genre_tag match.
+        filter.genre_tag = Some("roguelike".to_string());
+        assert_eq!(filter.active_filter_count(), 1);
+        assert!(filter.matches(&verified_local));
+        assert!(!filter.matches(&playable_remote));
+    }
+
+    #[test]
+    fn library_sort_mode_and_install_scope_cycle_and_order_deterministically() {
+        let mut scope = LibraryInstallScope::All;
+        for expected in [
+            LibraryInstallScope::InstalledLocal,
+            LibraryInstallScope::InstalledRemote,
+            LibraryInstallScope::NotInstalled,
+            LibraryInstallScope::All,
+        ] {
+            scope = scope.next();
+            assert_eq!(scope, expected);
+            assert!(!scope.localized_label().is_empty());
+        }
+
+        let mut mode = LibrarySortMode::Title;
+        for expected in [
+            LibrarySortMode::Recent,
+            LibrarySortMode::Playtime,
+            LibrarySortMode::Size,
+            LibrarySortMode::ReleaseDate,
+            LibrarySortMode::ReviewScore,
+            LibrarySortMode::Title,
+        ] {
+            mode = mode.next();
+            assert_eq!(mode, expected);
+            assert!(!mode.localized_label().is_empty());
+        }
+
+        let a = LibrarySortKey {
+            app_id: 10,
+            title: "Alpha",
+            last_played: 100,
+            playtime_mins: 50,
+            size_bytes: 5_000,
+            release_date: 1_700_000_000,
+            review_score: Some(88),
+        };
+        let b = LibrarySortKey {
+            app_id: 20,
+            title: "Beta",
+            last_played: 200,
+            playtime_mins: 120,
+            size_bytes: 2_000,
+            release_date: 1_750_000_000,
+            review_score: Some(95),
+        };
+        let unrated = LibrarySortKey {
+            app_id: 30,
+            title: "Gamma",
+            last_played: 0,
+            playtime_mins: 0,
+            size_bytes: 1_000,
+            release_date: 1_600_000_000,
+            review_score: None,
+        };
+
+        assert_eq!(LibrarySortMode::Title.cmp_entries(&a, &b), Ordering::Less);
+        assert_eq!(LibrarySortMode::Recent.cmp_entries(&b, &a), Ordering::Less);
+        assert_eq!(LibrarySortMode::Playtime.cmp_entries(&b, &a), Ordering::Less);
+        assert_eq!(LibrarySortMode::Size.cmp_entries(&a, &b), Ordering::Less);
+        assert_eq!(LibrarySortMode::ReleaseDate.cmp_entries(&b, &a), Ordering::Less);
+        assert_eq!(LibrarySortMode::ReviewScore.cmp_entries(&b, &a), Ordering::Less);
+        assert_eq!(LibrarySortMode::ReviewScore.cmp_entries(&a, &unrated), Ordering::Less);
     }
 }
