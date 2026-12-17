@@ -194,7 +194,7 @@
 | C01.09 | 敏感内容遮蔽 | 通过 | [第十轮](odin3-game-mode.zh-CN.md#2026-12-17-第十轮实体屏补测) · 密码框输入实屏遮蔽为 `•••••` |
 | C02.01 | 取消勾选记住登录 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | C02.02 | 缓存账号恢复 | 通过 | [C04](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
-| C02.03 | 完成登录后不保留凭据 | 未测 | [C02](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
+| C02.03 | 完成登录后不保留凭据 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | C02.04 | 切换账号 | 受阻 | [C02](odin3-game-mode.zh-CN.md#账号离线与中文体验) · 缺第二账号 |
 | C02.05 | 退出账号 | 未测 | [C02](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
 | C02.06 | 移除测试账号 | 未测 | [C02](odin3-game-mode.zh-CN.md#账号离线与中文体验) |
@@ -338,8 +338,8 @@
 | L08.10 | 有效载荷续传 | 受阻 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) · 传输前403 |
 | L08.11 | 断网恢复下载 | 受阻 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) · 传输前403 |
 | L08.12 | 网络与磁盘速率区分 | 受阻 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) · 传输前403 |
-| L08.13 | 重开恢复队列 | 未测 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) |
-| L08.14 | 退出提示取消 | 未测 | [L08](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L08.13 | 重开恢复队列 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
+| L08.14 | 退出提示取消 | 受阻 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) · 需开启实盘多GB下载并退出会话 |
 | L09.01 | 切换下载地区 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
 | L09.02 | 设置带宽上限 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
 | L09.03 | 设置更新时段 | 通过 | [L09](odin3-game-mode.zh-CN.md#首页库安装与数据) |
@@ -512,11 +512,11 @@
 | G15.02 | 逐游戏同步开关还原 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | G15.03 | 支持云时列出文件 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | G15.04 | 不支持云时隐藏操作 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
-| G15.05 | 关闭后无误报 | 未测 | [G15](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G15.06 | 关闭后不上传 | 未测 | [G15](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G15.05 | 关闭后无误报 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
+| G15.06 | 关闭后不上传 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | G15.07 | 启动前下载 | 受阻 | [G15](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
 | G15.08 | 退出后上传 | 受阻 | [G15](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
-| G15.09 | 单一同步方 | 未测 | [G15](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G15.09 | 单一同步方 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | G16.01 | 识别双端改动 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺冲突副本 |
 | G16.02 | 显示两端时间 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺冲突副本 |
 | G16.03 | 冲突取消 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺冲突副本 |
@@ -563,7 +563,7 @@
 | S03.03 | 内屏缩放读数 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S03.04 | 内屏色彩能力 | 通过 | [S03](odin3-game-mode.zh-CN.md#系统与性能) |
 | S03.05 | 内屏HDR实际输出 | 未测 | [S03](odin3-game-mode.zh-CN.md#系统与性能) |
-| S03.06 | 自动HDR还原 | 未测 | [S03](odin3-game-mode.zh-CN.md#系统与性能) |
+| S03.06 | 自动HDR还原 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | S03.07 | 可变刷新生效 | 未测 | [S03](odin3-game-mode.zh-CN.md#系统与性能) |
 | S03.08 | 外屏分辨率 | 受阻 | [S03](odin3-game-mode.zh-CN.md#系统与性能) · 未连接 |
 | S03.09 | 外屏刷新率 | 受阻 | [S03](odin3-game-mode.zh-CN.md#系统与性能) · 未连接 |
@@ -685,8 +685,8 @@
 | N05.03 | 勿扰开关还原 | 通过 | [N05](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N05.04 | 隐藏预览开关 | 通过 | [N05](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N05.05 | 游戏内通知出现 | 未测 | [N05](odin3-game-mode.zh-CN.md#商店社交和社区) |
-| N05.06 | 去重 | 未测 | [N05](odin3-game-mode.zh-CN.md#商店社交和社区) |
-| N05.07 | 静音生效 | 未测 | [N05](odin3-game-mode.zh-CN.md#商店社交和社区) |
+| N05.06 | 去重 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
+| N05.07 | 静音生效 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | N05.08 | 隐私内容遮蔽 | 通过 | [第十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第十一轮实体屏补测) · 设置与 QAM 通知页核验「隐藏聊天预览」开关切换并还原 |
 | N05.09 | 通知关闭后归还输入 | 通过 | [第十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第十一轮实体屏补测) · 关闭 QAM 通知页后立即方向键移焦主页无卡死 |
 | N06.01 | 个人资料浏览 | 通过 | [N06](odin3-game-mode.zh-CN.md#商店社交和社区) |
@@ -722,10 +722,10 @@
 | D02.01 | 列表读取后释放连接 | 通过 | [D02](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | D02.02 | 关闭菜单无重连风暴 | 通过 | [D02](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | D02.03 | 未启动提示 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
-| D02.04 | 被占用提示 | 未测 | [D02](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| D02.05 | 认证失败提示 | 未测 | [D02](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D02.04 | 被占用提示 | 失败 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) · `df03993` 端口被非Decky服务占用误报鉴权失败（Wave 22已修） |
+| D02.05 | 认证失败提示 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | D02.06 | 请求超时提示 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
-| D02.07 | 连接中断恢复 | 未测 | [D02](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| D02.07 | 连接中断恢复 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | D02.08 | 官方前端共存 | 通过 | [第十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第十五轮实体屏补测) |
 | D03.01 | 首页无游戏目标 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | D03.02 | 详情游戏ID正确 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
@@ -836,9 +836,9 @@
 | P05b.02 | Wine Cellar · 指定Proton版本 | 受阻 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
 | P05b.03 | Wine Cellar · 安装工具 | 受阻 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
 | P05b.04 | Wine Cellar · 移除工具 | 受阻 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 服务不可用 |
-| P05b.05 | Wine Cellar · 使用中工具保护 | 未测 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P05b.05 | Wine Cellar · 使用中工具保护 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | P05b.06 | Wine Cellar · 默认工具检测 | 通过 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P05b.07 | Wine Cellar · 失效选择提示 | 未测 | [P05b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P05b.07 | Wine Cellar · 失效选择提示 | 受阻 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) · 需删除实机兼容工具制造失效态（只读禁删） |
 | P06a.01 | LSFG-VK + SGSR · 全局超分 | 受阻 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 面板停在连接 |
 | P06a.02 | LSFG-VK + SGSR · 逐游戏超分 | 受阻 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 面板停在连接 |
 | P06a.03 | LSFG-VK + SGSR · 全局补帧 | 受阻 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 面板停在连接 |
