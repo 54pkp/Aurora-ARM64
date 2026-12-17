@@ -470,6 +470,8 @@ async fn dynamic_keepalive_inhibitor_acquires_and_releases() {
     let ka_fd = zbus::zvariant::OwnedFd::from(std::os::fd::OwnedFd::from(ka_tx_std));
     let reply = Message::method_return(&h).unwrap().sender(OWNER).unwrap().build(&ka_fd).unwrap();
     bus.send(&reply).await.unwrap();
+    drop(reply);
+    drop(ka_fd);
 
     // Verify keep-alive fd is held open while active.
     tokio::time::sleep(Duration::from_millis(40)).await;

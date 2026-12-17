@@ -790,6 +790,9 @@ impl IdlePowerState {
         if activity_inhibited {
             return self.on_user_activity(now);
         }
+        if self.sleep_triggered {
+            return IdlePowerAction::None;
+        }
         let idle_secs = self.idle_secs(now);
         let sleep_mins = policy.sleep_mins_for(on_ac);
         if sleep_mins > 0
