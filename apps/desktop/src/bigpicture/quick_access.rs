@@ -730,7 +730,8 @@ fn is_qa_tab(id: Id) -> bool {
 }
 
 fn steam_drawer_theme(base: &Theme, palette: &SteamSkinPalette) -> Theme {
-    let mut t = base.clone();
+    let mut t = super::steam_skin_switch::steam_frame_theme(base);
+    t.bg = palette.qam_panel_bg;
     t.chrome = palette.qam_panel_bg;
     t.raised = palette.value_pill_bg;
     t.surface = palette.value_pill_bg;
@@ -743,6 +744,46 @@ fn steam_drawer_theme(base: &Theme, palette: &SteamSkinPalette) -> Theme {
     t.text_faint = palette.text_section;
     t.on_accent = Color32::WHITE;
     t
+}
+
+/// Resolve horizontal D-pad routing for Quick Access:
+/// - In `AuroraDefault`: preserves legacy slider/choice stepping (`(None, ±1, None)`).
+/// - In `SteamGameMode`:
+///   - On a right-rail tab (`is_qa_tab`): `Dir::Left` navigates back to the content pane; `Dir::Right` stays on rail.
+///   - On a steppable control (slider / stepped choice): `Dir::Left`/`Dir::Right` steps the value (`(None, ±1, None)`).
+///   - On any non-steppable row (button, toggle, header, close): `Dir::Right` moves directly to `active_steam_tab_id`.
+fn resolve_qam_horizontal_nav(
+    steam_skin: bool,
+    dir: Option<Dir>,
+    prev_focus: Option<Id>,
+    prev_is_steppable: bool,
+    active_steam_tab_id: Id,
+) -> (Option<Dir>, i32, Option<Id>) {
+    if !steam_skin {
+        return match dir {
+            Some(Dir::Left) => (None, -1, None),
+            Some(Dir::Right) => (None, 1, None),
+            other => (other, 0, None),
+        };
+    }
+    if prev_focus.is_some_and(is_qa_tab) {
+        return match dir {
+            Some(Dir::Left) => (Some(Dir::Left), 0, None),
+            Some(Dir::Right) => (None, 0, None),
+            other => (other, 0, None),
+        };
+    }
+    if prev_is_steppable {
+        return match dir {
+            Some(Dir::Left) => (None, -1, None),
+            Some(Dir::Right) => (None, 1, None),
+            other => (other, 0, None),
+        };
+    }
+    match dir {
+        Some(Dir::Right) => (None, 0, Some(active_steam_tab_id)),
+        other => (other, 0, None),
+    }
 }
 
 fn initial_focus_candidates(section: Section, help_active: bool, playing: Option<AppId>) -> Vec<Id> {
@@ -910,14 +951,17 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         section.focus.by_pointer = false;
     }
     let prev_focus = section.focus.current;
+    let prev_is_steppable = prev_focus.is_some_and(|id| section.focus.was_steppable(id));
     let available_tab = prev_focus
         .filter(|id| is_qa_tab(*id))
         .unwrap_or_else(|| if steam_skin { active_steam_tab.tab_id() } else { qa_tab_id(active_section) });
-    let (nav, horizontal) = match input.dir.filter(|_| active) {
-        Some(Dir::Left) if !(steam_skin && prev_focus.is_some_and(is_qa_tab)) => (None, -1),
-        Some(Dir::Right) if !(steam_skin && prev_focus.is_some_and(is_qa_tab)) => (None, 1),
-        dir => (dir, 0),
-    };
+    let (nav, horizontal, direct_rail_target) = resolve_qam_horizontal_nav(
+        steam_skin && !decky_subpage,
+        input.dir.filter(|_| active),
+        prev_focus,
+        prev_is_steppable,
+        active_steam_tab.tab_id(),
+    );
     let step = Step {
         item: prev_focus.filter(|_| section.focus.current_place() == Some(Place::Page)),
         delta: horizontal,
@@ -930,13 +974,29 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             if decky_subpage {
                 is_qa_tab(id) || id == qa_id("close")
             } else if steam_skin {
-                false
+                is_qa_tab(id)
             } else {
                 is_qa_tab(id) && id != available_tab
             }
         },
         false,
     );
+    if let Some(target) = direct_rail_target {
+        section.focus.current = Some(target);
+        section.focus.by_pointer = false;
+        section.focus.moved = true;
+    } else if steam_skin
+        && !decky_subpage
+        && nav == Some(Dir::Left)
+        && prev_focus.is_some_and(is_qa_tab)
+        && section.focus.current == prev_focus
+    {
+        // Empty tab fallback: move focus into the content header's Close button
+        // so D-pad Left from any right-rail tab never traps the user on the rail.
+        section.focus.current = Some(qa_id("close"));
+        section.focus.by_pointer = false;
+        section.focus.moved = true;
+    }
     let mut header_ui = clipped_child(ui, panel, panel.intersect(screen));
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
     let (header_close, tab_clicked, steam_tab_clicked) = if let Some(rail) = rail_rect {
@@ -1056,7 +1116,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         drawer.panel_rate = None;
     }
     close |= if help_active {
-        help_rows(&mut rows, steam_skin, &palette)
+        help_rows(&mut rows, steam_skin, &palette, bp.active_glyph_family(true))
     } else {
         match active_section {
             Section::System => {
@@ -1164,7 +1224,15 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
             pos2(content_pane.left(), content_pane.bottom() - footer),
             pos2(panel.right(), content_pane.bottom()),
         );
-        paint_steam_qam_footer(&ui.painter().with_clip_rect(screen), footer_rect, &theme, &palette, pad_mode, s);
+        paint_steam_qam_footer(
+            &ui.painter().with_clip_rect(screen),
+            footer_rect,
+            &theme,
+            &palette,
+            pad_mode,
+            super::input::swapped_ab(),
+            s,
+        );
     }
     #[cfg(target_os = "linux")]
     let fallback_focus = if decky_subpage {
@@ -1589,6 +1657,9 @@ pub(super) fn qa_caption(rows: &mut DrawerRows<'_>, title: &str) {
 }
 
 pub(super) fn qa_tile(rows: &mut DrawerRows<'_>, id: Id, rect: Rect) -> (Hit, bool) {
+    if id == qa_id("system-output") {
+        rows.focus.mark_steppable(id);
+    }
     if is_steam_skin(rows.ui.ctx()) {
         let palette = SteamSkinPalette::steam_deck_dark();
         let clip = if rows.active { rows.clip } else { Rect::NOTHING };
@@ -1638,6 +1709,7 @@ fn qa_choice(
     label: &str,
     value: &str,
 ) -> i32 {
+    rows.focus.mark_steppable(item);
     let formatted = format!("{}  {value}  {}", icons::CARET_LEFT, icons::CARET_RIGHT);
     let (rect, activated) = if is_steam_skin(rows.ui.ctx()) {
         let palette = SteamSkinPalette::steam_deck_dark();
@@ -1720,6 +1792,7 @@ fn qa_notch_slider(
     let steam_skin = is_steam_skin(rows.ui.ctx());
     let rect = rows.next_rect(if steam_skin { 64.0 } else { 80.0 });
     let item = qa_id(key);
+    rows.focus.mark_steppable(item);
     let (hit, bar) = if steam_skin {
         let clip = if rows.active { rows.clip } else { Rect::NOTHING };
         let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
@@ -1902,12 +1975,13 @@ fn qam_rail_slots_rect(panel: Rect, s: f32) -> Rect {
     )
 }
 
-fn paint_steam_qam_footer_items(
+#[cfg(test)]
+fn paint_steam_qam_footer_entries(
     p: &egui::Painter,
     rect: Rect,
     theme: &Theme,
     palette: &SteamSkinPalette,
-    items: &[(&str, &str)],
+    items: &[(&str, bool, &str)],
     s: f32,
 ) -> Vec<Rect> {
     // Verbatim sp.css .QuickAccessFooter solid #000000 background under SteamGameMode.
@@ -1921,9 +1995,9 @@ fn paint_steam_qam_footer_items(
     let mut x = rect.left() + 14.0 * s;
     let cy = rect.center().y;
     let mut out = Vec::with_capacity(items.len());
-    for &(glyph, label) in items {
+    for &(glyph, round, label) in items {
         let item_left = x;
-        let g = paint::glyph(p, theme, pos2(x, cy), glyph, false, hint_scale, 0.0);
+        let g = paint::glyph(p, theme, pos2(x, cy), glyph, round, hint_scale, 0.0);
         x = g.right() + 6.0 * s;
         let max_text_w = (rect.right() - x - 12.0 * s).max(0.0);
         if max_text_w > 12.0 {
@@ -1939,23 +2013,62 @@ fn paint_steam_qam_footer_items(
     out
 }
 
+#[cfg(test)]
+fn paint_steam_qam_footer_items(
+    p: &egui::Painter,
+    rect: Rect,
+    theme: &Theme,
+    palette: &SteamSkinPalette,
+    items: &[(&str, &str)],
+    s: f32,
+) -> Vec<Rect> {
+    let entries: Vec<(&str, bool, &str)> = items
+        .iter()
+        .map(|&(glyph, label)| (glyph, glyph.chars().count() == 1, label))
+        .collect();
+    paint_steam_qam_footer_entries(p, rect, theme, palette, &entries, s)
+}
+
 fn paint_steam_qam_footer(
     p: &egui::Painter,
     rect: Rect,
     theme: &Theme,
     palette: &SteamSkinPalette,
     pad_mode: bool,
+    swap_ab: bool,
     s: f32,
 ) {
-    let (accept_key, back_key) = if pad_mode { ("A", "B") } else { ("Enter", "Esc") };
-    let _ = paint_steam_qam_footer_items(
-        p,
-        rect,
-        theme,
-        palette,
-        &[(accept_key, t!("Select")), (back_key, t!("Back"))],
-        s,
+    // Verbatim sp.css .QuickAccessFooter solid #000000 background under SteamGameMode.
+    p.rect_filled(rect, 0.0, Color32::BLACK);
+    p.line_segment(
+        [rect.left_top(), rect.right_top()],
+        Stroke::new(1.0 * s, palette.divider_hairline),
     );
+    let hint_scale = (s * 0.72).clamp(0.55, 1.35);
+    let label_font = w::font_medium(14.5 * s);
+    let mut x = rect.left() + 14.0 * s;
+    let cy = rect.center().y;
+    for (action, label) in [
+        (paint::FaceAction::Confirm, t!("Select")),
+        (paint::FaceAction::Back, t!("Back")),
+    ] {
+        let g = paint::action_glyph(p, theme, pos2(x, cy), action, pad_mode, swap_ab, hint_scale, 0.0);
+        x = g.right() + 6.0 * s;
+        let max_text_w = (rect.right() - x - 12.0 * s).max(0.0);
+        if max_text_w > 12.0 {
+            let measured_w = paint::text_width(p, label, label_font.clone()).min(max_text_w);
+            paint::line(
+                p,
+                pos2(x, cy),
+                Align2::LEFT_CENTER,
+                label,
+                label_font.clone(),
+                palette.text_secondary,
+                max_text_w,
+            );
+            x += measured_w + 18.0 * s;
+        }
+    }
 }
 
 fn qam_footer_height(avail_h: f32, s: f32, steam_skin: bool) -> f32 {
@@ -2244,6 +2357,9 @@ fn level(
     let steam_skin = is_steam_skin(rows.ui.ctx());
     let rect = rows.next_rect(if steam_skin { 64.0 } else { 80.0 });
     let item = qa_id(key);
+    if writable {
+        rows.focus.mark_steppable(item);
+    }
     let value = current.map_or_else(|| "—".to_string(), |pct| format!("{pct}%"));
     let (hit, bar) = if steam_skin {
         let clip = if rows.active { rows.clip } else { Rect::NOTHING };
@@ -2759,13 +2875,13 @@ fn notification_rows(
                 let color = if is_steam && hit.focused {
                     palette.focus_text
                 } else if n.read {
-                    f.t.text_dim
+                    rows.theme.text_dim
                 } else {
-                    f.t.text
+                    rows.theme.text
                 };
-                let time_fg = if is_steam && hit.focused { palette.focus_subtext } else { f.t.text_faint };
+                let time_fg = if is_steam && hit.focused { palette.focus_subtext } else { rows.theme.text_faint };
                 let pic = Rect::from_center_size(rect.left_center() + vec2(38.0 * s, 0.0), vec2(50.0 * s, 50.0 * s));
-                crate::shell::notification_picture_scaled(rows.ui, &f.t, &f.app.state, n, icon, pic, s, flags.hide_chat_previews);
+                crate::shell::notification_picture_scaled(rows.ui, rows.theme, &f.app.state, n, icon, pic, s, flags.hide_chat_previews);
                 let p = rows.ui.painter();
                 let x = pic.right() + 16.0 * s;
                 let text_w = (rect.right() - x - 26.0 * s).max(40.0);
@@ -2788,7 +2904,7 @@ fn notification_rows(
                     text_w,
                 );
                 if !n.read {
-                    let dot = if is_steam { palette.accent_blue } else { f.t.accent };
+                    let dot = if is_steam { palette.accent_blue } else { rows.theme.accent };
                     p.circle_filled(rect.right_center() - vec2(14.0 * s, 0.0), 4.5 * s, dot);
                 }
             }
@@ -2840,20 +2956,20 @@ fn friend_rows(
         let Some(friend) = state.personas.get(&id) else { continue };
         let rect = rows.next_rect(74.0);
         let (hit, steam_skin) = qa_tile(rows, Id::unique(("bp-qa-friend", id)), rect);
-        let color = crate::shell::status_color(&f.t, friend);
+        let color = crate::shell::status_color(rows.theme, friend);
         if rect.intersects(rows.clip) {
             let av = Rect::from_center_size(rect.left_center() + vec2(38.0 * s, 0.0), vec2(46.0 * s, 46.0 * s));
-            avatar(rows.ui, &f.t, av, friend.avatar_hash.as_deref(), color, s);
+            avatar(rows.ui, rows.theme, av, friend.avatar_hash.as_deref(), color, s);
             let unread = friend_unread(state, id);
             let p = rows.ui.painter();
             let right = rect.right() - 16.0 * s;
             let right = if unread > 0 {
-                count_badge(p, &f.t, pos2(right, rect.center().y), Align2::RIGHT_CENTER, unread, s).left() - 10.0 * s
+                count_badge(p, rows.theme, pos2(right, rect.center().y), Align2::RIGHT_CENTER, unread, s).left() - 10.0 * s
             } else {
                 right
             };
             let x = av.right() + 16.0 * s;
-            let name_fg = if steam_skin && hit.focused { palette.focus_text } else { f.t.text };
+            let name_fg = if steam_skin && hit.focused { palette.focus_text } else { rows.theme.text };
             let status_fg = if steam_skin && hit.focused { palette.focus_subtext } else { color };
             paint::line(
                 p,
@@ -2886,18 +3002,30 @@ fn friend_rows(
     false
 }
 
-fn help_rows(rows: &mut DrawerRows<'_>, steam_skin: bool, palette: &SteamSkinPalette) -> bool {
+fn help_rows(
+    rows: &mut DrawerRows<'_>,
+    steam_skin: bool,
+    palette: &SteamSkinPalette,
+    family: paint::GlyphFamily,
+) -> bool {
     section_caption(rows, steam_skin, palette, t!("Support"));
-    let chords: [(&str, &str, &str); 6] = [
-        ("help-chord-0", "Guide + A", t!("Quick Access")),
-        ("help-chord-1", "Guide + X", t!("Keyboard")),
-        ("help-chord-2", "Guide + RB", t!("Screenshot")),
-        ("help-chord-3", "Guide + LS", t!("Brightness")),
-        ("help-chord-4", "Guide + LB", t!("Display")),
-        ("help-chord-5", "Guide + B", t!("Stop game")),
+    let guide = family.guide_glyph();
+    let (confirm, _) = family.face_glyph(paint::FaceAction::Confirm);
+    let (back, _) = family.face_glyph(paint::FaceAction::Back);
+    let (search, _) = family.face_glyph(paint::FaceAction::Search);
+    let (lb, rb) = family.shoulder_glyphs();
+    let select = family.select_glyph();
+    let chords: [(&str, String, &str); 7] = [
+        ("help-chord-0", format!("{guide} + {confirm}"), t!("Quick Access")),
+        ("help-chord-1", format!("{guide} + {search}"), t!("Keyboard")),
+        ("help-chord-2", format!("{guide} + {rb}"), t!("Screenshot")),
+        ("help-chord-3", format!("{guide} + {select}"), t!("Save 30s clip")),
+        ("help-chord-4", format!("{guide} + LS"), t!("Brightness")),
+        ("help-chord-5", format!("{guide} + {lb}"), t!("Display")),
+        ("help-chord-6", format!("{guide} + {back}"), t!("Stop game")),
     ];
     let s = rows.s;
-    for (key, chord, desc) in chords {
+    for (key, chord, desc) in &chords {
         let rect = rows.next_rect(50.0);
         if steam_skin {
             let clip = if rows.active { rows.clip } else { Rect::NOTHING };
@@ -3430,4 +3558,63 @@ fn steam_qam_cjk_footer_uses_measured_width_and_rail_clamps_above_footer() {
             assert!(rects[0].right() < rects[1].left(), "footer items must not overlap");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn steam_qam_horizontal_nav_routes_non_sliders_to_rail_and_preserves_sliders() {
+    let slider_id = qa_id("volume");
+    let button_id = qa_id("settings");
+    let rail_tab = SteamRailTab::Performance.tab_id();
+
+    // SteamGameMode on steppable slider: Left/Right steps value, never leaves row.
+    assert_eq!(
+        resolve_qam_horizontal_nav(true, Some(Dir::Left), Some(slider_id), true, rail_tab),
+        (None, -1, None)
+    );
+    assert_eq!(
+        resolve_qam_horizontal_nav(true, Some(Dir::Right), Some(slider_id), true, rail_tab),
+        (None, 1, None)
+    );
+
+    // SteamGameMode on non-slider row (button/toggle/header): Right moves to active right-rail tab.
+    assert_eq!(
+        resolve_qam_horizontal_nav(true, Some(Dir::Right), Some(button_id), false, rail_tab),
+        (None, 0, Some(rail_tab))
+    );
+
+    // SteamGameMode on right-rail tab: Left navigates back into content pane, Right stays put.
+    assert_eq!(
+        resolve_qam_horizontal_nav(true, Some(Dir::Left), Some(rail_tab), false, rail_tab),
+        (Some(Dir::Left), 0, None)
+    );
+    assert_eq!(
+        resolve_qam_horizontal_nav(true, Some(Dir::Right), Some(rail_tab), false, rail_tab),
+        (None, 0, None)
+    );
+
+    // AuroraDefault preserves legacy horizontal step routing verbatim.
+    assert_eq!(
+        resolve_qam_horizontal_nav(false, Some(Dir::Left), Some(button_id), false, rail_tab),
+        (None, -1, None)
+    );
+    assert_eq!(
+        resolve_qam_horizontal_nav(false, Some(Dir::Right), Some(button_id), false, rail_tab),
+        (None, 1, None)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn steam_drawer_theme_overrides_light_theme_tokens_without_mutating_base() {
+    let light = Theme::daylight();
+    let snapshot = light.clone();
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let themed = steam_drawer_theme(&light, &palette);
+    assert_eq!(light, snapshot);
+    assert!(themed.dark);
+    assert_eq!(themed.bg, palette.qam_panel_bg);
+    assert_eq!(themed.text, palette.text_primary);
+    assert_eq!(themed.text_dim, palette.text_secondary);
+    assert_eq!(themed.text_faint, palette.text_section);
 }

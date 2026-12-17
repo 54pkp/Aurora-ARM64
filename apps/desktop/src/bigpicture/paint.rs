@@ -621,8 +621,132 @@ pub fn glyph_width(p: &Painter, label: &str, round: bool, s: f32) -> f32 {
     }
 }
 
+/// Controller / input glyph family for Big Picture prompts, QAM footer, and chord sheets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GlyphFamily {
+    #[default]
+    Xbox,
+    Nintendo,
+    PlayStation,
+    SteamDeck,
+    Keyboard,
+}
+
+impl GlyphFamily {
+    /// Resolve a [`GlyphFamily`] from `pad_mode` and `swap_ab`.
+    pub const fn from_pad_mode(pad_mode: bool, swap_ab: bool) -> Self {
+        if !pad_mode {
+            Self::Keyboard
+        } else if swap_ab {
+            Self::Nintendo
+        } else {
+            Self::Xbox
+        }
+    }
+
+    /// Resolve a [`GlyphFamily`] from `pad_mode`, `swap_ab`, and an optional live controller name.
+    pub fn from_controller_hint(pad_mode: bool, swap_ab: bool, controller_name: Option<&str>) -> Self {
+        if !pad_mode {
+            return Self::Keyboard;
+        }
+        if let Some(name) = controller_name {
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("dualsense")
+                || lower.contains("dualshock")
+                || lower.contains("playstation")
+                || lower.contains("ps5")
+                || lower.contains("ps4")
+                || lower.contains("sony")
+            {
+                return Self::PlayStation;
+            }
+            if lower.contains("steam deck") || lower.contains("neptune") || lower.contains("valve") {
+                return Self::SteamDeck;
+            }
+            if lower.contains("nintendo") || lower.contains("switch") || lower.contains("joy-con") {
+                return Self::Nintendo;
+            }
+        }
+        Self::from_pad_mode(true, swap_ab)
+    }
+
+    /// Returns `(label, is_round)` for a logical face-button action in this glyph family.
+    pub const fn face_glyph(self, action: FaceAction) -> (&'static str, bool) {
+        match (self, action) {
+            (Self::Xbox | Self::SteamDeck, FaceAction::Confirm) => ("A", true),
+            (Self::Xbox | Self::SteamDeck, FaceAction::Back) => ("B", true),
+            (Self::Xbox | Self::SteamDeck, FaceAction::Search) => ("X", true),
+            (Self::Xbox | Self::SteamDeck, FaceAction::Filter) => ("Y", true),
+            (Self::Nintendo, FaceAction::Confirm) => ("B", true),
+            (Self::Nintendo, FaceAction::Back) => ("A", true),
+            (Self::Nintendo, FaceAction::Search) => ("Y", true),
+            (Self::Nintendo, FaceAction::Filter) => ("X", true),
+            (Self::PlayStation, FaceAction::Confirm) => ("×", true),
+            (Self::PlayStation, FaceAction::Back) => ("○", true),
+            (Self::PlayStation, FaceAction::Search) => ("□", true),
+            (Self::PlayStation, FaceAction::Filter) => ("△", true),
+            (Self::Keyboard, FaceAction::Confirm) => ("Enter", false),
+            (Self::Keyboard, FaceAction::Back) => ("Esc", false),
+            (Self::Keyboard, FaceAction::Search) => ("/", false),
+            (Self::Keyboard, FaceAction::Filter) => ("F", false),
+        }
+    }
+
+    /// Returns `(left_shoulder, right_shoulder)` glyph labels for this family.
+    pub const fn shoulder_glyphs(self) -> (&'static str, &'static str) {
+        match self {
+            Self::PlayStation => ("L1", "R1"),
+            Self::Nintendo => ("L", "R"),
+            Self::Xbox | Self::SteamDeck => ("LB", "RB"),
+            Self::Keyboard => ("Q", "E"),
+        }
+    }
+
+    /// Returns `(left_trigger, right_trigger)` glyph labels for this family.
+    pub const fn trigger_glyphs(self) -> (&'static str, &'static str) {
+        match self {
+            Self::PlayStation => ("L2", "R2"),
+            Self::Nintendo => ("ZL", "ZR"),
+            Self::Xbox | Self::SteamDeck => ("LT", "RT"),
+            Self::Keyboard => ("[", "]"),
+        }
+    }
+
+    /// Returns the primary guide/home button label for chord sheets.
+    pub const fn guide_glyph(self) -> &'static str {
+        match self {
+            Self::SteamDeck => "STEAM",
+            Self::PlayStation => "PS",
+            Self::Nintendo => "HOME",
+            Self::Xbox => "Guide",
+            Self::Keyboard => "Guide",
+        }
+    }
+
+    /// Returns the Select/View/Share button label for chord sheets.
+    pub const fn select_glyph(self) -> &'static str {
+        match self {
+            Self::PlayStation => "Share",
+            Self::Nintendo => "-",
+            Self::SteamDeck => "View",
+            Self::Xbox => "Select",
+            Self::Keyboard => "Tab",
+        }
+    }
+
+    /// Returns the Start/Menu/Options button label for chord sheets.
+    pub const fn start_glyph(self) -> &'static str {
+        match self {
+            Self::PlayStation => "Options",
+            Self::Nintendo => "+",
+            Self::SteamDeck => "Menu",
+            Self::Xbox => "Start",
+            Self::Keyboard => "M",
+        }
+    }
+}
+
 /// Logical face-button role for `swap_ab`-aware controller prompt badges.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FaceAction {
     Confirm,
@@ -633,7 +757,6 @@ pub enum FaceAction {
 
 /// Returns `(label, is_round)` for a handheld face button, dynamically respecting
 /// `swap_ab` (Xbox/Steam Deck vs Nintendo layout) and `pad_mode` (gamepad vs keyboard).
-#[allow(dead_code)]
 pub const fn face_action_glyph(action: FaceAction, pad_mode: bool, swap_ab: bool) -> (&'static str, bool) {
     match (action, pad_mode) {
         (FaceAction::Confirm, true) => (if swap_ab { "B" } else { "A" }, true),
@@ -648,7 +771,6 @@ pub const fn face_action_glyph(action: FaceAction, pad_mode: bool, swap_ab: bool
 }
 
 /// Paint a `swap_ab`-aware button glyph badge at `left_center`.
-#[allow(dead_code)]
 pub fn action_glyph(
     p: &Painter,
     t: &Theme,
@@ -1042,5 +1164,41 @@ mod tests {
         });
         assert!(has_aurora_skel, "AuroraDefault skeleton must preserve Theme::surface");
         assert!(has_aurora_glyph, "AuroraDefault glyph must preserve 8px radius and gray(32) fill");
+    }
+
+    #[test]
+    fn glyph_family_maps_xbox_nintendo_playstation_steam_deck_and_keyboard() {
+        assert_eq!(GlyphFamily::Xbox.face_glyph(FaceAction::Confirm), ("A", true));
+        assert_eq!(GlyphFamily::Xbox.face_glyph(FaceAction::Back), ("B", true));
+        assert_eq!(GlyphFamily::Xbox.shoulder_glyphs(), ("LB", "RB"));
+        assert_eq!(GlyphFamily::Xbox.trigger_glyphs(), ("LT", "RT"));
+        assert_eq!(GlyphFamily::Xbox.select_glyph(), "Select");
+
+        assert_eq!(GlyphFamily::Nintendo.face_glyph(FaceAction::Confirm), ("B", true));
+        assert_eq!(GlyphFamily::Nintendo.face_glyph(FaceAction::Back), ("A", true));
+        assert_eq!(GlyphFamily::Nintendo.face_glyph(FaceAction::Search), ("Y", true));
+        assert_eq!(GlyphFamily::Nintendo.face_glyph(FaceAction::Filter), ("X", true));
+        assert_eq!(GlyphFamily::Nintendo.shoulder_glyphs(), ("L", "R"));
+        assert_eq!(GlyphFamily::Nintendo.trigger_glyphs(), ("ZL", "ZR"));
+
+        assert_eq!(GlyphFamily::PlayStation.face_glyph(FaceAction::Confirm), ("×", true));
+        assert_eq!(GlyphFamily::PlayStation.face_glyph(FaceAction::Back), ("○", true));
+        assert_eq!(GlyphFamily::PlayStation.face_glyph(FaceAction::Search), ("□", true));
+        assert_eq!(GlyphFamily::PlayStation.face_glyph(FaceAction::Filter), ("△", true));
+        assert_eq!(GlyphFamily::PlayStation.shoulder_glyphs(), ("L1", "R1"));
+        assert_eq!(GlyphFamily::PlayStation.trigger_glyphs(), ("L2", "R2"));
+        assert_eq!(GlyphFamily::PlayStation.select_glyph(), "Share");
+
+        assert_eq!(GlyphFamily::SteamDeck.guide_glyph(), "STEAM");
+        assert_eq!(GlyphFamily::SteamDeck.select_glyph(), "View");
+        assert_eq!(GlyphFamily::Keyboard.face_glyph(FaceAction::Confirm), ("Enter", false));
+        assert_eq!(GlyphFamily::Keyboard.face_glyph(FaceAction::Back), ("Esc", false));
+
+        assert_eq!(GlyphFamily::from_controller_hint(false, true, Some("DualSense")), GlyphFamily::Keyboard);
+        assert_eq!(GlyphFamily::from_controller_hint(true, false, Some("Sony DualSense Wireless")), GlyphFamily::PlayStation);
+        assert_eq!(GlyphFamily::from_controller_hint(true, false, Some("Valve Steam Deck")), GlyphFamily::SteamDeck);
+        assert_eq!(GlyphFamily::from_controller_hint(true, false, Some("Nintendo Switch Pro")), GlyphFamily::Nintendo);
+        assert_eq!(GlyphFamily::from_controller_hint(true, true, None), GlyphFamily::Nintendo);
+        assert_eq!(GlyphFamily::from_controller_hint(true, false, None), GlyphFamily::Xbox);
     }
 }

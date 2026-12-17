@@ -966,13 +966,42 @@ pub fn paint_download_pill(
     );
 }
 
-/// Paint a single circular or pill button glyph badge.
-pub fn paint_prompt_badge(p: &Painter, rect: Rect, glyph: &str, shape: GlyphShape, scale: f32) {
+/// Subtle family-specific accent ring color for circular face-button badges.
+pub fn prompt_badge_accent(glyph: &str, family: paint::GlyphFamily) -> Option<Color32> {
+    match (family, glyph) {
+        (paint::GlyphFamily::PlayStation, "×") => Some(Color32::from_rgb(0x66, 0xA8, 0xFF)),
+        (paint::GlyphFamily::PlayStation, "○") => Some(Color32::from_rgb(0xFF, 0x6B, 0x6B)),
+        (paint::GlyphFamily::PlayStation, "□") => Some(Color32::from_rgb(0xE8, 0x7E, 0xB8)),
+        (paint::GlyphFamily::PlayStation, "△") => Some(Color32::from_rgb(0x4E, 0xD4, 0xB4)),
+        (paint::GlyphFamily::Xbox | paint::GlyphFamily::SteamDeck, "A") => Some(super::steam_skin::SpPalette::PLAY_GREEN),
+        (paint::GlyphFamily::Xbox | paint::GlyphFamily::SteamDeck, "B") => Some(super::steam_skin::SpPalette::DANGER),
+        (paint::GlyphFamily::Xbox | paint::GlyphFamily::SteamDeck, "X") => Some(super::steam_skin::SpPalette::BLUE_8),
+        (paint::GlyphFamily::Xbox | paint::GlyphFamily::SteamDeck, "Y") => Some(super::steam_skin::SpPalette::AMBER),
+        _ => None,
+    }
+}
+
+/// Paint a single circular or pill button glyph badge styled for `family`.
+pub fn paint_prompt_badge_for_family(
+    p: &Painter,
+    rect: Rect,
+    glyph: &str,
+    shape: GlyphShape,
+    family: paint::GlyphFamily,
+    scale: f32,
+) {
     if !rect_is_valid(rect) {
         return;
     }
     let s = sanitize_scale(scale);
-    let stroke = Stroke::new(1.0 * s, Color32::from_white_alpha(120));
+    let ring_color = if shape == GlyphShape::Circle {
+        prompt_badge_accent(glyph, family)
+            .map(|c| c.gamma_multiply(0.80))
+            .unwrap_or_else(|| Color32::from_white_alpha(120))
+    } else {
+        Color32::from_white_alpha(120)
+    };
+    let stroke = Stroke::new(1.0 * s, ring_color);
     match shape {
         GlyphShape::Circle => {
             let r = rect.width().min(rect.height()) * 0.5;
@@ -985,13 +1014,28 @@ pub fn paint_prompt_badge(p: &Painter, rect: Rect, glyph: &str, shape: GlyphShap
             p.rect_stroke(rect, cr, stroke, StrokeKind::Inside);
         }
     }
+    let ink = if shape == GlyphShape::Circle && family == paint::GlyphFamily::PlayStation {
+        prompt_badge_accent(glyph, family).unwrap_or(palette::TEXT_PRIMARY)
+    } else {
+        palette::TEXT_PRIMARY
+    };
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
         glyph,
         w::font_bold(13.0 * s),
-        palette::TEXT_PRIMARY,
+        ink,
     );
+}
+
+/// Paint a single circular or pill button glyph badge.
+pub fn paint_prompt_badge(p: &Painter, rect: Rect, glyph: &str, shape: GlyphShape, scale: f32) {
+    let family = match glyph {
+        "×" | "○" | "□" | "△" | "L1" | "R1" | "L2" | "R2" => paint::GlyphFamily::PlayStation,
+        "Enter" | "Esc" | "Backspace" => paint::GlyphFamily::Keyboard,
+        _ => paint::GlyphFamily::Xbox,
+    };
+    paint_prompt_badge_for_family(p, rect, glyph, shape, family, scale);
 }
 
 #[cfg(test)]

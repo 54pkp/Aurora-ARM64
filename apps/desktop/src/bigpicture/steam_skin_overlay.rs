@@ -847,6 +847,62 @@ pub(crate) const GUIDE_CHORDS: [ChordEntry; 8] = [
     },
 ];
 
+/// Resolve hold-Guide shortcut chord entries adapted to `family`
+/// (including `Guide + Select` -> `Save 30s clip` and face/shoulder glyph parity).
+pub(crate) fn guide_chords_for_family(family: paint::GlyphFamily) -> [ChordEntry; 8] {
+    let (confirm_glyph, confirm_round) = family.face_glyph(paint::FaceAction::Confirm);
+    let (search_glyph, search_round) = family.face_glyph(paint::FaceAction::Search);
+    let (lb, rb) = family.shoulder_glyphs();
+    let hold_back = match family {
+        paint::GlyphFamily::Nintendo => "Hold A",
+        paint::GlyphFamily::PlayStation => "Hold ○",
+        paint::GlyphFamily::Keyboard => "Hold Esc",
+        paint::GlyphFamily::Xbox | paint::GlyphFamily::SteamDeck => "Hold B",
+    };
+    [
+        ChordEntry {
+            key_glyph: confirm_glyph,
+            round_glyph: confirm_round,
+            action_label: "Quick Access",
+        },
+        ChordEntry {
+            key_glyph: search_glyph,
+            round_glyph: search_round,
+            action_label: "On-screen keyboard",
+        },
+        ChordEntry {
+            key_glyph: rb,
+            round_glyph: false,
+            action_label: "Screenshot",
+        },
+        ChordEntry {
+            key_glyph: family.select_glyph(),
+            round_glyph: false,
+            action_label: "Save 30s clip",
+        },
+        ChordEntry {
+            key_glyph: lb,
+            round_glyph: false,
+            action_label: "Toggle magnifier",
+        },
+        ChordEntry {
+            key_glyph: "D-pad",
+            round_glyph: false,
+            action_label: "Brightness / Quick navigation",
+        },
+        ChordEntry {
+            key_glyph: family.start_glyph(),
+            round_glyph: false,
+            action_label: "Open in-game menu",
+        },
+        ChordEntry {
+            key_glyph: hold_back,
+            round_glyph: false,
+            action_label: "Force quit current game",
+        },
+    ]
+}
+
 fn localized_chord_copy(entry: &ChordEntry) -> (&'static str, &'static str) {
     let key = match entry.key_glyph {
         "D-pad" => i18n::t!("D-pad"),
@@ -888,6 +944,13 @@ pub(crate) struct ChordSheetLayout {
 
 /// Compute centered, clamped, non-overlapping modal grid geometry for the chord cheat-sheet.
 pub(crate) fn compute_chord_sheet_layout(viewport: Rect) -> ChordSheetLayout {
+    compute_chord_sheet_layout_with_entries(viewport, &GUIDE_CHORDS)
+}
+
+fn compute_chord_sheet_layout_with_entries(
+    viewport: Rect,
+    entries: &[ChordEntry],
+) -> ChordSheetLayout {
     let viewport = sanitize_viewport(viewport);
     let vp_w = viewport.width().max(0.0);
     let vp_h = viewport.height().max(0.0);
@@ -900,7 +963,7 @@ pub(crate) fn compute_chord_sheet_layout(viewport: Rect) -> ChordSheetLayout {
 
     // 2 columns on standard Deck / 1080p viewports; collapse to 1 column on narrow viewports.
     let columns: usize = if max_modal_w >= 540.0 { 2 } else { 1 };
-    let rows: usize = GUIDE_CHORDS.len().div_ceil(columns);
+    let rows: usize = entries.len().div_ceil(columns);
 
     let desired_w: f32 = if columns == 2 { 760.0 } else { 420.0 };
     let desired_h: f32 = if columns == 2 { 410.0 } else { 480.0 };
@@ -948,8 +1011,8 @@ pub(crate) fn compute_chord_sheet_layout(viewport: Rect) -> ChordSheetLayout {
         0.0
     };
 
-    let mut cells = Vec::with_capacity(GUIDE_CHORDS.len());
-    for (idx, entry) in GUIDE_CHORDS.iter().copied().enumerate() {
+    let mut cells = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().copied().enumerate() {
         let col = idx % columns;
         let row = idx / columns;
         let x = inner_left + col as f32 * (cell_w + col_gap);
@@ -1029,8 +1092,21 @@ pub(crate) fn paint_chord_sheet(
     viewport: Rect,
     opacity: f32,
 ) -> ChordSheetLayout {
+    let family = paint::GlyphFamily::from_pad_mode(true, super::input::swapped_ab());
+    paint_chord_sheet_for_family(painter, viewport, opacity, family)
+}
+
+/// Paint the centered hold-Guide shortcut chord cheat-sheet overlay adapted to `family`.
+pub(crate) fn paint_chord_sheet_for_family(
+    painter: &Painter,
+    viewport: Rect,
+    opacity: f32,
+    family: paint::GlyphFamily,
+) -> ChordSheetLayout {
     let viewport = sanitize_viewport(viewport);
-    let layout = compute_chord_sheet_layout(viewport);
+    let entries = guide_chords_for_family(family);
+    let layout = compute_chord_sheet_layout_with_entries(viewport, &entries);
+    let guide_label = family.guide_glyph();
     let alpha = if opacity.is_finite() {
         opacity.clamp(0.0, 1.0)
     } else {
@@ -1143,7 +1219,7 @@ pub(crate) fn paint_chord_sheet(
             &cell_painter,
             cell.rect.left() + pad,
             cy,
-            "STEAM",
+            guide_label,
             false,
             glyph_h,
             alpha,
@@ -1604,5 +1680,29 @@ mod tests {
         assert_eq!(COLOR_DANGER, SpPalette::DANGER);
         assert_eq!(COLOR_RARE_GOLD, SpPalette::AMBER_BRIGHT);
         assert_eq!(COLOR_BORDER_SUBTLE, SpPalette::GREYNEUTRAL_8);
+    }
+
+    #[test]
+    fn guide_chords_for_family_adapts_save_clip_and_face_buttons() {
+        let xbox = guide_chords_for_family(paint::GlyphFamily::Xbox);
+        assert_eq!(xbox[0].key_glyph, "A");
+        assert_eq!(xbox[3].key_glyph, "Select");
+        assert_eq!(xbox[3].action_label, "Save 30s clip");
+
+        let nintendo = guide_chords_for_family(paint::GlyphFamily::Nintendo);
+        assert_eq!(nintendo[0].key_glyph, "B");
+        assert_eq!(nintendo[1].key_glyph, "Y");
+        assert_eq!(nintendo[2].key_glyph, "R");
+        assert_eq!(nintendo[3].key_glyph, "-");
+        assert_eq!(nintendo[3].action_label, "Save 30s clip");
+        assert_eq!(nintendo[7].key_glyph, "Hold A");
+
+        let ps = guide_chords_for_family(paint::GlyphFamily::PlayStation);
+        assert_eq!(ps[0].key_glyph, "×");
+        assert_eq!(ps[1].key_glyph, "□");
+        assert_eq!(ps[2].key_glyph, "R1");
+        assert_eq!(ps[3].key_glyph, "Share");
+        assert_eq!(ps[3].action_label, "Save 30s clip");
+        assert_eq!(ps[7].key_glyph, "Hold ○");
     }
 }

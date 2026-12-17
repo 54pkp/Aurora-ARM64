@@ -486,6 +486,8 @@ pub struct BigPicture {
     embedded: Option<(String, Option<String>)>,
     wheel: f32,
     pub launch_dialog: bool,
+    prev_cloud_conflict_open: bool,
+    prev_launch_dialog_open: bool,
     modal_keys: Vec<(egui::Key, egui::Modifiers)>,
     reviews_requested: Option<(AppId, i18n::Lang)>,
     review_cursor: Option<String>,
@@ -646,6 +648,29 @@ impl BigPicture {
         eff
     }
 
+    /// Synchronize `cloud_conflict` and `launch_dialog` modal open/close transitions
+    /// with the shared `FocusArbitratorState` stack.
+    pub(crate) fn sync_modal_focus_arbitration(&mut self) {
+        let conflict_open = self.cloud_conflict.is_open();
+        if conflict_open != self.prev_cloud_conflict_open {
+            self.prev_cloud_conflict_open = conflict_open;
+            self.apply_focus_event(if conflict_open {
+                focus_arbitrator::FocusEvent::OpenModal
+            } else {
+                focus_arbitrator::FocusEvent::CloseTopOverlay
+            });
+        }
+        let launch_open = self.launch_dialog;
+        if launch_open != self.prev_launch_dialog_open {
+            self.prev_launch_dialog_open = launch_open;
+            self.apply_focus_event(if launch_open {
+                focus_arbitrator::FocusEvent::OpenModal
+            } else {
+                focus_arbitrator::FocusEvent::CloseTopOverlay
+            });
+        }
+    }
+
     pub fn open_quick_access(&mut self, ctx: &egui::Context, section: quick_access::Section, now: f64) {
         self.support_pending = None;
         self.store_handoff = None;
@@ -760,6 +785,10 @@ impl BigPicture {
     /// Enforce `lock_on_wake` Family View PIN policy when the device resumes from sleep.
     /// Returns `true` if the PIN lock screen was engaged.
     pub(crate) fn on_wake_from_sleep(&mut self, now_secs: u64) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            self.saw_prepare_for_sleep = false;
+        }
         self.apply_focus_event(focus_arbitrator::FocusEvent::SystemWakeFromSleep);
         let should_lock = if let Some(ctrl) = &mut self.pin_controller {
             ctrl.tick(now_secs);
@@ -2282,6 +2311,7 @@ impl BigPicture {
         self.sync_skin_with_ctx(&ctx);
         let _skin_frame_guard = SteamSkinFrameGuard::enter(self.is_steam_skin());
         cloud_conflict::sync_state(self, app, actions, ctx.cumulative_frame_nr());
+        self.sync_modal_focus_arbitration();
         if let Some(msg) = self.pin_pending_toast.take() {
             self.apply_focus_event(focus_arbitrator::FocusEvent::ToastArrived);
             actions.push(Action::Toast(msg));
@@ -2289,7 +2319,7 @@ impl BigPicture {
         let conflict_open = self.cloud_conflict.is_open();
         let activate_open = self.activate_product.is_open();
         let pin_open = self.pin_modal.is_some();
-        let t = app.prefs.theme.clone();
+        let t = steam_skin_switch::resolved_frame_theme(&app.prefs.theme, self.active_skin());
         let screen = ui.max_rect();
         let s = self.compute_scale(&ctx, screen, app.prefs.bigpicture_scale);
         let now = ctx.input(|i| i.time);
@@ -2873,6 +2903,7 @@ impl BigPicture {
         }
         if self.cloud_conflict.is_open() {
             cloud_conflict::show(self, ui, &mut f, drawer_screen, &conflict_presses);
+            self.sync_modal_focus_arbitration();
         }
         if !self.cloud_conflict.is_open() && self.activate_product.is_open() {
             activate_product::show(self, ui, &mut f, drawer_screen, &activate_presses);
@@ -3687,6 +3718,11 @@ impl BigPicture {
         self.draw_hint_bar_items(ui, t, s, screen, pad, pad_mode, f.now, &left, &hints);
     }
 
+    /// Resolve the active controller / keyboard [`paint::GlyphFamily`] for prompts and chord sheets.
+    pub(crate) fn active_glyph_family(&self, pad_mode: bool) -> paint::GlyphFamily {
+        paint::GlyphFamily::from_controller_hint(pad_mode, input::swapped_ab(), None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_hint_bar_items(
         &mut self, ui: &mut Ui, t: &Theme, s: f32, screen: Rect, pad: f32, pad_mode: bool, now: f64, left: &str,
@@ -3694,7 +3730,7 @@ impl BigPicture {
     ) {
         if self.is_steam_skin() {
             let layout = steam_skin_chrome::compute_chrome_layout(screen, s);
-            let swap_ab = input::swapped_ab();
+            let family = self.active_glyph_family(pad_mode);
             let page = self.page();
             let keyboard_delete = matches!(page, Page::Search | Page::Chat(_))
                 || (page.library_field() && self.library_search_open)
@@ -3710,7 +3746,7 @@ impl BigPicture {
                     } else if pad_mode && *press == Press::QuickAccess {
                         ("···", false)
                     } else {
-                        glyph_for(*press, pad_mode, swap_ab)
+                        glyph_for_family(*press, family)
                     };
                     steam_skin_chrome::ContextualPrompt {
                         glyph,
@@ -4232,6 +4268,37 @@ pub(crate) fn tab_label(f: &Frame, tab: Tab) -> String {
             if n > 0 { format!("{} · {n}", tab.label()) } else { tab.label().to_string() }
         }
         _ => tab.label().to_string(),
+    }
+}
+
+/// The glyph for a press in a specific [`paint::GlyphFamily`].
+pub(crate) fn glyph_for_family(p: Press, family: paint::GlyphFamily) -> (&'static str, bool) {
+    let (lb, rb) = family.shoulder_glyphs();
+    let (lt, rt) = family.trigger_glyphs();
+    match p {
+        Press::A => family.face_glyph(paint::FaceAction::Confirm),
+        Press::B => family.face_glyph(paint::FaceAction::Back),
+        Press::X => family.face_glyph(paint::FaceAction::Search),
+        Press::Y => family.face_glyph(paint::FaceAction::Filter),
+        Press::Lb => (lb, false),
+        Press::Rb => (rb, false),
+        Press::Lt => (lt, false),
+        Press::Rt => (rt, false),
+        Press::Start => {
+            if matches!(family, paint::GlyphFamily::Keyboard) {
+                ("M", false)
+            } else {
+                (icons::LIST, true)
+            }
+        }
+        Press::QuickAccess => {
+            if matches!(family, paint::GlyphFamily::Keyboard) {
+                ("F2", false)
+            } else {
+                (icons::DOTS, true)
+            }
+        }
+        _ => (lb, false),
     }
 }
 
@@ -5250,5 +5317,61 @@ mod layout_tests {
         assert_ne!(bp.page(), Page::Wishlist);
         assert!(bp.pin_modal_open());
         assert!(bp.pin_pending_toast.is_some());
+    }
+
+    #[test]
+    fn sync_modal_focus_arbitration_tracks_launch_dialog_transitions() {
+        let mut bp = BigPicture::default();
+        assert_eq!(
+            bp.focus_arbitrator.active_layer(),
+            focus_arbitrator::ForegroundLayer::LauncherBase
+        );
+
+        bp.launch_dialog = true;
+        bp.sync_modal_focus_arbitration();
+        assert_eq!(
+            bp.focus_arbitrator.active_layer(),
+            focus_arbitrator::ForegroundLayer::Modal
+        );
+
+        // Idempotent while launch_dialog remains open.
+        bp.sync_modal_focus_arbitration();
+        assert_eq!(
+            bp.focus_arbitrator.active_layer(),
+            focus_arbitrator::ForegroundLayer::Modal
+        );
+
+        bp.launch_dialog = false;
+        bp.sync_modal_focus_arbitration();
+        assert_eq!(
+            bp.focus_arbitrator.active_layer(),
+            focus_arbitrator::ForegroundLayer::LauncherBase
+        );
+    }
+
+    #[test]
+    fn on_wake_from_sleep_resets_prepare_flag_and_enforces_lock_policy() {
+        use system::family_pin::{LockScreenPolicy, PinCode, PinLockController, PinLockRecord};
+
+        let mut bp = BigPicture::default();
+        let code = PinCode::from_digits("1234").expect("valid pin");
+        let policy = LockScreenPolicy {
+            lock_on_wake: true,
+            ..LockScreenPolicy::default()
+        };
+        let rec = PinLockRecord::with_salt(&code, "abcdef0123456789", policy);
+        bp.pin_controller = Some(PinLockController::from_record(rec));
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            bp.saw_prepare_for_sleep = true;
+        }
+        assert!(bp.on_wake_from_sleep(100));
+        assert!(bp.pin_modal_open());
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert!(
+            !bp.saw_prepare_for_sleep,
+            "on_wake_from_sleep must clear saw_prepare_for_sleep so poll_resume_pin_lock never double-fires"
+        );
     }
 }

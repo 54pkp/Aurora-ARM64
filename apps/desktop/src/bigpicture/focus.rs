@@ -33,6 +33,10 @@ pub struct Focus {
     pub by_pointer: bool,
     items: Vec<Item>,
     last: Vec<Item>,
+    /// Steppable slider/choice item IDs registered this frame (swapped into `last_steppable`).
+    steppable: Vec<Id>,
+    /// Steppable slider/choice item IDs from the preceding frame.
+    last_steppable: Vec<Id>,
     press: bool,
     pointer_moved: bool,
     /// The focus moved by D-pad/keys this frame (scroll it into view).
@@ -70,6 +74,8 @@ impl Default for Focus {
             by_pointer: false,
             items: Vec::new(),
             last: Vec::new(),
+            steppable: Vec::new(),
+            last_steppable: Vec::new(),
             press: false,
             pointer_moved: false,
             moved: false,
@@ -145,9 +151,12 @@ impl Focus {
         if self.paused {
             self.paused = false;
             self.items.clear();
+            self.steppable.clear();
         } else {
             std::mem::swap(&mut self.last, &mut self.items);
             self.items.clear();
+            std::mem::swap(&mut self.last_steppable, &mut self.steppable);
+            self.steppable.clear();
         }
         self.press = press;
         self.moved = false;
@@ -185,6 +194,10 @@ impl Focus {
         if !self.items.is_empty() {
             std::mem::swap(&mut self.last, &mut self.items);
             self.items.clear();
+        }
+        if !self.steppable.is_empty() {
+            std::mem::swap(&mut self.last_steppable, &mut self.steppable);
+            self.steppable.clear();
         }
         self.paused = true;
         self.press = false;
@@ -296,6 +309,25 @@ impl Focus {
     /// Ring around a shape clipped to a specific scroll/drawer container.
     pub fn ring_around_clipped(&mut self, rect: Rect, radius: f32, clip: Rect) {
         self.ring_target = self.current.map(|id| (id, rect, radius, Some(clip)));
+    }
+
+    /// Mark `id` as a horizontally steppable control (slider / stepped choice)
+    /// during the current frame so 2D drawers can preserve D-pad Left/Right
+    /// stepping on it while routing Left/Right on non-steppable rows to side rails.
+    pub fn mark_steppable(&mut self, id: Id) {
+        if !self.steppable.contains(&id) {
+            self.steppable.push(id);
+        }
+    }
+
+    /// Returns `true` if `id` was registered as a steppable slider/choice on the
+    /// immediately preceding frame (call before `begin` / `begin_drawer`).
+    pub fn was_steppable(&self, id: Id) -> bool {
+        if self.paused {
+            self.last_steppable.contains(&id)
+        } else {
+            self.steppable.contains(&id)
+        }
     }
 
     pub fn exists(&self, id: Id) -> bool {
@@ -504,7 +536,83 @@ fn nearest(items: &[Item], from: Item, dir: Dir) -> Option<Id> {
             best = Some((score, it.id));
         }
     }
-    best.map(|b| b.1)
+    if best.is_some() || matches!(dir, Dir::Up | Dir::Down) {
+        return best.map(|b| b.1);
+    }
+
+    // Fallback 1 (cross-zone nearest-Y): e.g., Steam QAM right icon rail (`Place::Bar`)
+    // <-> content pane (`Place::Page`) when the pane is shorter than the rail.
+    let mut cross_best: Option<(f32, Id)> = None;
+    for it in items {
+        if it.id == from.id || it.place == from.place {
+            continue;
+        }
+        let r = it.rect;
+        if !rect_is_finite(r) || !r.is_positive() {
+            continue;
+        }
+        let rc = r.center();
+        let (ahead, gap, off, off_center) = match dir {
+            Dir::Right => (rc.x > c.x + 1.0 && r.right() > from_rect.right() - 1.0, r.left() - from_rect.right(), span_gap(from_rect.y_range(), r.y_range()), (rc.y - c.y).abs()),
+            Dir::Left => (rc.x < c.x - 1.0 && r.left() < from_rect.left() + 1.0, from_rect.left() - r.right(), span_gap(from_rect.y_range(), r.y_range()), (rc.y - c.y).abs()),
+            Dir::Up | Dir::Down => continue,
+        };
+        if !ahead || gap < -2.0 {
+            continue;
+        }
+        let score = off + gap.max(0.0) * 0.25 + off_center * 0.05;
+        if cross_best.is_none_or(|(b, _)| score < b) {
+            cross_best = Some((score, it.id));
+        }
+    }
+    if let Some((_, id)) = cross_best {
+        return Some(id);
+    }
+
+    // Fallback 2 (multi-row compact chip-strip horizontal wrap): tightly spaced
+    // chip rows (`height <= 52`, row gap `<= 20`) wrap smoothly in reading order
+    // without breaking boundary clamping on larger card grids or game shelves.
+    const CHIP_MAX_HEIGHT: f32 = 52.0;
+    const CHIP_MAX_ROW_GAP: f32 = 20.0;
+    if from_rect.height() <= CHIP_MAX_HEIGHT {
+        let mut chip_best: Option<((f32, f32), Id)> = None;
+        for it in items {
+            if it.id == from.id || it.place != from.place {
+                continue;
+            }
+            let r = it.rect;
+            if !rect_is_finite(r) || !r.is_positive() || r.height() > CHIP_MAX_HEIGHT {
+                continue;
+            }
+            let key = match dir {
+                Dir::Right => {
+                    let vgap = r.top() - from_rect.bottom();
+                    if (-2.0..=CHIP_MAX_ROW_GAP).contains(&vgap) {
+                        Some((vgap.max(0.0), r.left()))
+                    } else {
+                        None
+                    }
+                }
+                Dir::Left => {
+                    let vgap = from_rect.top() - r.bottom();
+                    if (-2.0..=CHIP_MAX_ROW_GAP).contains(&vgap) {
+                        Some((vgap.max(0.0), -r.right()))
+                    } else {
+                        None
+                    }
+                }
+                Dir::Up | Dir::Down => None,
+            };
+            if let Some(k) = key && chip_best.is_none_or(|(b, _)| k < b) {
+                chip_best = Some((k, it.id));
+            }
+        }
+        if let Some((_, id)) = chip_best {
+            return Some(id);
+        }
+    }
+
+    None
 }
 
 /// Distance between two ranges, 0 when they overlap.
@@ -1419,4 +1527,85 @@ fn drawer_up_reaches_scrolled_rows_before_fixed_controls() {
     frame(Some(Dir::Up), tab);
     frame(Some(Dir::Down), banner);
     frame(Some(Dir::Down), rows[0]);
+}
+
+#[cfg(test)]
+#[test]
+fn cross_zone_nearest_y_fallback_reaches_short_pane_from_lower_rail_tab() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(420.0, 600.0));
+    let content_top = Id::unique("qam-content-top");
+    let content_mid = Id::unique("qam-content-mid");
+    let rail_bottom = Id::unique("qam-rail-bottom");
+    let mut focus = Focus { current: Some(rail_bottom), ..Default::default() };
+
+    let mut run = |dir: Option<Dir>| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |ui| {
+            focus.begin(ui, dir, false);
+            focus.item(ui, content_top, Rect::from_min_size(egui::pos2(16.0, 60.0), egui::vec2(300.0, 48.0)), screen, Place::Page);
+            focus.item(ui, content_mid, Rect::from_min_size(egui::pos2(16.0, 120.0), egui::vec2(300.0, 48.0)), screen, Place::Page);
+            focus.item(ui, rail_bottom, Rect::from_min_size(egui::pos2(356.0, 460.0), egui::vec2(48.0, 48.0)), screen, Place::Bar);
+        });
+        out.textures_delta.clear();
+    };
+
+    run(None);
+    run(Some(Dir::Left));
+    assert_eq!(focus.current, Some(content_mid), "lower rail tab must fall back to nearest-Y content row");
+    assert!(focus.moved);
+}
+
+#[cfg(test)]
+#[test]
+fn compact_multi_row_chip_strip_wraps_horizontally_in_reading_order() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 200.0));
+    let c1 = Id::unique("chip-1");
+    let c2 = Id::unique("chip-2");
+    let c3 = Id::unique("chip-3");
+    let c4 = Id::unique("chip-4");
+    let chips = [
+        (c1, Rect::from_min_size(egui::pos2(16.0, 20.0), egui::vec2(100.0, 36.0))),
+        (c2, Rect::from_min_size(egui::pos2(128.0, 20.0), egui::vec2(100.0, 36.0))),
+        (c3, Rect::from_min_size(egui::pos2(16.0, 66.0), egui::vec2(100.0, 36.0))),
+        (c4, Rect::from_min_size(egui::pos2(128.0, 66.0), egui::vec2(100.0, 36.0))),
+    ];
+    let mut focus = Focus { current: Some(c2), ..Default::default() };
+
+    let mut run = |dir: Option<Dir>| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |ui| {
+            focus.begin(ui, dir, false);
+            for (id, rect) in chips {
+                focus.item(ui, id, rect, screen, Place::Page);
+            }
+        });
+        out.textures_delta.clear();
+    };
+
+    run(None);
+    run(Some(Dir::Right));
+    assert_eq!(focus.current, Some(c3), "Right at end of chip row 1 should wrap to start of row 2");
+    run(Some(Dir::Left));
+    assert_eq!(focus.current, Some(c2), "Left at start of chip row 2 should wrap back to end of row 1");
+}
+
+#[cfg(test)]
+#[test]
+fn steppable_tracking_swaps_per_frame_and_survives_pause_frame() {
+    let ctx = egui::Context::default();
+    let slider = Id::unique("qam-slider");
+    let button = Id::unique("qam-button");
+    let mut focus = Focus::default();
+
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        focus.begin(ui, None, false);
+        focus.mark_steppable(slider);
+    });
+    out.textures_delta.clear();
+    assert!(focus.was_steppable(slider));
+    assert!(!focus.was_steppable(button));
+
+    focus.pause_frame();
+    assert!(focus.was_steppable(slider), "pause_frame must preserve steppable IDs");
+    assert!(!focus.was_steppable(button));
 }
