@@ -9,83 +9,13 @@
 #![allow(dead_code)]
 
 use egui::{Color32, CornerRadius, FontFamily, FontId, Margin, Shadow, Stroke, Style, TextStyle, Visuals, vec2};
-use i18n::Lang;
-use serde::{Deserialize, Serialize};
 
-/// Persisted Big Picture visual skin selector.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BigPictureSkin {
-    /// Aurora's default Big Picture look and theme tokens.
-    #[default]
-    AuroraDefault,
-    /// SteamOS / Steam Deck Game Mode visual skin.
-    SteamGameMode,
-}
+use super::steam_sp_tokens::{SpChromeMetrics, SpPalette, SpRadii};
+use super::ui_motion::CARD_SCALE_FOCUSED;
 
-impl BigPictureSkin {
-    /// All selectable skins in presentation order.
-    pub const ALL: [Self; 2] = [Self::AuroraDefault, Self::SteamGameMode];
-
-    /// Whether this skin activates Steam Game Mode tokens and visuals.
-    pub const fn is_steam_game_mode(self) -> bool {
-        matches!(self, Self::SteamGameMode)
-    }
-
-    /// Simplified Chinese (`zh-CN`) display name.
-    pub const fn display_name_zh(self) -> &'static str {
-        match self {
-            Self::AuroraDefault => "Aurora 默认",
-            Self::SteamGameMode => "Steam 游戏模式",
-        }
-    }
-
-    /// English (`en`) display name.
-    pub const fn display_name_en(self) -> &'static str {
-        match self {
-            Self::AuroraDefault => "Aurora Default",
-            Self::SteamGameMode => "Steam Game Mode",
-        }
-    }
-
-    /// Display name for the given UI language (`zh-CN` gets Chinese, others get English).
-    pub const fn display_name_for(self, lang: Lang) -> &'static str {
-        match lang {
-            Lang::SimplifiedChinese => self.display_name_zh(),
-            _ => self.display_name_en(),
-        }
-    }
-
-    /// Display name for the currently active `i18n` language.
-    pub fn display_name(self) -> &'static str {
-        self.display_name_for(i18n::language())
-    }
-
-    /// Stable serialized slug matching `serde(rename_all = "snake_case")`.
-    pub const fn slug(self) -> &'static str {
-        match self {
-            Self::AuroraDefault => "aurora_default",
-            Self::SteamGameMode => "steam_game_mode",
-        }
-    }
-
-    /// Parse a persisted slug (case-insensitive, trimmed).
-    pub fn from_slug(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "aurora_default" | "aurora-default" | "default" => Some(Self::AuroraDefault),
-            "steam_game_mode" | "steam-game-mode" | "steam" => Some(Self::SteamGameMode),
-            _ => None,
-        }
-    }
-
-    /// Cycle to the next skin option.
-    pub const fn next(self) -> Self {
-        match self {
-            Self::AuroraDefault => Self::SteamGameMode,
-            Self::SteamGameMode => Self::AuroraDefault,
-        }
-    }
-}
+/// Source-compatible type alias retiring the duplicate skin enum in favor of
+/// canonical [`super::steam_skin_switch::ActiveSkin`].
+pub type BigPictureSkin = super::steam_skin_switch::ActiveSkin;
 
 /// Surface and text colors for SteamOS / Steam Deck Game Mode (`sp.css` neutral-grey ramp).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,48 +207,48 @@ pub struct SteamSkinTokens {
 }
 
 impl SteamSkinTokens {
-    /// Canonical SteamOS / Steam Deck Game Mode design tokens (calibrated to Odin 3 `sp.css`).
+    /// Canonical SteamOS / Steam Deck Game Mode design tokens (sourced from [`SpPalette`]).
     pub fn steam_game_mode() -> Self {
         Self {
             surfaces: SurfacePalette {
-                canvas: Color32::from_rgb(0x14, 0x1a, 0x21),
-                elevated_card: Color32::from_rgb(0x23, 0x26, 0x2e),
-                elevated_card_hover: Color32::from_rgb(0x2d, 0x32, 0x3d),
-                header_glass: Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 0xe6),
-                header_solid: Color32::from_rgb(0x17, 0x1d, 0x25),
-                left_sidebar: Color32::from_rgb(0x0e, 0x14, 0x1b),
-                right_qam_sidebar: Color32::from_rgb(0x23, 0x26, 0x2e),
-                footer_bar: Color32::from_rgb(0x0e, 0x14, 0x1b),
-                modal_scrim: Color32::from_rgba_unmultiplied(0x06, 0x0a, 0x0e, 0xb8),
-                divider: Color32::from_rgb(0x3d, 0x44, 0x50),
-                text_primary: Color32::WHITE,
-                text_secondary: Color32::from_rgb(0xb8, 0xbc, 0xbf),
-                text_muted: Color32::from_rgb(0x8b, 0x92, 0x9a),
-                text_on_light_focus: Color32::from_rgb(0x0e, 0x14, 0x1b),
+                canvas: SpPalette::GREYNEUTRAL_3,
+                elevated_card: SpPalette::GREYNEUTRAL_6,
+                elevated_card_hover: SpPalette::GREYNEUTRAL_7,
+                header_glass: SpPalette::HEADER_GLASS_BG,
+                header_solid: SpPalette::GREYNEUTRAL_4,
+                left_sidebar: SpPalette::GREYNEUTRAL_2,
+                right_qam_sidebar: SpPalette::GREYNEUTRAL_6,
+                footer_bar: SpPalette::GREYNEUTRAL_2,
+                modal_scrim: SpPalette::MODAL_SCRIM_BG,
+                divider: SpPalette::GREYNEUTRAL_8,
+                text_primary: SpPalette::HIGH_EMPHASIS,
+                text_secondary: SpPalette::GREYNEUTRAL_12,
+                text_muted: SpPalette::GREYNEUTRAL_11,
+                text_on_light_focus: SpPalette::FOCUS_INK,
             },
             interactive: InteractivePalette {
-                focus_ring_inner: Color32::WHITE,
-                focus_ring_halo: Color32::from_rgba_unmultiplied(0x1a, 0x9f, 0xff, 0xb0),
+                focus_ring_inner: SpPalette::FOCUS_BG,
+                focus_ring_halo: SpPalette::FOCUS_RING_HALO,
                 focus_ring_width: 2.0,
                 focus_halo_spread: 4.0,
-                focused_button_fill: Color32::WHITE,
-                focused_button_text: Color32::from_rgb(0x0e, 0x14, 0x1b),
-                play_green: Color32::from_rgb(0x59, 0xbf, 0x40),
-                play_green_hover: Color32::from_rgb(0x6c, 0xd1, 0x53),
-                play_green_text: Color32::from_rgb(0x0b, 0x1a, 0x08),
-                install_blue: Color32::from_rgb(0x1a, 0x9f, 0xff),
-                install_blue_hover: Color32::from_rgb(0x3b, 0x9e, 0xff),
-                install_blue_text: Color32::from_rgb(0x0e, 0x14, 0x1b),
-                selection_fill: Color32::from_rgba_unmultiplied(0x1a, 0x9f, 0xff, 0x47),
-                selection_stroke: Color32::from_rgb(0x1a, 0x9f, 0xff),
-                inactive_control_fill: Color32::from_rgb(0x1d, 0x1f, 0x23),
-                hovered_control_fill: Color32::from_rgb(0x2d, 0x32, 0x3d),
+                focused_button_fill: SpPalette::FOCUS_BG,
+                focused_button_text: SpPalette::FOCUS_INK,
+                play_green: SpPalette::PLAY_GREEN,
+                play_green_hover: SpPalette::PLAY_GREEN_HOVER,
+                play_green_text: SpPalette::PLAY_GREEN_TEXT,
+                install_blue: SpPalette::BLUE_8,
+                install_blue_hover: SpPalette::BLUE_9,
+                install_blue_text: SpPalette::FOCUS_INK,
+                selection_fill: SpPalette::SELECTION_FILL,
+                selection_stroke: SpPalette::BLUE_8,
+                inactive_control_fill: SpPalette::GREYNEUTRAL_5,
+                hovered_control_fill: SpPalette::GREYNEUTRAL_7,
             },
             chrome: ChromeGeometry {
-                header_height: 56.0,
-                left_sidebar_width: 320.0,
-                right_qam_width: 380.0,
-                footer_height: 48.0,
+                header_height: SpChromeMetrics::TOP_BAR_HEIGHT,
+                left_sidebar_width: SpChromeMetrics::LEFT_MENU_WIDTH,
+                right_qam_width: SpChromeMetrics::QAM_WIDTH,
+                footer_height: SpChromeMetrics::BOTTOM_FOOTER_HEIGHT,
                 sidebar_padding: 16.0,
                 footer_hint_gap: 20.0,
             },
@@ -327,12 +257,12 @@ impl SteamSkinTokens {
                 cover_source_height: 900.0,
                 cover_aspect_ratio: 600.0 / 900.0,
                 cover_grid_gap: 16.0,
-                cover_corner_radius: 2.0,
-                cover_focus_scale: 1.04,
+                cover_corner_radius: SpRadii::SM,
+                cover_focus_scale: CARD_SCALE_FOCUSED,
                 home_hero_height: 340.0,
-                home_hero_scrim_top: Color32::from_rgba_unmultiplied(0x14, 0x1a, 0x21, 0x26),
-                home_hero_scrim_mid: Color32::from_rgba_unmultiplied(0x14, 0x1a, 0x21, 0x99),
-                home_hero_scrim_bottom: Color32::from_rgb(0x14, 0x1a, 0x21),
+                home_hero_scrim_top: SpPalette::HERO_SCRIM_TOP,
+                home_hero_scrim_mid: SpPalette::HERO_SCRIM_MID,
+                home_hero_scrim_bottom: SpPalette::GREYNEUTRAL_3,
                 tab_strip_pill_gap: 8.0,
                 tab_strip_pill_padding_x: 16.0,
                 tab_strip_pill_padding_y: 8.0,
@@ -341,8 +271,8 @@ impl SteamSkinTokens {
             },
             detail: GameDetailGeometry {
                 hero_banner_height: 360.0,
-                hero_scrim_top: Color32::from_rgba_unmultiplied(0x14, 0x1a, 0x21, 0x33),
-                hero_scrim_bottom: Color32::from_rgb(0x14, 0x1a, 0x21),
+                hero_scrim_top: SpPalette::DETAIL_HERO_SCRIM_TOP,
+                hero_scrim_bottom: SpPalette::GREYNEUTRAL_3,
                 action_bar_height: 64.0,
                 action_bar_overlay_offset: 28.0,
                 action_bar_padding_x: 28.0,
@@ -354,8 +284,8 @@ impl SteamSkinTokens {
             },
             layout: LayoutTokens {
                 panel_radius: 6.0,
-                card_radius: 4.0,
-                control_radius: 4.0,
+                card_radius: SpRadii::MD,
+                control_radius: SpRadii::MD,
                 pill_radius: 18.0,
                 item_spacing: [10.0, 10.0],
                 button_padding: [16.0, 9.0],
@@ -539,6 +469,7 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use i18n::Lang;
 
     fn assert_style_eq(a: &Style, b: &Style) {
         assert_eq!(a.visuals.override_text_color, b.visuals.override_text_color);
@@ -585,6 +516,11 @@ mod tests {
 
     #[test]
     fn skin_serde_round_trip() {
+        assert_eq!(
+            std::any::TypeId::of::<BigPictureSkin>(),
+            std::any::TypeId::of::<super::super::steam_skin_switch::ActiveSkin>(),
+            "BigPictureSkin must be a type alias of ActiveSkin"
+        );
         assert_eq!(BigPictureSkin::default(), BigPictureSkin::AuroraDefault);
         assert!(!BigPictureSkin::AuroraDefault.is_steam_game_mode());
         assert!(BigPictureSkin::SteamGameMode.is_steam_game_mode());

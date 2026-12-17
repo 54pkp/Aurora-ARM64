@@ -90,6 +90,10 @@ impl SpPalette {
 
     /// Play button & active status green (`#59bf40`).
     pub const PLAY_GREEN: Color32 = Color32::from_rgb(0x59, 0xbf, 0x40);
+    /// Hovered Play button green (`#6cd153`).
+    pub const PLAY_GREEN_HOVER: Color32 = Color32::from_rgb(0x6c, 0xd1, 0x53);
+    /// High-contrast dark ink on Play green CTA (`#0b1a08`).
+    pub const PLAY_GREEN_TEXT: Color32 = Color32::from_rgb(0x0b, 0x1a, 0x08);
     /// Store price / purchase green (`#5c7e10`).
     pub const STORE_GREEN: Color32 = Color32::from_rgb(0x5c, 0x7e, 0x10);
     /// Store price / purchase bright hover green (`#799905`).
@@ -112,6 +116,58 @@ impl SpPalette {
     /// Destructive / danger red (`#d94126`).
     pub const DANGER: Color32 = Color32::from_rgb(0xd9, 0x41, 0x26);
 
+    // -------------------------------------------------------------------------
+    // Stage 3 sp.css glass, footer, slider, settings focus & overlay tokens
+    // -------------------------------------------------------------------------
+
+    /// Radial glass viewport backdrop center stop (`rgb(44, 50, 61)`).
+    pub const GLASS_RADIAL_CENTER: Color32 = Color32::from_rgb(44, 50, 61);
+    /// Radial glass viewport backdrop outer edge stop (`rgb(21, 22, 22)`).
+    pub const GLASS_RADIAL_EDGE: Color32 = Color32::from_rgb(21, 22, 22);
+
+    /// Translucent `.BasicFooter` fill (`rgba(0, 0, 0, 0.55)`).
+    pub const FOOTER_TRANSLUCENT_BG: Color32 = Color32::from_rgba_unmultiplied(0, 0, 0, 140);
+    /// Opaque `.QuickAccessFooter` / high-contrast footer fill (`#000000`).
+    pub const FOOTER_QAM_BG: Color32 = Color32::BLACK;
+    /// Subtle `.BasicFooter` top border gradient peak (`rgba(255, 255, 255, 0.05)`).
+    pub const FOOTER_HAIRLINE_PEAK: Color32 = Color32::from_rgba_unmultiplied(255, 255, 255, 13);
+
+    /// `.SliderTrack` unfilled bar color (`rgba(255, 255, 255, 0.15)`).
+    pub const SLIDER_TRACK_UNFILLED: Color32 = Color32::from_rgba_unmultiplied(255, 255, 255, 38);
+    /// `.SliderTrack` focused vertical-line handle (`#99d4ff`).
+    pub const SLIDER_HANDLE_FOCUSED: Color32 = Color32::from_rgb(0x99, 0xd4, 0xff);
+
+    /// `ItemFocusAnim-darkGreySettings` focused row end color (`#383a41`).
+    pub const SETTINGS_FOCUS_END: Color32 = Color32::from_rgb(0x38, 0x3a, 0x41);
+
+    /// Translucent top header glass fill (`#0e141b` at 90% alpha).
+    pub const HEADER_GLASS_BG: Color32 = Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 0xe6);
+    /// Dimmed modal backdrop scrim (`#060a0e` at 72% alpha).
+    pub const MODAL_SCRIM_BG: Color32 = Color32::from_rgba_unmultiplied(0x06, 0x0a, 0x0e, 0xb8);
+    /// Soft ice-blue outer focus halo (`#1a9fff` at ~69% alpha).
+    pub const FOCUS_RING_HALO: Color32 = Color32::from_rgba_unmultiplied(0x1a, 0x9f, 0xff, 0xb0);
+    /// Translucent selection fill for lists and inputs (`#1a9fff` at ~28% alpha).
+    pub const SELECTION_FILL: Color32 = Color32::from_rgba_unmultiplied(0x1a, 0x9f, 0xff, 0x47);
+    /// Home hero gradient scrim top stop (`#141a21` at ~15% alpha).
+    pub const HERO_SCRIM_TOP: Color32 = Color32::from_rgba_unmultiplied(0x14, 0x1a, 0x21, 0x26);
+    /// Home hero gradient scrim mid stop (`#141a21` at ~60% alpha).
+    pub const HERO_SCRIM_MID: Color32 = Color32::from_rgba_unmultiplied(0x14, 0x1a, 0x21, 0x99);
+    /// Game detail hero gradient scrim top stop (`#141a21` at ~20% alpha).
+    pub const DETAIL_HERO_SCRIM_TOP: Color32 = Color32::from_rgba_unmultiplied(0x14, 0x1a, 0x21, 0x33);
+
+    // -------------------------------------------------------------------------
+    // Canonical virtualkeyboard.css OSK tokens
+    // -------------------------------------------------------------------------
+
+    /// OSK outer shell background (`--background-color`: `#23262e`).
+    pub const OSK_SHELL_BG: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
+    /// OSK standard alphanumeric key & spacebar background (`--key-background-color`: `#0e141b`).
+    pub const OSK_KEY_BG: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+    /// OSK modifier / action key background (`--key-shift/caps/enter-background-color`: `#000000`).
+    pub const OSK_MODIFIER_BG: Color32 = Color32::BLACK;
+    /// OSK one-shot shift/modifier toggle background (`rgba(10, 70, 73, 0.439)`).
+    pub const OSK_ONESHOT_BG: Color32 = Color32::from_rgba_unmultiplied(10, 70, 73, 112);
+
     /// Look up a 1-indexed neutral-grey stop (`1..=12`), clamping out-of-range
     /// indices to the nearest endpoint.
     #[inline]
@@ -133,11 +189,13 @@ pub struct SpOskPalette;
 
 impl SpOskPalette {
     /// OSK outer shell background (`#23262e`).
-    pub const SHELL: Color32 = SpPalette::GREYNEUTRAL_6;
+    pub const SHELL: Color32 = SpPalette::OSK_SHELL_BG;
     /// Standard alphanumeric key cap (`#0e141b`).
-    pub const NORMAL_KEY: Color32 = SpPalette::GREYNEUTRAL_2;
+    pub const NORMAL_KEY: Color32 = SpPalette::OSK_KEY_BG;
     /// Modifier / action key cap (`#000000`).
-    pub const MODIFIER_KEY: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+    pub const MODIFIER_KEY: Color32 = SpPalette::OSK_MODIFIER_BG;
+    /// One-shot shift/modifier key cap (`rgba(10, 70, 73, 0.439)`).
+    pub const ONESHOT_KEY: Color32 = SpPalette::OSK_ONESHOT_BG;
     /// Focused key cap background (`#ffffff`).
     pub const FOCUSED_KEY: Color32 = SpPalette::FOCUS_BG;
     /// Ink color on focused key cap (`#0e141b`).
@@ -509,9 +567,41 @@ mod tests {
         assert_eq!(to_hex(SpOskPalette::SHELL), 0x23262e);
         assert_eq!(to_hex(SpOskPalette::NORMAL_KEY), 0x0e141b);
         assert_eq!(to_hex(SpOskPalette::MODIFIER_KEY), 0x000000);
+        assert_eq!(SpOskPalette::ONESHOT_KEY, SpPalette::OSK_ONESHOT_BG);
         assert_eq!(to_hex(SpOskPalette::FOCUSED_KEY), 0xffffff);
         assert_eq!(to_hex(SpOskPalette::FOCUSED_KEY_INK), 0x0e141b);
         assert_eq!(to_hex(SpOskPalette::ACTIVE_TOGGLE), 0x1a9fff);
+    }
+
+    #[test]
+    fn contract_b1_sp_css_and_virtualkeyboard_tokens_exact() {
+        assert_eq!(SpPalette::GLASS_RADIAL_CENTER, Color32::from_rgb(44, 50, 61));
+        assert_eq!(SpPalette::GLASS_RADIAL_EDGE, Color32::from_rgb(21, 22, 22));
+        assert_eq!(
+            SpPalette::FOOTER_TRANSLUCENT_BG,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 140)
+        );
+        assert_eq!(SpPalette::FOOTER_QAM_BG, Color32::BLACK);
+        assert_eq!(
+            SpPalette::SLIDER_TRACK_UNFILLED,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 38)
+        );
+        assert_eq!(SpPalette::SLIDER_HANDLE_FOCUSED, Color32::from_rgb(0x99, 0xd4, 0xff));
+        assert_eq!(SpPalette::SETTINGS_FOCUS_END, Color32::from_rgb(0x38, 0x3a, 0x41));
+        assert_eq!(SpPalette::OSK_SHELL_BG, Color32::from_rgb(0x23, 0x26, 0x2e));
+        assert_eq!(SpPalette::OSK_KEY_BG, Color32::from_rgb(0x0e, 0x14, 0x1b));
+        assert_eq!(SpPalette::OSK_MODIFIER_BG, Color32::BLACK);
+        assert_eq!(
+            SpPalette::OSK_ONESHOT_BG,
+            Color32::from_rgba_unmultiplied(10, 70, 73, 112)
+        );
+
+        // OSK tokens stay strictly aligned with neutral-grey ramp & SpOskPalette.
+        assert_eq!(SpPalette::OSK_SHELL_BG, SpPalette::GREYNEUTRAL_6);
+        assert_eq!(SpPalette::OSK_KEY_BG, SpPalette::GREYNEUTRAL_2);
+        assert_eq!(SpPalette::OSK_SHELL_BG, SpOskPalette::SHELL);
+        assert_eq!(SpPalette::OSK_KEY_BG, SpOskPalette::NORMAL_KEY);
+        assert_eq!(SpPalette::OSK_MODIFIER_BG, SpOskPalette::MODIFIER_KEY);
     }
 
     #[test]
