@@ -31,7 +31,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  steamclient-guest-cache:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      hit: ${{ steps.lookup.outputs.cache-hit }}
+      cache-key: ${{ steps.key.outputs.value }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: key
+        name: Compute odin-standalone guest DLL cache key
+        run: |
+          echo "value=odin3-guest-dlls-v1-${{ hashFiles('crates/steamclient/**', 'crates/vdf/**', 'Cargo.toml', 'Cargo.lock', 'tools/odin3_client.py') }}" >> "$GITHUB_OUTPUT"
+      - id: lookup
+        name: Look up cached odin-standalone guest DLL pair
+        uses: actions/cache/restore@v4
+        with:
+          path: dist-guest
+          key: ${{ steps.key.outputs.value }}
+          lookup-only: true
+          enableCrossOsArchive: true
+
   steamclient-guest:
+    needs: [steamclient-guest-cache]
+    if: needs.steamclient-guest-cache.outputs.hit != 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -92,6 +117,12 @@ jobs:
           assert digests["steamclient32.dll"] != digests["steamclient64.dll"], "identical 32/64 guest digests"
           (out / "guest-pair.sha256").write_text("".join(lines), encoding="ascii", newline="\n")
           '@ | python -I -B -
+      - name: Save verified odin-standalone guest DLL pair to cross-OS cache
+        uses: actions/cache/save@v4
+        with:
+          path: dist-guest
+          key: ${{ needs.steamclient-guest-cache.outputs.cache-key }}
+          enableCrossOsArchive: true
       - name: Upload odin-standalone guest DLL pair
         uses: actions/upload-artifact@v7
         with:
@@ -104,7 +135,8 @@ jobs:
           if-no-files-found: error
 
   linux-arm64:
-    needs: [steamclient-guest]
+    needs: [steamclient-guest-cache, steamclient-guest]
+    if: always() && needs.steamclient-guest-cache.result == 'success' && (needs.steamclient-guest.result == 'success' || needs.steamclient-guest.result == 'skipped')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
@@ -182,10 +214,36 @@ jobs:
       - name: Compile Aurora and Linux helpers
         run: cargo build --release --locked -p aurora -p vk_overlay -p html_shim -p html_helper
       - name: Download verified odin-standalone guest DLL pair
+        if: needs.steamclient-guest.result == 'success'
         uses: actions/download-artifact@v8
         with:
           name: odin3-steamclient-guest
           path: ${{ runner.temp }}/odin3-guest-pair
+      - name: Restore cached odin-standalone guest DLL pair
+        if: needs.steamclient-guest.result == 'skipped'
+        uses: actions/cache/restore@v4
+        with:
+          path: dist-guest
+          key: ${{ needs.steamclient-guest-cache.outputs.cache-key }}
+          fail-on-cache-miss: true
+          enableCrossOsArchive: true
+      - name: Stage cached odin-standalone guest DLL pair
+        if: needs.steamclient-guest.result == 'skipped'
+        run: |
+          mkdir -p "$RUNNER_TEMP/odin3-guest-pair"
+          cp dist-guest/steamclient32.dll dist-guest/steamclient64.dll dist-guest/guest-pair.sha256 "$RUNNER_TEMP/odin3-guest-pair/"
+          rm -rf dist-guest
+      - name: Upload cached odin-standalone guest DLL pair
+        if: needs.steamclient-guest.result == 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: odin3-steamclient-guest
+          path: |
+            ${{ runner.temp }}/odin3-guest-pair/steamclient32.dll
+            ${{ runner.temp }}/odin3-guest-pair/steamclient64.dll
+            ${{ runner.temp }}/odin3-guest-pair/guest-pair.sha256
+          retention-days: 1
+          if-no-files-found: error
       - name: Verify native binaries and package
         run: |
           name=Aurora-Linux-aarch64
