@@ -849,7 +849,14 @@ impl<S: CommandSocket> Events<S> {
                     }
                     BoundedAction::Ok(false) => {}
                     BoundedAction::TransientTimeout => {
-                        self.reconnect_commands_after_timeout().await;
+                        reconnect_commands_after_timeout(
+                            &mut self.commands,
+                            #[cfg(target_os = "linux")]
+                            self.reconnect.as_ref(),
+                            #[cfg(test)]
+                            &mut self.reconnect_commands_override,
+                        )
+                        .await;
                     }
                 }
             }
