@@ -52,6 +52,15 @@
 | 商店和社交 | N01.09、N02.04、N04.08、N07.06 | 愿望单详情、返回退出激活框、表情、挂单加载 |
 | 插件 | D03.04、P02c.01、P04a.01、P05a.02、P06d.01、P08.01、P09a.03 | 许可轮询、服务连接、图层上报、收藏预览与状态刷新 |
 
+## 2026-12-17 第三十轮实体屏 Wave 29 验收与栈帧定位
+
+先续期双 4 小时内存态 QA 保活锁（`systemd-inhibit` PID `96186` + `kde-inhibit` PID `96187`，零永久系统改动、全程不触发 `s2idle`），再按 A/B 流程将全绿 Wave 29 里程碑包 `8806de2` 并行部署至 `.aurora-iso-r9-8806de2/Aurora/`（完整保留 `.aurora-iso-r8-2ca7b01/` 与 `.aurora-iso-r7-72bfdab/`），通过 3 分钟冒烟（终态运行 21 分钟零异常）与 `odin3-host-check` **5/5 通过**；全轮 36/36 基线文件（7+ Steam VDF、15 份 `TUNIC`、2 份 `VVVVVV`、8 份 `Megabonk`、2 份 `~/.steam/sdk64/`）SHA-256 100% 一致，`/run/vela-npu/power/` 零写入，`decky-grants` 保持 `"records":[]`，`ZERO_PANEL_DPU_ERRORS`、`CLEAN_NO_TMP_R30`：
+
+- **`W29-B` 长按 `Guide`（550ms）快捷键面板实机通过**：在 `SteamGameMode` 主页经 `/dev/uinput` 虚拟手柄长按 `BTN_MODE >= 550ms`，实体屏清晰弹出 8 组全简中 **`STEAM 快捷键`** 提示板，松开即消失且正确抑制误开左侧主菜单，随后干净还原 `极光默认`。
+- **`W29-E` Decky 商店公网 DNS 防护实机通过**：`QAM -> Decky -> 管理插件 -> 安装插件（商店）` 在 fail-closed `PublicOnlyDnsResolver` 下正常只读拉取在线插件目录，零安装、零触碰 `Odin3 NPU Power 0.1.1`。
+- **`P08.01` `Tech Collections` 管理行实机确认**：逐行下移确认 `插件顺序` 下方第 1 行即为 `Tech Collections 0.1.3`（`已启用并隐藏`）且完整暴露 `在插件列表中显示` 开关（零写 Steam VDF；待下轮临时显露完成只读匹配预览并还原）。
+- **精确定位 `W29-F` 次级根因（阻塞 `S04.04`/`G12.01/05/08`）**：经 `STEAMINRUST_STEAMCLIENT_LOG` 实抓《TUNIC》（`553420`）真机栈帧证实：前两次 `CreateInterface(SteamClient017/020)` 均正常看到 `steam_api64.dll`（`drm=false`），51ms 后第 3 次因 Unity IL2CPP `GameAssembly.dll` 经 `steam_api64.dll` 尾调用 `SteamInternal_CreateInterface` 令 `steam_api64.dll` 脱离栈回溯而被误判 `offender=gameassembly.dll`。排入 Wave 31 增加 `STEAM_API_SEEN` 进程期锁存（真实 SteamStub 在游戏 OEP 与 `steam_api64.dll` 加载前执行，零绕过 DRM）。
+
 ## 2026-12-17 第二十九轮实体屏 Wave 26-28 验收
 
 按 A/B 流程将全绿 Wave 26+27+28 里程碑包 `2ca7b01` 并行部署至 `.aurora-iso-r8-2ca7b01/Aurora/`（完整保留 `.aurora-iso-r7-72bfdab/Aurora/` 秒回退；全程不触发真实 `s2idle` 休眠），通过 3 分钟冒烟（`03:17`，`Adreno 830`，全程运行 45 分钟零崩溃）与 `odin3-host-check` **5/5 通过**；实机转绿 **2 项历史失败项（`597 -> 599/842`，`71.1%`，失败项 `17 -> 15`）** 并一次通过 Aurora 电源防休眠治本与 Wave 28 全部抛光项；全轮 34/34 基线文件（7 份 Steam VDF、15 份 `TUNIC`、2 份 `VVVVVV`、8 份 `Megabonk`、2 份 `~/.steam/sdk64/`）SHA-256 100% 一致，`/run/vela-npu/power/` 零写入，`decky-grants` 保持 `"records":[]`，`ZERO_PANEL_DPU_ERRORS`、`CLEAN_NO_TMP_R29`：

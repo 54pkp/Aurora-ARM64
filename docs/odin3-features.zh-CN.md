@@ -482,7 +482,7 @@
 
 | 功能编号 | 可独立核验的结果 | 状态 | 依据或条件 |
 | --- | --- | --- | --- |
-| G12.01 | 原生Vulkan叠加 | 失败 | [第二十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十八轮实体屏历史失败复测) · `libVkLayer_aurora_overlay.so` 已挂接（`1920x1080`），但 `steamclient64.dll` 在 ARM64 Proton/FEX 下约 40 ms 误报 `Request::SteamDrm` 导致游戏退出（已排入 Wave 29 P0 修复） |
+| G12.01 | 原生Vulkan叠加 | 失败 | [第三十轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十轮实体屏-wave-29-验收与栈帧定位) · `8806de2` 实抓 `steamclient64.dll` 栈帧定位次级根因：Unity IL2CPP `GameAssembly.dll` 经 `steam_api64.dll` 尾调用 `CreateInterface` 在初始化 51ms 后触发误判，已排入 Wave 31 `STEAM_API_SEEN` 锁存修复 |
 | G12.02 | Proton叠加 | 通过 | [第二十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十三轮实体屏稳态补测) · `df03993` `TUNIC` Proton 实机挂载 `libVkLayer_aurora_overlay.so`（`1920x1002`）原生渲染叠加层 |
 | G12.03 | 不支持叠加时提示 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 非 Vulkan `VVVVVV` 运行中明确提示「游戏内覆盖层未连接」并提供独立窗口回退 |
 | G12.04 | 游戏内消息 | 通过 | [第二十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十三轮实体屏稳态补测) · `df03993` 游戏内聊天只读核验双好友草稿严格隔离零误发 |
@@ -880,7 +880,7 @@
 | P07.08 | Odin3 NPU Power · 深眠设置显示 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P07.09 | Odin3 NPU Power · Vela服务状态 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P07.10 | Odin3 NPU Power · 无写入操作 | 通过 | [P07](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P08.01 | Tech Collections · 已登录账号预览匹配项 | 失败 | [第二十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十九轮实体屏-wave-26-28-验收) · `2ca7b01` 逐行遍历 `管理插件` 末行仍为 `Wine Cellar 0.1.7`，`已隐藏: 1` 的 `Tech Collections` 未露出取消隐藏行（零写 Steam VDF，已排入 Wave 30 排查） |
+| P08.01 | Tech Collections · 已登录账号预览匹配项 | 失败 | [第三十轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十轮实体屏-wave-29-验收与栈帧定位) · `8806de2` 已在 `管理插件` 第 1 行实屏确认 `Tech Collections 0.1.3`（`已启用并隐藏`）与 `在插件列表中显示` 入口（零写 Steam VDF），待下轮临时取消隐藏完成匹配预览并还原 |
 | P08.02 | Tech Collections · 筛选匹配项 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
 | P08.03 | Tech Collections · 手选生成收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
 | P08.04 | Tech Collections · 修改收藏 | 受阻 | [P08](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 预览受阻 |
