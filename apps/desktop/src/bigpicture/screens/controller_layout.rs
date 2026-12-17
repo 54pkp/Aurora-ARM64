@@ -402,6 +402,76 @@ fn toggle_face_layout(app_id: AppId) -> FaceButtonLayout {
     next
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum VirtualMenuPreviewKind {
+    #[default]
+    Radial,
+    Touch,
+}
+
+fn clamp_preview_slot(slot: usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        None
+    } else {
+        Some(slot.min(len - 1))
+    }
+}
+
+fn step_preview_slot(current: usize, delta: isize, len: usize) -> Option<usize> {
+    if len == 0 {
+        None
+    } else {
+        let cur = current.min(len - 1) as isize;
+        Some((cur + delta).rem_euclid(len as isize) as usize)
+    }
+}
+
+fn touch_preview_cols(slot_count: usize) -> usize {
+    match slot_count {
+        0..=4 => 2,
+        5..=9 => 3,
+        _ => 4,
+    }
+}
+
+fn resolve_preview_target(
+    focused_action: Option<SteamRowAction>,
+    current_kind: VirtualMenuPreviewKind,
+    current_slot: usize,
+    cfg: &GameControllerConfig,
+) -> (VirtualMenuPreviewKind, Option<usize>) {
+    match focused_action {
+        Some(SteamRowAction::CycleRadialMenuSlot(idx)) => (
+            VirtualMenuPreviewKind::Radial,
+            clamp_preview_slot(idx, cfg.radial_menu.slots.len()),
+        ),
+        Some(SteamRowAction::CycleRadialMenuCount) => (
+            VirtualMenuPreviewKind::Radial,
+            clamp_preview_slot(current_slot, cfg.radial_menu.slots.len()),
+        ),
+        Some(SteamRowAction::CycleTouchMenuSlot(idx)) => (
+            VirtualMenuPreviewKind::Touch,
+            clamp_preview_slot(idx, cfg.touch_menu.slots.len()),
+        ),
+        Some(SteamRowAction::CycleTouchMenuCount) => (
+            VirtualMenuPreviewKind::Touch,
+            clamp_preview_slot(current_slot, cfg.touch_menu.slots.len()),
+        ),
+        _ => {
+            let kind = match (cfg.radial_menu.enabled, cfg.touch_menu.enabled) {
+                (true, false) => VirtualMenuPreviewKind::Radial,
+                (false, true) => VirtualMenuPreviewKind::Touch,
+                _ => current_kind,
+            };
+            let len = match kind {
+                VirtualMenuPreviewKind::Radial => cfg.radial_menu.slots.len(),
+                VirtualMenuPreviewKind::Touch => cfg.touch_menu.slots.len(),
+            };
+            (kind, clamp_preview_slot(current_slot, len))
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SteamRowAction {
     CycleVirtualTarget,
@@ -755,6 +825,8 @@ pub(in crate::bigpicture) struct Picker {
     wake: Option<InputStamp>,
     template_undo: Option<(AppId, Option<GameControllerLayout>)>,
     steam_section: ControllerBindingSection,
+    preview_kind: VirtualMenuPreviewKind,
+    preview_slot: usize,
 }
 
 impl Picker {
@@ -1411,27 +1483,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         ui.ctx().request_repaint();
                     }
 
-                    // Left section rail (7 ControllerBindingSections)
+                    // Left section rail (7 ControllerBindingSections, >= 44px touch floor)
                     let rail_rect = layout.section_rail;
-                    let rail_count = ControllerBindingSection::ALL.len();
-                    let rail_pad_x = 12.0_f32.min(rail_rect.width() * 0.08);
-                    let rail_pad_y = 12.0_f32.min(rail_rect.height() * 0.05);
-                    let rail_inner_h = (rail_rect.height() - 2.0 * rail_pad_y).max(0.0);
-                    let rail_gap = 4.0_f32.min(rail_inner_h / (rail_count as f32 * 4.0));
-                    let rail_total_gaps = rail_gap * (rail_count.saturating_sub(1) as f32);
-                    let rail_item_h = 44.0_f32.min(
-                        ((rail_inner_h - rail_total_gaps).max(0.0)) / rail_count as f32,
+                    let rail_items = steam_skin_controller::compute_section_rail_rects(
+                        rail_rect,
+                        picker.steam_section,
+                        None,
                     );
                     let mut focused_section = None;
-                    for (idx, sec) in ControllerBindingSection::ALL.into_iter().enumerate() {
-                        let item_top = rail_rect.top() + rail_pad_y + idx as f32 * (rail_item_h + rail_gap);
-                        let item_rect = Rect::from_min_max(
-                            pos2(rail_rect.left() + rail_pad_x, item_top),
-                            pos2(
-                                (rail_rect.right() - rail_pad_x).max(rail_rect.left() + rail_pad_x),
-                                (item_top + rail_item_h).min(rail_rect.bottom()),
-                            ),
-                        );
+                    for (idx, (sec, item_rect)) in rail_items.into_iter().enumerate() {
                         let hit = bp.focus.item(
                             ui,
                             Id::unique(("bp-steam-ctrl-sec", scope.owner, id, scope.opened, epoch, idx)),
@@ -1465,10 +1525,33 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         );
                     }
 
-                    // Right pane binding rows
+                    // Right pane binding rows (with live Radial / Touch overlay preview in ActionSets)
                     let list_rect = layout.binding_list_rect(spec.gyro_supported);
+                    let show_virtual_preview =
+                        picker.steam_section == ControllerBindingSection::ActionSets;
+                    let (rows_rect, preview_rect) = if show_virtual_preview && list_rect.width() >= 560.0 {
+                        let split_gap = 10.0 * s;
+                        let rows_w = (list_rect.width() * 0.57).max(260.0);
+                        let rows_r = Rect::from_min_size(list_rect.min, vec2(rows_w, list_rect.height()));
+                        let prev_pad = 12.0 * s;
+                        let prev_left = (rows_r.right() + split_gap).min(list_rect.right());
+                        let prev_right = (list_rect.right() - prev_pad).max(prev_left);
+                        let prev_top = list_rect.top() + 10.0 * s;
+                        let prev_max_h = (list_rect.height() - 20.0 * s).max(120.0);
+                        let prev_min_h = (240.0 * s).min(prev_max_h);
+                        let prev_h = (prev_right - prev_left + 36.0 * s).clamp(prev_min_h, prev_max_h);
+                        let prev_r = Rect::from_min_size(
+                            pos2(prev_left, prev_top),
+                            vec2((prev_right - prev_left).max(0.0), prev_h),
+                        );
+                        (rows_r, Some(prev_r))
+                    } else {
+                        (list_rect, None)
+                    };
+
+                    let mut focused_row_action = None;
                     for (idx, (row_spec, action)) in section_rows.into_iter().enumerate() {
-                        let row_rect = layout.binding_row_rect(list_rect, idx);
+                        let row_rect = layout.binding_row_rect(rows_rect, idx);
                         let hit = bp.focus.item(
                             ui,
                             Id::unique((
@@ -1484,6 +1567,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             ui.clip_rect(),
                             Place::Page,
                         );
+                        if hit.focused {
+                            focused_row_action = Some(action);
+                        }
                         steam_skin_controller::paint_binding_row(
                             ui.painter(),
                             row_rect,
@@ -1518,27 +1604,133 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                     update_controller_config(id, |c| c.cycle_action_set(1));
                                 }
                                 SteamRowAction::CycleRadialMenuCount => {
+                                    picker.preview_kind = VirtualMenuPreviewKind::Radial;
                                     update_controller_config(id, |c| {
                                         c.radial_menu.cycle_slot_count();
                                     });
                                 }
                                 SteamRowAction::CycleRadialMenuSlot(slot_idx) => {
+                                    picker.preview_kind = VirtualMenuPreviewKind::Radial;
+                                    picker.preview_slot = slot_idx;
                                     update_controller_config(id, |c| {
                                         c.radial_menu.cycle_slot_action(slot_idx);
                                     });
                                 }
                                 SteamRowAction::CycleTouchMenuCount => {
+                                    picker.preview_kind = VirtualMenuPreviewKind::Touch;
                                     update_controller_config(id, |c| {
                                         c.touch_menu.cycle_slot_count();
                                     });
                                 }
                                 SteamRowAction::CycleTouchMenuSlot(slot_idx) => {
+                                    picker.preview_kind = VirtualMenuPreviewKind::Touch;
+                                    picker.preview_slot = slot_idx;
                                     update_controller_config(id, |c| {
                                         c.touch_menu.cycle_slot_action(slot_idx);
                                     });
                                 }
                             }
                             ui.ctx().request_repaint();
+                        }
+                    }
+
+                    if let Some(prev_rect) = preview_rect.filter(|r| r.is_positive()) {
+                        let (resolved_kind, mut active_slot) = resolve_preview_target(
+                            focused_row_action,
+                            picker.preview_kind,
+                            picker.preview_slot,
+                            &cfg,
+                        );
+                        picker.preview_kind = resolved_kind;
+                        if let Some(slot) = active_slot {
+                            picker.preview_slot = slot;
+                        }
+
+                        let preview_hit = bp.focus.item(
+                            ui,
+                            stage2_key("steam-virtual-preview"),
+                            prev_rect,
+                            ui.clip_rect(),
+                            Place::Page,
+                        );
+
+                        let slot_len = match resolved_kind {
+                            VirtualMenuPreviewKind::Radial => cfg.radial_menu.slots.len(),
+                            VirtualMenuPreviewKind::Touch => cfg.touch_menu.slots.len(),
+                        };
+                        let cycle_delta = if ready && (preview_hit.activated || f.y) {
+                            1
+                        } else if ready && f.x {
+                            -1
+                        } else {
+                            0
+                        };
+                        if cycle_delta != 0
+                            && let Some(next_slot) =
+                                step_preview_slot(picker.preview_slot, cycle_delta, slot_len)
+                        {
+                            picker.preview_slot = next_slot;
+                            active_slot = Some(next_slot);
+                            ui.ctx().request_repaint();
+                        }
+
+                        match resolved_kind {
+                            VirtualMenuPreviewKind::Radial => {
+                                let owned: Vec<(String, &str)> = cfg
+                                    .radial_menu
+                                    .slots
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, label)| (format!("R{}", i + 1), label.as_str()))
+                                    .collect();
+                                let slot_refs: Vec<(&str, &str)> = owned
+                                    .iter()
+                                    .map(|(g, l)| (g.as_str(), *l))
+                                    .collect();
+                                let title = format!(
+                                    "{} · {}",
+                                    t!("Radial menu preview"),
+                                    t!("Live overlay preview")
+                                );
+                                steam_skin_controller::paint_radial_menu_preview(
+                                    ui.painter(),
+                                    prev_rect,
+                                    &title,
+                                    &slot_refs,
+                                    active_slot,
+                                    s,
+                                );
+                            }
+                            VirtualMenuPreviewKind::Touch => {
+                                let owned: Vec<(String, &str)> = cfg
+                                    .touch_menu
+                                    .slots
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, label)| (format!("T{}", i + 1), label.as_str()))
+                                    .collect();
+                                let slot_refs: Vec<(&str, &str)> = owned
+                                    .iter()
+                                    .map(|(g, l)| (g.as_str(), *l))
+                                    .collect();
+                                let title = format!(
+                                    "{} · {}",
+                                    t!("Touch menu preview"),
+                                    t!("Live overlay preview")
+                                );
+                                steam_skin_controller::paint_touch_menu_preview(
+                                    ui.painter(),
+                                    prev_rect,
+                                    &title,
+                                    touch_preview_cols(slot_refs.len()),
+                                    &slot_refs,
+                                    active_slot,
+                                    s,
+                                );
+                            }
+                        }
+                        if preview_hit.focused {
+                            bp.focus.ring_around(prev_rect, 8.0 * s);
                         }
                     }
 
@@ -2434,5 +2626,73 @@ mod tests {
         }));
         assert!(spec.rows_for_section(ControllerBindingSection::BackPaddles).len() == 4);
         assert!(spec.rows_for_section(ControllerBindingSection::ActionSets).len() >= 7);
+    }
+
+    #[test]
+    fn preview_slot_clamping_and_stepping_match_focused_virtual_menu_rows() {
+        assert_eq!(clamp_preview_slot(0, 0), None);
+        assert_eq!(clamp_preview_slot(2, 4), Some(2));
+        assert_eq!(clamp_preview_slot(99, 4), Some(3));
+
+        assert_eq!(step_preview_slot(0, 1, 0), None);
+        assert_eq!(step_preview_slot(0, -1, 4), Some(3));
+        assert_eq!(step_preview_slot(3, 1, 4), Some(0));
+        assert_eq!(step_preview_slot(10, 1, 6), Some(0));
+
+        assert_eq!(touch_preview_cols(4), 2);
+        assert_eq!(touch_preview_cols(6), 3);
+        assert_eq!(touch_preview_cols(12), 4);
+
+        let mut cfg = GameControllerConfig::default();
+        cfg.radial_menu.cycle_slot_count(); // enabled, 4 slots
+        cfg.touch_menu.cycle_slot_count(); // enabled, 4 slots
+        cfg.touch_menu.cycle_slot_count(); // 5 slots
+
+        assert_eq!(
+            resolve_preview_target(
+                Some(SteamRowAction::CycleRadialMenuSlot(2)),
+                VirtualMenuPreviewKind::Touch,
+                0,
+                &cfg,
+            ),
+            (VirtualMenuPreviewKind::Radial, Some(2))
+        );
+        assert_eq!(
+            resolve_preview_target(
+                Some(SteamRowAction::CycleTouchMenuSlot(4)),
+                VirtualMenuPreviewKind::Radial,
+                0,
+                &cfg,
+            ),
+            (VirtualMenuPreviewKind::Touch, Some(4))
+        );
+        // Out-of-range slot index clamps cleanly to last valid slot.
+        assert_eq!(
+            resolve_preview_target(
+                Some(SteamRowAction::CycleRadialMenuSlot(99)),
+                VirtualMenuPreviewKind::Radial,
+                0,
+                &cfg,
+            ),
+            (VirtualMenuPreviewKind::Radial, Some(3))
+        );
+    }
+
+    #[test]
+    fn emulated_controller_targets_match_four_valid_odin3_ids_only() {
+        let expected_ids = ["deck-uhid", "xbox-series", "xb360", "ds5"];
+        let actual_ids: Vec<&str> = client::pads::emulation::EmulatedDevice::ALL
+            .iter()
+            .map(|dev| dev.inputplumber_target_id())
+            .collect();
+        assert_eq!(actual_ids, expected_ids);
+        assert!(actual_ids.iter().all(|id| !id.contains("switch")));
+
+        // Verify unsupported legacy Nintendo Pro target ID is strictly rejected.
+        let forbidden = ["switch", "pro"].join("-");
+        assert_eq!(
+            client::pads::emulation::EmulatedDevice::from_target_id(&forbidden),
+            None
+        );
     }
 }

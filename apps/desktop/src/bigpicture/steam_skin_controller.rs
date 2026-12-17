@@ -6,7 +6,9 @@
 
 #![allow(dead_code)]
 
-use egui::{Align2, Color32, CornerRadius, Painter, Rect, Stroke, StrokeKind, pos2, vec2};
+use std::f32::consts::{FRAC_PI_2, TAU};
+
+use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
 use i18n::Lang;
 use ui::widgets as w;
 
@@ -51,8 +53,31 @@ pub(crate) const SP_WARN_BG: Color32 = Color32::from_rgb(0x28, 0x23, 0x1b);
 pub(crate) const HEADER_HEIGHT: f32 = 76.0;
 pub(crate) const ACTION_SET_BAR_HEIGHT: f32 = 44.0;
 pub(crate) const SECTION_RAIL_WIDTH: f32 = 240.0;
+pub(crate) const RAIL_ROW_MIN_HEIGHT: f32 = 44.0;
 pub(crate) const BINDING_ROW_HEIGHT: f32 = 50.0;
 pub(crate) const GYRO_BANNER_HEIGHT: f32 = 44.0;
+pub(crate) const RADIAL_MIN_SLOTS: usize = 4;
+pub(crate) const RADIAL_MAX_SLOTS: usize = 16;
+
+/// Sanitizes an arbitrary UI scale factor, clamping valid positive values to `[0.5, 3.0]`
+/// and falling back to `1.0` for `NaN`, `±Inf`, or `<= 0.0`.
+#[inline]
+pub(crate) fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 3.0)
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn rect_is_valid(rect: Rect) -> bool {
+    rect.min.x.is_finite()
+        && rect.min.y.is_finite()
+        && rect.max.x.is_finite()
+        && rect.max.y.is_finite()
+        && rect.is_positive()
+}
 
 // ---------------------------------------------------------------------------
 // 1. ControllerBindingSection
@@ -468,7 +493,7 @@ pub(crate) fn paint_controller_header(
     focused_action: Option<ControllerHeaderAction>,
     lang: Lang,
 ) {
-    if !layout.header.is_positive() {
+    if !rect_is_valid(layout.header) {
         return;
     }
 
@@ -560,17 +585,19 @@ pub(crate) fn paint_controller_header(
 }
 
 fn paint_header_action_button(painter: &Painter, rect: Rect, label: &str, focused: bool) {
-    if !rect.is_positive() {
+    if !rect_is_valid(rect) {
         return;
     }
     let r = paint::radius(6.0);
-    let (fill, ink, border) = if focused {
-        (SP_FOCUS_FILL, SP_FOCUS_INK, SP_FOCUS_FILL)
+    let (fill, ink) = if focused {
+        (SP_FOCUS_FILL, SP_FOCUS_INK)
     } else {
-        (SP_SURFACE_CARD, SP_TEXT_PRIMARY, SP_BORDER)
+        (SP_SURFACE_CARD, SP_TEXT_PRIMARY)
     };
     painter.rect_filled(rect, r, fill);
-    painter.rect_stroke(rect, r, Stroke::new(1.0, border), StrokeKind::Inside);
+    if !focused {
+        painter.rect_stroke(rect, r, Stroke::new(1.0, SP_BORDER), StrokeKind::Inside);
+    }
     paint::line(
         painter,
         rect.center(),
@@ -590,7 +617,7 @@ pub(crate) fn paint_action_set_tabs(
     focused: bool,
 ) {
     let bar = layout.action_set_bar;
-    if !bar.is_positive() {
+    if !rect_is_valid(bar) {
         return;
     }
     painter.rect_filled(bar, CornerRadius::ZERO, SP_BG_DEEP);
@@ -653,8 +680,50 @@ pub(crate) fn paint_action_set_tabs(
     }
 }
 
+/// Computes non-squished (`>= 44.0px` height) left section-rail item rects,
+/// scrolling to keep `focused_section` (or `active_section`) visible when `rect`
+/// is shorter than the full 7-item stack.
+pub(crate) fn compute_section_rail_rects(
+    rect: Rect,
+    active_section: ControllerBindingSection,
+    focused_section: Option<ControllerBindingSection>,
+) -> Vec<(ControllerBindingSection, Rect)> {
+    if !rect_is_valid(rect) {
+        return Vec::new();
+    }
+
+    let count = ControllerBindingSection::ALL.len();
+    let pad_x = 12.0_f32.min(rect.width() * 0.08);
+    let pad_y = 12.0_f32.min(rect.height() * 0.05);
+    let inner_h = (rect.height() - 2.0 * pad_y).max(0.0);
+    let gap = 4.0_f32;
+    let item_h = RAIL_ROW_MIN_HEIGHT;
+    let total_content_h = count as f32 * item_h + (count.saturating_sub(1) as f32) * gap;
+    let max_scroll = (total_content_h - inner_h).max(0.0);
+    let scroll_y = if max_scroll <= 0.0 {
+        0.0
+    } else {
+        let anchor_idx = focused_section.unwrap_or(active_section).index();
+        let anchor_center = anchor_idx as f32 * (item_h + gap) + item_h * 0.5;
+        (anchor_center - inner_h * 0.5).clamp(0.0, max_scroll)
+    };
+
+    let left = rect.left() + pad_x;
+    let right = (rect.right() - pad_x).max(left);
+    let mut out = Vec::with_capacity(count);
+    for (idx, section) in ControllerBindingSection::ALL.into_iter().enumerate() {
+        let top = rect.top() + pad_y + idx as f32 * (item_h + gap) - scroll_y;
+        let item_rect = Rect::from_min_max(pos2(left, top), pos2(right, top + item_h));
+        out.push((section, item_rect));
+    }
+    out
+}
+
 /// Paints the 240px left input-section rail (`#171d25`) with SteamOS white focus inversion
 /// (`#ffffff` fill + `#0e141b` ink) and `#1a9fff` active selection bar.
+///
+/// Rail items always preserve the `>= 44.0px` touch-target floor; overflow is scrolled
+/// and clipped to `rect` rather than squished below 44px.
 pub(crate) fn paint_controller_section_rail(
     painter: &Painter,
     rect: Rect,
@@ -662,7 +731,7 @@ pub(crate) fn paint_controller_section_rail(
     focused_section: Option<ControllerBindingSection>,
     lang: Lang,
 ) {
-    if !rect.is_positive() {
+    if !rect_is_valid(rect) {
         return;
     }
 
@@ -672,20 +741,11 @@ pub(crate) fn paint_controller_section_rail(
         Stroke::new(1.0, SP_BORDER),
     );
 
-    let count = ControllerBindingSection::ALL.len();
-    let pad_x = 12.0_f32.min(rect.width() * 0.08);
-    let pad_y = 12.0_f32.min(rect.height() * 0.05);
-    let inner_h = (rect.height() - 2.0 * pad_y).max(0.0);
-    let gap = 4.0_f32.min(inner_h / (count as f32 * 4.0));
-    let total_gaps = gap * (count.saturating_sub(1) as f32);
-    let item_h = 44.0_f32.min(((inner_h - total_gaps).max(0.0)) / count as f32);
-    let left = rect.left() + pad_x;
-    let right = (rect.right() - pad_x).max(left);
+    let items = compute_section_rail_rects(rect, active_section, focused_section);
+    let clipped = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
 
-    for (idx, section) in ControllerBindingSection::ALL.into_iter().enumerate() {
-        let top = rect.top() + pad_y + idx as f32 * (item_h + gap);
-        let item_rect = Rect::from_min_max(pos2(left, top), pos2(right, (top + item_h).min(rect.bottom())));
-        if !item_rect.is_positive() {
+    for (section, item_rect) in items {
+        if !rect_is_valid(item_rect) || item_rect.bottom() < rect.top() || item_rect.top() > rect.bottom() {
             continue;
         }
 
@@ -702,7 +762,7 @@ pub(crate) fn paint_controller_section_rail(
         };
 
         if fill != Color32::TRANSPARENT {
-            painter.rect_filled(item_rect, r, fill);
+            clipped.rect_filled(item_rect, r, fill);
         }
 
         if is_active && !is_focused {
@@ -714,14 +774,14 @@ pub(crate) fn paint_controller_section_rail(
                 ),
             );
             if accent.is_positive() {
-                painter.rect_filled(accent, paint::radius(2.0), SP_ACCENT_BLUE);
+                clipped.rect_filled(accent, paint::radius(2.0), SP_ACCENT_BLUE);
             }
         }
 
         let text_left = item_rect.left() + 14.0;
         let max_w = (item_rect.right() - text_left - 10.0).max(1.0);
         paint::line(
-            painter,
+            &clipped,
             pos2(text_left, item_rect.center().y),
             Align2::LEFT_CENTER,
             section.title(lang),
@@ -740,18 +800,20 @@ pub(crate) fn paint_binding_row(
     row: &BindingRowSpec,
     focused: bool,
 ) {
-    if !rect.is_positive() {
+    if !rect_is_valid(rect) {
         return;
     }
 
     let r = paint::radius(6.0);
-    let (fill, primary_ink, secondary_ink, stroke_col) = if focused {
-        (SP_FOCUS_FILL, SP_FOCUS_INK, Color32::from_rgb(0x3a, 0x43, 0x50), SP_FOCUS_FILL)
+    let (fill, primary_ink, secondary_ink) = if focused {
+        (SP_FOCUS_FILL, SP_FOCUS_INK, Color32::from_rgb(0x3a, 0x43, 0x50))
     } else {
-        (SP_SURFACE_CARD, SP_TEXT_PRIMARY, SP_TEXT_SECONDARY, SP_BORDER)
+        (SP_SURFACE_CARD, SP_TEXT_PRIMARY, SP_TEXT_SECONDARY)
     };
     painter.rect_filled(rect, r, fill);
-    painter.rect_stroke(rect, r, Stroke::new(1.0, stroke_col), StrokeKind::Inside);
+    if !focused {
+        painter.rect_stroke(rect, r, Stroke::new(1.0, SP_BORDER), StrokeKind::Inside);
+    }
 
     let cy = rect.center().y;
     let pad_x = 12.0_f32.min(rect.width() * 0.04);
@@ -766,14 +828,16 @@ pub(crate) fn paint_binding_row(
         vec2(glyph_w, glyph_h),
     );
     if glyph_rect.is_positive() {
-        let (g_fill, g_ink, g_stroke) = if focused {
-            (SP_BG_DEEP, Color32::WHITE, SP_BG_DEEP)
+        let (g_fill, g_ink) = if focused {
+            (SP_BG_DEEP, Color32::WHITE)
         } else {
-            (SP_BG_PANE, SP_TEXT_PRIMARY, SP_BORDER)
+            (SP_BG_PANE, SP_TEXT_PRIMARY)
         };
         let g_r = paint::radius(glyph_h * 0.35);
         painter.rect_filled(glyph_rect, g_r, g_fill);
-        painter.rect_stroke(glyph_rect, g_r, Stroke::new(1.0, g_stroke), StrokeKind::Inside);
+        if !focused {
+            painter.rect_stroke(glyph_rect, g_r, Stroke::new(1.0, SP_BORDER), StrokeKind::Inside);
+        }
         paint::line(
             painter,
             glyph_rect.center(),
@@ -865,7 +929,7 @@ pub(crate) fn paint_gyro_unsupported_banner(
     target_device_label: &str,
     lang: Lang,
 ) {
-    if !rect.is_positive() {
+    if !rect_is_valid(rect) {
         return;
     }
 
@@ -883,12 +947,14 @@ pub(crate) fn paint_gyro_unsupported_banner(
     painter.rect_filled(card, r, SP_WARN_BG);
     painter.rect_stroke(card, r, Stroke::new(1.0, SP_WARN_AMBER), StrokeKind::Inside);
 
-    // Amber left accent strip
+    // Amber left accent strip inset cleanly inside the 1px border (no double-border overlap).
     let strip = Rect::from_min_max(
-        card.left_top(),
-        pos2((card.left() + 4.0).min(card.right()), card.bottom()),
+        pos2(card.left() + 1.0, card.top() + 1.0),
+        pos2((card.left() + 4.0).min(card.right() - 1.0), (card.bottom() - 1.0).max(card.top() + 1.0)),
     );
-    painter.rect_filled(strip, paint::radius(2.0), SP_WARN_AMBER);
+    if strip.is_positive() {
+        painter.rect_filled(strip, paint::radius(2.0), SP_WARN_AMBER);
+    }
 
     let msg = match lang {
         Lang::SimplifiedChinese => format!("当前控制器 ({target_device_label}) 不支持陀螺仪输入"),
@@ -905,6 +971,469 @@ pub(crate) fn paint_gyro_unsupported_banner(
         SP_WARN_AMBER,
         max_w,
     );
+}
+
+// ---------------------------------------------------------------------------
+// 5. SteamOS Live Radial & Touch Menu Overlay Preview Painters
+// ---------------------------------------------------------------------------
+
+/// Pure layout geometry for one pie sector of the SteamOS radial menu preview.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RadialSectorGeometry {
+    pub index: usize,
+    pub start_angle: f32,
+    pub end_angle: f32,
+    pub mid_angle: f32,
+    pub badge_center: Pos2,
+    pub polygon: Vec<Pos2>,
+    pub is_active: bool,
+}
+
+/// Pure layout geometry for the SteamOS radial menu live overlay preview.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RadialPreviewGeometry {
+    pub card_rect: Rect,
+    pub header_rect: Rect,
+    pub canvas_rect: Rect,
+    pub center: Pos2,
+    pub outer_radius: f32,
+    pub hub_radius: f32,
+    pub sectors: Vec<RadialSectorGeometry>,
+    pub active_slot: Option<usize>,
+}
+
+/// Computes pure, finite-scale-guarded geometry for a SteamOS radial menu preview
+/// with 4–16 circular pie sectors (capped at [`RADIAL_MAX_SLOTS`]).
+pub(crate) fn compute_radial_menu_preview_geometry(
+    rect: Rect,
+    slot_count: usize,
+    active_slot: Option<usize>,
+    scale: f32,
+) -> Option<RadialPreviewGeometry> {
+    if !rect_is_valid(rect) {
+        return None;
+    }
+    let s = sanitize_scale(scale);
+    let count = slot_count.min(RADIAL_MAX_SLOTS);
+    let active = active_slot.filter(|&idx| idx < count);
+
+    let pad = (12.0 * s).min(rect.width() * 0.08).min(rect.height() * 0.08);
+    let header_h = (32.0 * s).min(rect.height() * 0.26);
+    let header_rect = Rect::from_min_size(rect.min, vec2(rect.width(), header_h));
+    let canvas_left = rect.left() + pad;
+    let canvas_top = header_rect.bottom() + pad * 0.5;
+    let canvas_right = (rect.right() - pad).max(canvas_left);
+    let canvas_bottom = (rect.bottom() - pad).max(canvas_top);
+    let canvas_rect = Rect::from_min_max(pos2(canvas_left, canvas_top), pos2(canvas_right, canvas_bottom));
+
+    let center = canvas_rect.center();
+    let max_fit_r = (canvas_rect.width().min(canvas_rect.height()) * 0.5).max(0.0);
+    let outer_radius = max_fit_r * 0.92;
+    let active_radius = (outer_radius * 1.04).min(max_fit_r);
+    let hub_radius = outer_radius * 0.31;
+    let badge_radius = outer_radius * 0.67;
+
+    let mut sectors = Vec::with_capacity(count);
+    if count > 0 && outer_radius > 2.0 {
+        let step = TAU / count as f32;
+        let gap_rad = (0.028_f32).min(step * 0.14);
+        let arc_steps: usize = if count <= 6 { 10 } else { 7 };
+
+        for idx in 0..count {
+            let base = -FRAC_PI_2 - step * 0.5 + idx as f32 * step;
+            let start_angle = base + gap_rad * 0.5;
+            let end_angle = (base + step - gap_rad * 0.5).max(start_angle + 0.01);
+            let mid_angle = (start_angle + end_angle) * 0.5;
+            let is_active = active == Some(idx);
+            let r = if is_active { active_radius } else { outer_radius };
+
+            // Convex pie wedge from center to outer arc (for count >= 3, span < PI so strictly convex).
+            let mut polygon = Vec::with_capacity(arc_steps + 2);
+            polygon.push(center);
+            for k in 0..=arc_steps {
+                let frac = k as f32 / arc_steps as f32;
+                let ang = start_angle + (end_angle - start_angle) * frac;
+                polygon.push(pos2(center.x + ang.cos() * r, center.y + ang.sin() * r));
+            }
+
+            let badge_center = pos2(
+                center.x + mid_angle.cos() * badge_radius,
+                center.y + mid_angle.sin() * badge_radius,
+            );
+            sectors.push(RadialSectorGeometry {
+                index: idx,
+                start_angle,
+                end_angle,
+                mid_angle,
+                badge_center,
+                polygon,
+                is_active,
+            });
+        }
+    }
+
+    Some(RadialPreviewGeometry {
+        card_rect: rect,
+        header_rect,
+        canvas_rect,
+        center,
+        outer_radius,
+        hub_radius,
+        sectors,
+        active_slot: active,
+    })
+}
+
+/// Paints a SteamOS translucent circular radial-menu overlay preview with 4–16 pie sectors,
+/// center deadzone hub, slot glyph/label badges, and `#1A9FFF` / `#FFFFFF` active highlight.
+pub(crate) fn paint_radial_menu_preview(
+    painter: &Painter,
+    rect: Rect,
+    title: &str,
+    slots: &[(&str, &str)],
+    active_slot: Option<usize>,
+    scale: f32,
+) {
+    let Some(geom) = compute_radial_menu_preview_geometry(rect, slots.len(), active_slot, scale) else {
+        return;
+    };
+    let s = sanitize_scale(scale);
+    let clipped = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+
+    // Card container (#171d25) with single crisp 1px border (#3d4450)
+    let card_r = paint::radius(8.0 * s);
+    clipped.rect_filled(geom.card_rect, card_r, SP_BG_RAIL);
+    clipped.rect_stroke(geom.card_rect, card_r, Stroke::new(1.0, SP_BORDER), StrokeKind::Inside);
+
+    // Header title + bottom divider
+    let hdr_pad = (12.0 * s).min(geom.header_rect.width() * 0.08);
+    paint::line(
+        &clipped,
+        pos2(geom.header_rect.left() + hdr_pad, geom.header_rect.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        w::font_semibold((13.0 * s).clamp(10.0, 20.0)),
+        SP_TEXT_PRIMARY,
+        (geom.header_rect.width() - 2.0 * hdr_pad).max(1.0),
+    );
+    clipped.line_segment(
+        [
+            pos2(geom.header_rect.left() + 1.0, geom.header_rect.bottom()),
+            pos2((geom.header_rect.right() - 1.0).max(geom.header_rect.left() + 1.0), geom.header_rect.bottom()),
+        ],
+        Stroke::new(1.0, SP_BORDER),
+    );
+
+    if geom.outer_radius <= 2.0 {
+        return;
+    }
+
+    // Translucent dark circular backdrop ring
+    clipped.circle_filled(
+        geom.center,
+        geom.outer_radius,
+        Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 208),
+    );
+
+    // Paint inactive sectors first, then active sector on top for crisp highlight edge
+    let inactive_fill = Color32::from_rgba_unmultiplied(0x23, 0x26, 0x2e, 224);
+    let active_fill = Color32::from_rgba_unmultiplied(0x1a, 0x9f, 0xff, 232);
+    let active_stroke = Stroke::new((2.0 * s).clamp(1.5, 3.0), SP_FOCUS_FILL);
+    let inactive_stroke = Stroke::new(1.0, SP_BORDER);
+
+    for pass_active in [false, true] {
+        for sector in &geom.sectors {
+            if sector.is_active != pass_active {
+                continue;
+            }
+            let (fill, stroke) = if sector.is_active {
+                (active_fill, active_stroke)
+            } else {
+                (inactive_fill, inactive_stroke)
+            };
+            if sector.polygon.len() >= 3 {
+                clipped.add(Shape::convex_polygon(sector.polygon.clone(), fill, stroke));
+            }
+        }
+    }
+
+    // Slot glyph & short label badges inside each sector
+    let dense = geom.sectors.len() > 8;
+    let glyph_font = w::font_bold(((if dense { 10.0 } else { 11.5 }) * s).clamp(8.5, 16.0));
+    let label_font = w::font_semibold(((if dense { 9.0 } else { 10.5 }) * s).clamp(8.0, 14.0));
+    let pill_h = ((if dense { 16.0 } else { 20.0 }) * s).clamp(13.0, 26.0);
+    let max_label_w = (geom.outer_radius * if dense { 0.34 } else { 0.46 }).max(18.0);
+
+    for sector in &geom.sectors {
+        let Some(&(glyph, label)) = slots.get(sector.index) else {
+            continue;
+        };
+        let pill_min_w = pill_h.min(max_label_w);
+        let pill_w = (paint::text_width(&clipped, glyph, glyph_font.clone()) + 10.0 * s)
+            .clamp(pill_min_w, max_label_w);
+        let glyph_y = if dense || geom.outer_radius < 72.0 {
+            sector.badge_center.y
+        } else {
+            sector.badge_center.y - 7.0 * s
+        };
+        let pill_rect = Rect::from_center_size(pos2(sector.badge_center.x, glyph_y), vec2(pill_w, pill_h));
+        let (pill_fill, pill_ink, label_ink) = if sector.is_active {
+            (SP_FOCUS_FILL, SP_FOCUS_INK, SP_FOCUS_FILL)
+        } else {
+            (SP_BG_DEEP, SP_ACCENT_BLUE, SP_TEXT_PRIMARY)
+        };
+        clipped.rect_filled(pill_rect, paint::radius(pill_h * 0.45), pill_fill);
+        paint::line(
+            &clipped,
+            pill_rect.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            glyph_font.clone(),
+            pill_ink,
+            (pill_rect.width() - 4.0).max(1.0),
+        );
+        if !dense && geom.outer_radius >= 72.0 && !label.is_empty() {
+            paint::line(
+                &clipped,
+                pos2(sector.badge_center.x, pill_rect.bottom() + 7.5 * s),
+                Align2::CENTER_CENTER,
+                label,
+                label_font.clone(),
+                label_ink,
+                max_label_w,
+            );
+        }
+    }
+
+    // Center deadzone hub
+    clipped.circle_filled(geom.center, geom.hub_radius, SP_BG_DEEP);
+    let hub_border = if geom.active_slot.is_some() { SP_ACCENT_BLUE } else { SP_BORDER };
+    clipped.circle_stroke(
+        geom.center,
+        geom.hub_radius,
+        Stroke::new((1.5 * s).clamp(1.0, 2.5), hub_border),
+    );
+    if let Some(active_idx) = geom.active_slot
+        && let Some(&(glyph, label)) = slots.get(active_idx)
+    {
+        let hub_w = (geom.hub_radius * 1.75).max(12.0);
+        paint::line(
+            &clipped,
+            pos2(geom.center.x, geom.center.y - 7.0 * s),
+            Align2::CENTER_CENTER,
+            glyph,
+            w::font_bold((12.0 * s).clamp(9.0, 18.0)),
+            SP_ACCENT_BLUE,
+            hub_w,
+        );
+        paint::line(
+            &clipped,
+            pos2(geom.center.x, geom.center.y + 8.0 * s),
+            Align2::CENTER_CENTER,
+            label,
+            w::font_semibold((10.0 * s).clamp(8.0, 14.0)),
+            SP_TEXT_PRIMARY,
+            hub_w,
+        );
+    } else {
+        clipped.circle_filled(geom.center, (3.0 * s).clamp(2.0, 5.0), SP_BORDER);
+    }
+}
+
+/// Pure layout geometry for one tile of the SteamOS touch menu preview.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TouchTileGeometry {
+    pub index: usize,
+    pub row: usize,
+    pub col: usize,
+    pub rect: Rect,
+    pub is_active: bool,
+}
+
+/// Pure layout geometry for the SteamOS touch menu live overlay preview.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TouchPreviewGeometry {
+    pub card_rect: Rect,
+    pub header_rect: Rect,
+    pub grid_rect: Rect,
+    pub cols: usize,
+    pub rows: usize,
+    pub tiles: Vec<TouchTileGeometry>,
+    pub active_slot: Option<usize>,
+}
+
+/// Computes pure, finite-scale-guarded tile grid geometry for a SteamOS touch menu preview
+/// (e.g., 2×2, 3×3, 4×4; up to 16 tiles).
+pub(crate) fn compute_touch_menu_preview_geometry(
+    rect: Rect,
+    cols: usize,
+    slot_count: usize,
+    active_slot: Option<usize>,
+    scale: f32,
+) -> Option<TouchPreviewGeometry> {
+    if !rect_is_valid(rect) {
+        return None;
+    }
+    let s = sanitize_scale(scale);
+    let safe_cols = cols.clamp(1, 4);
+    let count = slot_count.min(RADIAL_MAX_SLOTS);
+    let rows = if count == 0 { 0 } else { count.div_ceil(safe_cols) };
+    let active = active_slot.filter(|&idx| idx < count);
+
+    let pad = (12.0 * s).min(rect.width() * 0.08).min(rect.height() * 0.08);
+    let header_h = (32.0 * s).min(rect.height() * 0.26);
+    let header_rect = Rect::from_min_size(rect.min, vec2(rect.width(), header_h));
+
+    let grid_left = rect.left() + pad;
+    let grid_top = header_rect.bottom() + pad * 0.75;
+    let grid_right = (rect.right() - pad).max(grid_left);
+    let grid_bottom = (rect.bottom() - pad).max(grid_top);
+    let grid_rect = Rect::from_min_max(pos2(grid_left, grid_top), pos2(grid_right, grid_bottom));
+
+    let mut tiles = Vec::with_capacity(count);
+    if count > 0 && rows > 0 && grid_rect.is_positive() {
+        let gap = (8.0 * s)
+            .min(grid_rect.width() / (safe_cols as f32 * 4.0))
+            .min(grid_rect.height() / (rows as f32 * 4.0));
+        let tile_w = ((grid_rect.width() - gap * (safe_cols.saturating_sub(1) as f32)).max(0.0))
+            / safe_cols as f32;
+        let tile_h = ((grid_rect.height() - gap * (rows.saturating_sub(1) as f32)).max(0.0))
+            / rows as f32;
+
+        for idx in 0..count {
+            let row = idx / safe_cols;
+            let col = idx % safe_cols;
+            let x = grid_rect.left() + col as f32 * (tile_w + gap);
+            let y = grid_rect.top() + row as f32 * (tile_h + gap);
+            let tile_rect = Rect::from_min_size(pos2(x, y), vec2(tile_w, tile_h));
+            tiles.push(TouchTileGeometry {
+                index: idx,
+                row,
+                col,
+                rect: tile_rect,
+                is_active: active == Some(idx),
+            });
+        }
+    }
+
+    Some(TouchPreviewGeometry {
+        card_rect: rect,
+        header_rect,
+        grid_rect,
+        cols: safe_cols,
+        rows,
+        tiles,
+        active_slot: active,
+    })
+}
+
+/// Paints a SteamOS rounded tile-grid touch-menu overlay preview (e.g. 2×2, 3×3, 4×4)
+/// with highlighted active tile (`#FFFFFF` / `#0E141B`) and crisp `#1A9FFF` Steam focus ring.
+pub(crate) fn paint_touch_menu_preview(
+    painter: &Painter,
+    rect: Rect,
+    title: &str,
+    cols: usize,
+    slots: &[(&str, &str)],
+    active_slot: Option<usize>,
+    scale: f32,
+) {
+    let Some(geom) = compute_touch_menu_preview_geometry(rect, cols, slots.len(), active_slot, scale)
+    else {
+        return;
+    };
+    let s = sanitize_scale(scale);
+    let clipped = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+
+    // Card container (#171d25) with single crisp 1px border (#3d4450)
+    let card_r = paint::radius(8.0 * s);
+    clipped.rect_filled(geom.card_rect, card_r, SP_BG_RAIL);
+    clipped.rect_stroke(geom.card_rect, card_r, Stroke::new(1.0, SP_BORDER), StrokeKind::Inside);
+
+    // Header title + bottom divider
+    let hdr_pad = (12.0 * s).min(geom.header_rect.width() * 0.08);
+    paint::line(
+        &clipped,
+        pos2(geom.header_rect.left() + hdr_pad, geom.header_rect.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        w::font_semibold((13.0 * s).clamp(10.0, 20.0)),
+        SP_TEXT_PRIMARY,
+        (geom.header_rect.width() - 2.0 * hdr_pad).max(1.0),
+    );
+    clipped.line_segment(
+        [
+            pos2(geom.header_rect.left() + 1.0, geom.header_rect.bottom()),
+            pos2((geom.header_rect.right() - 1.0).max(geom.header_rect.left() + 1.0), geom.header_rect.bottom()),
+        ],
+        Stroke::new(1.0, SP_BORDER),
+    );
+
+    let tile_r = paint::radius(6.0 * s);
+    let inactive_fill = Color32::from_rgba_unmultiplied(0x23, 0x26, 0x2e, 232);
+    let glyph_font = w::font_bold((12.0 * s).clamp(9.0, 17.0));
+    let label_font = w::font_semibold((11.0 * s).clamp(8.5, 15.0));
+
+    for tile in &geom.tiles {
+        if !rect_is_valid(tile.rect) {
+            continue;
+        }
+        let Some(&(glyph, label)) = slots.get(tile.index) else {
+            continue;
+        };
+
+        if tile.is_active {
+            clipped.rect_filled(tile.rect, tile_r, SP_FOCUS_FILL);
+            clipped.rect_stroke(
+                tile.rect,
+                tile_r,
+                Stroke::new((2.0 * s).clamp(1.5, 3.0), SP_ACCENT_BLUE),
+                StrokeKind::Outside,
+            );
+        } else {
+            clipped.rect_filled(tile.rect, tile_r, inactive_fill);
+            clipped.rect_stroke(tile.rect, tile_r, Stroke::new(1.0, SP_BORDER), StrokeKind::Inside);
+        }
+
+        let max_w = (tile.rect.width() - 10.0 * s).max(1.0);
+        let pill_h = (20.0 * s).min(tile.rect.height() * 0.42).max(12.0);
+        let pill_min_w = pill_h.min(max_w);
+        let pill_w = (paint::text_width(&clipped, glyph, glyph_font.clone()) + 12.0 * s)
+            .clamp(pill_min_w, max_w);
+        let show_label = tile.rect.height() >= 40.0 * s && !label.is_empty();
+        let pill_y = if show_label {
+            tile.rect.center().y - 9.0 * s
+        } else {
+            tile.rect.center().y
+        };
+        let pill_rect = Rect::from_center_size(pos2(tile.rect.center().x, pill_y), vec2(pill_w, pill_h));
+        let (pill_fill, pill_ink, label_ink) = if tile.is_active {
+            (SP_BG_DEEP, SP_ACCENT_BLUE, SP_FOCUS_INK)
+        } else {
+            (SP_BG_DEEP, SP_ACCENT_BLUE, SP_TEXT_PRIMARY)
+        };
+        clipped.rect_filled(pill_rect, paint::radius(pill_h * 0.38), pill_fill);
+        paint::line(
+            &clipped,
+            pill_rect.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            glyph_font.clone(),
+            pill_ink,
+            (pill_rect.width() - 4.0).max(1.0),
+        );
+        if show_label {
+            paint::line(
+                &clipped,
+                pos2(tile.rect.center().x, pill_rect.bottom() + 9.0 * s),
+                Align2::CENTER_CENTER,
+                label,
+                label_font.clone(),
+                label_ink,
+                max_w,
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1115,5 +1644,121 @@ mod tests {
         assert_eq!(SP_FOCUS_INK, Color32::from_rgb(0x0e, 0x14, 0x1b));
         assert_eq!(SP_ACCENT_BLUE, Color32::from_rgb(0x1a, 0x9f, 0xff));
         assert_eq!(SP_BADGE_GREEN, Color32::from_rgb(0x59, 0xbf, 0x40));
+    }
+
+    #[test]
+    fn section_rail_never_shrinks_below_44px_touch_floor() {
+        let viewports = [
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 600.0)),
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 320.0)),
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 180.0)),
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(180.0, 96.0)),
+        ];
+        for rail_rect in viewports {
+            for focused in [None, Some(ControllerBindingSection::Buttons), Some(ControllerBindingSection::ActionSets)] {
+                let items = compute_section_rail_rects(rail_rect, ControllerBindingSection::Gyro, focused);
+                assert_eq!(items.len(), ControllerBindingSection::ALL.len());
+                for (_, r) in &items {
+                    assert_non_negative(*r, "section_rail_item");
+                    assert!(
+                        r.height() >= RAIL_ROW_MIN_HEIGHT - 1e-4,
+                        "rail item shrunk below 44px: height={} in rail={rail_rect:?}",
+                        r.height()
+                    );
+                }
+                for pair in items.windows(2) {
+                    assert_no_overlap(pair[0].1, pair[1].1, "section_rail_adjacent");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn radial_menu_preview_geometry_4_8_12_slots_and_active_highlight() {
+        let card = Rect::from_min_size(pos2(0.0, 0.0), vec2(380.0, 380.0));
+        for count in [4_usize, 8, 12] {
+            let active = Some(count / 2);
+            let geom = compute_radial_menu_preview_geometry(card, count, active, 1.0)
+                .expect("valid radial geometry");
+            assert_non_negative(geom.card_rect, "radial_card");
+            assert_non_negative(geom.header_rect, "radial_header");
+            assert_non_negative(geom.canvas_rect, "radial_canvas");
+            assert!(geom.center.x.is_finite() && geom.center.y.is_finite());
+            assert!(geom.outer_radius.is_finite() && geom.outer_radius > 0.0);
+            assert!(geom.hub_radius.is_finite() && geom.hub_radius > 0.0 && geom.hub_radius < geom.outer_radius);
+            assert_eq!(geom.sectors.len(), count);
+            assert_eq!(geom.active_slot, active);
+
+            let active_count = geom.sectors.iter().filter(|s| s.is_active).count();
+            assert_eq!(active_count, 1, "exactly one sector must be active for {count} slots");
+            for sector in &geom.sectors {
+                assert!(sector.start_angle.is_finite() && sector.end_angle.is_finite());
+                assert!(sector.end_angle > sector.start_angle);
+                assert!(sector.badge_center.x.is_finite() && sector.badge_center.y.is_finite());
+                assert!(sector.polygon.len() >= 3);
+                for pt in &sector.polygon {
+                    assert!(pt.x.is_finite() && pt.y.is_finite());
+                }
+            }
+        }
+
+        // Out-of-bounds active slot is safely ignored without panicking.
+        let oob = compute_radial_menu_preview_geometry(card, 4, Some(99), 1.0).unwrap();
+        assert_eq!(oob.active_slot, None);
+        assert!(oob.sectors.iter().all(|s| !s.is_active));
+    }
+
+    #[test]
+    fn touch_menu_preview_geometry_2x2_3x3_4x4_and_active_highlight() {
+        let card = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 360.0));
+        for (cols, slots, expected_rows) in [(2_usize, 4_usize, 2_usize), (3, 9, 3), (4, 16, 4)] {
+            let active = Some(slots - 1);
+            let geom = compute_touch_menu_preview_geometry(card, cols, slots, active, 1.0)
+                .expect("valid touch geometry");
+            assert_eq!(geom.cols, cols);
+            assert_eq!(geom.rows, expected_rows);
+            assert_eq!(geom.tiles.len(), slots);
+            assert_eq!(geom.active_slot, active);
+
+            let active_count = geom.tiles.iter().filter(|t| t.is_active).count();
+            assert_eq!(active_count, 1);
+            for tile in &geom.tiles {
+                assert_non_negative(tile.rect, "touch_tile");
+                assert_contained(tile.rect, geom.grid_rect, "touch_tile");
+            }
+            for i in 0..geom.tiles.len() {
+                for j in (i + 1)..geom.tiles.len() {
+                    assert_no_overlap(geom.tiles[i].rect, geom.tiles[j].rect, "touch_tiles");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preview_painters_guard_nan_and_non_positive_scales_and_rects() {
+        assert_eq!(sanitize_scale(f32::NAN), 1.0);
+        assert_eq!(sanitize_scale(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_scale(f32::NEG_INFINITY), 1.0);
+        assert_eq!(sanitize_scale(0.0), 1.0);
+        assert_eq!(sanitize_scale(-2.0), 1.0);
+        assert_eq!(sanitize_scale(1.5), 1.5);
+
+        let valid_rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(300.0, 300.0));
+        for bad_scale in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+            let r = compute_radial_menu_preview_geometry(valid_rect, 8, Some(2), bad_scale)
+                .expect("bad scale falls back cleanly for radial");
+            assert!(r.outer_radius.is_finite() && r.outer_radius > 0.0);
+            let t = compute_touch_menu_preview_geometry(valid_rect, 3, 9, Some(4), bad_scale)
+                .expect("bad scale falls back cleanly for touch");
+            assert_eq!(t.tiles.len(), 9);
+            assert!(t.tiles.iter().all(|tile| tile.rect.width().is_finite() && tile.rect.height().is_finite()));
+        }
+
+        let nan_rect = Rect::from_min_size(pos2(f32::NAN, 0.0), vec2(200.0, 200.0));
+        let zero_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(0.0, 0.0));
+        assert!(compute_radial_menu_preview_geometry(nan_rect, 8, Some(0), 1.0).is_none());
+        assert!(compute_radial_menu_preview_geometry(zero_rect, 8, Some(0), 1.0).is_none());
+        assert!(compute_touch_menu_preview_geometry(nan_rect, 2, 4, Some(0), 1.0).is_none());
+        assert!(compute_touch_menu_preview_geometry(zero_rect, 2, 4, Some(0), 1.0).is_none());
     }
 }
