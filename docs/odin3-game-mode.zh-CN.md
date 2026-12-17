@@ -52,6 +52,16 @@
 | 商店和社交 | N01.09、N02.04、N04.08、N07.06 | 愿望单详情、返回退出激活框、表情、挂单加载 |
 | 插件 | D03.04、P02c.01、P04a.01、P05a.02、P06d.01、P08.01、P09a.03 | 许可轮询、服务连接、图层上报、收藏预览与状态刷新 |
 
+## 2026-12-17 第十九轮实体屏补测
+
+继续在 `df03993`（Sway Vulkan 120 Hz）上开展 14 项未测阶段一条目实屏验收（全轮 `ZERO_PANEL_DPU_ERRORS`、5 份 Steam VDF SHA-256 100% 一致、`/run/vela-npu/power/` 零写入、`NO_1337_CLEAN`、限帧与权限清理还原并干净回到主页）：
+
+- **13 项全部通过（正式突破 `500/842` 大关）**：
+  - **输入与离线/分支（C08.14、L10.03、G02a.04）**：密码/令牌框 OSK 禁用拼音仅留 `EN`/`RU`；《VVVVVV》管理页「版本与测试版」只读列出分支并 `Esc` 安全取消；`unshare -Urn` 离线隔离预览清晰提示「以离线模式启动」及顶栏「Steam 离线」徽章。
+  - **运行时兼容工具、限帧注入与包装器单次注入（G05.03、S04.05、P06c.04、P10.04、P10.05、P10.06）**：实测《VVVVVV》运行子进程 `/proc/<pid>/cmdline` 为 `/usr/bin/FEX` + `odin3-fex-wayland.json` 与 UI 完全一致；QAM 设定 `45 FPS` 后子进程 `/proc/268568/environ` 实测注入 `AURORA_PERF_FPS_LIMIT=45` 与 `MANGOHUD_CONFIG=no_display,fps_limit=45` 并干净还原；单次注入包装器、保留原始启动参数与运行环境变量、瞬态域隔离零触碰系统进程。
+  - **Decky 持久许可/撤销与未启动回退（D03.05、D03.06、D02.03、D02.06）**：对 `LSFG-VK + SGSR` 的 `get_panel_state` 授予「始终允许」后重开不再重复弹窗，随后于「管理插件 → 已保存的权限」撤销清空记录后弹窗立即恢复；断网隔离预览清晰提示无法连接 Decky Loader 并回退显示本机已安装 9 插件。
+- **部分失败与只读根因补充（L03.09）**：静态 Steam 收藏夹与本机收藏夹均只读正常工作，但缺少动态收藏夹规则与只读限制提示（排入 Wave 22 补齐）；另只读日志实证 `Tech Collections` 位于 `loader.json` `hiddenPlugins` 且 `Decky Clash ARM64` 后端健康无崩溃（均已在 Wave 21 中精准修复）。
+
 ## 2026-12-17 第十八轮实体屏补测
 
 继续在全绿新构建 `df03993`（Sway Vulkan 120 Hz）上开展阶段一复测、阶段二实机功能与通用 Decky 插件审计（全轮 `ZERO_PANEL_DPU_ERRORS`、`/run/vela-npu/power/` 零写入、`1337` 端口关闭后 `NO_1337_CLEAN`、5 份 Steam VDF SHA-256 100% 一致，蓝牙与夜间模式还原并干净回到主页）：
