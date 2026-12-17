@@ -2089,9 +2089,12 @@ fn system_rows(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let (rec_state, elapsed) = {
-        let mgr = RecordingManager::global()
+        let mut mgr = RecordingManager::global()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if let Some(reason) = mgr.reconcile_early_exit() {
+            *recording_notice = Some(reason.to_owned());
+        }
         (mgr.state(), mgr.elapsed_secs(now_unix_secs))
     };
     match rec_state {
