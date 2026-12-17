@@ -6,11 +6,28 @@
 //!   caret/clipboard editing, and dual-trackpad reticle projection.
 
 use super::focus::{Dir, Focus, Place};
-use super::osk_layouts;
-use super::osk_prefs::OskThemePreset;
+use super::osk_prefs::{OskInputLanguage, OskPositionMode, OskPreferences, OskThemePreset};
 use super::paint;
 use super::steam_skin_osk::{self, OskSkinColors};
 use egui::{Align2, Color32, FontId, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
+
+const OSK_PREFS_CTX_KEY: &str = "aurora_osk_prefs";
+
+#[cfg(not(test))]
+static STARTUP_OSK_PREFS: std::sync::OnceLock<OskPreferences> = std::sync::OnceLock::new();
+
+fn startup_osk_prefs() -> OskPreferences {
+    #[cfg(test)]
+    {
+        OskPreferences::default()
+    }
+    #[cfg(not(test))]
+    {
+        STARTUP_OSK_PREFS
+            .get_or_init(OskPreferences::load_or_default)
+            .clone()
+    }
+}
 
 #[inline]
 fn is_steam_skin(ctx: &egui::Context) -> bool {
@@ -23,11 +40,8 @@ fn is_steam_skin(ctx: &egui::Context) -> bool {
 #[inline]
 fn active_osk_theme(ctx: &egui::Context, state: &OskState) -> OskThemePreset {
     ctx.data(|d| {
-        d.get_temp::<OskThemePreset>(Id::unique("aurora_osk_theme"))
-            .or_else(|| {
-                d.get_temp::<super::osk_prefs::OskPreferences>(Id::unique("aurora_osk_prefs"))
-                    .map(|prefs| prefs.theme)
-            })
+        d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))
+            .map(|prefs| prefs.theme)
     })
     .unwrap_or(state.theme_preset)
 }
@@ -53,6 +67,44 @@ const KEYS_EN_SHIFT: [&str; 4] = ["!@#$%^&*()", "QWERTYUIOP", "ASDFGHJKL\"", "ZX
 const KEYS_RU: [&str; 4] = ["1234567890-", "йцукенгшщзх", "фывапролджэ", "ячсмитьбюъё"];
 const KEYS_RU_SHIFT: [&str; 4] = ["!\"№;%:?*()_", "ЙЦУКЕНГШЩЗХ", "ФЫВАПРОЛДЖЭ", "ЯЧСМИТЬБЮЪЁ"];
 const KEYS_SYM: [&str; 4] = ["!@#$%^&*()", "-_=+[]{};:", "/?,.<>'\"~`", "|\\€£¥°•·+*"];
+
+/// Curated 4x8 tofu-safe emoticon & BMP symbol grid for the OSK Emoji tab.
+/// Every entry uses strictly ASCII or standard BMP symbols (codepoint <= U+FFFF)
+/// so standard handheld fonts render zero tofu boxes.
+const EMOJI_GRID: [[&str; 8]; 4] = [
+    [":)", ":D", ";)", ":P", ":(", ":O", "<3", "XD"],
+    ["^_^", ">_<", "T_T", "-_-", "o_O", "GG", "GL", "WP"],
+    ["★", "☆", "♥", "♦", "♣", "♠", "♪", "♫"],
+    ["✓", "✗", "→", "←", "↑", "↓", "•", "…"],
+];
+
+/// Extended accented character strip (`s_rgExtendedKeys` parity from SteamOS `virtualkeyboard.js`)
+/// for long-pressing accented Latin base keys (`a`, `e`, `i`, `o`, `u`, `c`, `n`, `s`, `y`, `z`).
+const fn extended_keys_for(base: char) -> Option<&'static [char]> {
+    match base {
+        'a' => Some(&['à', 'á', 'â', 'ã', 'ä', 'å', 'æ', 'ā']),
+        'A' => Some(&['À', 'Á', 'Â', 'Ã', 'Ä', 'Å', 'Æ', 'Ā']),
+        'e' => Some(&['è', 'é', 'ê', 'ë', 'ē', 'ę']),
+        'E' => Some(&['È', 'É', 'Ê', 'Ë', 'Ē', 'Ę']),
+        'i' => Some(&['ì', 'í', 'î', 'ï', 'ī', 'į']),
+        'I' => Some(&['Ì', 'Í', 'Î', 'Ï', 'Ī', 'Į']),
+        'o' => Some(&['ò', 'ó', 'ô', 'õ', 'ö', 'ø', 'œ', 'ō']),
+        'O' => Some(&['Ò', 'Ó', 'Ô', 'Õ', 'Ö', 'Ø', 'Œ', 'Ō']),
+        'u' => Some(&['ù', 'ú', 'û', 'ü', 'ū']),
+        'U' => Some(&['Ù', 'Ú', 'Û', 'Ü', 'Ū']),
+        'c' => Some(&['ç', 'ć', 'č']),
+        'C' => Some(&['Ç', 'Ć', 'Č']),
+        'n' => Some(&['ñ', 'ń']),
+        'N' => Some(&['Ñ', 'Ń']),
+        's' => Some(&['ß', 'ś', 'š']),
+        'S' => Some(&['Ś', 'Š']),
+        'y' => Some(&['ý', 'ÿ']),
+        'Y' => Some(&['Ý', 'Ÿ']),
+        'z' => Some(&['ź', 'ż', 'ž']),
+        'Z' => Some(&['Ź', 'Ż', 'Ž']),
+        _ => None,
+    }
+}
 
 const LONG_PRESS_SECS: f64 = 0.38;
 const EXTENDED_KEY_LONG_PRESS_SECS: f64 = 0.42;
@@ -92,6 +144,9 @@ pub struct OskState {
     pub symbols: bool,
     pub emoji_mode: bool,
     pub theme_preset: OskThemePreset,
+    prefs: OskPreferences,
+    prefs_initialized: bool,
+    last_ctx_prefs: Option<OskPreferences>,
     pub ctrl: bool,
     pub alt: bool,
     pub master_bar: bool,
@@ -137,6 +192,9 @@ impl Default for OskState {
             symbols: false,
             emoji_mode: false,
             theme_preset: OskThemePreset::default(),
+            prefs: OskPreferences::default(),
+            prefs_initialized: false,
+            last_ctx_prefs: None,
             ctrl: false,
             alt: false,
             master_bar: false,
@@ -206,7 +264,7 @@ impl OskState {
         anchor_rect: Rect,
         base_char: char,
     ) -> bool {
-        let Some(variants) = osk_layouts::extended_keys_for(base_char) else {
+        let Some(variants) = extended_keys_for(base_char) else {
             return false;
         };
         self.extended_popup = Some(ExtendedKeysPopup {
@@ -333,12 +391,138 @@ impl OskState {
         }
     }
 
+    /// Apply persisted OSK preferences (theme, dock position, scale, opacity,
+    /// trackpad sensitivity, hover haptics, and enabled language rotation).
+    pub fn apply_preferences(&mut self, prefs: OskPreferences) {
+        let prefs = prefs.sanitized();
+        self.theme_preset = prefs.theme;
+        self.hover_haptics = prefs.key_hover_haptics;
+        self.prefs = prefs;
+        self.prefs_initialized = true;
+        let cycle = self.allowed_layout_cycle();
+        if !cycle.contains(&self.current_language()) {
+            self.cancel_preedit();
+            self.set_active_layout(cycle[0]);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_preferences_from_path(&mut self, path: &std::path::Path) {
+        let loaded = OskPreferences::load_from_path(path);
+        self.apply_preferences(loaded);
+    }
+
+    fn sync_prefs(&mut self, ctx: &egui::Context) {
+        let ctx_prefs = ctx.data(|d| {
+            d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))
+                .map(OskPreferences::sanitized)
+        });
+        if let Some(updated) = ctx_prefs {
+            if !self.prefs_initialized || self.last_ctx_prefs.as_ref() != Some(&updated) {
+                self.last_ctx_prefs = Some(updated.clone());
+                self.apply_preferences(updated);
+            }
+        } else if !self.prefs_initialized {
+            let mut startup = startup_osk_prefs();
+            if self.theme_preset != OskThemePreset::default()
+                && startup.theme == OskThemePreset::default()
+            {
+                startup.theme = self.theme_preset;
+            }
+            self.apply_preferences(startup);
+        }
+    }
+
+    fn effective_hover_haptics(&self) -> bool {
+        self.hover_haptics && self.prefs.key_hover_haptics
+    }
+
+    fn current_language(&self) -> OskInputLanguage {
+        if self.pinyin_enabled {
+            OskInputLanguage::ZhCnPinyin
+        } else if self.cyrillic {
+            OskInputLanguage::RuRu
+        } else {
+            OskInputLanguage::EnUsQwerty
+        }
+    }
+
+    fn set_active_layout(&mut self, lang: OskInputLanguage) {
+        match lang {
+            OskInputLanguage::ZhCnPinyin if self.chinese_layout => {
+                self.pinyin_enabled = true;
+                self.cyrillic = false;
+            }
+            OskInputLanguage::RuRu => {
+                self.pinyin_enabled = false;
+                self.cyrillic = true;
+            }
+            OskInputLanguage::EnUsQwerty | OskInputLanguage::ZhCnPinyin => {
+                // Sensitive fields (`chinese_layout == false`) strictly block Pinyin.
+                self.pinyin_enabled = false;
+                self.cyrillic = false;
+            }
+        }
+    }
+
+    fn allowed_layout_cycle(&self) -> Vec<OskInputLanguage> {
+        let mut out = Vec::with_capacity(3);
+        if self.prefs_initialized {
+            for &lang in &self.prefs.enabled_languages {
+                if lang == OskInputLanguage::ZhCnPinyin && !self.chinese_layout {
+                    continue;
+                }
+                if !out.contains(&lang) {
+                    out.push(lang);
+                }
+            }
+        } else {
+            if self.chinese_layout {
+                out.push(OskInputLanguage::ZhCnPinyin);
+            }
+            out.push(OskInputLanguage::EnUsQwerty);
+            out.push(OskInputLanguage::RuRu);
+        }
+        if out.is_empty() {
+            // Even if only Pinyin is enabled, sensitive fields fall back safely to EN.
+            out.push(OskInputLanguage::EnUsQwerty);
+        }
+        out
+    }
+
+    fn next_layout_short_label(&self) -> Option<&'static str> {
+        let cycle = self.allowed_layout_cycle();
+        if cycle.len() <= 1 {
+            return None;
+        }
+        let current = self.current_language();
+        let next = match cycle.iter().position(|&lang| lang == current) {
+            Some(idx) => cycle[(idx + 1) % cycle.len()],
+            None => cycle[0],
+        };
+        Some(next.short_label())
+    }
+
     pub(super) fn allow_pinyin(&mut self, allowed: bool) {
         if allowed != self.chinese_layout {
             self.reset_edit_state();
             self.chinese_layout = allowed;
-            self.pinyin_enabled = allowed;
-            self.cyrillic = false;
+            let pinyin_in_prefs = !self.prefs_initialized
+                || self.prefs.enabled_languages.contains(&OskInputLanguage::ZhCnPinyin);
+            if allowed && pinyin_in_prefs {
+                self.pinyin_enabled = true;
+                self.cyrillic = false;
+            } else {
+                self.pinyin_enabled = false;
+                if self.prefs_initialized {
+                    let cycle = self.allowed_layout_cycle();
+                    if !cycle.contains(&self.current_language()) {
+                        self.set_active_layout(cycle[0]);
+                    }
+                } else {
+                    self.cyrillic = false;
+                }
+            }
         } else if !allowed && (self.pinyin_enabled || self.composing()) {
             self.reset_edit_state();
             self.pinyin_enabled = false;
@@ -352,13 +536,13 @@ impl OskState {
         } else {
             self.discard_presses();
         }
-        (self.pinyin_enabled, self.cyrillic) = if self.pinyin_enabled {
-            (false, false)
-        } else if self.cyrillic {
-            (self.chinese_layout, false)
-        } else {
-            (false, true)
+        let cycle = self.allowed_layout_cycle();
+        let current = self.current_language();
+        let next = match cycle.iter().position(|&lang| lang == current) {
+            Some(idx) => cycle[(idx + 1) % cycle.len()],
+            None => cycle[0],
         };
+        self.set_active_layout(next);
     }
 
     pub fn rows(&self) -> [&'static str; 4] {
@@ -1027,6 +1211,7 @@ pub fn apply_overlay_action(
 /// Uses the same base layers as the desktop sign-in screen.
 pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str) -> Option<Key> {
     let mut out = None;
+    state.sync_prefs(ui.ctx());
     let steam_skin = is_steam_skin(ui.ctx());
     let osk_colors = active_osk_colors(ui.ctx(), state);
     let row_w = ui.available_width();
@@ -1036,7 +1221,11 @@ pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str
     let total_h = top_pad + 5.0 * key_h + 4.0 * gap;
     let (panel_rect, _) = ui.allocate_exact_size(vec2(row_w, total_h), egui::Sense::hover());
     if steam_skin {
-        ui.painter().rect_filled(panel_rect, paint::radius(4.0), osk_colors.shell_bg);
+        ui.painter().rect_filled(
+            panel_rect,
+            paint::radius(4.0),
+            apply_panel_opacity(osk_colors.shell_bg, state),
+        );
         ui.painter().line_segment(
             [panel_rect.left_top(), panel_rect.right_top()],
             Stroke::new(1.0, osk_colors.border_subtle),
@@ -1260,16 +1449,35 @@ pub(super) fn paint_single_line_selection(
     }
 }
 
-/// Project normalized `(x, y)` coordinates from left (`0`) or right (`1`) controller touchpad
-/// onto the keyboard grid with a slight center overlap (`0.0..0.55` and `0.45..1.0`).
-pub fn project_trackpad_pos(grid_rect: Rect, pad_idx: usize, x: f32, y: f32) -> Pos2 {
-    let x = x.clamp(0.0, 1.0);
-    let y = y.clamp(0.0, 1.0);
+fn apply_trackpad_sensitivity(coord: f32, sensitivity: f32) -> f32 {
+    let gain = if sensitivity.is_finite() {
+        sensitivity.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
+    (0.5 + (coord.clamp(0.0, 1.0) - 0.5) * gain).clamp(0.0, 1.0)
+}
+
+fn project_trackpad_pos_with_sensitivity(
+    grid_rect: Rect,
+    pad_idx: usize,
+    x: f32,
+    y: f32,
+    sensitivity: f32,
+) -> Pos2 {
+    let x = apply_trackpad_sensitivity(x, sensitivity);
+    let y = apply_trackpad_sensitivity(y, sensitivity);
     let (u0, u1) = if pad_idx == 0 { (0.0, 0.55) } else { (0.45, 1.0) };
     pos2(
         grid_rect.left() + grid_rect.width() * (u0 + (u1 - u0) * x),
         grid_rect.top() + grid_rect.height() * y,
     )
+}
+
+/// Project normalized `(x, y)` coordinates from left (`0`) or right (`1`) controller touchpad
+/// onto the keyboard grid with a slight center overlap (`0.0..0.55` and `0.45..1.0`).
+pub fn project_trackpad_pos(grid_rect: Rect, pad_idx: usize, x: f32, y: f32) -> Pos2 {
+    project_trackpad_pos_with_sensitivity(grid_rect, pad_idx, x, y, 1.0)
 }
 
 #[derive(Clone, Copy)]
@@ -1349,18 +1557,50 @@ const RU_ROW3: [(&str, &str); 10] = [
     ("т", "Т"), ("ь", "Ь"), ("б", "Б"), ("ю", "Ю"), (".", ","),
 ];
 
+fn apply_panel_opacity(color: Color32, state: &OskState) -> Color32 {
+    color.gamma_multiply(state.prefs.opacity_alpha())
+}
+
+fn dock_at_top(state: &OskState, screen: Rect) -> bool {
+    match state.prefs.position {
+        OskPositionMode::DockTop => true,
+        OskPositionMode::DockBottom => false,
+        OskPositionMode::AutoAvoidFocus => {
+            let Some(field) = state.field_rect else {
+                return false;
+            };
+            let h = screen.height();
+            if h <= 1.0 || !h.is_finite() || !field.center().y.is_finite() {
+                return false;
+            }
+            let frac = ((field.center().y - screen.top()) / h).clamp(0.0, 1.0);
+            frac >= 0.5
+        }
+    }
+}
+
 fn overlay_metrics(screen: Rect, s: f32, state: &OskState) -> (f32, f32, f32, f32, f32) {
+    let scale_mul = state.prefs.scale_factor();
+    let eff_s = s * scale_mul;
     let height = screen.height().max(0.0);
-    let gap = (6.0 * s).clamp(4.0, 9.0);
-    let pad_y = (12.0 * s).clamp(8.0, 16.0);
-    let key_h = (height * 0.084).clamp((44.0 * s).max(36.0), (80.0 * s).max(56.0));
+    let gap = (6.0 * eff_s).clamp(4.0 * scale_mul, 9.0 * scale_mul);
+    let pad_y = (12.0 * eff_s).clamp(8.0 * scale_mul, 16.0 * scale_mul);
+    let key_h = (height * 0.084 * scale_mul).clamp(
+        (44.0 * eff_s).max(36.0 * scale_mul),
+        (80.0 * eff_s).max(56.0 * scale_mul),
+    );
     let extra_rows = usize::from(state.master_bar) + usize::from(state.pinyin_enabled);
-    let master_h = if extra_rows > 0 { (key_h * 0.78).clamp(40.0, 54.0) } else { 0.0 };
+    let master_h = if extra_rows > 0 {
+        (key_h * 0.78).clamp(40.0 * scale_mul, 54.0 * scale_mul)
+    } else {
+        0.0
+    };
     let total_h = pad_y * 2.0
         + 5.0 * key_h
         + 4.0 * gap
         + extra_rows as f32 * (master_h + gap * 1.2);
-    let fit = (height * 0.55 / total_h).min(1.0);
+    let max_ratio = (0.55 * scale_mul.max(1.0)).min(0.68);
+    let fit = (height * max_ratio / total_h).min(1.0);
     (total_h * fit, key_h * fit, master_h * fit, gap * fit, pad_y * fit)
 }
 
@@ -1528,6 +1768,7 @@ pub fn draw_overlay(
     if !state.accepts_input(ui.ctx()) {
         return Vec::new();
     }
+    state.sync_prefs(ui.ctx());
     // Consume any lingering physical arrow key events while the OSK is open
     // so they navigate the OSK and never leak to background widgets.
     ui.ctx().input_mut(|i| {
@@ -1620,8 +1861,14 @@ pub fn draw_overlay(
         ui.ctx().request_repaint();
     }
     let offset = panel_h * (1.0 - progress);
-    let panel = Rect::from_min_max(pos2(screen.left(), screen.bottom() - panel_h), screen.max)
-        .translate(vec2(0.0, offset));
+    let dock_top = dock_at_top(state, screen);
+    let panel = if dock_top {
+        Rect::from_min_max(screen.min, pos2(screen.right(), screen.top() + panel_h))
+            .translate(vec2(0.0, -offset))
+    } else {
+        Rect::from_min_max(pos2(screen.left(), screen.bottom() - panel_h), screen.max)
+            .translate(vec2(0.0, offset))
+    };
     // A separate interaction layer keeps background widgets from taking keyboard clicks.
     egui::Area::new(Id::unique("bp-osk-overlay"))
         .order(egui::Order::Foreground)
@@ -1633,7 +1880,7 @@ pub fn draw_overlay(
             panel_ui.set_min_size(panel.size());
             panel_ui.set_clip_rect(screen);
             draw_panel(
-                state, panel_ui, t, s, screen, panel, key_h, master_h, gap, pad_y,
+                state, panel_ui, t, s, screen, panel, dock_top, key_h, master_h, gap, pad_y,
                 now, go_label, input, shortcut,
             )
         })
@@ -1664,6 +1911,7 @@ fn draw_panel(
     s: f32,
     screen: Rect,
     panel: Rect,
+    dock_top: bool,
     key_h: f32,
     master_h: f32,
     gap: f32,
@@ -1684,13 +1932,27 @@ fn draw_panel(
     let steam_skin = is_steam_skin(ui.ctx());
     let osk_colors = active_osk_colors(ui.ctx(), state);
     if steam_skin {
-        steam_skin_osk::paint_osk_overlay_backdrop(&p, screen, panel, s, &osk_colors);
+        let mut backdrop_colors = osk_colors;
+        backdrop_colors.shell_bg = apply_panel_opacity(osk_colors.shell_bg, state);
+        steam_skin_osk::paint_osk_overlay_backdrop(&p, screen, panel, s, &backdrop_colors);
     } else {
-        let fade_top = Rect::from_min_max(pos2(screen.left(), (panel.top() - 28.0 * s).max(screen.top())), pos2(screen.right(), panel.top()));
-        let edge = Rect::from_min_size(panel.min, vec2(panel.width(), (2.0 * s).max(1.5)));
-        w::gradient(&p, fade_top, t.bg.gamma_multiply(0.0), Color32::from_rgba_unmultiplied(10, 14, 20, 140), false);
-        p.rect_filled(panel, 0.0, w::mix(t.bg, Color32::from_rgb(12, 16, 22), 0.75).gamma_multiply(0.92));
-        w::gradient(&p, edge, t.accent.gamma_multiply(0.25), t.accent.gamma_multiply(0.75), true);
+        let edge_h = (2.0 * s).max(1.5);
+        if dock_top {
+            let fade_bottom = Rect::from_min_max(
+                pos2(screen.left(), panel.bottom()),
+                pos2(screen.right(), (panel.bottom() + 28.0 * s).min(screen.bottom())),
+            );
+            let edge = Rect::from_min_size(pos2(panel.left(), panel.bottom() - edge_h), vec2(panel.width(), edge_h));
+            w::gradient(&p, fade_bottom, Color32::from_rgba_unmultiplied(10, 14, 20, 140), t.bg.gamma_multiply(0.0), false);
+            p.rect_filled(panel, 0.0, apply_panel_opacity(w::mix(t.bg, Color32::from_rgb(12, 16, 22), 0.75), state));
+            w::gradient(&p, edge, t.accent.gamma_multiply(0.25), t.accent.gamma_multiply(0.75), true);
+        } else {
+            let fade_top = Rect::from_min_max(pos2(screen.left(), (panel.top() - 28.0 * s).max(screen.top())), pos2(screen.right(), panel.top()));
+            let edge = Rect::from_min_size(panel.min, vec2(panel.width(), edge_h));
+            w::gradient(&p, fade_top, t.bg.gamma_multiply(0.0), Color32::from_rgba_unmultiplied(10, 14, 20, 140), false);
+            p.rect_filled(panel, 0.0, apply_panel_opacity(w::mix(t.bg, Color32::from_rgb(12, 16, 22), 0.75), state));
+            w::gradient(&p, edge, t.accent.gamma_multiply(0.25), t.accent.gamma_multiply(0.75), true);
+        }
     }
 
     let mut input = input;
@@ -1835,6 +2097,7 @@ fn draw_panel(
     let draft = state.local_draft;
     let composing = pinyin_enabled && !state.pinyin.is_empty();
     let commit_label = if !composing { None } else if state.pinyin.candidates().is_empty() { Some("输入字母") } else { Some("选首词") };
+    let next_lang_hint = state.next_layout_short_label();
 
     // Helper closure-style state via method for crisp 5-row layout.
     let mut push_cap = |id: Id, rect: Rect, primary: &str, secondary: Option<&str>, badge: Option<&str>, style: CapStyle, op: KeyOp, secondary_op: Option<KeyOp>, secondary_label: Option<&str>| {
@@ -1846,7 +2109,7 @@ fn draw_panel(
             pointer_down_cap = Some(id);
         }
         let extended_base = match op {
-            KeyOp::Action(OverlayAction::Char(ch)) if osk_layouts::extended_keys_for(ch).is_some() => Some(ch),
+            KeyOp::Action(OverlayAction::Char(ch)) if extended_keys_for(ch).is_some() => Some(ch),
             _ => None,
         };
         caps.push(RenderedCap {
@@ -1862,7 +2125,7 @@ fn draw_panel(
     let home_id = if emoji_mode {
         // Curated 4x8 tofu-safe Emoji / Emoticon grid (>= 44px cells).
         let weights = [1.0_f32; 8];
-        for (ri, row) in osk_layouts::EMOJI_GRID.iter().enumerate() {
+        for (ri, row) in EMOJI_GRID.iter().enumerate() {
             let rects = row_rects(grid_left, y, grid_w, key_h, gap, &weights);
             for (ci, &item) in row.iter().enumerate() {
                 push_cap(
@@ -2014,7 +2277,7 @@ fn draw_panel(
         Id::unique(("bp-osk-k", 4usize, 1usize)),
         x4[1],
         if pinyin_enabled { "拼音" } else if cyrillic { "RU" } else { "EN" },
-        Some(if cyrillic && chinese_layout { "中" } else if cyrillic || pinyin_enabled { "EN" } else { "RU" }),
+        next_lang_hint,
         None,
         if (cyrillic || pinyin_enabled) && !emoji_mode { CapStyle::ActiveModifier } else { CapStyle::Modifier },
         KeyOp::ToggleLang,
@@ -2090,14 +2353,15 @@ fn draw_panel(
 
     // Dual-trackpad projection: project touching fingers onto keys, trigger hover haptics on key transitions, paint hover & L/R reticles.
     let tp_paint = panel_ui.painter();
+    let tp_sensitivity = state.prefs.trackpad_sensitivity_factor();
     for idx in 0..2usize {
         let finger = state.touchpads[idx];
         if finger.down || finger.click {
-            let pos = project_trackpad_pos(keys_rect, idx, finger.x, finger.y);
+            let pos = project_trackpad_pos_with_sensitivity(keys_rect, idx, finger.x, finger.y, tp_sensitivity);
             let hovered = find_key_at(&caps, pos);
             let hovered_id = hovered.map(|c| c.id);
             if hovered_id != state.last_hovered_key[idx] {
-                if hovered_id.is_some() && state.hover_haptics {
+                if hovered_id.is_some() && state.effective_hover_haptics() {
                     let side = if idx == 0 {
                         client::HapticSide::Left
                     } else {
@@ -2261,7 +2525,7 @@ fn draw_panel(
 
     // Dual-trackpad rising clicks & long-press holds.
     for (index, finger) in state.pad_clicks.drain(..) {
-        let pos = project_trackpad_pos(keys_rect, index, finger.x, finger.y);
+        let pos = project_trackpad_pos_with_sensitivity(keys_rect, index, finger.x, finger.y, tp_sensitivity);
         if screen.contains(pos) && let Some(cap) = find_key_at(&caps, pos) {
             state.focus.current = Some(cap.id);
             if let Some(sec) = cap.secondary_op && state.touchpads[index].click {
@@ -4977,5 +5241,113 @@ mod tests {
         }).textures_delta.clear();
         assert!(back_actions.is_empty());
         assert!(!state.emoji_mode);
+    }
+
+    #[test]
+    fn startup_load_and_all_six_osk_preferences_take_effect_live() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("aurora-osk-wire-test-{unique}"));
+        let path = dir.join(super::super::osk_prefs::OSK_PREFS_FILENAME);
+
+        let mut persisted = OskPreferences::default();
+        persisted.theme = OskThemePreset::HighContrast;
+        persisted.position = OskPositionMode::DockTop;
+        persisted.set_scale_pct(120);
+        persisted.set_opacity_pct(70);
+        persisted.set_trackpad_sensitivity_pct(180);
+        persisted.key_hover_haptics = false;
+        persisted.enabled_languages = vec![OskInputLanguage::EnUsQwerty, OskInputLanguage::RuRu];
+        persisted.save_to_path(&path).expect("save osk_prefs.json");
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut state = OskState::default();
+        state.load_preferences_from_path(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 1. Startup load applied theme + position (DockTop vs DockBottom vs AutoAvoidFocus).
+        assert_eq!(state.theme_preset, OskThemePreset::HighContrast);
+        assert!(dock_at_top(&state, screen));
+
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let _ = draw_overlay(&mut state, ui, &theme, 0.85, screen, 1.0, "Search", OskInput::default());
+        }).textures_delta.clear();
+        let top_cap_y = state
+            .last_caps
+            .iter()
+            .map(|(_, r)| r.top())
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            top_cap_y < screen.center().y,
+            "DockTop should render keys in the top half, got y={top_cap_y}"
+        );
+
+        // 2. Scale percentage updates overlay height monotonically (75 < 100 < 125).
+        let mut scaled = OskState::default();
+        scaled.apply_preferences(OskPreferences { scale_pct: 75, ..Default::default() });
+        let h_small = overlay_height(screen, 0.85, &scaled);
+        scaled.apply_preferences(OskPreferences { scale_pct: 100, ..Default::default() });
+        let h_default = overlay_height(screen, 0.85, &scaled);
+        scaled.apply_preferences(OskPreferences { scale_pct: 125, ..Default::default() });
+        let h_large = overlay_height(screen, 0.85, &scaled);
+        assert!(h_small < h_default && h_default < h_large);
+
+        // 3. Opacity percentage modulates backdrop/panel alpha cleanly.
+        let base_col = Color32::from_rgb(0x23, 0x26, 0x2e);
+        scaled.apply_preferences(OskPreferences { opacity_pct: 60, ..Default::default() });
+        let alpha_60 = apply_panel_opacity(base_col, &scaled).a();
+        scaled.apply_preferences(OskPreferences { opacity_pct: 100, ..Default::default() });
+        let alpha_100 = apply_panel_opacity(base_col, &scaled).a();
+        assert!(alpha_60 < alpha_100 && alpha_100 == 255);
+
+        // 4. Trackpad sensitivity scales movement gain away from center (0.5, 0.5).
+        let grid = Rect::from_min_size(pos2(0.0, 400.0), vec2(1000.0, 300.0));
+        let low = project_trackpad_pos_with_sensitivity(grid, 0, 0.75, 0.75, 0.5);
+        let mid = project_trackpad_pos_with_sensitivity(grid, 0, 0.75, 0.75, 1.0);
+        let high = project_trackpad_pos_with_sensitivity(grid, 0, 0.75, 0.75, 2.0);
+        assert!(low.x < mid.x && mid.x < high.x);
+        assert!(low.y < mid.y && mid.y < high.y);
+
+        // 5. Key hover haptics combines persisted preference with app.prefs.osk_touchpad_haptics.
+        assert!(!state.effective_hover_haptics());
+        state.hover_haptics = true; // simulated frame sync from app.prefs.osk_touchpad_haptics = true
+        assert!(!state.effective_hover_haptics(), "disabled key_hover_haptics must still suppress hover ticks");
+
+        // Live refresh via ctx temp "aurora_osk_prefs" from Settings -> Keyboard.
+        let mut live = OskPreferences::default();
+        live.position = OskPositionMode::AutoAvoidFocus;
+        live.key_hover_haptics = true;
+        live.enabled_languages = vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty];
+        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), live));
+        state.field_rect = Some(Rect::from_min_size(pos2(100.0, 620.0), vec2(300.0, 40.0)));
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let _ = draw_overlay(&mut state, ui, &theme, 0.85, screen, 1.2, "Search", OskInput::default());
+        }).textures_delta.clear();
+        assert!(state.effective_hover_haptics());
+        assert!(dock_at_top(&state, screen), "AutoAvoidFocus must dock top when field is in bottom half");
+        state.field_rect = Some(Rect::from_min_size(pos2(100.0, 120.0), vec2(300.0, 40.0)));
+        assert!(!dock_at_top(&state, screen), "AutoAvoidFocus must dock bottom when field is in top half");
+
+        // 6. Enabled languages restrict switch_layout() rotation and preserve sensitive-field Pinyin block.
+        state.allow_pinyin(true);
+        assert!(state.pinyin_enabled && !state.cyrillic);
+        state.switch_layout();
+        assert!(!state.pinyin_enabled && !state.cyrillic, "should rotate to EN");
+        state.switch_layout();
+        assert!(state.pinyin_enabled && !state.cyrillic, "disabled RU must be skipped");
+
+        // Even if only ZhCnPinyin is enabled, sensitive fields (allow_pinyin(false)) force ASCII EN.
+        state.apply_preferences(OskPreferences {
+            enabled_languages: vec![OskInputLanguage::ZhCnPinyin],
+            ..Default::default()
+        });
+        state.allow_pinyin(false);
+        assert!(!state.pinyin_enabled && !state.cyrillic);
+        state.switch_layout();
+        assert!(!state.pinyin_enabled && !state.cyrillic, "sensitive field must never enable Pinyin");
     }
 }
