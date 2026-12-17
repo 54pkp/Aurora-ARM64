@@ -701,7 +701,6 @@ pub(crate) struct ReadOnlyNpuSummary {
     pub hvx_temp_c: Option<f32>,
     pub ddr_temp_c: Option<f32>,
     /// Private field enforcing the strictly read-only invariant (`false` always).
-    #[cfg(any(test, debug_assertions))]
     writable: bool,
 }
 
@@ -713,7 +712,6 @@ impl Default for ReadOnlyNpuSummary {
             hmx_temp_c: None,
             hvx_temp_c: None,
             ddr_temp_c: None,
-            #[cfg(any(test, debug_assertions))]
             writable: false,
         }
     }
@@ -735,7 +733,6 @@ impl ReadOnlyNpuSummary {
             hmx_temp_c: sanitize_temp_c(hmx_temp_c),
             hvx_temp_c: sanitize_temp_c(hvx_temp_c),
             ddr_temp_c: sanitize_temp_c(ddr_temp_c),
-            #[cfg(any(test, debug_assertions))]
             writable: false,
         }
     }
@@ -760,13 +757,11 @@ impl ReadOnlyNpuSummary {
     }
 
     /// Always returns `false`: Odin 3 NPU Power 0.1.1 is strictly read-only in Aurora.
-    #[cfg(any(test, debug_assertions))]
     pub(crate) const fn writable(&self) -> bool {
         self.writable
     }
 
     /// Read-only invariant check; always returns `true`.
-    #[cfg(any(test, debug_assertions))]
     pub(crate) const fn is_read_only(&self) -> bool {
         !self.writable
     }
