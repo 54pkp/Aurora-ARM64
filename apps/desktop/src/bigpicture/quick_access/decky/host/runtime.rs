@@ -74,14 +74,30 @@ fn read_live_theme_and_lock(ctx: &egui::Context) -> (String, bool) {
     let theme_css = ctx
         .data(|d| d.get_temp::<String>(egui::Id::unique(native_modal::LIVE_THEME_CTX_KEY)))
         .unwrap_or_else(|| {
-            let skin = ctx
-                .data(|d| {
-                    d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(egui::Id::unique(
+            let (skin, reduced_motion, high_contrast, scale_pct) = ctx.data(|d| {
+                let skin = d
+                    .get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(egui::Id::unique(
                         "aurora_active_skin",
                     ))
-                })
-                .unwrap_or_default();
-            theme_bridge::DeckyVisualPrefs::from_active_skin(skin, false, false, 100).render_css_variables()
+                    .unwrap_or_default();
+                let reduced_motion = d
+                    .get_temp::<bool>(egui::Id::unique("aurora_decky_live_reduced_motion"))
+                    .unwrap_or(false);
+                let high_contrast = d
+                    .get_temp::<bool>(egui::Id::unique("aurora_decky_live_high_contrast"))
+                    .unwrap_or(false);
+                let scale_pct = d
+                    .get_temp::<u8>(egui::Id::unique("aurora_decky_live_scale_pct"))
+                    .unwrap_or(100_u8);
+                (skin, reduced_motion, high_contrast, scale_pct)
+            });
+            theme_bridge::DeckyVisualPrefs::from_active_skin(
+                skin,
+                reduced_motion,
+                high_contrast,
+                scale_pct.into(),
+            )
+            .render_css_variables()
         });
     let lock_screen = ctx
         .data(|d| {

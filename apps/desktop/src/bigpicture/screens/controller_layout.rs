@@ -1450,6 +1450,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     } else {
                         None
                     };
+                    if focused_hdr.is_some() {
+                        bp.focus.hide_ring();
+                    }
                     steam_skin_controller::paint_controller_header(
                         ui.painter(),
                         &layout,
@@ -1472,6 +1475,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         ui.clip_rect(),
                         Place::Page,
                     );
+                    if action_tab_hit.focused {
+                        bp.focus.hide_ring();
+                    }
                     steam_skin_controller::paint_action_set_tabs(
                         ui.painter(),
                         &layout,
@@ -1501,6 +1507,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         );
                         if hit.focused {
                             focused_section = Some(sec);
+                            bp.focus.hide_ring();
                         }
                         if ready && hit.activated {
                             picker.steam_section = sec;
@@ -1569,6 +1576,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         );
                         if hit.focused {
                             focused_row_action = Some(action);
+                            bp.focus.hide_ring();
                         }
                         steam_skin_controller::paint_binding_row(
                             ui.painter(),

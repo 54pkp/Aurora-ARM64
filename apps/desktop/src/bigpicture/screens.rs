@@ -217,7 +217,11 @@ fn capsule(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, r: Rect, hit: &Hit, orde
         c.painter().rect_filled(shown, paint::radius(10.0 * f.s), Color32::from_black_alpha((110.0 * (1.0 - hit.glow)) as u8));
     }
     if hit.focused {
-        bp.focus.ring_around(shown, 10.0 * f.s);
+        if is_steam_skin(ui.ctx()) {
+            bp.focus.hide_ring();
+        } else {
+            bp.focus.ring_around(shown, 10.0 * f.s);
+        }
         bp.bg_want = Some(id);
     }
     let text_y = r.bottom() + 12.0 * f.s + 6.0 * f.s * hit.glow;
@@ -238,7 +242,11 @@ fn wide(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, r: Rect, hit: &Hit, order: 
     let sheen = (f.now - bp.focus.changed_at) as f32 / 0.7;
     let shown = paint::art_tile(&mut c, &f.t, r, urls, title, hit, f.s, sheen);
     if hit.focused {
-        bp.focus.ring_around(shown, 10.0 * f.s);
+        if is_steam_skin(ui.ctx()) {
+            bp.focus.hide_ring();
+        } else {
+            bp.focus.ring_around(shown, 10.0 * f.s);
+        }
     }
     let text_y = r.bottom() + 12.0 * f.s + 6.0 * f.s * hit.glow;
     let color = w::mix(f.t.text_dim, f.t.text, hit.glow);
@@ -258,7 +266,11 @@ pub(super) fn button(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, at: egui::
     let hit = bp.focus.item(ui, id, r, ui.clip_rect(), Place::Page);
     let shown = paint::pill(ui, &f.t, r, icon, label, kind, &hit, f.s, progress);
     if hit.focused {
-        bp.focus.ring_around(shown, shown.height() / 2.0);
+        if is_steam_skin(ui.ctx()) {
+            bp.focus.hide_ring();
+        } else {
+            bp.focus.ring_around(shown, shown.height() / 2.0);
+        }
     }
     (r, hit)
 }
@@ -279,6 +291,9 @@ pub(super) fn compact_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, rect:
     let text_x = rect.left() + 49.0 * s;
     let value_width = if value.is_empty() { 0.0 } else { rect.width() * 0.30 };
     if steam_skin {
+        if hit.focused {
+            bp.focus.hide_ring();
+        }
         let rad = paint::radius(4.0 * s);
         let (fill, icon_col, label_col, val_col) = if hit.focused {
             (
@@ -3432,6 +3447,9 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             }
             let r = Rect::from_min_size(pos2(*x, *y + 10.0 * s), vec2(wdt, h));
             let hit = bp.focus.item(ui, btn_id, r, ui.clip_rect(), Place::Page);
+            if hit.focused {
+                bp.focus.hide_ring();
+            }
             let bg = if hit.focused {
                 ssd::STEAM_ICON_BTN_FOCUS_BG
             } else if k == Kind::Primary {
@@ -3643,6 +3661,9 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         let btn_w = (224.0 * s).max(paint::pill_width(ui, true, &label, s * 0.9));
         let rect = Rect::from_min_size(pos2(left, y + 8.0 * s), vec2(btn_w, btn_h));
         let hit = bp.focus.item(ui, main_id, rect, ui.clip_rect(), Place::Page);
+        if hit.focused {
+            bp.focus.hide_ring();
+        }
         let fill = if hit.focused && primary_kind.is_interactive() {
             w::mix(primary_kind.fill_color(), Color32::WHITE, 0.12)
         } else {
@@ -4694,6 +4715,9 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
             let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
             let painter = ui.painter();
             if steam_skin {
+                if hit.focused {
+                    bp.focus.hide_ring();
+                }
                 let rad = paint::radius(4.0 * s);
                 let (fill, fg, ic_col) = if hit.focused {
                     (Color32::WHITE, super::steam_skin_views::STEAM_TEXT_ON_FOCUS, super::steam_skin_views::STEAM_TEXT_ON_FOCUS)
@@ -4978,6 +5002,7 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
             let hit = bp.focus.item(ui, aid, *rect, clip, Place::Page);
             if hit.focused {
                 focused_action = Some(act);
+                bp.focus.hide_ring();
             }
             if hit.activated {
                 activated_action = Some(act);
@@ -5689,22 +5714,34 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
         let vp = Rect::from_min_size(pos2(f.view.left(), y), vec2(f.view.width(), f.view.height().max(540.0 * s)));
         let layout = ssse::compute_market_layout(vp, s, row_owned.len());
         let active_ssse_tab = match tab {
-            MarketTab::History => ssse::MarketTab::MarketTrends,
-            MarketTab::BuyOrders | MarketTab::Listings => ssse::MarketTab::MyListings,
+            MarketTab::BuyOrders => ssse::MarketTab::BuyOrders,
+            MarketTab::History => ssse::MarketTab::History,
+            MarketTab::Listings => ssse::MarketTab::Listings,
         };
         let clip = ui.clip_rect();
         let tab0_id = Id::unique("bp-market-tab-orders");
         let tab1_id = Id::unique("bp-market-tab-history");
-        bp.preferred = Some(if active_ssse_tab == ssse::MarketTab::MyListings { tab0_id } else { tab1_id });
+        let tab2_id = Id::unique("bp-market-tab-listings");
+        bp.preferred = Some(match active_ssse_tab {
+            ssse::MarketTab::BuyOrders => tab0_id,
+            ssse::MarketTab::History => tab1_id,
+            ssse::MarketTab::Listings => tab2_id,
+        });
         let hit_t0 = bp.focus.item(ui, tab0_id, layout.tab_rects[0], clip, Place::Page);
         let hit_t1 = bp.focus.item(ui, tab1_id, layout.tab_rects[1], clip, Place::Page);
+        let hit_t2 = bp.focus.item(ui, tab2_id, layout.tab_rects[2], clip, Place::Page);
         let focused_tab = if hit_t0.focused {
-            Some(ssse::MarketTab::MyListings)
+            Some(ssse::MarketTab::BuyOrders)
         } else if hit_t1.focused {
-            Some(ssse::MarketTab::MarketTrends)
+            Some(ssse::MarketTab::History)
+        } else if hit_t2.focused {
+            Some(ssse::MarketTab::Listings)
         } else {
             None
         };
+        if focused_tab.is_some() {
+            bp.focus.hide_ring();
+        }
         if hit_t0.activated && tab != MarketTab::BuyOrders {
             bp.replace_top(Page::Market(MarketTab::BuyOrders), f.now);
             return layout.panel.bottom() - top + 24.0 * s;
@@ -5713,12 +5750,19 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
             bp.replace_top(Page::Market(MarketTab::History), f.now);
             return layout.panel.bottom() - top + 24.0 * s;
         }
+        if hit_t2.activated && tab != MarketTab::Listings {
+            bp.replace_top(Page::Market(MarketTab::Listings), f.now);
+            return layout.panel.bottom() - top + 24.0 * s;
+        }
         let mut row_specs: Vec<ssse::MarketListingRowSpec<'_>> = Vec::with_capacity(row_owned.len());
         for (i, (item_name, listing_price, status, highlight)) in row_owned.iter().enumerate() {
             let focused = layout
                 .row_rects
                 .get(i)
                 .is_some_and(|r| bp.focus.item(ui, Id::unique(("bp-market-steam-row", i)), *r, clip, Place::Page).focused);
+            if focused {
+                bp.focus.hide_ring();
+            }
             row_specs.push(ssse::MarketListingRowSpec {
                 item_name,
                 listing_price,
@@ -5741,7 +5785,7 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
         if !f.app.demo && f.app.state.online() {
             let refresh_label = format!("{}  {}", icons::REFRESH, t!("Refresh"));
             let refresh_font = w::font_semibold(14.5 * s);
-            let avail_w = (layout.tab_strip_rect.right() - layout.tab_rects[1].right() - 12.0 * s).max(0.0);
+            let avail_w = (layout.tab_strip_rect.right() - layout.tab_rects[2].right() - 12.0 * s).max(0.0);
             let desired_w = (paint::text_width(ui.painter(), &refresh_label, refresh_font.clone()) + 28.0 * s).min(avail_w);
             if desired_w >= 80.0 * s && layout.tab_strip_rect.height() > 1.0 {
                 let refresh_rect = Rect::from_min_max(

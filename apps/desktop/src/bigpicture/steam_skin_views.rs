@@ -131,20 +131,19 @@ pub(crate) fn paint_focus_glow_ring(p: &Painter, rect: Rect, rounding: f32, scal
     let s = clamp_scale(scale);
     let rounding = if rounding.is_finite() { rounding.max(0.0) } else { 0.0 };
     let r = paint::radius(rounding);
-    // Soft outer white halo glow.
-    for (expand, alpha) in [(5.0 * s, 32u8), (2.5 * s, 76u8)] {
-        let halo = rect.expand(expand);
-        p.rect_stroke(
-            halo,
-            paint::radius(rounding + expand * 0.5),
-            Stroke::new(2.0 * s, Color32::from_white_alpha(alpha)),
-            StrokeKind::Outside,
-        );
-    }
-    // Crisp 2.5px #ffffff white focus ring.
+    // Subtle outer drop-glow shadow (single-ring policy matching steam_skin_library.rs:
+    // no extra rect_stroke calls that could look like a double border).
+    let halo_shadow = egui::epaint::Shadow {
+        offset: [0, 0],
+        blur: (18.0 * s).clamp(1.0, 255.0) as u8,
+        spread: (3.0 * s).clamp(0.0, 255.0) as u8,
+        color: Color32::from_rgba_unmultiplied(185, 224, 255, 72),
+    };
+    p.add(halo_shadow.as_shape(rect, r));
+    // Single crisp 2.5px #ffffff white focus ring.
     p.rect_stroke(
-        rect,
-        r,
+        rect.expand(1.0 * s),
+        paint::radius(rounding + 1.0 * s),
         Stroke::new(2.5 * s, STEAM_FOCUS_RING),
         StrokeKind::Outside,
     );

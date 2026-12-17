@@ -4,7 +4,7 @@
 //! - [`paint_sp_toggle_pill`] & [`toggle_track_rect`] (`48x26px` pill switch)
 //! - [`paint_sp_settings_row_bg`] (`ItemFocusAnim-darkGreySettings` row surface & white focus pill)
 
-use egui::{CornerRadius, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
+use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
 
 use super::steam_skin::SpPalette;
 
@@ -107,9 +107,9 @@ pub(crate) fn compute_sp_slider_track_geometry(
         (16.0 * s).min(rect.width())
     };
     let handle_h = if focused {
-        (SP_SLIDER_FOCUSED_HANDLE_HEIGHT * s).min(rect.height().max(SP_SLIDER_TRACK_HEIGHT * s))
+        SP_SLIDER_FOCUSED_HANDLE_HEIGHT * s
     } else {
-        handle_w.min(rect.height().max(SP_SLIDER_TRACK_HEIGHT * s))
+        handle_w
     };
 
     let inset_x = (handle_w * 0.5).min(rect.width() * 0.5);
@@ -154,8 +154,13 @@ pub(crate) fn paint_sp_slider_track(
     let geom = compute_sp_slider_track_geometry(rect, fraction, focused, s);
     let track_cr = corner_radius(geom.track_radius);
 
+    let unfilled_color = if focused {
+        Color32::from_rgba_unmultiplied(14, 20, 27, 72)
+    } else {
+        SpPalette::SLIDER_TRACK_UNFILLED
+    };
     if geom.track.width() > 0.0 && geom.track.height() > 0.0 {
-        painter.rect_filled(geom.track, track_cr, SpPalette::SLIDER_TRACK_UNFILLED);
+        painter.rect_filled(geom.track, track_cr, unfilled_color);
         if geom.active_fill.width() > 0.5 {
             painter.rect_filled(geom.active_fill, track_cr, SpPalette::BLUE_8);
         }
@@ -164,11 +169,11 @@ pub(crate) fn paint_sp_slider_track(
     if geom.handle.width() > 0.0 && geom.handle.height() > 0.0 {
         if focused {
             let handle_cr = corner_radius(SP_SLIDER_TRACK_RADIUS * s);
-            painter.rect_filled(geom.handle, handle_cr, SpPalette::SLIDER_HANDLE_FOCUSED);
+            painter.rect_filled(geom.handle, handle_cr, SpPalette::BLUE_8);
             painter.rect_stroke(
                 geom.handle,
                 handle_cr,
-                Stroke::new((1.0 * s).max(1.0), SpPalette::FOCUS_BG),
+                Stroke::new((1.0 * s).max(1.0), SpPalette::FOCUS_INK),
                 StrokeKind::Inside,
             );
         } else {
@@ -223,7 +228,7 @@ pub(crate) fn paint_sp_toggle_pill(
         painter.rect_stroke(
             ring,
             corner_radius(ring.height() * 0.5),
-            Stroke::new((1.5 * s).max(1.0), SpPalette::FOCUS_BG),
+            Stroke::new((1.5 * s).max(1.0), SpPalette::BLUE_8),
             StrokeKind::Inside,
         );
     }
@@ -307,5 +312,57 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn sp_slider_thin_track_preserves_full_handle_height_and_focused_contrast() {
+        // Callers such as QAM pass a 6px-tall track rect; handle must stay uncrushed.
+        let thin_rect = Rect::from_min_size(pos2(20.0, 50.0), vec2(220.0, SP_SLIDER_TRACK_HEIGHT));
+        let focused = compute_sp_slider_track_geometry(thin_rect, 0.5, true, 1.0);
+        assert!((focused.handle.width() - SP_SLIDER_FOCUSED_HANDLE_WIDTH).abs() < 1e-4);
+        assert!((focused.handle.height() - SP_SLIDER_FOCUSED_HANDLE_HEIGHT).abs() < 1e-4);
+        assert!((focused.handle.center().y - focused.track.center().y).abs() < 1e-4);
+
+        let unfocused = compute_sp_slider_track_geometry(thin_rect, 0.5, false, 1.0);
+        assert!((unfocused.handle.width() - 16.0).abs() < 1e-4);
+        assert!((unfocused.handle.height() - 16.0).abs() < 1e-4);
+        assert!((unfocused.handle.center().y - unfocused.track.center().y).abs() < 1e-4);
+
+        // Focused slider on #FFFFFF row uses dark slate unfilled track and #1A9FFF handle with #0E141B border.
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_sp_slider_track(ui.painter(), thin_rect, 0.4, true, 1.0);
+            paint_sp_toggle_pill(
+                ui.painter(),
+                Rect::from_min_size(pos2(20.0, 120.0), vec2(64.0, 36.0)),
+                true,
+                true,
+                1.0,
+            );
+        });
+        out.textures_delta.clear();
+
+        let expected_unfilled = Color32::from_rgba_unmultiplied(14, 20, 27, 72);
+        let has_dark_unfilled = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => r.rect == focused.track && r.fill == expected_unfilled,
+            _ => false,
+        });
+        assert!(has_dark_unfilled, "focused slider unfilled track must use dark slate rgba(14,20,27,72)");
+
+        let has_blue_handle_dark_border = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => r.fill == SpPalette::BLUE_8 && (r.rect.height() - SP_SLIDER_FOCUSED_HANDLE_HEIGHT).abs() < 1e-3,
+            _ => false,
+        }) && out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => r.stroke.color == SpPalette::FOCUS_INK && (r.rect.height() - SP_SLIDER_FOCUSED_HANDLE_HEIGHT).abs() < 1e-3,
+            _ => false,
+        });
+        assert!(has_blue_handle_dark_border, "focused slider handle must fill #1A9FFF with #0E141B border");
+
+        let has_blue_toggle_ring = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => r.stroke.color == SpPalette::BLUE_8 && r.fill == Color32::TRANSPARENT,
+            _ => false,
+        });
+        assert!(has_blue_toggle_ring, "focused toggle pill outline must use #1A9FFF instead of invisible #FFFFFF");
     }
 }

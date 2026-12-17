@@ -494,7 +494,6 @@ pub(crate) const TOAST_HEIGHT: f32 = 76.0;
 /// Viewport safe margin for bottom-right toast placement.
 pub(crate) const TOAST_MARGIN: f32 = 20.0;
 /// SteamOS rare achievement threshold (`rare_percent <= 10.0%`).
-#[cfg(test)]
 pub(crate) const RARE_ACHIEVEMENT_THRESHOLD: f32 = 10.0;
 
 /// Privacy redaction placeholders used when `hide_preview` is enabled on friend notifications.
@@ -504,7 +503,6 @@ pub(crate) const REDACTED_FRIEND_BODY: &str = "通知内容已隐藏";
 /// Toast notification variants matching SteamOS Game Mode.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SteamToastKind {
-    #[cfg(test)]
     AchievementUnlock {
         title: String,
         description: String,
@@ -532,18 +530,16 @@ impl SteamToastSpec {
     /// Returns true if this toast is an achievement unlock meeting the rare threshold (`<= 10.0%`).
     pub(crate) fn is_rare_achievement(&self) -> bool {
         match &self.kind {
-            #[cfg(test)]
             SteamToastKind::AchievementUnlock { rare_percent, .. } => {
                 is_rare_achievement(*rare_percent)
             }
-            _ => false,
+            SteamToastKind::FriendStatus { .. } => false,
         }
     }
 
     /// Resolve display `(header_tag, title, subtitle)` applying `hide_preview` privacy redaction.
     pub(crate) fn resolved_copy(&self) -> (&'static str, String, String) {
         match &self.kind {
-            #[cfg(test)]
             SteamToastKind::AchievementUnlock {
                 title,
                 description,
@@ -580,7 +576,6 @@ impl SteamToastSpec {
 }
 
 /// Returns true iff `rare_percent` is finite and within `0.0..=10.0`.
-#[cfg(test)]
 pub(crate) fn is_rare_achievement(rare_percent: f32) -> bool {
     rare_percent.is_finite() && (0.0..=RARE_ACHIEVEMENT_THRESHOLD).contains(&rare_percent)
 }
@@ -642,7 +637,6 @@ pub(crate) fn compute_toast_rect(viewport: Rect) -> Rect {
 /// Resolve the toast border color (gold/blue rare glow for rare achievements `<= 10.0%`).
 pub(crate) fn toast_border_color(spec: &SteamToastSpec) -> Color32 {
     match &spec.kind {
-        #[cfg(test)]
         SteamToastKind::AchievementUnlock { rare_percent, .. } => {
             if is_rare_achievement(*rare_percent) {
                 COLOR_RARE_GOLD
@@ -731,7 +725,6 @@ pub(crate) fn paint_steam_toast(
     );
 
     let (glyph, badge_bg, badge_fg) = match &spec.kind {
-        #[cfg(test)]
         SteamToastKind::AchievementUnlock { rare_percent, .. } => {
             if is_rare_achievement(*rare_percent) {
                 (icons::TROPHY, w::mix(COLOR_RARE_GOLD, COLOR_PANEL_BG, 0.72), COLOR_RARE_GOLD)
