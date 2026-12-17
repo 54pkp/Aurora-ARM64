@@ -278,13 +278,46 @@ pub fn required_move_headroom(payload_bytes: u64) -> u64 {
 /// without touching the filesystem.
 fn is_valid_mount_path(path: &Path) -> bool {
     let raw = path.to_string_lossy();
-    if raw.trim().is_empty() || raw.contains('\0') {
+    if raw.trim().is_empty() || raw.contains('\0') || raw.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    if raw.split(['/', '\\']).any(|seg| seg == "..") {
         return false;
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return false;
     }
     path.is_absolute() || raw.starts_with('/')
+}
+
+/// Normalize a mount path lexically so equivalent paths with trailing slashes
+/// or mixed separators compare equal without touching the filesystem.
+fn normalize_mount_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let is_posix_abs = trimmed.starts_with('/');
+    let parts: Vec<&str> = trimmed
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    if is_posix_abs {
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else {
+        parts.join("/")
+    }
+}
+
+fn same_mount_point(a: &Path, b: &Path) -> bool {
+    let ka = normalize_mount_key(a);
+    let kb = normalize_mount_key(b);
+    !ka.is_empty() && ka == kb
 }
 
 /// Plan and validate a cross-drive game move from `src_drive` to `dst_drive`.
@@ -301,8 +334,13 @@ pub fn plan_game_move(
 ) -> MovePreflightResult {
     let payload_bytes = game.total_bytes();
     let headroom_bytes = required_move_headroom(payload_bytes);
-    let required_bytes = payload_bytes.saturating_add(headroom_bytes);
-    let available_bytes = dst_drive.available_bytes;
+    let checked_required = payload_bytes.checked_add(headroom_bytes);
+    let required_bytes = checked_required.unwrap_or(u64::MAX);
+    let available_bytes = if dst_drive.total_bytes > 0 {
+        dst_drive.available_bytes.min(dst_drive.total_bytes)
+    } else {
+        dst_drive.available_bytes
+    };
 
     let mut result = MovePreflightResult {
         allowed: false,
@@ -322,8 +360,7 @@ pub fn plan_game_move(
     };
 
     if src_drive.id == dst_drive.id
-        || (!src_drive.mount_point.as_os_str().is_empty()
-            && src_drive.mount_point == dst_drive.mount_point)
+        || same_mount_point(&src_drive.mount_point, &dst_drive.mount_point)
     {
         result.rejection = Some(MoveRejectionReason::SameDrive {
             drive_id: dst_drive.id.clone(),
@@ -376,7 +413,7 @@ pub fn plan_game_move(
         return result;
     }
 
-    if available_bytes < required_bytes {
+    if checked_required.is_none() || available_bytes < required_bytes {
         result.rejection = Some(MoveRejectionReason::InsufficientSpace {
             drive_id: dst_drive.id.clone(),
             kind: dst_drive.kind,
@@ -460,18 +497,32 @@ const PROTECTED_PATTERNS: &[&str] = &[
 /// Returns `true` if `path` matches a protected save, base-game, VDF, or
 /// unsafe traversal path that must NEVER be deleted by cache cleanup.
 pub fn is_path_protected_from_cleanup(path: &Path) -> bool {
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+    if path.is_absolute()
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
         return true;
     }
-    let normalized = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-    if normalized.is_empty()
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') || raw.chars().any(|c| c.is_control()) {
+        return true;
+    }
+    let normalized = raw.replace('\\', "/").to_ascii_lowercase();
+    if normalized.starts_with('/')
+        || normalized.split('/').any(|seg| seg == "..")
         || normalized.ends_with(".vdf")
+        || normalized.contains(".vdf.")
+        || normalized.ends_with(".acf")
+        || normalized.starts_with("config/")
+        || normalized.contains("/config/")
         || normalized.contains("steamapps/common")
         || normalized.contains("steamapps/workshop")
+        || normalized.contains("steamapps/music")
         || normalized.contains("userdata/")
         || normalized.contains("saved games")
         || normalized.contains("my games")
         || normalized.contains("appdata")
+        || normalized == "saves"
+        || normalized.starts_with("saves/")
         || normalized.contains("/saves")
         || normalized.ends_with("/saves")
     {
@@ -689,13 +740,16 @@ impl MicroSdFormatGuard {
 fn is_safe_device_path(path: &Path) -> bool {
     let raw = path.to_string_lossy();
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(|c| c.is_control()) {
         return false;
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return false;
     }
     let normalized = trimmed.replace('\\', "/");
+    if normalized.split('/').any(|seg| seg == "..") {
+        return false;
+    }
     if matches!(normalized.as_str(), "/" | "/dev" | "/dev/") {
         return false;
     }
@@ -1124,5 +1178,97 @@ mod tests {
             StorageDriveKind::InternalUfsNvme.display_name(StorageLocale::En),
             "Internal Drive (UFS/NVMe)"
         );
+    }
+
+    #[test]
+    fn move_preflight_blocks_path_traversal_overflow_and_normalized_same_mount() {
+        let src = internal_drive(512, 200);
+        let game = sample_game(620, "internal-ufs", 10);
+
+        // Trailing slash / redundant `.` on same mount must still be rejected as SameDrive.
+        let alias_same_mount = StorageDriveInfo {
+            id: "alias-sd".to_string(),
+            mount_point: PathBuf::from("/home/deck/./.local/share/Steam/"),
+            ..sd_drive(512, 400, true, true)
+        };
+        let same = plan_game_move(&game, &src, &alias_same_mount);
+        assert!(!same.is_allowed());
+        assert!(matches!(same.rejection, Some(MoveRejectionReason::SameDrive { .. })));
+
+        // Cross-platform traversal (`..` with backslashes), relative path, and NUL byte.
+        for bad in [
+            "/run/media/..\\escape",
+            "/run/media/mmcblk0p1/../../etc",
+            "relative/path",
+            "/run/media/sd\0bad",
+            "/run/media/sd\nbad",
+        ] {
+            let bad_dst = StorageDriveInfo {
+                mount_point: PathBuf::from(bad),
+                ..sd_drive(512, 400, true, true)
+            };
+            let res = plan_game_move(&game, &src, &bad_dst);
+            assert!(!res.is_allowed(), "expected rejection for {bad:?}");
+            assert!(res.steam_vdf_untouched);
+            assert!(matches!(
+                res.rejection,
+                Some(MoveRejectionReason::InvalidMountPath { .. })
+            ));
+        }
+
+        // Payload + headroom overflow must fail with InsufficientSpace even if available == u64::MAX.
+        let huge_game = GameStorageEntry {
+            base_bytes: u64::MAX,
+            shader_cache_bytes: 0,
+            compatdata_bytes: 0,
+            workshop_bytes: 0,
+            dlc_bytes: 0,
+            ..game.clone()
+        };
+        let max_dst = StorageDriveInfo {
+            total_bytes: u64::MAX,
+            available_bytes: u64::MAX,
+            ..sd_drive(512, 400, true, true)
+        };
+        let overflow = plan_game_move(&huge_game, &src, &max_dst);
+        assert!(!overflow.is_allowed());
+        assert!(overflow.steam_vdf_untouched);
+        assert!(matches!(
+            overflow.rejection,
+            Some(MoveRejectionReason::InsufficientSpace { .. })
+        ));
+
+        // Bogus available_bytes > total_bytes must clamp to total_bytes during headroom check.
+        let bogus_dst = StorageDriveInfo {
+            total_bytes: 5 * GIB,
+            available_bytes: 500 * GIB,
+            ..sd_drive(5, 5, true, true)
+        };
+        let clamped = plan_game_move(&game, &src, &bogus_dst);
+        assert!(!clamped.is_allowed());
+        assert_eq!(clamped.available_bytes, 5 * GIB);
+        assert!(matches!(
+            clamped.rejection,
+            Some(MoveRejectionReason::InsufficientSpace { .. })
+        ));
+    }
+
+    #[test]
+    fn cleanup_protection_blocks_absolute_paths_vdf_acf_music_and_mixed_traversal() {
+        for protected in [
+            "/etc/passwd",
+            "steamapps\\..\\..\\etc\\passwd",
+            "steamapps/appmanifest_730.acf",
+            "steamapps/libraryfolders.vdf.bak",
+            "config/localconfig.vdf",
+            "steamapps/music/Example OST",
+            "saves/slot1.sav",
+            "cache/images\0evil",
+        ] {
+            assert!(
+                is_path_protected_from_cleanup(Path::new(protected)),
+                "expected {protected:?} to be protected from cleanup"
+            );
+        }
     }
 }

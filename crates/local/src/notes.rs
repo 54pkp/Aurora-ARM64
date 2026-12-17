@@ -5,9 +5,9 @@
 //! Never reads or modifies any Steam installation directory or files.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -221,10 +221,24 @@ impl NotesStore {
             });
         }
 
-        let bytes = fs::read(&path).map_err(|source| NotesError::Io {
+        let file = File::open(&path).map_err(|source| NotesError::Io {
             path: path.clone(),
             source,
         })?;
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|source| NotesError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        if (bytes.len() as u64) > MAX_FILE_BYTES {
+            return Err(NotesError::FileTooLarge {
+                path,
+                size: bytes.len() as u64,
+                max: MAX_FILE_BYTES,
+            });
+        }
         let mut loaded: GameNotes =
             serde_json::from_slice(&bytes).map_err(|source| NotesError::Corrupt {
                 path: path.clone(),
@@ -630,13 +644,28 @@ fn quarantine_corrupt_file(path: &Path) -> Result<PathBuf> {
         .and_then(|n| n.to_str())
         .unwrap_or("notes.json");
     let stamp = now_unix_secs();
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let backup = dir.join(format!("{base}.corrupt.{stamp}-{seq}"));
-    fs::rename(path, &backup).map_err(|source| NotesError::Io {
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let backup = dir.join(format!("{base}.corrupt.{stamp}-{pid}-{seq}"));
+        if fs::symlink_metadata(&backup).is_ok() {
+            continue;
+        }
+        fs::rename(path, &backup).map_err(|source| NotesError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        #[cfg(unix)]
+        sync_parent_dir(dir);
+        return Ok(backup);
+    }
+    Err(NotesError::Io {
         path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(backup)
+        source: std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate unique quarantine filename",
+        ),
+    })
 }
 
 fn write_json_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -699,6 +728,12 @@ fn write_json_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(NotesError::Io { path: tmp, source });
     }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if crate::is_symlink_or_reparse(&meta) || !meta.is_file() {
+            let _ = fs::remove_file(&tmp);
+            return Err(NotesError::UnsafePath(path.to_path_buf()));
+        }
+    }
     if let Err(source) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(NotesError::Io {
@@ -706,7 +741,16 @@ fn write_json_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             source,
         });
     }
+    #[cfg(unix)]
+    sync_parent_dir(dir);
     Ok(())
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(dir: &Path) {
+    if let Ok(dir_file) = File::open(dir) {
+        let _ = dir_file.sync_all();
+    }
 }
 
 #[cfg(test)]
@@ -1036,5 +1080,71 @@ mod tests {
         assert!(store.clear_game_notes(STEAM_A, APP_CS2).unwrap());
         assert!(!store.clear_game_notes(STEAM_A, APP_CS2).unwrap());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn rejects_oversized_file_and_preserves_distinct_quarantine_backups() {
+        let dir = TestDir::new("oversized-quarantine");
+        let store = NotesStore::new(dir.path());
+        let path = store.game_path(STEAM_A, APP_CS2);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Exceed MAX_FILE_BYTES by 1 byte -> must fail with FileTooLarge.
+        let oversized = vec![b' '; (MAX_FILE_BYTES as usize) + 1];
+        fs::write(&path, oversized).unwrap();
+        assert!(matches!(
+            store.load(STEAM_A, APP_CS2),
+            Err(NotesError::FileTooLarge { .. })
+        ));
+        fs::remove_file(&path).unwrap();
+
+        // Two consecutive corrupt files must quarantine to distinct backup paths.
+        fs::write(&path, b"{bad-1").unwrap();
+        let (_, backup1) = store.load_or_recover(STEAM_A, APP_CS2).unwrap();
+        let b1 = backup1.expect("first backup");
+
+        fs::write(&path, b"{bad-2").unwrap();
+        let (_, backup2) = store.load_or_recover(STEAM_A, APP_CS2).unwrap();
+        let b2 = backup2.expect("second backup");
+
+        assert_ne!(b1, b2);
+        assert_eq!(fs::read(&b1).unwrap(), b"{bad-1");
+        assert_eq!(fs::read(&b2).unwrap(), b"{bad-2");
+    }
+
+    #[test]
+    fn refuses_symlinked_notes_file_on_load_save_and_clear() {
+        let dir = TestDir::new("symlink-notes");
+        let store = NotesStore::new(dir.path());
+        let outside = dir.path().join("outside_secret.json");
+        fs::write(&outside, b"{\"untouched\":true}").unwrap();
+
+        let target = store.game_path(STEAM_A, APP_CS2);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &target).expect("create notes symlink");
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(&outside, &target).is_err() {
+                return;
+            }
+        }
+
+        assert!(matches!(
+            store.load(STEAM_A, APP_CS2),
+            Err(NotesError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            store.save(&GameNotes::empty(STEAM_A, APP_CS2)),
+            Err(NotesError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            store.clear_game_notes(STEAM_A, APP_CS2),
+            Err(NotesError::UnsafePath(_))
+        ));
+        assert_eq!(fs::read(&outside).unwrap(), b"{\"untouched\":true}");
     }
 }
