@@ -62,8 +62,8 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo test --release --locked --lib -p steamclient --no-default-features --features odin-standalone --target x86_64-pc-windows-msvc -- odin_guest_accepts_only_the_host_loopback_format state::tests::api_call_
-          cargo test --release --locked --lib -p steamclient --no-default-features --features odin-standalone --target i686-pc-windows-msvc -- odin_guest_accepts_only_the_host_loopback_format state::tests::api_call_
+          cargo test --release --locked --lib -p steamclient --no-default-features --features odin-standalone --target x86_64-pc-windows-msvc -- odin_guest_accepts_only_the_host_loopback_format state::tests::api_call_ ifaces::tests::wine_path_ overlay::tests::absent_overlay_port_
+          cargo test --release --locked --lib -p steamclient --no-default-features --features odin-standalone --target i686-pc-windows-msvc -- odin_guest_accepts_only_the_host_loopback_format state::tests::api_call_ ifaces::tests::wine_path_ overlay::tests::absent_overlay_port_
       - name: Verify PE headers and stage odin-standalone guest DLL pair
         shell: pwsh
         run: |

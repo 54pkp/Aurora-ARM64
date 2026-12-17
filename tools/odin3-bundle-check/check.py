@@ -13,9 +13,9 @@ if __name__ == "__main__":
     # python3 -I intentionally omits the script directory. Only add our own.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from archive_guard import Archive, ArchiveError, inspect_archive, open_local_file
+from archive_guard import ArchiveError, inspect_archive, open_local_file
 from policy import (
-    CI, GUESTS, PRIVATE, CheckError, budget, check_guest, check_regular, layout, require
+    CI, GUESTS, PRIVATE, CheckError, budget, layout, require
 )
 
 SCHEMA = "odin3-bundle-check-v1"
@@ -55,37 +55,18 @@ def verify(sandbox, filename, *, sha256=None, available_bytes=None, guest_pins=N
         expected = sidecar[:64].decode("ascii")
         require(sha256 is None or sha256 == expected, "pin-mismatch")
         archive = inspect_archive(root / filename, expected, extended_headers=extended_headers)
-        layout_archive = archive
-        ci_guest_pair = False
         if allow_ci_guests:
-            guest_paths = tuple(CI + "/" + name for name in GUESTS)
-            present = [path for path in guest_paths if path in archive.members]
-            if present:
-                require(len(present) == len(GUESTS), "missing-component")
-                m32 = archive.members[guest_paths[0]]
-                m64 = archive.members[guest_paths[1]]
-                for member, bits in ((m32, 32), (m64, 64)):
-                    check_regular(member, "data")
-                    check_guest(member, bits)
-                require(m32.sha256 != m64.sha256, "duplicate-guest-digest")
-                aurora_member = archive.members.get(CI + "/aurora")
-                if aurora_member is not None:
-                    require(aurora_member.sha256 not in (m32.sha256, m64.sha256),
-                            "guest-matches-host")
-                stripped = {
-                    name: member for name, member in archive.members.items()
-                    if name not in guest_paths
-                }
-                layout_archive = Archive(
-                    archive.sha256,
-                    archive.compressed_bytes,
-                    archive.expanded_bytes,
-                    stripped,
+            private_guest_paths = tuple(PRIVATE + "/" + name for name in GUESTS)
+            if any(path in archive.members for path in private_guest_paths):
+                archive = inspect_archive(
+                    root / filename, expected, extended_headers=private_guest_paths
                 )
-                ci_guest_pair = True
-        profile = layout(layout_archive, guest_pins=guest_pins, archive_pin=sha256)
-        if ci_guest_pair:
-            profile["guest_pair"] = "ci-standalone-static-headers"
+        profile = layout(
+            archive,
+            guest_pins=guest_pins,
+            archive_pin=sha256,
+            allow_ci_guests=allow_ci_guests,
+        )
         # An optional cap can simulate less space, never manufacture extra room.
         free = shutil.disk_usage(root).free
         if available_bytes is not None:
@@ -117,7 +98,7 @@ def main(argv=None):
                    metavar=("AURORA_EXE_SHA256", "GUEST32_SHA256", "GUEST64_SHA256"),
                    help="private pair only, requires --sha256. First pin is Aurora/aurora, not host.json")
     p.add_argument("--allow-ci-guests", action="store_true",
-                   help="allow verified top-level steamclient32.dll + steamclient64.dll pair in CI archive")
+                   help="allow verified top-level steamclient32.dll + steamclient64.dll pair in CI or standard private Odin 3 archive")
     p.add_argument("--available-bytes", type=int, help="cap the sandbox free-space estimate")
     args = p.parse_args(argv)
     if args.guest_pins is not None and len(args.guest_pins) != 1:

@@ -61,6 +61,11 @@ mod win;
 use std::ffi::c_char;
 use std::sync::OnceLock;
 
+pub(crate) fn debug_ipc_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("STEAMINRUST_DEBUG_IPC").ok().as_deref() == Some("1"))
+}
+
 pub mod logfile {
     use std::io::Write;
 
@@ -69,6 +74,14 @@ pub mod logfile {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
             let _ = writeln!(f, "[{t} pid {}] {args}", std::process::id());
+        }
+    }
+
+    pub fn debug_ipc(args: std::fmt::Arguments) {
+        write(args);
+        if crate::debug_ipc_enabled() {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+            eprintln!("[{t} steamclient pid {}] {args}", std::process::id());
         }
     }
 }
@@ -91,12 +104,19 @@ fn mode() -> &'static Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     MODE.get_or_init(|| {
         if ipc::target().is_some() {
-            log!("steamclient: answering for Aurora (app {})", state::env_app_id());
+            let build = if cfg!(feature = "odin-standalone") { "odin-standalone" } else { "default" };
+            logfile::debug_ipc(format_args!(
+                "steamclient: mode=Ours build={build} app={}",
+                state::env_app_id()
+            ));
             Mode::Ours
         } else {
             #[cfg(feature = "odin-standalone")]
             {
-                log!("steamclient: unavailable — missing or invalid STEAMINRUST_IPC loopback endpoint (app {})", state::env_app_id());
+                logfile::debug_ipc(format_args!(
+                    "steamclient: mode=Unavailable build=odin-standalone — missing or invalid STEAMINRUST_IPC loopback endpoint (app {})",
+                    state::env_app_id()
+                ));
                 Mode::Unavailable
             }
             #[cfg(not(feature = "odin-standalone"))]
@@ -173,6 +193,17 @@ fn create_interface(version: usize, err: usize) -> usize {
         // (e.g. Steamworks.NET / Unity games like TUNIC) don't spuriously fail SteamAPI_Init.
         let code = if p.is_null() { 1 } else { 0 };
         unsafe { (err as *mut i32).write_unaligned(code) };
+    }
+    if debug_ipc_enabled() {
+        let name = if version == 0 {
+            "<null>".to_string()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(version as *const c_char) }.to_string_lossy().into_owned()
+        };
+        logfile::debug_ipc(format_args!(
+            "CreateInterface({name}) -> {}",
+            if p.is_null() { "null (IFACE_FAILED)" } else { "ok (IFACE_OK)" }
+        ));
     }
     if !p.is_null() {
         // Our threads start below: never let the DLL be unloaded under them.

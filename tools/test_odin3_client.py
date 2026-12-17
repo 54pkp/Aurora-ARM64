@@ -68,7 +68,7 @@ class Bundle(unittest.TestCase):
         self.pins = [str(self.root), build, write("acceptance.json", self.accept),
                      write("host.json", self.host)]
 
-    def component(self, key, prefix, members):
+    def component(self, key, prefix, members, extra_files=None):
         path = self.root/(key+".tgz")
         with tarfile.open(path, "w:gz") as out:
             for rel in [""]+members.split():
@@ -80,10 +80,15 @@ class Bundle(unittest.TestCase):
                 else:
                     item.size = 4
                     out.addfile(item, io.BytesIO(b"host"))
+            for rel, (mode, payload) in (extra_files or {}).items():
+                item = tarfile.TarInfo(prefix+"/"+rel)
+                item.mode = mode
+                item.size = len(payload)
+                out.addfile(item, io.BytesIO(payload))
         self.inputs.extend(["--"+key, str(path), sha(path.read_bytes())])
 
-    def invoke(self, opt=True):
-        argv = [str(HERE/"odin3-bundle.py"), *self.inputs]
+    def invoke(self, opt=True, extra_args=()):
+        argv = [str(HERE/"odin3-bundle.py"), *self.inputs, *extra_args]
         if opt:
             argv += ["--client-evidence", *self.pins]
         with patch.object(sys, "argv", [*argv, str(self.out)]), contextlib.redirect_stdout(io.StringIO()):
@@ -102,6 +107,44 @@ class Bundle(unittest.TestCase):
 
     def test_disabled(self):
         self.assertEqual(self.invoke(False), {})
+
+    def test_ci_guest_pair_admitted_by_default_and_opt_out(self):
+        ci_guests = {
+            "steamclient32.dll": (0o644, header(32) + b"ci32"),
+            "steamclient64.dll": (0o644, header(64) + b"ci64"),
+        }
+        self.inputs = self.inputs[3:]
+        self.component(
+            "aurora", "Aurora-Linux-aarch64",
+            "aurora launch-aurora aurora-html-helper libexec/ libexec/aurora-html-helper "
+            "start-aurora-sway start-aurora-wayland LICENSE PINYIN-NOTICE.txt libexec/decky/ "
+            "libexec/decky/start-host libexec/decky/bridge.py libexec/decky/host.js libexec/decky/NOTICE",
+            extra_files=ci_guests,
+        )
+        # Standard Odin 3 bundle admits PE-validated CI guest DLLs without --client-evidence.
+        admitted = self.invoke(False)
+        self.assertEqual(
+            admitted,
+            {
+                "Aurora/steamclient32.dll": sha(ci_guests["steamclient32.dll"][1]),
+                "Aurora/steamclient64.dll": sha(ci_guests["steamclient64.dll"][1]),
+            },
+        )
+        # Explicit --no-ci-guests opt-out strips CI guest DLLs cleanly.
+        self.out.unlink()
+        (self.root/"bundle.tar.gz.sha256").unlink()
+        self.assertEqual(self.invoke(False, extra_args=("--no-ci-guests",)), {})
+        # Explicit --client-evidence overrides CI guest DLLs without path conflict.
+        self.out.unlink()
+        (self.root/"bundle.tar.gz.sha256").unlink()
+        self.inputs = self.inputs[-3:] + self.inputs[:-3]
+        self.records()
+        self.assertEqual(self.invoke(True), {"Aurora/"+k:v for k,v in self.build["files"].items()})
+        # Combining --no-ci-guests with --client-evidence is rejected.
+        self.out.unlink()
+        (self.root/"bundle.tar.gz.sha256").unlink()
+        with self.assertRaisesRegex(ValueError, "cannot combine --no-ci-guests"):
+            self.invoke(True, extra_args=("--no-ci-guests",))
 
     def test_legacy_client_mix(self):
         self.inputs.append("--legacy-no-decky")

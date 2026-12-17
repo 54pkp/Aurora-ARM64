@@ -185,7 +185,7 @@ def check_guest(m, bits):
             "guest-section-table")
 
 
-def layout(archive, *, guest_pins=None, archive_pin=None):
+def layout(archive, *, guest_pins=None, archive_pin=None, allow_ci_guests=False):
     members = archive.members
     roots = {name.partition("/")[0] for name in members}
     require(roots in ({CI}, {PRIVATE}), "unexpected-root")
@@ -204,10 +204,16 @@ def layout(archive, *, guest_pins=None, archive_pin=None):
             files[path] = m
 
     expected = BASE.copy()
+    ci_guest_pair = False
     if guest_pins is not None:
+        require(not allow_ci_guests, "conflicting-guest-options")
         require(private, "guest-private-only")
         require(archive_pin is not None and archive_pin == archive.sha256, "guest-bundle-pin-required")
         expected.update(dict.fromkeys(GUESTS, "data"))
+    elif allow_ci_guests and any(name in files for name in GUESTS):
+        require(all(name in files for name in GUESTS), "missing-component")
+        expected.update(dict.fromkeys(GUESTS, "data"))
+        ci_guest_pair = True
     # Older verified archives only shipped the English README.
     if "README.zh-CN.md" in files:
         expected["README.zh-CN.md"] = "data"
@@ -241,6 +247,13 @@ def layout(archive, *, guest_pins=None, archive_pin=None):
                 "guest-pin-mismatch")
         for name, bits in zip(GUESTS, (32, 64)):
             check_guest(files[name], bits)
+    elif ci_guest_pair:
+        for name, bits in zip(GUESTS, (32, 64)):
+            check_guest(files[name], bits)
+        m32, m64 = files[GUESTS[0]], files[GUESTS[1]]
+        require(m32.sha256 != m64.sha256, "duplicate-guest-digest")
+        require(files["aurora"].sha256 not in (m32.sha256, m64.sha256),
+                "guest-matches-host")
     for path, digest in NOTICES.items():
         require(files[path].sha256 == digest, "notice-mismatch")
     require(files["libexec/decky/NOTICE"].head.startswith(b"react "), "decky-notice")
@@ -248,6 +261,11 @@ def layout(archive, *, guest_pins=None, archive_pin=None):
     if private:
         check_webkit(files, members)
 
+    guest_status = (
+        {"guest_pair": "pinned-static-headers"} if guest_pins is not None
+        else {"guest_pair": "ci-standalone-static-headers"} if ci_guest_pair
+        else {}
+    )
     return {
         "profile": "odin3-private" if private else "github-linux-arm64",
         "primary_elf_headers": sum(role in ("elf", "so") for role in expected.values()),
@@ -255,7 +273,7 @@ def layout(archive, *, guest_pins=None, archive_pin=None):
         "web_runtime": "private-4.1-layout" if private else "external-4.1-or-4.0-required",
         "decky_webkit6": "external-unverified",
         "runtime": "unverified",
-        **({"guest_pair": "pinned-static-headers"} if guest_pins is not None else {}),
+        **guest_status,
     }
 
 
