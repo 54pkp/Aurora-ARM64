@@ -4089,3 +4089,7 @@
 "Face button labels" = "面板按键标签"
 "Wayland screenshot tool unavailable: {err}" = "Wayland 截图工具不可用：{err}"
 "Wayland screenshot capture failed: {err}" = "Wayland 截图失败：{err}"
+
+# Wave 20 pre-contracted localization keys
+"Offline. Connect to load your discovery queue." = "当前离线。请联网后加载你的探索队列。"
+"Loading your listings…" = "正在加载你的挂单…"

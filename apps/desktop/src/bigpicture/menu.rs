@@ -18,7 +18,7 @@ use ui::{Theme, icons, widgets as w};
 const OPEN_SECS: f32 = 0.28;
 const STEAM_OPEN_SECS: f32 = 0.22;
 const STEAM_DRAWER_BASE_WIDTH: f32 = 320.0;
-const STEAM_ROW_HEIGHT: f32 = 48.0;
+const STEAM_ROW_HEIGHT: f32 = 44.0;
 const STEAM_ICON_SIZE: f32 = 20.0;
 const STEAM_FONT_SIZE: f32 = 18.0;
 
@@ -1479,6 +1479,44 @@ fn steam_drawer_header(bp: &BigPicture, focus: &mut Focus, ui: &Ui, f: &Frame<'_
     })
 }
 
+fn steam_drawer_sections(panel: Rect, s: f32) -> (Rect, Rect, Rect) {
+    let header_h = (64.0 * s).min(panel.height() * 0.25);
+    let header = Rect::from_min_max(panel.min, pos2(panel.right(), panel.top() + header_h));
+    let footer_h = (56.0 * s).min(panel.height() * 0.25);
+    let footer = Rect::from_min_max(pos2(panel.left(), panel.bottom() - footer_h), panel.max);
+    let viewport = Rect::from_min_max(pos2(panel.left(), header.bottom()), footer.right_top());
+    (header, viewport, footer)
+}
+
+pub(super) fn paint_vertical_scroll_fades(
+    painter: &egui::Painter,
+    viewport: Rect,
+    scroll_pos: f32,
+    content_height: f32,
+    fade_height: f32,
+    bg: Color32,
+) {
+    if !viewport.is_positive() {
+        return;
+    }
+    let max_scroll = (content_height - viewport.height()).max(0.0);
+    if max_scroll <= 1.0 {
+        return;
+    }
+    let fade_h = fade_height.min(viewport.height() * 0.25);
+    if fade_h <= 0.0 {
+        return;
+    }
+    if scroll_pos > 1.0 {
+        let top_rect = Rect::from_min_max(viewport.min, pos2(viewport.right(), viewport.top() + fade_h));
+        w::gradient(painter, top_rect, bg, Color32::TRANSPARENT, false);
+    }
+    if scroll_pos < max_scroll - 1.0 {
+        let bottom_rect = Rect::from_min_max(pos2(viewport.left(), viewport.bottom() - fade_h), viewport.max);
+        w::gradient(painter, bottom_rect, Color32::TRANSPARENT, bg, false);
+    }
+}
+
 fn show_steam_drawer(
     bp: &BigPicture,
     menu: &mut Menu,
@@ -1495,11 +1533,7 @@ fn show_steam_drawer(
     if focused && outside && menu.dismiss_outside(now) {
         ui.ctx().request_repaint();
     }
-    let header_h = (72.0 * s).min(panel.height() * 0.25);
-    let header = Rect::from_min_max(panel.min, pos2(panel.right(), panel.top() + header_h));
-    let footer_h = (64.0 * s).min(panel.height() * 0.25);
-    let footer = Rect::from_min_max(pos2(panel.left(), panel.bottom() - footer_h), panel.max);
-    let viewport = Rect::from_min_max(pos2(panel.left(), header.bottom()), footer.right_top());
+    let (header, viewport, footer) = steam_drawer_sections(panel, s);
     let body_clip = viewport.intersect(screen);
     let body_ui = clipped_child(ui, viewport, body_clip);
     let top = viewport.top() - menu.scroll.pos;
@@ -1521,7 +1555,7 @@ fn show_steam_drawer(
         focus: &mut menu.focus,
         clip: body_clip,
         span,
-        y: top + 10.0 * s,
+        y: top + 6.0 * s,
         s,
         active,
         place: Place::Page,
@@ -1531,7 +1565,8 @@ fn show_steam_drawer(
     if header_clicked && action.is_none() && f.app.state.steam_id != 0 {
         action = Some(MenuAction::Page(Page::Profile(f.app.state.steam_id)));
     }
-    let height = rows.y - top + 10.0 * s;
+    let height = rows.y - top + 18.0 * s;
+    paint_vertical_scroll_fades(body_ui.painter(), viewport, menu.scroll.pos, height, 20.0 * s, STEAM_DRAWER_BG);
 
     if footer.is_positive() {
         let clip = footer.intersect(screen);
@@ -1546,7 +1581,7 @@ fn show_steam_drawer(
             focus: &mut menu.focus,
             clip,
             span,
-            y: footer.top() + 8.0 * s,
+            y: footer.top() + 6.0 * s,
             s,
             active,
             place: Place::Bar,
@@ -3190,5 +3225,23 @@ mod power_tests {
         assert!(steam_modal_button_height(0.67) >= 44.0);
         assert!(steam_row_height(1.0) >= STEAM_ROW_HEIGHT);
         assert!(steam_modal_button_height(1.0) >= 46.0);
+    }
+
+    #[test]
+    fn steam_left_menu_fits_all_seven_primary_rows_without_footer_clipping() {
+        // Odin 3 1920x1080 @ s = 2.07 and 1280x720 @ s = 1.0
+        for (height, s) in [(1080.0_f32, 2.07_f32), (720.0_f32, 1.0_f32)] {
+            let panel = Rect::from_min_size(pos2(0.0, 0.0), vec2(steam_drawer_width(Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, height)), s), height));
+            let (header, viewport, footer) = steam_drawer_sections(panel, s);
+            assert!(header.is_positive());
+            assert!(footer.is_positive());
+            let row_pitch = steam_row_height(s) + 2.0 * s;
+            let seven_rows_bottom = viewport.top() + 6.0 * s + 7.0 * row_pitch;
+            assert!(
+                seven_rows_bottom <= viewport.bottom(),
+                "7 primary Steam menu rows ({seven_rows_bottom}) must fit inside viewport bottom ({}) at h={height}, s={s}",
+                viewport.bottom()
+            );
+        }
     }
 }

@@ -750,37 +750,59 @@ pub fn paint_settings_rail_row(
     }
 }
 
-/// Paint a section header in the right SteamOS content pane.
+/// Scaled typography and rule metrics for the SteamOS settings section header.
+pub fn settings_section_header_metrics(scale: f32) -> (f32, f32, f32) {
+    let s = if scale.is_finite() { scale.max(0.5) } else { 1.0 };
+    (18.0 * s, 14.0 * s, (1.0 * s).max(1.0))
+}
+
+/// Paint a section header in the right SteamOS content pane at logical `scale = 1.0`.
 ///
 /// Renders a `#1a9fff` uppercase/semibold title, an optional `#8b929a` secondary
-/// subtitle, and a crisp 1px `#2b323c` bottom separator rule.
+/// subtitle, and a crisp bottom separator rule.
 pub fn paint_settings_section_header(
     painter: &Painter,
     rect: Rect,
     title: &str,
     subtitle: Option<&str>,
 ) {
+    paint_settings_section_header_scaled(painter, rect, title, subtitle, 1.0);
+}
+
+/// Paint a section header in the right SteamOS content pane scaled by `scale`.
+///
+/// Renders a `#1a9fff` bold title (`18 * scale`), an optional `#8b929a` secondary
+/// subtitle (`14 * scale`), and a `(1 * scale).max(1.0)` bottom separator rule.
+pub fn paint_settings_section_header_scaled(
+    painter: &Painter,
+    rect: Rect,
+    title: &str,
+    subtitle: Option<&str>,
+    scale: f32,
+) {
     if !rect.is_positive() {
         return;
     }
 
+    let s = if scale.is_finite() { scale.max(0.5) } else { 1.0 };
+    let (title_px, subtitle_px, rule_h) = settings_section_header_metrics(s);
     let max_w = rect.width().max(1.0);
     if let Some(sub) = subtitle {
         paint::line(
             painter,
-            pos2(rect.left(), rect.top() + 2.0),
+            pos2(rect.left(), rect.top() + 2.0 * s),
             Align2::LEFT_TOP,
             title,
-            w::font_bold(15.0),
+            w::font_bold(title_px),
             COLOR_ACCENT,
             max_w,
         );
         paint::line(
             painter,
-            pos2(rect.left(), rect.top() + 22.0),
+            pos2(rect.left(), rect.top() + 24.0 * s),
             Align2::LEFT_TOP,
             sub,
-            w::font(13.0),
+            w::font(subtitle_px),
             COLOR_TEXT_SECONDARY,
             max_w,
         );
@@ -790,15 +812,15 @@ pub fn paint_settings_section_header(
             pos2(rect.left(), rect.center().y),
             Align2::LEFT_CENTER,
             title,
-            w::font_bold(15.0),
+            w::font_bold(title_px),
             COLOR_ACCENT,
             max_w,
         );
     }
 
     let rule = Rect::from_min_size(
-        pos2(rect.left(), (rect.bottom() - 1.0).max(rect.top())),
-        vec2(rect.width(), 1.0),
+        pos2(rect.left(), (rect.bottom() - rule_h).max(rect.top())),
+        vec2(rect.width(), rule_h),
     );
     painter.rect_filled(rule, CornerRadius::ZERO, COLOR_DIVIDER);
 }
@@ -1241,5 +1263,19 @@ mod tests {
         assert!(scaled_rail_row_height(0.67) >= 44.0);
         assert!(scaled_rail_row_height(1.0) >= 52.0);
         assert!(scaled_rail_row_height(f32::NAN) >= 44.0);
+    }
+
+    #[test]
+    fn settings_section_header_metrics_scale_with_bigpicture_factor() {
+        let (t1, s1, r1) = settings_section_header_metrics(1.0);
+        assert_eq!((t1, s1, r1), (18.0, 14.0, 1.0));
+
+        let (t_odin, s_odin, r_odin) = settings_section_header_metrics(2.07);
+        assert!((t_odin - 18.0 * 2.07).abs() < 1e-3);
+        assert!((s_odin - 14.0 * 2.07).abs() < 1e-3);
+        assert!((r_odin - 2.07).abs() < 1e-3);
+
+        let (t_nan, s_nan, r_nan) = settings_section_header_metrics(f32::NAN);
+        assert_eq!((t_nan, s_nan, r_nan), (18.0, 14.0, 1.0));
     }
 }

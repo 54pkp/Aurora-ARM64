@@ -4229,11 +4229,11 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     bp.preferred = Some(nav_id(bp.settings.section));
 
     // The rows on the right, scrolling on their own with semantic IDs & clipped focus ring.
-    let section_header_h = if steam_skin { 42.0 * s } else { 0.0 };
+    let section_header_h = if steam_skin { 46.0 * s } else { 0.0 };
     if steam_skin {
-        let header_rect = Rect::from_min_size(pos2(x, body_top - 2.0 * s), vec2(width, 34.0 * s));
+        let header_rect = Rect::from_min_size(pos2(x, body_top - 2.0 * s), vec2(width, 38.0 * s));
         let active_title = list.get(bp.settings.section).map(|(_, l)| *l).unwrap_or("");
-        steam_skin_settings::paint_settings_section_header(&p, header_rect, active_title, None);
+        steam_skin_settings::paint_settings_section_header_scaled(&p, header_rect, active_title, None, s);
     }
     let rows_top = body_top + section_header_h;
     let area = Rect::from_min_max(

@@ -4228,3 +4228,7 @@
 "Face button labels" = "Обозначения лицевых кнопок"
 "Wayland screenshot tool unavailable: {err}" = "Инструмент снимков экрана Wayland недоступен: {err}"
 "Wayland screenshot capture failed: {err}" = "Не удалось сделать снимок экрана в Wayland: {err}"
+
+# Wave 20 pre-contracted localization keys
+"Offline. Connect to load your discovery queue." = "Нет подключения. Подключитесь к сети, чтобы загрузить список рекомендаций."
+"Loading your listings…" = "Загрузка ваших лотов…"

@@ -351,25 +351,26 @@ impl Panel {
                 }
                 let text = if self.preview.is_some() { t!("Apply output") } else { t!("Default output") };
                 let p = rows.ui.painter();
+                let title_y = rect.top() + 26.0 * s;
                 for (icon, x) in
                     [(icons::CARET_LEFT, rect.left() + 26.0 * s), (icons::CARET_RIGHT, rect.right() - 26.0 * s)]
                 {
-                    p.text(pos2(x, rect.center().y), Align2::CENTER_CENTER, icon, w::font(21.0 * s), title_fg);
+                    p.text(pos2(x, title_y), Align2::CENTER_CENTER, icon, w::font(21.0 * s), title_fg);
                 }
-                let width = (rect.width() - 108.0 * s).max(1.0);
+                let (title_width, name_width) = output_tile_widths(rect.width(), s);
                 paint::line(
                     p,
-                    pos2(rect.center().x, rect.top() + 26.0 * s),
+                    pos2(rect.center().x, title_y),
                     Align2::CENTER_CENTER,
                     text,
                     w::font_semibold(20.0 * s),
                     title_fg,
-                    width,
+                    title_width,
                 );
                 let selected = self.preview.as_ref().map_or(output, |(_, to)| to);
                 let idx = controls.outputs.iter().position(|o| o == selected).unwrap_or(0);
                 let name = format!("{}/{}  {}", idx + 1, controls.outputs.len(), selected.label);
-                paint::line(p, name_at, Align2::CENTER_CENTER, &name, w::font(18.0 * s), sub_fg, width);
+                paint::line(p, name_at, Align2::CENTER_CENTER, &name, w::font(16.0 * s), sub_fg, name_width);
             } else {
                 self.cancel();
                 qa_caption(rows, t!("Default output"));
@@ -493,6 +494,12 @@ impl Panel {
         }
         rows.separator();
     }
+}
+
+fn output_tile_widths(rect_width: f32, s: f32) -> (f32, f32) {
+    let title_width = (rect_width - 108.0 * s).max(1.0);
+    let name_width = (rect_width - 28.0 * s).max(1.0);
+    (title_width, name_width)
 }
 
 #[cfg(test)]
@@ -777,5 +784,15 @@ mod tests {
         // Pending radio transition also resets stability.
         sys.controls.pending_radio = true;
         assert!(!p.observe_bluetooth(&sys));
+    }
+
+    #[test]
+    fn output_tile_device_label_uses_full_inner_width() {
+        let s = 2.07_f32;
+        let rect_w = 292.0 * s;
+        let (title_w, name_w) = output_tile_widths(rect_w, s);
+        assert!((title_w - 184.0 * s).abs() < 1e-2);
+        assert!((name_w - 264.0 * s).abs() < 1e-2);
+        assert!(name_w > title_w * 1.40, "device label should gain >40% horizontal width over caret-bounded row");
     }
 }
