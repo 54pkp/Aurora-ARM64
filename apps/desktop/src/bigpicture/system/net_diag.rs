@@ -28,6 +28,16 @@ pub(crate) const MIN_VALID_YEAR: i32 = 2026;
 /// `2026-01-01T00:00:00Z` in Unix epoch seconds (56 years + 14 leap days = 20,454 days).
 pub(crate) const MIN_VALID_UNIX_SECS: u64 = 1_767_225_600;
 
+/// Maximum absolute `chronyc tracking` system-time offset (seconds) still
+/// considered synchronized; larger offsets mean `chronyd` has not finished
+/// stepping a cold-boot clock skew.
+pub(crate) const MAX_SYNCED_OFFSET_SECS: f64 = 120.0;
+
+/// Strict upper bound for read-only Linux clock diagnostic subprocesses
+/// (`timedatectl show`, `chronyc tracking`) so cold boot or a wedged D-Bus
+/// daemon never stalls the UI.
+pub(crate) const PROBE_CMD_TIMEOUT: Duration = Duration::from_millis(1_500);
+
 /// High-level network reachability observed by the host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum NetConnectivity {
@@ -267,6 +277,11 @@ impl ChronyTrackingInfo {
         {
             return Some(false);
         }
+        if let Some(offset) = self.system_time_offset_secs
+            && (!offset.is_finite() || offset > MAX_SYNCED_OFFSET_SECS)
+        {
+            return Some(false);
+        }
         if self.leap_synchronized && self.has_reference && self.stratum.is_some_and(|s| (1..16).contains(&s)) {
             return Some(true);
         }
@@ -402,6 +417,7 @@ pub(crate) fn parse_timedatectl_show(output: &str) -> TimedatectlInfo {
             "NTPSynchronized" => info.ntp_synchronized = parse_yes_no(val),
             "NTP" => info.ntp_enabled = parse_yes_no(val),
             "TimeUSec" => info.time_year = extract_year(val),
+            "RTCTimeUSec" if info.time_year.is_none() => info.time_year = extract_year(val),
             _ => {}
         }
     }
@@ -433,11 +449,12 @@ pub(crate) fn parse_chronyc_tracking(output: &str) -> ChronyTrackingInfo {
                     .split_whitespace()
                     .next()
                     .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
                     .map(f64::abs);
             }
             "leap status" => {
                 let low = val.to_ascii_lowercase();
-                if low.contains("not synchron") {
+                if low.contains("not synchron") || low.contains("unsynchron") {
                     info.leap_not_synchronized = true;
                 } else if matches!(low.as_str(), "normal" | "insert second" | "delete second") {
                     info.leap_synchronized = true;
@@ -449,16 +466,39 @@ pub(crate) fn parse_chronyc_tracking(output: &str) -> ChronyTrackingInfo {
     info
 }
 
+/// Match explicit TLS certificate time-validity errors (excluding generic
+/// `certificate verify failed` which can also be triggered by captive-portal
+/// self-signed MITM certificates).
+fn is_explicit_tls_time_validity_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "certificate is not yet valid",
+        "certificate not yet valid",
+        "certificate is not valid yet",
+        "certificate has expired",
+        "certificate expired",
+        "notvalidyet",
+        "notyetvalid",
+        "cert_not_yet_valid",
+        "cert_has_expired",
+        "cert_date_invalid",
+        "err_cert_date_invalid",
+        "sec_e_cert_expired",
+    ]
+    .into_iter()
+    .any(|needle| lower.contains(needle))
+}
+
 /// Match cold-boot TLS certificate-validity error strings (mirrors `300253b` in
 /// `crates/client/src/session.rs`).
 pub(crate) fn is_tls_clock_skew_error(msg: &str) -> bool {
+    if is_explicit_tls_time_validity_error(msg) {
+        return true;
+    }
     let lower = msg.to_ascii_lowercase();
     [
         "certificate verify failed",
         "tls_post_process_server_certificate",
-        "certificate is not yet valid",
-        "certificate has expired",
-        "notyetvalid",
     ]
     .into_iter()
     .any(|needle| lower.contains(needle))
@@ -511,16 +551,49 @@ pub(crate) fn diagnose_connect_failure(
         return ConnectFailureDiagnosis::Offline;
     }
 
-    let tls_skew = error_message.is_some_and(is_tls_clock_skew_error);
-    if clock.is_waiting_for_ntp() || (tls_skew && !clock.is_synced()) {
+    if clock.is_waiting_for_ntp() {
         return ConnectFailureDiagnosis::WaitingForClockSync;
     }
 
     if connectivity == NetConnectivity::Limited {
+        // On a captive portal / limited link, only override LimitedConnectivity
+        // when the error explicitly names a certificate time-validity failure
+        // (not a generic self-signed portal cert verification failure).
+        if error_message.is_some_and(is_explicit_tls_time_validity_error) && !clock.is_synced() {
+            return ConnectFailureDiagnosis::WaitingForClockSync;
+        }
         return ConnectFailureDiagnosis::LimitedConnectivity;
     }
 
+    let tls_skew = error_message.is_some_and(is_tls_clock_skew_error);
+    if tls_skew && !clock.is_synced() {
+        return ConnectFailureDiagnosis::WaitingForClockSync;
+    }
+
     ConnectFailureDiagnosis::Other
+}
+
+/// Enhanced connection-failure diagnosis that also incorporates an optional
+/// plain-HTTP `Date:` timestamp (`http_date_utc_secs`) when `timedatectl` or
+/// `chronyc` returned `Unknown` (e.g. cold-boot `2026-10-18` epoch).
+pub(crate) fn diagnose_connect_failure_with_http_date(
+    connectivity: NetConnectivity,
+    clock: ClockSyncReport,
+    error_message: Option<&str>,
+    local_utc_secs: Option<u64>,
+    http_date_utc_secs: Option<u64>,
+) -> ConnectFailureDiagnosis {
+    if connectivity == NetConnectivity::Offline {
+        return ConnectFailureDiagnosis::Offline;
+    }
+
+    if let (Some(local), Some(net)) = (local_utc_secs, http_date_utc_secs)
+        && local.abs_diff(net) > MAX_SYNCED_OFFSET_SECS as u64
+    {
+        return ConnectFailureDiagnosis::WaitingForClockSync;
+    }
+
+    diagnose_connect_failure(connectivity, clock, error_message)
 }
 
 /// Read-only Linux probe for `timedatectl show` and `chronyc tracking`.
@@ -535,11 +608,45 @@ pub(crate) fn probe_clock_sync() -> ClockSyncReport {
 
 #[cfg(target_os = "linux")]
 fn run_readonly_cmd(program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program).args(args).output().ok()?;
-    if !output.status.success() {
-        return None;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let deadline = Instant::now() + PROBE_CMD_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.read_to_string(&mut buf);
+                }
+                return Some(buf);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
-    String::from_utf8(output.stdout).ok()
 }
 
 #[cfg(test)]
@@ -787,5 +894,75 @@ Leap status     : Normal
             ConnectFailureDiagnosis::Other
         );
         assert_eq!(ConnectFailureDiagnosis::Other.notice(Lang::SimplifiedChinese), None);
+    }
+
+    #[test]
+    fn chrony_large_offset_is_not_treated_as_synced() {
+        // Even with Leap status Normal and stratum 4, a 60-day slewing offset is NOT synced.
+        let slewing = "\
+Reference ID    : A29FC801 (time.cloudflare.com)
+Stratum         : 4
+Ref time (UTC)  : Wed Dec 16 12:24:05 2026
+System time     : 5155145.123456789 seconds slow of NTP time
+Leap status     : Normal
+";
+        let info = parse_chronyc_tracking(slewing);
+        assert_eq!(info.is_synchronized(), Some(false));
+
+        let report = ClockSyncReport::evaluate(None, Some(&info), Some(1_792_281_608));
+        assert!(report.is_waiting_for_ntp());
+    }
+
+    #[test]
+    fn captive_portal_mitm_cert_vs_explicit_clock_skew_and_http_date_diag() {
+        let unknown_clock = ClockSyncReport { state: ClockSyncState::Unknown, stale_rtc: false };
+
+        // rustls NotValidYet & BoringSSL CERT_NOT_YET_VALID are recognized.
+        assert!(is_tls_clock_skew_error("invalid peer certificate: NotValidYet"));
+        assert!(is_tls_clock_skew_error("X509_V_ERR_CERT_NOT_YET_VALID"));
+
+        // Limited connectivity + generic cert error (captive portal MITM) -> LimitedConnectivity.
+        assert_eq!(
+            diagnose_connect_failure(
+                NetConnectivity::Limited,
+                unknown_clock,
+                Some("certificate verify failed"),
+            ),
+            ConnectFailureDiagnosis::LimitedConnectivity
+        );
+
+        // Limited connectivity + explicit CERT_NOT_YET_VALID -> WaitingForClockSync.
+        assert_eq!(
+            diagnose_connect_failure(
+                NetConnectivity::Limited,
+                unknown_clock,
+                Some("X509_V_ERR_CERT_NOT_YET_VALID"),
+            ),
+            ConnectFailureDiagnosis::WaitingForClockSync
+        );
+
+        // Cold-boot 2026-10-18 epoch with Unknown timedatectl/chrony, resolved via HTTP Date.
+        assert_eq!(
+            diagnose_connect_failure_with_http_date(
+                NetConnectivity::Online,
+                unknown_clock,
+                None,
+                Some(1_792_281_608),
+                Some(1_797_436_753),
+            ),
+            ConnectFailureDiagnosis::WaitingForClockSync
+        );
+
+        // Offline still wins even when HTTP Date shows skew.
+        assert_eq!(
+            diagnose_connect_failure_with_http_date(
+                NetConnectivity::Offline,
+                unknown_clock,
+                None,
+                Some(1_792_281_608),
+                Some(1_797_436_753),
+            ),
+            ConnectFailureDiagnosis::Offline
+        );
     }
 }

@@ -11,11 +11,17 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 /// Default internal handheld display connector (e.g. Steam Deck / Odin handheld DSI panel).
 pub(crate) const HANDHELD_CONNECTOR: &str = "DSI-1";
+/// Real-hardware Odin 3 USB-C DisplayPort alt-mode dock DRM connector.
+pub(crate) const DOCK_DP_CONNECTOR: &str = "card1-DP-1";
 /// Default handheld panel width in pixels.
 pub(crate) const HANDHELD_DEFAULT_WIDTH: u32 = 1920;
 /// Default handheld panel height in pixels.
@@ -28,6 +34,47 @@ pub(crate) const HANDHELD_REFRESH_60_HZ: u32 = 60;
 pub(crate) const HANDHELD_DEFAULT_AUDIO_SINK: &str = "built-in-speakers";
 /// Maximum permitted overscan compensation percentage (`0..=10%`).
 pub(crate) const MAX_OVERSCAN_PERCENT: u8 = 10;
+/// Minimum safe display width in pixels for docked external modes.
+pub(crate) const MIN_DISPLAY_WIDTH: u32 = 640;
+/// Minimum safe display height in pixels for docked external modes.
+pub(crate) const MIN_DISPLAY_HEIGHT: u32 = 480;
+/// Maximum safe display width in pixels for `card1-DP-1` dock alt-mode (4K UHD).
+pub(crate) const MAX_DOCK_WIDTH: u32 = 3840;
+/// Maximum safe display height in pixels for `card1-DP-1` dock alt-mode (4K UHD).
+pub(crate) const MAX_DOCK_HEIGHT: u32 = 2160;
+/// Minimum safe refresh rate in Hz.
+pub(crate) const MIN_REFRESH_HZ: u32 = 24;
+/// Maximum safe refresh rate in Hz for docked external outputs.
+pub(crate) const MAX_DOCK_REFRESH_HZ: u32 = 120;
+
+static DOCK_PROFILE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const fn clamp_u32(val: u32, min: u32, max: u32) -> u32 {
+    if val < min {
+        min
+    } else if val > max {
+        max
+    } else {
+        val
+    }
+}
+
+/// Strip an optional Linux DRM card prefix (`card<N>-`, e.g. `card1-DP-1` ->
+/// `DP-1`, `card1-DSI-1` -> `DSI-1`) and trim surrounding whitespace.
+pub(crate) fn canonical_connector_name(name: &str) -> &str {
+    let trimmed = name.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() > 6 && bytes[..4].eq_ignore_ascii_case(b"card") {
+        let mut idx = 4;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx > 4 && idx + 1 < bytes.len() && bytes[idx] == b'-' {
+            return &trimmed[idx + 1..];
+        }
+    }
+    trimmed
+}
 
 /// Physical connector class for a display output.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -39,9 +86,10 @@ pub(crate) enum DisplayConnectorKind {
 }
 
 impl DisplayConnectorKind {
-    /// Classify a DRM/Wayland connector name (e.g. `DSI-1`, `HDMI-A-1`, `DP-1`).
+    /// Classify a DRM/Wayland connector name (e.g. `DSI-1`, `card1-DSI-1`,
+    /// `HDMI-A-1`, `DP-1`, `card1-DP-1`).
     pub(crate) fn from_connector_name(name: &str) -> Self {
-        let lower = name.trim().to_ascii_lowercase();
+        let lower = canonical_connector_name(name).to_ascii_lowercase();
         if lower.starts_with("dsi") || lower.starts_with("edp") {
             Self::InternalDsi
         } else if lower.starts_with("hdmi") {
@@ -80,6 +128,32 @@ impl DisplayMode {
     pub(crate) const fn is_valid(self) -> bool {
         self.width > 0 && self.height > 0 && self.refresh_hz > 0
     }
+
+    /// Clamp a display mode into safe dock DP/HDMI bounds
+    /// (`640x480@24Hz`..=`3840x2160@120Hz`), falling back to `1920x1080@60Hz`
+    /// when invalid (`0` width, height, or refresh).
+    pub(crate) const fn clamped_for_dock(self) -> Self {
+        if !self.is_valid() {
+            return Self::EXTERNAL_DEFAULT_1080P_60;
+        }
+        Self {
+            width: clamp_u32(self.width, MIN_DISPLAY_WIDTH, MAX_DOCK_WIDTH),
+            height: clamp_u32(self.height, MIN_DISPLAY_HEIGHT, MAX_DOCK_HEIGHT),
+            refresh_hz: clamp_u32(self.refresh_hz, MIN_REFRESH_HZ, MAX_DOCK_REFRESH_HZ),
+        }
+    }
+
+    /// Clamp `self` against an explicit upper-bound mode (e.g. an output's
+    /// maximum supported mode), while preserving safe dock floor/ceiling bounds.
+    pub(crate) const fn clamp_to_bounds(self, max_mode: Self) -> Self {
+        let m = self.clamped_for_dock();
+        let cap = max_mode.clamped_for_dock();
+        Self {
+            width: clamp_u32(m.width, MIN_DISPLAY_WIDTH, cap.width),
+            height: clamp_u32(m.height, MIN_DISPLAY_HEIGHT, cap.height),
+            refresh_hz: clamp_u32(m.refresh_hz, MIN_REFRESH_HZ, cap.refresh_hz),
+        }
+    }
 }
 
 /// Scaling mode for Gamescope / Big Picture presentation.
@@ -108,7 +182,7 @@ impl ExternalDisplayKey {
     }
 
     pub(crate) fn connector(connector_id: &str) -> Self {
-        Self(format!("conn:{}", connector_id.trim()))
+        Self(format!("conn:{}", canonical_connector_name(connector_id)))
     }
 
     pub(crate) fn from_output(output: &ConnectedOutput) -> Self {
@@ -180,6 +254,26 @@ impl ConnectedOutput {
             supports_hdr: false,
             supports_vrr: false,
             audio_sink: None,
+        }
+    }
+
+    /// Convenience constructor for Odin 3's USB-C DisplayPort alt-mode dock
+    /// output (`card1-DP-1`).
+    pub(crate) fn external_dp_card1(
+        edid_id: Option<&str>,
+        preferred_mode: Option<DisplayMode>,
+        audio_sink: Option<&str>,
+    ) -> Self {
+        Self {
+            connector_id: DOCK_DP_CONNECTOR.to_string(),
+            edid_id: edid_id.map(str::to_string),
+            friendly_name: Some("USB-C Dock DisplayPort".to_string()),
+            connected: true,
+            internal: false,
+            preferred_mode: preferred_mode.map(DisplayMode::clamped_for_dock),
+            supports_hdr: false,
+            supports_vrr: false,
+            audio_sink: audio_sink.map(str::to_string),
         }
     }
 
@@ -273,7 +367,7 @@ impl ExternalDisplayProfile {
         Self {
             key,
             connector_id: connector_id.into(),
-            mode: if mode.is_valid() { mode } else { DisplayMode::EXTERNAL_DEFAULT_1080P_60 },
+            mode: mode.clamped_for_dock(),
             scaling: ScalingMode::Auto,
             overscan_percent: 0,
             hdr_enabled: false,
@@ -288,9 +382,7 @@ impl ExternalDisplayProfile {
 
     pub(crate) fn sanitized(mut self) -> Self {
         self.overscan_percent = Self::clamp_overscan(self.overscan_percent);
-        if !self.mode.is_valid() {
-            self.mode = DisplayMode::EXTERNAL_DEFAULT_1080P_60;
-        }
+        self.mode = self.mode.clamped_for_dock();
         self
     }
 
@@ -302,8 +394,9 @@ impl ExternalDisplayProfile {
     ) -> Self {
         let mode = preserved
             .dock_mode_override()
-            .or_else(|| output.preferred_mode.filter(|m| m.is_valid()))
-            .unwrap_or(DisplayMode::EXTERNAL_DEFAULT_1080P_60);
+            .or_else(|| output.preferred_mode.filter(|m| m.is_valid()).map(DisplayMode::clamped_for_dock))
+            .unwrap_or(DisplayMode::EXTERNAL_DEFAULT_1080P_60)
+            .clamped_for_dock();
         Self {
             key: output.profile_key(),
             connector_id: output.connector_id.clone(),
@@ -334,7 +427,7 @@ impl PreservedDockGraphics {
             return None;
         }
         let refresh_hz = self.dock_refresh_hz.filter(|&hz| hz > 0).unwrap_or(60);
-        Some(DisplayMode::new(width, height, refresh_hz))
+        Some(DisplayMode::new(width, height, refresh_hz).clamped_for_dock())
     }
 }
 
@@ -519,9 +612,7 @@ impl DockStateMachine {
             let profile = if let Some(remembered) = self.external_profiles.get_mut(&key) {
                 remembered.overscan_percent =
                     ExternalDisplayProfile::clamp_overscan(remembered.overscan_percent);
-                if !remembered.mode.is_valid() {
-                    remembered.mode = DisplayMode::EXTERNAL_DEFAULT_1080P_60;
-                }
+                remembered.mode = remembered.mode.clamped_for_dock();
                 remembered.clone()
             } else {
                 let created = ExternalDisplayProfile::from_output_and_defaults(
@@ -542,18 +633,28 @@ impl DockStateMachine {
 
             let new_mode =
                 DockMode::Docked { key, connector_id: external.connector_id.clone() };
-            let new_plan = Self::plan_for_external(
+            let mut new_plan = Self::plan_for_external(
                 &profile,
                 &external.connector_id,
                 audio_sink,
                 self.preserved_graphics.auto_hdr,
             );
+            // Gate active HDR/VRR output on the connected display's actual
+            // capabilities without mutating the remembered profile.
+            new_plan.hdr_enabled = profile.hdr_enabled && external.supports_hdr;
+            new_plan.vrr_enabled = profile.vrr_enabled && external.supports_vrr;
 
             self.mode = new_mode;
             self.active_plan = new_plan;
         } else {
             if let Some(snapshot) = self.saved_handheld_snapshot.take() {
                 self.handheld_profile = snapshot;
+            }
+            if !self.handheld_profile.mode.is_valid() {
+                self.handheld_profile.mode = DisplayMode::HANDHELD_1080P_120;
+            }
+            if self.handheld_profile.connector_id.trim().is_empty() {
+                self.handheld_profile.connector_id = HANDHELD_CONNECTOR.to_string();
             }
 
             let connector_id = connected_outputs
@@ -594,9 +695,9 @@ impl DockStateMachine {
             if let Some(same_key) = externals.iter().copied().find(|o| o.profile_key() == *key) {
                 return Some(same_key);
             }
-            if let Some(same_conn) =
-                externals.iter().copied().find(|o| o.connector_id == *connector_id)
-            {
+            if let Some(same_conn) = externals.iter().copied().find(|o| {
+                canonical_connector_name(&o.connector_id) == canonical_connector_name(connector_id)
+            }) {
                 return Some(same_conn);
             }
         }
@@ -664,7 +765,7 @@ impl DockStateMachine {
                 connector_id: connector_id.to_string(),
             },
             connector_id: connector_id.to_string(),
-            display_mode: profile.mode,
+            display_mode: profile.mode.clamped_for_dock(),
             scaling: profile.scaling,
             overscan_percent: ExternalDisplayProfile::clamp_overscan(profile.overscan_percent),
             hdr_enabled: profile.hdr_enabled,
@@ -672,6 +773,88 @@ impl DockStateMachine {
             audio_sink,
             auto_hdr_preserved,
         }
+    }
+
+    /// Atomically persist the dock profile state machine to `path` (write to
+    /// sibling temporary file, `sync_all`, rename) so hotplug profiles survive
+    /// sudden power loss or compositor restarts.
+    pub(crate) fn save_to_path(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let payload = serde_json::to_vec_pretty(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+        let pid = std::process::id();
+        let seq = DOCK_PROFILE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("dock_profiles.json");
+        let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+
+        let write_result = (|| -> io::Result<()> {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(&payload)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+            if let Err(err) = fs::rename(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            if let Err(err) = fs::rename(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Load a persisted [`DockStateMachine`] from `path` and sanitize all
+    /// remembered external profiles (clamping out-of-range resolutions, refresh
+    /// rates, and overscan percentages).
+    pub(crate) fn load_from_path(path: &Path) -> io::Result<Self> {
+        let raw = fs::read_to_string(path)?;
+        let mut machine: Self = serde_json::from_str(&raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        for profile in machine.external_profiles.values_mut() {
+            profile.overscan_percent =
+                ExternalDisplayProfile::clamp_overscan(profile.overscan_percent);
+            profile.mode = profile.mode.clamped_for_dock();
+        }
+        if !machine.handheld_profile.mode.is_valid() {
+            machine.handheld_profile.mode = DisplayMode::HANDHELD_1080P_120;
+        }
+        if machine.handheld_profile.connector_id.trim().is_empty() {
+            machine.handheld_profile.connector_id = HANDHELD_CONNECTOR.to_string();
+        }
+        if matches!(machine.mode, DockMode::Docked { .. }) {
+            machine.active_plan.display_mode = machine.active_plan.display_mode.clamped_for_dock();
+            machine.active_plan.overscan_percent =
+                ExternalDisplayProfile::clamp_overscan(machine.active_plan.overscan_percent);
+        }
+        Ok(machine)
     }
 }
 
@@ -1004,5 +1187,117 @@ mod tests {
         let decoded: DockStateMachine =
             serde_json::from_str(&json).expect("deserialize DockStateMachine");
         assert_eq!(decoded, machine);
+    }
+
+    #[test]
+    fn card1_dp1_connector_classification_and_canonical_key() {
+        assert_eq!(canonical_connector_name("card1-DP-1"), "DP-1");
+        assert_eq!(canonical_connector_name("card1-DSI-1"), "DSI-1");
+        assert_eq!(canonical_connector_name("card0-HDMI-A-1"), "HDMI-A-1");
+        assert_eq!(canonical_connector_name("DP-2"), "DP-2");
+        assert_eq!(canonical_connector_name("card-bad"), "card-bad");
+
+        assert_eq!(
+            DisplayConnectorKind::from_connector_name(DOCK_DP_CONNECTOR),
+            DisplayConnectorKind::DisplayPort
+        );
+        assert!(DisplayConnectorKind::from_connector_name(DOCK_DP_CONNECTOR).is_external());
+        assert_eq!(
+            DisplayConnectorKind::from_connector_name("card1-DSI-1"),
+            DisplayConnectorKind::InternalDsi
+        );
+        assert!(!DisplayConnectorKind::from_connector_name("card1-DSI-1").is_external());
+        assert_eq!(
+            DisplayConnectorKind::from_connector_name("card0-HDMI-A-1"),
+            DisplayConnectorKind::Hdmi
+        );
+
+        // DRM `card1-DP-1` and Wayland `DP-1` resolve to the same fallback profile key.
+        assert_eq!(
+            ExternalDisplayKey::connector("card1-DP-1"),
+            ExternalDisplayKey::connector("DP-1")
+        );
+    }
+
+    #[test]
+    fn dock_resolution_and_refresh_clamp_prevents_out_of_range_modes() {
+        // 8K@240Hz is clamped to 4K@120Hz.
+        assert_eq!(
+            DisplayMode::new(7680, 4320, 240).clamped_for_dock(),
+            DisplayMode::new(MAX_DOCK_WIDTH, MAX_DOCK_HEIGHT, MAX_DOCK_REFRESH_HZ)
+        );
+        // Tiny/bogus mode is clamped up to 640x480@24Hz.
+        assert_eq!(
+            DisplayMode::new(100, 50, 5).clamped_for_dock(),
+            DisplayMode::new(MIN_DISPLAY_WIDTH, MIN_DISPLAY_HEIGHT, MIN_REFRESH_HZ)
+        );
+        // Zero dimension falls back to 1080p@60Hz.
+        assert_eq!(
+            DisplayMode::new(0, 1080, 60).clamped_for_dock(),
+            DisplayMode::EXTERNAL_DEFAULT_1080P_60
+        );
+        // Explicit output upper-bound clamping.
+        assert_eq!(
+            DisplayMode::new(3840, 2160, 120).clamp_to_bounds(DisplayMode::new(2560, 1440, 60)),
+            DisplayMode::new(2560, 1440, 60)
+        );
+
+        // PreservedDockGraphics with out-of-range 8K@240Hz returns clamped override without mutation.
+        let preserved = PreservedDockGraphics {
+            auto_hdr: true,
+            hdr_output_enabled: false,
+            dock_resolution: Some((7680, 4320)),
+            dock_refresh_hz: Some(240),
+        };
+        assert_eq!(
+            preserved.dock_mode_override(),
+            Some(DisplayMode::new(3840, 2160, 120))
+        );
+    }
+
+    #[test]
+    fn card1_dp1_hotplug_profile_save_restore_and_atomic_persistence() {
+        let mut machine = DockStateMachine::with_defaults();
+        let dp_key = ExternalDisplayKey::connector(DOCK_DP_CONNECTOR);
+        let mut dp_profile = ExternalDisplayProfile::new(
+            dp_key.clone(),
+            DOCK_DP_CONNECTOR,
+            DisplayMode::new(7680, 4320, 144), // must clamp to 3840x2160@120
+        );
+        dp_profile.set_overscan_percent(25); // must clamp to 10
+        dp_profile.hdr_enabled = true;
+        dp_profile.vrr_enabled = true;
+        machine.upsert_external_profile(dp_profile);
+
+        // Hotplug an SDR/non-VRR monitor on card1-DP-1 with no EDID.
+        let dp_out = ConnectedOutput::external_dp_card1(
+            None,
+            Some(DisplayMode::new(2560, 1440, 60)),
+            Some("alsa_output.dp-1"),
+        );
+        let dock_tx = machine.on_outputs_changed(&[ConnectedOutput::handheld_dsi_120(), dp_out]);
+        assert!(dock_tx.changed);
+        assert_eq!(dock_tx.active_plan.connector_id, DOCK_DP_CONNECTOR);
+        assert_eq!(dock_tx.active_plan.display_mode, DisplayMode::new(3840, 2160, 120));
+        assert_eq!(dock_tx.active_plan.overscan_percent, 10);
+        // Active plan gates HDR/VRR on display capability without erasing remembered profile.
+        assert!(!dock_tx.active_plan.hdr_enabled);
+        assert!(!dock_tx.active_plan.vrr_enabled);
+        assert!(machine.external_profile(&dp_key).unwrap().hdr_enabled);
+
+        // Atomic save and reload preserves profile and sanitizes cleanly.
+        let dir = tempfile::tempdir().unwrap();
+        let save_path = dir.path().join("state").join("dock_profiles.json");
+        machine.save_to_path(&save_path).unwrap();
+        let mut reloaded = DockStateMachine::load_from_path(&save_path).unwrap();
+        assert_eq!(reloaded, machine);
+
+        // Unplug card1-DP-1 -> restores exact handheld DSI-1 1080p@120Hz profile & speakers.
+        let unplug_tx = reloaded.on_outputs_changed(&[ConnectedOutput::handheld_dsi_120()]);
+        assert!(unplug_tx.changed);
+        assert!(!reloaded.is_docked());
+        assert_eq!(unplug_tx.active_plan.connector_id, HANDHELD_CONNECTOR);
+        assert_eq!(unplug_tx.active_plan.display_mode, DisplayMode::HANDHELD_1080P_120);
+        assert_eq!(unplug_tx.active_plan.audio_sink, HANDHELD_DEFAULT_AUDIO_SINK);
     }
 }

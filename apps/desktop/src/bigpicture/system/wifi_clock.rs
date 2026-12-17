@@ -24,6 +24,26 @@ use serde::{Deserialize, Serialize};
 /// or cold-boot-reset RTC.
 pub const BUILD_FLOOR_UTC_SECS: u64 = 1_735_689_600;
 
+/// Maximum sane UTC timestamp (`2100-01-01T00:00:00Z`) accepted when persisting
+/// or loading `clock_anchor.json` so a corrupt RTC spike never permanently
+/// poisons the monotonic anchor.
+pub const MAX_SANE_ANCHOR_UTC_SECS: u64 = 4_102_444_800;
+
+/// Default per-endpoint plain-HTTP `Date:` probe timeout in milliseconds.
+pub const DEFAULT_HTTP_DATE_PROBE_TIMEOUT_MS: u64 = 1_500;
+
+/// Strict upper bound for any single plain-HTTP `Date:` probe timeout in ms.
+pub const MAX_HTTP_DATE_PROBE_TIMEOUT_MS: u64 = 3_000;
+
+/// Multi-region plain-HTTP endpoints whose `Date:` response header can be
+/// queried when TLS verification fails due to cold-boot clock skew.
+pub const PLAIN_HTTP_DATE_FALLBACK_ENDPOINTS: [&str; 4] = [
+    "http://fedoraproject.org/static/hotspot.txt",
+    "http://connectivitycheck.gstatic.com/generate_204",
+    "http://captive.apple.com/hotspot-detect.html",
+    "http://connect.rom.miui.com/generate_204",
+];
+
 /// Allowed backward jitter against the persisted anchor before flagging
 /// [`ClockDiagnosis::ClockBehindAnchor`].
 pub const ANCHOR_BACKWARD_TOLERANCE_SECS: u64 = 60;
@@ -242,7 +262,9 @@ impl ClockGuard {
     pub fn load_anchor(path: &Path) -> Option<ClockAnchor> {
         let raw = fs::read_to_string(path).ok()?;
         let anchor: ClockAnchor = serde_json::from_str(&raw).ok()?;
-        (anchor.last_known_good_utc_secs >= BUILD_FLOOR_UTC_SECS).then_some(anchor)
+        (BUILD_FLOOR_UTC_SECS..=MAX_SANE_ANCHOR_UTC_SECS)
+            .contains(&anchor.last_known_good_utc_secs)
+            .then_some(anchor)
     }
 
     /// Atomically write `clock_anchor.json` (write to sibling temp file, `sync_all`, rename).
@@ -302,10 +324,11 @@ impl ClockGuard {
         Ok(())
     }
 
-    /// Advance and persist the anchor if `utc_secs` is at least [`BUILD_FLOOR_UTC_SECS`]
-    /// and strictly newer than the stored anchor. Returns `Ok(true)` if updated.
+    /// Advance and persist the anchor if `utc_secs` is within
+    /// `[BUILD_FLOOR_UTC_SECS, MAX_SANE_ANCHOR_UTC_SECS]` and strictly newer
+    /// than the stored anchor. Returns `Ok(true)` if updated.
     pub fn record_known_good(&mut self, utc_secs: u64) -> io::Result<bool> {
-        if utc_secs < BUILD_FLOOR_UTC_SECS {
+        if !(BUILD_FLOOR_UTC_SECS..=MAX_SANE_ANCHOR_UTC_SECS).contains(&utc_secs) {
             return Ok(false);
         }
         if self
@@ -331,6 +354,56 @@ impl ClockGuard {
             http_date_utc_secs,
         )
     }
+
+    /// Run [`diagnose_clock`] using this guard's loaded anchor and a
+    /// multi-endpoint plain-HTTP `Date:` header fallback across `raw_http_responses`.
+    pub fn diagnose_with_http_responses(
+        &self,
+        system_utc_secs: u64,
+        raw_http_responses: &[&str],
+    ) -> ClockDiagnosis {
+        let network_utc = parse_http_date_from_multi_endpoints(raw_http_responses);
+        self.diagnose(system_utc_secs, network_utc)
+    }
+}
+
+/// Extract and parse the `Date:` header from raw HTTP response headers into
+/// Unix UTC seconds. Stops at the blank line separating headers from body.
+pub fn parse_http_date_from_headers(raw_headers: &str) -> Option<u64> {
+    for raw_line in raw_headers.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("date")
+            && let Some(utc) = parse_http_date_utc_secs(value.trim())
+        {
+            return Some(utc);
+        }
+    }
+    None
+}
+
+/// Multi-endpoint plain-HTTP `Date:` fallback parser.
+///
+/// Prefers the first response whose parsed `Date:` header is at least
+/// [`BUILD_FLOOR_UTC_SECS`] (ignoring captive-portal or stale-router responses
+/// stuck at 1970/2020), falling back to the first parseable timestamp if all
+/// responses predate the build floor.
+pub fn parse_http_date_from_multi_endpoints(raw_responses: &[&str]) -> Option<u64> {
+    let mut fallback: Option<u64> = None;
+    for raw in raw_responses {
+        if let Some(utc) = parse_http_date_from_headers(raw) {
+            if utc >= BUILD_FLOOR_UTC_SECS {
+                return Some(utc);
+            }
+            if fallback.is_none() {
+                fallback = Some(utc);
+            }
+        }
+    }
+    fallback
 }
 
 /// Parse an RFC 2822 / HTTP `Date` header value into UTC Unix seconds in pure Rust.
@@ -436,7 +509,10 @@ fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
 }
 
 fn parse_tz_offset_secs(s: &str) -> Option<i64> {
-    if s.eq_ignore_ascii_case("GMT") || s.eq_ignore_ascii_case("UTC") || s.eq_ignore_ascii_case("UT")
+    if s.eq_ignore_ascii_case("GMT")
+        || s.eq_ignore_ascii_case("UTC")
+        || s.eq_ignore_ascii_case("UT")
+        || s.eq_ignore_ascii_case("Z")
     {
         return Some(0);
     }
@@ -1076,5 +1152,51 @@ mod tests {
         let open_req = WifiConnectRequest::new("Cafe:Free", WifiSecurity::Open, None, false);
         assert!(!open_req.has_passphrase());
         assert!(format!("{open_req:?}").contains("None"));
+    }
+
+    #[test]
+    fn clock_guard_rejects_corrupt_far_future_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLOCK_ANCHOR_FILENAME);
+        let mut guard = ClockGuard::new(path.clone());
+
+        // Reject absurd future timestamp past 2100 so a corrupt RTC never poisons anchor.
+        assert!(!guard.record_known_good(MAX_SANE_ANCHOR_UTC_SECS + 1).unwrap());
+        assert_eq!(guard.anchor_utc_secs(), None);
+        assert!(!path.exists());
+
+        // Even if written on disk manually, load_anchor refuses it.
+        ClockGuard::save_anchor_atomic(&path, MAX_SANE_ANCHOR_UTC_SECS + 3600).unwrap();
+        assert_eq!(ClockGuard::load_anchor(&path), None);
+    }
+
+    #[test]
+    fn multi_endpoint_http_date_header_fallback_skips_stale_and_body_dates() {
+        assert_eq!(PLAIN_HTTP_DATE_FALLBACK_ENDPOINTS.len(), 4);
+        assert!(DEFAULT_HTTP_DATE_PROBE_TIMEOUT_MS <= MAX_HTTP_DATE_PROBE_TIMEOUT_MS);
+
+        let body_only = "HTTP/1.1 200 OK\r\n\r\nDate: Thu, 17 Dec 2026 04:10:00 GMT\r\n";
+        assert_eq!(parse_http_date_from_headers(body_only), None);
+
+        let stale_router = "HTTP/1.1 302 Found\r\nDate: Thu, 01 Jan 1970 08:00:00 GMT\r\n\r\n";
+        let valid_resp = "HTTP/1.1 204 No Content\r\nDate: Thu, 17 Dec 2026 04:10:00 Z\r\n\r\n";
+        assert_eq!(
+            parse_http_date_from_multi_endpoints(&[body_only, stale_router, valid_resp]),
+            Some(1_797_480_600)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let guard = ClockGuard::new(dir.path().join(CLOCK_ANCHOR_FILENAME));
+        // Local clock stuck at 2026-10-18 00:00:08 UTC (Odin 3 cold-boot epoch) with no anchor yet.
+        let cold_boot_utc = 1_792_281_608;
+        let diag = guard.diagnose_with_http_responses(cold_boot_utc, &[body_only, stale_router, valid_resp]);
+        assert_eq!(
+            diag,
+            ClockDiagnosis::ClockSkewedVsNetwork {
+                system_utc_secs: cold_boot_utc,
+                network_utc_secs: 1_797_480_600,
+                delta_secs: cold_boot_utc as i64 - 1_797_480_600,
+            }
+        );
     }
 }
