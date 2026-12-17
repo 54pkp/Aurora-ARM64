@@ -271,7 +271,7 @@ fn handheld_and_docked_layouts_keep_controls_on_screen() {
                 ..Default::default()
             },
             |ui| {
-                assert!(!display::draw(
+                assert!(!display::draw_with_gyro(
                     ui,
                     &Theme::default(),
                     scale,
@@ -279,8 +279,9 @@ fn handheld_and_docked_layouts_keep_controls_on_screen() {
                     &view,
                     sample.calibration,
                     false,
-                    false
-                ));
+                    false,
+                    None,
+                ).0);
             },
         );
         assert!(output.shapes.len() > 40);
@@ -438,7 +439,7 @@ fn motion_reason_variants_render_within_bounds_at_handheld_and_docked_sizes() {
                     ..Default::default()
                 },
                 |ui| {
-                    assert!(!display::draw(
+                    assert!(!display::draw_with_gyro(
                         ui,
                         &Theme::default(),
                         scale,
@@ -446,8 +447,9 @@ fn motion_reason_variants_render_within_bounds_at_handheld_and_docked_sizes() {
                         &view,
                         sample.calibration,
                         false,
-                        false
-                    ));
+                        false,
+                        None,
+                    ).0);
                 },
             );
             assert!(output.shapes.len() > 40);

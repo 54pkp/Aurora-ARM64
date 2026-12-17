@@ -233,20 +233,6 @@ pub fn paint_footer_backdrop(
     visual_rect
 }
 
-/// Paint a split Steam Game Mode footer bar:
-/// - Left side: `STEAM Menu` prompt (when present) + optional contextual `left_text` hint.
-/// - Right side: contextual page prompts (`A`/`B`/`X`/`Y`/`QAM`).
-/// Returns `(hint_index, hit_rect)` for every rendered prompt.
-pub fn paint_contextual_footer_bar(
-    p: &Painter,
-    m: &FooterMetrics,
-    prompts: &[ContextualPrompt<'_>],
-    left_text: &str,
-    scale: f32,
-) -> Vec<(usize, Rect)> {
-    paint_contextual_footer_bar_styled(p, m, prompts, left_text, scale, false, false)
-}
-
 /// Paint a split Steam Game Mode `.BasicFooter` bar with explicit QAM / high-contrast
 /// backdrop selection (`rgba(0,0,0,0.55)` translucent vs `#000000` in QAM / high-contrast).
 pub fn paint_contextual_footer_bar_styled(
@@ -1160,7 +1146,7 @@ mod tests {
         ];
         let mut rects = Vec::new();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            rects = paint_contextual_footer_bar(ui.painter(), &layout.footer, &prompts, "LB / RB  Switch tabs", 1.0);
+            rects = paint_contextual_footer_bar_styled(ui.painter(), &layout.footer, &prompts, "LB / RB  Switch tabs", 1.0, false, false);
         });
         out.textures_delta.clear();
         assert_eq!(rects.len(), 3);
@@ -1255,7 +1241,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let p = ui.painter();
             paint_top_header_with_opacity(p, &layout.header, &header_state, f32::NAN, HEADER_DEFAULT_BG_OPACITY);
-            let _ = paint_contextual_footer_bar(p, &layout.footer, &prompts, "", f32::NAN);
+            let _ = paint_contextual_footer_bar_styled(p, &layout.footer, &prompts, "", f32::NAN, false, false);
             paint_download_pill(p, layout.header.search_pill_rect, "50%", f32::NAN, false, f32::NAN);
             paint_bluetooth_icon(p, layout.header.wifi_rect, true, f32::NAN);
         });
@@ -1278,7 +1264,7 @@ mod tests {
         assert_eq!(visual.bottom(), layout.footer.bar_rect.bottom());
 
         let mut out_std = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            let _ = paint_contextual_footer_bar(ui.painter(), &layout.footer, &prompts, "", 1.0);
+            let _ = paint_contextual_footer_bar_styled(ui.painter(), &layout.footer, &prompts, "", 1.0, false, false);
         });
         out_std.textures_delta.clear();
         let first_fill = out_std
