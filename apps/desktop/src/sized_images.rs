@@ -417,6 +417,22 @@ fn blur_all_with(image: &mut ColorImage, resizer: &mut fast_image_resize::Resize
     }
 }
 
+const MAX_PENDING_WAITERS: usize = 4;
+
+fn push_unique_waiter(waiters: &mut Vec<egui::Context>, ctx: &egui::Context) {
+    if waiters.len() >= MAX_PENDING_WAITERS {
+        return;
+    }
+    let ctx_loaders = ctx.loaders();
+    if waiters
+        .iter()
+        .any(|existing| Arc::ptr_eq(&existing.loaders(), &ctx_loaders))
+    {
+        return;
+    }
+    waiters.push(ctx.clone());
+}
+
 impl ImageLoader for SizedLoader {
     fn id(&self) -> &str {
         egui::generate_loader_id!(SizedLoader)
@@ -437,9 +453,7 @@ impl ImageLoader for SizedLoader {
             let mut expired_failed = false;
             match map.get_mut(uri) {
                 Some(Entry::Pending(waiters)) => {
-                    if waiters.len() < 4 {
-                        waiters.push(ctx.clone());
-                    }
+                    push_unique_waiter(waiters, ctx);
                     return Ok(ImagePoll::Pending { size: None });
                 }
                 Some(Entry::Ready(image, at)) => {
@@ -745,5 +759,29 @@ mod tests {
             ),
             "multiple egui::Context installs must share the exact same SizedLoader instance"
         );
+    }
+
+    #[test]
+    fn pending_waiters_deduplicate_repeated_root_polls_before_hitting_cap() {
+        let root = egui::Context::default();
+        let overlay = egui::Context::default();
+        let mut waiters = Vec::new();
+
+        // Repeated polls from the root context must occupy only a single slot.
+        for _ in 0..8 {
+            push_unique_waiter(&mut waiters, &root);
+        }
+        assert_eq!(waiters.len(), 1);
+
+        // An overlay context arriving later must still register cleanly.
+        push_unique_waiter(&mut waiters, &overlay);
+        push_unique_waiter(&mut waiters, &overlay);
+        assert_eq!(waiters.len(), 2);
+
+        // Distinct contexts remain bounded at MAX_PENDING_WAITERS (4).
+        for _ in 0..4 {
+            push_unique_waiter(&mut waiters, &egui::Context::default());
+        }
+        assert_eq!(waiters.len(), MAX_PENDING_WAITERS);
     }
 }

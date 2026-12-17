@@ -556,7 +556,6 @@ fn evaluate_original_map_convergence(
     }
 }
 
-#[allow(dead_code)]
 fn spawn_busctl_argv(argv: Vec<String>) {
     let Some((program, args)) = argv.split_first() else {
         return;
@@ -593,7 +592,6 @@ fn spawn_busctl_argv(argv: Vec<String>) {
 /// Apply an InputPlumber v0.83.0 virtual controller target via a custom
 /// dispatcher and return an RAII [`TargetSwitchGuard`] that restores the
 /// previous target (read strictly read-only from `conf_path`) on drop.
-#[allow(dead_code)]
 pub(crate) fn apply_virtual_controller_target_with<F>(
     composite_path: &str,
     conf_path: &std::path::Path,
@@ -620,7 +618,6 @@ where
 /// Apply an InputPlumber v0.83.0 virtual controller target via background
 /// `busctl` without blocking UI threads, returning an RAII [`TargetSwitchGuard`]
 /// that restores the previous `/etc/armada/controller.conf` target on drop.
-#[allow(dead_code)]
 pub(crate) fn apply_virtual_controller_target(
     target: ArmadaControllerTarget,
 ) -> TargetSwitchGuard {

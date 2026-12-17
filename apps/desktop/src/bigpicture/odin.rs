@@ -97,6 +97,26 @@ struct WarmLayer {
     next: Arc<Mutex<Option<Instant>>>,
 }
 
+fn emulated_to_armada_target(
+    device: client::pads::emulation::EmulatedDevice,
+) -> controller_target::ArmadaControllerTarget {
+    use client::pads::emulation::EmulatedDevice;
+    use controller_target::ArmadaControllerTarget;
+    match device {
+        EmulatedDevice::DeckUhid => ArmadaControllerTarget::DeckUhid,
+        EmulatedDevice::XboxSeries => ArmadaControllerTarget::XboxSeries,
+        EmulatedDevice::Xbox360 => ArmadaControllerTarget::Xb360,
+        EmulatedDevice::DualSense => ArmadaControllerTarget::Ds5,
+    }
+}
+
+fn should_apply_game_virtual_target(
+    desired: controller_target::ArmadaControllerTarget,
+    baseline: controller_target::ArmadaControllerTarget,
+) -> bool {
+    desired != baseline
+}
+
 #[derive(Default)]
 pub(super) struct GameMenu {
     test: Option<mpsc::Receiver<ProbeEvent>>,
@@ -104,6 +124,7 @@ pub(super) struct GameMenu {
     paused: bool,
     game: Playback,
     controller: Option<bridge::Bridge>,
+    target_guard: Option<controller_target::TargetSwitchGuard>,
     drawer: Option<Drawer>,
     toast_layer: Option<ToastOverlay>,
     warm: Option<WarmLayer>,
@@ -953,8 +974,8 @@ impl Drop for ToastOverlay {
 }
 
 impl ToastOverlay {
-    fn open(main: &Context, app: &SteamApp, owner_id: u32) -> std::io::Result<Self> {
-        let host = Host::open(main.clone(), Some(Owner::Game(owner_id)), false)?;
+    fn open(main: &Context, app: &SteamApp) -> std::io::Result<Self> {
+        let host = Host::open_passive(main.clone(), false)?;
         let ctx = Context::default();
         let t = &app.prefs.theme;
         ui::install_fonts_for_theme(&ctx, false, t.weight_preset, None);
@@ -1126,20 +1147,35 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         state.game = target;
         state.retry.reset();
         state.toast_retry.reset();
+        // Drop any active per-game target switch guard first so the previous
+        // InputPlumber target restores before returning to Idle or switching games.
+        state.target_guard = None;
         if target == Playback::Idle {
             state.warm = None;
             if state.drawer.is_none() {
                 state.controller = None;
             }
-        } else if state.controller.is_none() {
-            match bridge::Bridge::start(main) {
-                Ok(bridge) => {
-                    state.controller = Some(bridge);
-                    state.retry.on_started();
+        } else {
+            if let Some(app_id) = target.profile() {
+                let desired =
+                    emulated_to_armada_target(super::settings::game_input::virtual_target(app_id));
+                let baseline = controller_target::read_previous_target_or_default(
+                    std::path::Path::new(controller_target::ARMADA_CONTROLLER_CONF_PATH),
+                );
+                if should_apply_game_virtual_target(desired, baseline) {
+                    state.target_guard = Some(plumber::apply_virtual_controller_target(desired));
                 }
-                Err(e) => {
-                    eprintln!("aurora-menu-input: {e}");
-                    failed = true;
+            }
+            if state.controller.is_none() {
+                match bridge::Bridge::start(main) {
+                    Ok(bridge) => {
+                        state.controller = Some(bridge);
+                        state.retry.on_started();
+                    }
+                    Err(e) => {
+                        eprintln!("aurora-menu-input: {e}");
+                        failed = true;
+                    }
                 }
             }
         }
@@ -1426,12 +1462,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     if layer.toast_layer.is_none() && want_toast_layer {
         let now = Instant::now();
         if layer.toast_retry.should_retry(now) || layer.toast_retry.remaining(now).is_none() {
-            let owner_id = playing
-                .profile()
-                .or_else(|| app.overlay.game.map(|(id, _)| id))
-                .filter(|&id| id != 0)
-                .unwrap_or(1);
-            match ToastOverlay::open(main, app, owner_id) {
+            match ToastOverlay::open(main, app) {
                 Ok(tl) => {
                     layer.toast_layer = Some(tl);
                     layer.toast_retry.on_started();
@@ -1761,5 +1792,29 @@ mod tests {
             10.0,
         );
         assert_eq!(fallback, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn emulated_device_maps_exhaustively_to_armada_targets_and_skips_noop_switch() {
+        use client::pads::emulation::EmulatedDevice;
+        use controller_target::ArmadaControllerTarget;
+
+        assert_eq!(emulated_to_armada_target(EmulatedDevice::DeckUhid), ArmadaControllerTarget::DeckUhid);
+        assert_eq!(emulated_to_armada_target(EmulatedDevice::XboxSeries), ArmadaControllerTarget::XboxSeries);
+        assert_eq!(emulated_to_armada_target(EmulatedDevice::Xbox360), ArmadaControllerTarget::Xb360);
+        assert_eq!(emulated_to_armada_target(EmulatedDevice::DualSense), ArmadaControllerTarget::Ds5);
+
+        assert!(!should_apply_game_virtual_target(
+            ArmadaControllerTarget::DeckUhid,
+            ArmadaControllerTarget::DeckUhid,
+        ));
+        assert!(should_apply_game_virtual_target(
+            ArmadaControllerTarget::Ds5,
+            ArmadaControllerTarget::DeckUhid,
+        ));
+        assert!(should_apply_game_virtual_target(
+            ArmadaControllerTarget::Xb360,
+            ArmadaControllerTarget::DeckUhid,
+        ));
     }
 }

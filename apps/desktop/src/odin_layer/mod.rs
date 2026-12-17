@@ -86,14 +86,27 @@ pub(crate) struct Host {
 
 impl Host {
     pub fn open(repaint: egui::Context, keyboard: Option<Owner>, trace: bool) -> io::Result<Self> {
-        Self::spawn(repaint, keyboard, trace, false)
+        Self::spawn(repaint, keyboard, trace, false, false)
     }
 
     pub fn open_warm(repaint: egui::Context, trace: bool) -> io::Result<Self> {
-        Self::spawn(repaint, None, trace, true)
+        Self::spawn(repaint, None, trace, true, false)
     }
 
-    fn spawn(repaint: egui::Context, keyboard: Option<Owner>, trace: bool, warm: bool) -> io::Result<Self> {
+    /// Open a strictly passive overlay surface (no keyboard focus, no seat
+    /// listeners, and an empty `wl_region` input mask) so in-game toasts never
+    /// intercept game touch or pointer input.
+    pub fn open_passive(repaint: egui::Context, trace: bool) -> io::Result<Self> {
+        Self::spawn(repaint, None, trace, false, true)
+    }
+
+    fn spawn(
+        repaint: egui::Context,
+        keyboard: Option<Owner>,
+        trace: bool,
+        warm: bool,
+        passive: bool,
+    ) -> io::Result<Self> {
         let (sender, events) = mpsc::channel();
         let (frames, receiver) = mpsc::sync_channel(8);
         let (wake, socket) = UnixStream::pair()?;
@@ -111,7 +124,7 @@ impl Host {
         };
         std::thread::Builder::new().name("odin-layer".into()).spawn(move || {
             let mut state = state;
-            if let Err(e) = worker(&mut state, socket, receiver, keyboard, warm) {
+            if let Err(e) = worker(&mut state, socket, receiver, keyboard, warm, passive) {
                 if keyboard.is_some() {
                     eprintln!("aurora-layer: private game keyboard unavailable");
                 } else {
@@ -276,8 +289,10 @@ fn worker(
     frames: Receiver<Work>,
     keyboard: Option<Owner>,
     warm: bool,
+    passive: bool,
 ) -> Result<()> {
     use std::io::Read;
+    let policy = SurfaceInputPolicy::for_mode(passive, keyboard.is_some());
     let (target, conn) = if let Some(owner) = keyboard {
         Guard::connect(owner)?
     } else {
@@ -287,7 +302,7 @@ fn worker(
     let q = queue.handle();
     let compositor: wl_compositor::WlCompositor = globals.bind(&q, 1..=5, ())?;
     let shell: ZwlrLayerShellV1 = globals.bind(&q, 1..=4, ())?;
-    let namespace = if keyboard.is_some() { "aurora-game-keyboard" } else { "aurora-game-menu" };
+    let namespace = policy.namespace;
     let mut renderer: Option<egl::Renderer<'_>> = None;
     let mut presentation: Option<Option<wp_presentation::WpPresentation>> = None;
 
@@ -295,7 +310,7 @@ fn worker(
         state.closed = false;
         state.size = None;
         state.seat = Default::default();
-        let seat = seat::bind(&globals, &q);
+        let seat = if policy.bind_seat { seat::bind(&globals, &q) } else { None };
         if target.is_some() {
             let session = text::Session::bind(&globals, seat.as_ref(), &q);
             state.send(Message::Text(session.status()));
@@ -304,12 +319,17 @@ fn worker(
             state.send(Message::Text(text::Status::Unsupported));
         }
         let surface = compositor.create_surface(&q, ());
+        if policy.empty_input_region {
+            let empty = compositor.create_region(&q, ());
+            surface.set_input_region(Some(&empty));
+            empty.destroy();
+        }
         let layer = shell.get_layer_surface(&surface, None, Layer::Overlay, namespace.into(), &q, ());
         layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
         layer.set_size(0, 0);
         layer.set_exclusive_zone(-1);
-        // Taking keyboard focus would deactivate the game's text-input-v3 field.
-        layer.set_keyboard_interactivity(if keyboard.is_some() {
+        // Passive toasts and game keyboards must never take keyboard focus.
+        layer.set_keyboard_interactivity(if policy.keyboard_interactivity_none {
             KeyboardInteractivity::None
         } else {
             KeyboardInteractivity::Exclusive
@@ -567,6 +587,41 @@ fn worker(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SurfaceInputPolicy {
+    namespace: &'static str,
+    keyboard_interactivity_none: bool,
+    empty_input_region: bool,
+    bind_seat: bool,
+}
+
+impl SurfaceInputPolicy {
+    fn for_mode(passive: bool, keyboard: bool) -> Self {
+        if passive {
+            Self {
+                namespace: "aurora-game-toast",
+                keyboard_interactivity_none: true,
+                empty_input_region: true,
+                bind_seat: false,
+            }
+        } else if keyboard {
+            Self {
+                namespace: "aurora-game-keyboard",
+                keyboard_interactivity_none: true,
+                empty_input_region: false,
+                bind_seat: true,
+            }
+        } else {
+            Self {
+                namespace: "aurora-game-menu",
+                keyboard_interactivity_none: false,
+                empty_input_region: false,
+                bind_seat: true,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TeardownPlan {
     release_interactivity_and_regions: bool,
     unmap_null_buffer: bool,
@@ -604,7 +659,38 @@ fn mark_teardown(stage: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::TeardownPlan;
+    use super::{SurfaceInputPolicy, TeardownPlan};
+
+    #[test]
+    fn passive_toast_surface_sets_empty_input_region_and_skips_seat_and_keyboard_grab() {
+        assert_eq!(
+            SurfaceInputPolicy::for_mode(true, false),
+            SurfaceInputPolicy {
+                namespace: "aurora-game-toast",
+                keyboard_interactivity_none: true,
+                empty_input_region: true,
+                bind_seat: false,
+            }
+        );
+        assert_eq!(
+            SurfaceInputPolicy::for_mode(false, true),
+            SurfaceInputPolicy {
+                namespace: "aurora-game-keyboard",
+                keyboard_interactivity_none: true,
+                empty_input_region: false,
+                bind_seat: true,
+            }
+        );
+        assert_eq!(
+            SurfaceInputPolicy::for_mode(false, false),
+            SurfaceInputPolicy {
+                namespace: "aurora-game-menu",
+                keyboard_interactivity_none: false,
+                empty_input_region: false,
+                bind_seat: true,
+            }
+        );
+    }
 
     #[test]
     fn teardown_plan_unmaps_mapped_layers_and_releases_regions_for_scanout_recovery() {
