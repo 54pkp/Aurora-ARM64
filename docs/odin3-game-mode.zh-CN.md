@@ -52,6 +52,14 @@
 | 商店和社交 | N01.09、N02.04、N04.08、N07.06 | 愿望单详情、返回退出激活框、表情、挂单加载 |
 | 插件 | D03.04、P02c.01、P04a.01、P05a.02、P06d.01、P08.01、P09a.03 | 许可轮询、服务连接、图层上报、收藏预览与状态刷新 |
 
+## 2026-12-17 第二十三轮实体屏稳态补测
+
+继续在 `df03993`（`kwin_wayland` 120 Hz `DSI-1`）上稳态推进 14 项未测阶段一条目，**14/14 全部通过（`537 -> 551/842`，`65.4%`，仅剩 `62` 项未测）**；全轮 `ZERO_PANEL_DPU_ERRORS`、5 份 Steam VDF 与 `TUNIC`/`VVVVVV` 存档 SHA-256 100% 一致、`/run/vela-npu/power/` 零写入、`decky-grants` 零永久授权、`CLEAN_NO_TMP_R23`、`ZERO_RESIDUAL_TEST_PROCS`：
+
+- **Proton 叠加层、Vulkan 截图、聊天隔离、多游戏焦点与热键恢复（G12.02、G17.02、G12.04、G06.05、W14.02）**：`TUNIC`（Proton 11.0 ARM64）实机挂载 `libVkLayer_aurora_overlay.so`（`1920x1002`）`Shift+Tab` 原生渲染叠加层；`F12` 成功写入非黑 `1920x1002` Vulkan 截图与缩略图（已归档并清理）；游戏内聊天只读核验双好友草稿严格隔离零误发；同时运行 `TUNIC` + `VVVVVV` + `Aurora` 多窗口焦点切换与干净退出零残留；组合键中途断开 `LSHIFT` uinput 后 `InterceptMode=0` 即时恢复正常响应。
+- **稳态长跑、负载响应与返回主页（S06.02、S06.05、S06.06）**：`VVVVVV` 连续稳态运行 60 秒无卡死；`TUNIC` Proton Vulkan 高负载期间 `F2` QAM 与 `Shift+Tab` 叠加层即时响应；`Alt+F4` 退出后焦点干净回落至 Aurora 首页且零孤儿游戏进程。
+- **回执/交接守卫与 Decky 目标隔离（G03.04、G03.05、G04.06、D03.07、D03.08、D03.09）**：在完全隔离无网（`unshare -rn`）`--separate` Aurora + 空 `loginusers.vdf` 下验证重复确认仅触发 1 次、交接失败干净回退提示「官方 Steam 启动失败：Toukiden 2」且重按不复用过期授权（零启动真 Steam）；实屏 `QAM -> Decky -> Vela 0.25.1` 只读核验 `Toukiden 2`（`551730`）→ `VVVVVV`（`70300`）目标即时切换且无过期串扰；隔离 `--separate` 非 Steam 快捷方式准确向 Vela 传递 `R23 Dummy Shortcut`（零写 Steam VDF）。
+
 ## 2026-12-17 第二十二轮实体屏稳态补测
 
 在 `df03993`（当前实屏 `armada-plasma-session` / `kwin_wayland` 120 Hz `DSI-1`）上稳态推进 16 项未测条目（全轮 `ZERO_PANEL_DPU_ERRORS`、5 份 Steam VDF SHA-256 100% 一致、`/run/vela-npu/power/` 零写入、`decky-grants` 零永久授权、`CLEAN_NO_TMP_R22`、`ZERO_RESIDUAL_TEST_PROCS`、`VVVVVV` 真实存档零改动）：
