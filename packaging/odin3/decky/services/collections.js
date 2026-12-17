@@ -74,17 +74,19 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
   function open({id, name, members}, readOnlyRow = false) {
     const source = records;
     const staged = new Set();
+    let currentId = id;
+    let currentMembers = members;
     function current() {
       if (source !== records) throw bridge.failure("collectionStore");
     }
     return Object.freeze({
-      get id() { current(); return id; },
+      get id() { current(); return currentId; },
       get displayName() { current(); return name; },
       bIsDynamic: false,
       apps: Object.freeze({
         has(value) {
           current();
-          return members.has(value) || staged.has(value);
+          return currentMembers.has(value) || staged.has(value);
         },
       }),
       AddApps(additions) {
@@ -98,7 +100,7 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
           if (!parsed) throw bridge.failure("collectionStore.AddApps");
           validated.push(parsed);
         }
-        const combined = new Set([...members, ...staged, ...validated]);
+        const combined = new Set([...currentMembers, ...staged, ...validated]);
         if (combined.size > MAX_SYNC_APPIDS) {
           throw bridge.failure("collectionStore.AddApps");
         }
@@ -110,12 +112,30 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
         if (readOnlyRow || !canWrite() || !cleanName) {
           throw bridge.failure("collectionStore.Save");
         }
-        const appids = [...new Set([...members, ...staged])];
+        const appids = [...new Set([...currentMembers, ...staged])];
         if (appids.length > MAX_SYNC_APPIDS) {
           throw bridge.failure("collectionStore.Save");
         }
-        const ok = await bridge.write("collection_sync_local", {name: cleanName, appids});
-        if (ok !== true) throw bridge.failure("collectionStore.Save");
+        const res = await bridge.write(
+          "collection_sync_local",
+          {name: cleanName, appids},
+          result =>
+            result === true ||
+            (!!result &&
+              typeof result === "object" &&
+              result.ok === true &&
+              typeof result.id === "string" &&
+              result.id.trim().length > 0),
+        );
+        current();
+        if (res && typeof res === "object" && typeof res.id === "string") {
+          currentId = res.id.trim();
+        }
+        currentMembers = new Set(appids);
+        staged.clear();
+        if (currentId !== undefined && records) {
+          records.set(currentId, {id: currentId, name: cleanName, members: currentMembers});
+        }
         return true;
       },
     });

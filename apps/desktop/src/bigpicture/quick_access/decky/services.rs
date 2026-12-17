@@ -744,7 +744,8 @@ pub(super) fn parse_host_action(method: &str, args: &Value) -> Result<HostServic
         "set_compat_tool" => {
             let appid = obj.get("appid").and_then(app_id).ok_or(ServiceError::InvalidArgs)?;
             let name = obj
-                .get("tool_name")
+                .get("tool")
+                .or_else(|| obj.get("tool_name"))
                 .or_else(|| obj.get("strToolName"))
                 .and_then(Value::as_str)
                 .ok_or(ServiceError::InvalidArgs)?;
@@ -972,6 +973,30 @@ pub(super) fn extend(snapshot: &mut Value) {
         &client::app_protons(),
         MAX_BYTES,
     );
+    let apply_resolution = |row: &mut Value| {
+        if row.get("resolution").is_some()
+            || row["private"] == true
+            || row["hidden"] == true
+        {
+            return;
+        }
+        let Some(appid) = row.get("appid").and_then(app_id) else {
+            return;
+        };
+        if let Some(res) = client::runtime_config::get(appid).resolution_override
+            && validate_resolution_str(&res)
+        {
+            row["resolution"] = json!(res);
+        }
+    };
+    if let Some(game) = snapshot.get_mut("game") {
+        apply_resolution(game);
+    }
+    if let Some(apps) = snapshot.get_mut("apps").and_then(Value::as_array_mut) {
+        for row in apps {
+            apply_resolution(row);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1270,6 +1295,13 @@ mod tests {
     fn host_service_actions_validate_apps_router_fetch_and_file_picker() {
         assert_eq!(
             parse_host_action("set_compat_tool", &json!({"appid": 10, "tool_name": "GE-Proton10-34"})),
+            Ok(HostServiceAction::SetCompatTool {
+                appid: 10,
+                tool_name: "GE-Proton10-34".into(),
+            })
+        );
+        assert_eq!(
+            parse_host_action("set_compat_tool", &json!({"appid": 10, "tool": "GE-Proton10-34"})),
             Ok(HostServiceAction::SetCompatTool {
                 appid: 10,
                 tool_name: "GE-Proton10-34".into(),

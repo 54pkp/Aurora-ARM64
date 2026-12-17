@@ -243,12 +243,13 @@ fn validate_local_shelf_upsert<'a>(
 }
 
 /// Upserts a collection strictly inside Aurora's local Shelf (`collections.json`).
-/// NEVER reads or mutates Steam VDFs.
+/// Uses a single batch `Edit::SetMany` / `Edit::CreateMany` atomic write + fsync.
+/// Returns `(shelf_id, member_count)`. NEVER reads or mutates Steam VDFs.
 pub(crate) fn upsert_local_shelf_collection(
     owner: model::SteamId,
     name: &str,
     appids: &[u32],
-) -> Result<usize, String> {
+) -> Result<(String, usize), String> {
     let (trimmed, clean_appids) = validate_local_shelf_upsert(owner, name, appids)?;
     let mut shelf = Shelf::load(owner).map_err(|e| message(e).to_owned())?;
     let wanted_lower = trimmed.to_lowercase();
@@ -257,10 +258,11 @@ pub(crate) fn upsert_local_shelf_collection(
         .iter()
         .position(|g| g.name.to_lowercase() == wanted_lower)
         .map(|idx| shelf.id(idx));
+    let batch: Vec<AppId> = clean_appids.iter().copied().collect();
     if let Some(key) = existing_key {
-        for &appid in &clean_appids {
+        if !batch.is_empty() {
             shelf
-                .apply(owner, Edit::Set(key, appid, true))
+                .apply(owner, Edit::SetMany(key, batch))
                 .map_err(|e| message(e).to_owned())?;
         }
         let count = shelf
@@ -269,14 +271,15 @@ pub(crate) fn upsert_local_shelf_collection(
             .enumerate()
             .find(|(i, _)| shelf.id(*i) == key)
             .map_or(clean_appids.len(), |(_, g)| g.games.len());
-        return Ok(count);
+        return Ok((key.to_string(), count));
     }
 
-    let Some(&first_appid) = clean_appids.iter().next() else {
+    if batch.is_empty() {
         return Err("Collection must include at least one valid game.".to_owned());
-    };
+    }
+    let count = batch.len();
     shelf
-        .apply(owner, Edit::Create(trimmed, first_appid))
+        .apply(owner, Edit::CreateMany(trimmed, batch))
         .map_err(|e| message(e).to_owned())?;
     let key = shelf
         .groups()
@@ -284,12 +287,7 @@ pub(crate) fn upsert_local_shelf_collection(
         .checked_sub(1)
         .map(|i| shelf.id(i))
         .ok_or_else(|| message(Error::Storage).to_owned())?;
-    for &appid in clean_appids.iter().skip(1) {
-        shelf
-            .apply(owner, Edit::Set(key, appid, true))
-            .map_err(|e| message(e).to_owned())?;
-    }
-    Ok(clean_appids.len())
+    Ok((key.to_string(), count))
 }
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, app: AppId) -> f32 {

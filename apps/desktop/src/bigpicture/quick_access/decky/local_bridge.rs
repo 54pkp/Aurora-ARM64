@@ -79,6 +79,29 @@ pub(super) enum LoopbackPolicy {
     /// Listener is an explicitly user-approved local daemon (e.g. Clash Mihomo)
     /// owned by the current user on the declared loopback port.
     UserApprovedDaemon { port: u16 },
+    /// Listener is a root-flagged allowlisted local daemon (strictly
+    /// `Decky Clash ARM64` / `mihomo` / `clash`) verified via `/proc/net/tcp[6]`
+    /// plus world-readable `/proc/<pid>/status`, `/proc/<pid>/comm`, and
+    /// `/proc/<pid>/cmdline` (accepts UID 0 or current effective UID).
+    AllowlistedRootDaemon { plugin_name: String, port: u16 },
+}
+
+fn is_allowlisted_root_clash_plugin(plugin_name: &str) -> bool {
+    matches!(
+        plugin_name.trim(),
+        "Decky Clash ARM64" | "Decky Clash" | "decky-clash" | "decky-clash-arm64"
+    )
+}
+
+fn loopback_policy_for_plugin(plugin_name: &str, port: u16) -> LoopbackPolicy {
+    if is_allowlisted_root_clash_plugin(plugin_name) {
+        LoopbackPolicy::AllowlistedRootDaemon {
+            plugin_name: plugin_name.trim().to_owned(),
+            port,
+        }
+    } else {
+        LoopbackPolicy::UserApprovedDaemon { port }
+    }
 }
 
 #[allow(dead_code)]
@@ -297,6 +320,14 @@ fn is_loopback_proc_ip(ip: &str, ipv6: bool) -> bool {
     }
 }
 
+fn is_wildcard_proc_ip(ip: &str, ipv6: bool) -> bool {
+    if ipv6 {
+        ip == "00000000000000000000000000000000"
+    } else {
+        ip == "00000000"
+    }
+}
+
 #[allow(dead_code)]
 fn read_proc_status_ids(proc_root: &Path, pid: u32) -> Result<(u32, u32), LoopbackVerifyError> {
     let text = fs::read_to_string(proc_root.join(pid.to_string()).join("status"))
@@ -402,11 +433,24 @@ pub(super) fn verify_loopback_listener_in_proc(
     expected_uid: u32,
     policy: &LoopbackPolicy,
 ) -> Result<VerifiedLoopbackListener, LoopbackVerifyError> {
-    if let LoopbackPolicy::UserApprovedDaemon { port } = policy
-        && *port != target.port
-    {
-        return Err(LoopbackVerifyError::ForbiddenPort);
-    }
+    let allow_root_clash = match policy {
+        LoopbackPolicy::UserApprovedDaemon { port } => {
+            if *port != target.port {
+                return Err(LoopbackVerifyError::ForbiddenPort);
+            }
+            false
+        }
+        LoopbackPolicy::AllowlistedRootDaemon { plugin_name, port } => {
+            if *port != target.port {
+                return Err(LoopbackVerifyError::ForbiddenPort);
+            }
+            if !is_allowlisted_root_clash_plugin(plugin_name) {
+                return Err(LoopbackVerifyError::WrongOwner);
+            }
+            true
+        }
+        LoopbackPolicy::PluginOwned { .. } => false,
+    };
 
     let mut matching = Vec::new();
     for (rel, ipv6) in [("net/tcp", false), ("net/tcp6", true)] {
@@ -416,7 +460,9 @@ pub(super) fn verify_loopback_listener_in_proc(
                     if row.port != target.port {
                         continue;
                     }
-                    if !is_loopback_proc_ip(&row.ip, ipv6) {
+                    let ip_allowed = is_loopback_proc_ip(&row.ip, ipv6)
+                        || (allow_root_clash && is_wildcard_proc_ip(&row.ip, ipv6));
+                    if !ip_allowed {
                         return Err(LoopbackVerifyError::AmbiguousListener);
                     }
                     matching.push(row);
@@ -430,18 +476,38 @@ pub(super) fn verify_loopback_listener_in_proc(
     if matching.is_empty() {
         return Err(LoopbackVerifyError::NotListening);
     }
-    if matching.len() > 1 {
+    let listen = if matching.len() == 1 {
+        &matching[0]
+    } else if matching.len() == 2
+        && matching[0].ipv6 != matching[1].ipv6
+        && matching[0].uid == matching[1].uid
+    {
+        // Deduplicate IPv4+IPv6 dual-stack listeners owned by the same UID on
+        // the same port (e.g. mihomo binding 127.0.0.1:9090 + [::1]:9090 or
+        // 0.0.0.0:9090 + [::]:9090).
+        let want_ipv6 = target.host == "::1";
+        matching
+            .iter()
+            .find(|row| row.ipv6 == want_ipv6)
+            .unwrap_or(&matching[0])
+    } else {
         return Err(LoopbackVerifyError::AmbiguousListener);
-    }
-    let listen = &matching[0];
-    if listen.uid != expected_uid {
+    };
+
+    let pid = if listen.uid == expected_uid {
+        let pid = find_pid_for_inode(proc_root, listen.inode)?;
+        let (_, proc_euid) = read_proc_status_ids(proc_root, pid)?;
+        if proc_euid != expected_uid {
+            return Err(LoopbackVerifyError::WrongOwner);
+        }
+        pid
+    } else if listen.uid == 0 && allow_root_clash {
+        procfs::find_allowlisted_root_daemon_pid(proc_root, &["mihomo", "clash"])
+            .map_err(|_| LoopbackVerifyError::WrongOwner)?
+    } else {
         return Err(LoopbackVerifyError::WrongOwner);
-    }
-    let pid = find_pid_for_inode(proc_root, listen.inode)?;
-    let (_, proc_euid) = read_proc_status_ids(proc_root, pid)?;
-    if proc_euid != expected_uid {
-        return Err(LoopbackVerifyError::WrongOwner);
-    }
+    };
+
     if let LoopbackPolicy::PluginOwned { plugin_name } = policy {
         verify_loader_plugin_subtree(proc_root, pid, plugin_name)?;
     }
@@ -718,13 +784,23 @@ impl LoopbackHttpStreams {
     }
 
     /// Execute a single bounded (`<= 4 MiB`) loopback HTTP request against a
-    /// procfs-verified same-UID loopback listener (`port >= 1024 && port != 1337`).
+    /// procfs-verified loopback listener (`port >= 1024 && port != 1337`).
+    #[cfg(test)]
     pub(super) async fn execute_oneshot(
+        req: &LoopbackHttpRequest,
+    ) -> Result<LoopbackHttpResponse, LoopbackVerifyError> {
+        Self::execute_oneshot_for_plugin("", req).await
+    }
+
+    /// Execute a single bounded (`<= 4 MiB`) loopback HTTP request for
+    /// `plugin_name` against a procfs-verified loopback listener.
+    pub(super) async fn execute_oneshot_for_plugin(
+        plugin_name: &str,
         req: &LoopbackHttpRequest,
     ) -> Result<LoopbackHttpResponse, LoopbackVerifyError> {
         let target = parse_loopback_http_target(&req.url)?;
         let verify_target = target.clone();
-        let policy = LoopbackPolicy::UserApprovedDaemon { port: target.port };
+        let policy = loopback_policy_for_plugin(plugin_name, target.port);
         tokio::task::spawn_blocking(move || verify_loopback_listener(&verify_target, &policy))
             .await
             .map_err(|_| LoopbackVerifyError::UnreadableProcfs)??;
@@ -761,16 +837,21 @@ impl LoopbackHttpStreams {
         })
     }
 
-    /// Open a cancellable loopback HTTP/NDJSON stream against a procfs-verified
-    /// same-UID loopback listener. Returns response status/headers immediately
-    /// and forwards bounded (`<= 32 KiB`) UTF-8 chunks onto `tx`, guaranteeing a
-    /// terminal [`LoopbackStreamEvent::Closed`] on EOF, error, or cancellation.
-    pub(super) async fn open_stream(
+    /// Spawn a non-blocking loopback HTTP/NDJSON stream open+pump task so the
+    /// caller's event loop never blocks while procfs verification or response
+    /// headers are in flight. Returns a oneshot receiver yielding the initial
+    /// response headers (or error) while registering an abort handle immediately
+    /// so `close_stream` / `close_all` / `Drop` can cancel even a slow open.
+    pub(super) fn spawn_open_stream(
         &mut self,
+        plugin_name: &str,
         stream_id: u64,
         req: LoopbackHttpRequest,
         tx: tokio::sync::mpsc::Sender<LoopbackStreamEvent>,
-    ) -> Result<LoopbackHttpResponse, LoopbackVerifyError> {
+    ) -> Result<
+        tokio::sync::oneshot::Receiver<Result<LoopbackHttpResponse, LoopbackVerifyError>>,
+        LoopbackVerifyError,
+    > {
         let active = self.active_count();
         if stream_id == 0 || self.active.contains_key(&stream_id) {
             return Err(LoopbackVerifyError::InvalidUrl);
@@ -780,25 +861,58 @@ impl LoopbackHttpStreams {
         }
 
         let target = parse_loopback_http_target(&req.url)?;
-        let verify_target = target.clone();
-        let policy = LoopbackPolicy::UserApprovedDaemon { port: target.port };
-        tokio::task::spawn_blocking(move || verify_loopback_listener(&verify_target, &policy))
-            .await
-            .map_err(|_| LoopbackVerifyError::UnreadableProcfs)??;
-
-        let client = loopback_stream_client().ok_or(LoopbackVerifyError::TransportError)?;
-        let builder = build_http_request(client, &target, &req)?;
-        let mut resp = tokio::time::timeout(STREAM_OPEN_HEADER_TIMEOUT, builder.send())
-            .await
-            .map_err(|_| LoopbackVerifyError::TransportError)?
-            .map_err(|_| LoopbackVerifyError::TransportError)?;
-
-        let status = resp.status().as_u16();
-        let status_text = resp.status().canonical_reason().unwrap_or("").to_owned();
-        let headers = collect_response_headers(resp.headers());
-
+        let policy = loopback_policy_for_plugin(plugin_name, target.port);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let task_tx = tx.clone();
+
         let handle = tokio::spawn(async move {
+            let verify_target = target.clone();
+            let verify_res = tokio::task::spawn_blocking(move || {
+                verify_loopback_listener(&verify_target, &policy)
+            })
+            .await
+            .map_err(|_| LoopbackVerifyError::UnreadableProcfs)
+            .and_then(|res| res);
+            if let Err(err) = verify_res {
+                let _ = ready_tx.send(Err(err));
+                return;
+            }
+
+            let Some(client) = loopback_stream_client() else {
+                let _ = ready_tx.send(Err(LoopbackVerifyError::TransportError));
+                return;
+            };
+            let builder = match build_http_request(client, &target, &req) {
+                Ok(b) => b,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
+            let mut resp = match tokio::time::timeout(STREAM_OPEN_HEADER_TIMEOUT, builder.send()).await {
+                Ok(Ok(resp)) => resp,
+                _ => {
+                    let _ = ready_tx.send(Err(LoopbackVerifyError::TransportError));
+                    return;
+                }
+            };
+
+            let status = resp.status().as_u16();
+            let status_text = resp.status().canonical_reason().unwrap_or("").to_owned();
+            let headers = collect_response_headers(resp.headers());
+
+            if ready_tx
+                .send(Ok(LoopbackHttpResponse {
+                    status,
+                    status_text,
+                    headers,
+                    body: String::new(),
+                }))
+                .is_err()
+            {
+                return;
+            }
+
             let mut pending = Vec::new();
             let mut rate = protocol::RateGate::new(
                 Instant::now(),
@@ -866,13 +980,20 @@ impl LoopbackHttpStreams {
                 tx,
             },
         );
+        Ok(ready_rx)
+    }
 
-        Ok(LoopbackHttpResponse {
-            status,
-            status_text,
-            headers,
-            body: String::new(),
-        })
+    #[cfg(test)]
+    pub(super) async fn open_stream(
+        &mut self,
+        stream_id: u64,
+        req: LoopbackHttpRequest,
+        tx: tokio::sync::mpsc::Sender<LoopbackStreamEvent>,
+    ) -> Result<LoopbackHttpResponse, LoopbackVerifyError> {
+        let ready_rx = self.spawn_open_stream("", stream_id, req, tx)?;
+        ready_rx
+            .await
+            .map_err(|_| LoopbackVerifyError::TransportError)?
     }
 
     pub(super) fn close_stream(&mut self, stream_id: u64) -> bool {
@@ -1234,5 +1355,87 @@ sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid 
             };
             assert_eq!(LoopbackHttpStreams::execute_oneshot(&req).await, Err(expected));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn procfs_accepts_uid0_mihomo_without_fd_and_deduplicates_dual_stack() {
+        let root = tempfile::tempdir().unwrap();
+        let proc = root.path();
+        fs::create_dir_all(proc.join("net")).unwrap();
+        fs::create_dir_all(proc.join("94405")).unwrap();
+
+        // Dual-stack UID-0 listener on 0.0.0.0:9090 (0x2382) + [::]:9090; NO /proc/94405/fd!
+        let tcp = "\
+sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+0: 00000000:2382 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 9001
+";
+        let tcp6 = "\
+sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+0: 00000000000000000000000000000000:2382 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 9002
+";
+        fs::write(proc.join("net/tcp"), tcp).unwrap();
+        fs::write(proc.join("net/tcp6"), tcp6).unwrap();
+
+        fs::write(proc.join("94405/status"), "PPid:\t2095\nUid:\t0\t0\t0\t0\n").unwrap();
+        fs::write(proc.join("94405/comm"), b"mihomo\n").unwrap();
+        fs::write(
+            proc.join("94405/cmdline"),
+            b"/var/home/armada/homebrew/plugins/Decky Clash ARM64/bin/mihomo\0-d\0/tmp\0",
+        )
+        .unwrap();
+
+        let target = parse_loopback_target("http://127.0.0.1:9090/traffic").unwrap();
+        let verified = verify_loopback_listener_in_proc(
+            proc,
+            &target,
+            1000,
+            &LoopbackPolicy::AllowlistedRootDaemon {
+                plugin_name: "Decky Clash ARM64".into(),
+                port: 9090,
+            },
+        )
+        .unwrap();
+        assert_eq!(verified.pid, 94405);
+        assert!(!verified.ipv6);
+
+        // Non-allowlisted plugins (including Odin3 NPU Power) are strictly rejected.
+        assert_eq!(
+            verify_loopback_listener_in_proc(
+                proc,
+                &target,
+                1000,
+                &LoopbackPolicy::AllowlistedRootDaemon {
+                    plugin_name: "Odin3 NPU Power".into(),
+                    port: 9090,
+                },
+            ),
+            Err(LoopbackVerifyError::WrongOwner)
+        );
+        assert_eq!(
+            verify_loopback_listener_in_proc(
+                proc,
+                &target,
+                1000,
+                &LoopbackPolicy::UserApprovedDaemon { port: 9090 },
+            ),
+            Err(LoopbackVerifyError::AmbiguousListener)
+        );
+
+        // Unrelated root daemon (not mihomo/clash) is rejected even for Decky Clash ARM64.
+        fs::write(proc.join("94405/comm"), b"sshd\n").unwrap();
+        fs::write(proc.join("94405/cmdline"), b"/usr/sbin/sshd\0-D\0").unwrap();
+        assert_eq!(
+            verify_loopback_listener_in_proc(
+                proc,
+                &target,
+                1000,
+                &LoopbackPolicy::AllowlistedRootDaemon {
+                    plugin_name: "Decky Clash ARM64".into(),
+                    port: 9090,
+                },
+            ),
+            Err(LoopbackVerifyError::WrongOwner)
+        );
     }
 }

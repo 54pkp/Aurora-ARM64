@@ -718,6 +718,7 @@ const fn is_recoverable_failure(failure: Failure) -> bool {
         failure,
         Failure::Busy
             | Failure::Auth
+            | Failure::NotDeckyService
             | Failure::Timeout
             | Failure::Interrupted
             | Failure::Unreachable
@@ -749,6 +750,9 @@ fn error_text(error: Failure) -> &'static str {
         Failure::Busy => t!("Decky Loader port is occupied by another frontend. Close it and retry."),
         Failure::Unreachable => t!("Could not connect to Decky Loader. Showing local installations."),
         Failure::Auth => t!("Decky Loader rejected authentication. Restart Decky Loader or retry."),
+        Failure::NotDeckyService => {
+            t!("Port 1337 is occupied by a non-Decky service or returned an unexpected response.")
+        }
         Failure::Timeout => t!("Decky Loader did not respond in time."),
         Failure::Invalid => t!("Decky returned an invalid plugin list."),
         Failure::Rejected => t!("Decky Loader rejected the plugin list request."),

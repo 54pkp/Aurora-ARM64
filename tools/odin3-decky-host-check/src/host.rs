@@ -247,8 +247,9 @@ async fn drive(
 
 pub(super) async fn exercise(case: &str, stale: Option<Stale>, png: bool) -> ControllerResult {
     // Isolate each synthetic case from intentional faults provoked by an earlier
-    // case against the same fixture plugin name.
+    // case against the same fixture plugin name and reset any lingering mock server.
     runtime::clear_plugin_recovery(NAME);
+    loader::reset();
     let plugin = Plugin {
         name: NAME.into(),
         version: Some(VERSION.into()),

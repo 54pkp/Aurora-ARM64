@@ -415,18 +415,7 @@ pub(in super::super) fn validate_backend_call(route: &str, args: &[Value]) -> Re
     if !is_allowlisted_backend_route(route) {
         return Err(Failure::Rejected);
     }
-    if args.len() > 8 || super::standard::HostSafetyPolicy::has_forbidden_npu_path_arg(args) {
-        return Err(Failure::Rejected);
-    }
-    if route == "loader/reload_plugin"
-        && args
-            .first()
-            .and_then(Value::as_str)
-            .is_some_and(super::standard::HostSafetyPolicy::is_npu_plugin)
-    {
-        return Err(Failure::Rejected);
-    }
-    Ok(())
+    super::standard::validate_allowlisted_backend_route(route, args)
 }
 
 /// Dispatch an allowlisted, host-confirmed `DeckyBackend.call` route directly
