@@ -17,22 +17,25 @@
 //!    last-played / achievements quick stats row, and right-aligned icon
 //!    buttons (Controller, Properties/Gear, Info, Favorite).
 
-#![allow(dead_code)]
-
 use egui::epaint::Shadow;
+#[cfg(test)]
+use egui::Vec2;
 use egui::{
-    Align2, Color32, CornerRadius, Mesh, Painter, Rect, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Align2, Color32, CornerRadius, Mesh, Painter, Rect, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use ui::{icons, widgets as w};
 
-use super::paint::{MIN_HIT_TARGET_PX, line, radius, text_width};
-use super::steam_sp_tokens::SpPalette;
+#[cfg(test)]
+use super::paint::MIN_HIT_TARGET_PX;
+use super::paint::{line, radius};
+use super::steam_skin::SpPalette;
 
 // ---------------------------------------------------------------------------
 // SteamOS / Steam Deck Game Mode Palette & Geometry Constants
 // ---------------------------------------------------------------------------
 
 /// Deep SteamOS chrome / menu surface (`#0e141b`, `--color-greyneutral-2`).
+#[cfg(test)]
 pub const STEAM_CHROME_DARK: Color32 = SpPalette::GREYNEUTRAL_2;
 /// Primary Steam Game Mode viewport canvas (`#141a21`, `--color-greyneutral-3`).
 pub const STEAM_VIEWPORT_BG: Color32 = SpPalette::GREYNEUTRAL_3;
@@ -62,8 +65,6 @@ pub const STEAM_DECK_VERIFIED: Color32 = SpPalette::PLAY_GREEN;
 pub const STEAM_DECK_PLAYABLE: Color32 = SpPalette::AMBER;
 /// Deck Unsupported muted badge (`#8b929a`).
 pub const STEAM_DECK_UNSUPPORTED: Color32 = SpPalette::GREYNEUTRAL_11;
-/// Favorite star active tint (`#ffc53d`).
-pub const STEAM_FAVORITE_GOLD: Color32 = SpPalette::AMBER;
 
 /// Standard Steam vertical capsule aspect ratio (`2:3`).
 pub const CAPSULE_PORTRAIT_RATIO: f32 = 2.0 / 3.0;
@@ -83,6 +84,7 @@ pub const DETAIL_HERO_HEIGHT_FRACTION: f32 = 0.38;
 // ---------------------------------------------------------------------------
 
 /// Logical viewport metrics derived from physical resolution and DPI scale.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewportMetrics {
     pub physical_width: f32,
@@ -90,6 +92,7 @@ pub struct ViewportMetrics {
     pub scale_factor: f32,
 }
 
+#[cfg(test)]
 impl ViewportMetrics {
     /// Create metrics from physical pixel dimensions and `pixels_per_point`.
     pub fn from_physical(physical_width: f32, physical_height: f32, scale_factor: f32) -> Self {
@@ -375,19 +378,18 @@ pub struct RecentCarouselCardLayout {
     pub badge_rect: Rect,
     pub focused: bool,
     pub is_wide_hero: bool,
-    pub aspect_ratio: f32,
 }
 
 /// Computed geometry for the full Home "Recent Games" carousel section.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecentCarouselLayout {
-    pub viewport: Rect,
+    #[cfg(test)]
     pub backdrop_rect: Rect,
     pub header_rect: Rect,
     pub strip_rect: Rect,
     pub cards: Vec<RecentCarouselCardLayout>,
+    #[cfg(test)]
     pub scroll_offset_x: f32,
-    pub total_content_width: f32,
 }
 
 /// Content data required to paint a single Home "Recent Games" card.
@@ -445,6 +447,7 @@ pub fn compute_recent_carousel_layout(
         vec2(vw, row_h + 36.0 * s),
     );
 
+    #[cfg(test)]
     let backdrop_rect = Rect::from_min_size(
         safe_vp.min,
         vec2(vw, (strip_rect.bottom() + 48.0 * s).min(vh)),
@@ -452,13 +455,13 @@ pub fn compute_recent_carousel_layout(
 
     if card_count == 0 {
         return RecentCarouselLayout {
-            viewport: safe_vp,
+            #[cfg(test)]
             backdrop_rect,
             header_rect,
             strip_rect,
             cards: Vec::new(),
+            #[cfg(test)]
             scroll_offset_x: 0.0,
-            total_content_width: 0.0,
         };
     }
 
@@ -531,18 +534,17 @@ pub fn compute_recent_carousel_layout(
             badge_rect,
             focused: is_focused,
             is_wide_hero: is_focused && expand_t > 0.5,
-            aspect_ratio: ratio,
         });
     }
 
     RecentCarouselLayout {
-        viewport: safe_vp,
+        #[cfg(test)]
         backdrop_rect,
         header_rect,
         strip_rect,
         cards,
+        #[cfg(test)]
         scroll_offset_x: desired_scroll,
-        total_content_width,
     }
 }
 
@@ -648,6 +650,7 @@ pub fn paint_recent_carousel_card(
 // ---------------------------------------------------------------------------
 
 /// SteamOS Library horizontal category tabs in exact display order.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LibraryCategory {
     #[default]
@@ -659,6 +662,7 @@ pub enum LibraryCategory {
     Soundtracks,
 }
 
+#[cfg(test)]
 impl LibraryCategory {
     /// All six Steam Game Mode Library tabs in display order.
     pub const ALL: [Self; 6] = [
@@ -705,6 +709,7 @@ pub enum DeckCompatBadge {
 }
 
 /// Configuration for the Library Tabbed Grid layout calculator.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LibraryGridConfig {
     pub side_margin: f32,
@@ -720,6 +725,7 @@ pub struct LibraryGridConfig {
     pub ui_scale: f32,
 }
 
+#[cfg(test)]
 impl Default for LibraryGridConfig {
     fn default() -> Self {
         Self {
@@ -739,6 +745,7 @@ impl Default for LibraryGridConfig {
 }
 
 /// Layout geometry for one tab in the horizontal Library category bar.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LibraryTabLayout {
     pub category: LibraryCategory,
@@ -750,16 +757,13 @@ pub struct LibraryTabLayout {
 /// Layout geometry for one `2:3` vertical cover cell in the Library grid.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LibraryGridCellLayout {
-    pub index: usize,
-    pub row: usize,
-    pub col: usize,
     pub base_rect: Rect,
     pub focused_rect: Rect,
     pub overlay_strip_rect: Rect,
-    pub focused: bool,
 }
 
 /// Computed layout for the complete Library Tabbed Grid view.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct LibraryGridLayout {
     pub viewport: Rect,
@@ -808,6 +812,7 @@ pub fn responsive_library_columns(content_width: f32, col_gap: f32, ui_scale: f3
 }
 
 /// Compute exact layout rectangles for the Steam-style Library Tabbed Grid.
+#[cfg(test)]
 pub fn compute_library_grid_layout(
     viewport: Rect,
     active_tab: LibraryCategory,
@@ -891,13 +896,9 @@ pub fn compute_library_grid_layout(
             base_rect.max,
         );
         cells.push(LibraryGridCellLayout {
-            index,
-            row,
-            col,
             base_rect,
             focused_rect,
             overlay_strip_rect,
-            focused: focused_index == Some(index),
         });
     }
 
@@ -922,61 +923,6 @@ pub fn compute_library_grid_layout(
         card_size,
         cells,
         total_content_height,
-    }
-}
-
-/// Paint the Steam-style horizontal Library category bar.
-pub fn paint_library_tab_bar(
-    painter: &Painter,
-    layout: &LibraryGridLayout,
-    tab_counts: &[usize; 6],
-    focused_tab: Option<LibraryCategory>,
-) {
-    // Subtle bottom divider rule across the full tab bar.
-    let rule = Rect::from_min_size(
-        pos2(layout.tab_bar_rect.left(), layout.tab_bar_rect.bottom() - 1.0),
-        vec2(layout.tab_bar_rect.width(), 1.0),
-    );
-    painter.rect_filled(rule, CornerRadius::ZERO, STEAM_BORDER);
-
-    for tab in &layout.tabs {
-        let is_focused = focused_tab == Some(tab.category);
-        if is_focused {
-            painter.rect_filled(tab.rect, radius(4.0), STEAM_ELEVATED_FOCUSED);
-            paint_steam_focus_ring(painter, tab.rect, 4.0, 0.9);
-        } else if tab.active {
-            painter.rect_filled(tab.rect, radius(4.0), Color32::from_white_alpha(14));
-        }
-
-        let count = tab_counts[tab.category.index()];
-        let text = if count > 0 {
-            format!("{} ({count})", tab.category.label())
-        } else {
-            tab.category.label().to_string()
-        };
-        let color = if tab.active || is_focused {
-            STEAM_TEXT_PRIMARY
-        } else {
-            STEAM_TEXT_SECONDARY
-        };
-        let font = if tab.active {
-            w::font_bold(15.0)
-        } else {
-            w::font_semibold(15.0)
-        };
-        line(
-            painter,
-            tab.rect.center(),
-            Align2::CENTER_CENTER,
-            &text,
-            font,
-            color,
-            (tab.rect.width() - 12.0).max(12.0),
-        );
-
-        if tab.active {
-            painter.rect_filled(tab.underline_rect, radius(1.5), STEAM_INSTALL_BLUE);
-        }
     }
 }
 
@@ -1105,78 +1051,22 @@ pub fn paint_library_grid_cell(
 // 3. Game Detail Hero & Action Strip
 // ---------------------------------------------------------------------------
 
-/// Primary CTA button style on the Game Detail action strip.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PrimaryCtaKind {
-    /// Bright green `#59bf40` Play button.
-    Play,
-    /// Steam blue `#1a9fff` Install button.
-    Install,
-    /// Steam blue `#1a9fff` Update button.
-    Update,
-    /// Running game Stop button.
-    Stop,
-}
-
-impl PrimaryCtaKind {
-    /// Exact SteamOS background fill color for this CTA.
-    pub const fn fill_color(self) -> Color32 {
-        match self {
-            Self::Play => STEAM_PLAY_GREEN,
-            Self::Install | Self::Update => STEAM_INSTALL_BLUE,
-            Self::Stop => STEAM_ELEVATED_FOCUSED,
-        }
-    }
-
-    /// Phosphor icon glyph paired with the CTA label.
-    pub const fn icon(self) -> &'static str {
-        match self {
-            Self::Play => icons::PLAY,
-            Self::Install => icons::DOWNLOAD,
-            Self::Update => icons::REFRESH,
-            Self::Stop => icons::STOP,
-        }
-    }
-}
-
-/// Right-aligned utility icon buttons on the Game Detail action strip.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DetailIconAction {
-    Controller,
-    Properties,
-    Info,
-    Favorite,
-}
-
-impl DetailIconAction {
-    /// All four right-aligned icon buttons in Steam Game Mode order.
-    pub const ALL: [Self; 4] = [
-        Self::Controller,
-        Self::Properties,
-        Self::Info,
-        Self::Favorite,
-    ];
-
-    pub const fn icon(self) -> &'static str {
-        match self {
-            Self::Controller => icons::CONTROLLER,
-            Self::Properties => icons::GEAR,
-            Self::Info => icons::INFO,
-            Self::Favorite => icons::STAR,
-        }
-    }
-}
-
 /// Configuration for the Game Detail Hero & Action Strip layout calculator.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GameDetailConfig {
     pub hero_height_fraction: f32,
     pub side_margin: f32,
+    #[cfg(test)]
     pub action_strip_height: f32,
+    #[cfg(test)]
     pub cta_width: f32,
+    #[cfg(test)]
     pub cta_height: f32,
+    #[cfg(test)]
     pub icon_button_size: f32,
+    #[cfg(test)]
     pub icon_button_gap: f32,
+    #[cfg(test)]
     pub section_gap: f32,
     pub ui_scale: f32,
 }
@@ -1186,11 +1076,17 @@ impl Default for GameDetailConfig {
         Self {
             hero_height_fraction: DETAIL_HERO_HEIGHT_FRACTION,
             side_margin: 48.0,
+            #[cfg(test)]
             action_strip_height: 76.0,
+            #[cfg(test)]
             cta_width: 212.0,
+            #[cfg(test)]
             cta_height: 50.0,
+            #[cfg(test)]
             icon_button_size: 44.0,
+            #[cfg(test)]
             icon_button_gap: 12.0,
+            #[cfg(test)]
             section_gap: 24.0,
             ui_scale: 1.0,
         }
@@ -1200,15 +1096,18 @@ impl Default for GameDetailConfig {
 /// Computed layout rectangles for the Game Detail Hero & Action Strip screen.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GameDetailLayout {
-    pub viewport: Rect,
     pub hero_rect: Rect,
     pub hero_fade_rect: Rect,
     pub logo_rect: Rect,
+    #[cfg(test)]
     pub action_strip_rect: Rect,
+    #[cfg(test)]
     pub cta_rect: Rect,
-    pub stats_rect: Rect,
+    #[cfg(test)]
     pub stat_slots: [Rect; 3],
-    pub icon_button_rects: [(DetailIconAction, Rect); 4],
+    #[cfg(test)]
+    pub icon_button_rects: [Rect; 4],
+    #[cfg(test)]
     pub body_rect: Rect,
 }
 
@@ -1258,86 +1157,79 @@ pub fn compute_game_detail_layout(
         vec2(logo_w, logo_h),
     );
 
-    // Horizontal action strip immediately below hero.
-    let strip_h = (config.action_strip_height * s).clamp(56.0, vh * 0.22);
-    let action_strip_rect = Rect::from_min_size(
-        pos2(safe_vp.left(), hero_rect.bottom()),
-        vec2(vw, strip_h),
-    );
-    let strip_cy = action_strip_rect.center().y;
+    // Horizontal action strip immediately below hero (used by layout tests).
+    #[cfg(test)]
+    let (action_strip_rect, cta_rect, stat_slots, icon_button_rects, body_rect) = {
+        let strip_h = (config.action_strip_height * s).clamp(56.0, vh * 0.22);
+        let action_strip_rect = Rect::from_min_size(
+            pos2(safe_vp.left(), hero_rect.bottom()),
+            vec2(vw, strip_h),
+        );
+        let strip_cy = action_strip_rect.center().y;
 
-    let cta_h = (config.cta_height * s)
-        .max(MIN_HIT_TARGET_PX)
-        .min((strip_h - 8.0).max(MIN_HIT_TARGET_PX.min(strip_h)));
-    let cta_w = (config.cta_width * s).min(vw * 0.28).max(120.0);
-    let cta_rect = Rect::from_min_size(
-        pos2(safe_vp.left() + side_margin, strip_cy - cta_h * 0.5),
-        vec2(cta_w, cta_h),
-    );
+        let cta_h = (config.cta_height * s)
+            .max(MIN_HIT_TARGET_PX)
+            .min((strip_h - 8.0).max(MIN_HIT_TARGET_PX.min(strip_h)));
+        let cta_w = (config.cta_width * s).min(vw * 0.28).max(120.0);
+        let cta_rect = Rect::from_min_size(
+            pos2(safe_vp.left() + side_margin, strip_cy - cta_h * 0.5),
+            vec2(cta_w, cta_h),
+        );
 
-    let icon_size = (config.icon_button_size * s)
-        .max(MIN_HIT_TARGET_PX)
-        .min((strip_h - 10.0).max(MIN_HIT_TARGET_PX.min(strip_h)));
-    let icon_gap = (config.icon_button_gap * s).max(6.0);
-    let icons_total_w = icon_size * 4.0 + icon_gap * 3.0;
-    let icons_start_x = safe_vp.right() - side_margin - icons_total_w;
+        let icon_size = (config.icon_button_size * s)
+            .max(MIN_HIT_TARGET_PX)
+            .min((strip_h - 10.0).max(MIN_HIT_TARGET_PX.min(strip_h)));
+        let icon_gap = (config.icon_button_gap * s).max(6.0);
+        let icons_total_w = icon_size * 4.0 + icon_gap * 3.0;
+        let icons_start_x = safe_vp.right() - side_margin - icons_total_w;
 
-    let icon_button_rects = [
-        DetailIconAction::Controller,
-        DetailIconAction::Properties,
-        DetailIconAction::Info,
-        DetailIconAction::Favorite,
-    ]
-    .map(|action| {
-        let idx = match action {
-            DetailIconAction::Controller => 0,
-            DetailIconAction::Properties => 1,
-            DetailIconAction::Info => 2,
-            DetailIconAction::Favorite => 3,
-        };
-        let x = icons_start_x + idx as f32 * (icon_size + icon_gap);
-        let r = Rect::from_min_size(pos2(x, strip_cy - icon_size * 0.5), vec2(icon_size, icon_size));
-        (action, r)
-    });
+        let icon_button_rects = [0, 1, 2, 3].map(|idx| {
+            let x = icons_start_x + idx as f32 * (icon_size + icon_gap);
+            Rect::from_min_size(pos2(x, strip_cy - icon_size * 0.5), vec2(icon_size, icon_size))
+        });
 
-    // Quick stats row sits cleanly between CTA and the right-aligned icon buttons.
-    let section_gap = (config.section_gap * s).max(12.0);
-    let stats_left = cta_rect.right() + section_gap;
-    let stats_right = (icons_start_x - section_gap).max(stats_left + 90.0);
-    let stats_h = (44.0 * s).min(strip_h - 8.0).max(28.0);
-    let stats_rect = Rect::from_min_size(
-        pos2(stats_left, strip_cy - stats_h * 0.5),
-        vec2((stats_right - stats_left).max(90.0), stats_h),
-    );
+        let section_gap = (config.section_gap * s).max(12.0);
+        let stats_left = cta_rect.right() + section_gap;
+        let stats_right = (icons_start_x - section_gap).max(stats_left + 90.0);
+        let stats_h = (44.0 * s).min(strip_h - 8.0).max(28.0);
+        let stats_rect = Rect::from_min_size(
+            pos2(stats_left, strip_cy - stats_h * 0.5),
+            vec2((stats_right - stats_left).max(90.0), stats_h),
+        );
 
-    let stat_gap = (12.0 * s).max(6.0);
-    let slot_w = ((stats_rect.width() - stat_gap * 2.0) / 3.0).max(24.0);
-    let stat_slots = [0, 1, 2].map(|i| {
-        Rect::from_min_size(
-            pos2(stats_rect.left() + i as f32 * (slot_w + stat_gap), stats_rect.top()),
-            vec2(slot_w, stats_rect.height()),
-        )
-    });
+        let stat_gap = (12.0 * s).max(6.0);
+        let slot_w = ((stats_rect.width() - stat_gap * 2.0) / 3.0).max(24.0);
+        let stat_slots = [0, 1, 2].map(|i| {
+            Rect::from_min_size(
+                pos2(stats_rect.left() + i as f32 * (slot_w + stat_gap), stats_rect.top()),
+                vec2(slot_w, stats_rect.height()),
+            )
+        });
 
-    let body_top = action_strip_rect.bottom() + 12.0 * s;
-    let body_rect = Rect::from_min_size(
-        pos2(safe_vp.left() + side_margin, body_top),
-        vec2(
-            (vw - side_margin * 2.0).max(120.0),
-            (safe_vp.bottom() - body_top).max(1.0),
-        ),
-    );
+        let body_top = action_strip_rect.bottom() + 12.0 * s;
+        let body_rect = Rect::from_min_size(
+            pos2(safe_vp.left() + side_margin, body_top),
+            vec2(
+                (vw - side_margin * 2.0).max(120.0),
+                (safe_vp.bottom() - body_top).max(1.0),
+            ),
+        );
+        (action_strip_rect, cta_rect, stat_slots, icon_button_rects, body_rect)
+    };
 
     GameDetailLayout {
-        viewport: safe_vp,
         hero_rect,
         hero_fade_rect,
         logo_rect,
+        #[cfg(test)]
         action_strip_rect,
+        #[cfg(test)]
         cta_rect,
-        stats_rect,
+        #[cfg(test)]
         stat_slots,
+        #[cfg(test)]
         icon_button_rects,
+        #[cfg(test)]
         body_rect,
     }
 }
@@ -1397,108 +1289,6 @@ pub fn paint_game_detail_hero(
             STEAM_TEXT_PRIMARY,
             layout.logo_rect.width(),
         );
-    }
-}
-
-/// Paint the Game Detail action strip: bright green `#59bf40` Play or blue
-/// `#1a9fff` Install primary CTA, playtime / last-played / achievements quick
-/// stats row, and right-aligned icon buttons (Controller, Properties, Info,
-/// Favorite).
-#[allow(clippy::too_many_arguments)]
-pub fn paint_game_detail_action_strip(
-    painter: &Painter,
-    layout: &GameDetailLayout,
-    cta: PrimaryCtaKind,
-    cta_label: &str,
-    cta_focused: bool,
-    stats: &[(&str, &str); 3],
-    is_favorite: bool,
-    focused_icon: Option<DetailIconAction>,
-) {
-    // Seamless dark strip backdrop.
-    painter.rect_filled(layout.action_strip_rect, CornerRadius::ZERO, STEAM_BG_DARK);
-
-    // 1. Primary CTA button (Play `#59bf40` / Install `#1a9fff`).
-    let base_fill = cta.fill_color();
-    let fill = if cta_focused {
-        w::mix(base_fill, Color32::WHITE, 0.12)
-    } else {
-        base_fill
-    };
-    let cta_r = 4.0;
-    painter.rect_filled(layout.cta_rect, radius(cta_r), fill);
-    if cta_focused {
-        paint_steam_focus_ring(painter, layout.cta_rect, cta_r, 1.0);
-    }
-
-    let font = w::font_bold(19.0);
-    let icon_glyph = cta.icon();
-    let icon_w = 24.0;
-    let label_w = text_width(painter, cta_label, font.clone());
-    let start_x = layout.cta_rect.center().x - (icon_w + label_w) * 0.5;
-    painter.text(
-        pos2(start_x, layout.cta_rect.center().y),
-        Align2::LEFT_CENTER,
-        icon_glyph,
-        w::font(19.0),
-        STEAM_TEXT_PRIMARY,
-    );
-    painter.text(
-        pos2(start_x + icon_w, layout.cta_rect.center().y),
-        Align2::LEFT_CENTER,
-        cta_label,
-        font,
-        STEAM_TEXT_PRIMARY,
-    );
-
-    // 2. Quick stats row (Playtime / Last Played / Achievements).
-    for (slot, (label, value)) in layout.stat_slots.iter().zip(stats.iter()) {
-        line(
-            painter,
-            pos2(slot.left(), slot.top() + 2.0),
-            Align2::LEFT_TOP,
-            label,
-            w::font_semibold(11.5),
-            STEAM_TEXT_MUTED,
-            slot.width(),
-        );
-        line(
-            painter,
-            pos2(slot.left(), slot.bottom() - 2.0),
-            Align2::LEFT_BOTTOM,
-            value,
-            w::font_bold(15.5),
-            STEAM_TEXT_PRIMARY,
-            slot.width(),
-        );
-    }
-
-    // 3. Right-aligned icon buttons (Controller, Properties/Gear, Info, Favorite).
-    for (action, rect) in layout.icon_button_rects {
-        let focused = focused_icon == Some(action);
-        let bg = if focused {
-            STEAM_ELEVATED_FOCUSED
-        } else {
-            STEAM_ELEVATED
-        };
-        let fg = if action == DetailIconAction::Favorite && is_favorite {
-            STEAM_FAVORITE_GOLD
-        } else if focused {
-            STEAM_TEXT_PRIMARY
-        } else {
-            STEAM_TEXT_SECONDARY
-        };
-        painter.rect_filled(rect, radius(4.0), bg);
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            action.icon(),
-            w::font(20.0),
-            fg,
-        );
-        if focused {
-            paint_steam_focus_ring(painter, rect, 4.0, 1.0);
-        }
     }
 }
 
@@ -1679,14 +1469,14 @@ mod tests {
             // Verify all action strip interactive/stat elements are non-overlapping.
             let mut strip_items = vec![layout.cta_rect];
             strip_items.extend_from_slice(&layout.stat_slots);
-            for (_, rect) in layout.icon_button_rects {
+            for rect in layout.icon_button_rects {
                 strip_items.push(rect);
             }
             assert_no_overlaps(&strip_items, "game detail action strip items");
 
             // Verify icon buttons are strictly ordered left-to-right.
             for pair in layout.icon_button_rects.windows(2) {
-                assert!(pair[0].1.right() < pair[1].1.left());
+                assert!(pair[0].right() < pair[1].left());
             }
         }
     }
@@ -1701,8 +1491,8 @@ mod tests {
         assert_eq!(STEAM_BORDER, Color32::from_rgb(0x3d, 0x44, 0x50));
         assert_eq!(STEAM_TEXT_PRIMARY, Color32::from_rgb(0xff, 0xff, 0xff));
         assert_eq!(FOCUS_RING_WIDTH, 2.0);
-        assert_eq!(PrimaryCtaKind::Play.fill_color(), Color32::from_rgb(0x59, 0xbf, 0x40));
-        assert_eq!(PrimaryCtaKind::Install.fill_color(), Color32::from_rgb(0x1a, 0x9f, 0xff));
+        assert_eq!(STEAM_PLAY_GREEN, Color32::from_rgb(0x59, 0xbf, 0x40));
+        assert_eq!(STEAM_INSTALL_BLUE, Color32::from_rgb(0x1a, 0x9f, 0xff));
     }
 
     #[test]
@@ -1827,11 +1617,11 @@ mod tests {
                 "scale={scale:?}: detail CTA height {:.2} < 44px",
                 detail.cta_rect.height()
             );
-            for (action, rect) in detail.icon_button_rects {
+            for (idx, rect) in detail.icon_button_rects.into_iter().enumerate() {
                 assert!(
                     rect.height() >= MIN_HIT_TARGET_PX - 1e-3
                         && rect.width() >= MIN_HIT_TARGET_PX - 1e-3,
-                    "scale={scale:?}: detail icon {action:?} size {:?} < 44px",
+                    "scale={scale:?}: detail icon {idx} size {:?} < 44px",
                     rect.size()
                 );
             }

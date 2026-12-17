@@ -2384,7 +2384,6 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
             .map_or(0, |apps| apps.values().filter(|a| local::is_music_kind(&a.kind)).count());
 
         let is_soundtracks_active = view.filters.kind.is_some_and(local::is_music_kind);
-        let _great_on_deck_cat = ssl::LibraryCategory::GreatOnDeck;
         let steam_tabs: [(&str, &str, usize, bool, Id); 7] = [
             (
                 t!("Great on Deck"),
@@ -2996,39 +2995,6 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
     let restore = view.before_search.as_ref().map(|&(_, id)| id);
     bp.preferred = Some(filtered[0].1);
 
-    // Viewport-driven cover prefetch windowing (visible / near / far rows).
-    let mut visible_ids: Vec<u32> = Vec::new();
-    let mut near_ids: Vec<u32> = Vec::new();
-    let mut far_ids: Vec<u32> = Vec::new();
-    {
-        let all_games = &bp.library_cache.as_ref().unwrap().all_games;
-        for (k, &(index, _)) in filtered.iter().enumerate() {
-            let row = k / cols;
-            let row_top = y + row as f32 * row_h;
-            let row_bottom = row_top + tile.y;
-            let app_id = all_games[index].id;
-            if row_bottom >= clip.top() && row_top <= clip.bottom() {
-                visible_ids.push(app_id);
-            } else if row_bottom + row_h >= clip.top() && row_top - row_h <= clip.bottom() {
-                near_ids.push(app_id);
-            } else if row_bottom + row_h * 2.0 >= clip.top() && row_top - row_h * 2.0 <= clip.bottom() {
-                far_ids.push(app_id);
-            }
-        }
-    }
-    let prefetch_key = Id::unique(("bp-lib-cover-prefetch", bp.in_game()));
-    let scheduler = ui.ctx().data_mut(|d| {
-        d.get_temp_mut_or_insert_with(prefetch_key, || {
-            std::sync::Arc::new(std::sync::Mutex::new(
-                super::cover_prefetch::CoverPrefetchScheduler::default(),
-            ))
-        })
-        .clone()
-    });
-    if let Ok(mut sched) = scheduler.lock() {
-        sched.update_viewport(&visible_ids, &near_ids, &far_ids);
-        let _batch = sched.pop_decode_batch(super::cover_prefetch::DEFAULT_MAX_UPLOADS_PER_FRAME);
-    }
     // Register the viewport and one neighboring row for D-pad navigation.
     // Keep jump, return and focus targets alive while the scroll catches up.
     for (k, &(index, focus_id)) in filtered.iter().enumerate() {
@@ -3098,13 +3064,9 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
                     ssl::scale_rect_from_center(r, ssl::GRID_FOCUS_ZOOM)
                 };
                 let cell = ssl::LibraryGridCellLayout {
-                    index: k,
-                    row,
-                    col,
                     base_rect: r,
                     focused_rect,
                     overlay_strip_rect: Rect::from_min_max(pos2(r.left(), r.bottom() - strip_h), r.max),
-                    focused: hit.focused,
                 };
                 let item = ssl::LibraryGridItemState {
                     title: &name,
@@ -4054,15 +4016,10 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             }
         }
         let spec = ssd::GameDetailHeaderSpec {
-            title: name.clone(),
-            primary_action: ssd::PrimaryActionKind::Play,
             play_time_label: played.clone(),
             last_played_label: history.last_label(),
             cloud_state,
             compat_badge,
-            is_favorite: is_fav,
-            has_controller_layout: installed.is_some(),
-            active_tab: active_subtab,
         };
         let mut meta_layout = ssd::compute_detail_layout(strip_rect);
         meta_layout.metadata_strip = strip_rect;
@@ -5674,7 +5631,6 @@ fn market_page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, tab: Marke
                         currency_symbol = sym.to_string();
                     }
                     price_points.push(ssse::MarketPricePoint {
-                        timestamp_secs: entry.time as i64,
                         price: entry.price as f32 / 100.0,
                     });
                 }
@@ -8450,12 +8406,15 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     if steam_skin {
         use super::steam_skin_views as ssv;
         let frame_layout = ssv::FriendsChatLayout {
+            #[cfg(test)]
             bounds: area,
+            #[cfg(test)]
             roster_rect: Rect::NOTHING,
             chat_rect: area,
             chat_header_rect: Rect::NOTHING,
             chat_messages_rect: area.shrink(2.0),
             chat_input_rect: Rect::NOTHING,
+            #[cfg(test)]
             sections: Vec::new(),
             bubbles: Vec::new(),
         };

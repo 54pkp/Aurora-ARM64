@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Stage-3 SteamOS / Steam Deck Game Mode skin view layout calculators and
 //! `egui` painting helpers for:
 //! - Downloads Page (dual-series throughput graph, active hero row, queue sections)
@@ -11,7 +10,7 @@ use egui::{
 use ui::widgets as w;
 
 use super::paint;
-use super::steam_sp_tokens::SpPalette;
+use super::steam_skin::SpPalette;
 
 // ---------------------------------------------------------------------------
 // SteamOS / Steam Deck Game Mode Palette & Common Geometry Helpers (single-source SpPalette)
@@ -66,6 +65,7 @@ pub(crate) fn safe_rect(min: Pos2, size: Vec2) -> Rect {
 
 /// Convert a physical display resolution and UI scale factor (e.g. 1920x1080 @ 1.5, 1280x800 @ 1.0)
 /// into its logical `egui` viewport rect.
+#[cfg(test)]
 pub(crate) fn logical_viewport(physical_w: f32, physical_h: f32, scale_factor: f32) -> Rect {
     let denom = if scale_factor.is_finite() && scale_factor > 0.0 {
         scale_factor
@@ -165,6 +165,7 @@ pub(crate) struct ThroughputStats {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NormalizedThroughput {
     /// Ceiling used to normalize both network & disk series (includes headroom).
+    #[cfg(test)]
     pub scale_max_bps: f64,
     /// Normalized network samples in `[0.0, 1.0]`.
     pub net_norm: Vec<f32>,
@@ -184,6 +185,7 @@ pub(crate) fn normalize_throughput(net_bps: &[f64], disk_bps: &[f64]) -> Normali
     let sample_count = net_bps.len().max(disk_bps.len());
     if sample_count == 0 {
         return NormalizedThroughput {
+            #[cfg(test)]
             scale_max_bps: 0.0,
             net_norm: Vec::new(),
             disk_norm: Vec::new(),
@@ -214,6 +216,7 @@ pub(crate) fn normalize_throughput(net_bps: &[f64], disk_bps: &[f64]) -> Normali
 
     if raw_max <= 0.0 {
         return NormalizedThroughput {
+            #[cfg(test)]
             scale_max_bps: 0.0,
             net_norm: vec![0.0; sample_count],
             disk_norm: vec![0.0; sample_count],
@@ -232,6 +235,7 @@ pub(crate) fn normalize_throughput(net_bps: &[f64], disk_bps: &[f64]) -> Normali
         .collect();
 
     NormalizedThroughput {
+        #[cfg(test)]
         scale_max_bps,
         net_norm,
         disk_norm,
@@ -247,8 +251,6 @@ pub(crate) enum DownloadQueueBucket {
 }
 
 impl DownloadQueueBucket {
-    pub(crate) const ALL: [Self; 3] = [Self::UpNext, Self::Scheduled, Self::Completed];
-
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::UpNext => "接下来",
@@ -280,10 +282,10 @@ pub(crate) struct QueueItemView {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GraphLayout {
     pub outer: Rect,
+    #[cfg(test)]
     pub stats_header: Rect,
     pub stat_cells: [Rect; 4],
     pub plot_rect: Rect,
-    pub normalized: NormalizedThroughput,
     pub net_bars: Vec<Rect>,
     pub disk_points: Vec<Pos2>,
 }
@@ -315,10 +317,13 @@ pub(crate) struct QueueSectionLayout {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DownloadsPageLayout {
+    #[cfg(test)]
     pub bounds: Rect,
     pub graph: GraphLayout,
     pub hero: Option<ActiveDownloadHeroLayout>,
+    #[cfg(test)]
     pub sections: Vec<QueueSectionLayout>,
+    #[cfg(test)]
     pub content_height: f32,
 }
 
@@ -380,10 +385,10 @@ pub(crate) fn layout_throughput_graph(
 
     GraphLayout {
         outer,
+        #[cfg(test)]
         stats_header,
         stat_cells,
         plot_rect,
-        normalized,
         net_bars,
         disk_points,
     }
@@ -414,7 +419,7 @@ pub(crate) fn layout_downloads_page(
 
     // 2. Active download hero row
     let hero = if has_active {
-        let hero_h = 112.0 * s;
+        let hero_h = (112.0 * s).max(MIN_INTERACTIVE_HEIGHT + 28.0 * s);
         let container = safe_rect(pos2(left, y), vec2(content_w, hero_h));
         let pad = (14.0 * s).min(container.width() * 0.15).min(container.height() * 0.25);
         let inner = safe_rect(
@@ -469,65 +474,74 @@ pub(crate) fn layout_downloads_page(
         None
     };
 
-    // 3. Queue sections: 接下来 / 计划中 / 已完成
-    let mut sections = Vec::with_capacity(section_counts.len());
-    for (bucket, count) in section_counts {
-        let header_h = 30.0 * s;
-        let header_rect = safe_rect(pos2(left, y), vec2(content_w, header_h));
-        y = header_rect.bottom() + 8.0 * s;
+    // 3. Queue sections: 接下来 / 计划中 / 已完成 (layout geometry used by tests)
+    #[cfg(not(test))]
+    let _ = (section_counts, y);
+    #[cfg(test)]
+    let (sections, content_height) = {
+        let mut sections = Vec::with_capacity(section_counts.len());
+        for (bucket, count) in section_counts {
+            let header_h = 30.0 * s;
+            let header_rect = safe_rect(pos2(left, y), vec2(content_w, header_h));
+            y = header_rect.bottom() + 8.0 * s;
 
-        let mut rows = Vec::with_capacity(count);
-        let row_h = 68.0 * s;
-        let row_gap = 8.0 * s;
-        for _ in 0..count {
-            let container = safe_rect(pos2(left, y), vec2(content_w, row_h));
-            let rpad = (10.0 * s).min(container.width() * 0.15).min(container.height() * 0.25);
-            let rinner = safe_rect(
-                container.min + vec2(rpad, rpad),
-                vec2(container.width() - 2.0 * rpad, container.height() - 2.0 * rpad),
-            );
-            let art_h = rinner.height();
-            let art_w = (art_h * (16.0 / 9.0)).min(rinner.width() * 0.25);
-            let art_rect = safe_rect(rinner.min, vec2(art_w, art_h));
+            let mut rows = Vec::with_capacity(count);
+            let row_h = (68.0 * s).max(MIN_INTERACTIVE_HEIGHT + 20.0 * s);
+            let row_gap = 8.0 * s;
+            for _ in 0..count {
+                let container = safe_rect(pos2(left, y), vec2(content_w, row_h));
+                let rpad = (10.0 * s).min(container.width() * 0.15).min(container.height() * 0.25);
+                let rinner = safe_rect(
+                    container.min + vec2(rpad, rpad),
+                    vec2(container.width() - 2.0 * rpad, container.height() - 2.0 * rpad),
+                );
+                let art_h = rinner.height();
+                let art_w = (art_h * (16.0 / 9.0)).min(rinner.width() * 0.25);
+                let art_rect = safe_rect(rinner.min, vec2(art_w, art_h));
 
-            let act_w = (88.0 * s).min((rinner.width() * 0.25).max(0.0));
-            let act_h = (MIN_INTERACTIVE_HEIGHT * s)
-                .max(MIN_INTERACTIVE_HEIGHT)
-                .min(rinner.height());
-            let action_rect = safe_rect(
-                pos2(
-                    (rinner.right() - act_w).max(art_rect.right()),
-                    rinner.center().y - act_h * 0.5,
-                ),
-                vec2(act_w.min((rinner.right() - art_rect.right()).max(0.0)), act_h),
-            );
+                let act_w = (88.0 * s).min((rinner.width() * 0.25).max(0.0));
+                let act_h = (MIN_INTERACTIVE_HEIGHT * s)
+                    .max(MIN_INTERACTIVE_HEIGHT)
+                    .min(rinner.height());
+                let action_rect = safe_rect(
+                    pos2(
+                        (rinner.right() - act_w).max(art_rect.right()),
+                        rinner.center().y - act_h * 0.5,
+                    ),
+                    vec2(act_w.min((rinner.right() - art_rect.right()).max(0.0)), act_h),
+                );
 
-            let text_left = (art_rect.right() + rpad).min(action_rect.left());
-            let text_w = (action_rect.left() - rpad - text_left).max(0.0);
-            let text_rect = safe_rect(pos2(text_left, rinner.top()), vec2(text_w, rinner.height()));
+                let text_left = (art_rect.right() + rpad).min(action_rect.left());
+                let text_w = (action_rect.left() - rpad - text_left).max(0.0);
+                let text_rect = safe_rect(pos2(text_left, rinner.top()), vec2(text_w, rinner.height()));
 
-            rows.push(QueueRowLayout {
-                container,
-                art_rect,
-                text_rect,
-                action_rect,
+                rows.push(QueueRowLayout {
+                    container,
+                    art_rect,
+                    text_rect,
+                    action_rect,
+                });
+                y = container.bottom() + row_gap;
+            }
+            y += 10.0 * s;
+            sections.push(QueueSectionLayout {
+                bucket,
+                header_rect,
+                rows,
             });
-            y = container.bottom() + row_gap;
         }
-        y += 10.0 * s;
-        sections.push(QueueSectionLayout {
-            bucket,
-            header_rect,
-            rows,
-        });
-    }
 
-    let content_height = (y - bounds.top() + pad_y).max(0.0);
+        let content_height = (y - bounds.top() + pad_y).max(0.0);
+        (sections, content_height)
+    };
     DownloadsPageLayout {
+        #[cfg(test)]
         bounds,
         graph,
         hero,
+        #[cfg(test)]
         sections,
+        #[cfg(test)]
         content_height,
     }
 }
@@ -765,27 +779,6 @@ pub(crate) fn paint_queue_section(
     }
 }
 
-/// Paint the complete Downloads Page.
-pub(crate) fn paint_downloads_page(
-    p: &Painter,
-    layout: &DownloadsPageLayout,
-    stats: &ThroughputStats,
-    active: Option<&ActiveDownloadView>,
-    sections: &[(DownloadQueueBucket, &[QueueItemView])],
-    focused_hero_btn: Option<usize>,
-    scale: f32,
-) {
-    paint_throughput_graph(p, &layout.graph, stats, scale);
-    if let (Some(hero_layout), Some(active_view)) = (&layout.hero, active) {
-        paint_active_download_hero(p, hero_layout, active_view, focused_hero_btn, scale);
-    }
-    for sec_layout in &layout.sections {
-        if let Some((_, items)) = sections.iter().find(|(b, _)| *b == sec_layout.bucket) {
-            paint_queue_section(p, sec_layout, items, scale);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 2. Friends & Chat Page
 // ---------------------------------------------------------------------------
@@ -798,8 +791,6 @@ pub(crate) enum FriendStatus {
 }
 
 impl FriendStatus {
-    pub(crate) const ALL: [Self; 3] = [Self::InGame, Self::Online, Self::Offline];
-
     /// Exact SteamOS Game Mode status accent color.
     pub(crate) fn accent_color(self) -> Color32 {
         match self {
@@ -827,6 +818,7 @@ pub(crate) struct FriendEntryView {
     pub unread_count: u32,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FriendSectionSpec {
     pub status: FriendStatus,
@@ -836,9 +828,9 @@ pub(crate) struct FriendSectionSpec {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChatMessageView {
-    pub sender: String,
     pub body: String,
     pub timestamp: String,
+    #[cfg(test)]
     pub outgoing: bool,
 }
 
@@ -869,25 +861,28 @@ pub(crate) struct FriendSectionLayout {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ChatBubbleLayout {
-    pub row_rect: Rect,
     pub bubble_rect: Rect,
     pub outgoing: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FriendsChatLayout {
+    #[cfg(test)]
     pub bounds: Rect,
+    #[cfg(test)]
     pub roster_rect: Rect,
     pub chat_rect: Rect,
     pub chat_header_rect: Rect,
     pub chat_messages_rect: Rect,
     pub chat_input_rect: Rect,
+    #[cfg(test)]
     pub sections: Vec<FriendSectionLayout>,
     pub bubbles: Vec<ChatBubbleLayout>,
 }
 
 /// Compute layout for the split Friends roster (collapsible `游戏中` / `在线` / `离线` sections)
 /// and Steam-style chat bubble thread.
+#[cfg(test)]
 pub(crate) fn layout_friends_chat_page(
     bounds: Rect,
     section_specs: &[FriendSectionSpec],
@@ -1024,7 +1019,6 @@ pub(crate) fn layout_friends_chat_page(
         };
         let bubble_rect = safe_rect(pos2(bx, row_rect.top()), vec2(est_w, bubble_h));
         bubbles.push(ChatBubbleLayout {
-            row_rect,
             bubble_rect,
             outgoing: msg.outgoing,
         });
@@ -1245,36 +1239,6 @@ pub(crate) fn paint_chat_bubbles(
     }
 }
 
-/// Paint the complete Friends & Chat Page.
-pub(crate) fn paint_friends_chat_page(
-    p: &Painter,
-    layout: &FriendsChatLayout,
-    section_entries: &[(FriendStatus, &[FriendEntryView])],
-    messages: &[ChatMessageView],
-    peer_name: &str,
-    peer_status: FriendStatus,
-    privacy_mode: bool,
-    focused_section_row: Option<(FriendStatus, usize)>,
-    scale: f32,
-) {
-    let s = clamp_scale(scale);
-    let r = paint::radius(10.0 * s);
-    p.rect_filled(layout.roster_rect, r, STEAM_SURFACE);
-    p.rect_stroke(layout.roster_rect, r, Stroke::new(1.0, STEAM_BORDER_SUBTLE), StrokeKind::Inside);
-
-    for sec in &layout.sections {
-        let entries = section_entries
-            .iter()
-            .find(|(st, _)| *st == sec.status)
-            .map(|(_, list)| *list)
-            .unwrap_or(&[]);
-        let focused_row = focused_section_row.and_then(|(st, idx)| (st == sec.status).then_some(idx));
-        paint_friend_section(p, sec, entries, privacy_mode, focused_row, scale);
-    }
-
-    paint_chat_bubbles(p, layout, messages, peer_name, peer_status, privacy_mode, scale);
-}
-
 // ---------------------------------------------------------------------------
 // 3. Media / Screenshots Gallery
 // ---------------------------------------------------------------------------
@@ -1296,8 +1260,11 @@ pub(crate) struct MediaFilterState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MediaTileLayout {
+    #[cfg(test)]
     pub index: usize,
+    #[cfg(test)]
     pub row: usize,
+    #[cfg(test)]
     pub col: usize,
     pub rect: Rect,
     pub local_badge_rect: Rect,
@@ -1305,6 +1272,7 @@ pub(crate) struct MediaTileLayout {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MediaGalleryLayout {
+    #[cfg(test)]
     pub bounds: Rect,
     pub header_rect: Rect,
     pub filter_pill_rect: Rect,
@@ -1373,8 +1341,11 @@ pub(crate) fn layout_media_gallery(
 
         max_bottom = max_bottom.max(rect.bottom());
         tiles.push(MediaTileLayout {
+            #[cfg(test)]
             index: idx,
+            #[cfg(test)]
             row,
+            #[cfg(test)]
             col,
             rect,
             local_badge_rect,
@@ -1388,6 +1359,7 @@ pub(crate) fn layout_media_gallery(
     let content_height = (max_bottom - bounds.top() + pad_y).max(0.0);
 
     MediaGalleryLayout {
+        #[cfg(test)]
         bounds,
         header_rect,
         filter_pill_rect,
@@ -1398,6 +1370,7 @@ pub(crate) fn layout_media_gallery(
 }
 
 /// Compute non-overlapping dropdown option rows directly beneath `filter_pill`.
+#[cfg(test)]
 pub(crate) fn layout_media_filter_dropdown(
     filter_pill: Rect,
     option_count: usize,
@@ -1462,17 +1435,6 @@ pub(crate) fn paint_filter_dropdown_pill(
     } else {
         paint::chevron_triangle(p, arrow_center, arrow_size, true, STEAM_TEXT_PRIMARY);
     }
-}
-
-/// Paint one 16:9 media thumbnail tile with white focus glow ring and local-only badge.
-pub(crate) fn paint_media_tile(
-    p: &Painter,
-    tile: &MediaTileLayout,
-    item: &MediaItemView,
-    focused: bool,
-    scale: f32,
-) {
-    paint_media_tile_with_texture(p, tile, item, None, false, focused, scale);
 }
 
 /// Paint one 16:9 media thumbnail tile with an optional decoded texture, active
@@ -1578,22 +1540,6 @@ pub(crate) fn paint_media_tile_with_texture(
     // Crisp #ffffff focus ring when focused.
     if focused {
         paint_focus_glow_ring(p, tile.rect, rounding, s);
-    }
-}
-
-/// Paint the complete Media / Screenshots Gallery.
-pub(crate) fn paint_media_gallery(
-    p: &Painter,
-    layout: &MediaGalleryLayout,
-    filter: &MediaFilterState,
-    items: &[MediaItemView],
-    focused_filter: bool,
-    focused_tile: Option<usize>,
-    scale: f32,
-) {
-    paint_filter_dropdown_pill(p, layout.filter_pill_rect, filter, focused_filter, scale);
-    for (tile, item) in layout.tiles.iter().zip(items.iter()) {
-        paint_media_tile(p, tile, item, focused_tile == Some(tile.index), scale);
     }
 }
 
@@ -1815,13 +1761,11 @@ mod tests {
         let bounds = logical_viewport(1280.0, 800.0, 1.0);
         let msgs = vec![
             ChatMessageView {
-                sender: "Alice".into(),
                 body: "开黑吗？".into(),
                 timestamp: "21:05".into(),
                 outgoing: false,
             },
             ChatMessageView {
-                sender: "Me".into(),
                 body: "马上上线！".into(),
                 timestamp: "21:06".into(),
                 outgoing: true,
@@ -1861,13 +1805,11 @@ mod tests {
         let bounds = logical_viewport(1920.0, 1080.0, 1.5);
         let msgs = vec![
             ChatMessageView {
-                sender: "Bob".into(),
                 body: "Hello from Steam Deck!".into(),
                 timestamp: "10:00".into(),
                 outgoing: false,
             },
             ChatMessageView {
-                sender: "Me".into(),
                 body: "Testing Game Mode chat bubble layout.".into(),
                 timestamp: "10:01".into(),
                 outgoing: true,
@@ -2001,7 +1943,6 @@ mod tests {
                 FriendSectionSpec { status: FriendStatus::Online, collapsed: false, count: 1 },
             ],
             &[ChatMessageView {
-                sender: "A".into(),
                 body: "Hi".into(),
                 timestamp: "00:00".into(),
                 outgoing: true,
