@@ -1,10 +1,9 @@
 //! Skin-aware CSS theme and bounded gamepad focus injection bridge for
 //! third-party `@decky/ui` (DFL) Decky Loader plugins.
-//!
-//! Stage 2 Universal Decky Loader module: ready for host/renderer wiring and
-//! verified by unit tests.
-#![allow(dead_code)]
 
+use crate::bigpicture::steam_skin_switch::ActiveSkin;
+use crate::bigpicture::steam_sp_tokens::SpPalette;
+use egui::Color32;
 use std::fmt::Write as _;
 
 /// Minimum supported Decky plugin UI scale percentage.
@@ -59,6 +58,27 @@ impl DeckyVisualPrefs {
         }
     }
 
+    /// Builds Decky visual preferences from Big Picture's active skin and
+    /// accessibility settings.
+    pub(crate) fn from_active_skin(
+        skin: ActiveSkin,
+        reduced_motion: bool,
+        high_contrast: bool,
+        ui_scale_pct: u8,
+    ) -> Self {
+        let theme = match skin {
+            ActiveSkin::AuroraDefault => DeckySkinTheme::AuroraDefault,
+            ActiveSkin::SteamGameMode => DeckySkinTheme::SteamGameMode,
+        };
+        Self::new(theme, reduced_motion, high_contrast, ui_scale_pct)
+    }
+
+    /// Renders the live `--gp*`, `--decky-*`, and `--dfl-*` CSS stylesheet
+    /// injected into `<style id="aurora-theme">` inside Decky WebViews.
+    pub(crate) fn render_css_variables(&self) -> String {
+        generate_decky_theme_css(self)
+    }
+
     /// Returns `ui_scale_pct` clamped to `100..=150`, even if the struct was
     /// constructed via a literal with an out-of-range value.
     pub const fn clamped_ui_scale_pct(&self) -> u8 {
@@ -77,52 +97,56 @@ const fn clamp_ui_scale_pct(pct: u8) -> u8 {
 }
 
 struct PaletteTokens {
-    greyneutral_2: &'static str,
-    greyneutral_3: &'static str,
-    greyneutral_6: &'static str,
-    bg_dark_soft: &'static str,
-    color_blue: &'static str,
-    accent_secondary: &'static str,
-    focus_ring: &'static str,
-    focus_ink: &'static str,
-    text_primary: &'static str,
-    text_muted: &'static str,
-    border_subtle: &'static str,
-    surface_hover: &'static str,
+    greyneutral_2: Color32,
+    greyneutral_3: Color32,
+    greyneutral_6: Color32,
+    bg_dark_soft: Color32,
+    color_blue: Color32,
+    accent_secondary: Color32,
+    focus_ring: Color32,
+    focus_ink: Color32,
+    text_primary: Color32,
+    text_muted: Color32,
+    border_subtle: Color32,
+    surface_hover: Color32,
+}
+
+fn hex(c: Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
 }
 
 impl DeckySkinTheme {
     const fn palette(self) -> PaletteTokens {
         match self {
-            // Exact verified Steam Deck Game Mode (`sp.css`) neutral-grey tokens.
+            // Canonical Steam Deck Game Mode (`sp.css`) tokens sourced from `SpPalette`.
             Self::SteamGameMode => PaletteTokens {
-                greyneutral_2: "#0e141b",
-                greyneutral_3: "#141a21",
-                greyneutral_6: "#23262e",
-                bg_dark_soft: "#23262e",
-                color_blue: "#1a9fff",
-                accent_secondary: "#66c0f4",
-                focus_ring: "#ffffff",
-                focus_ink: "#0e141b",
-                text_primary: "#dcdedf",
-                text_muted: "#8b929a",
-                border_subtle: "#3d4450",
-                surface_hover: "#2d323d",
+                greyneutral_2: SpPalette::GREYNEUTRAL_2,
+                greyneutral_3: SpPalette::GREYNEUTRAL_3,
+                greyneutral_6: SpPalette::GREYNEUTRAL_6,
+                bg_dark_soft: SpPalette::GREYNEUTRAL_6,
+                color_blue: SpPalette::BLUE_8,
+                accent_secondary: SpPalette::BLUE_10,
+                focus_ring: SpPalette::FOCUS_BG,
+                focus_ink: SpPalette::FOCUS_INK,
+                text_primary: SpPalette::GREYNEUTRAL_12,
+                text_muted: SpPalette::GREYNEUTRAL_11,
+                border_subtle: SpPalette::GREYNEUTRAL_8,
+                surface_hover: SpPalette::GREYNEUTRAL_7,
             },
             // Aurora native deep-teal and mint-cyan palette (`ui::Theme::aurora()`).
             Self::AuroraDefault => PaletteTokens {
-                greyneutral_2: "#081112",
-                greyneutral_3: "#0b1718",
-                greyneutral_6: "#0f1e20",
-                bg_dark_soft: "#172d30",
-                color_blue: "#2dd4bf",
-                accent_secondary: "#38bdf8",
-                focus_ring: "#2dd4bf",
-                focus_ink: "#04201c",
-                text_primary: "#edf2f7",
-                text_muted: "#93afae",
-                border_subtle: "#1b3336",
-                surface_hover: "#15292b",
+                greyneutral_2: Color32::from_rgb(0x08, 0x11, 0x12),
+                greyneutral_3: Color32::from_rgb(0x0b, 0x17, 0x18),
+                greyneutral_6: Color32::from_rgb(0x0f, 0x1e, 0x20),
+                bg_dark_soft: Color32::from_rgb(0x17, 0x2d, 0x30),
+                color_blue: Color32::from_rgb(0x2d, 0xd4, 0xbf),
+                accent_secondary: Color32::from_rgb(0x38, 0xbd, 0xf8),
+                focus_ring: Color32::from_rgb(0x2d, 0xd4, 0xbf),
+                focus_ink: Color32::from_rgb(0x04, 0x20, 0x1c),
+                text_primary: Color32::from_rgb(0xed, 0xf2, 0xf7),
+                text_muted: Color32::from_rgb(0x93, 0xaf, 0xae),
+                border_subtle: Color32::from_rgb(0x1b, 0x33, 0x36),
+                surface_hover: Color32::from_rgb(0x15, 0x29, 0x2b),
             },
         }
     }
@@ -137,11 +161,27 @@ pub fn generate_decky_theme_css(prefs: &DeckyVisualPrefs) -> String {
     let scale_whole = scale_pct / 100;
     let scale_frac = scale_pct % 100;
 
+    let gn2 = hex(palette.greyneutral_2);
+    let gn3 = hex(palette.greyneutral_3);
+    let gn6 = hex(palette.greyneutral_6);
+    let bg_soft = hex(palette.bg_dark_soft);
+    let blue = hex(palette.color_blue);
+    let accent_secondary = hex(palette.accent_secondary);
     let focus_ring = if prefs.high_contrast {
-        "#ffffff"
+        hex(SpPalette::FOCUS_BG)
     } else {
-        palette.focus_ring
+        hex(palette.focus_ring)
     };
+    let focus_ink = hex(palette.focus_ink);
+    let text_primary = hex(palette.text_primary);
+    let text_muted = hex(palette.text_muted);
+    let border_color = if prefs.high_contrast {
+        hex(SpPalette::FOCUS_BG)
+    } else {
+        hex(palette.border_subtle)
+    };
+    let surface_hover = hex(palette.surface_hover);
+
     let focus_outline_width = if prefs.high_contrast { "4px" } else { "2px" };
     let focus_outline_offset = if prefs.high_contrast { "3px" } else { "2px" };
     let focus_shadow = if prefs.high_contrast {
@@ -149,20 +189,15 @@ pub fn generate_decky_theme_css(prefs: &DeckyVisualPrefs) -> String {
     } else {
         "0 0 0 1px var(--gpFocus-Ink), 0 0 0 3px var(--gpFocus-Ring)"
     };
-    let border_color = if prefs.high_contrast {
-        "#ffffff"
-    } else {
-        palette.border_subtle
-    };
     let scroll_behavior = if prefs.reduced_motion {
         "auto"
     } else {
         "smooth"
     };
 
-    let mut css = String::with_capacity(2048);
+    let mut css = String::with_capacity(2560);
 
-    // Core @decky/ui (DFL) + Steam Gamepad UI custom properties.
+    // Core @decky/ui (DFL) + Steam Gamepad UI custom properties (`--gp*`, `--decky-*`, `--dfl-*`).
     let _ = writeln!(
         css,
         ":root {{\n\
@@ -183,25 +218,44 @@ pub fn generate_decky_theme_css(prefs: &DeckyVisualPrefs) -> String {
          \x20\x20--gpFocus-Ink: {focus_ink};\n\
          \x20\x20--gpFocus-Outline-Width: {focus_outline_width};\n\
          \x20\x20--gpFocus-Outline-Offset: {focus_outline_offset};\n\
+         \x20\x20--decky-bg: {gn2};\n\
+         \x20\x20--decky-surface: {gn3};\n\
+         \x20\x20--decky-surface-elevated: {gn6};\n\
+         \x20\x20--decky-surface-hover: {surface_hover};\n\
+         \x20\x20--decky-accent: {blue};\n\
+         \x20\x20--decky-accent-hi: {accent_secondary};\n\
+         \x20\x20--decky-text: {text_primary};\n\
+         \x20\x20--decky-text-muted: {text_muted};\n\
+         \x20\x20--decky-border: {border_color};\n\
+         \x20\x20--decky-focus-ring: {focus_ring};\n\
+         \x20\x20--decky-focus-ink: {focus_ink};\n\
+         \x20\x20--dfl-bg: {gn2};\n\
+         \x20\x20--dfl-surface: {gn6};\n\
+         \x20\x20--dfl-accent: {blue};\n\
+         \x20\x20--dfl-text: {text_primary};\n\
+         \x20\x20--dfl-text-muted: {text_muted};\n\
+         \x20\x20--dfl-border: {border_color};\n\
+         \x20\x20--dfl-focus-ring: {focus_ring};\n\
+         \x20\x20--dfl-focus-ink: {focus_ink};\n\
          \x20\x20--aurora-surface-hover: {surface_hover};\n\
          \x20\x20--aurora-border-subtle: {border_color};\n\
          \x20\x20--aurora-ui-scale-pct: {scale_pct}%;\n\
          \x20\x20--aurora-ui-scale: {scale_whole}.{scale_frac:02};\n\
          \x20\x20color-scheme: dark;\n\
          }}",
-        gn2 = palette.greyneutral_2,
-        gn3 = palette.greyneutral_3,
-        gn6 = palette.greyneutral_6,
-        bg_soft = palette.bg_dark_soft,
-        text_primary = palette.text_primary,
-        text_muted = palette.text_muted,
-        blue = palette.color_blue,
-        accent_secondary = palette.accent_secondary,
+        gn2 = gn2,
+        gn3 = gn3,
+        gn6 = gn6,
+        bg_soft = bg_soft,
+        text_primary = text_primary,
+        text_muted = text_muted,
+        blue = blue,
+        accent_secondary = accent_secondary,
         focus_ring = focus_ring,
-        focus_ink = palette.focus_ink,
+        focus_ink = focus_ink,
         focus_outline_width = focus_outline_width,
         focus_outline_offset = focus_outline_offset,
-        surface_hover = palette.surface_hover,
+        surface_hover = surface_hover,
         border_color = border_color,
         scale_pct = scale_pct,
         scale_whole = scale_whole,
@@ -700,5 +754,31 @@ mod tests {
         }
 
         assert_balanced_js_delimiters(js);
+    }
+
+    #[test]
+    fn from_active_skin_and_render_css_variables_sync_aurora_and_steam_tokens() {
+        let aurora = DeckyVisualPrefs::from_active_skin(ActiveSkin::AuroraDefault, false, false, 100);
+        assert_eq!(aurora.skin, DeckySkinTheme::AuroraDefault);
+        let aurora_css = aurora.render_css_variables();
+        assert!(aurora_css.contains("--decky-bg: #081112;"));
+        assert!(aurora_css.contains("--decky-accent: #2dd4bf;"));
+        assert!(aurora_css.contains("--dfl-surface: #0f1e20;"));
+        assert!(aurora_css.contains("--dfl-focus-ring: #2dd4bf;"));
+        assert!(!aurora_css.contains("#23262e"));
+        assert_balanced_braces(&aurora_css);
+
+        let steam = DeckyVisualPrefs::from_active_skin(ActiveSkin::SteamGameMode, true, false, 115);
+        assert_eq!(steam.skin, DeckySkinTheme::SteamGameMode);
+        assert_eq!(steam.ui_scale_pct, 115);
+        let steam_css = steam.render_css_variables();
+        assert!(steam_css.contains("--decky-bg: #0e141b;"));
+        assert!(steam_css.contains("--decky-surface-elevated: #23262e;"));
+        assert!(steam_css.contains("--decky-accent: #1a9fff;"));
+        assert!(steam_css.contains("--dfl-surface: #23262e;"));
+        assert!(steam_css.contains("--dfl-focus-ring: #ffffff;"));
+        assert!(steam_css.contains("--gpSystemLightestGrey: #b8bcbf;"));
+        assert!(steam_css.contains("transition-duration: 0ms !important;"));
+        assert_balanced_braces(&steam_css);
     }
 }

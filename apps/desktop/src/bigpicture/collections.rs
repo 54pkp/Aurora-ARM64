@@ -207,6 +207,92 @@ fn message(error: Error) -> &'static str {
     }
 }
 
+const MAX_LOCAL_SYNC_NAME_CHARS: usize = 128;
+const MAX_LOCAL_SYNC_APPIDS: usize = 4096;
+
+fn validate_local_shelf_upsert<'a>(
+    owner: SteamId,
+    name: &'a str,
+    appids: &[u32],
+) -> Result<(&'a str, BTreeSet<AppId>), String> {
+    if owner == 0 {
+        return Err(message(Error::Account).to_owned());
+    }
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_LOCAL_SYNC_NAME_CHARS
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}'
+                )
+        })
+    {
+        return Err(message(Error::Name).to_owned());
+    }
+    let clean_appids: BTreeSet<AppId> = appids.iter().copied().filter(|&id| id != 0).collect();
+    if clean_appids.len() > MAX_LOCAL_SYNC_APPIDS {
+        return Err("Too many games in collection.".to_owned());
+    }
+    Ok((trimmed, clean_appids))
+}
+
+/// Upserts a collection strictly inside Aurora's local Shelf (`collections.json`).
+/// NEVER reads or mutates Steam VDFs.
+#[allow(dead_code)]
+pub(crate) fn upsert_local_shelf_collection(
+    owner: model::SteamId,
+    name: &str,
+    appids: &[u32],
+) -> Result<usize, String> {
+    let (trimmed, clean_appids) = validate_local_shelf_upsert(owner, name, appids)?;
+    let mut shelf = Shelf::load(owner).map_err(|e| message(e).to_owned())?;
+    let wanted_lower = trimmed.to_lowercase();
+    let existing_key = shelf
+        .groups()
+        .iter()
+        .position(|g| g.name.to_lowercase() == wanted_lower)
+        .map(|idx| shelf.id(idx));
+    if let Some(key) = existing_key {
+        for &appid in &clean_appids {
+            shelf
+                .apply(owner, Edit::Set(key, appid, true))
+                .map_err(|e| message(e).to_owned())?;
+        }
+        let count = shelf
+            .groups()
+            .iter()
+            .enumerate()
+            .find(|(i, _)| shelf.id(*i) == key)
+            .map_or(clean_appids.len(), |(_, g)| g.games.len());
+        return Ok(count);
+    }
+
+    let Some(&first_appid) = clean_appids.iter().next() else {
+        return Err("Collection must include at least one valid game.".to_owned());
+    };
+    shelf
+        .apply(owner, Edit::Create(trimmed, first_appid))
+        .map_err(|e| message(e).to_owned())?;
+    let key = shelf
+        .groups()
+        .len()
+        .checked_sub(1)
+        .map(|i| shelf.id(i))
+        .ok_or_else(|| message(Error::Storage).to_owned())?;
+    for &appid in clean_appids.iter().skip(1) {
+        shelf
+            .apply(owner, Edit::Set(key, appid, true))
+            .map_err(|e| message(e).to_owned())?;
+    }
+    Ok(clean_appids.len())
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, app: AppId) -> f32 {
     if f.app.demo || app == 0 || super::identity::viewer(&f.app.state) != Some(owner) {
         reset(bp);
@@ -730,5 +816,21 @@ mod tests {
         state.steam_id = 41;
         assert!(lib.visible_dynamic_collections_for(&state).is_empty());
         assert_eq!(serde_json::to_string(&with_rule).unwrap(), before);
+    }
+
+    #[test]
+    fn upsert_local_shelf_collection_validates_owner_name_and_appids_without_touching_vdf() {
+        let (clean_name, clean_ids) =
+            validate_local_shelf_upsert(41, "  Deck Favorites  ", &[400, 0, 10, 400, 20]).unwrap();
+        assert_eq!(clean_name, "Deck Favorites");
+        assert_eq!(clean_ids, BTreeSet::from([10, 20, 400]));
+
+        // Reject invalid owner, empty/control/oversized names, and oversized appid lists.
+        assert!(upsert_local_shelf_collection(0, "Favorites", &[10]).is_err());
+        assert!(upsert_local_shelf_collection(41, "   ", &[10]).is_err());
+        assert!(upsert_local_shelf_collection(41, "Bad\nName", &[10]).is_err());
+        assert!(upsert_local_shelf_collection(41, &"A".repeat(129), &[10]).is_err());
+        let too_many: Vec<u32> = (1..=4097).collect();
+        assert!(upsert_local_shelf_collection(41, "Huge", &too_many).is_err());
     }
 }
