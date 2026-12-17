@@ -133,6 +133,9 @@ fn checked_mode_with_host(
         force_official,
         std::env::var_os("STEAMINRUST_PROTON_CLIENT").as_deref(),
         |is64| {
+            if STANDALONE_ARM && (steam_drm || ac.is_some() || !arm_guest_steamclient_enabled()) {
+                return None;
+            }
             steamclient_dll(is64).or_else(|| {
                 (STANDALONE_ARM && !steam_drm && ac.is_none())
                     .then(|| runtime_config::verified_arm_guest_dll(app.app_id, is64))
@@ -601,22 +604,23 @@ fn pe_is_64bit(path: &Path) -> Option<bool> {
     }
 }
 
-/// Opt-in gate for Aurora's locally-staged sibling `steamclient32.dll` +
-/// `steamclient64.dll` pair on `STANDALONE_ARM`. Default OFF (`1` = enabled).
-const ENV_ARM_GUEST_STEAMCLIENT: &str = "AURORA_ARM_GUEST_STEAMCLIENT";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ArmGuestSteamclientPair {
     dll64: PathBuf,
     dll32: PathBuf,
 }
 
+/// Whether Aurora's locally-staged sibling `steamclient32.dll` +
+/// `steamclient64.dll` pair is enabled on `STANDALONE_ARM`.
+/// Auto-activates when the verified sibling PE pair is present beside `aurora`,
+/// unless explicitly disabled (`0`, `false`, `off`, `no`).
+#[cfg(test)]
 fn arm_guest_steamclient_enabled_in(value: Option<&std::ffi::OsStr>) -> bool {
-    value == Some(std::ffi::OsStr::new("1"))
+    !runtime_config::env_explicitly_disabled(value)
 }
 
 fn arm_guest_steamclient_enabled() -> bool {
-    arm_guest_steamclient_enabled_in(std::env::var_os(ENV_ARM_GUEST_STEAMCLIENT).as_deref())
+    !runtime_config::arm_guest_env_opted_out()
 }
 
 /// Open and validate a guest steamclient DLL fail-closed: must be a regular
@@ -742,10 +746,11 @@ fn arm_guest_steamclient_pair() -> Option<ArmGuestSteamclientPair> {
 /// `steamclient32.dll`; while developing, also the cargo i686 build output
 /// (`target/i686-pc-windows-gnu/<profile>/steamclient.dll`).
 pub fn steamclient_dll(is64: bool) -> Option<PathBuf> {
-    // The standalone ARM64 package ships no guest DLL by default. Only an
-    // explicit opt-in (`AURORA_ARM_GUEST_STEAMCLIENT=1`) with a validated
-    // sibling `steamclient32.dll` + `steamclient64.dll` pair next to `aurora`
-    // enables Aurora's guest steamclient; legacy env overrides are ignored.
+    // On standalone ARM64, automatically activate Aurora's loopback-only
+    // (`odin-standalone`) guest steamclient when an offline-verified sibling
+    // `steamclient32.dll` + `steamclient64.dll` PE pair is present next to
+    // `aurora`, unless explicitly opted out (`AURORA_ARM_GUEST_STEAMCLIENT=0`
+    // or `STEAMINRUST_PROTON_CLIENT=0`). Legacy path overrides are ignored.
     if STANDALONE_ARM {
         let pair = arm_guest_steamclient_pair()?;
         return Some(if is64 { pair.dll64 } else { pair.dll32 });
@@ -770,11 +775,13 @@ pub fn steamclient_dll(is64: bool) -> Option<PathBuf> {
 
 /// Per-app steamclient DLL resolution:
 /// - Outside standalone ARM64, uses [`steamclient_dll`].
-/// - On standalone ARM64, requires the game's explicit opt-in
-///   (`AURORA_ARM_GUEST_STEAMCLIENT`, default OFF) and an offline-verified
-///   32/64-bit DLL pair beside Aurora.
+/// - On standalone ARM64, uses the offline-verified sibling 32/64-bit DLL pair
+///   beside Aurora unless explicitly opted out via environment.
 pub fn steamclient_dll_for_app(app_id: AppId, is64: bool) -> Option<PathBuf> {
     if STANDALONE_ARM {
+        if !arm_guest_steamclient_enabled() {
+            return None;
+        }
         steamclient_dll(is64).or_else(|| runtime_config::verified_arm_guest_dll(app_id, is64))
     } else {
         steamclient_dll(is64)
@@ -3883,19 +3890,65 @@ pub fn diagnose_steam_api_init(
     SteamApiInitBoundary::AuroraSteamclientReady
 }
 
+/// Diagnose the `SteamAPI_Init()` component boundary for a concrete launch.
+#[cfg(not(windows))]
+pub(crate) fn diagnose_launch_steam_api_init(app: &OwnedApp, install_dir: &Path) -> SteamApiInitBoundary {
+    let uses_proton = linux::plan(app, install_dir).ok().is_some_and(|p| p.uses_proton());
+    let proton_client_disabled = if STANDALONE_ARM {
+        runtime_config::arm_guest_env_opted_out()
+    } else {
+        std::env::var_os("STEAMINRUST_PROTON_CLIENT").as_deref() == Some(std::ffi::OsStr::new("0"))
+    };
+    let guest_opted_in = !STANDALONE_ARM || !proton_client_disabled;
+    let guest_dll_ready = if !uses_proton || proton_client_disabled {
+        false
+    } else {
+        match exe_is_64bit(app, install_dir) {
+            Some(is64) => steamclient_dll_for_app(app.app_id, is64).is_some(),
+            None => {
+                steamclient_dll_for_app(app.app_id, true).is_some()
+                    || steamclient_dll_for_app(app.app_id, false).is_some()
+            }
+        }
+    };
+    let prefix_knows_dll = uses_proton && prefix_knows_client(app, install_dir);
+    diagnose_steam_api_init(
+        uses_proton,
+        STANDALONE_ARM,
+        guest_opted_in,
+        guest_dll_ready,
+        proton_client_disabled,
+        prefix_knows_dll,
+    )
+}
+
 /// Check whether a Wine `user.reg` text already records a non-empty
 /// `SteamClientDll64` (for 64-bit / unknown) or `SteamClientDll` (for 32-bit)
-/// registry value so `PROTON_DISABLE_LSTEAMCLIENT=1` can safely hand off to
-/// Aurora's staged DLL.
+/// registry value strictly inside `[Software\\Valve\\Steam\\ActiveProcess]`
+/// so `PROTON_DISABLE_LSTEAMCLIENT=1` can safely hand off to Aurora's staged DLL.
 pub(crate) fn user_reg_knows_client(reg_text: &str, is64: Option<bool>) -> bool {
+    const ACTIVE_PROCESS_SECTION: &str = "Software\\\\Valve\\\\Steam\\\\ActiveProcess";
     let has_non_empty = |key: &str| {
-        reg_text.lines().any(|line| {
+        let mut in_active_process = false;
+        for line in reg_text.lines() {
             let trimmed = line.trim();
-            let Some(rest) = trimmed.strip_prefix(key) else { return false };
-            let Some(val) = rest.strip_prefix('=') else { return false };
+            if let Some(rest) = trimmed.strip_prefix('[') {
+                in_active_process = rest
+                    .split_once(']')
+                    .is_some_and(|(section, _)| section.eq_ignore_ascii_case(ACTIVE_PROCESS_SECTION));
+                continue;
+            }
+            if !in_active_process {
+                continue;
+            }
+            let Some(rest) = trimmed.strip_prefix(key) else { continue };
+            let Some(val) = rest.trim_start().strip_prefix('=') else { continue };
             let unquoted = val.trim().trim_matches('"');
-            !unquoted.is_empty()
-        })
+            if !unquoted.is_empty() {
+                return true;
+            }
+        }
+        false
     };
     match is64 {
         Some(true) => has_non_empty("\"SteamClientDll64\""),
@@ -4436,7 +4489,7 @@ mod linux {
         if super::STANDALONE_ARM {
             let pair = super::arm_guest_steamclient_pair()
                 .or_else(|| {
-                    super::runtime_config::arm_guest_steamclient_opted_in(app_id)
+                    (!super::runtime_config::arm_guest_env_opted_out())
                         .then(super::runtime_config::verified_guest_pair)
                         .flatten()
                         .map(|(dll32, dll64)| super::ArmGuestSteamclientPair { dll32, dll64 })
@@ -6249,13 +6302,19 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
     }
 
     #[test]
-    fn arm_guest_steamclient_opt_in_is_off_by_default_and_validates_sibling_pair() {
+    fn arm_guest_steamclient_auto_activates_with_verified_pair_and_respects_opt_out() {
         use std::ffi::OsStr;
-        assert!(!arm_guest_steamclient_enabled_in(None));
-        for bad in ["", "0", "true", "yes", "1 ", "2"] {
-            assert!(!arm_guest_steamclient_enabled_in(Some(OsStr::new(bad))));
-        }
+        // Default (unset) and explicit "1" auto-activate when the verified sibling PE pair exists.
+        assert!(arm_guest_steamclient_enabled_in(None));
         assert!(arm_guest_steamclient_enabled_in(Some(OsStr::new("1"))));
+        assert!(arm_guest_steamclient_enabled_in(Some(OsStr::new(""))));
+        // Explicit opt-out values disable activation.
+        for off in ["0", " 0 ", "false", "FALSE", "off", "Off", "no", "NO"] {
+            assert!(
+                !arm_guest_steamclient_enabled_in(Some(OsStr::new(off))),
+                "expected {off:?} to disable ARM guest steamclient"
+            );
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let dll64 = dir.path().join("steamclient64.dll");
@@ -6263,9 +6322,9 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
         std::fs::write(&dll64, valid_pe_dll_bytes(true)).unwrap();
         std::fs::write(&dll32, valid_pe_dll_bytes(false)).unwrap();
 
-        // Default-off ignores even a valid sibling pair.
+        // Explicit opt-out ignores even a valid sibling pair.
         assert_eq!(arm_guest_steamclient_pair_in(dir.path(), false), None);
-        // Explicit opt-in resolves the validated sibling pair.
+        // Enabled resolves the validated sibling pair.
         assert_eq!(
             arm_guest_steamclient_pair_in(dir.path(), true),
             Some(ArmGuestSteamclientPair { dll64, dll32 })
@@ -6629,10 +6688,28 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
         assert!(!user_reg_knows_client(reg32, Some(true)));
         assert!(user_reg_knows_client(reg32, None));
 
-        let empty_val = "\"SteamClientDll64\"=\"\"\n\"SteamClientDll\"=\"\"\n";
+        let empty_val = "[Software\\\\Valve\\\\Steam\\\\ActiveProcess] 1700000000\n\"SteamClientDll64\"=\"\"\n\"SteamClientDll\"=\"\"\n";
         assert!(!user_reg_knows_client(empty_val, Some(true)));
         assert!(!user_reg_knows_client(empty_val, Some(false)));
         assert!(!user_reg_knows_client(empty_val, None));
+
+        // Keys outside `[Software\\Valve\\Steam\\ActiveProcess]` must be ignored.
+        let orphan = "\"SteamClientDll64\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient64.dll\"\n";
+        assert!(!user_reg_knows_client(orphan, Some(true)));
+        assert!(!user_reg_knows_client(orphan, None));
+
+        let wrong_section = "[Software\\\\Valve\\\\Steam] 1700000000\n\"SteamClientDll64\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient64.dll\"\n[Software\\\\Valve\\\\Steam\\\\ActiveProcess\\\\SubKey] 1700000000\n\"SteamClientDll\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient.dll\"\n";
+        assert!(!user_reg_knows_client(wrong_section, Some(true)));
+        assert!(!user_reg_knows_client(wrong_section, Some(false)));
+        assert!(!user_reg_knows_client(wrong_section, None));
+
+        let after_section = "[Software\\\\Valve\\\\Steam\\\\ActiveProcess] 1700000000\n\"SteamClientDll64\"=\"\"\n[Software\\\\Other\\\\App] 1700000001\n\"SteamClientDll64\"=\"C:\\\\fake\\\\steamclient64.dll\"\n";
+        assert!(!user_reg_knows_client(after_section, Some(true)));
+        assert!(!user_reg_knows_client(after_section, None));
+
+        let case_insensitive = "[SOFTWARE\\\\Valve\\\\Steam\\\\ActiveProcess] 1700000000\n#time=1da000000000000\n\"SteamClientDll64\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient64.dll\"\n";
+        assert!(user_reg_knows_client(case_insensitive, Some(true)));
+        assert!(user_reg_knows_client(case_insensitive, None));
     }
 
     #[test]

@@ -862,6 +862,38 @@ fn verify_guest_dll_file(path: &Path, bits: u8) -> bool {
     validate_guest_pe_prefix(&head, live.len(), bits)
 }
 
+/// Returns `true` when `value` explicitly disables the standalone ARM64 guest
+/// steamclient bridge (`0`, `false`, `off`, or `no`, case-insensitive).
+pub(crate) fn env_explicitly_disabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| {
+            v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("no")
+        })
+}
+
+/// Returns `true` when either `AURORA_ARM_GUEST_STEAMCLIENT` or
+/// `STEAMINRUST_PROTON_CLIENT` explicitly opts out of Aurora's guest
+/// steamclient bridge.
+pub(crate) fn arm_guest_env_opted_out_in(
+    arm_guest_env: Option<&std::ffi::OsStr>,
+    proton_client_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    env_explicitly_disabled(arm_guest_env)
+        || proton_client_env == Some(std::ffi::OsStr::new("0"))
+}
+
+pub(crate) fn arm_guest_env_opted_out() -> bool {
+    arm_guest_env_opted_out_in(
+        std::env::var_os(ENV_ARM_GUEST_STEAMCLIENT).as_deref(),
+        std::env::var_os("STEAMINRUST_PROTON_CLIENT").as_deref(),
+    )
+}
+
 /// Check `dir` for an offline-verified 32/64-bit guest DLL pair (`steamclient32.dll` + `steamclient64.dll`).
 /// Rejects symlinks, missing partners, wrong PE bitness, non-DLLs, or truncated images.
 pub fn verified_guest_pair_in(dir: &Path) -> Option<(PathBuf, PathBuf)> {
@@ -880,22 +912,39 @@ pub fn verified_guest_pair() -> Option<(PathBuf, PathBuf)> {
     verified_guest_pair_in(&dir)
 }
 
-/// Return the verified guest DLL for `app_id` only if the user explicitly opted
-/// in for this game AND both 32-bit and 64-bit guest DLLs pass PE verification.
-pub fn verified_arm_guest_dll(app_id: AppId, is64: bool) -> Option<PathBuf> {
-    if app_id == 0 || !arm_guest_steamclient_opted_in(app_id) {
+pub(super) fn verified_arm_guest_dll_in(
+    dir: &Path,
+    app_id: AppId,
+    is64: bool,
+    arm_guest_env: Option<&std::ffi::OsStr>,
+    proton_client_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if app_id == 0 || arm_guest_env_opted_out_in(arm_guest_env, proton_client_env) {
         return None;
     }
-    let (dll32, dll64) = verified_guest_pair()?;
+    let (dll32, dll64) = verified_guest_pair_in(dir)?;
     Some(if is64 { dll64 } else { dll32 })
 }
 
-/// Launch-time gate for `AURORA_ARM_GUEST_STEAMCLIENT`.
+/// Return the verified guest DLL for `app_id` when both 32-bit and 64-bit
+/// sibling guest DLLs pass PE verification and the environment has not
+/// explicitly opted out (`AURORA_ARM_GUEST_STEAMCLIENT=0` / `STEAMINRUST_PROTON_CLIENT=0`).
+pub fn verified_arm_guest_dll(app_id: AppId, is64: bool) -> Option<PathBuf> {
+    let arm_guest_env = std::env::var_os(ENV_ARM_GUEST_STEAMCLIENT);
+    let proton_client_env = std::env::var_os("STEAMINRUST_PROTON_CLIENT");
+    if app_id == 0 || arm_guest_env_opted_out_in(arm_guest_env.as_deref(), proton_client_env.as_deref()) {
+        return None;
+    }
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    verified_arm_guest_dll_in(&dir, app_id, is64, arm_guest_env.as_deref(), proton_client_env.as_deref())
+}
+
+/// Launch-time gate for Aurora's standalone ARM64 guest steamclient bridge.
 /// Enforces:
-/// - Default OFF (requires explicit per-game opt-in),
 /// - NEVER bypasses Steam DRM,
 /// - NEVER bypasses anti-cheat,
 /// - Only applies to Windows x86/x64 executables running under Proton,
+/// - Respects explicit env opt-out (`AURORA_ARM_GUEST_STEAMCLIENT=0` / `STEAMINRUST_PROTON_CLIENT=0`),
 /// - Requires a valid offline-verified 32/64-bit DLL pair beside Aurora.
 #[cfg_attr(windows, allow(dead_code))]
 #[allow(dead_code)]
@@ -2965,6 +3014,52 @@ mod tests {
         );
         assert_eq!(verified_arm_guest_dll(0, true), None);
         assert_eq!(verified_arm_guest_dll(0, false), None);
+    }
+
+    #[test]
+    fn verified_arm_guest_dll_auto_activates_for_valid_pair_and_respects_env_opt_out() {
+        use std::ffi::OsStr;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dll32 = tmp.path().join(GUEST_DLL_NAMES[0]);
+        let dll64 = tmp.path().join(GUEST_DLL_NAMES[1]);
+        std::fs::write(&dll32, sample_pe_dll(32, true, true)).unwrap();
+        std::fs::write(&dll64, sample_pe_dll(64, true, true)).unwrap();
+
+        // Auto-activates when verified sibling PE pair is present and no env opt-out is set.
+        assert_eq!(
+            verified_arm_guest_dll_in(tmp.path(), 553420, true, None, None),
+            Some(dll64.clone())
+        );
+        assert_eq!(
+            verified_arm_guest_dll_in(tmp.path(), 553420, false, None, None),
+            Some(dll32.clone())
+        );
+        assert_eq!(
+            verified_arm_guest_dll_in(tmp.path(), 553420, true, Some(OsStr::new("1")), None),
+            Some(dll64)
+        );
+
+        // App ID 0 stays sealed.
+        assert_eq!(verified_arm_guest_dll_in(tmp.path(), 0, true, None, None), None);
+        assert_eq!(verified_arm_guest_dll_in(tmp.path(), 0, false, None, None), None);
+
+        // Explicit env opt-outs disable activation cleanly.
+        for off in ["0", "false", "FALSE", "off", "no"] {
+            assert_eq!(
+                verified_arm_guest_dll_in(tmp.path(), 553420, true, Some(OsStr::new(off)), None),
+                None,
+                "AURORA_ARM_GUEST_STEAMCLIENT={off} must disable guest DLL"
+            );
+        }
+        assert_eq!(
+            verified_arm_guest_dll_in(tmp.path(), 553420, true, None, Some(OsStr::new("0"))),
+            None
+        );
+        assert_eq!(
+            verified_arm_guest_dll_in(tmp.path(), 553420, false, None, Some(OsStr::new("0"))),
+            None
+        );
     }
 
     #[test]
