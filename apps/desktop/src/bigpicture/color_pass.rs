@@ -59,11 +59,14 @@ pub(crate) fn set_live_compositor_supports_ctm(supported: bool) {
     LIVE_COMPOSITOR_SUPPORTS_CTM.store(supported, Ordering::Release);
 }
 
-/// Returns `true` when the active compositor supports Tier-1 hardware DRM CTM
-/// (e.g. Gamescope or an explicitly enabled CTM-capable compositor).
+/// Returns `true` when the active compositor has explicitly confirmed Tier-1
+/// hardware DRM CTM support via `LIVE_COMPOSITOR_SUPPORTS_CTM`.
+///
+/// Until a live CTM IPC sender is wired, `GAMESCOPE_WAYLAND_DISPLAY` alone
+/// must not claim Tier-1 support so color adjustments honestly fall back to
+/// Tier 2 instead of being dropped as a silent no-op.
 pub(crate) fn live_compositor_supports_ctm() -> bool {
     LIVE_COMPOSITOR_SUPPORTS_CTM.load(Ordering::Acquire)
-        || std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
 /// Minimum allowed vibrancy multiplier (desaturated).
@@ -1327,8 +1330,11 @@ mod tests {
         assert!(tier1.is_noop());
     }
 
+    static CTM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn live_hdr_and_direct_scanout_state_round_trip() {
+        let _guard = CTM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_live_output_hdr_active(true);
         assert!(live_output_hdr_active());
         set_live_output_hdr_active(false);
@@ -1341,6 +1347,35 @@ mod tests {
 
         set_live_compositor_supports_ctm(true);
         assert!(live_compositor_supports_ctm());
+        set_live_compositor_supports_ctm(false);
+        assert!(!live_compositor_supports_ctm());
+    }
+
+    #[test]
+    fn honest_ctm_fallback_uses_tier2_unless_explicitly_enabled() {
+        let _guard = CTM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let warm = DisplayColorParams {
+            vibrancy: 1.15,
+            temperature_k: 4500,
+            night_mode_enabled: true,
+            night_mode_strength: 0.6,
+            color_profile: ColorGamutProfile::Native,
+            ..Default::default()
+        };
+
+        set_live_compositor_supports_ctm(false);
+        assert!(!live_compositor_supports_ctm());
+        assert!(matches!(
+            evaluate_color_pipeline_for_scanout(&warm, false, live_compositor_supports_ctm(), false),
+            ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [_, _, _, a], .. } if a > 0
+        ));
+
+        set_live_compositor_supports_ctm(true);
+        assert!(live_compositor_supports_ctm());
+        assert!(matches!(
+            evaluate_color_pipeline_for_scanout(&warm, false, live_compositor_supports_ctm(), false),
+            ColorPassPlan::Tier1DrmCtm { .. }
+        ));
         set_live_compositor_supports_ctm(false);
     }
 

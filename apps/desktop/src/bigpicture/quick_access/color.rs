@@ -130,6 +130,7 @@ pub(super) struct Panel {
     counters: Option<(oneshot::Receiver<Option<OutputSummary>>, JoinHandle<()>)>,
     snapshot: Option<View>,
     summary: Option<OutputSummary>,
+    last_wake_epoch: u64,
 }
 
 impl Drop for Panel {
@@ -144,8 +145,25 @@ impl Drop for Panel {
 impl Panel {
     // Even a stop and restart of the same game invalidates this menu window.
     pub(super) fn invalidate(&mut self) {
+        let wake_epoch = crate::odin_resume::recovery::global_wake_epoch();
         *self = Self::default();
+        self.last_wake_epoch = wake_epoch;
         self.requested = true;
+    }
+
+    /// Abort any stale compositor feedback task and allow a fresh one-shot
+    /// query whenever the process-wide wake epoch advances.
+    pub(super) fn sync_wake_epoch(&mut self, wake_epoch: u64) -> bool {
+        if wake_epoch != self.last_wake_epoch {
+            if let Some((_, task)) = self.counters.take() {
+                task.abort();
+            }
+            self.requested = false;
+            self.last_wake_epoch = wake_epoch;
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn clear_check(&mut self) {
@@ -179,6 +197,7 @@ impl Panel {
         }
     }
     pub(super) fn before(&mut self, rows: &mut DrawerRows<'_>, frame: &Frame<'_>) {
+        let _ = self.sync_wake_epoch(crate::odin_resume::recovery::global_wake_epoch());
         if !self.requested {
             self.requested = true;
             if let Some(request) = Request::detect(frame.app.demo) {
@@ -425,5 +444,39 @@ mod tests {
         assert!(notice.contains("未修改"), "{notice}");
         assert!(!res.auto_hdr_overwritten);
         assert_eq!(res.preserved_auto_hdr, disabled_hdr);
+    }
+
+    #[test]
+    fn wake_epoch_rollover_aborts_stale_counters_and_resets_requested() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let _guard = rt.enter();
+
+        let mut panel = Panel::default();
+        panel.requested = true;
+        panel.last_wake_epoch = 2;
+        let (_tx, rx) = oneshot::channel();
+        let task = rt.spawn(async {
+            std::future::pending::<()>().await;
+        });
+        panel.counters = Some((rx, task));
+
+        // Same wake epoch is a no-op: no recurring refresh.
+        assert!(!panel.sync_wake_epoch(2));
+        assert!(panel.requested);
+        assert!(panel.counters.is_some());
+
+        // Advancing wake epoch aborts stale counters, clears requested, and records new epoch.
+        assert!(panel.sync_wake_epoch(3));
+        assert!(!panel.requested);
+        assert_eq!(panel.last_wake_epoch, 3);
+        assert!(panel.counters.is_none());
+
+        // Subsequent calls at the new epoch stay idle once requested again.
+        panel.requested = true;
+        assert!(!panel.sync_wake_epoch(3));
+        assert!(panel.requested);
     }
 }
