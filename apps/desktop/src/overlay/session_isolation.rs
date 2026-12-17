@@ -173,6 +173,7 @@ impl PanelScope {
             Win::Chat,
             Win::Community,
             Win::Achievements,
+            Win::Timer,
             Win::Pages,
         ] {
             self.close_panel(win);
@@ -492,5 +493,48 @@ mod tests {
         assert_eq!(scope.active_panel(), Win::Friends);
         scope.end_game();
         assert_eq!(scope.active_panel(), Win::Overview);
+    }
+
+    #[test]
+    fn timer_panel_is_pinnable_and_isolated_across_game_and_account_switches() {
+        let mut scope = PanelScope::new();
+        // Launcher preview cannot pin Timer.
+        assert!(!scope.can_pin(true, Win::Timer));
+        scope.set_pinned(true, Win::Timer, true);
+        assert!(!scope.get(Win::Timer).pinned);
+
+        // During Game A, Timer can be shown, pinned, and stepped within [0.20, 1.0].
+        assert!(scope.begin_game(570));
+        assert!(scope.can_pin(true, Win::Timer));
+        scope.show_panel(Win::Timer);
+        assert_eq!(scope.active_panel(), Win::Timer);
+        scope.set_pinned(true, Win::Timer, true);
+        assert_eq!(scope.step_opacity(Win::Timer, -0.45), 0.40);
+        assert_eq!(scope.step_opacity(Win::Timer, f32::NAN), 0.40);
+        assert!(scope.is_panel_visible(true, false, false, Win::Timer));
+        assert_eq!(scope.effective_opacity(false, Win::Timer), 0.40);
+
+        // Account switch closes, unpins, and resets Timer opacity.
+        scope.clear_for_account();
+        assert!(!scope.get(Win::Timer).open);
+        assert!(!scope.get(Win::Timer).pinned);
+        assert_eq!(scope.get(Win::Timer).opacity, DEFAULT_OPACITY);
+
+        // Re-open and pin Timer, then switch to Game B: must not leak.
+        scope.show_panel(Win::Timer);
+        scope.set_pinned(true, Win::Timer, true);
+        scope.set_opacity(Win::Timer, 0.25);
+        assert!(scope.begin_game(730));
+        assert!(!scope.get(Win::Timer).open);
+        assert!(!scope.get(Win::Timer).pinned);
+        assert_eq!(scope.get(Win::Timer).opacity, DEFAULT_OPACITY);
+
+        // Re-open and pin Timer, then end_game: must not leak onto launcher.
+        scope.show_panel(Win::Timer);
+        scope.set_pinned(true, Win::Timer, true);
+        scope.end_game();
+        assert!(!scope.get(Win::Timer).open);
+        assert!(!scope.get(Win::Timer).pinned);
+        assert!(!scope.is_panel_visible(true, false, false, Win::Timer));
     }
 }

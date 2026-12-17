@@ -42,11 +42,13 @@ enum Win {
     Screenshots,
     /// Per-game Steam Input / controller layout switcher.
     Controller,
+    /// Pinnable local clock, stopwatch, and countdown timer widget.
+    Timer,
     Pages,
 }
 
 impl Win {
-    const ALL: [Win; 9] = [
+    const ALL: [Win; 10] = [
         Win::Overview,
         Win::Achievements,
         Win::Friends,
@@ -55,8 +57,284 @@ impl Win {
         Win::Community,
         Win::Screenshots,
         Win::Controller,
+        Win::Timer,
         Win::Pages,
     ];
+}
+
+/// Mode for the pinnable in-game Timer & Clock overlay widget.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OverlayTimerMode {
+    #[default]
+    Stopwatch,
+    Countdown,
+}
+
+/// Countdown presets in seconds (5m / 15m / 30m / 60m).
+const COUNTDOWN_PRESETS_SECS: [(u64, &str); 4] = [
+    (5 * 60, "5m"),
+    (15 * 60, "15m"),
+    (30 * 60, "30m"),
+    (60 * 60, "60m"),
+];
+
+/// Monotonic stopwatch & countdown timer state for `Win::Timer`.
+#[derive(Clone, Debug)]
+struct OverlayTimerState {
+    mode: OverlayTimerMode,
+    running: bool,
+    stopwatch_ms: u64,
+    countdown_preset_secs: u64,
+    countdown_remaining_ms: u64,
+    last_tick: Option<Instant>,
+}
+
+impl Default for OverlayTimerState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OverlayTimerState {
+    fn new() -> Self {
+        let preset = COUNTDOWN_PRESETS_SECS[0].0;
+        Self {
+            mode: OverlayTimerMode::Stopwatch,
+            running: false,
+            stopwatch_ms: 0,
+            countdown_preset_secs: preset,
+            countdown_remaining_ms: preset.saturating_mul(1000),
+            last_tick: None,
+        }
+    }
+
+    fn start(&mut self, now: Instant) {
+        if self.mode == OverlayTimerMode::Countdown && self.countdown_remaining_ms == 0 {
+            self.countdown_remaining_ms = self.countdown_preset_secs.saturating_mul(1000);
+        }
+        self.running = true;
+        self.last_tick = Some(now);
+    }
+
+    fn pause(&mut self, now: Instant) {
+        self.tick(now);
+        self.running = false;
+        self.last_tick = None;
+    }
+
+    fn toggle(&mut self, now: Instant) {
+        if self.running {
+            self.pause(now);
+        } else {
+            self.start(now);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.running = false;
+        self.last_tick = None;
+        match self.mode {
+            OverlayTimerMode::Stopwatch => self.stopwatch_ms = 0,
+            OverlayTimerMode::Countdown => {
+                self.countdown_remaining_ms = self.countdown_preset_secs.saturating_mul(1000);
+            }
+        }
+    }
+
+    fn set_mode(&mut self, mode: OverlayTimerMode, now: Instant) {
+        if self.mode != mode {
+            self.pause(now);
+            self.mode = mode;
+        }
+    }
+
+    fn select_countdown_preset(&mut self, secs: u64) {
+        let clamped = secs.max(60);
+        self.mode = OverlayTimerMode::Countdown;
+        self.running = false;
+        self.last_tick = None;
+        self.countdown_preset_secs = clamped;
+        self.countdown_remaining_ms = clamped.saturating_mul(1000);
+    }
+
+    /// Advance elapsed or remaining time monotonically without panicking or
+    /// jumping backward if `now < last_tick`.
+    fn tick(&mut self, now: Instant) {
+        if !self.running {
+            self.last_tick = None;
+            return;
+        }
+        if let Some(prev) = self.last_tick {
+            if now <= prev {
+                return;
+            }
+            let dt_ms = now
+                .saturating_duration_since(prev)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            match self.mode {
+                OverlayTimerMode::Stopwatch => {
+                    self.stopwatch_ms = self.stopwatch_ms.saturating_add(dt_ms);
+                }
+                OverlayTimerMode::Countdown => {
+                    self.countdown_remaining_ms = self.countdown_remaining_ms.saturating_sub(dt_ms);
+                    if self.countdown_remaining_ms == 0 {
+                        self.running = false;
+                        self.last_tick = None;
+                        return;
+                    }
+                }
+            }
+        }
+        self.last_tick = Some(now);
+    }
+
+    fn display_text(&self) -> String {
+        let total_secs = match self.mode {
+            OverlayTimerMode::Stopwatch => self.stopwatch_ms / 1000,
+            OverlayTimerMode::Countdown => self.countdown_remaining_ms.div_ceil(1000),
+        };
+        format_duration_hms(total_secs)
+    }
+}
+
+fn format_duration_hms(total_secs: u64) -> String {
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+const MAX_GUIDE_BOOKMARKS: usize = 256;
+const MAX_GUIDE_TITLE_CHARS: usize = 160;
+
+/// Aurora-local bookmarked Steam guide entry (`$XDG_DATA_HOME/aurora/guide_bookmarks.json`).
+/// Never reads or mutates Steam VDF files.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct GuideBookmark {
+    app_id: AppId,
+    file_id: u64,
+    title: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct GuideBookmarkStore {
+    bookmarks: Vec<GuideBookmark>,
+}
+
+impl GuideBookmarkStore {
+    fn default_path() -> Option<std::path::PathBuf> {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return Some(
+                std::path::PathBuf::from(xdg)
+                    .join("aurora")
+                    .join("guide_bookmarks.json"),
+            );
+        }
+        directories::BaseDirs::new()
+            .map(|d| d.data_local_dir().join("aurora").join("guide_bookmarks.json"))
+    }
+
+    fn load_default() -> Self {
+        Self::default_path()
+            .map(|p| Self::load_from_path(&p))
+            .unwrap_or_default()
+    }
+
+    fn load_from_path(path: &std::path::Path) -> Self {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return Self::default();
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Self::default();
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            return Self::default();
+        };
+        let mut parsed = serde_json::from_slice::<Self>(&bytes).unwrap_or_default();
+        parsed.bookmarks.retain(|b| b.file_id != 0 && !b.title.trim().is_empty());
+        parsed.bookmarks.truncate(MAX_GUIDE_BOOKMARKS);
+        parsed
+    }
+
+    fn save_default(&self) -> std::io::Result<()> {
+        let Some(path) = Self::default_path() else {
+            return Ok(());
+        };
+        self.save_to_path(&path)
+    }
+
+    fn save_to_path(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to overwrite symlink guide bookmarks file",
+            ));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_vec_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, &json)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    fn is_bookmarked(&self, file_id: u64) -> bool {
+        self.bookmarks.iter().any(|b| b.file_id == file_id)
+    }
+
+    fn toggle(&mut self, app_id: AppId, file_id: u64, title: &str) -> bool {
+        if file_id == 0 {
+            return false;
+        }
+        if let Some(pos) = self.bookmarks.iter().position(|b| b.file_id == file_id) {
+            self.bookmarks.remove(pos);
+            return false;
+        }
+        let clean_title: String = title
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_GUIDE_TITLE_CHARS)
+            .collect();
+        let final_title = if clean_title.is_empty() {
+            format!("#{file_id}")
+        } else {
+            clean_title
+        };
+        if self.bookmarks.len() >= MAX_GUIDE_BOOKMARKS {
+            self.bookmarks.remove(0);
+        }
+        self.bookmarks.push(GuideBookmark {
+            app_id,
+            file_id,
+            title: final_title,
+        });
+        true
+    }
+
+    fn for_app(&self, app_id: AppId) -> Vec<GuideBookmark> {
+        self.bookmarks
+            .iter()
+            .filter(|b| b.app_id == app_id)
+            .cloned()
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -312,6 +590,17 @@ pub struct Overlay {
     controller_route_enabled: Option<bool>,
     /// Last layout source confirmed applied by the game bridge.
     controller_applied_source: Option<String>,
+    /// Pinnable in-game Timer & Clock widget state (`Win::Timer`).
+    timer: OverlayTimerState,
+    /// Aurora-local guide bookmarks (`$XDG_DATA_HOME/aurora/guide_bookmarks.json`).
+    guide_bookmarks: GuideBookmarkStore,
+    /// Collapsible Table of Contents visibility & selected section index in Guides reader.
+    guide_toc_open: bool,
+    guide_toc_selected: Option<usize>,
+    /// Steam Game Recording backend & compact `#AppOverlay_GR` toolbar state (Contract B6).
+    recording: crate::bigpicture::system::recording::RecordingManager,
+    recording_toolbar_open: bool,
+    recording_status: Option<(String, bool)>,
 }
 
 impl Overlay {
@@ -399,6 +688,13 @@ impl Overlay {
             notes_dirty: None,
             controller_route_enabled: None,
             controller_applied_source: None,
+            timer: OverlayTimerState::new(),
+            guide_bookmarks: GuideBookmarkStore::load_default(),
+            guide_toc_open: false,
+            guide_toc_selected: None,
+            recording: crate::bigpicture::system::recording::RecordingManager::load_or_default(),
+            recording_toolbar_open: false,
+            recording_status: None,
         }
     }
 
@@ -872,6 +1168,9 @@ impl Overlay {
             OverlayMenuItem::Notes => {
                 self.show_panel(Win::Notes);
             }
+            OverlayMenuItem::Timer => {
+                self.show_panel(Win::Timer);
+            }
             OverlayMenuItem::Friends => {
                 self.show_panel(Win::Friends);
             }
@@ -882,8 +1181,62 @@ impl Overlay {
                 self.screenshots_dirty = true;
                 self.show_panel(Win::Screenshots);
             }
+            OverlayMenuItem::GameRecording => {
+                self.recording_toolbar_open = true;
+                self.recording_status = None;
+            }
             OverlayMenuItem::ExitGame => {
                 self.close();
+            }
+        }
+    }
+
+    pub(crate) fn is_recording(&self) -> bool {
+        self.recording.is_recording()
+    }
+
+    pub(crate) fn recording_elapsed_secs(&self) -> u64 {
+        self.recording.elapsed_secs(unix_now_secs())
+    }
+
+    pub(crate) fn toggle_recording(&mut self) -> Result<bool, &'static str> {
+        let app_id = self.game.map(|(id, _)| id);
+        if self.recording.is_recording() {
+            match self.recording.stop_and_save() {
+                Ok(_) => {
+                    self.recording_status = None;
+                    Ok(false)
+                }
+                Err(err) => {
+                    self.recording_status = Some((t!("Recording backend unavailable on this device").into(), true));
+                    Err(err)
+                }
+            }
+        } else {
+            match self.recording.start_manual(app_id, unix_now_secs()) {
+                Ok(()) => {
+                    self.recording_toolbar_open = true;
+                    self.recording_status = Some((t!("Recording active").into(), false));
+                    Ok(true)
+                }
+                Err(err) => {
+                    self.recording_status = Some((t!("Recording backend unavailable on this device").into(), true));
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn save_recent_clip_30s(&mut self) -> Result<std::path::PathBuf, &'static str> {
+        let app_id = self.game.map(|(id, _)| id);
+        match self.recording.save_recent_clip(30, app_id) {
+            Ok(path) => {
+                self.recording_status = Some((t!("Save 30s clip").into(), false));
+                Ok(path)
+            }
+            Err(err) => {
+                self.recording_status = Some((t!("Recording backend unavailable on this device").into(), true));
+                Err(err)
             }
         }
     }
@@ -905,7 +1258,13 @@ impl Overlay {
         self.close_panel(Win::Notes);
         self.close_panel(Win::Screenshots);
         self.close_panel(Win::Community);
+        self.close_panel(Win::Timer);
         self.close_panel(Win::Pages);
+        self.timer = OverlayTimerState::new();
+        self.guide_toc_open = false;
+        self.guide_toc_selected = None;
+        self.recording_toolbar_open = false;
+        self.recording_status = None;
         self.community = Default::default();
         self.pages.clear();
         self.tab = None;
@@ -951,6 +1310,11 @@ impl Overlay {
         self.community = Default::default();
         self.achievements = Default::default();
         self.achievement_notifications = Default::default();
+        self.timer = OverlayTimerState::new();
+        self.guide_toc_open = false;
+        self.guide_toc_selected = None;
+        self.recording_toolbar_open = false;
+        self.recording_status = None;
         self.panels.clear_for_account();
         if let Some(session) = &self.ingame {
             crate::builtin::chat_render::clear_account_ui(&session.ctx);
@@ -2377,10 +2741,12 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     friends_window(app, &ctx, t, actions);
     chat_window(app, &ctx, t, actions);
     notes_window(app, &ctx, t);
+    timer_window(app, &ctx, t);
     screenshots_window(app, &ctx, t, capture);
     controller_window(app, &ctx, t, actions);
     community_window(app, &ctx, t, actions);
     steam_pages_window(app, &ctx, t, actions);
+    game_recording_toolbar(app, &ctx, t, active, steam_skin);
     if popup && !egui::Popup::is_any_open(&ctx) {
         // The menu just closed on Escape without consuming the key. Do
         // not let the same edge also close a chat modal or image preview.
@@ -2452,9 +2818,9 @@ const STRIP: f32 = 76.0;
 
 
 // Keep the exit control separate even on a narrow fallback viewport.
-// A running game has nine tools, the preview has Friends and Steam pages.
+// A running game has ten tools, the preview has Friends and Steam pages.
 fn strip_lanes(width: f32, game: bool) -> (f32, f32) {
-    let count = if game { 9.0 } else { 2.0 };
+    let count = if game { 10.0 } else { 2.0 };
     let side = ((width - 800.0) * 0.5).max(72.0).min(width * 0.25);
     let cell = ((width - 2.0 * side - 6.0 * (count - 1.0)) / count).floor().max(1.0);
     (side, cell)
@@ -2516,6 +2882,7 @@ fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     toggle(&mut m, Win::Friends, icons::USERS, t!("Friends"), unread);
     if game.is_some() {
         toggle(&mut m, Win::Notes, icons::NOTE, t!("Notes"), 0);
+        toggle(&mut m, Win::Timer, icons::CLOCK, t!("Timer & Clock"), 0);
     }
     if game.is_some() {
         toggle(&mut m, Win::Screenshots, icons::CAMERA, t!("Screenshots"), 0);
@@ -3150,6 +3517,118 @@ fn community_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions:
     let pos = pos2(300.0, STRIP + 30.0);
     let size = vec2(980.0, (ctx.content_rect().height() - STRIP - 80.0).clamp(400.0, 820.0));
     ov_window(app, ctx, t, Win::Community, &title, pos, size, |app, ui| {
+        let current_view = app.overlay.community.current().cloned();
+        // Upgraded Guides reader: collapsible Table of Contents + Aurora-local bookmarks.
+        match &current_view {
+            Some(View::Item(file_id)) => {
+                let guide_info = app
+                    .state
+                    .hub
+                    .guides
+                    .get(file_id)
+                    .and_then(|res| res.as_ref().ok())
+                    .map(|g| {
+                        let sections: Vec<String> = g
+                            .sections
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, s)| {
+                                let trimmed = s.title.trim();
+                                if trimmed.is_empty() {
+                                    format!("#{}", idx + 1)
+                                } else {
+                                    trimmed.to_string()
+                                }
+                            })
+                            .collect();
+                        (g.title.clone(), sections)
+                    });
+                if let Some((guide_title, sections)) = guide_info {
+                    let app_id = app.overlay.game.map(|(id, _)| id).unwrap_or(0);
+                    let bookmarked = app.overlay.guide_bookmarks.is_bookmarked(*file_id);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        if !sections.is_empty()
+                            && overlay_action_button(
+                                ui,
+                                t,
+                                Some(icons::LIST),
+                                t!("Table of contents"),
+                                app.overlay.guide_toc_open,
+                            )
+                            .clicked()
+                        {
+                            app.overlay.guide_toc_open = !app.overlay.guide_toc_open;
+                        }
+                        if overlay_action_button(
+                            ui,
+                            t,
+                            Some(icons::STAR),
+                            t!("Bookmark guide"),
+                            bookmarked,
+                        )
+                        .clicked()
+                        {
+                            app.overlay.guide_bookmarks.toggle(app_id, *file_id, &guide_title);
+                            let _ = app.overlay.guide_bookmarks.save_default();
+                        }
+                    });
+                    if app.overlay.guide_toc_open && !sections.is_empty() {
+                        ui.add_space(6.0);
+                        egui::Frame::new()
+                            .fill(t.surface)
+                            .corner_radius(t.corner_small())
+                            .inner_margin(Margin::same(8))
+                            .stroke(Stroke::new(1.0, t.border))
+                            .show(ui, |ui| {
+                                ui.label(w::text_semibold(t!("Table of contents"), 13.0, t.text));
+                                ui.add_space(4.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("ov-guide-toc", *file_id))
+                                    .max_height(150.0)
+                                    .show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                            for (idx, heading) in sections.iter().enumerate() {
+                                                let selected = app.overlay.guide_toc_selected == Some(idx);
+                                                let label = format!("{}. {heading}", idx + 1);
+                                                if overlay_action_button(ui, t, None, &label, selected).clicked() {
+                                                    app.overlay.guide_toc_selected = Some(idx);
+                                                }
+                                            }
+                                        });
+                                    });
+                            });
+                    }
+                    ui.add_space(6.0);
+                }
+            }
+            Some(View::Guides(app_id)) => {
+                let saved = app.overlay.guide_bookmarks.for_app(*app_id);
+                if !saved.is_empty() {
+                    egui::Frame::new()
+                        .fill(t.surface)
+                        .corner_radius(t.corner_small())
+                        .inner_margin(Margin::same(8))
+                        .stroke(Stroke::new(1.0, t.border))
+                        .show(ui, |ui| {
+                            ui.label(w::text_semibold(t!("Bookmarked guides"), 13.0, t.text));
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                for bm in &saved {
+                                    if overlay_action_button(ui, t, Some(icons::STAR), &bm.title, false).clicked() {
+                                        app.overlay.guide_toc_selected = None;
+                                        open_community(app, View::Item(bm.file_id), false);
+                                    }
+                                }
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+            }
+            _ => {}
+        }
         let (cmds, acts, open) = {
             let mut io = crate::builtin::hub::Io::new(&app.state, true);
             app.overlay.community.show(ui, t, &mut io);
@@ -3166,6 +3645,194 @@ fn community_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions:
             }
         }
     });
+}
+
+fn overlay_action_button(ui: &mut Ui, t: &Theme, icon: Option<&str>, label: &str, active: bool) -> egui::Response {
+    let text = match icon {
+        Some(glyph) => format!("{glyph}  {label}"),
+        None => label.to_string(),
+    };
+    let fill = if active { w::active_fill(t) } else { t.surface };
+    let fg = if active { t.accent } else { t.text };
+    let stroke = if active {
+        Stroke::new(1.5, t.accent)
+    } else {
+        Stroke::new(1.0, t.border)
+    };
+    ui.add(
+        egui::Button::new(w::text_medium(text, 13.0, fg))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(t.corner_small())
+            .min_size(vec2(OVERLAY_CONTROL_MIN_SIZE, OVERLAY_CONTROL_MIN_SIZE)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn timer_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
+    let now = Instant::now();
+    app.overlay.timer.tick(now);
+    if app.overlay.timer.running && app.overlay.win(Win::Timer).open {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    let screen = ctx.content_rect();
+    let pos = pos2((screen.right() - 360.0).max(40.0), STRIP + 44.0);
+    ov_window(app, ctx, t, Win::Timer, t!("Timer & Clock"), pos, vec2(320.0, 290.0), |app, ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            // Local clock header (remains readable when pinned over the game).
+            ui.horizontal(|ui| {
+                ui.label(w::text(icons::CLOCK, 18.0, t.accent));
+                ui.label(w::text_bold(clock(), 24.0, t.text));
+            });
+
+            // Mode switcher: Stopwatch vs Countdown timer (>= 44px controls).
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                if overlay_action_button(
+                    ui,
+                    t,
+                    Some(icons::CLOCK),
+                    t!("Stopwatch"),
+                    app.overlay.timer.mode == OverlayTimerMode::Stopwatch,
+                )
+                .clicked()
+                {
+                    app.overlay.timer.set_mode(OverlayTimerMode::Stopwatch, Instant::now());
+                }
+                if overlay_action_button(
+                    ui,
+                    t,
+                    Some(icons::CLOCK),
+                    t!("Countdown timer"),
+                    app.overlay.timer.mode == OverlayTimerMode::Countdown,
+                )
+                .clicked()
+                {
+                    app.overlay.timer.set_mode(OverlayTimerMode::Countdown, Instant::now());
+                }
+            });
+
+            // Elapsed / remaining readout.
+            let readout = app.overlay.timer.display_text();
+            ui.label(w::text_bold(&readout, 32.0, t.text));
+
+            // Countdown presets (5m / 15m / 30m / 60m).
+            if app.overlay.timer.mode == OverlayTimerMode::Countdown {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    for (secs, label) in COUNTDOWN_PRESETS_SECS {
+                        let selected = app.overlay.timer.countdown_preset_secs == secs;
+                        if overlay_action_button(ui, t, None, label, selected).clicked() {
+                            app.overlay.timer.select_countdown_preset(secs);
+                        }
+                    }
+                });
+            }
+
+            // Start / Pause and Reset controls (>= 44px touch/gamepad targets).
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                let toggle_label = if app.overlay.timer.running {
+                    t!("Pause timer")
+                } else {
+                    t!("Start timer")
+                };
+                let toggle_icon = if app.overlay.timer.running { icons::STOP } else { icons::PLAY };
+                if overlay_action_button(ui, t, Some(toggle_icon), toggle_label, app.overlay.timer.running).clicked() {
+                    app.overlay.timer.toggle(Instant::now());
+                }
+                if overlay_action_button(ui, t, Some(icons::REFRESH), t!("Reset timer"), false).clicked() {
+                    app.overlay.timer.reset();
+                }
+            });
+        });
+    });
+}
+
+fn game_recording_toolbar(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, active: bool, steam_skin: bool) {
+    use crate::bigpicture::system::recording::RecordingState;
+    let is_recording = app.overlay.recording.is_recording();
+    if !active || (!app.overlay.recording_toolbar_open && !is_recording) {
+        return;
+    }
+    let unavailable = matches!(app.overlay.recording.state(), RecordingState::Unavailable { .. });
+    let bg = if steam_skin {
+        crate::bigpicture::steam_sp_tokens::SpPalette::GREYNEUTRAL_6
+    } else {
+        t.chrome
+    };
+    let border = if steam_skin {
+        crate::bigpicture::steam_sp_tokens::SpPalette::GREYNEUTRAL_8
+    } else {
+        t.border
+    };
+    egui::Area::new(egui::Id::new("AppOverlay_GR"))
+        .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -20.0))
+        .interactable(true)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(bg)
+                .stroke(Stroke::new(1.0, border))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let rec_color = if is_recording { t.danger } else { t.text_dim };
+                        ui.label(w::text(icons::CIRCLE, 16.0, rec_color));
+                        ui.label(w::text_semibold(t!("Game Recording"), 14.0, t.text));
+
+                        if is_recording {
+                            let elapsed = format_duration_hms(app.overlay.recording_elapsed_secs());
+                            let badge = format!("{}  {elapsed}", t!("Recording active"));
+                            w::pill(ui, &badge, t.danger, t.danger.gamma_multiply(0.18));
+                        }
+
+                        if unavailable {
+                            ui.label(w::text(
+                                t!("Recording backend unavailable on this device"),
+                                12.5,
+                                t.text_dim,
+                            ));
+                        } else {
+                            let rec_label = if is_recording {
+                                t!("Stop recording")
+                            } else {
+                                t!("Start recording")
+                            };
+                            let rec_icon = if is_recording { icons::STOP } else { icons::CIRCLE };
+                            if overlay_action_button(ui, t, Some(rec_icon), rec_label, is_recording).clicked() {
+                                let _ = app.overlay.toggle_recording();
+                            }
+                            if overlay_action_button(ui, t, Some(icons::CAMERA), t!("Save 30s clip"), false).clicked() {
+                                let _ = app.overlay.save_recent_clip_30s();
+                            }
+                        }
+
+                        if let Some((ref msg, is_err)) = app.overlay.recording_status {
+                            let color = if is_err { t.danger } else { t.accent };
+                            ui.label(w::text(msg, 12.5, color));
+                        }
+
+                        if !is_recording
+                            && w::icon_button_sized(
+                                ui,
+                                t,
+                                icons::X,
+                                t!("Close"),
+                                false,
+                                0,
+                                OVERLAY_CONTROL_MIN_SIZE,
+                            )
+                            .clicked()
+                        {
+                            app.overlay.recording_toolbar_open = false;
+                            app.overlay.recording_status = None;
+                        }
+                    });
+                });
+        });
 }
 
 fn friends_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, actions: &mut Vec<Action>) {
@@ -4234,7 +4901,7 @@ mod overlay_page_tests {
     }
 
     #[test]
-    fn open_ingame_panel_routes_all_eight_overlay_menu_items() {
+    fn open_ingame_panel_routes_all_ten_overlay_menu_items() {
         use crate::bigpicture::steam_skin_overlay::{OverlayFocusTarget, OverlayMenuItem};
         use crate::builtin::hub::View;
 
@@ -4265,6 +4932,11 @@ mod overlay_page_tests {
         assert!(overlay.win(Win::Notes).open);
         assert_eq!(overlay.panels.active_panel(), Win::Notes);
 
+        overlay.open_ingame_panel(OverlayMenuItem::Timer, 570);
+        assert!(overlay.win(Win::Timer).open);
+        assert_eq!(overlay.panels.active_panel(), Win::Timer);
+        assert_eq!(overlay.steam_drawer_focus, OverlayFocusTarget::MenuItem(OverlayMenuItem::Timer));
+
         overlay.open_ingame_panel(OverlayMenuItem::Friends, 570);
         assert!(overlay.win(Win::Friends).open);
         assert_eq!(overlay.panels.active_panel(), Win::Friends);
@@ -4279,6 +4951,11 @@ mod overlay_page_tests {
         assert_eq!(overlay.panels.active_panel(), Win::Screenshots);
         assert!(overlay.screenshots_dirty);
 
+        overlay.recording_toolbar_open = false;
+        overlay.open_ingame_panel(OverlayMenuItem::GameRecording, 570);
+        assert!(overlay.recording_toolbar_open);
+        assert_eq!(overlay.steam_drawer_focus, OverlayFocusTarget::MenuItem(OverlayMenuItem::GameRecording));
+
         // Pin & opacity stepping target the active panel cleanly.
         assert!(overlay.toggle_active_panel_pin());
         let stepped = overlay.step_active_panel_opacity(-session_isolation::OPACITY_STEP);
@@ -4289,6 +4966,64 @@ mod overlay_page_tests {
 
         overlay.open_ingame_panel(OverlayMenuItem::ExitGame, 570);
         assert!(!overlay.open);
+    }
+
+    #[test]
+    fn overlay_timer_stopwatch_and_countdown_monotonic_tick_and_reset() {
+        let mut timer = OverlayTimerState::new();
+        let t0 = Instant::now();
+        assert_eq!(timer.display_text(), "00:00");
+
+        // Stopwatch advances monotonically and ignores backward instants.
+        timer.start(t0);
+        timer.tick(t0 + std::time::Duration::from_secs(65));
+        assert_eq!(timer.display_text(), "01:05");
+        timer.tick(t0); // earlier instant must not jump backward or panic
+        assert_eq!(timer.display_text(), "01:05");
+        timer.pause(t0 + std::time::Duration::from_secs(70));
+        assert!(!timer.running);
+        assert_eq!(timer.display_text(), "01:10");
+        timer.reset();
+        assert_eq!(timer.display_text(), "00:00");
+
+        // Countdown preset ticks down and stops cleanly at zero.
+        timer.select_countdown_preset(5 * 60);
+        assert_eq!(timer.display_text(), "05:00");
+        timer.start(t0);
+        timer.tick(t0 + std::time::Duration::from_secs(120));
+        assert_eq!(timer.display_text(), "03:00");
+        assert!(timer.running);
+        timer.tick(t0 + std::time::Duration::from_secs(500));
+        assert_eq!(timer.display_text(), "00:00");
+        assert!(!timer.running);
+        timer.reset();
+        assert_eq!(timer.display_text(), "05:00");
+    }
+
+    #[test]
+    fn guide_bookmarks_persist_locally_and_recover_from_corrupt_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("guide_bookmarks.json");
+
+        let mut store = GuideBookmarkStore::default();
+        assert!(store.toggle(570, 123456, "  Boss\tWalkthrough  "));
+        assert!(store.is_bookmarked(123456));
+        assert_eq!(store.for_app(570).len(), 1);
+        assert_eq!(store.for_app(570)[0].title, "BossWalkthrough");
+        assert!(store.for_app(730).is_empty());
+
+        store.save_to_path(&path).unwrap();
+        let reloaded = GuideBookmarkStore::load_from_path(&path);
+        assert_eq!(reloaded, store);
+
+        // Toggling again removes the bookmark.
+        assert!(!store.toggle(570, 123456, "BossWalkthrough"));
+        assert!(!store.is_bookmarked(123456));
+
+        // Corrupt JSON recovers cleanly to an empty store without panic.
+        std::fs::write(&path, b"{not-json").unwrap();
+        let recovered = GuideBookmarkStore::load_from_path(&path);
+        assert!(recovered.for_app(570).is_empty());
     }
 
     #[test]
