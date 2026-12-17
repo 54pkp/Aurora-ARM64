@@ -1,6 +1,9 @@
 //! Odin system controls. Only the worker is allowed to touch an audio or
 //! backlight backend. Cached requests are explicitly marked as unconfirmed.
-use super::audio_mixer::{AppAudioStream, AudioDeviceKind, AudioOutputDevice, HeadphoneUnplugGuard};
+use super::audio_mixer::{
+    self, AppAudioStream, AudioDeviceKind, AudioOutputDevice, AudioPrefsCache, AudioUiPrefs,
+    HeadphoneUnplugGuard,
+};
 use super::display_ergonomics::{BacklightCurve, ODIN3_MAX_BRIGHTNESS};
 use super::{RUNTIME_TOUCHSCREEN, SystemStatus, host_hardware_info, local_clock_hm};
 use super::telemetry::{BluetoothPower, Health, Refresh, minute};
@@ -215,8 +218,22 @@ pub(super) struct MixerSnapshot {
 
 #[derive(Clone, Debug)]
 enum MixerRequest {
-    StreamVolume { stream_id: String, volume_pct: u8 },
-    MicMute { source_id: String, muted: bool },
+    StreamVolume {
+        stream_id: String,
+        volume_pct: u8,
+        max_safe_volume_pct: u8,
+    },
+    StreamMute {
+        stream_id: String,
+        muted: bool,
+    },
+    MicMute {
+        source_id: String,
+        muted: bool,
+    },
+    DefaultSource {
+        source_id: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -295,10 +312,21 @@ trait Backend {
     fn mixer_snapshot(&mut self) -> MixerSnapshot {
         MixerSnapshot::default()
     }
-    fn set_stream_volume(&mut self, _stream_id: &str, _volume_pct: u8) -> bool {
+    fn set_stream_volume(
+        &mut self,
+        _stream_id: &str,
+        _volume_pct: u8,
+        _max_safe_volume_pct: u8,
+    ) -> bool {
+        false
+    }
+    fn set_stream_mute(&mut self, _stream_id: &str, _muted: bool) -> bool {
         false
     }
     fn set_mic_mute(&mut self, _source_id: &str, _muted: bool) -> bool {
+        false
+    }
+    fn set_default_source(&mut self, _source_id: &str) -> bool {
         false
     }
 }
@@ -672,11 +700,19 @@ fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) ->
         let fresh = running() && queued.elapsed() < Duration::from_secs(2);
         if fresh {
             let _ = match req {
-                MixerRequest::StreamVolume { stream_id, volume_pct } => {
-                    backend.set_stream_volume(stream_id, *volume_pct)
+                MixerRequest::StreamVolume {
+                    stream_id,
+                    volume_pct,
+                    max_safe_volume_pct,
+                } => backend.set_stream_volume(stream_id, *volume_pct, *max_safe_volume_pct),
+                MixerRequest::StreamMute { stream_id, muted } => {
+                    backend.set_stream_mute(stream_id, *muted)
                 }
                 MixerRequest::MicMute { source_id, muted } => {
                     backend.set_mic_mute(source_id, *muted)
+                }
+                MixerRequest::DefaultSource { source_id } => {
+                    backend.set_default_source(source_id)
                 }
             };
             if running() {
@@ -714,6 +750,9 @@ struct State {
     radios_at: Option<Instant>,
     mixer_at: Option<Instant>,
     unplug_guard: HeadphoneUnplugGuard,
+    audio_prefs_cache: Option<AudioPrefsCache>,
+    #[cfg(test)]
+    audio_prefs_override: Option<AudioUiPrefs>,
     refresh: Refresh,
     wake: Vec<egui::Context>,
     shutdown: bool,
@@ -721,6 +760,27 @@ struct State {
 }
 
 impl State {
+    fn live_audio_prefs(&mut self) -> AudioUiPrefs {
+        #[cfg(test)]
+        if let Some(ov) = self.audio_prefs_override {
+            return ov.sanitized();
+        }
+        #[cfg(not(test))]
+        {
+            self.audio_prefs_cache
+                .get_or_insert_with(AudioPrefsCache::for_default_path)
+                .refresh()
+        }
+        #[cfg(test)]
+        {
+            if let Some(cache) = self.audio_prefs_cache.as_mut() {
+                cache.refresh()
+            } else {
+                AudioUiPrefs::default()
+            }
+        }
+    }
+
     // The monitor publishes before the UI can consume the action. Never
     // renew the stamp in the worker or attach a new stamp to queued work.
     fn current(&self) -> bool {
@@ -876,10 +936,12 @@ impl State {
             } else {
                 None
             };
-            if let Some(audio) = &self.report.audio {
+            if let Some(audio) = self.report.audio.clone() {
+                let prefs = self.live_audio_prefs();
                 let dev = output_to_mixer_device(&audio.current, audio.volume, audio.muted);
-                // Only auto-mute speakers on passive hotplug refreshes, never on explicit user switches.
-                let allow_auto_mute = job.read_audio && job.audio.is_none();
+                // Only auto-mute speakers on passive hotplug refreshes when user enabled auto_mute_on_unplug.
+                let allow_auto_mute =
+                    job.read_audio && job.audio.is_none() && prefs.auto_mute_on_unplug;
                 if self.unplug_guard.observe_active_output(Some(&dev), allow_auto_mute).is_some()
                     && self.queued.audio.is_none()
                 {
@@ -1376,16 +1438,60 @@ impl SystemMonitor {
         });
     }
 
+    /// Apply updated [`AudioUiPrefs`] immediately in `bp-sys-ctrl` (refreshing the
+    /// mtime cache and clamping active hardware volume down if it exceeds the new ceiling).
+    pub fn set_audio_prefs(&mut self, prefs: AudioUiPrefs, ctx: &egui::Context) {
+        let clean = prefs.sanitized();
+        self.update(Some(ctx), |s| {
+            #[cfg(test)]
+            {
+                s.audio_prefs_override = Some(clean);
+            }
+            if let Some(cache) = s.audio_prefs_cache.as_mut() {
+                cache.set_override(clean);
+            } else {
+                let mut cache = AudioPrefsCache::for_default_path();
+                cache.set_override(clean);
+                s.audio_prefs_cache = Some(cache);
+            }
+            let max_master = u16::from(clean.max_safe_volume_pct.min(100));
+            if let Some(audio) = &s.report.audio
+                && audio.volume > max_master
+                && !s.switching()
+                && s.queued.audio.is_none()
+            {
+                s.queued.levels(&audio.current.target, Some(max_master as u8), false);
+            }
+        });
+    }
+
     pub fn set_stream_volume(&mut self, stream_id: &str, volume_pct: u8, ctx: &egui::Context) {
         let stream_id = stream_id.to_owned();
-        let volume_pct = volume_pct.min(100);
+        self.update(Some(ctx), |s| {
+            let ceil = s.live_audio_prefs().max_safe_volume_pct;
+            let clamped = audio_mixer::clamp_volume_to_ceiling(u16::from(volume_pct), ceil);
+            if let Some(mixer) = s.report.mixer.as_mut()
+                && let Some(stream) = mixer.streams.iter_mut().find(|st| st.stream_id == stream_id)
+            {
+                stream.volume_pct = clamped;
+            }
+            s.queued.mixer = Some(MixerRequest::StreamVolume {
+                stream_id,
+                volume_pct: clamped,
+                max_safe_volume_pct: ceil,
+            });
+        });
+    }
+
+    pub fn set_stream_mute(&mut self, stream_id: &str, muted: bool, ctx: &egui::Context) {
+        let stream_id = stream_id.to_owned();
         self.update(Some(ctx), |s| {
             if let Some(mixer) = s.report.mixer.as_mut()
                 && let Some(stream) = mixer.streams.iter_mut().find(|st| st.stream_id == stream_id)
             {
-                stream.volume_pct = volume_pct;
+                stream.muted = muted;
             }
-            s.queued.mixer = Some(MixerRequest::StreamVolume { stream_id, volume_pct });
+            s.queued.mixer = Some(MixerRequest::StreamMute { stream_id, muted });
         });
     }
 
@@ -1398,6 +1504,16 @@ impl SystemMonitor {
                 mixer.mic_muted = Some(muted);
             }
             s.queued.mixer = Some(MixerRequest::MicMute { source_id, muted });
+        });
+    }
+
+    pub fn set_default_source(&mut self, source_id: &str, ctx: &egui::Context) {
+        let source_id = source_id.to_owned();
+        self.update(Some(ctx), |s| {
+            if let Some(mixer) = s.report.mixer.as_mut() {
+                mixer.mic_source_id = Some(source_id.clone());
+            }
+            s.queued.mixer = Some(MixerRequest::DefaultSource { source_id });
         });
     }
 
@@ -1439,7 +1555,11 @@ impl SystemMonitor {
                 s.queued.require_muted |= shown_muted || s.report.audio.as_ref().is_some_and(|a| a.muted)
                     || matches!(s.active.audio, Some(Request::Levels { mute: true, .. }))
                     || matches!(s.active_fast.audio, Some(Request::Levels { mute: true, .. }));
-                s.queued.levels(&output.target, volume.map(|v| v.min(100)), mute);
+                let ceil = s.live_audio_prefs().max_safe_volume_pct;
+                let clamped_vol = volume.map(|v| {
+                    audio_mixer::clamp_volume_to_ceiling(u16::from(v), ceil).min(100)
+                });
+                s.queued.levels(&output.target, clamped_vol, mute);
             } else {
                 s.report.audio_error = true;
             }
@@ -2089,6 +2209,53 @@ fn headphone_unplug_passive_refresh_queues_speaker_auto_mute() {
         state.queued.audio,
         Some(Request::Levels { ref target, volume: None, mute: true }) if *target == speakers.target
     ));
+}
+
+#[test]
+fn audio_ui_prefs_disables_unplug_mute_and_clamps_max_safe_volume() {
+    let headphones = Output {
+        target: Target::Pulse { name: "alsa_output.headphones".into(), index: 1 },
+        label: "Wired Headphones".into(),
+    };
+    let speakers = Output {
+        target: Target::Pulse { name: "alsa_output.internal.analog-stereo".into(), index: 2 },
+        label: "Built-in Speakers".into(),
+    };
+
+    let mut state = State::default();
+    state.audio_prefs_override = Some(AudioUiPrefs {
+        ui_sounds_enabled: true,
+        auto_mute_on_unplug: false,
+        max_safe_volume_pct: 75,
+    });
+    state.queued.read_audio = true;
+    state.next();
+    state.complete(Report {
+        audio: Some(Audio {
+            current: headphones.clone(),
+            outputs: vec![headphones, speakers.clone()],
+            volume: 65,
+            muted: false,
+        }),
+        ..Default::default()
+    });
+    state.queued.read_audio = true;
+    state.next();
+    state.complete(Report {
+        audio: Some(Audio {
+            current: speakers.clone(),
+            outputs: vec![speakers.clone()],
+            volume: 65,
+            muted: false,
+        }),
+        ..Default::default()
+    });
+    // auto_mute_on_unplug == false -> must NOT queue speaker mute.
+    assert!(state.queued.audio.is_none());
+
+    // Volume clamp honors max_safe_volume_pct == 75%.
+    let ceil = state.live_audio_prefs().max_safe_volume_pct;
+    assert_eq!(audio_mixer::clamp_volume_to_ceiling(95, ceil), 75);
 }
 
 #[test]

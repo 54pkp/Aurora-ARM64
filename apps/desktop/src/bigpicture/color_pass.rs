@@ -17,6 +17,9 @@
 //!   never mutate `AutoHdrSettings`, `DXVK_HDR`, `PROTON_ENABLE_HDR`, or
 //!   `ENABLE_HDR_WSI`.
 
+use super::system::accessibility::{
+    ColorblindFilterMode, DEFAULT_COLORBLIND_STRENGTH, clamp_colorblind_strength,
+};
 use egui::{Color32, CornerRadius, Id, LayerId, Order, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -116,6 +119,27 @@ const SRGB_CLAMP_CTM: [[f32; 3]; 3] = [
     [0.88, 0.10, 0.02],
     [0.04, 0.92, 0.04],
     [0.02, 0.06, 0.92],
+];
+
+/// Machado (2009) / Brettel 3x3 Protanopia (red-weak) CTM (row sums = 1.0).
+const PROTANOPIA_CTM: [[f32; 3]; 3] = [
+    [0.152_286, 1.052_583, -0.204_868],
+    [0.114_503, 0.786_281, 0.099_216],
+    [-0.003_882, -0.048_116, 1.051_998],
+];
+
+/// Machado (2009) / Brettel 3x3 Deuteranopia (green-weak) CTM (row sums = 1.0).
+const DEUTERANOPIA_CTM: [[f32; 3]; 3] = [
+    [0.367_322, 0.860_646, -0.227_968],
+    [0.280_085, 0.672_501, 0.047_413],
+    [-0.011_820, 0.042_940, 0.968_881],
+];
+
+/// Machado (2009) / Brettel 3x3 Tritanopia (blue-yellow) CTM (row sums = 1.0).
+const TRITANOPIA_CTM: [[f32; 3]; 3] = [
+    [1.255_528, -0.076_749, -0.178_779],
+    [-0.078_411, 0.930_809, 0.147_602],
+    [0.004_733, 0.691_367, 0.303_900],
 ];
 
 /// Display gamut profile selector for Odin 3 OLED panel.
@@ -345,6 +369,8 @@ impl DisplayColorEngine {
             night_mode_enabled,
             night_mode_strength,
             color_profile,
+            colorblind_mode: ColorblindFilterMode::None,
+            colorblind_strength: DEFAULT_COLORBLIND_STRENGTH,
         }
         .sanitized()
     }
@@ -364,6 +390,10 @@ pub struct DisplayColorParams {
     pub night_mode_strength: f32,
     /// Target display color gamut profile (default `Native`).
     pub color_profile: ColorGamutProfile,
+    /// Colorblindness compensation filter mode (default `None`).
+    pub colorblind_mode: ColorblindFilterMode,
+    /// Colorblindness compensation strength in `0.0..=1.0` (default `1.0`).
+    pub colorblind_strength: f32,
 }
 
 impl Default for DisplayColorParams {
@@ -374,11 +404,20 @@ impl Default for DisplayColorParams {
             night_mode_enabled: false,
             night_mode_strength: NIGHT_MODE_STRENGTH_MIN,
             color_profile: ColorGamutProfile::Native,
+            colorblind_mode: ColorblindFilterMode::None,
+            colorblind_strength: DEFAULT_COLORBLIND_STRENGTH,
         }
     }
 }
 
 impl DisplayColorParams {
+    /// Attach a colorblind filter mode and strength (`0.0..=1.0`), returning sanitized params.
+    pub fn with_colorblind(mut self, mode: ColorblindFilterMode, strength: f32) -> Self {
+        self.colorblind_mode = mode;
+        self.colorblind_strength = clamp_colorblind_strength(strength);
+        self.sanitized()
+    }
+
     /// Returns a copy with all fields clamped to their documented safe ranges,
     /// replacing non-finite floats with their safe defaults.
     pub fn sanitized(&self) -> Self {
@@ -396,12 +435,15 @@ impl DisplayColorParams {
         } else {
             NIGHT_MODE_STRENGTH_MIN
         };
+        let colorblind_strength = clamp_colorblind_strength(self.colorblind_strength);
         Self {
             vibrancy,
             temperature_k,
             night_mode_enabled: self.night_mode_enabled,
             night_mode_strength,
             color_profile: self.color_profile,
+            colorblind_mode: self.colorblind_mode,
+            colorblind_strength,
         }
     }
 
@@ -412,6 +454,7 @@ impl DisplayColorParams {
             && (p.vibrancy - VIBRANCY_DEFAULT).abs() <= 1e-4
             && p.temperature_k == TEMPERATURE_DEFAULT_K
             && (!p.night_mode_enabled || p.night_mode_strength <= 1e-4)
+            && (p.colorblind_mode == ColorblindFilterMode::None || p.colorblind_strength <= 1e-4)
     }
 }
 
@@ -559,11 +602,37 @@ fn mat3_mul(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
     out
 }
 
+/// Computes a 3x3 Brettel/Machado colorblindness CTM blended with `IDENTITY_CTM`
+/// by `strength` (`0.0..=1.0`). Returns exact `IDENTITY_CTM` for `None` or `strength <= 0`.
+pub fn colorblind_ctm_3x3(mode: ColorblindFilterMode, strength: f32) -> [[f32; 3]; 3] {
+    let s = clamp_colorblind_strength(strength);
+    let target = match mode {
+        ColorblindFilterMode::None => return IDENTITY_CTM,
+        ColorblindFilterMode::Protanopia => PROTANOPIA_CTM,
+        ColorblindFilterMode::Deuteranopia => DEUTERANOPIA_CTM,
+        ColorblindFilterMode::Tritanopia => TRITANOPIA_CTM,
+    };
+    if s <= 1e-6 {
+        return IDENTITY_CTM;
+    }
+    if (s - 1.0).abs() <= 1e-6 {
+        return target;
+    }
+    let inv = 1.0 - s;
+    let mut out = IDENTITY_CTM;
+    for i in 0..3 {
+        for j in 0..3 {
+            out[i][j] = IDENTITY_CTM[i][j] * inv + target[i][j] * s;
+        }
+    }
+    out
+}
+
 /// Computes the 3x3 row-major SDR Color Transformation Matrix (CTM).
 ///
 /// Guaranteed to return strict `IDENTITY_CTM` when `params` are at default
 /// (`ColorGamutProfile::Native`, `vibrancy = 1.0`, `temperature_k = 6500`,
-/// `night_mode_enabled = false`).
+/// `night_mode_enabled = false`, `colorblind_mode = None`).
 pub fn compute_ctm_3x3(params: &DisplayColorParams) -> [[f32; 3]; 3] {
     let p = params.sanitized();
     if p.is_identity() {
@@ -583,8 +652,9 @@ pub fn compute_ctm_3x3(params: &DisplayColorParams) -> [[f32; 3]; 3] {
         [0.0, gains[1], 0.0],
         [0.0, 0.0, gains[2]],
     ];
+    let cb_m = colorblind_ctm_3x3(p.colorblind_mode, p.colorblind_strength);
 
-    mat3_mul(wb_m, mat3_mul(sat_m, profile_m))
+    mat3_mul(cb_m, mat3_mul(wb_m, mat3_mul(sat_m, profile_m)))
 }
 
 /// Encodes a floating-point CTM coefficient into Linux `struct drm_color_ctm`
@@ -686,7 +756,7 @@ pub fn evaluate_color_pipeline_for_scanout(
 
     let eff_k = effective_temperature_k(&p);
     let neutral_k = TEMPERATURE_DEFAULT_K as f32;
-    let tint_rgba = if eff_k < neutral_k {
+    let mut tint_rgba = if eff_k < neutral_k {
         let warmth = ((neutral_k - eff_k) / (neutral_k - TEMPERATURE_MIN_K as f32)).clamp(0.0, 1.0);
         let alpha = (warmth * f32::from(MAX_TIER2_TINT_ALPHA))
             .round()
@@ -704,6 +774,30 @@ pub fn evaluate_color_pipeline_for_scanout(
     } else {
         [0, 0, 0, 0]
     };
+
+    if p.colorblind_mode != ColorblindFilterMode::None && p.colorblind_strength > 1e-4 {
+        let cb_rgb: [u8; 3] = match p.colorblind_mode {
+            ColorblindFilterMode::Protanopia => [110, 210, 255],
+            ColorblindFilterMode::Deuteranopia => [225, 130, 255],
+            ColorblindFilterMode::Tritanopia => [255, 190, 110],
+            ColorblindFilterMode::None => [0, 0, 0],
+        };
+        let cb_alpha = (p.colorblind_strength * 42.0)
+            .round()
+            .clamp(1.0, f32::from(MAX_TIER2_TINT_ALPHA)) as u8;
+        if tint_rgba[3] == 0 {
+            tint_rgba = [cb_rgb[0], cb_rgb[1], cb_rgb[2], cb_alpha];
+        } else {
+            let a0 = f32::from(tint_rgba[3]);
+            let a1 = f32::from(cb_alpha);
+            let total = (a0 + a1).max(1.0);
+            let r = ((f32::from(tint_rgba[0]) * a0 + f32::from(cb_rgb[0]) * a1) / total).round() as u8;
+            let g = ((f32::from(tint_rgba[1]) * a0 + f32::from(cb_rgb[1]) * a1) / total).round() as u8;
+            let b = ((f32::from(tint_rgba[2]) * a0 + f32::from(cb_rgb[2]) * a1) / total).round() as u8;
+            let a = (tint_rgba[3].saturating_add(cb_alpha / 2)).min(MAX_TIER2_TINT_ALPHA);
+            tint_rgba = [r, g, b, a];
+        }
+    }
 
     ColorPassPlan::Tier2ViewportOverlay {
         tint_rgba,
@@ -886,6 +980,7 @@ mod tests {
             night_mode_enabled: true,
             night_mode_strength: 1.0,
             color_profile: ColorGamutProfile::Boosted,
+            ..Default::default()
         };
 
         assert_eq!(
@@ -911,6 +1006,7 @@ mod tests {
             night_mode_enabled: true,
             night_mode_strength: 1.0,
             color_profile: ColorGamutProfile::Native,
+            ..Default::default()
         };
 
         let plan = evaluate_color_pipeline(&max_night, false, false);
@@ -967,6 +1063,7 @@ mod tests {
             night_mode_enabled: false,
             night_mode_strength: 0.0,
             color_profile: ColorGamutProfile::Native,
+            ..Default::default()
         };
 
         let ctm = compute_ctm_3x3(&warm);
@@ -1044,12 +1141,16 @@ mod tests {
             night_mode_enabled: true,
             night_mode_strength: 9.0,
             color_profile: ColorGamutProfile::Srgb,
+            colorblind_mode: ColorblindFilterMode::Deuteranopia,
+            colorblind_strength: f32::NAN,
         };
         let clean = dirty.sanitized();
         assert_eq!(clean.vibrancy, VIBRANCY_DEFAULT);
         assert_eq!(clean.temperature_k, TEMPERATURE_MIN_K);
         assert_eq!(clean.night_mode_strength, NIGHT_MODE_STRENGTH_MAX);
         assert_eq!(clean.color_profile, ColorGamutProfile::Srgb);
+        assert_eq!(clean.colorblind_mode, ColorblindFilterMode::Deuteranopia);
+        assert_eq!(clean.colorblind_strength, 0.0);
     }
 
     #[test]
@@ -1062,6 +1163,7 @@ mod tests {
                 night_mode_enabled: true,
                 night_mode_strength: 0.65,
                 color_profile: ColorGamutProfile::Srgb,
+                ..Default::default()
             },
             DisplayColorParams {
                 vibrancy: 0.75,
@@ -1069,6 +1171,8 @@ mod tests {
                 night_mode_enabled: false,
                 night_mode_strength: 0.2,
                 color_profile: ColorGamutProfile::Boosted,
+                colorblind_mode: ColorblindFilterMode::Tritanopia,
+                colorblind_strength: 0.8,
             },
         ];
 
@@ -1182,6 +1286,7 @@ mod tests {
             night_mode_enabled: true,
             night_mode_strength: f32::NAN,
             color_profile: ColorGamutProfile::Boosted,
+            ..Default::default()
         };
         let ctm = compute_ctm_3x3(&dirty);
         assert!(ctm.iter().flatten().all(|v| v.is_finite()));
@@ -1200,6 +1305,7 @@ mod tests {
             night_mode_enabled: true,
             night_mode_strength: 0.7,
             color_profile: ColorGamutProfile::Boosted,
+            ..Default::default()
         };
         let bypassed = evaluate_color_pipeline_for_scanout(&warm, false, false, true);
         assert_eq!(bypassed, ColorPassPlan::BypassedForDirectScanout);
@@ -1236,5 +1342,52 @@ mod tests {
         set_live_compositor_supports_ctm(true);
         assert!(live_compositor_supports_ctm());
         set_live_compositor_supports_ctm(false);
+    }
+
+    #[test]
+    fn colorblind_ctm_matrices_shift_output_and_respect_hdr_and_scanout_bypasses() {
+        assert_eq!(colorblind_ctm_3x3(ColorblindFilterMode::None, 1.0), IDENTITY_CTM);
+        assert_eq!(colorblind_ctm_3x3(ColorblindFilterMode::Deuteranopia, 0.0), IDENTITY_CTM);
+
+        for mode in [
+            ColorblindFilterMode::Protanopia,
+            ColorblindFilterMode::Deuteranopia,
+            ColorblindFilterMode::Tritanopia,
+        ] {
+            let params = DisplayColorParams::default().with_colorblind(mode, 1.0);
+            assert!(!params.is_identity());
+            let ctm = compute_ctm_3x3(&params);
+            assert_ne!(ctm, IDENTITY_CTM);
+            assert!(ctm.iter().flatten().all(|v| v.is_finite()));
+            // Neutral white [255, 255, 255] stays balanced (row sums ~= 1.0).
+            let white = apply_ctm_to_srgb(&ctm, [255, 255, 255]);
+            assert!(white[0] >= 250 && white[1] >= 250 && white[2] >= 250);
+
+            // Tier 1 emits hardware DRM CTM.
+            assert!(matches!(
+                evaluate_color_pipeline_for_scanout(&params, false, true, false),
+                ColorPassPlan::Tier1DrmCtm { .. }
+            ));
+            // Tier 2 emits bounded non-zero viewport tint under Sway.
+            assert!(matches!(
+                evaluate_color_pipeline_for_scanout(&params, false, false, false),
+                ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [_, _, _, a], .. }
+                    if a > 0 && a <= MAX_TIER2_TINT_ALPHA
+            ));
+            // HDR active strictly bypasses colorblind CTM/overlay.
+            assert_eq!(
+                evaluate_color_pipeline_for_scanout(&params, true, true, false),
+                ColorPassPlan::BypassedForHdr
+            );
+            assert_eq!(
+                evaluate_color_pipeline_for_scanout(&params, true, false, false),
+                ColorPassPlan::BypassedForHdr
+            );
+            // Direct scanout without hardware CTM strictly bypasses Tier 2 overlay.
+            assert_eq!(
+                evaluate_color_pipeline_for_scanout(&params, false, false, true),
+                ColorPassPlan::BypassedForDirectScanout
+            );
+        }
     }
 }

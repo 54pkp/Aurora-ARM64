@@ -223,12 +223,16 @@ impl Drop for PinLockModal {
 impl PinLockModal {
     /// Open a fresh Family View PIN modal for `purpose` at `now_secs`.
     pub(crate) fn open(purpose: PinModalPurpose, now_secs: u64) -> Self {
+        let initial_focus = match purpose {
+            PinModalPurpose::VerifyToDisable => KeypadCell::Cancel,
+            PinModalPurpose::Unlock | PinModalPurpose::ConfigureNew => KeypadCell::Digit(1),
+        };
         Self {
             purpose,
             input_mode: PinInputMode::Numeric,
             stage: ConfigureStage::EnterFirst,
             digits: Vec::with_capacity(MAX_PIN_LEN),
-            focus: KeypadCell::Digit(1),
+            focus: initial_focus,
             opened_at_secs: now_secs,
             opened_frame: None,
             pending_presses: Vec::new(),
@@ -824,7 +828,7 @@ impl PinLockModal {
         let title_text = match self.purpose {
             PinModalPurpose::Unlock => t!("Unlock Family View"),
             PinModalPurpose::ConfigureNew => t!("Set Family View PIN"),
-            PinModalPurpose::VerifyToDisable => t!("Family View PIN"),
+            PinModalPurpose::VerifyToDisable => t!("Remove PIN"),
         };
         let title_line = format!("{}  {}", icons::LOCK, title_text);
         paint::line(
@@ -1360,6 +1364,8 @@ mod tests {
     fn verify_to_disable_clears_pin_and_redacts_debug() {
         let mut ctrl = configured_controller("9876");
         let mut modal = PinLockModal::open(PinModalPurpose::VerifyToDisable, 200);
+        // Default-Cancel focus prevents accidental confirmation when removing PIN.
+        assert_eq!(modal.focused_cell(), KeypadCell::Cancel);
         for d in [9, 8, 7, 6] {
             assert!(modal.push_digit(d, &ctrl, 200));
         }
