@@ -16,33 +16,34 @@ use i18n::Lang;
 use ui::{icons, widgets as w};
 
 use super::paint;
+use super::steam_sp_tokens::SpPalette;
 
 // ---------------------------------------------------------------------------
-// Exact SteamOS / Steam Deck Game Mode Visual Tokens
+// Exact SteamOS / Steam Deck Game Mode Visual Tokens (single-source SpPalette)
 // ---------------------------------------------------------------------------
 
 /// Left category rail background (`#171d25`, `sp.css` `--color-greyneutral-4`).
-pub const COLOR_RAIL_BG: Color32 = Color32::from_rgb(0x17, 0x1d, 0x25);
+pub const COLOR_RAIL_BG: Color32 = SpPalette::GREYNEUTRAL_4;
 /// 1px divider between category rail and content pane (`#3d4450`, `sp.css` `--color-greyneutral-8`).
-pub const COLOR_DIVIDER: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
+pub const COLOR_DIVIDER: Color32 = SpPalette::GREYNEUTRAL_8;
 /// Right scrollable content pane background (`#141a21`, `sp.css` `--color-greyneutral-3`).
-pub const COLOR_CONTENT_BG: Color32 = Color32::from_rgb(0x14, 0x1a, 0x21);
+pub const COLOR_CONTENT_BG: Color32 = SpPalette::GREYNEUTRAL_3;
 /// Active D-pad focus pill background (`#ffffff`, `sp.css` `--color-accent-contrast`).
-pub const COLOR_FOCUS_PILL: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+pub const COLOR_FOCUS_PILL: Color32 = SpPalette::FOCUS_BG;
 /// Primary text color on white focus pill (`#0e141b`, `sp.css` `--color-greyneutral-2`).
-pub const COLOR_FOCUS_TEXT: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
-/// Secondary description text on white focus pill (`#3d4450`).
-pub const COLOR_FOCUS_SECONDARY_TEXT: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
+pub const COLOR_FOCUS_TEXT: Color32 = SpPalette::FOCUS_INK;
+/// Secondary description text on white focus pill (`#3d4450`, `sp.css` `--color-greyneutral-8`).
+pub const COLOR_FOCUS_SECONDARY_TEXT: Color32 = SpPalette::GREYNEUTRAL_8;
 /// SteamOS signature blue accent (`#1a9fff`, `sp.css` `--color-blue-8`).
-pub const COLOR_ACCENT: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
-/// Primary light text on dark surfaces (`#f2f5f8`).
-pub const COLOR_TEXT_PRIMARY: Color32 = Color32::from_rgb(0xf2, 0xf5, 0xf8);
+pub const COLOR_ACCENT: Color32 = SpPalette::BLUE_8;
+/// Primary light text on dark surfaces (`#b8bcbf`, `sp.css` `--color-greyneutral-12`).
+pub const COLOR_TEXT_PRIMARY: Color32 = SpPalette::GREYNEUTRAL_12;
 /// Secondary / description text (`#8b929a`, `sp.css` `--color-greyneutral-11`).
-pub const COLOR_TEXT_SECONDARY: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
+pub const COLOR_TEXT_SECONDARY: Color32 = SpPalette::GREYNEUTRAL_11;
 /// Subtle surface fill for unfocused settings rows (`#1d1f23`, `sp.css` `--color-greyneutral-5`).
-pub const COLOR_ROW_SURFACE: Color32 = Color32::from_rgb(0x1d, 0x1f, 0x23);
+pub const COLOR_ROW_SURFACE: Color32 = SpPalette::GREYNEUTRAL_5;
 /// Highlight fill for the selected rail category while focus is in the content pane (`#23262e`, `sp.css` `--color-greyneutral-6`).
-pub const COLOR_RAIL_ACTIVE_IDLE: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
+pub const COLOR_RAIL_ACTIVE_IDLE: Color32 = SpPalette::GREYNEUTRAL_6;
 
 /// Exact SteamOS left category rail width in logical pixels (`sp.css` 280px).
 pub const RAIL_WIDTH: f32 = 280.0;
@@ -96,48 +97,76 @@ const MIN_CONTENT_WIDTH_BEFORE_SHRINK: f32 = 160.0;
 const NARROW_RAIL_RATIO: f32 = 0.42;
 
 // ---------------------------------------------------------------------------
-// 1. All 14 Steam Game Mode Settings Categories (Exact SteamOS Order)
+// 1. All Steam Game Mode Settings Categories (Contract B2 + Legacy Compat)
 // ---------------------------------------------------------------------------
 
-/// All 14 Steam Game Mode / SteamOS settings categories in exact SteamOS order.
+/// All Steam Game Mode / SteamOS settings categories (Contract B2 superset).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[repr(usize)]
 pub enum SteamSettingsCategory {
     #[default]
     General = 0,
     System = 1,
-    Internet = 2,
-    Notifications = 3,
-    Customization = 4,
+    Security = 2,
+    Internet = 3,
+    Notifications = 4,
     Display = 5,
-    Audio = 6,
-    Bluetooth = 7,
-    Controller = 8,
-    Keyboard = 9,
-    Storage = 10,
-    Downloads = 11,
-    CloudAndRemotePlay = 12,
-    SecurityAndFamily = 13,
+    Power = 6,
+    Audio = 7,
+    Bluetooth = 8,
+    Controller = 9,
+    Keyboard = 10,
+    Customization = 11,
+    Friends = 12,
+    Downloads = 13,
+    Cloud = 14,
+    Family = 15,
+    RemotePlay = 16,
+    Storage = 17,
+    Home = 18,
+    Library = 19,
+    Overlay = 20,
+    Account = 21,
+    Compatibility = 22,
+    GameRecording = 23,
+    Accessibility = 24,
+    Developer = 25,
+    CloudAndRemotePlay = 26,
+    SecurityAndFamily = 27,
 }
 
 impl SteamSettingsCategory {
     /// Total number of Steam Game Mode settings categories.
-    pub const COUNT: usize = 14;
+    pub const COUNT: usize = 28;
 
-    /// All 14 categories in exact SteamOS order.
+    /// All categories in canonical order.
     pub const ALL: [Self; Self::COUNT] = [
         Self::General,
         Self::System,
+        Self::Security,
         Self::Internet,
         Self::Notifications,
-        Self::Customization,
         Self::Display,
+        Self::Power,
         Self::Audio,
         Self::Bluetooth,
         Self::Controller,
         Self::Keyboard,
-        Self::Storage,
+        Self::Customization,
+        Self::Friends,
         Self::Downloads,
+        Self::Cloud,
+        Self::Family,
+        Self::RemotePlay,
+        Self::Storage,
+        Self::Home,
+        Self::Library,
+        Self::Overlay,
+        Self::Account,
+        Self::Compatibility,
+        Self::GameRecording,
+        Self::Accessibility,
+        Self::Developer,
         Self::CloudAndRemotePlay,
         Self::SecurityAndFamily,
     ];
@@ -171,16 +200,30 @@ impl SteamSettingsCategory {
         match self {
             Self::General => "General",
             Self::System => "System",
+            Self::Security => "Security",
             Self::Internet => "Internet",
             Self::Notifications => "Notifications",
-            Self::Customization => "Customization",
             Self::Display => "Display",
+            Self::Power => "Power",
             Self::Audio => "Audio",
             Self::Bluetooth => "Bluetooth",
             Self::Controller => "Controller",
             Self::Keyboard => "Keyboard",
-            Self::Storage => "Storage",
+            Self::Customization => "Customization",
+            Self::Friends => "Friends",
             Self::Downloads => "Downloads",
+            Self::Cloud => "Cloud",
+            Self::Family => "Family",
+            Self::RemotePlay => "Remote Play",
+            Self::Storage => "Storage",
+            Self::Home => "Home",
+            Self::Library => "Library",
+            Self::Overlay => "Overlay",
+            Self::Account => "Account",
+            Self::Compatibility => "Compatibility",
+            Self::GameRecording => "Game Recording",
+            Self::Accessibility => "Accessibility",
+            Self::Developer => "Developer",
             Self::CloudAndRemotePlay => "Cloud & Remote Play",
             Self::SecurityAndFamily => "Security & Family",
         }
@@ -191,16 +234,30 @@ impl SteamSettingsCategory {
         match self {
             Self::General => "常规",
             Self::System => "系统",
+            Self::Security => "安全",
             Self::Internet => "互联网",
             Self::Notifications => "通知",
-            Self::Customization => "自定义",
             Self::Display => "显示",
+            Self::Power => "电源",
             Self::Audio => "音频",
             Self::Bluetooth => "蓝牙",
             Self::Controller => "控制器",
             Self::Keyboard => "键盘",
-            Self::Storage => "存储空间",
+            Self::Customization => "自定义",
+            Self::Friends => "好友",
             Self::Downloads => "下载",
+            Self::Cloud => "云服务",
+            Self::Family => "家庭",
+            Self::RemotePlay => "远程畅玩",
+            Self::Storage => "存储空间",
+            Self::Home => "主页",
+            Self::Library => "库",
+            Self::Overlay => "游戏内叠加界面",
+            Self::Account => "账户",
+            Self::Compatibility => "兼容性",
+            Self::GameRecording => "游戏录制",
+            Self::Accessibility => "辅助功能",
+            Self::Developer => "开发者",
             Self::CloudAndRemotePlay => "云存档与远程畅玩",
             Self::SecurityAndFamily => "安全与家庭",
         }
@@ -214,21 +271,69 @@ impl SteamSettingsCategory {
         }
     }
 
+    /// Localized category title resolved through `i18n::t!(...)` for the active UI language.
+    pub fn localized_title(self) -> &'static str {
+        match self {
+            Self::General => i18n::t!("General"),
+            Self::System => i18n::t!("System"),
+            Self::Security => i18n::t!("Security"),
+            Self::Internet => i18n::t!("Internet"),
+            Self::Notifications => i18n::t!("Notifications"),
+            Self::Display => i18n::t!("Display"),
+            Self::Power => i18n::t!("Power"),
+            Self::Audio => i18n::t!("Audio"),
+            Self::Bluetooth => i18n::t!("Bluetooth"),
+            Self::Controller => i18n::t!("Controller"),
+            Self::Keyboard => i18n::t!("Keyboard"),
+            Self::Customization => i18n::t!("Customization"),
+            Self::Friends => i18n::t!("Friends"),
+            Self::Downloads => i18n::t!("Downloads"),
+            Self::Cloud => i18n::t!("Cloud"),
+            Self::Family => i18n::t!("Family"),
+            Self::RemotePlay => i18n::t!("Remote Play Together"),
+            Self::Storage => i18n::t!("Storage"),
+            Self::Home => i18n::t!("Home"),
+            Self::Library => i18n::t!("Library"),
+            Self::Overlay => i18n::t!("In-game overlay"),
+            Self::Account => i18n::t!("Account"),
+            Self::Compatibility => i18n::t!("Compatibility"),
+            Self::GameRecording => i18n::t!("Game Recording"),
+            Self::Accessibility => i18n::t!("Accessibility"),
+            Self::Developer => i18n::t!("Developer"),
+            Self::CloudAndRemotePlay => i18n::t!("Cloud"),
+            Self::SecurityAndFamily => i18n::t!("Security"),
+        }
+    }
+
     /// English short description shown in category headers / summaries.
     pub const fn description_en(self) -> &'static str {
         match self {
             Self::General => "Language, time zone, startup behavior, and 24-hour clock.",
             Self::System => "OS updates, device info, beta channels, and hardware diagnostics.",
+            Self::Security => "Lock screen PIN, wake-from-sleep lock, and sign-in protection.",
             Self::Internet => "Wi-Fi networks, wired connection status, and proxy preferences.",
             Self::Notifications => "Toast alerts, sounds, friend invites, and achievement popups.",
-            Self::Customization => "Startup movies, keyboard themes, and Game Mode appearance.",
             Self::Display => "Resolution, refresh rate, scaling, HDR, and night mode.",
+            Self::Power => "Sleep timers, battery charge limit, and dim-screen behavior.",
             Self::Audio => "Output device, volume balance, UI sounds, and microphone gain.",
             Self::Bluetooth => "Pair headphones, controllers, and wireless accessories.",
             Self::Controller => "Gamepad calibration, Steam Input, haptics, and button layout.",
-            Self::Keyboard => "On-screen keyboard languages, layout, and typing feedback.",
-            Self::Storage => "Internal drive and SD card libraries, free space, and transfers.",
+            Self::Keyboard => "On-screen keyboard themes, layout, scale, and input languages.",
+            Self::Customization => "Startup movies, visual skin, and Game Mode appearance.",
+            Self::Friends => "Online status, chat privacy, and friend notifications.",
             Self::Downloads => "Download region, bandwidth cap, scheduling, and shader cache.",
+            Self::Cloud => "Steam Cloud save synchronization and conflict preferences.",
+            Self::Family => "Steam Family library sharing and parental PIN controls.",
+            Self::RemotePlay => "Streaming quality, hardware decoding, and Remote Play Together.",
+            Self::Storage => "Internal drive and SD card libraries, free space, and transfers.",
+            Self::Home => "Home screen shelves, What's New feed, and recommendations.",
+            Self::Library => "Library display density, collections, and hidden games.",
+            Self::Overlay => "In-game overlay shortcut, pinned windows, and FPS counter.",
+            Self::Account => "Signed-in account details, Steam Guard, and credentials.",
+            Self::Compatibility => "Proton versions, per-game compatibility tools, and shaders.",
+            Self::GameRecording => "Background ring buffer, manual clip capture, and storage quota.",
+            Self::Accessibility => "High contrast, reduced motion, UI scale, and text legibility.",
+            Self::Developer => "Developer tools, diagnostics, and advanced runtime toggles.",
             Self::CloudAndRemotePlay => "Steam Cloud sync, streaming quality, and Remote Play Together.",
             Self::SecurityAndFamily => "Lock screen PIN, Family View, and account sign-in protection.",
         }
@@ -239,16 +344,30 @@ impl SteamSettingsCategory {
         match self {
             Self::General => "语言、时区、启动行为与 24 小时制设置。",
             Self::System => "系统更新、设备信息、测试版通道与硬件诊断。",
+            Self::Security => "锁屏 PIN 码、休眠唤醒锁定与账户登录保护。",
             Self::Internet => "Wi-Fi 网络、有线连接状态与代理偏好设置。",
             Self::Notifications => "弹窗提醒、提示音、好友邀请与成就通知。",
-            Self::Customization => "开机动画、键盘主题与游戏模式外观定制。",
             Self::Display => "分辨率、刷新率、界面缩放、HDR 与夜间模式。",
+            Self::Power => "睡眠计时、电池充电上限与息屏省电行为。",
             Self::Audio => "输出设备、音量平衡、界面音效与麦克风增益。",
             Self::Bluetooth => "配对耳机、手柄及其他无线外设。",
             Self::Controller => "手柄校准、Steam 输入、触觉反馈与按键布局。",
-            Self::Keyboard => "屏幕键盘语言、布局与输入反馈设置。",
-            Self::Storage => "内置存储与 SD 卡库管理、剩余空间与移动游戏。",
+            Self::Keyboard => "屏幕键盘主题、布局、缩放与输入语言设置。",
+            Self::Customization => "开机动画、皮肤外观与游戏模式视觉定制。",
+            Self::Friends => "在线状态、聊天隐私与好友动态提醒。",
             Self::Downloads => "下载地区、带宽限制、计划任务与着色器缓存。",
+            Self::Cloud => "Steam 云存档同步与冲突处理偏好。",
+            Self::Family => "Steam 家庭游戏库共享与家长监护设置。",
+            Self::RemotePlay => "串流画质、硬件解码与远程同乐设置。",
+            Self::Storage => "内置存储与 SD 卡库管理、剩余空间与移动游戏。",
+            Self::Home => "主页货架、新鲜事动态与游玩推荐。",
+            Self::Library => "游戏库视图密度、合集与隐藏游戏管理。",
+            Self::Overlay => "游戏内叠加界面快捷键、固定窗口与帧率显示。",
+            Self::Account => "当前登录账户信息、令牌安全与凭据管理。",
+            Self::Compatibility => "Proton 兼容层版本、单游戏兼容工具与着色器。",
+            Self::GameRecording => "后台缓冲录制、手动录屏、画质与本地存储上限。",
+            Self::Accessibility => "高对比度、减弱动效、界面缩放与文字可读性。",
+            Self::Developer => "开发者工具、诊断日志与高级运行时选项。",
             Self::CloudAndRemotePlay => "Steam 云同步、串流画质与远程同乐设置。",
             Self::SecurityAndFamily => "锁屏 PIN 码、家庭监护与账户登录保护。",
         }
@@ -262,21 +381,35 @@ impl SteamSettingsCategory {
         }
     }
 
-    /// Bundled Phosphor icon glyph from `ui::icons`.
+    /// Bundled Phosphor icon glyph from `ui::icons` (guaranteed zero-tofu PUA scalar).
     pub const fn icon(self) -> &'static str {
         match self {
             Self::General => icons::GEAR,
             Self::System => icons::INFO,
+            Self::Security => icons::LOCK,
             Self::Internet => icons::GLOBE,
             Self::Notifications => icons::BELL,
-            Self::Customization => icons::PALETTE,
             Self::Display => icons::MONITOR,
+            Self::Power => icons::LIGHTNING,
             Self::Audio => icons::SPEAKER_HIGH,
             Self::Bluetooth => icons::LINK,
             Self::Controller => icons::CONTROLLER,
             Self::Keyboard => icons::KEYBOARD,
-            Self::Storage => icons::DRIVES,
+            Self::Customization => icons::PALETTE,
+            Self::Friends => icons::USERS,
             Self::Downloads => icons::DOWNLOAD,
+            Self::Cloud => icons::CLOUD_CHECK,
+            Self::Family => icons::USERS_THREE,
+            Self::RemotePlay => icons::DESKTOP,
+            Self::Storage => icons::DRIVES,
+            Self::Home => icons::HOUSE,
+            Self::Library => icons::BOOKS,
+            Self::Overlay => icons::STACK,
+            Self::Account => icons::USER_CIRCLE,
+            Self::Compatibility => icons::PUZZLE,
+            Self::GameRecording => icons::CAMERA,
+            Self::Accessibility => icons::EYE,
+            Self::Developer => icons::SLIDERS,
             Self::CloudAndRemotePlay => icons::CLOUD_CHECK,
             Self::SecurityAndFamily => icons::SHIELD,
         }
@@ -287,16 +420,30 @@ impl SteamSettingsCategory {
         match self {
             Self::General => "GEN",
             Self::System => "SYS",
+            Self::Security => "PIN",
             Self::Internet => "NET",
             Self::Notifications => "NTF",
-            Self::Customization => "CUS",
             Self::Display => "DSP",
+            Self::Power => "PWR",
             Self::Audio => "AUD",
             Self::Bluetooth => "BT",
             Self::Controller => "PAD",
             Self::Keyboard => "KBD",
-            Self::Storage => "STO",
+            Self::Customization => "CUS",
+            Self::Friends => "FRD",
             Self::Downloads => "DL",
+            Self::Cloud => "SYN",
+            Self::Family => "FAM",
+            Self::RemotePlay => "RMP",
+            Self::Storage => "STO",
+            Self::Home => "HOM",
+            Self::Library => "LIB",
+            Self::Overlay => "OVL",
+            Self::Account => "ACC",
+            Self::Compatibility => "CMP",
+            Self::GameRecording => "REC",
+            Self::Accessibility => "A11Y",
+            Self::Developer => "DEV",
             Self::CloudAndRemotePlay => "CLD",
             Self::SecurityAndFamily => "SEC",
         }
@@ -992,25 +1139,39 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn all_14_categories_match_exact_steamos_order_and_strings() {
+    fn all_categories_match_contract_b2_icons_labels_and_zero_tofu() {
         let expected = [
             SteamSettingsCategory::General,
             SteamSettingsCategory::System,
+            SteamSettingsCategory::Security,
             SteamSettingsCategory::Internet,
             SteamSettingsCategory::Notifications,
-            SteamSettingsCategory::Customization,
             SteamSettingsCategory::Display,
+            SteamSettingsCategory::Power,
             SteamSettingsCategory::Audio,
             SteamSettingsCategory::Bluetooth,
             SteamSettingsCategory::Controller,
             SteamSettingsCategory::Keyboard,
-            SteamSettingsCategory::Storage,
+            SteamSettingsCategory::Customization,
+            SteamSettingsCategory::Friends,
             SteamSettingsCategory::Downloads,
+            SteamSettingsCategory::Cloud,
+            SteamSettingsCategory::Family,
+            SteamSettingsCategory::RemotePlay,
+            SteamSettingsCategory::Storage,
+            SteamSettingsCategory::Home,
+            SteamSettingsCategory::Library,
+            SteamSettingsCategory::Overlay,
+            SteamSettingsCategory::Account,
+            SteamSettingsCategory::Compatibility,
+            SteamSettingsCategory::GameRecording,
+            SteamSettingsCategory::Accessibility,
+            SteamSettingsCategory::Developer,
             SteamSettingsCategory::CloudAndRemotePlay,
             SteamSettingsCategory::SecurityAndFamily,
         ];
 
-        assert_eq!(SteamSettingsCategory::COUNT, 14);
+        assert_eq!(SteamSettingsCategory::COUNT, 28);
         assert_eq!(SteamSettingsCategory::ALL, expected);
 
         let mut en_titles = HashSet::new();
@@ -1023,6 +1184,7 @@ mod tests {
 
             let en = cat.title_en();
             let zh = cat.title_zh();
+            let localized = cat.localized_title();
             let desc_en = cat.description_en();
             let desc_zh = cat.description_zh();
             let icon = cat.icon();
@@ -1030,10 +1192,24 @@ mod tests {
 
             assert!(!en.is_empty(), "missing en title for {cat:?}");
             assert!(!zh.is_empty(), "missing zh-CN title for {cat:?}");
+            assert!(!localized.is_empty(), "missing localized title for {cat:?}");
             assert!(!desc_en.is_empty(), "missing en description for {cat:?}");
             assert!(!desc_zh.is_empty(), "missing zh-CN description for {cat:?}");
             assert!(!icon.is_empty(), "missing icon for {cat:?}");
             assert!(!glyph.is_empty(), "missing glyph label for {cat:?}");
+
+            // Zero-tofu guarantee: every icon must be a single Phosphor PUA scalar in ui::icons::ALL.
+            let mut chars = icon.chars();
+            let ch = chars.next().expect("icon scalar");
+            assert!(chars.next().is_none(), "icon for {cat:?} must be single scalar");
+            assert!(
+                ('\u{E000}'..='\u{F8FF}').contains(&ch),
+                "icon for {cat:?} must reside in Phosphor PUA block"
+            );
+            assert!(
+                icons::ALL.iter().any(|&(_, g)| g == icon),
+                "icon for {cat:?} must be a bundled ui::icons constant"
+            );
 
             assert_eq!(cat.title(Lang::English), en);
             assert_eq!(cat.title(Lang::SimplifiedChinese), zh);
@@ -1045,7 +1221,7 @@ mod tests {
             assert!(glyph_labels.insert(glyph), "duplicate glyph label: {glyph}");
         }
 
-        assert_eq!(SteamSettingsCategory::from_index(14), None);
+        assert_eq!(SteamSettingsCategory::from_index(SteamSettingsCategory::COUNT), None);
         assert_eq!(
             SteamSettingsCategory::General.prev(),
             SteamSettingsCategory::SecurityAndFamily
@@ -1273,15 +1449,17 @@ mod tests {
 
     #[test]
     fn steamos_color_palette_matches_exact_hex_spec() {
-        assert_eq!(COLOR_RAIL_BG, Color32::from_rgb(0x17, 0x1d, 0x25));
-        assert_eq!(COLOR_DIVIDER, Color32::from_rgb(0x3d, 0x44, 0x50));
-        assert_eq!(COLOR_CONTENT_BG, Color32::from_rgb(0x14, 0x1a, 0x21));
-        assert_eq!(COLOR_FOCUS_PILL, Color32::from_rgb(0xff, 0xff, 0xff));
-        assert_eq!(COLOR_FOCUS_TEXT, Color32::from_rgb(0x0e, 0x14, 0x1b));
-        assert_eq!(COLOR_ACCENT, Color32::from_rgb(0x1a, 0x9f, 0xff));
-        assert_eq!(COLOR_TEXT_SECONDARY, Color32::from_rgb(0x8b, 0x92, 0x9a));
-        assert_eq!(COLOR_ROW_SURFACE, Color32::from_rgb(0x1d, 0x1f, 0x23));
-        assert_eq!(COLOR_RAIL_ACTIVE_IDLE, Color32::from_rgb(0x23, 0x26, 0x2e));
+        assert_eq!(COLOR_RAIL_BG, SpPalette::GREYNEUTRAL_4);
+        assert_eq!(COLOR_DIVIDER, SpPalette::GREYNEUTRAL_8);
+        assert_eq!(COLOR_CONTENT_BG, SpPalette::GREYNEUTRAL_3);
+        assert_eq!(COLOR_FOCUS_PILL, SpPalette::FOCUS_BG);
+        assert_eq!(COLOR_FOCUS_TEXT, SpPalette::FOCUS_INK);
+        assert_eq!(COLOR_FOCUS_SECONDARY_TEXT, SpPalette::GREYNEUTRAL_8);
+        assert_eq!(COLOR_ACCENT, SpPalette::BLUE_8);
+        assert_eq!(COLOR_TEXT_PRIMARY, SpPalette::GREYNEUTRAL_12);
+        assert_eq!(COLOR_TEXT_SECONDARY, SpPalette::GREYNEUTRAL_11);
+        assert_eq!(COLOR_ROW_SURFACE, SpPalette::GREYNEUTRAL_5);
+        assert_eq!(COLOR_RAIL_ACTIVE_IDLE, SpPalette::GREYNEUTRAL_6);
         assert_eq!(RAIL_WIDTH, 280.0);
         assert_eq!(MAX_CONTENT_WIDTH, 1100.0);
         assert!(scaled_rail_row_height(0.67) >= 44.0);

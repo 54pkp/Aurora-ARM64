@@ -11,33 +11,34 @@ use egui::{
 use ui::widgets as w;
 
 use super::paint;
+use super::steam_sp_tokens::SpPalette;
 
 // ---------------------------------------------------------------------------
-// SteamOS / Steam Deck Game Mode Palette & Common Geometry Helpers
+// SteamOS / Steam Deck Game Mode Palette & Common Geometry Helpers (single-source SpPalette)
 // ---------------------------------------------------------------------------
 
-pub(crate) const STEAM_BG_DEEP: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
-pub(crate) const STEAM_SURFACE: Color32 = Color32::from_rgb(0x14, 0x1a, 0x21);
-pub(crate) const STEAM_SURFACE_ELEVATED: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
-pub(crate) const STEAM_SURFACE_HOVER: Color32 = Color32::from_rgb(0x2d, 0x32, 0x3d);
-pub(crate) const STEAM_BORDER_SUBTLE: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
-pub(crate) const STEAM_FOCUS_RING: Color32 = Color32::WHITE;
-pub(crate) const STEAM_TEXT_ON_FOCUS: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
-pub(crate) const STEAM_TEXT_PRIMARY: Color32 = Color32::WHITE;
-pub(crate) const STEAM_TEXT_SECONDARY: Color32 = Color32::from_rgb(0xb8, 0xbc, 0xbf);
-pub(crate) const STEAM_TEXT_MUTED: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
+pub(crate) const STEAM_BG_DEEP: Color32 = SpPalette::GREYNEUTRAL_2;
+pub(crate) const STEAM_SURFACE: Color32 = SpPalette::GREYNEUTRAL_3;
+pub(crate) const STEAM_SURFACE_ELEVATED: Color32 = SpPalette::GREYNEUTRAL_6;
+pub(crate) const STEAM_SURFACE_HOVER: Color32 = SpPalette::GREYNEUTRAL_7;
+pub(crate) const STEAM_BORDER_SUBTLE: Color32 = SpPalette::GREYNEUTRAL_8;
+pub(crate) const STEAM_FOCUS_RING: Color32 = SpPalette::FOCUS_BG;
+pub(crate) const STEAM_TEXT_ON_FOCUS: Color32 = SpPalette::FOCUS_INK;
+pub(crate) const STEAM_TEXT_PRIMARY: Color32 = SpPalette::HIGH_EMPHASIS;
+pub(crate) const STEAM_TEXT_SECONDARY: Color32 = SpPalette::GREYNEUTRAL_12;
+pub(crate) const STEAM_TEXT_MUTED: Color32 = SpPalette::GREYNEUTRAL_11;
 
 /// Downloads dual-series throughput graph colors.
-pub(crate) const STEAM_DOWNLOAD_NET_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
-pub(crate) const STEAM_DOWNLOAD_DISK_GREEN: Color32 = Color32::from_rgb(0x59, 0xbf, 0x40);
+pub(crate) const STEAM_DOWNLOAD_NET_BLUE: Color32 = SpPalette::BLUE_8;
+pub(crate) const STEAM_DOWNLOAD_DISK_GREEN: Color32 = SpPalette::PLAY_GREEN;
 
 /// Friends status accents (exact SteamOS Game Mode hex values).
-pub(crate) const STEAM_FRIEND_IN_GAME: Color32 = Color32::from_rgb(0x90, 0xba, 0x3c);
-pub(crate) const STEAM_FRIEND_ONLINE: Color32 = Color32::from_rgb(0x57, 0xcb, 0xde);
-pub(crate) const STEAM_FRIEND_OFFLINE: Color32 = Color32::from_rgb(0x89, 0x89, 0x89);
+pub(crate) const STEAM_FRIEND_IN_GAME: Color32 = SpPalette::FRIEND_IN_GAME;
+pub(crate) const STEAM_FRIEND_ONLINE: Color32 = SpPalette::FRIEND_ONLINE;
+pub(crate) const STEAM_FRIEND_OFFLINE: Color32 = SpPalette::FRIEND_OFFLINE;
 
 /// Steam chat bubble fills.
-pub(crate) const STEAM_BUBBLE_INCOMING: Color32 = Color32::from_rgb(0x24, 0x2a, 0x34);
+pub(crate) const STEAM_BUBBLE_INCOMING: Color32 = SpPalette::GREYNEUTRAL_7;
 pub(crate) const STEAM_BUBBLE_OUTGOING: Color32 = Color32::from_rgb(0x1a, 0x4b, 0x73);
 
 /// Media gallery constants.
