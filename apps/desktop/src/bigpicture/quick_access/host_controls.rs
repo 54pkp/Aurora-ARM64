@@ -59,12 +59,36 @@ fn bluetooth_toggle_action(
     target
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AirplaneToggleDecision {
+    Set(bool),
+    BlockedBySsh,
+    Ignored,
+}
+
+fn airplane_toggle_decision(
+    current_on: Option<bool>,
+    desired_on: bool,
+    ssh_active: bool,
+    pending_radio: bool,
+    demo: bool,
+    unavailable: bool,
+) -> AirplaneToggleDecision {
+    if desired_on && ssh_active {
+        return AirplaneToggleDecision::BlockedBySsh;
+    }
+    if demo || unavailable || pending_radio || current_on.is_none() {
+        return AirplaneToggleDecision::Ignored;
+    }
+    AirplaneToggleDecision::Set(desired_on)
+}
+
 fn radio_error_note(error: RadioError) -> Option<&'static str> {
     match error {
         RadioError::None => None,
         RadioError::Unconfirmed => Some(t!("Wireless change not confirmed.")),
         RadioError::Unavailable => Some(t!("Wireless control unavailable.")),
-        RadioError::SshSessionActive => Some(t!("Wireless toggle blocked while SSH is active.")),
+        RadioError::SshSessionActive => Some(t!("Airplane mode blocked while SSH is active.")),
     }
 }
 
@@ -77,6 +101,7 @@ pub(super) struct Panel {
     last_bluetooth: Option<(Option<bool>, bool)>,
     last_brightness: Option<u8>,
     last_light: Option<Backlight>,
+    airplane_ssh_blocked: bool,
     suspend: bool,
     settle: bool,
 }
@@ -271,20 +296,71 @@ impl Panel {
             paint::wrapped(rows.ui.painter(), pos2(rect.left() + 12.0 * s, rect.top() + 10.0 * s),
                 &text, w::font(17.5 * s), fg, (rect.width() - 24.0 * s).max(40.0), 2);
         }
-        // Airplane mode: read-only status row so remote Wi-Fi / SSH is never accidentally killed.
+        // Inline hci*-only Bluetooth Quick Connect when Bluetooth is active.
+        if sys.bluetooth_active() && !f.app.demo && !controls.unavailable {
+            let connected = sys.health.bluetooth.connected_devices.len();
+            let quick_value = if connected > 0 {
+                format!("hci0 · {connected}")
+            } else {
+                "hci0".to_owned()
+            };
+            if qa_button(
+                rows,
+                qa_id("system-bt-quick-connect"),
+                icons::PLUGS,
+                t!("Bluetooth quick connect"),
+                &quick_value,
+                false,
+            ) && rows.active
+                && !controls.pending_radio
+            {
+                play_sound(bp, f, Cue::Confirm);
+                let _ = bp.system.quick_connect_bluetooth("hci0", None, &ctx);
+                ctx.request_repaint();
+            }
+        }
+        // SSH-safe Airplane mode toggle: strictly blocks radio disable while SSH is active.
+        if !controls.radios.ssh_active {
+            self.airplane_ssh_blocked = false;
+        }
+        let airplane_current = sys.airplane_mode_is_on();
+        if let Some(desired) = qa_toggle(
+            rows,
+            step,
+            qa_id("system-airplane"),
+            icons::GLOBE,
+            t!("Airplane mode"),
+            airplane_current.unwrap_or(false),
+        ) {
+            match airplane_toggle_decision(
+                airplane_current,
+                desired,
+                controls.radios.ssh_active,
+                controls.pending_radio,
+                f.app.demo,
+                controls.unavailable,
+            ) {
+                AirplaneToggleDecision::Set(enable) => {
+                    self.airplane_ssh_blocked = false;
+                    play_sound(bp, f, Cue::Confirm);
+                    bp.system.set_airplane_mode(enable, &ctx);
+                    ctx.request_repaint();
+                }
+                AirplaneToggleDecision::BlockedBySsh => {
+                    self.airplane_ssh_blocked = true;
+                    play_sound(bp, f, Cue::Back);
+                    ctx.request_repaint();
+                }
+                AirplaneToggleDecision::Ignored => {}
+            }
+        }
+        if controls.radios.ssh_active || self.airplane_ssh_blocked {
+            rows.note(t!("Airplane mode blocked while SSH is active."));
+        }
+        if let Some(note) = radio_error_note(controls.radio_error)
+            && !(controls.radio_error == RadioError::SshSessionActive
+                && (controls.radios.ssh_active || self.airplane_ssh_blocked))
         {
-            let rect = rows.next_rect(64.0);
-            let (hit, steam_skin) = qa_tile(rows, qa_id("system-airplane"), rect);
-            let s = rows.s;
-            let fg = if steam_skin && hit.focused { palette.focus_text } else { rows.theme.text };
-            let text = format!("{} · {}", t!("Airplane mode"), sys.airplane_mode_detail());
-            paint::wrapped(rows.ui.painter(), pos2(rect.left() + 12.0 * s, rect.top() + 10.0 * s),
-                &text, w::font(17.5 * s), fg, (rect.width() - 24.0 * s).max(40.0), 2);
-        }
-        if controls.radios.ssh_active {
-            rows.note(t!("Airplane mode toggle disabled while SSH is active."));
-        }
-        if let Some(note) = radio_error_note(controls.radio_error) {
             rows.note(note);
         }
         if f.app.demo || controls.unavailable {
@@ -794,5 +870,46 @@ mod tests {
         assert!((title_w - 184.0 * s).abs() < 1e-2);
         assert!((name_w - 264.0 * s).abs() < 1e-2);
         assert!(name_w > title_w * 1.40, "device label should gain >40% horizontal width over caret-bounded row");
+    }
+
+    #[test]
+    fn airplane_mode_toggle_is_strictly_blocked_while_ssh_is_active() {
+        // Enabling Airplane mode while SSH is active MUST be blocked.
+        assert_eq!(
+            airplane_toggle_decision(Some(false), true, true, false, false, false),
+            AirplaneToggleDecision::BlockedBySsh
+        );
+        // Even if current state is unknown, enabling Airplane mode while SSH is active stays blocked.
+        assert_eq!(
+            airplane_toggle_decision(None, true, true, false, false, false),
+            AirplaneToggleDecision::BlockedBySsh
+        );
+        // Turning Airplane mode OFF (restoring radios) is safe even if SSH flag is set.
+        assert_eq!(
+            airplane_toggle_decision(Some(true), false, true, false, false, false),
+            AirplaneToggleDecision::Set(false)
+        );
+        // Without SSH, enabling/disabling Airplane mode proceeds when controllable.
+        assert_eq!(
+            airplane_toggle_decision(Some(false), true, false, false, false, false),
+            AirplaneToggleDecision::Set(true)
+        );
+        // Pending, demo, unavailable, or unknown non-SSH states are ignored safely.
+        assert_eq!(
+            airplane_toggle_decision(Some(false), true, false, true, false, false),
+            AirplaneToggleDecision::Ignored
+        );
+        assert_eq!(
+            airplane_toggle_decision(Some(false), true, false, false, true, false),
+            AirplaneToggleDecision::Ignored
+        );
+        assert_eq!(
+            airplane_toggle_decision(Some(false), true, false, false, false, true),
+            AirplaneToggleDecision::Ignored
+        );
+        assert_eq!(
+            radio_error_note(RadioError::SshSessionActive),
+            Some(t!("Airplane mode blocked while SSH is active."))
+        );
     }
 }

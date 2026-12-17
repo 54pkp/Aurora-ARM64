@@ -43,6 +43,54 @@ const SHARPNESS_LEVELS: [u8; 6] = [0, 1, 2, 3, 4, 5];
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(150);
 #[allow(dead_code)]
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+/// Minimum accessible touch/controller target height for QAM performance rows.
+pub(super) const MIN_PERF_CONTROL_HEIGHT_PX: f32 = 44.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ScalingMode {
+    #[default]
+    Auto,
+    Integer,
+    Fit,
+    Fill,
+    Stretch,
+}
+
+impl ScalingMode {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Integer,
+        Self::Fit,
+        Self::Fill,
+        Self::Stretch,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Auto => t!("Auto"),
+            Self::Integer => t!("Integer"),
+            Self::Fit => "Fit",
+            Self::Fill => "Fill",
+            Self::Stretch => "Stretch",
+        }
+    }
+
+    pub(crate) fn step(self, delta: i32) -> Self {
+        stepped(&Self::ALL, self, delta)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ExtraPerfOptions {
+    scaling_mode: ScalingMode,
+    half_rate_shading: bool,
+}
+
+pub(super) fn perf_control_height(base: f32, scale: f32) -> f32 {
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let b = if base.is_finite() && base > 0.0 { base } else { MIN_PERF_CONTROL_HEIGHT_PX };
+    (b * s).max(MIN_PERF_CONTROL_HEIGHT_PX)
+}
 
 fn fps_limit_label(limit: FpsLimit) -> &'static str {
     match limit {
@@ -345,9 +393,38 @@ pub(super) struct Panel {
     armada_pending: Option<oneshot::Receiver<Option<ArmadaPowerTelemetry>>>,
     armada_telemetry: Option<ArmadaPowerTelemetry>,
     armada_profile: ArmadaPowerProfile,
+    extra_global: ExtraPerfOptions,
+    extra_per_game: BTreeMap<AppId, ExtraPerfOptions>,
 }
 
 impl Panel {
+    fn active_extra(&self, active_app: Option<AppId>) -> ExtraPerfOptions {
+        match self.store.active_scope(active_app) {
+            ProfileScope::PerGame(id) => self.extra_per_game.get(&id).copied().unwrap_or(self.extra_global),
+            ProfileScope::Global => self.extra_global,
+        }
+    }
+
+    fn update_active_extra(&mut self, active_app: Option<AppId>, f: impl FnOnce(&mut ExtraPerfOptions)) {
+        match self.store.active_scope(active_app) {
+            ProfileScope::PerGame(id) => {
+                let entry = self.extra_per_game.entry(id).or_insert(self.extra_global);
+                f(entry);
+            }
+            ProfileScope::Global => f(&mut self.extra_global),
+        }
+    }
+
+    fn reset_active_extra(&mut self, active_app: Option<AppId>) {
+        match self.store.active_scope(active_app) {
+            ProfileScope::PerGame(id) => {
+                self.extra_per_game.insert(id, ExtraPerfOptions::default());
+            }
+            ProfileScope::Global => {
+                self.extra_global = ExtraPerfOptions::default();
+            }
+        }
+    }
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(super) fn invalidate(&mut self) {
         self.saver.flush();
@@ -631,6 +708,43 @@ impl Panel {
             changed |= self.store.update_active(active_app, |p| p.allow_tearing = next);
         }
 
+        let extra = self.active_extra(active_app);
+        if let Some(next_hrs) = qa_toggle(
+            rows,
+            step,
+            qa_id("perf-profile-half-rate-shading"),
+            icons::SLIDERS,
+            t!("Half-rate shading"),
+            extra.half_rate_shading,
+        ) {
+            self.update_active_extra(active_app, |e| e.half_rate_shading = next_hrs);
+            rows.ui.ctx().request_repaint();
+        }
+
+        let scaling_mode_delta = qa_choice(
+            rows,
+            step,
+            qa_id("perf-profile-scaling-mode"),
+            icons::MONITOR,
+            t!("Scaling mode"),
+            extra.scaling_mode.label(),
+        );
+        if scaling_mode_delta != 0 {
+            let next_mode = extra.scaling_mode.step(scaling_mode_delta);
+            if next_mode != extra.scaling_mode {
+                self.update_active_extra(active_app, |e| e.scaling_mode = next_mode);
+                rows.ui.ctx().request_repaint();
+            }
+        }
+        let synced_extra = self.active_extra(active_app);
+        rows.ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::unique("aurora_perf_scaling_mode"), synced_extra.scaling_mode);
+            d.insert_temp(
+                egui::Id::unique("aurora_perf_half_rate_shading"),
+                synced_extra.half_rate_shading,
+            );
+        });
+
         let overlay_delta = qa_choice(
             rows,
             step,
@@ -680,7 +794,8 @@ impl Panel {
         }
 
         let current_profile = self.store.active_profile(active_app);
-        if current_profile != PerformanceProfile::default()
+        let current_extra = self.active_extra(active_app);
+        if (current_profile != PerformanceProfile::default() || current_extra != ExtraPerfOptions::default())
             && qa_button(
                 rows,
                 qa_id("perf-profile-reset"),
@@ -692,6 +807,7 @@ impl Panel {
             && rows.active
         {
             changed |= self.store.reset_active(active_app);
+            self.reset_active_extra(active_app);
         }
 
         self.sync_active_override(active_app);
@@ -1363,5 +1479,54 @@ mod tests {
         }
         // Global profile was never mutated by per-game overlay stepping.
         assert_eq!(store.global.overlay_level, OverlayLevel::Off);
+    }
+
+    #[test]
+    fn scaling_mode_cycles_all_five_modes_and_respects_per_game_isolation() {
+        assert_eq!(ScalingMode::ALL.len(), 5);
+        let mut mode = ScalingMode::Auto;
+        for expected in [
+            ScalingMode::Integer,
+            ScalingMode::Fit,
+            ScalingMode::Fill,
+            ScalingMode::Stretch,
+        ] {
+            mode = mode.step(1);
+            assert_eq!(mode, expected);
+            assert!(!mode.label().trim().is_empty());
+        }
+        // D-pad Right clamps at Stretch; A/click (delta = 2) wraps cleanly back to Auto.
+        assert_eq!(mode.step(1), ScalingMode::Stretch);
+        assert_eq!(mode.step(2), ScalingMode::Auto);
+        // D-pad Left steps backward from Stretch to Auto and clamps at Auto.
+        assert_eq!(ScalingMode::Stretch.step(-1), ScalingMode::Fill);
+        assert_eq!(ScalingMode::Auto.step(-1), ScalingMode::Auto);
+
+        // Per-game isolation for ScalingMode and Half-Rate Shading.
+        let mut panel = Panel::default();
+        assert!(panel.store.set_per_game_enabled(570, true));
+        panel.update_active_extra(Some(570), |e| {
+            e.scaling_mode = ScalingMode::Integer;
+            e.half_rate_shading = true;
+        });
+        assert_eq!(panel.active_extra(Some(570)).scaling_mode, ScalingMode::Integer);
+        assert!(panel.active_extra(Some(570)).half_rate_shading);
+        assert_eq!(panel.active_extra(None), ExtraPerfOptions::default());
+        panel.reset_active_extra(Some(570));
+        assert_eq!(panel.active_extra(Some(570)), ExtraPerfOptions::default());
+    }
+
+    #[test]
+    fn perf_controls_enforce_44px_minimum_height_floor() {
+        for scale in [0.5_f32, 0.75, 1.0, 1.5, 2.0, f32::NAN, -1.0] {
+            assert!(
+                perf_control_height(48.0, scale) >= MIN_PERF_CONTROL_HEIGHT_PX,
+                "control height must stay >= 44px at scale={scale}"
+            );
+            assert!(
+                perf_control_height(32.0, scale) >= MIN_PERF_CONTROL_HEIGHT_PX,
+                "compact control height must clamp to >= 44px at scale={scale}"
+            );
+        }
     }
 }

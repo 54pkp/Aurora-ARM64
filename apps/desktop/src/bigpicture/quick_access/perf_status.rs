@@ -18,7 +18,7 @@ use super::framegen_status::{
     FrameGenSnapshot, detect_framegen_live, format_framegen_fallback_notice,
     format_framegen_summary_for_output, framegen_row_label,
 };
-use super::{BigPicture, DrawerRows, Frame, paint, qa_id, qa_tile};
+use super::{BigPicture, DrawerRows, Frame, paint, qa_button, qa_caption, qa_id, qa_tile};
 use egui::{Align2, pos2, vec2};
 use i18n::t;
 use std::time::{Duration, Instant};
@@ -1216,6 +1216,19 @@ pub(super) fn format_battery_summary(battery: &BatteryTelemetry) -> String {
     }
 }
 
+pub(super) fn format_battery_eta_note(battery: &BatteryTelemetry) -> Option<String> {
+    if battery.fault {
+        return None;
+    }
+    let secs = battery.remaining_secs?;
+    let eta = format_duration_compact(secs);
+    match battery.state {
+        ChargeState::Charging => Some(t!("Estimated charging time: {eta}", eta = eta)),
+        ChargeState::Discharging => Some(t!("Estimated battery remaining: {eta}", eta = eta)),
+        ChargeState::Full | ChargeState::NotCharging | ChargeState::Unknown => None,
+    }
+}
+
 pub(super) fn format_thermals_summary(thermals: &ThermalTelemetry) -> String {
     match (thermals.cpu_tenths_c, thermals.gpu_tenths_c) {
         (Some(cpu), Some(gpu)) => format!("CPU {} · GPU {}", format_temp_tenths(cpu), format_temp_tenths(gpu)),
@@ -1909,6 +1922,12 @@ impl Panel {
             ..Default::default()
         });
         view.battery = merge_sys_battery(view.battery, bp.sys_status.battery_percent, bp.sys_status.battery_charging);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !view.battery.fault
+            && let Some(eta_secs) = bp.sys_status.charging_eta_secs(Some(rows.ui.ctx()))
+        {
+            view.battery.remaining_secs = Some(eta_secs);
+        }
         #[cfg(target_os = "linux")]
         {
             view.decky = merge_decky(view.decky, live.decky);
@@ -1947,9 +1966,10 @@ impl Panel {
         }
         let _ = &live;
 
-        rows.caption(t!("Performance & Display"));
+        qa_caption(rows, t!("Performance & Display"));
 
         let battery_text = format_battery_summary(&view.battery);
+        let battery_eta_note = format_battery_eta_note(&view.battery);
         let thermal_text = format_thermals_summary(&view.thermals);
         let display_text = format_display_summary(&view.display);
         let compositor_text = compositor_label(view.compositor);
@@ -1970,6 +1990,9 @@ impl Panel {
 
         let battery_warn = view.battery.fault || view.battery.percent.is_some_and(|p| p <= 15);
         status_row(rows, "perf-battery", icons::LIGHTNING, t!("Battery"), &battery_text, battery_warn);
+        if let Some(eta_note) = battery_eta_note {
+            rows.note(&eta_note);
+        }
         status_row(rows, "perf-thermals", icons::FIRE, t!("Thermals"), &thermal_text, false);
         status_row(rows, "perf-display", icons::MONITOR, t!("Display mode"), &display_text, false);
         status_row(rows, "perf-compositor", icons::STACK, t!("Compositor"), compositor_text, false);
@@ -1987,7 +2010,8 @@ impl Panel {
         } else {
             t!("Read only")
         };
-        if rows.button(
+        if qa_button(
+            rows,
             qa_id("perf-status-refresh"),
             icons::REFRESH,
             t!("Refresh telemetry"),
@@ -3314,5 +3338,37 @@ POWER_SUPPLY_POWER_NOW=72433729";
             assert!(line.contains("12.4 W"), "level={level:?}, line={line}");
             assert!(line.contains(t!("Direct scanout")), "level={level:?}, line={line}");
         }
+    }
+
+    #[test]
+    fn battery_eta_note_formats_charging_discharging_and_suppresses_on_fault() {
+        let charging = BatteryTelemetry {
+            percent: Some(50),
+            state: ChargeState::Charging,
+            power_mw: Some(15_000),
+            remaining_secs: Some(2700),
+            temp_tenths_c: None,
+            fault: false,
+        };
+        assert_eq!(
+            format_battery_eta_note(&charging),
+            Some(t!("Estimated charging time: {eta}", eta = "45m"))
+        );
+
+        let discharging = BatteryTelemetry {
+            state: ChargeState::Discharging,
+            remaining_secs: Some(5400),
+            ..charging
+        };
+        assert_eq!(
+            format_battery_eta_note(&discharging),
+            Some(t!("Estimated battery remaining: {eta}", eta = "1h 30m"))
+        );
+
+        let faulted = BatteryTelemetry { fault: true, ..charging };
+        assert_eq!(format_battery_eta_note(&faulted), None);
+
+        let full = BatteryTelemetry { state: ChargeState::Full, ..charging };
+        assert_eq!(format_battery_eta_note(&full), None);
     }
 }
