@@ -461,14 +461,15 @@ fn deck_compat_from_report(report: &RawDeckReport) -> SteamDeckCompat {
 
 #[derive(Deserialize)]
 struct RawDeckReport {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bool_or_u32_str_or_num")]
     success: u32,
+    #[serde(default)]
     results: Option<RawDeckResults>,
 }
 
 #[derive(Deserialize)]
 struct RawDeckResults {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "u8_str_or_num")]
     resolved_category: u8,
 }
 
@@ -500,38 +501,167 @@ pub fn store_url(id: AppId) -> String {
 
 // ---- raw JSON ----
 
+fn null_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+fn opt_u32_str_or_num<'de, D>(d: D) -> std::result::Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StrOrNum {
+        Num(u64),
+        Str(String),
+    }
+    Ok(match Option::<StrOrNum>::deserialize(d)? {
+        Some(StrOrNum::Num(n)) => u32::try_from(n).ok(),
+        Some(StrOrNum::Str(s)) => s.trim().parse::<u32>().ok(),
+        None => None,
+    })
+}
+
+fn u32_str_or_num<'de, D>(d: D) -> std::result::Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(opt_u32_str_or_num(d)?.unwrap_or(0))
+}
+
+fn opt_u64_str_or_num<'de, D>(d: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StrOrNum {
+        Num(u64),
+        Str(String),
+    }
+    Ok(match Option::<StrOrNum>::deserialize(d)? {
+        Some(StrOrNum::Num(n)) => Some(n),
+        Some(StrOrNum::Str(s)) => s.trim().parse::<u64>().ok(),
+        None => None,
+    })
+}
+
+fn u64_str_or_num<'de, D>(d: D) -> std::result::Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(opt_u64_str_or_num(d)?.unwrap_or(0))
+}
+
+fn u8_str_or_num<'de, D>(d: D) -> std::result::Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StrOrNum {
+        Num(u64),
+        Str(String),
+    }
+    Ok(match Option::<StrOrNum>::deserialize(d)? {
+        Some(StrOrNum::Num(n)) => u8::try_from(n).unwrap_or(0),
+        Some(StrOrNum::Str(s)) => s.trim().parse::<u8>().unwrap_or(0),
+        None => 0,
+    })
+}
+
+fn vec_u32_str_or_num<'de, D>(d: D) -> std::result::Result<Vec<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Item {
+        Num(u64),
+        Str(String),
+    }
+    let Some(items) = Option::<Vec<Option<Item>>>::deserialize(d)? else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .into_iter()
+        .flatten()
+        .filter_map(|item| match item {
+            Item::Num(n) => u32::try_from(n).ok(),
+            Item::Str(s) => s.trim().parse::<u32>().ok(),
+        })
+        .collect())
+}
+
+fn bool_or_u32_str_or_num<'de, D>(d: D) -> std::result::Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum BoolOrStrOrNum {
+        Bool(bool),
+        Num(u64),
+        Str(String),
+    }
+    Ok(match Option::<BoolOrStrOrNum>::deserialize(d)? {
+        Some(BoolOrStrOrNum::Bool(b)) => u32::from(b),
+        Some(BoolOrStrOrNum::Num(n)) => u32::try_from(n).unwrap_or(0),
+        Some(BoolOrStrOrNum::Str(s)) => {
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("true") {
+                1
+            } else if trimmed.eq_ignore_ascii_case("false") {
+                0
+            } else {
+                trimmed.parse::<u32>().unwrap_or(0)
+            }
+        }
+        None => 0,
+    })
+}
+
 #[derive(Deserialize)]
 struct RawFeatured {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     large_capsules: Vec<RawItem>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     featured_win: Vec<RawItem>,
 }
 
 #[derive(Deserialize)]
 struct RawCategory {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     items: Vec<RawItem>,
 }
 
 #[derive(Deserialize)]
 struct RawItem {
+    #[serde(default, deserialize_with = "u32_str_or_num")]
     id: AppId,
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "u8_str_or_num")]
     kind: u8,
+    #[serde(default, deserialize_with = "null_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "u8_str_or_num")]
     discount_percent: u8,
+    #[serde(default, deserialize_with = "opt_u64_str_or_num")]
     original_price: Option<u64>,
+    #[serde(default, deserialize_with = "opt_u64_str_or_num")]
     final_price: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     currency: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     header_image: String,
-    large_capsule_image: Option<String>,
     #[serde(default)]
+    large_capsule_image: Option<String>,
+    #[serde(default, deserialize_with = "null_default")]
     windows_available: bool,
 }
 
@@ -555,147 +685,172 @@ impl From<RawItem> for Item {
 
 #[derive(Deserialize)]
 struct RawSearch {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     items: Vec<RawSearchItem>,
 }
 
 #[derive(Deserialize)]
 struct RawSearchItem {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default, deserialize_with = "null_default")]
     kind: String,
+    #[serde(default, deserialize_with = "u32_str_or_num")]
     id: AppId,
+    #[serde(default, deserialize_with = "null_default")]
     name: String,
-    price: Option<RawSearchPrice>,
     #[serde(default)]
+    price: Option<RawSearchPrice>,
+    #[serde(default, deserialize_with = "null_default")]
     platforms: RawPlatforms,
 }
 
 #[derive(Deserialize)]
 struct RawSearchPrice {
+    #[serde(default, deserialize_with = "null_default")]
     currency: String,
+    #[serde(default, deserialize_with = "u64_str_or_num")]
     initial: u64,
-    #[serde(rename = "final")]
+    #[serde(rename = "final", default, deserialize_with = "u64_str_or_num")]
     final_: u64,
 }
 
 #[derive(Deserialize, Default)]
 struct RawPlatforms {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     windows: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     mac: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     linux: bool,
 }
 
 #[derive(Deserialize)]
 struct RawEnvelope {
+    #[serde(default, deserialize_with = "null_default")]
     success: bool,
+    #[serde(default)]
     data: Option<RawDetails>,
 }
 
 #[derive(Deserialize)]
 struct RawDetails {
+    #[serde(default, deserialize_with = "null_default")]
     name: String,
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "null_default")]
     kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     short_description: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     about_the_game: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     header_image: String,
+    #[serde(default)]
     background: Option<String>,
+    #[serde(default)]
     background_raw: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     is_free: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     developers: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     publishers: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     genres: Vec<RawDesc>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     categories: Vec<RawDesc>,
-    release_date: Option<RawRelease>,
-    price_overview: Option<RawPrice>,
     #[serde(default)]
+    release_date: Option<RawRelease>,
+    #[serde(default)]
+    price_overview: Option<RawPrice>,
+    #[serde(default, deserialize_with = "null_default")]
     screenshots: Vec<RawShot>,
     #[serde(default)]
     pc_requirements: serde_json::Value,
+    #[serde(default)]
     metacritic: Option<RawMeta>,
+    #[serde(default)]
     recommendations: Option<RawRecs>,
+    #[serde(default)]
     platforms: Option<RawPlatforms>,
     #[serde(default)]
     controller_support: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     supported_languages: String,
+    #[serde(default)]
     website: Option<String>,
+    #[serde(default)]
     content_descriptors: Option<RawDescriptors>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "vec_u32_str_or_num")]
     packages: Vec<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     package_groups: Vec<RawPackageGroup>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "vec_u32_str_or_num")]
     dlc: Vec<AppId>,
 }
 
 #[derive(Deserialize)]
 struct RawPackageGroup {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     subs: Vec<RawSub>,
 }
 
 #[derive(Deserialize)]
 struct RawSub {
+    #[serde(default, deserialize_with = "u32_str_or_num")]
     packageid: u32,
 }
 
 #[derive(Deserialize)]
 struct RawDescriptors {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "vec_u32_str_or_num")]
     ids: Vec<u32>,
+    #[serde(default)]
     notes: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct RawDesc {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_u32_str_or_num")]
     id: Option<u32>,
+    #[serde(default, deserialize_with = "null_default")]
     description: String,
 }
 #[derive(Deserialize)]
 struct RawRelease {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     coming_soon: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     date: String,
 }
 #[derive(Deserialize)]
 struct RawPrice {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     currency: String,
+    #[serde(default, deserialize_with = "u64_str_or_num")]
     initial: u64,
-    #[serde(rename = "final")]
+    #[serde(rename = "final", default, deserialize_with = "u64_str_or_num")]
     final_: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "u8_str_or_num")]
     discount_percent: u8,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     final_formatted: String,
 }
 #[derive(Deserialize)]
 struct RawShot {
+    #[serde(default, deserialize_with = "null_default")]
     path_thumbnail: String,
+    #[serde(default, deserialize_with = "null_default")]
     path_full: String,
 }
 #[derive(Deserialize)]
 struct RawMeta {
+    #[serde(default, deserialize_with = "u32_str_or_num")]
     score: u32,
 }
 #[derive(Deserialize)]
 struct RawRecs {
+    #[serde(default, deserialize_with = "u64_str_or_num")]
     total: u64,
 }
 
@@ -770,5 +925,157 @@ mod tests {
             parse_controller_support(None, &[RawDesc { id: Some(2), description: "Single-player".into() }]),
             ControllerSupport::None
         );
+    }
+
+    #[test]
+    fn parses_brotato_style_appdetails_with_string_genre_ids_and_int_category_ids() {
+        use super::{ControllerSupport, RawEnvelope, parse_controller_support};
+        use std::collections::HashMap;
+
+        let json = r#"{
+            "1942280": {
+                "success": true,
+                "data": {
+                    "type": "game",
+                    "name": "Brotato",
+                    "is_free": false,
+                    "controller_support": "full",
+                    "dlc": ["2868390", 3000001],
+                    "developers": ["Blobfish"],
+                    "publishers": ["Blobfish"],
+                    "packages": ["707693", 707694],
+                    "package_groups": [
+                        { "name": "default", "subs": [{ "packageid": "707693" }] }
+                    ],
+                    "price_overview": {
+                        "currency": "CNY",
+                        "initial": "2200",
+                        "final": "1760",
+                        "discount_percent": "20",
+                        "final_formatted": "¥ 17.60"
+                    },
+                    "categories": [
+                        { "id": 2, "description": "单人" },
+                        { "id": 28, "description": "完全支持控制器" }
+                    ],
+                    "genres": [
+                        { "id": "1", "description": "动作" },
+                        { "id": "4", "description": "休闲" }
+                    ],
+                    "screenshots": [
+                        { "path_thumbnail": "https://cdn.example/t.jpg", "path_full": "https://cdn.example/f.jpg" },
+                        {}
+                    ],
+                    "metacritic": { "score": "77" },
+                    "recommendations": { "total": "85432" },
+                    "content_descriptors": { "ids": ["2", 5], "notes": null }
+                }
+            }
+        }"#;
+
+        let mut parsed: HashMap<String, RawEnvelope> = serde_json::from_str(json).unwrap();
+        let env = parsed.remove("1942280").unwrap();
+        assert!(env.success);
+        let d = env.data.unwrap();
+        assert_eq!(d.name, "Brotato");
+        assert_eq!(d.genres.len(), 2);
+        assert_eq!(d.genres[0].id, Some(1));
+        assert_eq!(d.genres[0].description, "动作");
+        assert_eq!(d.genres[1].id, Some(4));
+        assert_eq!(d.categories.len(), 2);
+        assert_eq!(d.categories[0].id, Some(2));
+        assert_eq!(d.categories[1].id, Some(28));
+        assert_eq!(parse_controller_support(None, &d.categories), ControllerSupport::Full);
+        assert_eq!(d.packages, vec![707693, 707694]);
+        assert_eq!(d.package_groups[0].subs[0].packageid, 707693);
+        assert_eq!(d.dlc, vec![2868390, 3000001]);
+        let price = d.price_overview.unwrap();
+        assert_eq!(price.initial, 2200);
+        assert_eq!(price.final_, 1760);
+        assert_eq!(price.discount_percent, 20);
+        assert_eq!(d.metacritic.unwrap().score, 77);
+        assert_eq!(d.recommendations.unwrap().total, 85432);
+        assert_eq!(d.content_descriptors.unwrap().ids, vec![2, 5]);
+        assert_eq!(d.screenshots.len(), 2);
+        assert_eq!(d.screenshots[1].path_thumbnail, "");
+        assert_eq!(d.screenshots[1].path_full, "");
+    }
+
+    #[test]
+    fn tolerates_nulls_and_string_numbers_across_store_responses() {
+        use super::{RawDeckReport, RawDetails, RawItem, RawSearch, SteamDeckCompat, deck_compat_from_report};
+
+        let details: RawDetails = serde_json::from_str(
+            r#"{
+                "name": null,
+                "developers": null,
+                "publishers": null,
+                "genres": null,
+                "categories": null,
+                "screenshots": null,
+                "packages": null,
+                "package_groups": null,
+                "dlc": ["10", null, "", 20]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(details.name, "");
+        assert!(details.developers.is_empty());
+        assert!(details.publishers.is_empty());
+        assert!(details.genres.is_empty());
+        assert!(details.categories.is_empty());
+        assert!(details.screenshots.is_empty());
+        assert!(details.packages.is_empty());
+        assert!(details.package_groups.is_empty());
+        assert_eq!(details.dlc, vec![10, 20]);
+
+        let deck_bool: RawDeckReport =
+            serde_json::from_str(r#"{"success":true,"results":{"resolved_category":"3"}}"#).unwrap();
+        assert_eq!(deck_compat_from_report(&deck_bool), SteamDeckCompat::Verified);
+
+        let deck_str: RawDeckReport =
+            serde_json::from_str(r#"{"success":"1","results":{"resolved_category":"2"}}"#).unwrap();
+        assert_eq!(deck_compat_from_report(&deck_str), SteamDeckCompat::Playable);
+
+        let deck_false: RawDeckReport =
+            serde_json::from_str(r#"{"success":false,"results":{"resolved_category":3}}"#).unwrap();
+        assert_eq!(deck_compat_from_report(&deck_false), SteamDeckCompat::Unknown);
+
+        let raw_item: RawItem = serde_json::from_str(
+            r#"{
+                "id": "1942280",
+                "type": "0",
+                "name": "Brotato",
+                "discount_percent": "25",
+                "original_price": "499",
+                "final_price": "374",
+                "currency": "USD"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(raw_item.id, 1942280);
+        assert_eq!(raw_item.kind, 0);
+        assert_eq!(raw_item.discount_percent, 25);
+        assert_eq!(raw_item.original_price, Some(499));
+        assert_eq!(raw_item.final_price, Some(374));
+
+        let search: RawSearch = serde_json::from_str(
+            r#"{
+                "items": [{
+                    "type": "app",
+                    "id": "1942280",
+                    "name": "Brotato",
+                    "price": { "currency": "USD", "initial": "499", "final": "374" },
+                    "platforms": null
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(search.items.len(), 1);
+        assert_eq!(search.items[0].id, 1942280);
+        let sp = search.items[0].price.as_ref().unwrap();
+        assert_eq!(sp.initial, 499);
+        assert_eq!(sp.final_, 374);
+        assert!(!search.items[0].platforms.windows);
     }
 }
