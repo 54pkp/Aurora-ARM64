@@ -151,20 +151,44 @@ pub fn module_of(addr: usize) -> Option<String> {
     Some(path.rsplit(['\\', '/']).next().unwrap_or_default().to_lowercase())
 }
 
-/// Who called into this DLL: the module (file name, lower case) of the first
-/// return address on the stack outside it, `Some(None)` if that code isn't
-/// in any module, `None` if the stack walk didn't get past us.
+/// Capture our own module name and up to 24 stack frames' module names
+/// (`None` for frames whose return address isn't inside any loaded PE module).
 #[cfg(windows)]
-pub fn caller_module() -> Option<Option<String>> {
+pub fn caller_modules() -> (Option<String>, Vec<Option<String>>) {
     let mut frames = [std::ptr::null_mut::<c_void>(); 24];
     let n = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
-    let ours = module_of(caller_module as usize);
-    frames[..n.min(frames.len())].iter().map(|&f| module_of(f as usize)).find(|m| *m != ours)
+    let ours = module_of(caller_modules as usize);
+    let mods = frames[..n.min(frames.len())]
+        .iter()
+        .map(|&f| module_of(f as usize))
+        .collect();
+    (ours, mods)
 }
 
 #[cfg(not(windows))]
-pub fn caller_module() -> Option<Option<String>> {
-    None
+pub fn caller_modules() -> (Option<String>, Vec<Option<String>>) {
+    (None, Vec::new())
+}
+
+/// True when running under Wine / Proton, detected purely via export lookup
+/// (`GetProcAddress != 0`) without ever invoking `wine_get_version` (avoiding
+/// any 32-bit cdecl/stdcall calling-convention mismatch).
+#[cfg(windows)]
+pub fn running_under_wine() -> bool {
+    static UNDER_WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *UNDER_WINE.get_or_init(|| {
+        let ntdll = unsafe { GetModuleHandleW(wide("ntdll.dll").as_ptr()) };
+        if proc_address(ntdll as usize, "wine_get_version") != 0 {
+            return true;
+        }
+        let kernel32 = unsafe { GetModuleHandleW(wide("kernel32.dll").as_ptr()) };
+        proc_address(kernel32 as usize, "wine_get_dos_file_name") != 0
+    })
+}
+
+#[cfg(not(windows))]
+pub fn running_under_wine() -> bool {
+    false
 }
 
 #[cfg(windows)]
