@@ -918,12 +918,13 @@ impl Extension for Library {
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         let t = ctx.theme.clone();
         self.finish_uninstalls(ctx);
-        if !self.uninstalling.is_empty()
+        if (!self.uninstalling.is_empty()
             || !ctx.state.moving.is_empty()
             || !ctx.state.backing_up.is_empty()
-            || ctx.state.restoring.is_some()
+            || ctx.state.restoring.is_some())
+            && viewport_visible(ui)
         {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         }
         self.sync_download_sets(ctx.state);
         if self.tile == 0.0 {
@@ -3677,8 +3678,8 @@ impl Library {
                             // Worked out in the background: reading the install folder
                             // would hold up the frame (the stat appears a moment later).
                             let mode = (!soundtrack).then(|| owned.as_ref().and_then(|o| client::launch_mode_peek(o, &g.install_dir))).flatten();
-                            if !soundtrack && owned.is_some() && mode.is_none() {
-                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                            if !soundtrack && owned.is_some() && mode.is_none() && viewport_visible(ui) {
+                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
                             }
                             if !soundtrack && client::STANDALONE_ARM && owned.is_some() {
                                 preview = Some(launch_hint::preview(mode.as_ref()));
@@ -5179,6 +5180,10 @@ impl Library {
             ctx.act(extensions::Action::ReloadLocal);
         }
     }
+}
+
+fn viewport_visible(ui: &Ui) -> bool {
+    ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true))
 }
 
 /// The play button while a game is being deleted: red, filling up, like Steam.

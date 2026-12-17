@@ -1390,7 +1390,9 @@ fn folders(
     if let Some(r) = &ctx.state.restoring {
         ui.add_space(8.0);
         super::storage_ui::restore_progress_card(ui, t, ctx, r);
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        if ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true)) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        }
     }
     if let Some(mut dlg) = restore.take()
         && dlg.show(ui, t, ctx, "settings")

@@ -179,11 +179,12 @@ impl Library {
                     }
                 });
             });
-            if ctx.state.moving.contains_key(&app_id)
+            if (ctx.state.moving.contains_key(&app_id)
                 || ctx.state.backing_up.contains_key(&app_id)
-                || ctx.state.restoring.is_some()
+                || ctx.state.restoring.is_some())
+                && ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true))
             {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
             }
             if let Some(mut dlg) = self.props.as_mut().and_then(|p| p.storage_dialog.take()) {
                 if dlg.show(ui, t, ctx, "props")
