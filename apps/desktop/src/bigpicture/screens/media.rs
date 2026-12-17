@@ -17,7 +17,7 @@ use std::time::SystemTime;
 use tokio::sync::oneshot;
 
 const PAGE_SIZE: usize = 8;
-const MIN_MEDIA_ACTION_PILL_HEIGHT: f32 = 42.0;
+const MIN_MEDIA_ACTION_PILL_HEIGHT: f32 = 44.0;
 
 fn is_steam_skin(ctx: &egui::Context) -> bool {
     ctx.data(|d| {
@@ -27,7 +27,7 @@ fn is_steam_skin(ctx: &egui::Context) -> bool {
 }
 
 /// Compute `(row_pitch, pill_height, vertical_gap)` for Media action pills,
-/// enforcing a handheld-ergonomic `>= 42 px` pill height (Scene 9 QoL).
+/// enforcing a handheld-ergonomic `>= 44 px` pill height (Scene 9 / Stage 2 QoL).
 fn media_action_pill_metrics(scale: f32) -> (f32, f32, f32) {
     let s = if scale.is_finite() && scale > 0.0 {
         scale
@@ -37,6 +37,42 @@ fn media_action_pill_metrics(scale: f32) -> (f32, f32, f32) {
     let gap = (6.0 * s).max(4.0);
     let pill_h = (46.0 * s).max(MIN_MEDIA_ACTION_PILL_HEIGHT);
     (pill_h + gap, pill_h, gap)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MediaTab {
+    #[default]
+    All,
+    Screenshots,
+    Clips,
+}
+
+impl MediaTab {
+    const ALL: [Self; 3] = [Self::All, Self::Screenshots, Self::Clips];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => t!("All media"),
+            Self::Screenshots => t!("Screenshots"),
+            Self::Clips => t!("Game clips"),
+        }
+    }
+
+    fn kind_filter(self) -> Option<MediaKind> {
+        match self {
+            Self::All => None,
+            Self::Screenshots => Some(MediaKind::Screenshot),
+            Self::Clips => Some(MediaKind::Clip),
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::All => Self::Screenshots,
+            Self::Screenshots => Self::Clips,
+            Self::Clips => Self::All,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -176,6 +212,34 @@ fn supported(path: &Path) -> bool {
     ["jpg", "jpeg", "png"].iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
+fn is_clip_file(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(name) = path.file_name() else { return false };
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.starts_with(b".") {
+        return false;
+    }
+    let ext = path.extension().and_then(|x| x.to_str()).unwrap_or_default();
+    ["mp4", "webm", "mkv"].iter().any(|e| ext.eq_ignore_ascii_case(e))
+}
+
+fn media_kind_for_path(path: &Path) -> Option<MediaKind> {
+    if supported(path) {
+        Some(MediaKind::Screenshot)
+    } else if is_clip_file(path) {
+        Some(MediaKind::Clip)
+    } else {
+        None
+    }
+}
+
+fn matches_media_tab(path: &Path, tab: MediaTab) -> bool {
+    let Some(kind) = media_kind_for_path(path) else {
+        return false;
+    };
+    tab.kind_filter().is_none_or(|wanted| wanted == kind)
+}
+
 fn sanitize_filename(name: &std::ffi::OsStr) -> String {
     let raw = name.to_string_lossy();
     let mut out = String::with_capacity(raw.len());
@@ -247,6 +311,17 @@ fn source(root: &Path, owner: u64, game: AppId, shared: bool, config: impl FnOnc
 // Anchor below the configured root. Follow no links within userdata, including
 // when a directory or the selected file is replaced between listing and decoding.
 fn scan(root: &Path, owner: u64, game: AppId, shared: bool, order: SortOrder) -> std::io::Result<Option<Album>> {
+    scan_filtered(root, owner, game, shared, order, MediaTab::All)
+}
+
+fn scan_filtered(
+    root: &Path,
+    owner: u64,
+    game: AppId,
+    shared: bool,
+    order: SortOrder,
+    tab: MediaTab,
+) -> std::io::Result<Option<Album>> {
     let (base, path) = source(root, owner, game, shared, || {
         directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")
             .map(|dirs| dirs.config_dir().to_owned()).unwrap_or_else(client::store::config_dir)
@@ -265,7 +340,7 @@ fn scan(root: &Path, owner: u64, game: AppId, shared: bool, order: SortOrder) ->
     let mut files = Vec::new();
     for entry in std::fs::read_dir(fd(&dir))? {
         let Ok(entry) = entry else { continue };
-        if !supported(&entry.path()) {
+        if !matches_media_tab(&entry.path(), tab) {
             continue;
         }
         let meta = match entry.metadata() {
@@ -306,7 +381,7 @@ fn load_with_missing_fallback<T>(
     (!names.is_empty()).then_some(Err(ShotError::Missing))
 }
 
-fn decode_entry(dir: &File, name: &std::ffi::OsStr) -> (Option<FileIdentity>, Result<(egui::ColorImage, FileStamp), ShotError>) {
+fn decode_entry(dir: &File, name: &std::ffi::OsStr) -> (Option<FileIdentity>, Result<(Option<egui::ColorImage>, FileStamp), ShotError>) {
     let path = fd(dir).join(name);
     let mut id = std::fs::symlink_metadata(&path).ok().and_then(|meta| identity(&meta));
     let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) {
@@ -318,12 +393,30 @@ fn decode_entry(dir: &File, name: &std::ffi::OsStr) -> (Option<FileIdentity>, Re
         return (id, Err(ShotError::Corrupt));
     };
     id = identity(&meta);
+    if is_clip_file(Path::new(name)) {
+        use std::os::unix::fs::MetadataExt;
+        if !meta.is_file() || meta.len() == 0 {
+            return (id, Err(ShotError::Corrupt));
+        }
+        let clip_stamp = FileStamp(meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec());
+        return (id, Ok((None, clip_stamp)));
+    }
     let Some(file_stamp) = stamp(&meta) else {
         return (id, Err(ShotError::Corrupt));
     };
     match Screenshots::decode_file(file, Some((1920, 1200))) {
-        Ok(image) => (id, Ok((image, file_stamp))),
+        Ok(image) => (id, Ok((Some(image), file_stamp))),
         Err(_) => (id, Err(ShotError::Corrupt)),
+    }
+}
+
+fn entry_stamp(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> Option<FileStamp> {
+    if is_clip_file(Path::new(name)) {
+        use std::os::unix::fs::MetadataExt;
+        (meta.is_file() && meta.len() > 0)
+            .then(|| FileStamp(meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()))
+    } else {
+        stamp(meta)
     }
 }
 
@@ -338,7 +431,7 @@ impl Album {
         }
         let name = self.names.get(self.at)?;
         let meta = std::fs::symlink_metadata(fd(&self.dir).join(name)).ok()?;
-        (self.inspected? == stamp(&meta)?).then(|| self.path.join(name))
+        (self.inspected? == entry_stamp(name.as_os_str(), &meta)?).then(|| self.path.join(name))
     }
 
     // Delete only a verified regular file anchored to this account's open album,
@@ -358,7 +451,7 @@ impl Album {
         if identity(&meta) != Some(expected_id) {
             return false;
         }
-        if std::fs::remove_file(&target).is_ok() {
+        if local::media_manager::delete_media_item(std::slice::from_ref(&self.path), &target).is_ok() {
             let _ = remove_thumbnail_in(&self.path, expected_name);
             true
         } else {
@@ -373,7 +466,12 @@ impl Album {
         Some(self.path.join(name))
     }
 
-    fn load_current(&mut self) -> Option<Result<egui::ColorImage, ShotError>> {
+    fn current_kind(&self) -> Option<MediaKind> {
+        let name = self.names.get(self.at)?;
+        media_kind_for_path(Path::new(name))
+    }
+
+    fn load_current(&mut self) -> Option<Result<Option<egui::ColorImage>, ShotError>> {
         self.inspected = None;
         self.selected_id = None;
         let dir = &self.dir;
@@ -440,6 +538,7 @@ fn build_steam_media_items(
     app_id: AppId,
     game_name: &str,
     window: PageWindow,
+    tab: MediaTab,
 ) -> Vec<MediaItemView> {
     let mut items_only = Vec::with_capacity(window.end.saturating_sub(window.start));
     for idx in window.start..window.end {
@@ -448,11 +547,12 @@ fn build_steam_media_items(
         };
         let label = display_name(&album.names, idx);
         let file_path = album.path.join(name);
+        let kind = media_kind_for_path(&file_path).unwrap_or(MediaKind::Screenshot);
         items_only.push(LocalMediaItem::new(
             format!("{idx:06}:{label}"),
             Some(app_id),
             game_name,
-            MediaKind::Screenshot,
+            kind,
             file_path,
             idx as u64,
             0,
@@ -461,7 +561,7 @@ fn build_steam_media_items(
     let filter = MediaFilter {
         app_id: Some(app_id),
         favorites_only: false,
-        kind: Some(MediaKind::Screenshot),
+        kind: tab.kind_filter(),
         sort: MediaSortOrder::OldestFirst,
     };
     local::media_manager::query_media(&items_only, &filter)
@@ -472,10 +572,14 @@ fn build_steam_media_items(
                 .split_once(':')
                 .map(|(_, title)| title.to_owned())
                 .unwrap_or_else(|| item.id.clone());
+            let timestamp = match item.kind {
+                MediaKind::Clip => t!("Game clips").to_owned(),
+                MediaKind::Screenshot => String::new(),
+            };
             MediaItemView {
                 title,
                 game_name: item.game_name,
-                timestamp: String::new(),
+                timestamp,
                 local_only: item.local_only,
             }
         })
@@ -483,13 +587,18 @@ fn build_steam_media_items(
 }
 
 /// Compute the Steam Game Mode 3-column 16:9 media gallery layout inside
-/// `stage_area`, ensuring header filter pills meet the `>= 42 px` ergonomic floor.
+/// `stage_area`, ensuring header filter pills meet the `>= 44 px` ergonomic floor.
 fn layout_steam_media_stage(
     stage_area: Rect,
     item_count: usize,
     scale: f32,
 ) -> MediaGalleryLayout {
-    let mut layout = steam_skin_views::layout_media_gallery(stage_area, item_count, scale);
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let mut layout = steam_skin_views::layout_media_gallery(stage_area, item_count, s);
     let min_pill_h = MIN_MEDIA_ACTION_PILL_HEIGHT.min(stage_area.height().max(0.0));
     if layout.filter_pill_rect.height() < min_pill_h && layout.filter_pill_rect.width() > 0.0 {
         let extra = min_pill_h - layout.filter_pill_rect.height();
@@ -502,7 +611,7 @@ fn layout_steam_media_stage(
             vec2(layout.filter_pill_rect.width(), min_pill_h),
         );
         let shift =
-            (layout.header_rect.bottom() + 12.0 * scale.max(0.5) - layout.grid_rect.top()).max(0.0);
+            (layout.header_rect.bottom() + 12.0 * s.max(0.5) - layout.grid_rect.top()).max(0.0);
         if shift > 0.0 {
             layout.grid_rect = layout.grid_rect.translate(vec2(0.0, shift));
             for tile in &mut layout.tiles {
@@ -581,12 +690,13 @@ impl ConfirmState {
     }
 }
 
-type Reply = std::io::Result<Option<(Album, Option<Result<egui::ColorImage, ShotError>>)>>;
+type Reply = std::io::Result<Option<(Album, Option<Result<Option<egui::ColorImage>, ShotError>>)>>;
 
 #[derive(Default)]
 pub(in crate::bigpicture) struct Gallery {
     scope: Option<(u64, AppId, PathBuf)>,
     shared: bool,
+    tab: MediaTab,
     sort: SortOrder,
     pending: Option<oneshot::Receiver<Reply>>,
     album: Option<Album>,
@@ -609,6 +719,10 @@ fn shot_focus_id() -> Id {
 
 fn control_id(index: usize) -> Id {
     Id::unique(("media-action", index))
+}
+
+fn media_tab_id(tab: MediaTab) -> Id {
+    Id::unique(("media-tab", tab as u8))
 }
 
 fn steam_tile_id(index: usize) -> Id {
@@ -840,7 +954,15 @@ impl Gallery {
         }
     }
 
-    fn update(&mut self, app: &SteamApp, ctx: &egui::Context, id: AppId, toggle: bool, cycle_sort: bool) {
+    fn update(
+        &mut self,
+        app: &SteamApp,
+        ctx: &egui::Context,
+        id: AppId,
+        toggle: bool,
+        cycle_sort: bool,
+        set_tab: Option<MediaTab>,
+    ) {
         let owner = app.state.steam_id;
         let root = &app.local.steam_root;
         if app.demo || app.state.phase != client::state::Phase::LoggedIn || owner as u32 == 0 || id == 0 {
@@ -854,9 +976,23 @@ impl Gallery {
             *self = Self {
                 scope: Some((owner, id, root.clone())),
                 shared: shared_after_change(self.shared, fresh, toggle),
+                tab: if fresh { MediaTab::default() } else { self.tab },
                 sort: if fresh { SortOrder::default() } else { self.sort },
                 ..Default::default()
             };
+        }
+        let mut tab_changed = false;
+        if let Some(next_tab) = set_tab
+            && !fresh
+            && !switch
+            && next_tab != self.tab
+        {
+            self.tab = next_tab;
+            self.confirm = None;
+            self.fullscreen = false;
+            self.texture = None;
+            self.shot_error = None;
+            tab_changed = true;
         }
         let mut sort_changed = false;
         if cycle_sort && !fresh && !switch {
@@ -865,6 +1001,7 @@ impl Gallery {
             sort_changed = true;
         }
         let shared = self.shared;
+        let tab = self.tab;
         let order = self.sort;
         if let Some(rx) = &mut self.pending {
             match rx.try_recv() {
@@ -873,9 +1010,13 @@ impl Gallery {
                     self.failed = false;
                     self.album = Some(album);
                     match image {
-                        Some(Ok(im)) => {
+                        Some(Ok(Some(im))) => {
                             self.shot_error = None;
                             self.texture = Some(ctx.load_texture("local-shot", im, egui::TextureOptions::LINEAR));
+                        }
+                        Some(Ok(None)) => {
+                            self.shot_error = None;
+                            self.texture = None;
                         }
                         Some(Err(err)) => {
                             self.shot_error = Some(err);
@@ -918,6 +1059,7 @@ impl Gallery {
         let refresh = std::mem::take(&mut self.refresh);
         if !fresh
             && !switch
+            && !tab_changed
             && !sort_changed
             && !refresh
             && step == 0
@@ -928,10 +1070,14 @@ impl Gallery {
         }
         // Keep displaying the same-scope frame during a user-requested read.
         // Only carry over the selected filename and one adjacent candidate.
-        let prev_sel = self.album.as_ref().map(|a| {
-            let neighbor = neighbor_index(a.at, a.names.len(), step);
-            (a.names.get(a.at).cloned(), a.at, a.names.get(neighbor).cloned())
-        });
+        let prev_sel = if tab_changed {
+            None
+        } else {
+            self.album.as_ref().map(|a| {
+                let neighbor = neighbor_index(a.at, a.names.len(), step);
+                (a.names.get(a.at).cloned(), a.at, a.names.get(neighbor).cloned())
+            })
+        };
         let root = root.clone();
         let (tx, rx) = oneshot::channel::<Reply>();
         self.pending = Some(rx);
@@ -940,7 +1086,7 @@ impl Gallery {
             if tx.is_closed() {
                 return;
             }
-            let album = scan(&root, owner, id, shared, order);
+            let album = scan_filtered(&root, owner, id, shared, order, tab);
             if tx.is_closed() {
                 return;
             }
@@ -1119,7 +1265,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 }
                 ui.ctx().request_repaint();
             }
-            bp.media.update(f.app, ui.ctx(), id, false, false);
+            bp.media.update(f.app, ui.ctx(), id, false, false, None);
             return f.view.height();
         }
     }
@@ -1145,7 +1291,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             } else {
                 if same && f.lt { bp.media.page_step = -1; }
                 if same && f.rt { bp.media.page_step = 1; }
-                bp.media.update(f.app, ui.ctx(), id, false, false);
+                bp.media.update(f.app, ui.ctx(), id, false, false, None);
                 let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
                 if steam_skin {
                     p.rect_filled(area, egui::CornerRadius::ZERO, steam_skin_views::STEAM_BG_DEEP);
@@ -1193,14 +1339,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     // Left/right already turn pages. Stack actions vertically for up/down navigation.
     let scale = f.s.min(stage_area.height() / 540.0).min(stage_area.width() / 490.0).max(0.1);
     let (row_pitch, pill_h, pill_gap) = media_action_pill_metrics(scale);
-    let has_decoded = bp.media.texture.is_some()
-        && bp.media.album.as_ref().is_some_and(|a| a.inspected.is_some() && a.at < a.names.len());
+    let has_inspected = bp.media.album.as_ref().is_some_and(|a| a.inspected.is_some() && a.at < a.names.len());
+    let has_decoded = bp.media.texture.is_some() && has_inspected;
     let has_entry = same && bp.media.album.as_ref().is_some_and(|a| a.at < a.names.len());
-    let (show_shared, show_share) = frame_controls(same, bp.media.shared, has_decoded);
+    let (show_shared, show_share) = frame_controls(same, bp.media.shared, has_inspected);
     let show_delete = has_entry
         && !show_shared
         && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
-    let action_count = 2 + usize::from(show_share) + usize::from(show_delete);
+    let action_count = 3 + usize::from(show_share) + usize::from(show_delete);
     stage_area.max.y = (stage_area.max.y - action_count as f32 * row_pitch).max(stage_area.top() + 120.0 * scale);
 
     let control = |bp: &mut BigPicture, slot: usize, id_idx: usize, icon: Option<&str>, label: &str, kind: Kind| {
@@ -1222,8 +1368,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
 
     let source_label = if show_shared { t!("Current account") } else { t!("Shared local screenshots") };
     let sort_label = format!("{} · {}", t!("Sort"), bp.media.sort.label());
+    let tab_label = bp.media.tab.label();
     let mut slot = 0usize;
     let toggle = control(bp, slot, 0, Some(icons::USER_SWITCH), source_label, Kind::Secondary);
+    slot += 1;
+    let cycle_tab = control(bp, slot, 4, Some(icons::FUNNEL), tab_label, Kind::Secondary);
     slot += 1;
     let cycle_sort = control(bp, slot, 1, Some(icons::SORT), &sort_label, Kind::Secondary);
     slot += 1;
@@ -1235,6 +1384,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let delete_req = show_delete && {
         control(bp, slot, 3, Some(icons::TRASH), t!("Delete screenshot"), Kind::Danger)
     };
+    let next_tab = cycle_tab.then(|| bp.media.tab.next());
 
     if same && f.lt {
         bp.media.page_step = -1;
@@ -1268,7 +1418,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     }
 
     // Open Delete / Share confirmation (default Cancel) against the currently visible shot.
-    if !toggle && !cycle_sort && bp.media.step == 0 && bp.media.page_step == 0 {
+    if !toggle && !cycle_sort && next_tab.is_none() && bp.media.step == 0 && bp.media.page_step == 0 {
         let owner = f.app.state.steam_id;
         let shared = bp.media.shared;
         let requested = if share_req {
@@ -1296,7 +1446,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     }
 
     let gallery = &mut bp.media;
-    gallery.update(f.app, ui.ctx(), id, toggle, cycle_sort);
+    gallery.update(f.app, ui.ctx(), id, toggle, cycle_sort, next_tab);
     let p = ui.painter().with_clip_rect(stage_area.intersect(ui.clip_rect()));
     let title = f
         .app
@@ -1307,6 +1457,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let title = if gallery.shared { t!("Shared local screenshots") } else { title };
     let y = stage_area.top() + 23.0 * s;
     paint::line(&p, pos2(stage_area.left(), y), Align2::LEFT_CENTER, title, w::font_semibold(28.0 * s), f.t.text, title_w);
+    paint::line(
+        &p,
+        pos2(stage_area.left(), y + 22.0 * s),
+        Align2::LEFT_CENTER,
+        t!("Local media only (never modifies Steam VDF)"),
+        w::font(13.0 * s),
+        f.t.text_dim,
+        stage_area.width(),
+    );
     let center = stage_area.shrink2(vec2(52.0 * s, 52.0 * s));
     let album = gallery.album.as_ref().filter(|a| a.at < a.names.len());
     if let Some(a) = album {
@@ -1358,6 +1517,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         let [w, h] = fit(tex.size(), center.width(), center.height());
         let dst = Rect::from_center_size(center.center(), vec2(w, h));
         p.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    } else if album.is_some_and(|a| a.current_kind() == Some(MediaKind::Clip) && a.inspected.is_some()) {
+        let label = format!("{}  {}", icons::PLAY, t!("Game clips"));
+        paint::line(&p, center.center(), Align2::CENTER_CENTER, &label, w::font_semibold(24.0 * s), f.t.accent, center.width());
     } else {
         let text = if gallery.pending.is_some() {
             t!("Loading…")
@@ -1373,16 +1535,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     f.view.height()
 }
 
-/// SteamOS Game Mode 3-column 16:9 Local Media Gallery with game filter pills,
-/// crisp `#ffffff` focus rings, `>= 42 px` action pills, and mandatory `"仅本地"`
-/// local-only badges (zero auto-upload, preserving G17.03 / G17.06).
+/// SteamOS Game Mode 3-column 16:9 Local Media Gallery with All/Screenshots/Clips
+/// filter tabs, crisp `#ffffff` focus rings, `>= 44 px` action pills, and mandatory
+/// local-only read-only VDF disclosure (zero auto-upload, preserving G17.03 / G17.06).
 fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: Rect, same: bool) -> f32 {
     let scale = f.s.min(area.height() / 540.0).min(area.width() / 490.0).max(0.1);
     let (row_pitch, pill_h, pill_gap) = media_action_pill_metrics(scale);
-    let has_decoded = bp.media.texture.is_some()
-        && bp.media.album.as_ref().is_some_and(|a| a.inspected.is_some() && a.at < a.names.len());
+    let has_inspected = bp.media.album.as_ref().is_some_and(|a| a.inspected.is_some() && a.at < a.names.len());
+    let has_decoded = bp.media.texture.is_some() && has_inspected;
     let has_entry = same && bp.media.album.as_ref().is_some_and(|a| a.at < a.names.len());
-    let (show_shared, show_share) = frame_controls(same, bp.media.shared, has_decoded);
+    let (show_shared, show_share) = frame_controls(same, bp.media.shared, has_inspected);
     let show_delete = has_entry
         && !show_shared
         && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
@@ -1395,8 +1557,10 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     } else {
         0.0
     };
+    let tab_bar_h = pill_h + 10.0 * scale;
+    let notice_bar_h = 22.0 * scale;
     let mut gallery_area = area;
-    gallery_area.max.y = (gallery_area.max.y - bottom_bar_h).max(gallery_area.top() + 140.0 * scale);
+    gallery_area.max.y = (gallery_area.max.y - bottom_bar_h).max(gallery_area.top() + 180.0 * scale);
 
     let game_title = f
         .app
@@ -1417,10 +1581,22 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         .album
         .as_ref()
         .filter(|a| a.at < a.names.len())
-        .map(|a| build_steam_media_items(a, id, &game_title, win))
+        .map(|a| build_steam_media_items(a, id, &game_title, win, bp.media.tab))
         .unwrap_or_default();
 
-    let grid_layout = layout_steam_media_stage(gallery_area, page_items.len(), scale);
+    let mut grid_layout = layout_steam_media_stage(gallery_area, page_items.len(), scale);
+    let tab_top = grid_layout.header_rect.bottom() + 8.0 * scale;
+    let notice_top = tab_top + tab_bar_h;
+    let desired_grid_top = notice_top + notice_bar_h + 6.0 * scale;
+    let extra_shift = (desired_grid_top - grid_layout.grid_rect.top()).max(0.0);
+    if extra_shift > 0.0 {
+        grid_layout.grid_rect = grid_layout.grid_rect.translate(vec2(0.0, extra_shift));
+        for tile in &mut grid_layout.tiles {
+            tile.rect = tile.rect.translate(vec2(0.0, extra_shift));
+            tile.local_badge_rect = tile.local_badge_rect.translate(vec2(0.0, extra_shift));
+        }
+        grid_layout.content_height += extra_shift;
+    }
 
     // Header game filter pill (switches between current game account & shared local screenshots).
     let filter_state = MediaFilterState {
@@ -1489,7 +1665,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         false
     };
 
-    // Mandatory "仅本地" local-only badge in header bar.
+    // Mandatory local-only badge in header bar.
     if badge_rect.width() > 8.0 {
         let br = paint::radius(badge_rect.height() * 0.5);
         p.rect_filled(badge_rect, br, steam_skin_views::STEAM_BG_DEEP);
@@ -1509,6 +1685,67 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             (badge_rect.width() - 8.0 * scale).max(1.0),
         );
     }
+
+    // Media kind filter tabs (>= 44 px tall): All media / Screenshots / Game clips.
+    let mut next_tab: Option<MediaTab> = None;
+    {
+        let tab_gap = 10.0 * scale;
+        let tab_count = MediaTab::ALL.len();
+        let tab_w = ((grid_layout.header_rect.width() - tab_gap * (tab_count - 1) as f32)
+            / tab_count as f32)
+            .max(0.0);
+        let mut tx = grid_layout.header_rect.left();
+        for tab in MediaTab::ALL {
+            let tab_rect = Rect::from_min_size(pos2(tx, tab_top), vec2(tab_w, pill_h));
+            tx += tab_w + tab_gap;
+            let tab_hit = bp.focus.item(ui, media_tab_id(tab), tab_rect, ui.clip_rect(), Place::Page);
+            let active = bp.media.tab == tab;
+            let tr = paint::radius(4.0 * scale);
+            let (fill, ink) = if tab_hit.focused {
+                (steam_skin_views::STEAM_FOCUS_RING, steam_skin_views::STEAM_TEXT_ON_FOCUS)
+            } else if active {
+                (steam_skin_views::STEAM_DOWNLOAD_NET_BLUE, steam_skin_views::STEAM_TEXT_PRIMARY)
+            } else {
+                (steam_skin_views::STEAM_SURFACE_ELEVATED, steam_skin_views::STEAM_TEXT_SECONDARY)
+            };
+            p.rect_filled(tab_rect, tr, fill);
+            if !tab_hit.focused && !active {
+                p.rect_stroke(
+                    tab_rect,
+                    tr,
+                    egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if tab_hit.focused {
+                bp.focus.hide_ring();
+                steam_skin_views::paint_focus_glow_ring(&p, tab_rect, 4.0 * scale, scale);
+            }
+            paint::line(
+                &p,
+                tab_rect.center(),
+                Align2::CENTER_CENTER,
+                tab.label(),
+                w::font_semibold(14.0 * scale),
+                ink,
+                (tab_rect.width() - 14.0 * scale).max(1.0),
+            );
+            if tab_hit.activated && !bp.focus.moved && !active {
+                next_tab = Some(tab);
+            }
+        }
+    }
+
+    // Explicit read-only VDF disclosure line.
+    paint::line(
+        &p,
+        pos2(grid_layout.header_rect.left(), notice_top + notice_bar_h * 0.5),
+        Align2::LEFT_CENTER,
+        t!("Local media only (never modifies Steam VDF)"),
+        w::font(13.0 * scale),
+        steam_skin_views::STEAM_TEXT_SECONDARY,
+        grid_layout.header_rect.width().max(1.0),
+    );
 
     // 3-column 16:9 thumbnail grid.
     if !page_items.is_empty() {
@@ -1646,7 +1883,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         bp.media.refresh = true;
     }
 
-    if !toggle && !cycle_sort && bp.media.step == 0 && bp.media.page_step == 0 {
+    if !toggle && !cycle_sort && next_tab.is_none() && bp.media.step == 0 && bp.media.page_step == 0 {
         let owner = f.app.state.steam_id;
         let shared = bp.media.shared;
         let requested = if share_req {
@@ -1673,7 +1910,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         }
     }
 
-    bp.media.update(f.app, ui.ctx(), id, toggle, cycle_sort);
+    bp.media.update(f.app, ui.ctx(), id, toggle, cycle_sort, next_tab);
     f.view.height()
 }
 
@@ -2146,16 +2383,100 @@ mod tests {
     }
 
     #[test]
-    fn media_action_pills_enforce_at_least_42px_height() {
-        for scale in [0.1, 0.5, 0.75, 0.92, 1.0, 1.25, 1.5] {
+    fn media_action_pills_enforce_at_least_44px_height() {
+        for scale in [0.1, 0.5, 0.67, 0.75, 0.92, 1.0, 1.25, 1.5, f32::NAN, 0.0, -1.0] {
             let (row_pitch, pill_h, gap) = media_action_pill_metrics(scale);
             assert!(
-                pill_h >= MIN_MEDIA_ACTION_PILL_HEIGHT,
-                "pill height {pill_h} < 42px at scale {scale}"
+                pill_h.is_finite() && pill_h >= 44.0 && pill_h >= MIN_MEDIA_ACTION_PILL_HEIGHT,
+                "pill height {pill_h} < 44px at scale {scale}"
             );
-            assert!(gap >= 4.0, "gap {gap} < 4px at scale {scale}");
-            assert!((row_pitch - (pill_h + gap)).abs() < 1e-3);
+            assert!(gap.is_finite() && gap >= 4.0, "gap {gap} < 4px at scale {scale}");
+            assert!(row_pitch.is_finite() && (row_pitch - (pill_h + gap)).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn media_filter_tabs_switch_all_screenshots_clips_and_protect_shared_source() {
+        assert_eq!(MediaTab::All.next(), MediaTab::Screenshots);
+        assert_eq!(MediaTab::Screenshots.next(), MediaTab::Clips);
+        assert_eq!(MediaTab::Clips.next(), MediaTab::All);
+        assert_eq!(MediaTab::All.kind_filter(), None);
+        assert_eq!(MediaTab::Screenshots.kind_filter(), Some(MediaKind::Screenshot));
+        assert_eq!(MediaTab::Clips.kind_filter(), Some(MediaKind::Clip));
+
+        let root = std::env::temp_dir().join(format!("aurora-bp-media-tabs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_path = location(&root, 42, 730).unwrap();
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let shot_path = dir_path.join("20261217120000_1.png");
+        let clip_path = dir_path.join("20261217120100_clip.mp4");
+        let hidden_clip = dir_path.join(".hidden.mp4");
+        std::fs::write(&shot_path, b"fake-png-data").unwrap();
+        std::fs::write(&clip_path, b"fake-mp4-data").unwrap();
+        std::fs::write(&hidden_clip, b"hidden-mp4-data").unwrap();
+
+        let all_album = scan_filtered(&root, 42, 730, false, SortOrder::Name, MediaTab::All)
+            .unwrap()
+            .unwrap();
+        assert_eq!(all_album.names.len(), 2);
+        let all_views = build_steam_media_items(
+            &all_album,
+            730,
+            "Counter-Strike 2",
+            page_window(0, all_album.names.len(), PAGE_SIZE),
+            MediaTab::All,
+        );
+        assert_eq!(all_views.len(), 2);
+        assert!(all_views.iter().all(|v| v.local_only));
+
+        let shots_only = scan_filtered(&root, 42, 730, false, SortOrder::Name, MediaTab::Screenshots)
+            .unwrap()
+            .unwrap();
+        assert_eq!(shots_only.names, [std::ffi::OsString::from("20261217120000_1.png")]);
+        let shot_views = build_steam_media_items(
+            &all_album,
+            730,
+            "Counter-Strike 2",
+            page_window(0, all_album.names.len(), PAGE_SIZE),
+            MediaTab::Screenshots,
+        );
+        assert_eq!(shot_views.len(), 1);
+        assert_eq!(shot_views[0].title, "20261217120000_1.png");
+
+        let clips_only = scan_filtered(&root, 42, 730, false, SortOrder::Name, MediaTab::Clips)
+            .unwrap()
+            .unwrap();
+        assert_eq!(clips_only.names, [std::ffi::OsString::from("20261217120100_clip.mp4")]);
+        assert_eq!(clips_only.current_kind(), Some(MediaKind::Clip));
+        let clip_views = build_steam_media_items(
+            &all_album,
+            730,
+            "Counter-Strike 2",
+            page_window(0, all_album.names.len(), PAGE_SIZE),
+            MediaTab::Clips,
+        );
+        assert_eq!(clip_views.len(), 1);
+        assert_eq!(clip_views[0].title, "20261217120100_clip.mp4");
+
+        // Shared legacy source remains strictly read-only: delete confirmation is refused.
+        let fid = FileIdentity(1, 123);
+        let fstamp = FileStamp(1, 123, 13, 0, 0);
+        assert!(
+            ConfirmState::open(
+                ConfirmKind::Delete,
+                42,
+                730,
+                true,
+                "20261217120000_1.png".into(),
+                "20261217120000_1.png".into(),
+                None,
+                Some(fid),
+                Some(fstamp),
+                control_id(3),
+            )
+            .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2206,7 +2527,7 @@ mod tests {
         let mut album = scan(&root, 42, 730, false, SortOrder::Newest).unwrap().unwrap();
         let meta = std::fs::symlink_metadata(&shot_path).unwrap();
         album.inspected = stamp(&meta);
-        let items = build_steam_media_items(&album, 730, "Counter-Strike 2", page_window(0, 1, PAGE_SIZE));
+        let items = build_steam_media_items(&album, 730, "Counter-Strike 2", page_window(0, 1, PAGE_SIZE), MediaTab::All);
         assert_eq!(items.len(), 1);
         assert!(items[0].local_only);
         assert_eq!(items[0].game_name, "Counter-Strike 2");
