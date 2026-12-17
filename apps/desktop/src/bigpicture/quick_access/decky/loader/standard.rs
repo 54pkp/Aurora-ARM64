@@ -530,6 +530,34 @@ impl Session {
         self.call_with_timeout(method, args, approval, CALL_TIME).await
     }
 
+    /// Dispatch a legacy API v0 kwargs plugin method call over
+    /// `"loader/call_legacy_plugin_method"` (`[plugin_name, method, kwargs_obj]`),
+    /// enforcing the exact same `HostSafetyPolicy` and NPU read-only redlines.
+    pub(in super::super) async fn call_legacy(
+        &self,
+        method: &str,
+        kwargs: Value,
+        approval: Approval,
+    ) -> Result<Value, Failure> {
+        self.call_legacy_with_timeout(method, kwargs, approval, CALL_TIME).await
+    }
+
+    /// Dispatch a user-confirmed cross-plugin method call (`call_plugin_method`)
+    /// targeting `target_plugin` over this `Session`'s live Loader WebSocket.
+    /// Unconditionally blocks `Odin3 NPU Power` (as caller or target) and any
+    /// forbidden NPU write method or `/run/vela-npu/power/` argument.
+    pub(in super::super) async fn call_plugin(
+        &self,
+        target_plugin: &str,
+        method: &str,
+        args: Vec<Value>,
+        legacy: bool,
+        approval: Approval,
+    ) -> Result<Value, Failure> {
+        self.call_plugin_with_timeout(target_plugin, method, args, legacy, approval, CALL_TIME)
+            .await
+    }
+
     /// Dispatch a host-confirmed allowlisted `DeckyBackend.call` route directly
     /// over this `Session`'s live WebSocket handle (avoiding a `CONNECTION.try_lock()`
     /// deadlock while the plugin view holds the single Loader WebSocket lease).
@@ -545,52 +573,10 @@ impl Session {
         validate_allowlisted_backend_route(route, &args)?;
         let id = request_id();
         let request = json!({"type": 0, "id": id, "route": route, "args": args});
-        let text = request.to_string();
-        if text.len() > LIMIT {
-            return Err(Failure::Invalid);
-        }
-        let (response, rx) = oneshot::channel();
-        let deadline = Instant::now() + CALL_TIME;
-        let call = Call {
-            id,
-            message: Message::Text(text.into()),
-            deadline,
-            response,
-        };
-        self.commands.try_send(call).map_err(|e| match e {
-            mpsc::error::TrySendError::Closed(_) => Failure::Interrupted,
-            mpsc::error::TrySendError::Full(_) => Failure::Busy,
-        })?;
-        let reply = timeout_at(deadline, rx)
-            .await
-            .map_err(|_| Failure::Timeout)?
-            .unwrap_or(Err(Failure::Interrupted));
-        if reply.is_ok() && self.commands.is_closed() {
-            return Err(Failure::Interrupted);
-        }
-        reply
+        self.dispatch_request(id, request, CALL_TIME).await
     }
 
-    async fn call_with_timeout(
-        &self,
-        method: &str,
-        args: Vec<Value>,
-        approval: Approval,
-        limit: Duration,
-    ) -> Result<Value, Failure> {
-        let access = self.access(method, &args);
-        match approval {
-            Approval::Automatic if access != Access::ReadOnly => return Err(Failure::Rejected),
-            Approval::Confirmed(seq) => {
-                if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq || access == Access::Denied {
-                    return Err(Failure::Rejected);
-                }
-            }
-            Approval::Automatic => {}
-        }
-        let id = request_id();
-        let mut request = json!({"type":0, "id":id, "route":"loader/call_plugin_method", "args":[self.identity.name,method]});
-        request["args"].as_array_mut().unwrap().extend(args);
+    async fn dispatch_request(&self, id: u64, request: Value, limit: Duration) -> Result<Value, Failure> {
         let text = request.to_string();
         if text.len() > LIMIT {
             return Err(Failure::Invalid);
@@ -617,6 +603,117 @@ impl Session {
             return Err(Failure::Interrupted);
         }
         reply
+    }
+
+    async fn call_legacy_with_timeout(
+        &self,
+        method: &str,
+        kwargs: Value,
+        approval: Approval,
+        limit: Duration,
+    ) -> Result<Value, Failure> {
+        if !kwargs.is_object() {
+            return Err(Failure::Invalid);
+        }
+        let check_args = if kwargs.as_object().is_some_and(serde_json::Map::is_empty) {
+            Vec::new()
+        } else {
+            vec![kwargs.clone()]
+        };
+        let access = self.access(method, &check_args);
+        match approval {
+            Approval::Automatic if access != Access::ReadOnly => return Err(Failure::Rejected),
+            Approval::Confirmed(seq) => {
+                if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq || access == Access::Denied {
+                    return Err(Failure::Rejected);
+                }
+            }
+            Approval::Automatic => {}
+        }
+        let id = request_id();
+        let request = json!({
+            "type": 0,
+            "id": id,
+            "route": "loader/call_legacy_plugin_method",
+            "args": [self.identity.name, method, kwargs],
+        });
+        self.dispatch_request(id, request, limit).await
+    }
+
+    async fn call_plugin_with_timeout(
+        &self,
+        target_plugin: &str,
+        method: &str,
+        args: Vec<Value>,
+        legacy: bool,
+        approval: Approval,
+        limit: Duration,
+    ) -> Result<Value, Failure> {
+        if HostSafetyPolicy::is_npu_plugin(&self.identity.name)
+            || HostSafetyPolicy::is_npu_plugin(target_plugin)
+            || !displayable(target_plugin)
+            || !HostSafetyPolicy::valid_method_name(method)
+            || HostSafetyPolicy::is_forbidden_npu_write(method, &args)
+        {
+            return Err(Failure::Rejected);
+        }
+        match approval {
+            Approval::Automatic => return Err(Failure::Rejected),
+            Approval::Confirmed(seq) => {
+                if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq {
+                    return Err(Failure::Rejected);
+                }
+            }
+        }
+        let id = request_id();
+        let request = if legacy {
+            let kwargs = match args.as_slice() {
+                [] => json!({}),
+                [Value::Object(map)] => Value::Object(map.clone()),
+                _ => return Err(Failure::Invalid),
+            };
+            json!({
+                "type": 0,
+                "id": id,
+                "route": "loader/call_legacy_plugin_method",
+                "args": [target_plugin, method, kwargs],
+            })
+        } else {
+            let mut wire_args = Vec::with_capacity(args.len() + 2);
+            wire_args.push(json!(target_plugin));
+            wire_args.push(json!(method));
+            wire_args.extend(args);
+            json!({
+                "type": 0,
+                "id": id,
+                "route": "loader/call_plugin_method",
+                "args": wire_args,
+            })
+        };
+        self.dispatch_request(id, request, limit).await
+    }
+
+    async fn call_with_timeout(
+        &self,
+        method: &str,
+        args: Vec<Value>,
+        approval: Approval,
+        limit: Duration,
+    ) -> Result<Value, Failure> {
+        let access = self.access(method, &args);
+        match approval {
+            Approval::Automatic if access != Access::ReadOnly => return Err(Failure::Rejected),
+            Approval::Confirmed(seq) => {
+                if self.last_confirmation.fetch_max(seq, Ordering::Relaxed) >= seq || access == Access::Denied {
+                    return Err(Failure::Rejected);
+                }
+            }
+            Approval::Automatic => {}
+        }
+        let id = request_id();
+        let mut request = json!({"type":0, "id":id, "route":"loader/call_plugin_method", "args":[self.identity.name,method]});
+        request["args"].as_array_mut().unwrap().extend(args);
+        self.dispatch_request(id, request, limit).await
     }
 
     pub(in super::super) async fn next_event(&self) -> Result<Event, Failure> {

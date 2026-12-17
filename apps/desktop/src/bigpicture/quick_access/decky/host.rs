@@ -79,6 +79,9 @@ pub(super) enum Notice {
 }
 enum HostUiAction {
     SetLaunchOptions { appid: u32, options: String },
+    RunGame { appid: u32 },
+    NavigateApp { appid: u32 },
+    NavigateExternalUrl { url: String },
 }
 pub(super) struct Host {
     actions: Option<mpsc::Sender<Action>>,
@@ -103,6 +106,9 @@ pub(super) struct Host {
     plugin_version: Option<String>,
     started_at: Instant,
     startup_timeout: Duration,
+    last_telemetry: Value,
+    last_telemetry_at: Instant,
+    last_playback_appid: Option<u32>,
     probe_changed: Option<bool>,
     editor: WebInput,
     keys: Vec<Press>,
@@ -113,6 +119,7 @@ pub(super) struct Host {
 // Non-blocking backstop slightly above renderer::mount_timeout() (12s) so a
 // stalled bundle load or loader handshake never leaves the view stuck forever.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+const TELEMETRY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 impl Drop for Host {
     fn drop(&mut self) {
@@ -243,6 +250,8 @@ impl Host {
         let read_only = super::context::is_strictly_read_only_plugin(&plugin.name);
         let mut info = info;
         super::context::enforce_plugin_policy(&mut info, &plugin.name);
+        let initial_telemetry = info.clone();
+        let initial_playback_appid = f.app.state.playing.filter(|&id| id != 0);
         let language = info["language"].as_str().unwrap_or_default().to_owned();
         let plugin_name = plugin.name.clone();
         let plugin_version = plugin.version.clone();
@@ -256,7 +265,6 @@ impl Host {
             frames: frames.clone(),
             ctx: rows.ui.ctx().clone(),
         };
-        let plugin_for_hooks = plugin.name.clone();
         let hooks = runtime::RuntimeHooks {
             service_dispatch: Some(Arc::new(move |method: &str, args: &Value| {
                 match super::services::parse_host_action(method, args) {
@@ -268,11 +276,20 @@ impl Host {
                             let resp = super::services::execute_fetch_no_cors(&req)
                                 .await
                                 .map_err(|_| t!("Aurora service unavailable"))?;
-                            Ok(json!({
-                                "status": resp.status,
-                                "headers": resp.headers,
-                                "body": resp.body,
-                            }))
+                            if resp.body_base64 {
+                                Ok(json!({
+                                    "status": resp.status,
+                                    "headers": resp.headers,
+                                    "body": resp.body,
+                                    "bodyBase64": true,
+                                }))
+                            } else {
+                                Ok(json!({
+                                    "status": resp.status,
+                                    "headers": resp.headers,
+                                    "body": resp.body,
+                                }))
+                            }
                         }))
                     }
                     Ok(super::services::HostServiceAction::SetCompatTool { appid, tool_name }) => {
@@ -326,57 +343,45 @@ impl Host {
                             }))
                         }))
                     }
+                    Ok(super::services::HostServiceAction::RunGame { appid }) => {
+                        if read_only || isolated {
+                            return Some(Box::pin(async { Err(t!("Permission denied")) }));
+                        }
+                        let tx = ui_tx.clone();
+                        Some(Box::pin(async move {
+                            tx.try_send(HostUiAction::RunGame { appid })
+                                .map_err(|_| t!("Aurora service unavailable"))?;
+                            Ok(json!({"ok": true, "appid": appid}))
+                        }))
+                    }
+                    Ok(super::services::HostServiceAction::NavigateApp { appid }) => {
+                        if read_only || isolated {
+                            return Some(Box::pin(async { Err(t!("Permission denied")) }));
+                        }
+                        let tx = ui_tx.clone();
+                        Some(Box::pin(async move {
+                            tx.try_send(HostUiAction::NavigateApp { appid })
+                                .map_err(|_| t!("Aurora service unavailable"))?;
+                            Ok(json!({"ok": true, "appid": appid}))
+                        }))
+                    }
+                    Ok(super::services::HostServiceAction::NavigateExternalUrl { url }) => {
+                        if read_only || isolated {
+                            return Some(Box::pin(async { Err(t!("Permission denied")) }));
+                        }
+                        let tx = ui_tx.clone();
+                        Some(Box::pin(async move {
+                            tx.try_send(HostUiAction::NavigateExternalUrl { url })
+                                .map_err(|_| t!("Aurora service unavailable"))?;
+                            Ok(json!({"ok": true}))
+                        }))
+                    }
                     Ok(_) => Some(Box::pin(async { Err(t!("Permission denied")) })),
                     Err(super::services::ServiceError::ForbiddenTarget) => {
                         Some(Box::pin(async { Err(t!("Permission denied")) }))
                     }
                     Err(super::services::ServiceError::InvalidArgs) => {
                         Some(Box::pin(async { Err(t!("Cannot review this request")) }))
-                    }
-                    Err(super::services::ServiceError::Unavailable) if method == "loopback_fetch" => {
-                        let raw_url = args.get("url").and_then(Value::as_str).map(str::to_owned);
-                        let plugin_name = plugin_for_hooks.clone();
-                        Some(Box::pin(async move {
-                            const MAX_LOOPBACK_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-                            let Some(url) = raw_url else {
-                                return Err(t!("Cannot review this request"));
-                            };
-                            // Never accept `approved_port` from untrusted plugin JS;
-                            // enforce procfs PluginLoader subtree ownership.
-                            let (target, _) = tokio::task::spawn_blocking(move || {
-                                super::local_bridge::verify_plugin_loopback(&plugin_name, &url, None)
-                            })
-                            .await
-                            .map_err(|_| t!("Aurora service unavailable"))?
-                            .map_err(|_| t!("Permission denied"))?;
-                            if target.scheme != super::local_bridge::LoopbackScheme::Http {
-                                return Err(t!("Permission denied"));
-                            }
-                            let Some(http) = super::local_bridge::loopback_http_client() else {
-                                return Err(t!("Aurora service unavailable"));
-                            };
-                            let host = if target.host == "::1" { "[::1]" } else { target.host.as_str() };
-                            let endpoint = format!("http://{host}:{}{}", target.port, target.path);
-                            let mut resp = http
-                                .get(&endpoint)
-                                .send()
-                                .await
-                                .map_err(|_| t!("Aurora service unavailable"))?;
-                            let status = resp.status().as_u16();
-                            let mut bytes = Vec::new();
-                            while let Some(chunk) = resp
-                                .chunk()
-                                .await
-                                .map_err(|_| t!("Aurora service unavailable"))?
-                            {
-                                if bytes.len().saturating_add(chunk.len()) > MAX_LOOPBACK_RESPONSE_BYTES {
-                                    return Err(t!("Aurora service unavailable"));
-                                }
-                                bytes.extend_from_slice(&chunk);
-                            }
-                            let body = String::from_utf8_lossy(&bytes).into_owned();
-                            Ok(json!({"status": status, "body": body}))
-                        }))
                     }
                     Err(_) => None,
                 }
@@ -399,6 +404,7 @@ impl Host {
             }
             client.ctx.request_repaint();
         });
+        let now = Instant::now();
         Self {
             actions: Some(actions),
             events,
@@ -420,8 +426,11 @@ impl Host {
             language,
             plugin_name,
             plugin_version,
-            started_at: Instant::now(),
+            started_at: now,
             startup_timeout: STARTUP_TIMEOUT,
+            last_telemetry: initial_telemetry,
+            last_telemetry_at: now,
+            last_playback_appid: initial_playback_appid,
             probe_changed: None,
             editor: WebInput::default(),
             keys: Vec::new(),
@@ -963,8 +972,44 @@ impl Host {
                         }
                     });
                 }
+                HostUiAction::RunGame { appid } => {
+                    crate::bigpicture::screens::with_library(f.app, f.actions, |lib, cx| {
+                        if lib.visible_to_plugins(appid) {
+                            lib.run_main_action(cx, appid);
+                        }
+                    });
+                }
+                HostUiAction::NavigateApp { appid } => {
+                    f.actions.push(extensions::Action::Navigate {
+                        page: "library".into(),
+                        arg: Some(appid.to_string()),
+                    });
+                }
+                HostUiAction::NavigateExternalUrl { url } => {
+                    let _ = crate::links::open_http(&url);
+                }
             }
         }
+        self.sync_live_telemetry(f);
+    }
+
+    fn sync_live_telemetry(&mut self, f: &mut Frame<'_>) {
+        if self.fixture || self.failure.is_some() || self.image.is_none() || self.actions.is_none() {
+            return;
+        }
+        let current_playing = f.app.state.playing.filter(|&id| id != 0);
+        let target_changed = current_playing != self.last_playback_appid;
+        if !target_changed && self.last_telemetry_at.elapsed() < TELEMETRY_REFRESH_INTERVAL {
+            return;
+        }
+        let playback = super::context::live_playback(f);
+        let next = super::context::live_telemetry_snapshot(f, playback);
+        if let Some(diff) = super::context::telemetry_diff(&self.last_telemetry, &next) {
+            self.page_best_effort("update", Value::Object(diff));
+        }
+        self.last_telemetry = next;
+        self.last_telemetry_at = Instant::now();
+        self.last_playback_appid = current_playing;
     }
 
     pub(super) fn show(&mut self, rows: &mut DrawerRows<'_>, plugin: &Plugin) -> Option<Navigation> {
@@ -1076,6 +1121,9 @@ mod tests {
             plugin_version: None,
             started_at: Instant::now(),
             startup_timeout: STARTUP_TIMEOUT,
+            last_telemetry: Value::Null,
+            last_telemetry_at: Instant::now(),
+            last_playback_appid: None,
             probe_changed: None,
             editor: WebInput::default(),
             keys: Vec::new(),
@@ -1966,6 +2014,50 @@ mod tests {
                 y_recoverable > y_steam,
                 "recoverable fault should render the >=44px Reconnect Decky button"
             );
+        }
+    }
+
+    #[test]
+    fn host_ui_actions_channel_carries_run_game_navigate_app_and_external_url_separately_from_notice() {
+        let (tx, mut rx) = mpsc::channel::<HostUiAction>(8);
+        assert!(tx.try_send(HostUiAction::RunGame { appid: 70300 }).is_ok());
+        assert!(tx.try_send(HostUiAction::NavigateApp { appid: 70300 }).is_ok());
+        assert!(
+            tx.try_send(HostUiAction::NavigateExternalUrl {
+                url: "https://example.org/docs".into(),
+            })
+            .is_ok()
+        );
+        assert!(matches!(rx.try_recv(), Ok(HostUiAction::RunGame { appid: 70300 })));
+        assert!(matches!(rx.try_recv(), Ok(HostUiAction::NavigateApp { appid: 70300 })));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(HostUiAction::NavigateExternalUrl { url }) if url == "https://example.org/docs"
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Default-Cancel native review sheet for run_game/open_external_url focuses Deny and rejects on B.
+        let ctx = egui::Context::default();
+        let (mut h, events, mut input) = harness();
+        for (id, method, args) in [
+            (21, "run_game", r#"[{"appid":70300}]"#),
+            (22, "open_external_url", r#"[{"url":"https://example.org/docs"}]"#),
+        ] {
+            assert!(
+                events
+                    .try_send(Notice::Ask(Review {
+                        id,
+                        method: method.into(),
+                        args: args.into(),
+                        until: Instant::now() + Duration::from_secs(30),
+                        persistent: false,
+                        kind: ReviewKind::Request,
+                    }))
+                    .is_ok()
+            );
+            assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
+            assert!(h.input(Press::B));
+            assert!(matches!(input.try_recv(), Ok(Action::Decide(got, false)) if got == id));
         }
     }
 }

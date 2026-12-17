@@ -655,6 +655,9 @@ pub(super) fn clear_plugin_recovery(plugin_name: &str) {
 
 enum RequestTarget {
     Loader,
+    LoaderLegacy,
+    CrossPlugin { target_plugin: String, legacy: bool },
+    HostService { service_method: String, service_args: Value },
     Shortcut(shortcuts::Operation),
 }
 
@@ -834,7 +837,7 @@ impl Queue {
             .pending
             .iter()
             .filter(|(_, w)| {
-                matches!(w.req.target, RequestTarget::Loader)
+                matches!(w.req.target, RequestTarget::Loader | RequestTarget::LoaderLegacy)
                     && w.req.method == method
                     && w.req.args.as_slice() == args
             })
@@ -855,7 +858,7 @@ impl Queue {
             .pending
             .iter()
             .filter(|(_, w)| {
-                matches!(w.req.target, RequestTarget::Loader)
+                matches!(w.req.target, RequestTarget::Loader | RequestTarget::LoaderLegacy)
                     && !self.is_denied(&w.req.method, &w.req.args)
                     && !redaction::is_outbound_report_method(&w.req.method)
                     && session.access_with_trust(&w.req.method, &w.req.args, true) == Access::ReadOnly
@@ -1079,11 +1082,27 @@ async fn completed<F: Future + ?Sized>(calls: &mut BTreeMap<u64, Pin<Box<F>>>) -
 
 fn rpc<'a>(session: &'a Session, req: Request, approval: Approval) -> CallFuture<'a> {
     let id = req.id;
+    let method = req.method;
+    let args = req.args;
+    let target = req.target;
     Box::pin(async move {
-        let res = session
-            .call(&req.method, req.args, approval)
-            .await
-            .map_err(CallError::Loader);
+        let res = match target {
+            RequestTarget::LoaderLegacy => {
+                let kwargs = args.into_iter().next().unwrap_or_else(|| json!({}));
+                session
+                    .call_legacy(&method, kwargs, approval)
+                    .await
+                    .map_err(CallError::Loader)
+            }
+            RequestTarget::CrossPlugin { target_plugin, legacy } => session
+                .call_plugin(&target_plugin, &method, args, legacy, approval)
+                .await
+                .map_err(CallError::Loader),
+            _ => session
+                .call(&method, args, approval)
+                .await
+                .map_err(CallError::Loader),
+        };
         (id, res)
     })
 }
@@ -1124,7 +1143,15 @@ fn can_dispatch_confirm(
         return false;
     }
     match &req.target {
-        RequestTarget::Loader => session.is_some_and(|s| s.access(&req.method, &req.args) == Access::Confirm),
+        RequestTarget::Loader | RequestTarget::LoaderLegacy => {
+            session.is_some_and(|s| s.access(&req.method, &req.args) == Access::Confirm)
+        }
+        RequestTarget::CrossPlugin { target_plugin, .. } => {
+            session.is_some()
+                && !standard::HostSafetyPolicy::is_npu_plugin(target_plugin)
+                && standard::HostSafetyPolicy::valid_method_name(&req.method)
+        }
+        RequestTarget::HostService { .. } => true,
         RequestTarget::Shortcut(_) => shortcut_ctx.is_some(),
     }
 }
@@ -1775,10 +1802,11 @@ async fn run_inner(
         fixture,
         bridge_eligible,
     );
-    // The page's services become read-only when the local bridge is advertised
-    // (contexts.js splits UI interactivity from service readOnly).
-    // The native header's "Read only" label is still reserved for NPU only.
-    let read_only = npu_locked || matches!(&bridge, Prepared::Ready(_));
+    // The page's services become read-only when a declared read-only bridge
+    // (Wine Cellar) is advertised; generalized loopback WS proxy does not force
+    // normal plugins read-only. The native header's "Read only" label is still
+    // reserved for NPU only.
+    let read_only = npu_locked || matches!(&bridge, Prepared::Ready(cfg) if cfg.forces_read_only());
     info["readOnly"] = Value::Bool(read_only);
     let shortcut_ctx = shortcuts::Context::for_view(owner, &plugin, fixture, read_only);
     let (boot_theme_css, boot_lock_screen) = read_live_theme_and_lock(&client.ctx);
@@ -1984,7 +2012,9 @@ async fn serve<'a>(
                 break;
             };
             match req.target {
-                RequestTarget::Loader => {
+                RequestTarget::Loader
+                | RequestTarget::LoaderLegacy
+                | RequestTarget::CrossPlugin { .. } => {
                     if let Some(s) = session {
                         next_call += 1;
                         call_ids.insert(req.id, next_call);
@@ -1992,6 +2022,25 @@ async fn serve<'a>(
                         calls.insert(next_call, rpc(s, req, approval));
                     } else {
                         reply(write, req.id, Err(t!("Not approved"))).await?;
+                    }
+                }
+                RequestTarget::HostService {
+                    service_method,
+                    service_args,
+                } => {
+                    if let Some(dispatch) = hooks.service_dispatch.as_ref()
+                        && let Some(fut) = dispatch(&service_method, &service_args)
+                    {
+                        next_call += 1;
+                        call_ids.insert(req.id, next_call);
+                        call_gens.insert(next_call, fence.generation());
+                        let req_id = req.id;
+                        calls.insert(
+                            next_call,
+                            Box::pin(async move { (req_id, fut.await.map_err(CallError::Service)) }),
+                        );
+                    } else {
+                        reply(write, req.id, Err(t!("Aurora service unavailable"))).await?;
                     }
                 }
                 RequestTarget::Shortcut(op) => {
@@ -2154,6 +2203,30 @@ async fn serve<'a>(
                                 reply(write, req_id, Err("Context changed")).await?;
                             }
                         }
+                        if value.get("action").and_then(Value::as_str) == Some("update")
+                            && let (Some(dst), Some(src)) =
+                                (info.as_object_mut(), value.get("data").and_then(Value::as_object))
+                        {
+                            for key in [
+                                "plugins",
+                                "batteryState",
+                                "networkState",
+                                "displayState",
+                                "audioState",
+                                "perfState",
+                                "systemInfo",
+                                "downloads",
+                                "downloadsPaused",
+                                "settings",
+                                "MainRunningApp",
+                                "RunningApps",
+                                "language",
+                            ] {
+                                if let Some(val) = src.get(key) {
+                                    dst.insert(key.to_owned(), val.clone());
+                                }
+                            }
+                        }
                         sanitize_page_action(&mut value);
                         send(write,value).await?;
                     }
@@ -2165,12 +2238,17 @@ async fn serve<'a>(
                             if let Some((req,approval))=requests.decide(id,true,Instant::now()){
                                 if let Some(a @ Approval::Confirmed(seq))=approval{
                                     let ready = match &req.target {
-                                        RequestTarget::Loader => session.is_some(),
+                                        RequestTarget::Loader
+                                        | RequestTarget::LoaderLegacy
+                                        | RequestTarget::CrossPlugin { .. } => session.is_some(),
+                                        RequestTarget::HostService { .. } => hooks.service_dispatch.is_some(),
                                         RequestTarget::Shortcut(_) => shortcut_ctx.is_some(),
                                     };
                                     if ready {
-                                        let read_poll = if matches!(req.target, RequestTarget::Loader)
-                                            && grants::is_read_poll_method(&req.method)
+                                        let read_poll = if matches!(
+                                            req.target,
+                                            RequestTarget::Loader | RequestTarget::LoaderLegacy
+                                        ) && grants::is_read_poll_method(&req.method)
                                         {
                                             Some((req.method.clone(), req.args.clone()))
                                         } else {
@@ -2313,7 +2391,8 @@ async fn serve<'a>(
                                 continue;
                             };
                             let target_ready = match &req.target {
-                                RequestTarget::Loader => session.is_some(),
+                                RequestTarget::Loader | RequestTarget::LoaderLegacy => session.is_some(),
+                                RequestTarget::CrossPlugin { .. } | RequestTarget::HostService { .. } => false,
                                 RequestTarget::Shortcut(_) => shortcut_ctx.is_some(),
                             };
                             if !target_ready {
@@ -2357,7 +2436,9 @@ async fn serve<'a>(
                         }
                         if let Some((req,approval))=requests.decide(id,true,Instant::now()){
                             if let Some(a @ Approval::Confirmed(seq))=approval{
-                                if matches!(req.target, RequestTarget::Loader) && session.is_some() {
+                                if matches!(req.target, RequestTarget::Loader | RequestTarget::LoaderLegacy)
+                                    && session.is_some()
+                                {
                                     session_trusted = true;
                                     approvals.start(req.id,seq,req,a);
                                     if let Some(s) = session {
@@ -2823,6 +2904,142 @@ async fn serve<'a>(
                             );
                             continue;
                         }
+                        if method == "call_plugin_method" {
+                            if fixture || npu_locked {
+                                reply(write, id, Err(t!("Permission denied"))).await?;
+                                continue;
+                            }
+                            let Some(s) = session else {
+                                reply(write, id, Err(t!("Isolated preview"))).await?;
+                                continue;
+                            };
+                            let _ = s;
+                            let Some(obj) = msg["args"].as_object() else {
+                                reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                continue;
+                            };
+                            let Some(target_plugin) = obj
+                                .get("plugin")
+                                .and_then(Value::as_str)
+                                .filter(|p| super::super::inventory::displayable(p))
+                            else {
+                                reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                continue;
+                            };
+                            let Some(target_method) = obj
+                                .get("method")
+                                .and_then(Value::as_str)
+                                .filter(|m| standard::HostSafetyPolicy::valid_method_name(m))
+                            else {
+                                reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                continue;
+                            };
+                            let legacy = obj.get("legacy").and_then(Value::as_bool).unwrap_or(false);
+                            let call_args = match obj.get("args") {
+                                Some(Value::Array(items)) => items.clone(),
+                                Some(Value::Object(map)) if legacy => vec![Value::Object(map.clone())],
+                                Some(Value::Null) | None => Vec::new(),
+                                _ => {
+                                    reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                    continue;
+                                }
+                            };
+                            let active_game_pid = info
+                                .get("runtime")
+                                .and_then(|r| r.get("pid"))
+                                .and_then(Value::as_u64)
+                                .and_then(|pid| u32::try_from(pid).ok());
+                            let process_ctx = process_guard::ProcessContext::current(active_game_pid);
+                            if standard::HostSafetyPolicy::is_npu_plugin(target_plugin)
+                                || standard::HostSafetyPolicy::is_forbidden_npu_write(target_method, &call_args)
+                                || process_guard::is_protected_termination_rpc(
+                                    target_method,
+                                    &call_args,
+                                    &process_ctx,
+                                )
+                                .is_some()
+                            {
+                                reply(write, id, Err(t!("Permission denied"))).await?;
+                                continue;
+                            }
+                            let Some(args_pretty) = reviewable(&call_args) else {
+                                reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                continue;
+                            };
+                            if requests.pending.len() + grant_ops.len() + approvals.pending_len() >= PENDING {
+                                reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                continue;
+                            }
+                            let pretty = format!("{target_plugin}\n{args_pretty}");
+                            let req = Request {
+                                id,
+                                method: target_method.to_owned(),
+                                args: call_args,
+                                target: RequestTarget::CrossPlugin {
+                                    target_plugin: target_plugin.to_owned(),
+                                    legacy,
+                                },
+                            };
+                            if let Some(review) = requests.ask_checked(req, pretty, Instant::now(), false, None) {
+                                if !mounted && !entry_waited {
+                                    start = Instant::now() + ENTRY_MAX;
+                                    entry_waited = true;
+                                }
+                                client.post(Notice::Ask(review))?;
+                            } else {
+                                reply(write, id, Err(t!("Cannot review this request"))).await?;
+                            }
+                            continue;
+                        }
+                        if method == "run_game" || method == "open_external_url" {
+                            if fixture || npu_locked {
+                                reply(write, id, Err(t!("Permission denied"))).await?;
+                                continue;
+                            }
+                            let validated_args = match services::parse_host_action(method, &msg["args"]) {
+                                Ok(services::HostServiceAction::RunGame { appid }) => {
+                                    vec![json!({ "appid": appid })]
+                                }
+                                Ok(services::HostServiceAction::NavigateExternalUrl { url }) => {
+                                    vec![json!({ "url": url })]
+                                }
+                                Err(services::ServiceError::ForbiddenTarget) => {
+                                    reply(write, id, Err(t!("Permission denied"))).await?;
+                                    continue;
+                                }
+                                _ => {
+                                    reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                    continue;
+                                }
+                            };
+                            let Some(pretty) = reviewable(&validated_args) else {
+                                reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                continue;
+                            };
+                            if requests.pending.len() + grant_ops.len() + approvals.pending_len() >= PENDING {
+                                reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                continue;
+                            }
+                            let req = Request {
+                                id,
+                                method: method.to_owned(),
+                                args: validated_args,
+                                target: RequestTarget::HostService {
+                                    service_method: method.to_owned(),
+                                    service_args: msg["args"].clone(),
+                                },
+                            };
+                            if let Some(review) = requests.ask_checked(req, pretty, Instant::now(), false, None) {
+                                if !mounted && !entry_waited {
+                                    start = Instant::now() + ENTRY_MAX;
+                                    entry_waited = true;
+                                }
+                                client.post(Notice::Ask(review))?;
+                            } else {
+                                reply(write, id, Err(t!("Cannot review this request"))).await?;
+                            }
+                            continue;
+                        }
                         if !shortcuts::is_shortcut_method(method, &msg["args"])
                             && let Some(dispatch) = hooks.service_dispatch.as_ref()
                             && let Some(fut) = dispatch(method, &msg["args"])
@@ -2914,7 +3131,25 @@ async fn serve<'a>(
                     Some("call")=>{
                         let id=requests.id(&msg)?;
                         let method=msg["method"].as_str().ok_or(Fault::Renderer)?.to_owned();
-                        let Value::Array(args)=msg["args"].take() else{return Err(Fault::Renderer)};
+                        let legacy = msg.get("legacy").and_then(Value::as_bool) == Some(true);
+                        let (args, target) = if legacy {
+                            let kwargs = match msg["args"].take() {
+                                Value::Object(map) => Value::Object(map),
+                                Value::Null => json!({}),
+                                _ => return Err(Fault::Renderer),
+                            };
+                            let check_args = if kwargs.as_object().is_some_and(serde_json::Map::is_empty) {
+                                Vec::new()
+                            } else {
+                                vec![kwargs]
+                            };
+                            (check_args, RequestTarget::LoaderLegacy)
+                        } else {
+                            let Value::Array(args) = msg["args"].take() else {
+                                return Err(Fault::Renderer);
+                            };
+                            (args, RequestTarget::Loader)
+                        };
                         let Some(s)=session else{
                             reply(write,id,Err(t!("Isolated preview"))).await?;
                             continue;
@@ -2923,7 +3158,7 @@ async fn serve<'a>(
                             reply(write,id,Err(t!("Too many outstanding calls"))).await?;
                             continue;
                         }
-                        let req=Request{id,method,args,target:RequestTarget::Loader};
+                        let req=Request{id,method,args,target};
                         let active_game_pid = info
                             .get("runtime")
                             .and_then(|r| r.get("pid"))

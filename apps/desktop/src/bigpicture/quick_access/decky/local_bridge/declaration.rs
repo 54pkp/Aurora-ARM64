@@ -73,6 +73,28 @@ pub(super) fn wine_cellar() -> &'static Declaration {
     &WINE_CELLAR
 }
 
+/// Native disclosure shown before authorizing a generalized procfs-verified
+/// loopback WebSocket connection for a non-declared Decky plugin.
+pub(super) const GENERAL_LOOPBACK_WS_DISCLOSURE: &str =
+    "This plugin is asking to connect to a verified local loopback WebSocket service on this device.";
+
+/// Validate a generalized loopback WebSocket URL (`ws://127.0.0.1:<port>/...`
+/// or `ws://localhost:<port>/...`, `1024 <= port <= 65535 && port != 1337`,
+/// no userinfo, no fragment, no `..` traversal, no `/run/vela-npu/power`).
+pub(super) fn validate_loopback_ws_url(raw: &str) -> Option<super::LoopbackTarget> {
+    if raw != raw.trim() || raw.contains('#') {
+        return None;
+    }
+    let target = super::parse_loopback_target(raw).ok()?;
+    if target.scheme != super::LoopbackScheme::Ws {
+        return None;
+    }
+    if !matches!(target.host.as_str(), "127.0.0.1" | "localhost") {
+        return None;
+    }
+    Some(target)
+}
+
 /// The declaration whose plugin name matches, if any. Used to report a clear
 /// native "unverified" status when a candidate plugin does not match its
 /// compiled identity; no other plugin gets a bridge.

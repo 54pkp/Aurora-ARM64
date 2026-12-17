@@ -6,6 +6,8 @@ use model::{AppId, InstallState, SteamId};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub(super) const MAX_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const ODIN3_NPU_POWER_PLUGIN: &str = "Odin3 NPU Power";
@@ -449,6 +451,386 @@ pub(super) fn publish_standard_context(data: &mut Value) {
     }
 }
 
+const TELEMETRY_SYSFS_CACHE_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Debug)]
+struct CachedSysfsTelemetry {
+    captured_at: Instant,
+    battery: Value,
+    brightness: Option<f32>,
+}
+
+fn sysfs_telemetry_cache() -> &'static Mutex<Option<CachedSysfsTelemetry>> {
+    static CACHE: OnceLock<Mutex<Option<CachedSysfsTelemetry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(target_os = "linux")]
+fn read_sysfs_battery_and_brightness() -> (Value, Option<f32>) {
+    let mut battery = json!({
+        "bHasBattery": false,
+        "bShutdownRequested": false,
+    });
+    if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let kind = std::fs::read_to_string(dir.join("type")).unwrap_or_default();
+            if !kind.trim().eq_ignore_ascii_case("battery") {
+                continue;
+            }
+            let cap_raw = std::fs::read_to_string(dir.join("capacity")).unwrap_or_default();
+            let status_raw = std::fs::read_to_string(dir.join("status")).unwrap_or_default();
+            if let Some((pct, charging)) =
+                crate::bigpicture::system::parse_battery_reading(&cap_raw, &status_raw)
+            {
+                let status_lower = status_raw.trim().to_ascii_lowercase();
+                let ac_state = if charging {
+                    2
+                } else if status_lower == "full" {
+                    3
+                } else {
+                    1
+                };
+                battery = json!({
+                    "bHasBattery": true,
+                    "flLevel": (f32::from(pct) / 100.0).clamp(0.0, 1.0),
+                    "percent": pct,
+                    "eACState": ac_state,
+                    "charging": charging,
+                    "bShutdownRequested": false,
+                });
+                break;
+            }
+        }
+    }
+    let mut brightness = None;
+    if let Ok(entries) = std::fs::read_dir("/sys/class/backlight") {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let cur = std::fs::read_to_string(dir.join("brightness"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let max = std::fs::read_to_string(dir.join("max_brightness"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&m| m > 0);
+            if let (Some(cur), Some(max)) = (cur, max) {
+                let pct = crate::bigpicture::system::scale_brightness_percent(cur, max);
+                brightness = Some((f32::from(pct) / 100.0).clamp(0.0, 1.0));
+                break;
+            }
+        }
+    }
+    (battery, brightness)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_sysfs_battery_and_brightness() -> (Value, Option<f32>) {
+    (
+        json!({
+            "bHasBattery": false,
+            "bShutdownRequested": false,
+        }),
+        None,
+    )
+}
+
+fn cached_sysfs_telemetry() -> (Value, Option<f32>) {
+    let now = Instant::now();
+    if let Ok(mut guard) = sysfs_telemetry_cache().lock() {
+        if let Some(cached) = guard.as_ref()
+            && now.saturating_duration_since(cached.captured_at) < TELEMETRY_SYSFS_CACHE_TTL
+        {
+            return (cached.battery.clone(), cached.brightness);
+        }
+        let (battery, brightness) = read_sysfs_battery_and_brightness();
+        *guard = Some(CachedSysfsTelemetry {
+            captured_at: now,
+            battery: battery.clone(),
+            brightness,
+        });
+        return (battery, brightness);
+    }
+    read_sysfs_battery_and_brightness()
+}
+
+/// Build the sanitized `context.plugins` list from passive cached plugin names
+/// so `DeckyPluginLoader.plugins` and `hasPlugin(name)` return accurate loaded
+/// plugins without extra filesystem or Loader probes.
+pub(super) fn plugins_snapshot(names: &[String]) -> Value {
+    let items: Vec<Value> = names
+        .iter()
+        .filter(|name| super::inventory::displayable(name))
+        .take(super::inventory::MAX_PLUGINS)
+        .map(|name| json!({ "name": name }))
+        .collect();
+    Value::Array(items)
+}
+
+pub(super) fn network_state_snapshot(link: &client::Link) -> Value {
+    let connected = matches!(link, client::Link::Online);
+    json!({
+        "bHasInternetConnection": connected,
+        "bHasNetworkConnection": connected,
+        "bIsOnline": connected,
+    })
+}
+
+pub(super) fn downloads_snapshot(state: &client::State) -> (Value, bool) {
+    let mut items = Vec::with_capacity(state.downloads.len());
+    let mut seen = BTreeSet::new();
+    for &id in &state.download_queue {
+        if let Some(dl) = state.downloads.get(&id)
+            && seen.insert(id)
+        {
+            items.push(json!({
+                "appid": dl.app_id,
+                "remote_client_id": dl.app_id,
+                "downloaded": dl.downloaded,
+                "total": dl.download_total,
+                "speed": dl.speed,
+                "paused": dl.paused,
+                "active": !dl.paused && dl.error.is_none(),
+            }));
+        }
+    }
+    for (&id, dl) in &state.downloads {
+        if seen.insert(id) {
+            items.push(json!({
+                "appid": dl.app_id,
+                "remote_client_id": dl.app_id,
+                "downloaded": dl.downloaded,
+                "total": dl.download_total,
+                "speed": dl.speed,
+                "paused": dl.paused,
+                "active": !dl.paused && dl.error.is_none(),
+            }));
+        }
+    }
+    let paused = !items.is_empty() && items.iter().all(|row| row["paused"].as_bool() == Some(true));
+    (Value::Array(items), paused)
+}
+
+pub(super) fn settings_snapshot(prefs: &crate::app::Prefs) -> Value {
+    json!({
+        "gamescope_game_resolution_global": "Default",
+        "system_enable_low_power_downloads": prefs.gameplay_downloads,
+        "system_allow_battery_low_power_downloads": prefs.gameplay_downloads,
+        "language": i18n::language().steam_name(),
+    })
+}
+
+pub(super) fn perf_state_snapshot(prefs: &crate::app::Prefs) -> Value {
+    let overlay_level: u8 = match prefs.fps_counter {
+        crate::builtin::settings::FpsCorner::Off => 0,
+        _ => 1,
+    };
+    json!({
+        "bFpsLimitEnabled": prefs.cap_fps,
+        "nOverlayLevel": overlay_level,
+        "bAllowTearing": false,
+    })
+}
+
+pub(super) fn audio_state_snapshot(prefs: &crate::app::Prefs) -> Value {
+    json!({
+        "bMuted": false,
+        "bUiNavSounds": prefs.ui_nav_sounds,
+    })
+}
+
+pub(super) fn display_state_snapshot(screen_val: &Value, brightness: Option<f32>) -> Value {
+    let mut out = json!({
+        "uiScale": screen_val.get("uiScale").cloned().unwrap_or_else(|| json!(1.0)),
+    });
+    if let Some(w) = screen_val.get("width") {
+        out["width"] = w.clone();
+    }
+    if let Some(h) = screen_val.get("height") {
+        out["height"] = h.clone();
+    }
+    if let Some(fl) = brightness {
+        out["flBrightness"] = json!(fl);
+    }
+    out
+}
+
+pub(super) fn system_info_snapshot() -> Value {
+    static INFO: OnceLock<Value> = OnceLock::new();
+    INFO.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "linux".to_owned());
+        #[cfg(not(target_os = "linux"))]
+        let kernel = std::env::consts::OS.to_owned();
+
+        let cores = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        json!({
+            "sOSName": std::env::consts::OS,
+            "sArch": std::env::consts::ARCH,
+            "sKernelVersion": kernel,
+            "nNumCPUCores": cores,
+            "bIsSteamDeck": crate::bigpicture::system::detect_steam_deck(),
+            "sClient": "Aurora",
+        })
+    })
+    .clone()
+}
+
+pub(super) fn app_lifetime_event(appid: AppId, running: bool) -> Value {
+    json!({
+        "unAppID": appid,
+        "bRunning": running,
+    })
+}
+
+pub(super) fn live_playback(f: &mut Frame<'_>) -> Playback {
+    let steam_playing = f.app.state.playing.filter(|&id| id != 0);
+    let shortcuts = screens::with_library(f.app, &mut Vec::new(), |lib, _| lib.running_shortcuts())
+        .unwrap_or_default();
+    match (steam_playing, shortcuts.as_slice()) {
+        (Some(id), []) => Playback::Steam(id),
+        (None, [only]) => Playback::Shortcut {
+            serial: only.launch_id,
+            profile: only.app_id,
+        },
+        (None, []) => Playback::Idle,
+        _ => Playback::Multiple,
+    }
+}
+
+fn attach_live_telemetry(data: &mut Value, f: &Frame<'_>, screen_val: &Value) {
+    let (battery, brightness) = cached_sysfs_telemetry();
+    let (downloads, downloads_paused) = downloads_snapshot(&f.app.state);
+    let plugins = plugins_snapshot(&super::cached_active_plugin_names());
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("plugins".to_owned(), plugins);
+        obj.insert("batteryState".to_owned(), battery);
+        obj.insert("networkState".to_owned(), network_state_snapshot(&f.app.state.link));
+        obj.insert(
+            "displayState".to_owned(),
+            display_state_snapshot(screen_val, brightness),
+        );
+        obj.insert("audioState".to_owned(), audio_state_snapshot(&f.app.prefs));
+        obj.insert("perfState".to_owned(), perf_state_snapshot(&f.app.prefs));
+        obj.insert("systemInfo".to_owned(), system_info_snapshot());
+        obj.insert("downloads".to_owned(), downloads);
+        obj.insert("downloadsPaused".to_owned(), Value::Bool(downloads_paused));
+        obj.insert("settings".to_owned(), settings_snapshot(&f.app.prefs));
+        if let Some(appid) = obj
+            .get("game")
+            .and_then(|g| g.get("appid"))
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+            .filter(|&id| id != 0)
+        {
+            obj.insert("appLifetime".to_owned(), app_lifetime_event(appid, true));
+        }
+    }
+}
+
+/// Build a lightweight live telemetry + running-game snapshot for incremental
+/// `"update"` diffs inside `Host::drain_ui_actions`.
+pub(super) fn live_telemetry_snapshot(f: &mut Frame<'_>, playback: Playback) -> Value {
+    let content = f.view.size();
+    let scale = f.s;
+    let mut data = screens::with_library(f.app, &mut Vec::new(), |lib, ctx| {
+        let rows = visible_catalog(lib, ctx.state, ctx.local);
+        let scr = screen(content, scale, lib.monitor_pixels());
+        let current = match playback {
+            Playback::Steam(id) => rows
+                .as_ref()
+                .and_then(|r| r.get(&id))
+                .filter(|app| app.app_type != Some(SHORTCUT)),
+            Playback::Shortcut { profile: Some(id), .. } => rows
+                .as_ref()
+                .and_then(|r| r.get(&id))
+                .filter(|app| app.app_type == Some(SHORTCUT)),
+            _ => None,
+        };
+        let mut out = json!({
+            "readOnly": true,
+            "language": i18n::language().steam_name(),
+            "game": current,
+        });
+        if current.is_some() || playback == Playback::Idle {
+            out["runtime"] = json!({ "running": current.is_some() });
+        }
+        if scr.as_object().is_some_and(|m| !m.is_empty()) {
+            out["screen"] = scr;
+        }
+        out
+    })
+    .unwrap_or_else(|| {
+        json!({
+            "readOnly": true,
+            "language": i18n::language().steam_name(),
+            "game": Value::Null,
+            "runtime": { "running": false },
+        })
+    });
+    let scr = data.get("screen").cloned().unwrap_or_else(|| json!({}));
+    publish_standard_context(&mut data);
+    attach_live_telemetry(&mut data, f, &scr);
+    data
+}
+
+/// Compute the minimal `"update"` payload containing only changed live
+/// telemetry or target-game fields between `prev` and `next`.
+pub(super) fn telemetry_diff(prev: &Value, next: &Value) -> Option<serde_json::Map<String, Value>> {
+    const KEYS: &[&str] = &[
+        "game",
+        "runtime",
+        "MainRunningApp",
+        "RunningApps",
+        "plugins",
+        "batteryState",
+        "networkState",
+        "displayState",
+        "audioState",
+        "perfState",
+        "systemInfo",
+        "downloads",
+        "downloadsPaused",
+        "settings",
+    ];
+    let mut diff = serde_json::Map::new();
+    for &key in KEYS {
+        let old_val = prev.get(key);
+        let new_val = next.get(key);
+        if old_val != new_val
+            && let Some(val) = new_val
+        {
+            diff.insert(key.to_owned(), val.clone());
+        }
+    }
+    let old_appid = prev
+        .get("game")
+        .and_then(|g| g.get("appid"))
+        .and_then(Value::as_u64)
+        .and_then(|id| u32::try_from(id).ok())
+        .filter(|&id| id != 0);
+    let new_appid = next
+        .get("game")
+        .and_then(|g| g.get("appid"))
+        .and_then(Value::as_u64)
+        .and_then(|id| u32::try_from(id).ok())
+        .filter(|&id| id != 0);
+    if old_appid != new_appid {
+        if let Some(id) = new_appid {
+            diff.insert("appLifetime".to_owned(), app_lifetime_event(id, true));
+        } else if let Some(id) = old_appid {
+            diff.insert("appLifetime".to_owned(), app_lifetime_event(id, false));
+        }
+    }
+    (!diff.is_empty()).then_some(diff)
+}
+
 pub(super) fn snapshot(f: &mut Frame<'_>, playback: Playback, detail: Option<u32>) -> Value {
     let content = f.view.size();
     let scale = f.s;
@@ -469,7 +851,9 @@ pub(super) fn snapshot(f: &mut Frame<'_>, playback: Playback, detail: Option<u32
     if let Some(account) = account {
         data["account"] = account;
     }
+    let scr = data.get("screen").cloned().unwrap_or_else(|| json!({}));
     publish_standard_context(&mut data);
+    attach_live_telemetry(&mut data, f, &scr);
     data
 }
 
@@ -1883,5 +2267,86 @@ mod tests {
             assert_eq!(sanitize_launch_options(blocked), None, "should block {blocked}");
         }
         assert_eq!(sanitize_launch_options(&"a".repeat(MAX_LAUNCH_OPTIONS_BYTES + 1)), None);
+    }
+
+    #[test]
+    fn live_telemetry_helpers_populate_plugins_network_downloads_settings_and_diffs() {
+        let plugins = plugins_snapshot(&[
+            "Vela".into(),
+            "Armada Control".into(),
+            "bad\u{202e}name".into(),
+        ]);
+        assert_eq!(plugins, json!([{"name": "Vela"}, {"name": "Armada Control"}]));
+
+        assert_eq!(
+            network_state_snapshot(&client::Link::Online),
+            json!({
+                "bHasInternetConnection": true,
+                "bHasNetworkConnection": true,
+                "bIsOnline": true,
+            })
+        );
+        assert_eq!(
+            network_state_snapshot(&client::Link::Offline),
+            json!({
+                "bHasInternetConnection": false,
+                "bHasNetworkConnection": false,
+                "bIsOnline": false,
+            })
+        );
+
+        let mut state = client::State::default();
+        state.download_queue.push(70300);
+        state.downloads.insert(
+            70300,
+            model::DownloadStatus {
+                app_id: 70300,
+                phase: model::DownloadPhase::Downloading,
+                downloaded: 512,
+                download_total: 1024,
+                disk_done: 512,
+                disk_total: 1024,
+                speed: 128,
+                paused: false,
+                error: None,
+                reused: 0,
+                notes: Vec::new(),
+                install_dir: None,
+                disk_speed: 0,
+            },
+        );
+        let (dls, paused) = downloads_snapshot(&state);
+        assert!(!paused);
+        assert_eq!(dls.as_array().unwrap().len(), 1);
+        assert_eq!(dls[0]["appid"], 70300);
+        assert_eq!(dls[0]["active"], true);
+
+        let prefs = crate::app::Prefs::default();
+        let settings = settings_snapshot(&prefs);
+        assert_eq!(settings["gamescope_game_resolution_global"], "Default");
+        assert_eq!(settings["system_enable_low_power_downloads"], false);
+        assert_eq!(settings["system_allow_battery_low_power_downloads"], false);
+
+        let sys = system_info_snapshot();
+        assert_eq!(sys["sClient"], "Aurora");
+        assert!(sys["nNumCPUCores"].as_u64().is_some_and(|n| n >= 1));
+
+        let prev = json!({
+            "game": null,
+            "runtime": {"running": false},
+            "batteryState": {"bHasBattery": true, "percent": 80},
+            "plugins": [{"name": "Vela"}],
+        });
+        let next = json!({
+            "game": {"appid": 70300, "display_name": "VVVVVV"},
+            "runtime": {"running": true},
+            "batteryState": {"bHasBattery": true, "percent": 79},
+            "plugins": [{"name": "Vela"}],
+        });
+        let diff = telemetry_diff(&prev, &next).expect("expected diff");
+        assert_eq!(diff.get("batteryState"), Some(&json!({"bHasBattery": true, "percent": 79})));
+        assert_eq!(diff.get("appLifetime"), Some(&json!({"unAppID": 70300, "bRunning": true})));
+        assert!(!diff.contains_key("plugins"));
+        assert!(telemetry_diff(&next, &next).is_none());
     }
 }
