@@ -57,6 +57,10 @@ pub(crate) const ONLINE_SETTLE_GRACE: Duration = Duration::from_secs(4);
 /// kernel task thaw before concluding the pre-sleep game survived suspend.
 pub(crate) const GAME_RECONCILE_WINDOW: Duration = Duration::from_secs(2);
 
+/// Post-wake input settle window during which destructive actions are suppressed
+/// so rapid sleep-wake cycles or held buttons never falsely trigger destructive UI.
+pub(crate) const POST_WAKE_INPUT_SETTLE: Duration = Duration::from_millis(300);
+
 /// Bounded read-only display/compositor verification budget after wake.
 pub(crate) const DISPLAY_VERIFY_BUDGET: Duration = Duration::from_secs(5);
 
@@ -1459,6 +1463,8 @@ pub(crate) struct Recovery {
     downloads_resume_dispatched: bool,
     game_survived_suspend: bool,
     survived_app_id: Option<AppId>,
+    wake_epoch: u64,
+    last_wake_at: Option<Instant>,
 }
 
 impl Recovery {
@@ -1541,9 +1547,11 @@ impl Recovery {
         self.last_awake = Some(current);
         self.pending_reconcile = None;
         self.reconnect = None;
+        self.deferred_connection_error = None;
         self.display_wake = None;
         self.audio_wake = None;
         self.pad_rebind = None;
+        self.last_wake_at = None;
         self.game_survived_suspend = false;
         self.survived_app_id = None;
         self.audio_reenumeration_detected = false;
@@ -1587,6 +1595,8 @@ impl Recovery {
         overtook_prepare: bool,
     ) -> WakeEffects {
         let had_prepare = self.pre_sleep.is_some();
+        self.wake_epoch = self.wake_epoch.saturating_add(1);
+        self.last_wake_at = Some(now);
         self.controller
             .clear_for_wake_boundary(overtook_prepare || !had_prepare);
         self.suspend_active_downloads();
@@ -1724,6 +1734,12 @@ impl Recovery {
             self.reconnect = None;
             self.deferred_connection_error = None;
             self.phase = Phase::Awake;
+        }
+
+        // Sync `last_awake` with the post-wake reality when no game is running so a
+        // rapid follow-up sleep-wake cycle cannot replay a stale `GameRunning` snapshot.
+        if !game_running_now {
+            self.last_awake = Some(current.as_snapshot());
         }
 
         WakeEffects {
@@ -2166,6 +2182,26 @@ impl Recovery {
     /// Always `0`: Aurora never issues userland DPMS toggles on Odin 3 DSI.
     pub(crate) fn dpms_toggles(&self) -> usize {
         self.dpms_toggles
+    }
+
+    /// Monotonically incremented on every completed wake cycle so callers can
+    /// reject stale pre-suspend timers or callbacks.
+    pub(crate) fn wake_epoch(&self) -> u64 {
+        self.wake_epoch
+    }
+
+    /// Returns `true` while sleeping, while any pre-sleep held controller button
+    /// is still awaiting physical release, or during the bounded post-wake input
+    /// settle window (`POST_WAKE_INPUT_SETTLE`), preventing rapid sleep-wake cycles
+    /// from falsely triggering destructive actions.
+    pub(crate) fn is_destructive_input_suppressed(&self, now: Instant) -> bool {
+        if self.phase == Phase::Sleeping || self.controller.awaiting_release_mask != 0 {
+            return true;
+        }
+        self.last_wake_at.is_some_and(|wake_at| {
+            now.checked_duration_since(wake_at)
+                .is_none_or(|elapsed| elapsed < POST_WAKE_INPUT_SETTLE)
+        })
     }
 }
 
@@ -3469,6 +3505,83 @@ mod tests {
             t_pad += d;
         }
         assert_eq!(pad_waits, expected);
+        assert_eq!(recovery.dpms_toggles(), 0);
+    }
+
+    #[test]
+    fn rapid_sleep_wake_cycles_clear_stale_deadlines_suppress_destructive_input_and_restore_launcher_focus() {
+        let t0 = Instant::now();
+        let mut recovery = Recovery::default();
+
+        // Hold A + Guide right before cycle 1 sleep while a game is running.
+        let before_game = big_picture_state(Some(620), true);
+        let pre_input = recovery.observe_controller_input(BTN_A | BTN_GUIDE);
+        assert_eq!(pre_input.effective_held_mask, BTN_A | BTN_GUIDE);
+
+        // Cycle 1: sleep -> wake (game still reported running, arms 2s reconcile deadline).
+        recovery.on_prepare_for_sleep(before_game.as_snapshot());
+        assert!(recovery.is_destructive_input_suppressed(t0));
+        let w1 = recovery.on_wake(t0, before_game, false);
+        assert_eq!(recovery.wake_epoch(), 1);
+        assert_eq!(
+            w1.reconciliation,
+            GameReconciliation::GameSurvived { app_id: Some(620) }
+        );
+        assert!(recovery.next_reconcile_wait(t0).is_some());
+        assert!(recovery.is_destructive_input_suppressed(t0));
+
+        // Cycle 2 (rapid sleep 50ms later before cycle 1 deadlines finish):
+        // game exits during sleep, launcher is unfocused on wake.
+        let t1 = t0 + Duration::from_millis(50);
+        recovery.on_prepare_for_sleep(before_game.as_snapshot());
+        assert!(recovery.next_reconcile_wait(t1).is_none());
+        let after_exit = big_picture_state(None, true);
+        let w2 = recovery.on_wake(t1 + Duration::from_millis(20), after_exit, false);
+        assert_eq!(recovery.wake_epoch(), 2);
+        assert_eq!(
+            w2.reconciliation,
+            GameReconciliation::GameExitedRestoreBigPicture { app_id: Some(620) }
+        );
+        assert!(w2.restore_bigpicture_focus);
+
+        // Held BTN_A from before cycle 1 is still suppressed until physical release.
+        let held_after_wake = recovery.observe_controller_input(BTN_A);
+        assert_eq!(held_after_wake.fresh_presses_mask, 0);
+        assert_eq!(held_after_wake.effective_held_mask, 0);
+        assert!(recovery.is_destructive_input_suppressed(t1 + Duration::from_millis(20)));
+
+        // Cycle 3 (rapid overtaken wake 40ms later with no game running):
+        // must NOT replay stale GameRunning snapshot and MUST still restore unfocused launcher.
+        let t2 = t1 + Duration::from_millis(60);
+        let w3 = recovery.on_wake(t2, after_exit, true);
+        assert_eq!(recovery.wake_epoch(), 3);
+        assert_eq!(w3.reconciliation, GameReconciliation::BigPictureActive);
+
+        // Display wake reconciler on cycle 3 must emit RestoreAuroraFocus when launcher is unfocused.
+        let disp_step = recovery
+            .tick_display_reconciliation(t2, || CompositorWakeProbe {
+                compositor_connected: true,
+                drm_connector_ready: true,
+                active_output_powered: true,
+                direct_scanout_eligible: true,
+                aurora_focused: false,
+                aurora_fullscreen: false,
+                duplicate_fullscreen_windows: false,
+            })
+            .expect("display step on cycle 3");
+        assert_eq!(
+            disp_step,
+            DisplayWakeStep::RestoreAuroraFocus {
+                restore_fullscreen: true,
+                deduplicate_fullscreen: false,
+            }
+        );
+
+        // Physical button release + passing POST_WAKE_INPUT_SETTLE lifts destructive-input suppression.
+        let released = recovery.observe_controller_input(0);
+        assert_eq!(released.suppressed_mask, 0);
+        assert!(recovery.is_destructive_input_suppressed(t2 + Duration::from_millis(100)));
+        assert!(!recovery.is_destructive_input_suppressed(t2 + POST_WAKE_INPUT_SETTLE));
         assert_eq!(recovery.dpms_toggles(), 0);
     }
 }

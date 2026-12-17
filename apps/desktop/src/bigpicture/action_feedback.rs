@@ -123,6 +123,20 @@ impl ImmediateAck {
             request_repaint: true,
         }
     }
+
+    /// Maps this immediate action acknowledgment onto the canonical
+    /// [`super::ui_feedback::UiFeedbackEvent`] for burst-safe audio/haptic routing.
+    pub const fn ui_feedback_event(self) -> super::ui_feedback::UiFeedbackEvent {
+        match self.audio {
+            FeedbackAudio::Confirm | FeedbackAudio::Success => {
+                super::ui_feedback::UiFeedbackEvent::Confirm
+            }
+            FeedbackAudio::Cancel => super::ui_feedback::UiFeedbackEvent::Back,
+            FeedbackAudio::BusyGuard | FeedbackAudio::Error => {
+                super::ui_feedback::UiFeedbackEvent::BoundaryBump
+            }
+        }
+    }
 }
 
 /// Keyed async action categories across Aurora handheld UI.
@@ -565,6 +579,12 @@ impl ActionFeedbackTracker {
     /// Returns `true` if the action transitioned to `Cancelled`, or `false` if
     /// it was not `Pending` or was marked `cancellable == false`.
     pub fn cancel(&mut self, kind: AsyncActionKind, now_ms: u64) -> bool {
+        self.cancel_with_ack(kind, now_ms).is_some()
+    }
+
+    /// Cancel an in-flight cancellable action and return its immediate audio/haptic
+    /// acknowledgment descriptor on transition.
+    pub fn cancel_with_ack(&mut self, kind: AsyncActionKind, now_ms: u64) -> Option<ImmediateAck> {
         if !matches!(
             self.actions.get(&kind),
             Some(ActionFeedbackPhase::Pending {
@@ -572,11 +592,11 @@ impl ActionFeedbackTracker {
                 ..
             })
         ) {
-            return false;
+            return None;
         }
         self.actions
             .insert(kind, ActionFeedbackPhase::Cancelled { finished_ms: now_ms });
-        true
+        Some(ImmediateAck::cancelled())
     }
 
     /// Manually dismiss any non-pending banner (`Succeeded`, `Failed`, or
@@ -1015,6 +1035,28 @@ mod tests {
         assert_eq!(
             tracker.pending_progress(AsyncActionKind::ProtonPreflight, 9_000),
             Some(0.0)
+        );
+    }
+
+    #[test]
+    fn cancel_with_ack_and_ui_feedback_mapping_are_consistent() {
+        let mut tracker = ActionFeedbackTracker::new();
+        assert!(tracker.begin(AsyncActionKind::WifiConnect, 100).is_started());
+        let ack = tracker
+            .cancel_with_ack(AsyncActionKind::WifiConnect, 250)
+            .expect("cancellable action returns ImmediateAck");
+        assert_eq!(ack, ImmediateAck::cancelled());
+        assert_eq!(
+            ack.ui_feedback_event(),
+            super::super::ui_feedback::UiFeedbackEvent::Back
+        );
+        assert_eq!(
+            ImmediateAck::started().ui_feedback_event(),
+            super::super::ui_feedback::UiFeedbackEvent::Confirm
+        );
+        assert_eq!(
+            ImmediateAck::failed().ui_feedback_event(),
+            super::super::ui_feedback::UiFeedbackEvent::BoundaryBump
         );
     }
 }

@@ -82,6 +82,67 @@ pub(super) fn report(args: &[impl AsRef<OsStr>]) -> Result<()> {
     Ok(())
 }
 
+/// Remaining top-level window descriptor inspected when a foreground child
+/// window exits in the dedicated Sway session.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SessionWindow {
+    pub con_id: u64,
+    pub is_launcher: bool,
+    pub visible: bool,
+    pub focused: bool,
+    pub is_placeholder: bool,
+}
+
+/// Focus target selected after a game or companion window exits so foreground
+/// launcher focus is never dropped to an empty workspace or 1x1 placeholder.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MultiWindowExitFocus {
+    /// Another real non-launcher game window remains visible.
+    KeepRemainingGame { con_id: u64 },
+    /// Refocus the Aurora launcher window explicitly (never leave focus dropped).
+    RefocusLauncher { con_id: u64 },
+    /// No launcher window is registered in the session tree.
+    NoLauncherPresent,
+}
+
+/// Decide foreground focus after one window in a multi-window session exits.
+///
+/// Guarantees:
+/// - If a real non-launcher, non-placeholder window is still visible, keep focus
+///   on it (preferring an already-focused game window).
+/// - Once no real non-launcher windows remain visible (even if a 1x1 placeholder
+///   or unfocused workspace remains), unconditionally return `RefocusLauncher`
+///   so foreground launcher focus is never dropped on multi-window exit.
+#[allow(dead_code)]
+pub(crate) fn resolve_multi_window_exit_focus(
+    remaining: &[SessionWindow],
+) -> MultiWindowExitFocus {
+    if let Some(focused_game) = remaining
+        .iter()
+        .find(|w| !w.is_launcher && w.visible && w.focused && !w.is_placeholder)
+    {
+        return MultiWindowExitFocus::KeepRemainingGame {
+            con_id: focused_game.con_id,
+        };
+    }
+    if let Some(visible_game) = remaining
+        .iter()
+        .find(|w| !w.is_launcher && w.visible && !w.is_placeholder)
+    {
+        return MultiWindowExitFocus::KeepRemainingGame {
+            con_id: visible_game.con_id,
+        };
+    }
+    if let Some(launcher) = remaining.iter().find(|w| w.is_launcher) {
+        return MultiWindowExitFocus::RefocusLauncher {
+            con_id: launcher.con_id,
+        };
+    }
+    MultiWindowExitFocus::NoLauncherPresent
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +207,59 @@ mod tests {
             fs::write(root.join(path), prev).unwrap();
         }
         assert!(check());
+    }
+
+    #[test]
+    fn multi_window_exit_never_drops_foreground_launcher_focus() {
+        let launcher_unfocused = SessionWindow {
+            con_id: 1,
+            is_launcher: true,
+            visible: true,
+            focused: false,
+            is_placeholder: false,
+        };
+        let placeholder_focused = SessionWindow {
+            con_id: 2,
+            is_launcher: false,
+            visible: true,
+            focused: true,
+            is_placeholder: true,
+        };
+        let companion_game = SessionWindow {
+            con_id: 3,
+            is_launcher: false,
+            visible: true,
+            focused: false,
+            is_placeholder: false,
+        };
+
+        // 1. Companion game window still visible -> keep focus on remaining game.
+        assert_eq!(
+            resolve_multi_window_exit_focus(&[
+                launcher_unfocused,
+                placeholder_focused,
+                companion_game,
+            ]),
+            MultiWindowExitFocus::KeepRemainingGame { con_id: 3 }
+        );
+
+        // 2. Last real game window exits leaving only launcher + 1x1 placeholder ->
+        //    unconditionally refocus launcher (never drop focus to placeholder).
+        assert_eq!(
+            resolve_multi_window_exit_focus(&[launcher_unfocused, placeholder_focused]),
+            MultiWindowExitFocus::RefocusLauncher { con_id: 1 }
+        );
+
+        // 3. Only unfocused launcher remains -> still explicitly refocus launcher.
+        assert_eq!(
+            resolve_multi_window_exit_focus(&[launcher_unfocused]),
+            MultiWindowExitFocus::RefocusLauncher { con_id: 1 }
+        );
+
+        // 4. Empty tree without launcher -> NoLauncherPresent.
+        assert_eq!(
+            resolve_multi_window_exit_focus(&[placeholder_focused]),
+            MultiWindowExitFocus::NoLauncherPresent
+        );
     }
 }

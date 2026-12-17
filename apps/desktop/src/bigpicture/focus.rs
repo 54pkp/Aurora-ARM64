@@ -93,6 +93,19 @@ impl Focus {
                 focus.bump = Some(now);
             }
         });
+        // Guarantee a valid default focus immediately when drawer items exist so
+        // drawers never flash a frame with `current == None`.
+        if self.current.is_none() && !self.last.is_empty() {
+            self.current = self
+                .last
+                .iter()
+                .find(|item| !skip(item.id))
+                .or_else(|| self.last.first())
+                .map(|item| item.id);
+            if self.current.is_some() {
+                self.by_pointer = false;
+            }
+        }
     }
 
     fn begin_frame(&mut self, ui: &Ui, dir: Option<Dir>, press: bool, step: impl FnOnce(&mut Self, Dir, f64)) {
@@ -314,23 +327,30 @@ impl Focus {
             .filter(|(id, _, _, _)| Some(*id) == self.current)
             .unwrap_or((Id::NULL, bounds, 0.0, None));
         let reduced_motion = super::paint::is_reduced_motion_ctx(ui.ctx());
-        if self.ring_spring_id == self.current {
-            if self.ring_spring.is_animating() {
-                // Continue active glide toward the focused item (and retarget if scrolling shifts it).
-                self.ring_spring.set_target(target_rect, reduced_motion);
-            } else {
-                // Same settled focused item scrolling or resizing in place: track 1:1 with zero lag.
-                self.ring_spring.snap_to(target_rect);
-            }
-        } else {
+        let rect = if reduced_motion {
             self.ring_spring_id = self.current;
-            self.ring_spring.set_target(target_rect, reduced_motion);
-        }
-        let dt = ui.input(|i| i.stable_dt);
-        let rect = self.ring_spring.advance(dt, reduced_motion).unwrap_or(target_rect);
-        if self.ring_spring.is_animating() {
-            ui.ctx().request_repaint();
-        }
+            self.ring_spring.snap_to(target_rect);
+            target_rect
+        } else {
+            if self.ring_spring_id == self.current {
+                if self.ring_spring.is_animating() {
+                    // Continue active glide toward the focused item (and retarget if scrolling shifts it).
+                    self.ring_spring.set_target(target_rect, false);
+                } else {
+                    // Same settled focused item scrolling or resizing in place: track 1:1 with zero lag.
+                    self.ring_spring.snap_to(target_rect);
+                }
+            } else {
+                self.ring_spring_id = self.current;
+                self.ring_spring.set_target(target_rect, false);
+            }
+            let dt = ui.input(|i| i.stable_dt);
+            let advanced = self.ring_spring.advance(dt, false).unwrap_or(target_rect);
+            if self.ring_spring.is_animating() {
+                ui.ctx().request_repaint();
+            }
+            advanced
+        };
         let now = ui.input(|i| i.time);
         let mut pulse = 0.25f32;
         if !reduced_motion {
@@ -553,7 +573,11 @@ pub fn ease(x: f32) -> f32 {
 }
 
 /// 0→1 over `secs` since `start`, eased (and keeps painting until done).
+/// Under reduced-motion mode, snaps immediately to `1.0` with zero idle repaint tail.
 pub fn since(ui: &Ui, start: f64, secs: f32) -> f32 {
+    if super::paint::is_reduced_motion_ctx(ui.ctx()) || !secs.is_finite() || secs <= 0.0 {
+        return 1.0;
+    }
     let e = ((ui.input(|i| i.time) - start) as f32 / secs).clamp(0.0, 1.0);
     if e < 1.0 {
         ui.ctx().request_repaint();
@@ -1141,6 +1165,88 @@ mod tests {
         sc.clamp(120.0, 400.0);
         assert_eq!(sc.target, 0.0);
         assert_eq!(sc.pos, 0.0);
+    }
+
+    #[test]
+    fn end_and_begin_drawer_never_leave_none_when_visible_items_exist() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
+        let skip_tab = Id::unique("drawer-skip-tab");
+        let row_a = Id::unique("drawer-row-a");
+        let row_b = Id::unique("drawer-row-b");
+        let ra = Rect::from_min_size(egui::pos2(20.0, 60.0), egui::vec2(260.0, 48.0));
+        let rb = Rect::from_min_size(egui::pos2(20.0, 120.0), egui::vec2(260.0, 48.0));
+        let tab_r = Rect::from_min_size(egui::pos2(20.0, 10.0), egui::vec2(100.0, 44.0));
+
+        // 1. Focus::end guarantees non-empty default focus even when `first` & `last` are missing.
+        let mut focus = Focus::default();
+        let mut assigned = false;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, skip_tab, tab_r, screen, Place::Bar);
+            focus.item(ui, row_a, ra, screen, Place::Page);
+            focus.item(ui, row_b, rb, screen, Place::Page);
+            assigned = focus.end(&[Id::unique("nonexistent")], Id::unique("also-missing"));
+        });
+        out.textures_delta.clear();
+        assert!(assigned);
+        assert_eq!(focus.current, Some(row_a));
+
+        // 2. begin_drawer with `current == None` and `dir == None` immediately recovers
+        //    to the first non-skipped drawer item without leaving a focusless frame.
+        focus.current = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin_drawer(ui, None, false, |id| id == skip_tab, false);
+            assert_eq!(focus.current, Some(row_a));
+            focus.item(ui, skip_tab, tab_r, screen, Place::Bar);
+            focus.item(ui, row_a, ra, screen, Place::Page);
+            focus.item(ui, row_b, rb, screen, Place::Page);
+        });
+        out.textures_delta.clear();
+        assert_eq!(focus.current, Some(row_a));
+        assert!(!focus.by_pointer);
+    }
+
+    #[test]
+    fn reduced_motion_snaps_since_and_ring_without_idle_repaint_tails() {
+        let ctx = egui::Context::default();
+        super::super::paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
+        let a = Id::unique("rm-a");
+        let b = Id::unique("rm-b");
+        let ra = Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(120.0, 48.0));
+        let rb = Rect::from_min_size(egui::pos2(20.0, 120.0), egui::vec2(120.0, 48.0));
+        let mut focus = Focus { current: Some(a), ..Default::default() };
+
+        // Frame 1: warm up egui context and establish item layout.
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, a, ra, screen, Place::Page);
+            focus.item(ui, b, rb, screen, Place::Page);
+            focus.paint_ring(ui, &Theme::default(), 1.0, 8.0, screen);
+        });
+        out.textures_delta.clear();
+
+        // Frame 2: move focus under reduced motion -> snaps immediately with zero idle repaint tail.
+        let mut since_val = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.1), ..Default::default() }, |ui| {
+            focus.begin(ui, Some(Dir::Down), false);
+            focus.item(ui, a, ra, screen, Place::Page);
+            focus.item(ui, b, rb, screen, Place::Page);
+            since_val = since(ui, 1.1, 0.3);
+            focus.paint_ring(ui, &Theme::default(), 1.0, 8.0, screen);
+        });
+        out.textures_delta.clear();
+        assert_eq!(focus.current, Some(b));
+        assert_eq!(since_val, 1.0);
+        assert!(!focus.ring_spring.is_animating());
+        assert_eq!(focus.ring_spring.rect(), Some(rb));
+        assert!(
+            out.viewport_output
+                .values()
+                .all(|v| v.repaint_delay > std::time::Duration::ZERO),
+            "reduced motion must not schedule immediate idle repaint tails"
+        );
     }
 }
 

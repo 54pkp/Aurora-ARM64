@@ -165,6 +165,43 @@ impl FocusArbitratorState {
         self.active_layer().is_overlay()
     }
 
+    /// Returns `true` when Aurora UI or OSK currently owns controller focus and
+    /// therefore must maintain a visible non-empty default focus target.
+    pub(crate) fn requires_default_focus(&self) -> bool {
+        matches!(
+            self.routing_target(),
+            InputRoutingTarget::AuroraUi | InputRoutingTarget::OskCapture
+        )
+    }
+
+    /// Unwinds all overlay layers down to the topmost `InGameActive` layer (or
+    /// `LauncherBase` if no game is running), guaranteeing `InterceptUi2` is
+    /// never left trapped after closing a multi-layer drawer/modal stack.
+    pub(crate) fn close_all_overlays(&mut self) -> FocusTransitionEffect {
+        let prev_layer = self.active_layer();
+        let prev_routing = self.routing_target();
+        let prev_intercept = self.intercept_desired();
+
+        while self.stack.len() > 1 && self.active_layer().is_overlay() {
+            self.stack.pop();
+        }
+        self.ensure_base();
+
+        let active_layer = self.active_layer();
+        let routing_target = self.routing_target();
+        let intercept_desired = self.intercept_desired();
+
+        FocusTransitionEffect {
+            active_layer,
+            routing_target,
+            intercept_desired,
+            layer_changed: active_layer != prev_layer,
+            routing_changed: routing_target != prev_routing,
+            intercept_changed: intercept_desired != prev_intercept,
+            refocus_launcher_window: false,
+        }
+    }
+
     /// Derives the current [`InputRoutingTarget`] from the layer stack.
     pub(crate) fn routing_target(&self) -> InputRoutingTarget {
         match self.active_layer() {
@@ -613,5 +650,28 @@ mod tests {
         let eff4 = state.apply_event(FocusEvent::OpenOsk);
         assert!(!eff4.layer_changed);
         assert_eq!(state.layer_stack().len(), 4);
+    }
+
+    #[test]
+    fn close_all_overlays_unwinds_stacked_drawers_and_tracks_default_focus_requirement() {
+        let mut state = FocusArbitratorState::new();
+        assert!(state.requires_default_focus());
+
+        state.apply_event(FocusEvent::GameStarted { app_id: 400 });
+        assert!(!state.requires_default_focus());
+
+        state.apply_event(FocusEvent::OpenInGameOverlay { app_id: 400 });
+        state.apply_event(FocusEvent::OpenModal);
+        assert!(state.requires_default_focus());
+        assert_eq!(state.intercept_desired(), InterceptDesired::InterceptUi2);
+
+        let eff = state.close_all_overlays();
+        assert_eq!(eff.active_layer, ForegroundLayer::InGameActive { app_id: 400 });
+        assert_eq!(eff.routing_target, InputRoutingTarget::RunningGame);
+        assert_eq!(eff.intercept_desired, InterceptDesired::Passthrough0);
+        assert!(eff.layer_changed);
+        assert!(eff.routing_changed);
+        assert!(eff.intercept_changed);
+        assert!(!state.requires_default_focus());
     }
 }

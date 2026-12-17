@@ -59,8 +59,9 @@ pub fn grow(rect: Rect, factor: f32) -> Rect {
 
 /// Expands `rect` around its center so both axes meet [`MIN_HIT_TARGET_PX`].
 pub fn hit_target_rect(rect: Rect) -> Rect {
-    let size = vec2(rect.width().max(MIN_HIT_TARGET_PX), rect.height().max(MIN_HIT_TARGET_PX));
-    Rect::from_center_size(rect.center(), size)
+    let w = if rect.width().is_finite() { rect.width().max(MIN_HIT_TARGET_PX) } else { MIN_HIT_TARGET_PX };
+    let h = if rect.height().is_finite() { rect.height().max(MIN_HIT_TARGET_PX) } else { MIN_HIT_TARGET_PX };
+    Rect::from_center_size(rect.center(), vec2(w, h))
 }
 
 /// Scales a preferred interactive row height by `s`, never dropping below [`MIN_HIT_TARGET_PX`].
@@ -69,6 +70,12 @@ pub fn row_height(preferred: f32, s: f32) -> f32 {
         return MIN_HIT_TARGET_PX;
     }
     (preferred * s).max(MIN_HIT_TARGET_PX)
+}
+
+/// Standard interactive pill button height at scale `s`, never dropping below [`MIN_HIT_TARGET_PX`].
+#[allow(dead_code)]
+pub fn pill_height(s: f32) -> f32 {
+    row_height(56.0, s)
 }
 
 pub fn radius(r: f32) -> CornerRadius {
@@ -456,7 +463,8 @@ pub fn bar(ui: &Ui, t: &Theme, rect: Rect, value: f32, animate: bool) {
     let r = if steam { (rect.height() / 2.0).min(4.0) } else { rect.height() / 2.0 };
     let r_corner = radius(r);
     p.rect_filled(rect, r_corner, if steam { STEAM_SURFACE_DARK } else { track_bg(t) });
-    let done = Rect::from_min_size(rect.min, vec2(rect.width() * value.clamp(0.0, 1.0), rect.height()));
+    let safe_value = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
+    let done = Rect::from_min_size(rect.min, vec2(rect.width() * safe_value, rect.height()));
     if done.width() > 0.5 {
         let c = p.with_clip_rect(done);
         if steam {
@@ -509,7 +517,7 @@ pub fn badge(p: &Painter, pos: Pos2, align: Align2, text: &str, s: f32, bg: Colo
 
 /// A clean horizontal level bar with thumb (for volume, brightness, calibration).
 pub fn level_bar(p: &Painter, t: &Theme, rect: Rect, fraction: f32, active: bool) {
-    let f = fraction.clamp(0.0, 1.0);
+    let f = if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { 0.0 };
     let r = rect.height() / 2.0;
     let r_corner = radius(r);
     p.rect_filled(rect, r_corner, track_bg(t));
@@ -525,6 +533,7 @@ pub fn level_bar(p: &Painter, t: &Theme, rect: Rect, fraction: f32, active: bool
 }
 
 pub fn glyph_width(p: &Painter, label: &str, round: bool, s: f32) -> f32 {
+    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
     let h = 34.0 * s;
     if round {
         h
@@ -533,8 +542,52 @@ pub fn glyph_width(p: &Painter, label: &str, round: bool, s: f32) -> f32 {
     }
 }
 
+/// Logical face-button role for `swap_ab`-aware controller prompt badges.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FaceAction {
+    Confirm,
+    Back,
+    Search,
+    Filter,
+}
+
+/// Returns `(label, is_round)` for a handheld face button, dynamically respecting
+/// `swap_ab` (Xbox/Steam Deck vs Nintendo layout) and `pad_mode` (gamepad vs keyboard).
+#[allow(dead_code)]
+pub const fn face_action_glyph(action: FaceAction, pad_mode: bool, swap_ab: bool) -> (&'static str, bool) {
+    match (action, pad_mode) {
+        (FaceAction::Confirm, true) => (if swap_ab { "B" } else { "A" }, true),
+        (FaceAction::Back, true) => (if swap_ab { "A" } else { "B" }, true),
+        (FaceAction::Search, true) => ("X", true),
+        (FaceAction::Filter, true) => ("Y", true),
+        (FaceAction::Confirm, false) => ("Enter", false),
+        (FaceAction::Back, false) => ("Esc", false),
+        (FaceAction::Search, false) => ("/", false),
+        (FaceAction::Filter, false) => ("F", false),
+    }
+}
+
+/// Paint a `swap_ab`-aware button glyph badge at `left_center`.
+#[allow(dead_code)]
+pub fn action_glyph(
+    p: &Painter,
+    t: &Theme,
+    left_center: Pos2,
+    action: FaceAction,
+    pad_mode: bool,
+    swap_ab: bool,
+    s: f32,
+    flash: f32,
+) -> Rect {
+    let (label, round) = face_action_glyph(action, pad_mode, swap_ab);
+    glyph(p, t, left_center, label, round, s, flash)
+}
+
 /// A button glyph for the hints: a round "A", a pill "LB", or a key cap.
 pub fn glyph(p: &Painter, t: &Theme, left_center: Pos2, label: &str, round: bool, s: f32, flash: f32) -> Rect {
+    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+    let flash = if flash.is_finite() { flash.clamp(0.0, 1.0) } else { 0.0 };
     let h = 34.0 * s;
     let fill = w::mix(Color32::from_gray(32), t.accent, flash);
     let fg = w::mix(Color32::WHITE, t.on_accent, flash);
@@ -769,5 +822,21 @@ mod tests {
             .filter(|s| matches!(&s.shape, egui::Shape::Path(p) if p.closed && p.points.len() == 3))
             .count();
         assert_eq!(triangles, 3);
+    }
+
+    #[test]
+    fn face_action_glyph_respects_swap_ab_and_pill_height_floor() {
+        assert_eq!(face_action_glyph(FaceAction::Confirm, true, false), ("A", true));
+        assert_eq!(face_action_glyph(FaceAction::Back, true, false), ("B", true));
+        assert_eq!(face_action_glyph(FaceAction::Confirm, true, true), ("B", true));
+        assert_eq!(face_action_glyph(FaceAction::Back, true, true), ("A", true));
+        assert_eq!(face_action_glyph(FaceAction::Search, true, true), ("X", true));
+        assert_eq!(face_action_glyph(FaceAction::Filter, true, true), ("Y", true));
+        assert_eq!(face_action_glyph(FaceAction::Confirm, false, true), ("Enter", false));
+        assert_eq!(face_action_glyph(FaceAction::Back, false, true), ("Esc", false));
+
+        assert!(pill_height(0.67) >= MIN_HIT_TARGET_PX);
+        assert!(pill_height(1.0) >= MIN_HIT_TARGET_PX);
+        assert!(pill_height(f32::NAN) >= MIN_HIT_TARGET_PX);
     }
 }
