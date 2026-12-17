@@ -32,6 +32,7 @@ impl Visit {
 
 type SpaceResult = Result<u64, StorageError>;
 type SpaceSlot = std::sync::Arc<std::sync::OnceLock<SpaceResult>>;
+type ShaderSlot = std::sync::Arc<std::sync::OnceLock<u64>>;
 
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -46,6 +47,24 @@ fn move_required_bytes(game_bytes: u64, same_mount: bool) -> Result<u64, Storage
     game_bytes
         .checked_add(move_safety_margin(game_bytes))
         .ok_or(StorageError::SizeOverflow)
+}
+
+fn format_preflight_space_line(game_bytes: u64, same_mount: bool) -> Option<String> {
+    if same_mount || game_bytes == 0 {
+        return None;
+    }
+    let need = move_required_bytes(game_bytes, false).ok()?;
+    Some(t!("Space required: {size}", size = ui::bytes(need)))
+}
+
+fn format_shader_cache_line(shader_cache_bytes: u64) -> Option<String> {
+    (shader_cache_bytes > 0).then(|| {
+        format!(
+            "{} · {}",
+            t!("Shader cache"),
+            ui::bytes(shader_cache_bytes)
+        )
+    })
 }
 
 fn validate_move_space(available: u64, game_bytes: u64, same_mount: bool) -> SpaceResult {
@@ -288,6 +307,7 @@ fn probe_space(
     dest: &Path,
     g: &model::InstalledGame,
     same_mount: bool,
+    shader_slot: Option<ShaderSlot>,
     ctx: &egui::Context,
 ) -> SpaceProbe {
     static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -302,10 +322,22 @@ fn probe_space(
         g.clone(),
         ctx.clone(),
     );
+    let shader_pending = shader_slot.as_ref().map(std::sync::Arc::downgrade);
     if std::thread::Builder::new()
         .spawn(move || {
             if pending.strong_count() == 0 {
                 return;
+            }
+            if let Some(shader_weak) = shader_pending
+                && let Some(shader_slot) = shader_weak.upgrade()
+                && shader_slot.get().is_none()
+            {
+                let shader_dir = game
+                    .library
+                    .join("steamapps")
+                    .join("shadercache")
+                    .join(game.app_id.to_string());
+                let _ = shader_slot.set(storage_breakdown::dir_size_no_symlinks(&shader_dir));
             }
             let result = copy
                 .available(&game, &path)
@@ -342,6 +374,7 @@ pub(super) struct Review {
     selection: Selection,
     same_mount: bool,
     space: SpaceProbe,
+    shader_cache: ShaderSlot,
     confirming: Option<u64>,
     size: u64,
     state: model::InstallState,
@@ -467,15 +500,27 @@ pub(super) fn show(
             .bottom()
                 + 10.0 * s;
         }
-        if !r.same_mount && g.size_on_disk > 0
-            && let Ok(need) = move_required_bytes(g.size_on_disk, false)
-        {
-            let req = t!("Space required: {size}", size = ui::bytes(need));
+        if let Some(req) = format_preflight_space_line(g.size_on_disk, r.same_mount) {
             *y = paint::wrapped(
                 ui.painter(),
                 pos2(left, *y),
                 &req,
                 w::font(18.0 * s),
+                f.t.text_dim,
+                width,
+                usize::MAX,
+            )
+            .bottom()
+                + 10.0 * s;
+        }
+        if let Some(shader_bytes) = r.shader_cache.get().copied()
+            && let Some(shader_line) = format_shader_cache_line(shader_bytes)
+        {
+            *y = paint::wrapped(
+                ui.painter(),
+                pos2(left, *y),
+                &shader_line,
+                w::font(17.0 * s),
                 f.t.text_dim,
                 width,
                 usize::MAX,
@@ -596,7 +641,14 @@ pub(super) fn show(
                 // A failed initial probe only offers a new check. Even if that
                 // succeeds, the newly visible capacity still needs confirmation.
                 r.confirming = result.as_ref().ok().copied();
-                r.space = probe_space(&r.selection, &r.destination, g, r.same_mount, ui.ctx());
+                r.space = probe_space(
+                    &r.selection,
+                    &r.destination,
+                    g,
+                    r.same_mount,
+                    Some(r.shader_cache.clone()),
+                    ui.ctx(),
+                );
                 ui.ctx().request_repaint();
             }
             r.visit = visit;
@@ -684,9 +736,18 @@ pub(super) fn show(
                 );
                 // A probe cannot dispatch a move, even if
                 // the page or owner changes while the mount probe is outstanding.
-                let space = probe_space(&selection, &dest, g, same_mount, ui.ctx());
+                let shader_cache = ShaderSlot::default();
+                let space = probe_space(
+                    &selection,
+                    &dest,
+                    g,
+                    same_mount,
+                    Some(shader_cache.clone()),
+                    ui.ctx(),
+                );
                 bp.manage.review = Some(Review {
                     space,
+                    shader_cache,
                     confirming: None,
                     size: g.size_on_disk,
                     state: g.state,
@@ -1030,4 +1091,22 @@ fn move_preflight_blocks_insufficient_destination_space() {
         .expect("ample space passes preflight");
     assert_eq!(report.app_id, 420);
     assert_eq!(report.target_library, dest);
+}
+
+#[cfg(test)]
+#[test]
+fn preflight_space_and_shader_cache_display_formatting() {
+    let gib = 1024 * 1024 * 1024u64;
+    // Same-mount rename or zero-byte installs omit the cross-mount space requirement line.
+    assert_eq!(format_preflight_space_line(4 * gib, true), None);
+    assert_eq!(format_preflight_space_line(0, false), None);
+    assert_eq!(format_preflight_space_line(u64::MAX, false), None);
+
+    let cross_mount = format_preflight_space_line(2 * gib, false).expect("cross-mount line");
+    assert!(!cross_mount.is_empty());
+
+    // Zero shader cache is omitted; non-zero includes the localized Shader cache label.
+    assert_eq!(format_shader_cache_line(0), None);
+    let shader = format_shader_cache_line(384 * 1024 * 1024).expect("shader cache line");
+    assert!(shader.contains(t!("Shader cache")));
 }
