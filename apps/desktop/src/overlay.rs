@@ -298,6 +298,12 @@ pub struct Overlay {
     sway_odin_presses: Arc<std::sync::Mutex<Vec<crate::bigpicture::input::Press>>>,
     /// App ID whose notes are currently loaded, and debounce timestamp for saving.
     notes_app: Option<AppId>,
+    /// Account SteamID64 whose notes are currently loaded (0 when no account is active).
+    notes_steam_id: u64,
+    /// Backing `GameNotes` document from `local::notes::NotesStore` for `(notes_steam_id, notes_app)`.
+    notes_doc: Option<local::notes::GameNotes>,
+    /// Localized status feedback for the notes editor (`Some((message, is_error))`).
+    notes_status: Option<(String, bool)>,
     // Notes and pasted links share game/account boundaries. TextEdit keeps
     // focus and undo state separately from the cleared backing strings.
     editor_epoch: u64,
@@ -386,6 +392,9 @@ impl Overlay {
             #[cfg(target_os = "linux")]
             sway_odin_presses: Arc::new(std::sync::Mutex::new(Vec::new())),
             notes_app: None,
+            notes_steam_id: 0,
+            notes_doc: None,
+            notes_status: None,
             editor_epoch: 0,
             notes_dirty: None,
             controller_route_enabled: None,
@@ -476,6 +485,7 @@ impl Overlay {
             self.chat_with = None;
             self.group_ui = Default::default();
             self.screenshot_receipts.clear();
+            self.steam_drawer_focus = crate::bigpicture::steam_skin_overlay::OverlayFocusTarget::ResumeGame;
             // close() would focus the previous game. Retire that focus target
             // without forwarding its hotkey or opening over the next game.
             self.open = false;
@@ -506,13 +516,12 @@ impl Overlay {
         self.screenshots_dirty = true;
         self.take_shot_requested = false;
         self.shot_pressed.store(false, Ordering::Relaxed);
-        self.notes_app = (app_id != 0).then_some(app_id);
+        self.notes_app = None;
+        self.notes_steam_id = 0;
+        self.notes_doc = None;
+        self.notes_status = None;
         self.notes_dirty = None;
-        self.notes = if app_id != 0 {
-            std::fs::read_to_string(notes_path(app_id)).unwrap_or_default()
-        } else {
-            String::new()
-        };
+        self.notes.clear();
         if !same_app {
             // Preserve a ControllerLayoutRoute event that arrived right before GameStarted.
             self.controller_applied_source = None;
@@ -617,7 +626,12 @@ impl Overlay {
         self.chat_with = None;
         self.group_ui = Default::default();
         self.notes_app = None;
+        self.notes_steam_id = 0;
+        self.notes_doc = None;
+        self.notes_status = None;
+        self.notes_dirty = None;
         self.notes.clear();
+        self.steam_drawer_focus = crate::bigpicture::steam_skin_overlay::OverlayFocusTarget::ResumeGame;
         self.controller_route_enabled = None;
         self.controller_applied_source = None;
         self.panels.end_game();
@@ -645,14 +659,68 @@ impl Overlay {
         self.achievement_notifications.enqueue_stored(app_id, achievements);
     }
 
+    fn ensure_notes_loaded(&mut self, steam_id: u64, app_id: AppId) {
+        if app_id == 0 || steam_id == 0 {
+            if self.notes_app.is_some() || self.notes_steam_id != 0 || self.notes_doc.is_some() {
+                self.flush_notes();
+                self.notes_app = None;
+                self.notes_steam_id = 0;
+                self.notes_doc = None;
+                self.notes_status = None;
+                self.notes_dirty = None;
+                self.notes.clear();
+                self.editor_epoch = self.editor_epoch.wrapping_add(1);
+            }
+            return;
+        }
+        if self.notes_app == Some(app_id)
+            && self.notes_steam_id == steam_id
+            && self.notes_doc.is_some()
+        {
+            return;
+        }
+        self.flush_notes();
+        self.editor_epoch = self.editor_epoch.wrapping_add(1);
+        self.notes_app = Some(app_id);
+        self.notes_steam_id = steam_id;
+        self.notes_dirty = None;
+        self.notes_status = None;
+        match local::notes::NotesStore::default_store()
+            .and_then(|store| load_notes_from_store(&store, steam_id, app_id))
+        {
+            Ok((doc, text)) => {
+                self.notes_doc = Some(doc);
+                self.notes = text;
+            }
+            Err(err) => {
+                tracing::warn!("failed to load local notes for app {app_id}: {err}");
+                self.notes_doc = Some(local::notes::GameNotes::empty(steam_id, app_id));
+                self.notes.clear();
+            }
+        }
+    }
+
     fn flush_notes(&mut self) {
-        if let Some(app_id) = self.notes_app {
-            if self.notes_dirty.take().is_some() {
-                let path = notes_path(app_id);
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(path, &self.notes);
+        if self.notes_dirty.take().is_none() {
+            return;
+        }
+        let Some(app_id) = self.notes_app else { return };
+        if self.notes_steam_id == 0 {
+            return;
+        }
+        let steam_id = self.notes_steam_id;
+        let doc = self
+            .notes_doc
+            .get_or_insert_with(|| local::notes::GameNotes::empty(steam_id, app_id));
+        match local::notes::NotesStore::default_store()
+            .and_then(|store| save_notes_to_store(&store, doc, &self.notes))
+        {
+            Ok(()) => {
+                self.notes_status = Some((t!("Saved to local notes").into(), false));
+            }
+            Err(err) => {
+                tracing::warn!("failed to save local notes for app {app_id}: {err}");
+                self.notes_status = Some((t!("Failed to save notes").into(), true));
             }
         }
     }
@@ -773,6 +841,65 @@ impl Overlay {
         self.panels.close_panel(win);
     }
 
+    pub(crate) fn open_ingame_panel(
+        &mut self,
+        item: crate::bigpicture::steam_skin_overlay::OverlayMenuItem,
+        app_id: model::AppId,
+    ) {
+        use crate::bigpicture::steam_skin_overlay::{OverlayFocusTarget, OverlayMenuItem};
+        self.steam_drawer_focus = OverlayFocusTarget::MenuItem(item);
+        match item {
+            OverlayMenuItem::Overview => self.show_panel(Win::Overview),
+            OverlayMenuItem::Achievements => {
+                if app_id != 0 {
+                    self.achievements.open(
+                        crate::builtin::hub::View::Achievements {
+                            app: app_id,
+                            friend: None,
+                        },
+                        true,
+                    );
+                }
+                self.show_panel(Win::Achievements);
+            }
+            OverlayMenuItem::Guides => {
+                if app_id != 0 {
+                    self.community
+                        .open(crate::builtin::hub::View::Guides(app_id), true);
+                }
+                self.show_panel(Win::Community);
+            }
+            OverlayMenuItem::Notes => {
+                self.show_panel(Win::Notes);
+            }
+            OverlayMenuItem::Friends => {
+                self.show_panel(Win::Friends);
+            }
+            OverlayMenuItem::ControllerSettings => {
+                self.show_panel(Win::Controller);
+            }
+            OverlayMenuItem::Screenshots => {
+                self.screenshots_dirty = true;
+                self.show_panel(Win::Screenshots);
+            }
+            OverlayMenuItem::ExitGame => {
+                self.close();
+            }
+        }
+    }
+
+    pub(crate) fn toggle_active_panel_pin(&mut self) -> bool {
+        self.panels.toggle_active_pin(self.enabled)
+    }
+
+    pub(crate) fn step_active_panel_opacity(&mut self, delta: f32) -> f32 {
+        self.panels.step_active_opacity(delta)
+    }
+
+    pub(crate) fn active_panel_pin_opacity(&self) -> (bool, f32) {
+        self.panels.active_pin_opacity(self.enabled)
+    }
+
     fn retire_game_tools(&mut self) {
         self.editor_epoch = self.editor_epoch.wrapping_add(1);
         self.close_panel(Win::Notes);
@@ -789,6 +916,7 @@ impl Overlay {
     }
 
     pub(crate) fn clear_account_ui(&mut self) {
+        self.flush_notes();
         self.next_renderer = None;
         self.open = false;
         self.suspended = false;
@@ -799,7 +927,15 @@ impl Overlay {
         self.screenshots_dirty = true;
         self.take_shot_requested = false;
         self.shot_pressed.store(false, Ordering::Relaxed);
-        // Preserve the running game, hotkeys, controller routing and notes.
+        // Preserve the running game, hotkeys, and controller routing while isolating
+        // per-account notes and overlay panel state.
+        self.notes_app = None;
+        self.notes_steam_id = 0;
+        self.notes_doc = None;
+        self.notes_status = None;
+        self.notes_dirty = None;
+        self.notes.clear();
+        self.steam_drawer_focus = crate::bigpicture::steam_skin_overlay::OverlayFocusTarget::ResumeGame;
         self.chat_with = None;
         self.group_ui = Default::default();
         self.input.clear();
@@ -2145,6 +2281,25 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
                 use crate::bigpicture::steam_skin_overlay::{
                     self, InGameOverlaySpec, OverlayFocusTarget, OverlayMenuItem,
                 };
+                let mut activate_target: Option<OverlayFocusTarget> = None;
+                if !nested && !ctx.text_edit_focused() {
+                    let (up, down, accept) = ui.input_mut(|i| {
+                        let up = i.consume_key(egui::Modifiers::NONE, Key::ArrowUp);
+                        let down = i.consume_key(egui::Modifiers::NONE, Key::ArrowDown);
+                        let accept = i.consume_key(egui::Modifiers::NONE, Key::Enter)
+                            || i.consume_key(egui::Modifiers::NONE, Key::Space);
+                        (up, down, accept)
+                    });
+                    if up {
+                        app.overlay.steam_drawer_focus = app.overlay.steam_drawer_focus.step(-1);
+                    }
+                    if down {
+                        app.overlay.steam_drawer_focus = app.overlay.steam_drawer_focus.step(1);
+                    }
+                    if accept {
+                        activate_target = Some(app.overlay.steam_drawer_focus);
+                    }
+                }
                 let full = ui.max_rect();
                 let drawer_vp = Rect::from_min_max(
                     pos2(full.left(), (full.top() + STRIP).min(full.bottom())),
@@ -2176,26 +2331,25 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
                 );
                 if clicked && let Some(pos) = hover_pos {
                     if layout.resume_rect.contains(pos) {
-                        app.overlay.steam_drawer_focus = OverlayFocusTarget::ResumeGame;
-                        drawer_resume = true;
+                        activate_target = Some(OverlayFocusTarget::ResumeGame);
                     } else if let Some((item, _)) =
                         layout.item_rects.iter().find(|(_, r)| r.contains(pos))
                     {
-                        app.overlay.steam_drawer_focus = OverlayFocusTarget::MenuItem(*item);
-                        match item {
-                            OverlayMenuItem::Achievements => app.overlay.show_panel(Win::Achievements),
-                            OverlayMenuItem::Guides => open_community(
-                                app,
-                                crate::builtin::hub::View::Guides(app_id),
-                                true,
-                            ),
-                            OverlayMenuItem::Notes => app.overlay.show_panel(Win::Notes),
-                            OverlayMenuItem::ControllerSettings => app.overlay.show_panel(Win::Controller),
-                            OverlayMenuItem::Screenshots => app.overlay.show_panel(Win::Screenshots),
-                            OverlayMenuItem::ExitGame => {
-                                app.client.send(Command::StopGame { app_id });
-                                drawer_resume = true;
-                            }
+                        activate_target = Some(OverlayFocusTarget::MenuItem(*item));
+                    }
+                }
+                if let Some(target) = activate_target {
+                    app.overlay.steam_drawer_focus = target;
+                    match target {
+                        OverlayFocusTarget::ResumeGame => {
+                            drawer_resume = true;
+                        }
+                        OverlayFocusTarget::MenuItem(OverlayMenuItem::ExitGame) => {
+                            app.client.send(Command::StopGame { app_id });
+                            drawer_resume = true;
+                        }
+                        OverlayFocusTarget::MenuItem(item) => {
+                            app.overlay.open_ingame_panel(item, app_id);
                         }
                     }
                 }
@@ -2706,6 +2860,9 @@ fn page_panel_bounds(mut screen: Rect) -> Rect {
     screen
 }
 
+/// Minimum handheld/touch hit target for overlay window controls (`>= 44px`).
+const OVERLAY_CONTROL_MIN_SIZE: f32 = 44.0;
+
 /// One overlay window, Steam style: a title row with pin and close. While the
 /// overlay is closed only pinned windows show, see-through and click-through.
 fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title: &str, pos: Pos2, size: Vec2, body: impl FnOnce(&mut SteamApp, &mut Ui)) {
@@ -2718,6 +2875,8 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
     let can_pin = app.overlay.panels.can_pin(app.overlay.enabled, win);
     let session_id = app.overlay.panels.session_id();
     let (mut close, mut pin, mut level) = (false, false, session_isolation::sanitize_opacity(s.opacity));
+    let mut opacity_delta = 0.0_f32;
+    let mut interacted = false;
     let mut window = egui::Window::new(title)
         .id(egui::Id::unique(("ov-window", session_id, win as u8)))
         .title_bar(false)
@@ -2735,19 +2894,35 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
     window.show(ctx, |ui| {
             ui.multiply_opacity(opacity.max(0.35));
             if active {
+                if ui.rect_contains_pointer(ui.max_rect()) && ui.input(|i| i.pointer.any_pressed()) {
+                    interacted = true;
+                }
                 ui.horizontal(|ui| {
                     // Reserve the right edge first. A long translated page or
                     // chat title must never push Close outside a narrow window.
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        close = w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked();
+                        close = w::icon_button_sized(
+                            ui,
+                            t,
+                            icons::X,
+                            t!("Close"),
+                            false,
+                            0,
+                            OVERLAY_CONTROL_MIN_SIZE,
+                        )
+                        .clicked();
                         if can_pin {
-                            let tip = if s.pinned { t!("Unpin: hide this window when the overlay closes") } else { t!("Pin: keep this window over the game") };
-                            pin = w::icon_button(ui, t, if s.pinned { icons::PUSH_PIN_SLASH } else { icons::PUSH_PIN }, tip, s.pinned, 0).clicked();
-                        }
-                        if can_pin && s.pinned {
-                            ui.add(egui::Slider::new(&mut level, session_isolation::MIN_OPACITY..=session_isolation::MAX_OPACITY).show_value(false))
-                                .on_hover_text(t!("Opacity over the game"));
+                            pin = w::icon_button_sized(
+                                ui,
+                                t,
+                                if s.pinned { icons::PUSH_PIN_SLASH } else { icons::PUSH_PIN },
+                                t!("Toggle pin"),
+                                s.pinned,
+                                0,
+                                OVERLAY_CONTROL_MIN_SIZE,
+                            )
+                            .clicked();
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(egui::Label::new(w::text_bold(title, 15.0, t.text)).truncate().selectable(false))
@@ -2755,13 +2930,77 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
                         });
                     });
                 });
+                if can_pin && s.pinned {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        w::pill(ui, t!("Pinned over game"), t.accent, t.accent.gamma_multiply(0.16));
+                        let pct = (session_isolation::sanitize_opacity(level) * 100.0).round() as u32;
+                        ui.label(w::text_medium(t!("Opacity: {pct}%", pct = pct), 12.5, t.text_dim));
+                    });
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if w::icon_button_sized(
+                            ui,
+                            t,
+                            icons::MINUS,
+                            t!("Decrease opacity"),
+                            false,
+                            0,
+                            OVERLAY_CONTROL_MIN_SIZE,
+                        )
+                        .clicked()
+                        {
+                            opacity_delta -= session_isolation::OPACITY_STEP;
+                            interacted = true;
+                        }
+                        let slider_w = (ui.available_width() - OVERLAY_CONTROL_MIN_SIZE - 8.0).max(80.0);
+                        ui.scope(|ui| {
+                            ui.spacing_mut().slider_width = slider_w;
+                            let resp = ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut level,
+                                        session_isolation::MIN_OPACITY..=session_isolation::MAX_OPACITY,
+                                    )
+                                    .show_value(false),
+                                )
+                                .on_hover_text(t!("Opacity over the game"));
+                            if resp.changed() {
+                                interacted = true;
+                            }
+                        });
+                        if w::icon_button_sized(
+                            ui,
+                            t,
+                            icons::PLUS,
+                            t!("Increase opacity"),
+                            false,
+                            0,
+                            OVERLAY_CONTROL_MIN_SIZE,
+                        )
+                        .clicked()
+                        {
+                            opacity_delta += session_isolation::OPACITY_STEP;
+                            interacted = true;
+                        }
+                    });
+                }
                 ui.add_space(4.0);
                 ui.separator();
                 ui.add_space(4.0);
             }
             body(app, ui);
         });
-    app.overlay.panels.set_opacity(win, level);
+    if interacted || pin {
+        app.overlay.panels.set_active_panel(win);
+    }
+    if opacity_delta != 0.0 {
+        app.overlay.panels.step_opacity(win, opacity_delta);
+    } else {
+        app.overlay.panels.set_opacity(win, level);
+    }
     if pin {
         app.overlay.panels.set_pinned(app.overlay.enabled, win, !s.pinned);
     }
@@ -3159,30 +3398,75 @@ fn software_cursor(ctx: &egui::Context) {
     painter.line_segment([pts[2], pts[3]], Stroke::new(1.6, Color32::WHITE));
 }
 
-fn notes_path(app_id: AppId) -> std::path::PathBuf {
-    client::store::config_dir().join("notes").join(format!("{app_id}.txt"))
+fn load_notes_from_store(
+    store: &local::notes::NotesStore,
+    steam_id: u64,
+    app_id: AppId,
+) -> local::notes::Result<(local::notes::GameNotes, String)> {
+    let (doc, backup) = store.load_or_recover(steam_id, app_id)?;
+    if backup.is_some() {
+        tracing::warn!("quarantined corrupt local notes file for app {app_id}");
+    }
+    let text = doc.notes.first().map(|n| n.body.clone()).unwrap_or_default();
+    Ok((doc, text))
+}
+
+fn save_notes_to_store(
+    store: &local::notes::NotesStore,
+    doc: &mut local::notes::GameNotes,
+    text: &str,
+) -> local::notes::Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if let Some(first) = doc.notes.first_mut() {
+        first.body = text.to_string();
+        first.updated_at = now;
+    } else if !text.is_empty() {
+        let id = doc.next_id.max(1);
+        doc.next_id = id.saturating_add(1);
+        doc.notes.push(local::notes::NoteEntry {
+            id,
+            title: String::new(),
+            body: text.to_string(),
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+        });
+    }
+    store.save(doc)
 }
 
 fn notes_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
     let Some((id, _)) = app.overlay.game else { return };
-    if app.overlay.notes_app != Some(id) {
-        return;
-    }
+    app.overlay.ensure_notes_loaded(app.state.steam_id, id);
     let screen = ctx.content_rect();
     let pos = pos2(520.0, (screen.bottom() - 460.0).max(STRIP + 80.0));
     ov_window(app, ctx, t, Win::Notes, &t!("Notes"), pos, vec2(360.0, 420.0), |app, ui| {
-        ui.label(w::text(t!("Jot things down while you play. Saved automatically for this game."), 12.0, t.text_dim));
+        if let Some((status, is_err)) = &app.overlay.notes_status {
+            ui.label(w::text(status, 12.0, if *is_err { t.danger } else { t.play }));
+        } else if app.overlay.notes.trim().is_empty() {
+            ui.label(w::text(t!("No notes for this game yet"), 12.0, t.text_dim));
+        } else {
+            ui.label(w::text(t!("Jot things down while you play. Saved automatically for this game."), 12.0, t.text_dim));
+        }
         ui.add_space(6.0);
         let size = ui.available_size();
         let active = app.overlay.is_visible();
-        let editor = egui::Id::unique(("overlay-notes", id, app.overlay.editor_epoch));
+        let editor = egui::Id::unique(("overlay-notes", app.state.steam_id, id, app.overlay.editor_epoch));
         if !active {
             ui.memory_mut(|m| m.surrender_focus(editor));
         }
-        let edit = egui::TextEdit::multiline(&mut app.overlay.notes).id(editor).interactive(active).font(w::font(14.0));
+        let edit = egui::TextEdit::multiline(&mut app.overlay.notes)
+            .id(editor)
+            .interactive(active)
+            .hint_text(t!("No notes for this game yet"))
+            .font(w::font(14.0));
         let response = ui.add_sized(size, edit);
         if active && response.with_edit_menu().changed() {
             app.overlay.notes_dirty = Some(Instant::now());
+            app.overlay.notes_status = None;
         }
     });
 }
@@ -3225,32 +3509,13 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, captur
             }
         });
         ui.add_space(8.0);
-        if let Some(receipt) = app.overlay.screenshot_receipts.latest_for(id, account) {
-            match &receipt.outcome {
-                screenshot_receipts::ReceiptOutcome::Failed { reason } => {
-                    let detail = achievement_notifications::clean_toast_text(reason, 120);
-                    let text = if detail.is_empty() {
-                        t!("Couldn't save screenshot").to_string()
-                    } else {
-                        format!("{}: {detail}", t!("Couldn't save screenshot"))
-                    };
-                    ui.add(egui::Label::new(w::text(text, 12.0, t.danger)).wrap());
-                    ui.add_space(4.0);
-                }
-                screenshot_receipts::ReceiptOutcome::Saved { path } => {
-                    if receipt.upload == screenshot_receipts::UploadDisposition::LocalOnly
-                        && let Some(name) = path.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str())
-                    {
-                        let label = format!(
-                            "{}: {}",
-                            t!("Screenshot saved"),
-                            achievement_notifications::clean_toast_text(name, 64)
-                        );
-                        ui.add(egui::Label::new(w::text(label, 12.0, t.text_dim)).truncate());
-                        ui.add_space(4.0);
-                    }
-                }
-            }
+        if let Some(receipt) = app.overlay.screenshot_receipts.latest_for(id, account)
+            && let Some((text, is_error)) = screenshot_receipts::format_receipt_summary(receipt)
+        {
+            let color = if is_error { t.danger } else { t.text_dim };
+            let label = egui::Label::new(w::text(text, 12.0, color));
+            ui.add(if is_error { label.wrap() } else { label.truncate() });
+            ui.add_space(4.0);
         }
         if app.overlay.screenshots.is_empty() {
             let hint = if capture == Some(id) { t!("No screenshots for this game yet. Press F12 while playing to capture one.") } else { t!("No screenshots yet") };
@@ -3268,7 +3533,11 @@ fn screenshots_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, captur
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.label(w::text_medium(&shot.name, 13.0, t.text));
-                                ui.label(w::text(shot.path.display().to_string(), 11.0, t.text_faint));
+                                if let Some(file_name) = shot.path.file_name().and_then(|n| n.to_str())
+                                    && file_name != shot.name
+                                {
+                                    ui.label(w::text(file_name, 11.0, t.text_faint));
+                                }
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if w::icon_button(ui, t, icons::EXTERNAL, t!("Open"), false, 0).clicked()
@@ -3962,5 +4231,87 @@ mod overlay_page_tests {
             assert_eq!(overlay.drain_sway_odin_presses(), vec![Press::Guide]);
             assert!(!overlay.has_sway_odin_presses());
         }
+    }
+
+    #[test]
+    fn open_ingame_panel_routes_all_eight_overlay_menu_items() {
+        use crate::bigpicture::steam_skin_overlay::{OverlayFocusTarget, OverlayMenuItem};
+        use crate::builtin::hub::View;
+
+        let ctx = egui::Context::default();
+        let mut overlay = Overlay::new(&ctx);
+        overlay.game_started(570, true);
+        overlay.open = true;
+
+        overlay.open_ingame_panel(OverlayMenuItem::Overview, 570);
+        assert!(overlay.win(Win::Overview).open);
+        assert_eq!(overlay.panels.active_panel(), Win::Overview);
+        assert_eq!(overlay.steam_drawer_focus, OverlayFocusTarget::MenuItem(OverlayMenuItem::Overview));
+
+        overlay.open_ingame_panel(OverlayMenuItem::Achievements, 570);
+        assert!(overlay.win(Win::Achievements).open);
+        assert_eq!(overlay.panels.active_panel(), Win::Achievements);
+        assert_eq!(
+            overlay.achievements.current(),
+            Some(&View::Achievements { app: 570, friend: None })
+        );
+
+        overlay.open_ingame_panel(OverlayMenuItem::Guides, 570);
+        assert!(overlay.win(Win::Community).open);
+        assert_eq!(overlay.panels.active_panel(), Win::Community);
+        assert_eq!(overlay.community.current(), Some(&View::Guides(570)));
+
+        overlay.open_ingame_panel(OverlayMenuItem::Notes, 570);
+        assert!(overlay.win(Win::Notes).open);
+        assert_eq!(overlay.panels.active_panel(), Win::Notes);
+
+        overlay.open_ingame_panel(OverlayMenuItem::Friends, 570);
+        assert!(overlay.win(Win::Friends).open);
+        assert_eq!(overlay.panels.active_panel(), Win::Friends);
+
+        overlay.open_ingame_panel(OverlayMenuItem::ControllerSettings, 570);
+        assert!(overlay.win(Win::Controller).open);
+        assert_eq!(overlay.panels.active_panel(), Win::Controller);
+
+        overlay.screenshots_dirty = false;
+        overlay.open_ingame_panel(OverlayMenuItem::Screenshots, 570);
+        assert!(overlay.win(Win::Screenshots).open);
+        assert_eq!(overlay.panels.active_panel(), Win::Screenshots);
+        assert!(overlay.screenshots_dirty);
+
+        // Pin & opacity stepping target the active panel cleanly.
+        assert!(overlay.toggle_active_panel_pin());
+        let stepped = overlay.step_active_panel_opacity(-session_isolation::OPACITY_STEP);
+        assert!((stepped - 0.75).abs() < 1e-6);
+        let (pinned, opacity) = overlay.active_panel_pin_opacity();
+        assert!(pinned);
+        assert!((opacity - 0.75).abs() < 1e-6);
+
+        overlay.open_ingame_panel(OverlayMenuItem::ExitGame, 570);
+        assert!(!overlay.open);
+    }
+
+    #[test]
+    fn notes_store_helpers_persist_recover_and_isolate_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = local::notes::NotesStore::new(dir.path());
+
+        let (mut doc_a, text_a) = load_notes_from_store(&store, 76561198000000001, 440).unwrap();
+        assert!(text_a.is_empty());
+        save_notes_to_store(&store, &mut doc_a, "Boss weak to fire").unwrap();
+
+        // Reload same account + app returns persisted text.
+        let (_reloaded, text_reloaded) = load_notes_from_store(&store, 76561198000000001, 440).unwrap();
+        assert_eq!(text_reloaded, "Boss weak to fire");
+
+        // Different account sees empty notes (strict account isolation).
+        let (_doc_b, text_b) = load_notes_from_store(&store, 76561198000000002, 440).unwrap();
+        assert!(text_b.is_empty());
+
+        // Corrupt JSON is quarantined and recovered cleanly without panic.
+        let path = store.game_path(76561198000000001, 440);
+        std::fs::write(&path, b"{not valid json").unwrap();
+        let (_recovered, recovered_text) = load_notes_from_store(&store, 76561198000000001, 440).unwrap();
+        assert!(recovered_text.is_empty());
     }
 }

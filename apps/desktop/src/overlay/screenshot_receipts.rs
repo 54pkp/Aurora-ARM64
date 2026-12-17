@@ -84,7 +84,65 @@ impl TargetError {
             Self::SessionUnavailable => t!("Active account and game required.").into(),
             Self::RootUnavailable => t!("Screenshot folder is unavailable.").into(),
             Self::UnsafePath => t!("Screenshot path is not a regular directory.").into(),
-            Self::WriteFailed(err) => err.clone(),
+            Self::WriteFailed(err) => redact_host_paths(err),
+        }
+    }
+}
+
+/// Remove absolute Unix/Windows host filesystem paths from user-facing receipt
+/// text so error messages and saved receipts never leak host directory trees.
+pub(super) fn redact_host_paths(raw: &str) -> String {
+    let mut out = Vec::new();
+    for token in raw.split_whitespace() {
+        let stripped = token.trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | '(' | ')' | '[' | ']' | ',' | ';' | ':'));
+        let is_unix_path = stripped.starts_with('/') && stripped.len() > 1 && stripped[1..].contains('/');
+        let is_home_path = stripped.starts_with("~/");
+        let is_win_path = stripped.len() >= 3
+            && stripped.as_bytes()[0].is_ascii_alphabetic()
+            && stripped.as_bytes()[1] == b':'
+            && matches!(stripped.as_bytes()[2], b'\\' | b'/');
+        if is_unix_path || is_home_path || is_win_path {
+            if let Some(name) = Path::new(stripped).file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()) {
+                out.push(name.to_string());
+            } else {
+                out.push("[path]".to_string());
+            }
+        } else {
+            out.push(token.to_string());
+        }
+    }
+    out.join(" ")
+}
+
+/// Format a screenshot receipt for UI display without exposing host paths.
+/// Returns `Some((text, is_error))` when the receipt should be rendered.
+pub(super) fn format_receipt_summary(receipt: &ScreenshotReceipt) -> Option<(String, bool)> {
+    match &receipt.outcome {
+        ReceiptOutcome::Failed { reason } => {
+            let redacted = redact_host_paths(reason);
+            let detail = super::achievement_notifications::clean_toast_text(&redacted, 120);
+            let text = if detail.is_empty() {
+                t!("Couldn't save screenshot").to_string()
+            } else {
+                format!("{}: {detail}", t!("Couldn't save screenshot"))
+            };
+            Some((text, true))
+        }
+        ReceiptOutcome::Saved { path } => {
+            if receipt.upload != UploadDisposition::LocalOnly {
+                return None;
+            }
+            let name = path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(|n| super::achievement_notifications::clean_toast_text(n, 64))
+                .filter(|n| !n.is_empty());
+            let text = match name {
+                Some(file) => format!("{}: {file}", t!("Screenshot saved")),
+                None => t!("Screenshot saved").to_string(),
+            };
+            Some((text, false))
         }
     }
 }
@@ -535,5 +593,36 @@ mod tests {
             })),
             None
         );
+    }
+
+    #[test]
+    fn receipt_formatting_redacts_host_paths_and_uses_basenames_only() {
+        let mut log = ReceiptLog::default();
+        log.record_saved(
+            440,
+            1001,
+            Some(PathBuf::from("/home/deck/.local/share/Steam/userdata/1001/760/remote/440/screenshots/shot_01.png")),
+        );
+        let saved = log.latest_for(440, 1001).unwrap();
+        let (saved_text, is_err) = format_receipt_summary(saved).unwrap();
+        assert!(!is_err);
+        assert!(saved_text.contains("shot_01.png"));
+        assert!(!saved_text.contains("/home/deck"));
+        assert!(!saved_text.contains("userdata"));
+
+        log.record_failed(
+            440,
+            1001,
+            "permission denied writing /run/media/mmcblk0p1/Steam/shot_02.png",
+        );
+        let failed = log.latest_for(440, 1001).unwrap();
+        let (failed_text, is_err) = format_receipt_summary(failed).unwrap();
+        assert!(is_err);
+        assert!(failed_text.contains("permission denied"));
+        assert!(failed_text.contains("shot_02.png"));
+        assert!(!failed_text.contains("/run/media/mmcblk0p1"));
+
+        let win_redacted = redact_host_paths("failed at C:\\Users\\alice\\Shots\\img.png");
+        assert!(!win_redacted.contains("C:\\Users\\alice"));
     }
 }

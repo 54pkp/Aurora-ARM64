@@ -25,6 +25,14 @@ pub(super) struct Notifications {
     private: bool,
 }
 
+pub(super) fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 2.5)
+    } else {
+        1.0
+    }
+}
+
 pub(super) fn toast_max_width(viewport_width: f32) -> f32 {
     if viewport_width.is_finite() && viewport_width > 0.0 {
         (viewport_width - 40.0).clamp(180.0, 310.0)
@@ -70,9 +78,16 @@ fn clean_toast_title(raw: &str) -> String {
     clean_toast_text(raw, MAX_TOAST_TITLE_CHARS)
 }
 
+fn is_chat_preview_title(clean_title: &str) -> bool {
+    clean_title == i18n::tr_dyn("New chat messages")
+        || clean_title == "New chat messages"
+        || clean_title == i18n::tr_dyn("New message")
+        || clean_title == "New message"
+}
+
 pub(super) fn format_hud_toast(title: &str, body: &str, hide_previews: bool) -> (String, String) {
     let clean_title = clean_toast_text(title, MAX_TOAST_TITLE_CHARS);
-    let clean_body = if hide_previews && clean_title == i18n::tr_dyn("New chat messages") {
+    let clean_body = if hide_previews && is_chat_preview_title(&clean_title) {
         String::new()
     } else {
         clean_toast_text(body, MAX_TOAST_BODY_CHARS)
@@ -222,6 +237,10 @@ impl Notifications {
         }
         let Some(achievement) = self.queue.front().filter(|_| self.visible()) else { return };
         let content = ctx.content_rect();
+        if !content.width().is_finite() || !content.height().is_finite() || !content.is_positive() {
+            return;
+        }
+        let _scale = sanitize_scale(ctx.pixels_per_point());
         let max_w = toast_max_width(content.width());
         let max_h = toast_max_height(content.height());
         let text_w = (max_w - 76.0).max(100.0);
@@ -416,5 +435,26 @@ mod tests {
         n.set_quiet(true);
         n.update(true, &ctx);
         assert!(!n.visible() && n.queue.is_empty() && n.expires.is_none());
+    }
+
+    #[test]
+    fn sanitize_scale_handles_non_finite_and_out_of_range_values() {
+        assert_eq!(sanitize_scale(f32::NAN), 1.0);
+        assert_eq!(sanitize_scale(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_scale(0.0), 1.0);
+        assert_eq!(sanitize_scale(-2.0), 1.0);
+        assert_eq!(sanitize_scale(0.1), 0.5);
+        assert_eq!(sanitize_scale(5.0), 2.5);
+        assert_eq!(sanitize_scale(1.5), 1.5);
+    }
+
+    #[test]
+    fn hide_chat_previews_redacts_chat_titles_across_variants() {
+        let (_, body_en) = format_hud_toast("New chat messages", "Secret DM", true);
+        assert!(body_en.is_empty());
+        let (_, body_single) = format_hud_toast("New message", "Secret DM", true);
+        assert!(body_single.is_empty());
+        let (_, body_visible) = format_hud_toast("New chat messages", "Visible DM", false);
+        assert_eq!(body_visible, "Visible DM");
     }
 }
