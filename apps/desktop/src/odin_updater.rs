@@ -106,6 +106,27 @@ pub const fn apply_pending_on_start() -> bool {
     false
 }
 
+/// Read-only invariant for the Odin 3 ARM64 manual updater: never applies
+/// pending installers or mutates system files automatically.
+#[allow(dead_code)]
+pub const fn is_read_only_manual_updater() -> bool {
+    !apply_pending_on_start()
+}
+
+/// Combined read-only diagnostic rows (`details()` + `manual_check()`) for
+/// `Settings -> System` diagnostics without performing any network or disk I/O.
+#[allow(dead_code)]
+pub fn diagnostic_rows() -> Vec<(String, String)> {
+    let mut rows = Vec::with_capacity(8);
+    rows.extend(details());
+    rows.extend(
+        manual_check()
+            .into_iter()
+            .map(|(label, value)| (label.to_owned(), value.to_owned())),
+    );
+    rows
+}
+
 pub fn tick(_: &mut crate::app::SteamApp, _: &egui::Context) {}
 
 pub fn settings_ui(ui: &mut Ui, t: &Theme) {
@@ -232,8 +253,21 @@ mod tests {
     #[test]
     fn client_update_action_is_local_and_never_applies_pending() {
         assert!(!apply_pending_on_start());
+        assert!(is_read_only_manual_updater());
         assert!(matches!(about(), extensions::Action::Navigate { page, arg }
             if page == "settings" && arg.as_deref() == Some("about")));
         assert!(details()[0].0.ends_with("Linux ARM64"));
+    }
+
+    #[test]
+    fn diagnostic_rows_preserve_read_only_manual_check_invariants() {
+        assert!(!apply_pending_on_start());
+        let rows = diagnostic_rows();
+        assert_eq!(rows.len(), 8);
+        assert!(rows.iter().all(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty()));
+        assert!(rows.iter().any(|(_, v)| v == REPOSITORY));
+        assert!(rows.iter().any(|(_, v)| v == BRANCH));
+        assert!(rows.iter().any(|(_, v)| v == ARCHIVE));
+        assert!(rows.iter().all(|(_, v)| !v.contains("mollie2999/Aurora")));
     }
 }

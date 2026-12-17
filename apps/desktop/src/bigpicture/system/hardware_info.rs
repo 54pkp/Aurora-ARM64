@@ -25,9 +25,22 @@ const MAX_PLAUSIBLE_CURRENT_UA: u64 = 30_000_000;
 const MIN_PLAUSIBLE_VOLTAGE_UV: u64 = 1_000_000;
 const MAX_PLAUSIBLE_VOLTAGE_UV: u64 = 30_000_000;
 
-/// Plausible battery temperature range in tenths of degrees Celsius (-60.0 C ..= 150.0 C).
+/// Maximum plausible battery temperature range in tenths of degrees Celsius (-60.0 C ..= 150.0 C).
 const MIN_BATTERY_TEMP_DECI_C: i16 = -600;
 const MAX_BATTERY_TEMP_DECI_C: i16 = 1500;
+
+/// Maximum plausible handheld battery capacity in microamp-hours (100 Ah).
+/// Rejects Qualcomm `qcom-battmgr` unsigned 32-bit wraparound sentinels (`4294967295` uAh).
+const MAX_PLAUSIBLE_CHARGE_UAH: u64 = 100_000_000;
+
+/// Maximum plausible handheld battery energy in microwatt-hours (1000 Wh).
+const MAX_PLAUSIBLE_ENERGY_UWH: u64 = 1_000_000_000;
+
+/// Maximum plausible battery cycle count before treating as an uninitialized `u32::MAX` sentinel.
+const MAX_PLAUSIBLE_CYCLE_COUNT: u32 = 50_000;
+
+/// Minimum free space (512 MiB) below which a mounted drive is flagged as low-space.
+const LOW_SPACE_THRESHOLD_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Plausible thermal zone reading range in millidegrees Celsius (0.0 C ..= 200.0 C).
 const MIN_THERMAL_MILLICELSIUS: i64 = 0;
@@ -371,13 +384,16 @@ pub(crate) fn parse_power_supply_uevent(uevent: &str) -> BatteryHealthTelemetry 
                 telemetry.status = BatteryStatus::parse(val);
             }
             "POWER_SUPPLY_ENERGY_FULL_DESIGN" => {
-                telemetry.design_capacity_uwh = parse_positive_u64(val);
+                telemetry.design_capacity_uwh = parse_plausible_energy_uwh(val);
             }
             "POWER_SUPPLY_ENERGY_FULL" => {
-                telemetry.full_capacity_uwh = parse_positive_u64(val);
+                telemetry.full_capacity_uwh = parse_plausible_energy_uwh(val);
             }
             "POWER_SUPPLY_ENERGY_NOW" => {
-                telemetry.energy_now_uwh = val.parse::<u64>().ok();
+                telemetry.energy_now_uwh = val
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&v| v <= MAX_PLAUSIBLE_ENERGY_UWH);
             }
             "POWER_SUPPLY_POWER_NOW" => {
                 telemetry.power_now_uw = val
@@ -386,7 +402,10 @@ pub(crate) fn parse_power_supply_uevent(uevent: &str) -> BatteryHealthTelemetry 
                     .filter(|pw| pw.unsigned_abs() <= MAX_PLAUSIBLE_POWER_UW);
             }
             "POWER_SUPPLY_CYCLE_COUNT" => {
-                telemetry.cycle_count = val.parse::<u32>().ok();
+                telemetry.cycle_count = val
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&c| c <= MAX_PLAUSIBLE_CYCLE_COUNT);
             }
             "POWER_SUPPLY_TEMP" => {
                 telemetry.temperature_deci_c = val
@@ -395,13 +414,16 @@ pub(crate) fn parse_power_supply_uevent(uevent: &str) -> BatteryHealthTelemetry 
                     .filter(|deci| (MIN_BATTERY_TEMP_DECI_C..=MAX_BATTERY_TEMP_DECI_C).contains(deci));
             }
             "POWER_SUPPLY_CHARGE_FULL_DESIGN" => {
-                charge_full_design_uah = parse_positive_u64(val);
+                charge_full_design_uah = parse_plausible_charge_uah(val);
             }
             "POWER_SUPPLY_CHARGE_FULL" => {
-                charge_full_uah = parse_positive_u64(val);
+                charge_full_uah = parse_plausible_charge_uah(val);
             }
             "POWER_SUPPLY_CHARGE_NOW" => {
-                charge_now_uah = val.parse::<u64>().ok();
+                charge_now_uah = val
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&v| v <= MAX_PLAUSIBLE_CHARGE_UAH);
             }
             "POWER_SUPPLY_CURRENT_NOW" => {
                 current_now_ua = val
@@ -453,8 +475,16 @@ pub(crate) fn parse_power_supply_uevent(uevent: &str) -> BatteryHealthTelemetry 
     telemetry
 }
 
-fn parse_positive_u64(raw: &str) -> Option<u64> {
-    raw.parse::<u64>().ok().filter(|&v| v > 0)
+fn parse_plausible_energy_uwh(raw: &str) -> Option<u64> {
+    raw.parse::<u64>()
+        .ok()
+        .filter(|&v| v > 0 && v <= MAX_PLAUSIBLE_ENERGY_UWH)
+}
+
+fn parse_plausible_charge_uah(raw: &str) -> Option<u64> {
+    raw.parse::<u64>()
+        .ok()
+        .filter(|&v| v > 0 && v <= MAX_PLAUSIBLE_CHARGE_UAH)
 }
 
 fn parse_plausible_voltage_uv(raw: &str) -> Option<u64> {
@@ -550,6 +580,81 @@ impl StorageKind {
     }
 }
 
+/// Read-only storage drive health tier derived from capacity and free headroom.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DriveHealthLevel {
+    Healthy,
+    HighUsage,
+    LowSpace,
+    #[default]
+    Unavailable,
+}
+
+impl DriveHealthLevel {
+    /// Localized status label in `en` or `zh-CN`.
+    pub(crate) const fn label(self, locale: DisplayLocale) -> &'static str {
+        match (self, locale) {
+            (Self::Healthy, DisplayLocale::En) => "Healthy",
+            (Self::HighUsage, DisplayLocale::En) => "High Usage",
+            (Self::LowSpace, DisplayLocale::En) => "Low Space",
+            (Self::Unavailable, DisplayLocale::En) => "Unavailable",
+            (Self::Healthy, DisplayLocale::ZhCn) => "健康",
+            (Self::HighUsage, DisplayLocale::ZhCn) => "空间紧张",
+            (Self::LowSpace, DisplayLocale::ZhCn) => "空间不足",
+            (Self::Unavailable, DisplayLocale::ZhCn) => "不可用",
+        }
+    }
+}
+
+/// Classify a library or mount path into a [`StorageKind`] without performing any I/O.
+pub(crate) fn classify_storage_kind(path: &std::path::Path) -> StorageKind {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("mmcblk")
+        || lower.contains("sdcard")
+        || lower.contains("sd_card")
+        || lower.contains("/run/media/")
+        || lower.contains("/mnt/sd")
+        || lower.contains("/media/")
+    {
+        if lower.contains("usb") {
+            StorageKind::ExternalUsb
+        } else {
+            StorageKind::MicroSd
+        }
+    } else if lower.contains("usb") {
+        StorageKind::ExternalUsb
+    } else {
+        StorageKind::InternalStorage
+    }
+}
+
+/// Parse the filesystem type for the longest matching mount point in `/proc/mounts` content.
+pub(crate) fn parse_proc_mounts_fs(proc_mounts: &str, target: &std::path::Path) -> Option<String> {
+    let target_str = target.to_string_lossy();
+    let mut best_len = 0usize;
+    let mut best_fs: Option<String> = None;
+    for line in proc_mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(_dev) = parts.next() else { continue };
+        let Some(mount_raw) = parts.next() else { continue };
+        let Some(fs_type) = parts.next() else { continue };
+        let mount = mount_raw.replace("\\040", " ");
+        let matches = if mount == "/" {
+            target_str.starts_with('/')
+        } else {
+            target_str == mount
+                || target_str
+                    .strip_prefix(&mount)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if matches && mount.len() >= best_len {
+            best_len = mount.len();
+            best_fs = Some(fs_type.to_owned());
+        }
+    }
+    best_fs
+}
+
 /// Mounted storage volume summary for SteamOS Storage Health.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StorageMountSummary {
@@ -575,6 +680,48 @@ impl StorageMountSummary {
         let used = self.used_bytes();
         let pct = (used as f64 / self.total_bytes as f64) * 100.0;
         Some(pct.clamp(0.0, 100.0) as f32)
+    }
+
+    /// Derive a read-only [`DriveHealthLevel`] from mount capacity and free headroom.
+    pub(crate) fn health_level(&self) -> DriveHealthLevel {
+        let Some(pct) = self.usage_percent() else {
+            return DriveHealthLevel::Unavailable;
+        };
+        if self.available_bytes < LOW_SPACE_THRESHOLD_BYTES || pct >= 95.0 {
+            DriveHealthLevel::LowSpace
+        } else if pct >= 85.0 {
+            DriveHealthLevel::HighUsage
+        } else {
+            DriveHealthLevel::Healthy
+        }
+    }
+
+    /// Format a compact read-only drive health badge suitable for `Settings -> Storage`.
+    pub(crate) fn format_drive_health_badge(&self, locale: DisplayLocale) -> String {
+        let level = self.health_level();
+        let status = level.label(locale);
+        let kind = self.kind.label(locale);
+        let fs = self.filesystem.trim();
+        let Some(pct) = self.usage_percent() else {
+            return match locale {
+                DisplayLocale::En => format!("{status} · {kind}"),
+                DisplayLocale::ZhCn => format!("{status} · {kind}"),
+            };
+        };
+        let avail = format_bytes_human(self.available_bytes.min(self.total_bytes));
+        let fs_part = if fs.is_empty() {
+            String::new()
+        } else {
+            format!(" · {fs}")
+        };
+        match locale {
+            DisplayLocale::En => {
+                format!("{status} · {kind}{fs_part} · {pct:.0}% used ({avail} free)")
+            }
+            DisplayLocale::ZhCn => {
+                format!("{status} · {kind}{fs_part} · 已用 {pct:.0}%（可用 {avail}）")
+            }
+        }
     }
 
     /// Format a storage mount summary in `en` or `zh-CN`.
@@ -1051,5 +1198,85 @@ PRETTY_NAME=\"SteamOS 3.7 (Odin 3)\"
         assert_eq!(DisplayLocale::from(Lang::English), DisplayLocale::En);
         assert_eq!(StorageKind::MicroSd.label(DisplayLocale::ZhCn), "microSD 卡");
         assert_eq!(StorageKind::ExternalUsb.label(DisplayLocale::En), "External USB");
+    }
+
+    #[test]
+    fn qcom_battmgr_u32_wraparound_sentinels_are_rejected() {
+        let wrap = "\
+POWER_SUPPLY_STATUS=Discharging
+POWER_SUPPLY_POWER_NOW=4294967295
+POWER_SUPPLY_CURRENT_NOW=4294967295
+POWER_SUPPLY_VOLTAGE_NOW=4294967295
+POWER_SUPPLY_CHARGE_FULL_DESIGN=4294967295
+POWER_SUPPLY_CHARGE_FULL=4294967295
+POWER_SUPPLY_CHARGE_NOW=4294967295
+POWER_SUPPLY_CYCLE_COUNT=4294967295
+POWER_SUPPLY_TEMP=4294967295
+";
+        let tel = parse_power_supply_uevent(wrap);
+        assert_eq!(tel.status, BatteryStatus::Discharging);
+        assert_eq!(tel.power_now_uw, None);
+        assert_eq!(tel.watts(), None);
+        assert_eq!(tel.design_capacity_uwh, None);
+        assert_eq!(tel.full_capacity_uwh, None);
+        assert_eq!(tel.energy_now_uwh, None);
+        assert_eq!(tel.cycle_count, None);
+        assert_eq!(tel.temperature_deci_c, None);
+        assert_eq!(tel.health_percent(), None);
+        assert_eq!(tel.charge_percent(), None);
+    }
+
+    #[test]
+    fn drive_health_classification_and_formatting() {
+        let healthy = StorageMountSummary {
+            label: "Internal".into(),
+            mount_point: "/home/odin/.local/share/Steam".into(),
+            kind: classify_storage_kind(std::path::Path::new("/home/odin/.local/share/Steam")),
+            total_bytes: 512_000_000_000,
+            available_bytes: 320_000_000_000,
+            filesystem: "ext4".into(),
+        };
+        assert_eq!(healthy.kind, StorageKind::InternalStorage);
+        assert_eq!(healthy.health_level(), DriveHealthLevel::Healthy);
+        let en_badge = healthy.format_drive_health_badge(DisplayLocale::En);
+        assert!(en_badge.contains("Healthy"));
+        assert!(en_badge.contains("ext4"));
+        let zh_badge = healthy.format_drive_health_badge(DisplayLocale::ZhCn);
+        assert!(zh_badge.contains("健康"));
+
+        let high = StorageMountSummary {
+            kind: classify_storage_kind(std::path::Path::new("/run/media/mmcblk0p1/SteamLibrary")),
+            total_bytes: 100_000_000_000,
+            available_bytes: 10_000_000_000,
+            filesystem: "btrfs".into(),
+            ..Default::default()
+        };
+        assert_eq!(high.kind, StorageKind::MicroSd);
+        assert_eq!(high.health_level(), DriveHealthLevel::HighUsage);
+
+        let low = StorageMountSummary {
+            kind: StorageKind::MicroSd,
+            total_bytes: 100_000_000_000,
+            available_bytes: 128 * 1024 * 1024,
+            filesystem: "exfat".into(),
+            ..Default::default()
+        };
+        assert_eq!(low.health_level(), DriveHealthLevel::LowSpace);
+
+        let unavail = StorageMountSummary::default();
+        assert_eq!(unavail.health_level(), DriveHealthLevel::Unavailable);
+
+        let mounts = "\
+/dev/nvme0n1p2 / ext4 rw,relatime 0 0
+/dev/mmcblk0p1 /run/media/mmcblk0p1 btrfs rw,noatime 0 0
+";
+        assert_eq!(
+            parse_proc_mounts_fs(mounts, std::path::Path::new("/home/odin/.local/share/Steam")).as_deref(),
+            Some("ext4")
+        );
+        assert_eq!(
+            parse_proc_mounts_fs(mounts, std::path::Path::new("/run/media/mmcblk0p1/SteamLibrary")).as_deref(),
+            Some("btrfs")
+        );
     }
 }

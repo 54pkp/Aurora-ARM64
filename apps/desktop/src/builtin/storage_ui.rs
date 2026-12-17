@@ -120,6 +120,7 @@ pub(super) struct MoveDialog {
     name: String,
     libraries: Vec<PathBuf>,
     dest: Option<PathBuf>,
+    shader_cache_bytes: u64,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     source: Result<local::odin_storage::LibraryId, local::odin_storage::StorageError>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -142,6 +143,30 @@ fn move_space_ok(free: Option<u64>, installed: u64, may_rename: bool) -> bool {
     may_rename || free.is_none_or(|bytes| bytes >= installed)
 }
 
+/// Minimum free-space estimate including safety headroom for cross-mount moves.
+fn move_preflight_required_bytes(installed: u64, may_rename: bool) -> Option<u64> {
+    if may_rename || installed == 0 {
+        return Some(0);
+    }
+    let margin = (installed / 20).clamp(
+        64 * 1024 * 1024,
+        local::storage_breakdown::DEFAULT_MOVE_SAFETY_MARGIN_BYTES.max(512 * 1024 * 1024),
+    );
+    installed.checked_add(margin)
+}
+
+fn format_shader_cache_row(bytes: u64) -> Option<String> {
+    (bytes > 0).then(|| format!("{}  ·  {}", t!("Shader cache"), ui::bytes(bytes)))
+}
+
+fn app_shader_cache_bytes(library: &Path, app_id: AppId) -> u64 {
+    let dir = library
+        .join("steamapps")
+        .join("shadercache")
+        .join(app_id.to_string());
+    local::storage_breakdown::dir_size_no_symlinks(&dir)
+}
+
 impl MoveDialog {
     pub(super) fn new(game: InstalledGame, name: String, ctx: &Ctx) -> Self {
         let libraries: Vec<PathBuf> = ctx
@@ -158,6 +183,7 @@ impl MoveDialog {
             .iter()
             .max_by_key(|l| available_space(l).unwrap_or(0))
             .cloned();
+        let shader_cache_bytes = app_shader_cache_bytes(&game.library, game.app_id);
         Self {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             picker: Default::default(),
@@ -166,7 +192,7 @@ impl MoveDialog {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             target: dest.as_deref().ok_or(local::odin_storage::StorageError::Unavailable)
                 .and_then(local::odin_storage::scanned_library),
-            game, name, libraries, dest,
+            game, name, libraries, dest, shader_cache_bytes,
         }
     }
 
@@ -255,11 +281,16 @@ impl MoveDialog {
                 let label = if may_rename {
                     format!("{}  ·  {}", t!("Size on disk"), ui::bytes(need))
                 } else {
-                    t!("Space required: {size}", size = ui::bytes(need))
+                    let display_need = move_preflight_required_bytes(need, false).unwrap_or(need);
+                    t!("Space required: {size}", size = ui::bytes(display_need))
                 };
                 ui.label(w::text(label, 13.0, t.text));
             }
-            let enough_space = move_space_ok(free, need, may_rename);
+            if let Some(shader_line) = format_shader_cache_row(self.shader_cache_bytes) {
+                ui.label(w::text(shader_line, 12.5, t.text_dim));
+            }
+            let preflight_need = move_preflight_required_bytes(need, may_rename).unwrap_or(u64::MAX);
+            let enough_space = move_space_ok(free, preflight_need, may_rename);
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             if self.dest.is_some() && free.is_none() {
                 ui.label(w::text(format!("{}  {}", icons::WARNING, t!("This library is offline")), 13.0, t.away));
@@ -306,6 +337,28 @@ impl MoveDialog {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if !volumes::confirm(ui, ctx, &mut self.picker, &dest_library, &self.target) {
                 return true;
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let same_mount_preflight = self.source.as_ref().ok().zip(self.target.as_ref().ok())
+                .is_some_and(|(from, to)| from.mount_point() == to.mount_point());
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let same_mount_preflight = false;
+            if !same_mount_preflight {
+                let running_apps: Vec<AppId> = ctx
+                    .state
+                    .playing
+                    .into_iter()
+                    .chain(ctx.state.launching)
+                    .collect();
+                if let Err(reason) = local::storage_breakdown::preflight_move_game(
+                    &self.game,
+                    &dest_library,
+                    &running_apps,
+                    None,
+                ) {
+                    ctx.toast(t!("Move preflight check failed: {reason}", reason = reason));
+                    return true;
+                }
             }
             ctx.send(Command::MoveGame {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -837,6 +890,21 @@ fn move_rejects_same_and_overlapping_libraries() {
     assert!(overlapping_move_library(Path::new("/mnt/sd/Steam/sub"), Path::new("/mnt/sd/Steam")));
     assert!(!overlapping_move_library(Path::new("/mnt/sd/Steam"), Path::new("/mnt/sd/Steam2")));
     assert!(!overlapping_move_library(Path::new("/mnt/internal/Steam"), Path::new("/mnt/sd/Steam")));
+}
+
+#[cfg(test)]
+#[test]
+fn move_preflight_headroom_and_shader_cache_formatting() {
+    let gib = 1024 * 1024 * 1024u64;
+    assert_eq!(move_preflight_required_bytes(4 * gib, true), Some(0));
+    assert_eq!(move_preflight_required_bytes(0, false), Some(0));
+    let req = move_preflight_required_bytes(gib, false).expect("finite headroom");
+    assert!(req > gib);
+    assert_eq!(move_preflight_required_bytes(u64::MAX, false), None);
+
+    assert_eq!(format_shader_cache_row(0), None);
+    let row = format_shader_cache_row(256 * 1024 * 1024).expect("non-zero shader cache");
+    assert!(row.contains(t!("Shader cache")));
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]

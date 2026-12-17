@@ -36,6 +36,7 @@ struct StorageEntry {
     free_bytes: Option<u64>,
     summary: local::ContentSummary,
     breakdown: local::storage_breakdown::LibraryStorageBreakdown,
+    mount_summary: hardware_info::StorageMountSummary,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -277,12 +278,17 @@ pub struct SettingsState {
     bt_cache: Option<(Instant, BluetoothProbeSnapshot)>,
     bt_rx: Option<std::sync::mpsc::Receiver<BluetoothProbeSnapshot>>,
     /// Stage 2: Family View / Lock Screen PIN controller.
-    pin_controller: Option<family_pin::PinLockController>,
+    pub(crate) pin_controller: Option<family_pin::PinLockController>,
     /// P-P1-4: Async picture cache clear in flight.
     cache_clearing: bool,
 }
 
 impl SettingsState {
+    pub(crate) fn pin_controller_mut(&mut self) -> &mut family_pin::PinLockController {
+        self.pin_controller
+            .get_or_insert_with(family_pin::PinLockController::unconfigured)
+    }
+
     pub(super) fn stop_input_test(&mut self) {
         self.input_test = None;
     }
@@ -976,6 +982,11 @@ fn start_storage_probe(
 ) -> std::sync::mpsc::Receiver<(Vec<StorageEntry>, u64)> {
     let (tx, rx) = std::sync::mpsc::channel();
     f.app._rt.spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        let proc_mounts = std::fs::read_to_string("/proc/mounts").ok();
+        #[cfg(not(target_os = "linux"))]
+        let proc_mounts: Option<String> = None;
+
         let entries = summaries
             .into_iter()
             .map(|(path, summary)| {
@@ -983,11 +994,29 @@ fn start_storage_probe(
                 let free_bytes = breakdown
                     .free_space_bytes
                     .or_else(|| local::manage::available_space(&path));
+                let total_bytes = fs4::total_space(&path)
+                    .ok()
+                    .filter(|&b| b > 0)
+                    .unwrap_or_else(|| breakdown.total_accounted_bytes());
+                let kind = hardware_info::classify_storage_kind(&path);
+                let filesystem = proc_mounts
+                    .as_deref()
+                    .and_then(|mounts| hardware_info::parse_proc_mounts_fs(mounts, &path))
+                    .unwrap_or_default();
+                let mount_summary = hardware_info::StorageMountSummary {
+                    label: path.display().to_string(),
+                    mount_point: path.display().to_string(),
+                    kind,
+                    total_bytes,
+                    available_bytes: free_bytes.unwrap_or(0),
+                    filesystem,
+                };
                 StorageEntry {
                     free_bytes,
                     path,
                     summary,
                     breakdown,
+                    mount_summary,
                 }
             })
             .collect();
@@ -1087,6 +1116,9 @@ fn start_hardware_probe(
     f.app._rt.spawn_blocking(move || {
         let mut snap = HardwareProbeSnapshot::default();
         snap.system.aurora_build = env!("CARGO_PKG_VERSION").to_owned();
+        snap.system.update_channel = option_env!("AURORA_UPDATE_CHANNEL")
+            .and_then(hardware_info::UpdateChannel::parse)
+            .unwrap_or(hardware_info::UpdateChannel::Stable);
         #[cfg(target_os = "linux")]
         {
             if let Ok(os_rel) = std::fs::read_to_string("/etc/os-release") {
@@ -1104,6 +1136,26 @@ fn start_hardware_probe(
             snap.system.desktop_compositor = std::env::var("XDG_CURRENT_DESKTOP")
                 .or_else(|_| std::env::var("WAYLAND_DISPLAY"))
                 .unwrap_or_else(|_| "Sway".to_owned());
+            if let Ok(gpu) = std::fs::read_to_string("/sys/class/kgsl/kgsl-3d0/gpu_model")
+                && !gpu.trim().is_empty()
+            {
+                snap.system.mesa_driver = format!("Mesa Turnip ({})", gpu.trim());
+            } else if std::path::Path::new("/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json")
+                .exists()
+            {
+                snap.system.mesa_driver = "Mesa Turnip (Freedreno)".to_owned();
+            }
+            if let Ok(out) = std::process::Command::new("FEXInterpreter")
+                .arg("--version")
+                .output()
+                && out.status.success()
+                && let Ok(raw) = String::from_utf8(out.stdout)
+                && let Some(line) = raw.lines().map(str::trim).find(|l| !l.is_empty())
+            {
+                snap.system.fex_version = line.to_owned();
+            }
+            snap.system.proton_default = client::proton_override()
+                .unwrap_or_else(|| "Automatic".to_owned());
             if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
                 for entry in entries.flatten() {
                     let uevent_path = entry.path().join("uevent");
@@ -1138,6 +1190,7 @@ fn start_hardware_probe(
             );
         }
         debug_assert!(snap.npu.is_read_only());
+        debug_assert!(!snap.npu.writable());
         let _ = tx.send(snap);
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
@@ -1423,6 +1476,151 @@ fn spawn_safe_bt_cmds(
     }
 }
 
+fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
+    let now_secs = net_diag::current_unix_secs().unwrap_or(0);
+    let restricted = bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+        || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Store);
+    let pin_ctrl = bp.settings.pin_controller_mut();
+    pin_ctrl.tick(now_secs);
+    let pin_configured = pin_ctrl.is_configured();
+    let pin_state = pin_ctrl.state();
+    let pin_policy = pin_ctrl.policy();
+    let mut pin_status = match (pin_configured, pin_state) {
+        (false, _) => bi("Not configured", "未设置 PIN 码").to_owned(),
+        (true, family_pin::PinLockState::Locked) => {
+            bi("PIN configured · Locked", "已设置 PIN 码 · 已锁定").to_owned()
+        }
+        (true, family_pin::PinLockState::Unlocked) => {
+            bi("PIN configured · Unlocked", "已设置 PIN 码 · 已解锁").to_owned()
+        }
+        (true, family_pin::PinLockState::CooldownUntil(_)) => {
+            bi("PIN configured · Cooldown active", "已设置 PIN 码 · 冷却保护中").to_owned()
+        }
+    };
+    if restricted {
+        pin_status.push_str(&format!(" · {}", t!("Restricted by Family View PIN")));
+    }
+
+    let mut rows = vec![Row::Info {
+        label: t!("Family View PIN").into(),
+        value: pin_status,
+    }];
+
+    if !pin_configured {
+        rows.push(Row::Button {
+            key: format!("{key_prefix}-set"),
+            icon: icons::KEY,
+            label: t!("Set Family View PIN").into(),
+            danger: false,
+            checked: false,
+            act: act(|bp, _, _| {
+                let now = net_diag::current_unix_secs().unwrap_or(0);
+                bp.open_pin_modal(super::pin_modal::PinModalPurpose::ConfigureNew, now);
+            }),
+        });
+    } else if matches!(pin_state, family_pin::PinLockState::Unlocked) {
+        rows.push(Row::Button {
+            key: format!("{key_prefix}-lock"),
+            icon: icons::LOCK,
+            label: t!("Lock Family View").into(),
+            danger: false,
+            checked: false,
+            act: act(|bp, f, _| {
+                bp.settings.pin_controller_mut().lock();
+                f.actions.push(Action::Toast(t!("Lock Family View").into()));
+            }),
+        });
+        rows.push(Row::Button {
+            key: format!("{key_prefix}-set"),
+            icon: icons::KEY,
+            label: t!("Set Family View PIN").into(),
+            danger: false,
+            checked: false,
+            act: act(|bp, _, _| {
+                let now = net_diag::current_unix_secs().unwrap_or(0);
+                bp.open_pin_modal(super::pin_modal::PinModalPurpose::ConfigureNew, now);
+            }),
+        });
+    } else {
+        rows.push(Row::Button {
+            key: format!("{key_prefix}-unlock"),
+            icon: icons::LOCK_SIMPLE,
+            label: t!("Unlock Family View").into(),
+            danger: false,
+            checked: false,
+            act: act(|bp, _, _| {
+                let now = net_diag::current_unix_secs().unwrap_or(0);
+                bp.open_pin_modal(super::pin_modal::PinModalPurpose::Unlock, now);
+            }),
+        });
+    }
+
+    rows.extend([
+        toggle(
+            format!("{key_prefix}-wake"),
+            bi("Lock on wake from sleep", "休眠唤醒时锁定"),
+            bi(
+                "Require your Family View PIN after waking the handheld from sleep.",
+                "从休眠唤醒掌机时需要输入锁屏 PIN 码。",
+            ),
+            pin_policy.lock_on_wake,
+            act(|bp, _, _| {
+                let ctrl = bp.settings.pin_controller_mut();
+                let mut pol = ctrl.policy();
+                pol.lock_on_wake = !pol.lock_on_wake;
+                ctrl.set_policy(pol);
+            }),
+        ),
+        toggle(
+            format!("{key_prefix}-login"),
+            bi("Lock on startup / sign-in", "开机与登录时锁定"),
+            bi(
+                "Require PIN before entering Big Picture on startup or sign-in.",
+                "开机或登录进入游戏模式前要求验证 PIN 码。",
+            ),
+            pin_policy.lock_on_login,
+            act(|bp, _, _| {
+                let ctrl = bp.settings.pin_controller_mut();
+                let mut pol = ctrl.policy();
+                pol.lock_on_login = !pol.lock_on_login;
+                ctrl.set_policy(pol);
+            }),
+        ),
+        toggle(
+            format!("{key_prefix}-desktop"),
+            bi("Lock when switching to Desktop Mode", "切换至桌面模式时锁定"),
+            bi(
+                "Protect switching out of Game Mode with your Lock Screen PIN.",
+                "离开游戏模式切换到桌面模式时需要验证 PIN 码。",
+            ),
+            pin_policy.lock_on_desktop_switch,
+            act(|bp, _, _| {
+                let ctrl = bp.settings.pin_controller_mut();
+                let mut pol = ctrl.policy();
+                pol.lock_on_desktop_switch = !pol.lock_on_desktop_switch;
+                ctrl.set_policy(pol);
+            }),
+        ),
+        toggle(
+            format!("{key_prefix}-restrict"),
+            bi("Restrict Store & Settings in Family View", "家庭监护限制商店与设置"),
+            bi(
+                "Require PIN unlock to access Store purchases and system settings.",
+                "锁定状态下限制访问商店购买与系统设置页面。",
+            ),
+            pin_policy.restrict_store_and_settings,
+            act(|bp, _, _| {
+                let ctrl = bp.settings.pin_controller_mut();
+                let mut pol = ctrl.policy();
+                pol.restrict_store_and_settings = !pol.restrict_store_and_settings;
+                ctrl.set_policy(pol);
+            }),
+        ),
+    ]);
+
+    rows
+}
+
 fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     let screen = ctx.content_rect().size();
     let flags = *f.app.shared_flags().lock().unwrap();
@@ -1691,9 +1889,11 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let installed_games = &f.app.local.games;
 
+                let locale = hardware_info::DisplayLocale::current();
                 for (drive_idx, entry) in entries.iter().enumerate() {
                     let bd = &entry.breakdown;
                     let drive_id = format!("drive-{drive_idx}");
+                    let drive_label = entry.mount_summary.kind.label(locale);
                     let drive_games: Vec<local::storage_ops::GameStorageEntry> = installed_games
                         .iter()
                         .filter(|g| g.library == entry.path)
@@ -1708,16 +1908,27 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                             dlc_bytes: 0,
                         })
                         .collect();
+                    let drive_kind = match entry.mount_summary.kind {
+                        hardware_info::StorageKind::InternalStorage => {
+                            local::storage_ops::StorageDriveKind::InternalUfsNvme
+                        }
+                        hardware_info::StorageKind::MicroSd => {
+                            local::storage_ops::StorageDriveKind::MicroSd
+                        }
+                        hardware_info::StorageKind::ExternalUsb => {
+                            local::storage_ops::StorageDriveKind::ExternalUsb
+                        }
+                    };
                     let drive_info = local::storage_ops::StorageDriveInfo {
                         id: drive_id,
                         label: entry.path.display().to_string(),
                         mount_point: entry.path.clone(),
-                        kind: local::storage_ops::StorageDriveKind::InternalUfsNvme,
-                        total_bytes: bd.total_accounted_bytes(),
+                        kind: drive_kind,
+                        total_bytes: entry.mount_summary.total_bytes.max(bd.total_accounted_bytes()),
                         available_bytes: entry.free_bytes.unwrap_or(0),
                         writable: true,
                         mounted: true,
-                        filesystem: String::new(),
+                        filesystem: entry.mount_summary.filesystem.clone(),
                     };
                     let ops_summary = local::storage_ops::DriveStorageSummary::compute(&drive_info, &drive_games);
                     let usage_pct = (ops_summary.usage_fraction() * 100.0).round() as u32;
@@ -1733,7 +1944,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         t!("Storage breakdown"),
                         bi("Games", "游戏"),
                         ui::bytes(bd.games_bytes),
-                        bi("Shaders", "着色器"),
+                        t!("Shader cache"),
                         ui::bytes(bd.shader_cache_bytes),
                         bi("Compatdata", "兼容层"),
                         ui::bytes(bd.compat_prefixes_bytes),
@@ -1742,6 +1953,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         label: entry.path.display().to_string(),
                         detail: breakdown_detail,
                         segments,
+                    });
+                    out.push(Row::Info {
+                        label: format!("{} · {drive_label}", t!("Shader cache")),
+                        value: ui::bytes(bd.shader_cache_bytes),
+                    });
+                    out.push(Row::Info {
+                        label: format!("{} · {drive_label}", t!("Drive health")),
+                        value: entry.mount_summary.format_drive_health_badge(locale),
                     });
                 }
 
@@ -2562,138 +2781,46 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     flag(|x| &mut x.close_to_tray),
                 ),
             ]);
-            // Stage 2: Family View / Lock Screen PIN settings (family_pin.rs).
-            let pin_ctrl = bp
-                .settings
-                .pin_controller
-                .get_or_insert_with(family_pin::PinLockController::unconfigured);
-            let pin_configured = pin_ctrl.is_configured();
-            let pin_state = pin_ctrl.state();
-            let pin_policy = pin_ctrl.policy();
-            let pin_status = match (pin_configured, pin_state) {
-                (false, _) => bi("Not configured", "未设置 PIN 码"),
-                (true, family_pin::PinLockState::Locked) => bi("PIN configured · Locked", "已设置 PIN 码 · 已锁定"),
-                (true, family_pin::PinLockState::Unlocked) => bi("PIN configured · Unlocked", "已设置 PIN 码 · 已解锁"),
-                (true, family_pin::PinLockState::CooldownUntil(_)) => {
-                    bi("PIN configured · Cooldown active", "已设置 PIN 码 · 冷却保护中")
-                }
-            };
-            out.extend([
-                Row::Info {
-                    label: bi("Family View & Lock Screen PIN", "家庭监护与锁屏 PIN 码").into(),
-                    value: pin_status.into(),
+            // Stage 2: Family View / Lock Screen PIN settings (family_pin.rs + Contract E).
+            out.extend(family_pin_rows(bp, "acct-pin"));
+            out.push(Row::Button {
+                key: "acct-signout".into(),
+                icon: icons::SIGN_OUT,
+                label: if armed {
+                    t!("Select again to sign out").to_string()
+                } else {
+                    t!("Sign out of account").to_string()
                 },
-                toggle(
-                    "acct-pin-wake",
-                    bi("Lock on wake from sleep", "休眠唤醒时锁定"),
-                    bi(
-                        "Require your Family View PIN after waking the handheld from sleep.",
-                        "从休眠唤醒掌机时需要输入锁屏 PIN 码。",
-                    ),
-                    pin_policy.lock_on_wake,
-                    act(|bp, _, _| {
-                        let ctrl = bp
-                            .settings
-                            .pin_controller
-                            .get_or_insert_with(family_pin::PinLockController::unconfigured);
-                        let mut pol = ctrl.policy();
-                        pol.lock_on_wake = !pol.lock_on_wake;
-                        ctrl.set_policy(pol);
-                    }),
-                ),
-                toggle(
-                    "acct-pin-login",
-                    bi("Lock on startup / sign-in", "开机与登录时锁定"),
-                    bi(
-                        "Require PIN before entering Big Picture on startup or sign-in.",
-                        "开机或登录进入游戏模式前要求验证 PIN 码。",
-                    ),
-                    pin_policy.lock_on_login,
-                    act(|bp, _, _| {
-                        let ctrl = bp
-                            .settings
-                            .pin_controller
-                            .get_or_insert_with(family_pin::PinLockController::unconfigured);
-                        let mut pol = ctrl.policy();
-                        pol.lock_on_login = !pol.lock_on_login;
-                        ctrl.set_policy(pol);
-                    }),
-                ),
-                toggle(
-                    "acct-pin-desktop",
-                    bi("Lock when switching to Desktop Mode", "切换至桌面模式时锁定"),
-                    bi(
-                        "Protect switching out of Game Mode with your Lock Screen PIN.",
-                        "离开游戏模式切换到桌面模式时需要验证 PIN 码。",
-                    ),
-                    pin_policy.lock_on_desktop_switch,
-                    act(|bp, _, _| {
-                        let ctrl = bp
-                            .settings
-                            .pin_controller
-                            .get_or_insert_with(family_pin::PinLockController::unconfigured);
-                        let mut pol = ctrl.policy();
-                        pol.lock_on_desktop_switch = !pol.lock_on_desktop_switch;
-                        ctrl.set_policy(pol);
-                    }),
-                ),
-                toggle(
-                    "acct-pin-restrict",
-                    bi("Restrict Store & Settings in Family View", "家庭监护限制商店与设置"),
-                    bi(
-                        "Require PIN unlock to access Store purchases and system settings.",
-                        "锁定状态下限制访问商店购买与系统设置页面。",
-                    ),
-                    pin_policy.restrict_store_and_settings,
-                    act(|bp, _, _| {
-                        let ctrl = bp
-                            .settings
-                            .pin_controller
-                            .get_or_insert_with(family_pin::PinLockController::unconfigured);
-                        let mut pol = ctrl.policy();
-                        pol.restrict_store_and_settings = !pol.restrict_store_and_settings;
-                        ctrl.set_policy(pol);
-                    }),
-                ),
-                Row::Button {
-                    key: "acct-signout".into(),
-                    icon: icons::SIGN_OUT,
-                    label: if armed {
-                        t!("Select again to sign out").to_string()
-                    } else {
-                        t!("Sign out of account").to_string()
-                    },
-                    danger: true,
-                    checked: false,
-                    act: act(move |bp, f, ctx| {
-                        let live_ctx = ConfirmContext {
-                            account: f.app.state.steam_id,
-                            active_download: active_download_id(&f.app.state),
-                            playing: f.app.state.playing,
-                            power_availability: None,
-                        };
-                        if armed {
-                            let confirmed = bp.settings.signout_guard.as_mut().is_some_and(|guard| {
-                                guard.set_focus(ConfirmFocus::Confirm);
-                                guard.try_confirm(live_ctx) == Some(DestructiveAction::SignOut)
-                            });
-                            bp.settings.confirm_until = 0.0;
-                            bp.settings.signout_guard = None;
-                            if confirmed {
-                                bp.leave(ctx);
-                                if !f.app.demo {
-                                    f.app.client.send(Command::LogOut);
-                                }
+                danger: true,
+                checked: false,
+                act: act(move |bp, f, ctx| {
+                    let live_ctx = ConfirmContext {
+                        account: f.app.state.steam_id,
+                        active_download: active_download_id(&f.app.state),
+                        playing: f.app.state.playing,
+                        power_availability: None,
+                    };
+                    if armed {
+                        let confirmed = bp.settings.signout_guard.as_mut().is_some_and(|guard| {
+                            guard.set_focus(ConfirmFocus::Confirm);
+                            guard.try_confirm(live_ctx) == Some(DestructiveAction::SignOut)
+                        });
+                        bp.settings.confirm_until = 0.0;
+                        bp.settings.signout_guard = None;
+                        if confirmed {
+                            bp.leave(ctx);
+                            if !f.app.demo {
+                                f.app.client.send(Command::LogOut);
                             }
-                        } else {
-                            let mut guard = ConfirmModal::open(DestructiveAction::SignOut);
-                            let _ = guard.review(live_ctx);
-                            bp.settings.signout_guard = Some(guard);
-                            bp.settings.confirm_until = f.now + 4.0;
                         }
-                    }),
-                },
-            ]);
+                    } else {
+                        let mut guard = ConfirmModal::open(DestructiveAction::SignOut);
+                        let _ = guard.review(live_ctx);
+                        bp.settings.signout_guard = Some(guard);
+                        bp.settings.confirm_until = f.now + 4.0;
+                    }
+                }),
+            });
             out
         }
         #[cfg(target_os = "linux")]
@@ -2837,10 +2964,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     }
                 }),
             });
-            // Stage 2: Strictly read-only Hardware / Battery / NPU telemetry (hardware_info.rs).
+            // Stage 2: Strictly read-only System Diagnostics / Battery / NPU telemetry (hardware_info.rs).
             // Redline: Odin3 NPU Power 0.1.1 is strictly read-only; never writes to /run/vela-npu/power/.
             let locale = hardware_info::DisplayLocale::current();
             if let Some((_, hw)) = &bp.settings.hw_probe {
+                out.push(Row::Info {
+                    label: t!("System diagnostics (read-only)").into(),
+                    value: hw.system.update_channel.label(locale).into(),
+                });
                 for (lbl, val) in hw.system.format_rows(locale) {
                     if val != "Unknown" && val != "未知" {
                         out.push(Row::Info { label: lbl.into(), value: val });
@@ -2849,6 +2980,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 if hw.battery.health_percent().is_some()
                     || hw.battery.watts().is_some()
                     || hw.battery.cycle_count.is_some()
+                    || hw.battery.temperature_celsius().is_some()
                 {
                     out.push(Row::Info {
                         label: bi("Battery health", "电池健康状态").into(),
@@ -2856,15 +2988,21 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     });
                 }
                 debug_assert!(hw.npu.is_read_only());
+                debug_assert!(!hw.npu.writable());
                 out.push(Row::Info {
-                    label: t!("Hardware / NPU Telemetry (Read-Only)").into(),
+                    label: t!("NPU power status (read-only)").into(),
                     value: hw.npu.format_summary(locale),
                 });
             } else {
+                out.push(Row::Info {
+                    label: t!("System diagnostics (read-only)").into(),
+                    value: bi("Loading…", "加载中…").into(),
+                });
                 let npu_summary = hardware_info::ReadOnlyNpuSummary::default();
                 debug_assert!(npu_summary.is_read_only());
+                debug_assert!(!npu_summary.writable());
                 out.push(Row::Info {
-                    label: t!("Hardware / NPU Telemetry (Read-Only)").into(),
+                    label: t!("NPU power status (read-only)").into(),
                     value: npu_summary.format_summary(locale),
                 });
             }
@@ -3801,101 +3939,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             });
             out
         }
-        SECURITY => {
-            let pin_ctrl = bp
-                .settings
-                .pin_controller
-                .get_or_insert_with(family_pin::PinLockController::unconfigured);
-            let pin_configured = pin_ctrl.is_configured();
-            let pin_state = pin_ctrl.state();
-            let pin_policy = pin_ctrl.policy();
-            let pin_status = match (pin_configured, pin_state) {
-                (false, _) => bi("Not configured", "未设置 PIN 码"),
-                (true, family_pin::PinLockState::Locked) => bi("PIN configured · Locked", "已设置 PIN 码 · 已锁定"),
-                (true, family_pin::PinLockState::Unlocked) => bi("PIN configured · Unlocked", "已设置 PIN 码 · 已解锁"),
-                (true, family_pin::PinLockState::CooldownUntil(_)) => {
-                    bi("PIN configured · Cooldown active", "已设置 PIN 码 · 冷却保护中")
-                }
-            };
-            vec![
-                Row::Info {
-                    label: t!("Security").into(),
-                    value: pin_status.into(),
-                },
-                toggle(
-                    "sec-pin-wake",
-                    bi("Lock on wake from sleep", "休眠唤醒时锁定"),
-                    bi(
-                        "Require your Family View PIN after waking the handheld from sleep.",
-                        "从休眠唤醒掌机时需要输入锁屏 PIN 码。",
-                    ),
-                    pin_policy.lock_on_wake,
-                    act(|bp, _, _| {
-                        let ctrl = bp
-                            .settings
-                            .pin_controller
-                            .get_or_insert_with(family_pin::PinLockController::unconfigured);
-                        let mut pol = ctrl.policy();
-                        pol.lock_on_wake = !pol.lock_on_wake;
-                        ctrl.set_policy(pol);
-                    }),
-                ),
-                toggle(
-                    "sec-pin-login",
-                    bi("Lock on startup / sign-in", "开机与登录时锁定"),
-                    bi(
-                        "Require PIN before entering Big Picture on startup or sign-in.",
-                        "开机或登录进入游戏模式前要求验证 PIN 码。",
-                    ),
-                    pin_policy.lock_on_login,
-                    act(|bp, _, _| {
-                        let ctrl = bp
-                            .settings
-                            .pin_controller
-                            .get_or_insert_with(family_pin::PinLockController::unconfigured);
-                        let mut pol = ctrl.policy();
-                        pol.lock_on_login = !pol.lock_on_login;
-                        ctrl.set_policy(pol);
-                    }),
-                ),
-                toggle(
-                    "sec-pin-desktop",
-                    bi("Lock when switching to Desktop Mode", "切换至桌面模式时锁定"),
-                    bi(
-                        "Protect switching out of Game Mode with your Lock Screen PIN.",
-                        "离开游戏模式切换到桌面模式时需要验证 PIN 码。",
-                    ),
-                    pin_policy.lock_on_desktop_switch,
-                    act(|bp, _, _| {
-                        let ctrl = bp
-                            .settings
-                            .pin_controller
-                            .get_or_insert_with(family_pin::PinLockController::unconfigured);
-                        let mut pol = ctrl.policy();
-                        pol.lock_on_desktop_switch = !pol.lock_on_desktop_switch;
-                        ctrl.set_policy(pol);
-                    }),
-                ),
-                toggle(
-                    "sec-pin-restrict",
-                    bi("Restrict Store & Settings in Family View", "家庭监护限制商店与设置"),
-                    bi(
-                        "Require PIN unlock to access Store purchases and system settings.",
-                        "锁定状态下限制访问商店购买与系统设置页面。",
-                    ),
-                    pin_policy.restrict_store_and_settings,
-                    act(|bp, _, _| {
-                        let ctrl = bp
-                            .settings
-                            .pin_controller
-                            .get_or_insert_with(family_pin::PinLockController::unconfigured);
-                        let mut pol = ctrl.policy();
-                        pol.restrict_store_and_settings = !pol.restrict_store_and_settings;
-                        ctrl.set_policy(pol);
-                    }),
-                ),
-            ]
-        }
+        SECURITY => family_pin_rows(bp, "sec-pin"),
         _ => {
             let lang = i18n::language();
             let langs = i18n::Lang::ALL;
@@ -5283,5 +5327,38 @@ mod tests {
         let skew = format_clock_diag_status(&bp);
         assert!(skew.contains("-120s"));
         assert!(skew.contains("HTTP Date OK"));
+    }
+
+    #[test]
+    fn family_pin_controller_mut_initializes_and_locks_when_configured() {
+        let mut st = SettingsState::default();
+        let ctrl = st.pin_controller_mut();
+        assert!(!ctrl.is_configured());
+        assert_eq!(ctrl.state(), family_pin::PinLockState::Unlocked);
+
+        let pin = family_pin::PinCode::from_digits("1234").expect("valid 4-digit pin");
+        ctrl.set_pin(&pin);
+        assert!(ctrl.is_configured());
+        ctrl.lock();
+        assert_eq!(ctrl.state(), family_pin::PinLockState::Locked);
+    }
+
+    #[test]
+    fn storage_entry_drive_health_and_shader_cache_breakdown_are_consistent() {
+        let mount = hardware_info::StorageMountSummary {
+            label: "/run/media/mmcblk0p1/SteamLibrary".into(),
+            mount_point: "/run/media/mmcblk0p1/SteamLibrary".into(),
+            kind: hardware_info::classify_storage_kind(std::path::Path::new(
+                "/run/media/mmcblk0p1/SteamLibrary",
+            )),
+            total_bytes: 512_000_000_000,
+            available_bytes: 256_000_000_000,
+            filesystem: "btrfs".into(),
+        };
+        assert_eq!(mount.kind, hardware_info::StorageKind::MicroSd);
+        assert_eq!(mount.health_level(), hardware_info::DriveHealthLevel::Healthy);
+        let badge = mount.format_drive_health_badge(hardware_info::DisplayLocale::En);
+        assert!(badge.contains("Healthy"));
+        assert!(badge.contains("btrfs"));
     }
 }
