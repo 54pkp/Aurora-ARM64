@@ -4,10 +4,12 @@
  */
 #define _GNU_SOURCE
 #include <drm_fourcc.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -103,7 +105,7 @@ static void emit_optional(const char *name, uint64_t value)
         printf("\"%s\":%" PRIu64 ",", name, value);
 }
 
-static bool snapshot(int fd, uint32_t id, uint32_t internal)
+static bool snapshot(int fd, uint32_t id, uint32_t internal, uint64_t sample_ts_ns, bool multi_sample)
 {
     struct plane p, after;
     if (!read_plane(fd, id, &p))
@@ -113,7 +115,7 @@ static bool snapshot(int fd, uint32_t id, uint32_t internal)
 
     drmModeFB2Ptr fb = drmModeGetFB2(fd, p.fb);
     /* Non-master clients without privileges receive no GEM handles.
-     * This is a one-shot process. close(fd) releases any handles. */
+     * This is a bounded read-only process; close(fd) releases any handles. */
     bool stable = read_plane(fd, id, &after) && p.fb == after.fb &&
         p.crtc == after.crtc && p.rotation == after.rotation &&
         p.w == after.w && p.h == after.h && p.x == after.x && p.y == after.y &&
@@ -126,15 +128,23 @@ static bool snapshot(int fd, uint32_t id, uint32_t internal)
             drmModeFreeFB2(fb);
         return false;
     }
+    uint64_t t_ns = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
     const char *type = p.type == DRM_PLANE_TYPE_PRIMARY ? "primary" :
         p.type == DRM_PLANE_TYPE_OVERLAY ? "overlay" :
         p.type == DRM_PLANE_TYPE_CURSOR ? "cursor" : "unknown";
-    printf("{\"t_ns\":%" PRIu64 ",\"plane\":%u,\"type\":\"%s\","
-           "\"crtc\":%u,\"fb\":%u,\"stable\":%s,\"rotation_mask\":%" PRIu64 ","
-           "\"source_xywh\":[%.4f,%.4f,%.4f,%.4f],\"destination\":[%u,%u],",
-           (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec,
-           id, type, p.crtc, p.fb, stable ? "true" : "false", p.rotation,
-           p.x / 65536., p.y / 65536., p.w / 65536., p.h / 65536., p.width, p.height);
+    if (multi_sample) {
+        printf("{\"t_ns\":%" PRIu64 ",\"sample_ts_ns\":%" PRIu64 ",\"plane\":%u,\"type\":\"%s\","
+               "\"crtc\":%u,\"fb\":%u,\"fb_id\":%u,\"stable\":%s,\"rotation_mask\":%" PRIu64 ","
+               "\"source_xywh\":[%.4f,%.4f,%.4f,%.4f],\"destination\":[%u,%u],",
+               t_ns, sample_ts_ns, id, type, p.crtc, p.fb, p.fb, stable ? "true" : "false", p.rotation,
+               p.x / 65536., p.y / 65536., p.w / 65536., p.h / 65536., p.width, p.height);
+    } else {
+        printf("{\"t_ns\":%" PRIu64 ",\"plane\":%u,\"type\":\"%s\","
+               "\"crtc\":%u,\"fb\":%u,\"stable\":%s,\"rotation_mask\":%" PRIu64 ","
+               "\"source_xywh\":[%.4f,%.4f,%.4f,%.4f],\"destination\":[%u,%u],",
+               t_ns, id, type, p.crtc, p.fb, stable ? "true" : "false", p.rotation,
+               p.x / 65536., p.y / 65536., p.w / 65536., p.h / 65536., p.width, p.height);
+    }
     printf("\"origin\":[%" PRId32 ",%" PRId32 "],\"panel_crtc\":%u,",
            p.dst_x, p.dst_y, internal);
     emit_optional("zpos", p.zpos);
@@ -392,13 +402,58 @@ static bool panel_modes(int fd, uint32_t internal, uint32_t connector)
     return ok;
 }
 
+static bool parse_u32_range(const char *s, uint32_t min_v, uint32_t max_v, uint32_t *out)
+{
+    if (!s || !*s || s[0] == '-')
+        return false;
+    char *end = NULL;
+    errno = 0;
+    unsigned long v = strtoul(s, &end, 10);
+    if (errno || !end || *end != '\0' || v < min_v || v > max_v)
+        return false;
+    *out = (uint32_t)v;
+    return true;
+}
+
 int main(int argc, char **argv)
 {
-    bool caps = argc == 2 && !strcmp(argv[1], "--color-caps");
-    bool modes = argc == 2 && !strcmp(argv[1], "--panel-modes");
-    if (argc != 1 && !caps && !modes) {
-        fputs("usage: odin3-planes [--color-caps|--panel-modes]\n", stderr);
-        return 2;
+    bool caps = false;
+    bool modes = false;
+    bool multi_sample = false;
+    uint32_t samples = 1;
+    uint32_t interval_ms = 16;
+
+    if (argc == 2 && !strcmp(argv[1], "--color-caps")) {
+        caps = true;
+    } else if (argc == 2 && !strcmp(argv[1], "--panel-modes")) {
+        modes = true;
+    } else if (argc > 1) {
+        bool saw_samples = false;
+        bool saw_interval = false;
+        for (int i = 1; i < argc; ++i) {
+            if (!strcmp(argv[i], "--samples") && i + 1 < argc && !saw_samples) {
+                if (!parse_u32_range(argv[++i], 1, 120, &samples)) {
+                    fputs("invalid --samples (expected 1..120)\n", stderr);
+                    return 2;
+                }
+                saw_samples = true;
+                multi_sample = true;
+            } else if (!strcmp(argv[i], "--interval-ms") && i + 1 < argc && !saw_interval) {
+                if (!parse_u32_range(argv[++i], 1, 1000, &interval_ms)) {
+                    fputs("invalid --interval-ms (expected 1..1000)\n", stderr);
+                    return 2;
+                }
+                saw_interval = true;
+                multi_sample = true;
+            } else {
+                fputs("usage: odin3-planes [--color-caps|--panel-modes|--samples N [--interval-ms M]]\n", stderr);
+                return 2;
+            }
+        }
+        if (!saw_samples) {
+            fputs("usage: odin3-planes [--color-caps|--panel-modes|--samples N [--interval-ms M]]\n", stderr);
+            return 2;
+        }
     }
     if (geteuid() == 0 || access("/sys/class/drm/card1-DSI-1/status", R_OK)) {
         fputs("Requires an unprivileged user and the Odin panel connector.\n", stderr);
@@ -428,8 +483,32 @@ int main(int argc, char **argv)
         return ok ? 0 : 1;
     }
     bool ok = true;
-    for (uint32_t i = 0; i < list->count_planes; i++)
-        ok &= snapshot(fd, list->planes[i], internal);
+    struct timespec next_ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &next_ts)) {
+        drmModeFreePlaneResources(list);
+        close(fd);
+        return 1;
+    }
+    for (uint32_t s = 0; s < samples; ++s) {
+        struct timespec sample_ts;
+        if (clock_gettime(CLOCK_MONOTONIC, &sample_ts)) {
+            ok = false;
+            break;
+        }
+        uint64_t sample_ts_ns =
+            (uint64_t)sample_ts.tv_sec * UINT64_C(1000000000) + (uint64_t)sample_ts.tv_nsec;
+        for (uint32_t i = 0; i < list->count_planes; i++)
+            ok &= snapshot(fd, list->planes[i], internal, sample_ts_ns, multi_sample);
+        if (s + 1 < samples) {
+            uint64_t add_ns = (uint64_t)interval_ms * UINT64_C(1000000);
+            uint64_t next_ns =
+                (uint64_t)next_ts.tv_sec * UINT64_C(1000000000) + (uint64_t)next_ts.tv_nsec + add_ns;
+            next_ts.tv_sec = (time_t)(next_ns / UINT64_C(1000000000));
+            next_ts.tv_nsec = (long)(next_ns % UINT64_C(1000000000));
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_ts, NULL) == EINTR) {
+            }
+        }
+    }
     if (panel_crtc(fd, NULL) != internal)
         ok = false;
     drmModeFreePlaneResources(list);

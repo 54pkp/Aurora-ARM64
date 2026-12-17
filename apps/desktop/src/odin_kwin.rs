@@ -921,11 +921,14 @@ pub(crate) enum DirectScanoutState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct DrmPlaneSnapshot {
     pub t_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_ts_ns: Option<u64>,
     pub plane: u32,
     #[serde(rename = "type")]
     pub plane_type: String,
     pub crtc: u32,
     pub panel_crtc: u32,
+    #[serde(alias = "fb_id")]
     pub fb: u32,
     pub stable: bool,
     pub rotation_mask: u64,
@@ -1497,9 +1500,575 @@ pub(crate) fn parse_gpu_busy_pct(raw: &str) -> Option<f64> {
     (0.0..=100.0).contains(&pct).then(|| (pct * 10.0).round() / 10.0)
 }
 
+/// Parsed options for `--odin-kwin-telemetry`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TelemetryCliOptions {
+    pub planes_path: Option<PathBuf>,
+    pub baseline_path: Option<PathBuf>,
+    pub attach: bool,
+    pub wayland_socket: Option<String>,
+    pub duration_ms: u64,
+    pub compositor: CompositorKind,
+    pub hz: u16,
+    pub headless: bool,
+}
+
+impl TelemetryCliOptions {
+    pub(crate) fn parse(args: &[impl AsRef<OsStr>]) -> Result<Self> {
+        let mut iter = args.iter().map(|s| s.as_ref().to_str()).peekable();
+        let mut opts = Self {
+            planes_path: None,
+            baseline_path: None,
+            attach: false,
+            wayland_socket: None,
+            duration_ms: 3_000,
+            compositor: CompositorKind::Kwin,
+            hz: 120,
+            headless: false,
+        };
+        while let Some(arg) = iter.next() {
+            match arg {
+                Some("--planes") => {
+                    let p = iter.next().flatten().ok_or("missing --planes path")?;
+                    opts.planes_path = Some(PathBuf::from(p));
+                }
+                Some("--sway-baseline") => {
+                    let p = iter.next().flatten().ok_or("missing --sway-baseline path")?;
+                    opts.baseline_path = Some(PathBuf::from(p));
+                }
+                Some("--attach") => {
+                    opts.attach = true;
+                    if let Some(Some(next)) = iter.peek().copied() {
+                        if !next.starts_with("--") {
+                            let sock = iter.next().flatten().ok_or("missing --attach socket")?;
+                            if !is_safe_socket_name(sock) {
+                                return Err("invalid --attach Wayland socket name".into());
+                            }
+                            opts.wayland_socket = Some(sock.to_owned());
+                        }
+                    }
+                }
+                Some("--duration-ms") => {
+                    let raw = iter.next().flatten().ok_or("missing --duration-ms value")?;
+                    let ms: u64 = raw.parse().map_err(|_| "invalid --duration-ms value")?;
+                    if !(100..=60_000).contains(&ms) {
+                        return Err("--duration-ms must be between 100 and 60000".into());
+                    }
+                    opts.duration_ms = ms;
+                }
+                Some("--compositor") => {
+                    let raw = iter.next().flatten().ok_or("missing --compositor value")?;
+                    opts.compositor = match raw {
+                        "kwin" => CompositorKind::Kwin,
+                        "sway" => CompositorKind::Sway,
+                        "sway-vk" => CompositorKind::SwayVk,
+                        _ => return Err("--compositor must be kwin, sway, or sway-vk".into()),
+                    };
+                }
+                Some("--60hz") => opts.hz = 60,
+                Some("--120hz") => opts.hz = 120,
+                Some("--virtual") => opts.headless = true,
+                _ => return Err("unknown --odin-kwin-telemetry option".into()),
+            }
+        }
+        Ok(opts)
+    }
+}
+
+/// Bitmask constants matching `wp_presentation_feedback::Kind`.
+pub(crate) const WP_PRESENT_VSYNC: u32 = 0x1;
+pub(crate) const WP_PRESENT_HW_CLOCK: u32 = 0x2;
+pub(crate) const WP_PRESENT_HW_COMPLETION: u32 = 0x4;
+pub(crate) const WP_PRESENT_ZERO_COPY: u32 = 0x8;
+
+/// Cross-platform accumulator for `wp_presentation_feedback` timestamps & flags.
+#[derive(Clone, Debug)]
+pub(crate) struct PresentationAccumulator {
+    expected_period_ns: u64,
+    last_present_ns: Option<u64>,
+    pub first_present_ns: Option<u64>,
+    pub intervals_ns: Vec<u64>,
+    pub frames: FrameCounters,
+}
+
+impl PresentationAccumulator {
+    pub(crate) fn new(hz: u16) -> Self {
+        let hz = u64::from(hz.max(1));
+        Self {
+            expected_period_ns: 1_000_000_000 / hz,
+            last_present_ns: None,
+            first_present_ns: None,
+            intervals_ns: Vec::new(),
+            frames: FrameCounters::default(),
+        }
+    }
+
+    pub(crate) fn on_submitted(&mut self) {
+        self.frames.submitted = self.frames.submitted.saturating_add(1);
+    }
+
+    pub(crate) fn on_presented(&mut self, ts_ns: u64, kind_bits: u32) {
+        self.frames.presented = self.frames.presented.saturating_add(1);
+        if kind_bits & WP_PRESENT_VSYNC != 0 {
+            self.frames.vsync = self.frames.vsync.saturating_add(1);
+        }
+        if (kind_bits & WP_PRESENT_HW_CLOCK != 0) && (kind_bits & WP_PRESENT_HW_COMPLETION != 0) {
+            self.frames.hardware = self.frames.hardware.saturating_add(1);
+        }
+        if kind_bits & WP_PRESENT_ZERO_COPY != 0 {
+            self.frames.zero_copy = self.frames.zero_copy.saturating_add(1);
+        }
+        if self.first_present_ns.is_none() {
+            self.first_present_ns = Some(ts_ns);
+        }
+        if let Some(prev) = self.last_present_ns {
+            if ts_ns > prev {
+                let dt = ts_ns - prev;
+                self.intervals_ns.push(dt);
+                let long_threshold = self.expected_period_ns.saturating_mul(3) / 2;
+                if dt > long_threshold {
+                    self.frames.long_intervals = self.frames.long_intervals.saturating_add(1);
+                    let slots = (dt + self.expected_period_ns / 2) / self.expected_period_ns.max(1);
+                    self.frames.missed_slots = self
+                        .frames
+                        .missed_slots
+                        .saturating_add(slots.saturating_sub(1));
+                }
+            }
+        }
+        self.last_present_ns = Some(ts_ns);
+    }
+
+    pub(crate) fn on_discarded(&mut self) {
+        self.frames.discarded = self.frames.discarded.saturating_add(1);
+        self.frames.dropped = self
+            .frames
+            .discarded
+            .saturating_add(self.frames.timed_out);
+    }
+
+    pub(crate) fn window_ns(&self) -> Option<[u64; 2]> {
+        Some([self.first_present_ns?, self.last_present_ns?])
+    }
+}
+
+/// Partition multi-sample `odin3-planes` NDJSON rows into per-snapshot batches.
+pub(crate) fn group_plane_samples(rows: &[DrmPlaneSnapshot]) -> Vec<Vec<DrmPlaneSnapshot>> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut batches: Vec<Vec<DrmPlaneSnapshot>> = Vec::new();
+    let mut current: Vec<DrmPlaneSnapshot> = Vec::new();
+    let mut current_sample_ts: Option<u64> = None;
+    let mut seen_planes = std::collections::HashSet::new();
+    let mut last_t_ns: u64 = 0;
+
+    for row in rows {
+        let start_new = if let Some(sts) = row.sample_ts_ns {
+            current_sample_ts.is_some_and(|prev| prev != sts)
+        } else {
+            !current.is_empty()
+                && (seen_planes.contains(&row.plane)
+                    || row.t_ns.abs_diff(last_t_ns) > 2_000_000)
+        };
+        if start_new && !current.is_empty() {
+            batches.push(std::mem::take(&mut current));
+            seen_planes.clear();
+        }
+        current_sample_ts = row.sample_ts_ns;
+        seen_planes.insert(row.plane);
+        last_t_ns = row.t_ns;
+        current.push(row.clone());
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+/// Classify each snapshot batch from multi-sample `odin3-planes` output.
+pub(crate) fn classify_live_plane_samples(
+    rows: &[DrmPlaneSnapshot],
+    window_ns: Option<[u64; 2]>,
+) -> Vec<PlaneSampleKind> {
+    group_plane_samples(rows)
+        .into_iter()
+        .map(|batch| {
+            let primary = classify_drm_planes(&batch, [LOGICAL_WIDTH, LOGICAL_HEIGHT], 0, window_ns);
+            if matches!(primary, PlaneSampleKind::Different) {
+                // Also recognize pre-rotated 1080x1920 primary scanout and
+                // hardware-scaled rotated primary scanout (bw <= 1920 && bh <= 1088).
+                let pre_rot = classify_drm_planes(
+                    &batch,
+                    [PANEL_PHYS_WIDTH, PANEL_PHYS_HEIGHT],
+                    3,
+                    window_ns,
+                );
+                if matches!(pre_rot, PlaneSampleKind::PreRotatedPrimary(_)) {
+                    return pre_rot;
+                }
+                if let Some(p) = batch.iter().find(|r| {
+                    r.plane_type == "primary"
+                        && r.stable
+                        && r.fb != 0
+                        && r.origin == [0, 0]
+                        && r.destination == [PANEL_PHYS_WIDTH, PANEL_PHYS_HEIGHT]
+                        && matches!(r.rotation_mask, DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270)
+                        && r.buffer.is_some_and(|[bw, bh]| bw > 0 && bh > 0 && bw <= LOGICAL_WIDTH && bh <= 1088)
+                }) {
+                    if let Some(fourcc) = p.fourcc.as_ref() {
+                        return PlaneSampleKind::RotatedPrimary(PlaneSignature {
+                            crtc: p.crtc,
+                            plane: p.plane,
+                            rotation_mask: p.rotation_mask,
+                            fourcc: fourcc.clone(),
+                            modifier: p.modifier.clone(),
+                            fb: p.fb,
+                        });
+                    }
+                }
+            }
+            primary
+        })
+        .collect()
+}
+
 // ============================================================================
 // Linux ARM64 Standalone Supervisor & CLI Handlers
 // ============================================================================
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod live_telemetry {
+    use super::*;
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::time::Instant;
+    use wayland_client::{
+        Connection, Dispatch, QueueHandle, WEnum, delegate_noop,
+        globals::{GlobalListContents, registry_queue_init},
+        protocol::{
+            wl_buffer, wl_callback, wl_compositor, wl_region, wl_registry, wl_shm, wl_shm_pool,
+            wl_surface,
+        },
+    };
+    use wayland_protocols::wp::presentation_time::client::{
+        wp_presentation, wp_presentation_feedback,
+    };
+    use wayland_protocols_wlr::layer_shell::v1::client::{
+        zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
+        zwlr_layer_surface_v1::{self as layer_surface, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
+    };
+
+    struct ProbeState {
+        clock_id: Option<u32>,
+        configured: bool,
+        closed: bool,
+        frame_ready: bool,
+        acc: PresentationAccumulator,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ProbeState {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    delegate_noop!(ProbeState: ignore wl_compositor::WlCompositor);
+    delegate_noop!(ProbeState: ignore wl_region::WlRegion);
+    delegate_noop!(ProbeState: ignore wl_surface::WlSurface);
+    delegate_noop!(ProbeState: ignore wl_shm::WlShm);
+    delegate_noop!(ProbeState: ignore wl_shm_pool::WlShmPool);
+    delegate_noop!(ProbeState: ignore wl_buffer::WlBuffer);
+    delegate_noop!(ProbeState: ignore ZwlrLayerShellV1);
+
+    impl Dispatch<ZwlrLayerSurfaceV1, ()> for ProbeState {
+        fn event(
+            state: &mut Self,
+            layer: &ZwlrLayerSurfaceV1,
+            event: layer_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                layer_surface::Event::Configure { serial, .. } => {
+                    layer.ack_configure(serial);
+                    state.configured = true;
+                }
+                layer_surface::Event::Closed => {
+                    state.closed = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<wl_callback::WlCallback, ()> for ProbeState {
+        fn event(
+            state: &mut Self,
+            _: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                state.frame_ready = true;
+            }
+        }
+    }
+
+    impl Dispatch<wp_presentation::WpPresentation, ()> for ProbeState {
+        fn event(
+            state: &mut Self,
+            _: &wp_presentation::WpPresentation,
+            event: wp_presentation::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wp_presentation::Event::ClockId { clk_id } = event {
+                state.clock_id = Some(clk_id);
+            }
+        }
+    }
+
+    impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, ()> for ProbeState {
+        fn event(
+            state: &mut Self,
+            _: &wp_presentation_feedback::WpPresentationFeedback,
+            event: wp_presentation_feedback::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                wp_presentation_feedback::Event::Presented {
+                    tv_sec_hi,
+                    tv_sec_lo,
+                    tv_nsec,
+                    flags,
+                    ..
+                } => {
+                    if state.clock_id.is_none()
+                        || state.clock_id == Some(libc::CLOCK_MONOTONIC as u32)
+                    {
+                        let secs = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+                        let ts_ns = secs
+                            .saturating_mul(1_000_000_000)
+                            .saturating_add(u64::from(tv_nsec));
+                        let bits = match flags {
+                            WEnum::Value(k) => k.bits(),
+                            WEnum::Unknown(raw) => raw,
+                        };
+                        state.acc.on_presented(ts_ns, bits);
+                    }
+                }
+                wp_presentation_feedback::Event::Discarded => {
+                    state.acc.on_discarded();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn create_1x1_transparent_memfd() -> io::Result<OwnedFd> {
+        let name = c"aurora-telemetry-shm";
+        // SAFETY: valid NUL-terminated C string and standard Linux memfd flag.
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a newly created valid file descriptor owned exclusively here.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: `ftruncate` on a fresh 4-byte memfd zero-fills one ARGB8888 pixel.
+        if unsafe { libc::ftruncate(owned.as_raw_fd(), 4) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(owned)
+    }
+
+    fn connect_wayland(socket: Option<&str>) -> Result<Connection> {
+        if let Some(name) = socket {
+            let runtime = env::var_os("XDG_RUNTIME_DIR")
+                .ok_or("XDG_RUNTIME_DIR is required when --attach specifies a socket name")?;
+            let path = PathBuf::from(runtime).join(name);
+            let stream = UnixStream::connect(&path)?;
+            Ok(Connection::from_socket(stream)?)
+        } else {
+            Ok(Connection::connect_to_env()?)
+        }
+    }
+
+    fn sample_planes_live(duration_ms: u64) -> Vec<DrmPlaneSnapshot> {
+        let Ok(exe) = env::current_exe() else {
+            return Vec::new();
+        };
+        let Some(root) = exe.parent() else {
+            return Vec::new();
+        };
+        let bin = root.join("libexec/odin3-planes");
+        if !bin.is_file() {
+            return Vec::new();
+        }
+        let sample_count = (duration_ms / 150).clamp(5, 30);
+        let interval_ms = (duration_ms / sample_count).clamp(16, 250);
+        let Ok(out) = std::process::Command::new(&bin)
+            .arg("--samples")
+            .arg(sample_count.to_string())
+            .arg("--interval-ms")
+            .arg(interval_ms.to_string())
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let Ok(text) = std::str::from_utf8(&out.stdout) else {
+            return Vec::new();
+        };
+        parse_drm_plane_ndjson(text).unwrap_or_default()
+    }
+
+    pub(super) fn collect(
+        socket: Option<&str>,
+        duration_ms: u64,
+        hz: u16,
+        headless: bool,
+    ) -> Result<(PresentationAccumulator, Vec<DrmPlaneSnapshot>)> {
+        let conn = connect_wayland(socket)?;
+        let (globals, mut queue) = registry_queue_init::<ProbeState>(&conn)?;
+        let qh = queue.handle();
+
+        let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=5, ())?;
+        let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ())?;
+        let shell: ZwlrLayerShellV1 = globals.bind(&qh, 1..=4, ())?;
+        let presentation: wp_presentation::WpPresentation = globals.bind(&qh, 1..=1, ())?;
+
+        let memfd = create_1x1_transparent_memfd()?;
+        let pool = shm.create_pool(memfd.as_fd(), 4, &qh, ());
+        let buffer = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &qh, ());
+
+        let surface = compositor.create_surface(&qh, ());
+        let empty_region = compositor.create_region(&qh, ());
+        surface.set_input_region(Some(&empty_region));
+        empty_region.destroy();
+
+        let layer = shell.get_layer_surface(
+            &surface,
+            None,
+            Layer::Background,
+            "aurora-telemetry".to_owned(),
+            &qh,
+            (),
+        );
+        layer.set_anchor(Anchor::Top | Anchor::Left);
+        layer.set_size(1, 1);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        surface.commit();
+
+        let mut state = ProbeState {
+            clock_id: None,
+            configured: false,
+            closed: false,
+            frame_ready: true,
+            acc: PresentationAccumulator::new(hz),
+        };
+        queue.roundtrip(&mut state)?;
+        if !state.configured {
+            queue.roundtrip(&mut state)?;
+        }
+
+        let planes_handle = (!headless).then(|| {
+            std::thread::spawn(move || sample_planes_live(duration_ms))
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(duration_ms);
+        let fallback_interval = Duration::from_micros(1_000_000 / u64::from(hz.max(1)) * 2);
+        let mut last_commit = Instant::now() - fallback_interval;
+
+        while Instant::now() < deadline && !state.closed {
+            if state.frame_ready || last_commit.elapsed() >= fallback_interval {
+                state.frame_ready = false;
+                surface.attach(Some(&buffer), 0, 0);
+                surface.damage_buffer(0, 0, 1, 1);
+                surface.frame(&qh, ());
+                presentation.feedback(&surface, &qh, ());
+                state.acc.on_submitted();
+                surface.commit();
+                last_commit = Instant::now();
+            }
+            queue.dispatch_pending(&mut state)?;
+            queue.flush()?;
+            if let Some(guard) = queue.prepare_read() {
+                let remaining_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(10) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd: conn.as_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` points to a single valid `pollfd` struct.
+                let rc = unsafe { libc::poll(&mut pfd, 1, remaining_ms.max(1)) };
+                if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                    match guard.read() {
+                        Ok(_) => {}
+                        Err(wayland_client::backend::WaylandError::Io(e))
+                            if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    queue.dispatch_pending(&mut state)?;
+                } else {
+                    drop(guard);
+                }
+            }
+        }
+
+        // Briefly drain any final in-flight presentation feedback events.
+        let drain_until = Instant::now() + Duration::from_millis(40);
+        while Instant::now() < drain_until && !state.closed {
+            queue.dispatch_pending(&mut state)?;
+            let _ = queue.flush();
+            if let Some(guard) = queue.prepare_read() {
+                let mut pfd = libc::pollfd {
+                    fd: conn.as_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` points to a single valid `pollfd` struct.
+                let rc = unsafe { libc::poll(&mut pfd, 1, 5) };
+                if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                    let _ = guard.read();
+                    let _ = queue.dispatch_pending(&mut state);
+                } else {
+                    drop(guard);
+                    break;
+                }
+            }
+        }
+
+        layer.destroy();
+        surface.destroy();
+        buffer.destroy();
+        pool.destroy();
+        let _ = queue.flush();
+
+        let planes = planes_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        Ok((state.acc, planes))
+    }
+}
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn report_plan(args: &[impl AsRef<OsStr>]) -> Result<()> {
@@ -1510,64 +2079,78 @@ fn report_plan(args: &[impl AsRef<OsStr>]) -> Result<()> {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn report_telemetry(args: &[impl AsRef<OsStr>]) -> Result<()> {
-    let mut iter = args.iter().map(|s| s.as_ref().to_str());
-    let mut planes_path: Option<PathBuf> = None;
-    let mut baseline_path: Option<PathBuf> = None;
-    let mut hz: u16 = 120;
-    let mut headless = false;
-    while let Some(arg) = iter.next() {
-        match arg {
-            Some("--planes") => {
-                let p = iter.next().flatten().ok_or("missing --planes path")?;
-                planes_path = Some(PathBuf::from(p));
-            }
-            Some("--sway-baseline") => {
-                let p = iter.next().flatten().ok_or("missing --sway-baseline path")?;
-                baseline_path = Some(PathBuf::from(p));
-            }
-            Some("--60hz") => hz = 60,
-            Some("--120hz") => hz = 120,
-            Some("--virtual") => headless = true,
-            _ => return Err("unknown --odin-kwin-telemetry option".into()),
-        }
-    }
-    let planes = if let Some(path) = planes_path {
-        parse_drm_plane_ndjson(&fs::read_to_string(path)?)?
+    let opts = TelemetryCliOptions::parse(args)?;
+    let (planes, frames, frame_time_ms, window_ns) = if opts.attach {
+        let (acc, live_planes) = live_telemetry::collect(
+            opts.wayland_socket.as_deref(),
+            opts.duration_ms,
+            opts.hz,
+            opts.headless,
+        )?;
+        let planes = if let Some(path) = opts.planes_path {
+            parse_drm_plane_ndjson(&fs::read_to_string(path)?)?
+        } else {
+            live_planes
+        };
+        let percentiles = FrameTimePercentiles::from_intervals_ns(&acc.intervals_ns);
+        let window_ns = acc.window_ns();
+        (planes, acc.frames, percentiles, window_ns)
     } else {
-        Vec::new()
+        let planes = if let Some(path) = opts.planes_path {
+            parse_drm_plane_ndjson(&fs::read_to_string(path)?)?
+        } else {
+            Vec::new()
+        };
+        (
+            planes,
+            FrameCounters::default(),
+            FrameTimePercentiles::from_intervals_ns(&[]),
+            None,
+        )
     };
-    let sample = classify_drm_planes(&planes, [LOGICAL_WIDTH, LOGICAL_HEIGHT], 0, None);
-    let sample_slice = if planes.is_empty() {
-        Vec::new()
-    } else {
-        vec![sample]
-    };
-    let frames = FrameCounters::default();
-    let (scanout_state, verdict) =
-        TelemetryReport::evaluate_scanout_state(!headless, &frames, &sample_slice, u64::from(hz / 4));
+    let sample_slice = classify_live_plane_samples(&planes, window_ns);
+    let (scanout_state, verdict) = TelemetryReport::evaluate_scanout_state(
+        !opts.headless,
+        &frames,
+        &sample_slice,
+        u64::from(opts.hz / 4),
+    );
     let report = TelemetryReport {
         schema: TELEMETRY_SCHEMA.to_owned(),
-        compositor: CompositorKind::Kwin,
+        compositor: opts.compositor,
         variant: "stock".to_owned(),
-        scope: if headless { "virtual" } else { "panel" }.to_owned(),
-        output: if headless { VIRTUAL_CONNECTOR } else { PANEL_CONNECTOR }.to_owned(),
-        output_hz: hz,
+        scope: if opts.headless { "virtual" } else { "panel" }.to_owned(),
+        output: if opts.headless {
+            VIRTUAL_CONNECTOR
+        } else {
+            PANEL_CONNECTOR
+        }
+        .to_owned(),
+        output_hz: opts.hz,
         pre_rotated: false,
         direct_scanout_active: scanout_state == DirectScanoutState::DirectScanoutActive,
         scanout_state,
         verdict: verdict.to_owned(),
-        frame_time_ms: FrameTimePercentiles::from_intervals_ns(&[]),
+        frame_time_ms,
         frames,
         metrics: probe_host_metrics(),
         display_flags: DisplayFeatureFlags::default(),
         phases: None,
         planes,
     };
-    if let Some(base) = baseline_path {
+    if let Some(base) = opts.baseline_path {
         let sway_val: Value = serde_json::from_slice(&fs::read(base)?)?;
-        let sway_report = TelemetryReport::from_sway_panel_run(&sway_val)?;
+        let sway_report =
+            if sway_val.get("schema").and_then(Value::as_str) == Some(TELEMETRY_SCHEMA) {
+                serde_json::from_value::<TelemetryReport>(sway_val)?
+            } else {
+                TelemetryReport::from_sway_panel_run(&sway_val)?
+            };
         let ab = compare_ab(&sway_report, &report);
-        println!("{}", serde_json::to_string(&json!({ "report": report, "ab": ab }))?);
+        println!(
+            "{}",
+            serde_json::to_string(&json!({ "report": report, "ab": ab }))?
+        );
     } else {
         println!("{}", serde_json::to_string(&report)?);
     }
@@ -2952,5 +3535,72 @@ mod tests {
             TelemetryReport::evaluate_scanout_state(true, &incomplete_hw, &consistent, 30),
             (DirectScanoutState::Unconfirmed, "insufficient")
         );
+    }
+
+    #[test]
+    fn telemetry_cli_options_and_presentation_accumulator_work_cross_platform() {
+        let opts = TelemetryCliOptions::parse(&[
+            "--attach",
+            "--duration-ms",
+            "3000",
+            "--compositor",
+            "sway",
+            "--120hz",
+        ])
+        .unwrap();
+        assert!(opts.attach);
+        assert_eq!(opts.wayland_socket, None);
+        assert_eq!(opts.duration_ms, 3000);
+        assert_eq!(opts.compositor, CompositorKind::Sway);
+        assert_eq!(opts.hz, 120);
+
+        let with_sock = TelemetryCliOptions::parse(&[
+            "--attach",
+            "wayland-1",
+            "--compositor",
+            "kwin",
+            "--60hz",
+        ])
+        .unwrap();
+        assert_eq!(with_sock.wayland_socket.as_deref(), Some("wayland-1"));
+        assert_eq!(with_sock.compositor, CompositorKind::Kwin);
+        assert_eq!(with_sock.hz, 60);
+
+        assert!(TelemetryCliOptions::parse(&["--duration-ms", "10"]).is_err());
+        assert!(TelemetryCliOptions::parse(&["--compositor", "invalid"]).is_err());
+
+        // Accumulate 180 frames at 120 Hz with all HW + zero-copy flags.
+        let mut acc = PresentationAccumulator::new(120);
+        let flags = WP_PRESENT_VSYNC | WP_PRESENT_HW_CLOCK | WP_PRESENT_HW_COMPLETION | WP_PRESENT_ZERO_COPY;
+        let mut ts = 10_000_000_000u64;
+        for _ in 0..180 {
+            acc.on_submitted();
+            acc.on_presented(ts, flags);
+            ts += 8_333_333;
+        }
+        let pct = FrameTimePercentiles::from_intervals_ns(&acc.intervals_ns);
+        assert!(pct.p50_ms.is_some());
+        assert!(pct.p95_ms.is_some());
+        assert!(pct.p99_ms.is_some());
+        assert!(pct.max_ms.is_some());
+        assert_eq!(acc.frames.presented, 180);
+        assert_eq!(acc.frames.zero_copy, 180);
+        assert_eq!(acc.frames.hardware, 180);
+
+        // Multi-sample odin3-planes NDJSON grouping + scaled rotated scanout classification.
+        let multi_planes = concat!(
+            r#"{"t_ns":10010000000,"sample_ts_ns":10010000000,"plane":47,"type":"primary","crtc":118,"panel_crtc":118,"fb":301,"fb_id":301,"stable":true,"rotation_mask":8,"source_xywh":[0.0,0.0,1280.0,720.0],"origin":[0,0],"destination":[1080,1920],"buffer":[1280,720],"fourcc":"XR24","modifier":"0x0500000000000001","qcom_compressed":true}"#,
+            "\n",
+            r#"{"t_ns":10026000000,"sample_ts_ns":10026000000,"plane":47,"type":"primary","crtc":118,"panel_crtc":118,"fb":302,"fb_id":302,"stable":true,"rotation_mask":8,"source_xywh":[0.0,0.0,1280.0,720.0],"origin":[0,0],"destination":[1080,1920],"buffer":[1280,720],"fourcc":"XR24","modifier":"0x0500000000000001","qcom_compressed":true}"#,
+            "\n",
+            r#"{"t_ns":10042000000,"sample_ts_ns":10042000000,"plane":47,"type":"primary","crtc":118,"panel_crtc":118,"fb":301,"fb_id":301,"stable":true,"rotation_mask":8,"source_xywh":[0.0,0.0,1280.0,720.0],"origin":[0,0],"destination":[1080,1920],"buffer":[1280,720],"fourcc":"XR24","modifier":"0x0500000000000001","qcom_compressed":true}"#,
+        );
+        let parsed = parse_drm_plane_ndjson(multi_planes).unwrap();
+        let samples = classify_live_plane_samples(&parsed, acc.window_ns());
+        assert_eq!(samples.len(), 3);
+        let (state, verdict) =
+            TelemetryReport::evaluate_scanout_state(true, &acc.frames, &samples, 30);
+        assert_eq!(state, DirectScanoutState::DirectScanoutActive);
+        assert_eq!(verdict, "primary-consistent");
     }
 }

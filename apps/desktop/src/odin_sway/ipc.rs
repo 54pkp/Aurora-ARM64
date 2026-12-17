@@ -757,14 +757,11 @@ impl<S: CommandSocket> Events<S> {
                 }
             }
             if close || event["change"] == "new" {
-                let cancel = match pending {
-                    // A game window closing makes a queued move pointless; a
-                    // dialog mapping or closing does not. Let split_pair()
-                    // validate the scene when the timer fires.
-                    Some((_, Action::Park(game))) => close && view == Some(game),
-                    _ => true,
-                };
-                if cancel {
+                if should_cancel_pending_on_new_or_close(
+                    pending.as_ref().map(|(_, action)| action),
+                    close,
+                    view,
+                ) {
                     pending = None;
                 }
             }
@@ -861,6 +858,25 @@ impl<S: CommandSocket> Events<S> {
                 }
             }
         }
+    }
+}
+
+fn should_cancel_pending_on_new_or_close(
+    pending: Option<&Action>,
+    close: bool,
+    view: Option<View>,
+) -> bool {
+    match pending {
+        // A game window closing makes a queued move pointless; a
+        // dialog mapping or closing does not. Let split_pair()
+        // validate the scene when the timer fires.
+        Some(Action::Park(game)) => close && view == Some(*game),
+        // Do not cancel a queued game-refocus fullscreen restore on
+        // unrelated transient window::new / window::close bursts during
+        // the 85 ms debounce window (G06.03); let select_refocus_game()
+        // re-validate the fresh tree when the debounce timer fires.
+        Some(Action::Focus(Reason::RefocusGame { game })) => close && view == Some(*game),
+        _ => true,
     }
 }
 
@@ -1909,5 +1925,31 @@ mod tests {
             state = events.run_with(APP, watch, true) => panic!("observer ended early: {state:?}"),
             done = tokio::time::timeout(Duration::from_secs(3), scenario) => done.unwrap(),
         }
+    }
+
+    #[test]
+    fn g0603_debounce_does_not_cancel_refocus_game_on_unrelated_window_new_or_close() {
+        let game = View { id: 8, pid: 100 };
+        let transient = View { id: 99, pid: 101 };
+        let refocus = Action::Focus(Reason::RefocusGame { game });
+
+        // Unrelated transient window::new / window::close must NOT cancel queued RefocusGame.
+        assert!(!should_cancel_pending_on_new_or_close(Some(&refocus), false, Some(transient)));
+        assert!(!should_cancel_pending_on_new_or_close(Some(&refocus), true, Some(transient)));
+        assert!(!should_cancel_pending_on_new_or_close(Some(&refocus), false, Some(game)));
+
+        // Closing the game window itself DOES cancel queued RefocusGame.
+        assert!(should_cancel_pending_on_new_or_close(Some(&refocus), true, Some(game)));
+
+        // Action::Park preserves the same non-cancellation behavior.
+        let park = Action::Park(game);
+        assert!(!should_cancel_pending_on_new_or_close(Some(&park), false, Some(transient)));
+        assert!(!should_cancel_pending_on_new_or_close(Some(&park), true, Some(transient)));
+        assert!(should_cancel_pending_on_new_or_close(Some(&park), true, Some(game)));
+
+        // Other Focus actions still cancel on new/close.
+        let xw = Action::Focus(Reason::XwaylandGame { game });
+        assert!(should_cancel_pending_on_new_or_close(Some(&xw), false, Some(transient)));
+        assert!(should_cancel_pending_on_new_or_close(Some(&xw), true, Some(transient)));
     }
 }
