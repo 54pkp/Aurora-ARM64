@@ -2187,16 +2187,20 @@ impl SteamApp {
 
         let mut power_snap = self.bigpicture.power.snapshot();
         if self.pending_policy_sleep {
-            if !power_snap.supported || power_snap.indeterminate.is_some() {
-                self.pending_policy_sleep = false;
-            } else if !power_snap.loading && power_snap.capabilities.is_some() {
-                self.pending_policy_sleep = false;
-                if !self.demo {
-                    let _ = self.bigpicture.power.perform(PowerAction::Sleep);
-                    power_snap = self.bigpicture.power.snapshot();
+            match step_pending_policy_sleep(&power_snap) {
+                PendingPolicySleepStep::ExecuteSleep => {
+                    self.pending_policy_sleep = false;
+                    if !self.demo {
+                        let _ = self.bigpicture.power.perform(PowerAction::Sleep);
+                        power_snap = self.bigpicture.power.snapshot();
+                    }
                 }
-            } else if power_snap.loading {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                PendingPolicySleepStep::Wait => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                PendingPolicySleepStep::Clear => {
+                    self.pending_policy_sleep = false;
+                }
             }
         }
 
@@ -3503,6 +3507,27 @@ fn should_arm_pending_policy_sleep(
         && snap.capabilities.is_none()
         && snap.in_flight.is_none()
         && snap.indeterminate.is_none()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PendingPolicySleepStep {
+    ExecuteSleep,
+    Wait,
+    Clear,
+}
+
+fn step_pending_policy_sleep(
+    snap: &crate::bigpicture::system::power::PowerStatus,
+) -> PendingPolicySleepStep {
+    if !snap.supported {
+        PendingPolicySleepStep::Clear
+    } else if snap.loading || snap.in_flight.is_some() || snap.indeterminate.is_some() {
+        PendingPolicySleepStep::Wait
+    } else if snap.capabilities.is_some() {
+        PendingPolicySleepStep::ExecuteSleep
+    } else {
+        PendingPolicySleepStep::Clear
+    }
 }
 
 fn compute_manual_sleep_releasing(
@@ -5360,5 +5385,75 @@ mod steam_handoff_fallback_tests {
             },
         );
         assert!(!decision.active);
+    }
+
+    #[test]
+    fn p2_1_step_pending_policy_sleep_handles_all_probe_transitions() {
+        use super::{PendingPolicySleepStep, step_pending_policy_sleep};
+        use crate::bigpicture::system::power::{
+            Availability, Capabilities, PowerAction, PowerStatus,
+        };
+
+        // 1. Capabilities ready (supported, not loading, no in-flight/indeterminate) -> ExecuteSleep.
+        let ready = PowerStatus {
+            supported: true,
+            capabilities: Some(Capabilities {
+                actions: [Availability::Ready; 4],
+            }),
+            ..PowerStatus::default()
+        };
+        assert_eq!(
+            step_pending_policy_sleep(&ready),
+            PendingPolicySleepStep::ExecuteSleep
+        );
+
+        // 2. Unsupported backend -> Clear pending_policy_sleep.
+        assert_eq!(
+            step_pending_policy_sleep(&PowerStatus::default()),
+            PendingPolicySleepStep::Clear
+        );
+
+        // 3. Still loading, in_flight, or indeterminate -> Wait (keep pending_policy_sleep armed).
+        assert_eq!(
+            step_pending_policy_sleep(&PowerStatus {
+                supported: true,
+                loading: true,
+                ..PowerStatus::default()
+            }),
+            PendingPolicySleepStep::Wait
+        );
+        assert_eq!(
+            step_pending_policy_sleep(&PowerStatus {
+                supported: true,
+                in_flight: Some(PowerAction::Sleep),
+                ..PowerStatus::default()
+            }),
+            PendingPolicySleepStep::Wait
+        );
+        assert_eq!(
+            step_pending_policy_sleep(&PowerStatus {
+                supported: true,
+                indeterminate: Some(PowerAction::Sleep),
+                ..PowerStatus::default()
+            }),
+            PendingPolicySleepStep::Wait
+        );
+
+        // 4. Stale-dropped probe (e.g., PowerMonitor::drop_stale() cancelled probe without sleep/resume):
+        // supported && !loading && capabilities.is_none() && in_flight.is_none() && indeterminate.is_none()
+        // -> Clear so manual_sleep_releasing never sticks.
+        let stale_dropped = PowerStatus {
+            supported: true,
+            loading: false,
+            capabilities: None,
+            in_flight: None,
+            indeterminate: None,
+            ..PowerStatus::default()
+        };
+        assert_eq!(
+            step_pending_policy_sleep(&stale_dropped),
+            PendingPolicySleepStep::Clear
+        );
+        assert!(!super::compute_manual_sleep_releasing(&stale_dropped, false, false));
     }
 }

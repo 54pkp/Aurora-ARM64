@@ -255,7 +255,9 @@ impl DockStateMachine {
 
         match connected {
             Some(ext) => {
-                let preserved_hdr = self.active_plan.auto_hdr_preserved || ext.hdr_active;
+                let preserved_hdr = (self.active_plan.connector_id == ext.connector_id
+                    && self.active_plan.auto_hdr_preserved)
+                    || ext.hdr_active;
                 let detected_mode = ext
                     .mode
                     .filter(|m| m.is_valid())
@@ -683,6 +685,64 @@ mod tests {
             }])
             .expect("re-dock on DP-1");
         assert!(redocked_dp.auto_hdr_preserved);
+    }
+
+    #[test]
+    fn direct_external_to_external_swap_isolates_hdr_per_connector() {
+        let mut machine = DockStateMachine::with_defaults();
+
+        // Dock directly on HDR DP-1.
+        let docked_dp = machine
+            .reconcile_hotplug(&[ExternalDisplayProbe {
+                connector_id: "DP-1".into(),
+                connected: true,
+                mode: Some(DisplayMode::new(3840, 2160, 60)),
+                hdr_active: true,
+            }])
+            .expect("dock on HDR DP-1");
+        assert_eq!(
+            docked_dp.mode_state,
+            DockMode::Docked {
+                connector_id: "DP-1".into()
+            }
+        );
+        assert!(docked_dp.auto_hdr_preserved);
+
+        // Direct external-to-external swap to SDR HDMI-A-1 (no intermediate empty undock)
+        // -> HDMI-A-1 must not inherit DP-1's auto_hdr_preserved flag.
+        let swapped_hdmi = machine
+            .reconcile_hotplug(&[ExternalDisplayProbe {
+                connector_id: "HDMI-A-1".into(),
+                connected: true,
+                mode: Some(DisplayMode::new(1920, 1080, 60)),
+                hdr_active: false,
+            }])
+            .expect("direct swap to SDR HDMI-A-1");
+        assert_eq!(
+            swapped_hdmi.mode_state,
+            DockMode::Docked {
+                connector_id: "HDMI-A-1".into()
+            }
+        );
+        assert!(!swapped_hdmi.auto_hdr_preserved);
+
+        // Direct swap back to DP-1 with hdr_active: false -> DP-1's saved auto_hdr_preserved
+        // flag is restored cleanly.
+        let swapped_back_dp = machine
+            .reconcile_hotplug(&[ExternalDisplayProbe {
+                connector_id: "DP-1".into(),
+                connected: true,
+                mode: Some(DisplayMode::new(3840, 2160, 60)),
+                hdr_active: false,
+            }])
+            .expect("direct swap back to DP-1");
+        assert_eq!(
+            swapped_back_dp.mode_state,
+            DockMode::Docked {
+                connector_id: "DP-1".into()
+            }
+        );
+        assert!(swapped_back_dp.auto_hdr_preserved);
     }
 
     #[test]
