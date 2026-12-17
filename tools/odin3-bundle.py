@@ -155,7 +155,16 @@ def check_aurora(path):
         )
 
 
-def add(out, recorded, arg, prefix, dest, webkit=False, legacy_no_decky=False):
+def add(
+    out,
+    recorded,
+    arg,
+    prefix,
+    dest,
+    webkit=False,
+    legacy_no_decky=False,
+    omit_ci_guests=False,
+):
     source, expected = component(arg)
     require(not source.is_symlink() and source.is_file(), "invalid component")
     with source.open("rb") as fp:
@@ -233,11 +242,17 @@ def add(out, recorded, arg, prefix, dest, webkit=False, legacy_no_decky=False):
                     )
                     require(target.startswith("Aurora/webkit/"), "escaping WebKit link")
                 if is_aurora_guest:
-                    # Validate CI guest DLLs in the input Aurora archive, but keep
-                    # private bundle guest admission strictly opt-in via --client-evidence.
+                    # Validate CI guest DLLs in the input Aurora archive and admit them
+                    # into standard Odin 3 bundles unless explicitly opted out or
+                    # overridden by --client-evidence.
                     raw = archive.extractfile(member).read()
                     validate_guest_pe(raw, AURORA_GUEST_FILES[new.parts[1]])
                     guest_digests[new.parts[1]] = hashlib.sha256(raw).hexdigest()
+                    if omit_ci_guests:
+                        continue
+                    info.size = len(raw)
+                    out.addfile(info, io.BytesIO(raw))
+                    recorded[new] = info
                     continue
                 data = archive.extractfile(member) if member.isfile() else None
                 out.addfile(info, data)
@@ -266,8 +281,10 @@ def build(args):
     for path in (outpath, sums):
         require(not path.exists() and not path.is_symlink(), "output already exists")
     evidence = None
+    no_ci_guests = getattr(args, "no_ci_guests", False)
     if getattr(args, "client_evidence", None):
         require(not getattr(args, "legacy_no_decky", False), "client requires a current bundle")
+        require(not no_ci_guests, "cannot combine --no-ci-guests with --client-evidence")
         # -I deliberately omits the script directory from sys.path.
         import importlib.util
         spec = importlib.util.spec_from_file_location(
@@ -289,6 +306,7 @@ def build(args):
             add(
                 out, recorded, args.aurora, AURORA, "",
                 legacy_no_decky=getattr(args, "legacy_no_decky", False),
+                omit_ci_guests=bool(evidence) or no_ci_guests,
             )
             add(out, recorded, args.sway, "Sway-Odin3-aarch64", "libexec/sway")
             if args.lab:
@@ -369,13 +387,17 @@ if __name__ == "__main__":
     )
     for key in ("aurora", "sway", "lab", "webkit"):
         parser.add_argument("--" + key, nargs=2, metavar=("ARCHIVE", "SHA256"))
+    parser.add_argument(
+        "--no-ci-guests", action="store_true",
+        help="omit PE-validated CI steamclient32.dll/steamclient64.dll from the assembled bundle",
+    )
     parser.add_argument("--client-evidence", nargs=4, metavar=("DIR", "BUILD_SHA256", "ACCEPT_SHA256", "HOST_RECORD_SHA256"),
                         help="add both accepted Aurora Proton libraries from an explicit evidence directory")
     parser.add_argument("output", type=Path, nargs="?")
     args = parser.parse_args()
     if args.check_aurora:
         components = (args.aurora, args.sway, args.lab, args.webkit)
-        if args.output or args.client_evidence or args.legacy_no_decky or any(components):
+        if args.output or args.client_evidence or args.legacy_no_decky or args.no_ci_guests or any(components):
             parser.error("--check-aurora takes a single production component")
         check_aurora(args.check_aurora)
     else:

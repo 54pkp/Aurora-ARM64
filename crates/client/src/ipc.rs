@@ -279,14 +279,31 @@ where
                 None => Reply::Err { message: "unknown launch".into() },
                 Some(_) if matches!(env.req, Request::Poll) => Reply::Events { events: poll(&tokens, &env.token).await },
                 Some(app_id) => {
+                    let is_hello = matches!(env.req, Request::Hello);
+                    let pid = env.pid;
                     let (rtx, rrx) = oneshot::channel();
                     // Workshop downloads can take long (big levels); the rest answer quickly.
                     let wait = if matches!(env.req, Request::UgcDownload { .. }) { Duration::from_secs(3600) } else { Duration::from_secs(40) };
-                    let _ = tx.send(Call { app_id, token: env.token, pid: env.pid, req: env.req, reply: rtx });
-                    match tokio::time::timeout(wait, rrx).await {
+                    let _ = tx.send(Call { app_id, token: env.token, pid, req: env.req, reply: rtx });
+                    let reply = match tokio::time::timeout(wait, rrx).await {
                         Ok(Ok(r)) => r,
                         _ => Reply::Err { message: "Aurora didn't answer".into() },
+                    };
+                    if is_hello {
+                        let mode = if cfg!(windows) { "pipe" } else { "loopback-tcp" };
+                        match &reply {
+                            Reply::Hello(_) => {
+                                tracing::info!(app_id, mode, pid, "steamclient Request::Hello attached");
+                            }
+                            Reply::Err { message } => {
+                                tracing::warn!(app_id, mode, pid, error = %message, "steamclient Request::Hello rejected");
+                            }
+                            _ => {
+                                tracing::info!(app_id, mode, pid, "steamclient Request::Hello answered");
+                            }
+                        }
                     }
+                    reply
                 }
             }
         }

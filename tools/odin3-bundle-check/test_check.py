@@ -557,11 +557,31 @@ class Check(unittest.TestCase):
             with self.subTest(case=label), self.assertRaises(CheckError):
                 self.verify(allow_ci_guests=True)
 
-        # Private archive with guests is NOT accepted via allow_ci_guests (requires guest_pins).
+        # Private Odin 3 archive with valid PE-validated CI guest DLLs IS accepted
+        # via allow_ci_guests (matching standard odin3-bundle.py promotion), while
+        # still rejecting partial pairs, swapped bitness, and conflicting options.
         priv_data = guests(private=True)
+        priv_data[GUESTS[0]] = (0o644, guest_header(32, 65536 - 26))
         priv_digest = synthesize(self.dir, priv_data, private=True)
-        with self.assertRaisesRegex(CheckError, "unexpected-component"):
-            self.verify(sha256=priv_digest, allow_ci_guests=True)
+        priv_result = self.verify(sha256=priv_digest, allow_ci_guests=True)
+        self.assertEqual(priv_result["profile"], "odin3-private")
+        self.assertEqual(priv_result["guest_pair"], "ci-standalone-static-headers")
+        self.assertFalse(priv_result["executed"])
+
+        # Private archive with swapped 32/64 guest DLLs is still rejected under allow_ci_guests.
+        priv_swapped = {**priv_data, GUESTS[0]: priv_data[GUESTS[1]], GUESTS[1]: priv_data[GUESTS[0]]}
+        synthesize(self.dir, priv_swapped, private=True)
+        with self.assertRaisesRegex(CheckError, "guest-type-or-bitness"):
+            self.verify(allow_ci_guests=True)
+
+        # Private archive with only one guest DLL is still rejected under allow_ci_guests.
+        priv_partial = {k: v for k, v in priv_data.items() if k != GUESTS[1]}
+        synthesize(self.dir, priv_partial, private=True)
+        with self.assertRaisesRegex(CheckError, "missing-component"):
+            self.verify(allow_ci_guests=True)
+
+        # Restore valid private archive for conflicting-option tests below.
+        priv_digest = synthesize(self.dir, priv_data, private=True)
 
         # Conflicting or non-bool API options fail explicitly.
         expected = pins(priv_data)

@@ -124,7 +124,7 @@ pub fn request(req: Request) -> Option<Reply> {
         let stream = match std::net::TcpStream::connect(addr) {
             Ok(s) => s,
             Err(e) => {
-                crate::log!("ipc: can't connect to {addr}: {e}");
+                crate::logfile::debug_ipc(format_args!("ipc: can't connect to {addr} for {what}: {e}"));
                 return None;
             }
         };
@@ -147,7 +147,7 @@ pub fn request(req: Request) -> Option<Reply> {
                 std::thread::sleep(Duration::from_millis(30));
             }
             Err(e) => {
-                crate::log!("ipc: can't open {pipe}: {e}");
+                crate::logfile::debug_ipc(format_args!("ipc: can't open {pipe} for {what}: {e}"));
                 return None;
             }
         }
@@ -167,20 +167,26 @@ where
     line.push('\n');
     let mut w = conn;
     if let Err(e) = w.write_all(line.as_bytes()).and_then(|_| w.flush()) {
-        crate::log!("ipc: write failed: {e}");
+        crate::logfile::debug_ipc(format_args!("ipc: {what} write failed: {e}"));
         return None;
     }
     let mut reply = String::new();
     if let Err(e) = BufReader::new(conn.take(MAX_IPC_REPLY)).read_line(&mut reply) {
-        crate::log!("ipc: read failed: {e}");
+        crate::logfile::debug_ipc(format_args!("ipc: {what} read failed: {e}"));
         return None;
     }
     if !reply.ends_with('\n') {
-        crate::log!("ipc: reply truncated or exceeded 64 MiB limit");
+        crate::logfile::debug_ipc(format_args!("ipc: {what} reply truncated or exceeded 64 MiB limit"));
         return None;
     }
     let parsed = serde_json::from_str::<Reply>(reply.trim());
-    crate::log!("ipc: {what} ({} request bytes) -> {} bytes in {} ms", line.len(), reply.len(), started.elapsed().as_millis());
+    crate::logfile::debug_ipc(format_args!(
+        "ipc: {what} ({} req bytes) -> {} reply bytes in {} ms (ok={})",
+        line.len(),
+        reply.len(),
+        started.elapsed().as_millis(),
+        parsed.is_ok()
+    ));
     parsed.ok()
 }
 

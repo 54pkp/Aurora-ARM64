@@ -1207,7 +1207,7 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
     // keeps the bridge for this one launch. The DLL draws the Shift+Tab
     // overlay inside D3D11 games and reaches the app over loopback.
     #[cfg(not(windows))]
-    {
+    let disable_lsteamclient = {
         let root = local::find_steam_root().ok_or(if STANDALONE_ARM {
             odin_launch::ROOT
         } else {
@@ -1217,19 +1217,42 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
         if STANDALONE_ARM {
             cmd.env(runtime_config::ENV_ARM_GUEST_STEAMCLIENT, "1");
         }
-        if prefix_knows_client(app, install_dir) {
+        let knows = prefix_knows_client(app, install_dir);
+        if knows || STANDALONE_ARM {
+            if !knows {
+                tracing::warn!(
+                    app_id = app.app_id,
+                    "{}: prefix user.reg missing ActiveProcess keys; enforcing PROTON_DISABLE_LSTEAMCLIENT=1 + lsteamclient=d anyway",
+                    app.name
+                );
+            }
             cmd.env("PROTON_DISABLE_LSTEAMCLIENT", "1");
+            true
         } else {
             // `prefix_setup` normally ran first; if it failed, this launch keeps the bridge.
             tracing::info!("{}: new Proton prefix, Steam features from our steamclient from the next launch", app.name);
+            false
         }
-    }
+    };
     let mut cmd = finish(app, install_dir, &opts, &args.user, cmd);
+    #[cfg(not(windows))]
+    if disable_lsteamclient {
+        let merged = append_winedlloverrides(
+            existing_cmd_env(&cmd, "WINEDLLOVERRIDES").as_deref(),
+            "lsteamclient=d",
+        );
+        cmd.env("WINEDLLOVERRIDES", merged);
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     crate::odin_uri::attach(app.app_id, &mut cmd, &opts.wrapper)?;
     apply_sdl_controller_env(&mut cmd, ignore_physical_pads);
     #[cfg(target_os = "linux")]
-    apply_vk_overlay_env(&mut cmd, overlay, overlay_on);
+    if apply_vk_overlay_env(&mut cmd, overlay, overlay_on) {
+        // Vulkan overlay layer owns `overlay_port`; omit `/<overlay_port>` from
+        // `STEAMINRUST_IPC` so Windows `steamclient{32,64}.dll` does not also
+        // hook DXGI/D3D11 and contend for the same overlay socket.
+        cmd.env(crate::ipc::protocol::ENV_IPC, strip_ipc_overlay_port(ipc_env));
+    }
     #[cfg(not(target_os = "linux"))]
     let _ = overlay;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3315,12 +3338,51 @@ fn write_vk_layer_manifest(lib_path: &Path) -> Option<PathBuf> {
     write_vk_layer_manifest_in(&fallback, lib_path)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 fn existing_cmd_env(cmd: &Command, key: &str) -> Option<String> {
     if let Some((_, val)) = cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(key)) {
         return val.map(|v| v.to_string_lossy().into_owned());
     }
     std::env::var(key).ok()
+}
+
+/// Append a Wine DLL override (e.g. `lsteamclient=d`) to `WINEDLLOVERRIDES`,
+/// preserving existing user entries and replacing any earlier entry for the
+/// same DLL name so `lsteamclient=d` is cleanly enforced without duplication.
+#[cfg(any(not(windows), test))]
+fn append_winedlloverrides(existing: Option<&str>, entry: &str) -> String {
+    let key = entry.split_once('=').map(|(k, _)| k).unwrap_or(entry);
+    let mut parts: Vec<&str> = existing
+        .unwrap_or("")
+        .split(';')
+        .map(str::trim)
+        .filter(|item| {
+            !item.is_empty()
+                && item
+                    .split_once('=')
+                    .map(|(k, _)| !k.trim().eq_ignore_ascii_case(key))
+                    .unwrap_or(true)
+        })
+        .collect();
+    parts.push(entry);
+    parts.join(";")
+}
+
+/// Strip `/<overlay_port>` from a loopback `STEAMINRUST_IPC` value
+/// (`tcp:127.0.0.1:<ipc>/<overlay>|<token>` -> `tcp:127.0.0.1:<ipc>|<token>`)
+/// when `AURORA_VK_OVERLAY=1` is active so only `libVkLayer_aurora_overlay.so`
+/// connects to the overlay port.
+#[cfg(any(target_os = "linux", test))]
+fn strip_ipc_overlay_port(ipc_env: &str) -> String {
+    let Some((target, token)) = ipc_env.split_once('|') else {
+        return ipc_env.to_string();
+    };
+    if let Some(rest) = target.strip_prefix("tcp:") {
+        if let Some((ipc_addr, _overlay_port)) = rest.split_once('/') {
+            return format!("tcp:{ipc_addr}|{token}");
+        }
+    }
+    ipc_env.to_string()
 }
 
 #[cfg(target_os = "linux")]
@@ -3369,23 +3431,24 @@ fn apply_vk_overlay_env_with(cmd: &mut Command, port: u16, token: &str, lib: &Pa
 }
 
 #[cfg(target_os = "linux")]
-fn apply_vk_overlay_env(cmd: &mut Command, overlay: Option<(u16, &str)>, enabled: bool) {
+fn apply_vk_overlay_env(cmd: &mut Command, overlay: Option<(u16, &str)>, enabled: bool) -> bool {
     if !enabled {
         cmd.env("DISABLE_AURORA_OVERLAY", "1")
             .env("AURORA_DISABLE_OVERLAY", "1")
             .env_remove("AURORA_VK_OVERLAY");
-        return;
+        return false;
     }
-    let Some((port, token)) = overlay else { return };
+    let Some((port, token)) = overlay else { return false };
     let Some(lib) = vk_overlay_lib() else {
         tracing::warn!("Linux Vulkan overlay unavailable: libVkLayer_aurora_overlay.so not found beside aurora executable");
-        return;
+        return false;
     };
     let Some(manifest_dir) = write_vk_layer_manifest(&lib) else {
         tracing::warn!("Linux Vulkan overlay unavailable: could not write VkLayer_aurora_overlay.json");
-        return;
+        return false;
     };
     apply_vk_overlay_env_with(cmd, port, token, &lib, &manifest_dir);
+    true
 }
 
 /// `~/.steam/steam.pid` naming the headless host while it runs; what was
@@ -4074,57 +4137,83 @@ pub(crate) fn diagnose_launch_steam_api_init(app: &OwnedApp, install_dir: &Path)
 
 /// Check whether a Wine `user.reg` text already records a non-empty
 /// `SteamClientDll64` (for 64-bit / unknown) or `SteamClientDll` (for 32-bit)
-/// registry value strictly inside `[Software\\Valve\\Steam\\ActiveProcess]`
-/// so `PROTON_DISABLE_LSTEAMCLIENT=1` can safely hand off to Aurora's staged DLL.
+/// AND a nonzero `ActiveUser` dword strictly inside
+/// `[Software\\Valve\\Steam\\ActiveProcess]` so `PROTON_DISABLE_LSTEAMCLIENT=1`
+/// can safely hand off to Aurora's staged DLL.
 #[cfg_attr(all(windows, not(test)), allow(dead_code))]
 pub(crate) fn user_reg_knows_client(reg_text: &str, is64: Option<bool>) -> bool {
     const ACTIVE_PROCESS_SECTION: &str = "Software\\\\Valve\\\\Steam\\\\ActiveProcess";
-    let has_non_empty = |key: &str| {
-        let mut in_active_process = false;
-        for line in reg_text.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix('[') {
-                in_active_process = rest
-                    .split_once(']')
-                    .is_some_and(|(section, _)| section.eq_ignore_ascii_case(ACTIVE_PROCESS_SECTION));
-                continue;
+    let mut has_dll64 = false;
+    let mut has_dll32 = false;
+    let mut has_nonzero_active_user = false;
+    let mut in_active_process = false;
+    for line in reg_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            in_active_process = rest
+                .split_once(']')
+                .is_some_and(|(section, _)| section.eq_ignore_ascii_case(ACTIVE_PROCESS_SECTION));
+            continue;
+        }
+        if !in_active_process {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = trimmed.split_once('=') else { continue };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        if key.eq_ignore_ascii_case("\"SteamClientDll64\"") {
+            if !val.trim_matches('"').is_empty() {
+                has_dll64 = true;
             }
-            if !in_active_process {
-                continue;
+        } else if key.eq_ignore_ascii_case("\"SteamClientDll\"") {
+            if !val.trim_matches('"').is_empty() {
+                has_dll32 = true;
             }
-            let Some(rest) = trimmed.strip_prefix(key) else { continue };
-            let Some(val) = rest.trim_start().strip_prefix('=') else { continue };
-            let unquoted = val.trim().trim_matches('"');
-            if !unquoted.is_empty() {
-                return true;
+        } else if key.eq_ignore_ascii_case("\"ActiveUser\"") {
+            let parsed = val
+                .strip_prefix("dword:")
+                .and_then(|hex| u32::from_str_radix(hex.trim(), 16).ok());
+            if parsed.is_some_and(|v| v != 0) {
+                has_nonzero_active_user = true;
             }
         }
-        false
+    }
+    let has_dll = match is64 {
+        Some(true) => has_dll64,
+        Some(false) => has_dll32,
+        None => has_dll64 || has_dll32,
     };
-    match is64 {
-        Some(true) => has_non_empty("\"SteamClientDll64\""),
-        Some(false) => has_non_empty("\"SteamClientDll\""),
-        None => has_non_empty("\"SteamClientDll64\"") || has_non_empty("\"SteamClientDll\""),
+    has_dll && has_nonzero_active_user
+}
+
+/// Resolve the Proton `compatdata/<appid>` directory using the exact same
+/// resolver as `Plan::prepare_prefix` (`odin_launch::prefix` on `STANDALONE_ARM`).
+#[cfg(not(windows))]
+fn prefix_compat_data_dir(install_dir: &Path, app_id: AppId) -> Option<PathBuf> {
+    if STANDALONE_ARM {
+        odin_launch::prefix(install_dir, app_id).ok()
+    } else {
+        local::compat::compat_data(install_dir, app_id)
     }
 }
 
-/// Has Proton's Steam bridge (lsteamclient) run in the game's prefix yet?
-/// It writes `ActiveProcess\SteamClientDll64` into the prefix's registry,
-/// which the game's steam_api reads to find our steamclient once the bridge
-/// is turned off.
+/// Has Proton's Steam bridge (lsteamclient) initialized the game's prefix yet?
+/// It writes `ActiveProcess\SteamClientDll64` and `ActiveUser` into the
+/// prefix's registry, which the game's steam_api reads to find our steamclient
+/// once the bridge is turned off.
 #[cfg(not(windows))]
 fn prefix_knows_client(app: &OwnedApp, install_dir: &Path) -> bool {
     let is64 = exe_is_64bit(app, install_dir);
-    let user_reg = local::compat::compat_data(install_dir, app.app_id).map(|d| d.join("pfx").join("user.reg"));
+    let user_reg = prefix_compat_data_dir(install_dir, app.app_id).map(|d| d.join("pfx").join("user.reg"));
     user_reg.and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|r| user_reg_knows_client(&r, is64))
 }
 
-/// Before the first launch of an Aurora Proton game in a new prefix: run
-/// `cmd /c exit` there with the bridge on (about 15 s, Steam not needed),
-/// which creates the prefix and writes the registry entry. Without it that
-/// first launch would keep the bridge, which finds no Steam: no online, and
-/// games that need Steam quit (Crab Game, Bloons TD 6). `None` when there's
-/// nothing to do.
+/// Before the first launch of an Aurora Proton game in a new prefix: run a
+/// quick prefix initializer with the bridge on (about 15 s, Steam not needed),
+/// which creates the prefix, writes `ActiveProcess\SteamClientDll{,64}`, and
+/// seeds a nonzero `ActiveProcess\ActiveUser` dword. Without it that first
+/// launch would keep the bridge, which finds no Steam: no online, and games
+/// that need Steam quit (Crab Game, Bloons TD 6, TUNIC). `None` when ready.
 #[cfg(not(windows))]
 pub(crate) fn prefix_setup(app: &OwnedApp, install_dir: &Path) -> Option<Command> {
     if prefix_knows_client(app, install_dir) {
@@ -4138,7 +4227,15 @@ pub(crate) fn prefix_setup(app: &OwnedApp, install_dir: &Path) -> Option<Command
     // before touching the prefix so a missing/invalid ARM64 pair fails closed.
     let root = local::find_steam_root()?;
     let shim = linux::client_shim(&root, app.app_id).ok()?;
-    let mut cmd = plan.in_prefix(app, install_dir, "cmd", &["/c".into(), "exit".into()])?;
+    let mut cmd = plan.in_prefix(
+        app,
+        install_dir,
+        "cmd",
+        &[
+            "/c".into(),
+            "reg add HKCU\\Software\\Valve\\Steam\\ActiveProcess /v ActiveUser /t REG_DWORD /d 1 /f >nul 2>&1 & exit /b 0".into(),
+        ],
+    )?;
     cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", shim);
     Some(cmd)
 }
@@ -4204,6 +4301,81 @@ mod odin_launch;
 mod steam_watch;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod odin_native;
+
+#[cfg(any(not(windows), test))]
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut compress = |block: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    };
+    let mut chunks = data.chunks_exact(64);
+    for chunk in &mut chunks {
+        let block: &[u8; 64] = chunk.try_into().unwrap();
+        compress(block);
+    }
+    let rem = chunks.remainder();
+    let mut tail = [0u8; 64];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    if rem.len() >= 56 {
+        compress(&tail);
+        tail = [0u8; 64];
+    }
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&tail);
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
 
 #[cfg(not(windows))]
 mod linux {
@@ -4695,15 +4867,26 @@ mod linux {
         Ok(dir.to_path_buf())
     }
 
-    fn is_up_to_date_regular(src_meta: &std::fs::Metadata, dst: &Path, is64: bool) -> bool {
-        let Some(dst_file) = super::open_validated_pe_dll(dst, is64) else {
+    fn sha256_file(file: &mut std::fs::File) -> std::io::Result<[u8; 32]> {
+        use std::io::{Read, Seek, SeekFrom};
+        file.seek(SeekFrom::Start(0))?;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)?;
+        Ok(super::sha256_bytes(&buf))
+    }
+
+    fn is_up_to_date_regular(src_meta: &std::fs::Metadata, src_sha: &[u8; 32], dst: &Path, is64: bool) -> bool {
+        let Some(mut dst_file) = super::open_validated_pe_dll(dst, is64) else {
             return false;
         };
         let Ok(dst_meta) = dst_file.metadata() else {
             return false;
         };
-        src_meta.len() == dst_meta.len()
-            && matches!((src_meta.modified(), dst_meta.modified()), (Ok(sm), Ok(dm)) if dm >= sm)
+        if src_meta.len() != dst_meta.len() {
+            return false;
+        }
+        let mtime_ok = matches!((src_meta.modified(), dst_meta.modified()), (Ok(sm), Ok(dm)) if dm >= sm);
+        mtime_ok && sha256_file(&mut dst_file).is_ok_and(|dst_sha| dst_sha == *src_sha)
     }
 
     fn stage_validated_dll(src: &Path, compat: &Path, name: &str, is64: bool) -> Result<(), String> {
@@ -4715,7 +4898,8 @@ mod linux {
         let mut file = super::open_validated_pe_dll(src, is64)
             .ok_or_else(|| format!("invalid guest steamclient DLL: {}", src.display()))?;
         let src_meta = file.metadata().map_err(|e| format!("{}: {e}", src.display()))?;
-        if is_up_to_date_regular(&src_meta, &dst, is64) {
+        let src_sha = sha256_file(&mut file).map_err(|e| format!("{}: {e}", src.display()))?;
+        if is_up_to_date_regular(&src_meta, &src_sha, &dst, is64) {
             return Ok(());
         }
         file.seek(SeekFrom::Start(0)).map_err(|e| format!("{}: {e}", src.display()))?;
@@ -4736,6 +4920,12 @@ mod linux {
         if let Err(e) = std::fs::rename(&tmp, &dst) {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("{}: {e}", dst.display()));
+        }
+        let mut staged = super::open_validated_pe_dll(&dst, is64)
+            .ok_or_else(|| format!("staged guest DLL failed PE validation: {}", dst.display()))?;
+        let staged_sha = sha256_file(&mut staged).map_err(|e| format!("{}: {e}", dst.display()))?;
+        if staged_sha != src_sha {
+            return Err(format!("staged guest DLL SHA-256 mismatch: {}", dst.display()));
         }
         Ok(())
     }
@@ -6839,38 +7029,76 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
 
     #[test]
     fn g01_05_user_reg_knows_client_checks_non_empty_bitness_keys() {
-        let reg64 = "[Software\\\\Valve\\\\Steam\\\\ActiveProcess] 1700000000\n\"SteamClientDll64\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient64.dll\"\n";
+        let reg64 = "[Software\\\\Valve\\\\Steam\\\\ActiveProcess] 1700000000\n\"ActiveUser\"=dword:00000001\n\"SteamClientDll64\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient64.dll\"\n";
         assert!(user_reg_knows_client(reg64, Some(true)));
         assert!(!user_reg_knows_client(reg64, Some(false)));
         assert!(user_reg_knows_client(reg64, None));
 
-        let reg32 = "[Software\\\\Valve\\\\Steam\\\\ActiveProcess] 1700000000\n\"SteamClientDll\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient.dll\"\n";
+        let reg32 = "[Software\\\\Valve\\\\Steam\\\\ActiveProcess] 1700000000\n\"ActiveUser\"=dword:0000002a\n\"SteamClientDll\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient.dll\"\n";
         assert!(user_reg_knows_client(reg32, Some(false)));
         assert!(!user_reg_knows_client(reg32, Some(true)));
         assert!(user_reg_knows_client(reg32, None));
 
-        let empty_val = "[Software\\\\Valve\\\\Steam\\\\ActiveProcess] 1700000000\n\"SteamClientDll64\"=\"\"\n\"SteamClientDll\"=\"\"\n";
+        // Missing or zero ActiveUser must fail so prefix_setup seeds it.
+        let missing_active_user = "[Software\\\\Valve\\\\Steam\\\\ActiveProcess] 1700000000\n\"SteamClientDll64\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient64.dll\"\n";
+        assert!(!user_reg_knows_client(missing_active_user, Some(true)));
+        assert!(!user_reg_knows_client(missing_active_user, None));
+
+        let zero_active_user = "[Software\\\\Valve\\\\Steam\\\\ActiveProcess] 1700000000\n\"ActiveUser\"=dword:00000000\n\"SteamClientDll64\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient64.dll\"\n";
+        assert!(!user_reg_knows_client(zero_active_user, Some(true)));
+        assert!(!user_reg_knows_client(zero_active_user, None));
+
+        let empty_val = "[Software\\\\Valve\\\\Steam\\\\ActiveProcess] 1700000000\n\"ActiveUser\"=dword:00000001\n\"SteamClientDll64\"=\"\"\n\"SteamClientDll\"=\"\"\n";
         assert!(!user_reg_knows_client(empty_val, Some(true)));
         assert!(!user_reg_knows_client(empty_val, Some(false)));
         assert!(!user_reg_knows_client(empty_val, None));
 
         // Keys outside `[Software\\Valve\\Steam\\ActiveProcess]` must be ignored.
-        let orphan = "\"SteamClientDll64\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient64.dll\"\n";
+        let orphan = "\"ActiveUser\"=dword:00000001\n\"SteamClientDll64\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient64.dll\"\n";
         assert!(!user_reg_knows_client(orphan, Some(true)));
         assert!(!user_reg_knows_client(orphan, None));
 
-        let wrong_section = "[Software\\\\Valve\\\\Steam] 1700000000\n\"SteamClientDll64\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient64.dll\"\n[Software\\\\Valve\\\\Steam\\\\ActiveProcess\\\\SubKey] 1700000000\n\"SteamClientDll\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient.dll\"\n";
+        let wrong_section = "[Software\\\\Valve\\\\Steam] 1700000000\n\"ActiveUser\"=dword:00000001\n\"SteamClientDll64\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient64.dll\"\n[Software\\\\Valve\\\\Steam\\\\ActiveProcess\\\\SubKey] 1700000000\n\"SteamClientDll\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient.dll\"\n";
         assert!(!user_reg_knows_client(wrong_section, Some(true)));
         assert!(!user_reg_knows_client(wrong_section, Some(false)));
         assert!(!user_reg_knows_client(wrong_section, None));
 
-        let after_section = "[Software\\\\Valve\\\\Steam\\\\ActiveProcess] 1700000000\n\"SteamClientDll64\"=\"\"\n[Software\\\\Other\\\\App] 1700000001\n\"SteamClientDll64\"=\"C:\\\\fake\\\\steamclient64.dll\"\n";
+        let after_section = "[Software\\\\Valve\\\\Steam\\\\ActiveProcess] 1700000000\n\"ActiveUser\"=dword:00000001\n\"SteamClientDll64\"=\"\"\n[Software\\\\Other\\\\App] 1700000001\n\"SteamClientDll64\"=\"C:\\\\fake\\\\steamclient64.dll\"\n";
         assert!(!user_reg_knows_client(after_section, Some(true)));
         assert!(!user_reg_knows_client(after_section, None));
 
-        let case_insensitive = "[SOFTWARE\\\\Valve\\\\Steam\\\\ActiveProcess] 1700000000\n#time=1da000000000000\n\"SteamClientDll64\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient64.dll\"\n";
+        let case_insensitive = "[SOFTWARE\\\\Valve\\\\Steam\\\\ActiveProcess] 1700000000\n#time=1da000000000000\n\"activeuser\"=dword:00000001\n\"SteamClientDll64\"=\"C:\\\\Program Files (x86)\\\\Steam\\\\steamclient64.dll\"\n";
         assert!(user_reg_knows_client(case_insensitive, Some(true)));
         assert!(user_reg_knows_client(case_insensitive, None));
+    }
+
+    #[test]
+    fn g01_05_overlay_exclusivity_and_winedlloverrides_helpers() {
+        assert_eq!(
+            strip_ipc_overlay_port("tcp:127.0.0.1:41234/41235|deadbeef"),
+            "tcp:127.0.0.1:41234|deadbeef"
+        );
+        assert_eq!(
+            strip_ipc_overlay_port("tcp:127.0.0.1:41234|deadbeef"),
+            "tcp:127.0.0.1:41234|deadbeef"
+        );
+        assert_eq!(
+            strip_ipc_overlay_port(r"\\.\pipe\steaminrust-1-abc|deadbeef"),
+            r"\\.\pipe\steaminrust-1-abc|deadbeef"
+        );
+        assert_eq!(append_winedlloverrides(None, "lsteamclient=d"), "lsteamclient=d");
+        assert_eq!(
+            append_winedlloverrides(Some("dinput8=n,b"), "lsteamclient=d"),
+            "dinput8=n,b;lsteamclient=d"
+        );
+        assert_eq!(
+            append_winedlloverrides(Some("dinput8=n,b;lsteamclient=b,n;dbghelp=n"), "lsteamclient=d"),
+            "dinput8=n,b;dbghelp=n;lsteamclient=d"
+        );
+        // FIPS 180-4 SHA-256 test vector for "abc".
+        let digest = sha256_bytes(b"abc");
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 
     #[test]

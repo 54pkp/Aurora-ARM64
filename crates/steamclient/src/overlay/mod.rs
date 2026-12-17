@@ -143,6 +143,19 @@ pub enum TexOp {
     Free(u64),
 }
 
+/// Returns whether the IPC endpoint carries a dedicated overlay port (or a
+/// Windows named pipe). When Linux `AURORA_VK_OVERLAY=1` is active, the host
+/// omits `/<overlay_port>` from `tcp:127.0.0.1:<ipc>` so the Windows guest DLL
+/// leaves DXGI/D3D11 unhooked and `libVkLayer_aurora_overlay.so` owns rendering.
+#[cfg(any(windows, test))]
+fn has_overlay_port(pipe: &str) -> bool {
+    if let Some(rest) = pipe.strip_prefix("tcp:") {
+        rest.split_once('/').is_some_and(|(_, port)| !port.is_empty())
+    } else {
+        !pipe.is_empty()
+    }
+}
+
 /// Start the overlay for a game Aurora started (once per process).
 pub fn start() {
     #[cfg(windows)]
@@ -158,10 +171,17 @@ pub fn start() {
             }
             init_hotkeys();
             let Some((pipe, token)) = crate::ipc::target() else { return };
-            // Proton games reach the Linux app over loopback; an older app
-            // without an overlay port can't draw it.
-            if pipe.starts_with("tcp:") && !pipe.contains('/') {
-                crate::log!("overlay: the app has no overlay socket");
+            // Proton games reach the Linux app over loopback; when AURORA_VK_OVERLAY=1
+            // is active, the host omits `/<overlay_port>` so the Vulkan layer is the
+            // sole overlay renderer and the guest DLL performs zero DXGI hooking.
+            if !has_overlay_port(&pipe) {
+                if is_vk_layer_env() {
+                    crate::logfile::debug_ipc(format_args!(
+                        "overlay: AURORA_VK_OVERLAY=1 with no overlay port in STEAMINRUST_IPC; skipping in-process DXGI hook"
+                    ));
+                } else {
+                    crate::log!("overlay: the app has no overlay socket");
+                }
                 return;
             }
             let _ = std::thread::Builder::new().name("sir-overlay".into()).spawn(move || {
@@ -464,4 +484,17 @@ pub fn set_open(open: bool) -> bool {
     }
     shared::set_open(open, true, false);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_overlay_port;
+
+    #[test]
+    fn absent_overlay_port_skips_dxgi_hook() {
+        assert!(!has_overlay_port("tcp:127.0.0.1:41234"));
+        assert!(!has_overlay_port("tcp:127.0.0.1:41234/"));
+        assert!(has_overlay_port("tcp:127.0.0.1:41234/41235"));
+        assert!(has_overlay_port(r"\\.\pipe\steaminrust-1-abc"));
+    }
 }

@@ -388,7 +388,10 @@ pub fn ensure_session() -> bool {
             return false;
         }
     }
+    let hello_started = Instant::now();
     let reply = crate::ipc::request(Request::Hello);
+    let hello_ms = hello_started.elapsed().as_millis();
+    let mode = if cfg!(feature = "odin-standalone") { "odin-standalone" } else { "default" };
     let mut g = lock();
     if g.session.is_some() {
         return true;
@@ -396,26 +399,31 @@ pub fn ensure_session() -> bool {
     g.hello_attempts = g.hello_attempts.saturating_add(1);
     match reply {
         Some(Reply::Hello(s)) => {
-            crate::log!("signed in as {} ({}), app {}, stats: {}", s.persona_name, s.steam_id, s.app_id, s.stats.as_ref().map(|x| x.stats.len()).unwrap_or(0));
+            let (app, me, ok) = (s.app_id, s.steam_id, s.stats.is_some());
+            let stats_count = s.stats.as_ref().map(|x| x.stats.len()).unwrap_or(0);
             if let Some(stats) = &s.stats {
                 g.stats.load(stats);
             }
-            let (app, me, ok) = (s.app_id, s.steam_id, s.stats.is_some());
             let mut s = *s;
             s.install_dir = host_path(&s.install_dir);
             s.steam_root = host_path(&s.steam_root);
+            crate::logfile::debug_ipc(format_args!(
+                "Hello ack: mode={mode} app_id={app} steam_id={me} attempt={} latency_ms={hello_ms} stats={stats_count} install_dir={} steam_root={}",
+                g.hello_attempts, s.install_dir, s.steam_root
+            ));
             g.session = Some(s);
             crate::lobby::start_events();
             g.post(cb::USER_STATS_RECEIVED, user_stats_received(app, if ok { RESULT_OK } else { RESULT_FAIL }, me));
             true
         }
         other => {
-            crate::log!(
-                "no session from Aurora (attempt {}/{}, received reply: {})",
+            crate::logfile::debug_ipc(format_args!(
+                "Hello failed: mode={mode} app_id={} attempt={}/{} latency_ms={hello_ms} received_reply={}",
+                env_app_id(),
                 g.hello_attempts,
                 MAX_HELLO_ATTEMPTS,
                 other.is_some()
-            );
+            ));
             false
         }
     }

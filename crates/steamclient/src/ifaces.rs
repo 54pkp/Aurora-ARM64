@@ -291,10 +291,43 @@ extern "C" fn u_steam_id(_t: This, ret: *mut u64) -> *mut u64 {
     put(ret, lock().me());
     ret
 }
+/// Translate a Linux POSIX `/...` path to a Wine `Z:\...` path and normalize
+/// `/` separators on Windows drive-letter paths.
+fn translate_wine_path(p: &str) -> String {
+    if p.starts_with('/') {
+        let trimmed = p.trim_start_matches('/');
+        if trimmed.is_empty() {
+            return "Z:\\".to_string();
+        }
+        return format!("Z:\\{}", trimmed.replace('/', "\\"));
+    }
+    let bytes = p.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return p.replace('/', "\\");
+    }
+    p.to_string()
+}
+
+/// Convert a host path to the path representation expected by the guest OS.
+/// Inside the Windows/Wine guest DLL, raw POSIX `/...` paths are mapped through
+/// Wine's DOS path resolver (falling back to `Z:\...`) so `GetAppInstallDir`,
+/// `GetUserDataFolder`, and `ISteamRemoteStorage` file I/O work under Proton.
+fn guest_path(p: &str) -> String {
+    if !cfg!(windows) {
+        return p.to_string();
+    }
+    if p.starts_with('/') {
+        if let Some(dos) = crate::win::wine_dos_path(p) {
+            return translate_wine_path(&dos);
+        }
+    }
+    translate_wine_path(p)
+}
+
 extern "C" fn u_userdata_folder(_t: This, buf: *mut c_char, len: i32) -> bool {
     let Some(dir) = user_dir().map(|d| d.join("local")) else { return false };
     let _ = std::fs::create_dir_all(&dir);
-    let s = dir.to_string_lossy().into_owned();
+    let s = guest_path(&dir.to_string_lossy());
     if s.len() + 1 > len.max(0) as usize {
         return false;
     }
@@ -952,7 +985,7 @@ mod html_tests {
 /// `<Steam>/userdata/<account id>/<app id>`.
 fn user_dir() -> Option<PathBuf> {
     with_session(|s| {
-        let root = PathBuf::from(&s.steam_root);
+        let root = PathBuf::from(guest_path(&s.steam_root));
         root.join("userdata").join((s.steam_id & 0xFFFF_FFFF).to_string()).join(s.app_id.to_string())
     })
     .filter(|_| lock().session.as_ref().is_some_and(|s| !s.steam_root.is_empty()))
@@ -1176,7 +1209,7 @@ extern "C" fn a_beta_name(_t: This, buf: *mut c_char, len: i32) -> bool {
     }
 }
 extern "C" fn a_install_dir(_t: This, app: u32, buf: *mut c_char, len: u32) -> u32 {
-    match with_session(|s| (s.app_id == app).then(|| s.install_dir.clone())).flatten() {
+    match with_session(|s| (s.app_id == app).then(|| guest_path(&s.install_dir))).flatten() {
         Some(dir) => copy_out(&dir, buf, len as usize) as u32,
         None => 0,
     }
@@ -1776,7 +1809,11 @@ fn remote_path(name: *const c_char) -> Option<PathBuf> {
     if n.is_empty() || n.starts_with('/') || n.contains(':') || n.split('/').any(|p| p == ".." || p.is_empty()) {
         return None;
     }
-    Some(remote_dir()?.join(n))
+    let mut path = remote_dir()?;
+    for segment in n.split('/') {
+        path.push(segment);
+    }
+    Some(path)
 }
 
 fn write_file(path: &std::path::Path, data: &[u8]) -> bool {
@@ -2208,5 +2245,18 @@ mod tests {
         assert_eq!(capability_boundary(InGameCapability::InventoryCrossUserSignatureVerify, true), CapabilityBoundary::OfficialClientRequired);
         assert_eq!(capability_boundary(InGameCapability::ScreenshotCloudUpload, true), CapabilityBoundary::OfficialClientRequired);
         assert_eq!(capability_boundary(InGameCapability::GameServerOtherPlayerStats, true), CapabilityBoundary::OfficialClientRequired);
+    }
+
+    #[test]
+    fn wine_path_translates_posix_to_z_drive_and_normalizes_separators() {
+        assert_eq!(
+            translate_wine_path("/var/home/armada/.local/share/Steam/steamapps/common/TUNIC"),
+            r"Z:\var\home\armada\.local\share\Steam\steamapps\common\TUNIC"
+        );
+        assert_eq!(translate_wine_path("/"), r"Z:\");
+        assert_eq!(translate_wine_path("///tmp/aurora"), r"Z:\tmp\aurora");
+        assert_eq!(translate_wine_path("Z:/var/home/armada/Steam"), r"Z:\var\home\armada\Steam");
+        assert_eq!(translate_wine_path(r"C:\Program Files (x86)\Steam"), r"C:\Program Files (x86)\Steam");
+        assert_eq!(translate_wine_path("relative/save.dat"), "relative/save.dat");
     }
 }
