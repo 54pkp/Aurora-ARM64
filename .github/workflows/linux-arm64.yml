@@ -32,7 +32,76 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  steamclient-guest:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust MSVC targets for odin-standalone guest DLLs
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup target add --toolchain stable-x86_64-pc-windows-msvc x86_64-pc-windows-msvc i686-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          key: steamclient-odin-standalone
+      - name: Build odin-standalone guest steamclient DLL pair
+        shell: pwsh
+        run: |
+          cargo build --release --locked --lib -p steamclient --no-default-features --features odin-standalone --target x86_64-pc-windows-msvc --target i686-pc-windows-msvc
+      - name: Verify odin-standalone loopback invariants
+        shell: pwsh
+        run: |
+          cargo test --release --locked --lib -p steamclient --no-default-features --features odin-standalone --target x86_64-pc-windows-msvc -- odin_guest_accepts_only_the_host_loopback_format state::tests::api_call_
+          cargo test --release --locked --lib -p steamclient --no-default-features --features odin-standalone --target i686-pc-windows-msvc -- odin_guest_accepts_only_the_host_loopback_format state::tests::api_call_
+      - name: Verify PE headers and stage odin-standalone guest DLL pair
+        shell: pwsh
+        run: |
+          @'
+          import hashlib, importlib.util, shutil
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location("odin3_client", Path("tools/odin3_client.py").resolve())
+          client = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(client)
+          out = Path("dist-guest")
+          out.mkdir(parents=True, exist_ok=True)
+          pairs = [
+              ("steamclient32.dll", 32, Path("target/i686-pc-windows-msvc/release/steamclient.dll")),
+              ("steamclient64.dll", 64, Path("target/x86_64-pc-windows-msvc/release/steamclient.dll")),
+          ]
+          digests = {}
+          lines = []
+          for name, bits, src in pairs:
+              data = src.read_bytes()
+              client.validate(data, bits)
+              sha = hashlib.sha256(data).hexdigest()
+              digests[name] = sha
+              shutil.copyfile(src, out / name)
+              lines.append(f"{sha}  {name}\n")
+          assert digests["steamclient32.dll"] != digests["steamclient64.dll"], "identical 32/64 guest digests"
+          (out / "guest-pair.sha256").write_text("".join(lines), encoding="ascii", newline="\n")
+          '@ | python -I -B -
+      - name: Upload odin-standalone guest DLL pair
+        uses: actions/upload-artifact@v7
+        with:
+          name: odin3-steamclient-guest
+          path: |
+            dist-guest/steamclient32.dll
+            dist-guest/steamclient64.dll
+            dist-guest/guest-pair.sha256
+          retention-days: 1
+          if-no-files-found: error
+
   linux-arm64:
+    needs: [steamclient-guest]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
@@ -109,6 +178,11 @@ jobs:
           cache-on-failure: true
       - name: Compile Aurora and Linux helpers
         run: cargo build --release --locked -p aurora -p vk_overlay -p html_shim -p html_helper
+      - name: Download verified odin-standalone guest DLL pair
+        uses: actions/download-artifact@v4
+        with:
+          name: odin3-steamclient-guest
+          path: ${{ runner.temp }}/odin3-guest-pair
       - name: Verify native binaries and package
         run: |
           name=Aurora-Linux-aarch64
@@ -140,16 +214,35 @@ jobs:
           sh -n "dist/$name/start-aurora-wayland"
           sh -n "dist/$name/launch-aurora"
           sh -n "dist/$name/aurora-html-helper"
+          (cd "$RUNNER_TEMP/odin3-guest-pair" && sha256sum -c guest-pair.sha256)
+          python3 -I -B -c '
+          import hashlib, importlib.util, sys
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location("odin3_client", Path("tools/odin3_client.py").resolve())
+          client = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(client)
+          root = Path(sys.argv[1])
+          digests = {}
+          for name, bits in (("steamclient32.dll", 32), ("steamclient64.dll", 64)):
+              data = (root / name).read_bytes()
+              client.validate(data, bits)
+              digests[name] = hashlib.sha256(data).hexdigest()
+          assert digests["steamclient32.dll"] != digests["steamclient64.dll"], "identical 32/64 guest digests"
+          ' "$RUNNER_TEMP/odin3-guest-pair"
+          install -m 644 "$RUNNER_TEMP/odin3-guest-pair/steamclient32.dll" "$RUNNER_TEMP/odin3-guest-pair/steamclient64.dll" "dist/$name/"
           cd dist
           tar -czf "$name.tar.gz" "$name"
           python3 -I -B ../tools/odin3-bundle.py --check-aurora "$name.tar.gz"
           tar -tzf "$name.tar.gz" > "$RUNNER_TEMP/archive-list.txt"
-          if grep -Ei '/(steam|steamhost|steamwebhelper|steamclient\.(so|dll))$' "$RUNNER_TEMP/archive-list.txt"; then exit 1; fi
+          if grep -Ei '/(steam|steamhost|steamwebhelper|steamclient\.so|steamclient\.dll)$' "$RUNNER_TEMP/archive-list.txt"; then exit 1; fi
+          if grep -Ei '\.dll(/|$)' "$RUNNER_TEMP/archive-list.txt" | grep -Evx "$name/steamclient(32|64)\.dll"; then exit 1; fi
+          grep -Fx "$name/steamclient32.dll" "$RUNNER_TEMP/archive-list.txt"
+          grep -Fx "$name/steamclient64.dll" "$RUNNER_TEMP/archive-list.txt"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
           box="$RUNNER_TEMP/odin3-bundle-check-ci"
           mkdir -m 700 "$box"
           cp "$name.tar.gz" "$name.tar.gz.sha256" "$box/"
-          python3 -I -B ../tools/odin3-bundle-check/check.py --sandbox "$box"
+          python3 -I -B ../tools/odin3-bundle-check/check.py --sandbox "$box" --allow-ci-guests
       - name: Check the Decky bridge against an in-memory Loader and build the ARM64 test
         env:
           CARGO_BUILD_JOBS: "3"

@@ -11,9 +11,11 @@ import argparse
 import copy
 import gzip
 import hashlib
+import io
 import os
 import posixpath
 import re
+import struct
 import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
@@ -65,6 +67,33 @@ AURORA_FILES = {
     "libexec/odin3-fex-wayland.json",
     "libexec/odin3-shell-graphics",
 }
+AURORA_GUEST_FILES = {
+    "steamclient32.dll": 32,
+    "steamclient64.dll": 64,
+}
+
+
+def validate_guest_pe(data, bits):
+    """Static PE32/PE32+ DLL header verification matching odin3_client.validate."""
+    require(
+        64 <= len(data) <= 128 * 1024 * 1024 and data.startswith(b"MZ"),
+        "invalid guest PE DOS header",
+    )
+    off, = struct.unpack_from("<I", data, 60)
+    require(
+        64 <= off <= min(len(data), 65536) - 26 and data[off:off + 4] == b"PE\0\0",
+        "invalid guest PE header",
+    )
+    machine, count, size, flags, magic = struct.unpack_from("<HH12xHHH", data, off + 4)
+    wanted, kind, minimum = (0x14c, 0x10b, 96) if bits == 32 else (0x8664, 0x20b, 112)
+    require(
+        machine == wanted and magic == kind and flags & 0x2002 == 0x2002,
+        "invalid guest PE type or bitness",
+    )
+    require(
+        1 <= count <= 96 and size >= minimum and off + 24 + size + 40 * count <= len(data),
+        "invalid guest PE section table",
+    )
 
 
 def aurora_payload(archive, legacy_no_decky=False):
@@ -83,6 +112,13 @@ def aurora_payload(archive, legacy_no_decky=False):
                 member.isfile() and member.size > 0 and member.mode == DECKY_FILES[rel],
                 f"invalid Decky file or mode: {rel}",
             )
+        elif rel in AURORA_GUEST_FILES:
+            require(
+                member.isfile()
+                and 64 <= member.size <= 128 * 1024 * 1024
+                and member.mode == 0o644,
+                f"invalid Aurora guest DLL or mode: {rel}",
+            )
         else:
             require(rel in AURORA_FILES and member.isfile(), "unexpected Aurora file")
         yield member
@@ -94,12 +130,29 @@ def aurora_payload(archive, legacy_no_decky=False):
         present == expected or (legacy_no_decky and not present),
         "incomplete Decky host in Aurora component",
     )
+    guests_present = seen & set(AURORA_GUEST_FILES)
+    require(
+        not guests_present or guests_present == set(AURORA_GUEST_FILES),
+        "incomplete guest DLL pair in Aurora component",
+    )
 
 
 def check_aurora(path):
+    guest_digests = {}
     with tarfile.open(path, mode="r|gz") as archive:
-        for _ in aurora_payload(archive):
-            pass
+        for member in aurora_payload(archive):
+            parts = PurePosixPath(member.name).parts
+            rel = "/".join(parts[1:])
+            if rel in AURORA_GUEST_FILES:
+                raw = archive.extractfile(member).read()
+                validate_guest_pe(raw, AURORA_GUEST_FILES[rel])
+                guest_digests[rel] = hashlib.sha256(raw).hexdigest()
+    if guest_digests:
+        require(
+            set(guest_digests) == set(AURORA_GUEST_FILES)
+            and guest_digests["steamclient32.dll"] != guest_digests["steamclient64.dll"],
+            "invalid guest DLL pair in Aurora component",
+        )
 
 
 def add(out, recorded, arg, prefix, dest, webkit=False, legacy_no_decky=False):
@@ -112,6 +165,7 @@ def add(out, recorded, arg, prefix, dest, webkit=False, legacy_no_decky=False):
             members = (
                 aurora_payload(archive, legacy_no_decky) if prefix == AURORA else archive
             )
+            guest_digests = {}
             for member in members:
                 p = PurePosixPath(member.name)
                 require(
@@ -137,11 +191,25 @@ def add(out, recorded, arg, prefix, dest, webkit=False, legacy_no_decky=False):
                     ),
                     "duplicate or conflicting paths",
                 )
+                is_aurora_guest = (
+                    prefix == AURORA
+                    and dest == ""
+                    and not webkit
+                    and len(new.parts) == 2
+                    and new.parts[0] == "Aurora"
+                    and new.parts[1] in AURORA_GUEST_FILES
+                )
                 require(
                     new.name.lower()
                     not in {"steamhost", "steam", "steamclient.so", "steamwebhelper",
-                            "steamclient.dll", "steamclient32.dll", "steamclient64.dll"}
-                    and not any(part.casefold().endswith(".dll") for part in new.parts),
+                            "steamclient.dll"}
+                    and (
+                        is_aurora_guest
+                        or (
+                            new.name.lower() not in {"steamclient32.dll", "steamclient64.dll"}
+                            and not any(part.casefold().endswith(".dll") for part in new.parts)
+                        )
+                    ),
                     "unexpected client component",
                 )
                 require(
@@ -164,9 +232,21 @@ def add(out, recorded, arg, prefix, dest, webkit=False, legacy_no_decky=False):
                         posixpath.join(str(new.parent), info.linkname)
                     )
                     require(target.startswith("Aurora/webkit/"), "escaping WebKit link")
-                data = archive.extractfile(member) if member.isfile() else None
+                if is_aurora_guest:
+                    raw = archive.extractfile(member).read()
+                    validate_guest_pe(raw, AURORA_GUEST_FILES[new.parts[1]])
+                    guest_digests[new.parts[1]] = hashlib.sha256(raw).hexdigest()
+                    data = io.BytesIO(raw)
+                else:
+                    data = archive.extractfile(member) if member.isfile() else None
                 out.addfile(info, data)
                 recorded[new] = info
+            if guest_digests:
+                require(
+                    set(guest_digests) == set(AURORA_GUEST_FILES)
+                    and guest_digests["steamclient32.dll"] != guest_digests["steamclient64.dll"],
+                    "invalid guest DLL pair in Aurora component",
+                )
 
 
 def publish(archive, outpath, sums, sha):
