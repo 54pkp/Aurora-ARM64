@@ -81,6 +81,24 @@ impl GamePropertyTab {
         ALL_TABS[(self.index() + ALL_TABS.len() - 1) % ALL_TABS.len()]
     }
 
+    /// Signed multi-step wrap-around navigation across all 8 tabs.
+    /// Safe for any `delta`, including `isize::MIN` and `isize::MAX`.
+    pub(crate) const fn step_by(self, delta: isize) -> Self {
+        let len = ALL_TABS.len() as isize;
+        let offset = delta.rem_euclid(len) as usize;
+        ALL_TABS[(self.index() + offset) % ALL_TABS.len()]
+    }
+
+    /// Whether this tab is the first tab (`General`).
+    pub(crate) const fn is_first(self) -> bool {
+        self.index() == 0
+    }
+
+    /// Whether this tab is the last tab (`Customization`).
+    pub(crate) const fn is_last(self) -> bool {
+        self.index() + 1 == ALL_TABS.len()
+    }
+
     /// English (`en`) tab title.
     pub(crate) const fn title_en(self) -> &'static str {
         match self {
@@ -527,6 +545,10 @@ pub(crate) struct GamePropertiesDraft {
     pub(crate) active_tab: GamePropertyTab,
     committed: GamePropertiesData,
     draft: GamePropertiesData,
+    #[serde(default)]
+    previous_tab: Option<GamePropertyTab>,
+    #[serde(default)]
+    tab_focus_rows: [usize; 8],
 }
 
 impl Default for GamePropertiesDraft {
@@ -543,6 +565,8 @@ impl GamePropertiesDraft {
             active_tab: GamePropertyTab::General,
             draft: committed.clone(),
             committed,
+            previous_tab: None,
+            tab_focus_rows: [0; 8],
         }
     }
 
@@ -625,17 +649,127 @@ impl GamePropertiesDraft {
 
     /// Advance active tab forward (wraps around).
     pub(crate) fn next_tab(&mut self) {
-        self.active_tab = self.active_tab.next();
+        self.select_tab(self.active_tab.next());
     }
 
     /// Move active tab backward (wraps around).
     pub(crate) fn prev_tab(&mut self) {
-        self.active_tab = self.active_tab.prev();
+        self.select_tab(self.active_tab.prev());
     }
 
-    /// Select a specific tab directly.
+    /// Move active tab by a signed step count (wraps around).
+    pub(crate) fn step_tab(&mut self, delta: isize) -> GamePropertyTab {
+        let target = self.active_tab.step_by(delta);
+        self.select_tab(target);
+        self.active_tab
+    }
+
+    /// Select a specific tab directly, recording the previously active tab for quick return.
     pub(crate) fn select_tab(&mut self, tab: GamePropertyTab) {
-        self.active_tab = tab;
+        if tab != self.active_tab {
+            self.previous_tab = Some(self.active_tab);
+            self.active_tab = tab;
+        }
+    }
+
+    /// Select a tab by zero-based index. Out-of-bounds indices leave `active_tab` unchanged.
+    pub(crate) fn select_tab_index(&mut self, index: usize) -> bool {
+        let Some(tab) = GamePropertyTab::from_index(index) else {
+            return false;
+        };
+        self.select_tab(tab);
+        true
+    }
+
+    /// Select a tab by signed index, wrapping cleanly modulo `ALL_TABS.len()`.
+    pub(crate) fn select_tab_wrapping(&mut self, index: isize) -> GamePropertyTab {
+        let tab = GamePropertyTab::General.step_by(index);
+        self.select_tab(tab);
+        self.active_tab
+    }
+
+    /// Previously visited tab, if the user has switched tabs at least once.
+    pub(crate) fn previous_tab(&self) -> Option<GamePropertyTab> {
+        self.previous_tab
+    }
+
+    /// Switch back to [`Self::previous_tab`] if present, swapping current and previous.
+    pub(crate) fn return_to_previous_tab(&mut self) -> bool {
+        let Some(prev) = self.previous_tab else {
+            return false;
+        };
+        self.select_tab(prev);
+        true
+    }
+
+    /// Preserved focused row index for `tab`.
+    pub(crate) fn focus_row(&self, tab: GamePropertyTab) -> usize {
+        self.tab_focus_rows[tab.index()]
+    }
+
+    /// Preserved focused row index for the currently active tab.
+    pub(crate) fn active_focus_row(&self) -> usize {
+        self.focus_row(self.active_tab)
+    }
+
+    /// Record the focused row index for `tab`.
+    pub(crate) fn set_focus_row(&mut self, tab: GamePropertyTab, row: usize) {
+        self.tab_focus_rows[tab.index()] = row;
+    }
+
+    /// Record the focused row index for the currently active tab.
+    pub(crate) fn set_active_focus_row(&mut self, row: usize) {
+        self.set_focus_row(self.active_tab, row);
+    }
+
+    /// Clamp the preserved focus row for `tab` into `0..row_count` (or `0` if empty).
+    pub(crate) fn clamp_focus_row(&mut self, tab: GamePropertyTab, row_count: usize) -> usize {
+        let clamped = if row_count == 0 {
+            0
+        } else {
+            self.tab_focus_rows[tab.index()].min(row_count - 1)
+        };
+        self.tab_focus_rows[tab.index()] = clamped;
+        clamped
+    }
+
+    /// Step the preserved focus row for `tab` by `delta` with wrap-around across `row_count`.
+    pub(crate) fn step_focus_row(
+        &mut self,
+        tab: GamePropertyTab,
+        delta: isize,
+        row_count: usize,
+    ) -> usize {
+        if row_count == 0 {
+            self.tab_focus_rows[tab.index()] = 0;
+            return 0;
+        }
+        let cur = self.clamp_focus_row(tab, row_count) as i128;
+        let len = row_count as i128;
+        let next = (cur + i128::from(delta)).rem_euclid(len) as usize;
+        self.tab_focus_rows[tab.index()] = next;
+        next
+    }
+
+    /// Ordered list of tabs that currently have unsaved changes.
+    pub(crate) fn dirty_tabs(&self) -> Vec<GamePropertyTab> {
+        ALL_TABS
+            .into_iter()
+            .filter(|&tab| self.has_unsaved_changes_in_tab(tab))
+            .collect()
+    }
+
+    /// Jump to the next tab (wrapping around) that has unsaved changes.
+    /// Returns `None` if no tab has unsaved changes.
+    pub(crate) fn next_dirty_tab(&mut self) -> Option<GamePropertyTab> {
+        for offset in 1..=ALL_TABS.len() {
+            let candidate = self.active_tab.step_by(offset as isize);
+            if self.has_unsaved_changes_in_tab(candidate) {
+                self.select_tab(candidate);
+                return Some(candidate);
+            }
+        }
+        None
     }
 }
 
@@ -667,6 +801,25 @@ impl GamePropertiesStore {
         self.entries
             .entry(app_id)
             .or_insert_with(|| GamePropertiesDraft::for_app(app_id))
+    }
+
+    /// Open properties for `app_id` while preserving its last active tab, focus
+    /// rows, and any unsaved draft edits. When the existing entry is clean, its
+    /// baseline and draft are refreshed from `committed` without losing UI state.
+    pub(crate) fn open_or_preserve(
+        &mut self,
+        app_id: u32,
+        committed: GamePropertiesData,
+    ) -> &mut GamePropertiesDraft {
+        let entry = self
+            .entries
+            .entry(app_id)
+            .or_insert_with(|| GamePropertiesDraft::new(app_id, committed.clone()));
+        if !entry.has_unsaved_changes() {
+            entry.committed = committed.clone();
+            entry.draft = committed;
+        }
+        entry
     }
 
     /// Insert or replace a game's draft, keyed by `draft.app_id`.
@@ -989,5 +1142,111 @@ mod tests {
         // Empty JSON object deserializes cleanly via #[serde(default)].
         let empty = GamePropertiesStore::from_json("{}").expect("deserialize empty store");
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn tab_wrap_around_step_by_and_previous_tab_history() {
+        assert!(GamePropertyTab::General.is_first());
+        assert!(!GamePropertyTab::General.is_last());
+        assert!(GamePropertyTab::Customization.is_last());
+        assert!(!GamePropertyTab::Customization.is_first());
+
+        assert_eq!(GamePropertyTab::General.step_by(0), GamePropertyTab::General);
+        assert_eq!(GamePropertyTab::General.step_by(1), GamePropertyTab::Compatibility);
+        assert_eq!(GamePropertyTab::General.step_by(-1), GamePropertyTab::Customization);
+        assert_eq!(GamePropertyTab::General.step_by(8), GamePropertyTab::General);
+        assert_eq!(GamePropertyTab::General.step_by(-8), GamePropertyTab::General);
+        assert_eq!(GamePropertyTab::Betas.step_by(10), GamePropertyTab::Dlc);
+        assert_eq!(GamePropertyTab::Betas.step_by(-10), GamePropertyTab::Updates);
+        // Extreme signed steps must wrap safely without overflow.
+        let _ = GamePropertyTab::General.step_by(isize::MIN);
+        let _ = GamePropertyTab::Customization.step_by(isize::MAX);
+
+        let mut draft = GamePropertiesDraft::for_app(570);
+        assert_eq!(draft.previous_tab(), None);
+        assert!(!draft.return_to_previous_tab());
+
+        // Selecting the already-active tab does not overwrite previous_tab.
+        draft.select_tab(GamePropertyTab::General);
+        assert_eq!(draft.previous_tab(), None);
+
+        assert!(draft.select_tab_index(5));
+        assert_eq!(draft.active_tab, GamePropertyTab::Controller);
+        assert_eq!(draft.previous_tab(), Some(GamePropertyTab::General));
+
+        // Out-of-bounds index leaves state untouched.
+        assert!(!draft.select_tab_index(99));
+        assert_eq!(draft.active_tab, GamePropertyTab::Controller);
+
+        assert_eq!(draft.select_tab_wrapping(-1), GamePropertyTab::Customization);
+        assert_eq!(draft.previous_tab(), Some(GamePropertyTab::Controller));
+        assert!(draft.return_to_previous_tab());
+        assert_eq!(draft.active_tab, GamePropertyTab::Controller);
+        assert_eq!(draft.previous_tab(), Some(GamePropertyTab::Customization));
+
+        assert_eq!(draft.step_tab(3), GamePropertyTab::General);
+    }
+
+    #[test]
+    fn per_tab_focus_row_and_state_preservation_across_reopen() {
+        let mut store = GamePropertiesStore::new();
+        let initial = GamePropertiesData {
+            general: GeneralProps {
+                launch_options: String::from("-vulkan"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        {
+            let draft = store.open_or_preserve(730, initial.clone());
+            draft.set_active_focus_row(2);
+            draft.select_tab(GamePropertyTab::Dlc);
+            assert_eq!(draft.step_focus_row(GamePropertyTab::Dlc, -1, 5), 4);
+            assert_eq!(draft.step_focus_row(GamePropertyTab::Dlc, 1, 5), 0);
+            assert_eq!(draft.step_focus_row(GamePropertyTab::Dlc, 3, 5), 3);
+            let extreme = draft.step_focus_row(GamePropertyTab::Dlc, isize::MIN, 5);
+            assert!(extreme < 5);
+            draft.set_focus_row(GamePropertyTab::Dlc, 3);
+            assert_eq!(draft.clamp_focus_row(GamePropertyTab::Dlc, 2), 1);
+            assert_eq!(draft.step_focus_row(GamePropertyTab::Betas, 1, 0), 0);
+        }
+
+        // Reopening a clean draft refreshes committed data while preserving active_tab & focus rows.
+        let updated = GamePropertiesData {
+            general: GeneralProps {
+                launch_options: String::from("-dx11"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        {
+            let draft = store.open_or_preserve(730, updated.clone());
+            assert_eq!(draft.active_tab, GamePropertyTab::Dlc);
+            assert_eq!(draft.focus_row(GamePropertyTab::General), 2);
+            assert_eq!(draft.focus_row(GamePropertyTab::Dlc), 1);
+            assert_eq!(draft.committed().general.launch_options, "-dx11");
+            assert_eq!(draft.draft().general.launch_options, "-dx11");
+
+            // Make unsaved edits on General and Controller, then verify dirty tab navigation.
+            draft.draft_mut().general.enable_overlay = false;
+            draft.draft_mut().controller.steam_input_override = SteamInputOverride::Disable;
+            assert_eq!(
+                draft.dirty_tabs(),
+                vec![GamePropertyTab::General, GamePropertyTab::Controller]
+            );
+            assert_eq!(draft.next_dirty_tab(), Some(GamePropertyTab::General));
+            assert_eq!(draft.next_dirty_tab(), Some(GamePropertyTab::Controller));
+            assert_eq!(draft.next_dirty_tab(), Some(GamePropertyTab::General));
+        }
+
+        // Reopening a dirty draft preserves both unsaved edits and UI navigation state.
+        let stale_refresh = GamePropertiesData::default();
+        let draft = store.open_or_preserve(730, stale_refresh);
+        assert!(draft.has_unsaved_changes());
+        assert_eq!(draft.active_tab, GamePropertyTab::General);
+        assert!(!draft.draft().general.enable_overlay);
+        assert_eq!(draft.focus_row(GamePropertyTab::General), 2);
+        assert_eq!(draft.focus_row(GamePropertyTab::Dlc), 1);
     }
 }

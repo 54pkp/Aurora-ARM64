@@ -6,7 +6,192 @@
 
 #![allow(dead_code)]
 
+use std::cmp::Ordering;
+
 use model::AppId;
+
+/// Reusable scratch buffers for zero-allocation-per-candidate search ranking.
+#[derive(Default)]
+pub(crate) struct SearchScratch {
+    norm_title: String,
+    norm_localized: String,
+    words: WordScratch,
+    dp: AcronymDpScratch,
+}
+
+#[derive(Default)]
+struct WordScratch {
+    chars: Vec<char>,
+    ranges: Vec<(u32, u32)>,
+}
+
+#[derive(Default)]
+struct AcronymDpScratch {
+    single: Vec<u32>,
+    multi: Vec<u32>,
+    next_single: Vec<u32>,
+    next_multi: Vec<u32>,
+}
+
+/// Pre-normalized query compiled once per keystroke and reused across all
+/// library candidates without per-candidate query allocations.
+pub(crate) struct CompiledQuery {
+    norm_query: String,
+    token_ranges: Vec<(usize, usize)>,
+    token_acronyms: Vec<Option<(usize, usize)>>,
+    acronym_chars: Vec<char>,
+    single_acronym: Option<(usize, usize)>,
+}
+
+impl CompiledQuery {
+    pub(crate) fn new(query: &str) -> Self {
+        let mut norm_query = String::new();
+        normalize_into(query, &mut norm_query);
+
+        let mut token_ranges = Vec::new();
+        let mut token_acronyms = Vec::new();
+        let mut acronym_chars = Vec::new();
+
+        if !norm_query.is_empty() {
+            let mut start = 0usize;
+            for (idx, b) in norm_query.bytes().enumerate() {
+                if b == b' ' {
+                    token_ranges.push((start, idx));
+                    start = idx + 1;
+                }
+            }
+            token_ranges.push((start, norm_query.len()));
+
+            for &(t_start, t_end) in &token_ranges {
+                let token = &norm_query[t_start..t_end];
+                let c_start = acronym_chars.len();
+                let mut all_alnum = true;
+                for ch in token.chars() {
+                    if !ch.is_alphanumeric() {
+                        all_alnum = false;
+                        break;
+                    }
+                    acronym_chars.push(ch);
+                }
+                let c_end = acronym_chars.len();
+                if all_alnum && c_end - c_start >= 2 {
+                    token_acronyms.push(Some((c_start, c_end)));
+                } else {
+                    acronym_chars.truncate(c_start);
+                    token_acronyms.push(None);
+                }
+            }
+        }
+
+        let single_acronym = if token_ranges.len() == 1 {
+            token_acronyms.first().copied().flatten()
+        } else {
+            None
+        };
+
+        Self {
+            norm_query,
+            token_ranges,
+            token_acronyms,
+            acronym_chars,
+            single_acronym,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.norm_query.is_empty()
+    }
+
+    /// Evaluate the winning [`MatchTier`] for a single candidate using `scratch`
+    /// with zero per-candidate heap allocations once `scratch` is warmed.
+    pub(crate) fn match_candidate(
+        &self,
+        title: &str,
+        localized_title: Option<&str>,
+        scratch: &mut SearchScratch,
+    ) -> Option<MatchTier> {
+        if self.norm_query.is_empty() {
+            return Some(MatchTier::Unfiltered);
+        }
+
+        let single_acronym = self
+            .single_acronym
+            .map(|(s, e)| &self.acronym_chars[s..e]);
+
+        normalize_into(title, &mut scratch.norm_title);
+        let best_single = match_title(
+            &self.norm_query,
+            single_acronym,
+            title,
+            &scratch.norm_title,
+            &mut scratch.words,
+            &mut scratch.dp,
+        );
+
+        let best_localized = if let Some(raw_loc) = localized_title {
+            normalize_into(raw_loc, &mut scratch.norm_localized);
+            if scratch.norm_localized.is_empty() {
+                None
+            } else {
+                match_title(
+                    &self.norm_query,
+                    single_acronym,
+                    raw_loc,
+                    &scratch.norm_localized,
+                    &mut scratch.words,
+                    &mut scratch.dp,
+                )
+            }
+        } else {
+            scratch.norm_localized.clear();
+            None
+        };
+
+        let mut tier = best_tier(best_single, best_localized);
+
+        // Multi-token fallback: every whitespace-separated token must match
+        // against either the primary title or the localized title.
+        if tier.is_none() && self.token_ranges.len() >= 2 {
+            let has_loc = localized_title.is_some() && !scratch.norm_localized.is_empty();
+            let all_tokens_match =
+                self.token_ranges
+                    .iter()
+                    .zip(self.token_acronyms.iter())
+                    .all(|(&(t_start, t_end), &acro_range)| {
+                        let token = &self.norm_query[t_start..t_end];
+                        if scratch.norm_title.contains(token)
+                            || (has_loc && scratch.norm_localized.contains(token))
+                        {
+                            return true;
+                        }
+                        if let Some((a_start, a_end)) = acro_range {
+                            let token_chars = &self.acronym_chars[a_start..a_end];
+                            extract_words_into(title, &mut scratch.words);
+                            if matches_acronym_scratch(&scratch.words, token_chars, &mut scratch.dp) {
+                                return true;
+                            }
+                            if let Some(raw_loc) = localized_title {
+                                extract_words_into(raw_loc, &mut scratch.words);
+                                if matches_acronym_scratch(
+                                    &scratch.words,
+                                    token_chars,
+                                    &mut scratch.dp,
+                                ) {
+                                    return true;
+                                }
+                            }
+                        }
+                        false
+                    });
+            if all_tokens_match {
+                tier = Some(MatchTier::Substring);
+            }
+        }
+
+        tier
+    }
+}
 
 /// A library item considered by [`rank_candidates`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,90 +242,38 @@ pub(crate) fn rank_candidates<'a>(
     query: &str,
     candidates: &'a [SearchCandidate<'a>],
 ) -> Vec<RankedCandidate<'a>> {
-    let norm_query = normalize(query);
-    if norm_query.is_empty() {
-        let mut ranked: Vec<(RankedCandidate<'a>, String)> = candidates
+    let mut scratch = SearchScratch::default();
+    rank_candidates_with_scratch(query, candidates, &mut scratch)
+}
+
+/// Rank `candidates` against `query` reusing caller-owned [`SearchScratch`]
+/// buffers to avoid per-keystroke heap churn across 13,569+ game libraries.
+pub(crate) fn rank_candidates_with_scratch<'a>(
+    query: &str,
+    candidates: &'a [SearchCandidate<'a>],
+    scratch: &mut SearchScratch,
+) -> Vec<RankedCandidate<'a>> {
+    let compiled = CompiledQuery::new(query);
+    if compiled.is_empty() {
+        let mut ranked: Vec<RankedCandidate<'a>> = candidates
             .iter()
-            .map(|candidate| {
-                (
-                    RankedCandidate { candidate, tier: MatchTier::Unfiltered },
-                    normalize(candidate.title),
-                )
-            })
+            .map(|candidate| RankedCandidate { candidate, tier: MatchTier::Unfiltered })
             .collect();
         sort_ranked(&mut ranked);
-        return ranked.into_iter().map(|(item, _)| item).collect();
+        return ranked;
     }
 
-    let query_tokens: Vec<&str> = norm_query.split(' ').collect();
-    let acronym_query: Option<Vec<char>> = if query_tokens.len() == 1 {
-        let chars: Vec<char> = norm_query.chars().collect();
-        if chars.len() >= 2 && chars.iter().all(|ch| ch.is_alphanumeric()) {
-            Some(chars)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let mut ranked: Vec<(RankedCandidate<'a>, String)> = Vec::new();
+    let mut ranked: Vec<RankedCandidate<'a>> = Vec::new();
     for candidate in candidates {
-        let norm_title = normalize(candidate.title);
-        let norm_localized = candidate.localized_title.map(normalize);
-
-        let best_single = match_title(
-            &norm_query,
-            acronym_query.as_deref(),
-            candidate.title,
-            &norm_title,
-        );
-        let best_localized = match (candidate.localized_title, norm_localized.as_deref()) {
-            (Some(raw_loc), Some(norm_loc)) if !norm_loc.is_empty() => {
-                match_title(&norm_query, acronym_query.as_deref(), raw_loc, norm_loc)
-            }
-            _ => None,
-        };
-
-        let mut tier = best_tier(best_single, best_localized);
-
-        // Multi-token fallback: every whitespace-separated token must match
-        // against either the primary title or the localized title.
-        if tier.is_none() && query_tokens.len() >= 2 {
-            let all_tokens_match = query_tokens.iter().all(|token| {
-                let token_in_title = norm_title.contains(token);
-                let token_in_localized =
-                    norm_localized.as_deref().is_some_and(|loc| loc.contains(token));
-                if token_in_title || token_in_localized {
-                    return true;
-                }
-                let token_chars: Vec<char> = token.chars().collect();
-                if token_chars.len() >= 2 && token_chars.iter().all(|ch| ch.is_alphanumeric()) {
-                    let title_words = extract_words(candidate.title);
-                    if matches_acronym(&title_words, &token_chars) {
-                        return true;
-                    }
-                    if let Some(raw_loc) = candidate.localized_title {
-                        let loc_words = extract_words(raw_loc);
-                        if matches_acronym(&loc_words, &token_chars) {
-                            return true;
-                        }
-                    }
-                }
-                false
-            });
-            if all_tokens_match {
-                tier = Some(MatchTier::Substring);
-            }
-        }
-
-        if let Some(tier) = tier {
-            ranked.push((RankedCandidate { candidate, tier }, norm_title));
+        if let Some(tier) =
+            compiled.match_candidate(candidate.title, candidate.localized_title, scratch)
+        {
+            ranked.push(RankedCandidate { candidate, tier });
         }
     }
 
     sort_ranked(&mut ranked);
-    ranked.into_iter().map(|(item, _)| item).collect()
+    ranked
 }
 
 fn best_tier(a: Option<MatchTier>, b: Option<MatchTier>) -> Option<MatchTier> {
@@ -151,16 +284,73 @@ fn best_tier(a: Option<MatchTier>, b: Option<MatchTier>) -> Option<MatchTier> {
     }
 }
 
-fn sort_ranked(ranked: &mut [(RankedCandidate<'_>, String)]) {
-    ranked.sort_by(|(a, a_norm), (b, b_norm)| {
+fn sort_ranked(ranked: &mut [RankedCandidate<'_>]) {
+    ranked.sort_by(|a, b| {
         a.tier
             .cmp(&b.tier)
             .then_with(|| b.candidate.installed.cmp(&a.candidate.installed))
             .then_with(|| b.candidate.last_played.cmp(&a.candidate.last_played))
-            .then_with(|| a_norm.cmp(b_norm))
+            .then_with(|| cmp_normalized(a.candidate.title, b.candidate.title))
             .then_with(|| a.candidate.title.cmp(b.candidate.title))
             .then_with(|| a.candidate.app_id.cmp(&b.candidate.app_id))
     });
+}
+
+/// Compare two raw titles in normalized form without allocating temporary Strings.
+pub(crate) fn cmp_normalized(a: &str, b: &str) -> Ordering {
+    NormalizedChars::new(a).cmp(NormalizedChars::new(b))
+}
+
+struct NormalizedChars<'a> {
+    chars: std::str::Chars<'a>,
+    lower: Option<std::char::ToLowercase>,
+    emitted_any: bool,
+    pending_space: bool,
+}
+
+impl<'a> NormalizedChars<'a> {
+    #[inline]
+    fn new(text: &'a str) -> Self {
+        Self { chars: text.chars(), lower: None, emitted_any: false, pending_space: false }
+    }
+}
+
+impl Iterator for NormalizedChars<'_> {
+    type Item = char;
+
+    #[inline]
+    fn next(&mut self) -> Option<char> {
+        if let Some(ref mut lower) = self.lower {
+            if let Some(ch) = lower.next() {
+                self.emitted_any = true;
+                return Some(ch);
+            }
+            self.lower = None;
+        }
+        for raw_ch in self.chars.by_ref() {
+            let ch = fold_fullwidth(raw_ch);
+            if ch.is_whitespace() {
+                if self.emitted_any {
+                    self.pending_space = true;
+                }
+                continue;
+            }
+            if self.pending_space {
+                self.pending_space = false;
+                self.lower = Some(ch.to_lowercase());
+                self.emitted_any = true;
+                return Some(' ');
+            }
+            let mut iter = ch.to_lowercase();
+            let first = iter.next();
+            self.lower = Some(iter);
+            if let Some(c) = first {
+                self.emitted_any = true;
+                return Some(c);
+            }
+        }
+        None
+    }
 }
 
 fn match_title(
@@ -168,6 +358,8 @@ fn match_title(
     acronym_query: Option<&[char]>,
     raw_title: &str,
     norm_title: &str,
+    words: &mut WordScratch,
+    dp: &mut AcronymDpScratch,
 ) -> Option<MatchTier> {
     if norm_title.is_empty() {
         return None;
@@ -179,8 +371,8 @@ fn match_title(
         return Some(MatchTier::Prefix);
     }
     if let Some(query_chars) = acronym_query {
-        let words = extract_words(raw_title);
-        if matches_acronym(&words, query_chars) {
+        extract_words_into(raw_title, words);
+        if matches_acronym_scratch(words, query_chars, dp) {
             return Some(MatchTier::Acronym);
         }
     }
@@ -191,9 +383,26 @@ fn match_title(
 }
 
 /// Fold full-width ASCII (`！..=～`) to ASCII, lowercase via Unicode case
-/// mapping, and collapse all whitespace runs to a single ASCII space.
-fn normalize(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+/// mapping, and collapse all whitespace runs to a single ASCII space into `out`.
+fn normalize_into(text: &str, out: &mut String) {
+    out.clear();
+    if text.is_ascii() {
+        let mut pending_space = false;
+        for &b in text.as_bytes() {
+            if matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+                if !out.is_empty() {
+                    pending_space = true;
+                }
+            } else {
+                if pending_space {
+                    out.push(' ');
+                    pending_space = false;
+                }
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        }
+        return;
+    }
     let mut pending_space = false;
     for raw_ch in text.chars() {
         let ch = fold_fullwidth(raw_ch);
@@ -211,9 +420,9 @@ fn normalize(text: &str) -> String {
             }
         }
     }
-    out
 }
 
+#[inline]
 fn fold_fullwidth(ch: char) -> char {
     match ch {
         '！'..='～' => char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch),
@@ -229,17 +438,20 @@ enum CharKind {
 }
 
 /// Split a raw title into lowercase alphanumeric words on punctuation,
-/// whitespace, CamelCase boundaries, and letter/digit transitions.
-fn extract_words(raw: &str) -> Vec<Vec<char>> {
-    let mut words = Vec::new();
-    let mut current: Vec<char> = Vec::new();
+/// whitespace, CamelCase boundaries, and letter/digit transitions into `words`.
+fn extract_words_into(raw: &str, words: &mut WordScratch) {
+    words.chars.clear();
+    words.ranges.clear();
+    let mut word_start = 0u32;
     let mut prev_kind: Option<CharKind> = None;
 
     for raw_ch in raw.chars() {
         let ch = fold_fullwidth(raw_ch);
         if !ch.is_alphanumeric() {
-            if !current.is_empty() {
-                words.push(std::mem::take(&mut current));
+            let end = words.chars.len() as u32;
+            if end > word_start {
+                words.ranges.push((word_start, end));
+                word_start = end;
             }
             prev_kind = None;
             continue;
@@ -259,18 +471,22 @@ fn extract_words(raw: &str) -> Vec<Vec<char>> {
             _ => false,
         };
 
-        if is_boundary && !current.is_empty() {
-            words.push(std::mem::take(&mut current));
+        if is_boundary {
+            let end = words.chars.len() as u32;
+            if end > word_start {
+                words.ranges.push((word_start, end));
+                word_start = end;
+            }
         }
 
-        current.extend(ch.to_lowercase());
+        words.chars.extend(ch.to_lowercase());
         prev_kind = Some(kind);
     }
 
-    if !current.is_empty() {
-        words.push(current);
+    let end = words.chars.len() as u32;
+    if end > word_start {
+        words.ranges.push((word_start, end));
     }
-    words
 }
 
 /// Match `query` as a word-boundary acronym / initials sequence across `words`.
@@ -281,8 +497,10 @@ fn extract_words(raw: &str) -> Vec<Vec<char>> {
 ///   later word, or advances forward inside the current word (whose first
 ///   character was already matched).
 /// - At least two distinct words must contribute a word-start match.
-fn matches_acronym(words: &[Vec<char>], query: &[char]) -> bool {
-    if query.len() < 2 || words.len() < 2 {
+fn matches_acronym_scratch(words: &WordScratch, query: &[char], dp: &mut AcronymDpScratch) -> bool {
+    const NONE: u32 = u32::MAX;
+    let n_words = words.ranges.len();
+    if query.len() < 2 || n_words < 2 {
         return false;
     }
 
@@ -290,54 +508,69 @@ fn matches_acronym(words: &[Vec<char>], query: &[char]) -> bool {
     // after matching the current query prefix:
     // - `single[w]`: only word `w` has been used so far.
     // - `multi[w]`: at least two distinct words have been used, ending in `w`.
-    let mut single: Vec<Option<usize>> = words
-        .iter()
-        .map(|w| if w.first() == Some(&query[0]) { Some(0) } else { None })
-        .collect();
-    let mut multi: Vec<Option<usize>> = vec![None; words.len()];
+    dp.single.clear();
+    dp.single.resize(n_words, NONE);
+    dp.multi.clear();
+    dp.multi.resize(n_words, NONE);
 
-    if single.iter().all(Option::is_none) {
+    let mut any_single = false;
+    for (w, &(start, end)) in words.ranges.iter().enumerate() {
+        if start < end && words.chars[start as usize] == query[0] {
+            dp.single[w] = 0;
+            any_single = true;
+        }
+    }
+    if !any_single {
         return false;
     }
 
     for &qch in &query[1..] {
-        let mut next_single = vec![None; words.len()];
-        let mut next_multi = vec![None; words.len()];
+        dp.next_single.clear();
+        dp.next_single.resize(n_words, NONE);
+        dp.next_multi.clear();
+        dp.next_multi.resize(n_words, NONE);
         let mut seen_any_prev = false;
+        let mut any_alive = false;
 
-        for (w, word) in words.iter().enumerate() {
+        for (w, &(start, end)) in words.ranges.iter().enumerate() {
+            let word = &words.chars[start as usize..end as usize];
             if seen_any_prev && word.first() == Some(&qch) {
-                next_multi[w] = Some(0);
+                dp.next_multi[w] = 0;
+                any_alive = true;
             }
 
-            if let Some(pos) = single[w] {
-                if let Some(rel) = word[pos + 1..].iter().position(|&c| c == qch) {
-                    next_single[w] = Some(pos + 1 + rel);
+            let s_pos = dp.single[w];
+            if s_pos != NONE {
+                let next_from = s_pos as usize + 1;
+                if let Some(rel) = word[next_from..].iter().position(|&c| c == qch) {
+                    dp.next_single[w] = (next_from + rel) as u32;
+                    any_alive = true;
                 }
             }
 
-            if next_multi[w].is_none() {
-                if let Some(pos) = multi[w] {
-                    if let Some(rel) = word[pos + 1..].iter().position(|&c| c == qch) {
-                        next_multi[w] = Some(pos + 1 + rel);
-                    }
+            let m_pos = dp.multi[w];
+            if dp.next_multi[w] == NONE && m_pos != NONE {
+                let next_from = m_pos as usize + 1;
+                if let Some(rel) = word[next_from..].iter().position(|&c| c == qch) {
+                    dp.next_multi[w] = (next_from + rel) as u32;
+                    any_alive = true;
                 }
             }
 
-            if single[w].is_some() || multi[w].is_some() {
+            if s_pos != NONE || m_pos != NONE {
                 seen_any_prev = true;
             }
         }
 
-        single = next_single;
-        multi = next_multi;
+        std::mem::swap(&mut dp.single, &mut dp.next_single);
+        std::mem::swap(&mut dp.multi, &mut dp.next_multi);
 
-        if single.iter().all(Option::is_none) && multi.iter().all(Option::is_none) {
+        if !any_alive {
             return false;
         }
     }
 
-    multi.iter().any(Option::is_some)
+    dp.multi.iter().any(|&v| v != NONE)
 }
 
 #[cfg(test)]
@@ -600,5 +833,88 @@ mod tests {
         let blank_items = [cand(1, "", Some("   "), true, 100)];
         assert!(rank_candidates("a", &blank_items).is_empty());
         assert_eq!(rank_candidates("", &blank_items).len(), 1);
+    }
+
+    #[test]
+    fn cmp_normalized_matches_materialized_normalization_across_unicode() {
+        let samples = [
+            "",
+            "   \t\u{3000}",
+            "Alpha",
+            "  alpha  ",
+            "Alpha   Beta",
+            "Ａｌｐｈａ　Ｂｅｔａ",
+            "İstanbul Run",
+            "istanbul run",
+            "Été: Paris",
+            "МИР ТАНКОВ",
+            "黑神话：悟空",
+            "黑神话:悟空",
+            "🪐星河列车",
+        ];
+        let mut buf_a = String::new();
+        let mut buf_b = String::new();
+        for &a in &samples {
+            normalize_into(a, &mut buf_a);
+            for &b in &samples {
+                normalize_into(b, &mut buf_b);
+                assert_eq!(
+                    cmp_normalized(a, b),
+                    buf_a.cmp(&buf_b),
+                    "a={a:?}, b={b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_alloc_scratch_ranks_13569_plus_library_deterministically() {
+        let count = 13_569usize;
+        let titles: Vec<String> = (0..count)
+            .map(|i| match i {
+                100 => String::from("Hades"),
+                200 => String::from("Hades II"),
+                300 => String::from("Heroic Adventures Dark Eternal Saga"),
+                400 => String::from("Super Hades Quest"),
+                _ => format!("Library Game Title {i:05}"),
+            })
+            .collect();
+        let candidates: Vec<SearchCandidate<'_>> = titles
+            .iter()
+            .enumerate()
+            .map(|(i, title)| SearchCandidate {
+                app_id: (i + 1) as AppId,
+                title: title.as_str(),
+                localized_title: if i == 500 { Some("黑神话：悟空") } else { None },
+                installed: i % 17 == 0,
+                last_played: (i as u64) * 10,
+            })
+            .collect();
+
+        let mut scratch = SearchScratch::default();
+        let ranked = rank_candidates_with_scratch("hades", &candidates, &mut scratch);
+        let ids: Vec<(AppId, MatchTier)> =
+            ranked.iter().map(|r| (r.candidate.app_id, r.tier)).collect();
+        assert_eq!(
+            ids,
+            vec![
+                (101, MatchTier::Exact),
+                (201, MatchTier::Prefix),
+                (301, MatchTier::Acronym),
+                (401, MatchTier::Substring),
+            ]
+        );
+
+        // Warmed scratch should not grow on repeated keystrokes over the same library.
+        let norm_cap = scratch.norm_title.capacity();
+        let words_cap = scratch.words.chars.capacity();
+        let ranges_cap = scratch.words.ranges.capacity();
+        let cjk = rank_candidates_with_scratch("黑神话", &candidates, &mut scratch);
+        assert_eq!(cjk.len(), 1);
+        assert_eq!(cjk[0].candidate.app_id, 501);
+        assert_eq!(cjk[0].tier, MatchTier::Prefix);
+        assert_eq!(scratch.norm_title.capacity(), norm_cap);
+        assert_eq!(scratch.words.chars.capacity(), words_cap);
+        assert_eq!(scratch.words.ranges.capacity(), ranges_cap);
     }
 }
