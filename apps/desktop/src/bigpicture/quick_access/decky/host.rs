@@ -519,6 +519,9 @@ impl Host {
             return false;
         }
         if now.saturating_duration_since(self.started_at) >= self.startup_timeout {
+            if !self.fixture {
+                let _ = super::management::record_runtime_rpc_timeout(&self.plugin_name);
+            }
             self.fail(Fault::Loader(super::loader::Failure::Timeout));
             return true;
         }

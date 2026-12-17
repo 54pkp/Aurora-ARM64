@@ -25,7 +25,13 @@ use client::perf_profile::{
     FpsLimit, LoadStatus, MAX_SHARPNESS, OverlayLevel, PerformanceProfile, ProfileScope, ProfileStore, RefreshTarget,
     ScalingFilter, clamp_sharpness, default_profiles_path, load_from_path, merge_runtime_env, save_to_path,
 };
+#[cfg(any(test, target_os = "linux"))]
+use client::perf_profile::{PluginConflictKind, PluginConflictNotice};
+#[cfg(target_os = "linux")]
+use client::perf_profile::{PluginConflictSeverity, PluginOverlapInput, evaluate_plugin_overlaps, read_armada_tweaks_active};
 use egui::{Align2, pos2, vec2};
+#[cfg(target_os = "linux")]
+use egui::{Color32, Rect};
 use i18n::t;
 use model::AppId;
 use std::collections::BTreeMap;
@@ -36,6 +42,9 @@ use tokio::sync::oneshot;
 use ui::{icons, widgets as w};
 
 const SHARPNESS_LEVELS: [u8; 6] = [0, 1, 2, 3, 4, 5];
+pub(super) const ACTIVE_PERF_PROFILE_CTX_KEY: &str = "aurora_active_perf_profile";
+#[cfg(target_os = "linux")]
+pub(super) const ACTIVE_LAUNCH_OPTIONS_CTX_KEY: &str = "aurora_active_launch_options";
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(150);
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -81,6 +90,86 @@ impl ScalingMode {
 struct ExtraPerfOptions {
     scaling_mode: ScalingMode,
     half_rate_shading: bool,
+}
+
+/// Returns `true` only when running inside a Gamescope session where scaling
+/// mode and half-rate shading controls are backed by the compositor.
+fn is_gamescope_session() -> bool {
+    std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+/// Format a localized, strictly read-only conflict/coexistence notice (`P10.08` / `A5`).
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn format_conflict_notice(notice: &PluginConflictNotice) -> String {
+    let plugins = notice.plugins.join(" / ");
+    match notice.kind {
+        PluginConflictKind::DualFrameGen => {
+            t!(
+                "Dual frame generation active: {plugins}. Avoid enabling both at once.",
+                plugins = plugins
+            )
+        }
+        PluginConflictKind::FrameGenVsAuroraPerf => {
+            t!(
+                "Frame generation active ({plugins}): Aurora scaling/tearing defers automatically on launch.",
+                plugins = plugins
+            )
+        }
+        PluginConflictKind::PowerProfileOverlap => {
+            t!(
+                "Power/performance overlap with {plugins}: review per-game overrides to avoid competing profiles.",
+                plugins = plugins
+            )
+        }
+        PluginConflictKind::MangoHudContradiction => {
+            t!("MANGOHUD=0 in launch options overrides Aurora FPS limit and performance HUD.").to_owned()
+        }
+        PluginConflictKind::NpuReadOnlyInvariant => {
+            t!(
+                "{plugins}: strictly read-only mode active (/run/vela-npu/power/ untouched).",
+                plugins = plugins
+            )
+        }
+    }
+}
+
+/// Render compact, non-focusable (D-pad safe) read-only conflict & coexistence
+/// callout cards in QAM (`QAM -> Performance`, `QAM -> Decky`, `Manage plugins`).
+#[cfg(target_os = "linux")]
+pub(super) fn render_conflict_banners(rows: &mut DrawerRows<'_>, notices: &[PluginConflictNotice]) {
+    if notices.is_empty() {
+        return;
+    }
+    let s = rows.s;
+    let pad_x = 12.0 * s;
+    let pad_y = 8.0 * s;
+    let bar_w = 4.0 * s;
+    let text_x = rows.span.min + bar_w + pad_x;
+    let max_w = (rows.span.span() - bar_w - pad_x * 2.0).max(40.0);
+    let font = w::font_medium(15.5 * s);
+    let painter = rows.ui.painter();
+
+    for notice in notices {
+        let message = format_conflict_notice(notice);
+        let accent = match notice.severity {
+            PluginConflictSeverity::Warning => Color32::from_rgb(240, 180, 60),
+            PluginConflictSeverity::Info => rows.theme.accent,
+        };
+        let fill = match notice.severity {
+            PluginConflictSeverity::Warning => Color32::from_rgba_unmultiplied(240, 180, 60, 22),
+            PluginConflictSeverity::Info => rows.theme.accent.gamma_multiply(0.12),
+        };
+        let galley = painter.layout(message, font.clone(), rows.theme.text, max_w);
+        let card_h = galley.size().y + pad_y * 2.0;
+        let rect = Rect::from_min_size(pos2(rows.span.min, rows.y), vec2(rows.span.span(), card_h));
+        if rect.intersects(rows.clip) {
+            painter.rect_filled(rect, paint::radius(8.0 * s), fill);
+            let bar = Rect::from_min_size(rect.min, vec2(bar_w, rect.height()));
+            painter.rect_filled(bar, paint::radius(2.0 * s), accent);
+            painter.galley(pos2(text_x, rect.top() + pad_y), galley, rows.theme.text);
+        }
+        rows.y = rect.bottom() + 8.0 * s;
+    }
 }
 
 #[cfg(test)]
@@ -393,6 +482,14 @@ pub(super) struct Panel {
     armada_profile: ArmadaPowerProfile,
     extra_global: ExtraPerfOptions,
     extra_per_game: BTreeMap<AppId, ExtraPerfOptions>,
+    #[cfg(target_os = "linux")]
+    conflict_probe_requested: bool,
+    #[cfg(target_os = "linux")]
+    conflict_probe_pending: Option<oneshot::Receiver<(Vec<String>, bool)>>,
+    #[cfg(target_os = "linux")]
+    cached_plugins: Vec<String>,
+    #[cfg(target_os = "linux")]
+    armada_tweaks_active: bool,
 }
 
 impl Panel {
@@ -438,6 +535,13 @@ impl Panel {
         self.armada_requested = false;
         self.armada_pending = None;
         self.armada_telemetry = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.conflict_probe_requested = false;
+            self.conflict_probe_pending = None;
+            self.cached_plugins.clear();
+            self.armada_tweaks_active = false;
+        }
     }
 
     #[cfg(test)]
@@ -457,6 +561,11 @@ impl Panel {
             self.saver.request_flush_async();
             self.last_app = normalized;
             self.save_error = false;
+            #[cfg(target_os = "linux")]
+            {
+                self.conflict_probe_requested = false;
+                self.conflict_probe_pending = None;
+            }
             #[cfg(test)]
             self.sync_active_override(normalized);
             true
@@ -497,6 +606,22 @@ impl Panel {
                 Err(oneshot::error::TryRecvError::Empty) => {}
                 Err(oneshot::error::TryRecvError::Closed) => {
                     self.armada_pending = None;
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(rx) = self.conflict_probe_pending.as_mut() {
+            match rx.try_recv() {
+                Ok((plugins, tweaks_active)) => {
+                    if !plugins.is_empty() {
+                        self.cached_plugins = plugins;
+                    }
+                    self.armada_tweaks_active = tweaks_active;
+                    self.conflict_probe_pending = None;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.conflict_probe_pending = None;
                 }
             }
         }
@@ -548,6 +673,37 @@ impl Panel {
                 self.save_error = true;
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_conflict_probe(
+        &mut self,
+        isolated: bool,
+        active_app: Option<AppId>,
+        frame: &Frame<'_>,
+        ctx: egui::Context,
+    ) {
+        if self.conflict_probe_requested || isolated {
+            return;
+        }
+        self.conflict_probe_requested = true;
+        let (tx, rx) = oneshot::channel();
+        self.conflict_probe_pending = Some(rx);
+        frame.app._rt.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let mut plugins = super::decky::cached_active_plugin_names();
+                if plugins.is_empty() {
+                    plugins = super::decky::scan_local_plugin_names();
+                }
+                let tweaks_active = read_armada_tweaks_active(active_app);
+                (plugins, tweaks_active)
+            })
+            .await
+            .unwrap_or_else(|_| (Vec::new(), false));
+            if tx.send(result).is_ok() {
+                ctx.request_repaint();
+            }
+        });
     }
 
     fn ensure_armada_telemetry(&mut self, isolated: bool, frame: &Frame<'_>, ctx: egui::Context) {
@@ -614,6 +770,8 @@ impl Panel {
 
         let active_app = playing.filter(|&id| id != 0);
         self.observe_app(active_app);
+        #[cfg(target_os = "linux")]
+        self.ensure_conflict_probe(isolated, active_app, f, rows.ui.ctx().clone());
 
         qa_caption(rows, t!("Performance profile"));
 
@@ -713,32 +871,38 @@ impl Panel {
         }
 
         let extra = self.active_extra(active_app);
-        if let Some(next_hrs) = qa_toggle(
-            rows,
-            step,
-            qa_id("perf-profile-half-rate-shading"),
-            icons::SLIDERS,
-            t!("Half-rate shading"),
-            extra.half_rate_shading,
-        ) {
-            self.update_active_extra(active_app, |e| e.half_rate_shading = next_hrs);
-            rows.ui.ctx().request_repaint();
-        }
-
-        let scaling_mode_delta = qa_choice(
-            rows,
-            step,
-            qa_id("perf-profile-scaling-mode"),
-            icons::MONITOR,
-            t!("Scaling mode"),
-            extra.scaling_mode.label(),
-        );
-        if scaling_mode_delta != 0 {
-            let next_mode = extra.scaling_mode.step(scaling_mode_delta);
-            if next_mode != extra.scaling_mode {
-                self.update_active_extra(active_app, |e| e.scaling_mode = next_mode);
+        if is_gamescope_session() {
+            if let Some(next_hrs) = qa_toggle(
+                rows,
+                step,
+                qa_id("perf-profile-half-rate-shading"),
+                icons::SLIDERS,
+                t!("Half-rate shading"),
+                extra.half_rate_shading,
+            ) {
+                self.update_active_extra(active_app, |e| e.half_rate_shading = next_hrs);
                 rows.ui.ctx().request_repaint();
             }
+
+            let scaling_mode_delta = qa_choice(
+                rows,
+                step,
+                qa_id("perf-profile-scaling-mode"),
+                icons::MONITOR,
+                t!("Scaling mode"),
+                extra.scaling_mode.label(),
+            );
+            if scaling_mode_delta != 0 {
+                let next_mode = extra.scaling_mode.step(scaling_mode_delta);
+                if next_mode != extra.scaling_mode {
+                    self.update_active_extra(active_app, |e| e.scaling_mode = next_mode);
+                    rows.ui.ctx().request_repaint();
+                }
+            }
+        } else {
+            rows.note(t!(
+                "Half-rate shading and scaling mode require Gamescope (read-only on this session)."
+            ));
         }
 
         let overlay_delta = qa_choice(
@@ -816,6 +980,31 @@ impl Panel {
         }
 
         let final_profile = self.store.active_profile(active_app);
+        rows.ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::unique(ACTIVE_PERF_PROFILE_CTX_KEY), final_profile);
+        });
+        #[cfg(target_os = "linux")]
+        if !isolated {
+            let live_plugins = super::decky::cached_active_plugin_names();
+            let active_plugins = if !live_plugins.is_empty() {
+                live_plugins
+            } else {
+                self.cached_plugins.clone()
+            };
+            let launch_options = rows.ui.ctx().data(|d| {
+                d.get_temp::<(Option<AppId>, Option<String>)>(egui::Id::unique(ACTIVE_LAUNCH_OPTIONS_CTX_KEY))
+                    .and_then(|(cached_app, opts)| (cached_app == active_app).then_some(opts))
+                    .flatten()
+            });
+            let notices = evaluate_plugin_overlaps(&PluginOverlapInput {
+                active_plugins: &active_plugins,
+                launch_options: launch_options.as_deref(),
+                env: None,
+                profile: final_profile,
+                armada_tweaks_active: self.armada_tweaks_active,
+            });
+            render_conflict_banners(rows, &notices);
+        }
         let env_overrides = merge_runtime_env(&final_profile, &BTreeMap::new());
         if self.save_error {
             rows.note(t!("Could not save performance profile. Changes remain active for this session."));
@@ -1538,5 +1727,32 @@ mod tests {
                 "compact control height must clamp to >= 44px at scale={scale}"
             );
         }
+    }
+
+    #[test]
+    fn p10_08_conflict_banner_formatting_names_active_plugins_and_npu_invariant() {
+        let notices = client::perf_profile::evaluate_plugin_overlaps(&client::perf_profile::PluginOverlapInput {
+            active_plugins: &[
+                "LSFG-VK + SGSR".to_owned(),
+                "Vela".to_owned(),
+                "Armada Control".to_owned(),
+                "Odin3 NPU Power".to_owned(),
+            ],
+            launch_options: Some("MANGOHUD=0 vela-launch %command%"),
+            env: None,
+            profile: PerformanceProfile {
+                fps_limit: FpsLimit::Fps60,
+                scaling_filter: ScalingFilter::Fsr,
+                ..Default::default()
+            },
+            armada_tweaks_active: true,
+        });
+        assert_eq!(notices.len(), 5);
+        let rendered: Vec<String> = notices.iter().map(format_conflict_notice).collect();
+        assert!(rendered[0].contains("LSFG-VK + SGSR") && rendered[0].contains("Vela"));
+        assert!(rendered[1].contains("LSFG-VK + SGSR") && rendered[1].contains("Vela"));
+        assert!(rendered[2].contains("Armada Control"));
+        assert!(rendered[3].contains("MANGOHUD=0"));
+        assert!(rendered[4].contains("Odin3 NPU Power") && rendered[4].contains("/run/vela-npu/power/"));
     }
 }

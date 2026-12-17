@@ -122,7 +122,7 @@ fn status(entry: &Entry) -> &'static str {
 }
 
 fn loader_version_supported(version: &str) -> bool {
-    matches!(version, "v3.3.1" | "3.3.1")
+    super::super::loader::manage::is_supported_loader_version(version)
 }
 
 fn loader_supported(state: &manage::Snapshot) -> bool {
@@ -231,10 +231,40 @@ pub(super) fn list(
     if catalog.local.unavailable || catalog.local.truncated || catalog.local.unreadable > 0 {
         rows.note(t!("The local plugin list is incomplete. Some actions are unavailable."));
     }
+    let active_plugins: Vec<String> = if !catalog.entries().is_empty() {
+        catalog
+            .entries()
+            .iter()
+            .filter(|e| !e.disabled)
+            .map(|e| e.name.clone())
+            .collect()
+    } else {
+        catalog.local.plugins.iter().map(|p| p.name.clone()).collect()
+    };
+    let active_profile = rows
+        .ui
+        .ctx()
+        .data(|d| {
+            d.get_temp::<client::perf_profile::PerformanceProfile>(Id::unique(
+                super::super::super::perf_profile::ACTIVE_PERF_PROFILE_CTX_KEY,
+            ))
+        })
+        .unwrap_or_default();
+    let notices = client::perf_profile::evaluate_plugin_overlaps(&client::perf_profile::PluginOverlapInput {
+        active_plugins: &active_plugins,
+        launch_options: None,
+        env: None,
+        profile: active_profile,
+        armada_tweaks_active: false,
+    });
+    super::super::super::perf_profile::render_conflict_banners(rows, &notices);
     for (index, entry) in catalog.entries().iter().enumerate() {
         let read_only = staging::is_npu_locked(&entry.name);
+        let quarantined = !read_only && super::plugin_is_quarantined(&entry.name);
         let icon = if read_only {
             icons::LOCK
+        } else if quarantined {
+            icons::WARNING
         } else if entry.disabled {
             icons::STOP
         } else if entry.hidden {
@@ -244,6 +274,8 @@ pub(super) fn list(
         };
         let row_status = if read_only && !entry.disabled && !entry.hidden {
             t!("Read-only")
+        } else if quarantined {
+            t!("Quarantined")
         } else {
             status(entry)
         };

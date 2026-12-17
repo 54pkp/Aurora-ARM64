@@ -385,7 +385,7 @@ impl Scope {
 
     fn valid_identity(&self) -> bool {
         self.owner != 0
-            && self.api_version == 1
+            && matches!(self.api_version, 0 | 1 | 2)
             && valid_hex64(&self.code)
             && displayable(&self.name)
             && !is_npu_plugin(&self.name)
@@ -407,7 +407,10 @@ impl Scope {
     }
 
     fn record_id(&self, method: &str, args: &[serde_json::Value]) -> Option<String> {
-        if !self.valid_identity() || !valid_method(method) {
+        if !self.valid_identity()
+            || !valid_method(method)
+            || super::loader::standard::HostSafetyPolicy::has_forbidden_npu_path_arg(args)
+        {
             return None;
         }
         compute_record_id(
@@ -428,9 +431,9 @@ fn scope_in(config_root: PathBuf, owner: u64, p: &Plugin, code: &str, check_prev
     if owner == 0 || !valid_hex64(code) || !displayable(&p.name) || is_npu_plugin(&p.name) {
         return None;
     }
-    if p.api_version != Some(1) {
+    let Some(api_version @ (0 | 1 | 2)) = p.api_version else {
         return None;
-    }
+    };
     if matches!(p.status, Status::Disabled | Status::Missing) {
         return None;
     }
@@ -445,7 +448,7 @@ fn scope_in(config_root: PathBuf, owner: u64, p: &Plugin, code: &str, check_prev
         owner,
         name: p.name.clone(),
         version: version.to_owned(),
-        api_version: 1,
+        api_version,
         root: p.root,
         code: code.to_owned(),
     })
@@ -688,11 +691,33 @@ fn valid_hex64(s: &str) -> bool {
 }
 
 pub(super) fn is_npu_plugin(name: &str) -> bool {
-    name.eq_ignore_ascii_case(NPU) || has_npu_token(name)
+    super::loader::standard::HostSafetyPolicy::is_npu_plugin(name)
+        || name.eq_ignore_ascii_case(NPU)
+        || has_npu_token(name)
+}
+
+fn is_benign_npu_read_method(method: &str) -> bool {
+    if super::loader::standard::HostSafetyPolicy::is_forbidden_npu_write(method, &[]) {
+        return false;
+    }
+    let lower = method.to_ascii_lowercase();
+    if lower.contains("power") || lower.contains("clock") || lower.contains("mode") || lower.contains("profile") {
+        return false;
+    }
+    const READ_PREFIXES: &[&str] = &[
+        "check_", "get_", "is_", "has_", "read_", "query_", "fetch_", "list_", "poll_", "load_",
+    ];
+    READ_PREFIXES.iter().any(|p| method.starts_with(p)) || lower.ends_with("_status")
 }
 
 #[allow(dead_code)]
 pub(super) fn is_forbidden_npu_method(method: &str) -> bool {
+    if super::loader::standard::HostSafetyPolicy::is_forbidden_npu_write(method, &[]) {
+        return true;
+    }
+    if is_benign_npu_read_method(method) {
+        return false;
+    }
     has_npu_token(method) || method.eq_ignore_ascii_case("set_vela_service_enabled")
 }
 
@@ -1138,7 +1163,7 @@ fn validate_file(file: &StoredFile, owner: u64) -> Result<(), ()> {
             || !valid_hex64(&r.code)
             || !valid_method(&r.method)
             || !displayable(&r.version)
-            || r.api_version != 1
+            || !matches!(r.api_version, 0 | 1 | 2)
         {
             return Err(());
         }
@@ -1390,9 +1415,25 @@ mod tests {
         mismatch.loaded_version = Some("1.0".into());
         assert!(scope_in(root.clone(), 7, &mismatch, &code_a(), false).is_none());
 
-        let mut api2 = plugin("Good", Some("1.0"), false);
-        api2.api_version = Some(2);
-        assert!(scope_in(root.clone(), 7, &api2, &code_a(), false).is_none());
+        let mut api3 = plugin("Good", Some("1.0"), false);
+        api3.api_version = Some(3);
+        assert!(scope_in(root.clone(), 7, &api3, &code_a(), false).is_none());
+
+        // API v0 and v2 plugins persist and revoke grants cleanly while isolating by api_version.
+        for api_ver in [0u32, 2u32] {
+            let mut p_ver = plugin("UniversalApi", Some("1.0"), false);
+            p_ver.api_version = Some(api_ver);
+            let sc = scope_in(root.clone(), 7, &p_ver, &code_a(), false)
+                .expect("api_version 0 and 2 must be supported");
+            let basis = sc.epoch().unwrap();
+            assert_eq!(sc.remember("apply_mode", &[json!(api_ver)], basis, || true), Ok(Saved::Added));
+            assert!(sc.allowed("apply_mode", &[json!(api_ver)]));
+            assert_eq!(
+                sc.revoke_method_outcome("apply_mode", &[json!(api_ver)]),
+                RevokeOutcome::Removed
+            );
+            assert!(!sc.allowed("apply_mode", &[json!(api_ver)]));
+        }
 
         let v1_user = plugin("Tuner", Some("1.0"), false);
         let s1 = scope_at(&root, 7, &v1_user, &code_a());
@@ -1890,6 +1931,21 @@ mod tests {
             assert_eq!(s.remember(allowed, &[json!(1)], basis, || true), Ok(Saved::Added), "{allowed}");
             assert!(s.allowed(allowed, &[json!(1)]), "{allowed}");
         }
+
+        // Benign read getters on unrelated plugins (e.g. Vela `check_npu_update`,
+        // `npu_update_status`, `get_npu_update_status`) are not blocked by NPU
+        // method rules, while hardware NPU write methods and `/run/vela-npu/power/`
+        // paths remain strictly blocked.
+        let vela = plugin("Vela", Some("0.25.1"), false);
+        let s_vela = scope_at(&root, 9906, &vela, &code_a());
+        assert!(!is_forbidden_npu_method("check_npu_update"));
+        assert!(!is_forbidden_npu_method("npu_update_status"));
+        assert!(!is_forbidden_npu_method("get_npu_update_status"));
+        assert!(s_vela.bindable("get_npu_update_status", &[json!(1)]));
+        assert!(!s_vela.bindable("set_npu_power_mode", &[json!("max")]));
+        assert!(!s_vela.bindable("set_npu_profile", &[json!("perf")]));
+        assert!(!s_vela.bindable("set_vela_service_enabled", &[json!(true)]));
+        assert!(!s_vela.bindable("get_npu_update_status", &[json!("/run/vela-npu/power/mode")]));
     }
 
     #[test]

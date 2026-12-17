@@ -290,27 +290,34 @@ pub(super) async fn exercise(case: &str, stale: Option<Stale>, png: bool) -> Con
     let began = Instant::now();
     let (result, control) = tokio::join!(server, controller);
     eprintln!("controller-ms={}", began.elapsed().as_millis());
-    let wire = loader::finish(case == NORMAL).await;
+    let wire = loader::finish(case, case == NORMAL).await;
     let renderer = renderer::RESULT.lock().unwrap().take();
     let service_calls = services::CALLS.load(Ordering::SeqCst);
     // Keep independent evidence when a renderer failure masks the controller
     // or wire result. No payload, request ID or plugin text crosses this path.
-    if crate::tcg() && matches!(case, CALL | SERVICE) {
+    if wire.is_err() || (crate::tcg() && matches!(case, CALL | SERVICE)) {
         let runtime = match result {
             Ok(()) => "ok",
             Err(Fault::Renderer) => "renderer",
             Err(Fault::Loader(_)) => "loader",
             Err(Fault::Source) => "source",
         };
+        eprintln!("replay-case={case}");
         eprintln!("replay-runtime={runtime}");
         eprintln!(
             "replay-control={}",
             control.as_ref().err().copied().unwrap_or("ok")
         );
         eprintln!("replay-services={service_calls}");
-        if let Ok(report) = &wire {
-            eprintln!("replay-acks={}", report["acknowledgements"]);
-            eprintln!("replay-calls={}", report["calls"]);
+        match &wire {
+            Ok(report) => {
+                eprintln!("replay-acks={}", report["acknowledgements"]);
+                eprintln!("replay-calls={}", report["calls"]);
+                eprintln!("replay-connections={}", report["connections"]);
+            }
+            Err(err) => {
+                eprintln!("replay-wire-err={err}");
+            }
         }
     }
     let verified = wire?;
