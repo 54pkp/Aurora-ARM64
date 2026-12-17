@@ -354,4 +354,102 @@ mod tests {
         tx.send(Event::Ended).unwrap();
         assert_eq!(bridge.next_press(false), Err(()));
     }
+
+    #[test]
+    fn decode_exhaustive_byte_space_maps_all_keys_and_rejects_control_or_unknown_bytes() {
+        for swap in [false, true] {
+            let expected = [
+                (Key::Guide as u8, Press::Guide),
+                (Key::Quick as u8, Press::QuickAccess),
+                (Key::South as u8, if swap { Press::B } else { Press::A }),
+                (Key::East as u8, if swap { Press::A } else { Press::B }),
+                (Key::North as u8, Press::Y),
+                (Key::West as u8, Press::X),
+                (Key::Up as u8, Press::Move(Dir::Up)),
+                (Key::Down as u8, Press::Move(Dir::Down)),
+                (Key::Left as u8, Press::Move(Dir::Left)),
+                (Key::Right as u8, Press::Move(Dir::Right)),
+                (Key::L1 as u8, Press::Lb),
+                (Key::L2 as u8, Press::Lt),
+                (Key::L3 as u8, Press::L3),
+                (Key::R1 as u8, Press::Rb),
+                (Key::R2 as u8, Press::Rt),
+                (Key::R3 as u8, Press::R3),
+                (Key::Start as u8, Press::Start),
+                (Key::Select as u8, Press::B),
+                (Key::Keyboard as u8, Press::ToggleOsk),
+                (Key::Screenshot as u8, Press::Screenshot),
+            ];
+
+            for (code, press) in expected {
+                assert_eq!(decode(code, swap), Some(press), "code={code} swap={swap}");
+            }
+
+            let control_bytes = [
+                plumber::MAPPED,
+                plumber::ACK,
+                plumber::CLOSED,
+                plumber::PREPARED,
+                plumber::TAKING,
+                plumber::RELEASED,
+                plumber::PAUSE,
+                plumber::RESYNC,
+                plumber::INVALIDATED,
+                plumber::RETIRE,
+            ];
+            for ctrl in control_bytes {
+                assert_eq!(decode(ctrl, swap), None, "control byte {ctrl} must not decode as Press");
+            }
+
+            for byte in 0u8..=u8::MAX {
+                let is_known_key = expected.iter().any(|(k, _)| *k == byte);
+                if !is_known_key {
+                    assert_eq!(decode(byte, swap), None, "unknown byte {byte} must return None");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn next_press_handles_screenshot_osk_spurious_events_and_broken_pipe_fail_closed() {
+        let (socket, guard) = UnixStream::pair().unwrap();
+        let (tx, events) = mpsc::channel();
+        let mut bridge = Bridge { socket, events, reset: Reset::default(), lost: Arc::default() };
+
+        // Presses before Ready are dropped.
+        tx.send(Event::Press(Key::Screenshot as u8)).unwrap();
+        assert_eq!(bridge.next_press(false), Ok(None));
+
+        // Ready enables press delivery.
+        tx.send(Event::Ready).unwrap();
+        tx.send(Event::Press(Key::Screenshot as u8)).unwrap();
+        assert_eq!(bridge.next_press(false), Ok(Some(Press::Screenshot)));
+
+        tx.send(Event::Press(Key::Keyboard as u8)).unwrap();
+        assert_eq!(bridge.next_press(true), Ok(Some(Press::ToggleOsk)));
+
+        // Unrecognized packet byte yields Ok(None) rather than terminating the bridge.
+        tx.send(Event::Press(0)).unwrap();
+        assert_eq!(bridge.next_press(false), Ok(None));
+
+        // Protocol violations (duplicate Ready or unexpected Invalidated while not resetting)
+        // must fail closed with Err(()).
+        tx.send(Event::Ready).unwrap();
+        assert_eq!(bridge.next_press(false), Err(()));
+        tx.send(Event::Invalidated).unwrap();
+        assert_eq!(bridge.next_press(false), Err(()));
+
+        // Broken peer socket causes notify() to mark lost=true and drop queued presses fail-closed.
+        let (socket2, guard2) = UnixStream::pair().unwrap();
+        let (tx2, events2) = mpsc::channel();
+        let mut bridge2 = Bridge { socket: socket2, events: events2, reset: Reset::default(), lost: Arc::default() };
+        tx2.send(Event::Ready).unwrap();
+        assert_eq!(bridge2.next_press(false), Ok(None));
+        drop(guard2);
+        bridge2.notify(plumber::ACK);
+        assert!(bridge2.lost.load(Ordering::Acquire));
+        tx2.send(Event::Press(Key::Screenshot as u8)).unwrap();
+        assert_eq!(bridge2.next_press(false), Ok(None));
+        drop(guard);
+    }
 }

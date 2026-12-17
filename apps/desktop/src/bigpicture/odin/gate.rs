@@ -1374,14 +1374,127 @@ mod tests {
         // Guide+RB while a drawer is already open emits Key::Screenshot without closing/draining the drawer.
         let mut g = Gate::default();
         open(&mut g, t0);
-        assert_eq!(g.event("ui_guide", 1.0, t0 + Duration::from_millis(20)), Step::Ignore);
+        let t_guide_down = t0 + Duration::from_millis(20);
+        assert_eq!(g.event("ui_guide", 1.0, t_guide_down), Step::Ignore);
         assert_eq!(g.event("ui_r1", 1.0, t0 + Duration::from_millis(25)), Step::Key(Key::Screenshot));
         assert!(!g.draining());
         g.ack();
-        assert_eq!(g.deadline(), None);
+        // While Guide remains held, the 3s Guide emergency-release escape deadline stays armed.
+        assert_eq!(g.deadline(), Some(t_guide_down + Duration::from_secs(3)));
         assert_eq!(g.event("ui_r1", 0.0, t0 + Duration::from_millis(30)), Step::Ignore);
         assert_eq!(g.event("ui_guide", 0.0, t0 + Duration::from_millis(35)), Step::Ignore);
+        assert_eq!(g.deadline(), None);
         // Drawer stays interactive afterwards.
         assert_eq!(g.event("ui_r1", 1.0, t0 + Duration::from_millis(40)), Step::Key(Key::R1));
+    }
+
+    #[test]
+    fn guide_rb_screenshot_drain_timeout_and_open_drawer_edge_cases() {
+        use crate::bigpicture::quick_access::chord_bridge::CHORD_DEBOUNCE;
+        let t0 = Instant::now();
+
+        // 1. Idle Guide+RB with lost key-up events: stale ack/mapped must not cancel drain,
+        //    and RELEASE_DRAIN_LIMIT forces Step::Release while blocking still-held Guide+RB.
+        let mut g = Gate::default();
+        assert_eq!(g.event("ui_guide", 1.0, t0), Step::Acquire);
+        let t_rb = t0 + Duration::from_millis(5);
+        assert_eq!(g.event("ui_r1", 1.0, t_rb), Step::Key(Key::Screenshot));
+        assert!(g.draining());
+        assert_eq!(g.deadline(), Some(t_rb + RELEASE_DRAIN_LIMIT));
+        g.ack();
+        g.mapped();
+        assert!(g.draining());
+        assert_eq!(g.deadline(), Some(t_rb + RELEASE_DRAIN_LIMIT));
+        assert_eq!(g.due(t_rb + RELEASE_DRAIN_LIMIT - Duration::from_millis(1)), Step::Ignore);
+        assert_eq!(g.due(t_rb + RELEASE_DRAIN_LIMIT), Step::Release);
+        assert!(!g.is_captured());
+        assert!(!g.draining());
+        assert_eq!(g.deadline(), None);
+
+        // Late releases and any extra RB tap while Guide is still blocked must be ignored.
+        assert_eq!(g.event("ui_r1", 0.0, t_rb + RELEASE_DRAIN_LIMIT + Duration::from_millis(10)), Step::Ignore);
+        assert_eq!(g.event("ui_r1", 1.0, t_rb + RELEASE_DRAIN_LIMIT + Duration::from_millis(15)), Step::Ignore);
+        assert_eq!(g.event("ui_r1", 0.0, t_rb + RELEASE_DRAIN_LIMIT + Duration::from_millis(20)), Step::Ignore);
+        assert_eq!(g.event("ui_guide", 0.0, t_rb + RELEASE_DRAIN_LIMIT + Duration::from_millis(25)), Step::Ignore);
+        assert!(!g.is_captured());
+
+        // 2. While a drawer is open, Guide+RB inside CHORD_DEBOUNCE is ignored without draining,
+        //    and repressing RB during the same Guide hold never fires a second screenshot,
+        //    while keeping the 3s Guide emergency release armed.
+        let mut g2 = Gate::default();
+        open(&mut g2, t0);
+        let t_g1 = t0 + Duration::from_millis(10);
+        assert_eq!(g2.event("ui_guide", 1.0, t_g1), Step::Ignore);
+        assert_eq!(g2.event("ui_r1", 1.0, t0 + Duration::from_millis(15)), Step::Key(Key::Screenshot));
+        g2.ack();
+        // Re-pressing RB during the same Guide hold is ignored even past CHORD_DEBOUNCE.
+        assert_eq!(g2.event("ui_r1", 0.0, t0 + Duration::from_millis(20)), Step::Ignore);
+        assert_eq!(g2.event("ui_r1", 1.0, t0 + CHORD_DEBOUNCE + Duration::from_millis(30)), Step::Ignore);
+        assert_eq!(g2.event("ui_r1", 0.0, t0 + CHORD_DEBOUNCE + Duration::from_millis(40)), Step::Ignore);
+        assert!(!g2.draining());
+        assert!(g2.is_captured());
+        // Still holding Guide past 3s triggers emergency Step::Release cleanly.
+        assert_eq!(g2.due(t_g1 + Duration::from_secs(3) - Duration::from_millis(1)), Step::Ignore);
+        assert_eq!(g2.due(t_g1 + Duration::from_secs(3)), Step::Release);
+        assert!(!g2.is_captured());
+        assert_eq!(g2.event("ui_guide", 0.0, t_g1 + Duration::from_secs(3) + Duration::from_millis(10)), Step::Ignore);
+
+        // 3. Debounced Guide+RB while a drawer is open stays in the open drawer without draining.
+        let mut g3 = Gate::default();
+        open(&mut g3, t0);
+        assert_eq!(g3.event("ui_guide", 1.0, t0 + Duration::from_millis(10)), Step::Ignore);
+        assert_eq!(g3.event("ui_r1", 1.0, t0 + Duration::from_millis(15)), Step::Key(Key::Screenshot));
+        g3.ack();
+        assert_eq!(g3.event("ui_r1", 0.0, t0 + Duration::from_millis(20)), Step::Ignore);
+        assert_eq!(g3.event("ui_guide", 0.0, t0 + Duration::from_millis(25)), Step::Ignore);
+        assert_eq!(g3.event("ui_guide", 1.0, t0 + Duration::from_millis(50)), Step::Ignore);
+        assert_eq!(g3.event("ui_r1", 1.0, t0 + Duration::from_millis(55)), Step::Ignore);
+        assert!(!g3.draining());
+        assert!(g3.is_captured());
+        assert_eq!(g3.event("ui_r1", 0.0, t0 + Duration::from_millis(60)), Step::Ignore);
+        assert_eq!(g3.event("ui_guide", 0.0, t0 + Duration::from_millis(65)), Step::Ignore);
+        assert_eq!(g3.deadline(), None);
+        assert_eq!(g3.event("ui_r1", 1.0, t0 + Duration::from_millis(70)), Step::Key(Key::R1));
+    }
+
+    #[test]
+    fn emergency_3s_guide_escape_boundary_and_multi_button_recovery() {
+        let mut g = Gate::default();
+        let t0 = Instant::now();
+
+        // Open drawer, hold Down (arming repeat), then hold Guide for 3s emergency release.
+        open(&mut g, t0);
+        assert_eq!(g.event("ui_down", 1.0, t0 + Duration::from_millis(10)), Step::Key(Key::Down));
+        g.ack();
+        let t_hold = t0 + Duration::from_millis(20);
+        assert_eq!(g.event("ui_guide", 1.0, t_hold), Step::Ignore);
+        // Pressing Guide cancels D-pad repeat; only the 3s escape deadline remains.
+        assert_eq!(g.deadline(), Some(t_hold + Duration::from_secs(3)));
+        assert_eq!(g.due(t_hold + Duration::from_millis(2999)), Step::Ignore);
+        assert!(g.is_captured());
+        assert_eq!(g.due(t_hold + Duration::from_secs(3)), Step::Release);
+        assert!(!g.is_captured());
+        assert!(!g.draining());
+        assert_eq!(g.held_mask(), 0);
+        assert_eq!(g.deadline(), None);
+
+        // Any face/R1 button pressed while Guide is still blocked is absorbed, and releasing
+        // Down + Guide never triggers a stale tap or re-acquires capture.
+        let t_after = t_hold + Duration::from_secs(3) + Duration::from_millis(10);
+        assert_eq!(g.event("ui_accept", 1.0, t_after), Step::Ignore);
+        assert_eq!(g.event("ui_accept", 0.0, t_after + Duration::from_millis(5)), Step::Ignore);
+        assert_eq!(g.event("ui_down", 0.0, t_after + Duration::from_millis(10)), Step::Ignore);
+        assert_eq!(g.event("ui_guide", 0.0, t_after + Duration::from_millis(15)), Step::Ignore);
+        assert!(!g.is_captured());
+
+        // Subsequent Guide+RB screenshot works cleanly right after recovery.
+        let t_next = t_after + Duration::from_millis(250);
+        assert_eq!(g.event("ui_guide", 1.0, t_next), Step::Acquire);
+        assert_eq!(g.event("ui_r1", 1.0, t_next + Duration::from_millis(5)), Step::Key(Key::Screenshot));
+        assert!(g.draining());
+        assert_eq!(g.event("ui_r1", 0.0, t_next + Duration::from_millis(10)), Step::Ignore);
+        assert_eq!(g.event("ui_guide", 0.0, t_next + Duration::from_millis(15)), Step::Release);
+        assert!(!g.is_captured());
+        assert_eq!(g.deadline(), None);
     }
 }
