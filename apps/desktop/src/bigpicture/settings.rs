@@ -76,7 +76,6 @@ struct DisplayColorPersist {
 }
 
 const DISPLAY_COLOR_FILENAME: &str = "display-color.json";
-const AUDIO_PREFS_FILENAME: &str = "audio_prefs.json";
 const ACCESSIBILITY_FILENAME: &str = "accessibility.json";
 const NOTIF_RULES_FILENAME: &str = "notif_rules.json";
 const CHARGE_LIMIT_FILENAME: &str = "charge_limit.json";
@@ -133,18 +132,42 @@ fn save_json_atomic(path: &std::path::Path, json: &str) -> std::io::Result<()> {
 }
 
 fn load_audio_prefs_from_disk() -> audio_mixer::AudioUiPrefs {
-    let path = client::store::config_dir().join(AUDIO_PREFS_FILENAME);
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| audio_mixer::AudioUiPrefs::from_json_str(&raw).ok())
-        .unwrap_or_default()
+    audio_mixer::AudioUiPrefs::load_from_disk()
 }
 
 fn save_audio_prefs_to_disk(prefs: &audio_mixer::AudioUiPrefs) {
-    let path = client::store::config_dir().join(AUDIO_PREFS_FILENAME);
+    let path = audio_mixer::AudioUiPrefs::default_path();
     if let Ok(json) = prefs.to_json_string() {
         let _ = save_json_atomic(&path, &json);
     }
+}
+
+fn publish_accessibility_live_keys(cfg: &accessibility::AccessibilityConfig, ctx: &egui::Context) {
+    let reduced_motion = cfg.reduced_motion;
+    let high_contrast = cfg.high_contrast;
+    let scale_pct = accessibility::clamp_ui_text_scale_pct(cfg.ui_text_scale_pct);
+    ctx.data_mut(|d| {
+        let rm_key = Id::unique("aurora_decky_live_reduced_motion");
+        let hc_key = Id::unique("aurora_decky_live_high_contrast");
+        let sc_key = Id::unique("aurora_decky_live_scale_pct");
+        let changed = d.get_temp::<bool>(rm_key) != Some(reduced_motion)
+            || d.get_temp::<bool>(hc_key) != Some(high_contrast)
+            || d.get_temp::<u8>(sc_key) != Some(scale_pct);
+        d.insert_temp(rm_key, reduced_motion);
+        d.insert_temp(hc_key, high_contrast);
+        d.insert_temp(sc_key, scale_pct);
+        if changed {
+            let _ = d.remove_temp::<String>(Id::unique("aurora_decky_live_theme_css"));
+        }
+    });
+}
+
+fn ensure_accessibility_loaded(settings: &mut SettingsState, ctx: &egui::Context) {
+    if !settings.accessibility_loaded {
+        settings.accessibility_loaded = true;
+        settings.accessibility_cfg = load_accessibility_from_disk();
+    }
+    publish_accessibility_live_keys(&settings.accessibility_cfg, ctx);
 }
 
 fn load_accessibility_from_disk() -> accessibility::AccessibilityConfig {
@@ -302,8 +325,10 @@ pub struct SettingsState {
     accessibility_loaded: bool,
     notif_policy: notif_rules::NotificationPolicy,
     notif_policy_loaded: bool,
-    /// Stage 2: Docked / Handheld external display profile state machine.
+    /// Stage 2: Docked / Handheld external display profile state machine & live hotplug probe.
     dock_machine: Option<dock_profile::DockStateMachine>,
+    dock_probe_at: Option<Instant>,
+    dock_rx: Option<std::sync::mpsc::Receiver<Vec<dock_profile::ExternalDisplayProbe>>>,
     /// Stage 2: Cold-boot clock sync guard (`clock_anchor.json`) & async diagnostic probe.
     clock_guard: Option<clock_recovery::ClockGuard>,
     clock_guard_loaded: bool,
@@ -318,11 +343,13 @@ pub struct SettingsState {
     audio_snapshot: Option<(Instant, audio_mixer::WpctlStatusSnapshot)>,
     audio_rx: Option<std::sync::mpsc::Receiver<audio_mixer::WpctlStatusSnapshot>>,
     audio_output_idx: usize,
+    audio_input_idx: usize,
     audio_input_muted: bool,
     audio_input_gain_pct: Option<u8>,
-    /// Stage 2: BlueZ Bluetooth async snapshot (SSH-safe hci*-only).
+    /// Stage 2: BlueZ Bluetooth async snapshot & bounded 15s scan handle (SSH-safe hci*-only).
     bt_cache: Option<(Instant, BluetoothProbeSnapshot)>,
     bt_rx: Option<std::sync::mpsc::Receiver<BluetoothProbeSnapshot>>,
+    bt_scan: Option<bluez_manager::BluetoothScanSession>,
     /// Wave 23: Live OSK preferences (`$XDG_CONFIG_HOME/aurora/osk_prefs.json`).
     osk_prefs: OskPreferences,
     osk_prefs_loaded: bool,
@@ -355,6 +382,9 @@ impl SettingsState {
     pub fn open_at(&mut self, section: usize) {
         self.stop_input_test();
         self.section = section.min(sections().len().saturating_sub(1));
+        if self.section != BLUETOOTH {
+            self.bt_scan = None;
+        }
         self.confirm_until = 0.0;
         self.signout_guard = None;
         self.last_row_index = None;
@@ -386,6 +416,7 @@ impl SettingsState {
         clock_hm: &str,
     ) -> color_pass::ColorPassPlan {
         ensure_display_color_loaded(self, ctx);
+        ensure_accessibility_loaded(self, ctx);
         if let Some(cfg) = ctx.data(|d| {
             d.get_temp::<display_ergonomics::NightModeConfig>(Id::unique("aurora_night_mode_config"))
         }) && cfg != self.night_mode
@@ -442,7 +473,11 @@ impl SettingsState {
         };
         let params = self
             .color_engine
-            .to_pass_params(night_active, night_mode_strength);
+            .to_pass_params(night_active, night_mode_strength)
+            .with_colorblind(
+                self.accessibility_cfg.colorblind_mode,
+                self.accessibility_cfg.colorblind_strength,
+            );
         color_pass::evaluate_color_pipeline_for_scanout(
             &params,
             hdr_or_auto_hdr_active,
@@ -1698,6 +1733,64 @@ fn start_bluetooth_probe(
     rx
 }
 
+/// Spawn a non-blocking read-only external DP/HDMI hotplug probe (`#[cfg(target_os = "linux")]`).
+fn start_dock_probe(
+    f: &Frame,
+    ctx: egui::Context,
+) -> std::sync::mpsc::Receiver<Vec<dock_profile::ExternalDisplayProbe>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    f.app._rt.spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        let probes = dock_profile::probe_external_displays_linux();
+        #[cfg(not(target_os = "linux"))]
+        let probes = Vec::new();
+        let _ = tx.send(probes);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    });
+    rx
+}
+
+/// Spawn a strictly bounded 15s `bluetoothctl scan on` discovery task that auto-stops
+/// on timer expiry or early `stop_flag` cancellation (strictly Bluetooth-only; never touches Wi-Fi/SSH).
+fn start_bluetooth_scan(
+    f: &Frame,
+    ctx: egui::Context,
+    stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        f.app._rt.spawn_blocking(move || {
+            use std::sync::atomic::Ordering;
+            let scan_on = bluez_manager::build_scan_cmd(true);
+            let scan_off = bluez_manager::build_scan_cmd(false);
+            if bluez_manager::validate_safe_radio_command(&scan_on, &[]).is_err()
+                || bluez_manager::validate_safe_radio_command(&scan_off, &[]).is_err()
+            {
+                stop_flag.store(true, Ordering::Release);
+                return;
+            }
+            let _ = std::process::Command::new(&scan_on.program)
+                .args(&scan_on.args)
+                .env("LC_ALL", "C")
+                .status();
+            let deadline = Instant::now() + Duration::from_secs(bluez_manager::SCAN_TIMEOUT_SECS);
+            while !stop_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            let _ = std::process::Command::new(&scan_off.program)
+                .args(&scan_off.args)
+                .env("LC_ALL", "C")
+                .status();
+            stop_flag.store(true, Ordering::Release);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (f, ctx, stop_flag);
+    }
+}
+
 /// Execute validated SSH-safe Bluetooth-only commands (`hci*` / `bluetoothctl` only; NEVER `wlan*` or `rfkill block all`).
 fn spawn_safe_bt_cmds(
     f: &Frame,
@@ -1789,6 +1882,17 @@ fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
             act: act(|bp, _, _| {
                 let now = net_diag::current_unix_secs().unwrap_or(0);
                 bp.open_pin_modal(super::pin_modal::PinModalPurpose::ConfigureNew, now);
+            }),
+        });
+        rows.push(Row::Button {
+            key: format!("{key_prefix}-remove"),
+            icon: icons::TRASH,
+            label: t!("Remove PIN").into(),
+            danger: true,
+            checked: false,
+            act: act(|bp, _, _| {
+                let now = net_diag::current_unix_secs().unwrap_or(0);
+                bp.open_pin_modal(super::pin_modal::PinModalPurpose::VerifyToDisable, now);
             }),
         });
     } else {
@@ -3264,10 +3368,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
         }
         DISPLAY => {
             ensure_display_color_loaded(&mut bp.settings, ctx);
-            if !bp.settings.accessibility_loaded {
-                bp.settings.accessibility_loaded = true;
-                bp.settings.accessibility_cfg = load_accessibility_from_disk();
-            }
+            ensure_accessibility_loaded(&mut bp.settings, ctx);
             if let Some(rx) = &bp.settings.panel_cal_rx {
                 match rx.try_recv() {
                     Ok(cal) => {
@@ -3322,7 +3423,11 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             let preview_params = bp
                 .settings
                 .color_engine
-                .to_pass_params(night_cfg.enabled, preview_night_strength);
+                .to_pass_params(night_cfg.enabled, preview_night_strength)
+                .with_colorblind(
+                    bp.settings.accessibility_cfg.colorblind_mode,
+                    bp.settings.accessibility_cfg.colorblind_strength,
+                );
             let hdr_guard_notice = if let Some((notice_zh, notice_en)) = hdr_notice {
                 if zh { notice_zh } else { notice_en }.to_string()
             } else {
@@ -3332,11 +3437,50 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 )
                 .to_string()
             };
+            if let Some(rx) = &bp.settings.dock_rx {
+                match rx.try_recv() {
+                    Ok(probes) => {
+                        bp.settings.dock_probe_at = Some(Instant::now());
+                        bp.settings.dock_rx = None;
+                        let dock = bp
+                            .settings
+                            .dock_machine
+                            .get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
+                        if let Some(new_plan) = dock.reconcile_hotplug(&probes) {
+                            let _ = dock.save_to_disk();
+                            #[cfg(target_os = "linux")]
+                            {
+                                f.app._rt.spawn_blocking(move || {
+                                    dock_profile::apply_dock_plan_linux(&new_plan);
+                                });
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            let _ = new_plan;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        bp.settings.dock_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if bp.settings.dock_rx.is_none()
+                && bp
+                    .settings
+                    .dock_probe_at
+                    .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
+            {
+                bp.settings.dock_rx = Some(start_dock_probe(f, ctx.clone()));
+            }
             let dock = bp
                 .settings
                 .dock_machine
-                .get_or_insert_with(dock_profile::DockStateMachine::with_defaults);
-            let plan = dock.active_plan();
+                .get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
+            let plan = dock.active_plan().clone();
+            let dock_scale_idx = dock_profile::ScalingMode::ALL
+                .iter()
+                .position(|m| *m == plan.scaling)
+                .unwrap_or(0);
             let dock_summary = match &plan.mode_state {
                 dock_profile::DockMode::Handheld => format!(
                     "{} · {} ({}×{}@{}Hz) · {:?} · {}",
@@ -3604,7 +3748,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     format!("{txt_pct}%"),
                     txt_idx == 0,
                     txt_idx + 1 >= TEXT_SCALE_STEPS.len(),
-                    step_act(|bp, f, _, delta| {
+                    step_act(|bp, f, ctx, delta| {
                         let cur = bp.settings.accessibility_cfg.ui_text_scale_pct;
                         let idx = TEXT_SCALE_STEPS
                             .iter()
@@ -3617,6 +3761,19 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         f.app.prefs.bigpicture_scale =
                             clamp_bp_scale(bp.settings.accessibility_cfg.ui_text_scale_factor());
                         save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                        publish_accessibility_live_keys(&bp.settings.accessibility_cfg, ctx);
+                    }),
+                ),
+                toggle(
+                    "disp-acc-high-contrast",
+                    acc_labels.high_contrast,
+                    t!("Accessibility"),
+                    bp.settings.accessibility_cfg.high_contrast,
+                    act(|bp, _, ctx| {
+                        bp.settings.accessibility_cfg.high_contrast =
+                            !bp.settings.accessibility_cfg.high_contrast;
+                        save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                        publish_accessibility_live_keys(&bp.settings.accessibility_cfg, ctx);
                     }),
                 ),
                 toggle(
@@ -3624,11 +3781,12 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     acc_labels.reduced_motion,
                     t!("Accessibility"),
                     f.app.prefs.bigpicture_instant_menus,
-                    act(|bp, f, _| {
+                    act(|bp, f, ctx| {
                         f.app.prefs.bigpicture_instant_menus = !f.app.prefs.bigpicture_instant_menus;
                         bp.settings.accessibility_cfg.reduced_motion =
                             f.app.prefs.bigpicture_instant_menus;
                         save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                        publish_accessibility_live_keys(&bp.settings.accessibility_cfg, ctx);
                     }),
                 ),
                 choice(
@@ -3638,7 +3796,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     cb_mode.label(i18n::language()).to_string(),
                     cb_idx == 0,
                     cb_idx + 1 >= accessibility::ColorblindFilterMode::ALL.len(),
-                    step_act(|bp, _, _, delta| {
+                    step_act(|bp, _, ctx, delta| {
                         let cur = bp.settings.accessibility_cfg.colorblind_mode;
                         let idx = accessibility::ColorblindFilterMode::ALL
                             .iter()
@@ -3648,6 +3806,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                             [step_index(accessibility::ColorblindFilterMode::ALL.len(), idx, delta, delta > 1)];
                         bp.settings.accessibility_cfg.colorblind_mode = next;
                         save_accessibility_to_disk(&bp.settings.accessibility_cfg);
+                        publish_accessibility_live_keys(&bp.settings.accessibility_cfg, ctx);
                     }),
                 ),
                 Row::Info {
@@ -3658,6 +3817,32 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     label: bi("Dock & External Display Profile", "底座与外接显示配置").into(),
                     value: dock_summary,
                 },
+                choice(
+                    "disp-dock-scaling",
+                    bi("Display Scaling Mode", "显示缩放模式"),
+                    bi(
+                        "Saved per display profile in dock-profiles.json (DSI-1 DPMS is never toggled).",
+                        "按显示器配置保存到 dock-profiles.json（永不切换 DSI-1 DPMS）。",
+                    ),
+                    format!("{:?}", plan.scaling),
+                    dock_scale_idx == 0,
+                    dock_scale_idx + 1 >= dock_profile::ScalingMode::ALL.len(),
+                    step_act(|bp, _, _, delta| {
+                        let dock = bp
+                            .settings
+                            .dock_machine
+                            .get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
+                        let cur = dock.active_plan().scaling;
+                        let idx = dock_profile::ScalingMode::ALL
+                            .iter()
+                            .position(|m| *m == cur)
+                            .unwrap_or(0);
+                        let next = dock_profile::ScalingMode::ALL
+                            [step_index(dock_profile::ScalingMode::ALL.len(), idx, delta, delta > 1)];
+                        dock.set_active_scaling(next);
+                        let _ = dock.save_to_disk();
+                    }),
+                ),
                 Row::Button {
                     key: "disp-color-reset".into(),
                     icon: icons::RESTORE,
@@ -3761,6 +3946,12 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         let next_idx = step_index(sinks.len(), cur_idx, delta, delta > 1);
                         bp.settings.audio_output_idx = next_idx;
                         let target_id = sinks[next_idx].id.clone();
+                        let dock = bp
+                            .settings
+                            .dock_machine
+                            .get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
+                        dock.set_preferred_audio_sink(target_id.clone());
+                        let _ = dock.save_to_disk();
                         spawn_wpctl_or_pactl(
                             f,
                             audio_mixer::set_default_sink(&target_id),
@@ -3802,6 +3993,40 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 .iter()
                 .find(|s| s.is_default)
                 .map(|s| s.id.clone());
+            if !live_snap.sources.is_empty() {
+                let sources = live_snap.sources.clone();
+                let cur_src_idx = sources
+                    .iter()
+                    .position(|s| s.is_default)
+                    .unwrap_or_else(|| bp.settings.audio_input_idx.min(sources.len() - 1));
+                let cur_src = &sources[cur_src_idx];
+                out.push(choice(
+                    "audio-input-source",
+                    t!("Microphone input"),
+                    bi(
+                        "Select active PipeWire microphone capture source.",
+                        "选择当前启用的 PipeWire 麦克风输入源。",
+                    ),
+                    cur_src.friendly_name.clone(),
+                    cur_src_idx == 0,
+                    cur_src_idx + 1 >= sources.len(),
+                    step_act(move |bp, f, ctx, delta| {
+                        let next_idx = step_index(sources.len(), cur_src_idx, delta, delta > 1);
+                        bp.settings.audio_input_idx = next_idx;
+                        let target_id = sources[next_idx].id.clone();
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        bp.sys.set_default_source(&target_id, ctx);
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        let _ = ctx;
+                        spawn_wpctl_or_pactl(
+                            f,
+                            audio_mixer::set_default_source(&target_id),
+                            Some(vec!["set-default".into(), target_id]),
+                        );
+                        bp.settings.audio_snapshot = None;
+                    }),
+                ));
+            }
             let mute_src_id = default_source_id.clone();
             out.push(toggle(
                 "audio-mic-mute",
@@ -3885,6 +4110,34 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         bp.settings.audio_snapshot = None;
                     }),
                 ));
+                let mute_stream_id = stream.id.clone();
+                let stream_muted = stream.muted;
+                out.push(toggle(
+                    format!("audio-stream-mute-{mute_stream_id}"),
+                    &format!("{} · {}", t!("Mute"), stream.friendly_name),
+                    bi(
+                        "Mute or unmute this application audio stream.",
+                        "静音或取消静音该应用的音频流。",
+                    ),
+                    stream_muted,
+                    act(move |bp, f, ctx| {
+                        let next_muted = !stream_muted;
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        bp.sys.set_stream_mute(&mute_stream_id, next_muted, ctx);
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        let _ = ctx;
+                        spawn_wpctl_or_pactl(
+                            f,
+                            audio_mixer::set_stream_mute(&mute_stream_id, next_muted),
+                            Some(vec![
+                                "set-mute".into(),
+                                mute_stream_id,
+                                if next_muted { "1" } else { "0" }.into(),
+                            ]),
+                        );
+                        bp.settings.audio_snapshot = None;
+                    }),
+                ));
             }
             out.extend([
                 toggle(
@@ -3895,10 +4148,14 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         "当有线或蓝牙耳机断开连接时自动静音内置扬声器，防止声音外放。",
                     ),
                     bp.settings.audio_prefs.auto_mute_on_unplug,
-                    act(|bp, _, _| {
+                    act(|bp, _, ctx| {
                         bp.settings.audio_prefs.auto_mute_on_unplug =
                             !bp.settings.audio_prefs.auto_mute_on_unplug;
                         save_audio_prefs_to_disk(&bp.settings.audio_prefs);
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        bp.sys.set_audio_prefs(bp.settings.audio_prefs, ctx);
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        let _ = ctx;
                     }),
                 ),
                 choice(
@@ -3911,7 +4168,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     format!("{safe_ceil}%"),
                     safe_ceil_idx == 0,
                     safe_ceil_idx + 1 >= SAFE_VOLUME_STEPS_PCT.len(),
-                    step_act(|bp, _, _, delta| {
+                    step_act(|bp, _, ctx, delta| {
                         let cur = bp.settings.audio_prefs.sanitized().max_safe_volume_pct;
                         let idx = SAFE_VOLUME_STEPS_PCT
                             .iter()
@@ -3924,6 +4181,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         bp.settings.audio_prefs.max_safe_volume_pct = next;
                         bp.settings.audio_prefs = bp.settings.audio_prefs.sanitized();
                         save_audio_prefs_to_disk(&bp.settings.audio_prefs);
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        bp.sys.set_audio_prefs(bp.settings.audio_prefs, ctx);
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        let _ = ctx;
                     }),
                 ),
                 toggle(
@@ -3941,6 +4202,19 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             out
         }
         BLUETOOTH => {
+            let now = Instant::now();
+            if bp.settings.bt_scan.as_ref().is_some_and(|s| !s.is_active()) {
+                bp.settings.bt_scan = None;
+            }
+            let scan_remaining = bp
+                .settings
+                .bt_scan
+                .as_ref()
+                .map(|s| s.remaining_secs_at(now))
+                .filter(|&r| r > 0);
+            if scan_remaining.is_some() {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
             if let Some(rx) = &bp.settings.bt_rx {
                 match rx.try_recv() {
                     Ok(snap) => {
@@ -3953,8 +4227,13 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
             }
+            let poll_ttl = if scan_remaining.is_some() {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(6)
+            };
             if bp.settings.bt_rx.is_none()
-                && bp.settings.bt_cache.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(6))
+                && bp.settings.bt_cache.as_ref().is_none_or(|(at, _)| at.elapsed() > poll_ttl)
             {
                 bp.settings.bt_rx = Some(start_bluetooth_probe(f, ctx.clone()));
             }
@@ -3966,6 +4245,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 .unwrap_or_default();
             let rfkill_for_toggle = snap.rfkill.clone();
             let adapter = snap.adapter;
+            let scan_label = match scan_remaining {
+                Some(rem) => format!("{} ({rem}s)", t!("Stop scanning")),
+                None => t!("Scan for devices").to_string(),
+            };
             let mut out = vec![
                 toggle(
                     "bt-power",
@@ -3985,12 +4268,32 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     },
                     adapter.powered,
                     act(move |bp, f, ctx| {
+                        if adapter.powered {
+                            bp.settings.bt_scan = None;
+                        }
                         if let Ok(cmds) = bluez_manager::build_set_adapter_power_cmds(!adapter.powered, &rfkill_for_toggle) {
                             spawn_safe_bt_cmds(f, ctx.clone(), cmds, rfkill_for_toggle);
                             bp.settings.bt_cache = None;
                         }
                     }),
                 ),
+                Row::Button {
+                    key: "bt-scan".into(),
+                    icon: icons::SEARCH,
+                    label: scan_label,
+                    danger: false,
+                    checked: scan_remaining.is_some(),
+                    act: act(|bp, f, ctx| {
+                        if let Some(existing) = bp.settings.bt_scan.take() {
+                            existing.stop();
+                        } else {
+                            let session = bluez_manager::BluetoothScanSession::new_default();
+                            start_bluetooth_scan(f, ctx.clone(), session.stop_flag());
+                            bp.settings.bt_scan = Some(session);
+                            bp.settings.bt_cache = None;
+                        }
+                    }),
+                },
                 Row::Button {
                     key: "bt-refresh".into(),
                     icon: icons::REFRESH,
@@ -4014,13 +4317,15 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 for dev in snap.devices {
                     let mac = dev.mac.clone();
                     let rfkill_copy = snap.rfkill.clone();
-                    let status_suffix = match (dev.connected, dev.battery_pct) {
-                        (true, Some(b)) => format!("{} · {b}%", t!("Disconnect")),
-                        (true, None) => t!("Disconnect").to_string(),
-                        (false, Some(b)) => format!("{} · {b}%", t!("Connect")),
-                        (false, None) => t!("Connect").to_string(),
-                    };
+                    let paired = dev.paired;
                     let connected = dev.connected;
+                    let status_suffix = match (paired, connected, dev.battery_pct) {
+                        (true, true, Some(b)) => format!("{} · {b}%", t!("Disconnect")),
+                        (true, true, None) => t!("Disconnect").to_string(),
+                        (true, false, Some(b)) => format!("{} · {b}%", t!("Connect")),
+                        (true, false, None) => t!("Connect").to_string(),
+                        (false, _, _) => t!("Pair & Connect").to_string(),
+                    };
                     out.push(Row::Button {
                         key: format!("bt-dev-{mac}"),
                         icon: icons::LINK,
@@ -4028,13 +4333,15 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         danger: false,
                         checked: connected,
                         act: act(move |bp, f, ctx| {
-                            let cmd = if connected {
-                                bluez_manager::build_disconnect_cmd(&mac)
+                            let cmds = if !paired {
+                                bluez_manager::build_pair_and_connect_cmds(&mac)
+                            } else if connected {
+                                bluez_manager::build_disconnect_cmd(&mac).map(|c| vec![c])
                             } else {
-                                bluez_manager::build_connect_cmd(&mac)
+                                bluez_manager::build_connect_cmd(&mac).map(|c| vec![c])
                             };
-                            if let Ok(c) = cmd {
-                                spawn_safe_bt_cmds(f, ctx.clone(), vec![c], rfkill_copy);
+                            if let Ok(list) = cmds {
+                                spawn_safe_bt_cmds(f, ctx.clone(), list, rfkill_copy);
                                 bp.settings.bt_cache = None;
                             }
                         }),
@@ -4704,8 +5011,15 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     }
     let s = f.s;
     let steam_skin = current_active_skin(ui.ctx(), &mut bp.settings).is_steam_game_mode();
+    if bp.settings.section != BLUETOOTH && bp.settings.bt_scan.is_some() {
+        bp.settings.bt_scan = None;
+    }
     let left = f.view.left() + f.pad;
-    let top = f.view.top() + 8.0 * s - 88.0 * s * bp.bar_hide;
+    let top = if steam_skin {
+        f.view.top() + 8.0 * s
+    } else {
+        f.view.top() + 8.0 * s - 88.0 * s * bp.bar_hide
+    };
     let p = ui.painter().clone();
     let title_color = if steam_skin { steam_skin_settings::COLOR_TEXT_PRIMARY } else { f.t.text };
     p.text(pos2(left, top), Align2::LEFT_TOP, t!("Settings"), w::font_bold(38.0 * s), title_color);
@@ -5982,5 +6296,57 @@ mod tests {
         assert_eq!(step_charge_limit_pct(60, -1), 60);
         assert_eq!(step_charge_limit_pct(80, 1), 85);
         assert_eq!(step_charge_limit_pct(100, 1), 100);
+    }
+
+    #[test]
+    fn active_color_pass_plan_loads_accessibility_publishes_decky_keys_and_applies_colorblind() {
+        let ctx = egui::Context::default();
+        let mut settings = SettingsState::default();
+        settings.accessibility_loaded = true;
+        settings.accessibility_cfg = accessibility::AccessibilityConfig {
+            high_contrast: true,
+            reduced_motion: true,
+            ui_text_scale_pct: 125,
+            colorblind_mode: accessibility::ColorblindFilterMode::Deuteranopia,
+            colorblind_strength: 1.0,
+            ..Default::default()
+        };
+        settings.color_loaded = true;
+
+        let plan = settings.active_color_pass_plan(&ctx, "12:00");
+        assert!(
+            matches!(plan, color_pass::ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [_, _, _, a], .. } if a > 0),
+            "expected active Deuteranopia plan, got {plan:?}"
+        );
+
+        let (rm, hc, sc) = ctx.data(|d| {
+            (
+                d.get_temp::<bool>(Id::unique("aurora_decky_live_reduced_motion")),
+                d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")),
+                d.get_temp::<u8>(Id::unique("aurora_decky_live_scale_pct")),
+            )
+        });
+        assert_eq!(rm, Some(true));
+        assert_eq!(hc, Some(true));
+        assert_eq!(sc, Some(125));
+    }
+
+    #[test]
+    fn family_pin_rows_includes_remove_pin_only_when_configured_and_unlocked() {
+        let mut bp = BigPicture::default();
+        // Unconfigured -> no Remove PIN button.
+        let rows_unconfigured = family_pin_rows(&mut bp, "test-pin");
+        assert!(!rows_unconfigured.iter().any(|r| matches!(r, Row::Button { key, .. } if key == "test-pin-remove")));
+
+        // Configured & Unlocked -> Remove PIN button present.
+        let pin = family_pin::PinCode::from_digits("2468").expect("valid pin");
+        bp.pin_controller_mut().set_pin(&pin);
+        let rows_unlocked = family_pin_rows(&mut bp, "test-pin");
+        assert!(rows_unlocked.iter().any(|r| matches!(r, Row::Button { key, .. } if key == "test-pin-remove")));
+
+        // Locked -> Remove PIN button hidden until unlocked.
+        bp.pin_controller_mut().lock();
+        let rows_locked = family_pin_rows(&mut bp, "test-pin");
+        assert!(!rows_locked.iter().any(|r| matches!(r, Row::Button { key, .. } if key == "test-pin-remove")));
     }
 }

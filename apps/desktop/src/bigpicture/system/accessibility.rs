@@ -83,6 +83,7 @@ pub enum MagnifierZoom {
 /// UI labels for the Steam Game Mode Accessibility settings screen (`en` and `zh-CN`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccessibilityLabels {
+    pub high_contrast: &'static str,
     pub reduced_motion: &'static str,
     pub ui_text_scale: &'static str,
     pub colorblind_filter: &'static str,
@@ -91,6 +92,7 @@ pub struct AccessibilityLabels {
 impl AccessibilityLabels {
     /// English labels.
     pub const EN: Self = Self {
+        high_contrast: "High Contrast",
         reduced_motion: "Reduce Motion",
         ui_text_scale: "UI Text Scale",
         colorblind_filter: "Colorblind Filter",
@@ -98,6 +100,7 @@ impl AccessibilityLabels {
 
     /// Simplified Chinese (`zh-CN`) labels.
     pub const ZH_CN: Self = Self {
+        high_contrast: "高对比度",
         reduced_motion: "减弱动态效果",
         ui_text_scale: "界面文字缩放",
         colorblind_filter: "色盲滤镜",
@@ -242,6 +245,7 @@ mod tests {
 
         let en = AccessibilityLabels::for_lang(i18n::Lang::English);
         let zh = AccessibilityLabels::for_lang(i18n::Lang::SimplifiedChinese);
+        assert_ne!(en.high_contrast, zh.high_contrast);
         assert_ne!(en.reduced_motion, zh.reduced_motion);
         assert_ne!(en.ui_text_scale, zh.ui_text_scale);
         assert_ne!(en.colorblind_filter, zh.colorblind_filter);

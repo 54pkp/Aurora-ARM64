@@ -15,9 +15,14 @@ use std::cmp::Ordering;
 #[cfg(any(test, target_os = "linux"))]
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::time::{Duration, Instant};
 
 /// Default BlueZ HCI adapter name on Odin 3.
 pub const DEFAULT_ADAPTER: &str = "hci0";
+/// Strict upper bound for a Bluetooth discovery scan session (15 seconds).
+pub const SCAN_TIMEOUT_SECS: u64 = 15;
 
 /// Read-only snapshot of a Bluetooth device parsed from BlueZ / `bluetoothctl`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -650,6 +655,99 @@ pub fn build_remove_forget_cmd(mac: &str) -> Result<ArgvCommand, BluezError> {
     Ok(ArgvCommand::new("bluetoothctl", ["remove", mac.as_str()]))
 }
 
+/// Builds a safe `bluetoothctl scan on|off` command (strictly Bluetooth-only).
+#[cfg(any(test, target_os = "linux"))]
+pub fn build_scan_cmd(enable: bool) -> ArgvCommand {
+    ArgvCommand::new("bluetoothctl", ["scan", if enable { "on" } else { "off" }])
+}
+
+/// Builds the ordered `pair` + `trust` + `connect` argv sequence for a strictly
+/// validated Bluetooth MAC address. Never touches Wi-Fi or rfkill.
+pub fn build_pair_and_connect_cmds(mac: &str) -> Result<Vec<ArgvCommand>, BluezError> {
+    let mac = normalize_mac(mac)?;
+    let cmds = vec![
+        ArgvCommand::new("bluetoothctl", ["pair", mac.as_str()]),
+        ArgvCommand::new("bluetoothctl", ["trust", mac.as_str()]),
+        ArgvCommand::new("bluetoothctl", ["connect", mac.as_str()]),
+    ];
+    for cmd in &cmds {
+        validate_safe_radio_command(cmd, &[])?;
+    }
+    Ok(cmds)
+}
+
+/// Bounded 15-second Bluetooth discovery session handle.
+///
+/// Dropping the handle (or calling [`Self::stop`]) sets the cancellation flag so
+/// the background `bluetoothctl scan on` worker stops cleanly on panel leave or
+/// timer expiry.
+#[derive(Debug)]
+pub struct BluetoothScanSession {
+    started_at: Instant,
+    duration: Duration,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl BluetoothScanSession {
+    /// Start a new scan session clamped to `1..=SCAN_TIMEOUT_SECS` seconds.
+    pub fn new(duration: Duration) -> Self {
+        let clamped = duration
+            .max(Duration::from_secs(1))
+            .min(Duration::from_secs(SCAN_TIMEOUT_SECS));
+        Self {
+            started_at: Instant::now(),
+            duration: clamped,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Start a new scan session with the default 15-second upper bound.
+    pub fn new_default() -> Self {
+        Self::new(Duration::from_secs(SCAN_TIMEOUT_SECS))
+    }
+
+    /// Cloneable cancellation flag shared with the background scan worker.
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop_flag)
+    }
+
+    /// Remaining scan seconds at `now` (`0` when stopped or expired).
+    pub fn remaining_secs_at(&self, now: Instant) -> u64 {
+        if self.stop_flag.load(AtomicOrdering::Acquire) {
+            return 0;
+        }
+        let elapsed = now.saturating_duration_since(self.started_at);
+        if elapsed >= self.duration {
+            0
+        } else {
+            let rem = self.duration.saturating_sub(elapsed);
+            rem.as_secs().saturating_add(u64::from(rem.subsec_nanos() > 0))
+        }
+    }
+
+    /// Returns `true` if the scan window has elapsed or was explicitly stopped.
+    pub fn is_expired_at(&self, now: Instant) -> bool {
+        self.stop_flag.load(AtomicOrdering::Acquire)
+            || now.saturating_duration_since(self.started_at) >= self.duration
+    }
+
+    /// Returns `true` while the scan is still within its bounded window and not stopped.
+    pub fn is_active(&self) -> bool {
+        !self.is_expired_at(Instant::now())
+    }
+
+    /// Signal the background scan worker to stop immediately.
+    pub fn stop(&self) {
+        self.stop_flag.store(true, AtomicOrdering::Release);
+    }
+}
+
+impl Drop for BluetoothScanSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Builds an SSH-safe `rfkill block/unblock` command strictly scoped to Bluetooth.
 ///
 /// If `bt_entry` is provided, it MUST have `kind == RfkillKind::Bluetooth` (Wi-Fi /
@@ -874,5 +972,39 @@ mod tests {
         assert_eq!(devs[0].name, "ActivePad");
         assert_eq!(devs[1].name, "PairedWeak");
         assert_eq!(devs[2].name, "Nearby");
+    }
+
+    #[test]
+    fn pair_and_connect_builds_validated_sequence_and_rejects_bad_mac() {
+        let cmds = build_pair_and_connect_cmds("aa:bb:cc:dd:ee:ff").expect("valid mac");
+        assert_eq!(
+            cmds,
+            vec![
+                ArgvCommand::new("bluetoothctl", ["pair", "AA:BB:CC:DD:EE:FF"]),
+                ArgvCommand::new("bluetoothctl", ["trust", "AA:BB:CC:DD:EE:FF"]),
+                ArgvCommand::new("bluetoothctl", ["connect", "AA:BB:CC:DD:EE:FF"]),
+            ]
+        );
+        assert!(build_pair_and_connect_cmds("not-a-mac").is_err());
+        assert!(build_pair_and_connect_cmds("AA:BB:CC:DD:EE:FF; id").is_err());
+
+        let scan_on = build_scan_cmd(true);
+        let scan_off = build_scan_cmd(false);
+        assert!(validate_safe_radio_command(&scan_on, &[]).is_ok());
+        assert!(validate_safe_radio_command(&scan_off, &[]).is_ok());
+    }
+
+    #[test]
+    fn bounded_scan_session_clamps_to_15s_and_stops_on_drop() {
+        let session = BluetoothScanSession::new(Duration::from_secs(99));
+        let now = session.started_at;
+        assert_eq!(session.remaining_secs_at(now), SCAN_TIMEOUT_SECS);
+        assert!(!session.is_expired_at(now + Duration::from_secs(14)));
+        assert!(session.is_expired_at(now + Duration::from_secs(15)));
+
+        let flag = session.stop_flag();
+        assert!(!flag.load(AtomicOrdering::Acquire));
+        drop(session);
+        assert!(flag.load(AtomicOrdering::Acquire));
     }
 }

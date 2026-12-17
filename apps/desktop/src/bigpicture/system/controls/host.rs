@@ -1,7 +1,7 @@
 use super::{Audio, Backend, Backlight, Light, MixerSnapshot, Output, RadioRequest, RadioState, Radios, Target};
 use super::super::audio_mixer::{
-    self, AppAudioStream, DEFAULT_SAFE_VOLUME_PCT, parse_pactl_list_sink_inputs, parse_wpctl_status,
-    set_stream_volume_clamped,
+    self, AppAudioStream, parse_pactl_list_sink_inputs, parse_wpctl_status, set_default_source,
+    set_stream_mute, set_stream_volume_clamped,
 };
 use super::super::telemetry::{self, Health};
 use std::path::{Path, PathBuf};
@@ -695,8 +695,14 @@ impl<E: Executor> Host<E> {
         MixerSnapshot { streams, mic_source_id, mic_muted }
     }
 
-    fn write_stream_volume(&mut self, stream_id: &str, volume_pct: u8) -> bool {
-        let Ok(cmd) = set_stream_volume_clamped(stream_id, u16::from(volume_pct), DEFAULT_SAFE_VOLUME_PCT) else {
+    fn write_stream_volume(
+        &mut self,
+        stream_id: &str,
+        volume_pct: u8,
+        max_safe_volume_pct: u8,
+    ) -> bool {
+        let ceil = audio_mixer::clamp_safe_volume_ceiling(max_safe_volume_pct);
+        let Ok(cmd) = set_stream_volume_clamped(stream_id, u16::from(volume_pct), ceil) else {
             return false;
         };
         let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
@@ -704,9 +710,24 @@ impl<E: Executor> Host<E> {
             return true;
         }
         if stream_id.bytes().all(|b| b.is_ascii_digit()) {
-            let clamped = audio_mixer::clamp_volume_to_ceiling(u16::from(volume_pct), DEFAULT_SAFE_VOLUME_PCT);
+            let clamped = audio_mixer::clamp_volume_to_ceiling(u16::from(volume_pct), ceil);
             let frac = format!("{:.2}", f32::from(clamped) / 100.0_f32);
             return self.exec.command("wpctl", &["set-volume", stream_id, &frac]).is_some();
+        }
+        false
+    }
+
+    fn write_stream_mute(&mut self, stream_id: &str, muted: bool) -> bool {
+        let Ok(cmd) = set_stream_mute(stream_id, muted) else {
+            return false;
+        };
+        let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+        if self.exec.command(&cmd.program, &args).is_some() {
+            return true;
+        }
+        if stream_id.bytes().all(|b| b.is_ascii_digit()) {
+            let flag = if muted { "1" } else { "0" };
+            return self.exec.command("wpctl", &["set-mute", stream_id, flag]).is_some();
         }
         false
     }
@@ -721,6 +742,19 @@ impl<E: Executor> Host<E> {
         } else {
             self.exec.command("pactl", &["set-source-mute", source_id, flag]).is_some()
         }
+    }
+
+    fn write_default_source(&mut self, source_id: &str) -> bool {
+        if let Ok(cmd) = set_default_source(source_id) {
+            let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+            if self.exec.command(&cmd.program, &args).is_some() {
+                return true;
+            }
+        }
+        if !source_id.is_empty() && source_id.bytes().all(|b| b.is_ascii_digit()) {
+            return self.exec.command("wpctl", &["set-default", source_id]).is_some();
+        }
+        false
     }
 
     fn write_radio(&mut self, request: RadioRequest) -> bool {
@@ -986,11 +1020,22 @@ impl<E: Executor> Backend for Host<E> {
     fn mixer_snapshot(&mut self) -> MixerSnapshot {
         self.read_mixer_snapshot()
     }
-    fn set_stream_volume(&mut self, stream_id: &str, volume_pct: u8) -> bool {
-        self.write_stream_volume(stream_id, volume_pct)
+    fn set_stream_volume(
+        &mut self,
+        stream_id: &str,
+        volume_pct: u8,
+        max_safe_volume_pct: u8,
+    ) -> bool {
+        self.write_stream_volume(stream_id, volume_pct, max_safe_volume_pct)
+    }
+    fn set_stream_mute(&mut self, stream_id: &str, muted: bool) -> bool {
+        self.write_stream_mute(stream_id, muted)
     }
     fn set_mic_mute(&mut self, source_id: &str, muted: bool) -> bool {
         self.write_mic_mute(source_id, muted)
+    }
+    fn set_default_source(&mut self, source_id: &str) -> bool {
+        self.write_default_source(source_id)
     }
 }
 

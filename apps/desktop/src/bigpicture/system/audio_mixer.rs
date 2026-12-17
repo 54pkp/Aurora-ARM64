@@ -7,8 +7,14 @@
 //! ARM64 and Windows CI without touching live host audio daemons.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
+
+/// Filename for persisted Game Mode audio preferences under Aurora's config directory.
+pub const AUDIO_PREFS_FILENAME: &str = "audio_prefs.json";
 
 /// Hard upper bound for sink volume, source gain, and stream volume (150%).
 pub const MAX_VOLUME_PCT: u8 = 150;
@@ -148,6 +154,70 @@ impl AudioUiPrefs {
     pub fn from_json_str(raw: &str) -> Result<Self, serde_json::Error> {
         let parsed: Self = serde_json::from_str(raw)?;
         Ok(parsed.sanitized())
+    }
+
+    /// Resolve the default Aurora config path for `audio_prefs.json`.
+    pub fn default_path() -> PathBuf {
+        client::store::config_dir().join(AUDIO_PREFS_FILENAME)
+    }
+
+    /// Load and sanitize preferences from `path`, falling back to [`Self::default`].
+    pub fn load_from_path(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| Self::from_json_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Load and sanitize preferences from [`Self::default_path`].
+    pub fn load_from_disk() -> Self {
+        Self::load_from_path(&Self::default_path())
+    }
+}
+
+/// Mtime-aware cache for [`AudioUiPrefs`] used by `bp-sys-ctrl` so live volume
+/// clamping and headphone-unplug protection track `audio_prefs.json` without
+/// per-frame disk reads.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug)]
+pub struct AudioPrefsCache {
+    path: PathBuf,
+    last_mtime: Option<SystemTime>,
+    prefs: AudioUiPrefs,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl AudioPrefsCache {
+    /// Create a cache backed by `path` and perform an initial load.
+    pub fn new(path: PathBuf) -> Self {
+        let last_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let prefs = AudioUiPrefs::load_from_path(&path);
+        Self {
+            path,
+            last_mtime,
+            prefs,
+        }
+    }
+
+    /// Create a cache backed by [`AudioUiPrefs::default_path`].
+    pub fn for_default_path() -> Self {
+        Self::new(AudioUiPrefs::default_path())
+    }
+
+    /// Reload from disk only when the file's mtime changes (or file appears/disappears).
+    pub fn refresh(&mut self) -> AudioUiPrefs {
+        let current_mtime = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        if current_mtime != self.last_mtime {
+            self.last_mtime = current_mtime;
+            self.prefs = AudioUiPrefs::load_from_path(&self.path);
+        }
+        self.prefs
+    }
+
+    /// Apply an explicit in-memory update (e.g. immediately after Settings saves prefs).
+    pub fn set_override(&mut self, prefs: AudioUiPrefs) {
+        self.prefs = prefs.sanitized();
+        self.last_mtime = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
     }
 }
 
@@ -671,6 +741,28 @@ pub fn set_default_sink(sink_id: &str) -> Result<ArgvCommand, AudioCommandError>
     })
 }
 
+/// Build a safe argv command to switch the default audio capture source (microphone).
+pub fn set_default_source(source_id: &str) -> Result<ArgvCommand, AudioCommandError> {
+    let id = validate_audio_target_id(source_id)?;
+    Ok(ArgvCommand {
+        program: "pactl".into(),
+        args: vec!["set-default-source".into(), id.into()],
+    })
+}
+
+/// Build a safe argv command to mute or unmute a per-app playback stream.
+pub fn set_stream_mute(stream_id: &str, muted: bool) -> Result<ArgvCommand, AudioCommandError> {
+    let id = validate_stream_id(stream_id)?;
+    Ok(ArgvCommand {
+        program: "pactl".into(),
+        args: vec![
+            "set-sink-input-mute".into(),
+            id.into(),
+            if muted { "1" } else { "0" }.into(),
+        ],
+    })
+}
+
 /// Build a safe argv command to mute or unmute a sink.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub fn set_sink_mute(sink_id: &str, muted: bool) -> Result<ArgvCommand, AudioCommandError> {
@@ -957,5 +1049,64 @@ Clients
             assert!(!kind.display_name(false).is_empty());
             assert!(!kind.display_name(true).is_empty());
         }
+    }
+
+    #[test]
+    fn audio_prefs_cache_reloads_and_unplug_guard_honors_auto_mute_false() {
+        let dir = std::env::temp_dir().join(format!(
+            "aurora_audio_prefs_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(AUDIO_PREFS_FILENAME);
+
+        let initial = AudioUiPrefs {
+            ui_sounds_enabled: true,
+            auto_mute_on_unplug: false,
+            max_safe_volume_pct: 75,
+        };
+        std::fs::write(&path, initial.to_json_string().unwrap()).expect("write prefs");
+
+        let mut cache = AudioPrefsCache::new(path.clone());
+        let loaded = cache.refresh();
+        assert!(!loaded.auto_mute_on_unplug);
+        assert_eq!(loaded.max_safe_volume_pct, 75);
+        assert_eq!(clamp_volume_to_ceiling(95, loaded.max_safe_volume_pct), 75);
+
+        let mut guard = HeadphoneUnplugGuard::default();
+        let wired = AudioOutputDevice {
+            id: "alsa_output.headphones".into(),
+            friendly_name: "Wired Headphones".into(),
+            device_kind: AudioDeviceKind::WiredHeadphones,
+            volume_pct: 60,
+            muted: false,
+            is_default: true,
+            bluetooth_codec: None,
+        };
+        let speakers = AudioOutputDevice {
+            id: "alsa_output.speakers".into(),
+            friendly_name: "Built-in Speakers".into(),
+            device_kind: AudioDeviceKind::BuiltInSpeakers,
+            volume_pct: 60,
+            muted: false,
+            is_default: true,
+            bluetooth_codec: None,
+        };
+        assert_eq!(guard.observe_active_output(Some(&wired), loaded.auto_mute_on_unplug), None);
+        assert_eq!(guard.observe_active_output(Some(&speakers), loaded.auto_mute_on_unplug), None);
+
+        // New per-stream mute & default source builders validate inputs.
+        assert_eq!(
+            set_stream_mute("42", true).unwrap().args,
+            vec!["set-sink-input-mute", "42", "1"]
+        );
+        assert!(set_stream_mute("bad", true).is_err());
+        assert_eq!(
+            set_default_source("55").unwrap().args,
+            vec!["set-default-source", "55"]
+        );
+        assert!(set_default_source("").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
