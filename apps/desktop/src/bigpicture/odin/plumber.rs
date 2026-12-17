@@ -490,6 +490,8 @@ impl Receipt {
             bus,
             active,
             unique: self.unique.clone(),
+            tag: self.tag.clone(),
+            stock: stock.into(),
             original: self.original.clone(),
             attempted: true,
             owns_mode: self.owns_mode,

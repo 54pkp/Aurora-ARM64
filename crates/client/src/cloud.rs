@@ -823,12 +823,18 @@ fn create_rollback_dir(base: &Path, stamp: u64) -> Result<PathBuf, String> {
     for suffix in 0u32..1000 {
         let name = if suffix == 0 { label.clone() } else { format!("{label}-{suffix}") };
         let candidate = base.join(&name);
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
+        let builder = {
+            #[cfg(unix)]
+            let mut b = std::fs::DirBuilder::new();
+            #[cfg(not(unix))]
+            let b = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
+            }
+            b
+        };
         match builder.create(&candidate) {
             Ok(()) => {
                 crate::store::ensure_private_dir(&candidate).map_err(|e| e.to_string())?;
@@ -1384,7 +1390,7 @@ async fn sync_reviewed_inner(
     // What's in the cloud.
     let mut unavailable: HashMap<String, Vec<Tombstone>> = HashMap::new();
     let mut remote: HashMap<String, RemoteFile> = HashMap::new();
-    match transport {
+    let remote_raw_empty = match transport {
         CloudTransport::Live(conn) => {
             let list: CCloudGetAppFileChangelistResponse = match conn
                 .call("Cloud.GetAppFileChangelist#1", &CCloudGetAppFileChangelistRequest { appid: Some(t.app_id), synced_change_number: Some(0) })
@@ -1437,6 +1443,7 @@ async fn sync_reviewed_inner(
                 }
                 report.cloud_bytes = report.cloud_bytes.max(q.existing_bytes());
             }
+            list.files.is_empty()
         }
         CloudTransport::MockLocal(mock_root) => {
             let entries = match mock_load_remote(mock_root, t.app_id) {
@@ -1446,6 +1453,7 @@ async fn sync_reviewed_inner(
                     return report;
                 }
             };
+            let is_empty = entries.is_empty();
             for entry in entries {
                 let key = clean_name(&entry.raw);
                 let file = RemoteFile { raw: entry.raw, sha: entry.sha, time: entry.time, size: entry.size };
@@ -1460,8 +1468,9 @@ async fn sync_reviewed_inner(
             if report.quota_bytes == 0 {
                 report.quota_bytes = 10 * 1024 * 1024;
             }
+            is_empty
         }
-    }
+    };
 
     if revoked(&mut report, valid) {
         return report;
@@ -1608,7 +1617,7 @@ async fn sync_reviewed_inner(
         // empty scans. Never release a hold or interpret a missing slot,
         // an unreadable root or a remote tombstone as an empty session.
         let empty = mode == Mode::Sync && keep_local.is_empty() && keep_cloud.is_empty()
-            && local.is_empty() && list.files.is_empty()
+            && local.is_empty() && remote_raw_empty
             && t.config.as_ref().is_some_and(|cfg| cfg.save_files.is_empty())
             && pending_sync.as_ref().is_some_and(|(proof, scope)| proof.confirms_empty(t.steam_id, t.app_id, scope))
             && crate::offline::retry_cloud_pending(t.steam_id, t.app_id);

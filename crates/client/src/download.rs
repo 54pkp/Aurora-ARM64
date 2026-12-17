@@ -576,17 +576,19 @@ fn filter_content_servers(
             }
             let https_support = depot::HttpsSupport::parse(s.https_support());
             let weighted_load = s.weighted_load();
+            let priority_class = s.priority_class();
+            let cell_id = s.cell_id().max(0) as u32;
             Some(depot::Server {
                 host,
                 vhost,
                 https: https_support.supports_https(),
                 https_support,
                 server_type,
-                priority_class: s.priority_class(),
+                priority_class,
                 load: weighted_load,
                 weighted_load,
                 allowed_app_ids: s.allowed_app_ids,
-                cell_id: s.cell_id().max(0) as u32,
+                cell_id,
                 use_as_proxy: false,
             })
         })
@@ -1936,10 +1938,17 @@ mod cancel_tests {
 
         let filtered = filter_content_servers(
             vec![china, proxy, unavailable, other_app, matching_app, global_cdn],
-            Some(360740),
+            &[360740],
         );
-        let hosts: Vec<&str> = filtered.iter().map(|s| s.host.as_str()).collect();
-        assert_eq!(hosts, ["match-app.example.com", "global.example.com"]);
+        let hosts: Vec<(&str, bool)> = filtered.iter().map(|s| (s.host.as_str(), s.https)).collect();
+        assert_eq!(
+            hosts,
+            [
+                ("plain.example.com", false),
+                ("match-app.example.com", true),
+                ("global.example.com", true),
+            ]
+        );
     }
 
     #[test]

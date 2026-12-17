@@ -7,11 +7,11 @@ use futures_util::{
 };
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::{fs::MetadataExt, process::parent_id};
 use std::path::Path;
 use std::time::Duration;
-use tokio::io::unix::AsyncFd;
+use tokio::io::{Interest, unix::AsyncFd};
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::{sleep, timeout};
 use zbus::{Connection, Proxy, proxy::MethodFlags, zvariant::OwnedValue};
@@ -174,8 +174,14 @@ async fn reconcile_after_event(
 /// so waking from `s2idle` or restarting `inputplumber.service` immediately
 /// re-applies healthy `AUGMENTED` (`xb360`) targets and clears stuck intercept state.
 async fn watch_and_reconcile(watch: &Watch, session: &mut Session<'_>) -> Result<()> {
-    let parent_fd = AsyncFd::new(&watch.parent)?;
-    let signal_fd = AsyncFd::new(&watch.signals)?;
+    // SAFETY: `watch.parent` and `watch.signals` are valid open `OwnedFd`s borrowed for
+    // the entire lifetime of `parent_fd` and `signal_fd`.
+    let parent_fd =
+        unsafe { AsyncFd::register_with_interest(watch.parent.as_fd(), Interest::READABLE) }
+            .map_err(|e| e.into_parts().1)?;
+    let signal_fd =
+        unsafe { AsyncFd::register_with_interest(watch.signals.as_fd(), Interest::READABLE) }
+            .map_err(|e| e.into_parts().1)?;
     let mut backoff = Duration::from_secs(1);
 
     loop {

@@ -1059,6 +1059,7 @@ impl RetryJournal {
     }
 
     /// Roll back all local overwrites by restoring from the verified pre-overwrite backup.
+    #[cfg(test)]
     pub(crate) fn rollback(&mut self) -> Result<RestoreOutcome, String> {
         let Some(receipt) = self.backup.clone() else {
             return Err("no pre-overwrite backup available to restore".into());

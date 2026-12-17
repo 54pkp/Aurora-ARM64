@@ -1713,30 +1713,10 @@ mod platform {
             let mut vpad_idx = 0usize;
             let mut xbox_skipped = 0usize;
 
-            if !virtual_on {
-                parked_vpads.clear();
-            } else {
-                parked_vpads.retain(|p| p.parked_at.elapsed() < VPAD_DISCONNECT_GRACE);
-            }
             pads.retain_mut(|o| {
                 if !unsafe { (sdl.connected)(o.gp) } {
-                    if virtual_on && let Some(mut vp) = o.vpad.take() {
-                        let _ = vp.flush_neutral();
-                        tracing::info!(
-                            "controllers: {} disconnected; retaining virtual Xbox pad for {} ms grace",
-                            o.name,
-                            VPAD_DISCONNECT_GRACE.as_millis()
-                        );
-                        parked_vpads.push(ParkedVpad {
-                            cal_key: o.cal_key.clone(),
-                            name: o.name.clone(),
-                            vpad: vp,
-                            parked_at: Instant::now(),
-                        });
-                    } else {
-                        tracing::info!("controllers: {} disconnected", o.name);
-                        drop(o.vpad.take());
-                    }
+                    tracing::info!("controllers: {} disconnected", o.name);
+                    drop(o.vpad.take());
                     unsafe { (sdl.close)(o.gp) };
                     summary_dirty = true;
                     return false;

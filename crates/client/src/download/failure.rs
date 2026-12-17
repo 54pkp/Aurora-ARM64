@@ -164,7 +164,10 @@ impl From<depot::Error> for Failure {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (kind, storage_opt) = match &error {
             depot::Error::Cancelled => (FailureKind::Cancelled, None),
-            depot::Error::Http(_) | depot::Error::NoServers => (FailureKind::Network, None),
+            depot::Error::Http(_)
+            | depot::Error::NoServers
+            | depot::Error::NoEligibleServers { .. } => (FailureKind::Network, None),
+            depot::Error::ManifestRequestCodeDenied { .. } => (FailureKind::CdnAuth, None),
             depot::Error::Io(io_err) => {
                 let reason = storage_reason(io_err);
                 (
@@ -179,7 +182,10 @@ impl From<depot::Error> for Failure {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let kind = match &error {
             depot::Error::Cancelled => FailureKind::Cancelled,
-            depot::Error::Http(_) | depot::Error::NoServers => FailureKind::Network,
+            depot::Error::Http(_)
+            | depot::Error::NoServers
+            | depot::Error::NoEligibleServers { .. } => FailureKind::Network,
+            depot::Error::ManifestRequestCodeDenied { .. } => FailureKind::CdnAuth,
             depot::Error::Io(io_err) => {
                 if is_storage_io_error(io_err) {
                     FailureKind::Storage
