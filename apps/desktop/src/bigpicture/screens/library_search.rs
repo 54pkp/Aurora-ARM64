@@ -67,49 +67,103 @@ impl Query {
     }
 }
 
-/// Rank already-filtered library entries in-place using `search_rank::rank_candidates`
-/// so exact, prefix, and acronym matches surface ahead of substring/Pinyin matches
-/// while keeping unmatched-by-literal (e.g. Pinyin-only) matches in their existing order.
+/// Rank already-filtered library entries in-place using `search_rank::CompiledQuery`
+/// and zero-alloc Pinyin prefix detection so exact, prefix, acronym, substring,
+/// and Pinyin-prefix matches surface ahead of mid-title/fallback matches while
+/// keeping unmatched-by-title entries in their existing order.
 pub(crate) fn rank_filtered_entries<T>(
     raw_query: &str,
     entries: &mut Vec<T>,
     mut to_candidate: impl FnMut(&T) -> (model::AppId, &str, bool, u64),
 ) {
-    use crate::bigpicture::search_rank::{SearchCandidate, rank_candidates};
+    use crate::bigpicture::search_rank::{CompiledQuery, MatchTier, SearchScratch, cmp_normalized};
+
+    const TIER_PINYIN_PREFIX: u8 = 4;
+    const TIER_PINYIN_SUBSTRING: u8 = 5;
+    const TIER_FALLBACK: u8 = 6;
 
     if raw_query.trim().is_empty() || entries.len() <= 1 {
         return;
     }
-    let meta: Vec<(model::AppId, String, bool, u64)> = entries
-        .iter()
-        .map(|entry| {
-            let (app_id, title, installed, last_played) = to_candidate(entry);
-            (app_id, title.to_owned(), installed, last_played)
-        })
-        .collect();
-    let candidates: Vec<SearchCandidate<'_>> = meta
-        .iter()
-        .map(|(app_id, title, installed, last_played)| SearchCandidate {
-            app_id: *app_id,
-            title: title.as_str(),
-            localized_title: None,
-            installed: *installed,
-            last_played: *last_played,
-        })
-        .collect();
-    let ranked = rank_candidates(raw_query, &candidates);
-    let mut rank_pos: std::collections::HashMap<model::AppId, usize> =
-        std::collections::HashMap::with_capacity(ranked.len());
-    for (idx, item) in ranked.iter().enumerate() {
-        rank_pos.entry(item.candidate.app_id).or_insert(idx);
+    let compiled = CompiledQuery::new(raw_query);
+    if compiled.is_empty() {
+        return;
     }
-    let fallback_base = ranked.len();
-    let mut indexed: Vec<(usize, T)> = entries.drain(..).enumerate().collect();
-    indexed.sort_by_key(|(orig_idx, _)| {
-        let app_id = meta[*orig_idx].0;
-        rank_pos.get(&app_id).copied().unwrap_or(fallback_base + *orig_idx)
+    let pinyin_query = Query::new(raw_query);
+    let mut scratch = SearchScratch::default();
+
+    #[derive(Clone, Copy)]
+    struct RankMeta {
+        orig_idx: usize,
+        tier: u8,
+        installed: bool,
+        last_played: u64,
+        app_id: model::AppId,
+    }
+
+    let mut metas: Vec<RankMeta> = Vec::with_capacity(entries.len());
+    for (orig_idx, entry) in entries.iter().enumerate() {
+        let (app_id, title, installed, last_played) = to_candidate(entry);
+        let tier = match compiled.match_candidate(title, None, &mut scratch) {
+            Some(MatchTier::Exact) => 0,
+            Some(MatchTier::Prefix) => 1,
+            Some(MatchTier::Acronym) => 2,
+            Some(MatchTier::Substring) => 3,
+            Some(MatchTier::Unfiltered) => TIER_FALLBACK,
+            None => {
+                if !pinyin_query.is_empty() && pinyin_query.matches(title) {
+                    if pinyin_query
+                        .terms
+                        .first()
+                        .is_some_and(|t| t.matches_at_start(title))
+                    {
+                        TIER_PINYIN_PREFIX
+                    } else {
+                        TIER_PINYIN_SUBSTRING
+                    }
+                } else {
+                    TIER_FALLBACK
+                }
+            }
+        };
+        metas.push(RankMeta { orig_idx, tier, installed, last_played, app_id });
+    }
+
+    metas.sort_by(|a, b| {
+        a.tier.cmp(&b.tier).then_with(|| {
+            if a.tier == TIER_FALLBACK {
+                return a.orig_idx.cmp(&b.orig_idx);
+            }
+            b.installed
+                .cmp(&a.installed)
+                .then_with(|| b.last_played.cmp(&a.last_played))
+                .then_with(|| {
+                    let title_a = to_candidate(&entries[a.orig_idx]).1;
+                    let title_b = to_candidate(&entries[b.orig_idx]).1;
+                    cmp_normalized(title_a, title_b).then_with(|| title_a.cmp(title_b))
+                })
+                .then_with(|| a.app_id.cmp(&b.app_id))
+                .then_with(|| a.orig_idx.cmp(&b.orig_idx))
+        })
     });
-    entries.extend(indexed.into_iter().map(|(_, entry)| entry));
+
+    // Apply permutation in-place in O(N) swaps without cloning or moving into a second Vec<T>.
+    let mut order: Vec<usize> = metas.into_iter().map(|m| m.orig_idx).collect();
+    for i in 0..entries.len() {
+        if order[i] == i {
+            continue;
+        }
+        let mut cur = i;
+        loop {
+            let next = order[cur];
+            order[cur] = cur;
+            if next == i {
+                break;
+            }
+            entries.swap(cur, next);
+            cur = next;
+        }
+    }
 }
 
 #[inline]
@@ -388,6 +442,36 @@ impl Term {
             std::mem::swap(&mut active, &mut next);
             false
         })
+    }
+
+    /// Zero-allocation stack-bitset check for whether this term matches starting
+    /// at the very first non-separator character of `name` (Pinyin or literal prefix).
+    fn matches_at_start(&self, name: &str) -> bool {
+        if self.key.is_empty() || name.is_empty() || self.key.len() > 128 {
+            return false;
+        }
+        let mut active: u128 = 1u128;
+        let mut matched = false;
+        for_each_folded(name, |ch| {
+            if self.skip_separators && separator(ch) {
+                return false;
+            }
+            let readings = if self.has_latin { spellings(ch) } else { &[] };
+            let mut cur = active;
+            let mut next: u128 = 0;
+            while cur != 0 {
+                let at = cur.trailing_zeros() as usize;
+                cur &= cur - 1;
+                if self.advance_at(at, ch, readings, |pos| next |= 1u128 << pos) {
+                    matched = true;
+                    return true;
+                }
+            }
+            active = next;
+            // Stop scanning immediately once no prefix path remains alive.
+            active == 0
+        });
+        matched
     }
 }
 
@@ -736,5 +820,46 @@ mod tests {
         rank_filtered_entries("hades", &mut entries, |e| (e.0, e.1, e.2, e.3));
         let ids: Vec<u32> = entries.iter().map(|e| e.0).collect();
         assert_eq!(ids, vec![3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn rank_filtered_entries_boosts_pinyin_prefix_above_pinyin_substring_and_preserves_all_items() {
+        let mut entries = vec![
+            (1u32, "宇宙星河", true, 900u64),
+            (2u32, "星河列车", true, 100u64),
+            (3u32, "XH Arena", false, 50u64),
+            (4u32, "Unrelated Alias Target", true, 999u64),
+        ];
+        rank_filtered_entries("xh", &mut entries, |e| (e.0, e.1, e.2, e.3));
+        let ids: Vec<u32> = entries.iter().map(|e| e.0).collect();
+        // Literal prefix ("XH Arena") > Pinyin prefix ("星河列车") > Pinyin substring ("宇宙星河") > fallback.
+        assert_eq!(ids, vec![3, 2, 1, 4]);
+
+        // Full Pinyin spelling prefix vs mid-title match.
+        let mut cjk = vec![
+            (10u32, "重返黑神话", true, 500u64),
+            (11u32, "黑神话：悟空", false, 100u64),
+        ];
+        rank_filtered_entries("heishenhua", &mut cjk, |e| (e.0, e.1, e.2, e.3));
+        assert_eq!(cjk.iter().map(|e| e.0).collect::<Vec<_>>(), vec![11, 10]);
+
+        // In-place cycle permutation must preserve every element across 13,569+ items.
+        let count = 13_569usize;
+        let mut large: Vec<(u32, String, bool, u64)> = (0..count)
+            .map(|i| {
+                let title = match i {
+                    7000 => String::from("Portal"),
+                    4000 => String::from("Portal 2"),
+                    9000 => String::from("Super Portal Runner"),
+                    _ => format!("Title {i:05}"),
+                };
+                ((i + 1) as u32, title, i % 5 == 0, i as u64)
+            })
+            .collect();
+        rank_filtered_entries("portal", &mut large, |e| (e.0, e.1.as_str(), e.2, e.3));
+        assert_eq!(large.len(), count);
+        assert_eq!(large[0].0, 7001); // Exact
+        assert_eq!(large[1].0, 4001); // Prefix
+        assert_eq!(large[2].0, 9001); // Substring
     }
 }

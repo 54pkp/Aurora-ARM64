@@ -14,12 +14,34 @@ const MAX_INPUT: usize = 64;
 // Bound prefix probes on long inputs. Checked against the embedded keys below.
 const MAX_KEY: usize = 32;
 const BUCKET_COUNT: usize = 27; // 'a'..='z' (0..26) + '~' (26)
+const SUB_BUCKET_COUNT: usize = 27; // '\t' exact 1-byte key (0) + 'a'..='z' (1..=26)
+const VOWEL_MASK: u32 = (1 << (b'a' - b'a'))
+    | (1 << (b'e' - b'a'))
+    | (1 << (b'i' - b'a'))
+    | (1 << (b'o' - b'a'))
+    | (1 << (b'u' - b'a'))
+    | (1 << (b'v' - b'a'));
 const DATA: &str = include_str!("pinyin/lexicon.txt");
 
+#[inline]
+fn is_pinyin_vowel(b: u8) -> bool {
+    b.is_ascii_lowercase() && (VOWEL_MASK & (1u32 << (b - b'a'))) != 0
+}
+
+#[inline]
 fn bucket_index(byte: u8) -> Option<usize> {
     match byte {
         b'a'..=b'z' => Some((byte - b'a') as usize),
         b'~' => Some(26),
+        _ => None,
+    }
+}
+
+#[inline]
+fn sub_bucket_index(second: Option<u8>) -> Option<usize> {
+    match second {
+        None => Some(0),
+        Some(b @ b'a'..=b'z') => Some((b - b'a') as usize + 1),
         _ => None,
     }
 }
@@ -48,16 +70,58 @@ fn line_lower_bound(target: u8) -> usize {
     lo
 }
 
-fn buckets() -> &'static [(usize, usize); BUCKET_COUNT] {
-    static BUCKETS: OnceLock<[(usize, usize); BUCKET_COUNT]> = OnceLock::new();
+fn second_byte_lower_bound(mut lo: usize, mut hi: usize, target: u8) -> usize {
+    let bytes = DATA.as_bytes();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let line_start = bytes[lo..mid]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(lo, |i| lo + i + 1);
+        let line_end = bytes[line_start..hi]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(hi, |i| line_start + i + 1);
+        let second = bytes.get(line_start + 1).copied().unwrap_or(0);
+        if second < target {
+            lo = line_end;
+        } else {
+            hi = line_start;
+        }
+    }
+    lo
+}
+
+struct BucketIndex {
+    first: [(usize, usize); BUCKET_COUNT],
+    second: Box<[[(usize, usize); SUB_BUCKET_COUNT]; BUCKET_COUNT]>,
+}
+
+fn buckets() -> &'static BucketIndex {
+    static BUCKETS: OnceLock<BucketIndex> = OnceLock::new();
     BUCKETS.get_or_init(|| {
-        let mut table = [(0usize, 0usize); BUCKET_COUNT];
-        for (i, slot) in table.iter_mut().take(26).enumerate() {
+        let mut first = [(0usize, 0usize); BUCKET_COUNT];
+        for (i, slot) in first.iter_mut().take(26).enumerate() {
             let b = b'a' + i as u8;
             *slot = (line_lower_bound(b), line_lower_bound(b + 1));
         }
-        table[26] = (line_lower_bound(b'~'), line_lower_bound(b'~' + 1));
-        table
+        first[26] = (line_lower_bound(b'~'), line_lower_bound(b'~' + 1));
+
+        let mut second = Box::new([[(0usize, 0usize); SUB_BUCKET_COUNT]; BUCKET_COUNT]);
+        for (bi, &(b_lo, b_hi)) in first.iter().enumerate() {
+            second[bi][0] = (
+                second_byte_lower_bound(b_lo, b_hi, b'\t'),
+                second_byte_lower_bound(b_lo, b_hi, b'\t' + 1),
+            );
+            for si in 0..26 {
+                let sb = b'a' + si as u8;
+                second[bi][si + 1] = (
+                    second_byte_lower_bound(b_lo, b_hi, sb),
+                    second_byte_lower_bound(b_lo, b_hi, sb + 1),
+                );
+            }
+        }
+        BucketIndex { first, second }
     })
 }
 
@@ -65,13 +129,18 @@ fn buckets() -> &'static [(usize, usize); BUCKET_COUNT] {
 /// All notice lines sort before the ASCII keys. Only slice text at line ends:
 /// the middle byte may be in the middle of a UTF-8 character.
 fn lookup(key: &str) -> Option<&'static str> {
-    let first = *key.as_bytes().first()?;
-    if key.len() > MAX_KEY {
+    let bytes = key.as_bytes();
+    let first = *bytes.first()?;
+    if bytes.len() > MAX_KEY {
         return None;
     }
     let mut rows = match bucket_index(first) {
         Some(idx) => {
-            let (lo, hi) = buckets()[idx];
+            let index = buckets();
+            let (lo, hi) = match sub_bucket_index(bytes.get(1).copied()) {
+                Some(sub) => index.second[idx][sub],
+                None => index.first[idx],
+            };
             &DATA[lo..hi]
         }
         None => DATA,
@@ -412,7 +481,7 @@ impl Pinyin {
                     return false;
                 }
                 let part = &spelling[i - skipped..j - skipped];
-                part.bytes().any(|b| b"aeiouv".contains(&b)) && lookup(part).is_some()
+                part.bytes().any(is_pinyin_vowel) && lookup(part).is_some()
             });
             if i == first && complete[i] {
                 return;
@@ -1063,5 +1132,39 @@ mod tests {
             elapsed < std::time::Duration::from_millis(500),
             "600 incremental Pinyin keystrokes took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn two_byte_sub_bucket_lookup_and_steady_state_buffer_reuse() {
+        // Verify 1-byte, 2-byte, initials (~), and non-existent prefix buckets.
+        assert!(lookup("a").is_some());
+        assert!(lookup("e").is_some());
+        assert!(lookup("ai").is_some());
+        assert!(lookup("zh").is_some());
+        assert!(lookup("~yx").is_some());
+        assert_eq!(lookup("qz"), None);
+        assert_eq!(lookup("vx"), None);
+        assert_eq!(lookup("~~"), None);
+        assert_eq!(lookup(""), None);
+
+        // Warm up reusable buffers once, then verify repeated typing/clearing causes zero growth.
+        let mut ime = Pinyin::default();
+        for ch in "chuansongmen".chars() {
+            assert!(ime.push(ch));
+        }
+        let words_cap = ime.words.capacity();
+        let consumed_cap = ime.consumed.capacity();
+        let seen_cap = ime.seen.capacity();
+        for _ in 0..10 {
+            ime.clear();
+            for ch in "nihao".chars() {
+                assert!(ime.push(ch));
+            }
+            assert_eq!(ime.commit(0), Some("你好"));
+            assert!(ime.is_empty());
+        }
+        assert_eq!(ime.words.capacity(), words_cap);
+        assert_eq!(ime.consumed.capacity(), consumed_cap);
+        assert_eq!(ime.seen.capacity(), seen_cap);
     }
 }

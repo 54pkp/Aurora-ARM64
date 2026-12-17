@@ -4,6 +4,12 @@ use std::time::{Duration, Instant};
 
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 pub(super) const MAX_DISPLAY_CHARS: usize = 4096;
+/// Maximum elapsed seconds between consecutive messages from the same sender
+/// on the same local calendar day to collapse into a single visual bubble group.
+#[allow(dead_code)]
+pub(super) const BUBBLE_GROUP_WINDOW_SECS: u64 = 300;
+#[allow(dead_code)]
+pub(super) const SECONDS_PER_DAY: i64 = 86_400;
 
 /// Exact Steam Game Mode Friends & Chat color tokens (`sp.css` / `steam_skin_views.rs`).
 pub(super) const STEAM_ROSTER_BG: egui::Color32 = egui::Color32::from_rgb(0x17, 0x1D, 0x25);
@@ -59,6 +65,232 @@ pub(super) fn bubble_fill(outgoing: bool, theme: &ui::Theme, steam_skin: bool) -
         theme.accent.gamma_multiply(0.55)
     } else {
         theme.raised
+    }
+}
+
+/// Position of a chat message inside a consecutive same-sender bubble group.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BubblePosition {
+    Solo,
+    First,
+    Middle,
+    Last,
+}
+
+/// Grouping and separator metadata computed for each message in a transcript.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BubbleGroupMeta {
+    pub position: BubblePosition,
+    pub show_sender: bool,
+    pub show_timestamp: bool,
+    pub day_changed: bool,
+}
+
+/// Local calendar day number (days since 1970-01-01 in the caller's timezone
+/// offset). Returns `None` for missing/zero timestamps so epoch-0 never creates
+/// bogus 1970 day separators.
+#[allow(dead_code)]
+pub(super) fn unix_day_number(unix_secs: u64, tz_offset_secs: i64) -> Option<i64> {
+    if unix_secs == 0 {
+        return None;
+    }
+    let clamped_tz = i128::from(tz_offset_secs.clamp(-SECONDS_PER_DAY, SECONDS_PER_DAY));
+    let local = i128::from(unix_secs) + clamped_tz;
+    let day = local.div_euclid(i128::from(SECONDS_PER_DAY));
+    Some(day.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
+}
+
+/// Convert days since Unix epoch (1970-01-01) to Gregorian `(year, month, day)`.
+/// Uses Howard Hinnant's O(1) civil-from-days algorithm with exact leap-year handling.
+#[allow(dead_code)]
+pub(super) fn civil_from_days(days_since_epoch: i64) -> (i64, u8, u8) {
+    let z = i128::from(days_since_epoch) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year as i64, m as u8, d as u8)
+}
+
+#[allow(dead_code)]
+fn month_abbr_en(month: u8) -> &'static str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "Jan",
+    }
+}
+
+/// Format a message's local wall-clock timestamp as `"HH:MM"` (24-hour).
+/// Returns an empty string for missing/zero timestamps.
+#[allow(dead_code)]
+pub(super) fn format_message_timestamp(unix_secs: u64, tz_offset_secs: i64) -> String {
+    if unix_secs == 0 {
+        return String::new();
+    }
+    let clamped_tz = i128::from(tz_offset_secs.clamp(-SECONDS_PER_DAY, SECONDS_PER_DAY));
+    let secs_in_day =
+        (i128::from(unix_secs) + clamped_tz).rem_euclid(i128::from(SECONDS_PER_DAY)) as u32;
+    let hour = secs_in_day / 3600;
+    let minute = (secs_in_day % 3600) / 60;
+    format!("{hour:02}:{minute:02}")
+}
+
+/// Format a transcript day-separator label (`Today` / `Yesterday` / `Dec 17` /
+/// `Dec 17, 2025`, or localized Simplified Chinese equivalents).
+/// Returns `None` when `msg_unix_secs == 0`.
+#[allow(dead_code)]
+pub(super) fn format_day_separator(
+    msg_unix_secs: u64,
+    now_unix_secs: u64,
+    tz_offset_secs: i64,
+    zh_cn: bool,
+) -> Option<String> {
+    let msg_day = unix_day_number(msg_unix_secs, tz_offset_secs)?;
+    if let Some(now_day) = unix_day_number(now_unix_secs, tz_offset_secs) {
+        if msg_day == now_day {
+            return Some(if zh_cn { "今天" } else { "Today" }.to_owned());
+        }
+        if msg_day.checked_add(1) == Some(now_day) {
+            return Some(if zh_cn { "昨天" } else { "Yesterday" }.to_owned());
+        }
+        let (msg_y, msg_m, msg_d) = civil_from_days(msg_day);
+        let (now_y, _, _) = civil_from_days(now_day);
+        if msg_y == now_y {
+            return Some(if zh_cn {
+                format!("{msg_m}月{msg_d}日")
+            } else {
+                format!("{} {msg_d}", month_abbr_en(msg_m))
+            });
+        }
+        return Some(if zh_cn {
+            format!("{msg_y}年{msg_m}月{msg_d}日")
+        } else {
+            format!("{} {msg_d}, {msg_y}", month_abbr_en(msg_m))
+        });
+    }
+    let (msg_y, msg_m, msg_d) = civil_from_days(msg_day);
+    Some(if zh_cn {
+        format!("{msg_y}年{msg_m}月{msg_d}日")
+    } else {
+        format!("{} {msg_d}, {msg_y}", month_abbr_en(msg_m))
+    })
+}
+
+/// Whether two consecutive messages belong in the same visual bubble group:
+/// same non-zero sender, monotonic timestamps within `BUBBLE_GROUP_WINDOW_SECS`,
+/// and strictly on the same local calendar day (midnight splits groups).
+#[allow(dead_code)]
+pub(super) fn should_group_messages(
+    prev_sender: model::SteamId,
+    prev_time: u64,
+    next_sender: model::SteamId,
+    next_time: u64,
+    tz_offset_secs: i64,
+) -> bool {
+    if prev_sender == 0 || prev_sender != next_sender || prev_time == 0 || next_time == 0 {
+        return false;
+    }
+    let Some(delta) = next_time.checked_sub(prev_time) else {
+        return false;
+    };
+    if delta > BUBBLE_GROUP_WINDOW_SECS {
+        return false;
+    }
+    unix_day_number(prev_time, tz_offset_secs) == unix_day_number(next_time, tz_offset_secs)
+}
+
+/// Compute per-message bubble grouping and day-separator flags for a transcript.
+#[allow(dead_code)]
+pub(super) fn group_message_bubbles(
+    messages: &[(model::SteamId, u64)],
+    tz_offset_secs: i64,
+) -> Vec<BubbleGroupMeta> {
+    let n = messages.len();
+    let mut out = Vec::with_capacity(n);
+    let mut last_valid_day: Option<i64> = None;
+
+    for i in 0..n {
+        let (sender, time) = messages[i];
+        let day = unix_day_number(time, tz_offset_secs);
+        let day_changed = match day {
+            Some(d) => {
+                let changed = last_valid_day != Some(d);
+                last_valid_day = Some(d);
+                changed
+            }
+            None => false,
+        };
+        let grouped_with_prev = i > 0
+            && should_group_messages(
+                messages[i - 1].0,
+                messages[i - 1].1,
+                sender,
+                time,
+                tz_offset_secs,
+            );
+        let grouped_with_next = i + 1 < n
+            && should_group_messages(
+                sender,
+                time,
+                messages[i + 1].0,
+                messages[i + 1].1,
+                tz_offset_secs,
+            );
+        let position = match (grouped_with_prev, grouped_with_next) {
+            (false, false) => BubblePosition::Solo,
+            (false, true) => BubblePosition::First,
+            (true, true) => BubblePosition::Middle,
+            (true, false) => BubblePosition::Last,
+        };
+        out.push(BubbleGroupMeta {
+            position,
+            show_sender: matches!(position, BubblePosition::Solo | BubblePosition::First),
+            show_timestamp: matches!(position, BubblePosition::Solo | BubblePosition::Last),
+            day_changed,
+        });
+    }
+    out
+}
+
+/// Compute per-corner radius for a chat bubble based on its group position and direction.
+#[allow(dead_code)]
+pub(super) fn bubble_corner_radius(
+    position: BubblePosition,
+    outgoing: bool,
+    base: f32,
+) -> egui::CornerRadius {
+    let r = if base.is_finite() && base > 0.0 {
+        base.round().clamp(0.0, 255.0) as u8
+    } else {
+        0
+    };
+    let tight = (r / 3).max(2).min(r);
+    match (position, outgoing) {
+        (BubblePosition::Solo, _) => egui::CornerRadius::same(r),
+        (BubblePosition::First, true) => egui::CornerRadius { nw: r, ne: r, sw: r, se: tight },
+        (BubblePosition::Middle, true) => egui::CornerRadius { nw: r, ne: tight, sw: r, se: tight },
+        (BubblePosition::Last, true) => egui::CornerRadius { nw: r, ne: tight, sw: r, se: r },
+        (BubblePosition::First, false) => egui::CornerRadius { nw: r, ne: r, sw: tight, se: r },
+        (BubblePosition::Middle, false) => egui::CornerRadius { nw: tight, ne: r, sw: tight, se: r },
+        (BubblePosition::Last, false) => egui::CornerRadius { nw: tight, ne: r, sw: r, se: r },
     }
 }
 
@@ -991,5 +1223,99 @@ mod tests {
         assert_eq!(default_friend_focus_target(&friends, &collapsed), Some(100));
         collapsed.insert(2);
         assert_eq!(default_friend_focus_target(&friends, &collapsed), None);
+    }
+
+    #[test]
+    fn bubble_grouping_splits_on_sender_window_midnight_clock_skew_and_zero_time() {
+        // 2026-12-17 23:58:00 UTC = 1_797_551_880
+        // Check: 2026-12-17 is day 20804 -> 20804 * 86400 = 1_797_465_600.
+        let day_start = 20_804_u64 * 86_400;
+        let t_2358 = day_start + 23 * 3600 + 58 * 60;
+        let t_2359 = day_start + 23 * 3600 + 59 * 60;
+        let t_0001_next = day_start + 86_400 + 60; // Only 2 min later, but next calendar day!
+        let t_0004_next = t_0001_next + 180;
+        let t_0010_next = t_0004_next + 360; // > 5 min gap
+
+        let msgs = [
+            (10, t_2358),
+            (10, t_2359),       // grouped with prev (same day, 1 min)
+            (10, t_0001_next),  // midnight splits group + day_changed = true
+            (10, t_0004_next),  // grouped with prev (same day, 3 min)
+            (10, t_0010_next),  // > 5 min gap -> new Solo
+            (20, t_0010_next),  // different sender -> Solo
+            (20, t_0004_next),  // out-of-order / clock skew -> never merges backward
+            (20, 0),            // zero timestamp -> never merges, no day_changed
+        ];
+        let meta = group_message_bubbles(&msgs, 0);
+        assert_eq!(meta.len(), msgs.len());
+        assert_eq!(meta[0], BubbleGroupMeta { position: BubblePosition::First, show_sender: true, show_timestamp: false, day_changed: true });
+        assert_eq!(meta[1], BubbleGroupMeta { position: BubblePosition::Last, show_sender: false, show_timestamp: true, day_changed: false });
+        assert_eq!(meta[2], BubbleGroupMeta { position: BubblePosition::First, show_sender: true, show_timestamp: false, day_changed: true });
+        assert_eq!(meta[3], BubbleGroupMeta { position: BubblePosition::Last, show_sender: false, show_timestamp: true, day_changed: false });
+        assert_eq!(meta[4], BubbleGroupMeta { position: BubblePosition::Solo, show_sender: true, show_timestamp: true, day_changed: false });
+        assert_eq!(meta[5], BubbleGroupMeta { position: BubblePosition::Solo, show_sender: true, show_timestamp: true, day_changed: false });
+        assert_eq!(meta[6], BubbleGroupMeta { position: BubblePosition::Solo, show_sender: true, show_timestamp: true, day_changed: false });
+        assert_eq!(meta[7], BubbleGroupMeta { position: BubblePosition::Solo, show_sender: true, show_timestamp: true, day_changed: false });
+
+        // 3+ message run produces First -> Middle -> Last.
+        let run = [(42, day_start + 60), (42, day_start + 120), (42, day_start + 180)];
+        let run_meta = group_message_bubbles(&run, 0);
+        assert_eq!(run_meta[0].position, BubblePosition::First);
+        assert_eq!(run_meta[1].position, BubblePosition::Middle);
+        assert_eq!(run_meta[2].position, BubblePosition::Last);
+        assert!(run_meta[0].show_sender && !run_meta[1].show_sender && !run_meta[2].show_sender);
+        assert!(!run_meta[0].show_timestamp && !run_meta[1].show_timestamp && run_meta[2].show_timestamp);
+
+        // Zero sender never groups.
+        assert!(!should_group_messages(0, day_start + 60, 0, day_start + 70, 0));
+        // Empty transcript is safe.
+        assert!(group_message_bubbles(&[], 0).is_empty());
+
+        // Bubble corner radii tighten only inner edges on the speaker's side and guard NaN/negatives.
+        assert_eq!(bubble_corner_radius(BubblePosition::Solo, true, 12.0), egui::CornerRadius::same(12));
+        assert_eq!(bubble_corner_radius(BubblePosition::First, true, 12.0), egui::CornerRadius { nw: 12, ne: 12, sw: 12, se: 4 });
+        assert_eq!(bubble_corner_radius(BubblePosition::Middle, false, 12.0), egui::CornerRadius { nw: 4, ne: 12, sw: 4, se: 12 });
+        assert_eq!(bubble_corner_radius(BubblePosition::Solo, true, f32::NAN), egui::CornerRadius::same(0));
+        assert_eq!(bubble_corner_radius(BubblePosition::Solo, false, -5.0), egui::CornerRadius::same(0));
+    }
+
+    #[test]
+    fn timestamp_and_day_separator_formatting_handles_leap_years_timezones_and_locales() {
+        // Known Gregorian dates including leap days (2000-02-29, 2024-02-29).
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(civil_from_days(19_783), (2024, 3, 1));
+
+        // 2024-02-29 16:05 UTC -> 2024-03-01 00:05 in UTC+8 (+28800s).
+        let leap_evening_utc = 19_782_u64 * 86_400 + 16 * 3600 + 5 * 60;
+        assert_eq!(format_message_timestamp(0, 0), "");
+        assert_eq!(format_message_timestamp(leap_evening_utc, 0), "16:05");
+        assert_eq!(format_message_timestamp(leap_evening_utc, 8 * 3600), "00:05");
+        assert_eq!(format_message_timestamp(leap_evening_utc, -5 * 3600), "11:05");
+
+        // Day separators relative to `now` (2024-03-01 12:00 UTC).
+        let now_utc = 19_783_u64 * 86_400 + 12 * 3600;
+        assert_eq!(format_day_separator(0, now_utc, 0, false), None);
+        assert_eq!(format_day_separator(now_utc - 3600, now_utc, 0, false).as_deref(), Some("Today"));
+        assert_eq!(format_day_separator(now_utc - 3600, now_utc, 0, true).as_deref(), Some("今天"));
+        assert_eq!(format_day_separator(leap_evening_utc, now_utc, 0, false).as_deref(), Some("Yesterday"));
+        assert_eq!(format_day_separator(leap_evening_utc, now_utc, 0, true).as_deref(), Some("昨天"));
+        // Same UTC instant in UTC+8 is already 2024-03-01 ("Today" / "今天")!
+        assert_eq!(format_day_separator(leap_evening_utc, now_utc, 8 * 3600, false).as_deref(), Some("Today"));
+        assert_eq!(format_day_separator(leap_evening_utc, now_utc, 8 * 3600, true).as_deref(), Some("今天"));
+
+        // Earlier in the same year (2024-01-15) omits year; previous year (2023-12-31) includes year.
+        let jan_15_2024 = (19_723_u64 + 14) * 86_400 + 3600;
+        assert_eq!(format_day_separator(jan_15_2024, now_utc, 0, false).as_deref(), Some("Jan 15"));
+        assert_eq!(format_day_separator(jan_15_2024, now_utc, 0, true).as_deref(), Some("1月15日"));
+
+        let dec_31_2023 = (19_723_u64 - 1) * 86_400 + 3600;
+        assert_eq!(format_day_separator(dec_31_2023, now_utc, 0, false).as_deref(), Some("Dec 31, 2023"));
+        assert_eq!(format_day_separator(dec_31_2023, now_utc, 0, true).as_deref(), Some("2023年12月31日"));
+
+        // Extreme timestamps and offsets never panic.
+        assert!(format_day_separator(u64::MAX, now_utc, i64::MAX, false).is_some());
+        assert_eq!(format_message_timestamp(10, i64::MIN).len(), 5);
     }
 }
