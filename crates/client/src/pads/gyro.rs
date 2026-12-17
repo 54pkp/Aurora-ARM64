@@ -337,12 +337,26 @@ impl GyroBias {
     }
 
     /// Subtract this bias from a raw IMU sample (`deg/s`), sanitizing NaN/Inf.
+    ///
+    /// Non-finite raw axis values map directly to `0.0` rather than injecting `-bias`.
     pub fn apply(self, raw_deg_s: [f32; 3]) -> [f32; 3] {
         let bias = self.sanitized().offset_deg_s;
         [
-            sanitize_finite(sanitize_finite(raw_deg_s[0]) - bias[0]),
-            sanitize_finite(sanitize_finite(raw_deg_s[1]) - bias[1]),
-            sanitize_finite(sanitize_finite(raw_deg_s[2]) - bias[2]),
+            if raw_deg_s[0].is_finite() {
+                sanitize_finite(raw_deg_s[0] - bias[0])
+            } else {
+                0.0
+            },
+            if raw_deg_s[1].is_finite() {
+                sanitize_finite(raw_deg_s[1] - bias[1])
+            } else {
+                0.0
+            },
+            if raw_deg_s[2].is_finite() {
+                sanitize_finite(raw_deg_s[2] - bias[2])
+            } else {
+                0.0
+            },
         ]
     }
 }
@@ -750,11 +764,16 @@ impl GyroProcessor {
 }
 
 fn apply_radial_deadzone(x: f32, y: f32, deadzone: f32) -> (f32, f32) {
+    let dz = if deadzone.is_finite() {
+        deadzone.max(0.0)
+    } else {
+        0.0
+    };
     let mag = x.hypot(y);
-    if !mag.is_finite() || mag <= deadzone || mag == 0.0 {
+    if !mag.is_finite() || mag <= dz || mag == 0.0 {
         return (0.0, 0.0);
     }
-    let scale = (mag - deadzone) / mag;
+    let scale = (mag - dz) / mag;
     (sanitize_finite(x * scale), sanitize_finite(y * scale))
 }
 
@@ -1211,5 +1230,158 @@ mod tests {
         let bjson = serde_json::to_string(&bias).unwrap();
         let bdecoded: GyroBias = serde_json::from_str(&bjson).unwrap();
         assert_eq!(bdecoded, bias);
+    }
+
+    #[test]
+    fn non_finite_raw_sample_with_nonzero_bias_emits_zero_not_neg_bias() {
+        let bias = GyroBias {
+            offset_deg_s: [3.0, -4.0, 2.0],
+            calibrated: true,
+        };
+        assert_eq!(
+            bias.apply([f32::NAN, f32::INFINITY, f32::NEG_INFINITY]),
+            [0.0, 0.0, 0.0]
+        );
+        // Mixed finite + non-finite axes only zero the corrupted axis.
+        assert_eq!(bias.apply([13.0, f32::NAN, 2.0]), [10.0, 0.0, 0.0]);
+
+        let proc = GyroProcessor::with_bias(
+            GyroConfig {
+                behavior: GyroBehavior::AsRightStick,
+                deadzone_deg_s: 0.0,
+                ..GyroConfig::default()
+            },
+            bias,
+            true,
+        );
+        assert_eq!(
+            proc.step([f32::NAN, f32::NAN, f32::NAN], GyroTriggerState::default(), 0.016),
+            GyroOutput::RightStick { x: 0.0, y: 0.0 }
+        );
+    }
+
+    #[test]
+    fn calibration_rejects_deviation_spikes_and_handles_edge_params() {
+        // target_samples == 0 clamps to 1; non-finite spike threshold falls back to default.
+        let mut min_cal = GyroCalibrator::with_params(true, 0, f32::NAN);
+        min_cal.start().unwrap();
+        let res = min_cal.push_sample([0.5, -0.5, 0.25]).unwrap();
+        assert!(matches!(res, CalibrationSampleOutcome::Completed(_)));
+
+        // Deviation spike: magnitude is <= 15.0, but distance from running mean [8,0,0] is 16.0 > 15.0.
+        let mut cal = GyroCalibrator::with_params(true, 2, 15.0);
+        cal.start().unwrap();
+        assert_eq!(
+            cal.push_sample([8.0, 0.0, 0.0]).unwrap(),
+            CalibrationSampleOutcome::Accepted { collected: 1, target: 2 }
+        );
+        assert_eq!(
+            cal.push_sample([-8.0, 0.0, 0.0]).unwrap(),
+            CalibrationSampleOutcome::RejectedSpike { rejected_spikes: 1 }
+        );
+        assert!(matches!(
+            cal.push_sample([8.0, 0.0, 0.0]).unwrap(),
+            CalibrationSampleOutcome::Completed(_)
+        ));
+        // Pushing after Completed returns CalibrationNotStarted.
+        assert_eq!(
+            cal.push_sample([0.0, 0.0, 0.0]),
+            Err(GyroError::CalibrationNotStarted)
+        );
+    }
+
+    #[test]
+    fn calibration_imu_loss_mid_sampling_preserves_prior_bias() {
+        let prior = GyroBias {
+            offset_deg_s: [0.4, -0.6, 0.1],
+            calibrated: true,
+        };
+        let mut cal = GyroCalibrator::with_prior_bias(true, prior);
+        cal.start().unwrap();
+        cal.push_sample([2.0, 2.0, 2.0]).unwrap();
+        cal.set_has_imu(false);
+        assert_eq!(cal.state(), CalibrationState::Unavailable);
+        assert_eq!(cal.bias(), prior);
+        assert_eq!(cal.push_sample([0.0, 0.0, 0.0]), Err(GyroError::NoImuSensor));
+
+        cal.set_has_imu(true);
+        assert_eq!(cal.state(), CalibrationState::Idle);
+        assert_eq!(cal.bias(), prior);
+    }
+
+    #[test]
+    fn deadzone_continuity_and_sensitivity_monotonicity() {
+        let cfg = GyroConfig {
+            behavior: GyroBehavior::AsRightStick,
+            deadzone_deg_s: 5.0,
+            sensitivity: 1.5,
+            stick_full_scale_deg_s: 90.0,
+            ..GyroConfig::default()
+        };
+        let proc = GyroProcessor::new(cfg, true);
+
+        let mut prev_x = 0.0_f32;
+        for step in 0..=100 {
+            let rate = step as f32;
+            match proc.step([0.0, -rate, 0.0], GyroTriggerState::default(), 0.016) {
+                GyroOutput::RightStick { x, y } => {
+                    assert_eq!(y, 0.0);
+                    assert!(x.is_finite() && (0.0..=1.0).contains(&x));
+                    assert!(x + 1e-6 >= prev_x, "non-monotonic gyro stick at rate={rate}");
+                    if rate <= 5.0 {
+                        assert_eq!(x, 0.0);
+                    }
+                    prev_x = x;
+                }
+                other => panic!("expected RightStick, got {other:?}"),
+            }
+        }
+        assert!(approx_eq(prev_x, 1.0, 1e-5));
+    }
+
+    #[test]
+    fn mouse_dt_and_delta_clamping_and_dpad_mutual_exclusion() {
+        let proc_mouse = GyroProcessor::new(
+            GyroConfig {
+                behavior: GyroBehavior::AsMouse,
+                deadzone_deg_s: 0.0,
+                sensitivity: MAX_SENSITIVITY,
+                mouse_counts_per_deg: 100.0,
+                ..GyroConfig::default()
+            },
+            true,
+        );
+        // Huge dt_secs clamps to MAX_DT_SECS (0.25), huge rate clamps to MAX_MOUSE_DELTA.
+        match proc_mouse.step([1_000_000.0, -1_000_000.0, 0.0], GyroTriggerState::default(), 5.0) {
+            GyroOutput::MouseDelta { dx, dy } => {
+                assert_eq!(dx, MAX_MOUSE_DELTA);
+                assert_eq!(dy, -MAX_MOUSE_DELTA);
+            }
+            other => panic!("expected MouseDelta, got {other:?}"),
+        }
+
+        // D-pad never asserts opposing directions simultaneously.
+        let proc_dpad = GyroProcessor::new(
+            GyroConfig {
+                behavior: GyroBehavior::AsDpad,
+                deadzone_deg_s: 0.0,
+                dpad_threshold_deg_s: 10.0,
+                ..GyroConfig::default()
+            },
+            true,
+        );
+        for sample in [
+            [20.0, -20.0, 0.0],
+            [-20.0, 20.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [f32::NAN, f32::INFINITY, 0.0],
+        ] {
+            if let GyroOutput::Dpad(d) = proc_dpad.step(sample, GyroTriggerState::default(), 0.016) {
+                assert!(!(d.up && d.down));
+                assert!(!(d.left && d.right));
+            } else {
+                panic!("expected Dpad output");
+            }
+        }
     }
 }

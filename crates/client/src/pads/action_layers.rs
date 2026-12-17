@@ -19,6 +19,9 @@ pub type LayerId = String;
 /// Name of an [`ActionSet`] within an [`ActionLayerEngine`].
 pub type ActionSetId = String;
 
+/// Maximum number of simultaneously active [`ActionLayer`]s in an [`ActionLayerStack`].
+pub const MAX_LAYER_STACK_DEPTH: usize = 32;
+
 /// Steam Input activator behavior attached to a binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum ActivatorKind {
@@ -350,12 +353,34 @@ impl ActionLayerStack {
     }
 
     /// Push `layer` onto the top of the stack (or promote it to the top if already present).
+    ///
+    /// Bounded by [`MAX_LAYER_STACK_DEPTH`]: pushing a new layer when already at capacity
+    /// is ignored to preserve existing stack state.
     pub fn push(&mut self, layer: impl Into<LayerId>) {
+        let _ = self.try_push(layer);
+    }
+
+    /// Push `layer` onto the top of the stack (or promote it to the top if already present).
+    ///
+    /// Returns `false` without mutating the stack if adding a new layer would exceed
+    /// [`MAX_LAYER_STACK_DEPTH`].
+    pub fn try_push(&mut self, layer: impl Into<LayerId>) -> bool {
         let name = layer.into();
         if let Some(pos) = self.layers.iter().position(|existing| existing == &name) {
             self.layers.remove(pos);
+            self.layers.push(name);
+            return true;
+        }
+        if self.layers.len() >= MAX_LAYER_STACK_DEPTH {
+            return false;
         }
         self.layers.push(name);
+        true
+    }
+
+    /// Roll back the stack to at most `depth` active layers (no-op if `depth >= self.len()`).
+    pub fn truncate(&mut self, depth: usize) {
+        self.layers.truncate(depth);
     }
 
     /// Pop the topmost (highest-precedence) layer from the stack.
@@ -420,11 +445,21 @@ impl ActionLayerEngine {
     }
 
     /// Register an [`ActionSet`]. If no set is active yet, this set becomes active.
+    ///
+    /// If replacing the currently active set, any stacked layers no longer present
+    /// in the updated set are pruned to maintain stack consistency.
     pub fn register_action_set(&mut self, set: ActionSet) {
         let name = set.name.clone();
+        let is_active = self.active_set.as_deref() == Some(name.as_str());
         self.action_sets.insert(name.clone(), set);
         if self.active_set.is_none() {
             self.active_set = Some(name);
+        } else if is_active
+            && let Some(active) = self.action_sets.get(&name)
+        {
+            self.layer_stack
+                .layers
+                .retain(|layer_name| active.layers.contains_key(layer_name));
         }
     }
 
@@ -451,7 +486,8 @@ impl ActionLayerEngine {
     }
 
     /// Push a named layer defined on the currently active [`ActionSet`].
-    /// Returns `false` if no set is active or the layer is not defined on it.
+    /// Returns `false` without mutating the stack if no set is active, the layer
+    /// is not defined on it, or the stack is already at [`MAX_LAYER_STACK_DEPTH`].
     pub fn push_layer(&mut self, layer_name: &str) -> bool {
         let exists = self
             .active_action_set()
@@ -459,8 +495,12 @@ impl ActionLayerEngine {
         if !exists {
             return false;
         }
-        self.layer_stack.push(layer_name);
-        true
+        self.layer_stack.try_push(layer_name)
+    }
+
+    /// Roll back the active layer stack to at most `depth` layers.
+    pub fn rollback_layers_to(&mut self, depth: usize) {
+        self.layer_stack.truncate(depth);
     }
 
     pub fn pop_layer(&mut self) -> Option<LayerId> {
@@ -856,5 +896,113 @@ mod tests {
         let json = serde_json::to_string(&set).expect("serialize ActionSet");
         let decoded: ActionSet = serde_json::from_str(&json).expect("deserialize ActionSet");
         assert_eq!(decoded, set);
+    }
+
+    #[test]
+    fn layer_stack_enforces_max_depth_and_allows_promotion_at_cap() {
+        let mut base = ActionSet::new("Gameplay");
+        for i in 0..=MAX_LAYER_STACK_DEPTH {
+            base.add_layer(
+                ActionLayer::new(format!("L{i}"))
+                    .with_binding("a", ActionBinding::regular(format!("Act{i}"))),
+            );
+        }
+
+        let mut engine = ActionLayerEngine::new();
+        engine.register_action_set(base);
+
+        for i in 0..MAX_LAYER_STACK_DEPTH {
+            assert!(engine.push_layer(&format!("L{i}")));
+        }
+        assert_eq!(engine.layer_stack().len(), MAX_LAYER_STACK_DEPTH);
+
+        // Pushing a brand new layer beyond MAX_LAYER_STACK_DEPTH is rejected without mutating stack.
+        assert!(!engine.push_layer(&format!("L{MAX_LAYER_STACK_DEPTH}")));
+        assert_eq!(engine.layer_stack().len(), MAX_LAYER_STACK_DEPTH);
+        let expected_top = format!("L{}", MAX_LAYER_STACK_DEPTH - 1);
+        assert_eq!(
+            engine.layer_stack().iter_lifo().next(),
+            Some(expected_top.as_str())
+        );
+
+        // Promoting an already-active layer at cap succeeds without increasing depth.
+        assert!(engine.push_layer("L0"));
+        assert_eq!(engine.layer_stack().len(), MAX_LAYER_STACK_DEPTH);
+        assert_eq!(engine.layer_stack().iter_lifo().next(), Some("L0"));
+        assert_eq!(engine.tick(&inputs(&["a"]), 0), actions(&["Act0"]));
+    }
+
+    #[test]
+    fn layer_stack_rollback_and_unknown_set_switch_preserve_state() {
+        let base = ActionSet::new("Gameplay")
+            .with_binding("a", ActionBinding::regular("BaseA"))
+            .with_layer(ActionLayer::new("L1").with_binding("a", ActionBinding::regular("L1A")))
+            .with_layer(ActionLayer::new("L2").with_binding("a", ActionBinding::regular("L2A")))
+            .with_layer(ActionLayer::new("L3").with_binding("a", ActionBinding::regular("L3A")));
+
+        let mut engine = ActionLayerEngine::new();
+        engine.register_action_set(base);
+
+        assert!(engine.push_layer("L1"));
+        let checkpoint = engine.layer_stack().len();
+        assert!(engine.push_layer("L2"));
+        assert!(engine.push_layer("L3"));
+        assert_eq!(engine.tick(&inputs(&["a"]), 0), actions(&["L3A"]));
+
+        // Switching to a non-existent ActionSet fails atomically without losing layers or actions.
+        assert!(!engine.switch_action_set("DoesNotExist"));
+        assert_eq!(engine.active_action_set_name(), Some("Gameplay"));
+        assert_eq!(engine.layer_stack().len(), 3);
+        assert_eq!(engine.active_actions(), &actions(&["L3A"]));
+
+        // Roll back to checkpoint -> restores L1 cleanly.
+        engine.rollback_layers_to(checkpoint);
+        assert_eq!(engine.layer_stack().as_slice(), &["L1".to_string()]);
+        assert_eq!(engine.tick(&inputs(&["a"]), 10), actions(&["L1A"]));
+    }
+
+    #[test]
+    fn replacing_active_action_set_prunes_removed_layers() {
+        let v1 = ActionSet::new("Main")
+            .with_binding("a", ActionBinding::regular("BaseA"))
+            .with_layer(ActionLayer::new("Keep").with_binding("a", ActionBinding::regular("KeepA")))
+            .with_layer(ActionLayer::new("Drop").with_binding("a", ActionBinding::regular("DropA")));
+
+        let mut engine = ActionLayerEngine::new();
+        engine.register_action_set(v1);
+        assert!(engine.push_layer("Keep"));
+        assert!(engine.push_layer("Drop"));
+        assert_eq!(engine.layer_stack().len(), 2);
+
+        let v2 = ActionSet::new("Main")
+            .with_binding("a", ActionBinding::regular("BaseA"))
+            .with_layer(ActionLayer::new("Keep").with_binding("a", ActionBinding::regular("KeepA")));
+        engine.register_action_set(v2);
+
+        assert_eq!(engine.layer_stack().as_slice(), &["Keep".to_string()]);
+        assert_eq!(engine.tick(&inputs(&["a"]), 0), actions(&["KeepA"]));
+    }
+
+    #[test]
+    fn popping_layer_mid_hold_prevents_spurious_release_press_and_stuck_outputs() {
+        let base = ActionSet::new("Combat")
+            .with_binding("a", ActionBinding::regular("Jump"))
+            .with_layer(
+                ActionLayer::new("Grenade")
+                    .with_binding("a", ActionBinding::new("Throw", ActivatorKind::ReleasePress))
+                    .with_binding("x", ActionBinding::regular("PinPull")),
+            );
+
+        let mut engine = ActionLayerEngine::new();
+        engine.register_action_set(base);
+        assert!(engine.push_layer("Grenade"));
+
+        // Hold both a (ReleasePress) and x (layer-only binding).
+        assert_eq!(engine.tick(&inputs(&["a", "x"]), 0), actions(&["PinPull"]));
+
+        // Pop layer while buttons are still held -> Throw must not fire spuriously, PinPull must not stick.
+        assert_eq!(engine.pop_layer().as_deref(), Some("Grenade"));
+        assert_eq!(engine.tick(&inputs(&["a", "x"]), 10), actions(&["Jump"]));
+        assert!(engine.tick(&inputs(&[]), 20).is_empty());
     }
 }

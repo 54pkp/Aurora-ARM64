@@ -37,6 +37,14 @@ impl EmulatedDevice {
         Self::DualSense,
     ];
 
+    /// Exact Odin 3 Armada InputPlumber v0.83.0 advertised target device IDs.
+    pub const ARMADA_IP_TARGET_IDS: [&'static str; 4] = [
+        "deck-uhid",
+        "xbox-series",
+        "xb360",
+        "ds5",
+    ];
+
     pub const ALL: [Self; 4] = Self::ARMADA_IP_TARGETS;
 
     pub fn label(self) -> &'static str {
@@ -405,7 +413,8 @@ impl GyroConfig {
             1.0
         };
         let deadzone_dps = if self.deadzone_dps.is_finite() {
-            self.deadzone_dps.clamp(Self::MIN_DEADZONE_DPS, Self::MAX_DEADZONE_DPS)
+            let clamped = self.deadzone_dps.clamp(Self::MIN_DEADZONE_DPS, Self::MAX_DEADZONE_DPS);
+            if clamped == 0.0 { 0.0 } else { clamped }
         } else {
             1.5
         };
@@ -627,7 +636,11 @@ impl EmulationProfile {
             gyro_routing: self.gyro.mode.descriptor_key().to_owned(),
             gyro_activation: self.gyro.activation.descriptor_key().to_owned(),
             gyro_sensitivity: self.gyro.sensitivity,
-            gyro_deadzone_dps: self.gyro.deadzone_dps,
+            gyro_deadzone_dps: if self.gyro.deadzone_dps == 0.0 {
+                0.0
+            } else {
+                self.gyro.deadzone_dps
+            },
             gyro_invert_x: self.gyro.invert_x,
             gyro_invert_y: self.gyro.invert_y,
             button_mappings,
@@ -938,5 +951,107 @@ mod tests {
         let encoded = serde_json::to_string(&p).expect("serialize");
         let decoded: EmulationProfile = serde_json::from_str(&encoded).expect("deserialize");
         assert_eq!(decoded, p);
+    }
+
+    #[test]
+    fn armada_ip_targets_never_expose_switch_pro_and_reject_invalid_ids() {
+        let actual_ids: Vec<&str> = EmulatedDevice::ARMADA_IP_TARGETS
+            .iter()
+            .map(|d| d.inputplumber_target_id())
+            .collect();
+        assert_eq!(actual_ids, EmulatedDevice::ARMADA_IP_TARGET_IDS);
+        assert!(!actual_ids.contains(&"switch-pro"));
+
+        for dev in EmulatedDevice::ARMADA_IP_TARGETS {
+            assert!(!dev.armada_target_devices().contains(&"switch-pro"));
+            let desc = EmulationProfile::for_device(dev)
+                .to_inputplumber_descriptor()
+                .expect("default profile must be valid");
+            assert_ne!(desc.target_device, "switch-pro");
+            assert!(!desc.target_devices.iter().any(|id| id == "switch-pro"));
+        }
+
+        for invalid in [
+            "switch-pro",
+            "switch_pro",
+            "SWITCH-PRO",
+            "nintendo",
+            "pro-controller",
+            "",
+            "   ",
+        ] {
+            assert_eq!(
+                EmulatedDevice::from_target_id(invalid),
+                None,
+                "invalid target ID `{invalid}` must be rejected"
+            );
+        }
+        assert_eq!(EmulatedDevice::from_target_id("  DS5  "), Some(EmulatedDevice::DualSense));
+        assert_eq!(
+            EmulatedDevice::from_target_id("  Xbox-Series "),
+            Some(EmulatedDevice::XboxSeries)
+        );
+    }
+
+    #[test]
+    fn emulated_device_serde_rejects_switch_pro_and_accepts_deck_alias() {
+        assert!(serde_json::from_str::<EmulatedDevice>("\"switch_pro\"").is_err());
+        assert!(serde_json::from_str::<EmulatedDevice>("\"switch-pro\"").is_err());
+        assert_eq!(
+            serde_json::from_str::<EmulatedDevice>("\"steam_deck\"").expect("steam_deck alias"),
+            EmulatedDevice::DeckUhid
+        );
+        assert_eq!(
+            serde_json::from_str::<EmulatedDevice>("\"deck_uhid\"").expect("deck_uhid"),
+            EmulatedDevice::DeckUhid
+        );
+    }
+
+    #[test]
+    fn gyro_config_clamped_normalizes_negative_zero_and_neg_infinity() {
+        let cfg = GyroConfig {
+            sensitivity: f32::NEG_INFINITY,
+            deadzone_dps: -0.0,
+            ..GyroConfig::default()
+        }
+        .clamped();
+        assert_eq!(cfg.sensitivity, 1.0);
+        assert_eq!(cfg.deadzone_dps, 0.0);
+        assert!(cfg.deadzone_dps.is_sign_positive());
+    }
+
+    #[test]
+    fn validation_rejects_control_chars_overlong_names_and_non_finite_gyro() {
+        let mut p = EmulationProfile::for_device(EmulatedDevice::DeckUhid);
+        p.name = "Bad\x00Name".into();
+        p.gyro.sensitivity = f32::NAN;
+        p.gyro.deadzone_dps = f32::INFINITY;
+        let errs = p.validate().expect_err("expected validation errors");
+        let codes: Vec<_> = errs.iter().map(|i| i.code).collect();
+        assert!(codes.contains(&ValidationCode::InvalidName));
+        assert!(codes.contains(&ValidationCode::InvalidGyroSensitivity));
+        assert!(codes.contains(&ValidationCode::InvalidGyroDeadzone));
+
+        let mut long_name = EmulationProfile::for_device(EmulatedDevice::DeckUhid);
+        long_name.name = "a".repeat(65);
+        let errs = long_name.validate().expect_err("overlong name must fail");
+        assert!(errs.iter().any(|i| i.code == ValidationCode::InvalidName));
+    }
+
+    #[test]
+    fn with_nintendo_face_swap_toggles_cleanly_without_clobbering_other_glyph_overrides() {
+        let mut p = EmulationProfile::for_device(EmulatedDevice::DeckUhid);
+        p.glyph_override = Some(GlyphSet::PlayStation);
+        let toggled_off = p.with_nintendo_face_swap(false);
+        assert_eq!(toggled_off.face_layout, FaceButtonLayout::XboxABXY);
+        assert_eq!(toggled_off.glyph_override, Some(GlyphSet::PlayStation));
+
+        let toggled_on = toggled_off.with_nintendo_face_swap(true);
+        assert_eq!(toggled_on.face_layout, FaceButtonLayout::NintendoABXY);
+        assert_eq!(toggled_on.glyph_override, Some(GlyphSet::Nintendo));
+
+        let restored = toggled_on.with_nintendo_face_swap(false);
+        assert_eq!(restored.face_layout, FaceButtonLayout::XboxABXY);
+        assert_eq!(restored.glyph_override, None);
     }
 }
