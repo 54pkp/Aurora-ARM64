@@ -611,6 +611,9 @@ fn visible(live: &LiveInput) -> LiveInput {
     for x in v.gyro.iter_mut().chain(&mut v.accel) {
         *x = rounded(*x, 10.0, -999.0, 999.0);
     }
+    for x in &mut v.raw_gyro {
+        *x = rounded(*x, 1000.0, -999.0, 999.0);
+    }
     v
 }
 
@@ -939,7 +942,7 @@ pub(in crate::bigpicture) fn input_test(
             test.gyro_calibrator.set_has_imu(true);
             if matches!(test.gyro_calibrator.state(), CalibrationState::Sampling { .. }) {
                 if let Ok(CalibrationSampleOutcome::Completed(bias)) =
-                    test.gyro_calibrator.push_sample(live.gyro)
+                    test.gyro_calibrator.push_sample(live.raw_gyro)
                 {
                     save_gyro_bias(bias);
                     if let Ok(mut st) = gyro_ui_state().lock() {

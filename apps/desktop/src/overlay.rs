@@ -2767,6 +2767,7 @@ fn content(
     });
     // Dim the game, like Steam does (nothing but pinned windows when closed).
     let steam_skin = is_steam_skin(app, &ctx);
+    sync_overlay_active_skin_ctx(&ctx, steam_skin);
     let steam_theme = steam_skin.then(|| steam_overlay_theme(t));
     let chrome_t: &Theme = steam_theme.as_ref().unwrap_or(t);
     let mut drawer_resume = false;
@@ -2882,7 +2883,7 @@ fn content(
     let achievement_shown = notifications_enabled && app.overlay.achievement_notifications.visible();
     toasts_hud(app, &ctx, chrome_t, achievement_shown, main_now, in_game_renderer, popups.corner);
     if notifications_enabled {
-        app.overlay.achievement_notifications.show(&ctx, t);
+        app.overlay.achievement_notifications.show(&ctx, chrome_t);
     }
     overview_window(app, &ctx, chrome_t);
     achievements_window(app, &ctx, chrome_t);
@@ -4520,6 +4521,17 @@ fn is_steam_skin(app: &SteamApp, ctx: &egui::Context) -> bool {
     app.bigpicture.is_steam_skin() || is_steam_skin_ctx(ctx)
 }
 
+fn sync_overlay_active_skin_ctx(ctx: &egui::Context, steam_skin: bool) {
+    let active_skin = if steam_skin {
+        crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode
+    } else {
+        crate::bigpicture::steam_skin_switch::ActiveSkin::AuroraDefault
+    };
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::unique("aurora_active_skin"), active_skin);
+    });
+}
+
 fn perf_hud_snapshot_for_overlay(
     fps: u32,
     history: &crate::bigpicture::perf_hud_layout::FrametimeRing,
@@ -5357,5 +5369,29 @@ mod overlay_page_tests {
         assert_eq!(steam.weight_preset, aurora.weight_preset);
         // AuroraDefault theme remains untouched.
         assert_eq!(aurora, Theme::default());
+    }
+
+    #[test]
+    fn sync_overlay_active_skin_propagates_to_independent_ctx() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let session_ctx = egui::Context::default();
+        assert!(!is_steam_skin_ctx(&session_ctx));
+        assert!(!crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&session_ctx));
+
+        sync_overlay_active_skin_ctx(&session_ctx, true);
+        assert!(is_steam_skin_ctx(&session_ctx));
+        assert!(crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&session_ctx));
+        assert_eq!(
+            session_ctx.data(|d| d.get_temp::<ActiveSkin>(egui::Id::unique("aurora_active_skin"))),
+            Some(ActiveSkin::SteamGameMode)
+        );
+
+        sync_overlay_active_skin_ctx(&session_ctx, false);
+        assert!(!is_steam_skin_ctx(&session_ctx));
+        assert!(!crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&session_ctx));
+        assert_eq!(
+            session_ctx.data(|d| d.get_temp::<ActiveSkin>(egui::Id::unique("aurora_active_skin"))),
+            Some(ActiveSkin::AuroraDefault)
+        );
     }
 }

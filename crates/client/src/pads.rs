@@ -16,7 +16,7 @@
 #[allow(dead_code)]
 mod shm;
 
-pub use crate::input_config::set_active_game_app_id;
+pub use crate::input_config::{active_game_app_id, set_active_game_app_id};
 pub use shm::{
     ENV_INPUT_CALIBRATION, ENV_INPUT_FAMILIES, ENV_PADS, ENV_STEAM_INPUT, FAMILY_GENERIC,
     FAMILY_PLAYSTATION, FAMILY_SWITCH_PRO, FAMILY_XBOX, PadCalibration,
@@ -422,6 +422,8 @@ pub struct LiveInput {
     pub has_motion: bool,
     pub accel: [f32; 3],
     pub gyro: [f32; 3],
+    /// Raw finite-sanitized gyro readings before bias subtraction and sensitivity scaling.
+    pub raw_gyro: [f32; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -568,6 +570,14 @@ fn build_launcher_sample(
 /// Build a [`LiveInput`] from raw normalized axes + XInput buttons and apply [`PadCalibration`].
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
+fn sanitize_gyro(raw: [f32; 3]) -> [f32; 3] {
+    [
+        if raw[0].is_finite() { raw[0] } else { 0.0 },
+        if raw[1].is_finite() { raw[1] } else { 0.0 },
+        if raw[2].is_finite() { raw[2] } else { 0.0 },
+    ]
+}
+
 fn build_live_input(
     buttons: u16,
     misc: bool,
@@ -591,10 +601,20 @@ fn build_live_input(
     let (rx, ry) = shm::apply_stick_f32(raw_rx, raw_ry, c.right_deadzone);
     let lt = shm::apply_trigger_f32(raw_lt, c.trigger_threshold);
     let rt = shm::apply_trigger_f32(raw_rt, c.trigger_threshold);
-    let (has_motion, accel, gyro) = if c.gyro_enabled && has_motion {
-        (true, accel, [gyro[0] * c.gyro_sensitivity, gyro[1] * c.gyro_sensitivity, gyro[2] * c.gyro_sensitivity])
+    let (has_motion, accel, gyro, raw_gyro) = if c.gyro_enabled && has_motion {
+        let raw_gyro = sanitize_gyro(gyro);
+        (
+            true,
+            accel,
+            [
+                raw_gyro[0] * c.gyro_sensitivity,
+                raw_gyro[1] * c.gyro_sensitivity,
+                raw_gyro[2] * c.gyro_sensitivity,
+            ],
+            raw_gyro,
+        )
     } else {
-        (false, [0.0; 3], [0.0; 3])
+        (false, [0.0; 3], [0.0; 3], [0.0; 3])
     };
     LiveInput {
         raw_buttons,
@@ -617,6 +637,7 @@ fn build_live_input(
         has_motion,
         accel,
         gyro,
+        raw_gyro,
     }
 }
 
@@ -940,8 +961,9 @@ fn build_live_input_runtime(
     let (rx, ry) = apply_stick_ergonomics(raw_rx, raw_ry, c.right_deadzone, ergo.right_stick, game_dz);
     let lt = apply_trigger_ergonomics(raw_lt, c.trigger_threshold, ergo.left_trigger, game_trig);
     let rt = apply_trigger_ergonomics(raw_rt, c.trigger_threshold, ergo.right_trigger, game_trig);
-    let (has_motion, accel, gyro) = if c.gyro_enabled && has_motion {
-        let unbiased = apply_gyro_bias(gyro, bias);
+    let (has_motion, accel, gyro, raw_gyro) = if c.gyro_enabled && has_motion {
+        let raw_gyro = sanitize_gyro(gyro);
+        let unbiased = apply_gyro_bias(raw_gyro, bias);
         (
             true,
             accel,
@@ -950,9 +972,10 @@ fn build_live_input_runtime(
                 unbiased[1] * c.gyro_sensitivity,
                 unbiased[2] * c.gyro_sensitivity,
             ],
+            raw_gyro,
         )
     } else {
-        (false, [0.0; 3], [0.0; 3])
+        (false, [0.0; 3], [0.0; 3], [0.0; 3])
     };
     LiveInput {
         raw_buttons,
@@ -975,6 +998,7 @@ fn build_live_input_runtime(
         has_motion,
         accel,
         gyro,
+        raw_gyro,
     }
 }
 
@@ -4853,5 +4877,83 @@ mod tests {
         assert_eq!(rank_unknown, usize::MAX);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_gyro_calibration_from_raw_gyro_converges_with_nonzero_bias_and_sensitivity() {
+        let mut cal = PadCalibration::default();
+        cal.gyro_enabled = true;
+        cal.gyro_sensitivity = 1.75;
+        let ergo = haptics::ControllerErgonomicsProfile::default();
+        let true_raw_bias = [0.42_f32, -0.31, 0.19];
+
+        // Non-finite raw gyro readings are sanitized to 0.0 in `raw_gyro`.
+        let bad = build_live_input_runtime(
+            0,
+            false,
+            false,
+            [false; 4],
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            [0.0, 9.8, 0.0],
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+            true,
+            &cal,
+            &ergo,
+            gyro::GyroBias::default(),
+            None,
+        );
+        assert_eq!(bad.raw_gyro, [0.0, 0.0, 0.0]);
+
+        let mut active_bias = gyro::GyroBias::default();
+        for pass in 0..3 {
+            let mut calibrator = gyro::GyroCalibrator::with_params(true, 4, 15.0);
+            calibrator.start().expect("start calibration");
+            let mut completed = None;
+            for _ in 0..4 {
+                let live = build_live_input_runtime(
+                    0,
+                    false,
+                    false,
+                    [false; 4],
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    [0.0, 9.8, 0.0],
+                    true_raw_bias,
+                    true,
+                    &cal,
+                    &ergo,
+                    active_bias,
+                    None,
+                );
+                if pass > 0 {
+                    // Processed `live.gyro` is already ~0 after pass 1, whereas `live.raw_gyro` retains raw bias.
+                    assert!(live.gyro.iter().all(|v| v.abs() < 1e-4));
+                }
+                if let Ok(gyro::CalibrationSampleOutcome::Completed(b)) =
+                    calibrator.push_sample(live.raw_gyro)
+                {
+                    completed = Some(b);
+                }
+            }
+            active_bias = completed.expect("calibration pass should complete");
+            assert!(active_bias.calibrated);
+            for axis in 0..3 {
+                assert!(
+                    (active_bias.offset_deg_s[axis] - true_raw_bias[axis]).abs() < 1e-4,
+                    "pass {pass} axis {axis}: expected {}, got {}",
+                    true_raw_bias[axis],
+                    active_bias.offset_deg_s[axis]
+                );
+            }
+        }
     }
 }

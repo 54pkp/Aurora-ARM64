@@ -633,7 +633,7 @@ fn run_ffmpeg_thumb_once(
 }
 
 fn extract_or_load_clip_thumbnail(
-    clip_fd_path: &Path,
+    clip_path: &Path,
     clip_stamp: FileStamp,
 ) -> Option<egui::ColorImage> {
     let cache_dir = default_clip_thumb_cache_dir()?;
@@ -649,13 +649,13 @@ fn extract_or_load_clip_thumbnail(
         ));
         let ok = run_ffmpeg_thumb_once(
             &ffmpeg,
-            clip_fd_path,
+            clip_path,
             &tmp_path,
             "0.5",
             std::time::Duration::from_secs(3),
         ) || run_ffmpeg_thumb_once(
             &ffmpeg,
-            clip_fd_path,
+            clip_path,
             &tmp_path,
             "0",
             std::time::Duration::from_secs(2),
@@ -749,7 +749,29 @@ fn launch_clip_playback_blocking(clip_path: &Path) -> Result<(), &'static str> {
     }
 }
 
-fn decode_entry(dir: &File, name: &std::ffi::OsStr) -> (Option<FileIdentity>, Result<(Option<egui::ColorImage>, FileStamp), ShotError>) {
+fn resolve_validated_clip_path(
+    dir_path: &Path,
+    name: &std::ffi::OsStr,
+    opened_meta: &std::fs::Metadata,
+) -> Option<PathBuf> {
+    let candidate = dir_path.join(name);
+    let validated = recording::validate_clip_source_no_symlinks(&candidate).ok()?;
+    let path_meta = std::fs::symlink_metadata(&validated).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (path_meta.dev(), path_meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+            return None;
+        }
+    }
+    Some(validated)
+}
+
+fn decode_entry(
+    dir: &File,
+    dir_path: &Path,
+    name: &std::ffi::OsStr,
+) -> (Option<FileIdentity>, Result<(Option<egui::ColorImage>, FileStamp), ShotError>) {
     let path = fd(dir).join(name);
     let mut id = std::fs::symlink_metadata(&path).ok().and_then(|meta| identity(&meta));
     let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) {
@@ -767,7 +789,8 @@ fn decode_entry(dir: &File, name: &std::ffi::OsStr) -> (Option<FileIdentity>, Re
             return (id, Err(ShotError::Corrupt));
         }
         let clip_stamp = FileStamp(meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec());
-        let thumb = extract_or_load_clip_thumbnail(&path, clip_stamp);
+        let thumb = resolve_validated_clip_path(dir_path, name, &meta)
+            .and_then(|validated| extract_or_load_clip_thumbnail(&validated, clip_stamp));
         return (id, Ok((thumb, clip_stamp)));
     }
     let Some(file_stamp) = stamp(&meta) else {
@@ -891,8 +914,8 @@ impl Album {
             }
             self.at = self.at.min(self.names.len() - 1);
             let res = match self.entry_dir(self.at) {
-                Some((dir_fd, _)) => {
-                    let (id, result) = decode_entry(dir_fd, self.names[self.at].as_os_str());
+                Some((dir_fd, dir_path)) => {
+                    let (id, result) = decode_entry(dir_fd, dir_path, self.names[self.at].as_os_str());
                     last_id = id;
                     result
                 }
@@ -3808,6 +3831,42 @@ mod tests {
         assert_eq!(
             gst_args,
             vec!["--interactive", "/tmp/aurora_clip_70300_1700000100.mp4"]
+        );
+    }
+
+    #[test]
+    fn clip_thumbnail_source_uses_validated_real_path_not_proc_fd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_dir = std::fs::canonicalize(tmp.path()).unwrap().join("recordings");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        let clip_name = std::ffi::OsStr::new("aurora_clip_70300_1700000100.mp4");
+        let clip_path = rec_dir.join(clip_name);
+        std::fs::write(&clip_path, b"fake-mp4-bytes").unwrap();
+
+        let dir_fd = open_dir_no_symlinks(&rec_dir).unwrap().unwrap();
+        let opened = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(fd(&dir_fd).join(clip_name))
+            .unwrap();
+        let meta = opened.metadata().unwrap();
+
+        let resolved = resolve_validated_clip_path(&rec_dir, clip_name, &meta)
+            .expect("valid real clip file must resolve");
+        assert_eq!(resolved, clip_path);
+        assert!(
+            !resolved.starts_with("/proc/self/fd"),
+            "clip path passed to ffmpeg must never be a /proc/self/fd path: {}",
+            resolved.display()
+        );
+
+        // Replacing the file on disk with a different inode fails identity validation.
+        let other = rec_dir.join("other.mp4");
+        std::fs::write(&other, b"different-inode").unwrap();
+        std::fs::rename(&other, &clip_path).unwrap();
+        assert!(
+            resolve_validated_clip_path(&rec_dir, clip_name, &meta).is_none(),
+            "inode mismatch must be rejected"
         );
     }
 }
