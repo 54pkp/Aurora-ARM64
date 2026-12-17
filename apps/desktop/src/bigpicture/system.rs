@@ -24,24 +24,16 @@ pub use controls::{RadioState, Target};
 /// System power (lock, sleep, restart, shut down) through logind. Portable
 /// capability/confirmation logic; the live bus is compiled on Linux only.
 pub(crate) mod power;
-pub(crate) mod power_policy;
 pub(crate) use power::PowerMonitor;
 /// P06c.04: Strict system-process protection guard for task termination and cleanup.
 pub(crate) mod process_guard;
 
-/// Hardware-reported display mode filtering and baseline exit/unplug restoration.
-pub(crate) mod display_mode;
-
-pub(crate) mod color_adjust;
 pub(crate) mod display_ergonomics;
 pub(crate) mod net_diag;
 pub(crate) mod dock_profile;
 pub(crate) mod audio_mixer;
 pub(crate) mod hardware_info;
-pub(crate) mod perf_profile;
 pub(crate) mod family_pin;
-pub(crate) mod wifi_clock;
-pub(crate) mod personalization;
 pub(crate) mod notif_rules;
 pub(crate) mod accessibility;
 pub(crate) mod armada_power;
@@ -846,6 +838,20 @@ pub fn local_clock_hm() -> (String, u64) {
         let s = secs_in_day % 60;
         (format!("{h:02}:{m:02}"), (60 - s).max(1))
     }
+}
+
+/// Parse an `HH:MM` clock string into minute of day (`0..1440`).
+pub(crate) fn parse_hm_to_minute_of_day(clock_hm: &str) -> Option<u16> {
+    let (h, m) = clock_hm.split_once(':')?;
+    let hh: u16 = h.trim().parse().ok()?;
+    let mm: u16 = m.trim().parse().ok()?;
+    (hh < 24 && mm < 60).then_some(hh * 60 + mm)
+}
+
+/// Current local wall-clock minute of day (`0..1440`).
+pub(crate) fn local_minute_of_day() -> u16 {
+    let (hm, _) = local_clock_hm();
+    parse_hm_to_minute_of_day(&hm).unwrap_or(0)
 }
 
 #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
