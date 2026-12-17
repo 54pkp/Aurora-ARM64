@@ -15,8 +15,6 @@
 //! - The `egui` paint helper always uses `Area::interactable(false)` so the HUD never steals
 //!   gamepad, keyboard, or pointer input from games or Big Picture UI.
 
-#![allow(dead_code)]
-
 use crate::builtin::settings::FpsCorner;
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Order, Pos2, Rect, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::Lang;
@@ -53,6 +51,7 @@ pub(crate) enum PerfOverlayLevel {
 }
 
 impl PerfOverlayLevel {
+    #[cfg(test)]
     pub(crate) const ALL: [Self; 5] = [
         Self::Off,
         Self::FpsOnly,
@@ -60,20 +59,6 @@ impl PerfOverlayLevel {
         Self::DetailVertical,
         Self::FullVertical,
     ];
-
-    pub(crate) const fn as_u8(self) -> u8 {
-        self as u8
-    }
-
-    pub(crate) const fn from_u8(level: u8) -> Self {
-        match level {
-            0 => Self::Off,
-            1 => Self::FpsOnly,
-            2 => Self::HorizontalBar,
-            3 => Self::DetailVertical,
-            _ => Self::FullVertical,
-        }
-    }
 
     pub(crate) fn from_profile_level(level: client::perf_profile::OverlayLevel) -> Self {
         match level {
@@ -85,42 +70,8 @@ impl PerfOverlayLevel {
         }
     }
 
-    pub(crate) fn to_profile_level(self) -> client::perf_profile::OverlayLevel {
-        match self {
-            Self::Off => client::perf_profile::OverlayLevel::Off,
-            Self::FpsOnly => client::perf_profile::OverlayLevel::Fps,
-            Self::HorizontalBar => client::perf_profile::OverlayLevel::HorizontalBar,
-            Self::DetailVertical => client::perf_profile::OverlayLevel::Detailed,
-            Self::FullVertical => client::perf_profile::OverlayLevel::Full,
-        }
-    }
-
-    pub(crate) const fn next(self) -> Self {
-        match self {
-            Self::Off => Self::FpsOnly,
-            Self::FpsOnly => Self::HorizontalBar,
-            Self::HorizontalBar => Self::DetailVertical,
-            Self::DetailVertical => Self::FullVertical,
-            Self::FullVertical => Self::Off,
-        }
-    }
-
-    pub(crate) const fn prev(self) -> Self {
-        match self {
-            Self::Off => Self::FullVertical,
-            Self::FpsOnly => Self::Off,
-            Self::HorizontalBar => Self::FpsOnly,
-            Self::DetailVertical => Self::HorizontalBar,
-            Self::FullVertical => Self::DetailVertical,
-        }
-    }
-
     pub(crate) const fn is_visible(self) -> bool {
         !matches!(self, Self::Off)
-    }
-
-    pub(crate) const fn has_sparkline(self) -> bool {
-        matches!(self, Self::HorizontalBar | Self::DetailVertical | Self::FullVertical)
     }
 
     pub(crate) const fn label(self, locale: HudLocale) -> &'static str {
@@ -220,7 +171,6 @@ pub(crate) struct SparklineBounds {
     pub min_ms: f32,
     pub max_ms: f32,
     pub target_60_ms: f32,
-    pub target_30_ms: f32,
 }
 
 /// Fixed-capacity ring buffer of recent frametime samples (milliseconds) for sparkline rendering.
@@ -245,10 +195,7 @@ impl FrametimeRing {
         }
     }
 
-    pub(crate) fn capacity(&self) -> usize {
-        self.capacity
-    }
-
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.samples.len()
     }
@@ -272,18 +219,8 @@ impl FrametimeRing {
         self.samples.push_back(frametime_ms);
     }
 
-    pub(crate) fn extend_samples<I: IntoIterator<Item = f32>>(&mut self, iter: I) {
-        for ms in iter {
-            self.push(ms);
-        }
-    }
-
     pub(crate) fn latest(&self) -> Option<f32> {
         self.samples.back().copied()
-    }
-
-    pub(crate) fn iter(&self) -> std::collections::vec_deque::Iter<'_, f32> {
-        self.samples.iter()
     }
 
     pub(crate) fn stats(&self) -> Option<FrametimeStats> {
@@ -321,7 +258,6 @@ impl FrametimeRing {
             min_ms: 0.0,
             max_ms,
             target_60_ms: TARGET_60FPS_MS,
-            target_30_ms: TARGET_30FPS_MS,
         }
     }
 
@@ -398,6 +334,7 @@ pub(crate) struct PerfHudSnapshot {
 
 impl PerfHudSnapshot {
     /// Records a frametime sample into the ring buffer and updates `frametime_ms` when valid.
+    #[cfg(test)]
     pub(crate) fn push_frametime(&mut self, ms: f32) {
         if ms.is_finite() && ms > 0.0 {
             self.frametime_ms = Some(ms);
@@ -438,6 +375,7 @@ impl HudSegment {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn formatted(&self) -> String {
         if self.label.is_empty() {
             self.value.clone()
@@ -462,6 +400,7 @@ impl HudRow {
         Self { segments: vec![first, second] }
     }
 
+    #[cfg(test)]
     pub(crate) fn joined(&self) -> String {
         self.segments
             .iter()
@@ -479,7 +418,6 @@ pub(crate) struct PerfHudLayout {
     pub content_rect: Rect,
     pub sparkline_rect: Option<Rect>,
     pub rows: Vec<HudRow>,
-    pub flat_text: String,
     pub scale: f32,
     pub font_size: f32,
 }
@@ -853,19 +791,12 @@ pub(crate) fn compute_perf_hud_layout(
         }
     };
 
-    let flat_text = rows
-        .iter()
-        .map(HudRow::joined)
-        .collect::<Vec<_>>()
-        .join("\n");
-
     Some(PerfHudLayout {
         level,
         panel_rect,
         content_rect,
         sparkline_rect,
         rows,
-        flat_text,
         scale,
         font_size,
     })
@@ -1049,6 +980,15 @@ mod tests {
         Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0))
     }
 
+    fn flat_text(layout: &PerfHudLayout) -> String {
+        layout
+            .rows
+            .iter()
+            .map(HudRow::joined)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn sample_snapshot() -> PerfHudSnapshot {
         let mut snap = PerfHudSnapshot {
             native_fps: Some(59.6),
@@ -1068,28 +1008,19 @@ mod tests {
             battery_eta_mins: Some(135),
             scanout_mode: Some("Direct Scanout".to_string()),
         };
-        snap.frametime_history.extend_samples([16.4, 16.7, 16.9, 17.1, 16.5]);
+        for ms in [16.4, 16.7, 16.9, 17.1, 16.5] {
+            snap.frametime_history.push(ms);
+        }
         snap
     }
 
     #[test]
     fn level_enum_transitions_and_labels() {
-        assert_eq!(PerfOverlayLevel::from_u8(0), PerfOverlayLevel::Off);
-        assert_eq!(PerfOverlayLevel::from_u8(1), PerfOverlayLevel::FpsOnly);
-        assert_eq!(PerfOverlayLevel::from_u8(2), PerfOverlayLevel::HorizontalBar);
-        assert_eq!(PerfOverlayLevel::from_u8(3), PerfOverlayLevel::DetailVertical);
-        assert_eq!(PerfOverlayLevel::from_u8(4), PerfOverlayLevel::FullVertical);
-        assert_eq!(PerfOverlayLevel::from_u8(99), PerfOverlayLevel::FullVertical);
-
-        assert_eq!(PerfOverlayLevel::Off.next(), PerfOverlayLevel::FpsOnly);
-        assert_eq!(PerfOverlayLevel::FullVertical.next(), PerfOverlayLevel::Off);
-        assert_eq!(PerfOverlayLevel::Off.prev(), PerfOverlayLevel::FullVertical);
         assert!(!PerfOverlayLevel::Off.is_visible());
         assert!(PerfOverlayLevel::FpsOnly.is_visible());
-        assert!(!PerfOverlayLevel::FpsOnly.has_sparkline());
-        assert!(PerfOverlayLevel::HorizontalBar.has_sparkline());
-        assert!(PerfOverlayLevel::DetailVertical.has_sparkline());
-        assert!(PerfOverlayLevel::FullVertical.has_sparkline());
+        assert!(PerfOverlayLevel::HorizontalBar.is_visible());
+        assert!(PerfOverlayLevel::DetailVertical.is_visible());
+        assert!(PerfOverlayLevel::FullVertical.is_visible());
 
         for lvl in PerfOverlayLevel::ALL {
             assert!(!lvl.label(HudLocale::ZhCn).is_empty());
@@ -1107,40 +1038,44 @@ mod tests {
         // Level 1: FpsOnly
         let l1 = compute_perf_hud_layout(PerfOverlayLevel::FpsOnly, &snap, vp, HudCorner::TopLeft, HudLocale::ZhCn)
             .expect("level 1 layout");
+        let l1_text = flat_text(&l1);
         assert!(l1.sparkline_rect.is_none());
         assert_eq!(l1.rows.len(), 1);
-        assert!(l1.flat_text.contains("原生 FPS 60"), "got: {}", l1.flat_text);
-        assert!(!l1.flat_text.contains("插帧输出"));
+        assert!(l1_text.contains("原生 FPS 60"), "got: {l1_text}");
+        assert!(!l1_text.contains("插帧输出"));
 
         // Level 2: HorizontalBar
         let l2 = compute_perf_hud_layout(PerfOverlayLevel::HorizontalBar, &snap, vp, HudCorner::TopLeft, HudLocale::ZhCn)
             .expect("level 2 layout");
+        let l2_text = flat_text(&l2);
         assert!(l2.sparkline_rect.is_some());
         assert_eq!(l2.rows.len(), 1);
-        assert!(l2.flat_text.contains("原生 FPS 60"));
-        assert!(l2.flat_text.contains("16.7 ms"));
-        assert!(l2.flat_text.contains("CPU 42% 68°C"));
-        assert!(l2.flat_text.contains("GPU 88% 71°C"));
-        assert!(l2.flat_text.contains("74% 15.4W"));
+        assert!(l2_text.contains("原生 FPS 60"));
+        assert!(l2_text.contains("16.7 ms"));
+        assert!(l2_text.contains("CPU 42% 68°C"));
+        assert!(l2_text.contains("GPU 88% 71°C"));
+        assert!(l2_text.contains("74% 15.4W"));
 
         // Level 3: DetailVertical
         let l3 = compute_perf_hud_layout(PerfOverlayLevel::DetailVertical, &snap, vp, HudCorner::TopRight, HudLocale::En)
             .expect("level 3 layout");
+        let l3_text = flat_text(&l3);
         assert!(l3.sparkline_rect.is_some());
-        assert!(l3.flat_text.contains("Native FPS 60"));
-        assert!(l3.flat_text.contains("FT 16.7 ms"));
-        assert!(l3.flat_text.contains("BAT 74% 15.4W (2h15m)"));
-        assert!(!l3.flat_text.contains("VRAM"));
+        assert!(l3_text.contains("Native FPS 60"));
+        assert!(l3_text.contains("FT 16.7 ms"));
+        assert!(l3_text.contains("BAT 74% 15.4W (2h15m)"));
+        assert!(!l3_text.contains("VRAM"));
 
         // Level 4: FullVertical
         let l4 = compute_perf_hud_layout(PerfOverlayLevel::FullVertical, &snap, vp, HudCorner::BottomLeft, HudLocale::ZhCn)
             .expect("level 4 layout");
+        let l4_text = flat_text(&l4);
         assert!(l4.sparkline_rect.is_some());
-        assert!(l4.flat_text.contains("原生 FPS 60"));
-        assert!(l4.flat_text.contains("RAM 6144/16384 MiB"));
-        assert!(l4.flat_text.contains("VRAM 3072/8192 MiB"));
-        assert!(l4.flat_text.contains("2小时15分"));
-        assert!(l4.flat_text.contains("扫描输出 Direct Scanout"));
+        assert!(l4_text.contains("原生 FPS 60"));
+        assert!(l4_text.contains("RAM 6144/16384 MiB"));
+        assert!(l4_text.contains("VRAM 3072/8192 MiB"));
+        assert!(l4_text.contains("2小时15分"));
+        assert!(l4_text.contains("扫描输出 Direct Scanout"));
     }
 
     #[test]
@@ -1157,12 +1092,14 @@ mod tests {
             PerfOverlayLevel::FullVertical,
         ] {
             let zh = compute_perf_hud_layout(level, &snap, vp, HudCorner::TopLeft, HudLocale::ZhCn).unwrap();
-            assert!(zh.flat_text.contains("原生 FPS 45"), "level={level:?}, text={}", zh.flat_text);
-            assert!(zh.flat_text.contains("插帧输出 90"), "level={level:?}, text={}", zh.flat_text);
+            let zh_text = flat_text(&zh);
+            assert!(zh_text.contains("原生 FPS 45"), "level={level:?}, text={zh_text}");
+            assert!(zh_text.contains("插帧输出 90"), "level={level:?}, text={zh_text}");
 
             let en = compute_perf_hud_layout(level, &snap, vp, HudCorner::TopLeft, HudLocale::En).unwrap();
-            assert!(en.flat_text.contains("Native FPS 45"), "level={level:?}, text={}", en.flat_text);
-            assert!(en.flat_text.contains("FrameGen Out 90"), "level={level:?}, text={}", en.flat_text);
+            let en_text = flat_text(&en);
+            assert!(en_text.contains("Native FPS 45"), "level={level:?}, text={en_text}");
+            assert!(en_text.contains("FrameGen Out 90"), "level={level:?}, text={en_text}");
         }
 
         // If native FPS is missing/NaN while framegen FPS is present, framegen MUST NOT fill native FPS.
@@ -1170,8 +1107,9 @@ mod tests {
         snap.framegen_output_fps = Some(120.0);
         let l4 = compute_perf_hud_layout(PerfOverlayLevel::FullVertical, &snap, vp, HudCorner::TopLeft, HudLocale::ZhCn)
             .unwrap();
-        assert!(l4.flat_text.contains("原生 FPS --"), "text={}", l4.flat_text);
-        assert!(l4.flat_text.contains("插帧输出 120"), "text={}", l4.flat_text);
+        let l4_text = flat_text(&l4);
+        assert!(l4_text.contains("原生 FPS --"), "text={l4_text}");
+        assert!(l4_text.contains("插帧输出 120"), "text={l4_text}");
     }
 
     #[test]
@@ -1204,23 +1142,26 @@ mod tests {
 
         let layout = compute_perf_hud_layout(PerfOverlayLevel::FullVertical, &bad, vp, HudCorner::TopLeft, HudLocale::ZhCn)
             .expect("full layout with missing metrics");
-        assert!(layout.flat_text.contains("原生 FPS --"));
-        assert!(!layout.flat_text.contains("插帧输出"));
-        assert!(layout.flat_text.contains("帧时 --"));
-        assert!(layout.flat_text.contains("CPU -- --"));
-        assert!(layout.flat_text.contains("GPU -- --"));
-        assert!(layout.flat_text.contains("RAM --"));
-        assert!(layout.flat_text.contains("VRAM --"));
-        assert!(layout.flat_text.contains("电池 -- -- (--)"));
-        assert!(layout.flat_text.contains("扫描输出 --"));
+        let text = flat_text(&layout);
+        assert!(text.contains("原生 FPS --"));
+        assert!(!text.contains("插帧输出"));
+        assert!(text.contains("帧时 --"));
+        assert!(text.contains("CPU -- --"));
+        assert!(text.contains("GPU -- --"));
+        assert!(text.contains("RAM --"));
+        assert!(text.contains("VRAM --"));
+        assert!(text.contains("电池 -- -- (--)"));
+        assert!(text.contains("扫描输出 --"));
     }
 
     #[test]
     fn frametime_ring_eviction_and_sparkline_bounds() {
         let mut ring = FrametimeRing::new(4);
-        ring.extend_samples([10.0, 16.0, 20.0, 25.0, 30.0]);
+        for ms in [10.0, 16.0, 20.0, 25.0, 30.0] {
+            ring.push(ms);
+        }
         assert_eq!(ring.len(), 4);
-        assert_eq!(ring.iter().copied().collect::<Vec<_>>(), vec![16.0, 20.0, 25.0, 30.0]);
+        assert_eq!(ring.samples.iter().copied().collect::<Vec<_>>(), vec![16.0, 20.0, 25.0, 30.0]);
 
         let bounds = ring.sparkline_bounds();
         assert_eq!(bounds.min_ms, 0.0);
@@ -1354,14 +1295,13 @@ mod tests {
     fn contract_f_five_level_profile_overlay_roundtrip() {
         assert_eq!(PerfOverlayLevel::ALL.len(), 5);
         assert_eq!(client::perf_profile::OverlayLevel::ALL.len(), 5);
-        for level in PerfOverlayLevel::ALL {
-            let profile_level = level.to_profile_level();
-            assert_eq!(PerfOverlayLevel::from_profile_level(profile_level), level);
-            assert_eq!(level.as_u8(), profile_level.as_u8());
-        }
-        for profile_level in client::perf_profile::OverlayLevel::ALL {
+        for (profile_level, expected_hud) in client::perf_profile::OverlayLevel::ALL
+            .into_iter()
+            .zip(PerfOverlayLevel::ALL)
+        {
             let hud_level = PerfOverlayLevel::from_profile_level(profile_level);
-            assert_eq!(hud_level.to_profile_level(), profile_level);
+            assert_eq!(hud_level, expected_hud);
+            assert_eq!(hud_level as u8, profile_level.as_u8());
         }
     }
 

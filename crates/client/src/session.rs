@@ -21,7 +21,6 @@ mod login_events;
 mod cart_scope;
 mod inventory_scope;
 mod review_scope;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod friend_join;
 mod wishlist_sync;
 use wishlist_sync::Action as WishAction;

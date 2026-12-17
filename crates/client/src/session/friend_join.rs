@@ -2,6 +2,7 @@
 //! Never fall back from an in-game request to starting another copy.
 use super::*;
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const UNAVAILABLE: &str = "Unable to join. Check your friend's game and try again.";
 
 static EPOCH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -158,6 +159,7 @@ pub(super) fn valid_presence(
 
 // Only true for a fresh cold start. The ordinary launch branch still owns
 // validation, cloud policy, conflicts and cancellation.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn allow_launch(
     st: &Online,
     cmd: &Command,
