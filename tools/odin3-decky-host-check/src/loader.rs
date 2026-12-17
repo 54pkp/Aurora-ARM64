@@ -141,6 +141,13 @@ async fn serve(mut socket: Socket) -> crate::Result<Report> {
     Ok(record)
 }
 
+pub(super) fn reset() {
+    GATES.store(0, Ordering::SeqCst);
+    if let Some(prev) = SERVER.lock().unwrap().take() {
+        prev.abort();
+    }
+}
+
 pub(super) async fn finish(approved: bool) -> crate::Result<Value> {
     let server = SERVER
         .lock()

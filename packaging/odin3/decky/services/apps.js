@@ -138,6 +138,9 @@ export function createApps(bridge) {
     return id;
   }
 
+  const writeOk = result =>
+    result === true || (!!result && typeof result === "object" && result.ok === true);
+
   function launchOptions(id, options, shortcut) {
     const appid = shortcut ? shortcutId(id) : requireId(id);
     const isShortcut = shortcut || lookup(id)?.app_type === SHORTCUT;
@@ -145,7 +148,7 @@ export function createApps(bridge) {
       appid,
       launch_options: isShortcut ? shortcutArgs(options) : string(options, true),
       shortcut: isShortcut,
-    });
+    }, writeOk);
   }
 
   function runGame(gameid, args = "", client = -1, flags = 100) {
@@ -160,7 +163,7 @@ export function createApps(bridge) {
     GetAvailableCompatTools: id => tools({appid: requireId(id)}),
     SpecifyCompatTool: (id, tool) => bridge.write("set_compat_tool", {
       appid: requireId(id), tool: string(tool, true),
-    }),
+    }, writeOk),
     GetResolutionOverrideForApp(id) {
       const appid = requireId(id);
       const revision = displayRevision;
@@ -178,9 +181,21 @@ export function createApps(bridge) {
         return value;
       });
     },
-    SetAppResolutionOverride: (id, value) => bridge.write("set_resolution", {
-      appid: requireId(id), resolution: string(value),
-    }),
+    SetAppResolutionOverride: (id, value) => {
+      const appid = requireId(id);
+      const resolution = string(value);
+      return bridge.write("set_resolution", {appid, resolution}, writeOk).then(res => {
+        const next = res && typeof res === "object" && Object.hasOwn(res, "resolution")
+          ? res.resolution
+          : resolution;
+        if (validResolution(next)) {
+          const libRow = library.get(appid);
+          if (libRow) library.set(appid, {...libRow, resolution: next});
+          if (appId(activeSource?.appid) === appid) activeSource = {...activeSource, resolution: next};
+        }
+        return true;
+      });
+    },
     SetAppLaunchOptions: (id, options) => launchOptions(id, options, false),
     SetShortcutLaunchOptions: (id, options) => launchOptions(id, options, true),
     AddShortcut(name, exe, startDir = "", options = "", icon = undefined) {

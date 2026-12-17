@@ -43,7 +43,7 @@ mod bigpicture {
             _owner: u64,
             _name: &str,
             _appids: &[u32],
-        ) -> std::result::Result<usize, &'static str> {
+        ) -> std::result::Result<(String, usize), &'static str> {
             Err("collections unavailable in offline host check")
         }
     }
@@ -274,18 +274,23 @@ mod local_bridge {
             Self
         }
 
-        pub(crate) async fn execute_oneshot(
+        pub(crate) async fn execute_oneshot_for_plugin(
+            _plugin_name: &str,
             _req: &LoopbackHttpRequest,
         ) -> std::result::Result<LoopbackHttpResponse, LoopbackHttpError> {
             Err(LoopbackHttpError)
         }
 
-        pub(crate) async fn open_stream(
+        pub(crate) fn spawn_open_stream(
             &mut self,
+            _plugin_name: &str,
             _stream_id: u64,
             _req: LoopbackHttpRequest,
             _tx: mpsc::Sender<LoopbackStreamEvent>,
-        ) -> std::result::Result<LoopbackHttpResponse, LoopbackHttpError> {
+        ) -> std::result::Result<
+            tokio::sync::oneshot::Receiver<std::result::Result<LoopbackHttpResponse, LoopbackHttpError>>,
+            LoopbackHttpError,
+        > {
             Err(LoopbackHttpError)
         }
 

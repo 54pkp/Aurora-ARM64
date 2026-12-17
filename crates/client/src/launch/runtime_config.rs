@@ -112,6 +112,10 @@ pub struct AppRuntimeConfig {
     /// explicitly enabled for a compatible Proton build (such as Proton 11 ARM64).
     #[serde(default)]
     pub prefer_wayland_proton: bool,
+    /// Per-game resolution override persisted locally by Aurora (e.g. `"Default"`,
+    /// `"Native"`, or `"1920x1080"`). Never written to Steam VDF files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_override: Option<String>,
 }
 
 impl Default for AppRuntimeConfig {
@@ -121,19 +125,47 @@ impl Default for AppRuntimeConfig {
             compat_tool: None,
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
+            resolution_override: None,
         }
     }
 }
 
 impl AppRuntimeConfig {
     pub fn is_default(&self) -> bool {
-        self.compat_tool.is_none() && !self.arm_guest_steamclient && !self.prefer_wayland_proton
+        self.compat_tool.is_none()
+            && !self.arm_guest_steamclient
+            && !self.prefer_wayland_proton
+            && self.resolution_override.is_none()
     }
 
     pub fn sanitized(mut self) -> Self {
         self.schema = SCHEMA_VERSION;
         self.compat_tool = sanitize_tool_name(self.compat_tool.as_deref());
+        self.resolution_override = sanitize_resolution_override(self.resolution_override.as_deref());
         self
+    }
+}
+
+fn sanitize_resolution_override(value: Option<&str>) -> Option<String> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    if trimmed == "Default" || trimmed == "Native" {
+        return Some(trimmed.to_owned());
+    }
+    let (w, h) = trimmed.split_once('x')?;
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 5
+            && !part.starts_with('0')
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && part.parse::<u16>().is_ok_and(|n| n > 0)
+    };
+    if valid_part(w) && valid_part(h) {
+        Some(trimmed.to_owned())
+    } else {
+        None
     }
 }
 
@@ -733,6 +765,17 @@ pub fn save(app_id: AppId, cfg: AppRuntimeConfig) -> std::io::Result<AppRuntimeC
 pub fn set_compat_tool(app_id: AppId, tool: Option<String>) -> std::io::Result<AppRuntimeConfig> {
     let mut cfg = get(app_id);
     cfg.compat_tool = sanitize_tool_name(tool.as_deref());
+    save(app_id, cfg)
+}
+
+/// Update and persist only Aurora's local per-game resolution override.
+/// Never touches Steam VDF files.
+pub fn set_resolution_override(
+    app_id: AppId,
+    resolution: Option<String>,
+) -> std::io::Result<AppRuntimeConfig> {
+    let mut cfg = get(app_id);
+    cfg.resolution_override = sanitize_resolution_override(resolution.as_deref());
     save(app_id, cfg)
 }
 
@@ -2329,6 +2372,7 @@ mod tests {
             compat_tool: Some("  WC-Proton-GE-10  ".into()),
             arm_guest_steamclient: true,
             prefer_wayland_proton: false,
+            resolution_override: None,
         };
         save_to(&aurora_cfg, 1145360, &custom).unwrap();
         let file = config_path_in(&aurora_cfg, 1145360);
@@ -2371,6 +2415,7 @@ mod tests {
             compat_tool: Some("proton\0bad".into()),
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
+            resolution_override: None,
         };
         assert_eq!(bad.sanitized().compat_tool, None);
     }
@@ -2396,6 +2441,7 @@ mod tests {
                     compat_tool: Some("proton_11-arm64".into()),
                     arm_guest_steamclient: false,
                     prefer_wayland_proton: false,
+                    resolution_override: None,
                 },
             )
             .is_err()
@@ -2412,6 +2458,7 @@ mod tests {
             compat_tool: None,
             arm_guest_steamclient: true,
             prefer_wayland_proton: false,
+            resolution_override: None,
         };
 
         // 1a. ARM64 auto-activation: clean Windows x64 with verified sibling DLL pair
@@ -2645,6 +2692,7 @@ mod tests {
             compat_tool: Some("WC-Proton-GE-10".into()),
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
+            resolution_override: None,
         };
         let win_wc = resolve_runtime(
             &ResolveInput {
@@ -2677,6 +2725,7 @@ mod tests {
             compat_tool: Some("Removed-Proton".into()),
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
+            resolution_override: None,
         };
         let win_stale = resolve_runtime(
             &ResolveInput {
@@ -2723,6 +2772,7 @@ mod tests {
             compat_tool: Some("proton11_arm64".into()),
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
+            resolution_override: None,
         };
         let alias_res = resolve_runtime(
             &ResolveInput {
@@ -2758,6 +2808,7 @@ mod tests {
             compat_tool: Some("proton_11-arm64".into()),
             arm_guest_steamclient: true,
             prefer_wayland_proton: false,
+            resolution_override: None,
         };
         save_to(base, 570, &neighbor).unwrap();
         assert_eq!(load_from(base, 570), neighbor);
@@ -2822,6 +2873,7 @@ mod tests {
             compat_tool: Some("@NATIVE".into()),
             arm_guest_steamclient: true,
             prefer_wayland_proton: false,
+            resolution_override: None,
         }
         .sanitized();
         assert_eq!(clean.schema, SCHEMA_VERSION);
@@ -3173,12 +3225,14 @@ mod tests {
             compat_tool: Some(NATIVE.into()),
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
+            resolution_override: None,
         };
         let cfg_b = AppRuntimeConfig {
             schema: SCHEMA_VERSION,
             compat_tool: None,
             arm_guest_steamclient: true,
             prefer_wayland_proton: false,
+            resolution_override: None,
         };
         let shortcut_like = 0x8000_0010u32;
         save_to(base, 730, &cfg_a).unwrap();
@@ -3532,12 +3586,14 @@ mod tests {
             compat_tool: Some("Proton-Deleted-10".into()),
             arm_guest_steamclient: false,
             prefer_wayland_proton: true,
+            resolution_override: None,
         };
         let cfg_b = AppRuntimeConfig {
             schema: SCHEMA_VERSION,
             compat_tool: Some("WC-Proton-GE-10".into()),
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
+            resolution_override: None,
         };
         save_to(&aurora_cfg, 553420, &cfg_a).unwrap();
         save_to(&aurora_cfg, 1145360, &cfg_b).unwrap();
@@ -3762,12 +3818,14 @@ mod tests {
             compat_tool: Some("proton_11-arm64".into()),
             arm_guest_steamclient: false,
             prefer_wayland_proton: true,
+            resolution_override: None,
         };
         let cfg_b = AppRuntimeConfig {
             schema: SCHEMA_VERSION,
             compat_tool: Some("WC-Proton-GE-10".into()),
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
+            resolution_override: None,
         };
         save_to(&aurora_cfg, 553420, &cfg_a).unwrap();
         save_to(&aurora_cfg, 1145360, &cfg_b).unwrap();
@@ -3907,6 +3965,7 @@ mod tests {
                 compat_tool: Some(missing_name.into()),
                 arm_guest_steamclient: false,
                 prefer_wayland_proton: false,
+                resolution_override: None,
             };
             let res = resolve_runtime(
                 &windows_input(BinaryKind::WindowsX64ViaProtonFex, &cfg, &tools),
@@ -4002,6 +4061,7 @@ mod tests {
             compat_tool: Some("GE-Proton9-Removed".into()),
             arm_guest_steamclient: true,
             prefer_wayland_proton: true,
+            resolution_override: None,
         };
         save_to(dir.path(), app_id, &initial).expect("save initial config");
         assert_eq!(load_from(dir.path(), app_id).compat_tool.as_deref(), Some("GE-Proton9-Removed"));

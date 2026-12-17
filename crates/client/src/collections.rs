@@ -236,9 +236,15 @@ pub mod local {
     #[derive(Debug, PartialEq, Eq)]
     pub enum Error { Account, Name, Duplicate, Limit, Stale, Busy, Storage }
 
+    const MAX_NAME_CHARS: usize = 128;
+    const MAX_SHELVES: usize = 256;
+    const LEGACY_ID_BASE: u64 = 64;
+
     pub enum Edit<'a> {
         Create(&'a str, AppId),
+        CreateMany(&'a str, Vec<AppId>),
         Set(u64, AppId, bool),
+        SetMany(u64, Vec<AppId>),
         Rename(u64, &'a str),
         Delete(u64),
     }
@@ -246,7 +252,10 @@ pub mod local {
     pub fn revision() -> u64 { REVISION.load(Ordering::Acquire) }
 
     fn valid(name: &str) -> bool {
-        !name.is_empty() && name.trim() == name && name.chars().count() <= 40 && !name.chars().any(char::is_control)
+        !name.is_empty()
+            && name.trim() == name
+            && name.chars().count() <= MAX_NAME_CHARS
+            && !name.chars().any(char::is_control)
     }
 
     impl Shelf {
@@ -265,7 +274,7 @@ pub mod local {
             };
             if data.owner != owner { return Err(Error::Account); }
             let mut names = std::collections::BTreeSet::new();
-            if data.groups.len() > 64 || data.groups.iter().any(|g|
+            if data.groups.len() > MAX_SHELVES || data.groups.iter().any(|g|
                 !valid(&g.name) || !names.insert(g.name.to_lowercase()) || g.games.contains(&0)) {
                 return Err(Error::Storage);
             }
@@ -274,7 +283,7 @@ pub mod local {
             }
             let mut seen = std::collections::BTreeSet::new();
             if data.ids.len() != data.groups.len() || data.ids.iter().any(|&id|
-                !seen.insert(id) || id >= 64 && id - 64 >= data.generation) {
+                !seen.insert(id) || id >= LEGACY_ID_BASE && id - LEGACY_ID_BASE >= data.generation) {
                 return Err(Error::Storage);
             }
             Ok(data)
@@ -302,9 +311,20 @@ pub mod local {
                     if next.groups.iter().any(|g| g.name.to_lowercase() == name.to_lowercase()) {
                         return Err(Error::Duplicate);
                     }
-                    if next.groups.len() >= 64 { return Err(Error::Limit); }
-                    next.ids.push(self.generation.checked_add(64).ok_or(Error::Storage)?);
+                    if next.groups.len() >= MAX_SHELVES { return Err(Error::Limit); }
+                    next.ids.push(self.generation.checked_add(LEGACY_ID_BASE).ok_or(Error::Storage)?);
                     next.groups.push(Entry { name: name.into(), games: [id].into_iter().collect() });
+                }
+                Edit::CreateMany(raw, ids) => {
+                    if ids.is_empty() || ids.contains(&0) { return Err(Error::Stale); }
+                    let name = raw.trim();
+                    if !valid(name) { return Err(Error::Name); }
+                    if next.groups.iter().any(|g| g.name.to_lowercase() == name.to_lowercase()) {
+                        return Err(Error::Duplicate);
+                    }
+                    if next.groups.len() >= MAX_SHELVES { return Err(Error::Limit); }
+                    next.ids.push(self.generation.checked_add(LEGACY_ID_BASE).ok_or(Error::Storage)?);
+                    next.groups.push(Entry { name: name.into(), games: ids.into_iter().collect() });
                 }
                 Edit::Rename(key, raw) => {
                     let index = self.index(key)?;
@@ -323,6 +343,13 @@ pub mod local {
                 Edit::Set(key, id, add) => {
                     let entry = &mut next.groups[self.index(key)?];
                     if add { entry.games.insert(id); } else { entry.games.remove(&id); }
+                }
+                Edit::SetMany(key, ids) => {
+                    if ids.contains(&0) { return Err(Error::Stale); }
+                    let entry = &mut next.groups[self.index(key)?];
+                    for id in ids {
+                        entry.games.insert(id);
+                    }
                 }
             }
             if next != *self {
@@ -409,12 +436,12 @@ pub mod local {
         #[test]
         fn rename_at_limit_allows_case_change_but_rejects_invalid_names_and_ids() {
             let mut a = empty(1);
-            for i in 0..64 { a = a.edited(1, Edit::Create(&format!("Name {i}"), 7)).unwrap(); }
+            for i in 0..MAX_SHELVES { a = a.edited(1, Edit::Create(&format!("Name {i}"), 7)).unwrap(); }
             assert_eq!(a.edited(1, Edit::Create("extra", 8)), Err(Error::Limit));
             let b = a.edited(1, Edit::Rename(64, "name 0")).unwrap();
             assert_eq!(b.groups()[0].name, "name 0");
-            assert_eq!(b.edited(1, Edit::Rename(64, &"字".repeat(41))), Err(Error::Name));
-            assert!(b.edited(1, Edit::Rename(64, &"字".repeat(40))).is_ok());
+            assert_eq!(b.edited(1, Edit::Rename(64, &"字".repeat(MAX_NAME_CHARS + 1))), Err(Error::Name));
+            assert!(b.edited(1, Edit::Rename(64, &"字".repeat(MAX_NAME_CHARS))).is_ok());
             let mut c = b.edited(1, Edit::Delete(64)).unwrap().edited(1, Edit::Create("extra", 8)).unwrap();
             c.ids[1] = c.ids[0];
             assert_eq!(Shelf::decode(1, Ok(serde_json::to_vec(&c).unwrap())), Err(Error::Storage));
@@ -424,7 +451,7 @@ pub mod local {
         fn invalid_names_owners_and_damaged_snapshots_fail_closed() {
             let a = empty(1).edited(1, Edit::Create("测试 A", 1)).unwrap();
             assert_eq!(a.edited(1, Edit::Create("测试 a", 2)), Err(Error::Duplicate));
-            for n in [" ", "a\nb", &"名".repeat(41)] {
+            for n in [" ", "a\nb", &"名".repeat(MAX_NAME_CHARS + 1)] {
                 assert_eq!(a.edited(1, Edit::Create(n, 2)), Err(Error::Name));
             }
             assert_eq!(Shelf::decode(0, Ok(vec![])), Err(Error::Account));
@@ -433,6 +460,20 @@ pub mod local {
             let empty_group = a.edited(1, Edit::Set(64, 1, false)).unwrap();
             assert_eq!(empty_group.groups().len(), 1);
             assert!(empty_group.groups()[0].games.is_empty());
+        }
+
+        #[test]
+        fn batch_set_many_and_create_many_update_in_single_generation() {
+            let ids: Vec<AppId> = (1..=191).collect();
+            let a = empty(1).edited(1, Edit::CreateMany("PCGW · DLSS SR", ids.clone())).unwrap();
+            assert_eq!(a.groups().len(), 1);
+            assert_eq!(a.groups()[0].games.len(), 191);
+            assert_eq!(a.generation, 1);
+            let key = a.id(0);
+            let b = a.edited(1, Edit::SetMany(key, vec![192, 193, 1])).unwrap();
+            assert_eq!(b.groups()[0].games.len(), 193);
+            assert_eq!(b.generation, 2);
+            assert_eq!(b.edited(1, Edit::SetMany(key, vec![0, 5])), Err(Error::Stale));
         }
     }
 }

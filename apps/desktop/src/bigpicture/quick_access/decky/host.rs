@@ -308,6 +308,24 @@ impl Host {
                             Ok(json!({"ok": true, "appid": appid}))
                         }))
                     }
+                    Ok(super::services::HostServiceAction::SetResolutionOverride { appid, resolution }) => {
+                        if read_only || isolated {
+                            return Some(Box::pin(async { Err(t!("Permission denied")) }));
+                        }
+                        Some(Box::pin(async move {
+                            let saved = tokio::task::spawn_blocking(move || {
+                                client::runtime_config::set_resolution_override(appid, resolution)
+                            })
+                            .await
+                            .map_err(|_| t!("Aurora service unavailable"))?
+                            .map_err(|_| t!("Aurora service unavailable"))?;
+                            Ok(json!({
+                                "ok": true,
+                                "appid": appid,
+                                "resolution": saved.resolution_override,
+                            }))
+                        }))
+                    }
                     Ok(_) => Some(Box::pin(async { Err(t!("Permission denied")) })),
                     Err(super::services::ServiceError::ForbiddenTarget) => {
                         Some(Box::pin(async { Err(t!("Permission denied")) }))

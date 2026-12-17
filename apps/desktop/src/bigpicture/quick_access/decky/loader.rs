@@ -44,6 +44,7 @@ pub(super) enum Failure {
     Busy,
     Unreachable,
     Auth,
+    NotDeckyService,
     Timeout,
     Invalid,
     Rejected,
@@ -99,6 +100,7 @@ impl ReconnectBackoff {
                 | Failure::Unreachable
                 | Failure::Busy
                 | Failure::Auth
+                | Failure::NotDeckyService
                 | Failure::Timeout
                 | Failure::Interrupted
                 | Failure::Session
@@ -270,12 +272,13 @@ fn classify_auth_body_error(is_timeout: bool) -> Failure {
 fn classify_auth_status(status: reqwest::StatusCode) -> Result<(), Failure> {
     match status {
         reqwest::StatusCode::OK => Ok(()),
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => Err(Failure::Auth),
         reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::GATEWAY_TIMEOUT => Err(Failure::Timeout),
         reqwest::StatusCode::CONFLICT
         | reqwest::StatusCode::LOCKED
         | reqwest::StatusCode::TOO_MANY_REQUESTS
         | reqwest::StatusCode::SERVICE_UNAVAILABLE => Err(Failure::Busy),
-        _ => Err(Failure::Auth),
+        _ => Err(Failure::NotDeckyService),
     }
 }
 
@@ -293,7 +296,7 @@ fn classify_ws_http_status(status: u16) -> Failure {
         408 | 504 => Failure::Timeout,
         409 | 423 | 429 | 503 => Failure::Busy,
         401 | 403 => Failure::Auth,
-        _ => Failure::Auth,
+        _ => Failure::NotDeckyService,
     }
 }
 
@@ -356,13 +359,13 @@ async fn authentication() -> Result<String, Failure> {
         .map_err(|e| classify_auth_body_error(e.is_timeout()))?
     {
         if data.len() + chunk.len() > 36 {
-            return Err(Failure::Auth);
+            return Err(Failure::NotDeckyService);
         }
         data.extend_from_slice(&chunk);
     }
-    let auth = String::from_utf8(data).map_err(|_| Failure::Auth)?;
+    let auth = String::from_utf8(data).map_err(|_| Failure::NotDeckyService)?;
     if !valid_auth(&auth) {
-        return Err(Failure::Auth);
+        return Err(Failure::NotDeckyService);
     }
     Ok(auth)
 }
@@ -573,11 +576,18 @@ mod tests {
         for rejected in [
             reqwest::StatusCode::UNAUTHORIZED,
             reqwest::StatusCode::FORBIDDEN,
-            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-            reqwest::StatusCode::NOT_FOUND,
         ] {
             assert_eq!(classify_auth_status(rejected), Err(Failure::Auth));
         }
+        for non_decky in [
+            reqwest::StatusCode::NOT_FOUND,
+            reqwest::StatusCode::METHOD_NOT_ALLOWED,
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            assert_eq!(classify_auth_status(non_decky), Err(Failure::NotDeckyService));
+        }
+        assert_eq!(classify_ws_http_status(404), Failure::NotDeckyService);
+        assert_eq!(classify_ws_http_status(500), Failure::NotDeckyService);
         assert_eq!(
             classify_ws_handshake_error(tokio_tungstenite::tungstenite::Error::ConnectionClosed),
             Failure::Interrupted

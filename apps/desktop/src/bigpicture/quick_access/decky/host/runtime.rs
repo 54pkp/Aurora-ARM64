@@ -206,6 +206,83 @@ fn parse_collection_sync_args(args: &Value) -> Result<(String, Vec<u32>), &'stat
     Ok((raw_name.to_owned(), appids))
 }
 
+fn refresh_collections_snapshot(info: &mut Value, reply: &Value, synced_appids: &[u32]) -> Option<Value> {
+    let shelf_id = reply.get("id")?.as_str()?.trim();
+    let name = reply.get("name")?.as_str()?.trim();
+    if shelf_id.is_empty() || name.is_empty() {
+        return None;
+    }
+    let scope = info.get("accountScope")?.clone();
+    if !scope.is_string() {
+        return None;
+    }
+    let apps = info.get("apps")?.clone();
+    let apps_arr = apps.as_array()?;
+    let mut visible = BTreeSet::new();
+    for app in apps_arr {
+        let Some(appid) = app.get("appid").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()) else {
+            continue;
+        };
+        if appid == 0
+            || app.get("hidden").and_then(Value::as_bool).unwrap_or(false)
+            || app.get("private").and_then(Value::as_bool).unwrap_or(false)
+            || app
+                .get("display_name")
+                .and_then(Value::as_str)
+                .map_or(true, |s| s.trim().is_empty())
+        {
+            continue;
+        }
+        visible.insert(appid);
+    }
+    let cols = info
+        .as_object_mut()?
+        .entry("collections")
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()?;
+    let lower_name = name.to_lowercase();
+    let existing_idx = cols.iter().position(|row| {
+        row.get("id").and_then(Value::as_str) == Some(shelf_id)
+            || row
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.to_lowercase() == lower_name)
+    });
+    let mut members = BTreeSet::new();
+    if let Some(idx) = existing_idx
+        && let Some(prev) = cols[idx].get("appids").and_then(Value::as_array)
+    {
+        for item in prev {
+            if let Some(id) = item.as_u64().and_then(|v| u32::try_from(v).ok())
+                && visible.contains(&id)
+            {
+                members.insert(id);
+            }
+        }
+    }
+    for &id in synced_appids {
+        if visible.contains(&id) {
+            members.insert(id);
+        }
+    }
+    let updated_row = json!({
+        "id": shelf_id,
+        "name": name,
+        "appids": members.into_iter().collect::<Vec<u32>>(),
+    });
+    if let Some(idx) = existing_idx {
+        cols[idx] = updated_row;
+    } else {
+        cols.push(updated_row);
+    }
+    let cols_snapshot = Value::Array(cols.clone());
+    Some(json!({
+        "accountScope": scope,
+        "apps": apps,
+        "collections": cols_snapshot,
+    }))
+}
+
 fn parse_decky_backend_args(args: &Value) -> Result<(String, Vec<Value>), &'static str> {
     let obj = args.as_object().ok_or_else(|| t!("Cannot review this request"))?;
     let route = obj
@@ -1839,6 +1916,7 @@ async fn serve<'a>(
     let mut calls: BTreeMap<u64, CallFuture<'a>> = BTreeMap::new();
     let mut call_ids: BTreeMap<u64, u64> = BTreeMap::new();
     let mut call_gens: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut collection_sync_appids: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
     let mut next_call = 0_u64;
     let mut approvals = Approvals::default();
     let mut grant_ops: BTreeMap<u64, Pin<Box<dyn Future<Output = GrantOp> + Send>>> = BTreeMap::new();
@@ -2037,6 +2115,7 @@ async fn serve<'a>(
                             let mut invalidated_ids: Vec<u64> = std::mem::take(&mut call_ids).into_keys().collect();
                             calls.clear();
                             call_gens.clear();
+                            collection_sync_appids.clear();
                             let expired_reviews =
                                 requests.on_context_change(fence.generation(), transition.account_changed);
                             for rev_id in &expired_reviews {
@@ -2488,13 +2567,17 @@ async fn serve<'a>(
                                 reply(write, id, Err(t!("Too many outstanding calls"))).await?;
                                 continue;
                             }
+                            let fetch_plugin = plugin_name.to_owned();
                             next_call += 1;
                             call_ids.insert(id, next_call);
                             call_gens.insert(next_call, fence.generation());
                             calls.insert(
                                 next_call,
                                 Box::pin(async move {
-                                    let res = LoopbackHttpStreams::execute_oneshot(&req)
+                                    let res = LoopbackHttpStreams::execute_oneshot_for_plugin(
+                                        &fetch_plugin,
+                                        &req,
+                                    )
                                         .await
                                         .map(|resp| {
                                             json!({
@@ -2535,19 +2618,17 @@ async fn serve<'a>(
                                     continue;
                                 }
                             };
-                            match http_streams.open_stream(stream_id, req, http_stream_tx.clone()).await {
-                                Ok(resp) => {
-                                    reply(
-                                        write,
-                                        id,
-                                        Ok(json!({
-                                            "status": resp.status,
-                                            "statusText": resp.status_text,
-                                            "headers": loopback_headers_json(&resp.headers),
-                                        })),
-                                    )
-                                    .await?;
-                                }
+                            if calls.len() >= PENDING {
+                                reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            }
+                            let ready_rx = match http_streams.spawn_open_stream(
+                                plugin_name,
+                                stream_id,
+                                req,
+                                http_stream_tx.clone(),
+                            ) {
+                                Ok(rx) => rx,
                                 Err(err) => {
                                     tracing::debug!(
                                         code = err.redacted_code(),
@@ -2555,8 +2636,37 @@ async fn serve<'a>(
                                     );
                                     reply(write, id, Err(t!("Loopback daemon request blocked by safety policy.")))
                                         .await?;
+                                    continue;
                                 }
-                            }
+                            };
+                            next_call += 1;
+                            call_ids.insert(id, next_call);
+                            call_gens.insert(next_call, fence.generation());
+                            calls.insert(
+                                next_call,
+                                Box::pin(async move {
+                                    let res = match ready_rx.await {
+                                        Ok(Ok(resp)) => Ok(json!({
+                                            "status": resp.status,
+                                            "statusText": resp.status_text,
+                                            "headers": loopback_headers_json(&resp.headers),
+                                        })),
+                                        Ok(Err(err)) => {
+                                            tracing::debug!(
+                                                code = err.redacted_code(),
+                                                "decky loopback_stream_open blocked"
+                                            );
+                                            Err(CallError::Service(t!(
+                                                "Loopback daemon request blocked by safety policy."
+                                            )))
+                                        }
+                                        Err(_) => Err(CallError::Service(t!(
+                                            "Loopback daemon request blocked by safety policy."
+                                        ))),
+                                    };
+                                    (id, res)
+                                }),
+                            );
                             continue;
                         }
                         if method == "loopback_stream_close" {
@@ -2602,6 +2712,7 @@ async fn serve<'a>(
                                 continue;
                             };
                             client.ctx.request_repaint();
+                            collection_sync_appids.insert(id, appids.clone());
                             next_call += 1;
                             call_ids.insert(id, next_call);
                             call_gens.insert(next_call, fence.generation());
@@ -2618,9 +2729,14 @@ async fn serve<'a>(
                                             })
                                             .await
                                             {
-                                                Ok(Ok(count)) => {
+                                                Ok(Ok((shelf_id, count))) => {
                                                     hub.set_status_toast(t!("Synced to Aurora local shelf"));
-                                                    Ok(json!({ "ok": true, "count": count, "name": name_copy }))
+                                                    Ok(json!({
+                                                        "ok": true,
+                                                        "id": shelf_id,
+                                                        "count": count,
+                                                        "name": name_copy,
+                                                    }))
                                                 }
                                                 _ => Err(CallError::Service(t!("Aurora service unavailable"))),
                                             }
@@ -2665,6 +2781,7 @@ async fn serve<'a>(
                                 continue;
                             };
                             client.ctx.request_repaint();
+                            let active_session = session;
                             next_call += 1;
                             call_ids.insert(id, next_call);
                             call_gens.insert(next_call, fence.generation());
@@ -2673,9 +2790,15 @@ async fn serve<'a>(
                                 Box::pin(async move {
                                     let res = match timeout(REVIEW_MAX, rx).await {
                                         Ok(Ok(native_modal::NativeModalOutcome::Confirmed)) => {
-                                            loader::manage::call_allowlisted_backend_route(&route, call_args)
-                                                .await
-                                                .map_err(CallError::Loader)
+                                            if let Some(s) = active_session {
+                                                s.call_allowlisted_route(&route, call_args)
+                                                    .await
+                                                    .map_err(CallError::Loader)
+                                            } else {
+                                                loader::manage::call_allowlisted_backend_route(&route, call_args)
+                                                    .await
+                                                    .map_err(CallError::Loader)
+                                            }
                                         }
                                         _ => Err(CallError::Service(t!("Not approved"))),
                                     };
@@ -2684,7 +2807,8 @@ async fn serve<'a>(
                             );
                             continue;
                         }
-                        if let Some(dispatch) = hooks.service_dispatch.as_ref()
+                        if !shortcuts::is_shortcut_method(method, &msg["args"])
+                            && let Some(dispatch) = hooks.service_dispatch.as_ref()
                             && let Some(fut) = dispatch(method, &msg["args"])
                         {
                             if calls.len() >= PENDING {
@@ -3207,6 +3331,7 @@ async fn serve<'a>(
             (seq,(id,answer))=completed(&mut calls), if can_dispatch && !calls.is_empty()=>{
                 calls.remove(&seq);
                 call_ids.remove(&id);
+                let synced_appids = collection_sync_appids.remove(&id);
                 let issued = call_gens.remove(&seq).unwrap_or(0);
                 if client.events.is_closed() {
                     let _ = fence.close();
@@ -3229,7 +3354,15 @@ async fn serve<'a>(
                     Err(CallError::Loader(_))=>Err(t!("Plugin call failed")),
                     Err(CallError::Service(msg))=>Err(msg),
                 };
+                let collection_snapshot = if let (Some(appids), Ok(val)) = (synced_appids, result.as_ref()) {
+                    refresh_collections_snapshot(&mut info, val, &appids)
+                } else {
+                    None
+                };
                 reply(write,id,result).await?;
+                if let Some(snapshot) = collection_snapshot {
+                    send(write, json!({"action": "update", "data": snapshot})).await?;
+                }
             }
         }
     }

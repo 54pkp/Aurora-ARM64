@@ -592,6 +592,77 @@ pub(super) fn verify_connected_peer(
     verify_connected_peer_with(&ProcView::real(), local_port, target_port, expected_pid)
 }
 
+fn daemon_binary_matches(raw: &str, allowed_names: &[&str]) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    allowed_names.iter().any(|&name| {
+        lower == name
+            || lower.starts_with(&format!("{name}-"))
+            || lower.starts_with(&format!("{name}_"))
+    })
+}
+
+/// Locate a root-owned (`uid == 0`) allowlisted daemon (such as `Decky Clash ARM64`'s
+/// `mihomo` / `clash`) using ONLY world-readable procfs files (`status`, `comm`,
+/// `cmdline`) so unprivileged callers never hit `EACCES` on `/proc/<root_pid>/fd`.
+pub(super) fn find_allowlisted_root_daemon_pid(
+    proc_root: &Path,
+    allowed_names: &[&str],
+) -> Result<u32, VerifyError> {
+    let entries = fs::read_dir(proc_root).map_err(|_| VerifyError::Unreadable)?;
+    let mut preferred: Option<u32> = None;
+    let mut fallback: Option<u32> = None;
+
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        let pid_dir = entry.path();
+        let Ok(status) = fs::read_to_string(pid_dir.join("status")) else {
+            continue;
+        };
+        if parse_uid(&status) != Some(0) {
+            continue;
+        }
+        let comm = fs::read_to_string(pid_dir.join("comm")).unwrap_or_default();
+        let cmdline_bytes = fs::read(pid_dir.join("cmdline")).unwrap_or_default();
+        let cmdline_lossy = String::from_utf8_lossy(&cmdline_bytes);
+        if cmdline_lossy
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+            .contains("/run/vela-npu/power")
+        {
+            continue;
+        }
+        let argv0_base = cmdline_bytes
+            .split(|&b| b == 0)
+            .next()
+            .and_then(|raw| std::str::from_utf8(raw).ok())
+            .and_then(|s| Path::new(s).file_name().and_then(|n| n.to_str()))
+            .unwrap_or("");
+        if !daemon_binary_matches(&comm, allowed_names)
+            && !daemon_binary_matches(argv0_base, allowed_names)
+        {
+            continue;
+        }
+        let lower_cmd = cmdline_lossy.to_ascii_lowercase();
+        if lower_cmd.contains("decky clash") || lower_cmd.contains("homebrew/plugins") {
+            if preferred.is_none() {
+                preferred = Some(pid);
+            }
+        } else if fallback.is_none() {
+            fallback = Some(pid);
+        }
+    }
+
+    preferred.or(fallback).ok_or(VerifyError::WrongOwner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

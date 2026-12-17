@@ -809,6 +809,7 @@ mod tests {
             compat_tool: tool.map(str::to_owned),
             arm_guest_steamclient: false,
             prefer_wayland_proton: false,
+            resolution_override: None,
         }
     }
 

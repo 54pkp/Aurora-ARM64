@@ -48,6 +48,30 @@ pub(in super::super) const REVIEW_PREVIEW_CHARS: usize = 512;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in super::super) struct HostSafetyPolicy;
 
+pub(super) fn validate_allowlisted_backend_route(route: &str, args: &[Value]) -> Result<(), Failure> {
+    if !matches!(
+        route,
+        "loader/get_plugins"
+            | "utilities/get_user_info"
+            | "utilities/install_plugin"
+            | "loader/reload_plugin"
+    ) {
+        return Err(Failure::Rejected);
+    }
+    if args.len() > 8 || HostSafetyPolicy::has_forbidden_npu_path_arg(args) {
+        return Err(Failure::Rejected);
+    }
+    if route == "loader/reload_plugin"
+        && args
+            .first()
+            .and_then(Value::as_str)
+            .is_some_and(HostSafetyPolicy::is_npu_plugin)
+    {
+        return Err(Failure::Rejected);
+    }
+    Ok(())
+}
+
 impl HostSafetyPolicy {
     pub(in super::super) const NPU_PLUGIN: &'static str = NPU;
     pub(in super::super) const NPU_AUDITED_VERSION: &'static str = "0.1.1";
@@ -504,6 +528,47 @@ impl Session {
 
     pub(in super::super) async fn call(&self, method: &str, args: Vec<Value>, approval: Approval) -> Result<Value, Failure> {
         self.call_with_timeout(method, args, approval, CALL_TIME).await
+    }
+
+    /// Dispatch a host-confirmed allowlisted `DeckyBackend.call` route directly
+    /// over this `Session`'s live WebSocket handle (avoiding a `CONNECTION.try_lock()`
+    /// deadlock while the plugin view holds the single Loader WebSocket lease).
+    /// Unconditionally denies `Odin3 NPU Power` and `/run/vela-npu/power/` args.
+    pub(in super::super) async fn call_allowlisted_route(
+        &self,
+        route: &str,
+        args: Vec<Value>,
+    ) -> Result<Value, Failure> {
+        if HostSafetyPolicy::is_npu_plugin(&self.identity.name) {
+            return Err(Failure::Rejected);
+        }
+        validate_allowlisted_backend_route(route, &args)?;
+        let id = request_id();
+        let request = json!({"type": 0, "id": id, "route": route, "args": args});
+        let text = request.to_string();
+        if text.len() > LIMIT {
+            return Err(Failure::Invalid);
+        }
+        let (response, rx) = oneshot::channel();
+        let deadline = Instant::now() + CALL_TIME;
+        let call = Call {
+            id,
+            message: Message::Text(text.into()),
+            deadline,
+            response,
+        };
+        self.commands.try_send(call).map_err(|e| match e {
+            mpsc::error::TrySendError::Closed(_) => Failure::Interrupted,
+            mpsc::error::TrySendError::Full(_) => Failure::Busy,
+        })?;
+        let reply = timeout_at(deadline, rx)
+            .await
+            .map_err(|_| Failure::Timeout)?
+            .unwrap_or(Err(Failure::Interrupted));
+        if reply.is_ok() && self.commands.is_closed() {
+            return Err(Failure::Interrupted);
+        }
+        reply
     }
 
     async fn call_with_timeout(

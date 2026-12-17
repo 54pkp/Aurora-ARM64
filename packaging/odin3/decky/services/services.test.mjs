@@ -329,9 +329,10 @@ test("collections keep opaque shelf IDs lossless and reject oversized shelves", 
 
 test("collections support confirmation-gated local sync via NewUnsavedCollection, AddApps and Save", async t => {
   let allow = true;
-  const {collectionStore: store, services, calls} = setup(t, snapshot, method => {
+  const {collectionStore: store, services, calls} = setup(t, snapshot, (method, args) => {
     assert.equal(method, "collection_sync_local");
-    return allow;
+    if (!allow) return false;
+    return {ok: true, id: args.name === group.name ? "0" : "64", count: args.appids.length, name: args.name};
   });
 
   // 1. Draft creation + AddApps deduplication + Save -> collection_sync_local
@@ -343,6 +344,9 @@ test("collections support confirmation-gated local sync via NewUnsavedCollection
   draft.AddApps([shortcut, game.appid]);
   assert.equal(draft.apps.has(shortcut.appid), true);
   assert.equal(await draft.Save(), true);
+  assert.equal(draft.id, "64");
+  assert.equal(store.GetCollection("64")?.displayName, "Tech Picks");
+  assert.equal(store.GetCollection("64")?.apps.has(shortcut.appid), true);
   assert.deepEqual(calls.at(-1), ["collection_sync_local", {
     name: "Tech Picks",
     appids: [game.appid, shortcut.appid],
@@ -409,6 +413,9 @@ test("tool and resolution reads distinguish empty results from unavailable capab
   const {Apps, Settings, calls} = setup(t, {}, (method, args) => {
     if (method === "get_compat_tools") return args.appid ? [] : undefined;
     if (method === "get_resolution") return null;
+    if (method === "set_compat_tool") return {ok: true, appid: args.appid, tool_name: args.tool};
+    if (method === "set_resolution") return {ok: true, appid: args.appid, resolution: args.resolution};
+    if (method === "set_launch_options") return {ok: true, appid: args.appid};
     return true;
   });
   await assert.rejects(Settings.GetGlobalCompatTools());
@@ -416,9 +423,12 @@ test("tool and resolution reads distinguish empty results from unavailable capab
   assert.equal(await Apps.GetResolutionOverrideForApp(11), null);
   await Apps.SpecifyCompatTool(11, "");
   await Apps.SetAppResolutionOverride(11, "Default");
-  assert.deepEqual(calls.slice(-2), [
+  assert.equal(await Apps.GetResolutionOverrideForApp(11), "Default");
+  await Apps.SetAppLaunchOptions(11, "MANGOHUD=1 %command%");
+  assert.deepEqual(calls.slice(-3), [
     ["set_compat_tool", {appid: 11, tool: ""}],
     ["set_resolution", {appid: 11, resolution: "Default"}],
+    ["set_launch_options", {appid: 11, launch_options: "MANGOHUD=1 %command%", shortcut: false}],
   ]);
 });
 
