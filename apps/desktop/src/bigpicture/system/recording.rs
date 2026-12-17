@@ -176,8 +176,23 @@ impl ClipTrimRange {
 /// Detected capture backend binary on Linux.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RecorderBackend {
+    #[cfg(any(target_os = "linux", test))]
     WfRecorder(PathBuf),
+    #[cfg(any(target_os = "linux", test))]
+    WlScreenrec(PathBuf),
+    #[cfg(any(target_os = "linux", test))]
     PipeWireGStreamer(PathBuf),
+}
+
+/// Specific reason why local screen recording is unavailable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BackendUnavailableReason {
+    #[default]
+    Generic,
+    #[cfg(any(target_os = "linux", test))]
+    MissingPipeWirePlugin,
+    #[cfg(any(target_os = "linux", test))]
+    UnsupportedCompositor,
 }
 
 /// Cached off-thread probe result for encoder binaries.
@@ -185,6 +200,31 @@ enum RecorderBackend {
 struct BackendCaps {
     recorder: Option<RecorderBackend>,
     ffmpeg: Option<PathBuf>,
+    unavailable_reason: BackendUnavailableReason,
+}
+
+impl BackendCaps {
+    fn unavailable_reason_text(&self) -> &'static str {
+        match self.unavailable_reason {
+            BackendUnavailableReason::Generic => unavailable_reason(),
+            #[cfg(any(target_os = "linux", test))]
+            BackendUnavailableReason::MissingPipeWirePlugin => {
+                if i18n::language() == i18n::Lang::SimplifiedChinese {
+                    "录制不可用：系统缺少 GStreamer pipewiresrc 插件"
+                } else {
+                    "Recording unavailable: GStreamer pipewiresrc plugin not installed"
+                }
+            }
+            #[cfg(any(target_os = "linux", test))]
+            BackendUnavailableReason::UnsupportedCompositor => {
+                if i18n::language() == i18n::Lang::SimplifiedChinese {
+                    "录制不可用：当前桌面不支持 Wayland 录屏且缺少 pipewiresrc 插件"
+                } else {
+                    "Recording unavailable: compositor lacks Wayland screencopy & pipewiresrc"
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -199,7 +239,7 @@ static CLIP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Default)]
 struct AsyncSaveStatus {
-    in_flight: bool,
+    in_flight: usize,
     last_completed_clip: Option<PathBuf>,
     last_error: Option<&'static str>,
     pending_delivery: Option<Result<PathBuf, &'static str>>,
@@ -236,6 +276,15 @@ impl Drop for RingCapture {
 
 fn unavailable_reason() -> &'static str {
     i18n::t!("Recording backend unavailable on this device")
+}
+
+#[cfg(target_os = "linux")]
+fn capture_exited_reason() -> &'static str {
+    if i18n::language() == i18n::Lang::SimplifiedChinese {
+        "录制进程异常退出，当前设备无法采集画面"
+    } else {
+        "Recording process exited unexpectedly"
+    }
 }
 
 /// Return the current UNIX timestamp in seconds.
@@ -319,18 +368,128 @@ fn resolve_backend_caps() -> BackendCaps {
 fn detect_backends_sync() -> BackendCaps {
     #[cfg(target_os = "linux")]
     {
-        let recorder = find_executable_in_path("wf-recorder")
-            .map(RecorderBackend::WfRecorder)
-            .or_else(|| {
-                find_executable_in_path("gst-launch-1.0").map(RecorderBackend::PipeWireGStreamer)
-            });
-        let ffmpeg = find_executable_in_path("ffmpeg");
-        BackendCaps { recorder, ffmpeg }
+        let wayland_display = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let is_wlroots = std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty());
+        let is_non_wlroots_wayland = wayland_display
+            && !is_wlroots
+            && std::env::var("XDG_CURRENT_DESKTOP")
+                .ok()
+                .is_some_and(|v| is_non_wlroots_desktop(&v));
+        detect_backends_with(
+            find_executable_in_path,
+            gst_inspect_has_element,
+            wayland_display,
+            is_wlroots,
+            is_non_wlroots_wayland,
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
         BackendCaps::default()
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_non_wlroots_desktop(xdg_current_desktop: &str) -> bool {
+    xdg_current_desktop.split(':').any(|part| {
+        let token = part.trim();
+        token.eq_ignore_ascii_case("KDE")
+            || token.eq_ignore_ascii_case("PLASMA")
+            || token.eq_ignore_ascii_case("GNOME")
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn detect_backends_with<F, G>(
+    mut find_bin: F,
+    mut has_gst_element: G,
+    wayland_display: bool,
+    is_wlroots: bool,
+    is_non_wlroots_wayland: bool,
+) -> BackendCaps
+where
+    F: FnMut(&str) -> Option<PathBuf>,
+    G: FnMut(&Path, &str) -> bool,
+{
+    let ffmpeg = find_bin("ffmpeg");
+    let allow_wlroots = wayland_display && (is_wlroots || !is_non_wlroots_wayland);
+    let wf_recorder = find_bin("wf-recorder");
+    let wl_screenrec = find_bin("wl-screenrec");
+
+    if allow_wlroots {
+        if let Some(wf) = wf_recorder {
+            return BackendCaps {
+                recorder: Some(RecorderBackend::WfRecorder(wf)),
+                ffmpeg,
+                unavailable_reason: BackendUnavailableReason::Generic,
+            };
+        }
+        if let Some(wls) = wl_screenrec {
+            return BackendCaps {
+                recorder: Some(RecorderBackend::WlScreenrec(wls)),
+                ffmpeg,
+                unavailable_reason: BackendUnavailableReason::Generic,
+            };
+        }
+    }
+
+    let skipped_wlroots_bin =
+        !allow_wlroots && is_non_wlroots_wayland && (wf_recorder.is_some() || wl_screenrec.is_some());
+
+    let mut missing_pipewire = false;
+    if let (Some(gst_launch), Some(gst_inspect)) = (
+        find_bin("gst-launch-1.0"),
+        find_bin("gst-inspect-1.0"),
+    ) {
+        // Probe pipewiresrc first so systems missing the PipeWire GStreamer plugin
+        // short-circuit immediately without spawning redundant inspect processes.
+        if !has_gst_element(&gst_inspect, "pipewiresrc") {
+            missing_pipewire = true;
+        } else {
+            let mux = if ffmpeg.is_some() {
+                "matroskamux"
+            } else {
+                "mp4mux"
+            };
+            let all_present = has_gst_element(&gst_inspect, "videoconvert")
+                && has_gst_element(&gst_inspect, "x264enc")
+                && has_gst_element(&gst_inspect, "filesink")
+                && has_gst_element(&gst_inspect, mux);
+            if all_present {
+                return BackendCaps {
+                    recorder: Some(RecorderBackend::PipeWireGStreamer(gst_launch)),
+                    ffmpeg,
+                    unavailable_reason: BackendUnavailableReason::Generic,
+                };
+            }
+        }
+    }
+
+    let unavailable_reason = if skipped_wlroots_bin {
+        BackendUnavailableReason::UnsupportedCompositor
+    } else if missing_pipewire {
+        BackendUnavailableReason::MissingPipeWirePlugin
+    } else {
+        BackendUnavailableReason::Generic
+    };
+
+    BackendCaps {
+        recorder: None,
+        ffmpeg,
+        unavailable_reason,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn gst_inspect_has_element(gst_inspect: &Path, element: &str) -> bool {
+    std::process::Command::new(gst_inspect)
+        .arg(element)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 #[cfg(target_os = "linux")]
@@ -762,7 +921,7 @@ pub(crate) struct RecordingManager {
     #[cfg(target_os = "linux")]
     ring: Option<RingCapture>,
     #[cfg(target_os = "linux")]
-    child: Option<std::process::Child>,
+    child: Mutex<Option<std::process::Child>>,
 }
 
 impl RecordingManager {
@@ -783,7 +942,7 @@ impl RecordingManager {
             .unwrap_or_default();
         let state = match cached_backend_caps() {
             Some(caps) if caps.recorder.is_none() => RecordingState::Unavailable {
-                reason: unavailable_reason(),
+                reason: caps.unavailable_reason_text(),
             },
             _ => RecordingState::Idle,
         };
@@ -800,7 +959,7 @@ impl RecordingManager {
             #[cfg(target_os = "linux")]
             ring: None,
             #[cfg(target_os = "linux")]
-            child: None,
+            child: Mutex::new(None),
         };
         if mgr.config.mode == RecordingMode::Background {
             mgr.sync_background_ring();
@@ -817,7 +976,7 @@ impl RecordingManager {
         let config = load_config_from(&config_path);
         let state = if backend_override.recorder.is_none() {
             RecordingState::Unavailable {
-                reason: unavailable_reason(),
+                reason: backend_override.unavailable_reason_text(),
             }
         } else {
             RecordingState::Idle
@@ -835,7 +994,7 @@ impl RecordingManager {
             #[cfg(target_os = "linux")]
             ring: None,
             #[cfg(target_os = "linux")]
-            child: None,
+            child: Mutex::new(None),
         }
     }
 
@@ -852,7 +1011,7 @@ impl RecordingManager {
         if matches!(self.state, RecordingState::Saving) {
             let done = {
                 let guard = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
-                !guard.in_flight
+                guard.in_flight == 0
             };
             if done {
                 self.state = RecordingState::Idle;
@@ -949,27 +1108,54 @@ impl RecordingManager {
     }
 
     /// Return the current recording lifecycle state (reflecting completed
-    /// background save transitions without blocking).
+    /// background save transitions, finished backend probes, and early recorder
+    /// process exit without blocking).
     pub(crate) fn state(&self) -> RecordingState {
-        if matches!(self.state, RecordingState::Saving) {
-            let guard = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.in_flight {
-                return RecordingState::Idle;
+        match &self.state {
+            RecordingState::Saving => {
+                let guard = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.in_flight == 0 {
+                    return RecordingState::Idle;
+                }
             }
+            RecordingState::Idle => {
+                if self.backend_override.is_none()
+                    && let Some(caps) = cached_backend_caps()
+                    && caps.recorder.is_none()
+                {
+                    return RecordingState::Unavailable {
+                        reason: caps.unavailable_reason_text(),
+                    };
+                }
+            }
+            RecordingState::Recording { .. } => {
+                #[cfg(target_os = "linux")]
+                {
+                    let mut child_guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(child) = child_guard.as_mut()
+                        && !matches!(child.try_wait(), Ok(None))
+                    {
+                        return RecordingState::Unavailable {
+                            reason: capture_exited_reason(),
+                        };
+                    }
+                }
+            }
+            RecordingState::Unavailable { .. } => {}
         }
         self.state.clone()
     }
 
     /// Returns `true` while a manual capture is actively recording.
     pub(crate) fn is_recording(&self) -> bool {
-        matches!(self.state, RecordingState::Recording { .. })
+        matches!(self.state(), RecordingState::Recording { .. })
     }
 
     /// Returns `true` while a background clip finalize/remux job is running.
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn is_saving(&self) -> bool {
         let guard = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
-        guard.in_flight
+        guard.in_flight > 0
     }
 
     /// Drain the most recently finished background save outcome (for Media Gallery
@@ -1007,7 +1193,7 @@ impl RecordingManager {
 
     /// Elapsed seconds for the current recording session (`0` when not recording).
     pub(crate) fn elapsed_secs(&self, now_unix_secs: u64) -> u64 {
-        match self.state {
+        match self.state() {
             RecordingState::Recording {
                 started_unix_secs, ..
             } => now_unix_secs.saturating_sub(started_unix_secs),
@@ -1025,9 +1211,20 @@ impl RecordingManager {
         if self.is_recording() {
             return Ok(());
         }
+        // Clear any stale capture state if a prior recorder process exited early.
+        if matches!(self.state, RecordingState::Recording { .. }) {
+            #[cfg(target_os = "linux")]
+            {
+                let mut child_guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                *child_guard = None;
+            }
+            self.active_output = None;
+            self.active_staging = None;
+            self.state = RecordingState::Idle;
+        }
         let caps = self.effective_caps();
-        let Some(recorder) = caps.recorder else {
-            let reason = unavailable_reason();
+        let Some(ref recorder) = caps.recorder else {
+            let reason = caps.unavailable_reason_text();
             self.state = RecordingState::Unavailable { reason };
             return Err(reason);
         };
@@ -1062,8 +1259,8 @@ impl RecordingManager {
             } else {
                 (out_path.clone(), None)
             };
-            let child = spawn_linux_recorder(&recorder, &capture_target, self.config.quality)?;
-            self.child = Some(child);
+            let child = spawn_linux_recorder(recorder, &capture_target, self.config.quality)?;
+            *self.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
             self.active_output = Some(out_path);
             self.active_staging = staging;
             self.state = RecordingState::Recording {
@@ -1075,7 +1272,7 @@ impl RecordingManager {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (recorder, app_id, now_unix_secs);
-            let reason = unavailable_reason();
+            let reason = caps.unavailable_reason_text();
             self.state = RecordingState::Unavailable { reason };
             Err(reason)
         }
@@ -1088,6 +1285,16 @@ impl RecordingManager {
     pub(crate) fn stop_and_save(&mut self) -> Result<Option<PathBuf>, &'static str> {
         self.sync_async_state();
         if !self.is_recording() {
+            if matches!(self.state, RecordingState::Recording { .. }) {
+                #[cfg(target_os = "linux")]
+                {
+                    let mut child_guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                    *child_guard = None;
+                }
+                self.active_output = None;
+                self.active_staging = None;
+                self.state = RecordingState::Idle;
+            }
             return Ok(None);
         }
         self.state = RecordingState::Saving;
@@ -1100,11 +1307,11 @@ impl RecordingManager {
         let async_save = Arc::clone(&self.async_save);
         let is_global_singleton = self.is_global_singleton;
         #[cfg(target_os = "linux")]
-        let child = self.child.take();
+        let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
 
         {
             let mut guard = async_save.lock().unwrap_or_else(|e| e.into_inner());
-            guard.in_flight = true;
+            guard.in_flight = guard.in_flight.saturating_add(1);
             guard.last_error = None;
         }
 
@@ -1136,10 +1343,15 @@ impl RecordingManager {
             });
 
         if spawn.is_err() {
-            let mut guard = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
-            guard.in_flight = false;
-            guard.last_error = Some("Failed to spawn recording save worker");
-            self.state = RecordingState::Idle;
+            let remaining = {
+                let mut guard = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
+                guard.in_flight = guard.in_flight.saturating_sub(1);
+                guard.last_error = Some("Failed to spawn recording save worker");
+                guard.in_flight
+            };
+            if remaining == 0 && !self.is_recording() {
+                self.state = RecordingState::Idle;
+            }
             return Err("Failed to spawn recording save worker");
         }
 
@@ -1158,8 +1370,8 @@ impl RecordingManager {
         self.sync_async_state();
         let clamped_dur = duration_secs.clamp(1, 3600);
         let caps = self.effective_caps();
-        let Some(ffmpeg) = caps.ffmpeg else {
-            let reason = unavailable_reason();
+        let Some(ffmpeg) = caps.ffmpeg.clone() else {
+            let reason = caps.unavailable_reason_text();
             if caps.recorder.is_none() {
                 self.state = RecordingState::Unavailable { reason };
             }
@@ -1190,7 +1402,7 @@ impl RecordingManager {
             sources.push(active);
         }
         if sources.is_empty() {
-            return Err(unavailable_reason());
+            return Err(caps.unavailable_reason_text());
         }
 
         let ts = now_unix_secs();
@@ -1206,7 +1418,7 @@ impl RecordingManager {
         }
         {
             let mut guard = async_save.lock().unwrap_or_else(|e| e.into_inner());
-            guard.in_flight = true;
+            guard.in_flight = guard.in_flight.saturating_add(1);
             guard.last_error = None;
         }
 
@@ -1233,10 +1445,13 @@ impl RecordingManager {
             });
 
         if spawn.is_err() {
-            let mut guard = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
-            guard.in_flight = false;
-            guard.last_error = Some("Failed to spawn clip export worker");
-            if !self.is_recording() {
+            let remaining = {
+                let mut guard = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
+                guard.in_flight = guard.in_flight.saturating_sub(1);
+                guard.last_error = Some("Failed to spawn clip export worker");
+                guard.in_flight
+            };
+            if remaining == 0 && !self.is_recording() {
                 self.state = RecordingState::Idle;
             }
             return Err("Failed to spawn clip export worker");
@@ -1297,7 +1512,7 @@ impl Drop for RecordingManager {
     fn drop(&mut self) {
         self.stop_ring_capture();
         #[cfg(target_os = "linux")]
-        if let Some(mut child) = self.child.take() {
+        if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
             stop_child_gracefully(&mut child);
         }
     }
@@ -1317,7 +1532,7 @@ fn record_async_save_outcome(
     result: Result<Option<PathBuf>, &'static str>,
 ) {
     let mut guard = async_save.lock().unwrap_or_else(|e| e.into_inner());
-    guard.in_flight = false;
+    guard.in_flight = guard.in_flight.saturating_sub(1);
     match result {
         Ok(Some(path)) => {
             guard.last_completed_clip = Some(path.clone());
@@ -1348,6 +1563,7 @@ fn finalize_manual_recording_worker(
     max_bytes: u64,
     ffmpeg: Option<PathBuf>,
 ) -> Result<Option<PathBuf>, &'static str> {
+    let had_child = child.is_some();
     if let Some(ref mut proc) = child {
         stop_child_gracefully(proc);
     }
@@ -1403,6 +1619,9 @@ fn finalize_manual_recording_worker(
 
     if let Some(ref dir) = recordings_dir {
         let _ = prune_storage_quota(dir, max_bytes);
+    }
+    if had_child && final_path.is_none() {
+        return Err("Recording produced no video data");
     }
     Ok(final_path)
 }
@@ -1604,6 +1823,20 @@ fn spawn_linux_ring_recorder(
                 Ok(vec![child])
             }
         }
+        RecorderBackend::WlScreenrec(wls_bin) => {
+            // Write a resilient Matroska ring file via wl-screenrec (libavformat
+            // infers the container from `.mkv`; never pass wf-recorder flags).
+            let mkv_path = ring_dir.join(format!("ring_{session_ts}.mkv"));
+            let child = std::process::Command::new(wls_bin)
+                .arg("-f")
+                .arg(&mkv_path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|_| unavailable_reason())?;
+            Ok(vec![child])
+        }
         RecorderBackend::PipeWireGStreamer(gst_bin) => {
             let max_dur_ns = (RING_SEGMENT_SECS as u64).saturating_mul(1_000_000_000);
             let child = std::process::Command::new(gst_bin)
@@ -1655,6 +1888,11 @@ fn spawn_linux_recorder(
             if is_mkv {
                 c.args(["-m", "matroska"]);
             }
+            c
+        }
+        RecorderBackend::WlScreenrec(bin) => {
+            let mut c = std::process::Command::new(bin);
+            c.arg("-f").arg(output);
             c
         }
         RecorderBackend::PipeWireGStreamer(bin) => {
@@ -1849,6 +2087,7 @@ mod tests {
             BackendCaps {
                 recorder: None,
                 ffmpeg: None,
+                unavailable_reason: BackendUnavailableReason::Generic,
             },
         );
         assert!(!mgr.is_recording());
@@ -1946,6 +2185,7 @@ mod tests {
             BackendCaps {
                 recorder: Some(RecorderBackend::WfRecorder(PathBuf::from("/bin/false"))),
                 ffmpeg: None,
+                unavailable_reason: BackendUnavailableReason::Generic,
             },
         );
         // Simulate an active manual recording session.
@@ -1991,6 +2231,7 @@ mod tests {
             BackendCaps {
                 recorder: Some(RecorderBackend::WfRecorder(PathBuf::from("/nonexistent/wf"))),
                 ffmpeg: Some(PathBuf::from("/nonexistent/ffmpeg-missing")),
+                unavailable_reason: BackendUnavailableReason::Generic,
             },
         );
         assert_eq!(mgr.state(), RecordingState::Idle);
@@ -2025,6 +2266,7 @@ mod tests {
             BackendCaps {
                 recorder: Some(RecorderBackend::WfRecorder(PathBuf::from("/bin/false"))),
                 ffmpeg: None,
+                unavailable_reason: BackendUnavailableReason::Generic,
             },
         );
         assert!(!mgr.is_global_singleton);
@@ -2032,7 +2274,7 @@ mod tests {
         mgr.state = RecordingState::Saving;
         {
             let mut guard = mgr.async_save.lock().unwrap();
-            guard.in_flight = true;
+            guard.in_flight = 1;
             guard.last_error = None;
         }
 
@@ -2060,7 +2302,7 @@ mod tests {
         mgr.state = RecordingState::Saving;
         {
             let mut guard = mgr.async_save.lock().unwrap();
-            guard.in_flight = true;
+            guard.in_flight = 1;
         }
         record_async_save_outcome(&async_save, Err("Failed to finalize recording"));
         mgr.sync_async_state();
@@ -2073,5 +2315,225 @@ mod tests {
             Some(Err("Failed to finalize recording"))
         );
         assert_eq!(mgr.take_completed_save(), None);
+    }
+
+    #[test]
+    fn detect_backends_odin3_missing_pipewiresrc_short_circuits() {
+        let mut probed = Vec::new();
+        let caps = detect_backends_with(
+            |bin| match bin {
+                "gst-launch-1.0" => Some(PathBuf::from("/usr/bin/gst-launch-1.0")),
+                "gst-inspect-1.0" => Some(PathBuf::from("/usr/bin/gst-inspect-1.0")),
+                "ffmpeg" => Some(PathBuf::from("/usr/bin/ffmpeg")),
+                _ => None,
+            },
+            |_, elem| {
+                probed.push(elem.to_string());
+                matches!(elem, "videoconvert" | "x264enc" | "matroskamux" | "mp4mux" | "filesink")
+            },
+            true,
+            false,
+            true,
+        );
+        assert_eq!(caps.recorder, None);
+        assert_eq!(
+            caps.unavailable_reason,
+            BackendUnavailableReason::MissingPipeWirePlugin
+        );
+        assert_eq!(probed, vec!["pipewiresrc"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let expected_reason = caps.unavailable_reason_text();
+        let mut mgr = RecordingManager::new_for_test(
+            dir.path().join("recording.json"),
+            dir.path().join("recordings"),
+            caps,
+        );
+        assert_eq!(
+            mgr.state(),
+            RecordingState::Unavailable {
+                reason: expected_reason,
+            }
+        );
+        assert_eq!(mgr.start_manual(Some(730), 1000), Err(expected_reason));
+    }
+
+    #[test]
+    fn detect_backends_requires_gst_inspect_alongside_gst_launch() {
+        let mut inspect_called = false;
+        let caps = detect_backends_with(
+            |bin| match bin {
+                "gst-launch-1.0" => Some(PathBuf::from("/usr/bin/gst-launch-1.0")),
+                _ => None,
+            },
+            |_, _| {
+                inspect_called = true;
+                true
+            },
+            true,
+            false,
+            true,
+        );
+        assert_eq!(caps.recorder, None);
+        assert_eq!(caps.unavailable_reason, BackendUnavailableReason::Generic);
+        assert!(!inspect_called);
+    }
+
+    #[test]
+    fn detect_backends_selects_pipewire_gstreamer_when_all_elements_present() {
+        let caps_with_ffmpeg = detect_backends_with(
+            |bin| match bin {
+                "gst-launch-1.0" => Some(PathBuf::from("/usr/bin/gst-launch-1.0")),
+                "gst-inspect-1.0" => Some(PathBuf::from("/usr/bin/gst-inspect-1.0")),
+                "ffmpeg" => Some(PathBuf::from("/usr/bin/ffmpeg")),
+                _ => None,
+            },
+            |_, elem| {
+                matches!(
+                    elem,
+                    "pipewiresrc" | "videoconvert" | "x264enc" | "matroskamux" | "filesink"
+                )
+            },
+            true,
+            false,
+            true,
+        );
+        assert_eq!(
+            caps_with_ffmpeg.recorder,
+            Some(RecorderBackend::PipeWireGStreamer(PathBuf::from(
+                "/usr/bin/gst-launch-1.0"
+            )))
+        );
+
+        let caps_without_ffmpeg = detect_backends_with(
+            |bin| match bin {
+                "gst-launch-1.0" => Some(PathBuf::from("/usr/bin/gst-launch-1.0")),
+                "gst-inspect-1.0" => Some(PathBuf::from("/usr/bin/gst-inspect-1.0")),
+                _ => None,
+            },
+            |_, elem| {
+                matches!(
+                    elem,
+                    "pipewiresrc" | "videoconvert" | "x264enc" | "mp4mux" | "filesink"
+                )
+            },
+            true,
+            false,
+            true,
+        );
+        assert_eq!(
+            caps_without_ffmpeg.recorder,
+            Some(RecorderBackend::PipeWireGStreamer(PathBuf::from(
+                "/usr/bin/gst-launch-1.0"
+            )))
+        );
+    }
+
+    #[test]
+    fn detect_backends_wf_recorder_sway_vs_kwin_and_desktop_parsing() {
+        assert!(is_non_wlroots_desktop("KDE"));
+        assert!(is_non_wlroots_desktop("KDE:plasma"));
+        assert!(is_non_wlroots_desktop("ubuntu:GNOME"));
+        assert!(!is_non_wlroots_desktop("sway"));
+        assert!(!is_non_wlroots_desktop("Hyprland"));
+
+        let sway_caps = detect_backends_with(
+            |bin| match bin {
+                "wf-recorder" => Some(PathBuf::from("/usr/bin/wf-recorder")),
+                _ => None,
+            },
+            |_, _| false,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(
+            sway_caps.recorder,
+            Some(RecorderBackend::WfRecorder(PathBuf::from(
+                "/usr/bin/wf-recorder"
+            )))
+        );
+
+        let kwin_caps = detect_backends_with(
+            |bin| match bin {
+                "wf-recorder" => Some(PathBuf::from("/usr/bin/wf-recorder")),
+                "gst-launch-1.0" => Some(PathBuf::from("/usr/bin/gst-launch-1.0")),
+                "gst-inspect-1.0" => Some(PathBuf::from("/usr/bin/gst-inspect-1.0")),
+                _ => None,
+            },
+            |_, _| false,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(kwin_caps.recorder, None);
+        assert_eq!(
+            kwin_caps.unavailable_reason,
+            BackendUnavailableReason::UnsupportedCompositor
+        );
+    }
+
+    #[test]
+    fn detect_backends_wl_screenrec_sway_fallback_when_wf_recorder_absent() {
+        let caps = detect_backends_with(
+            |bin| match bin {
+                "wl-screenrec" => Some(PathBuf::from("/usr/bin/wl-screenrec")),
+                _ => None,
+            },
+            |_, _| false,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(
+            caps.recorder,
+            Some(RecorderBackend::WlScreenrec(PathBuf::from(
+                "/usr/bin/wl-screenrec"
+            )))
+        );
+    }
+
+    #[test]
+    fn overlapping_async_saves_keep_saving_until_all_in_flight_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recordings");
+        fs::create_dir_all(&rec_dir).unwrap();
+        let clip_a = rec_dir.join("aurora_replay_70300_1700000201.mp4");
+        let clip_b = rec_dir.join("aurora_replay_70300_1700000202.mp4");
+        fs::write(&clip_a, b"clip-a").unwrap();
+        fs::write(&clip_b, b"clip-b").unwrap();
+
+        let mut mgr = RecordingManager::new_for_test(
+            dir.path().join("recording.json"),
+            rec_dir,
+            BackendCaps {
+                recorder: Some(RecorderBackend::WfRecorder(PathBuf::from("/bin/false"))),
+                ffmpeg: None,
+                unavailable_reason: BackendUnavailableReason::Generic,
+            },
+        );
+        mgr.state = RecordingState::Saving;
+        {
+            let mut guard = mgr.async_save.lock().unwrap();
+            guard.in_flight = 2;
+        }
+
+        let async_save = Arc::clone(&mgr.async_save);
+        record_async_save_outcome(&async_save, Ok(Some(clip_a)));
+        mgr.sync_async_state();
+
+        // One worker is still in flight -> must remain Saving.
+        assert!(mgr.is_saving());
+        assert_eq!(mgr.state, RecordingState::Saving);
+        assert_eq!(mgr.state(), RecordingState::Saving);
+
+        record_async_save_outcome(&async_save, Ok(Some(clip_b.clone())));
+        mgr.sync_async_state();
+
+        // All workers finished -> now transitions cleanly to Idle.
+        assert!(!mgr.is_saving());
+        assert_eq!(mgr.state, RecordingState::Idle);
+        assert_eq!(mgr.state(), RecordingState::Idle);
+        assert_eq!(mgr.last_completed_clip(), Some(clip_b));
     }
 }
