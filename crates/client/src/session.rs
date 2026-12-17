@@ -6213,6 +6213,20 @@ impl Online {
             return Ok(());
         }
         tracing::info!("{} starts as {mode:?}", app.name);
+        #[cfg(not(windows))]
+        {
+            let boundary = launch::diagnose_launch_steam_api_init(app, dir);
+            if boundary != launch::SteamApiInitBoundary::NativeLinux {
+                tracing::info!(
+                    app_id,
+                    app_name = %app.name,
+                    mode = ?mode,
+                    steam_api_boundary = ?boundary,
+                    detail = boundary.summary(),
+                    "Proton SteamAPI_Init boundary diagnosis"
+                );
+            }
+        }
         sink(Event::LaunchMode { app_id, mode: mode.clone() });
         sink(Event::GameLaunching { app_id });
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
