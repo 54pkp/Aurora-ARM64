@@ -939,33 +939,39 @@ fn home_row(
         .map(|(id, row)| (*id, *row))
 }
 
-fn home_steam_skin(
-    bp: &mut BigPicture,
-    ui: &mut Ui,
+fn build_home_model(
+    bp: &BigPicture,
     f: &mut Frame,
-    top: f32,
     installed: Option<&InstalledRows>,
     recent: &[(AppId, String, u64)],
     hidden: &std::collections::BTreeSet<AppId>,
-) -> f32 {
-    use super::steam_skin_library as ssl;
+) -> super::steam_ui::home::HomeModel {
+    use super::steam_ui::home::{
+        HomeCarouselCard, HomeFriendCard, HomeModel, HomeNewsCard, HomeRecommendedCard,
+    };
 
-    bp.set_header_bg_opacity(scroll_header_bg_opacity(f.view.top() - top));
-
-    let s = f.s;
-    let mut y = top + 12.0 * s;
-    let mut manage = None;
     let playing = f.app.state.playing;
+    let friend_list = f.app.state.friend_list();
+
+    // Count friends currently playing each AppId for the focused-card metadata band.
+    let mut friends_playing_by_app: std::collections::HashMap<AppId, usize> =
+        std::collections::HashMap::new();
+    for p in &friend_list {
+        if let Some(gid) = p.game_app_id.filter(|&id| id != 0) {
+            *friends_playing_by_app.entry(gid).or_insert(0) += 1;
+        }
+    }
 
     // Build unified Recent Games carousel: running/hero game first, then recent history.
-    let mut carousel: Vec<(AppId, String, u64, bool, bool)> = Vec::new();
+    let mut raw_carousel: Vec<(AppId, String, u64, bool)> = Vec::new();
     let hero_first: Option<(AppId, String, u64, bool)> = playing
         .and_then(|pid| {
             if is_soundtrack_app(&f.app.state, &f.app.local, pid) {
                 return None;
             }
             let inst = f.app.local.games.iter().find(|g| g.app_id == pid);
-            let history = crate::offline_ui::play_history(&f.app.state, &f.app.local.accounts, pid, inst);
+            let history =
+                crate::offline_ui::play_history(&f.app.state, &f.app.local.accounts, pid, inst);
             let name = f
                 .app
                 .state
@@ -979,126 +985,33 @@ fn home_steam_skin(
             let rows = installed?;
             let (_id, row) = home_row(rows, recent, hidden, &f.app.state, &f.app.local)?;
             let g = folder_rows(f.app).get(row)?;
-            let history = crate::offline_ui::play_history(&f.app.state, &f.app.local.accounts, g.app_id, Some(g));
+            let history =
+                crate::offline_ui::play_history(&f.app.state, &f.app.local.accounts, g.app_id, Some(g));
             Some((g.app_id, g.name.clone(), history.last.unwrap_or(0), false))
         });
 
     let first = hero_first.as_ref().map(|h| h.0);
-    if let Some((id, name, last_played, is_running)) = hero_first {
-        let is_inst = installed.is_some_and(|rows| rows.contains_key(&id));
-        carousel.push((id, name, last_played, is_inst, is_running));
+    if let Some(entry) = hero_first {
+        raw_carousel.push(entry);
     }
     for (id, name, last_played) in recent.iter().take(20) {
-        if carousel.iter().any(|c| c.0 == *id) {
+        if raw_carousel.iter().any(|c| c.0 == *id) {
             continue;
         }
-        let is_inst = installed.is_some_and(|rows| rows.contains_key(id));
-        carousel.push((*id, name.clone(), *last_played, is_inst, false));
+        raw_carousel.push((*id, name.clone(), *last_played, false));
     }
 
-    // Paint #141a21 Steam Game Mode viewport base.
-    let vp_fill = Rect::from_min_size(pos2(f.view.left(), top), vec2(f.view.width(), f.view.height().max(720.0 * s)));
-    ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, ssl::STEAM_VIEWPORT_BG);
-
-    if carousel.is_empty() {
-        if installed.is_none() {
-            empty(bp, ui, f, y, icons::BOOKS, t!("Checking install folders…"), "", None);
-        } else if let Some(go) = empty(
-            bp,
-            ui,
-            f,
-            y,
-            icons::BOOKS,
-            t!("Nothing installed yet"),
-            t!("Install a game from your library to see it here."),
-            Some((icons::BOOKS, t!("Go to your library"))),
-        ) && go
-        {
-            bp.switch_tab(Tab::Library, f.now, true);
-        }
-        return y - top + 480.0 * s;
-    }
-
-    // Determine currently focused carousel card so the ambient blurred backdrop tracks it.
-    let focused_idx = carousel
-        .iter()
+    let carousel: Vec<HomeCarouselCard> = raw_carousel
+        .into_iter()
         .enumerate()
-        .position(|(i, (id, ..))| {
-            let fid = if i == 0 { Id::unique(("bp-home-main", *id)) } else { Id::unique(("bp-recent", *id)) };
-            bp.focus.current == Some(fid)
-        })
-        .unwrap_or(0);
-    let focused_id = carousel[focused_idx].0;
-    bp.bg_want = Some(focused_id);
-
-    // Ambient blurred hero art fading linearly to #141a21.
-    let bg_hero = art::hero(focused_id);
-    let bg_header = art::header(focused_id);
-    let backdrop_rect = Rect::from_min_size(
-        pos2(f.view.left(), top),
-        vec2(f.view.width(), (f.view.height() * 0.62).max(340.0 * s)),
-    );
-    ssl::paint_blurred_scrim_backdrop(ui, backdrop_rect, &[&bg_hero, &bg_header], ssl::STEAM_INSTALL_BLUE);
-
-    let carousel_vp = Rect::from_min_size(
-        pos2(f.view.left(), y),
-        vec2(f.view.width(), (f.view.height() * 0.56).max(320.0 * s)),
-    );
-    let cfg = ssl::RecentCarouselConfig {
-        side_margin: (f.pad / s.max(0.5)).max(24.0),
-        top_offset: 6.0,
-        header_height: 30.0,
-        header_gap: 12.0,
-        card_gap: 16.0,
-        hero_aspect: ssl::HeroAspectMode::Wide16x9,
-        card_rounding: 2.0,
-        ui_scale: s,
-    };
-    let reduced_motion = f.app.prefs.bigpicture_instant_menus;
-    let expand_dur = if reduced_motion { 0.0_f32 } else { 0.16_f32 };
-    let focused_focus_id = if focused_idx == 0 {
-        Id::unique(("bp-home-main", focused_id))
-    } else {
-        Id::unique(("bp-recent", focused_id))
-    };
-    let focus_expand_t = ui.ctx().animate_bool_with_time(
-        focused_focus_id.with("steam-home-expand"),
-        bp.focus.current == Some(focused_focus_id) || focused_idx == 0,
-        expand_dur,
-    );
-    let layout = ssl::compute_recent_carousel_layout(carousel_vp, carousel.len(), focused_idx, focus_expand_t, &cfg);
-
-    let section_title = t!("Recently played");
-    ui.painter().text(
-        layout.header_rect.left_center(),
-        Align2::LEFT_CENTER,
-        section_title,
-        w::font_bold(22.0 * s),
-        ssl::STEAM_TEXT_PRIMARY,
-    );
-
-    let clip = ui.clip_rect();
-    for card in &layout.cards {
-        let (id, ref name, last_played, is_inst, is_running) = carousel[card.index];
-        let focus_id = if card.index == 0 {
-            Id::unique(("bp-home-main", id))
-        } else {
-            Id::unique(("bp-recent", id))
-        };
-        if card.index == 0 {
-            bp.preferred = Some(focus_id);
-        }
-        let hit = bp.focus.item(ui, focus_id, card.base_rect, clip, Place::Page);
-        if hit.focused {
-            bp.focus.hide_ring();
-        }
-        if card.base_rect.right() > clip.left() - 60.0 * s && card.base_rect.left() < clip.right() + 60.0 * s {
-            let hero_u = art::hero(id);
-            let header_u = art::header(id);
-            let cap_u = art::capsule(id);
-            let wide_urls = [hero_u.as_str(), header_u.as_str()];
-            let portrait_urls = [cap_u.as_str(), header_u.as_str()];
-            let subtitle = if is_running {
+        .map(|(i, (app_id, title, last_played, running))| {
+            let is_inst = installed.is_some_and(|rows| rows.contains_key(&app_id));
+            let focus_id = if i == 0 {
+                Id::unique(("bp-home-main", app_id))
+            } else {
+                Id::unique(("bp-recent", app_id))
+            };
+            let status_label = if running {
                 t!("NOW PLAYING").to_string()
             } else if last_played > 0 {
                 ui::ago(last_played)
@@ -1107,104 +1020,125 @@ fn home_steam_skin(
             } else {
                 String::new()
             };
-            let deck_compat = f
-                .app
-                .state
-                .apps
-                .as_ref()
-                .and_then(|apps| apps.get(&id))
-                .map_or(ssl::DeckCompatBadge::Unknown, |a| deck_compat_from_rating(a.deck));
-            let item = ssl::RecentCarouselItem {
-                title: name,
-                subtitle: &subtitle,
-                wide_hero_urls: &wide_urls,
-                portrait_urls: &portrait_urls,
+            HomeCarouselCard {
+                app_id,
+                focus_id,
+                title,
+                status_label,
                 installed: is_inst,
-                running: is_running,
-                deck_compat,
-            };
-            let card_focus_t = ui.ctx().animate_bool_with_time(
-                focus_id.with("steam-home-glow"),
-                hit.focused,
-                expand_dur,
-            );
-            ssl::paint_recent_carousel_card(
-                ui,
-                card,
-                &item,
-                card_focus_t,
-                cfg.card_rounding,
-                s,
-            );
-        }
-        if hit.focused && !hit.activated && hit.response.is_some() && !is_soundtrack_app(&f.app.state, &f.app.local, id) {
-            manage = Some((focus_id, id));
-        }
-        if hit.activated {
-            open_game(bp, f, id);
-        }
-    }
-
-    y = layout.strip_rect.bottom() + 26.0 * s;
-
-    if f.app.shared_flags().lock().unwrap_or_else(|e| e.into_inner()).show_whats_new {
-        whats_new(bp, ui, f, &mut y, first, recent);
-    }
-
-    // SGM-07: "Friends playing now" shelf (live in-game friends).
-    let friends_playing: Vec<(model::SteamId, AppId, String, String)> = f
-        .app
-        .state
-        .friend_list()
-        .into_iter()
-        .filter_map(|p| {
-            let gid = p.game_app_id.filter(|&id| id != 0)?;
-            let game_name = p
-                .game_name
-                .clone()
-                .or_else(|| f.app.state.app_name(gid).map(String::from))
-                .unwrap_or_else(|| format!("App {gid}"));
-            Some((p.steam_id, gid, p.name.clone(), game_name))
-        })
-        .take(12)
-        .collect();
-    if !friends_playing.is_empty() {
-        heading(ui, f, &mut y, t!("Friends playing now"));
-        let tile = vec2(280.0 * s, 158.0 * s);
-        let tiles = shelf(bp, ui, f, &mut y, "steam-home-friends-playing", friends_playing.len(), tile, |i| {
-            Id::unique(("bp-home-fp", friends_playing[i].0, friends_playing[i].1))
-        });
-        for (i, r, hit) in tiles {
-            let (sid, gid, ref fname, ref gname) = friends_playing[i];
-            let header_u = art::header(gid);
-            let cap_u = art::capsule(gid);
-            wide(bp, ui, f, r, &hit, i, &[&header_u, &cap_u], fname, gname, ssl::STEAM_PLAY_GREEN);
-            if hit.activated {
-                let owns = f.app.state.apps.as_ref().is_some_and(|apps| apps.contains_key(&gid));
-                if owns {
-                    open_game(bp, f, gid);
-                } else {
-                    bp.open(Page::Friend(sid), f.now);
-                }
+                running,
+                soundtrack: is_soundtrack_app(&f.app.state, &f.app.local, app_id),
+                friends_playing: friends_playing_by_app.get(&app_id).copied().unwrap_or(0),
             }
-        }
-        y += 26.0 * s;
-    }
+        })
+        .collect();
 
-    // SGM-07: "Play next" shelf powered by client::store_recs::build_play_next_candidates (Contract B4).
+    // Tab 1: What's New posts via existing library aggregator.
+    let show_whats_new = f
+        .app
+        .shared_flags()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .show_whats_new;
+    let (news_loading, news) = if show_whats_new {
+        let mut ids: Vec<AppId> = first.into_iter().collect();
+        ids.extend(recent.iter().map(|g| g.0).filter(|id| Some(*id) != first));
+        let (posts, loading) =
+            with_library(f.app, f.actions, |lib, _| lib.whats_new_posts(&ids)).unwrap_or_default();
+        let now_ts = now_unix();
+        let cards = posts
+            .into_iter()
+            .take(12)
+            .map(|(app_id, post_index, e)| {
+                let game = f.app.state.app_name(app_id).unwrap_or_default().to_string();
+                let age = now_ts.saturating_sub(e.time) / 86_400;
+                let when = match age {
+                    0 => t!("Today").to_string(),
+                    1 => t!("Yesterday").to_string(),
+                    _ => ui::date(e.time),
+                };
+                let source_meta = if game.is_empty() {
+                    when
+                } else {
+                    format!("{game} · {when}")
+                };
+                let mut image_urls = Vec::with_capacity(3);
+                if let Some(u) = e.capsule {
+                    image_urls.push(u);
+                }
+                if let Some(u) = e.header {
+                    image_urls.push(u);
+                }
+                image_urls.push(art::header(app_id));
+                HomeNewsCard {
+                    app_id,
+                    post_index,
+                    title: e.title,
+                    source_meta,
+                    image_urls,
+                }
+            })
+            .collect();
+        (loading, cards)
+    } else {
+        (false, Vec::new())
+    };
+
+    // Tab 2: Online & in-game friends.
+    let mut online_friends: Vec<&model::Persona> = friend_list
+        .iter()
+        .filter(|p| p.in_game() || !matches!(p.state, PersonaState::Offline | PersonaState::Invisible))
+        .collect();
+    let online_friends_count = online_friends.len();
+    online_friends.sort_by(|a, b| {
+        b.in_game()
+            .cmp(&a.in_game())
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.steam_id.cmp(&b.steam_id))
+    });
+    let friends: Vec<HomeFriendCard> = online_friends
+        .into_iter()
+        .take(16)
+        .map(|p| {
+            let game_app_id = p.game_app_id.filter(|&id| id != 0);
+            let owns_game = game_app_id.is_some_and(|gid| {
+                f.app.state.apps.as_ref().is_some_and(|apps| apps.contains_key(&gid))
+            });
+            let status_text = if let Some(gid) = game_app_id {
+                p.game_name
+                    .clone()
+                    .or_else(|| f.app.state.app_name(gid).map(String::from))
+                    .unwrap_or_else(|| crate::shell::status_text(&f.app.state, p))
+            } else {
+                crate::shell::status_text(&f.app.state, p)
+            };
+            HomeFriendCard {
+                steam_id: p.steam_id,
+                name: p.name.clone(),
+                status_text,
+                game_app_id,
+                owns_game,
+                avatar_hash: p.avatar_hash.clone(),
+                in_game: p.in_game(),
+            }
+        })
+        .collect();
+
+    // Tab 3: Play Next (owned unplayed/installed) + Steam Store recommendations.
     let owned_for_play_next: Vec<(AppId, u32, bool)> = f
         .app
         .state
         .apps
         .as_ref()
         .map(|apps| {
-            let history_map: std::collections::HashMap<AppId, u32> = match f.app.state.player_games.get(&f.app.state.steam_id) {
-                Some(Ok(list)) => list
-                    .iter()
-                    .map(|g| (g.app_id, g.playtime_minutes.min(u32::MAX as u64) as u32))
-                    .collect(),
-                _ => Default::default(),
-            };
+            let history_map: std::collections::HashMap<AppId, u32> =
+                match f.app.state.player_games.get(&f.app.state.steam_id) {
+                    Some(Ok(list)) => list
+                        .iter()
+                        .map(|g| (g.app_id, g.playtime_minutes.min(u32::MAX as u64) as u32))
+                        .collect(),
+                    _ => Default::default(),
+                };
             apps.values()
                 .filter(|a| {
                     !a.is_dlc()
@@ -1220,75 +1154,100 @@ fn home_steam_skin(
                 .collect()
         })
         .unwrap_or_default();
-    let play_next = client::store_recs::build_play_next_candidates(&owned_for_play_next, 12);
-    if !play_next.is_empty() {
-        heading(ui, f, &mut y, t!("Play next"));
-        let tile = vec2(170.0 * s, 255.0 * s);
-        let tiles = shelf(bp, ui, f, &mut y, "steam-home-play-next", play_next.len(), tile, |i| {
-            Id::unique(("bp-home-playnext", play_next[i].app_id))
+    let play_next = client::store_recs::build_play_next_candidates(&owned_for_play_next, 8);
+    let mut recommended: Vec<HomeRecommendedCard> = Vec::with_capacity(16);
+    for cand in play_next {
+        let aid = cand.app_id;
+        let title = f
+            .app
+            .state
+            .app_name(aid)
+            .map(String::from)
+            .unwrap_or_else(|| format!("App {aid}"));
+        let is_inst = installed.is_some_and(|rows| rows.contains_key(&aid));
+        let subtitle = if is_inst {
+            t!("Installed").to_string()
+        } else {
+            t!("Not installed").to_string()
+        };
+        recommended.push(HomeRecommendedCard {
+            app_id: aid,
+            title,
+            subtitle,
+            owned_play_next: true,
         });
-        for (i, r, hit) in tiles {
-            let aid = play_next[i].app_id;
-            let title = f
-                .app
-                .state
-                .app_name(aid)
-                .map(String::from)
-                .unwrap_or_else(|| format!("App {aid}"));
-            let is_inst = installed.is_some_and(|rows| rows.contains_key(&aid));
-            let caption = if is_inst { t!("Installed") } else { t!("Not installed") };
-            capsule(bp, ui, f, r, &hit, i, aid, &title, caption, false);
-            if hit.activated {
-                open_game(bp, f, aid);
-            }
-        }
-        y += 26.0 * s;
     }
-
-    // SGM-07: "Recommended for you" shelf from Steam store recommendations.
-    let mut rec_ids: Vec<AppId> = Vec::new();
     if let Some(recs) = f.app.state.store_recs.as_ref() {
+        let mut store_ids: Vec<AppId> = Vec::new();
         if let Some((_, ml_ids)) = recs.queues.iter().find(|(k, _)| k == "ml") {
             for &aid in ml_ids {
-                if aid != 0 && !rec_ids.contains(&aid) {
-                    rec_ids.push(aid);
+                if aid != 0 && !store_ids.contains(&aid) {
+                    store_ids.push(aid);
                 }
             }
         }
         for &(aid, _) in &recs.friends {
-            if aid != 0 && !rec_ids.contains(&aid) {
-                rec_ids.push(aid);
+            if aid != 0 && !store_ids.contains(&aid) {
+                store_ids.push(aid);
             }
         }
-    }
-    rec_ids.truncate(12);
-    if !rec_ids.is_empty() {
-        heading(ui, f, &mut y, t!("Recommended for you"));
-        let tile = vec2(280.0 * s, 158.0 * s);
-        let tiles = shelf(bp, ui, f, &mut y, "steam-home-recs", rec_ids.len(), tile, |i| {
-            Id::unique(("bp-home-rec", rec_ids[i]))
-        });
-        for (i, r, hit) in tiles {
-            let aid = rec_ids[i];
+        for aid in store_ids.into_iter().take(12) {
+            if recommended.iter().any(|r| r.app_id == aid) {
+                continue;
+            }
             let title = f
                 .app
                 .state
                 .app_name(aid)
                 .map(String::from)
                 .unwrap_or_else(|| format!("App {aid}"));
-            let header_u = art::header(aid);
-            let cap_u = art::capsule(aid);
-            wide(bp, ui, f, r, &hit, i, &[&header_u, &cap_u], &title, t!("Store page"), ssl::STEAM_TEXT_SECONDARY);
-            if hit.activated {
-                bp.open(Page::StoreApp(aid), f.now);
-            }
+            recommended.push(HomeRecommendedCard {
+                app_id: aid,
+                title,
+                subtitle: t!("Store page").to_string(),
+                owned_play_next: false,
+            });
         }
-        y += 26.0 * s;
     }
 
-    let target = manage.filter(|_| ui.is_enabled() && !f.app.demo && bp.menu.is_none() && bp.quick_access.is_none());
-    home_manage(bp, &f.app.state, target, installed, f.y, f.now);
-    y - top + 40.0 * s
+    HomeModel {
+        installed_ready: installed.is_some(),
+        carousel,
+        active_tab: bp.steam_home_tab,
+        show_whats_new,
+        news_loading,
+        news,
+        online_friends_count,
+        friends,
+        recommended,
+    }
+}
+
+fn apply_home_action(
+    bp: &mut BigPicture,
+    f: &mut Frame,
+    action: super::steam_ui::home::HomeAction,
+) {
+    use super::steam_ui::home::HomeAction;
+    match action {
+        HomeAction::OpenGame(id) => open_game(bp, f, id),
+        HomeAction::OpenLibrary => bp.switch_tab(Tab::Library, f.now, true),
+        HomeAction::SelectTab(tab) => {
+            if bp.steam_home_tab != tab {
+                bp.steam_home_tab = tab;
+                let policy = super::nav_sound::PlaybackPolicy {
+                    ui_nav_sounds: f.app.prefs.ui_nav_sounds,
+                    do_not_disturb: f.app.prefs.do_not_disturb,
+                    system_muted: bp.sys_status.volume_muted,
+                    volume_percent: bp.sys_status.volume_percent,
+                };
+                super::nav_sound::play_with_policy(super::nav_sound::Cue::TabSwitch, policy);
+            }
+        }
+        HomeAction::OpenNews(id, idx) => bp.open(Page::News(id, idx), f.now),
+        HomeAction::OpenFriend(sid) => bp.open(Page::Friend(sid), f.now),
+        HomeAction::OpenStoreApp(id) => bp.open(Page::StoreApp(id), f.now),
+    }
 }
 
 fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
@@ -1299,8 +1258,21 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let folders = check_folders(ui, f.app);
     let installed = folders.ready.get();
     let recent = cached_recent_games(ui, f.app, &hidden);
-    if is_steam_skin(ui.ctx()) {
-        return home_steam_skin(bp, ui, f, top, installed, &recent, &hidden);
+    if bp.is_steam_skin() {
+        let model = build_home_model(bp, f, installed, &recent, &hidden);
+        let (height, action) = super::steam_ui::home::draw(bp, ui, f, top, &model);
+        if let Some(act) = action {
+            apply_home_action(bp, f, act);
+        }
+        let target = model.focused_manage_target(bp.focus.current).filter(|_| {
+            action.is_none()
+                && ui.is_enabled()
+                && !f.app.demo
+                && bp.menu.is_none()
+                && bp.quick_access.is_none()
+        });
+        home_manage(bp, &f.app.state, target, installed, f.y, f.now);
+        return height;
     }
     // Prioritize a currently running game as hero, then most recently played installed game.
     let playing = f.app.state.playing;
@@ -10038,24 +10010,25 @@ mod steam_skin_screens_tests {
     #[test]
     fn steam_home_carousel_and_detail_hero_geometry_invariants() {
         let vp = ssl::ViewportMetrics::handheld_1080p_150().logical_rect();
-        let carousel = ssl::compute_recent_carousel_layout(
-            vp,
-            5,
-            0,
-            1.0,
-            &ssl::RecentCarouselConfig {
-                hero_aspect: ssl::HeroAspectMode::Wide16x9,
-                card_rounding: 2.0,
-                ..Default::default()
-            },
-        );
-        assert_eq!(carousel.cards.len(), 5);
-        assert!(carousel.cards[0].is_wide_hero);
-        assert!(carousel.cards[0].base_rect.width() > carousel.cards[1].base_rect.width());
-        for neighbor in &carousel.cards[1..] {
-            let ratio = neighbor.base_rect.width() / neighbor.base_rect.height();
-            assert!((ratio - ssl::CAPSULE_PORTRAIT_RATIO).abs() < 1e-3);
+        let carousel = super::super::steam_ui::home::compute_home_carousel_layout(vp, 40.0, 5, 0.0, 1.0);
+        // 5 recent games + tail GoToLibrary tile.
+        assert_eq!(carousel.cards.len(), 6);
+        assert!(carousel.cards[0].is_featured_wide);
+        assert!(!carousel.cards[0].is_go_to_library);
+        let featured_ratio = carousel.cards[0].rect.width() / carousel.cards[0].rect.height();
+        assert!((featured_ratio - super::super::steam_skin::SpMetrics::HOME_FEATURED_ASPECT).abs() < 1e-4);
+        assert!(carousel.featured_separator.is_some());
+        assert!(carousel.cards[0].rect.width() > carousel.cards[1].rect.width());
+        for neighbor in &carousel.cards[1..5] {
+            assert!(!neighbor.is_featured_wide);
+            assert!(!neighbor.is_go_to_library);
+            let ratio = neighbor.rect.width() / neighbor.rect.height();
+            assert!((ratio - super::super::steam_skin::SpMetrics::CAPSULE_PORTRAIT_ASPECT).abs() < 1e-4);
         }
+        let tail = &carousel.cards[5];
+        assert!(tail.is_go_to_library);
+        let tail_ratio = tail.rect.width() / tail.rect.height();
+        assert!((tail_ratio - super::super::steam_skin::SpMetrics::CAPSULE_PORTRAIT_ASPECT).abs() < 1e-4);
 
         let detail = ssd::compute_detail_layout(vp);
         let hero_frac = detail.hero_banner.height() / vp.height();

@@ -1679,7 +1679,7 @@ mod tests {
             ctx.data_mut(|d| {
                 d.insert_temp(
                     Id::unique("aurora_active_skin"),
-                    super::super::steam_skin_switch::ActiveSkin::SteamGameMode,
+                    crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
                 );
             });
             paint::set_reduced_motion_ctx(&ctx, true);

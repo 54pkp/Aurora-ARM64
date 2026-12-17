@@ -820,6 +820,8 @@ impl Drawer {
                 y: false,
                 lt: false,
                 rt: false,
+                lb: false,
+                rb: false,
                 stick_scroll: 0.0,
             };
             if bp.menu.is_some() {

@@ -454,6 +454,10 @@ pub struct BigPicture {
     /// The game whose art the background should show this frame.
     bg_want: Option<AppId>,
     game_backdrop: Option<String>,
+    /// Active lower 3-tab selection on the SteamOS Game Mode Home screen (`What's New` / `Friends` / `Recommended`).
+    pub(crate) steam_home_tab: steam_ui::home::HomeTab,
+    /// Cached ambient blurred hero backdrop URI for SteamOS Home (released on leaving Home).
+    pub(crate) home_backdrop: Option<String>,
     /// Outstanding achievement requests, released on reply so evicted lists can reload.
     asked: HashSet<AppId>,
     /// Sliding highlight under the selected tab.
@@ -1158,6 +1162,9 @@ impl BigPicture {
         shortcuts::close_picker(self);
         self.settings.stop_input_test();
         if let Some(uri) = self.game_backdrop.take() {
+            ctx.forget_image(&uri);
+        }
+        if let Some(uri) = self.home_backdrop.take() {
             ctx.forget_image(&uri);
         }
         let was_active = std::mem::replace(&mut self.active, false);
@@ -2152,6 +2159,9 @@ pub struct Frame<'a> {
     pub y: bool,
     pub lt: bool,
     pub rt: bool,
+    /// LB/RB shoulder presses forwarded to the active page when not consumed by global tab switching.
+    pub(crate) lb: bool,
+    pub(crate) rb: bool,
     /// Right-stick vertical scroll delta (positive = down) in logical pixels.
     pub stick_scroll: f32,
 }
@@ -2282,6 +2292,16 @@ impl BigPicture {
         let next = (self.tab.index() as isize + delta).rem_euclid(len) as usize;
         self.switch_tab(TABS[next], now, true);
         true
+    }
+
+    /// Routes `Press::Lb` (`delta = -1`) / `Press::Rb` (`delta = 1`).
+    /// Returns `(switched_global_tab, forward_to_page)`.
+    fn route_shoulder_press(&mut self, delta: isize, now: f64) -> (bool, bool) {
+        if self.handle_shoulder_tab_switch(delta, now) {
+            (true, false)
+        } else {
+            (false, true)
+        }
     }
 
     pub(crate) fn ensure_fullscreen(&mut self, ctx: &egui::Context, now: f64) {
@@ -2527,7 +2547,7 @@ impl BigPicture {
         let had_user_input = !presses.is_empty();
         let mut dir = None;
         let mut press = false;
-        let (mut x, mut y, mut lt, mut rt) = (false, false, false, false);
+        let (mut x, mut y, mut lt, mut rt, mut lb, mut rb) = (false, false, false, false, false, false);
         let mut stick_scroll = 0.0f32;
         let mut osk_input = osk::OskInput::default();
         if let Some(m) = &mut self.menu {
@@ -2671,13 +2691,19 @@ impl BigPicture {
                     }
                     Press::Scroll(delta) => stick_scroll += delta as f32 * 110.0 * s,
                     Press::Lb => {
-                        if self.handle_shoulder_tab_switch(-1, now) {
+                        let (switched, forward) = self.route_shoulder_press(-1, now);
+                        if switched {
                             nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, nav_sounds);
+                        } else if forward {
+                            lb = true;
                         }
                     }
                     Press::Rb => {
-                        if self.handle_shoulder_tab_switch(1, now) {
+                        let (switched, forward) = self.route_shoulder_press(1, now);
+                        if switched {
                             nav_sound::play_with_policy(nav_sound::Cue::TabSwitch, nav_sounds);
+                        } else if forward {
+                            rb = true;
                         }
                     }
                     Press::Start | Press::Guide => {
@@ -2706,7 +2732,7 @@ impl BigPicture {
             press = false;
             // A back/shoulder press can land on an actionable page.
             // Never replay shortcuts collected for the previous page.
-            (x, y, lt, rt) = (false, false, false, false);
+            (x, y, lt, rt, lb, rb) = (false, false, false, false, false, false);
             stick_scroll = 0.0;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2890,7 +2916,7 @@ impl BigPicture {
         ));
         let visible_h = page_view.height();
         let pad = side_pad(screen, s, self.deck_mode(), layout_zoom(ui.ctx()));
-        let mut f = Frame { app, actions, t: t.clone(), s, view: page_view, pad, now, x, y, lt, rt, stick_scroll };
+        let mut f = Frame { app, actions, t: t.clone(), s, view: page_view, pad, now, x, y, lt, rt, lb, rb, stick_scroll };
 
         self.background(ui, &f);
         self.osk.field_rect = None;
@@ -3163,6 +3189,11 @@ impl BigPicture {
         let screen = ui.max_rect();
         let p = ui.painter().clone();
         self.paint_backdrop(ui, t, screen);
+        if !self.is_steam_skin() || self.page() != Page::Tab(Tab::Home) {
+            if let Some(uri) = self.home_backdrop.take() {
+                ui.ctx().forget_image(&uri);
+            }
+        }
 
         let profile_id = match self.page() {
             Page::Profile(id)
@@ -4834,6 +4865,27 @@ mod layout_tests {
         assert!(bp.handle_shoulder_tab_switch(1, 3.0));
         assert_eq!(bp.tab, Tab::Library);
         assert!(bp.handle_shoulder_tab_switch(-1, 4.0));
+        assert_eq!(bp.tab, Tab::Home);
+    }
+
+    #[test]
+    fn steam_skin_routes_lb_rb_to_frame_instead_of_global_tabs() {
+        let mut bp = BigPicture::default();
+        bp.tab = Tab::Home;
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+
+        // SteamGameMode: LB/RB do NOT switch global Tab; they forward to Frame::{lb, rb}.
+        assert_eq!(bp.route_shoulder_press(1, 1.0), (false, true));
+        assert_eq!(bp.tab, Tab::Home);
+        assert_eq!(bp.route_shoulder_press(-1, 2.0), (false, true));
+        assert_eq!(bp.tab, Tab::Home);
+        assert_eq!(bp.steam_home_tab, steam_ui::home::HomeTab::WhatsNew);
+
+        // AuroraDefault: LB/RB switch global Tab and do NOT forward to Frame::{lb, rb}.
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::AuroraDefault);
+        assert_eq!(bp.route_shoulder_press(1, 3.0), (true, false));
+        assert_eq!(bp.tab, Tab::Library);
+        assert_eq!(bp.route_shoulder_press(-1, 4.0), (true, false));
         assert_eq!(bp.tab, Tab::Home);
     }
 

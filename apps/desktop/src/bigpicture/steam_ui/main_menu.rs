@@ -788,10 +788,8 @@ mod tests {
         // Verify running game section renders strictly above the running-apps divider and Home row.
         let ctx = egui::Context::default();
         let drawer_screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 680.0));
-        let mut focus = Focus {
-            current: Some(main_menu_item_id("resume-game")),
-            ..Default::default()
-        };
+        let mut focus = Focus::default();
+        focus.current = Some(main_menu_item_id("resume-game"));
         let mut scroll = Scroller::default();
         let model = MainMenuModel {
             active_route: MainMenuRoute::Home,
@@ -870,10 +868,8 @@ mod tests {
         let drawer_screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 680.0));
         let model = sample_idle_model(MainMenuRoute::Home);
 
-        let mut focus = Focus {
-            current: Some(main_menu_item_id("home")),
-            ..Default::default()
-        };
+        let mut focus = Focus::default();
+        focus.current = Some(main_menu_item_id("home"));
         let mut scroll = Scroller::default();
 
         // Frame 1: idle draw preserves `menu_id("home")` focus and emits zero profile/exit clutter.
