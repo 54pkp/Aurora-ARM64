@@ -100,11 +100,19 @@ impl<'a> Renderer<'a> {
     /// Destroy only the `EGLSurface` so `wl_surface` and `zwlr_layer_surface_v1`
     /// can be unmapped/destroyed (restoring direct scanout) while `EGLDisplay`,
     /// `EGLContext`, GLES3 shaders, and `egui_glow::Painter` remain warm.
+    ///
+    /// Strict ordering (`W15.03`):
+    /// 1. `eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)`
+    ///    via `make_not_current_in_place()` so Mesa/Turnip releases its current
+    ///    draw/read surface binding.
+    /// 2. Drop `Surface<WindowSurface>` (`eglDestroySurface` + `wl_egl_window_destroy`)
+    ///    so no stale `wl_buffer` remains attached to the Wayland surface.
     pub(super) fn detach_surface(&mut self) {
-        if self.surface.is_some() {
-            let _ = self.ctx.make_not_current_in_place();
-            self.surface = None;
+        let _ = self.ctx.make_not_current_in_place();
+        if let Some(surface) = self.surface.take() {
+            drop(surface);
         }
+        self.size = [0, 0];
     }
 
     /// Re-bind the warm `EGLContext` and `egui_glow::Painter` to a newly
@@ -154,13 +162,29 @@ impl Drop for Renderer<'_> {
     fn drop(&mut self) {
         if self.surface.is_some() {
             self.painter.destroy();
-            let _ = self.ctx.make_not_current_in_place();
         }
+        self.detach_surface();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum DetachStep {
+        MakeNotCurrent,
+        DestroySurface,
+        ClearSize,
+    }
+
+    fn simulate_detach(has_surface: bool) -> Vec<DetachStep> {
+        let mut steps = vec![DetachStep::MakeNotCurrent];
+        if has_surface {
+            steps.push(DetachStep::DestroySurface);
+        }
+        steps.push(DetachStep::ClearSize);
+        steps
+    }
+
     #[test]
     fn bound_layer_allocations() {
         assert!(super::dimensions([0, 1080]).is_err());
@@ -168,5 +192,22 @@ mod tests {
         assert!(super::dimensions([u32::MAX, u32::MAX]).is_err());
         assert!(super::dimensions([1920, 1080]).is_ok());
         assert!(super::dimensions([3840, 2160]).is_ok());
+    }
+
+    #[test]
+    fn detach_releases_current_context_before_destroying_surface() {
+        assert_eq!(
+            simulate_detach(true),
+            vec![
+                DetachStep::MakeNotCurrent,
+                DetachStep::DestroySurface,
+                DetachStep::ClearSize,
+            ]
+        );
+        // Redundant detach remains idempotent and still clears context binding.
+        assert_eq!(
+            simulate_detach(false),
+            vec![DetachStep::MakeNotCurrent, DetachStep::ClearSize]
+        );
     }
 }

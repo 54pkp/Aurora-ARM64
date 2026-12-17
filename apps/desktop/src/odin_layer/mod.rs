@@ -116,6 +116,7 @@ impl Host {
             trace,
             sender,
             repaint: Wake::new(&repaint),
+            phase: WorkerPhase::Active,
             closed: false,
             size: None,
             clock_id: None,
@@ -166,11 +167,19 @@ impl Drop for Host {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerPhase {
+    Active,
+    Teardown,
+    Parked,
+}
+
 struct State {
     // A signed-out, synthetic menu can report phase names, never input.
     trace: bool,
     sender: Sender<Message>,
     repaint: Wake,
+    phase: WorkerPhase,
     closed: bool,
     size: Option<[u32; 2]>,
     clock_id: Option<u32>,
@@ -208,6 +217,9 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
             layer::Event::Closed => state.closed = true,
             layer::Event::Configure { serial, width, height } => {
                 layer.ack_configure(serial);
+                if state.phase != WorkerPhase::Active {
+                    return;
+                }
                 if state.trace { eprintln!("aurora-layer-step: ack"); }
                 // The layer anchors to all edges. A zero dimension leaves
                 // that choice to the client. Prefer the previous size then.
@@ -239,6 +251,9 @@ impl Dispatch<wl_callback::WlCallback, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if state.phase != WorkerPhase::Active {
+            return;
+        }
         if state.trace { eprintln!("aurora-layer-step: frame_done"); }
         state.send(Message::Ready);
     }
@@ -307,6 +322,7 @@ fn worker(
     let mut presentation: Option<Option<wp_presentation::WpPresentation>> = None;
 
     'session: loop {
+        state.phase = WorkerPhase::Active;
         state.closed = false;
         state.size = None;
         state.seat = Default::default();
@@ -404,20 +420,39 @@ fn worker(
                     shutdown = true;
                     break 'active;
                 }
+                // Drain the burst first so any queued Hide or Disconnect aborts
+                // stale Work::Render items without committing a buffer (W15.03/W15.04).
+                let mut pending = Vec::new();
+                let mut disconnected = false;
+                let mut has_hide = false;
                 loop {
-                    let frame = match frames.try_recv() {
+                    match frames.try_recv() {
                         Err(mpsc::TryRecvError::Empty) => break,
                         Err(mpsc::TryRecvError::Disconnected) => {
-                            shutdown = true;
-                            break 'active;
+                            disconnected = true;
+                            break;
                         }
-                        Ok(Work::Hide) => break 'active,
-                        Ok(Work::Show { trace }) => {
+                        Ok(Work::Hide) => has_hide = true,
+                        Ok(work) => pending.push(work),
+                    }
+                }
+                match classify_active_batch(disconnected, has_hide) {
+                    ActiveBatchAction::ShutdownWithoutCommit => {
+                        shutdown = true;
+                        break 'active;
+                    }
+                    ActiveBatchAction::HideWithoutCommit => break 'active,
+                    ActiveBatchAction::Process => {}
+                }
+                for work in pending {
+                    let frame = match work {
+                        Work::Hide => break 'active,
+                        Work::Show { trace } => {
                             state.trace = trace;
                             continue;
                         }
-                        Ok(Work::Render(frame)) => frame,
-                        Ok(Work::Commit(value)) => {
+                        Work::Render(frame) => frame,
+                        Work::Commit(value) => {
                             // A compositor that stops dispatching must not keep
                             // the pad captured. The barrier monitors cancellation
                             // and never waits indefinitely for a display.sync.
@@ -471,6 +506,7 @@ fn worker(
         // Release cursor and seat bindings before unmapping so Sway never keeps a
         // software cursor or exclusive keyboard grab over the fullscreen game
         // after multi-page menu return (W15.03/W15.04).
+        state.phase = WorkerPhase::Teardown;
         state.seat.release_on_close();
         if let Some(seat) = seat {
             seat.release();
@@ -505,14 +541,24 @@ fn worker(
 
         if !shutdown && warm && !state.closed {
             // Keep EGLDisplay, EGLContext, GLES3 shaders, and font atlas warm;
-            // destroy only EGLSurface + zwlr_layer_surface_v1 + wl_surface so
-            // hardware direct scanout resumes immediately.
+            // destroy EGLSurface + zwlr_layer_surface_v1 + wl_surface and drain
+            // pending surface release events via roundtrip so hardware direct
+            // scanout resumes immediately (W15.03/W15.04).
             if let Some(r) = &mut renderer {
                 r.detach_surface();
             }
             layer.destroy();
             surface.destroy();
-            conn.flush()?;
+            drop(layer);
+            drop(surface);
+            if teardown.roundtrip_after_destroy {
+                let _ = queue.roundtrip(state);
+            } else {
+                let _ = conn.flush();
+            }
+            state.size = None;
+            state.seat = Default::default();
+            state.phase = WorkerPhase::Parked;
             if presentation.is_some() {
                 mark_teardown("destroy");
             }
@@ -552,25 +598,47 @@ fn worker(
                     if wake.read(&mut buf)? == 0 {
                         break 'session;
                     }
+                    let mut outcome = ParkedOutcome::StayParked { ack_hidden: false };
                     loop {
                         match frames.try_recv() {
                             Err(mpsc::TryRecvError::Empty) => break,
-                            Err(mpsc::TryRecvError::Disconnected) => break 'session,
-                            Ok(Work::Show { trace }) => {
-                                state.trace = trace;
-                                break 'parked;
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                outcome = fold_parked_work(outcome, None);
+                                break;
                             }
-                            Ok(Work::Hide) => state.send(Message::Hidden),
-                            Ok(Work::Render(_)) | Ok(Work::Commit(_)) => {}
+                            Ok(work) => {
+                                outcome = fold_parked_work(outcome, Some(&work));
+                            }
+                        }
+                    }
+                    match outcome {
+                        ParkedOutcome::Exit => break 'session,
+                        ParkedOutcome::Wake { trace } => {
+                            state.trace = trace;
+                            break 'parked;
+                        }
+                        ParkedOutcome::StayParked { ack_hidden } => {
+                            if ack_hidden {
+                                state.send(Message::Hidden);
+                            }
                         }
                     }
                 }
             }
         } else {
+            if let Some(r) = &mut renderer {
+                r.detach_surface();
+            }
             renderer = None;
             layer.destroy();
             surface.destroy();
-            conn.flush()?;
+            drop(layer);
+            drop(surface);
+            if teardown.roundtrip_after_destroy {
+                let _ = queue.roundtrip(state);
+            } else {
+                let _ = conn.flush();
+            }
             if presentation.is_some() {
                 mark_teardown("destroy");
             }
@@ -622,10 +690,46 @@ impl SurfaceInputPolicy {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveBatchAction {
+    Process,
+    HideWithoutCommit,
+    ShutdownWithoutCommit,
+}
+
+fn classify_active_batch(disconnected: bool, has_hide: bool) -> ActiveBatchAction {
+    if disconnected {
+        ActiveBatchAction::ShutdownWithoutCommit
+    } else if has_hide {
+        ActiveBatchAction::HideWithoutCommit
+    } else {
+        ActiveBatchAction::Process
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParkedOutcome {
+    StayParked { ack_hidden: bool },
+    Wake { trace: bool },
+    Exit,
+}
+
+fn fold_parked_work(current: ParkedOutcome, item: Option<&Work>) -> ParkedOutcome {
+    match (current, item) {
+        (ParkedOutcome::Exit, _) | (_, None) => ParkedOutcome::Exit,
+        (_, Some(Work::Show { trace })) => ParkedOutcome::Wake { trace: *trace },
+        (_, Some(Work::Hide)) => ParkedOutcome::StayParked { ack_hidden: true },
+        // W15.03/W15.04: Drop stale renders/commits while parked without
+        // recreating wl_surface / zwlr_layer_surface_v1.
+        (other, Some(Work::Render(_) | Work::Commit(_))) => other,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TeardownPlan {
     release_interactivity_and_regions: bool,
     unmap_null_buffer: bool,
     commit_before_egl_drop: bool,
+    roundtrip_after_destroy: bool,
 }
 
 impl TeardownPlan {
@@ -635,12 +739,14 @@ impl TeardownPlan {
                 release_interactivity_and_regions: false,
                 unmap_null_buffer: false,
                 commit_before_egl_drop: false,
+                roundtrip_after_destroy: false,
             }
         } else {
             Self {
                 release_interactivity_and_regions: true,
                 unmap_null_buffer: has_buffer,
                 commit_before_egl_drop: true,
+                roundtrip_after_destroy: true,
             }
         }
     }
@@ -659,7 +765,20 @@ fn mark_teardown(stage: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{SurfaceInputPolicy, TeardownPlan};
+    use super::{
+        ActiveBatchAction, Frame, ParkedOutcome, SurfaceInputPolicy, TeardownPlan, Work,
+        classify_active_batch, fold_parked_work,
+    };
+
+    fn dummy_frame() -> Frame {
+        Frame {
+            layout_size: [1920, 1080],
+            ppp: 1.5,
+            primitives: std::sync::Arc::from([]),
+            textures: egui::TexturesDelta::default(),
+            probe_label: None,
+        }
+    }
 
     #[test]
     fn passive_toast_surface_sets_empty_input_region_and_skips_seat_and_keyboard_grab() {
@@ -700,25 +819,60 @@ mod tests {
                 release_interactivity_and_regions: true,
                 unmap_null_buffer: true,
                 commit_before_egl_drop: true,
+                roundtrip_after_destroy: true,
             }
         );
-        // Even if closed before first buffer swap, release interactivity/regions and commit.
+        // Even if closed before first buffer swap, release interactivity/regions, commit, and roundtrip.
         assert_eq!(
             TeardownPlan::for_surface(false, false),
             TeardownPlan {
                 release_interactivity_and_regions: true,
                 unmap_null_buffer: false,
                 commit_before_egl_drop: true,
+                roundtrip_after_destroy: true,
             }
         );
-        // If compositor already closed the layer surface, skip pre-destroy commits.
+        // If compositor already closed the layer surface, skip pre-destroy commits and roundtrip.
         assert_eq!(
             TeardownPlan::for_surface(true, true),
             TeardownPlan {
                 release_interactivity_and_regions: false,
                 unmap_null_buffer: false,
                 commit_before_egl_drop: false,
+                roundtrip_after_destroy: false,
             }
         );
+    }
+
+    #[test]
+    fn parked_work_drops_renders_and_suppresses_spurious_show_hide_bursts() {
+        let initial = ParkedOutcome::StayParked { ack_hidden: false };
+        // Stale Work::Render and Work::Commit while parked never recreate a surface.
+        let after_render = fold_parked_work(initial, Some(&Work::Render(dummy_frame())));
+        assert_eq!(after_render, ParkedOutcome::StayParked { ack_hidden: false });
+        let after_commit = fold_parked_work(after_render, Some(&Work::Commit("abc".into())));
+        assert_eq!(after_commit, ParkedOutcome::StayParked { ack_hidden: false });
+
+        // Show followed immediately by Hide in the same wake burst stays parked with zero surfaces.
+        let woken = fold_parked_work(initial, Some(&Work::Show { trace: true }));
+        assert_eq!(woken, ParkedOutcome::Wake { trace: true });
+        let cancelled = fold_parked_work(woken, Some(&Work::Hide));
+        assert_eq!(cancelled, ParkedOutcome::StayParked { ack_hidden: true });
+
+        // Hide followed by Show wakes cleanly; trailing stale Render does not override wake.
+        let reopened = fold_parked_work(cancelled, Some(&Work::Show { trace: false }));
+        let reopened = fold_parked_work(reopened, Some(&Work::Render(dummy_frame())));
+        assert_eq!(reopened, ParkedOutcome::Wake { trace: false });
+
+        // Disconnect always exits immediately.
+        assert_eq!(fold_parked_work(reopened, None), ParkedOutcome::Exit);
+    }
+
+    #[test]
+    fn active_batch_aborts_pending_renders_on_hide_or_disconnect() {
+        assert_eq!(classify_active_batch(false, false), ActiveBatchAction::Process);
+        assert_eq!(classify_active_batch(false, true), ActiveBatchAction::HideWithoutCommit);
+        assert_eq!(classify_active_batch(true, false), ActiveBatchAction::ShutdownWithoutCommit);
+        assert_eq!(classify_active_batch(true, true), ActiveBatchAction::ShutdownWithoutCommit);
     }
 }
