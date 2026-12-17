@@ -9,7 +9,7 @@
 //! 2. **Library Tabbed Grid**: Steam-style horizontal category bar
 //!    (`全部游戏 / 已安装 / 收藏 / 很棒的体验 / 非 Steam / 原声音轨`) paired
 //!    with a responsive `2:3` vertical cover grid (`5` columns at 1080p 150%
-//!    and 800p 100% handheld scales), `1.06x` focus zoom, and a subtle bottom
+//!    and 800p 100% handheld scales), `1.04x` focus zoom, and a subtle bottom
 //!    installed / update / Deck-badge overlay strip.
 //! 3. **Game Detail Hero & Action Strip**: top `38%` height full-bleed hero
 //!    artwork fading linearly into `#0e141b`, overlaid game logo/title, bright
@@ -26,43 +26,44 @@ use egui::{
 use ui::{icons, widgets as w};
 
 use super::paint::{MIN_HIT_TARGET_PX, line, radius, text_width};
+use super::steam_sp_tokens::SpPalette;
 
 // ---------------------------------------------------------------------------
 // SteamOS / Steam Deck Game Mode Palette & Geometry Constants
 // ---------------------------------------------------------------------------
 
 /// Deep SteamOS chrome / menu surface (`#0e141b`, `--color-greyneutral-2`).
-pub const STEAM_CHROME_DARK: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+pub const STEAM_CHROME_DARK: Color32 = SpPalette::GREYNEUTRAL_2;
 /// Primary Steam Game Mode viewport canvas (`#141a21`, `--color-greyneutral-3`).
-pub const STEAM_VIEWPORT_BG: Color32 = Color32::from_rgb(0x14, 0x1a, 0x21);
+pub const STEAM_VIEWPORT_BG: Color32 = SpPalette::GREYNEUTRAL_3;
 /// Primary Steam Deck canvas background (`#141a21`, `--color-greyneutral-3`).
 pub const STEAM_BG_DARK: Color32 = STEAM_VIEWPORT_BG;
 /// Card / capsule / pill neutral-grey surface (`#23262e`, `--color-greyneutral-6`).
-pub const STEAM_SURFACE: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
+pub const STEAM_SURFACE: Color32 = SpPalette::GREYNEUTRAL_6;
 /// Elevated pill / icon-button surface (`#23262e`, `--color-greyneutral-6`).
-pub const STEAM_ELEVATED: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
+pub const STEAM_ELEVATED: Color32 = SpPalette::GREYNEUTRAL_6;
 /// Focused / hover pill / icon-button surface (`#2d323d`, `--color-greyneutral-7`).
-pub const STEAM_ELEVATED_FOCUSED: Color32 = Color32::from_rgb(0x2d, 0x32, 0x3d);
+pub const STEAM_ELEVATED_FOCUSED: Color32 = SpPalette::GREYNEUTRAL_7;
 /// Subtle border / divider neutral grey (`#3d4450`, `--color-greyneutral-8`).
-pub const STEAM_BORDER: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
+pub const STEAM_BORDER: Color32 = SpPalette::GREYNEUTRAL_8;
 /// Bright green primary Play CTA (`#59bf40`).
-pub const STEAM_PLAY_GREEN: Color32 = Color32::from_rgb(0x59, 0xbf, 0x40);
+pub const STEAM_PLAY_GREEN: Color32 = SpPalette::PLAY_GREEN;
 /// Steam blue primary Install / Update CTA (`#1a9fff`).
-pub const STEAM_INSTALL_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
+pub const STEAM_INSTALL_BLUE: Color32 = SpPalette::BLUE_8;
 /// Primary crisp white text & focus border (`#ffffff`).
-pub const STEAM_TEXT_PRIMARY: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+pub const STEAM_TEXT_PRIMARY: Color32 = SpPalette::FOCUS_BG;
 /// Secondary muted label text (`#b8bcbf`, `--color-greyneutral-12`).
-pub const STEAM_TEXT_SECONDARY: Color32 = Color32::from_rgb(0xb8, 0xbc, 0xbf);
+pub const STEAM_TEXT_SECONDARY: Color32 = SpPalette::GREYNEUTRAL_12;
 /// Subtle metadata label text (`#8b929a`, `--color-greyneutral-11`).
-pub const STEAM_TEXT_MUTED: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
+pub const STEAM_TEXT_MUTED: Color32 = SpPalette::GREYNEUTRAL_11;
 /// Deck Verified green badge (`#59bf40`).
-pub const STEAM_DECK_VERIFIED: Color32 = Color32::from_rgb(0x59, 0xbf, 0x40);
+pub const STEAM_DECK_VERIFIED: Color32 = SpPalette::PLAY_GREEN;
 /// Deck Playable amber badge (`#ffc53d`, `--color-amber-9`).
-pub const STEAM_DECK_PLAYABLE: Color32 = Color32::from_rgb(0xff, 0xc5, 0x3d);
+pub const STEAM_DECK_PLAYABLE: Color32 = SpPalette::AMBER;
 /// Deck Unsupported muted badge (`#8b929a`).
-pub const STEAM_DECK_UNSUPPORTED: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
+pub const STEAM_DECK_UNSUPPORTED: Color32 = SpPalette::GREYNEUTRAL_11;
 /// Favorite star active tint (`#ffc53d`).
-pub const STEAM_FAVORITE_GOLD: Color32 = Color32::from_rgb(0xff, 0xc5, 0x3d);
+pub const STEAM_FAVORITE_GOLD: Color32 = SpPalette::AMBER;
 
 /// Standard Steam vertical capsule aspect ratio (`2:3`).
 pub const CAPSULE_PORTRAIT_RATIO: f32 = 2.0 / 3.0;
@@ -70,8 +71,8 @@ pub const CAPSULE_PORTRAIT_RATIO: f32 = 2.0 / 3.0;
 pub const HERO_CAPSULE_16_9_RATIO: f32 = 16.0 / 9.0;
 /// Wide Steam Deck Recent Games hero capsule aspect ratio (`2.15:1`).
 pub const HERO_CAPSULE_215_RATIO: f32 = 2.15;
-/// Library grid focus zoom multiplier (`1.06x`).
-pub const GRID_FOCUS_ZOOM: f32 = 1.06;
+/// Unified Steam Game Mode Library grid focus zoom multiplier (`1.04x`).
+pub const GRID_FOCUS_ZOOM: f32 = super::ui_motion::CARD_SCALE_FOCUSED;
 /// SteamOS crisp white focus border thickness in logical pixels (`2.0px`).
 pub const FOCUS_RING_WIDTH: f32 = 2.0;
 /// Game Detail hero height as a fraction of viewport height (`38%`).
@@ -181,6 +182,54 @@ pub fn paint_vertical_gradient(painter: &Painter, rect: Rect, top: Color32, bott
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
     painter.add(mesh);
+}
+
+/// Paint the verbatim Steam Game Mode (`sp.css`) radial glass backdrop:
+/// `radial-gradient(circle at 45% 35%, rgb(44, 50, 61), rgb(21, 22, 22))`,
+/// or solid `#000000` when `high_contrast` is enabled.
+///
+/// Non-positive or non-finite rectangles are ignored safely with zero emitted shapes.
+pub fn paint_steam_glass_backdrop(painter: &Painter, rect: Rect, high_contrast: bool) {
+    if !rect_is_valid(rect) {
+        return;
+    }
+    if high_contrast {
+        painter.rect_filled(rect, CornerRadius::ZERO, Color32::BLACK);
+        return;
+    }
+
+    let edge = SpPalette::GLASS_RADIAL_EDGE;
+    let center_color = SpPalette::GLASS_RADIAL_CENTER;
+    painter.rect_filled(rect, CornerRadius::ZERO, edge);
+
+    let center = pos2(
+        rect.left() + rect.width() * 0.45,
+        rect.top() + rect.height() * 0.35,
+    );
+    let max_dx = (center.x - rect.left()).max(rect.right() - center.x);
+    let max_dy = (center.y - rect.top()).max(rect.bottom() - center.y);
+    let radius_px = max_dx.hypot(max_dy);
+    if !radius_px.is_finite() || radius_px <= 0.0 {
+        return;
+    }
+
+    const SEGMENTS: usize = 48;
+    let mut mesh = Mesh::default();
+    mesh.vertices.reserve(SEGMENTS + 1);
+    mesh.indices.reserve(SEGMENTS * 3);
+    mesh.colored_vertex(center, center_color);
+    let step = std::f32::consts::TAU / SEGMENTS as f32;
+    for i in 0..SEGMENTS {
+        let (sin, cos) = (i as f32 * step).sin_cos();
+        mesh.colored_vertex(center + vec2(cos, sin) * radius_px, edge);
+    }
+    for i in 1..SEGMENTS as u32 {
+        mesh.add_triangle(0, i, i + 1);
+    }
+    mesh.add_triangle(0, SEGMENTS as u32, 1);
+
+    let clipped = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    clipped.add(mesh);
 }
 
 /// Paint the SteamOS / Steam Deck Game Mode focus ring: a single crisp `2.5px`
@@ -957,8 +1006,8 @@ pub fn paint_deck_compat_badge(
     );
 }
 
-/// Paint a single `2:3` Library cover capsule with `1.06x` focus zoom and
-/// bottom installed / update / Deck-badge overlay strip.
+/// Paint a single `2:3` Library cover capsule with unified `1.04x` focus zoom
+/// (`cubic-bezier(0.17, 0.45, 0.14, 0.83)`) and bottom installed / update / Deck-badge overlay strip.
 pub fn paint_library_grid_cell(
     ui: &Ui,
     cell: &LibraryGridCellLayout,
@@ -970,7 +1019,8 @@ pub fn paint_library_grid_cell(
         return;
     }
     let t = if focus_t.is_finite() { focus_t.clamp(0.0, 1.0) } else { 0.0 };
-    let zoom = lerp(1.0, cell.focused_rect.width() / cell.base_rect.width().max(1.0), t);
+    let eased_t = super::ui_motion::cubic_bezier_steam_focus(t);
+    let zoom = lerp(1.0, cell.focused_rect.width() / cell.base_rect.width().max(1.0), eased_t);
     let shown = scale_rect_from_center(cell.base_rect, zoom);
     let painter = ui.painter();
     let safe_rounding = if rounding.is_finite() { rounding.max(0.0) } else { 0.0 };
@@ -1506,7 +1556,8 @@ mod tests {
     }
 
     #[test]
-    fn library_grid_cells_have_exact_2_3_aspect_and_1_06x_focus_zoom() {
+    fn library_grid_cells_have_exact_2_3_aspect_and_1_04x_focus_zoom() {
+        assert!((GRID_FOCUS_ZOOM - 1.04).abs() < 1e-6, "unified Steam focus zoom must be 1.04x");
         let vp = ViewportMetrics::handheld_1080p_150().logical_rect();
         let cfg = LibraryGridConfig::default();
         let layout =
@@ -1526,8 +1577,8 @@ mod tests {
 
             let zoom_x = cell.focused_rect.width() / cell.base_rect.width();
             let zoom_y = cell.focused_rect.height() / cell.base_rect.height();
-            assert!((zoom_x - GRID_FOCUS_ZOOM).abs() < 1e-4, "expected 1.06x width zoom, got {zoom_x}");
-            assert!((zoom_y - GRID_FOCUS_ZOOM).abs() < 1e-4, "expected 1.06x height zoom, got {zoom_y}");
+            assert!((zoom_x - GRID_FOCUS_ZOOM).abs() < 1e-4, "expected 1.04x width zoom, got {zoom_x}");
+            assert!((zoom_y - GRID_FOCUS_ZOOM).abs() < 1e-4, "expected 1.04x height zoom, got {zoom_y}");
             assert!((cell.focused_rect.center().x - cell.base_rect.center().x).abs() < 1e-3);
             assert!((cell.focused_rect.center().y - cell.base_rect.center().y).abs() < 1e-3);
         }
@@ -1842,5 +1893,69 @@ mod tests {
             .filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0))
             .count();
         assert_eq!(nan_strokes, 0, "NaN focus strength must not emit a focus border");
+    }
+
+    #[test]
+    fn paint_steam_glass_backdrop_emits_radial_gradient_and_high_contrast_black() {
+        let ctx = egui::Context::default();
+        let vp = ViewportMetrics::handheld_1080p_150().logical_rect();
+
+        // 1. Standard Steam Game Mode: radial glass gradient centered at (45%, 35%).
+        let mut out_glass = ctx.run_ui(egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |ui| {
+            paint_steam_glass_backdrop(ui.painter(), vp, false);
+        });
+        out_glass.textures_delta.clear();
+        let meshes: Vec<_> = out_glass
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Mesh(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(meshes.len(), 1, "glass backdrop must emit 1 radial gradient mesh");
+        let mesh = &meshes[0];
+        let expected_center = pos2(vp.left() + vp.width() * 0.45, vp.top() + vp.height() * 0.35);
+        assert!((mesh.vertices[0].pos.x - expected_center.x).abs() < 1e-3);
+        assert!((mesh.vertices[0].pos.y - expected_center.y).abs() < 1e-3);
+        assert_eq!(mesh.vertices[0].color, SpPalette::GLASS_RADIAL_CENTER);
+        assert_eq!(mesh.vertices[1].color, SpPalette::GLASS_RADIAL_EDGE);
+
+        // 2. High-contrast mode: solid #000000 with zero gradient meshes.
+        let mut out_hc = ctx.run_ui(egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |ui| {
+            paint_steam_glass_backdrop(ui.painter(), vp, true);
+        });
+        out_hc.textures_delta.clear();
+        let hc_meshes = out_hc
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::Shape::Mesh(_)))
+            .count();
+        assert_eq!(hc_meshes, 0, "high-contrast backdrop must not emit radial gradient mesh");
+        let hc_fills: Vec<_> = out_hc
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill.a() > 0 => Some(r.fill),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hc_fills, vec![Color32::BLACK]);
+
+        // 3. Degenerate / NaN rect emits zero shapes without panicking.
+        let mut out_nan = ctx.run_ui(egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |ui| {
+            paint_steam_glass_backdrop(
+                ui.painter(),
+                Rect::from_min_size(pos2(f32::NAN, 0.0), vec2(100.0, 100.0)),
+                false,
+            );
+            paint_steam_glass_backdrop(
+                ui.painter(),
+                Rect::from_min_size(pos2(0.0, 0.0), vec2(0.0, 100.0)),
+                true,
+            );
+        });
+        out_nan.textures_delta.clear();
+        assert!(out_nan.shapes.is_empty());
     }
 }

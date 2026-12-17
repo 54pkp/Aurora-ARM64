@@ -26,7 +26,6 @@ struct Item {
     place: Place,
 }
 
-#[derive(Default)]
 pub struct Focus {
     pub current: Option<Id>,
     /// The focus got where it is by the mouse pointing at it (not keys, a
@@ -58,6 +57,37 @@ pub struct Focus {
     ring_spring: super::ui_motion::FocusRectSpring,
     /// Last focused item ID tracked by `ring_spring` (same ID snaps 1:1 with scroll).
     ring_spring_id: Option<Id>,
+    /// Verbatim `sp.css` 4-stage `.FocusRing` animation state (`ActiveSkin::SteamGameMode` only).
+    steam_ring_anim: super::ui_motion::SteamFocusRingAnim,
+    /// Last focused item ID tracked by `steam_ring_anim`.
+    steam_ring_id: Option<Id>,
+}
+
+impl Default for Focus {
+    fn default() -> Self {
+        Self {
+            current: None,
+            by_pointer: false,
+            items: Vec::new(),
+            last: Vec::new(),
+            press: false,
+            pointer_moved: false,
+            moved: false,
+            last_dir: None,
+            ring_target: None,
+            no_ring: false,
+            bump: None,
+            seen: None,
+            changed_at: 0.0,
+            opened: 0.0,
+            last_pointer: None,
+            paused: false,
+            ring_spring: super::ui_motion::FocusRectSpring::new(),
+            ring_spring_id: None,
+            steam_ring_anim: super::ui_motion::SteamFocusRingAnim::new(),
+            steam_ring_id: None,
+        }
+    }
 }
 
 pub struct Hit {
@@ -351,6 +381,28 @@ impl Focus {
             }
             advanced
         };
+        let radius = if r_override > 0.0 { r_override } else { radius };
+        let p = match (clip_override, place) {
+            (Some(c), _) => ui.painter().with_clip_rect(c),
+            (None, Place::Page) => ui.painter().with_clip_rect(page_clip),
+            (None, Place::Bar) => ui.painter().clone(),
+        };
+        if super::paint::is_steam_skin_ctx(ui.ctx()) {
+            if reduced_motion {
+                self.bump = None;
+            }
+            if self.steam_ring_id != self.current {
+                self.steam_ring_id = self.current;
+                self.steam_ring_anim.trigger(reduced_motion);
+            }
+            let dt = ui.input(|i| i.stable_dt);
+            let sample = self.steam_ring_anim.advance(dt, reduced_motion);
+            if !reduced_motion && sample.animating && self.steam_ring_anim.is_animating() {
+                ui.ctx().request_repaint();
+            }
+            super::paint::steam_focus_ring_animated(&p, rect, radius, s, sample);
+            return;
+        }
         let now = ui.input(|i| i.time);
         let mut pulse = 0.25f32;
         if !reduced_motion {
@@ -370,16 +422,6 @@ impl Focus {
             }
         } else {
             self.bump = None;
-        }
-        let radius = if r_override > 0.0 { r_override } else { radius };
-        let p = match (clip_override, place) {
-            (Some(c), _) => ui.painter().with_clip_rect(c),
-            (None, Place::Page) => ui.painter().with_clip_rect(page_clip),
-            (None, Place::Bar) => ui.painter().clone(),
-        };
-        if super::paint::is_steam_skin_ctx(ui.ctx()) {
-            super::paint::focus_ring(&p, t, rect, radius, s, 1.0);
-            return;
         }
         // Soft outer glow, wider and fainter outward.
         for i in 1..=5 {
@@ -1246,6 +1288,82 @@ mod tests {
                 .values()
                 .all(|v| v.repaint_delay > std::time::Duration::ZERO),
             "reduced motion must not schedule immediate idle repaint tails"
+        );
+    }
+
+    #[test]
+    fn steam_focus_ring_anim_triggers_on_target_change_and_respects_reduced_motion() {
+        let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
+        let a = Id::unique("steam-ring-a");
+        let b = Id::unique("steam-ring-b");
+        let ra = Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(120.0, 48.0));
+        let rb = Rect::from_min_size(egui::pos2(20.0, 120.0), egui::vec2(120.0, 48.0));
+
+        // 1. SteamGameMode + normal motion: triggers 4-stage animation on focus target change.
+        let ctx_anim = egui::Context::default();
+        ctx_anim.data_mut(|d| {
+            d.insert_temp(
+                Id::unique("aurora_active_skin"),
+                super::super::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+        });
+        super::super::paint::set_reduced_motion_ctx(&ctx_anim, false);
+        let mut focus_anim = Focus { current: Some(a), ..Default::default() };
+        let mut out = ctx_anim.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |ui| {
+            focus_anim.begin(ui, None, false);
+            focus_anim.item(ui, a, ra, screen, Place::Page);
+            focus_anim.item(ui, b, rb, screen, Place::Page);
+            focus_anim.paint_ring(ui, &Theme::default(), 1.0, 4.0, screen);
+        });
+        out.textures_delta.clear();
+        let mut out = ctx_anim.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.016), ..Default::default() }, |ui| {
+            focus_anim.begin(ui, Some(Dir::Down), false);
+            focus_anim.item(ui, a, ra, screen, Place::Page);
+            focus_anim.item(ui, b, rb, screen, Place::Page);
+            focus_anim.paint_ring(ui, &Theme::default(), 1.0, 4.0, screen);
+        });
+        out.textures_delta.clear();
+        assert_eq!(focus_anim.current, Some(b));
+        assert!(focus_anim.steam_ring_anim.is_animating(), "focus change must start 4-stage SteamFocusRingAnim");
+        let sample = focus_anim.steam_ring_anim.sample();
+        assert!(sample.outline_width_px > 2.0, "collapsing outline should start wider than steady 2px");
+        assert!(sample.flash_alpha > 0.0, "initial focus change must emit white flash wash");
+
+        // 2. SteamGameMode + reduced_motion: snaps immediately with zero idle repaint tail.
+        let ctx_rm = egui::Context::default();
+        ctx_rm.data_mut(|d| {
+            d.insert_temp(
+                Id::unique("aurora_active_skin"),
+                super::super::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+        });
+        super::super::paint::set_reduced_motion_ctx(&ctx_rm, true);
+        let mut focus_rm = Focus { current: Some(a), ..Default::default() };
+        let mut out = ctx_rm.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |ui| {
+            focus_rm.begin(ui, None, false);
+            focus_rm.item(ui, a, ra, screen, Place::Page);
+            focus_rm.item(ui, b, rb, screen, Place::Page);
+            focus_rm.paint_ring(ui, &Theme::default(), 1.0, 4.0, screen);
+        });
+        out.textures_delta.clear();
+        let mut out = ctx_rm.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.1), ..Default::default() }, |ui| {
+            focus_rm.begin(ui, Some(Dir::Down), false);
+            focus_rm.item(ui, a, ra, screen, Place::Page);
+            focus_rm.item(ui, b, rb, screen, Place::Page);
+            focus_rm.paint_ring(ui, &Theme::default(), 1.0, 4.0, screen);
+        });
+        out.textures_delta.clear();
+        assert_eq!(focus_rm.current, Some(b));
+        assert!(!focus_rm.steam_ring_anim.is_animating(), "reduced_motion must never animate SteamFocusRingAnim");
+        let rm_sample = focus_rm.steam_ring_anim.sample();
+        assert!((rm_sample.outline_width_px - 2.0).abs() < 1e-4);
+        assert!((rm_sample.outline_alpha - 0.6).abs() < 1e-4);
+        assert_eq!(rm_sample.flash_alpha, 0.0);
+        assert!(
+            out.viewport_output
+                .values()
+                .all(|v| v.repaint_delay > std::time::Duration::ZERO),
+            "SteamGameMode reduced_motion must schedule zero idle repaints"
         );
     }
 }

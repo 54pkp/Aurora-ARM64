@@ -24,8 +24,23 @@ use super::paint;
 pub const HEADER_BASE_HEIGHT: f32 = 56.0;
 /// Base (100% scale) width of the left Steam Menu sidebar.
 pub const SIDEBAR_BASE_WIDTH: f32 = 320.0;
-/// Base (100% scale) height of the bottom button prompt footer bar.
+/// Base (100% scale) height of the bottom button prompt footer hit band (`>= 44px`).
 pub const FOOTER_BASE_HEIGHT: f32 = 48.0;
+/// Base (100% scale) visual height of the verbatim `.BasicFooter` bar (`40–44px`).
+pub const FOOTER_VISUAL_BASE_HEIGHT: f32 = 42.0;
+/// Default scrolled opacity of the Steam Game Mode top header backdrop (`90%`).
+pub const HEADER_DEFAULT_BG_OPACITY: f32 = 0.90;
+
+/// Sanitize a dynamic top-header background opacity into `0.0..=1.0`.
+/// Non-finite values (`NaN`, `±inf`) fall back safely to [`HEADER_DEFAULT_BG_OPACITY`].
+#[inline]
+pub fn sanitize_header_bg_opacity(opacity: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        HEADER_DEFAULT_BG_OPACITY
+    }
+}
 
 /// Clamp and sanitize a UI scale factor so `NaN`, `Inf`, or `<= 0.0` never corrupt geometry.
 #[inline]
@@ -59,46 +74,52 @@ pub fn footer_glyph_is_tofu_safe(glyph: &str) -> bool {
         })
 }
 
-/// Steam Game Mode chrome palette tokens calibrated to verified Odin 3 `sp.css`.
+/// Steam Game Mode chrome palette tokens sourced canonically from `steam_sp_tokens::SpPalette`.
 pub mod palette {
     use egui::Color32;
 
+    use super::super::steam_sp_tokens::SpPalette;
+
     /// Deepest backdrop (`#060a0e`, `--color-greyneutral-1`).
-    pub const BG_DEEPEST: Color32 = Color32::from_rgb(0x06, 0x0A, 0x0E);
+    pub const BG_DEEPEST: Color32 = SpPalette::GREYNEUTRAL_1;
     /// Translucent `#0e141b` header backdrop at 90% alpha (premultiplied RGBA).
     pub const HEADER_BG: Color32 = Color32::from_rgba_premultiplied(13, 18, 24, 230);
     /// Left Steam Menu sidebar fill (`#0e141b`, `--menu-background`).
-    pub const SIDEBAR_BG: Color32 = Color32::from_rgb(0x0E, 0x14, 0x1B);
-    /// Bottom prompt footer backdrop (`#0e141b` at 95% alpha, premultiplied RGBA).
-    pub const FOOTER_BG: Color32 = Color32::from_rgba_premultiplied(13, 19, 26, 242);
+    pub const SIDEBAR_BG: Color32 = SpPalette::GREYNEUTRAL_2;
+    /// Bottom prompt footer backdrop (`rgba(0,0,0,0.55)`, verbatim `.BasicFooter`).
+    pub const FOOTER_BG: Color32 = SpPalette::FOOTER_TRANSLUCENT_BG;
+    /// Bottom prompt footer backdrop inside QAM or high-contrast mode (`#000000`).
+    pub const FOOTER_QAM_BG: Color32 = SpPalette::FOOTER_QAM_BG;
+    /// Subtle `0.05` white gradient peak along the top edge of `.BasicFooter`.
+    pub const FOOTER_TOP_HAIRLINE: Color32 = Color32::from_rgba_premultiplied(13, 13, 13, 13);
     /// Divider / subtle border (`#3d4450`, `--color-greyneutral-8`).
-    pub const HAIRLINE: Color32 = Color32::from_rgb(0x3D, 0x44, 0x50);
+    pub const HAIRLINE: Color32 = SpPalette::GREYNEUTRAL_8;
 
     /// Focused sidebar pill: white-inverted (`#ffffff` bg + `#0e141b` dark text).
-    pub const SIDEBAR_FOCUS_BG: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-    pub const SIDEBAR_FOCUS_FG: Color32 = Color32::from_rgb(0x0E, 0x14, 0x1B);
+    pub const SIDEBAR_FOCUS_BG: Color32 = SpPalette::FOCUS_BG;
+    pub const SIDEBAR_FOCUS_FG: Color32 = SpPalette::FOCUS_INK;
     /// Hovered sidebar pill (`#2d323d`, `--color-greyneutral-7`).
-    pub const SIDEBAR_HOVER_BG: Color32 = Color32::from_rgb(0x2D, 0x32, 0x3D);
+    pub const SIDEBAR_HOVER_BG: Color32 = SpPalette::GREYNEUTRAL_7;
 
     /// Neutral text & surface tokens (`sp.css` neutral-grey ramp).
-    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-    pub const TEXT_IDLE: Color32 = Color32::from_rgb(0xB8, 0xBC, 0xBF);
-    pub const TEXT_DIM: Color32 = Color32::from_rgb(0x8B, 0x92, 0x9A);
-    pub const PILL_BG: Color32 = Color32::from_rgb(0x23, 0x26, 0x2E);
-    pub const PILL_BG_ACTIVE: Color32 = Color32::from_rgb(0x2D, 0x32, 0x3D);
-    pub const ACCENT_BLUE: Color32 = Color32::from_rgb(0x1A, 0x9F, 0xFF);
-    pub const PLAY_GREEN: Color32 = Color32::from_rgb(0x59, 0xBF, 0x40);
+    pub const TEXT_PRIMARY: Color32 = SpPalette::HIGH_EMPHASIS;
+    pub const TEXT_IDLE: Color32 = SpPalette::GREYNEUTRAL_12;
+    pub const TEXT_DIM: Color32 = SpPalette::GREYNEUTRAL_11;
+    pub const PILL_BG: Color32 = SpPalette::GREYNEUTRAL_6;
+    pub const PILL_BG_ACTIVE: Color32 = SpPalette::GREYNEUTRAL_7;
+    pub const ACCENT_BLUE: Color32 = SpPalette::BLUE_8;
+    pub const PLAY_GREEN: Color32 = SpPalette::PLAY_GREEN;
 
     /// User presence ring colors (`sp.css` Friends UI).
-    pub const STATUS_ONLINE: Color32 = Color32::from_rgb(0x57, 0xCB, 0xDE);
-    pub const STATUS_IN_GAME: Color32 = Color32::from_rgb(0x90, 0xBA, 0x3C);
-    pub const STATUS_AWAY: Color32 = Color32::from_rgb(0xFF, 0xC5, 0x3D);
-    pub const STATUS_OFFLINE: Color32 = Color32::from_rgb(0x89, 0x89, 0x89);
+    pub const STATUS_ONLINE: Color32 = SpPalette::FRIEND_ONLINE;
+    pub const STATUS_IN_GAME: Color32 = SpPalette::FRIEND_IN_GAME;
+    pub const STATUS_AWAY: Color32 = SpPalette::AMBER;
+    pub const STATUS_OFFLINE: Color32 = SpPalette::FRIEND_OFFLINE;
 
     /// Battery & telemetry colors.
-    pub const BATTERY_OK: Color32 = Color32::from_rgb(0xB8, 0xBC, 0xBF);
-    pub const BATTERY_CHARGING: Color32 = Color32::from_rgb(0x59, 0xBF, 0x40);
-    pub const BATTERY_LOW: Color32 = Color32::from_rgb(0xD9, 0x41, 0x26);
+    pub const BATTERY_OK: Color32 = SpPalette::GREYNEUTRAL_12;
+    pub const BATTERY_CHARGING: Color32 = SpPalette::PLAY_GREEN;
+    pub const BATTERY_LOW: Color32 = SpPalette::DANGER;
 }
 
 /// Tabs displayed in the top status header bar.
@@ -348,6 +369,57 @@ pub struct ContextualPrompt<'a> {
     pub hint_index: usize,
 }
 
+/// Compute the bottom-anchored `.BasicFooter` visual rect (`40–44px` at 1.0x scale)
+/// inside the `>= 44px` touch hit band `bar_rect`.
+pub fn footer_visual_rect(bar_rect: Rect, scale: f32) -> Rect {
+    let s = sanitize_scale(scale);
+    let visual_h = (FOOTER_VISUAL_BASE_HEIGHT * s)
+        .clamp(40.0, bar_rect.height().max(40.0))
+        .min(bar_rect.height());
+    Rect::from_min_max(
+        pos2(bar_rect.left(), bar_rect.bottom() - visual_h),
+        bar_rect.max,
+    )
+}
+
+/// Paint the verbatim `.BasicFooter` backdrop (`rgba(0,0,0,0.55)` translucent fill,
+/// or solid `#000000` when `in_qam || high_contrast`) with a subtle `0.05` white
+/// gradient top hairline. Returns the visual footer rect.
+pub fn paint_footer_backdrop(
+    p: &Painter,
+    bar_rect: Rect,
+    scale: f32,
+    in_qam: bool,
+    high_contrast: bool,
+) -> Rect {
+    let visual_rect = footer_visual_rect(bar_rect, scale);
+    let fill = if in_qam || high_contrast {
+        palette::FOOTER_QAM_BG
+    } else {
+        palette::FOOTER_BG
+    };
+    p.rect_filled(visual_rect, CornerRadius::ZERO, fill);
+
+    let top = visual_rect.top();
+    let bottom = (top + 1.0).min(visual_rect.bottom());
+    let mut mesh = egui::Mesh::default();
+    let edge = Color32::TRANSPARENT;
+    let peak = palette::FOOTER_TOP_HAIRLINE;
+    mesh.colored_vertex(pos2(visual_rect.left(), top), edge);
+    mesh.colored_vertex(pos2(visual_rect.center().x, top), peak);
+    mesh.colored_vertex(pos2(visual_rect.right(), top), edge);
+    mesh.colored_vertex(pos2(visual_rect.left(), bottom), edge);
+    mesh.colored_vertex(pos2(visual_rect.center().x, bottom), peak);
+    mesh.colored_vertex(pos2(visual_rect.right(), bottom), edge);
+    mesh.add_triangle(0, 1, 4);
+    mesh.add_triangle(0, 4, 3);
+    mesh.add_triangle(1, 2, 5);
+    mesh.add_triangle(1, 5, 4);
+    p.add(mesh);
+
+    visual_rect
+}
+
 /// Paint a split Steam Game Mode footer bar:
 /// - Left side: `STEAM Menu` prompt (when present) + optional contextual `left_text` hint.
 /// - Right side: contextual page prompts (`A`/`B`/`X`/`Y`/`QAM`).
@@ -359,27 +431,36 @@ pub fn paint_contextual_footer_bar(
     left_text: &str,
     scale: f32,
 ) -> Vec<(usize, Rect)> {
+    paint_contextual_footer_bar_styled(p, m, prompts, left_text, scale, false, false)
+}
+
+/// Paint a split Steam Game Mode `.BasicFooter` bar with explicit QAM / high-contrast
+/// backdrop selection (`rgba(0,0,0,0.55)` translucent vs `#000000` in QAM / high-contrast).
+pub fn paint_contextual_footer_bar_styled(
+    p: &Painter,
+    m: &FooterMetrics,
+    prompts: &[ContextualPrompt<'_>],
+    left_text: &str,
+    scale: f32,
+    in_qam: bool,
+    high_contrast: bool,
+) -> Vec<(usize, Rect)> {
     if !rect_is_valid(m.bar_rect) {
         return Vec::new();
     }
     let s = sanitize_scale(scale);
-    p.rect_filled(m.bar_rect, CornerRadius::ZERO, palette::FOOTER_BG);
-    p.hline(
-        m.bar_rect.x_range(),
-        m.bar_rect.top() + 0.5,
-        Stroke::new(1.0, palette::HAIRLINE),
-    );
+    let visual_rect = paint_footer_backdrop(p, m.bar_rect, s, in_qam, high_contrast);
 
     if !rect_is_valid(m.prompts_rect) {
         return Vec::new();
     }
 
-    let badge_h = (26.0 * s).min(m.prompts_rect.height());
+    let badge_h = (26.0 * s).min(visual_rect.height());
     let badge_font = w::font_bold(13.0 * s);
     let label_font = w::font_medium(14.0 * s);
     let badge_label_gap = 8.0 * s;
     let item_gap = 20.0 * s;
-    let cy = m.prompts_rect.center().y;
+    let cy = visual_rect.center().y;
     let clipped = p.with_clip_rect(m.prompts_rect);
 
     let measure = |item: &ContextualPrompt<'_>| -> (f32, f32, f32) {
@@ -407,8 +488,11 @@ pub fn paint_contextual_footer_bar(
             label_font.clone(),
             palette::TEXT_IDLE,
         );
-        let rect = Rect::from_min_size(pos2(lx, cy - badge_h * 0.5), vec2(w_item, badge_h))
-            .intersect(m.prompts_rect);
+        let rect = Rect::from_min_max(
+            pos2(lx, m.bar_rect.top()),
+            pos2(lx + w_item, m.bar_rect.bottom()),
+        )
+        .intersect(m.bar_rect);
         hit_rects.push((item.hint_index, rect));
         lx = label_x + lw + item_gap;
     }
@@ -451,8 +535,11 @@ pub fn paint_contextual_footer_bar(
             label_font.clone(),
             palette::TEXT_IDLE,
         );
-        let rect = Rect::from_min_size(pos2(rx, cy - badge_h * 0.5), vec2(w_item, badge_h))
-            .intersect(m.prompts_rect);
+        let rect = Rect::from_min_max(
+            pos2(rx, m.bar_rect.top()),
+            pos2(rx + w_item, m.bar_rect.bottom()),
+        )
+        .intersect(m.bar_rect);
         hit_rects.push((item.hint_index, rect));
         rx = label_x + lw + item_gap;
     }
@@ -758,18 +845,39 @@ impl Default for SidebarState {
     }
 }
 
-/// Paint the translucent SteamOS top status header bar.
+/// Paint the translucent SteamOS top status header bar at its default 90% background opacity.
 pub fn paint_top_header(p: &Painter, m: &HeaderMetrics, state: &HeaderState<'_>, scale: f32) {
+    paint_top_header_with_opacity(p, m, state, scale, HEADER_DEFAULT_BG_OPACITY);
+}
+
+/// Paint the SteamOS top status header bar with a dynamic scroll-faded background opacity
+/// (`0.0..=1.0`, `NaN`-safe fallback to `0.90`).
+///
+/// At `0.0` (e.g. scroll top on Home & Game Detail hero views), the header bar background
+/// and bottom hairline are omitted cleanly so hero artwork remains unobstructed.
+pub fn paint_top_header_with_opacity(
+    p: &Painter,
+    m: &HeaderMetrics,
+    state: &HeaderState<'_>,
+    scale: f32,
+    header_bg_opacity: f32,
+) {
     if !rect_is_valid(m.bar_rect) {
         return;
     }
     let s = sanitize_scale(scale);
-    p.rect_filled(m.bar_rect, CornerRadius::ZERO, palette::HEADER_BG);
-    p.hline(
-        m.bar_rect.x_range(),
-        m.bar_rect.bottom() - 0.5,
-        Stroke::new(1.0, palette::HAIRLINE),
-    );
+    let bg_opacity = sanitize_header_bg_opacity(header_bg_opacity);
+    if bg_opacity > 0.001 {
+        let alpha = (bg_opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+        let base = super::steam_sp_tokens::SpPalette::GREYNEUTRAL_2;
+        let bg = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
+        p.rect_filled(m.bar_rect, CornerRadius::ZERO, bg);
+        p.hline(
+            m.bar_rect.x_range(),
+            m.bar_rect.bottom() - 0.5,
+            Stroke::new(1.0, palette::HAIRLINE.gamma_multiply(bg_opacity)),
+        );
+    }
 
     // 1. Tab strip: Home / Library / Store / Media / Downloads / Friends.
     let tab_font = w::font_semibold(15.0 * s);
@@ -1197,29 +1305,38 @@ pub fn paint_sidebar(p: &Painter, m: &SidebarMetrics, state: &SidebarState, scal
     }
 }
 
-/// Paint the bottom button prompt footer bar (`48px` base height).
+/// Paint the bottom button prompt footer bar (`40–44px` visual `.BasicFooter`
+/// inside the `>= 44px` touch hit band, translucent `rgba(0,0,0,0.55)`).
 pub fn paint_footer_bar(
     p: &Painter,
     m: &FooterMetrics,
     prompts: &[FooterPromptItem],
     scale: f32,
 ) {
+    paint_footer_bar_styled(p, m, prompts, scale, false, false);
+}
+
+/// Paint the bottom `.BasicFooter` prompt bar with explicit QAM / high-contrast
+/// backdrop selection (`rgba(0,0,0,0.55)` translucent vs `#000000` in QAM / high-contrast).
+pub fn paint_footer_bar_styled(
+    p: &Painter,
+    m: &FooterMetrics,
+    prompts: &[FooterPromptItem],
+    scale: f32,
+    in_qam: bool,
+    high_contrast: bool,
+) {
     if !rect_is_valid(m.bar_rect) {
         return;
     }
     let s = sanitize_scale(scale);
-    p.rect_filled(m.bar_rect, CornerRadius::ZERO, palette::FOOTER_BG);
-    p.hline(
-        m.bar_rect.x_range(),
-        m.bar_rect.top() + 0.5,
-        Stroke::new(1.0, palette::HAIRLINE),
-    );
+    let visual_rect = paint_footer_backdrop(p, m.bar_rect, s, in_qam, high_contrast);
 
     if prompts.is_empty() || !rect_is_valid(m.prompts_rect) {
         return;
     }
 
-    let badge_h = (26.0 * s).min(m.prompts_rect.height());
+    let badge_h = (26.0 * s).min(visual_rect.height());
     let badge_font = w::font_bold(13.0 * s);
     let label_font = w::font_medium(14.0 * s);
     let badge_label_gap = 8.0 * s;
@@ -1242,7 +1359,7 @@ pub fn paint_footer_bar(
         }
     }
 
-    let cy = m.prompts_rect.center().y;
+    let cy = visual_rect.center().y;
     let mut x = (m.prompts_rect.right() - total_w).max(m.prompts_rect.left());
     let clipped = p.with_clip_rect(m.prompts_rect);
 
@@ -1725,5 +1842,103 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn footer_backdrop_uses_translucent_basic_footer_and_black_in_qam_or_high_contrast() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let layout = compute_chrome_layout(screen, 1.0);
+        let prompts = default_footer_prompts(false);
+
+        // Visual height is 40..=44px while hit band remains >= 44px.
+        let visual = footer_visual_rect(layout.footer.bar_rect, 1.0);
+        assert!(
+            (40.0..=44.0).contains(&visual.height()),
+            "expected 40..=44px visual footer height, got {}",
+            visual.height()
+        );
+        assert!(layout.footer.bar_rect.height() >= paint::MIN_HIT_TARGET_PX);
+        assert_eq!(visual.bottom(), layout.footer.bar_rect.bottom());
+
+        // Standard translucent BasicFooter (`rgba(0,0,0,0.55)`) + 0.05 white top hairline mesh.
+        let mut out_std = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_footer_bar(ui.painter(), &layout.footer, &prompts, 1.0);
+        });
+        out_std.textures_delta.clear();
+        let first_fill = out_std
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect == visual => Some(r.fill),
+                _ => None,
+            })
+            .expect("footer backdrop rect");
+        assert_eq!(first_fill, palette::FOOTER_BG);
+        let hairline_meshes = out_std
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::Shape::Mesh(_)))
+            .count();
+        assert_eq!(hairline_meshes, 1, "footer must emit subtle 0.05 white gradient top hairline mesh");
+
+        // QAM and High-Contrast footers must use solid `#000000`.
+        for (in_qam, hc) in [(true, false), (false, true), (true, true)] {
+            let mut out_black = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_footer_bar_styled(ui.painter(), &layout.footer, &prompts, 1.0, in_qam, hc);
+            });
+            out_black.textures_delta.clear();
+            let fill = out_black
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.rect == visual => Some(r.fill),
+                    _ => None,
+                })
+                .expect("QAM/HC footer backdrop rect");
+            assert_eq!(fill, Color32::BLACK);
+        }
+    }
+
+    #[test]
+    fn dynamic_header_opacity_clamps_and_handles_nan_safely() {
+        assert_eq!(sanitize_header_bg_opacity(-0.5), 0.0);
+        assert_eq!(sanitize_header_bg_opacity(0.0), 0.0);
+        assert!((sanitize_header_bg_opacity(0.45) - 0.45).abs() < 1e-6);
+        assert_eq!(sanitize_header_bg_opacity(1.5), 1.0);
+        assert!((sanitize_header_bg_opacity(f32::NAN) - HEADER_DEFAULT_BG_OPACITY).abs() < 1e-6);
+        assert!((sanitize_header_bg_opacity(f32::INFINITY) - HEADER_DEFAULT_BG_OPACITY).abs() < 1e-6);
+        assert!((sanitize_header_bg_opacity(f32::NEG_INFINITY) - HEADER_DEFAULT_BG_OPACITY).abs() < 1e-6);
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let layout = compute_chrome_layout(screen, 1.0);
+        let state = HeaderState::default();
+
+        // At 0.0 opacity (scroll top on Home/Detail), header bar background rect is omitted.
+        let mut out_zero = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_top_header_with_opacity(ui.painter(), &layout.header, &state, 1.0, 0.0);
+        });
+        out_zero.textures_delta.clear();
+        let has_bar_bg_zero = out_zero.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => r.rect == layout.header.bar_rect,
+            _ => false,
+        });
+        assert!(!has_bar_bg_zero, "0.0 opacity must omit header background rect");
+
+        // At 0.90 opacity (scrolled), header bar background rect is painted.
+        let mut out_scrolled = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_top_header_with_opacity(ui.painter(), &layout.header, &state, 1.0, 0.90);
+        });
+        out_scrolled.textures_delta.clear();
+        let bar_bg = out_scrolled
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect == layout.header.bar_rect => Some(r.fill),
+                _ => None,
+            })
+            .expect("scrolled header must paint bar background rect");
+        assert_eq!(bar_bg.a(), (0.90_f32 * 255.0).round() as u8);
     }
 }

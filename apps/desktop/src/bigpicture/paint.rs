@@ -7,19 +7,10 @@ use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, S
 use ui::{Theme, widgets as w};
 
 use super::focus::Hit;
+use super::steam_sp_tokens::SpPalette;
 
 /// Minimum comfortable logical hit-target dimension for handheld controls (Odin 3 1080p@150%).
 pub const MIN_HIT_TARGET_PX: f32 = 44.0;
-
-/// Steam Game Mode (`sp.css`) core surface/accent constants used by `paint.rs` primitives.
-const STEAM_SURFACE_PANEL: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
-const STEAM_SURFACE_DARK: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
-const STEAM_SURFACE_HOVER: Color32 = Color32::from_rgb(0x2d, 0x32, 0x3d);
-const STEAM_BORDER: Color32 = Color32::from_rgb(0x3d, 0x44, 0x50);
-const STEAM_ACCENT_BLUE: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
-const STEAM_PLAY_GREEN: Color32 = Color32::from_rgb(0x59, 0xbf, 0x40);
-const STEAM_DANGER_RED: Color32 = Color32::from_rgb(0xd9, 0x41, 0x26);
-const STEAM_TEXT_MUTED: Color32 = Color32::from_rgb(0x8b, 0x92, 0x9a);
 
 /// Returns `true` when `ActiveSkin::SteamGameMode` is active in `ctx` temp storage.
 #[inline]
@@ -127,13 +118,13 @@ pub fn focus_ring(p: &Painter, t: &Theme, rect: Rect, r: f32, s: f32, glow: f32)
         p.rect_stroke(
             rect,
             steam_r,
-            Stroke::new(inner_w, STEAM_SURFACE_DARK.gamma_multiply(0.9 * g)),
+            Stroke::new(inner_w, SpPalette::GREYNEUTRAL_2.gamma_multiply(0.9 * g)),
             StrokeKind::Inside,
         );
         p.rect_stroke(
             rect,
             steam_r,
-            Stroke::new(ring_w, Color32::WHITE.gamma_multiply(g)),
+            Stroke::new(ring_w, SpPalette::FOCUS_BG.gamma_multiply(g)),
             StrokeKind::Outside,
         );
         return;
@@ -153,6 +144,60 @@ pub fn focus_ring(p: &Painter, t: &Theme, rect: Rect, r: f32, s: f32, glow: f32)
     );
     p.rect_stroke(rect, r_corner, Stroke::new(inner_w, inner_keyline), StrokeKind::Inside);
     p.rect_stroke(rect, r_corner, Stroke::new(primary_w, primary_stroke), StrokeKind::Outside);
+}
+
+/// Paint the verbatim Steam Game Mode (`sp.css`) 4-stage animated `.FocusRing`:
+/// - Collapsing white outline (`12px -> 2px` over `0.4s ease`, modulated by `outline_alpha`
+///   and the 20-cycle `1.2s` breathing pulse).
+/// - Subtle white flash wash (`0.08 -> 0.0` over `0.5s ease`).
+///
+/// Strictly for `ActiveSkin::SteamGameMode`; never alters `ActiveSkin::AuroraDefault`.
+pub(crate) fn steam_focus_ring_animated(
+    p: &Painter,
+    rect: Rect,
+    r: f32,
+    s: f32,
+    sample: super::ui_motion::SteamFocusRingSample,
+) {
+    if !rect.is_positive()
+        || !rect.min.x.is_finite()
+        || !rect.min.y.is_finite()
+        || !rect.max.x.is_finite()
+        || !rect.max.y.is_finite()
+    {
+        return;
+    }
+    let safe_s = if s.is_finite() && s > 0.0 { s.clamp(0.1, 4.0) } else { 1.0 };
+    let safe_r = if r.is_finite() { r } else { 2.0 * safe_s };
+    let steam_r = radius(safe_r.clamp(2.0 * safe_s, 4.0 * safe_s));
+
+    let flash_alpha = if sample.flash_alpha.is_finite() {
+        sample.flash_alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if flash_alpha > 0.001 {
+        p.rect_filled(rect, steam_r, SpPalette::FOCUS_BG.gamma_multiply(flash_alpha));
+    }
+
+    let outline_alpha = if sample.outline_alpha.is_finite() {
+        sample.outline_alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let outline_w = if sample.outline_width_px.is_finite() && sample.outline_width_px > 0.0 {
+        (sample.outline_width_px * safe_s).clamp(1.0, 24.0 * safe_s)
+    } else {
+        0.0
+    };
+    if outline_alpha > 0.001 && outline_w > 0.0 {
+        p.rect_stroke(
+            rect,
+            steam_r,
+            Stroke::new(outline_w, SpPalette::FOCUS_BG.gamma_multiply(outline_alpha)),
+            StrokeKind::Outside,
+        );
+    }
 }
 
 fn track_bg(t: &Theme) -> Color32 {
@@ -279,7 +324,7 @@ pub fn art_tile(ui: &mut Ui, t: &Theme, rect: Rect, urls: &[&str], title: &str, 
     let growth = if reduced {
         1.0
     } else if steam {
-        1.0 + 0.04 * hit.glow
+        1.0 + 0.04 * super::ui_motion::cubic_bezier_steam_focus(hit.glow)
     } else {
         1.0 + 0.07 * hit.glow
     };
@@ -297,7 +342,7 @@ pub fn art_tile(ui: &mut Ui, t: &Theme, rect: Rect, urls: &[&str], title: &str, 
         focus_ring(p, t, shown, r, s, hit.glow);
     } else {
         let edge = if steam {
-            STEAM_BORDER.gamma_multiply(0.55)
+            SpPalette::GREYNEUTRAL_8.gamma_multiply(0.55)
         } else if t.dark {
             Color32::from_white_alpha(18)
         } else {
@@ -313,18 +358,24 @@ pub fn title_card(p: &Painter, t: &Theme, rect: Rect, title: &str, s: f32) {
     if is_steam_skin_ctx(p.ctx()) {
         let r = 4.0 * s;
         let r_corner = radius(r);
-        p.rect_filled(rect, r_corner, STEAM_SURFACE_PANEL);
+        p.rect_filled(rect, r_corner, SpPalette::GREYNEUTRAL_6);
         let inner = rect.shrink(1.0);
         if inner.is_positive() {
-            w::gradient(&p.with_clip_rect(inner), inner, STEAM_SURFACE_HOVER, STEAM_SURFACE_DARK, false);
+            w::gradient(
+                &p.with_clip_rect(inner),
+                inner,
+                SpPalette::GREYNEUTRAL_7,
+                SpPalette::GREYNEUTRAL_2,
+                false,
+            );
         }
-        p.rect_stroke(rect, r_corner, Stroke::new(1.0, STEAM_BORDER.gamma_multiply(0.65)), StrokeKind::Inside);
+        p.rect_stroke(rect, r_corner, Stroke::new(1.0, SpPalette::GREYNEUTRAL_8.gamma_multiply(0.65)), StrokeKind::Inside);
         wrapped(
             p,
             rect.min + vec2(14.0 * s, 14.0 * s),
             title,
             w::font_bold(20.0 * s),
-            Color32::WHITE,
+            SpPalette::HIGH_EMPHASIS,
             (rect.width() - 28.0 * s).max(1.0),
             4,
         );
@@ -365,17 +416,17 @@ pub fn pill(ui: &Ui, t: &Theme, rect: Rect, icon: Option<&str>, label: &str, kin
     let r_corner = radius(r);
     let (fill, text) = if steam {
         let (base_fill, base_text) = match kind {
-            Kind::Play => (STEAM_PLAY_GREEN, STEAM_SURFACE_DARK),
-            Kind::Primary => (STEAM_ACCENT_BLUE, STEAM_SURFACE_DARK),
-            Kind::Danger => (STEAM_DANGER_RED, Color32::WHITE),
-            Kind::Secondary => (STEAM_SURFACE_PANEL, Color32::WHITE),
-            Kind::Muted => (STEAM_SURFACE_DARK, STEAM_TEXT_MUTED),
+            Kind::Play => (SpPalette::PLAY_GREEN, SpPalette::GREYNEUTRAL_2),
+            Kind::Primary => (SpPalette::BLUE_8, SpPalette::GREYNEUTRAL_2),
+            Kind::Danger => (SpPalette::DANGER, SpPalette::HIGH_EMPHASIS),
+            Kind::Secondary => (SpPalette::GREYNEUTRAL_6, SpPalette::HIGH_EMPHASIS),
+            Kind::Muted => (SpPalette::GREYNEUTRAL_2, SpPalette::GREYNEUTRAL_11),
         };
         if kind == Kind::Muted {
-            (w::mix(base_fill, STEAM_SURFACE_PANEL, hit.glow), base_text)
+            (w::mix(base_fill, SpPalette::GREYNEUTRAL_6, hit.glow), base_text)
         } else {
-            let fg = if hit.focused || hit.glow > 0.5 { STEAM_SURFACE_DARK } else { base_text };
-            (w::mix(base_fill, Color32::WHITE, hit.glow), fg)
+            let fg = if hit.focused || hit.glow > 0.5 { SpPalette::FOCUS_INK } else { base_text };
+            (w::mix(base_fill, SpPalette::FOCUS_BG, hit.glow), fg)
         }
     } else {
         let (base_fill, base_text) = match kind {
@@ -397,7 +448,7 @@ pub fn pill(ui: &Ui, t: &Theme, rect: Rect, icon: Option<&str>, label: &str, kin
     p.rect_filled(shown, r_corner, fill);
     if let Some(f) = progress {
         let done = Rect::from_min_size(shown.min, vec2(shown.width() * f.clamp(0.0, 1.0), shown.height()));
-        let prog_fill = if steam { STEAM_ACCENT_BLUE } else { w::mix(t.accent, Color32::WHITE, 0.1) };
+        let prog_fill = if steam { SpPalette::BLUE_8 } else { w::mix(t.accent, Color32::WHITE, 0.1) };
         p.with_clip_rect(done).rect_filled(shown, r_corner, prog_fill);
     }
     // A sheen on the main buttons now and then, so they read as "press me".
@@ -419,7 +470,7 @@ pub fn pill(ui: &Ui, t: &Theme, rect: Rect, icon: Option<&str>, label: &str, kin
         }
     } else if matches!(kind, Kind::Secondary | Kind::Muted) {
         let border = if steam {
-            STEAM_BORDER
+            SpPalette::GREYNEUTRAL_8
         } else if t.dark {
             Color32::from_white_alpha(26)
         } else {
@@ -462,13 +513,13 @@ pub fn bar(ui: &Ui, t: &Theme, rect: Rect, value: f32, animate: bool) {
     let reduced = is_reduced_motion_ctx(ui.ctx());
     let r = if steam { (rect.height() / 2.0).min(4.0) } else { rect.height() / 2.0 };
     let r_corner = radius(r);
-    p.rect_filled(rect, r_corner, if steam { STEAM_SURFACE_DARK } else { track_bg(t) });
+    p.rect_filled(rect, r_corner, if steam { SpPalette::GREYNEUTRAL_2 } else { track_bg(t) });
     let safe_value = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
     let done = Rect::from_min_size(rect.min, vec2(rect.width() * safe_value, rect.height()));
     if done.width() > 0.5 {
         let c = p.with_clip_rect(done);
         if steam {
-            c.rect_filled(rect, r_corner, STEAM_ACCENT_BLUE);
+            c.rect_filled(rect, r_corner, SpPalette::BLUE_8);
         } else {
             w::gradient(&c, rect, t.accent, t.accent_2, true);
         }
@@ -506,7 +557,7 @@ pub fn badge(p: &Painter, pos: Pos2, align: Align2, text: &str, s: f32, bg: Colo
     let rect = align.anchor_size(pos, vec2(wdt, h));
     let r_corner = radius(if steam { 4.0 * s } else { h / 2.0 });
     p.rect_filled(rect, r_corner, bg);
-    let stroke_color = if steam { STEAM_BORDER } else { fg.gamma_multiply(0.22) };
+    let stroke_color = if steam { SpPalette::GREYNEUTRAL_8 } else { fg.gamma_multiply(0.22) };
     p.rect_stroke(rect, r_corner, Stroke::new(s.clamp(0.75, 1.5), stroke_color), StrokeKind::Inside);
     if let Some(g) = galley {
         let text_rect = Align2::CENTER_CENTER.anchor_size(rect.center(), g.size());
@@ -838,5 +889,58 @@ mod tests {
         assert!(pill_height(0.67) >= MIN_HIT_TARGET_PX);
         assert!(pill_height(1.0) >= MIN_HIT_TARGET_PX);
         assert!(pill_height(f32::NAN) >= MIN_HIT_TARGET_PX);
+    }
+
+    #[test]
+    fn steam_focus_ring_animated_paints_flash_and_collapsing_outline_and_guards_nan() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 200.0));
+        let card = Rect::from_min_size(pos2(40.0, 40.0), vec2(120.0, 60.0));
+        let collapsing = super::super::ui_motion::SteamFocusRingSample {
+            outline_width_px: 10.0,
+            outline_alpha: 0.45,
+            flash_alpha: 0.07,
+            animating: true,
+        };
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            steam_focus_ring_animated(ui.painter(), card, 4.0, 1.0, collapsing);
+        });
+        out.textures_delta.clear();
+        let fills = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill.a() > 0))
+            .count();
+        let strokes: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some(r.stroke.width),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills, 1, "flash wash should emit 1 filled rect");
+        assert_eq!(strokes.len(), 1, "collapsing outline should emit 1 outer stroke");
+        assert!((strokes[0] - 10.0).abs() < 1e-4);
+
+        // Non-finite sample / rect must emit zero shapes and never panic.
+        let bad_sample = super::super::ui_motion::SteamFocusRingSample {
+            outline_width_px: f32::NAN,
+            outline_alpha: f32::NAN,
+            flash_alpha: f32::INFINITY,
+            animating: false,
+        };
+        let mut nan_out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            steam_focus_ring_animated(ui.painter(), card, f32::NAN, f32::NAN, bad_sample);
+            steam_focus_ring_animated(
+                ui.painter(),
+                Rect::from_min_size(pos2(f32::NAN, 0.0), vec2(100.0, 50.0)),
+                4.0,
+                1.0,
+                collapsing,
+            );
+        });
+        nan_out.textures_delta.clear();
+        assert!(nan_out.shapes.is_empty(), "non-finite sample/rect must emit zero shapes");
     }
 }
