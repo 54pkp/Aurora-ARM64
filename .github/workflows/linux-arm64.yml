@@ -37,14 +37,18 @@ jobs:
     outputs:
       hit: ${{ steps.lookup.outputs.cache-hit }}
       cache-key: ${{ steps.key.outputs.value }}
+      linux-x64-hit: ${{ steps.lookup_linux_x64.outputs.cache-hit }}
+      linux-x64-key: ${{ steps.key.outputs.linux_x64_value }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - id: key
-        name: Compute odin-standalone guest DLL cache key
+        name: Compute odin-standalone guest cache keys
         run: |
-          echo "value=odin3-guest-dlls-v1-${{ hashFiles('crates/steamclient/**', 'crates/vdf/**', 'Cargo.toml', 'Cargo.lock', 'tools/odin3_client.py') }}" >> "$GITHUB_OUTPUT"
+          hash="${{ hashFiles('crates/steamclient/**', 'crates/vdf/**', 'Cargo.toml', 'Cargo.lock', 'tools/odin3_client.py') }}"
+          echo "value=odin3-guest-dlls-v1-${hash}" >> "$GITHUB_OUTPUT"
+          echo "linux_x64_value=odin3-linux-x64-so-v1-${hash}" >> "$GITHUB_OUTPUT"
       - id: lookup
         name: Look up cached odin-standalone guest DLL pair
         uses: actions/cache/restore@v4
@@ -53,6 +57,13 @@ jobs:
           key: ${{ steps.key.outputs.value }}
           lookup-only: true
           enableCrossOsArchive: true
+      - id: lookup_linux_x64
+        name: Look up cached odin-standalone Linux x86_64 steamclient.so
+        uses: actions/cache/restore@v4
+        with:
+          path: dist-linux-x64
+          key: ${{ steps.key.outputs.linux_x64_value }}
+          lookup-only: true
 
   steamclient-guest:
     needs: [steamclient-guest-cache]
@@ -135,6 +146,8 @@ jobs:
           if-no-files-found: error
 
   steamclient-linux-x64:
+    needs: [steamclient-guest-cache]
+    if: needs.steamclient-guest-cache.outputs.linux-x64-hit != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -182,6 +195,11 @@ jobs:
               f"{sha}  steamclient.so\n", encoding="ascii", newline="\n"
           )
           '
+      - name: Save verified odin-standalone Linux x86_64 steamclient.so to cache
+        uses: actions/cache/save@v4
+        with:
+          path: dist-linux-x64
+          key: ${{ needs.steamclient-guest-cache.outputs.linux-x64-key }}
       - name: Upload odin-standalone Linux x86_64 steamclient.so
         uses: actions/upload-artifact@v7
         with:
@@ -194,7 +212,7 @@ jobs:
 
   linux-arm64:
     needs: [steamclient-guest-cache, steamclient-guest, steamclient-linux-x64]
-    if: always() && needs.steamclient-guest-cache.result == 'success' && (needs.steamclient-guest.result == 'success' || needs.steamclient-guest.result == 'skipped') && needs.steamclient-linux-x64.result == 'success'
+    if: always() && needs.steamclient-guest-cache.result == 'success' && (needs.steamclient-guest.result == 'success' || needs.steamclient-guest.result == 'skipped') && (needs.steamclient-linux-x64.result == 'success' || needs.steamclient-linux-x64.result == 'skipped')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
@@ -276,10 +294,35 @@ jobs:
           RUSTFLAGS: "-C link-arg=-Wl,-z,nodelete"
         run: cargo build --release --locked --lib -p steamclient --no-default-features --features odin-standalone
       - name: Download verified odin-standalone Linux x86_64 steamclient.so
+        if: needs.steamclient-linux-x64.result == 'success'
         uses: actions/download-artifact@v8
         with:
           name: odin3-steamclient-linux-x64
           path: ${{ runner.temp }}/odin3-linux-x64
+      - name: Restore cached odin-standalone Linux x86_64 steamclient.so
+        if: needs.steamclient-linux-x64.result == 'skipped'
+        uses: actions/cache/restore@v4
+        with:
+          path: dist-linux-x64
+          key: ${{ needs.steamclient-guest-cache.outputs.linux-x64-key }}
+          fail-on-cache-miss: true
+      - name: Stage cached odin-standalone Linux x86_64 steamclient.so
+        if: needs.steamclient-linux-x64.result == 'skipped'
+        run: |
+          mkdir -p "$RUNNER_TEMP/odin3-linux-x64"
+          install -m 755 dist-linux-x64/steamclient.so "$RUNNER_TEMP/odin3-linux-x64/steamclient.so"
+          cp dist-linux-x64/steamclient-x64.sha256 "$RUNNER_TEMP/odin3-linux-x64/"
+          rm -rf dist-linux-x64
+      - name: Upload cached odin-standalone Linux x86_64 steamclient.so
+        if: needs.steamclient-linux-x64.result == 'skipped'
+        uses: actions/upload-artifact@v7
+        with:
+          name: odin3-steamclient-linux-x64
+          path: |
+            ${{ runner.temp }}/odin3-linux-x64/steamclient.so
+            ${{ runner.temp }}/odin3-linux-x64/steamclient-x64.sha256
+          retention-days: 1
+          if-no-files-found: error
       - name: Download verified odin-standalone guest DLL pair
         if: needs.steamclient-guest.result == 'success'
         uses: actions/download-artifact@v8
