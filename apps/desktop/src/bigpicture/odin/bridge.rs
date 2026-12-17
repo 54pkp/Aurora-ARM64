@@ -115,21 +115,40 @@ struct Reset {
     paused: bool,
     pending: bool,
     sent: bool,
+    acquire_pending: bool,
 }
 
 impl Reset {
     fn invalidate(&mut self, paused: bool) {
         self.paused = paused;
         self.pending = true;
+        self.acquire_pending = false;
+    }
+
+    fn request_acquire(&mut self) {
+        if !self.paused {
+            self.acquire_pending = true;
+        }
+    }
+
+    fn cancel_acquire(&mut self) {
+        self.acquire_pending = false;
     }
 
     fn command(&mut self) -> Option<u8> {
-        if !self.ready || self.sent || !self.pending {
+        if !self.ready || self.sent {
             return None;
         }
-        self.pending = false;
-        self.sent = true;
-        Some(if self.paused { plumber::PAUSE } else { plumber::RESYNC })
+        if self.pending {
+            self.pending = false;
+            self.sent = true;
+            return Some(if self.paused { plumber::PAUSE } else { plumber::RESYNC });
+        }
+        if self.acquire_pending && !self.paused {
+            self.acquire_pending = false;
+            return Some(plumber::ACQUIRE);
+        }
+        None
     }
 
     fn accepts(&self) -> bool {
@@ -295,6 +314,11 @@ impl Bridge {
         }
     }
 
+    pub(super) fn acquire(&mut self) {
+        self.reset.request_acquire();
+        self.flush_reset();
+    }
+
     fn flush_reset(&mut self) {
         if let Some(command) = self.reset.command() {
             self.notify(command);
@@ -318,7 +342,19 @@ impl Bridge {
     }
 
     pub fn notify(&mut self, command: u8) {
-        debug_assert!(matches!(command, plumber::MAPPED | plumber::ACK | plumber::CLOSED | plumber::PAUSE | plumber::RESYNC | plumber::RETIRE));
+        debug_assert!(matches!(
+            command,
+            plumber::MAPPED
+                | plumber::ACK
+                | plumber::CLOSED
+                | plumber::PAUSE
+                | plumber::RESYNC
+                | plumber::RETIRE
+                | plumber::ACQUIRE
+        ));
+        if matches!(command, plumber::RETIRE | plumber::CLOSED) {
+            self.reset.cancel_acquire();
+        }
         if self.lost.load(Ordering::Acquire) { return; }
         if self.socket.write_all(&[command]).is_err() {
             self.lost.store(true, Ordering::Release);
@@ -484,6 +520,7 @@ mod tests {
                 plumber::RESYNC,
                 plumber::INVALIDATED,
                 plumber::RETIRE,
+                plumber::ACQUIRE,
             ];
             for ctrl in control_bytes {
                 assert_eq!(decode(ctrl, swap), None, "control byte {ctrl} must not decode as Press");
@@ -567,5 +604,66 @@ mod tests {
         });
         assert!(sync.wait_confirmed(stalled_seq, PRE_SLEEP_PAUSE_CONFIRM_TIMEOUT));
         exit_handle.join().unwrap();
+    }
+
+    #[test]
+    fn programmatic_acquire_waits_for_ready_and_resync_and_cancels_on_pause_or_retire() {
+        let (socket, mut guard) = UnixStream::pair().unwrap();
+        guard.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let (tx, events) = mpsc::channel();
+        let mut bridge = Bridge {
+            socket,
+            events,
+            reset: Reset::default(),
+            lost: Arc::default(),
+            pause_sync: None,
+        };
+
+        // ACQUIRE before Event::Ready must not be written ahead of the receipt handshake.
+        bridge.acquire();
+        let mut cmd = [0];
+        assert!(guard.read_exact(&mut cmd).is_err());
+
+        // Event::Ready flushes the queued ACQUIRE command.
+        tx.send(Event::Ready).unwrap();
+        assert_eq!(bridge.next_press(false), Ok(None));
+        guard.read_exact(&mut cmd).unwrap();
+        assert_eq!(cmd, [plumber::ACQUIRE]);
+
+        // Steady-state acquire writes immediately.
+        bridge.acquire();
+        guard.read_exact(&mut cmd).unwrap();
+        assert_eq!(cmd, [plumber::ACQUIRE]);
+
+        // Acquire while RESYNC is in flight waits for Event::Invalidated, then flushes ACQUIRE.
+        bridge.invalidate(false);
+        guard.read_exact(&mut cmd).unwrap();
+        assert_eq!(cmd, [plumber::RESYNC]);
+        bridge.acquire();
+        assert!(guard.read_exact(&mut cmd).is_err());
+        tx.send(Event::Invalidated).unwrap();
+        assert_eq!(bridge.next_press(false), Ok(None));
+        guard.read_exact(&mut cmd).unwrap();
+        assert_eq!(cmd, [plumber::ACQUIRE]);
+
+        // Paused bridge ignores acquire requests; RETIRE cancels any queued acquire.
+        bridge.invalidate(true);
+        guard.read_exact(&mut cmd).unwrap();
+        assert_eq!(cmd, [plumber::PAUSE]);
+        bridge.acquire();
+        tx.send(Event::Invalidated).unwrap();
+        assert_eq!(bridge.next_press(false), Ok(None));
+        assert!(guard.read_exact(&mut cmd).is_err());
+
+        bridge.invalidate(false);
+        guard.read_exact(&mut cmd).unwrap();
+        assert_eq!(cmd, [plumber::RESYNC]);
+        bridge.acquire();
+        bridge.notify(plumber::RETIRE);
+        guard.read_exact(&mut cmd).unwrap();
+        assert_eq!(cmd, [plumber::RETIRE]);
+        tx.send(Event::Invalidated).unwrap();
+        assert_eq!(bridge.next_press(false), Ok(None));
+        assert!(guard.read_exact(&mut cmd).is_err());
     }
 }

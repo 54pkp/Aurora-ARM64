@@ -352,6 +352,8 @@ pub(super) const RESYNC: u8 = 208;
 pub(super) const INVALIDATED: u8 = 209;
 // Logical close starts returning controls while EGL still owns the surface.
 pub(super) const RETIRE: u8 = 210;
+// Programmatic drawer open (e.g. Steamworks OSK) requests gamepad interception.
+pub(super) const ACQUIRE: u8 = 211;
 const MAX_RECEIPT: usize = 8192;
 
 #[cfg(test)]
@@ -649,6 +651,20 @@ pub(super) struct Lease {
     attempted: bool,
     #[cfg(test)]
     mock: bool,
+}
+
+fn apply_acquire_command(
+    gate: &mut Gate,
+    paused: bool,
+    needs_rebind: bool,
+    retiring: &mut bool,
+    now: Instant,
+) -> Step {
+    if paused || needs_rebind {
+        return Step::Ignore;
+    }
+    *retiring = false;
+    gate.acquire(now)
 }
 
 impl Lease {
@@ -1005,6 +1021,7 @@ impl Lease {
                         gate.closed(Instant::now())
                     }
                     Ok(CLOSED)=>gate.closed(Instant::now()),
+                    Ok(ACQUIRE)=>apply_acquire_command(&mut gate, paused, needs_rebind, &mut retiring, Instant::now()),
                     _=>return Ok(()),
                 },
                 _=async{
@@ -1318,6 +1335,42 @@ fn set_target_devices_raii_restore_emits_original_target_on_drop() {
     );
 
     let _ = std::fs::remove_file(&conf_path);
+}
+
+#[test]
+fn apply_acquire_command_respects_pause_rebind_and_retire_release() {
+    let t0 = Instant::now();
+    let mut gate = Gate::default();
+    let mut retiring = true;
+
+    // Paused or awaiting InputPlumber rebind must ignore programmatic ACQUIRE.
+    assert_eq!(apply_acquire_command(&mut gate, true, false, &mut retiring, t0), Step::Ignore);
+    assert!(!gate.is_captured());
+    assert!(retiring);
+    assert_eq!(apply_acquire_command(&mut gate, false, true, &mut retiring, t0), Step::Ignore);
+    assert!(!gate.is_captured());
+    assert!(retiring);
+
+    // Healthy guard acquires cleanly and clears retiring; duplicate ACQUIRE is a NoOp.
+    assert_eq!(apply_acquire_command(&mut gate, false, false, &mut retiring, t0), Step::Acquire);
+    assert!(gate.is_captured());
+    assert!(!retiring);
+    assert_eq!(apply_acquire_command(&mut gate, false, false, &mut retiring, t0), Step::Ignore);
+
+    // MAPPED enables key forwarding, RETIRE releases cleanly.
+    gate.mapped();
+    assert_eq!(gate.event("ui_accept", 1.0, t0), Step::Key(super::gate::Key::South));
+    assert_eq!(gate.event("ui_accept", 0.0, t0), Step::Ignore);
+    retiring = true;
+    assert_eq!(gate.closed(t0), Step::Release);
+    assert!(!gate.is_captured());
+
+    // PAUSE invalidation clears an active programmatic acquire cleanly.
+    assert_eq!(apply_acquire_command(&mut gate, false, false, &mut retiring, t0), Step::Acquire);
+    assert!(gate.is_captured());
+    gate.invalidate();
+    assert!(!gate.is_captured());
+    assert_eq!(gate.deadline(), None);
 }
 
 #[cfg(test)]
