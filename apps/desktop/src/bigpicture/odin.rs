@@ -1004,18 +1004,6 @@ pub(crate) fn step_ingame_overlay_opacity(app: &mut SteamApp, delta: f32) -> f32
     app.overlay.step_active_panel_opacity(delta)
 }
 
-/// Toggle Game Recording from the Odin in-game drawer (Contract B6).
-#[allow(dead_code)]
-pub(crate) fn toggle_ingame_recording(app: &mut SteamApp) -> Result<bool, &'static str> {
-    app.overlay.toggle_recording()
-}
-
-/// Save a 30-second recent Game Recording clip from the Odin in-game drawer (Contract B6).
-#[allow(dead_code)]
-pub(crate) fn save_ingame_recent_clip(app: &mut SteamApp) -> Result<std::path::PathBuf, &'static str> {
-    app.overlay.save_recent_clip_30s()
-}
-
 fn format_overlay_panel_status(pinned: bool, opacity: f32) -> String {
     let clamped = if opacity.is_finite() {
         opacity.clamp(0.20, 1.0)

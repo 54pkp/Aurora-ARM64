@@ -44,6 +44,7 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(150);
 #[allow(dead_code)]
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// Minimum accessible touch/controller target height for QAM performance rows.
+#[cfg(test)]
 pub(super) const MIN_PERF_CONTROL_HEIGHT_PX: f32 = 44.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -86,6 +87,7 @@ struct ExtraPerfOptions {
     half_rate_shading: bool,
 }
 
+#[cfg(test)]
 pub(super) fn perf_control_height(base: f32, scale: f32) -> f32 {
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let b = if base.is_finite() && base > 0.0 { base } else { MIN_PERF_CONTROL_HEIGHT_PX };

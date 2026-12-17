@@ -315,6 +315,7 @@ fn source(root: &Path, owner: u64, game: AppId, shared: bool, config: impl FnOnc
 
 // Anchor below the configured root. Follow no links within userdata, including
 // when a directory or the selected file is replaced between listing and decoding.
+#[cfg(test)]
 fn scan(root: &Path, owner: u64, game: AppId, shared: bool, order: SortOrder) -> std::io::Result<Option<Album>> {
     scan_filtered(root, owner, game, shared, order, MediaTab::All)
 }
@@ -857,14 +858,6 @@ fn trim_end_inc_id() -> Id {
 
 fn clip_trim_action_id() -> Id {
     control_id(5)
-}
-
-fn recording_toggle_id() -> Id {
-    control_id(6)
-}
-
-fn recording_save_clip_id() -> Id {
-    control_id(7)
 }
 
 fn advance(i: usize, len: usize, step: i8) -> usize {
@@ -1508,7 +1501,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, t!("Trim clip"), w::font_bold(24.0 * s), title_col, inner.width());
             y += 32.0 * s;
             let meta_line = format!(
-                "{label} · {} · {}",
+                "{label} · {} / {} · {}",
+                recording::format_duration_secs(range.duration_secs()),
                 recording::format_duration_secs(total_duration_secs),
                 recording::format_size_bytes(size_bytes),
             );
@@ -1521,7 +1515,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let val_w = (96.0 * s).min(inner.width() * 0.22).max(64.0);
             let label_w = (inner.width() - step_w * 2.0 - val_w - 24.0 * s).max(40.0);
 
-            let mut step_row = |bp: &mut BigPicture, row_y: f32, row_label: &str, secs: u32, dec_id: Id, inc_id: Id| -> i32 {
+            let step_row = |bp: &mut BigPicture, row_y: f32, row_label: &str, secs: u32, dec_id: Id, inc_id: Id| -> i32 {
                 paint::line(
                     &p,
                     pos2(inner.left(), row_y + btn_h * 0.5),

@@ -7,8 +7,6 @@
 //! under `$XDG_DATA_HOME/aurora/recordings/`. Never reads or mutates any Steam
 //! directory or VDF file.
 
-#![allow(dead_code)]
-
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs;
@@ -169,15 +167,6 @@ impl ClipTrimRange {
     pub(crate) const fn duration_secs(self) -> u32 {
         self.end_secs.saturating_sub(self.start_secs)
     }
-}
-
-/// Lightweight metadata for a local game clip displayed in the Media gallery.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LocalClipInfo {
-    pub path: PathBuf,
-    pub size_bytes: u64,
-    pub estimated_duration_secs: u32,
-    pub modified: SystemTime,
 }
 
 /// Detected capture backend binary on Linux.
@@ -372,31 +361,6 @@ pub(crate) fn validate_clip_source_no_symlinks(path: &Path) -> Result<PathBuf, &
         return Err("Clip source must be a non-empty regular file");
     }
     Ok(path.to_path_buf())
-}
-
-/// Verify that `target` lives strictly within `root` without crossing symlinks
-/// or `..` components.
-pub(crate) fn validate_clip_within_root(root: &Path, target: &Path) -> Result<PathBuf, &'static str> {
-    if !root.is_absolute() || !target.is_absolute() {
-        return Err("Paths must be absolute");
-    }
-    let rel = target
-        .strip_prefix(root)
-        .map_err(|_| "Clip path escapes allowed recordings root")?;
-    let mut cur = root.to_path_buf();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(seg) => {
-                cur.push(seg);
-                let meta = fs::symlink_metadata(&cur).map_err(|_| "Clip file not found")?;
-                if meta.file_type().is_symlink() {
-                    return Err("Symlink traversal rejected");
-                }
-            }
-            _ => return Err("Clip path escapes allowed recordings root"),
-        }
-    }
-    validate_clip_source_no_symlinks(&cur)
 }
 
 /// Ensure `dir` exists as a real directory (not a symlink).
@@ -707,11 +671,6 @@ impl RecordingManager {
         } else {
             resolve_backend_caps()
         }
-    }
-
-    /// Current local recordings directory (`$XDG_DATA_HOME/aurora/recordings`).
-    pub(crate) fn recordings_dir(&self) -> Option<&Path> {
-        self.recordings_dir.as_deref()
     }
 
     /// Return the active recording configuration.

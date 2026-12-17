@@ -181,6 +181,7 @@ impl PanelScope {
         self.last_active_panel = Win::Overview;
     }
 
+    #[cfg(test)]
     pub(super) fn active_panel(&self) -> Win {
         self.last_active_panel
     }

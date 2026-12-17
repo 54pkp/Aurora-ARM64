@@ -1602,7 +1602,7 @@ pub(super) fn qa_button(
     hit.activated
 }
 
-pub(super) fn qa_choice(
+fn qa_choice(
     rows: &mut DrawerRows<'_>,
     step: Step,
     item: Id,
@@ -1641,7 +1641,7 @@ pub(super) fn qa_choice(
     }
 }
 
-pub(super) fn qa_toggle(
+fn qa_toggle(
     rows: &mut DrawerRows<'_>,
     step: Step,
     item: Id,

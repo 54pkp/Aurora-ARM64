@@ -3767,7 +3767,7 @@ fn game_recording_toolbar(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, ac
     } else {
         t.border
     };
-    egui::Area::new(egui::Id::new("AppOverlay_GR"))
+    egui::Area::new(egui::Id::unique("AppOverlay_GR"))
         .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -20.0))
         .interactable(true)
         .show(ctx, |ui| {

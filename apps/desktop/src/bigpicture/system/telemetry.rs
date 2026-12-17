@@ -338,6 +338,7 @@ impl SystemStatus {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn airplane_mode_detail(&self) -> String {
         match self.controls.radios.airplane_mode {
             super::controls::RadioState::On => t!("On").into(),

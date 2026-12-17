@@ -32,7 +32,7 @@ pub const KEY_FOCUS_TEXT: Color32 = SpOskPalette::FOCUSED_KEY_INK;
 /// SteamOS signature blue accent for Enter, active toggles, focus border (`#1a9fff`).
 pub const KEY_ACCENT: Color32 = SpOskPalette::ACTIVE_TOGGLE;
 /// One-shot Shift latched fill (`rgba(10, 70, 73, 0.44)`, verbatim `virtualkeyboard.css`).
-pub const KEY_ONESHOT_SHIFT: Color32 = Color32::from_rgba_unmultiplied(10, 70, 73, 112);
+pub const KEY_ONESHOT_SHIFT: Color32 = Color32::from_rgba_unmultiplied_const(10, 70, 73, 112);
 /// Pinyin / IME candidate strip surface (`#0e141b`, matching `virtualkeyboard.css`).
 pub const CANDIDATE_BAR: Color32 = SpOskPalette::NORMAL_KEY;
 
@@ -98,7 +98,7 @@ impl OskSkinColors {
                 key_focused: Color32::from_rgb(0xff, 0xf5, 0xe6),
                 key_focus_text: Color32::from_rgb(0x14, 0x10, 0x0c),
                 key_accent: Color32::from_rgb(0xe8, 0x9b, 0x3c),
-                key_oneshot_shift: Color32::from_rgba_unmultiplied(96, 62, 24, 140),
+                key_oneshot_shift: Color32::from_rgba_unmultiplied_const(96, 62, 24, 140),
                 candidate_bar: Color32::from_rgb(0x16, 0x13, 0x10),
                 key_text: Color32::from_rgb(0xf7, 0xed, 0xe0),
                 key_secondary_text: Color32::from_rgb(0xb5, 0xa5, 0x92),
@@ -113,7 +113,7 @@ impl OskSkinColors {
                 key_focused: Color32::WHITE,
                 key_focus_text: Color32::BLACK,
                 key_accent: Color32::from_rgb(0x38, 0xb6, 0xff),
-                key_oneshot_shift: Color32::from_rgba_unmultiplied(0, 128, 128, 192),
+                key_oneshot_shift: Color32::from_rgba_unmultiplied_const(0, 128, 128, 192),
                 candidate_bar: Color32::BLACK,
                 key_text: Color32::WHITE,
                 key_secondary_text: Color32::from_rgb(0xe0, 0xe0, 0xe0),
@@ -128,7 +128,7 @@ impl OskSkinColors {
                 key_focused: Color32::WHITE,
                 key_focus_text: Color32::from_rgb(0x09, 0x0c, 0x11),
                 key_accent: KEY_ACCENT,
-                key_oneshot_shift: Color32::from_rgba_unmultiplied(10, 70, 73, 132),
+                key_oneshot_shift: Color32::from_rgba_unmultiplied_const(10, 70, 73, 132),
                 candidate_bar: Color32::from_rgb(0x09, 0x0c, 0x11),
                 key_text: Color32::WHITE,
                 key_secondary_text: SpPalette::GREYNEUTRAL_11,

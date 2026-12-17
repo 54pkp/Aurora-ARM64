@@ -22,8 +22,14 @@ fn is_steam_skin(ctx: &egui::Context) -> bool {
 
 #[inline]
 fn active_osk_theme(ctx: &egui::Context, state: &OskState) -> OskThemePreset {
-    ctx.data(|d| d.get_temp::<OskThemePreset>(Id::unique("aurora_osk_theme")))
-        .unwrap_or(state.theme_preset)
+    ctx.data(|d| {
+        d.get_temp::<OskThemePreset>(Id::unique("aurora_osk_theme"))
+            .or_else(|| {
+                d.get_temp::<super::osk_prefs::OskPreferences>(Id::unique("aurora_osk_prefs"))
+                    .map(|prefs| prefs.theme)
+            })
+    })
+    .unwrap_or(state.theme_preset)
 }
 
 #[inline]
@@ -188,6 +194,7 @@ impl OskState {
     }
 
     /// Return the currently open extended accented-character popup, if any.
+    #[cfg(test)]
     pub(crate) fn extended_popup(&self) -> Option<&ExtendedKeysPopup> {
         self.extended_popup.as_ref()
     }
@@ -278,6 +285,7 @@ impl OskState {
     }
 
     /// Unconditionally clear any active Pinyin composition string and candidate page state.
+    #[cfg(test)]
     pub fn clear_composition(&mut self) {
         self.cancel_preedit();
     }
@@ -3136,7 +3144,7 @@ mod tests {
         preedit(&mut state, "nih");
         let release = |state: &mut OskState, keys: [KeyOp; 2], now| {
             state.pad_holds = keys.map(|primary| Some(HoldState {
-                id: Id::unique("released"), primary, secondary: primary, started_at: now, long_fired: false,
+                id: Id::unique("released"), primary, secondary: primary, started_at: now, long_fired: false, extended_base: None,
             }));
             let mut output = None;
             ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
