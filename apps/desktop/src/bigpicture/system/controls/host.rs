@@ -13,7 +13,21 @@ const LIMIT: u64 = 512 * 1024;
 const SYSFS_LIMIT: usize = 8 * 1024;
 const PROC_NET_LIMIT: usize = 512 * 1024;
 const PROBE_CACHE_TTL: Duration = Duration::from_millis(1500);
+const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_millis(900);
+const BT_WRITE_CMD_TIMEOUT: Duration = Duration::from_millis(2500);
 const ODIN3_BACKLIGHT_PATH: &str = "/sys/class/backlight/ae94000.dsi.0";
+
+pub(super) fn command_timeout(tool: &str, args: &[&str]) -> Duration {
+    let is_bt_write = (tool == "bluetoothctl" && args.first() == Some(&"power"))
+        || (tool == "rfkill"
+            && args.first().is_some_and(|a| matches!(*a, "unblock" | "block"))
+            && args.get(1) == Some(&"bluetooth"));
+    if is_bt_write {
+        BT_WRITE_CMD_TIMEOUT
+    } else {
+        DEFAULT_CMD_TIMEOUT
+    }
+}
 
 fn sane_sysfs_name(name: &str) -> bool {
     !name.is_empty()
@@ -103,6 +117,10 @@ fn resolve_tool_path(tool: &str) -> &str {
 pub(super) trait Executor {
     fn begin(&mut self, _deadline: Instant) {}
     fn command(&mut self, tool: &str, args: &[&str]) -> Option<String>;
+    fn invalidate_radio_cache(&mut self) {}
+    fn sleep_settle(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
     fn ssh_env_active(&self) -> bool {
         false
     }
@@ -151,7 +169,7 @@ impl Timed {
                 .kill_on_drop(true)
                 .spawn()
                 .ok()?;
-            let result = timeout(remaining.min(Duration::from_millis(900)), async {
+            let result = timeout(remaining.min(command_timeout(tool, args)), async {
                 let mut bytes = Vec::new();
                 child.stdout.take()?.take(LIMIT + 1).read_to_end(&mut bytes).await.ok()?;
                 if bytes.len() as u64 > LIMIT || !child.wait().await.ok()?.success() {
@@ -175,6 +193,10 @@ impl Timed {
 impl Executor for Timed {
     fn begin(&mut self, deadline: Instant) {
         self.deadline = deadline;
+    }
+    fn invalidate_radio_cache(&mut self) {
+        self.rfkill_cache = None;
+        self.bt_show_cache = None;
     }
     fn ssh_env_active(&self) -> bool {
         ssh_env_present(
@@ -715,21 +737,18 @@ impl<E: Executor> Host<E> {
                 let rf_arg = if enable { "unblock" } else { "block" };
                 self.exec.command("rfkill", &[rf_arg, "wifi"]).is_some()
             }
-            RadioRequest::Bluetooth(enable) => {
-                let bt_arg = if enable { "on" } else { "off" };
-                if self.exec.command("bluetoothctl", &["power", bt_arg]).is_some() {
+            RadioRequest::Bluetooth(true) => {
+                // SSH-safe hci*/Bluetooth-only: unblock bluetooth rfkill before
+                // asking BlueZ to power on the adapter (never touch all/wifi/phy0).
+                let rf = self.exec.command("rfkill", &["unblock", "bluetooth"]).is_some();
+                let bt = self.exec.command("bluetoothctl", &["power", "on"]).is_some();
+                rf || bt
+            }
+            RadioRequest::Bluetooth(false) => {
+                if self.exec.command("bluetoothctl", &["power", "off"]).is_some() {
                     return true;
                 }
-                let rf_arg = if enable { "unblock" } else { "block" };
-                if self.exec.command("rfkill", &[rf_arg, "bluetooth"]).is_none() {
-                    return false;
-                }
-                if enable {
-                    // BlueZ may stay Powered: no right after rfkill unblock;
-                    // post-write readback verifies whether power actually came up.
-                    let _ = self.exec.command("bluetoothctl", &["power", "on"]);
-                }
-                true
+                self.exec.command("rfkill", &["block", "bluetooth"]).is_some()
             }
             RadioRequest::Airplane(true) => {
                 let nm = self
@@ -821,12 +840,13 @@ fn parse_nmcli_radio(text: &str) -> Option<bool> {
     }
 }
 
-fn parse_bluetoothctl_show(text: &str) -> RadioState {
-    if text.lines().any(|l| l.trim().eq_ignore_ascii_case("no default controller available")) {
+pub(super) fn parse_bluetoothctl_show(text: &str) -> RadioState {
+    let cleaned = telemetry::strip_ansi(text);
+    if cleaned.lines().any(|l| l.trim().eq_ignore_ascii_case("no default controller available")) {
         return RadioState::Unavailable;
     }
     let mut powered = None;
-    for line in text.lines() {
+    for line in cleaned.lines() {
         let Some(val) = line.trim().strip_prefix("Powered:") else { continue };
         let next = match val.trim() {
             "yes" => RadioState::On,
@@ -953,6 +973,15 @@ impl<E: Executor> Backend for Host<E> {
     }
     fn set_radio(&mut self, request: RadioRequest) -> bool {
         self.write_radio(request)
+    }
+    fn invalidate_radio_cache(&mut self) {
+        self.exec.invalidate_radio_cache();
+    }
+    fn retry_bluetooth_power_on(&mut self) -> bool {
+        self.exec.command("bluetoothctl", &["power", "on"]).is_some()
+    }
+    fn sleep_settle(&mut self, duration: Duration) {
+        self.exec.sleep_settle(duration);
     }
     fn mixer_snapshot(&mut self) -> MixerSnapshot {
         self.read_mixer_snapshot()

@@ -3,10 +3,17 @@
 use super::audio_mixer::{AppAudioStream, AudioDeviceKind, AudioOutputDevice, HeadphoneUnplugGuard};
 use super::display_ergonomics::{BacklightCurve, ODIN3_MAX_BRIGHTNESS};
 use super::{RUNTIME_TOUCHSCREEN, SystemStatus, host_hardware_info, local_clock_hm};
-use super::telemetry::{Health, Refresh, minute};
+use super::telemetry::{BluetoothPower, Health, Refresh, minute};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, atomic::Ordering};
 use std::time::{Duration, Instant};
+
+const RADIO_JOB_DEADLINE: Duration = Duration::from_secs(5);
+const RADIO_FRESH_WINDOW: Duration = Duration::from_secs(4);
+const BT_SETTLE_TIMEOUT: Duration = Duration::from_millis(2500);
+const BT_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const BT_SETTLE_MAX_POLLS: u8 = 12;
+const BT_POWER_ON_MAX_RETRIES: u8 = 2;
 
 mod host;
 #[cfg(test)]
@@ -278,6 +285,13 @@ trait Backend {
     fn set_radio(&mut self, _request: RadioRequest) -> bool {
         false
     }
+    fn invalidate_radio_cache(&mut self) {}
+    fn retry_bluetooth_power_on(&mut self) -> bool {
+        false
+    }
+    fn sleep_settle(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
     fn mixer_snapshot(&mut self) -> MixerSnapshot {
         MixerSnapshot::default()
     }
@@ -490,16 +504,81 @@ fn adjust_radio(
         RadioState::On | RadioState::Off => {}
     }
     let wrote = allowed() && backend.set_radio(request);
-    let after = backend.radios();
+    backend.invalidate_radio_cache();
+    let mut after = backend.radios();
     if wrote && request.satisfied_by(&after) {
-        (after, true, RadioError::None)
+        return (after, true, RadioError::None);
+    }
+    if wrote
+        && matches!(request, RadioRequest::Bluetooth(_))
+        && request.current_state(&after) != RadioState::Unavailable
+    {
+        // BlueZ + Qualcomm btqca/hci0 can take 200-1200ms after `rfkill unblock bluetooth`
+        // to finish firmware init before `Powered: yes` settles. Poll with cache invalidation
+        // and bounded `bluetoothctl power on` retries (strictly BT-only).
+        let settle_start = Instant::now();
+        let mut power_on_retries: u8 = 0;
+        let mut polls: u8 = 0;
+        while polls < BT_SETTLE_MAX_POLLS {
+            let elapsed = settle_start.elapsed();
+            if elapsed >= BT_SETTLE_TIMEOUT || !allowed() {
+                break;
+            }
+            let step = BT_SETTLE_POLL_INTERVAL.min(BT_SETTLE_TIMEOUT.saturating_sub(elapsed));
+            if !step.is_zero() {
+                backend.sleep_settle(step);
+            }
+            if !allowed() {
+                break;
+            }
+            polls += 1;
+            backend.invalidate_radio_cache();
+            after = backend.radios();
+            if request.satisfied_by(&after) {
+                return (after, true, RadioError::None);
+            }
+            if request.current_state(&after) == RadioState::Unavailable {
+                break;
+            }
+            if matches!(request, RadioRequest::Bluetooth(true))
+                && power_on_retries < BT_POWER_ON_MAX_RETRIES
+                && allowed()
+            {
+                power_on_retries += 1;
+                let _ = backend.retry_bluetooth_power_on();
+                backend.invalidate_radio_cache();
+                after = backend.radios();
+                if request.satisfied_by(&after) {
+                    return (after, true, RadioError::None);
+                }
+                if request.current_state(&after) == RadioState::Unavailable {
+                    break;
+                }
+            }
+        }
+    }
+    let err = if request.current_state(&after) == RadioState::Unavailable {
+        RadioError::Unavailable
     } else {
-        let err = if request.current_state(&after) == RadioState::Unavailable {
-            RadioError::Unavailable
-        } else {
-            RadioError::Unconfirmed
-        };
-        (after, false, err)
+        RadioError::Unconfirmed
+    };
+    (after, false, err)
+}
+
+fn sync_health_bluetooth_from_radios(health: &mut Health, radios: Radios) {
+    match radios.bluetooth {
+        RadioState::On => {
+            health.bluetooth.power = BluetoothPower::On;
+        }
+        RadioState::Off => {
+            health.bluetooth.power = BluetoothPower::Off;
+            health.bluetooth.connected_devices.clear();
+        }
+        RadioState::Unavailable => {
+            health.bluetooth.power = BluetoothPower::Unavailable;
+            health.bluetooth.connected_devices.clear();
+        }
+        RadioState::Unknown => {}
     }
 }
 
@@ -579,8 +658,8 @@ fn execute(backend: &mut impl Backend, job: &Job, running: impl Fn() -> bool) ->
     }
     if let Some(req) = job.radio {
         let queued = job.radio_queued_at.or(job.queued_at).unwrap_or(started);
-        let radio_fresh = || running() && queued.elapsed() < Duration::from_secs(2);
-        backend.begin(Instant::now() + Duration::from_secs(3));
+        let radio_fresh = || running() && queued.elapsed() < RADIO_FRESH_WINDOW;
+        backend.begin(Instant::now() + RADIO_JOB_DEADLINE);
         let (radios, ok, err) = adjust_radio(backend, req, &radio_fresh);
         report.radios = Some(radios);
         report.radio_error = if ok { RadioError::None } else { err };
@@ -844,6 +923,9 @@ impl State {
         }
         if job.read_radios || job.radio.is_some() {
             self.report.radios = report.radios;
+            if let Some(radios) = self.report.radios {
+                sync_health_bluetooth_from_radios(&mut self.report.health, radios);
+            }
             let mut err = report.radio_error;
             if let Some(req) = self.queued.radio {
                 let cancel = if err != RadioError::None {
@@ -872,6 +954,11 @@ impl State {
         }
         if job.read_sysfs {
             self.report.health = report.health;
+            if self.report.health.bluetooth.power == BluetoothPower::Unknown
+                && let Some(radios) = self.report.radios
+            {
+                sync_health_bluetooth_from_radios(&mut self.report.health, radios);
+            }
             self.refresh.finish(Instant::now(), self.report.health.incomplete());
         }
         if job.read_clock {

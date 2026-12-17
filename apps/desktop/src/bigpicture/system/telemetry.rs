@@ -289,8 +289,17 @@ impl SystemStatus {
         }
     }
 
+    pub(crate) fn effective_bluetooth_power(&self) -> BluetoothPower {
+        match self.controls.radios.bluetooth {
+            super::controls::RadioState::On => BluetoothPower::On,
+            super::controls::RadioState::Off => BluetoothPower::Off,
+            super::controls::RadioState::Unavailable => BluetoothPower::Unavailable,
+            super::controls::RadioState::Unknown => self.health.bluetooth.power,
+        }
+    }
+
     pub(crate) fn bluetooth_detail(&self) -> String {
-        match self.health.bluetooth.power {
+        match self.effective_bluetooth_power() {
             BluetoothPower::On => {
                 let devices = &self.health.bluetooth.connected_devices;
                 match devices.as_slice() {
@@ -304,25 +313,15 @@ impl SystemStatus {
             }
             BluetoothPower::Off => t!("Off").into(),
             BluetoothPower::Unavailable => t!("Unavailable").into(),
-            BluetoothPower::Unknown => match self.controls.radios.bluetooth {
-                super::controls::RadioState::On => t!("On").into(),
-                super::controls::RadioState::Off => t!("Off").into(),
-                super::controls::RadioState::Unavailable => t!("Unavailable").into(),
-                super::controls::RadioState::Unknown => t!("Unknown").into(),
-            },
+            BluetoothPower::Unknown => t!("Unknown").into(),
         }
     }
 
     pub(crate) fn bluetooth_toggle_target(&self) -> Option<bool> {
-        match self.controls.radios.bluetooth {
-            super::controls::RadioState::On => Some(false),
-            super::controls::RadioState::Off => Some(true),
-            super::controls::RadioState::Unavailable => None,
-            super::controls::RadioState::Unknown => match self.health.bluetooth.power {
-                BluetoothPower::On => Some(false),
-                BluetoothPower::Off => Some(true),
-                BluetoothPower::Unavailable | BluetoothPower::Unknown => None,
-            },
+        match self.effective_bluetooth_power() {
+            BluetoothPower::On => Some(false),
+            BluetoothPower::Off => Some(true),
+            BluetoothPower::Unavailable | BluetoothPower::Unknown => None,
         }
     }
 
@@ -393,7 +392,7 @@ fn unescape_nmcli_terse(raw: &str) -> String {
     out
 }
 
-fn strip_ansi(raw: &str) -> String {
+pub(super) fn strip_ansi(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {

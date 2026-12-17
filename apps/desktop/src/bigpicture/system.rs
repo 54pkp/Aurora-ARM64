@@ -60,8 +60,7 @@ impl SystemStatus {
     pub(crate) fn bluetooth_active(&self) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            matches!(self.health.bluetooth.power, telemetry::BluetoothPower::On)
-                || matches!(self.controls.radios.bluetooth, controls::RadioState::On)
+            matches!(self.effective_bluetooth_power(), telemetry::BluetoothPower::On)
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         {
