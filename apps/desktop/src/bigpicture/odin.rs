@@ -705,15 +705,19 @@ impl Drawer {
             self.keys.push(key);
         }
         let mut transitioned = false;
+        let (merged_rm, merged_hc, merged_scale_pct) = {
+            let acc = root.settings.ensure_accessibility_loaded();
+            super::merged_decky_live_accessibility(&app.prefs, acc)
+        };
         let mut out = ctx.run_ui(raw, |ui| {
             transitioned = false;
             sync_drawer_skin_and_decky_prefs(
                 bp,
                 root.skin.active_skin(),
                 ui.ctx(),
-                app.prefs.bigpicture_instant_menus,
-                app.prefs.fps_high_contrast,
-                app.prefs.bigpicture_scale,
+                merged_rm,
+                merged_hc,
+                f32::from(merged_scale_pct) / 100.0,
             );
             let _skin_frame_guard = super::SteamSkinFrameGuard::enter(bp.is_steam_skin());
             if let Some(editor) = &mut self.editor {

@@ -2,6 +2,7 @@
 use super::super::{check_frontend_slot, inventory_exchange, list};
 use super::*;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
 const NAME: &str = "Sample";
@@ -732,13 +733,12 @@ async fn closing_a_stuck_worker_returns_only_after_release() {
     let lock = Arc::new(Mutex::new(()));
     let lease = lock.clone().lock_owned().await;
     let (commands, _calls) = mpsc::channel(1);
-    let (_tx, events) = mpsc::channel(1);
     let session = Session {
         identity: Arc::new(identity()),
         reads: &[],
         last_confirmation: AtomicU64::new(0),
         commands,
-        events: Mutex::new(events),
+        events: EventRing::new(),
         worker: tokio::spawn(async move {
             let _lease = lease;
             std::future::pending::<()>().await;
@@ -765,13 +765,12 @@ fn p01a_08_loader_error_formatter_redacts_secrets_and_urls() {
 #[tokio::test]
 async fn p01b_08_and_p09b_10_upgrade_and_report_methods_never_become_readonly() {
     let (commands, _calls) = mpsc::channel(1);
-    let (_tx, events) = mpsc::channel(1);
     let mut session = Session {
         identity: Arc::new(identity()),
         reads: &[],
         last_confirmation: AtomicU64::new(0),
         commands,
-        events: Mutex::new(events),
+        events: EventRing::new(),
         worker: tokio::spawn(std::future::pending()),
     };
     session.set_reviewed_reads(&[

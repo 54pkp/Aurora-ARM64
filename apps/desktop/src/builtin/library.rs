@@ -2919,13 +2919,21 @@ impl Library {
                 }
             }
         }
+        let active_owner = self.active_shortcut_owner();
         let Some((owner, list)) = &mut self.importing else { return };
         if *owner != ctx.state.steam_id {
             self.importing = None;
             return;
         }
+        let custom = &self.custom;
         let available = |s: &local::shortcuts::Shortcut| {
-            !self.custom.iter().any(|c| self.shortcut_belongs_to_active_account(c) && c.already_imported(s))
+            !custom.iter().any(|c| {
+                let owned = match active_owner.filter(|&id| id != 0) {
+                    Some(acct) => c.owner_account_id == Some(acct),
+                    None => c.owner_account_id.is_none(),
+                };
+                owned && c.already_imported(s)
+            })
         };
         let mut close = false;
         let mut go = false;

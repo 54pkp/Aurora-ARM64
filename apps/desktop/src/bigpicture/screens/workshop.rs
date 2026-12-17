@@ -855,9 +855,9 @@ fn draw_search_bar(
             (SpPalette::GREYNEUTRAL_6, SpPalette::GREYNEUTRAL_8, SpPalette::GREYNEUTRAL_11)
         }
     } else if hit.focused || editing {
-        (f.t.panel, f.t.accent, f.t.accent)
+        (f.t.surface, f.t.accent, f.t.accent)
     } else {
-        (f.t.panel, f.t.line, f.t.text_dim)
+        (f.t.surface, f.t.border, f.t.text_dim)
     };
     if hit.focused && f.is_steam_skin() {
         bp.focus.hide_ring();
@@ -1168,7 +1168,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             let (bg, border, text_col) = if f.is_steam_skin() {
                 (SpPalette::GREYNEUTRAL_6, SpPalette::AMBER, SpPalette::HIGH_EMPHASIS)
             } else {
-                (f.t.panel, f.t.danger, f.t.text)
+                (f.t.surface, f.t.danger, f.t.text)
             };
             p.rect_filled(card, rad, bg);
             p.rect_stroke(card, rad, Stroke::new(1.5, border), StrokeKind::Inside);

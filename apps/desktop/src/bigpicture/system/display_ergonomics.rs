@@ -473,18 +473,25 @@ impl Default for PowerSleepPolicy {
 }
 
 impl PowerSleepPolicy {
+    const fn clamp_mins(v: u16) -> u16 {
+        if v > POWER_SLEEP_MAX_MINS {
+            POWER_SLEEP_MAX_MINS
+        } else {
+            v
+        }
+    }
+
     pub(crate) const fn sanitized(self) -> Self {
-        let clamp = |v: u16| if v > POWER_SLEEP_MAX_MINS { POWER_SLEEP_MAX_MINS } else { v };
         Self {
             version: if self.version == 0 {
                 POWER_SLEEP_POLICY_VERSION
             } else {
                 self.version
             },
-            ac_sleep_mins: clamp(self.ac_sleep_mins),
-            battery_sleep_mins: clamp(self.battery_sleep_mins),
-            ac_dim_mins: clamp(self.ac_dim_mins),
-            battery_dim_mins: clamp(self.battery_dim_mins),
+            ac_sleep_mins: Self::clamp_mins(self.ac_sleep_mins),
+            battery_sleep_mins: Self::clamp_mins(self.battery_sleep_mins),
+            ac_dim_mins: Self::clamp_mins(self.ac_dim_mins),
+            battery_dim_mins: Self::clamp_mins(self.battery_dim_mins),
             inhibit_during_activity: self.inhibit_during_activity,
             inhibit_what: self.inhibit_what,
         }

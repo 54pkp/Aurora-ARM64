@@ -5139,7 +5139,7 @@ mod web_fallback_tests {
 
 #[cfg(test)]
 mod steam_handoff_fallback_tests {
-    use super::SteamHandoffTracker;
+    use super::{Prefs, SteamHandoffTracker};
 
     #[test]
     fn handoff_launch_failure_clears_one_shot_grant_and_emits_chinese_notice() {

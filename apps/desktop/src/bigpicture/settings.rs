@@ -328,34 +328,6 @@ fn save_audio_prefs_to_disk(prefs: &audio_mixer::AudioUiPrefs) {
     }
 }
 
-fn publish_accessibility_live_keys(cfg: &accessibility::AccessibilityConfig, ctx: &egui::Context) {
-    let reduced_motion = cfg.reduced_motion;
-    let high_contrast = cfg.high_contrast;
-    let scale_pct = accessibility::clamp_ui_text_scale_pct(cfg.ui_text_scale_pct);
-    ctx.data_mut(|d| {
-        let rm_key = Id::unique("aurora_decky_live_reduced_motion");
-        let hc_key = Id::unique("aurora_decky_live_high_contrast");
-        let sc_key = Id::unique("aurora_decky_live_scale_pct");
-        let changed = d.get_temp::<bool>(rm_key) != Some(reduced_motion)
-            || d.get_temp::<bool>(hc_key) != Some(high_contrast)
-            || d.get_temp::<u8>(sc_key) != Some(scale_pct);
-        d.insert_temp(rm_key, reduced_motion);
-        d.insert_temp(hc_key, high_contrast);
-        d.insert_temp(sc_key, scale_pct);
-        if changed {
-            let _ = d.remove_temp::<String>(Id::unique("aurora_decky_live_theme_css"));
-        }
-    });
-}
-
-fn ensure_accessibility_loaded(settings: &mut SettingsState, ctx: &egui::Context) {
-    if !settings.accessibility_loaded {
-        settings.accessibility_loaded = true;
-        settings.accessibility_cfg = load_accessibility_from_disk();
-    }
-    publish_accessibility_live_keys(&settings.accessibility_cfg, ctx);
-}
-
 fn load_accessibility_from_disk() -> accessibility::AccessibilityConfig {
     let path = client::store::config_dir().join(ACCESSIBILITY_FILENAME);
     std::fs::read_to_string(path)
@@ -612,6 +584,16 @@ impl SettingsState {
         self.night_mode
     }
 
+    /// Lazily loads `accessibility.json` once without mutating `aurora_decky_live_*`
+    /// temp keys (which are published by a single SSoT writer in `BigPicture::frame()`).
+    pub(super) fn ensure_accessibility_loaded(&mut self) -> &accessibility::AccessibilityConfig {
+        if !self.accessibility_loaded {
+            self.accessibility_loaded = true;
+            self.accessibility_cfg = load_accessibility_from_disk();
+        }
+        &self.accessibility_cfg
+    }
+
     /// Sync live Display Color & Night Mode state with `egui::Context` temp storage
     /// (shared with Quick Access Menu) and evaluate the 2-Tier SDR color pipeline plan.
     ///
@@ -622,7 +604,7 @@ impl SettingsState {
         clock_hm: &str,
     ) -> color_pass::ColorPassPlan {
         ensure_display_color_loaded(self, ctx);
-        ensure_accessibility_loaded(self, ctx);
+        let _ = self.ensure_accessibility_loaded();
         if let Some(cfg) = ctx.data(|d| {
             d.get_temp::<display_ergonomics::NightModeConfig>(Id::unique("aurora_night_mode_config"))
         }) && cfg != self.night_mode
@@ -3738,7 +3720,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
         }
         DISPLAY => {
             ensure_display_color_loaded(&mut bp.settings, ctx);
-            ensure_accessibility_loaded(&mut bp.settings, ctx);
+            let _ = bp.settings.ensure_accessibility_loaded();
             if let Some(rx) = &bp.settings.panel_cal_rx {
                 match rx.try_recv() {
                     Ok(cal) => {
@@ -4131,7 +4113,11 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         f.app.prefs.bigpicture_scale =
                             clamp_bp_scale(bp.settings.accessibility_cfg.ui_text_scale_factor());
                         save_accessibility_to_disk(&bp.settings.accessibility_cfg);
-                        publish_accessibility_live_keys(&bp.settings.accessibility_cfg, ctx);
+                        let _ = super::publish_decky_live_accessibility_keys(
+                            ctx,
+                            &f.app.prefs,
+                            &bp.settings.accessibility_cfg,
+                        );
                     }),
                 ),
                 toggle(
@@ -4139,11 +4125,15 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     acc_labels.high_contrast,
                     t!("Accessibility"),
                     bp.settings.accessibility_cfg.high_contrast,
-                    act(|bp, _, ctx| {
+                    act(|bp, f, ctx| {
                         bp.settings.accessibility_cfg.high_contrast =
                             !bp.settings.accessibility_cfg.high_contrast;
                         save_accessibility_to_disk(&bp.settings.accessibility_cfg);
-                        publish_accessibility_live_keys(&bp.settings.accessibility_cfg, ctx);
+                        let _ = super::publish_decky_live_accessibility_keys(
+                            ctx,
+                            &f.app.prefs,
+                            &bp.settings.accessibility_cfg,
+                        );
                     }),
                 ),
                 toggle(
@@ -4156,7 +4146,11 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         bp.settings.accessibility_cfg.reduced_motion =
                             f.app.prefs.bigpicture_instant_menus;
                         save_accessibility_to_disk(&bp.settings.accessibility_cfg);
-                        publish_accessibility_live_keys(&bp.settings.accessibility_cfg, ctx);
+                        let _ = super::publish_decky_live_accessibility_keys(
+                            ctx,
+                            &f.app.prefs,
+                            &bp.settings.accessibility_cfg,
+                        );
                     }),
                 ),
                 choice(
@@ -4166,7 +4160,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     cb_mode.label(i18n::language()).to_string(),
                     cb_idx == 0,
                     cb_idx + 1 >= accessibility::ColorblindFilterMode::ALL.len(),
-                    step_act(|bp, _, ctx, delta| {
+                    step_act(|bp, f, ctx, delta| {
                         let cur = bp.settings.accessibility_cfg.colorblind_mode;
                         let idx = accessibility::ColorblindFilterMode::ALL
                             .iter()
@@ -4176,7 +4170,11 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                             [step_index(accessibility::ColorblindFilterMode::ALL.len(), idx, delta, delta > 1)];
                         bp.settings.accessibility_cfg.colorblind_mode = next;
                         save_accessibility_to_disk(&bp.settings.accessibility_cfg);
-                        publish_accessibility_live_keys(&bp.settings.accessibility_cfg, ctx);
+                        let _ = super::publish_decky_live_accessibility_keys(
+                            ctx,
+                            &f.app.prefs,
+                            &bp.settings.accessibility_cfg,
+                        );
                     }),
                 ),
                 Row::Info {
@@ -7470,13 +7468,13 @@ mod tests {
     }
 
     #[test]
-    fn active_color_pass_plan_loads_accessibility_publishes_decky_keys_and_applies_colorblind() {
+    fn active_color_pass_plan_loads_accessibility_without_clobbering_merged_decky_keys() {
         let ctx = egui::Context::default();
         let mut settings = SettingsState::default();
         settings.accessibility_loaded = true;
         settings.accessibility_cfg = accessibility::AccessibilityConfig {
             high_contrast: true,
-            reduced_motion: true,
+            reduced_motion: false,
             ui_text_scale_pct: 125,
             colorblind_mode: accessibility::ColorblindFilterMode::Deuteranopia,
             colorblind_strength: 1.0,
@@ -7484,22 +7482,39 @@ mod tests {
         };
         settings.color_loaded = true;
 
+        let mut prefs = crate::app::Prefs::default();
+        prefs.bigpicture_instant_menus = true;
+        prefs.fps_high_contrast = false;
+        prefs.bigpicture_scale = 1.0;
+
+        let published = super::super::publish_decky_live_accessibility_keys(
+            &ctx,
+            &prefs,
+            settings.ensure_accessibility_loaded(),
+        );
+        assert_eq!(published, (true, true, 125));
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("aurora_decky_live_theme_css"), "cached-css".to_owned());
+        });
+
         let plan = settings.active_color_pass_plan(&ctx, "12:00");
         assert!(
             matches!(plan, color_pass::ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [_, _, _, a], .. } if a > 0),
             "expected active Deuteranopia plan, got {plan:?}"
         );
 
-        let (rm, hc, sc) = ctx.data(|d| {
+        let (rm, hc, sc, css) = ctx.data(|d| {
             (
                 d.get_temp::<bool>(Id::unique("aurora_decky_live_reduced_motion")),
                 d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")),
                 d.get_temp::<u8>(Id::unique("aurora_decky_live_scale_pct")),
+                d.get_temp::<String>(Id::unique("aurora_decky_live_theme_css")),
             )
         });
         assert_eq!(rm, Some(true));
         assert_eq!(hc, Some(true));
         assert_eq!(sc, Some(125));
+        assert_eq!(css.as_deref(), Some("cached-css"));
     }
 
     #[test]

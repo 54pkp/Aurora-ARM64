@@ -6,6 +6,7 @@
 // slots and crashed 32-bit games. Overloads are renamed to the flat-API names the
 // other tables use.
 
+#[cfg(any(all(windows, target_arch = "x86"), test))]
 pub static OLD_LAYOUTS32: &[(&str, &str, &[(&str, u16)])] = &[
     ("STEAMAPPS_INTERFACE_VERSION001", "ISteamApps", &[("GetAppData", 16)]),
     ("STEAMAPPS_INTERFACE_VERSION002", "ISteamApps", &[("BIsSubscribed", 0), ("BIsLowViolence", 0), ("BIsCybercafe", 0), ("BIsVACBanned", 0), ("GetCurrentGameLanguage", 0), ("GetAvailableGameLanguages", 0), ("BIsSubscribedApp", 4)]),

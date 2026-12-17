@@ -2068,13 +2068,14 @@ mod tests {
         use crate::bigpicture::steam_skin::wcag_contrast_ratio;
         use crate::bigpicture::steam_skin_modals::{SteamModalPalette, steam_surface_theme};
 
-        let mut modal = CloudConflictModal::default();
-        modal.open(
+        let mut modal = ReviewModal::default();
+        modal.open_manual(
             76561198000000001,
             440,
             PathBuf::from("/home/user/.local/share/Steam/steamapps/common/TF2"),
             sample_report(true),
-            None,
+            DriveLocation::Internal,
+            1,
         );
         let session = modal.session.as_ref().expect("conflict modal must open");
         assert_eq!(session.focused, ConflictAction::Cancel, "Cancel must always be default-focused");

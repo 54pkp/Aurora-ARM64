@@ -249,21 +249,6 @@ pub(in crate::bigpicture) fn virtual_target_row_value(app_id: model::AppId) -> S
 }
 
 #[allow(dead_code)]
-pub(in crate::bigpicture) fn set_virtual_target(
-    app_id: model::AppId,
-    target: EmulatedDevice,
-) -> bool {
-    let mut guard = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
-    if !guard.set_target(app_id, target) {
-        return false;
-    }
-    let snapshot = guard.clone();
-    drop(guard);
-    let _ = save_virtual_store_to_path(&virtual_targets_path(), &snapshot);
-    true
-}
-
-#[allow(dead_code)]
 pub(in crate::bigpicture) fn cycle_virtual_target_with_global(
     app_id: model::AppId,
     delta: isize,
@@ -278,19 +263,6 @@ pub(in crate::bigpicture) fn cycle_virtual_target_with_global(
     let snapshot = guard.clone();
     drop(guard);
     let _ = save_virtual_store_to_path(&virtual_targets_path(), &snapshot);
-    next
-}
-
-#[allow(dead_code)]
-pub(in crate::bigpicture) fn cycle_virtual_target(
-    app_id: model::AppId,
-    delta: isize,
-) -> EmulatedDevice {
-    let current = virtual_target(app_id);
-    let list = EmulatedDevice::ARMADA_IP_TARGETS;
-    let idx = list.iter().position(|d| *d == current).unwrap_or(0);
-    let next = list[step_wrapped(list.len(), idx, delta)];
-    let _ = set_virtual_target(app_id, next);
     next
 }
 

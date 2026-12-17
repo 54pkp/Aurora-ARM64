@@ -614,8 +614,8 @@ fn ensure_non_symlink_dir(path: &std::path::Path) -> Result<(), ServiceError> {
         }
         return Ok(());
     }
-    std::fs::create_dir_all(path).map_err(|_| ServiceError::Unsupported)?;
-    let meta = std::fs::symlink_metadata(path).map_err(|_| ServiceError::Unsupported)?;
+    std::fs::create_dir_all(path).map_err(|_| ServiceError::Unavailable)?;
+    let meta = std::fs::symlink_metadata(path).map_err(|_| ServiceError::Unavailable)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(ServiceError::ForbiddenTarget);
     }
@@ -651,24 +651,24 @@ pub(super) fn save_custom_artwork_at(
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .mode(0o600)
             .open(&tmp)
-            .map_err(|_| ServiceError::Unsupported)?
+            .map_err(|_| ServiceError::Unavailable)?
     };
     #[cfg(not(target_os = "linux"))]
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&tmp)
-        .map_err(|_| ServiceError::Unsupported)?;
+        .map_err(|_| ServiceError::Unavailable)?;
     use std::io::Write;
     if file.write_all(&req.bytes).is_err() || file.sync_all().is_err() {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
-        return Err(ServiceError::Unsupported);
+        return Err(ServiceError::Unavailable);
     }
     drop(file);
     if std::fs::rename(&tmp, &target).is_err() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(ServiceError::Unsupported);
+        return Err(ServiceError::Unavailable);
     }
     for old_ext in ["png", "jpg", "webp"] {
         if old_ext != detected {
@@ -685,7 +685,7 @@ pub(super) fn save_custom_artwork_at(
 }
 
 pub(super) fn save_custom_artwork(req: &CustomArtworkRequest) -> Result<String, ServiceError> {
-    let root = custom_artwork_root().ok_or(ServiceError::Unsupported)?;
+    let root = custom_artwork_root().ok_or(ServiceError::Unavailable)?;
     let path = save_custom_artwork_at(&root, req)?;
     Ok(path.to_string_lossy().into_owned())
 }
@@ -722,7 +722,7 @@ pub(super) fn clear_custom_artwork_at(
 }
 
 pub(super) fn clear_custom_artwork(appid: u32, asset_type: u8) -> Result<bool, ServiceError> {
-    let root = custom_artwork_root().ok_or(ServiceError::Unsupported)?;
+    let root = custom_artwork_root().ok_or(ServiceError::Unavailable)?;
     clear_custom_artwork_at(&root, appid, asset_type)
 }
 
@@ -737,7 +737,7 @@ pub(super) fn prune_local_collection_members(
     if owner == 0 || name.trim().is_empty() {
         return Err(ServiceError::InvalidArgs);
     }
-    let mut shelf = Shelf::load(owner).map_err(|_| ServiceError::Unsupported)?;
+    let mut shelf = Shelf::load(owner).map_err(|_| ServiceError::Unavailable)?;
     let wanted = name.trim().to_lowercase();
     let Some(idx) = shelf
         .groups()
@@ -756,7 +756,7 @@ pub(super) fn prune_local_collection_members(
     for appid in to_remove {
         shelf
             .apply(owner, Edit::Set(key, appid, false))
-            .map_err(|_| ServiceError::Unsupported)?;
+            .map_err(|_| ServiceError::Unavailable)?;
     }
     let remaining = shelf
         .groups()
@@ -778,7 +778,7 @@ pub(super) fn remove_apps_from_local_collection(
     if owner == 0 || name.trim().is_empty() {
         return Err(ServiceError::InvalidArgs);
     }
-    let mut shelf = Shelf::load(owner).map_err(|_| ServiceError::Unsupported)?;
+    let mut shelf = Shelf::load(owner).map_err(|_| ServiceError::Unavailable)?;
     let wanted = name.trim().to_lowercase();
     let Some(idx) = shelf
         .groups()
@@ -792,7 +792,7 @@ pub(super) fn remove_apps_from_local_collection(
         if appid > 0 {
             shelf
                 .apply(owner, Edit::Set(key, appid, false))
-                .map_err(|_| ServiceError::Unsupported)?;
+                .map_err(|_| ServiceError::Unavailable)?;
         }
     }
     let remaining = shelf
@@ -810,7 +810,7 @@ pub(super) fn delete_local_collection(owner: u64, name: &str) -> Result<bool, Se
     if owner == 0 || name.trim().is_empty() {
         return Err(ServiceError::InvalidArgs);
     }
-    let mut shelf = Shelf::load(owner).map_err(|_| ServiceError::Unsupported)?;
+    let mut shelf = Shelf::load(owner).map_err(|_| ServiceError::Unavailable)?;
     let wanted = name.trim().to_lowercase();
     let Some(idx) = shelf
         .groups()
@@ -822,7 +822,7 @@ pub(super) fn delete_local_collection(owner: u64, name: &str) -> Result<bool, Se
     let key = shelf.id(idx);
     shelf
         .apply(owner, Edit::Delete(key))
-        .map_err(|_| ServiceError::Unsupported)?;
+        .map_err(|_| ServiceError::Unavailable)?;
     Ok(true)
 }
 

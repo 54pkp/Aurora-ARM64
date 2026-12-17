@@ -700,7 +700,7 @@ fn prune_unsubscribed_in_sync(
     let stale: Vec<(u64, u64, u64)> = record
         .installed
         .iter()
-        .filter(|(&id, _)| !keep_ids.contains(&id))
+        .filter(|(id, _)| !keep_ids.contains(*id))
         .map(|(&id, i)| (id, i.size, i.updated as u64))
         .collect();
     let mut pruned = Vec::new();

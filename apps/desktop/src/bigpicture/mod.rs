@@ -2062,6 +2062,48 @@ fn set_frame_steam_skin(active: bool) {
     FRAME_STEAM_SKIN.with(|cell| cell.set(active));
 }
 
+/// Single-source-of-truth merger for Decky live accessibility flags combining
+/// `app.prefs` and `accessibility.json` (`settings.accessibility_cfg`).
+pub(super) fn merged_decky_live_accessibility(
+    prefs: &crate::app::Prefs,
+    acc: &system::accessibility::AccessibilityConfig,
+) -> (bool, bool, u8) {
+    let reduced_motion = prefs.bigpicture_instant_menus || acc.reduced_motion;
+    let high_contrast = prefs.fps_high_contrast || acc.high_contrast;
+    let prefs_scale_pct = if prefs.bigpicture_scale.is_finite() && prefs.bigpicture_scale > 0.0 {
+        (prefs.bigpicture_scale * 100.0).round().clamp(100.0, 150.0) as u8
+    } else {
+        100_u8
+    };
+    let acc_scale_pct = system::accessibility::clamp_ui_text_scale_pct(acc.ui_text_scale_pct);
+    (reduced_motion, high_contrast, prefs_scale_pct.max(acc_scale_pct))
+}
+
+/// Publishes merged `aurora_decky_live_{reduced_motion,high_contrast,scale_pct}`
+/// once per frame (invalidating `aurora_decky_live_theme_css` only on delta).
+pub(super) fn publish_decky_live_accessibility_keys(
+    ctx: &egui::Context,
+    prefs: &crate::app::Prefs,
+    acc: &system::accessibility::AccessibilityConfig,
+) -> (bool, bool, u8) {
+    let (rm, hc, scale_pct) = merged_decky_live_accessibility(prefs, acc);
+    ctx.data_mut(|d| {
+        let rm_key = Id::unique("aurora_decky_live_reduced_motion");
+        let hc_key = Id::unique("aurora_decky_live_high_contrast");
+        let sc_key = Id::unique("aurora_decky_live_scale_pct");
+        let changed = d.get_temp::<bool>(rm_key) != Some(rm)
+            || d.get_temp::<bool>(hc_key) != Some(hc)
+            || d.get_temp::<u8>(sc_key) != Some(scale_pct);
+        d.insert_temp(rm_key, rm);
+        d.insert_temp(hc_key, hc);
+        d.insert_temp(sc_key, scale_pct);
+        if changed {
+            let _ = d.remove_temp::<String>(Id::unique("aurora_decky_live_theme_css"));
+        }
+    });
+    (rm, hc, scale_pct)
+}
+
 /// What a page is drawn with this frame.
 pub struct Frame<'a> {
     pub app: &'a mut SteamApp,
@@ -2286,28 +2328,11 @@ impl BigPicture {
         self.drafts.select(self.stack.last().and_then(Page::chat_target));
         let ctx = ui.ctx().clone();
         self.poll_clock_sync(&ctx);
-        paint::set_reduced_motion_ctx(&ctx, app.prefs.bigpicture_instant_menus);
-        let decky_scale_pct = if app.prefs.bigpicture_scale.is_finite() && app.prefs.bigpicture_scale > 0.0 {
-            (app.prefs.bigpicture_scale * 100.0).round().clamp(100.0, 150.0) as u8
-        } else {
-            100_u8
+        let (reduced_motion, _, _) = {
+            let acc = self.settings.ensure_accessibility_loaded();
+            publish_decky_live_accessibility_keys(&ctx, &app.prefs, acc)
         };
-        ctx.data_mut(|d| {
-            let rm_key = Id::unique("aurora_decky_live_reduced_motion");
-            let hc_key = Id::unique("aurora_decky_live_high_contrast");
-            let sc_key = Id::unique("aurora_decky_live_scale_pct");
-            let rm = app.prefs.bigpicture_instant_menus;
-            let hc = app.prefs.fps_high_contrast;
-            let changed = d.get_temp::<bool>(rm_key) != Some(rm)
-                || d.get_temp::<bool>(hc_key) != Some(hc)
-                || d.get_temp::<u8>(sc_key) != Some(decky_scale_pct);
-            d.insert_temp(rm_key, rm);
-            d.insert_temp(hc_key, hc);
-            d.insert_temp(sc_key, decky_scale_pct);
-            if changed {
-                let _ = d.remove_temp::<String>(Id::unique("aurora_decky_live_theme_css"));
-            }
-        });
+        paint::set_reduced_motion_ctx(&ctx, reduced_motion);
         self.sync_skin_with_ctx(&ctx);
         let _skin_frame_guard = SteamSkinFrameGuard::enter(self.is_steam_skin());
         cloud_conflict::sync_state(self, app, actions, ctx.cumulative_frame_nr());
@@ -2319,7 +2344,7 @@ impl BigPicture {
         let conflict_open = self.cloud_conflict.is_open();
         let activate_open = self.activate_product.is_open();
         let pin_open = self.pin_modal.is_some();
-        let t = steam_skin_switch::resolved_frame_theme(&app.prefs.theme, self.active_skin());
+        let t = steam_skin_switch::resolved_frame_theme(&app.prefs.theme, self.skin.active_skin());
         let screen = ui.max_rect();
         let s = self.compute_scale(&ctx, screen, app.prefs.bigpicture_scale);
         let now = ctx.input(|i| i.time);
@@ -5331,14 +5356,14 @@ mod layout_tests {
         bp.sync_modal_focus_arbitration();
         assert_eq!(
             bp.focus_arbitrator.active_layer(),
-            focus_arbitrator::ForegroundLayer::Modal
+            focus_arbitrator::ForegroundLayer::ModalDialog
         );
 
         // Idempotent while launch_dialog remains open.
         bp.sync_modal_focus_arbitration();
         assert_eq!(
             bp.focus_arbitrator.active_layer(),
-            focus_arbitrator::ForegroundLayer::Modal
+            focus_arbitrator::ForegroundLayer::ModalDialog
         );
 
         bp.launch_dialog = false;

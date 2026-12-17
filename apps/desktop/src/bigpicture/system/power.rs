@@ -2500,7 +2500,7 @@ mod tests {
         monitor.probe();
         let _ = loaded(&monitor);
         assert!(monitor.perform(PowerAction::Sleep));
-        let _ = settled(&monitor);
+        let _ = wait_for(&monitor, "sleep accepted", |s| s.outcome.is_some());
         assert!(hook_ran.load(Ordering::Acquire));
     }
 }

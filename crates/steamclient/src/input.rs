@@ -320,10 +320,10 @@ fn origin_text(o: i32) -> &'static str {
 enum LoadState {
     #[default]
     Idle,
-    Loading(#[allow(dead_code)] Instant),
+    Loading,
     Loaded,
     Absent,
-    TransientError(#[allow(dead_code)] Instant),
+    TransientError,
 }
 
 #[derive(Default)]
@@ -451,7 +451,7 @@ pub(crate) fn load() {
     START.call_once(|| {
         {
             let mut s = st();
-            s.load_state = LoadState::Loading(Instant::now());
+            s.load_state = LoadState::Loading;
         }
         let spawned = std::thread::Builder::new().name("controller-layout".into()).spawn(|| {
             struct AbortGuard(bool);
@@ -459,8 +459,8 @@ pub(crate) fn load() {
                 fn drop(&mut self) {
                     if !self.0 {
                         let mut s = st();
-                        if matches!(s.load_state, LoadState::Loading(_)) {
-                            s.load_state = LoadState::TransientError(Instant::now());
+                        if matches!(s.load_state, LoadState::Loading) {
+                            s.load_state = LoadState::TransientError;
                         }
                         LOAD_CV.notify_all();
                     }
@@ -495,7 +495,7 @@ pub(crate) fn load() {
                             }
                             _ => {
                                 let mut s = st();
-                                s.load_state = LoadState::TransientError(Instant::now());
+                                s.load_state = LoadState::TransientError;
                                 drop(s);
                                 LOAD_CV.notify_all();
                             }
@@ -505,7 +505,7 @@ pub(crate) fn load() {
                         // Stop keyboard/mouse output if the session disappeared.
                         replace("", "");
                         let mut s = st();
-                        s.load_state = LoadState::TransientError(Instant::now());
+                        s.load_state = LoadState::TransientError;
                         drop(s);
                         LOAD_CV.notify_all();
                         known_revision = None;
@@ -522,7 +522,7 @@ pub(crate) fn load() {
         });
         if spawned.is_err() {
             let mut s = st();
-            s.load_state = LoadState::TransientError(Instant::now());
+            s.load_state = LoadState::TransientError;
             LOAD_CV.notify_all();
         }
     });
@@ -745,10 +745,10 @@ extern "C" fn connected(_t: This, out: *mut u64) -> i32 {
     if s.stopped {
         return 0;
     }
-    if !has_bindings(&s) && matches!(s.load_state, LoadState::Loading(_)) && !s.waited_once {
+    if !has_bindings(&s) && matches!(s.load_state, LoadState::Loading) && !s.waited_once {
         s.waited_once = true;
         let deadline = Instant::now() + Duration::from_millis(400);
-        while !has_bindings(&s) && matches!(s.load_state, LoadState::Loading(_)) {
+        while !has_bindings(&s) && matches!(s.load_state, LoadState::Loading) {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
             let (guard, timeout) = LOAD_CV.wait_timeout(s, rem).unwrap_or_else(|e| e.into_inner());
             s = guard;

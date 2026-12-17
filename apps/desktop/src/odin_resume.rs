@@ -1088,4 +1088,12 @@ mod transition_tests {
         assert!(detect_suspend_clock_jump(Some(1_000), Some(15_000)));
         assert!(!detect_suspend_clock_jump(Some(5_000), Some(4_000)));
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[should_panic(expected = "unexpected private test bus address")]
+    fn start_test_with_inhibitor_rejects_malformed_bus_address() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let _ = super::start_test_with_inhibitor(rt.handle(), "unix:path=/tmp/a,guid=bad", 501, |_| {});
+    }
 }

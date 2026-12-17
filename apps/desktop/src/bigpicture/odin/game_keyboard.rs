@@ -738,7 +738,7 @@ impl Editor {
             pos2(box_.right() - 28.0 * s, box_.bottom() - 14.0 * s),
         );
         p.rect_filled(field, paint::radius(12.0 * s), t.surface);
-        let masked_draft;
+        let masked_draft: String;
         let visible_draft = if self.is_password() {
             masked_draft = self
                 .draft

@@ -163,28 +163,6 @@ pub fn requested_by_key() {
     }
 }
 
-/// Save a frame copied by an overlay renderer on a background thread.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn save_frame(rgb: Vec<u8>, width: u32, height: u32) {
-    std::thread::spawn(move || {
-        let r = save_rgb(rgb, width, height);
-        let ok = r.is_ok();
-        finish(r);
-        crate::overlay::tell_app(crate::overlay::wire::FromGame::Screenshot(ok));
-    });
-}
-
-/// Capture the game window from the screen when GPU readback isn't possible.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn capture_window() {
-    std::thread::spawn(|| {
-        let r = capture::game_window().ok_or_else(|| "couldn't capture the game window".to_string()).and_then(|(rgb, w, h)| save_rgb(rgb, w, h));
-        let ok = r.is_ok();
-        finish(r);
-        crate::overlay::tell_app(crate::overlay::wire::FromGame::Screenshot(ok));
-    });
-}
-
 extern "C" fn trigger(_t: This) {
     if HOOKED.load(Ordering::Relaxed) {
         lock().post(REQUESTED, vec![0]);

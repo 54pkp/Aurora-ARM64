@@ -1545,6 +1545,7 @@ mod tests {
             overlay_level: OverlayLevel::Full,
             scaling_filter: ScalingFilter::Fsr,
             sharpness: 3,
+            ..PerformanceProfile::default()
         };
         let mut proton_base = BTreeMap::new();
         proton_base.insert("DXVK_FRAME_RATE".into(), "45".into());

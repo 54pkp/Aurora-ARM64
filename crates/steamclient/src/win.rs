@@ -151,12 +151,6 @@ pub fn module_of(addr: usize) -> Option<String> {
     Some(path.rsplit(['\\', '/']).next().unwrap_or_default().to_lowercase())
 }
 
-#[cfg(not(windows))]
-#[allow(dead_code)]
-pub fn module_of(_addr: usize) -> Option<String> {
-    None
-}
-
 /// Who called into this DLL: the module (file name, lower case) of the first
 /// return address on the stack outside it, `Some(None)` if that code isn't
 /// in any module, `None` if the stack walk didn't get past us.

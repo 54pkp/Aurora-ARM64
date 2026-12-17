@@ -586,19 +586,6 @@ pub(super) fn verify_loopback_ws_for_plugin(
     }
 }
 
-/// Parse, validate, and procfs-verify a loopback target URL against `policy`.
-/// Strictly blocks port `1337`, privileged ports `< 1024`, non-loopback hosts,
-/// path traversal, and `/run/vela-npu/power/` paths.
-#[allow(dead_code)]
-pub(super) fn verify_loopback_target(
-    raw_url: &str,
-    policy: &LoopbackPolicy,
-) -> Result<(LoopbackTarget, VerifiedLoopbackListener), LoopbackVerifyError> {
-    let target = parse_loopback_target(raw_url)?;
-    let listener = verify_loopback_listener(&target, policy)?;
-    Ok((target, listener))
-}
-
 /// Returns `true` for HTTP header names that may carry secrets/credentials and
 /// must be redacted from logs, diagnostics, and untrusted reflections.
 pub(super) fn is_sensitive_header(name: &str) -> bool {

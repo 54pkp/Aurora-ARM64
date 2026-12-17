@@ -156,12 +156,13 @@ fn match_msvc_overload_pair(rest: &[&'static str]) -> Option<[&'static str; 2]> 
 }
 
 /// Stack size not known for a slot.
+#[cfg(any(all(windows, target_arch = "x86"), test))]
 pub const UNKNOWN: u16 = 0xFFFF;
 
 /// 32-bit layout: interface name and (method, bytes the method pops) per
 /// slot. Versions the 32-bit tables don't have use the 64-bit slot names
 /// with sizes looked up by method name.
-#[cfg_attr(not(all(windows, target_arch = "x86")), allow(dead_code))]
+#[cfg(any(all(windows, target_arch = "x86"), test))]
 pub fn layout32(version: &str) -> Option<(&'static str, Vec<(&'static str, u16)>)> {
     use crate::tables32::LAYOUTS32;
     if let Some(&(_, kind, methods)) = LAYOUTS32.iter().chain(crate::tables_old::OLD_LAYOUTS32).find(|(v, _, _)| *v == version) {
@@ -173,6 +174,7 @@ pub fn layout32(version: &str) -> Option<(&'static str, Vec<(&'static str, u16)>
 }
 
 /// ISteamClient methods by name (older versions have other slot orders).
+#[cfg(any(all(windows, target_arch = "x86"), test))]
 fn client_bytes(kind: &str, name: &str) -> Option<u16> {
     if kind != "ISteamClient" {
         return None;

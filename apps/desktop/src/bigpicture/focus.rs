@@ -1572,7 +1572,7 @@ fn compact_multi_row_chip_strip_wraps_horizontally_in_reading_order() {
     ];
     let mut focus = Focus { current: Some(c2), ..Default::default() };
 
-    let mut run = |dir: Option<Dir>| {
+    let mut run = |dir: Option<Dir>| -> Option<Id> {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() }, |ui| {
             focus.begin(ui, dir, false);
             for (id, rect) in chips {
@@ -1580,13 +1580,12 @@ fn compact_multi_row_chip_strip_wraps_horizontally_in_reading_order() {
             }
         });
         out.textures_delta.clear();
+        focus.current
     };
 
     run(None);
-    run(Some(Dir::Right));
-    assert_eq!(focus.current, Some(c3), "Right at end of chip row 1 should wrap to start of row 2");
-    run(Some(Dir::Left));
-    assert_eq!(focus.current, Some(c2), "Left at start of chip row 2 should wrap back to end of row 1");
+    assert_eq!(run(Some(Dir::Right)), Some(c3), "Right at end of chip row 1 should wrap to start of row 2");
+    assert_eq!(run(Some(Dir::Left)), Some(c2), "Left at start of chip row 2 should wrap back to end of row 1");
 }
 
 #[cfg(test)]

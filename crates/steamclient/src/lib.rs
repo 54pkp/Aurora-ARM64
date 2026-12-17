@@ -51,7 +51,7 @@ mod sns;
 mod state;
 mod tables;
 mod trace;
-#[cfg_attr(not(all(windows, target_arch = "x86")), allow(dead_code))]
+#[cfg(any(all(windows, target_arch = "x86"), test))]
 mod tables32;
 mod tables_old;
 mod ugc;

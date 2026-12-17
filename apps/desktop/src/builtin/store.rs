@@ -3029,7 +3029,7 @@ mod tests {
         for id in 1000..1305 {
             raw.push(id);
         }
-        let normalized = normalize_wishlist_batch_ids(&raw);
+        let normalized = super::normalize_wishlist_batch_ids(&raw);
         assert!(!normalized.contains(&0));
         assert_eq!(normalized.len(), 308);
         assert!(normalized.windows(2).all(|w| w[0] < w[1]));
