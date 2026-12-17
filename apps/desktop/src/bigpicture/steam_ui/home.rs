@@ -1,0 +1,1899 @@
+//! SteamOS Game Mode 1:1 Home Screen (`sp.js` `mod 20566` / `mod 39287` / `mod 62645`).
+//!
+//! Empirical Odin 3 / Steam Deck specifications enforced here:
+//! - Full-bleed ambient blurred hero backdrop extending behind the transparent `40px`
+//!   Top Bar with `.TopGradient` (`75px`), smooth bottom fade to `#0e141b`, dynamic
+//!   scroll-fade (`0.0 -> 0.90` by `140px * s`), and VRAM cleanup via `bp.home_backdrop`.
+//! - Recent Games carousel: first card strictly `460:215` (`1.5 * 460/215 * portrait_w`),
+//!   subsequent cards strictly `2:3` (`172 × 258px` at `1280px` logical width), uniform
+//!   `12px` card gap, subtle `2px` vertical `.FeaturedSeparator` between card `0` and `1`,
+//!   and tail `GoToLibrary` (`2:3`) tile.
+//! - Zero text overlaid inside ANY game capsule (focused or unfocused) and zero text
+//!   beneath unfocused cards. Two-pass paint draws the focused card last above neighbors
+//!   with `.CarouselCapsuleBackgroundGlow`, `1.04x` zoom, sheen, `.FocusRing`, and a
+//!   `52px` `.CarouselGameLabelWrapper` strictly beneath the focused game card only.
+//! - Centered lower 3-tab strip (`What's New` / `Friends` / `Recommended`) flanked by
+//!   vector `[LB]` / `[RB]` badges switching natively via `Frame::{lb, rb}` or activation.
+
+use egui::{
+    Align2, Color32, CornerRadius, Id, Mesh, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2,
+    vec2,
+};
+use i18n::t;
+use model::{AppId, SteamId, art};
+use ui::{icons, widgets as w};
+
+use super::super::focus::{Hit, Place};
+use super::super::paint::{self, GlyphFamily};
+use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
+use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
+use super::primitives::{self, SpCapsuleStyle, SpTabItem};
+
+const HEADER_FADE_SCROLL_PX: f32 = 140.0;
+const TOP_GRADIENT_HEIGHT_PX: f32 = 75.0;
+const FEATURED_SEPARATOR_WIDTH_PX: f32 = 2.0;
+const FEATURED_SEPARATOR_HEIGHT_RATIO: f32 = 230.0 / 258.0;
+
+// ---------- Lower 3-Tab Strip Model ----------
+
+/// Official SteamOS Home Screen lower 3-tab strip (`sp.js @ 10825460`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum HomeTab {
+    #[default]
+    WhatsNew,
+    Friends,
+    Recommended,
+}
+
+impl HomeTab {
+    pub(crate) const ALL: [Self; 3] = [Self::WhatsNew, Self::Friends, Self::Recommended];
+
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::WhatsNew => 0,
+            Self::Friends => 1,
+            Self::Recommended => 2,
+        }
+    }
+
+    pub(crate) const fn from_index(idx: usize) -> Self {
+        match idx % 3 {
+            0 => Self::WhatsNew,
+            1 => Self::Friends,
+            _ => Self::Recommended,
+        }
+    }
+
+    /// Cyclically step tab via `LB` (`-1`) or `RB` (`+1`).
+    pub(crate) const fn step(self, delta: isize) -> Self {
+        let len = Self::ALL.len() as isize;
+        let next = (self.index() as isize + delta).rem_euclid(len) as usize;
+        Self::from_index(next)
+    }
+
+    /// Official localized tab title (`t!("What's New|home")`, `t!("Friends")`, `t!("Recommended|home")`).
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::WhatsNew => t!("What's New|home"),
+            Self::Friends => t!("Friends"),
+            Self::Recommended => t!("Recommended|home"),
+        }
+    }
+
+    pub(crate) fn id(self) -> Id {
+        match self {
+            Self::WhatsNew => Id::unique("bp-steam-home-tab-whats-new"),
+            Self::Friends => Id::unique("bp-steam-home-tab-friends"),
+            Self::Recommended => Id::unique("bp-steam-home-tab-recommended"),
+        }
+    }
+}
+
+// ---------- Read-Only Presentation View-Models ----------
+
+/// View-model for a single game capsule in the Home "Recently Played" carousel.
+#[derive(Clone, Debug)]
+pub(crate) struct HomeCarouselCard {
+    pub app_id: AppId,
+    pub focus_id: Id,
+    pub title: String,
+    /// Rendered strictly underneath ONLY when focused (`.CarouselGameLabelWrapper`); NEVER overlaid on art!
+    pub status_label: String,
+    pub installed: bool,
+    pub running: bool,
+    pub soundtrack: bool,
+    pub friends_playing: usize,
+}
+
+/// View-model for a "What's New" event card (opens inline `Page::News`).
+#[derive(Clone, Debug)]
+pub(crate) struct HomeNewsCard {
+    pub app_id: AppId,
+    pub post_index: usize,
+    pub title: String,
+    pub source_meta: String,
+    pub image_urls: Vec<String>,
+}
+
+/// View-model for a friend activity card in the Home "Friends" tab.
+#[derive(Clone, Debug)]
+pub(crate) struct HomeFriendCard {
+    pub steam_id: SteamId,
+    pub name: String,
+    pub status_text: String,
+    pub game_app_id: Option<AppId>,
+    pub owns_game: bool,
+    pub avatar_hash: Option<String>,
+    pub in_game: bool,
+}
+
+/// View-model for a Play Next (`owned_play_next = true`) or Store recommendation (`owned_play_next = false`) card.
+#[derive(Clone, Debug)]
+pub(crate) struct HomeRecommendedCard {
+    pub app_id: AppId,
+    pub title: String,
+    pub subtitle: String,
+    pub owned_play_next: bool,
+}
+
+/// Complete read-only Home Screen presentation model built by `screens::build_home_model`.
+#[derive(Clone, Debug)]
+pub(crate) struct HomeModel {
+    pub installed_ready: bool,
+    pub carousel: Vec<HomeCarouselCard>,
+    pub active_tab: HomeTab,
+    pub show_whats_new: bool,
+    pub news_loading: bool,
+    pub news: Vec<HomeNewsCard>,
+    pub online_friends_count: usize,
+    pub friends: Vec<HomeFriendCard>,
+    pub recommended: Vec<HomeRecommendedCard>,
+}
+
+impl HomeModel {
+    /// Resolve `home_manage` `Y`-shortcut target for the currently focused carousel card (skipping soundtracks).
+    pub(crate) fn focused_manage_target(&self, focused: Option<Id>) -> Option<(Id, AppId)> {
+        let id = focused?;
+        self.carousel
+            .iter()
+            .find(|c| c.focus_id == id && !c.soundtrack && c.app_id != 0)
+            .map(|c| (c.focus_id, c.app_id))
+    }
+}
+
+/// Pure user intent returned by [`draw`] and executed by `screens::apply_home_action`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HomeAction {
+    OpenGame(AppId),
+    OpenLibrary,
+    SelectTab(HomeTab),
+    OpenNews(AppId, usize),
+    OpenFriend(SteamId),
+    OpenStoreApp(AppId),
+}
+
+// ---------- Pure Carousel Layout Calculator (headlessly unit-testable) ----------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HomeCarouselCardLayout {
+    pub index: usize,
+    pub rect: Rect,
+    /// `true` strictly for card `0` (`460:215` wide capsule).
+    pub is_featured_wide: bool,
+    /// `true` strictly for the tail `GoToLibrary` tile (`index == game_count`).
+    pub is_go_to_library: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HomeCarouselLayout {
+    pub gutter: f32,
+    pub header_rect: Rect,
+    pub strip_rect: Rect,
+    /// Optional `2px` vertical `.FeaturedSeparator` between card `0` and card `1`.
+    pub featured_separator: Option<Rect>,
+    /// Reserved `52px * s` `.CarouselGameLabelWrapper` band immediately beneath `strip_rect`.
+    pub label_band_rect: Rect,
+    /// Total horizontal scrollable width (for `Scroller::clamp`).
+    pub content_width: f32,
+    /// All game cards (`0..game_count`) plus tail `GoToLibrary` card at index `game_count` (empty when `game_count == 0`).
+    pub cards: Vec<HomeCarouselCardLayout>,
+}
+
+/// Compute exact SteamOS Home "Recently Played" carousel geometry (`sp.js @ 10435123`):
+/// - Card `0`: strictly `460:215` (`featured_w = card_h * (460.0 / 215.0)`).
+/// - Cards `1..game_count`: strictly `2:3` (`portrait_w × card_h`).
+/// - Tail `GoToLibrary` card (`index == game_count`): strictly `2:3` (`portrait_w × card_h`).
+/// - Uniform `12px * s` (`SpMetrics::CAROUSEL_CARD_GAP`) gap between cards.
+pub(crate) fn compute_home_carousel_layout(
+    viewport: Rect,
+    top_y: f32,
+    game_count: usize,
+    scroll_x: f32,
+    scale: f32,
+) -> HomeCarouselLayout {
+    let s = primitives::sanitize_scale(scale);
+    let safe_vp = if primitives::rect_is_finite(viewport) {
+        viewport
+    } else {
+        Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))
+    };
+    let safe_top = if top_y.is_finite() { top_y } else { safe_vp.top() };
+    let safe_scroll = if scroll_x.is_finite() {
+        scroll_x.max(0.0)
+    } else {
+        0.0
+    };
+
+    let gutter = (safe_vp.width() * SpMetrics::PAGE_GUTTER_VW)
+        .clamp(12.0 * s, (safe_vp.width() * 0.08).max(12.0 * s));
+    let avail_w = (safe_vp.width() - 2.0 * gutter).max(1.0);
+    let left_edge = safe_vp.left() + gutter;
+
+    let header_top = safe_top + 12.0 * s;
+    let header_h = 28.0 * s;
+    let header_gap = 12.0 * s;
+    let header_rect = Rect::from_min_size(pos2(left_edge, header_top), vec2(avail_w, header_h));
+    let strip_top = header_rect.bottom() + header_gap;
+
+    // Exact SteamOS portrait & featured-wide formulas (`sp.js @ 10435123`),
+    // scaling down proportionally only on ultra-narrow/ultra-short viewports while
+    // preserving the exact `460:215` and `2:3` aspect ratios.
+    let base_portrait_w = SpMetrics::HOME_PORTRAIT_WIDTH * s;
+    let max_featured_w = (avail_w * 0.92).max(120.0 * s);
+    let max_portrait_by_w =
+        max_featured_w / ((1.0 / SpMetrics::CAPSULE_PORTRAIT_ASPECT) * SpMetrics::HOME_FEATURED_ASPECT);
+    let max_portrait_by_h =
+        ((safe_vp.height() * 0.55).max(120.0 * s)) * SpMetrics::CAPSULE_PORTRAIT_ASPECT;
+    let portrait_w = base_portrait_w
+        .min(max_portrait_by_w)
+        .min(max_portrait_by_h)
+        .max(64.0 * s);
+    let card_h = portrait_w / SpMetrics::CAPSULE_PORTRAIT_ASPECT;
+    let featured_w = card_h * SpMetrics::HOME_FEATURED_ASPECT;
+
+    let strip_rect = Rect::from_min_size(pos2(left_edge, strip_top), vec2(avail_w, card_h));
+    let label_band_rect = Rect::from_min_size(
+        pos2(left_edge, strip_rect.bottom()),
+        vec2(avail_w, SpMetrics::CAROUSEL_LABEL_HEIGHT * s),
+    );
+
+    if game_count == 0 {
+        return HomeCarouselLayout {
+            gutter,
+            header_rect,
+            strip_rect,
+            featured_separator: None,
+            label_band_rect,
+            content_width: 0.0,
+            cards: Vec::new(),
+        };
+    }
+
+    let gap = SpMetrics::CAROUSEL_CARD_GAP * s;
+    let total_cards = game_count + 1; // 0..game_count games + GoToLibrary tail card
+    let mut cards = Vec::with_capacity(total_cards);
+    let mut cursor_x = left_edge - safe_scroll;
+
+    for idx in 0..total_cards {
+        let is_featured_wide = idx == 0;
+        let is_go_to_library = idx == game_count;
+        let w = if is_featured_wide { featured_w } else { portrait_w };
+        let rect = Rect::from_min_size(pos2(cursor_x, strip_top), vec2(w, card_h));
+        cards.push(HomeCarouselCardLayout {
+            index: idx,
+            rect,
+            is_featured_wide,
+            is_go_to_library,
+        });
+        cursor_x += w + gap;
+    }
+
+    let featured_separator = if cards.len() >= 2 {
+        let sep_w = (FEATURED_SEPARATOR_WIDTH_PX * s).min(gap);
+        let sep_h = (card_h * FEATURED_SEPARATOR_HEIGHT_RATIO).min(card_h);
+        let mid_x = (cards[0].rect.right() + cards[1].rect.left()) * 0.5;
+        let mid_y = strip_rect.center().y;
+        Some(Rect::from_center_size(pos2(mid_x, mid_y), vec2(sep_w, sep_h)))
+    } else {
+        None
+    };
+
+    let content_width = featured_w + (game_count as f32) * (gap + portrait_w);
+
+    HomeCarouselLayout {
+        gutter,
+        header_rect,
+        strip_rect,
+        featured_separator,
+        label_band_rect,
+        content_width,
+        cards,
+    }
+}
+
+/// Dynamic Home Top Bar opacity (`0.0` at scroll top -> `DEFAULT_HEADER_BG_OPACITY` at `>= 140px * s`).
+pub(crate) fn home_header_bg_opacity(scroll_y: f32, scale: f32) -> f32 {
+    if !scroll_y.is_finite() {
+        return if scroll_y.is_infinite() && scroll_y.is_sign_positive() {
+            DEFAULT_HEADER_BG_OPACITY
+        } else {
+            0.0
+        };
+    }
+    let s = primitives::sanitize_scale(scale);
+    let threshold = (HEADER_FADE_SCROLL_PX * s).max(1.0);
+    (scroll_y.max(0.0) / threshold).clamp(0.0, 1.0) * DEFAULT_HEADER_BG_OPACITY
+}
+
+/// Canonical focus ID for the tail `GoToLibrary` tile.
+pub(crate) fn go_to_library_id() -> Id {
+    Id::unique("bp-steam-home-go-to-library")
+}
+
+// ---------- Authoritative SteamOS Home Renderer ----------
+
+struct HomeDrawInput {
+    view: Rect,
+    top: f32,
+    scale: f32,
+    now: f64,
+    lb: bool,
+    rb: bool,
+    glyph_family: GlyphFamily,
+    reduced_motion: bool,
+}
+
+/// Authoritative SteamOS Game Mode Home Screen renderer invoked from `screens::home()`
+/// when `bp.is_steam_skin()`. Returns `(total_content_height, Option<HomeAction>)`.
+pub(crate) fn draw(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    f: &mut Frame<'_>,
+    top: f32,
+    model: &HomeModel,
+) -> (f32, Option<HomeAction>) {
+    let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
+    let glyph_family = bp.active_glyph_family(pad_mode);
+    let reduced_motion =
+        f.app.prefs.bigpicture_instant_menus || paint::is_reduced_motion_ctx(ui.ctx());
+    draw_inner(
+        bp,
+        ui,
+        HomeDrawInput {
+            view: f.view,
+            top,
+            scale: f.s,
+            now: f.now,
+            lb: f.lb,
+            rb: f.rb,
+            glyph_family,
+            reduced_motion,
+        },
+        model,
+    )
+}
+
+fn draw_inner(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    input: HomeDrawInput,
+    model: &HomeModel,
+) -> (f32, Option<HomeAction>) {
+    let s = primitives::sanitize_scale(input.scale);
+    let view = input.view;
+    let top = input.top;
+
+    // 1. Dynamic scroll-fading transparent Top Bar (`0.0` at top -> `0.90` at `>= 140px * s`).
+    bp.set_header_bg_opacity(home_header_bg_opacity(view.top() - top, s));
+
+    // Native `LB` / `RB` lower-tab switching.
+    let mut action = if input.lb && !input.rb {
+        Some(HomeAction::SelectTab(model.active_tab.step(-1)))
+    } else if input.rb && !input.lb {
+        Some(HomeAction::SelectTab(model.active_tab.step(1)))
+    } else {
+        None
+    };
+
+    // Base SteamOS `#0e141b` canvas extending behind the `40px` Top Bar.
+    let header_h = super::chrome::header_height(view, s);
+    let full_top = top - header_h;
+    let min_canvas_h = (view.height() + header_h).max(760.0 * s);
+    let canvas_rect = Rect::from_min_size(pos2(view.left(), full_top), vec2(view.width(), min_canvas_h));
+    ui.painter()
+        .rect_filled(canvas_rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+
+    // 2. Empty state (no recent/installed games yet).
+    if model.carousel.is_empty() {
+        if let Some(old) = bp.home_backdrop.take() {
+            ui.ctx().forget_image(&old);
+        }
+        if let Some(empty_action) = paint_empty_state(bp, ui, view, top, s, model.installed_ready)
+            && action.is_none()
+        {
+            action = Some(empty_action);
+        }
+        return ((view.height()).max(480.0 * s), action);
+    }
+
+    // 3. Ambient blurred hero backdrop tracking the focused carousel card, extending behind the Top Bar.
+    let focused_game_idx = model
+        .carousel
+        .iter()
+        .position(|c| bp.focus.current == Some(c.focus_id))
+        .unwrap_or(0);
+    let focused_app_id = model.carousel[focused_game_idx].app_id;
+    bp.bg_want = Some(focused_app_id);
+
+    let hero_h = (view.height() * 0.62).max(340.0 * s);
+    let hero_rect = Rect::from_min_size(pos2(view.left(), full_top), vec2(view.width(), hero_h));
+    let hero_url = art::hero(focused_app_id);
+    let header_url = art::header(focused_app_id);
+    let backdrop_uri =
+        w::paint_blurred_cover_first(ui, hero_rect, hero_rect, &[&hero_url, &header_url]);
+    if bp.home_backdrop != backdrop_uri {
+        if let Some(old) = bp.home_backdrop.take() {
+            ui.ctx().forget_image(&old);
+        }
+        bp.home_backdrop = backdrop_uri;
+    }
+    paint_ambient_hero_scrim(ui.painter(), hero_rect, s);
+
+    // 4. Recent Games Carousel (`460:215` first card, `2:3` rest, `12px` gap, `.FeaturedSeparator`, `GoToLibrary` tail).
+    let carousel_scroll_x = bp.scroller("steam-home-carousel").pos;
+    let layout = compute_home_carousel_layout(view, top, model.carousel.len(), carousel_scroll_x, s);
+
+    // Crisp section heading ("Recently played").
+    paint::line(
+        ui.painter(),
+        layout.header_rect.left_center(),
+        Align2::LEFT_CENTER,
+        t!("Recently played"),
+        w::font_bold(20.0 * s),
+        SpPalette::HIGH_EMPHASIS,
+        layout.header_rect.width(),
+    );
+
+    let clip = ui.clip_rect();
+    let strip_avail_w = (view.width() - 2.0 * layout.gutter).max(1.0);
+
+    // Registration pass in reading order (`0..=game_count`).
+    let mut registered: Vec<(HomeCarouselCardLayout, Id, Hit)> =
+        Vec::with_capacity(layout.cards.len());
+    for card_layout in &layout.cards {
+        let focus_id = if card_layout.is_go_to_library {
+            go_to_library_id()
+        } else {
+            model.carousel[card_layout.index].focus_id
+        };
+        if card_layout.index == 0 {
+            bp.preferred = Some(focus_id);
+        }
+        let hit = bp.focus.item(ui, focus_id, card_layout.rect, clip, Place::Page);
+        if hit.focused && bp.focus.moved {
+            let start_x =
+                card_layout.rect.left() - (view.left() + layout.gutter) + carousel_scroll_x;
+            let end_x = start_x + card_layout.rect.width();
+            bp.scroller("steam-home-carousel").reveal(
+                start_x,
+                end_x,
+                strip_avail_w,
+                card_layout.rect.width() * 0.35 + SpMetrics::CAROUSEL_CARD_GAP * s,
+            );
+        }
+        if hit.activated && action.is_none() {
+            action = Some(if card_layout.is_go_to_library {
+                HomeAction::OpenLibrary
+            } else {
+                HomeAction::OpenGame(model.carousel[card_layout.index].app_id)
+            });
+        }
+        registered.push((*card_layout, focus_id, hit));
+    }
+
+    // Horizontal pointer wheel scrolling over the carousel strip.
+    {
+        let sc = bp.scroller("steam-home-carousel");
+        if ui.rect_contains_pointer(layout.strip_rect) {
+            let dx = ui.input(|i| i.smooth_scroll_delta.x);
+            if dx != 0.0 {
+                sc.target -= dx;
+            }
+        }
+        sc.clamp(layout.content_width, strip_avail_w);
+        sc.step(ui);
+    }
+
+    // Subtle `2px` vertical `.FeaturedSeparator` between card `0` and card `1`.
+    if let Some(sep_rect) = layout.featured_separator
+        && sep_rect.right() > clip.left() - 20.0 * s
+        && sep_rect.left() < clip.right() + 20.0 * s
+    {
+        paint_vertical_featured_separator(ui.painter(), sep_rect);
+    }
+
+    let glow_dur = if input.reduced_motion {
+        0.0
+    } else {
+        SpMotion::CAROUSEL_GLOW_SECS
+    };
+    let label_dur = if input.reduced_motion {
+        0.0
+    } else {
+        SpMotion::CAROUSEL_LABEL_DELAY_SECS
+    };
+
+    // Pass 1: Paint ALL unfocused cards first (ZERO text inside game capsules; ZERO text beneath unfocused cards).
+    let mut focused_entry: Option<usize> = None;
+    for (idx, (card_layout, focus_id, hit)) in registered.iter().enumerate() {
+        if hit.focused {
+            focused_entry = Some(idx);
+            continue;
+        }
+        if !card_layout.is_go_to_library {
+            // Seed label animation state to `0.0` while unfocused so focus entry animates cleanly.
+            let _ = ui
+                .ctx()
+                .animate_bool_with_time(focus_id.with("sp-carousel-label"), false, label_dur);
+        }
+        if card_layout.rect.right() < clip.left() - 60.0 * s
+            || card_layout.rect.left() > clip.right() + 60.0 * s
+        {
+            continue;
+        }
+        if card_layout.is_go_to_library {
+            let _ = paint_go_to_library_tile(ui, card_layout.rect, hit, input.reduced_motion, s);
+        } else {
+            let card = &model.carousel[card_layout.index];
+            let glow_t = ui
+                .ctx()
+                .animate_bool_with_time(focus_id.with("sp-carousel-glow"), false, glow_dur);
+            let max_glow = if card_layout.is_featured_wide { 0.35 } else { 0.50 };
+            let _ = paint_carousel_game_capsule(
+                ui,
+                card_layout.rect,
+                card.app_id,
+                card_layout.is_featured_wide,
+                hit,
+                SpCapsuleStyle {
+                    glow_alpha: glow_t * max_glow,
+                    sheen_e: 0.0,
+                    ring_sample: None,
+                },
+                s,
+            );
+        }
+    }
+
+    // Pass 2: Paint the FOCUSED card LAST above neighbors with glow, `1.04x` zoom, sheen, `.FocusRing`,
+    // and the `52px` `.CarouselGameLabelWrapper` strictly beneath the focused game card only.
+    if let Some(entry_idx) = focused_entry {
+        let (card_layout, focus_id, hit) = &registered[entry_idx];
+        if card_layout.is_go_to_library {
+            let shown =
+                paint_go_to_library_tile(ui, card_layout.rect, hit, input.reduced_motion, s);
+            bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
+        } else {
+            let card = &model.carousel[card_layout.index];
+            let glow_t = ui
+                .ctx()
+                .animate_bool_with_time(focus_id.with("sp-carousel-glow"), true, glow_dur);
+            let max_glow = if card_layout.is_featured_wide { 0.35 } else { 0.50 };
+            let sheen_e = if input.reduced_motion {
+                1.0
+            } else {
+                ((input.now - bp.focus.changed_at) as f32 / 0.55).clamp(0.0, 1.0)
+            };
+            let shown = paint_carousel_game_capsule(
+                ui,
+                card_layout.rect,
+                card.app_id,
+                card_layout.is_featured_wide,
+                hit,
+                SpCapsuleStyle {
+                    glow_alpha: glow_t * max_glow,
+                    sheen_e,
+                    ring_sample: None,
+                },
+                s,
+            );
+            bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
+
+            let label_t = if input.reduced_motion {
+                1.0
+            } else {
+                ui.ctx()
+                    .animate_bool_with_time(focus_id.with("sp-carousel-label"), true, label_dur)
+                    .clamp(0.0, 1.0)
+            };
+            if label_t > 0.01 {
+                paint_focused_carousel_label(
+                    ui.painter(),
+                    layout.label_band_rect,
+                    card_layout.rect,
+                    card,
+                    label_t,
+                    s,
+                );
+            }
+        }
+    }
+
+    // 5. Lower Centered 3-Tab Strip (`What's New` / `Friends` / `Recommended`) flanked by `[LB]`/`[RB]`.
+    let content_w = strip_avail_w.min(SpMetrics::CONTENT_MAX_WIDTH * s);
+    let content_left = view.center().x - content_w * 0.5;
+    let tab_bar_top = layout.label_band_rect.bottom() + 8.0 * s;
+    let tab_bar_h = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let tab_bar_rect =
+        Rect::from_min_size(pos2(content_left, tab_bar_top), vec2(content_w, tab_bar_h));
+
+    let tab_items: [SpTabItem<'_>; 3] = HomeTab::ALL.map(|tab| SpTabItem {
+        id: tab.id(),
+        label: tab.label(),
+        count: match tab {
+            HomeTab::Friends if model.online_friends_count > 0 => Some(model.online_friends_count),
+            _ => None,
+        },
+        unread_dot: matches!(tab, HomeTab::WhatsNew) && model.show_whats_new && !model.news.is_empty(),
+    });
+
+    if let Some(idx) = primitives::sp_tab_bar(
+        ui,
+        &mut bp.focus,
+        tab_bar_rect,
+        clip,
+        &tab_items,
+        model.active_tab.index(),
+        input.glyph_family,
+        s,
+    ) && action.is_none()
+    {
+        action = Some(HomeAction::SelectTab(HomeTab::from_index(idx)));
+    }
+
+    // Subtle hairline separating tab strip from active tab content.
+    let divider_rect = Rect::from_min_size(
+        pos2(content_left, tab_bar_rect.bottom() + 4.0 * s),
+        vec2(content_w, (1.0 * s).max(1.0)),
+    );
+    primitives::sp_gradient_divider(
+        ui.painter(),
+        divider_rect,
+        SpPalette::GREYNEUTRAL_8.gamma_multiply(0.65),
+    );
+
+    // 6. Active Lower Tab Content Strip.
+    let panel_top = divider_rect.bottom() + 14.0 * s;
+    let (panel_h, panel_action) = match model.active_tab {
+        HomeTab::WhatsNew => draw_whats_new_panel(
+            bp,
+            ui,
+            content_left,
+            panel_top,
+            content_w,
+            clip,
+            model,
+            input.reduced_motion,
+            s,
+        ),
+        HomeTab::Friends => draw_friends_panel(
+            bp,
+            ui,
+            content_left,
+            panel_top,
+            content_w,
+            clip,
+            model,
+            input.reduced_motion,
+            s,
+        ),
+        HomeTab::Recommended => draw_recommended_panel(
+            bp,
+            ui,
+            content_left,
+            panel_top,
+            content_w,
+            clip,
+            model,
+            input.reduced_motion,
+            s,
+        ),
+    };
+    if action.is_none() {
+        action = panel_action;
+    }
+
+    let total_height = (panel_top + panel_h - top + 36.0 * s).max(view.height());
+    (total_height, action)
+}
+
+// ---------- Internal Painting Helpers ----------
+
+fn paint_ambient_hero_scrim(p: &Painter, hero_rect: Rect, s: f32) {
+    if !primitives::rect_is_finite(hero_rect) {
+        return;
+    }
+    // Calm ambient darkening over blurred artwork so foreground cards stay crisp.
+    p.rect_filled(
+        hero_rect,
+        CornerRadius::ZERO,
+        SpPalette::GREYNEUTRAL_2.gamma_multiply(0.45),
+    );
+    // `.TopGradient`: top `75px * s` dark fade behind the transparent `40px` Top Bar.
+    let top_h = (TOP_GRADIENT_HEIGHT_PX * s).min(hero_rect.height());
+    let top_rect = Rect::from_min_size(hero_rect.min, vec2(hero_rect.width(), top_h));
+    w::gradient(
+        p,
+        top_rect,
+        SpPalette::BAR_TRANSLUCENT_BG,
+        Color32::TRANSPARENT,
+        false,
+    );
+    // Smooth bottom fade into `#0e141b` (`SpPalette::GREYNEUTRAL_2`).
+    let fade_top = hero_rect.top() + hero_rect.height() * 0.35;
+    let bottom_rect = Rect::from_min_max(pos2(hero_rect.left(), fade_top), hero_rect.max);
+    w::gradient(
+        p,
+        bottom_rect,
+        Color32::TRANSPARENT,
+        SpPalette::GREYNEUTRAL_2,
+        false,
+    );
+}
+
+fn paint_vertical_featured_separator(p: &Painter, rect: Rect) {
+    if !primitives::rect_is_finite(rect) {
+        return;
+    }
+    let mut mesh = Mesh::default();
+    mesh.vertices.reserve(6);
+    mesh.indices.reserve(12);
+    let edge = Color32::TRANSPARENT;
+    let peak = SpPalette::FEATURED_SEPARATOR;
+    let cy = rect.center().y;
+    mesh.colored_vertex(pos2(rect.left(), rect.top()), edge);
+    mesh.colored_vertex(pos2(rect.right(), rect.top()), edge);
+    mesh.colored_vertex(pos2(rect.left(), cy), peak);
+    mesh.colored_vertex(pos2(rect.right(), cy), peak);
+    mesh.colored_vertex(pos2(rect.left(), rect.bottom()), edge);
+    mesh.colored_vertex(pos2(rect.right(), rect.bottom()), edge);
+    mesh.add_triangle(0, 1, 3);
+    mesh.add_triangle(0, 3, 2);
+    mesh.add_triangle(2, 3, 5);
+    mesh.add_triangle(2, 5, 4);
+    p.add(mesh);
+}
+
+fn paint_carousel_game_capsule(
+    ui: &Ui,
+    rect: Rect,
+    app_id: AppId,
+    is_featured_wide: bool,
+    hit: &Hit,
+    style: SpCapsuleStyle,
+    s: f32,
+) -> Rect {
+    if is_featured_wide {
+        let header_u = art::header(app_id);
+        let hero_u = art::hero(app_id);
+        let cap_u = art::capsule(app_id);
+        let urls = [header_u.as_str(), hero_u.as_str(), cap_u.as_str()];
+        primitives::sp_capsule_card(ui, rect, &urls, hit, style, s)
+    } else {
+        let cap_u = art::capsule(app_id);
+        let header_u = art::header(app_id);
+        let urls = [cap_u.as_str(), header_u.as_str()];
+        primitives::sp_capsule_card(ui, rect, &urls, hit, style, s)
+    }
+}
+
+fn paint_go_to_library_tile(
+    ui: &Ui,
+    rect: Rect,
+    hit: &Hit,
+    reduced_motion: bool,
+    s: f32,
+) -> Rect {
+    let shown = primitives::sp_capsule_card_rect(rect, hit.glow, reduced_motion);
+    if !primitives::rect_is_finite(shown) {
+        return shown;
+    }
+    let p = ui.painter();
+    let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+
+    // Base fill + `313deg` diagonal `#333333ab -> #555555ab` gradient (`mod 20566`).
+    p.rect_filled(shown, cr, SpPalette::GO_TO_LIBRARY_START);
+    let mid = w::mix(SpPalette::GO_TO_LIBRARY_START, SpPalette::GO_TO_LIBRARY_END, 0.5);
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(shown.left_top(), SpPalette::GO_TO_LIBRARY_END);
+    mesh.colored_vertex(shown.right_top(), mid);
+    mesh.colored_vertex(shown.right_bottom(), SpPalette::GO_TO_LIBRARY_START);
+    mesh.colored_vertex(shown.left_bottom(), mid);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.with_clip_rect(shown.intersect(p.clip_rect())).add(mesh);
+
+    let border_col = if hit.focused {
+        SpPalette::HIGH_EMPHASIS.gamma_multiply(0.35)
+    } else {
+        SpPalette::GREYNEUTRAL_8.gamma_multiply(0.7)
+    };
+    p.rect_stroke(shown, cr, Stroke::new(1.0, border_col), StrokeKind::Inside);
+
+    let fg = if hit.focused {
+        SpPalette::HIGH_EMPHASIS
+    } else {
+        SpPalette::FIELD_LABEL
+    };
+    p.text(
+        pos2(shown.center().x, shown.center().y - 24.0 * s),
+        Align2::CENTER_CENTER,
+        icons::BOOKS,
+        w::font(28.0 * s),
+        fg,
+    );
+    let pad = 14.0 * s;
+    let max_w = (shown.width() - pad * 2.0).max(1.0);
+    let label = t!("View more in your Library");
+    let galley = {
+        let mut job =
+            egui::text::LayoutJob::simple(label.to_string(), w::font_semibold(14.0 * s), fg, max_w);
+        job.wrap.max_rows = 3;
+        job.wrap.overflow_character = Some('…');
+        p.layout_job(job)
+    };
+    let text_pos = Align2::CENTER_TOP
+        .anchor_size(pos2(shown.center().x, shown.center().y + 8.0 * s), galley.size())
+        .min;
+    p.galley(text_pos, galley, fg);
+    shown
+}
+
+/// Paint `.CarouselGameLabelWrapper` (`52px * s`) strictly inside `label_band_rect`
+/// beneath the currently focused game card ONLY.
+fn paint_focused_carousel_label(
+    p: &Painter,
+    label_band_rect: Rect,
+    card_rect: Rect,
+    card: &HomeCarouselCard,
+    alpha: f32,
+    s: f32,
+) {
+    if !primitives::rect_is_finite(label_band_rect) || alpha <= 0.01 {
+        return;
+    }
+    let clipped = p.with_clip_rect(label_band_rect.intersect(p.clip_rect()));
+    let lift_y = (1.0 - alpha) * 4.0 * s;
+    let min_label_w = 240.0 * s;
+    let x = card_rect
+        .left()
+        .clamp(
+            label_band_rect.left(),
+            (label_band_rect.right() - min_label_w).max(label_band_rect.left()),
+        );
+    let max_w = card_rect
+        .width()
+        .max(min_label_w)
+        .min((label_band_rect.right() - x).max(1.0));
+
+    // Row 1 (inside `label_band_rect`, `12px * s` top clearance below `1.04x` zoomed card edge).
+    let title_y = label_band_rect.top() + 12.0 * s + lift_y;
+    let (lead_icon, lead_color) = if card.running || (card.installed && !card.soundtrack) {
+        (icons::PLAY, SpPalette::PLAY_GREEN)
+    } else if card.soundtrack {
+        (icons::SPEAKER_HIGH, SpPalette::GREYNEUTRAL_11)
+    } else {
+        (icons::DOWNLOAD, SpPalette::BLUE_8)
+    };
+
+    let icon_gap = 20.0 * s;
+    clipped.text(
+        pos2(x, title_y + 9.0 * s),
+        Align2::LEFT_CENTER,
+        lead_icon,
+        w::font(14.0 * s),
+        lead_color.gamma_multiply(alpha),
+    );
+    paint::line(
+        &clipped,
+        pos2(x + icon_gap, title_y),
+        Align2::LEFT_TOP,
+        &card.title,
+        w::font_medium(SpTypography::MENU_ITEM * s),
+        SpPalette::HIGH_EMPHASIS.gamma_multiply(alpha),
+        (max_w - icon_gap).max(1.0),
+    );
+
+    // Row 2: Friends playing in green, or secondary status metadata.
+    let meta_y = label_band_rect.top() + 34.0 * s + lift_y;
+    if card.friends_playing > 0 {
+        let friends_text = t!("Friends playing right now: {n}", n = card.friends_playing);
+        let combined = if card.status_label.is_empty() {
+            format!("{}  {friends_text}", icons::USERS)
+        } else {
+            format!("{}  {friends_text} · {}", icons::USERS, card.status_label)
+        };
+        paint::line(
+            &clipped,
+            pos2(x, meta_y),
+            Align2::LEFT_TOP,
+            &combined,
+            w::font(SpTypography::ACTIVITY_META * s),
+            SpPalette::PLAY_GREEN.gamma_multiply(alpha),
+            max_w,
+        );
+    } else if !card.status_label.is_empty() {
+        let meta_col = if card.running {
+            SpPalette::PLAY_GREEN
+        } else {
+            SpPalette::LABEL_SUBTEXT
+        };
+        paint::line(
+            &clipped,
+            pos2(x, meta_y),
+            Align2::LEFT_TOP,
+            &card.status_label,
+            w::font(SpTypography::ACTIVITY_META * s),
+            meta_col.gamma_multiply(alpha),
+            max_w,
+        );
+    }
+}
+
+fn paint_empty_state(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    view: Rect,
+    top: f32,
+    s: f32,
+    installed_ready: bool,
+) -> Option<HomeAction> {
+    let p = ui.painter();
+    let cx = view.center().x;
+    let y = top + 120.0 * s;
+    p.text(
+        pos2(cx, y),
+        Align2::CENTER_CENTER,
+        icons::BOOKS,
+        w::font(52.0 * s),
+        SpPalette::GREYNEUTRAL_11,
+    );
+
+    if !installed_ready {
+        paint::line(
+            p,
+            pos2(cx, y + 54.0 * s),
+            Align2::CENTER_CENTER,
+            t!("Checking install folders…"),
+            w::font_bold(22.0 * s),
+            SpPalette::HIGH_EMPHASIS,
+            (view.width() - 64.0 * s).max(1.0),
+        );
+        return None;
+    }
+
+    paint::line(
+        p,
+        pos2(cx, y + 54.0 * s),
+        Align2::CENTER_CENTER,
+        t!("Nothing installed yet"),
+        w::font_bold(22.0 * s),
+        SpPalette::HIGH_EMPHASIS,
+        (view.width() - 64.0 * s).max(1.0),
+    );
+    paint::line(
+        p,
+        pos2(cx, y + 88.0 * s),
+        Align2::CENTER_CENTER,
+        t!("Install a game from your library to see it here."),
+        w::font(16.0 * s),
+        SpPalette::GREYNEUTRAL_11,
+        (view.width() - 96.0 * s).max(1.0),
+    );
+
+    let label = t!("Go to your library");
+    let btn_font = w::font_semibold(16.0 * s);
+    let btn_w = (paint::text_width(p, label, btn_font.clone()) + 52.0 * s).max(180.0 * s);
+    let btn_h = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let btn_rect = Rect::from_center_size(pos2(cx, y + 148.0 * s), vec2(btn_w, btn_h));
+    let btn_id = Id::unique("bp-steam-home-empty-go-library");
+    bp.preferred = Some(btn_id);
+    let hit = bp
+        .focus
+        .item(ui, btn_id, btn_rect, ui.clip_rect(), Place::Page);
+    let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+    let (bg, fg) = if hit.focused {
+        bp.focus.hide_ring();
+        (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
+    } else {
+        (SpPalette::BLUE_8, SpPalette::HIGH_EMPHASIS)
+    };
+    p.rect_filled(btn_rect, cr, bg);
+    paint::line(
+        p,
+        btn_rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        btn_font,
+        fg,
+        (btn_rect.width() - 20.0 * s).max(1.0),
+    );
+    hit.activated.then_some(HomeAction::OpenLibrary)
+}
+
+fn paint_lower_empty_notice(p: &Painter, left: f32, top: f32, width: f32, text: &str, s: f32) -> f32 {
+    let h = 108.0 * s;
+    let rect = Rect::from_min_size(pos2(left, top), vec2(width, h));
+    let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+    p.rect_filled(rect, cr, SpPalette::GREYNEUTRAL_6.gamma_multiply(0.55));
+    p.rect_stroke(
+        rect,
+        cr,
+        Stroke::new(1.0, SpPalette::GREYNEUTRAL_8.gamma_multiply(0.45)),
+        StrokeKind::Inside,
+    );
+    paint::line(
+        p,
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        w::font(SpTypography::ACTIVITY_META * s),
+        SpPalette::GREYNEUTRAL_11,
+        (width - 32.0 * s).max(1.0),
+    );
+    h
+}
+
+fn paint_art_placeholder(p: &Painter, rect: Rect, cr: CornerRadius) {
+    p.rect_filled(rect, cr, SpPalette::GREYNEUTRAL_6);
+    let inner = rect.shrink(1.0);
+    if primitives::rect_is_finite(inner) {
+        w::gradient(
+            &p.with_clip_rect(inner.intersect(p.clip_rect())),
+            inner,
+            SpPalette::GREYNEUTRAL_6,
+            SpPalette::GREYNEUTRAL_3,
+            false,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_whats_new_panel(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    left: f32,
+    top: f32,
+    width: f32,
+    clip: Rect,
+    model: &HomeModel,
+    reduced_motion: bool,
+    s: f32,
+) -> (f32, Option<HomeAction>) {
+    if !model.show_whats_new {
+        return (
+            paint_lower_empty_notice(ui.painter(), left, top, width, t!("Nothing here yet"), s),
+            None,
+        );
+    }
+
+    let card_w = 320.0 * s;
+    let img_h = 180.0 * s; // 16:9
+    let meta_h = 62.0 * s;
+    let card_h = img_h + meta_h;
+    let gap = SpMetrics::CAROUSEL_CARD_GAP * s;
+    let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+
+    if model.news.is_empty() {
+        if model.news_loading {
+            for i in 0..4 {
+                let x = left + i as f32 * (card_w + gap);
+                if x > left + width {
+                    break;
+                }
+                let r = Rect::from_min_size(pos2(x, top), vec2(card_w, card_h));
+                paint_art_placeholder(ui.painter(), r, cr);
+                ui.painter().rect_stroke(
+                    r,
+                    cr,
+                    Stroke::new(1.0, SpPalette::GREYNEUTRAL_8.gamma_multiply(0.4)),
+                    StrokeKind::Inside,
+                );
+            }
+            return (card_h, None);
+        }
+        return (
+            paint_lower_empty_notice(ui.painter(), left, top, width, t!("Nothing here yet"), s),
+            None,
+        );
+    }
+
+    let scroll_x = bp.scroller("steam-home-news").pos;
+    let mut action = None;
+    for (i, item) in model.news.iter().enumerate() {
+        let local_x = i as f32 * (card_w + gap);
+        let rect = Rect::from_min_size(pos2(left + local_x - scroll_x, top), vec2(card_w, card_h));
+        let id = Id::unique(("bp-news", item.app_id, item.post_index));
+        let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+        if hit.focused {
+            if bp.focus.moved {
+                bp.scroller("steam-home-news")
+                    .reveal(local_x, local_x + card_w, width, card_w * 0.35 + gap);
+            }
+            bp.bg_want = Some(item.app_id);
+        }
+        if hit.activated && action.is_none() {
+            action = Some(HomeAction::OpenNews(item.app_id, item.post_index));
+        }
+
+        if rect.right() < clip.left() - 40.0 * s || rect.left() > clip.right() + 40.0 * s {
+            continue;
+        }
+        let shown = primitives::sp_capsule_card_rect(rect, hit.glow, reduced_motion);
+        let p = ui.painter();
+        let surface = if hit.focused {
+            SpPalette::GREYNEUTRAL_7
+        } else {
+            SpPalette::GREYNEUTRAL_6
+        };
+        p.rect_filled(shown, cr, surface);
+
+        let img_rect = Rect::from_min_size(
+            shown.min,
+            vec2(shown.width(), (shown.height() * (img_h / card_h)).max(1.0)),
+        );
+        let fallback_header = art::header(item.app_id);
+        let mut urls: Vec<&str> = item.image_urls.iter().map(String::as_str).collect();
+        urls.push(fallback_header.as_str());
+        if !w::paint_cover_first(ui, img_rect, &urls, cr) {
+            paint_art_placeholder(ui.painter(), img_rect, cr);
+        }
+
+        let p = ui.painter();
+        let pad_x = 12.0 * s;
+        let max_text_w = (shown.width() - pad_x * 2.0).max(1.0);
+        paint::line(
+            p,
+            pos2(shown.left() + pad_x, img_rect.bottom() + 10.0 * s),
+            Align2::LEFT_TOP,
+            &item.title,
+            w::font_semibold(15.0 * s),
+            SpPalette::HIGH_EMPHASIS,
+            max_text_w,
+        );
+        if !item.source_meta.is_empty() {
+            paint::line(
+                p,
+                pos2(shown.left() + pad_x, img_rect.bottom() + 34.0 * s),
+                Align2::LEFT_TOP,
+                &item.source_meta,
+                w::font(SpTypography::ACTIVITY_META * s),
+                SpPalette::LABEL_SUBTEXT,
+                max_text_w,
+            );
+        }
+        p.rect_stroke(
+            shown,
+            cr,
+            Stroke::new(1.0, SpPalette::GREYNEUTRAL_8.gamma_multiply(0.6)),
+            StrokeKind::Inside,
+        );
+        if hit.focused {
+            bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
+        }
+    }
+
+    let content_w = (model.news.len() as f32 * (card_w + gap) - gap).max(0.0);
+    let row_rect = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
+    advance_horizontal_scroller(bp.scroller("steam-home-news"), ui, row_rect, content_w, width);
+    (card_h, action)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_friends_panel(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    left: f32,
+    top: f32,
+    width: f32,
+    clip: Rect,
+    model: &HomeModel,
+    reduced_motion: bool,
+    s: f32,
+) -> (f32, Option<HomeAction>) {
+    if model.friends.is_empty() {
+        return (
+            paint_lower_empty_notice(ui.painter(), left, top, width, t!("No friends online"), s),
+            None,
+        );
+    }
+
+    let card_w = 280.0 * s;
+    let banner_h = 104.0 * s;
+    let footer_h = 64.0 * s;
+    let card_h = banner_h + footer_h;
+    let gap = SpMetrics::CAROUSEL_CARD_GAP * s;
+    let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+
+    let scroll_x = bp.scroller("steam-home-friends").pos;
+    let mut action = None;
+    for (i, friend) in model.friends.iter().enumerate() {
+        let local_x = i as f32 * (card_w + gap);
+        let rect = Rect::from_min_size(pos2(left + local_x - scroll_x, top), vec2(card_w, card_h));
+        let id = Id::unique(("bp-steam-home-friend", friend.steam_id));
+        let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+        if hit.focused {
+            if bp.focus.moved {
+                bp.scroller("steam-home-friends")
+                    .reveal(local_x, local_x + card_w, width, card_w * 0.35 + gap);
+            }
+            if let Some(gid) = friend.game_app_id.filter(|&g| g != 0) {
+                bp.bg_want = Some(gid);
+            }
+        }
+        if hit.activated && action.is_none() {
+            action = Some(
+                if friend.owns_game
+                    && let Some(gid) = friend.game_app_id.filter(|&g| g != 0)
+                {
+                    HomeAction::OpenGame(gid)
+                } else {
+                    HomeAction::OpenFriend(friend.steam_id)
+                },
+            );
+        }
+
+        if rect.right() < clip.left() - 40.0 * s || rect.left() > clip.right() + 40.0 * s {
+            continue;
+        }
+        let shown = primitives::sp_capsule_card_rect(rect, hit.glow, reduced_motion);
+        let surface = if hit.focused {
+            SpPalette::GREYNEUTRAL_7
+        } else {
+            SpPalette::GREYNEUTRAL_6
+        };
+        ui.painter().rect_filled(shown, cr, surface);
+
+        let banner_rect = Rect::from_min_size(
+            shown.min,
+            vec2(shown.width(), (shown.height() * (banner_h / card_h)).max(1.0)),
+        );
+        let painted_banner = if let Some(gid) = friend.game_app_id.filter(|&g| g != 0) {
+            let header_u = art::header(gid);
+            let cap_u = art::capsule(gid);
+            w::paint_cover_first(ui, banner_rect, &[header_u.as_str(), cap_u.as_str()], cr)
+        } else {
+            false
+        };
+        if !painted_banner {
+            paint_art_placeholder(ui.painter(), banner_rect, cr);
+        }
+
+        // Square `36×36` avatar + presence border in the bottom strip.
+        let av_side = 36.0 * s;
+        let footer_cy = (banner_rect.bottom() + shown.bottom()) * 0.5;
+        let av_rect = Rect::from_min_size(
+            pos2(shown.left() + 12.0 * s, footer_cy - av_side * 0.5),
+            vec2(av_side, av_side),
+        );
+        let av_url = art::avatar(friend.avatar_hash.as_deref());
+        if !w::paint_cover_first(ui, av_rect, &[av_url.as_str()], cr) {
+            let p = ui.painter();
+            p.rect_filled(av_rect, cr, SpPalette::GREYNEUTRAL_5);
+            p.text(
+                av_rect.center(),
+                Align2::CENTER_CENTER,
+                icons::USER,
+                w::font(16.0 * s),
+                SpPalette::FIELD_LABEL,
+            );
+        }
+        let presence_col = if friend.in_game {
+            SpPalette::FRIEND_IN_GAME
+        } else {
+            SpPalette::FRIEND_ONLINE
+        };
+        let p = ui.painter();
+        p.rect_stroke(
+            av_rect,
+            cr,
+            Stroke::new((2.0 * s).clamp(1.0, 2.5), presence_col),
+            StrokeKind::Inside,
+        );
+
+        let text_x = av_rect.right() + 10.0 * s;
+        let max_text_w = (shown.right() - text_x - 10.0 * s).max(1.0);
+        paint::line(
+            p,
+            pos2(text_x, banner_rect.bottom() + 10.0 * s),
+            Align2::LEFT_TOP,
+            &friend.name,
+            w::font_semibold(15.0 * s),
+            SpPalette::HIGH_EMPHASIS,
+            max_text_w,
+        );
+        if !friend.status_text.is_empty() {
+            paint::line(
+                p,
+                pos2(text_x, banner_rect.bottom() + 34.0 * s),
+                Align2::LEFT_TOP,
+                &friend.status_text,
+                w::font(SpTypography::ACTIVITY_META * s),
+                presence_col,
+                max_text_w,
+            );
+        }
+        p.rect_stroke(
+            shown,
+            cr,
+            Stroke::new(1.0, SpPalette::GREYNEUTRAL_8.gamma_multiply(0.6)),
+            StrokeKind::Inside,
+        );
+        if hit.focused {
+            bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
+        }
+    }
+
+    let content_w = (model.friends.len() as f32 * (card_w + gap) - gap).max(0.0);
+    let row_rect = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
+    advance_horizontal_scroller(bp.scroller("steam-home-friends"), ui, row_rect, content_w, width);
+    (card_h, action)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_recommended_panel(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    left: f32,
+    top: f32,
+    width: f32,
+    clip: Rect,
+    model: &HomeModel,
+    reduced_motion: bool,
+    s: f32,
+) -> (f32, Option<HomeAction>) {
+    if model.recommended.is_empty() {
+        return (
+            paint_lower_empty_notice(ui.painter(), left, top, width, t!("Nothing here yet"), s),
+            None,
+        );
+    }
+
+    let card_w = 280.0 * s;
+    let img_h = 158.0 * s; // 16:9
+    let meta_h = 60.0 * s;
+    let card_h = img_h + meta_h;
+    let gap = SpMetrics::CAROUSEL_CARD_GAP * s;
+    let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+
+    let scroll_x = bp.scroller("steam-home-recommended").pos;
+    let mut action = None;
+    for (i, rec) in model.recommended.iter().enumerate() {
+        let local_x = i as f32 * (card_w + gap);
+        let rect = Rect::from_min_size(pos2(left + local_x - scroll_x, top), vec2(card_w, card_h));
+        let id = Id::unique(("bp-steam-home-rec", rec.app_id, rec.owned_play_next));
+        let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+        if hit.focused {
+            if bp.focus.moved {
+                bp.scroller("steam-home-recommended")
+                    .reveal(local_x, local_x + card_w, width, card_w * 0.35 + gap);
+            }
+            bp.bg_want = Some(rec.app_id);
+        }
+        if hit.activated && action.is_none() {
+            action = Some(if rec.owned_play_next {
+                HomeAction::OpenGame(rec.app_id)
+            } else {
+                HomeAction::OpenStoreApp(rec.app_id)
+            });
+        }
+
+        if rect.right() < clip.left() - 40.0 * s || rect.left() > clip.right() + 40.0 * s {
+            continue;
+        }
+        let shown = primitives::sp_capsule_card_rect(rect, hit.glow, reduced_motion);
+        let surface = if hit.focused {
+            SpPalette::GREYNEUTRAL_7
+        } else {
+            SpPalette::GREYNEUTRAL_6
+        };
+        ui.painter().rect_filled(shown, cr, surface);
+
+        let img_rect = Rect::from_min_size(
+            shown.min,
+            vec2(shown.width(), (shown.height() * (img_h / card_h)).max(1.0)),
+        );
+        let header_u = art::header(rec.app_id);
+        let cap_u = art::capsule(rec.app_id);
+        if !w::paint_cover_first(ui, img_rect, &[header_u.as_str(), cap_u.as_str()], cr) {
+            paint_art_placeholder(ui.painter(), img_rect, cr);
+        }
+
+        let p = ui.painter();
+        let pad_x = 12.0 * s;
+        let max_text_w = (shown.width() - pad_x * 2.0).max(1.0);
+        paint::line(
+            p,
+            pos2(shown.left() + pad_x, img_rect.bottom() + 10.0 * s),
+            Align2::LEFT_TOP,
+            &rec.title,
+            w::font_semibold(15.0 * s),
+            SpPalette::HIGH_EMPHASIS,
+            max_text_w,
+        );
+        if !rec.subtitle.is_empty() {
+            let sub_col = if rec.owned_play_next {
+                SpPalette::BLUE_8
+            } else {
+                SpPalette::LABEL_SUBTEXT
+            };
+            paint::line(
+                p,
+                pos2(shown.left() + pad_x, img_rect.bottom() + 34.0 * s),
+                Align2::LEFT_TOP,
+                &rec.subtitle,
+                w::font(SpTypography::ACTIVITY_META * s),
+                sub_col,
+                max_text_w,
+            );
+        }
+        p.rect_stroke(
+            shown,
+            cr,
+            Stroke::new(1.0, SpPalette::GREYNEUTRAL_8.gamma_multiply(0.6)),
+            StrokeKind::Inside,
+        );
+        if hit.focused {
+            bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
+        }
+    }
+
+    let content_w = (model.recommended.len() as f32 * (card_w + gap) - gap).max(0.0);
+    let row_rect = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
+    advance_horizontal_scroller(
+        bp.scroller("steam-home-recommended"),
+        ui,
+        row_rect,
+        content_w,
+        width,
+    );
+    (card_h, action)
+}
+
+fn advance_horizontal_scroller(
+    sc: &mut super::super::focus::Scroller,
+    ui: &Ui,
+    row_rect: Rect,
+    content_w: f32,
+    view_w: f32,
+) {
+    if ui.rect_contains_pointer(row_rect) {
+        let dx = ui.input(|i| i.smooth_scroll_delta.x);
+        if dx != 0.0 {
+            sc.target -= dx;
+        }
+    }
+    sc.clamp(content_w, view_w);
+    sc.step(ui);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Shape;
+
+    fn collect_shapes<'a>(shape: &'a Shape, out: &mut Vec<&'a Shape>) {
+        if let Shape::Vec(children) = shape {
+            for child in children {
+                collect_shapes(child, out);
+            }
+        } else {
+            out.push(shape);
+        }
+    }
+
+    fn flatten_clipped_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<Shape> {
+        let mut flat = Vec::new();
+        for clipped in shapes {
+            collect_shapes(&clipped.shape, &mut flat);
+        }
+        flat.into_iter().cloned().collect()
+    }
+
+    fn sample_home_model(active_tab: HomeTab) -> HomeModel {
+        HomeModel {
+            installed_ready: true,
+            carousel: vec![
+                HomeCarouselCard {
+                    app_id: 1091500,
+                    focus_id: Id::unique(("bp-home-main", 1091500_u32)),
+                    title: "Cyberpunk 2077".into(),
+                    status_label: "Played today".into(),
+                    installed: true,
+                    running: true,
+                    soundtrack: false,
+                    friends_playing: 2,
+                },
+                HomeCarouselCard {
+                    app_id: 1145360,
+                    focus_id: Id::unique(("bp-recent", 1145360_u32)),
+                    title: "Hades".into(),
+                    status_label: "2 days ago".into(),
+                    installed: true,
+                    running: false,
+                    soundtrack: false,
+                    friends_playing: 0,
+                },
+                HomeCarouselCard {
+                    app_id: 367520,
+                    focus_id: Id::unique(("bp-recent", 367520_u32)),
+                    title: "Hollow Knight OST".into(),
+                    status_label: "Soundtrack ready".into(),
+                    installed: true,
+                    running: false,
+                    soundtrack: true,
+                    friends_playing: 0,
+                },
+            ],
+            active_tab,
+            show_whats_new: true,
+            news_loading: false,
+            news: vec![HomeNewsCard {
+                app_id: 1091500,
+                post_index: 0,
+                title: "Patch 2.2 Notes".into(),
+                source_meta: "Update Bulletin · Today".into(),
+                image_urls: Vec::new(),
+            }],
+            online_friends_count: 3,
+            friends: vec![HomeFriendCard {
+                steam_id: 76561198000000001,
+                name: "Alex".into(),
+                status_text: "Playing Hades".into(),
+                game_app_id: Some(1145360),
+                owns_game: true,
+                avatar_hash: None,
+                in_game: true,
+            }],
+            recommended: vec![HomeRecommendedCard {
+                app_id: 1245620,
+                title: "Elden Ring".into(),
+                subtitle: "Play next".into(),
+                owned_play_next: true,
+            }],
+        }
+    }
+
+    #[test]
+    fn carousel_first_card_is_460_215_remaining_are_2_3_with_12px_gap_and_go_to_library_tail() {
+        for (vp, scale) in [
+            (Rect::from_min_size(pos2(0.0, 40.0), vec2(1280.0, 640.0)), 1.0_f32),
+            (Rect::from_min_size(pos2(0.0, 60.0), vec2(1920.0, 960.0)), 1.5_f32),
+        ] {
+            let game_count = 4;
+            let layout = compute_home_carousel_layout(vp, vp.top(), game_count, 0.0, scale);
+
+            // 4 games + 1 tail GoToLibrary tile.
+            assert_eq!(layout.cards.len(), game_count + 1);
+
+            // Card 0: strictly 460:215 featured wide capsule.
+            let c0 = layout.cards[0];
+            assert!(c0.is_featured_wide);
+            assert!(!c0.is_go_to_library);
+            let ratio0 = c0.rect.width() / c0.rect.height();
+            assert!(
+                (ratio0 - SpMetrics::HOME_FEATURED_ASPECT).abs() < 1e-4,
+                "card 0 ratio {ratio0} must equal 460/215 ({})",
+                SpMetrics::HOME_FEATURED_ASPECT
+            );
+
+            // Cards 1..game_count: strictly 2:3 vertical portrait capsules.
+            for card in &layout.cards[1..game_count] {
+                assert!(!card.is_featured_wide);
+                assert!(!card.is_go_to_library);
+                let ratio = card.rect.width() / card.rect.height();
+                assert!(
+                    (ratio - SpMetrics::CAPSULE_PORTRAIT_ASPECT).abs() < 1e-4,
+                    "card {} ratio {ratio} must equal 2:3 ({})",
+                    card.index,
+                    SpMetrics::CAPSULE_PORTRAIT_ASPECT
+                );
+                assert!(
+                    (card.rect.height() - c0.rect.height()).abs() < 1e-4,
+                    "all carousel cards must share identical height"
+                );
+            }
+
+            // Tail GoToLibrary card: strictly 2:3 at index == game_count.
+            let tail = *layout.cards.last().expect("tail card");
+            assert_eq!(tail.index, game_count);
+            assert!(tail.is_go_to_library);
+            assert!(!tail.is_featured_wide);
+            let tail_ratio = tail.rect.width() / tail.rect.height();
+            assert!(
+                (tail_ratio - SpMetrics::CAPSULE_PORTRAIT_ASPECT).abs() < 1e-4,
+                "GoToLibrary tile ratio {tail_ratio} must equal 2:3"
+            );
+
+            // Uniform 12px * scale gap between every adjacent pair of cards.
+            let expected_gap = SpMetrics::CAROUSEL_CARD_GAP * scale;
+            for pair in layout.cards.windows(2) {
+                let actual_gap = pair[1].rect.left() - pair[0].rect.right();
+                assert!(
+                    (actual_gap - expected_gap).abs() < 1e-3,
+                    "expected uniform {expected_gap}px gap, got {actual_gap}px"
+                );
+            }
+
+            // `.FeaturedSeparator` strictly between card 0 and card 1, 2px * scale wide.
+            let sep = layout
+                .featured_separator
+                .expect(".FeaturedSeparator must exist between card 0 and card 1");
+            assert!((sep.width() - FEATURED_SEPARATOR_WIDTH_PX * scale).abs() < 1e-3);
+            assert!(sep.left() >= layout.cards[0].rect.right() - 1e-3);
+            assert!(sep.right() <= layout.cards[1].rect.left() + 1e-3);
+
+            // Reserved `52px * scale` `.CarouselGameLabelWrapper` immediately beneath `strip_rect`.
+            assert!((layout.label_band_rect.top() - layout.strip_rect.bottom()).abs() < 1e-3);
+            assert!(
+                (layout.label_band_rect.height() - SpMetrics::CAROUSEL_LABEL_HEIGHT * scale).abs()
+                    < 1e-3
+            );
+            assert!(layout.content_width > c0.rect.width());
+        }
+
+        // Empty game_count yields empty cards, no separator, zero content_width; NaN inputs stay finite.
+        let empty = compute_home_carousel_layout(
+            Rect::from_min_size(pos2(f32::NAN, 0.0), vec2(f32::INFINITY, 720.0)),
+            f32::NAN,
+            0,
+            f32::NAN,
+            f32::NAN,
+        );
+        assert!(empty.cards.is_empty());
+        assert!(empty.featured_separator.is_none());
+        assert_eq!(empty.content_width, 0.0);
+        assert!(primitives::rect_is_finite(empty.label_band_rect));
+    }
+
+    #[test]
+    fn unfocused_capsules_render_zero_text_and_focused_reveals_below_card_label() {
+        let model = sample_home_model(HomeTab::WhatsNew);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+
+        // Verify `focused_manage_target` returns game targets and skips soundtracks.
+        assert_eq!(
+            model.focused_manage_target(Some(model.carousel[0].focus_id)),
+            Some((model.carousel[0].focus_id, model.carousel[0].app_id))
+        );
+        assert_eq!(
+            model.focused_manage_target(Some(model.carousel[2].focus_id)),
+            None,
+            "soundtracks must never be manage targets"
+        );
+
+        // Verify both when card 0 (460:215 featured) is focused and when card 1 (2:3 portrait) is focused.
+        for focused_idx in [0usize, 1usize] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    Id::unique("aurora_active_skin"),
+                    super::super::steam_skin_switch::ActiveSkin::SteamGameMode,
+                );
+            });
+            paint::set_reduced_motion_ctx(&ctx, true);
+
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(model.carousel[focused_idx].focus_id);
+
+            let expected_layout =
+                compute_home_carousel_layout(view, view.top(), model.carousel.len(), 0.0, 1.0);
+
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    bp.focus.begin(ui, None, false);
+                    let _ = draw_inner(
+                        &mut bp,
+                        ui,
+                        HomeDrawInput {
+                            view,
+                            top: view.top(),
+                            scale: 1.0,
+                            now: 1.0,
+                            lb: false,
+                            rb: false,
+                            glyph_family: GlyphFamily::SteamDeck,
+                            reduced_motion: true,
+                        },
+                        &model,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            let game_rects: Vec<Rect> = expected_layout.cards[..model.carousel.len()]
+                .iter()
+                .map(|c| c.rect)
+                .collect();
+
+            let mut saw_focused_title_in_label_band = false;
+            let focused_title = &model.carousel[focused_idx].title;
+
+            for shape in &shapes {
+                let Shape::Text(ts) = shape else {
+                    continue;
+                };
+                let text = ts.galley.job.text.as_str();
+                let text_rect = Rect::from_min_size(ts.pos, ts.galley.size());
+
+                // INSTANT-FAIL REDLINE 1: ZERO Shape::Text inside ANY game capsule rect (focused or unfocused).
+                for (card_i, &card_rect) in game_rects.iter().enumerate() {
+                    let inter = text_rect.intersect(card_rect);
+                    assert!(
+                        !inter.is_positive(),
+                        "text {text:?} ({text_rect:?}) must NEVER overlap game capsule {card_i} ({card_rect:?})"
+                    );
+                }
+
+                // INSTANT-FAIL REDLINE 2: ZERO unfocused game card titles/statuses beneath unfocused cards.
+                for (card_i, card) in model.carousel.iter().enumerate() {
+                    if card_i == focused_idx {
+                        continue;
+                    }
+                    assert!(
+                        !text.contains(&card.title),
+                        "unfocused card {card_i} title {:?} must not be rendered (found {text:?})",
+                        card.title
+                    );
+                    if !card.status_label.is_empty() {
+                        assert!(
+                            !text.contains(&card.status_label),
+                            "unfocused card {card_i} status {:?} must not be rendered (found {text:?})",
+                            card.status_label
+                        );
+                    }
+                }
+
+                // Focused card title appears strictly inside `label_band_rect` beneath `strip_rect`.
+                if text == focused_title {
+                    assert!(
+                        text_rect.top() >= expected_layout.strip_rect.bottom() - 0.5
+                            && text_rect.top() >= expected_layout.label_band_rect.top() - 0.5
+                            && text_rect.bottom() <= expected_layout.label_band_rect.bottom() + 2.0,
+                        "focused title {text:?} ({text_rect:?}) must sit strictly inside label_band_rect ({:?})",
+                        expected_layout.label_band_rect
+                    );
+                    saw_focused_title_in_label_band = true;
+                }
+            }
+
+            assert!(
+                saw_focused_title_in_label_band,
+                "focused card {focused_idx} title {focused_title:?} must be revealed inside label_band_rect"
+            );
+        }
+    }
+
+    #[test]
+    fn lb_rb_cycles_lower_three_tabs_in_official_order() {
+        assert_eq!(
+            HomeTab::ALL,
+            [HomeTab::WhatsNew, HomeTab::Friends, HomeTab::Recommended]
+        );
+        assert_eq!(HomeTab::WhatsNew.step(1), HomeTab::Friends);
+        assert_eq!(HomeTab::Friends.step(1), HomeTab::Recommended);
+        assert_eq!(HomeTab::Recommended.step(1), HomeTab::WhatsNew);
+        assert_eq!(HomeTab::WhatsNew.step(-1), HomeTab::Recommended);
+        assert_eq!(HomeTab::Recommended.step(-1), HomeTab::Friends);
+        assert_eq!(HomeTab::Friends.step(-1), HomeTab::WhatsNew);
+
+        for tab in HomeTab::ALL {
+            assert_eq!(HomeTab::from_index(tab.index()), tab);
+            assert!(!tab.label().is_empty());
+        }
+        assert_ne!(HomeTab::WhatsNew.id(), HomeTab::Friends.id());
+        assert_ne!(HomeTab::Friends.id(), HomeTab::Recommended.id());
+        assert_ne!(HomeTab::WhatsNew.id(), HomeTab::Recommended.id());
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let ctx = egui::Context::default();
+
+        // RB steps WhatsNew -> Friends.
+        let model = sample_home_model(HomeTab::WhatsNew);
+        let mut bp = BigPicture::default();
+        let mut rb_action = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                bp.focus.begin(ui, None, false);
+                let (_, act) = draw_inner(
+                    &mut bp,
+                    ui,
+                    HomeDrawInput {
+                        view,
+                        top: view.top(),
+                        scale: 1.0,
+                        now: 1.0,
+                        lb: false,
+                        rb: true,
+                        glyph_family: GlyphFamily::SteamDeck,
+                        reduced_motion: true,
+                    },
+                    &model,
+                );
+                rb_action = act;
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(rb_action, Some(HomeAction::SelectTab(HomeTab::Friends)));
+
+        // LB steps WhatsNew -> Recommended (cyclic wrap).
+        let mut lb_action = None;
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                bp.focus.begin(ui, None, false);
+                let (_, act) = draw_inner(
+                    &mut bp,
+                    ui,
+                    HomeDrawInput {
+                        view,
+                        top: view.top(),
+                        scale: 1.0,
+                        now: 2.0,
+                        lb: true,
+                        rb: false,
+                        glyph_family: GlyphFamily::SteamDeck,
+                        reduced_motion: true,
+                    },
+                    &model,
+                );
+                lb_action = act;
+            },
+        );
+        out2.textures_delta.clear();
+        assert_eq!(lb_action, Some(HomeAction::SelectTab(HomeTab::Recommended)));
+    }
+
+    #[test]
+    fn header_bg_opacity_is_zero_at_top_and_fades_on_scroll() {
+        assert_eq!(home_header_bg_opacity(0.0, 1.0), 0.0);
+        assert_eq!(home_header_bg_opacity(-40.0, 1.0), 0.0);
+
+        let samples = [0.0_f32, 35.0, 70.0, 105.0, 140.0, 280.0];
+        let mut prev = -1.0_f32;
+        for scroll in samples {
+            let op = home_header_bg_opacity(scroll, 1.0);
+            assert!(op.is_finite());
+            assert!(op >= prev, "opacity must be monotonically non-decreasing");
+            assert!((0.0..=DEFAULT_HEADER_BG_OPACITY).contains(&op));
+            prev = op;
+        }
+        assert!((home_header_bg_opacity(70.0, 1.0) - DEFAULT_HEADER_BG_OPACITY * 0.5).abs() < 1e-4);
+        assert!((home_header_bg_opacity(140.0, 1.0) - DEFAULT_HEADER_BG_OPACITY).abs() < 1e-5);
+        assert!((home_header_bg_opacity(400.0, 1.0) - DEFAULT_HEADER_BG_OPACITY).abs() < 1e-5);
+
+        // Scale-aware fade threshold (`140px * 1.5 = 210px`).
+        assert!(home_header_bg_opacity(140.0, 1.5) < DEFAULT_HEADER_BG_OPACITY);
+        assert!((home_header_bg_opacity(210.0, 1.5) - DEFAULT_HEADER_BG_OPACITY).abs() < 1e-5);
+
+        // Non-finite guards.
+        assert_eq!(home_header_bg_opacity(f32::NAN, 1.0), 0.0);
+        assert_eq!(home_header_bg_opacity(f32::NEG_INFINITY, 1.0), 0.0);
+        assert_eq!(home_header_bg_opacity(f32::INFINITY, 1.0), DEFAULT_HEADER_BG_OPACITY);
+        assert!((home_header_bg_opacity(140.0, f32::NAN) - DEFAULT_HEADER_BG_OPACITY).abs() < 1e-5);
+    }
+}
