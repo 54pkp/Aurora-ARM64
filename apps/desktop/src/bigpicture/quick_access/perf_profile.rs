@@ -13,6 +13,8 @@
 //!   never touches Odin 3 NPU Power settings (100% read-only invariant).
 
 use super::super::perf_hud_layout::{HudLocale, PerfOverlayLevel};
+#[cfg(target_os = "linux")]
+use super::super::steam_skin::SpPalette;
 use super::super::steam_skin_panels::SteamSkinPalette;
 use super::super::system::armada_power::{
     self, ArmadaPowerError, ArmadaPowerProfile, ArmadaPowerTelemetry, ArgvCommand,
@@ -22,8 +24,9 @@ use super::{
     qa_toggle, stepped,
 };
 use client::perf_profile::{
-    FpsLimit, LoadStatus, MAX_SHARPNESS, OverlayLevel, PerformanceProfile, ProfileScope, ProfileStore, RefreshTarget,
-    ScalingFilter, clamp_sharpness, default_profiles_path, load_from_path, merge_runtime_env, save_to_path,
+    FpsLimit, LoadStatus, MAX_SHARPNESS, OverlayLevel, PerformanceProfile, PowerProfilePreset,
+    ProfileScope, ProfileStore, RefreshTarget, ScalingFilter, ScalingMode, clamp_sharpness,
+    default_profiles_path, load_from_path, merge_runtime_env, save_to_path,
 };
 #[cfg(any(test, target_os = "linux"))]
 use client::perf_profile::{PluginConflictKind, PluginConflictNotice};
@@ -31,7 +34,7 @@ use client::perf_profile::{PluginConflictKind, PluginConflictNotice};
 use client::perf_profile::{PluginConflictSeverity, PluginOverlapInput, evaluate_plugin_overlaps, read_armada_tweaks_active};
 use egui::{Align2, pos2, vec2};
 #[cfg(target_os = "linux")]
-use egui::{Color32, Rect};
+use egui::Rect;
 use i18n::t;
 use model::AppId;
 use std::collections::BTreeMap;
@@ -51,38 +54,34 @@ const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(test)]
 pub(super) const MIN_PERF_CONTROL_HEIGHT_PX: f32 = 44.0;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ScalingMode {
-    #[default]
-    Auto,
-    Integer,
-    Fit,
-    Fill,
-    Stretch,
+pub(crate) const fn armada_from_preset(preset: PowerProfilePreset) -> ArmadaPowerProfile {
+    match preset {
+        PowerProfilePreset::Eco => ArmadaPowerProfile::Eco,
+        PowerProfilePreset::Balanced => ArmadaPowerProfile::Balanced,
+        PowerProfilePreset::Performance => ArmadaPowerProfile::Performance,
+    }
 }
 
-impl ScalingMode {
-    pub(crate) const ALL: [Self; 5] = [
-        Self::Auto,
-        Self::Integer,
-        Self::Fit,
-        Self::Fill,
-        Self::Stretch,
-    ];
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Auto => t!("Auto"),
-            Self::Integer => t!("Integer"),
-            Self::Fit => "Fit",
-            Self::Fill => "Fill",
-            Self::Stretch => "Stretch",
-        }
+pub(crate) const fn preset_from_armada(profile: ArmadaPowerProfile) -> PowerProfilePreset {
+    match profile {
+        ArmadaPowerProfile::Eco => PowerProfilePreset::Eco,
+        ArmadaPowerProfile::Balanced => PowerProfilePreset::Balanced,
+        ArmadaPowerProfile::Performance => PowerProfilePreset::Performance,
     }
+}
 
-    pub(crate) fn step(self, delta: i32) -> Self {
-        stepped(&Self::ALL, self, delta)
+fn scaling_mode_label(mode: ScalingMode) -> &'static str {
+    match mode {
+        ScalingMode::Auto => t!("Auto"),
+        ScalingMode::Integer => t!("Integer"),
+        ScalingMode::Fit => "Fit",
+        ScalingMode::Fill => "Fill",
+        ScalingMode::Stretch => "Stretch",
     }
+}
+
+fn scaling_mode_step(mode: ScalingMode, delta: i32) -> ScalingMode {
+    stepped(&ScalingMode::ALL, mode, delta)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -151,11 +150,11 @@ pub(super) fn render_conflict_banners(rows: &mut DrawerRows<'_>, notices: &[Plug
     for notice in notices {
         let message = format_conflict_notice(notice);
         let accent = match notice.severity {
-            PluginConflictSeverity::Warning => Color32::from_rgb(240, 180, 60),
+            PluginConflictSeverity::Warning => SpPalette::AMBER,
             PluginConflictSeverity::Info => rows.theme.accent,
         };
         let fill = match notice.severity {
-            PluginConflictSeverity::Warning => Color32::from_rgba_unmultiplied(240, 180, 60, 22),
+            PluginConflictSeverity::Warning => SpPalette::AMBER.gamma_multiply(0.12),
             PluginConflictSeverity::Info => rows.theme.accent.gamma_multiply(0.12),
         };
         let galley = painter.layout(message, font.clone(), rows.theme.text, max_w);
@@ -478,8 +477,6 @@ pub(super) struct Panel {
     armada_pending: Option<oneshot::Receiver<Option<ArmadaPowerTelemetry>>>,
     armada_telemetry: Option<ArmadaPowerTelemetry>,
     armada_profile: ArmadaPowerProfile,
-    extra_global: ExtraPerfOptions,
-    extra_per_game: BTreeMap<AppId, ExtraPerfOptions>,
     #[cfg(target_os = "linux")]
     conflict_probe_requested: bool,
     #[cfg(target_os = "linux")]
@@ -492,31 +489,32 @@ pub(super) struct Panel {
 
 impl Panel {
     fn active_extra(&self, active_app: Option<AppId>) -> ExtraPerfOptions {
-        match self.store.active_scope(active_app) {
-            ProfileScope::PerGame(id) => self.extra_per_game.get(&id).copied().unwrap_or(self.extra_global),
-            ProfileScope::Global => self.extra_global,
+        let p = self.store.active_profile(active_app);
+        ExtraPerfOptions {
+            scaling_mode: p.scaling_mode,
+            half_rate_shading: p.half_rate_shading,
         }
     }
 
-    fn update_active_extra(&mut self, active_app: Option<AppId>, f: impl FnOnce(&mut ExtraPerfOptions)) {
-        match self.store.active_scope(active_app) {
-            ProfileScope::PerGame(id) => {
-                let entry = self.extra_per_game.entry(id).or_insert(self.extra_global);
-                f(entry);
-            }
-            ProfileScope::Global => f(&mut self.extra_global),
-        }
+    fn update_active_extra(
+        &mut self,
+        active_app: Option<AppId>,
+        f: impl FnOnce(&mut ExtraPerfOptions),
+    ) -> bool {
+        let mut extra = self.active_extra(active_app);
+        f(&mut extra);
+        self.store.update_active(active_app, |p| {
+            p.scaling_mode = extra.scaling_mode;
+            p.half_rate_shading = extra.half_rate_shading;
+        })
     }
 
+    #[cfg(test)]
     fn reset_active_extra(&mut self, active_app: Option<AppId>) {
-        match self.store.active_scope(active_app) {
-            ProfileScope::PerGame(id) => {
-                self.extra_per_game.insert(id, ExtraPerfOptions::default());
-            }
-            ProfileScope::Global => {
-                self.extra_global = ExtraPerfOptions::default();
-            }
-        }
+        self.store.update_active(active_app, |p| {
+            p.scaling_mode = ScalingMode::default();
+            p.half_rate_shading = false;
+        });
     }
     pub(super) fn invalidate(&mut self) {
         self.saver.flush();
@@ -798,6 +796,10 @@ impl Panel {
         }
 
         let profile = self.store.active_profile(active_app);
+        let displayed_armada = profile
+            .armada_power_profile
+            .map(armada_from_preset)
+            .unwrap_or(self.armada_profile);
 
         let armada_delta = qa_choice(
             rows,
@@ -805,12 +807,19 @@ impl Panel {
             qa_id("perf-armada-profile"),
             icons::LIGHTNING,
             t!("Power"),
-            self.armada_profile.label(i18n::language()),
+            displayed_armada.label(i18n::language()),
         );
         if armada_delta != 0 {
-            let next = stepped(&ArmadaPowerProfile::ALL, self.armada_profile, armada_delta);
-            if next != self.armada_profile {
-                self.apply_armada_profile(next, isolated, f);
+            let next = stepped(&ArmadaPowerProfile::ALL, displayed_armada, armada_delta);
+            if next != displayed_armada {
+                changed |= self.store.update_active(active_app, |p| {
+                    p.armada_power_profile = Some(preset_from_armada(next));
+                });
+                if active_app.is_none() || f.app.state.playing == active_app {
+                    self.apply_armada_profile(next, isolated, f);
+                } else {
+                    self.armada_profile = next;
+                }
                 rows.ui.ctx().request_repaint();
             }
         }
@@ -877,7 +886,7 @@ impl Panel {
                 t!("Half-rate shading"),
                 extra.half_rate_shading,
             ) {
-                self.update_active_extra(active_app, |e| e.half_rate_shading = next_hrs);
+                changed |= self.update_active_extra(active_app, |e| e.half_rate_shading = next_hrs);
                 rows.ui.ctx().request_repaint();
             }
 
@@ -887,12 +896,12 @@ impl Panel {
                 qa_id("perf-profile-scaling-mode"),
                 icons::MONITOR,
                 t!("Scaling mode"),
-                extra.scaling_mode.label(),
+                scaling_mode_label(extra.scaling_mode),
             );
             if scaling_mode_delta != 0 {
-                let next_mode = extra.scaling_mode.step(scaling_mode_delta);
+                let next_mode = scaling_mode_step(extra.scaling_mode, scaling_mode_delta);
                 if next_mode != extra.scaling_mode {
-                    self.update_active_extra(active_app, |e| e.scaling_mode = next_mode);
+                    changed |= self.update_active_extra(active_app, |e| e.scaling_mode = next_mode);
                     rows.ui.ctx().request_repaint();
                 }
             }
@@ -951,8 +960,7 @@ impl Panel {
         }
 
         let current_profile = self.store.active_profile(active_app);
-        let current_extra = self.active_extra(active_app);
-        if (current_profile != PerformanceProfile::default() || current_extra != ExtraPerfOptions::default())
+        if current_profile != PerformanceProfile::default()
             && qa_button(
                 rows,
                 qa_id("perf-profile-reset"),
@@ -964,7 +972,9 @@ impl Panel {
             && rows.active
         {
             changed |= self.store.reset_active(active_app);
-            self.reset_active_extra(active_app);
+            if let Some(global_preset) = self.store.global.armada_power_profile {
+                self.apply_armada_profile(armada_from_preset(global_preset), isolated, f);
+            }
         }
 
         #[cfg(test)]
@@ -1260,6 +1270,7 @@ mod tests {
             overlay_level: OverlayLevel::Detailed,
             scaling_filter: ScalingFilter::Fsr,
             sharpness: 3,
+            ..Default::default()
         };
         let overrides = build_runtime_env(&full, &baseline);
         assert_eq!(overrides.get("MANGOHUD").map(String::as_str), Some("1"));
@@ -1310,6 +1321,7 @@ mod tests {
             overlay_level: OverlayLevel::Fps,
             scaling_filter: ScalingFilter::Fsr,
             sharpness: 4,
+            ..Default::default()
         };
         let overrides = build_runtime_env(&profile, &lsfg_env);
         assert_eq!(overrides.get("MANGOHUD").map(String::as_str), Some("1"));
@@ -1421,6 +1433,7 @@ mod tests {
             overlay_level: OverlayLevel::Detailed,
             scaling_filter: ScalingFilter::Fsr,
             sharpness: 5,
+            ..Default::default()
         };
         let merged = merge_runtime_env(&profile, &baseline);
         for (k, v) in &baseline {
@@ -1687,16 +1700,16 @@ mod tests {
             ScalingMode::Fill,
             ScalingMode::Stretch,
         ] {
-            mode = mode.step(1);
+            mode = scaling_mode_step(mode, 1);
             assert_eq!(mode, expected);
-            assert!(!mode.label().trim().is_empty());
+            assert!(!scaling_mode_label(mode).trim().is_empty());
         }
         // D-pad Right clamps at Stretch; A/click (delta = 2) wraps cleanly back to Auto.
-        assert_eq!(mode.step(1), ScalingMode::Stretch);
-        assert_eq!(mode.step(2), ScalingMode::Auto);
+        assert_eq!(scaling_mode_step(mode, 1), ScalingMode::Stretch);
+        assert_eq!(scaling_mode_step(mode, 2), ScalingMode::Auto);
         // D-pad Left steps backward from Stretch to Auto and clamps at Auto.
-        assert_eq!(ScalingMode::Stretch.step(-1), ScalingMode::Fill);
-        assert_eq!(ScalingMode::Auto.step(-1), ScalingMode::Auto);
+        assert_eq!(scaling_mode_step(ScalingMode::Stretch, -1), ScalingMode::Fill);
+        assert_eq!(scaling_mode_step(ScalingMode::Auto, -1), ScalingMode::Auto);
 
         // Per-game isolation for ScalingMode and Half-Rate Shading.
         let mut panel = Panel::default();

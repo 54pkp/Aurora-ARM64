@@ -3,6 +3,9 @@
 
 use egui::Ui;
 use i18n::t;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use ui::{Theme, widgets as w};
 
 const REPOSITORY: &str = "54pkp/Aurora-ARM64";
@@ -128,6 +131,432 @@ pub fn diagnostic_rows() -> Vec<(String, String)> {
 }
 
 pub fn tick(_: &mut crate::app::SteamApp, _: &egui::Context) {}
+
+/// Read-only ARM64 release manifest schema (e.g. from cached manifest check).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ReleaseManifest {
+    pub version: String,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    pub archive_name: String,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+}
+
+/// Result of comparing the running ARM64 build against a release manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateCheckStatus {
+    UpToDate,
+    UpdateAvailable {
+        latest_version: String,
+        commit_short: Option<String>,
+    },
+    InvalidManifest,
+}
+
+fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw.trim().trim_start_matches('v');
+    let core = clean.split('-').next().unwrap_or(clean);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn is_valid_hex_sha(sha: &str) -> bool {
+    sha.len() == 40
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && sha.bytes().any(|b| b != b'0')
+}
+
+/// Strictly read-only ARM64 release manifest validator & version comparator.
+/// Never downloads, modifies, or applies any binary or system file.
+pub fn parse_and_compare_release_manifest(
+    current_version: &str,
+    current_sha: Option<&str>,
+    raw_json: &str,
+) -> UpdateCheckStatus {
+    let Ok(manifest) = serde_json::from_str::<ReleaseManifest>(raw_json) else {
+        return UpdateCheckStatus::InvalidManifest;
+    };
+    if manifest.archive_name.trim() != ARCHIVE {
+        return UpdateCheckStatus::InvalidManifest;
+    }
+    let Some(latest_ver) = parse_semver_triple(&manifest.version) else {
+        return UpdateCheckStatus::InvalidManifest;
+    };
+    let Some(cur_ver) = parse_semver_triple(current_version) else {
+        return UpdateCheckStatus::InvalidManifest;
+    };
+    let commit_short = manifest
+        .commit_sha
+        .as_deref()
+        .filter(|s| is_valid_hex_sha(s))
+        .map(|s| s[..12].to_owned());
+
+    if latest_ver > cur_ver {
+        return UpdateCheckStatus::UpdateAvailable {
+            latest_version: manifest.version.trim().to_owned(),
+            commit_short,
+        };
+    }
+    if latest_ver == cur_ver
+        && let (Some(cur_sha), Some(latest_sha)) = (
+            current_sha.filter(|s| is_valid_hex_sha(s)),
+            manifest.commit_sha.as_deref().filter(|s| is_valid_hex_sha(s)),
+        )
+        && cur_sha != latest_sha
+    {
+        return UpdateCheckStatus::UpdateAvailable {
+            latest_version: manifest.version.trim().to_owned(),
+            commit_short,
+        };
+    }
+    UpdateCheckStatus::UpToDate
+}
+
+/// Read-only verification of sibling `aurora.prev` A/B rollback readiness.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RollbackReadiness {
+    pub available: bool,
+    pub prev_path: Option<String>,
+    pub size_bytes: Option<u64>,
+}
+
+pub fn probe_rollback_readiness(current_exe: &Path) -> RollbackReadiness {
+    let Some(parent) = current_exe.parent() else {
+        return RollbackReadiness {
+            available: false,
+            prev_path: None,
+            size_bytes: None,
+        };
+    };
+    let mut candidates = vec![parent.join("aurora.prev")];
+    if let Some(name) = current_exe.file_name().and_then(|n| n.to_str()) {
+        let sibling = parent.join(format!("{name}.prev"));
+        if !candidates.contains(&sibling) {
+            candidates.push(sibling);
+        }
+    }
+    for cand in candidates {
+        if let Ok(meta) = std::fs::symlink_metadata(&cand)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && meta.len() > 0
+        {
+            return RollbackReadiness {
+                available: true,
+                prev_path: Some(redact_diagnostic_text(&cand.display().to_string())),
+                size_bytes: Some(meta.len()),
+            };
+        }
+    }
+    RollbackReadiness {
+        available: false,
+        prev_path: None,
+        size_bytes: None,
+    }
+}
+
+fn redact_steam_ids(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 17 <= bytes.len()
+            && &bytes[i..i + 7] == b"7656119"
+            && bytes[i + 7..i + 17].iter().all(u8::is_ascii_digit)
+        {
+            let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+            let next_digit = i + 17 < bytes.len() && bytes[i + 17].is_ascii_digit();
+            if !prev_digit && !next_digit {
+                out.push_str("<REDACTED_STEAMID>");
+                i += 17;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_home_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find("/home/") {
+        out.push_str(&rest[..idx + 6]);
+        let after = &rest[idx + 6..];
+        let user_len = after
+            .find(|c: char| matches!(c, '/' | ' ' | '\t' | '\n' | '\r' | '"' | '\'' | ':' | ',' | ')'))
+            .unwrap_or(after.len());
+        if user_len > 0 {
+            out.push_str("<REDACTED_USER>");
+            rest = &after[user_len..];
+        } else {
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_sensitive_line(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    const SENSITIVE_KEYS: &[&str] = &[
+        "802-11-wireless-security.psk",
+        "access_token",
+        "refresh_token",
+        "session_token",
+        "auth_token",
+        "authorization",
+        "password",
+        "passwd",
+        "secret",
+        "cookie",
+        "token",
+        "psk",
+    ];
+    if lower.contains("bearer ") || line.contains("eyJ") {
+        let mut tokens: Vec<String> = Vec::new();
+        let mut redact_next = false;
+        for part in line.split_whitespace() {
+            if redact_next {
+                tokens.push("<REDACTED_TOKEN>".to_owned());
+                redact_next = false;
+            } else if part.eq_ignore_ascii_case("bearer") {
+                tokens.push(part.to_owned());
+                redact_next = true;
+            } else if part.starts_with("eyJ") && part.matches('.').count() >= 2 {
+                tokens.push("<REDACTED_TOKEN>".to_owned());
+            } else {
+                tokens.push(part.to_owned());
+            }
+        }
+        let rebuilt = tokens.join(" ");
+        return redact_sensitive_kv(&rebuilt, SENSITIVE_KEYS);
+    }
+    redact_sensitive_kv(line, SENSITIVE_KEYS)
+}
+
+fn redact_sensitive_kv(line: &str, keys: &[&str]) -> String {
+    let lower = line.to_ascii_lowercase();
+    for key in keys {
+        if let Some(pos) = lower.find(key) {
+            let after_key = &line[pos + key.len()..];
+            if let Some(sep_idx) = after_key.find(['=', ':']) {
+                let prefix_end = pos + key.len() + sep_idx + 1;
+                return format!("{} <REDACTED>", line[..prefix_end].trim_end());
+            }
+        }
+    }
+    line.to_owned()
+}
+
+/// Redact SteamID64s, OAuth/JWT/Bearer tokens, Wi-Fi PSKs, passwords, cookies,
+/// and `/home/<user>` paths from diagnostic output before exporting.
+pub fn redact_diagnostic_text(raw: &str) -> String {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let step1 = redact_sensitive_line(line);
+        let step2 = redact_steam_ids(&step1);
+        let step3 = redact_home_paths(&step2);
+        lines.push(step3);
+    }
+    let mut joined = lines.join("\n");
+    if raw.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+fn read_drm_outputs_readonly() -> String {
+    let mut lines = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        let mut names: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        names.sort();
+        for path in names {
+            let status_path = path.join("status");
+            if let Ok(status) = std::fs::read_to_string(&status_path) {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("unknown");
+                let enabled = std::fs::read_to_string(path.join("enabled"))
+                    .unwrap_or_else(|_| "unknown".into());
+                lines.push(format!(
+                    "{name}: status={} enabled={}",
+                    status.trim(),
+                    enabled.trim()
+                ));
+            }
+        }
+    }
+    if lines.is_empty() {
+        "no DRM connectors readable\n".to_owned()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    }
+}
+
+fn read_decky_inventory_readonly() -> String {
+    let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) else {
+        return "HOME unset\n".to_owned();
+    };
+    let plugins_dir = PathBuf::from(home).join("homebrew").join("plugins");
+    let Ok(entries) = std::fs::read_dir(&plugins_dir) else {
+        return "no Decky plugins directory found\n".to_owned();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    if names.is_empty() {
+        "no Decky plugins installed\n".to_owned()
+    } else {
+        format!("{}\n", names.join("\n"))
+    }
+}
+
+fn run_readonly_cmd_capture(program: &str, args: &[&str]) -> String {
+    match Command::new(program).args(args).output() {
+        Ok(out) if out.status.success() => {
+            redact_diagnostic_text(&String::from_utf8_lossy(&out.stdout))
+        }
+        Ok(out) => redact_diagnostic_text(&format!(
+            "command `{program}` exited with {}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )),
+        Err(err) => format!("command `{program}` unavailable: {err}\n"),
+    }
+}
+
+/// Export a strictly redacted diagnostic bundle (`.tar.gz` via `/usr/bin/tar` or
+/// `python3 -I -B` stdlib `tarfile`, falling back to a redacted directory) for
+/// `--odin-diag-bundle`. Performs zero writes to `/run/vela-npu/power/` or Steam VDFs.
+pub fn export_diagnostic_bundle(output_path: Option<&Path>) -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let staging_name = format!("aurora-diag-{ts}-{pid}");
+    let staging_parent = std::env::temp_dir();
+    let staging_dir = staging_parent.join(&staging_name);
+    std::fs::create_dir_all(&staging_dir)
+        .map_err(|e| format!("failed to create staging directory: {e}"))?;
+
+    let rollback = std::env::current_exe()
+        .map(|p| probe_rollback_readiness(&p))
+        .unwrap_or(RollbackReadiness {
+            available: false,
+            prev_path: None,
+            size_bytes: None,
+        });
+
+    let cached_manifest_path = client::store::config_dir().join("release_manifest.json");
+    let manifest_status = std::fs::read_to_string(&cached_manifest_path)
+        .ok()
+        .map(|raw| {
+            format!(
+                "{:?}",
+                parse_and_compare_release_manifest(
+                    env!("CARGO_PKG_VERSION"),
+                    option_env!("GITHUB_SHA"),
+                    &raw
+                )
+            )
+        })
+        .unwrap_or_else(|| "NotChecked".to_owned());
+
+    let summary = serde_json::json!({
+        "schema": 1,
+        "timestamp_unix": ts,
+        "arch": std::env::consts::ARCH,
+        "os": std::env::consts::OS,
+        "apply_pending_on_start": apply_pending_on_start(),
+        "manifest_status": manifest_status,
+        "rollback": rollback,
+        "diagnostic_rows": diagnostic_rows(),
+    });
+    let summary_text = redact_diagnostic_text(
+        &serde_json::to_string_pretty(&summary)
+            .map_err(|e| format!("failed to serialize summary: {e}"))?,
+    );
+    std::fs::write(staging_dir.join("summary.json"), summary_text)
+        .map_err(|e| format!("failed to write summary.json: {e}"))?;
+    let _ = std::fs::write(
+        staging_dir.join("drm_outputs.txt"),
+        redact_diagnostic_text(&read_drm_outputs_readonly()),
+    );
+    let _ = std::fs::write(
+        staging_dir.join("decky_inventory.txt"),
+        redact_diagnostic_text(&read_decky_inventory_readonly()),
+    );
+    let _ = std::fs::write(
+        staging_dir.join("sway_outputs.txt"),
+        run_readonly_cmd_capture("swaymsg", &["-t", "get_outputs"]),
+    );
+    let _ = std::fs::write(
+        staging_dir.join("journal_tail.txt"),
+        run_readonly_cmd_capture("journalctl", &["--user", "-n", "200", "--no-pager"]),
+    );
+
+    let dest = output_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| staging_parent.join(format!("{staging_name}.tar.gz")));
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create destination directory: {e}"))?;
+    }
+
+    let tar_ok = Command::new("/usr/bin/tar")
+        .arg("-czf")
+        .arg(&dest)
+        .arg("-C")
+        .arg(&staging_parent)
+        .arg(&staging_name)
+        .status()
+        .is_ok_and(|s| s.success());
+    if tar_ok {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Ok(dest);
+    }
+
+    let py_ok = Command::new("python3")
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            "import sys, tarfile; t = tarfile.open(sys.argv[1], 'w:gz'); t.add(sys.argv[2], arcname=sys.argv[3]); t.close()",
+        ])
+        .arg(&dest)
+        .arg(&staging_dir)
+        .arg(&staging_name)
+        .status()
+        .is_ok_and(|s| s.success());
+    if py_ok {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Ok(dest);
+    }
+
+    // Fallback: return the redacted staging directory itself if neither tar nor python3 is available.
+    Ok(staging_dir)
+}
 
 pub fn settings_ui(ui: &mut Ui, t: &Theme) {
     w::card(t).show(ui, |ui| {
@@ -269,5 +698,61 @@ mod tests {
         assert!(rows.iter().any(|(_, v)| v == BRANCH));
         assert!(rows.iter().any(|(_, v)| v == ARCHIVE));
         assert!(rows.iter().all(|(_, v)| !v.contains("mollie2999/Aurora")));
+    }
+
+    #[test]
+    fn diagnostic_redaction_strips_steamids_tokens_psks_and_home_paths() {
+        let raw = "\
+user=76561198012345678 path=/home/odinuser/.config/aurora/prefs.json
+Authorization: Bearer secret-oauth-token-12345
+jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature123
+802-11-wireless-security.psk:MySuperSecretWifiPass
+refresh_token=abc123def456
+normal line without secrets 12345
+";
+        let clean = redact_diagnostic_text(raw);
+        assert!(!clean.contains("76561198012345678"));
+        assert!(!clean.contains("odinuser"));
+        assert!(!clean.contains("secret-oauth-token-12345"));
+        assert!(!clean.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!clean.contains("MySuperSecretWifiPass"));
+        assert!(!clean.contains("abc123def456"));
+        assert!(clean.contains("<REDACTED_STEAMID>"));
+        assert!(clean.contains("<REDACTED_USER>"));
+        assert!(clean.contains("<REDACTED>"));
+        assert!(clean.contains("normal line without secrets 12345"));
+    }
+
+    #[test]
+    fn release_manifest_comparison_and_rollback_probe_are_read_only() {
+        let newer = r#"{"version":"0.9.2","commit_sha":"0123456789abcdef0123456789abcdef01234567","archive_name":"Aurora-Linux-aarch64.tar.gz"}"#;
+        assert_eq!(
+            parse_and_compare_release_manifest("0.9.1", Some(REV), newer),
+            UpdateCheckStatus::UpdateAvailable {
+                latest_version: "0.9.2".into(),
+                commit_short: Some("0123456789ab".into()),
+            }
+        );
+        assert_eq!(
+            parse_and_compare_release_manifest("0.9.2", Some(REV), newer),
+            UpdateCheckStatus::UpToDate
+        );
+        let wrong_archive = r#"{"version":"0.9.9","archive_name":"Aurora-Windows.exe"}"#;
+        assert_eq!(
+            parse_and_compare_release_manifest("0.9.1", Some(REV), wrong_archive),
+            UpdateCheckStatus::InvalidManifest
+        );
+
+        let tmp = std::env::temp_dir().join(format!("aurora-rollback-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exe = tmp.join("aurora");
+        std::fs::write(&exe, b"bin").unwrap();
+        assert!(!probe_rollback_readiness(&exe).available);
+        std::fs::write(tmp.join("aurora.prev"), b"prev-bin").unwrap();
+        let ready = probe_rollback_readiness(&exe);
+        assert!(ready.available);
+        assert_eq!(ready.size_bytes, Some(8));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -42,6 +42,8 @@ pub const MANAGED_AURORA_PERF_KEYS: &[&str] = &[
     "AURORA_PERF_OVERLAY",
     "AURORA_PERF_SCALING",
     "AURORA_PERF_SCALING_FILTER",
+    "AURORA_PERF_SCALING_MODE",
+    "AURORA_PERF_HALF_RATE_SHADING",
     "AURORA_PERF_SHARPNESS",
 ];
 
@@ -245,6 +247,60 @@ impl ScalingFilter {
     pub const ALL: [Self; 4] = [Self::Linear, Self::Nearest, Self::Integer, Self::Fsr];
 }
 
+/// Portable power profile preset mapped 1:1 with `armada_power::ArmadaPowerProfile`
+/// (`org.armada.Power1.Profile`) in `apps/desktop`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerProfilePreset {
+    Eco,
+    Balanced,
+    Performance,
+}
+
+impl PowerProfilePreset {
+    pub const ALL: [Self; 3] = [Self::Eco, Self::Balanced, Self::Performance];
+
+    pub const fn as_dbus_str(self) -> &'static str {
+        match self {
+            Self::Eco => "Eco",
+            Self::Balanced => "Balanced",
+            Self::Performance => "Performance",
+        }
+    }
+}
+
+/// Gamescope scaling mode persisted in `perf_profiles.json` when configured.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScalingMode {
+    #[default]
+    Auto,
+    Integer,
+    Fit,
+    Fill,
+    Stretch,
+}
+
+impl ScalingMode {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Integer,
+        Self::Fit,
+        Self::Fill,
+        Self::Stretch,
+    ];
+
+    pub const fn as_env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Integer => Some("integer"),
+            Self::Fit => Some("fit"),
+            Self::Fill => Some("fill"),
+            Self::Stretch => Some("stretch"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PerformanceProfile {
@@ -254,6 +310,12 @@ pub struct PerformanceProfile {
     pub overlay_level: OverlayLevel,
     pub scaling_filter: ScalingFilter,
     pub sharpness: u8,
+    #[serde(default)]
+    pub armada_power_profile: Option<PowerProfilePreset>,
+    #[serde(default)]
+    pub scaling_mode: ScalingMode,
+    #[serde(default)]
+    pub half_rate_shading: bool,
 }
 
 impl PerformanceProfile {
@@ -1017,6 +1079,14 @@ fn build_runtime_env_with_framegen(
         }
     }
 
+    // 6. Persisted Gamescope scaling mode & half-rate shading hints (honest export, never touches NPU).
+    if let Some(mode) = profile.scaling_mode.as_env_value() {
+        overrides.insert("AURORA_PERF_SCALING_MODE".to_owned(), mode.to_owned());
+    }
+    if profile.half_rate_shading {
+        overrides.insert("AURORA_PERF_HALF_RATE_SHADING".to_owned(), "1".to_owned());
+    }
+
     // Defense-in-depth guard: never emit any protected Auto-HDR, plugin, or NPU power key.
     overrides.retain(|key, _| !is_protected_env_key(key));
     overrides
@@ -1318,6 +1388,7 @@ mod tests {
             overlay_level: OverlayLevel::Fps,
             scaling_filter: ScalingFilter::Nearest,
             sharpness: 0,
+            ..Default::default()
         };
         let mut cmd = Command::new("VVVVVV");
         let mut base = BTreeMap::new();
@@ -1362,6 +1433,7 @@ mod tests {
             overlay_level: OverlayLevel::Off,
             scaling_filter: ScalingFilter::Linear,
             sharpness: 0,
+            ..Default::default()
         };
         store.set_per_game_enabled(70300, true);
         store.update_active(Some(70300), |p| {
@@ -1531,6 +1603,7 @@ mod tests {
             overlay_level: OverlayLevel::Fps,
             scaling_filter: ScalingFilter::Fsr,
             sharpness: 3,
+            ..Default::default()
         };
         let mut base = BTreeMap::new();
         base.insert("DXVK_HDR".into(), "1".into());
@@ -1594,6 +1667,7 @@ mod tests {
             overlay_level: OverlayLevel::Fps,
             scaling_filter: ScalingFilter::Fsr,
             sharpness: 2,
+            ..Default::default()
         };
         let notices = evaluate_plugin_overlaps(&PluginOverlapInput {
             active_plugins: &plugins,
@@ -1649,5 +1723,37 @@ mod tests {
         });
         assert_eq!(npu_notices.len(), 1);
         assert_eq!(npu_notices[0].kind, PluginConflictKind::NpuReadOnlyInvariant);
+    }
+
+    #[test]
+    fn power_profile_preset_and_scaling_mode_round_trip_per_game() {
+        let mut store = ProfileStore::default();
+        store.global.armada_power_profile = Some(PowerProfilePreset::Balanced);
+        assert!(store.set_per_game_enabled(70300, true));
+        assert!(store.update_active(Some(70300), |p| {
+            p.armada_power_profile = Some(PowerProfilePreset::Eco);
+            p.scaling_mode = ScalingMode::Integer;
+            p.half_rate_shading = true;
+        }));
+        let json = serde_json::to_string(&store).expect("serialize ProfileStore");
+        let loaded: ProfileStore = serde_json::from_str(&json).expect("deserialize ProfileStore");
+        assert_eq!(
+            loaded.active_profile(Some(70300)).armada_power_profile,
+            Some(PowerProfilePreset::Eco)
+        );
+        assert_eq!(
+            loaded.active_profile(None).armada_power_profile,
+            Some(PowerProfilePreset::Balanced)
+        );
+        assert_eq!(
+            loaded.active_profile(Some(70300)).scaling_mode,
+            ScalingMode::Integer
+        );
+        assert!(loaded.active_profile(Some(70300)).half_rate_shading);
+
+        let env = build_runtime_env(&loaded.active_profile(Some(70300)), &BTreeMap::new());
+        assert_eq!(env.get("AURORA_PERF_SCALING_MODE").map(String::as_str), Some("integer"));
+        assert_eq!(env.get("AURORA_PERF_HALF_RATE_SHADING").map(String::as_str), Some("1"));
+        assert!(!env.keys().any(|k| is_protected_env_key(k)));
     }
 }

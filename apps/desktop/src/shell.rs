@@ -1363,7 +1363,7 @@ pub fn friend_list(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec
         {
             continue;
         }
-        if app.prefs.favorite_friends.contains(&p.steam_id) {
+        if app.prefs.is_favorite_friend(app.state.steam_id, p.steam_id) {
             favorites.push(p);
             continue;
         }
@@ -1560,13 +1560,9 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
                 app.client.send(Command::SetNickname { steam_id: persona.steam_id, nickname: None });
                 ui.close();
             }
-            let is_fav = app.prefs.favorite_friends.contains(&persona.steam_id);
+            let is_fav = app.prefs.is_favorite_friend(app.state.steam_id, persona.steam_id);
             if ui.button(if is_fav { t!("Remove from Favorites") } else { t!("Add to Favorites") }).clicked() {
-                if is_fav {
-                    app.prefs.favorite_friends.retain(|f| *f != persona.steam_id);
-                } else {
-                    app.prefs.favorite_friends.push(persona.steam_id);
-                }
+                app.prefs.toggle_favorite_friend(app.state.steam_id, persona.steam_id);
                 ui.close();
             }
             if ui.button(t!("Copy SteamID")).clicked() {

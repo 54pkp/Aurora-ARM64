@@ -79,6 +79,19 @@ fn main() -> eframe::Result {
                 odin_controller::run();
                 return Ok(());
             }
+            if first == std::ffi::OsStr::new("--odin-diag-bundle") {
+                let out_path = raw_args.get(1).map(std::path::PathBuf::from);
+                match updater::export_diagnostic_bundle(out_path.as_deref()) {
+                    Ok(bundle_path) => {
+                        println!("{}", bundle_path.display());
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        eprintln!("aurora-diag-bundle: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
         }
     }
 

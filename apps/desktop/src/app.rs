@@ -78,9 +78,12 @@ pub struct Prefs {
     pub wants_offline: bool,
     /// Start in offline mode by itself when Steam can't be reached.
     pub auto_offline: bool,
-    /// Friends pinned to the top of the list ("Favorites"), like Steam.
+    /// Friends pinned to the top of the list ("Favorites"), like Steam (legacy global list, migrated per-account).
     #[serde(default)]
     pub favorite_friends: Vec<u64>,
+    /// Per-account pinned favorite friends keyed by account `SteamId`.
+    #[serde(default)]
+    pub favorite_friends_by_account: std::collections::BTreeMap<u64, Vec<u64>>,
     /// Mouse wheel and touchpad scroll distance, as a multiple of egui's.
     pub scroll_speed: f32,
     /// Glide mouse-wheel steps over a few frames (egui's smoothing).
@@ -204,6 +207,59 @@ impl Prefs {
     }
 }
 
+impl Prefs {
+    /// Migrate any legacy global `favorite_friends` entries into the signed-in account's
+    /// scoped bucket once so other accounts never inherit them.
+    pub fn migrate_legacy_favorite_friends(&mut self, account: u64) {
+        if account == 0 || self.favorite_friends.is_empty() {
+            return;
+        }
+        let legacy = std::mem::take(&mut self.favorite_friends);
+        let bucket = self.favorite_friends_by_account.entry(account).or_default();
+        for friend in legacy {
+            if !bucket.contains(&friend) {
+                bucket.push(friend);
+            }
+        }
+    }
+
+    /// Returns `true` if `friend` is pinned as a favorite for `account`.
+    pub fn is_favorite_friend(&self, account: u64, friend: u64) -> bool {
+        if account != 0 {
+            if let Some(list) = self.favorite_friends_by_account.get(&account) {
+                return list.contains(&friend);
+            }
+            if !self.favorite_friends.is_empty() {
+                return self.favorite_friends.contains(&friend);
+            }
+            false
+        } else {
+            self.favorite_friends.contains(&friend)
+        }
+    }
+
+    /// Toggle `friend` in `account`'s favorite list, returning the new favorite state.
+    pub fn toggle_favorite_friend(&mut self, account: u64, friend: u64) -> bool {
+        if account != 0 {
+            self.migrate_legacy_favorite_friends(account);
+            let list = self.favorite_friends_by_account.entry(account).or_default();
+            if list.contains(&friend) {
+                list.retain(|f| *f != friend);
+                false
+            } else {
+                list.push(friend);
+                true
+            }
+        } else if self.favorite_friends.contains(&friend) {
+            self.favorite_friends.retain(|f| *f != friend);
+            false
+        } else {
+            self.favorite_friends.push(friend);
+            true
+        }
+    }
+}
+
 impl Default for Prefs {
     fn default() -> Self {
         Self {
@@ -232,6 +288,7 @@ impl Default for Prefs {
             wants_offline: false,
             auto_offline: false,
             favorite_friends: Vec::new(),
+            favorite_friends_by_account: std::collections::BTreeMap::new(),
             scroll_speed: 2.0,
             smooth_scroll: true,
             cap_fps: false,
@@ -814,6 +871,15 @@ pub struct SteamApp {
     discard_resume_input: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     recheck_viewport: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    paused_downloads_for_sleep: Vec<model::AppId>,
+    power_sleep_policy_cache: crate::bigpicture::system::display_ergonomics::PowerSleepPolicyCache,
+    idle_power_state: crate::bigpicture::system::display_ergonomics::IdlePowerState,
+    battery_guard: crate::bigpicture::system::display_ergonomics::BatteryGuard,
+    last_power_policy_tick: Option<std::time::Instant>,
+    last_policy_rev: u64,
+    last_sleep_inhibit_status: String,
+    critical_battery_banner_secs: Option<u8>,
     pub(crate) _rt: tokio::runtime::Runtime,
     pub client: Client,
     events: mpsc::Receiver<Event>,
@@ -1153,6 +1219,24 @@ impl SteamApp {
             monitor
         };
         let mut bigpicture = crate::bigpicture::BigPicture::new(&cc.egui_ctx);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(m) = &resume {
+            let release_tx = m.keepalive_release_handle();
+            bigpicture.power.set_pre_sleep_hook(Arc::new(move || {
+                let _ = release_tx.send(crate::odin_resume::KeepAliveRequest::default());
+                // Brief settle so logind observes the closed block-inhibitor fd before Suspend.
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }));
+        }
+        #[cfg(target_os = "linux")]
+        if !demo {
+            rt.spawn(async {
+                let _ = tokio::task::spawn_blocking(
+                    crate::bigpicture::system::armada_power::apply_persisted_charge_limit_blocking,
+                )
+                .await;
+            });
+        }
         let desktop_flag = crate::links::desktop_requested(std::env::args().skip(1));
         let auto_deck_bp = bigpicture.system.is_steam_deck() && !prefs.bigpicture_start_explicit && !desktop_flag;
         if (prefs.bigpicture_start || auto_deck_bp) && !bigpicture.active && !desktop_flag {
@@ -1172,6 +1256,15 @@ impl SteamApp {
             discard_resume_input: false,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             recheck_viewport: false,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            paused_downloads_for_sleep: Vec::new(),
+            power_sleep_policy_cache: crate::bigpicture::system::display_ergonomics::PowerSleepPolicyCache::default(),
+            idle_power_state: crate::bigpicture::system::display_ergonomics::IdlePowerState::new(std::time::Instant::now()),
+            battery_guard: crate::bigpicture::system::display_ergonomics::BatteryGuard::default(),
+            last_power_policy_tick: None,
+            last_policy_rev: 0,
+            last_sleep_inhibit_status: String::new(),
+            critical_battery_banner_secs: None,
             _rt: rt,
             client,
             events,
@@ -1984,6 +2077,9 @@ impl SteamApp {
             self.bigpicture.on_event(&e, &self.client, self.state.steam_id, actions);
         }
         self.sync_active_game_app_id();
+        if self.state.steam_id != 0 && !self.prefs.favorite_friends.is_empty() {
+            self.prefs.migrate_legacy_favorite_friends(self.state.steam_id);
+        }
     }
 
     fn sync_active_game_app_id(&mut self) {
@@ -1991,6 +2087,272 @@ impl SteamApp {
         if self.last_synced_active_game_app_id != Some(active) {
             client::pads::set_active_game_app_id(active);
             self.last_synced_active_game_app_id = Some(active);
+            #[cfg(target_os = "linux")]
+            if !self.demo {
+                let target_app = (active != 0).then_some(active);
+                self._rt.spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let path = client::perf_profile::default_profiles_path();
+                        let (store, _) = client::perf_profile::load_from_path(&path);
+                        let preset = store
+                            .active_profile(target_app)
+                            .armada_power_profile
+                            .or(store.global.armada_power_profile);
+                        if let Some(preset) = preset {
+                            let armada = match preset {
+                                client::perf_profile::PowerProfilePreset::Eco => {
+                                    crate::bigpicture::system::armada_power::ArmadaPowerProfile::Eco
+                                }
+                                client::perf_profile::PowerProfilePreset::Balanced => {
+                                    crate::bigpicture::system::armada_power::ArmadaPowerProfile::Balanced
+                                }
+                                client::perf_profile::PowerProfilePreset::Performance => {
+                                    crate::bigpicture::system::armada_power::ArmadaPowerProfile::Performance
+                                }
+                            };
+                            let cmd = crate::bigpicture::system::armada_power::cmd_set_profile(armada);
+                            if let Ok(mut std_cmd) = cmd.to_std_command() {
+                                let _ = std_cmd.status();
+                            }
+                        }
+                    })
+                    .await;
+                });
+            }
+        }
+    }
+
+    fn on_user_input_activity(&mut self) {
+        use crate::bigpicture::system::display_ergonomics::IdlePowerAction;
+        if let IdlePowerAction::RestoreBacklight { target_raw } =
+            self.idle_power_state.on_user_activity(std::time::Instant::now())
+        {
+            self.spawn_zero_dpms_backlight(target_raw);
+        }
+    }
+
+    fn spawn_zero_dpms_backlight(&self, target_raw: u32) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !self.demo {
+            self._rt.spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(cmd) = crate::odin_resume::recovery::build_logind_set_brightness_cmd(
+                        crate::odin_resume::recovery::ODIN3_DSI_BACKLIGHT_DEVICE,
+                        target_raw,
+                    ) && let Ok(mut std_cmd) = cmd.to_std_command()
+                    {
+                        let _ = std_cmd.status();
+                    }
+                })
+                .await;
+            });
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = target_raw;
+    }
+
+    fn trigger_policy_sleep(&self) {
+        use crate::bigpicture::system::power::PowerAction;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(monitor) = &self.resume {
+            monitor.set_keepalive(crate::odin_resume::KeepAliveRequest::default());
+        }
+        if !self.bigpicture.power.perform(PowerAction::Sleep) {
+            self.bigpicture.power.probe();
+        }
+    }
+
+    fn tick_power_and_battery_policies(&mut self, ctx: &egui::Context) {
+        use crate::bigpicture::system::display_ergonomics::{
+            BatteryAlertAction, BatteryAlertLevel, IdlePowerAction, KeepAliveInput,
+            POWER_SLEEP_POLICY_REV_CTX_KEY, SLEEP_INHIBIT_STATUS_CTX_KEY, evaluate_keepalive,
+        };
+
+        let now = std::time::Instant::now();
+        let ctx_rev = ctx.data(|d| {
+            d.get_temp::<u64>(egui::Id::unique(POWER_SLEEP_POLICY_REV_CTX_KEY))
+                .unwrap_or(0)
+        });
+        let policy = self.power_sleep_policy_cache.get_or_reload(now, ctx_rev, false);
+
+        let rev_changed = ctx_rev != self.last_policy_rev;
+        if rev_changed {
+            self.last_policy_rev = ctx_rev;
+        }
+        let periodic_due = self
+            .last_power_policy_tick
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= std::time::Duration::from_secs(1));
+        if !periodic_due && !rev_changed {
+            return;
+        }
+        self.last_power_policy_tick = Some(now);
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let on_ac = self
+            .bigpicture
+            .sys_status
+            .on_ac_power()
+            .unwrap_or(self.bigpicture.sys_status.battery_charging || self.bigpicture.sys_status.battery_percent.is_none());
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let on_ac = self.bigpicture.sys_status.battery_charging
+            || self.bigpicture.sys_status.battery_percent.is_none();
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let discharging = self.bigpicture.sys_status.battery_discharging();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let discharging = self.bigpicture.sys_status.battery_percent.is_some()
+            && !self.bigpicture.sys_status.battery_charging;
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let shortcut_running = self.bigpicture.is_shortcut_running();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let shortcut_running = false;
+
+        let active_download = has_active_downloads(&self.state);
+        let active_game = self.state.playing.is_some() || shortcut_running;
+        let idle_secs = self.idle_power_state.idle_secs(now);
+
+        let decision = evaluate_keepalive(
+            policy,
+            KeepAliveInput {
+                on_ac,
+                active_download,
+                active_game,
+                idle_secs,
+                manual_sleep_releasing: false,
+            },
+        );
+        let summary = decision.status_summary(on_ac);
+        if summary != self.last_sleep_inhibit_status {
+            self.last_sleep_inhibit_status = summary.clone();
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::unique(SLEEP_INHIBIT_STATUS_CTX_KEY), summary);
+            });
+        }
+        let reason_str = decision.logind_why();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(monitor) = &self.resume {
+            monitor.set_keepalive(crate::odin_resume::KeepAliveRequest {
+                active: decision.active,
+                what: decision.what,
+                reason: reason_str.to_owned(),
+            });
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = reason_str;
+
+        // Zero-DPMS idle screen dim & auto-sleep (inhibited during gameplay/downloads/broadcast).
+        let activity_inhibited = (policy.inhibit_during_activity && (active_game || active_download))
+            || self.bigpicture.watching_broadcast();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let (cur_raw, max_raw) = crate::odin_resume::recovery::read_odin3_dsi_backlight_snapshot()
+            .map(|s| (Some(s.raw), s.max))
+            .unwrap_or((None, 0));
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let (cur_raw, max_raw) = (None, 0u32);
+
+        match self.idle_power_state.tick(now, policy, on_ac, activity_inhibited, cur_raw, max_raw) {
+            IdlePowerAction::DimBacklight { target_raw }
+            | IdlePowerAction::RestoreBacklight { target_raw } => {
+                self.spawn_zero_dpms_backlight(target_raw);
+            }
+            IdlePowerAction::TriggerAutoSleep if !self.demo => {
+                self.trigger_policy_sleep();
+            }
+            IdlePowerAction::TriggerAutoSleep | IdlePowerAction::None => {}
+        }
+
+        // Low-battery hysteresis alerts & cancellable 15s critical-battery auto-sleep.
+        let now_f64 = ctx.input(|i| i.time);
+        match self.battery_guard.update(
+            now,
+            self.bigpicture.sys_status.battery_percent,
+            discharging,
+        ) {
+            BatteryAlertAction::Toast(BatteryAlertLevel::Low15) => {
+                self.toast(now_f64, i18n::t!("Low battery"), i18n::t!("Battery at 15%"));
+            }
+            BatteryAlertAction::Toast(BatteryAlertLevel::VeryLow10) => {
+                self.toast(
+                    now_f64,
+                    i18n::t!("Low battery"),
+                    i18n::t!("Battery at 10% — plug in soon"),
+                );
+            }
+            BatteryAlertAction::Toast(BatteryAlertLevel::Critical5) => {
+                self.toast(
+                    now_f64,
+                    i18n::t!("Critical battery"),
+                    i18n::t!("Battery at 5% — sleeping in 15 seconds"),
+                );
+            }
+            BatteryAlertAction::StartCriticalCountdown { secs_remaining } => {
+                self.critical_battery_banner_secs = Some(secs_remaining);
+            }
+            BatteryAlertAction::CancelCriticalCountdown => {
+                self.critical_battery_banner_secs = None;
+            }
+            BatteryAlertAction::TriggerCriticalSleep => {
+                self.critical_battery_banner_secs = None;
+                if !self.demo {
+                    self.trigger_policy_sleep();
+                }
+            }
+            BatteryAlertAction::None => {
+                self.critical_battery_banner_secs = self.battery_guard.countdown_remaining_secs(now);
+            }
+        }
+    }
+
+    fn critical_battery_banner(&mut self, ctx: &egui::Context) {
+        let Some(secs) = self.critical_battery_banner_secs else {
+            return;
+        };
+        let t = self.prefs.theme.clone();
+        let mut cancel = false;
+        egui::Area::new(egui::Id::unique("critical-battery-sleep-banner"))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 96.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(t.raised)
+                    .stroke(egui::Stroke::new(1.5, t.danger))
+                    .corner_radius(t.corner())
+                    .inner_margin(egui::Margin { left: 16, right: 14, top: 10, bottom: 10 })
+                    .show(ui, |ui| {
+                        ui.set_max_width(520.0);
+                        ui.horizontal(|ui| {
+                            ui.label(ui::widgets::text_semibold(
+                                format!(
+                                    "{}  {}",
+                                    ui::icons::WARNING,
+                                    i18n::t!(
+                                        "Critical battery — sleeping in {secs}s",
+                                        secs = secs
+                                    )
+                                ),
+                                14.0,
+                                t.text,
+                            ));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui::widgets::button(
+                                    ui,
+                                    &t,
+                                    None,
+                                    i18n::t!("Cancel"),
+                                    ui::widgets::Kind::Secondary,
+                                    ui::widgets::Size::Sm,
+                                )
+                                .clicked()
+                                {
+                                    cancel = true;
+                                }
+                            });
+                        });
+                    });
+            });
+        if cancel && self.battery_guard.cancel_countdown() {
+            self.critical_battery_banner_secs = None;
         }
     }
 
@@ -3346,6 +3708,17 @@ impl SteamApp {
                 self.pending_wake_focus_restore = false;
                 if !self.demo {
                     client::pads::flush_neutral_for_sleep();
+                    let active_downloads: Vec<model::AppId> = self
+                        .state
+                        .downloads
+                        .values()
+                        .filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+                        .map(|d| d.app_id)
+                        .collect();
+                    self.paused_downloads_for_sleep = active_downloads.clone();
+                    for app_id in active_downloads {
+                        self.client.send(Command::PauseDownload { app_id });
+                    }
                 }
                 let pre_sleep_pads = Self::connected_pad_snapshots();
                 self.resume_recovery.begin_sleep_pads(&pre_sleep_pads);
@@ -3370,6 +3743,16 @@ impl SteamApp {
                 }
             }
             crate::odin_resume::Action::Resume => {
+                // Deterministically enforce lock_on_wake on ALL Action::Resume paths
+                // (normal, overtaken PrepareForSleep, and CLOCK_BOOTTIME jump wakes).
+                self.bigpicture.on_wake_from_sleep(crate::bigpicture::pin_modal::current_unix_secs());
+                self.idle_power_state.on_wake(std::time::Instant::now());
+                let _ = self.power_sleep_policy_cache.get_or_reload(std::time::Instant::now(), 0, true);
+                if !self.demo {
+                    for app_id in std::mem::take(&mut self.paused_downloads_for_sleep) {
+                        self.client.send(Command::ResumeDownload { app_id });
+                    }
+                }
                 self.bigpicture.apply_focus_event(
                     crate::bigpicture::focus_arbitrator::FocusEvent::SystemWakeFromSleep,
                 );
@@ -3651,6 +4034,7 @@ impl eframe::App for SteamApp {
         self.drive_resume_recovery(ctx, frame);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         crate::bigpicture::odin::logic(self, ctx);
+        self.tick_power_and_battery_policies(ctx);
         crate::overlay::logic(self, ctx);
         self.drained_in_logic = true;
     }
@@ -3700,6 +4084,19 @@ impl eframe::App for SteamApp {
             }
         }
         self.bigpicture.feed_input(raw_input);
+        let saw_user_activity = raw_input.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key { pressed: true, .. }
+                    | egui::Event::PointerButton { pressed: true, .. }
+                    | egui::Event::PointerMoved(_)
+                    | egui::Event::Touch { .. }
+                    | egui::Event::MouseWheel { .. }
+            )
+        });
+        if saw_user_activity {
+            self.on_user_input_activity();
+        }
         let speed = self.prefs.scroll_speed;
         let scale_scroll = (speed - 1.0).abs() >= f32::EPSILON;
         for event in &mut raw_input.events {
@@ -4192,6 +4589,7 @@ impl eframe::App for SteamApp {
         self.refresh_popups();
         if signed_in {
             self.web_fallback_banner(&ctx);
+        self.critical_battery_banner(&ctx);
         }
         crate::shell::toasts(self, &ctx, toast_bottom_inset, toast_scale, toast_steam_skin);
         crate::builtin::chat_render::show_lightbox(&ctx, &self.prefs.theme);
@@ -4786,5 +5184,28 @@ mod steam_handoff_fallback_tests {
         tracker.clear();
         assert!(tracker.active.is_none());
         assert_eq!(tracker.on_error(41, 300.0, "late error"), None);
+    }
+
+    #[test]
+    fn favorite_friends_migrates_legacy_and_isolates_per_account() {
+        let mut prefs = Prefs::default();
+        prefs.favorite_friends = vec![76561198000000001, 76561198000000002];
+
+        // Legacy entries migrate cleanly to Account A on login/first touch.
+        let acct_a = 76561198000000010;
+        let acct_b = 76561198000000020;
+        prefs.migrate_legacy_favorite_friends(acct_a);
+        assert!(prefs.favorite_friends.is_empty());
+        assert!(prefs.is_favorite_friend(acct_a, 76561198000000001));
+        assert!(prefs.is_favorite_friend(acct_a, 76561198000000002));
+        // Account B does NOT see Account A's favorites.
+        assert!(!prefs.is_favorite_friend(acct_b, 76561198000000001));
+
+        // Toggling a favorite for Account B leaves Account A untouched.
+        assert!(prefs.toggle_favorite_friend(acct_b, 76561198000000003));
+        assert!(prefs.is_favorite_friend(acct_b, 76561198000000003));
+        assert!(!prefs.is_favorite_friend(acct_a, 76561198000000003));
+        assert!(!prefs.toggle_favorite_friend(acct_b, 76561198000000003));
+        assert!(!prefs.is_favorite_friend(acct_b, 76561198000000003));
     }
 }
