@@ -73,6 +73,26 @@ export function installServices({context, router, send, on, off, toasts, changed
       }
       return bridge.write("open_external_url", {url: url.href});
     },
+    NavigateToRunningApp() {
+      closePending = false;
+      const running = apps.running();
+      if (running?.appid) return router.Navigate("/library/app/" + running.appid);
+      return undefined;
+    },
+    NavigateToLibraryTab() {
+      closePending = false;
+      if (bridge.live) return navigate.call(router, null);
+      return undefined;
+    },
+    NavigateToStore() {
+      closePending = false;
+      bridge.warn("SteamUI unavailable: Router.NavigateToStore");
+      return undefined;
+    },
+    OpenSideMenu() {
+      closePending = false;
+      return undefined;
+    },
   });
   const oldGame = Object.getOwnPropertyDescriptor(router, "MainRunningApp");
   Object.defineProperty(router, "MainRunningApp", {enumerable: true, configurable: true, get: apps.running});
@@ -80,19 +100,81 @@ export function installServices({context, router, send, on, off, toasts, changed
     if (oldGame) Object.defineProperty(router, "MainRunningApp", oldGame);
     else delete router.MainRunningApp;
   });
+  const oldRunningApps = Object.getOwnPropertyDescriptor(router, "RunningApps");
+  Object.defineProperty(router, "RunningApps", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      const running = apps.running();
+      return running ? Object.freeze([running]) : Object.freeze([]);
+    },
+  });
+  undo.push(() => {
+    if (oldRunningApps) Object.defineProperty(router, "RunningApps", oldRunningApps);
+    else delete router.RunningApps;
+  });
 
   const appLifetime = channel(bridge);
   const displayEvents = channel(bridge);
   const perfEvents = channel(bridge);
   const audioEvents = channel(bridge);
   const networkEvents = channel(bridge);
+  const systemKeyEvents = channel(bridge);
   let displayState, perfState, audioState, networkState, systemInfo;
+
+  function storageTarget() {
+    return typeof window !== "undefined" ? window.localStorage : globalThis.localStorage;
+  }
 
   const SteamClient = bridge.api("SteamClient", {
     Apps: apps.Apps, Settings: settings.Settings, Downloads: settings.Downloads,
     URL: apps.URL, Input: settings.Input,
     GameSessions: bridge.api("SteamClient.GameSessions", {
       RegisterForAppLifetimeNotifications: cb => appLifetime.subscribe(cb),
+    }),
+    Storage: bridge.api("SteamClient.Storage", {
+      async GetString(key) {
+        if (typeof key !== "string" || !key || key.length > 512) return null;
+        try { return storageTarget()?.getItem(key) ?? null; } catch { return null; }
+      },
+      async SetString(key, value) {
+        if (!bridge.live || bridge.readOnly) throw bridge.failure("SteamClient.Storage.SetString");
+        if (typeof key !== "string" || !key || key.length > 512) throw new TypeError("Invalid storage key");
+        const str = String(value);
+        if (str.length > 65536) throw new TypeError("Storage value too large");
+        storageTarget()?.setItem(key, str);
+      },
+      async DeleteKey(key) {
+        if (!bridge.live || bridge.readOnly) throw bridge.failure("SteamClient.Storage.DeleteKey");
+        if (typeof key !== "string" || !key || key.length > 512) throw new TypeError("Invalid storage key");
+        storageTarget()?.removeItem(key);
+      },
+      async GetJSON(key) {
+        if (typeof key !== "string" || !key || key.length > 512) return null;
+        let raw = null;
+        try { raw = storageTarget()?.getItem(key) ?? null; } catch { return null; }
+        if (raw == null) return null;
+        try { return JSON.parse(raw); } catch { return null; }
+      },
+      async SetJSON(key, value) {
+        if (!bridge.live || bridge.readOnly) throw bridge.failure("SteamClient.Storage.SetJSON");
+        if (typeof key !== "string" || !key || key.length > 512) throw new TypeError("Invalid storage key");
+        const str = JSON.stringify(value);
+        if (typeof str !== "string" || str.length > 65536) throw new TypeError("Storage value too large");
+        storageTarget()?.setItem(key, str);
+      },
+    }),
+    Window: bridge.api("SteamClient.Window", {
+      GetWindowDimensions: async () => Object.freeze({
+        width: Number.isFinite(globalThis.innerWidth) && globalThis.innerWidth > 0 ? globalThis.innerWidth : 1280,
+        height: Number.isFinite(globalThis.innerHeight) && globalThis.innerHeight > 0 ? globalThis.innerHeight : 800,
+        x: 0,
+        y: 0,
+      }),
+      IsWindowMinimized: async () => false,
+      IsWindowMaximized: async () => true,
+      BringToFront: () => {},
+      SetHideOnClose: () => {},
     }),
     System: bridge.api("SteamClient.System", {
       Display: bridge.api("SteamClient.System.Display", {
@@ -108,6 +190,7 @@ export function installServices({context, router, send, on, off, toasts, changed
         RegisterForDeviceChanges: cb => networkEvents.subscribe(cb, () => networkState && [networkState]),
         GetSystemState: async () => networkState ?? {bHasInternetConnection: true, bHasNetworkConnection: true},
       }),
+      ReportSystemKeyEvents: cb => systemKeyEvents.subscribe(cb),
       GetSystemInfo: async () => systemInfo ?? {},
       ReportSystemInfo: async () => systemInfo ?? {},
     }),
@@ -125,6 +208,23 @@ export function installServices({context, router, send, on, off, toasts, changed
       get hasNetworkConnection() { return networkState?.bHasNetworkConnection ?? true; },
       get isOnline() { return networkState?.bHasInternetConnection ?? true; },
       get networkState() { return networkState; },
+    }),
+    SystemAudioStore: bridge.api("SystemAudioStore", {
+      get activeOutputDevice() { return audioState?.activeOutputDevice ?? audioState?.outputDevice ?? undefined; },
+      get outputDevices() {
+        return Array.isArray(audioState?.outputDevices)
+          ? Object.freeze([...audioState.outputDevices])
+          : Object.freeze([]);
+      },
+      get volume() { return typeof audioState?.volume === "number" ? audioState.volume : undefined; },
+      get muted() { return Boolean(audioState?.muted); },
+      get audioState() { return audioState; },
+    }),
+    NotificationStore: bridge.api("NotificationStore", {
+      get m_rgNotificationToasts() { return Object.freeze([]); },
+      get m_bIsShowingNotification() { return false; },
+      BHasUnseenNotifications: () => false,
+      GetNotificationTargets: () => Object.freeze([]),
     }),
     App: bridge.api("App", {
       async WaitForServicesInitialized() {
@@ -164,6 +264,7 @@ export function installServices({context, router, send, on, off, toasts, changed
     perfEvents.clear();
     audioEvents.clear();
     networkEvents.clear();
+    systemKeyEvents.clear();
     displayState = perfState = audioState = networkState = systemInfo = undefined;
   }
 

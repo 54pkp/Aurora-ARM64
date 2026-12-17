@@ -9,12 +9,21 @@
 // backend ownership and every frame. Any other URL keeps the isolated failure
 // behaviour and never reaches the host.
 const installed = new WeakMap();
+function isAllowedLoopbackWsUrl(raw, parsed) {
+  if (typeof raw !== "string" || raw !== raw.trim()) return false;
+  if (parsed.protocol !== "ws:" || parsed.hash || parsed.username || parsed.password) return false;
+  const match = /^ws:\/\/(127\.0\.0\.1|localhost):([1-9]\d{3,4})(\/|\?|$)/.exec(raw);
+  if (!match) return false;
+  const port = Number(match[2]);
+  return Number.isInteger(port) && port >= 1024 && port <= 65535 && port !== BLOCKED_LOOPBACK_PORT;
+}
 export function installTransport(global, warn, bridge = null) {
   const states = {CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3};
   let notified = false, nextId = 1, disposed = false;
-  // Copy the one trusted URL at install time; the page cannot retarget it by
-  // mutating the boot object later. The Rust side validates it again anyway.
+  // Copy the trusted bridge config at install time; the page cannot retarget it
+  // by mutating the boot object later. The Rust side validates it again anyway.
   const localUrl = typeof bridge?.local?.url === "string" ? bridge.local.url : null;
+  const allowLoopbackProxy = bridge?.local?.allowLoopbackProxy === true;
   const sockets = new Map();
   const Close = global.CloseEvent ?? (global.CloseEvent = class extends Event {
     constructor(kind, opts = {}) { super(kind); Object.assign(this, opts); }
@@ -49,7 +58,9 @@ export function installTransport(global, warn, bridge = null) {
       // only a lookup key for that declaration; it can never choose a target.
       // Match the raw spelling too: URL normalization would otherwise accept
       // case/leading-zero variants that the host declaration rejects.
-      if (localUrl && bridge && (raw === localUrl || raw === localUrl.replace(/\/$/, ""))) {
+      const exactLocalMatch = Boolean(localUrl && (raw === localUrl || raw === localUrl.replace(/\/$/, "")));
+      const loopbackProxyMatch = Boolean(allowLoopbackProxy && isAllowedLoopbackWsUrl(raw, parsed));
+      if (bridge && (exactLocalMatch || loopbackProxyMatch)) {
         this.#mode = "bridge";
         this.#id = nextId++;
         // Private methods can only be reached from inside the class body, so

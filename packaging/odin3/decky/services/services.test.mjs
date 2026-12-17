@@ -665,3 +665,67 @@ test("window.securitystore tracks lockScreenActive live and window.App exposes i
   await assert.rejects(App.WaitForServicesInitialized());
   assert.deepEqual(calls, []);
 });
+
+test("B2 Router, appStore, collectionStore RemoveApps and read-only system shims", async t => {
+  const {services, router, SteamClient, appStore, collectionStore, calls, notices} = setup(t, {
+    accountScope: "acct_b2",
+    game: {appid: 70300, display_name: "VVVVVV"},
+    apps: [
+      {appid: 70300, display_name: "VVVVVV", installed: true},
+      {appid: 2147483649, display_name: "Custom Shortcut", app_type: 0x40000000, installed: true},
+    ],
+    collections: [{id: "col_1", name: "Favorites", appids: [70300, 2147483649]}],
+    audioState: {activeOutputDevice: "HDMI", outputDevices: ["HDMI", "Headphones"], volume: 0.75, muted: false},
+  }, method => (method === "collection_sync_local" ? {ok: true, id: "col_1"} : true));
+
+  // Router.RunningApps & navigation helpers
+  assert.equal(router.RunningApps.length, 1);
+  assert.equal(router.RunningApps[0].appid, 70300);
+  await router.NavigateToRunningApp();
+  assert.deepEqual(calls.at(-1), ["navigate_app", {appid: 70300}]);
+  router.NavigateToLibraryTab();
+  router.OpenSideMenu(0);
+  router.NavigateToStore();
+  assert.ok(notices.some(n => n.type === "warning" && n.message.includes("Router.NavigateToStore")));
+
+  // appStore extensions
+  assert.equal(appStore.allApps.length, 2);
+  assert.equal(appStore.m_mapApps.get(70300)?.display_name, "VVVVVV");
+  assert.equal(appStore.GetAppOverviewByGameID(70300)?.display_name, "VVVVVV");
+  const shortcutGameId = String((BigInt(2147483649) << 32n) | 0x02000000n);
+  assert.equal(appStore.GetAppOverviewByGameID(shortcutGameId)?.display_name, "Custom Shortcut");
+  assert.equal(appStore.GetAppOverviewByGameID("bad-gameid"), undefined);
+
+  // collectionStore userCollections, allCollections & RemoveApps
+  assert.equal(collectionStore.userCollections.length, 1);
+  assert.equal(collectionStore.allCollections.length, 1);
+  const fav = collectionStore.GetCollection("col_1");
+  assert.equal(fav.apps.has(70300), true);
+  assert.equal(fav.apps.has(2147483649), true);
+  fav.RemoveApps([2147483649]);
+  assert.equal(fav.apps.has(2147483649), false);
+  await fav.Save();
+  assert.deepEqual(calls.at(-1), ["collection_sync_local", {name: "Favorites", appids: [70300]}]);
+
+  // SystemAudioStore, NotificationStore, SteamClient.Window, Storage, key/gameAction events
+  assert.equal(window.SystemAudioStore.activeOutputDevice, "HDMI");
+  assert.deepEqual([...window.SystemAudioStore.outputDevices], ["HDMI", "Headphones"]);
+  assert.equal(window.SystemAudioStore.volume, 0.75);
+  assert.equal(window.SystemAudioStore.muted, false);
+  assert.deepEqual([...window.NotificationStore.m_rgNotificationToasts], []);
+  assert.equal(window.NotificationStore.BHasUnseenNotifications(), false);
+  const dims = await SteamClient.Window.GetWindowDimensions();
+  assert.ok(dims.width > 0 && dims.height > 0);
+  assert.equal(await SteamClient.Window.IsWindowMinimized(), false);
+
+  const subKey = SteamClient.System.ReportSystemKeyEvents(() => {});
+  const subStart = SteamClient.Apps.RegisterForGameActionStart(() => {});
+  const subEnd = SteamClient.Apps.RegisterForGameActionEnd(() => {});
+  subKey.unregister();
+  subStart.unregister();
+  subEnd.unregister();
+
+  services.dispose();
+  assert.equal(window.SystemAudioStore, undefined);
+  assert.equal(window.NotificationStore, undefined);
+});

@@ -548,3 +548,167 @@ test("DKY-02 wires installLoopbackFetch, forwards http_chunk/http_close bridge f
   assert.equal(env.__httpDisposed, true, "dispose() must call httpFetch.dispose()");
   assert.equal(env.__wsDisposed, true, "dispose() must call transport.dispose()");
 });
+
+test("B2 legacy API v0 kwargs route with legacy:true while API v2 keeps positional arrays", async t => {
+  let capturedServerApi = null;
+  const {bridge, api, env, sent} = await bootHost(t, {
+    pluginFactory: () => serverAPI => {
+      capturedServerApi = serverAPI;
+      return {content: "ok"};
+    },
+  });
+
+  // Legacy v0 callPluginMethod / callServerMethod send legacy: true + object args
+  const pLegacy1 = capturedServerApi.callPluginMethod("set_profile", {name: "balanced", tdp: 15});
+  const reqLegacy1 = sent("call").at(-1);
+  assert.equal(reqLegacy1.method, "set_profile");
+  assert.equal(reqLegacy1.legacy, true);
+  assert.deepEqual(reqLegacy1.args, {name: "balanced", tdp: 15});
+  bridge.reply({id: reqLegacy1.id, result: {ok: true}});
+  assert.deepEqual({...await pLegacy1}, {ok: true});
+
+  const pLegacy2 = env.DeckyPluginLoader.callServerMethod("get_state", {verbose: true});
+  const reqLegacy2 = sent("call").at(-1);
+  assert.equal(reqLegacy2.method, "get_state");
+  assert.equal(reqLegacy2.legacy, true);
+  assert.deepEqual(reqLegacy2.args, {verbose: true});
+  bridge.reply({id: reqLegacy2.id, result: {ready: true}});
+  assert.deepEqual({...await pLegacy2}, {ready: true});
+
+  // API v2 call keeps positional array args and omits legacy
+  const pV2 = api.call("v2_method", "a", 2);
+  const reqV2 = sent("call").at(-1);
+  assert.equal(reqV2.method, "v2_method");
+  assert.equal("legacy" in reqV2, false);
+  assert.deepEqual(reqV2.args, ["a", 2]);
+  bridge.reply({id: reqV2.id, result: 42});
+  assert.equal(await pV2, 42);
+});
+
+test("B2 injectCssIntoTab and removeCssFromTab manage bounded style tags and clean up on dispose", async t => {
+  const {bridge, api, document} = await bootHost(t);
+  const id1 = await api.injectCssIntoTab("QuickAccess", ".a{color:red}");
+  const id2 = await api.injectCssIntoTab("SP", ".b{color:blue}");
+  assert.ok(typeof id1 === "string" && id1.startsWith("decky-css-"));
+  assert.ok(typeof id2 === "string" && id2 !== id1);
+  const styleNodes = document.head.querySelectorAll("style").filter(el => el.getAttribute("data-decky-css-id"));
+  assert.equal(styleNodes.length, 2);
+  assert.equal(styleNodes[0].getAttribute("data-decky-css-id"), id1);
+  assert.equal(styleNodes[0].textContent, ".a{color:red}");
+
+  // Wrong tab cannot remove another tab's style
+  assert.equal(await api.removeCssFromTab("SP", id1), false);
+  assert.equal(await api.removeCssFromTab("QuickAccess", id1), true);
+  assert.equal(document.head.querySelectorAll("style").filter(el => el.getAttribute("data-decky-css-id")).length, 1);
+
+  // Unsupported tab rejects
+  await assert.rejects(() => api.injectCssIntoTab("OtherTab", "body{}"), /not available/);
+
+  // Dispose removes remaining injected stylesheets
+  bridge.dispose();
+  assert.equal(document.head.querySelectorAll("style").filter(el => el.getAttribute("data-decky-css-id")).length, 0);
+});
+
+test("B2 ToastHost FIFO queue supports critical, logo, className and sequential advancement", async t => {
+  const scheduled = [];
+  const {api, env, rootEl} = await bootHost(t, {
+    customSetTimeout(fn, ms) {
+      if (typeof ms === "number" && ms >= 500) {
+        scheduled.push({fn, ms});
+        return {unref() {}};
+      }
+      return setTimeout(fn, ms);
+    },
+    customClearTimeout(id) {
+      if (id && typeof id.unref === "function") return;
+      clearTimeout(id);
+    },
+  });
+
+  const h1 = api.toaster.toast({
+    title: "First",
+    body: "Normal",
+    logo: env.React.createElement("span", {className: "logo-badge"}, "L"),
+    className: "custom-toast",
+    duration: 2000,
+  });
+  api.toaster.toast({
+    title: "Second",
+    body: "Critical alert",
+    critical: true,
+    duration: 3000,
+  });
+  await settle();
+
+  const firstEl = rootEl.querySelector(".aurora-toast");
+  assert.ok(firstEl);
+  assert.equal(firstEl.querySelector(".aurora-toast-title")?.textContent, "First");
+  assert.equal(firstEl.querySelector(".aurora-toast-logo")?.textContent, "L");
+  assert.ok(firstEl.className.includes("custom-toast"));
+  assert.equal(firstEl.getAttribute("role"), "status");
+
+  h1.dismiss();
+  await settle();
+  const secondEl = rootEl.querySelector(".aurora-toast");
+  assert.ok(secondEl, "second queued toast must appear after first dismisses");
+  assert.equal(secondEl.querySelector(".aurora-toast-title")?.textContent, "Second");
+  assert.ok(secondEl.className.includes("aurora-toast-critical"));
+  assert.equal(secondEl.getAttribute("role"), "alert");
+});
+
+test("B2 routerHook supports :param matching, useParams() and addPatch/removePatch execution", async t => {
+  const {api, env, rootEl} = await bootHost(t, {
+    pluginFactory: env => api => {
+      const {React, DFL} = env;
+      function ItemPage() {
+        const params = DFL.useParams();
+        return React.createElement("div", {className: "item-view"}, `item=${params.id}`);
+      }
+      api.routerHook.addRoute("/item/:id", ItemPage);
+      return {content: React.createElement("div", {className: "home-view"}, "Home")};
+    },
+  });
+
+  env.Router.Navigate("/item/42");
+  assert.equal(rootEl.querySelector(".item-view")?.textContent, "item=42");
+
+  const patchFn = api.routerHook.addPatch("/item/:id", props => ({
+    ...props,
+    children: env.React.createElement("div", {className: "patched-wrap"}, props.children, env.React.createElement("span", {className: "patch-tag"}, "+patched")),
+  }));
+  assert.equal(rootEl.querySelector(".patch-tag")?.textContent, "+patched");
+  assert.equal(rootEl.querySelector(".item-view")?.textContent, "item=42");
+
+  env.Router.Navigate("/item/99");
+  assert.equal(rootEl.querySelector(".item-view")?.textContent, "item=99");
+  assert.equal(rootEl.querySelector(".patch-tag")?.textContent, "+patched");
+
+  api.routerHook.removePatch("/item/:id", patchFn);
+  assert.equal(rootEl.querySelector(".patch-tag"), null);
+});
+
+test("B2 fetchNoCors decodes bodyBase64 for arrayBuffer, blob, text and clone", async t => {
+  const {bridge, api, sent} = await bootHost(t);
+  const pending = api.fetchNoCors("https://example.test/icon.png");
+  const req = sent("service").at(-1);
+  // Base64 for bytes [0x89, 0x50, 0x4e, 0x47] ("‰PNG")
+  bridge.reply({
+    id: req.id,
+    result: {
+      status: 200,
+      headers: {"Content-Type": "image/png"},
+      body: "iVBORw==",
+      bodyBase64: true,
+    },
+  });
+  const resp = await pending;
+  assert.equal(resp.ok, true);
+  assert.equal(resp.bodyBase64, true);
+  const buf = await resp.arrayBuffer();
+  assert.deepEqual([...new Uint8Array(buf)], [0x89, 0x50, 0x4e, 0x47]);
+  const cloned = resp.clone();
+  const clonedBuf = await cloned.arrayBuffer();
+  assert.deepEqual([...new Uint8Array(clonedBuf)], [0x89, 0x50, 0x4e, 0x47]);
+  const blob = await resp.blob();
+  assert.ok(blob);
+});

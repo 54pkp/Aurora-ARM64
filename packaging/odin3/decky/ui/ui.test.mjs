@@ -219,7 +219,8 @@ test("public entry points and shared controls are available to a synthetic modul
   assert.equal(document.body.textContent, "设置预览");
   assert.equal(document.querySelector("." + api.staticClasses.PanelSectionTitle).textContent, "设置");
   assert.ok(api.findClassModule(m => m.TabRowTabs && m.TabContentsScroll));
-  assert.equal(api.findModuleExport(() => true), undefined);
+  assert.equal(api.findModuleExport(() => false), undefined);
+  assert.equal(api.findModuleExport(exp => exp === api.ModalPosition), api.ModalPosition);
   assert.ok(Array.isArray(api.classMap));
   assert.ok(api.classMap.includes(api.gamepadDialogClasses));
   assert.ok(api.classMap.includes(api.gamepadSliderClasses));
@@ -2436,4 +2437,60 @@ test("style.css binds theme tokens on zero-specificity :where(:root) and styles 
   assert.match(css, /\.aurora-toast\b/);
   assert.match(css, /\.aurora-toast-clickable\b[\s\S]*min-height:\s*44px/);
   assert.match(css, /\.FullWidthFieldScope[\s\S]*max-width:\s*none/);
+});
+
+test("B2 synthetic webpack module finder, findSP, ModalResult.Update and new @decky/ui components", async t => {
+  const ui = setup(t);
+  const {api, h, mount, document} = ui;
+
+  // findSP returns window/globalThis
+  assert.equal(typeof api.findSP, "function");
+  assert.ok(api.findSP());
+
+  // New Steam class-name maps exist on DFL and are discoverable via findModule/findAllModules
+  for (const mapName of [
+    "quickAccessControlsClasses", "quickAccessMenuClasses", "gamepadTabbedPageClasses",
+    "appDetailsClasses", "libraryAssetImageClasses", "playSectionClasses",
+  ]) {
+    assert.ok(api[mapName] && typeof api[mapName] === "object", mapName);
+    assert.equal(api.findModule(m => m === api[mapName]), api[mapName], "findModule " + mapName);
+  }
+  assert.ok(api.findAllModules(m => m && typeof m.PanelSection === "string").length >= 2);
+  assert.equal(api.findModuleChild(m => typeof m?.ModalPosition === "function" && m.ModalPosition), api.ModalPosition);
+  assert.equal(api.findModuleChild(m => m?.SimpleModal), api.SimpleModal);
+  assert.equal(api.findModuleChild(m => m?.Router), api.Router);
+  assert.equal(api.findModuleExport(exp => exp === api.ControlsList), api.ControlsList);
+  assert.ok(api.findModuleByExport(exp => exp === api.SimpleModal));
+
+  // New components render cleanly
+  mount(h(api.ModalPosition, {className: "pos-test"},
+    h(api.SimpleModal, null,
+      h(api.DialogSubHeader, null, "Sub"),
+      h(api.DialogLabel, null, "Lbl"),
+      h(api.DialogBodyText, null, "BodyText"),
+      h(api.ControlsList, {spacing: "standard"},
+        h(api.DialogButton, null, "Go"),
+      ),
+    ),
+  ));
+  const posEl = document.querySelector(".dfl-modal-position");
+  assert.ok(posEl && posEl.matches(".pos-test"));
+  assert.ok(document.querySelector(".dfl-simple-modal"));
+  assert.equal(document.querySelector(".dfl-subheader")?.textContent, "Sub");
+  assert.equal(document.querySelector(".dfl-label")?.textContent, "Lbl");
+  assert.equal(document.querySelector(".dfl-body-text")?.textContent, "BodyText");
+  assert.ok(document.querySelector(".dfl-controls"));
+
+  // ModalResult.Update(newEl) swaps modal content in place
+  ui.setView(true);
+  const modal = api.showModal(h(api.ModalRoot, null, h(api.DialogBody, null, "Step 1")));
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.ok(document.body.textContent.includes("Step 1"));
+  assert.equal(typeof modal.Update, "function");
+  modal.Update(h(api.ModalRoot, null, h(api.DialogBody, null, "Step 2")));
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.ok(document.body.textContent.includes("Step 2"));
+  assert.ok(!document.body.textContent.includes("Step 1"));
+  modal.Close();
+  await new Promise(resolve => setTimeout(resolve, 25));
 });

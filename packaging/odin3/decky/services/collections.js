@@ -74,6 +74,7 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
   function open({id, name, members}, readOnlyRow = false) {
     const source = records;
     const staged = new Set();
+    const removed = new Set();
     let currentId = id;
     let currentMembers = members;
     function current() {
@@ -86,7 +87,7 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
       apps: Object.freeze({
         has(value) {
           current();
-          return currentMembers.has(value) || staged.has(value);
+          return !removed.has(value) && (currentMembers.has(value) || staged.has(value));
         },
       }),
       AddApps(additions) {
@@ -100,11 +101,32 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
           if (!parsed) throw bridge.failure("collectionStore.AddApps");
           validated.push(parsed);
         }
-        const combined = new Set([...currentMembers, ...staged, ...validated]);
+        const combined = new Set([...currentMembers, ...staged]);
+        for (const idToDrop of removed) combined.delete(idToDrop);
+        for (const parsed of validated) combined.add(parsed);
         if (combined.size > MAX_SYNC_APPIDS) {
           throw bridge.failure("collectionStore.AddApps");
         }
-        for (const parsed of validated) staged.add(parsed);
+        for (const parsed of validated) {
+          removed.delete(parsed);
+          staged.add(parsed);
+        }
+      },
+      RemoveApps(removals) {
+        current();
+        if (readOnlyRow || !canWrite() || !Array.isArray(removals)) {
+          throw bridge.failure("collectionStore.RemoveApps");
+        }
+        const validated = [];
+        for (const item of removals) {
+          const parsed = extractAppId(item);
+          if (!parsed) throw bridge.failure("collectionStore.RemoveApps");
+          validated.push(parsed);
+        }
+        for (const parsed of validated) {
+          staged.delete(parsed);
+          removed.add(parsed);
+        }
       },
       async Save() {
         current();
@@ -112,7 +134,7 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
         if (readOnlyRow || !canWrite() || !cleanName) {
           throw bridge.failure("collectionStore.Save");
         }
-        const appids = [...new Set([...currentMembers, ...staged])];
+        const appids = [...new Set([...currentMembers, ...staged])].filter(id => !removed.has(id));
         if (appids.length > MAX_SYNC_APPIDS) {
           throw bridge.failure("collectionStore.Save");
         }
@@ -133,6 +155,7 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
         }
         currentMembers = new Set(appids);
         staged.clear();
+        removed.clear();
         if (currentId !== undefined && records) {
           records.set(currentId, {id: currentId, name: cleanName, members: currentMembers});
         }
@@ -144,6 +167,12 @@ export function createCollections(bridge, apps, scope, hasLogin = () => false) {
   const store = bridge.api("collectionStore", {
     get allGamesCollection() {
       return (records || (scope === undefined && hasLogin())) && apps.loaded ? {allApps: apps.all()} : undefined;
+    },
+    get userCollections() {
+      return records ? Object.freeze([...records.values()].map(row => open(row))) : Object.freeze([]);
+    },
+    get allCollections() {
+      return records ? Object.freeze([...records.values()].map(row => open(row))) : Object.freeze([]);
     },
     GetCollection(id) {
       const row = ready().get(id);
