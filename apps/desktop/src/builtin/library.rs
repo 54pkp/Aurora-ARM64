@@ -204,6 +204,11 @@ struct CustomGame {
     // This is not permission to share a title with plugins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prefix_owner: Option<SteamId>,
+    /// Signed-in SteamID that owns this Aurora-managed non-Steam shortcut.
+    /// `None` only for legacy unscoped entries (migrated on sign-in) or
+    /// unauthenticated/offline sessions. Never written to Steam's `shortcuts.vdf`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_account_id: Option<SteamId>,
     /// Optional local custom cover image path, stored strictly in Aurora's
     /// local metadata (never written back to Steam's `shortcuts.vdf`, and
     /// preserved on idempotent re-import).
@@ -219,7 +224,14 @@ struct CustomGame {
 
 impl CustomGame {
     fn key(&self) -> egui::Id {
-        egui::Id::unique(("aurora-shortcut", &self.exe, &self.args, &self.start_dir, self.steam_app_id))
+        egui::Id::unique((
+            "aurora-shortcut",
+            self.owner_account_id,
+            &self.exe,
+            &self.args,
+            &self.start_dir,
+            self.steam_app_id,
+        ))
     }
 
     fn matches_shortcut(&self, s: &local::shortcuts::Shortcut) -> bool {
@@ -905,8 +917,12 @@ impl Extension for Library {
                 }
                 if self.account != Some(*steam_id) {
                     self.cancel_shortcut_dialogs();
+                    self.custom_selected = None;
                 }
                 self.account = Some(*steam_id);
+                if *steam_id != 0 && ctx.state.account != "demo" {
+                    self.migrate_legacy_shortcuts(*steam_id);
+                }
                 self.collections_loaded = false;
                 self.send_cloud_settings(ctx);
                 if !client::STANDALONE_ARM || (*steam_id != 0 && ctx.state.online() && ctx.state.account != "demo") {
@@ -917,6 +933,8 @@ impl Extension for Library {
             }
             client::Event::LoggedOut { .. } => {
                 self.cancel_shortcut_dialogs();
+                self.custom_selected = None;
+                self.account = None;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
                     self.builds.clear();
@@ -2837,15 +2855,16 @@ impl Library {
             return Vec::new();
         }
         Self::account_shortcuts(ctx).into_iter().map(|s| {
-            let new = !self.custom.iter().any(|c| c.already_imported(&s));
+            let new = !self.custom.iter().any(|c| self.shortcut_belongs_to_active_account(c) && c.already_imported(&s));
             (s, new)
         }).collect()
     }
 
     pub(crate) fn import_shortcuts(&mut self, picks: Vec<local::shortcuts::Shortcut>) -> usize {
+        let owner = self.active_shortcut_owner();
         let before = self.custom.len();
         for s in picks {
-            if self.custom.iter().any(|c| c.already_imported(&s)) {
+            if self.custom.iter().any(|c| self.shortcut_owned_by(c, owner) && c.already_imported(&s)) {
                 continue;
             }
             self.custom.push(CustomGame {
@@ -2854,8 +2873,9 @@ impl Library {
                 args: s.launch_options,
                 start_dir: s.start_dir,
                 steam_app_id: (s.app_id != 0).then_some(s.app_id),
-                prefix_owner: self.account.filter(|&owner| client::STANDALONE_ARM && owner != 0 && s.app_id != 0 && (s.hidden || s.name.trim().is_empty())),
-                visible_import_owner: self.account.filter(|&owner| owner != 0 && !s.hidden && !s.name.trim().is_empty()),
+                prefix_owner: owner.filter(|_| client::STANDALONE_ARM && s.app_id != 0 && (s.hidden || s.name.trim().is_empty())),
+                visible_import_owner: owner.filter(|_| !s.hidden && !s.name.trim().is_empty()),
+                owner_account_id: owner,
                 custom_cover: (!s.icon.trim().is_empty()).then_some(s.icon),
                 tags: Vec::new(),
                 collections: Vec::new(),
@@ -2904,7 +2924,9 @@ impl Library {
             self.importing = None;
             return;
         }
-        let available = |s: &local::shortcuts::Shortcut| !self.custom.iter().any(|c| c.already_imported(s));
+        let available = |s: &local::shortcuts::Shortcut| {
+            !self.custom.iter().any(|c| self.shortcut_belongs_to_active_account(c) && c.already_imported(s))
+        };
         let mut close = false;
         let mut go = false;
         ui::widgets::modal(ui.ctx(), egui::Id::unique("import-shortcuts")).show(ui.ctx(), |ui| {
@@ -3290,9 +3312,46 @@ impl Library {
         self.importing_rx = None;
     }
 
+    fn active_shortcut_owner(&self) -> Option<SteamId> {
+        self.account.filter(|&id| id != 0)
+    }
+
+    fn shortcut_owned_by(&self, game: &CustomGame, owner: Option<SteamId>) -> bool {
+        match owner.filter(|&id| id != 0) {
+            Some(acct) => game.owner_account_id == Some(acct),
+            None => game.owner_account_id.is_none(),
+        }
+    }
+
+    fn shortcut_belongs_to_active_account(&self, game: &CustomGame) -> bool {
+        self.shortcut_owned_by(game, self.active_shortcut_owner())
+    }
+
+    /// Migrate legacy unscoped `CustomGame` entries (`owner_account_id == None`)
+    /// to their recorded import owner or the first signed-in non-demo account.
+    /// Persisted strictly in Aurora's own store (never writes `shortcuts.vdf`).
+    fn migrate_legacy_shortcuts(&mut self, steam_id: SteamId) {
+        if steam_id == 0 {
+            return;
+        }
+        for game in &mut self.custom {
+            if game.owner_account_id.is_none() {
+                game.owner_account_id = game
+                    .visible_import_owner
+                    .or(game.prefix_owner)
+                    .filter(|&id| id != 0)
+                    .or(Some(steam_id));
+            }
+        }
+    }
+
     fn matching_shortcuts(&self) -> Vec<usize> {
         let query = crate::bigpicture::LibraryQuery::new(&self.search);
-        self.custom.iter().enumerate().filter_map(|(i, g)| query.matches(&g.name).then_some(i)).collect()
+        self.custom
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| (self.shortcut_belongs_to_active_account(g) && query.matches(&g.name)).then_some(i))
+            .collect()
     }
 
     fn save_shortcut(&mut self, mut game: CustomGame) -> Result<usize, &'static str> {
@@ -3304,12 +3363,23 @@ impl Library {
             let validated = local::shortcuts::validate_cover_path(raw_cover)?;
             game.custom_cover = validated.map(|p| p.to_string_lossy().into_owned());
         }
+        let owner = self.active_shortcut_owner();
+        game.owner_account_id = owner;
         let target = self.editing_shortcut.map(|(i, _)| i);
-        if self.custom.iter().enumerate().any(|(i, g)| Some(i) != target && g.key() == game.key()) {
+        if self.custom.iter().enumerate().any(|(i, g)| {
+            Some(i) != target && self.shortcut_owned_by(g, owner) && g.key() == game.key()
+        }) {
             return Err(t!("Already imported"));
         }
         if let Some((index, original)) = self.editing_shortcut {
-            let previous = self.custom.get_mut(index).filter(|g| g.key() == original).ok_or(t!("No matching games"))?;
+            let previous = self
+                .custom
+                .get_mut(index)
+                .filter(|g| g.key() == original && match owner {
+                    Some(acct) => g.owner_account_id == Some(acct),
+                    None => g.owner_account_id.is_none(),
+                })
+                .ok_or(t!("No matching games"))?;
             if self.running_shortcuts.lock().unwrap().contains_key(&original) {
                 return Err(t!("Running"));
             }
@@ -3333,7 +3403,11 @@ impl Library {
     pub(crate) fn imported_shortcut_names(&self, owner: SteamId) -> impl Iterator<Item = (AppId, &str)> + '_ {
         self.custom.iter().filter_map(move |game| {
             let id = game.steam_app_id?;
-            (owner != 0 && self.account == Some(owner) && game.visible_import_owner == Some(owner) && self.visible_to_plugins(id))
+            (owner != 0
+                && self.account == Some(owner)
+                && game.owner_account_id == Some(owner)
+                && game.visible_import_owner == Some(owner)
+                && self.visible_to_plugins(id))
                 .then_some((id, game.name.as_str()))
         })
     }
@@ -3357,27 +3431,50 @@ impl Library {
     }
 
     pub(crate) fn shortcut_count(&self) -> usize {
-        self.custom.len()
+        self.custom.iter().filter(|g| self.shortcut_belongs_to_active_account(g)).count()
     }
 
-    pub(crate) fn shortcut_rows(&mut self, _ctx: &Ctx) -> Vec<ShortcutRow> {
+    pub(crate) fn shortcut_rows(&mut self, ctx: &Ctx) -> Vec<ShortcutRow> {
+        if ctx.state.account == "demo" {
+            return Vec::new();
+        }
+        if ctx.state.steam_id != 0 && self.account.is_some_and(|a| a != ctx.state.steam_id) {
+            return Vec::new();
+        }
+        let owner = if ctx.state.steam_id != 0 {
+            Some(ctx.state.steam_id)
+        } else {
+            self.active_shortcut_owner()
+        };
         let running = self.running_shortcuts.lock().unwrap();
-        self.custom.iter().map(|g| {
-            let key = g.key();
-            ShortcutRow {
-                key,
-                name: g.name.clone(),
-                running: running.contains_key(&key),
-                custom_cover: local::shortcuts::resolve_cover_url(g.custom_cover.as_deref()),
-            }
-        }).collect()
+        self.custom
+            .iter()
+            .filter(|g| self.shortcut_owned_by(g, owner))
+            .map(|g| {
+                let key = g.key();
+                ShortcutRow {
+                    key,
+                    name: g.name.clone(),
+                    running: running.contains_key(&key),
+                    custom_cover: local::shortcuts::resolve_cover_url(g.custom_cover.as_deref()),
+                }
+            })
+            .collect()
     }
 
     /// Set, change, or clear (`None` / empty) a custom cover image path for an
     /// Aurora-managed non-Steam shortcut. Stored strictly in Aurora's local
     /// metadata; never mutates Steam's `shortcuts.vdf`.
     pub(crate) fn set_shortcut_cover(&mut self, key: egui::Id, raw_path: Option<&str>) -> Result<Option<String>, &'static str> {
-        let entry = self.custom.iter_mut().find(|g| g.key() == key).ok_or(t!("No matching games"))?;
+        let owner = self.active_shortcut_owner();
+        let entry = self
+            .custom
+            .iter_mut()
+            .find(|g| match owner {
+                Some(acct) => g.owner_account_id == Some(acct),
+                None => g.owner_account_id.is_none(),
+            } && g.key() == key)
+            .ok_or(t!("No matching games"))?;
         let next = match raw_path {
             None => None,
             Some(raw) => local::shortcuts::validate_cover_path(raw)?.map(|p| p.to_string_lossy().into_owned()),
@@ -3403,16 +3500,21 @@ impl Library {
         Some((&game.exe, game.steam_app_id.filter(|&id| id != 0)?))
     }
 
-    pub(crate) fn request_shortcut(&mut self, key: egui::Id, ctx: &egui::Context, _cx: &Ctx) -> Result<(), String> {
+    pub(crate) fn request_shortcut(&mut self, key: egui::Id, ctx: &egui::Context, cx: &Ctx) -> Result<(), String> {
+        if cx.state.account == "demo"
+            || (cx.state.steam_id != 0 && self.account.is_some_and(|a| a != cx.state.steam_id))
+        {
+            return Err(t!("No matching games").to_string());
+        }
         if self.prefix_choice.is_some() {
             return Ok(());
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if self.can_import_shortcuts(_cx)
-            && let Some((exe, id)) = self.prefix_entry(key, _cx.state.steam_id)
+        if self.can_import_shortcuts(cx)
+            && let Some((exe, id)) = self.prefix_entry(key, cx.state.steam_id)
             && client::previous_shortcut_prefix(exe, id)
         {
-            self.prefix_choice = Some((_cx.state.steam_id, key));
+            self.prefix_choice = Some((cx.state.steam_id, key));
             ctx.request_repaint();
             return Ok(());
         }
@@ -3459,7 +3561,11 @@ impl Library {
     fn launch_shortcut(&mut self, key: egui::Id, ctx: &egui::Context) -> Result<(), String> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SERIAL: AtomicU64 = AtomicU64::new(1);
-        let game = self.custom.iter().find(|g| g.key() == key).ok_or_else(|| t!("No matching games").to_string())?;
+        let game = self
+            .custom
+            .iter()
+            .find(|g| self.shortcut_belongs_to_active_account(g) && g.key() == key)
+            .ok_or_else(|| t!("No matching games").to_string())?;
         if self.running_shortcuts.lock().unwrap().contains_key(&key) {
             return Err(t!("Running").to_string());
         }
@@ -3490,7 +3596,12 @@ impl Library {
     }
 
     fn custom_page(&mut self, i: usize, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let Some(g) = self.custom.get(i).cloned() else {
+        let Some(g) = self
+            .custom
+            .get(i)
+            .filter(|g| self.shortcut_belongs_to_active_account(g))
+            .cloned()
+        else {
             self.custom_selected = None;
             return;
         };
@@ -3540,7 +3651,9 @@ impl Library {
             });
         });
         if remove {
-            self.custom.remove(i);
+            if self.custom.get(i).is_some_and(|g| self.shortcut_belongs_to_active_account(g)) {
+                self.custom.remove(i);
+            }
             self.custom_selected = None;
         }
     }
@@ -7399,8 +7512,10 @@ mod themed_library_tests {
         assert_eq!(lib.custom[1].visible_import_owner, None);
         assert_eq!(lib.prefix_entry(lib.custom[1].key(), 42).unwrap().1, 22);
         lib.account = Some(7);
-        assert_eq!(lib.import_shortcuts(vec![pick(22, false)]), 0);
+        assert_eq!(lib.import_shortcuts(vec![pick(22, false)]), 1);
         assert!(lib.prefix_entry(lib.custom[1].key(), 7).is_none());
+        assert_eq!(lib.custom[1].owner_account_id, Some(42));
+        assert_eq!(lib.custom[2].owner_account_id, Some(7));
     }
 
     #[test]
@@ -7539,6 +7654,93 @@ mod themed_library_tests {
         assert_eq!(restored[0].custom_cover, Some(cover_a.to_string_lossy().into_owned()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_account_shortcut_isolation_and_legacy_migration() {
+        let mut library = Library::default();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let local = local::LocalState::default();
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let egui = egui::Context::default();
+
+        // Legacy saved payload without owner_account_id deserializes cleanly.
+        let legacy_json = r#"{"custom":[
+            {"name":"Legacy Unscoped","exe":"/games/legacy.sh"},
+            {"name":"Legacy Imported A","exe":"/games/import_a.sh","steam_app_id":9001,"visible_import_owner":101}
+        ]}"#;
+        library.load(legacy_json);
+        assert_eq!(library.custom.len(), 2);
+        assert_eq!(library.custom[0].owner_account_id, None);
+        assert_eq!(library.custom[1].owner_account_id, None);
+
+        // First sign-in as Account A (101) claims unscoped legacy entries and preserves provenance.
+        let mut state_a = client::State::default();
+        let login_a = client::Event::LoggedIn { steam_id: 101, account: "acct_a".into() };
+        state_a.apply(&login_a);
+        let key_a_added;
+        {
+            let mut ctx = Ctx::new(&state_a, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.on_event(&login_a, &mut ctx);
+            assert_eq!(library.custom[0].owner_account_id, Some(101));
+            assert_eq!(library.custom[1].owner_account_id, Some(101));
+            assert_eq!(library.shortcut_count(), 2);
+            assert_eq!(library.shortcut_rows(&ctx).len(), 2);
+
+            let idx = library
+                .save_shortcut(CustomGame { name: "A Exclusive".into(), exe: "/games/a_only.sh".into(), ..Default::default() })
+                .unwrap();
+            assert_eq!(library.custom[idx].owner_account_id, Some(101));
+            key_a_added = library.custom[idx].key();
+            assert_eq!(library.shortcut_count(), 3);
+        }
+
+        // Switch to Account B (202): Account A's shortcuts are invisible and cannot be launched, edited, or re-covered.
+        let mut state_b = client::State::default();
+        let login_b = client::Event::LoggedIn { steam_id: 202, account: "acct_b".into() };
+        state_b.apply(&login_b);
+        {
+            let mut ctx = Ctx::new(&state_b, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.on_event(&login_b, &mut ctx);
+            assert_eq!(library.shortcut_count(), 0);
+            assert!(library.shortcut_rows(&ctx).is_empty());
+            assert!(library.matching_shortcuts().is_empty());
+            assert!(library.launch_shortcut(key_a_added, &egui).is_err());
+            assert!(library.request_shortcut(key_a_added, &egui, &ctx).is_err());
+            assert!(library.set_shortcut_cover(key_a_added, None).is_err());
+
+            // Account B can add its own shortcut with the exact same exe path without colliding with Account A.
+            let idx_b = library
+                .save_shortcut(CustomGame { name: "B Copy".into(), exe: "/games/a_only.sh".into(), ..Default::default() })
+                .unwrap();
+            assert_eq!(library.custom[idx_b].owner_account_id, Some(202));
+            assert_ne!(library.custom[idx_b].key(), key_a_added);
+            assert_eq!(library.shortcut_count(), 1);
+            assert_eq!(library.shortcut_rows(&ctx).len(), 1);
+            assert_eq!(library.shortcut_rows(&ctx)[0].name, "B Copy");
+        }
+
+        // Logging out hides both accounts' scoped shortcuts.
+        {
+            let mut ctx = Ctx::new(&state_b, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.on_event(&client::Event::LoggedOut { reason: String::new() }, &mut ctx);
+            assert_eq!(library.account, None);
+            assert_eq!(library.shortcut_count(), 0);
+        }
+
+        // Re-signing in as Account A restores only Account A's 3 shortcuts.
+        {
+            let mut ctx = Ctx::new(&state_a, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            library.on_event(&login_a, &mut ctx);
+            assert_eq!(library.shortcut_count(), 3);
+            let names: Vec<String> = library.shortcut_rows(&ctx).into_iter().map(|r| r.name).collect();
+            assert!(names.contains(&"Legacy Unscoped".to_string()));
+            assert!(names.contains(&"A Exclusive".to_string()));
+            assert!(!names.contains(&"B Copy".to_string()));
+        }
     }
 
     #[test]

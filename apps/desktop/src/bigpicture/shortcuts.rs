@@ -9,8 +9,397 @@ use egui::{Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
 use local::shortcuts::Shortcut;
-use std::path::{Path, PathBuf};
+use sha2::{Digest as _, Sha256};
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
 use ui::icons;
+
+/// Raster image extensions browsable by the gamepad-native Custom Cover picker.
+const COVER_BROWSER_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+/// Maximum accepted cover image size (8 MiB).
+const MAX_COVER_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+/// System and hardware-sensitive prefixes unconditionally denied by the cover browser.
+const DENIED_COVER_PREFIXES: &[&str] = &["/run/vela-npu/power", "/proc", "/sys", "/dev", "/etc"];
+
+fn is_denied_cover_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') {
+        return true;
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return true;
+    }
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("shortcuts.vdf"))
+    {
+        return true;
+    }
+    let normalized = raw.replace('\\', "/");
+    DENIED_COVER_PREFIXES.iter().any(|prefix| {
+        normalized == *prefix
+            || normalized
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn is_steam_grid_or_vdf_path(path: &Path) -> bool {
+    let normalized = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    normalized.ends_with("/shortcuts.vdf")
+        || normalized.contains("/userdata/") && normalized.contains("/config/grid")
+}
+
+fn has_allowed_cover_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| COVER_BROWSER_EXTENSIONS.iter().any(|a| a.eq_ignore_ascii_case(ext)))
+}
+
+fn valid_cover_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some("jpg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CoverRoot {
+    label: String,
+    path: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+struct CoverEntry {
+    name: String,
+    path: PathBuf,
+    is_dir: bool,
+    preview_url: Option<String>,
+}
+
+fn discover_cover_roots() -> Vec<CoverRoot> {
+    let mut roots = Vec::new();
+    let home = {
+        #[cfg(windows)]
+        {
+            std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()).map(PathBuf::from)
+        }
+        #[cfg(not(windows))]
+        {
+            std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+        }
+    };
+    if let Some(home_dir) = home
+        && let Ok(canon) = std::fs::canonicalize(&home_dir)
+        && !is_denied_cover_path(&canon)
+        && canon.is_dir()
+    {
+        roots.push(CoverRoot { label: t!("Home").to_string(), path: canon });
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut media_bases = Vec::new();
+        if let Some(user) = std::env::var_os("USER")
+            .or_else(|| std::env::var_os("LOGNAME"))
+            .and_then(|u| u.into_string().ok())
+            .filter(|u| !u.is_empty() && !u.contains('/') && !u.contains('\0') && u != "." && u != "..")
+        {
+            media_bases.push(PathBuf::from("/run/media").join(user));
+        }
+        media_bases.push(PathBuf::from("/mnt"));
+
+        for base in media_bases {
+            let Ok(rd) = std::fs::read_dir(&base) else { continue };
+            let mut subdirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            subdirs.sort();
+            for sub in subdirs {
+                let Ok(meta) = std::fs::symlink_metadata(&sub) else { continue };
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    continue;
+                }
+                let Ok(canon) = std::fs::canonicalize(&sub) else { continue };
+                if is_denied_cover_path(&canon) || roots.iter().any(|r| r.path == canon) {
+                    continue;
+                }
+                if std::fs::read_dir(&canon).is_err() {
+                    continue;
+                }
+                let label = sub
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| canon.display().to_string());
+                roots.push(CoverRoot { label, path: canon });
+            }
+        }
+    }
+
+    roots
+}
+
+fn aurora_custom_covers_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .filter(|v| !v.is_empty())
+            .map(|dir| PathBuf::from(dir).join("aurora").join("custom-covers"))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(data).join("aurora").join("custom-covers"));
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| PathBuf::from(home).join(".local").join("share").join("aurora").join("custom-covers"))
+    }
+}
+
+fn path_within_roots(canonical: &Path, allowed_roots: &[PathBuf]) -> bool {
+    allowed_roots.iter().any(|root| canonical.starts_with(root))
+}
+
+fn ancestors_have_symlink(path: &Path, root: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return true;
+    };
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if !meta.file_type().is_symlink() => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn validate_cover_browser_dir(dir: &Path, allowed_roots: &[PathBuf]) -> Result<PathBuf, &'static str> {
+    if is_denied_cover_path(dir) || !dir.is_absolute() {
+        return Err("Invalid cover image path.");
+    }
+    let meta = std::fs::symlink_metadata(dir).map_err(|_| "Invalid cover image path.")?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err("Invalid cover image path.");
+    }
+    let canon = std::fs::canonicalize(dir).map_err(|_| "Invalid cover image path.")?;
+    if is_denied_cover_path(&canon) || !path_within_roots(&canon, allowed_roots) {
+        return Err("Invalid cover image path.");
+    }
+    Ok(canon)
+}
+
+fn open_cover_image_nofollow(path: &Path) -> Result<std::fs::File, &'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|_| "Invalid cover image path.")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::fs::File::open(path).map_err(|_| "Cover image file not found.")
+    }
+}
+
+fn read_and_validate_cover_image(path: &Path, allowed_roots: &[PathBuf]) -> Result<(Vec<u8>, &'static str), &'static str> {
+    if is_denied_cover_path(path) {
+        return Err("Invalid cover image path.");
+    }
+    if !path.is_absolute() {
+        return Err("Cover image path must be an absolute file path.");
+    }
+    if !has_allowed_cover_extension(path) {
+        return Err("Unsupported cover image format. Choose a PNG, JPG, WebP, BMP, or GIF file.");
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "Cover image file not found.")?;
+    if meta.file_type().is_symlink() {
+        return Err("Invalid cover image path.");
+    }
+    if !meta.file_type().is_file() {
+        return Err("Cover image path must point to an image file.");
+    }
+    let canon = std::fs::canonicalize(path).map_err(|_| "Invalid cover image path.")?;
+    if is_denied_cover_path(&canon) {
+        return Err("Invalid cover image path.");
+    }
+    let Some(matching_root) = allowed_roots.iter().find(|r| canon.starts_with(r)) else {
+        return Err("Invalid cover image path.");
+    };
+    if path.starts_with(matching_root) && ancestors_have_symlink(path, matching_root) {
+        return Err("Invalid cover image path.");
+    }
+    let file = open_cover_image_nofollow(&canon)?;
+    let fmeta = file.metadata().map_err(|_| "Cover image file not found.")?;
+    if !fmeta.is_file() || fmeta.len() == 0 || fmeta.len() > MAX_COVER_IMAGE_BYTES {
+        return Err("Invalid cover image path.");
+    }
+    let mut bytes = Vec::with_capacity((fmeta.len() as usize).min(64 * 1024));
+    file.take(MAX_COVER_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Cover image file not found.")?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_COVER_IMAGE_BYTES {
+        return Err("Invalid cover image path.");
+    }
+    let ext = valid_cover_magic(&bytes)
+        .ok_or("Unsupported cover image format. Choose a PNG, JPG, WebP, BMP, or GIF file.")?;
+    Ok((bytes, ext))
+}
+
+/// Validate and copy a selected cover image into Aurora's own XDG data
+/// directory. Never mutates Steam's `shortcuts.vdf` or Steam `grid/` dirs.
+fn import_cover_to_aurora_store(
+    source: &Path,
+    allowed_roots: &[PathBuf],
+    store_dir: &Path,
+) -> Result<PathBuf, &'static str> {
+    if is_denied_cover_path(store_dir) || is_steam_grid_or_vdf_path(store_dir) {
+        return Err("Invalid cover image path.");
+    }
+    let (bytes, ext) = read_and_validate_cover_image(source, allowed_roots)?;
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    std::fs::create_dir_all(store_dir).map_err(|_| "Invalid cover image path.")?;
+    let dest = store_dir.join(format!("{hex}.{ext}"));
+    let tmp = store_dir.join(format!("{hex}.{ext}.tmp"));
+    std::fs::write(&tmp, &bytes).map_err(|_| "Invalid cover image path.")?;
+    std::fs::rename(&tmp, &dest).map_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+        "Invalid cover image path."
+    })?;
+    Ok(dest)
+}
+
+fn list_cover_dir(dir: &Path, allowed_roots: &[PathBuf]) -> Result<Vec<CoverEntry>, &'static str> {
+    let canon = validate_cover_browser_dir(dir, allowed_roots)?;
+    let rd = std::fs::read_dir(&canon).map_err(|_| "Invalid cover image path.")?;
+    let mut entries = Vec::new();
+    for item in rd.flatten() {
+        let path = item.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with('.') || is_denied_cover_path(&path) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            if let Ok(sub_canon) = std::fs::canonicalize(&path)
+                && !is_denied_cover_path(&sub_canon)
+                && path_within_roots(&sub_canon, allowed_roots)
+            {
+                entries.push(CoverEntry { name, path: sub_canon, is_dir: true, preview_url: None });
+            }
+        } else if meta.file_type().is_file()
+            && has_allowed_cover_extension(&path)
+            && meta.len() > 0
+            && meta.len() <= MAX_COVER_IMAGE_BYTES
+        {
+            let preview_url = local::shortcuts::resolve_cover_url(path.to_str());
+            entries.push(CoverEntry { name, path, is_dir: false, preview_url });
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(entries)
+}
+
+struct CoverBrowser {
+    target_key: Id,
+    target_name: String,
+    roots: Vec<CoverRoot>,
+    active_root: usize,
+    current_dir: PathBuf,
+    entries: Vec<CoverEntry>,
+    revision: u64,
+}
+
+impl CoverBrowser {
+    fn new(target_key: Id, target_name: String) -> Self {
+        let roots = discover_cover_roots();
+        let current_dir = roots.first().map(|r| r.path.clone()).unwrap_or_default();
+        let mut browser = Self {
+            target_key,
+            target_name,
+            roots,
+            active_root: 0,
+            current_dir,
+            entries: Vec::new(),
+            revision: 0,
+        };
+        browser.reload();
+        browser
+    }
+
+    fn root_paths(&self) -> Vec<PathBuf> {
+        self.roots.iter().map(|r| r.path.clone()).collect()
+    }
+
+    fn reload(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        let allowed = self.root_paths();
+        if self.current_dir.as_os_str().is_empty() {
+            self.entries.clear();
+            return;
+        }
+        self.entries = list_cover_dir(&self.current_dir, &allowed).unwrap_or_default();
+    }
+
+    fn can_go_up(&self) -> bool {
+        self.roots
+            .get(self.active_root)
+            .is_some_and(|root| self.current_dir != root.path && self.current_dir.starts_with(&root.path))
+    }
+
+    fn go_up(&mut self) {
+        if !self.can_go_up() {
+            return;
+        }
+        if let Some(parent) = self.current_dir.parent().map(Path::to_path_buf) {
+            let allowed = self.root_paths();
+            if validate_cover_browser_dir(&parent, &allowed).is_ok() {
+                self.current_dir = parent;
+                self.reload();
+            }
+        }
+    }
+
+    fn select_root(&mut self, index: usize) {
+        if let Some(root) = self.roots.get(index) {
+            self.active_root = index;
+            self.current_dir = root.path.clone();
+            self.reload();
+        }
+    }
+
+    fn enter_dir(&mut self, dir: PathBuf) {
+        let allowed = self.root_paths();
+        if let Ok(canon) = validate_cover_browser_dir(&dir, &allowed) {
+            self.current_dir = canon;
+            self.reload();
+        }
+    }
+}
 
 fn strip_outer_quotes(raw: &str) -> &str {
     let mut s = raw.trim();
@@ -154,6 +543,7 @@ pub(super) struct Picker {
     previous_query: String,
     revision: u64,
     reveal: Option<usize>,
+    cover_browser: Option<CoverBrowser>,
 }
 
 impl Picker {
@@ -183,7 +573,18 @@ impl Picker {
                 }
             }
         }
-        Self { owner, entries, previous_query, revision: 0, reveal: None }
+        Self { owner, entries, previous_query, revision: 0, reveal: None, cover_browser: None }
+    }
+
+    fn cover_browser(owner: u64, target_key: Id, target_name: String, previous_query: String) -> Self {
+        Self {
+            owner,
+            entries: Vec::new(),
+            previous_query,
+            revision: 0,
+            reveal: None,
+            cover_browser: Some(CoverBrowser::new(target_key, target_name)),
+        }
     }
 
     fn selected(&self) -> impl Iterator<Item = &Shortcut> {
@@ -315,9 +716,192 @@ pub(super) fn close_picker(bp: &mut BigPicture) -> bool {
     bp.library_search_open = false;
     bp.scroll.remove(&format!("{}/page", Page::Tab(Tab::Library).key()));
     if bp.page() == Page::Tab(Tab::Library) {
-        bp.focus.current = Some(import_id());
+        bp.focus.current = Some(
+            picker
+                .cover_browser
+                .map(|b| b.target_key)
+                .unwrap_or_else(import_id),
+        );
     }
     true
+}
+
+fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, mut picker: Picker) -> f32 {
+    let mut browser = picker.cover_browser.take().expect("cover browser is open");
+    let s = f.s;
+    let left = f.view.left() + f.pad;
+    let width = f.view.width() - 2.0 * f.pad;
+    let mut y = top + 16.0 * s;
+    let title = format!("{} · {}", t!("Custom cover"), browser.target_name);
+    heading(ui, f, &mut y, &title);
+
+    let mut x = left;
+    let mut control = |bp: &mut BigPicture, key: &str, icon: &str, label: &str, kind: Kind| {
+        if x > left && x + paint::pill_width(ui, true, label, s) > left + width {
+            x = left;
+            y += 82.0 * s;
+        }
+        let (r, hit) = button(bp, ui, f, Id::unique(("bp-cover-nav", key)), pos2(x, y), 0.0, Some(icon), label, kind, None);
+        x = r.right() + 14.0 * s;
+        hit.activated && accepts_input(bp, ui)
+    };
+
+    if browser.can_go_up() && control(bp, "up", icons::BACK, t!("Parent folder"), Kind::Secondary) {
+        browser.go_up();
+        picker.cover_browser = Some(browser);
+        bp.shortcut_picker = Some(picker);
+        bp.focus.pause_frame();
+        bp.focus.current = None;
+        *bp.scroller("page") = Default::default();
+        ui.ctx().request_repaint();
+        return 0.0;
+    }
+
+    let root_labels: Vec<String> = browser.roots.iter().map(|r| r.label.clone()).collect();
+    for (idx, label) in root_labels.iter().enumerate() {
+        let kind = if idx == browser.active_root { Kind::Primary } else { Kind::Secondary };
+        let key = format!("root-{idx}");
+        if control(bp, &key, icons::FOLDER, label, kind) && idx != browser.active_root {
+            browser.select_root(idx);
+            picker.cover_browser = Some(browser);
+            bp.shortcut_picker = Some(picker);
+            bp.focus.pause_frame();
+            bp.focus.current = None;
+            *bp.scroller("page") = Default::default();
+            ui.ctx().request_repaint();
+            return 0.0;
+        }
+    }
+
+    if control(bp, "refresh", icons::REFRESH, t!("Refresh"), Kind::Secondary) {
+        browser.reload();
+        picker.cover_browser = Some(browser);
+        bp.shortcut_picker = Some(picker);
+        bp.focus.pause_frame();
+        bp.focus.current = None;
+        ui.ctx().request_repaint();
+        return 0.0;
+    }
+
+    if control(bp, "cancel", icons::BACK, t!("Cancel"), Kind::Secondary) {
+        picker.cover_browser = Some(browser);
+        bp.shortcut_picker = Some(picker);
+        close_picker(bp);
+        ui.ctx().request_repaint();
+        return 0.0;
+    }
+
+    y += 88.0 * s;
+    let path_str = browser.current_dir.to_string_lossy().into_owned();
+    if !path_str.is_empty() {
+        let ink = if f.is_steam_skin() { Color32::from_rgb(0x8b, 0x92, 0x9a) } else { f.t.text_dim };
+        paint::line(
+            ui.painter(),
+            pos2(left, y + 14.0 * s),
+            egui::Align2::LEFT_CENTER,
+            &path_str,
+            ui::widgets::font_medium(18.0 * s),
+            ink,
+            width,
+        );
+        y += 40.0 * s;
+    }
+
+    let mut visible = Vec::new();
+    let mut next_dir: Option<PathBuf> = None;
+    let mut picked_image: Option<PathBuf> = None;
+    for (index, entry) in browser.entries.iter().enumerate() {
+        let id = Id::unique(("bp-cover-entry", picker.owner, browser.revision, index));
+        if visible.is_empty() {
+            bp.preferred = Some(id);
+        }
+        let rect = Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s));
+        let hit = if entry.is_dir {
+            shortcut_hit(bp, ui, f, id, rect, icons::FOLDER, &entry.name, t!("FOLDER"))
+        } else {
+            shortcut_game_hit(
+                bp,
+                ui,
+                f,
+                id,
+                rect,
+                icons::FOLDER,
+                entry.preview_url.as_deref(),
+                &entry.name,
+                t!("Select"),
+            )
+        };
+        if hit {
+            if entry.is_dir {
+                next_dir = Some(entry.path.clone());
+            } else {
+                picked_image = Some(entry.path.clone());
+            }
+        }
+        y += 86.0 * s;
+        visible.push(id);
+    }
+
+    if let Some(dir) = next_dir {
+        browser.enter_dir(dir);
+        picker.cover_browser = Some(browser);
+        bp.shortcut_picker = Some(picker);
+        bp.focus.pause_frame();
+        bp.focus.current = None;
+        *bp.scroller("page") = Default::default();
+        ui.ctx().request_repaint();
+        return 0.0;
+    }
+
+    if let Some(image_path) = picked_image {
+        let allowed = browser.root_paths();
+        let target_key = browser.target_key;
+        let result = aurora_custom_covers_dir()
+            .ok_or("Invalid cover image path.")
+            .and_then(|store_dir| import_cover_to_aurora_store(&image_path, &allowed, &store_dir));
+        match result {
+            Ok(stored_path) => {
+                let raw = stored_path.to_string_lossy().into_owned();
+                let mut ok = false;
+                with_library(f.app, f.actions, |lib, ctx| {
+                    match apply_cover_update(lib, target_key, Some(&raw)) {
+                        Ok(_) => {
+                            ok = true;
+                            ctx.toast(t!("Custom cover updated."));
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "Failed to update shortcut custom cover");
+                            ctx.toast(crate::builtin::library::format_generic_io_error(err));
+                        }
+                    }
+                });
+                picker.cover_browser = Some(browser);
+                bp.shortcut_picker = Some(picker);
+                if ok {
+                    close_picker(bp);
+                }
+                ui.ctx().request_repaint();
+                return 0.0;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Rejected custom cover image selection");
+                f.actions.push(Action::Toast(crate::builtin::library::format_generic_io_error(err)));
+            }
+        }
+    }
+
+    if visible.is_empty() {
+        bp.preferred = Some(Id::unique(("bp-cover-nav", "cancel")));
+        empty(bp, ui, f, y, icons::FOLDER, t!("No images or folders"), "", None);
+        y += 340.0 * s;
+    } else {
+        let jump = page_target(bp, f, 1, 86.0 * s, visible.iter().copied());
+        apply_page_target(bp, jump);
+    }
+
+    picker.cover_browser = Some(browser);
+    bp.shortcut_picker = Some(picker);
+    y - top + 30.0 * s
 }
 
 pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
@@ -331,6 +915,9 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
         bp.focus.current = None;
         ui.ctx().request_repaint();
         return 0.0;
+    }
+    if picker.cover_browser.is_some() {
+        return cover_browser_ui(bp, ui, f, top, picker);
     }
     let open_search = f.x && accepts_input(bp, ui);
     if open_search {
@@ -713,22 +1300,17 @@ pub(super) fn games(
             continue; // No click-through, including if the imported row was removed.
         }
         if pick_cover {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Images", local::shortcuts::CUSTOM_COVER_EXTENSIONS)
-                .pick_file()
-            {
-                let raw = path.to_string_lossy().into_owned();
-                with_library(f.app, f.actions, |lib, ctx| {
-                    match apply_cover_update(lib, row.key, Some(&raw)) {
-                        Ok(_) => ctx.toast(t!("Custom cover updated.")),
-                        Err(err) => {
-                            tracing::warn!(error = %err, "Failed to update shortcut custom cover");
-                            ctx.toast(crate::builtin::library::format_generic_io_error(err));
-                        }
-                    }
-                });
-                ui.ctx().request_repaint();
-            }
+            bp.shortcut_picker = Some(Picker::cover_browser(
+                viewer,
+                row.key,
+                row.name.clone(),
+                std::mem::take(&mut bp.library_query),
+            ));
+            bp.library_search_open = false;
+            bp.focus.current = None;
+            *bp.scroller("page") = Default::default();
+            ui.ctx().request_repaint();
+            return y - top + 30.0 * s;
         } else if clear_cover {
             with_library(f.app, f.actions, |lib, ctx| {
                 match apply_cover_update(lib, row.key, None) {
@@ -1329,7 +1911,13 @@ mod tests {
 
         let mut reloaded = Library::default();
         reloaded.load(&std::fs::read_to_string(&store_path).unwrap());
-        assert_eq!(reloaded.shortcut_count(), 1);
+        // Signed-out session never leaks Account A's scoped shortcuts.
+        assert_eq!(reloaded.shortcut_count(), 0);
+        {
+            let mut ctx = extensions::Ctx::new(&state_a, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            reloaded.on_event(&login_a, &mut ctx);
+            assert_eq!(reloaded.shortcut_count(), 1);
+        }
         let saved_json: serde_json::Value = serde_json::from_str(&reloaded.save().unwrap()).unwrap();
         assert_eq!(saved_json["custom"][0]["name"], "空之轨迹 'FC'");
         assert_eq!(saved_json["custom"][0]["start_dir"], "/games/我的 游戏/花生 'SP'/工作 目录");
@@ -1345,6 +1933,8 @@ mod tests {
         {
             let mut ctx = extensions::Ctx::new(&state_b, &local, &theme, 1.0, &client, &mut registry, &mut actions);
             reloaded.on_event(&login_b, &mut ctx);
+            assert_eq!(reloaded.shortcut_count(), 0);
+            assert!(reloaded.shortcut_rows(&ctx).is_empty());
             let list_b = reloaded.steam_shortcuts(&ctx);
             assert_eq!(list_b.len(), 1);
             assert_eq!(list_b[0].0.name, "B 账号专属");
@@ -1526,5 +2116,83 @@ mod tests {
         reloaded.load(&saved);
         assert!(reloaded.shortcut_rows(&ctx)[0].custom_cover.is_some());
         assert_eq!(Sha256::digest(&std::fs::read(&vdf).unwrap()).as_slice(), vdf_hash.as_slice());
+    }
+
+    #[test]
+    fn custom_cover_browser_rejects_denied_paths_symlinks_and_stores_in_aurora_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home_root = std::fs::canonicalize(tmp.path()).unwrap().join("home");
+        let outside_dir = std::fs::canonicalize(tmp.path()).unwrap().join("outside");
+        let aurora_store = std::fs::canonicalize(tmp.path()).unwrap().join("aurora-data/custom-covers");
+        std::fs::create_dir_all(home_root.join("Pictures")).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        // Hard-denied paths (including /run/vela-npu/power/ and system virtual filesystems).
+        for denied in [
+            "/run/vela-npu/power",
+            "/run/vela-npu/power/mode",
+            "/proc/self/environ",
+            "/sys/class/backlight",
+            "/dev/null",
+            "/etc/passwd",
+            "/home/user/../etc/shadow",
+            "/home/user/shortcuts.vdf",
+        ] {
+            assert!(is_denied_cover_path(Path::new(denied)), "expected denied: {denied}");
+        }
+        assert!(is_steam_grid_or_vdf_path(Path::new("/home/u/.steam/steam/userdata/123/config/grid")));
+        assert!(is_steam_grid_or_vdf_path(Path::new("/home/u/.steam/steam/userdata/123/config/shortcuts.vdf")));
+
+        // Valid PNG and WebP files inside allowed root; invalid extension & bad magic bytes.
+        let valid_png = home_root.join("Pictures/hero.PNG");
+        let valid_webp = home_root.join("Pictures/banner.webp");
+        let bad_magic = home_root.join("Pictures/fake.png");
+        let bad_ext = home_root.join("Pictures/notes.txt");
+        let outside_png = outside_dir.join("secret.png");
+        std::fs::write(&valid_png, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+        std::fs::write(&valid_webp, b"RIFF\x10\x00\x00\x00WEBPVP8 ").unwrap();
+        std::fs::write(&bad_magic, b"not a real png").unwrap();
+        std::fs::write(&bad_ext, b"plain text").unwrap();
+        std::fs::write(&outside_png, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+
+        let roots = vec![home_root.clone()];
+        let listed = list_cover_dir(&home_root.join("Pictures"), &roots).unwrap();
+        let names: Vec<&str> = listed.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"hero.PNG"));
+        assert!(names.contains(&"banner.webp"));
+        assert!(!names.contains(&"notes.txt"));
+
+        // Outside-root and bad-magic files are rejected.
+        assert!(read_and_validate_cover_image(&outside_png, &roots).is_err());
+        assert!(read_and_validate_cover_image(&bad_magic, &roots).is_err());
+        assert!(read_and_validate_cover_image(&bad_ext, &roots).is_err());
+
+        // Refuses to write into Steam's userdata/*/config/grid/ store.
+        let steam_grid = tmp.path().join("userdata/123/config/grid");
+        assert!(import_cover_to_aurora_store(&valid_png, &roots, &steam_grid).is_err());
+
+        // Valid cover copies cleanly into Aurora's XDG data dir.
+        let stored = import_cover_to_aurora_store(&valid_png, &roots, &aurora_store).unwrap();
+        assert!(stored.starts_with(&aurora_store));
+        assert_eq!(stored.extension().and_then(|e| e.to_str()), Some("png"));
+        assert!(stored.is_file());
+
+        let stored_webp = import_cover_to_aurora_store(&valid_webp, &roots, &aurora_store).unwrap();
+        assert_eq!(stored_webp.extension().and_then(|e| e.to_str()), Some("webp"));
+
+        #[cfg(unix)]
+        {
+            // Symlink escape pointing outside the allowed root is skipped in directory listing and rejected on open.
+            let escape_link = home_root.join("Pictures/escape.png");
+            std::os::unix::fs::symlink(&outside_png, &escape_link).unwrap();
+            let listed_with_sym = list_cover_dir(&home_root.join("Pictures"), &roots).unwrap();
+            assert!(!listed_with_sym.iter().any(|e| e.name == "escape.png"));
+            assert!(read_and_validate_cover_image(&escape_link, &roots).is_err());
+
+            // Symlinked directory pointing to /run/vela-npu/power or outside is rejected.
+            let dir_escape = home_root.join("escape_dir");
+            std::os::unix::fs::symlink(&outside_dir, &dir_escape).unwrap();
+            assert!(validate_cover_browser_dir(&dir_escape, &roots).is_err());
+        }
     }
 }

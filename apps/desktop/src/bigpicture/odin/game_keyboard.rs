@@ -8,14 +8,19 @@
 use super::super::{
     Press,
     osk::{self, OskInput, OskState},
+    osk_prefs::{OskInputLanguage, OskPreferences},
     paint,
 };
 use super::pinyin_probe;
 use crate::odin_layer::text::Status;
 use client::ingame::{TextInputRequest, TextInputSession};
-use egui::{Align2, Id, Rect, Ui, pos2, vec2};
+use egui::{Align2, Id, Rect, Stroke, Ui, pos2, vec2};
 use i18n::t;
+use std::path::PathBuf;
+use std::time::SystemTime;
 use ui::{Theme, widgets as w};
+
+const OSK_PREFS_CTX_KEY: &str = "aurora_osk_prefs";
 
 // Even 1000 four-byte characters fit in the Wayland 4000 byte payload.
 const MAX_CHARS: usize = 1000;
@@ -68,8 +73,133 @@ fn xwayland_fallback_allowed() -> bool {
             || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()))
 }
 
+struct OskPrefsCache {
+    path: Option<PathBuf>,
+    last_mtime: Option<SystemTime>,
+    cached: Option<OskPreferences>,
+    last_applied: Option<OskPreferences>,
+}
+
+impl OskPrefsCache {
+    fn new() -> Self {
+        Self {
+            path: OskPreferences::default_store_path(),
+            last_mtime: None,
+            cached: None,
+            last_applied: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn for_path(path: PathBuf) -> Self {
+        Self {
+            path: Some(path),
+            last_mtime: None,
+            cached: None,
+            last_applied: None,
+        }
+    }
+
+    /// Resolve OSK preferences from the live `egui::Context` temp store first,
+    /// falling back to an mtime-cached `osk_prefs.json` disk read so Odin's
+    /// isolated Wayland layer-shell `egui::Context` honors user Pinyin and
+    /// language settings regardless of UI locale.
+    fn resolve(&mut self, ctx: &egui::Context) -> OskPreferences {
+        if let Some(ctx_prefs) = ctx.data(|d| {
+            d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))
+                .map(OskPreferences::sanitized)
+        }) {
+            return ctx_prefs;
+        }
+        if let Some(path) = &self.path {
+            let mtime = std::fs::symlink_metadata(path)
+                .ok()
+                .and_then(|m| m.modified().ok());
+            if let Some(cached) = &self.cached
+                && mtime == self.last_mtime
+            {
+                return cached.clone();
+            }
+            let loaded = OskPreferences::load_from_path(path);
+            self.last_mtime = mtime;
+            self.cached = Some(loaded.clone());
+            loaded
+        } else {
+            if let Some(cached) = &self.cached {
+                return cached.clone();
+            }
+            let loaded = OskPreferences::load_or_default();
+            self.cached = Some(loaded.clone());
+            loaded
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_multiline_field(
+    p: &egui::Painter,
+    inner: Rect,
+    text: &str,
+    placeholder: &str,
+    font: egui::FontId,
+    t: &Theme,
+    now: f64,
+    active: bool,
+    caret: usize,
+    selected_all: bool,
+) {
+    if inner.width() < 4.0 || inner.height() < 4.0 {
+        return;
+    }
+    let clip = p.with_clip_rect(inner.expand2(vec2(4.0, 2.0)));
+    let (caret_pos, line_h) = if text.is_empty() {
+        let g = p.layout(placeholder.to_string(), font.clone(), t.text_faint, inner.width());
+        let lh = g.size().y.max(20.0);
+        clip.galley(inner.left_top(), g, t.text_faint);
+        (inner.left_top(), lh)
+    } else {
+        let char_len = text.chars().count();
+        let caret = caret.min(char_len);
+        let galley = p.layout(text.to_string(), font.clone(), t.text, inner.width());
+        let cursor_rect = galley.pos_from_cursor(egui::text::CCursor::new(caret));
+        let lh = cursor_rect.height().max(20.0);
+        let overflow_y = (galley.size().y - inner.height() + 4.0).max(0.0);
+        let scroll_y = if overflow_y <= 0.0 {
+            0.0
+        } else {
+            (cursor_rect.max.y - inner.height() * 0.75).clamp(0.0, overflow_y)
+        };
+        let origin = pos2(inner.left(), inner.top() - scroll_y);
+        if selected_all {
+            let sel = Rect::from_min_size(
+                origin,
+                vec2(galley.size().x.min(inner.width()), galley.size().y),
+            );
+            clip.rect_filled(sel, paint::radius(4.0), t.accent.gamma_multiply(0.35));
+        }
+        clip.galley(origin, galley, t.text);
+        (
+            pos2(
+                (origin.x + cursor_rect.min.x).clamp(inner.left(), inner.right()),
+                (origin.y + cursor_rect.min.y)
+                    .clamp(inner.top(), (inner.bottom() - lh).max(inner.top())),
+            ),
+            lh,
+        )
+    };
+    if active {
+        let blink = if ((now * 2.0) as u64).is_multiple_of(2) { 1.0 } else { 0.25 };
+        clip.vline(
+            caret_pos.x + 1.0,
+            caret_pos.y..=(caret_pos.y + line_h),
+            Stroke::new(2.5, t.accent.gamma_multiply(blink)),
+        );
+    }
+}
+
 pub(super) struct Editor {
     osk: OskState,
+    prefs_cache: OskPrefsCache,
     draft: String,
     status: Status,
     fallback: bool,
@@ -87,6 +217,7 @@ impl Editor {
     pub(super) fn new() -> Self {
         Self {
             osk: OskState::game_draft(),
+            prefs_cache: OskPrefsCache::new(),
             draft: String::new(),
             status: Status::Waiting,
             fallback: false,
@@ -121,6 +252,7 @@ impl Editor {
         };
         Self {
             osk,
+            prefs_cache: OskPrefsCache::new(),
             draft,
             status: Status::Waiting,
             fallback: false,
@@ -212,11 +344,23 @@ impl Editor {
         self.draft = String::new();
         self.osk = OskState::game_draft();
         self.osk.discard_presses();
+        self.prefs_cache.last_applied = None;
         self.fallback = false;
         self.too_long = false;
         self.submit = false;
         self.exercise = None;
         self.budget = 0;
+    }
+
+    fn sync_osk_preferences(&mut self, ctx: &egui::Context) {
+        let prefs = self.prefs_cache.resolve(ctx);
+        let allow_pinyin = !self.is_password()
+            && prefs.enabled_languages.contains(&OskInputLanguage::ZhCnPinyin);
+        self.osk.allow_pinyin(allow_pinyin);
+        if self.prefs_cache.last_applied.as_ref() != Some(&prefs) {
+            self.prefs_cache.last_applied = Some(prefs.clone());
+            self.osk.apply_preferences(prefs);
+        }
     }
 
     fn cancel(&mut self) {
@@ -347,10 +491,32 @@ impl Editor {
         let mut repaint = false;
         let mut checked_until = 0;
         for (i, &action) in actions.iter().enumerate() {
+            // In single-line mode, ignore stray newline/carriage-return characters.
+            if !multiline && matches!(action, Char('\n' | '\r')) {
+                continue;
+            }
+            // In multiline mode, Shift + Enter (Submit while Shift is active) inserts a newline
+            // instead of submitting, while plain Submit commits the full multiline draft.
+            let effective_action = if multiline && action == osk::OverlayAction::Submit && self.osk.shift && !self.osk.composing() {
+                let used = if self.osk.selected_all { 0 } else { self.draft.chars().count() };
+                if used + 1 > max_chars {
+                    self.too_long = true;
+                    return true;
+                }
+                Char('\n')
+            } else if multiline && action == Char('\r') {
+                Char('\n')
+            } else {
+                action
+            };
             // A word may be followed by Submit in the same frame. A Ctrl shortcut
             // consumes its Char and can change the selection before the next run.
-            if i >= checked_until && matches!(action, Char(_)) && !self.osk.ctrl {
-                let count = actions[i..].iter().take_while(|a| matches!(a, Char(_))).count();
+            if i >= checked_until && matches!(effective_action, Char(_)) && !self.osk.ctrl {
+                let count = actions[i..]
+                    .iter()
+                    .take_while(|a| matches!(a, Char(ch) if multiline || !matches!(ch, '\n' | '\r')))
+                    .count()
+                    .max(1);
                 let used = if self.osk.selected_all { 0 } else { self.draft.chars().count() };
                 if used + count > max_chars {
                     self.too_long = true;
@@ -358,7 +524,7 @@ impl Editor {
                 }
                 checked_until = i + count;
             }
-            let result = osk::apply_overlay_action(&mut self.osk, &mut self.draft, action, Some(max_chars), multiline);
+            let result = osk::apply_overlay_action(&mut self.osk, &mut self.draft, effective_action, Some(max_chars), false);
             if result.hide {
                 self.cancel();
                 break;
@@ -484,7 +650,7 @@ impl Editor {
                 return;
             }
         }
-        self.osk.allow_pinyin(i18n::language() == i18n::Lang::SimplifiedChinese);
+        self.sync_osk_preferences(ui.ctx());
         self.osk.sync_target(Id::unique("odin-native-draft"), &self.draft);
         if self.exercise.is_some()
             && keys.is_empty()
@@ -512,13 +678,19 @@ impl Editor {
         });
         let dock_top = osk::dock_at_top(&self.osk, screen);
         let osk_h = osk::overlay_height(screen, s, &self.osk);
+        let multiline = self.is_multiline();
+        let box_h = if multiline {
+            (168.0 * s).min((screen.height() - osk_h).max(92.0 * s))
+        } else {
+            92.0 * s
+        };
         let box_ = if dock_top {
-            let y0 = (screen.top() + osk_h).min(screen.bottom() - 92.0 * s).max(screen.top());
-            Rect::from_min_max(pos2(screen.left(), y0), pos2(screen.right(), (y0 + 92.0 * s).min(screen.bottom())))
+            let y0 = (screen.top() + osk_h).min(screen.bottom() - box_h).max(screen.top());
+            Rect::from_min_max(pos2(screen.left(), y0), pos2(screen.right(), (y0 + box_h).min(screen.bottom())))
         } else {
             let top = screen.bottom() - osk_h;
             Rect::from_min_max(
-                pos2(screen.left(), (top - 92.0 * s).max(screen.top())),
+                pos2(screen.left(), (top - box_h).max(screen.top())),
                 pos2(screen.right(), top),
             )
         };
@@ -535,39 +707,75 @@ impl Editor {
         } else {
             t!("Game keyboard")
         };
+        let caption_y = if multiline { box_.top() + 34.0 * s } else { box_.center().y };
         let caption = paint::line(
             p,
-            pos2(box_.left() + 30.0 * s, box_.center().y),
+            pos2(box_.left() + 30.0 * s, caption_y),
             Align2::LEFT_CENTER,
             header,
             w::font_semibold(24.0 * s),
             t.text,
             box_.width() * 0.30,
         );
+        if multiline {
+            paint::line(
+                p,
+                pos2(box_.left() + 30.0 * s, caption.bottom() + 18.0 * s),
+                Align2::LEFT_CENTER,
+                t!("Shift + Enter: new line"),
+                w::font(16.0 * s),
+                t.text_dim,
+                box_.width() * 0.30,
+            );
+        }
+        let field_left = if multiline {
+            (caption.right() + 25.0 * s).max(box_.left() + box_.width() * 0.30 + 48.0 * s)
+        } else {
+            caption.right() + 25.0 * s
+        };
         let field = Rect::from_min_max(
-            pos2(caption.right() + 25.0 * s, box_.top() + 14.0 * s),
+            pos2(field_left, box_.top() + 14.0 * s),
             pos2(box_.right() - 28.0 * s, box_.bottom() - 14.0 * s),
         );
         p.rect_filled(field, paint::radius(12.0 * s), t.surface);
         let masked_draft;
         let visible_draft = if self.is_password() {
-            masked_draft = "•".repeat(self.draft.chars().count());
+            masked_draft = self
+                .draft
+                .chars()
+                .map(|c| if c == '\n' { '\n' } else { '•' })
+                .collect();
             masked_draft.as_str()
         } else {
             self.draft.as_str()
         };
-        osk::paint_single_line_field(
-            p,
-            field.shrink2(vec2(18.0 * s, 2.0 * s)),
-            visible_draft,
-            t!("Enter text to insert into the game"),
-            w::font(23.0 * s),
-            t,
-            now,
-            true,
-            self.osk.caret,
-            self.osk.selected_all,
-        );
+        if multiline {
+            paint_multiline_field(
+                p,
+                field.shrink2(vec2(18.0 * s, 10.0 * s)),
+                visible_draft,
+                t!("Enter text to insert into the game"),
+                w::font(22.0 * s),
+                t,
+                now,
+                true,
+                self.osk.caret,
+                self.osk.selected_all,
+            );
+        } else {
+            osk::paint_single_line_field(
+                p,
+                field.shrink2(vec2(18.0 * s, 2.0 * s)),
+                visible_draft,
+                t!("Enter text to insert into the game"),
+                w::font(23.0 * s),
+                t,
+                now,
+                true,
+                self.osk.caret,
+                self.osk.selected_all,
+            );
+        }
         let spelling = self.osk.draft_spelling();
         let actions = osk::draw_overlay(&mut self.osk, ui, t, s, screen, now, t!("Insert text"), input);
         if self.finish_frame(spelling, &actions) {
@@ -1017,5 +1225,107 @@ mod tests {
         let mut plain = Editor::new();
         assert_eq!(plain.cancel_steamworks_reply(), None);
         assert!(plain.closed);
+    }
+
+    #[test]
+    fn multiline_preserves_case_inserts_newlines_and_renders_wrapped_preview() {
+        use osk::OverlayAction::{Char, Submit};
+
+        let mut e = Editor::for_steamworks(SteamworksTextInputRequest {
+            app_id: 553420,
+            token: "tok-multi".into(),
+            pid: 102,
+            request_id: 88,
+            floating: false,
+            password: false,
+            multiline: true,
+            description: "Note".into(),
+            char_max: 32,
+            existing_text: String::new(),
+            rect: None,
+        });
+        assert!(e.is_multiline());
+
+        // Multiline must NOT force uppercase (regression test for apply_overlay_action arg order).
+        assert!(e.apply_actions(&[Char('h'), Char('i')]));
+        assert_eq!(e.draft, "hi");
+
+        // Shift + Submit inserts a newline instead of submitting the dialog.
+        e.osk.shift = true;
+        assert!(e.apply_actions(&[Submit]));
+        assert!(!e.closed);
+        assert!(!e.osk.shift);
+        assert_eq!(e.draft, "hi\n");
+
+        // Direct newline char also works; CR normalizes to LF.
+        assert!(e.apply_actions(&[Char('l'), Char('2'), Char('\r'), Char('l'), Char('3')]));
+        assert_eq!(e.draft, "hi\nl2\nl3");
+
+        // Rendering multiline frame succeeds without panicking.
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut keys = Vec::new();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            e.frame(ui, screen, 0.72, &theme, 1.0, &mut keys);
+        }).textures_delta.clear();
+
+        // Plain Submit commits the full multiline text.
+        assert!(e.apply_actions(&[Submit]));
+        assert!(e.closed);
+        let reply = e.take_submission().unwrap().steamworks_reply.unwrap();
+        assert!(reply.submitted);
+        assert_eq!(reply.text, "hi\nl2\nl3");
+
+        // Single-line editor ignores stray newline characters.
+        let mut single = Editor::new();
+        single.change(Status::Active);
+        assert!(single.apply_actions(&[Char('a'), Char('\n'), Char('b')]));
+        assert_eq!(single.draft, "ab");
+    }
+
+    #[test]
+    fn non_zh_locale_pinyin_uses_ctx_prefs_and_mtime_cached_disk_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefs_path = tmp.path().join("osk_prefs.json");
+
+        // Write preferences enabling Chinese Pinyin alongside English QWERTY.
+        let mut with_pinyin = OskPreferences::default();
+        with_pinyin.enabled_languages = vec![OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin];
+        with_pinyin.save_to_path(&prefs_path).unwrap();
+
+        // Isolated layer-shell egui::Context without OSK_PREFS_CTX_KEY falls back to disk cache.
+        let isolated_ctx = egui::Context::default();
+        let mut editor = Editor::new();
+        editor.prefs_cache = OskPrefsCache::for_path(prefs_path.clone());
+        editor.change(Status::Active);
+        editor.sync_osk_preferences(&isolated_ctx);
+        // Pinyin is available regardless of UI locale when enabled in OskPreferences.
+        assert!(editor.osk.demo_composition().is_some());
+
+        // Password fields strictly disable Pinyin even when enabled in OskPreferences.
+        let mut pwd_editor = Editor::for_steamworks(SteamworksTextInputRequest {
+            app_id: 553420,
+            token: "tok-pwd".into(),
+            pid: 103,
+            request_id: 89,
+            floating: false,
+            password: true,
+            multiline: false,
+            description: "Password".into(),
+            char_max: 32,
+            existing_text: String::new(),
+            rect: None,
+        });
+        pwd_editor.prefs_cache = OskPrefsCache::for_path(prefs_path.clone());
+        pwd_editor.sync_osk_preferences(&isolated_ctx);
+        assert!(pwd_editor.osk.demo_composition().is_none());
+
+        // Live OSK_PREFS_CTX_KEY takes precedence over disk preferences (e.g. disabling Pinyin).
+        let mut en_only = OskPreferences::default();
+        en_only.enabled_languages = vec![OskInputLanguage::EnUsQwerty];
+        isolated_ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), en_only));
+        editor.sync_osk_preferences(&isolated_ctx);
+        assert!(editor.osk.demo_composition().is_none());
     }
 }
