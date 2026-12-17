@@ -1595,21 +1595,108 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
-pub fn toasts(app: &mut SteamApp, ctx: &egui::Context, keyboard_inset: f32) {
+pub fn toasts(
+    app: &mut SteamApp,
+    ctx: &egui::Context,
+    bottom_inset: f32,
+    toast_scale: f32,
+    steam_skin: bool,
+) {
     let now = ctx.input(|i| i.time);
     if let Some(message) = crate::links::take_page_error(ctx) {
         app.toast(now, message, "");
     }
     let hide_chat_previews = app.prefs.hide_chat_previews;
     let t = app.prefs.theme.clone();
-    render_toasts(&mut app.toasts, ctx, &t, keyboard_inset, hide_chat_previews, now);
+    render_toasts(
+        &mut app.toasts,
+        ctx,
+        &t,
+        bottom_inset,
+        toast_scale,
+        steam_skin,
+        hide_chat_previews,
+        now,
+    );
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ToastVisuals {
+    scale: f32,
+    width: f32,
+    anchor_offset: egui::Vec2,
+    margin: Margin,
+    title_size: f32,
+    body_size: f32,
+    bar_inset_x: f32,
+    bar_width: f32,
+    bar_inset_y: f32,
+    bar_radius: u8,
+    card_gap: f32,
+    fill: egui::Color32,
+    border: egui::Color32,
+    text: egui::Color32,
+    text_dim: egui::Color32,
+    accent: egui::Color32,
+    corner_radius: egui::CornerRadius,
+}
+
+impl ToastVisuals {
+    fn compute(t: &Theme, viewport_width: f32, bottom_inset: f32, toast_scale: f32, steam_skin: bool) -> Self {
+        let ts = toast_scale.clamp(1.0, 2.2);
+        let max_w = (viewport_width - 40.0 * ts).max(200.0);
+        let width = (320.0 * ts).min(max_w);
+        let x_off = -20.0 * ts;
+        let y_off = -(48.0 * ts).max(bottom_inset);
+        let margin = Margin {
+            left: (22.0 * ts).round().clamp(1.0, 120.0) as i8,
+            right: (16.0 * ts).round().clamp(1.0, 120.0) as i8,
+            top: (12.0 * ts).round().clamp(1.0, 120.0) as i8,
+            bottom: (12.0 * ts).round().clamp(1.0, 120.0) as i8,
+        };
+        let (fill, border, text, text_dim, accent, corner_radius) = if steam_skin {
+            use crate::bigpicture::steam_skin_chrome::palette;
+            (
+                palette::PILL_BG,
+                palette::HAIRLINE,
+                palette::TEXT_PRIMARY,
+                palette::TEXT_IDLE,
+                palette::ACCENT_BLUE,
+                egui::CornerRadius::same((4.0 * ts).round().clamp(1.0, 32.0) as u8),
+            )
+        } else {
+            (t.raised, t.border, t.text, t.text_dim, t.accent, t.corner())
+        };
+        Self {
+            scale: ts,
+            width,
+            anchor_offset: vec2(x_off, y_off),
+            margin,
+            title_size: 15.5 * ts,
+            body_size: 14.0 * ts,
+            bar_inset_x: 9.0 * ts,
+            bar_width: (3.0 * ts).max(2.0),
+            bar_inset_y: 10.0 * ts,
+            bar_radius: (2.0 * ts).round().clamp(1.0, 16.0) as u8,
+            card_gap: 8.0 * ts,
+            fill,
+            border,
+            text,
+            text_dim,
+            accent,
+            corner_radius,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_toasts(
     toasts: &mut Vec<crate::app::Toast>,
     ctx: &egui::Context,
     t: &Theme,
-    keyboard_inset: f32,
+    bottom_inset: f32,
+    toast_scale: f32,
+    steam_skin: bool,
     hide_chat_previews: bool,
     now: f64,
 ) {
@@ -1617,33 +1704,42 @@ fn render_toasts(
     if toasts.is_empty() {
         return;
     }
+    let v = ToastVisuals::compute(t, ctx.content_rect().width(), bottom_inset, toast_scale, steam_skin);
     // Non-interactable foreground overlay so showing or dismissing a toast
     // never steals or traps keyboard or gamepad focus.
     egui::Area::new(egui::Id::unique("toasts"))
-        .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -48.0_f32.max(keyboard_inset + 12.0)))
+        .anchor(Align2::RIGHT_BOTTOM, v.anchor_offset)
         .interactable(false)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             for toast in toasts.iter().rev().take(4) {
                 let (title, body) = toast.display_parts(hide_chat_previews);
                 let card = egui::Frame::new()
-                    .fill(t.raised)
-                    .stroke(Stroke::new(1.0, t.border))
-                    .corner_radius(t.corner())
-                    .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: egui::Color32::from_black_alpha(120) })
-                    .inner_margin(Margin { left: 22, right: 16, top: 12, bottom: 12 })
+                    .fill(v.fill)
+                    .stroke(Stroke::new((1.0 * v.scale).clamp(1.0, 2.0), v.border))
+                    .corner_radius(v.corner_radius)
+                    .shadow(egui::Shadow {
+                        offset: [0, (8.0 * v.scale).round().clamp(1.0, 120.0) as i8],
+                        blur: (24.0 * v.scale).round().clamp(1.0, 255.0) as u8,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(120),
+                    })
+                    .inner_margin(v.margin)
                     .show(ui, |ui| {
-                        ui.set_width(320.0);
-                        ui.label(w::text_semibold(title, 14.0, t.text));
+                        ui.set_width(v.width);
+                        ui.label(w::text_semibold(title, v.title_size, v.text));
                         if !body.is_empty() {
-                            ui.add(egui::Label::new(w::text(body, 13.0, t.text_dim)).wrap());
+                            ui.add(egui::Label::new(w::text(body, v.body_size, v.text_dim)).wrap());
                         }
                     });
                 // Accent bar inside the card, sized to it once the text is laid out.
                 let r = card.response.rect;
-                let bar = Rect::from_min_max(egui::pos2(r.left() + 9.0, r.top() + 10.0), egui::pos2(r.left() + 12.0, r.bottom() - 10.0));
-                ui.painter().rect_filled(bar, egui::CornerRadius::same(2), t.accent);
-                ui.add_space(8.0);
+                let bar = Rect::from_min_max(
+                    egui::pos2(r.left() + v.bar_inset_x, r.top() + v.bar_inset_y),
+                    egui::pos2(r.left() + v.bar_inset_x + v.bar_width, r.bottom() - v.bar_inset_y),
+                );
+                ui.painter().rect_filled(bar, egui::CornerRadius::same(v.bar_radius), v.accent);
+                ui.add_space(v.card_gap);
             }
         });
     ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -2054,7 +2150,7 @@ mod tests {
         // Prime keyboard focus on an underlying widget, then show live toasts with privacy enabled.
         let out = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.memory_mut(|m| m.request_focus(editor_id));
-            render_toasts(&mut toasts, ui.ctx(), &theme, 0.0, true, 1.0);
+            render_toasts(&mut toasts, ui.ctx(), &theme, 48.0, 1.0, false, true, 1.0);
         });
         let texts: Vec<&str> = out
             .shapes
@@ -2073,7 +2169,7 @@ mod tests {
 
         // Dismiss/expire all toasts: focus must stay cleanly on the original widget.
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            render_toasts(&mut toasts, ui.ctx(), &theme, 0.0, true, 12.0);
+            render_toasts(&mut toasts, ui.ctx(), &theme, 48.0, 1.0, false, true, 12.0);
         });
         assert!(toasts.is_empty());
         assert_eq!(ctx.memory(|m| m.focused()), Some(editor_id));
@@ -2133,5 +2229,46 @@ mod tests {
         });
         assert!(closed);
         assert!(activated.is_empty());
+    }
+
+    #[test]
+    fn toast_visuals_scale_with_dpi_clear_hint_bar_and_apply_steam_palette() {
+        let theme = Theme::default();
+
+        // Desktop baseline (scale 1.0, Aurora theme).
+        let desktop = ToastVisuals::compute(&theme, 1280.0, 48.0, 1.0, false);
+        assert!((desktop.scale - 1.0).abs() < 1e-4);
+        assert!((desktop.width - 320.0).abs() < 1e-4);
+        assert_eq!(desktop.anchor_offset, vec2(-20.0, -48.0));
+        assert!((desktop.title_size - 15.5).abs() < 1e-4);
+        assert!((desktop.body_size - 14.0).abs() < 1e-4);
+        assert_eq!(desktop.fill, theme.raised);
+        assert_eq!(desktop.accent, theme.accent);
+
+        // Odin 3 Big Picture Steam skin (1920x1080, s ≈ 2.07, hint bar + 14*s inset).
+        let steam_inset = 48.0 * 2.07 + 14.0 * 2.07;
+        let steam = ToastVisuals::compute(&theme, 1920.0, steam_inset, 2.07, true);
+        assert!((steam.scale - 2.07).abs() < 1e-4);
+        assert!((steam.width - 320.0 * 2.07).abs() < 1e-2);
+        assert!((steam.anchor_offset.y + steam_inset).abs() < 1e-3);
+        assert!(steam.anchor_offset.y <= -120.0);
+        assert!((steam.title_size - 15.5 * 2.07).abs() < 1e-2);
+        assert!((steam.body_size - 14.0 * 2.07).abs() < 1e-2);
+        assert!(steam.margin.left > desktop.margin.left);
+        assert!(steam.bar_width > desktop.bar_width);
+        assert_eq!(steam.fill, crate::bigpicture::steam_skin_chrome::palette::PILL_BG);
+        assert_eq!(steam.border, crate::bigpicture::steam_skin_chrome::palette::HAIRLINE);
+        assert_eq!(steam.text, crate::bigpicture::steam_skin_chrome::palette::TEXT_PRIMARY);
+        assert_eq!(steam.text_dim, crate::bigpicture::steam_skin_chrome::palette::TEXT_IDLE);
+        assert_eq!(steam.accent, crate::bigpicture::steam_skin_chrome::palette::ACCENT_BLUE);
+
+        // Clamping checks: scale clamped to [1.0, 2.2] and width fits narrow viewports.
+        let clamped_low = ToastVisuals::compute(&theme, 1280.0, 20.0, 0.5, false);
+        assert!((clamped_low.scale - 1.0).abs() < 1e-4);
+        assert_eq!(clamped_low.anchor_offset.y, -48.0);
+
+        let clamped_high = ToastVisuals::compute(&theme, 400.0, 200.0, 3.5, true);
+        assert!((clamped_high.scale - 2.2).abs() < 1e-4);
+        assert!(clamped_high.width <= 400.0 - 40.0 * 2.2 + 1e-3);
     }
 }

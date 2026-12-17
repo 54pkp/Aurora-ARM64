@@ -932,6 +932,18 @@ impl BigPicture {
         osk::overlay_height(screen, self.compute_scale(ctx, screen, scale), &self.osk)
     }
 
+    /// Compute `(toast_scale, bottom_inset)` for Big Picture toasts so they
+    /// scale legibly with DPI and clear the bottom hint bar.
+    pub(crate) fn toast_metrics(&self, ctx: &egui::Context, screen: Rect, user_scale: f32) -> (f32, f32) {
+        let s = self.compute_scale(ctx, screen, user_scale);
+        let hint_bar_h = if self.is_steam_skin() {
+            (steam_skin_chrome::FOOTER_BASE_HEIGHT * s).min(screen.height() * 0.25).max(0.0)
+        } else {
+            hint_bar_height(screen, s)
+        };
+        (s.clamp(1.0, 2.2), hint_bar_h + 14.0 * s)
+    }
+
     pub(crate) fn close_osk(&mut self) -> bool {
         if self.osk_open() {
             self.osk.reset_focus();
@@ -1096,6 +1108,9 @@ impl BigPicture {
         self.search_osk_open = matches!(self.page(), Page::Search);
         self.osk.reset_focus();
         self.focus.current = self.memory.get(&self.page().key()).copied();
+        if self.focus.current.is_some() {
+            self.focus.moved = true;
+        }
         self.page_since = now;
         self.slide = slide;
     }
@@ -1223,6 +1238,11 @@ impl BigPicture {
         let slide = if tab.index() >= self.tab.index() { 1.0 } else { -1.0 };
         self.stack.clear();
         self.tab = tab;
+        if tab == Tab::Home {
+            let home_key = format!("{}/page", Page::Tab(Tab::Home).key());
+            self.scroll.remove(&home_key);
+            self.bar_hide = 0.0;
+        }
         self.arrive(now, slide);
         if !take_focus {
             self.focus.current = keep;
@@ -1685,18 +1705,21 @@ impl BigPicture {
         let key = Id::unique("aurora_active_skin");
         let rev = self.skin.change_revision();
         let ctx_skin = ctx.data(|d| d.get_temp::<steam_skin_switch::ActiveSkin>(key));
+        let mut skin_changed = false;
         match self.skin_synced_rev {
             Some(prev_rev) if prev_rev != rev => {
                 // `self.skin` changed directly since last sync — push to `ctx`.
                 let active = self.skin.active_skin();
                 ctx.data_mut(|d| d.insert_temp(key, active));
                 self.skin_synced_rev = Some(rev);
+                skin_changed = true;
             }
             _ => match ctx_skin {
                 Some(live) if live != self.skin.active_skin() => {
                     // `ctx` temp data changed (e.g. via `settings::apply_live_skin`) — pull into `self.skin`.
                     self.skin.set_skin(live);
                     self.skin_synced_rev = Some(self.skin.change_revision());
+                    skin_changed = true;
                 }
                 Some(_) => {
                     self.skin_synced_rev = Some(rev);
@@ -1708,6 +1731,10 @@ impl BigPicture {
                     self.skin_synced_rev = Some(rev);
                 }
             },
+        }
+        if skin_changed {
+            self.scroll.clear();
+            self.bar_hide = 0.0;
         }
         self.skin.sync_egui_style(ctx);
         set_frame_steam_skin(self.is_steam_skin());
@@ -2363,6 +2390,9 @@ impl BigPicture {
                 let sc = self.scroll.entry(key).or_default();
                 let top = r.top() - (view.top() - sc.pos);
                 sc.reveal(top, top + r.height(), view.height(), view.height() * 0.2);
+                if sc.target < view.height() * 0.35 {
+                    sc.target = 0.0;
+                }
                 sc.clamp(height, view.height());
                 ui.ctx().request_repaint();
             }
@@ -2589,6 +2619,7 @@ impl BigPicture {
             let hit = self.focus.item(ui, id, *rect, screen, Place::Bar);
             if hit.focused {
                 focused_tab = Some(*htab);
+                self.focus.hide_ring();
             }
             if let Some(tab) = mapped_tab {
                 let selected = tab == self.tab && self.stack.is_empty();
@@ -2615,16 +2646,25 @@ impl BigPicture {
         }
 
         let search_hit = self.focus.item(ui, top_search_id(), layout.header.search_pill_rect, screen, Place::Bar);
+        if search_hit.focused {
+            self.focus.hide_ring();
+        }
         if search_hit.activated {
             self.open(Page::Search, f.now);
         }
 
         let bell_hit = self.focus.item(ui, top_bell_id(), layout.header.bell_rect, screen, Place::Bar);
+        if bell_hit.focused {
+            self.focus.hide_ring();
+        }
         if bell_hit.activated {
             self.open_quick_access(&ui.ctx().clone(), quick_access::Section::Notifications, f.now);
         }
 
         let av_hit = self.focus.item(ui, top_avatar_id(), layout.header.avatar_rect, screen, Place::Bar);
+        if av_hit.focused {
+            self.focus.hide_ring();
+        }
         if av_hit.activated && f.app.state.steam_id != 0 {
             self.open(Page::Profile(f.app.state.steam_id), f.now);
         }
@@ -2704,16 +2744,22 @@ impl BigPicture {
             avatar_initials: &initials,
             presence,
             avatar_focused: av_hit.focused,
+            skip_avatar_paint: true,
         };
         steam_skin_chrome::paint_top_header(&p, &layout.header, &header_state, s);
 
-        // Paint actual Steam user avatar image over the fallback initials circle when available.
+        // Paint actual Steam user avatar image without fallback monogram bleed-through;
+        // fall back to `paint_user_avatar` only when the texture is not yet loaded.
         let avatar_url = model::art::avatar_full(me.and_then(|m| m.avatar_hash.as_deref()));
         let av_rect = layout.header.avatar_rect;
-        if av_rect.is_positive()
-            && w::paint_cover(ui, av_rect, &avatar_url, paint::radius(av_rect.height() * 0.5))
-        {
-            steam_skin_chrome::paint_avatar_ring_overlay(&p, av_rect, presence, av_hit.focused, s);
+        if av_rect.is_positive() {
+            let av_radius = av_rect.width().min(av_rect.height()) * 0.5;
+            p.circle_filled(av_rect.center(), av_radius, steam_skin_chrome::palette::PILL_BG_ACTIVE);
+            if w::paint_cover(ui, av_rect, &avatar_url, paint::radius(av_radius)) {
+                steam_skin_chrome::paint_avatar_ring_overlay(&p, av_rect, presence, av_hit.focused, s);
+            } else {
+                steam_skin_chrome::paint_user_avatar(&p, av_rect, &initials, presence, av_hit.focused, s);
+            }
         }
 
         // Paint active Bluetooth indicator next to Wi-Fi when Bluetooth is active.
@@ -2742,6 +2788,9 @@ impl BigPicture {
                     vec2(pill_w, pill_h),
                 );
                 let dl_hit = self.focus.item(ui, top_download_id(), pill_rect, screen, Place::Bar);
+                if dl_hit.focused {
+                    self.focus.hide_ring();
+                }
                 steam_skin_chrome::paint_download_pill(&p, pill_rect, &dl_label, dl_progress, dl_hit.focused, s);
                 if dl_hit.activated {
                     self.switch_tab(Tab::Downloads, f.now, true);
@@ -3066,7 +3115,7 @@ impl BigPicture {
         let pad_mode = self.effective_pad_mode(f.app.prefs.bigpicture_hints);
         let drawer_open = self.menu.is_some() || self.quick_access.is_some();
         let shoulders = if pad_mode { "LB / RB" } else { "Q / E" };
-        let arrows = if pad_mode { "◀ / ▶" } else { "← / →" };
+        let arrows = hint_arrows(pad_mode);
         let conflict_open = self.cloud_conflict.is_open();
         let left = if conflict_open {
             String::new()
@@ -3456,6 +3505,14 @@ fn apply_field_overlay_action(
         bp.close_osk();
     }
     Some(outcome)
+}
+
+fn hint_arrows(pad_mode: bool) -> String {
+    if pad_mode {
+        format!("{} / {}", icons::CARET_LEFT, icons::CARET_RIGHT)
+    } else {
+        "← / →".to_string()
+    }
 }
 
 fn hint_bar_height(screen: Rect, s: f32) -> f32 {
@@ -4237,5 +4294,84 @@ mod layout_tests {
         let (frac, label) = active_download_summary(&downloads).expect("active download pill");
         assert!((frac - 0.42).abs() < 1e-4);
         assert_eq!(label, "42%");
+    }
+
+    #[test]
+    fn skin_toggle_clears_scroll_and_home_tab_switch_resets_scroll_and_bar_hide() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let home_key = format!("{}/page", Page::Tab(Tab::Home).key());
+        let make_scroller = |y: f32| {
+            let mut sc = Scroller::default();
+            sc.pos = y;
+            sc.target = y;
+            sc
+        };
+
+        // Initial sync publishes default skin; subsequent steady-state frames must preserve scroll.
+        bp.sync_skin_with_ctx(&ctx);
+        bp.scroll.insert(home_key.clone(), make_scroller(180.0));
+        bp.bar_hide = 0.85;
+        bp.sync_skin_with_ctx(&ctx);
+        assert!(bp.scroll.contains_key(&home_key));
+        assert!((bp.bar_hide - 0.85).abs() < 1e-4);
+
+        // Skin toggle via ctx temp data clears scroll and resets bar_hide.
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::unique("aurora_active_skin"),
+                steam_skin_switch::ActiveSkin::SteamGameMode,
+            )
+        });
+        bp.sync_skin_with_ctx(&ctx);
+        assert!(bp.is_steam_skin());
+        assert!(bp.scroll.is_empty());
+        assert_eq!(bp.bar_hide, 0.0);
+
+        // Direct skin toggle via `bp.skin.set_skin` also clears scroll and resets bar_hide.
+        bp.scroll.insert(home_key.clone(), make_scroller(240.0));
+        bp.bar_hide = 1.0;
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::AuroraDefault);
+        bp.sync_skin_with_ctx(&ctx);
+        assert!(!bp.is_steam_skin());
+        assert!(bp.scroll.is_empty());
+        assert_eq!(bp.bar_hide, 0.0);
+
+        // Switching from another tab back to Home resets Home scroll & bar_hide, and marks focus moved when restored.
+        bp.switch_tab(Tab::Library, 1.0, true);
+        let saved_home_focus = Id::unique("home-hero-card");
+        bp.memory.insert(Page::Tab(Tab::Home).key(), saved_home_focus);
+        bp.scroll.insert(home_key.clone(), make_scroller(320.0));
+        bp.bar_hide = 1.0;
+        bp.focus.moved = false;
+        bp.switch_tab(Tab::Home, 2.0, true);
+        assert!(!bp.scroll.contains_key(&home_key));
+        assert_eq!(bp.bar_hide, 0.0);
+        assert_eq!(bp.focus.current, Some(saved_home_focus));
+        assert!(bp.focus.moved);
+    }
+
+    #[test]
+    fn hint_arrows_avoid_missing_triangle_glyphs_and_toast_metrics_clear_footer() {
+        let pad_arrows = hint_arrows(true);
+        assert!(!pad_arrows.contains('◀'));
+        assert!(!pad_arrows.contains('▶'));
+        assert!(pad_arrows.contains(icons::CARET_LEFT));
+        assert!(pad_arrows.contains(icons::CARET_RIGHT));
+        assert_eq!(hint_arrows(false), "← / →");
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut bp = BigPicture::default();
+        let (ts_aurora, inset_aurora) = bp.toast_metrics(&ctx, screen, 1.0);
+        assert!((1.0..=2.2).contains(&ts_aurora));
+        let s = bp.compute_scale(&ctx, screen, 1.0);
+        assert!(inset_aurora > hint_bar_height(screen, s));
+
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+        let (ts_steam, inset_steam) = bp.toast_metrics(&ctx, screen, 1.0);
+        assert!((1.0..=2.2).contains(&ts_steam));
+        let steam_footer_h = (steam_skin_chrome::FOOTER_BASE_HEIGHT * s).min(screen.height() * 0.25);
+        assert!(inset_steam > steam_footer_h);
     }
 }
