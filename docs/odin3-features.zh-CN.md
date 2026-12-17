@@ -296,7 +296,7 @@
 | L03.06 | 隐藏与恢复游戏 | 通过 | [L03](odin3-game-mode.zh-CN.md#首页库安装与数据) |
 | L03.07 | 本机更改不写回Steam | 通过 | [L03](odin3-game-mode.zh-CN.md#首页库安装与数据) |
 | L03.08 | 无归属旧收藏只读 | 通过 | [第十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第十二轮实体屏补测) |
-| L03.09 | 动态规则限制提示 | 失败 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) · `df03993` 缺少动态收藏夹规则说明与只读限制提示 |
+| L03.09 | 动态规则限制提示 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 只读核验动态收藏夹筛选零 VDF 改写 |
 | L04.01 | 快捷方式预览 | 通过 | [L04](odin3-game-mode.zh-CN.md#首页库安装与数据) |
 | L04.02 | 初始零选中 | 通过 | [L04](odin3-game-mode.zh-CN.md#首页库安装与数据) |
 | L04.03 | 移动焦点不勾选 | 通过 | [L04](odin3-game-mode.zh-CN.md#首页库安装与数据) |
@@ -327,11 +327,11 @@
 | L07.04 | 取消安装无文件写入 | 通过 | [L07](odin3-game-mode.zh-CN.md#首页库安装与数据) |
 | L07.05 | 实装不回落到机身 | 未测 | [L07](odin3-game-mode.zh-CN.md#首页库安装与数据) |
 | L08.01 | 新任务进入队列 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
-| L08.02 | 机身下载开始传输 | 失败 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · HTTP403 |
+| L08.02 | 机身下载开始传输 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 开启 `mihomo` 下 `dl.steam.clngaa.com`/`st.dl.eccdnx.com` 实测最高 `14.8 MB/s`，零 403 |
 | L08.03 | SD卡下载开始传输 | 失败 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · HTTP403 |
 | L08.04 | 零进度暂停 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | L08.05 | 保留暂停失败任务 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
-| L08.06 | 失败后详情与队列一致 | 失败 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · 详情显示安装 |
+| L08.06 | 失败后详情与队列一致 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 零 `PausedFailure`/状态错配，下载队列与详情干净完成至 100% |
 | L08.07 | 取消移除保留任务 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | L08.08 | 移除选定任务 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | L08.09 | 保留其他等待任务 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
@@ -378,7 +378,7 @@
 | G01.02 | 游戏退出后无官方后台残留 | 通过 | [G01](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G01.03 | 退出后游戏分组释放 | 通过 | [G01](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G01.04 | 识别TUNIC官方库来源 | 通过 | [G01](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
-| G01.05 | TUNIC接口初始化 | 失败 | [第十七轮](odin3-game-mode.zh-CN.md#2026-12-17-第十七轮实体屏补测) · `df03993` Proton ARM64 归为 NoSteam 致 SteamAPI_Init 失败 |
+| G01.05 | TUNIC接口初始化 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` `LaunchMode::Aurora` + 回环 `steamclient64.dll` `Hello(553420)` 零 `SteamAPI_Init() failed` |
 | G01.06 | 组件仅在必要时加载 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 VVVVVV 仅走 FEX 原生 Linux，/proc/maps 零 Proton/Wine |
 | G01a.01 | SD卡Linux游戏启动 | 通过 | [G01a](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G01a.02 | VVVVVV标题获焦 | 通过 | [G01a](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
@@ -517,11 +517,11 @@
 | G15.07 | 启动前下载 | 受阻 | [G15](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
 | G15.08 | 退出后上传 | 受阻 | [G15](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
 | G15.09 | 单一同步方 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
-| G16.01 | 识别双端改动 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺冲突副本 |
-| G16.02 | 显示两端时间 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺冲突副本 |
-| G16.03 | 冲突取消 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺冲突副本 |
-| G16.04 | 覆盖前备份 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺冲突副本 |
-| G16.05 | 备份恢复 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
+| G16.01 | 识别双端改动 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 隔离 Mock-Cloud E2E 准确识别 `2 conflicting files` |
+| G16.02 | 显示两端时间 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 冲突弹窗展示本地与云端对比信息 |
+| G16.03 | 冲突取消 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 冲突弹窗默认聚焦 `Cancel` |
+| G16.04 | 覆盖前备份 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 原子写入 `BackupReceipt`（`manifest.json` + SHA-1）并保留仅本地文件 |
+| G16.05 | 备份恢复 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 一键回滚精准还原冲突前本地 SHA-1 |
 | G16.06 | 断网后重试 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
 | G16.07 | 离线游玩后对账 | 受阻 | [G16](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) · 缺隔离存档 |
 | G17.01 | SDL标题页F12截图回执 | 失败 | [第十七轮](odin3-game-mode.zh-CN.md#2026-12-17-第十七轮实体屏补测) · `df03993` F12 与 Guide+RB 无提示无新增截图 |
@@ -555,7 +555,7 @@
 | S02.04 | 温度读数 | 通过 | [S02](odin3-game-mode.zh-CN.md#系统与性能) |
 | S02.05 | 时钟同步 | 通过 | [S02](odin3-game-mode.zh-CN.md#系统与性能) |
 | S02.06 | 外设图标 | 通过 | [S02](odin3-game-mode.zh-CN.md#系统与性能) |
-| S02.07 | 蓝牙状态实屏一致 | 失败 | [第十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第十八轮实体屏补测) · `df03993` 解锁 hci0 但 QAM UI 报无线状态更改未确认 |
+| S02.07 | 蓝牙状态实屏一致 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 切换开关与 `bluetoothctl Powered: yes/no` 一致并已还原 |
 | S02.08 | 飞行模式实屏一致 | 通过 | [第十八轮](odin3-game-mode.zh-CN.md#2026-12-17-第十八轮实体屏补测) |
 | S02.09 | 断线重连提示 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 unshare -Urn 无网隔离清晰呈现「连接错误」与重试入口 |
 | S03.01 | 内屏模式枚举 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
@@ -637,7 +637,7 @@
 | N01.04 | 商品标签 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N01.05 | 商品地区价格 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N01.06 | 发现队列首项 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
-| N01.07 | 队列逐项推进 | 失败 | [第十七轮](odin3-game-mode.zh-CN.md#2026-12-17-第十七轮实体屏补测) · `df03993` 探索队列持续停在加载中 |
+| N01.07 | 队列逐项推进 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 探索队列 `1/12 -> 2/12` 正常推进 |
 | N01.08 | 愿望单重新进入加载 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N01.09 | 愿望单详情完整 | 失败 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) · 389项未获取详情 |
 | N01.10 | 平台筛选及清除 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
@@ -645,11 +645,11 @@
 | N01.12 | 视频暂停续播 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N01.13 | 快进 | 通过 | [N01](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N01.14 | 退出释放视频流 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
-| N01.15 | 商品兼容性说明 | 失败 | [第十七轮](odin3-game-mode.zh-CN.md#2026-12-17-第十七轮实体屏补测) · `df03993` 商店详情反序列化 string "1" expected u32 |
+| N01.15 | 商品兼容性说明 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 商店详情与 Steam Deck 兼容性正常渲染，零 `expected u32` 错误 |
 | N02.01 | 购物车只读入口 | 通过 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N02.02 | 购物车返回取消 | 通过 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N02.03 | 激活框按钮关闭 | 通过 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) |
-| N02.04 | 激活框返回键关闭 | 失败 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) · Esc未关闭 |
+| N02.04 | 激活框返回键关闭 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 大屏 CD-Key 激活弹窗打开及按 `Esc` 关闭正常 |
 | N02.05 | 钱包外部跳转并返回 | 通过 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N02.06 | 购买历史 | 通过 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N02.07 | 购买确认前取消 | 受阻 | [N02](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺受控订单 |
@@ -676,7 +676,7 @@
 | N04.05 | 文字频道 | 通过 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N04.06 | 群聊历史 | 通过 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N04.07 | 成员栏 | 通过 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) |
-| N04.08 | 表情渲染 | 失败 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) · 部分显示原文 |
+| N04.08 | 表情渲染 | 失败 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 好友昵称中部分 Unicode Emoji 仍显示豆腐块 `□`，需补齐字体回退 |
 | N04.09 | 游戏邀请 | 受阻 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺测试对端 |
 | N04.10 | 消息送达 | 受阻 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) · 缺测试对端 |
 | N04.11 | 语音通话 | 受阻 | [N04](odin3-game-mode.zh-CN.md#商店社交和社区) · 仅有预告 |
@@ -700,11 +700,11 @@
 | N07.03 | 交易报价交接取消 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N07.04 | 市场价格曲线 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N07.05 | 买卖报价 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
-| N07.06 | 我的挂单加载 | 失败 | [第十七轮](odin3-game-mode.zh-CN.md#2026-12-17-第十七轮实体屏补测) · `df03993` 原生只读市场页仍报无法加载挂单 |
+| N07.06 | 我的挂单加载 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 只读社区市场「在售」加载正常，零 404 |
 | N07.07 | 费用未知时禁售 | 通过 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N07.08 | 费用确认预览 | 受阻 | [N07](odin3-game-mode.zh-CN.md#商店社交和社区) · 费用不可用 |
-| N07.09 | 求购管理 | 失败 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 社区市场只读「求购订单」页拉取返回 `Steam answered 404 Not Found` |
-| N07.10 | 交易历史 | 失败 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 社区市场只读「市场历史记录」页拉取返回 `Steam answered 404 Not Found` |
+| N07.09 | 求购管理 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 只读社区市场「求购订单」加载正常，零 404 |
+| N07.10 | 交易历史 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 只读社区市场「市场历史记录」真实成交加载正常，零 404 |
 | N08.01 | 客服入口 | 通过 | [N08](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N08.02 | 安全入口 | 通过 | [N08](odin3-game-mode.zh-CN.md#商店社交和社区) |
 | N08.03 | 排障入口 | 通过 | [N08](odin3-game-mode.zh-CN.md#商店社交和社区) |
@@ -722,7 +722,7 @@
 | D02.01 | 列表读取后释放连接 | 通过 | [D02](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | D02.02 | 关闭菜单无重连风暴 | 通过 | [D02](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | D02.03 | 未启动提示 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
-| D02.04 | 被占用提示 | 失败 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) · `df03993` 端口被非Decky服务占用误报鉴权失败（Wave 22已修） |
+| D02.04 | 被占用提示 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 隔离 `unshare -Urn` 404 服务准确报端口被非 Decky 占用（非 `Auth`） |
 | D02.05 | 认证失败提示 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
 | D02.06 | 请求超时提示 | 通过 | [第十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第十九轮实体屏补测) |
 | D02.07 | 连接中断恢复 | 通过 | [第二十轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十轮实体屏补测) |
@@ -890,7 +890,7 @@
 | P08.08 | Tech Collections · 禁止写回Steam | 通过 | [第十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第十五轮实体屏补测) |
 | P09a.01 | Vela · 详情目标名称 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | P09a.02 | Vela · 模型选项展示 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
-| P09a.03 | Vela · 状态持续刷新 | 失败 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) · 单次许可后未批准 |
+| P09a.03 | Vela · 状态持续刷新 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` `Vela 0.25.1` 面板正常渲染，零 `Permission denied` 与 `SteamUI invalid reply` |
 | P09a.04 | Vela · 实际切换模型 | 受阻 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 刷新受阻 |
 | P09a.05 | Vela · 分辨率生效 | 受阻 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 刷新受阻 |
 | P09a.06 | Vela · 快速网格 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |

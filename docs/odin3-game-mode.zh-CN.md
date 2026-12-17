@@ -52,6 +52,16 @@
 | 商店和社交 | N01.09、N02.04、N04.08、N07.06 | 愿望单详情、返回退出激活框、表情、挂单加载 |
 | 插件 | D03.04、P02c.01、P04a.01、P05a.02、P06d.01、P08.01、P09a.03 | 许可轮询、服务连接、图层上报、收藏预览与状态刷新 |
 
+## 2026-12-17 第二十六轮实体屏硬骨头与修复验收
+
+在全绿 Hard-6 里程碑包 `605857d`（独立并行目录 `.aurora-iso-r6-605857d/Aurora/`，保留 `.aurora-iso-r5-df03993/` 秒回退；`kwin_wayland` 120 Hz `DSI-1`；启用内存态双保活锁 `systemd-inhibit` + `kde-inhibit` 零断连）上完成 3 分钟冒烟、`odin3-host-check` **5/5 通过**（含 `replayed_service`），并实机转绿 **18 项阶段一核心硬骨头与历史失败项（`567 -> 585/842`，`69.5%`）**；全轮 7/7 Steam VDF、10/10 `TUNIC`、2/2 `VVVVVV` 存档 SHA-256 100% 一致，`/run/vela-npu/power/` 零写入，`decky-grants` 保持 `"records":[]`，`ZERO_PANEL_DPU_ERRORS`、`CLEAN_NO_TMP_R26`、`ZERO_RESIDUAL_TEST_PROCS`：
+
+- **Hard-① Steam CDN 403 修复（L08.02、L08.06）**：在 `Decky Clash ARM64`（UID-0 `mihomo`）在线状态下自动优选 `dl.steam.clngaa.com` / `st.dl.eccdnx.com`，实测速率最高 **`14.8 MB/s`**，零 403 循环、零 `PausedFailure`，队列与详情干净完成至 100%。
+- **Hard-⑤ 《TUNIC》`SteamAPI_Init()` 与回环 `steamclient64.dll`（G01.05）**：Proton 11.0 ARM64 下进入 `LaunchMode::Aurora`，单层挂接 `libVkLayer_aurora_overlay.so`，宿主收到 `Request::Hello (app_id=553420, loopback-tcp)`，`Player.log` **零** `[Steamworks.NET] SteamAPI_Init() failed`，安全拦截 DRM 提示（默认聚焦`取消`），10/10 存档零改动。
+- **Hard-⑥ 云存档冲突闭环（G16.01–G16.05）**：隔离 Mock-Cloud E2E（零真实账号/CM/VDF 触碰）下识别混合冲突 + 仅本地文件、默认聚焦 `Cancel`、启用“使用云端并先备份本地”、生成原子 `BackupReceipt`（`manifest.json` + SHA-1）并保留仅本地文件，一键回滚精准还原冲突前 SHA-1。
+- **Decky 实机与历史修复（D02.04、P09a.03、N07.06/09/10、N01.07、N01.15、S02.07、N02.04、L03.09）**：`D02.04` 隔离 `unshare -Urn` 精准识别非 Decky 占用；`Odin3 NPU Power 0.1.1`（`只读`、零写入）、`Vela 0.25.1`（零权限/SteamUI 报错）、`Tech Collections 0.1.3`、`Decky Clash ARM64 1.3.4`（零策略拦截）实机正常；社区市场 3 页零 `404`、探索队列翻页、商店详情零解析错、蓝牙开关实屏一致并还原、CD-Key 弹窗 `Esc` 关闭、动态收藏只读筛选全部通过。
+- **留待跟进观察（N04.08）**：好友昵称中部分 Unicode Emoji 在大屏字体回退栈中仍显示豆腐块 `□`，排入下一波字体回退修复。
+
 ## 2026-12-17 第二十五轮实体屏稳态补测
 
 继续在 `df03993`（`armada-plasma-session` / `kwin_wayland` 120 Hz `DSI-1`）上稳态推进 15 项未测阶段一条目，**8 通过 / 1 失败 / 6 受阻（`559 -> 567/842`，`67.3%`，未测降至 `32` 项，几乎全部为 Hard-6 关联项）**；全轮 `ZERO_PANEL_DPU_ERRORS`、5 份 Steam VDF 与 `VVVVVV` 存档 SHA-256 100% 一致、`/run/vela-npu/power/` 零写入、`decky-grants` 零永久授权、`CLEAN_NO_TMP_R25`、`ZERO_RESIDUAL_TEST_PROCS`（另如实披露：`W17.08` 探针期间一次误触 `SPACE` 令 `TUNIC` 10 槽自动存档轮转新增 1 份 `251 B` 槽位，其余 9 份未动）：
