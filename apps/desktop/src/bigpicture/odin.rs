@@ -327,13 +327,14 @@ impl Drawer {
     fn close(&mut self, submission: Option<String>) {
         if self.trace { eprintln!("aurora-layer-step: close"); }
         self.drawer_opened_at = None;
+        self.dirty = false;
+        self.damage.reset();
         if let Some(rt) = &self.runtime {
             rt.alive.store(false, Ordering::Release);
-            if let Ok(mut pending) = rt.next.lock() {
-                *pending = None;
-            }
+            *rt.next.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         self.revoke_input();
+        reset_drawer_sheet_on_close(&mut self.sheet);
         self.editor = None;
         self.closing = true;
         if let Some(rt) = &mut self.runtime {
@@ -396,9 +397,7 @@ impl Drawer {
                 cached.ctx.set_pixels_per_point(target_ppp);
                 egui::Popup::close_all(&cached.ctx);
                 cached.ctx.memory_mut(|m| m.stop_text_input());
-                if let Ok(mut pending) = cached.next.lock() {
-                    *pending = None;
-                }
+                *cached.next.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 cached.alive.store(true, Ordering::Release);
                 Some(cached)
             })
@@ -429,9 +428,8 @@ impl Drawer {
                     let Some(at) = Instant::now().checked_add(request.delay) else {
                         return;
                     };
-                    if let Ok(mut pending) = wake.lock()
-                        && pending.is_none_or(|old| at < old)
-                    {
+                    let mut pending = wake.lock().unwrap_or_else(|e| e.into_inner());
+                    if pending.is_none_or(|old| at < old) {
                         *pending = Some(at);
                         drop(pending);
                         target.request_repaint_after_for(request.delay, ViewportId::ROOT);
@@ -496,7 +494,7 @@ impl Drawer {
                 Ok(Message::Configure(size)) => {
                     if self.trace { eprintln!("aurora-layer-step: configure"); }
                     self.size = Some(size);
-                    self.damage = damage::Damage::default();
+                    self.damage.reset();
                     self.dirty = true;
                 }
                 Ok(Message::Redraw) => {
@@ -603,7 +601,8 @@ impl Drawer {
         }
         let Some(rt) = self.runtime.as_ref() else { return false };
         let ctx = rt.ctx.clone();
-        if let Ok(mut next) = rt.next.lock() {
+        {
+            let mut next = rt.next.lock().unwrap_or_else(|e| e.into_inner());
             if next.is_some_and(|deadline| deadline <= Instant::now()) {
                 self.dirty = true;
             }
@@ -742,7 +741,16 @@ impl Drawer {
                 quick_access::show(bp, ui, &mut frame, screen);
             }
             if bp.menu.is_some() || bp.quick_access.is_some() {
-                paint_ingame_footer_hint_strip(ui, screen, s, bp.device == Device::Keyboard);
+                let (pinned, opacity) = app.overlay.active_panel_pin_opacity();
+                let overlay_status = (app.overlay.ingame.is_some() || pinned)
+                    .then(|| format_overlay_panel_status(pinned, opacity));
+                paint_ingame_footer_hint_strip(
+                    ui,
+                    screen,
+                    s,
+                    bp.device == Device::Keyboard,
+                    overlay_status.as_deref(),
+                );
                 if app.overlay.ingame.is_none() && !app.toasts.is_empty() {
                     paint_ingame_toasts(
                         ui,
@@ -828,7 +836,14 @@ impl Drawer {
         if !transitioned {
             self.last_label = label;
         }
-        if label.is_none() {
+        if drawer_should_close(
+            self.editor.is_some(),
+            bp.active,
+            bp.surface,
+            bp.menu.is_some(),
+            bp.quick_access.is_some(),
+        ) || label.is_none()
+        {
             let submission = self.editor.as_mut().and_then(game_keyboard::Editor::take_submission);
             self.close(submission);
             return true;
@@ -837,11 +852,13 @@ impl Drawer {
             && vp.repaint_delay < Duration::from_secs(3600)
             && let Some(at) = Instant::now().checked_add(vp.repaint_delay)
             && let Some(rt) = self.runtime.as_ref()
-            && let Ok(mut pending) = rt.next.lock()
-            && pending.is_none_or(|v| at < v)
         {
-            *pending = Some(at);
-            main.request_repaint_after_for(vp.repaint_delay, ViewportId::ROOT);
+            let mut pending = rt.next.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_none_or(|v| at < v) {
+                *pending = Some(at);
+                drop(pending);
+                main.request_repaint_after_for(vp.repaint_delay, ViewportId::ROOT);
+            }
         }
         let ppp = out.pixels_per_point;
         let primitives = ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
@@ -904,6 +921,94 @@ const TCG_LIMIT: Duration = Duration::from_secs(60);
 fn odin_session_active() -> bool {
     std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1")
         && std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+fn has_visible_toasts(toasts: &[crate::app::Toast], main_now: f64) -> bool {
+    toasts
+        .iter()
+        .any(|t| !main_now.is_finite() || !t.until.is_finite() || t.until > main_now)
+}
+
+fn can_open_toast_overlay(
+    playback: Playback,
+    toasts: &[crate::app::Toast],
+    main_now: f64,
+) -> bool {
+    playback != Playback::Idle && has_visible_toasts(toasts, main_now)
+}
+
+fn drawer_should_close(
+    editor_open: bool,
+    bp_active: bool,
+    surface: PictureSurface,
+    has_menu: bool,
+    has_quick_access: bool,
+) -> bool {
+    if editor_open {
+        return false;
+    }
+    if !bp_active {
+        return true;
+    }
+    match surface {
+        PictureSurface::Pages => false,
+        PictureSurface::Drawer => !has_menu && !has_quick_access,
+        PictureSurface::Launcher => !has_menu && !has_quick_access,
+    }
+}
+
+fn reset_drawer_sheet_on_close(sheet: &mut BigPicture) {
+    sheet.menu = None;
+    sheet.quick_access = None;
+    sheet.queued.clear();
+    sheet.surface = PictureSurface::Drawer;
+    sheet.active = false;
+}
+
+/// Route an in-game overlay panel selection from the Odin handheld drawer to
+/// `Overlay::open_ingame_panel` (Contract B: `G12.05`–`G12.11`).
+#[allow(dead_code)]
+pub(crate) fn route_ingame_overlay_panel(
+    app: &mut SteamApp,
+    item: super::steam_skin_overlay::OverlayMenuItem,
+) -> bool {
+    let Some(app_id) = app.bigpicture.playback.profile() else {
+        return false;
+    };
+    app.overlay.open_ingame_panel(item, app_id);
+    true
+}
+
+/// Toggle pinning on the active in-game overlay panel from the Odin handheld drawer.
+#[allow(dead_code)]
+pub(crate) fn toggle_ingame_overlay_pin(app: &mut SteamApp) -> bool {
+    app.overlay.toggle_active_panel_pin()
+}
+
+/// Step opacity on the active in-game overlay panel from the Odin handheld drawer.
+#[allow(dead_code)]
+pub(crate) fn step_ingame_overlay_opacity(app: &mut SteamApp, delta: f32) -> f32 {
+    app.overlay.step_active_panel_opacity(delta)
+}
+
+fn format_overlay_panel_status(pinned: bool, opacity: f32) -> String {
+    let clamped = if opacity.is_finite() {
+        opacity.clamp(0.20, 1.0)
+    } else {
+        1.0
+    };
+    let pct = (clamped * 100.0).round() as u32;
+    let opacity_text = i18n::t!("Opacity: {pct}%", pct = pct);
+    if pinned {
+        format!(
+            "{} · {} · {}",
+            i18n::t!("Overlay panels"),
+            i18n::t!("Pinned over game"),
+            opacity_text
+        )
+    } else {
+        format!("{} · {}", i18n::t!("Overlay panels"), opacity_text)
+    }
 }
 
 fn should_show_ingame_toast_layer(
@@ -974,7 +1079,14 @@ impl Drop for ToastOverlay {
 }
 
 impl ToastOverlay {
-    fn open(main: &Context, app: &SteamApp) -> std::io::Result<Self> {
+    fn open(main: &Context, app: &SteamApp, playing: Playback) -> std::io::Result<Self> {
+        let main_now = main.input(|i| i.time);
+        if !can_open_toast_overlay(playing, &app.toasts, main_now) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "toast overlay requires active game and visible notifications",
+            ));
+        }
         let host = Host::open_passive(main.clone(), false)?;
         let ctx = Context::default();
         let t = &app.prefs.theme;
@@ -997,8 +1109,15 @@ impl ToastOverlay {
     }
 
     fn close(&mut self) {
-        self.closing = true;
-        self.host.close();
+        if !self.closing {
+            self.closing = true;
+            self.dirty = false;
+            self.damage.reset();
+            // Send Hide before closing wake so any queued Work::Render is
+            // aborted without committing a buffer (W15.04).
+            let _ = self.host.hide();
+            self.host.close();
+        }
     }
 
     fn receive(&mut self) -> bool {
@@ -1010,7 +1129,7 @@ impl ToastOverlay {
                 Err(mpsc::TryRecvError::Empty) => return true,
                 Ok(Message::Configure(size)) => {
                     self.size = Some(size);
-                    self.damage = damage::Damage::default();
+                    self.damage.reset();
                     self.dirty = true;
                 }
                 Ok(Message::Redraw) => {
@@ -1125,13 +1244,17 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let has_sway = app.overlay.has_sway_odin_presses();
     let odin_session = odin_session_active();
     let probe = app.bigpicture.odin.test.is_some() && app.demo;
+    let main_now = main.input(|i| i.time);
+    if app.bigpicture.odin.toast_layer.is_none() && main_now.is_finite() {
+        app.toasts.retain(|t| t.until > main_now);
+    }
     let has_ingame_toasts = should_show_ingame_toast_layer(
         active,
         playing,
         app.bigpicture.odin.paused,
         probe,
         app.overlay.ingame.is_some(),
-        !app.toasts.is_empty(),
+        has_visible_toasts(&app.toasts, main_now),
         odin_session,
     );
     let state = &mut app.bigpicture.odin;
@@ -1456,13 +1579,16 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             layer.paused,
             probe,
             app.overlay.ingame.is_some(),
-            !app.toasts.is_empty(),
+            has_visible_toasts(&app.toasts, main_now),
             odin_session,
         );
-    if layer.toast_layer.is_none() && want_toast_layer {
+    if layer.toast_layer.is_none()
+        && want_toast_layer
+        && can_open_toast_overlay(playing, &app.toasts, main_now)
+    {
         let now = Instant::now();
         if layer.toast_retry.should_retry(now) || layer.toast_retry.remaining(now).is_none() {
-            match ToastOverlay::open(main, app) {
+            match ToastOverlay::open(main, app, playing) {
                 Ok(tl) => {
                     layer.toast_layer = Some(tl);
                     layer.toast_retry.on_started();
@@ -1522,7 +1648,13 @@ fn nav_cue_for_press(press: Press) -> Option<super::nav_sound::Cue> {
     }
 }
 
-fn paint_ingame_footer_hint_strip(ui: &egui::Ui, screen: Rect, s: f32, keyboard_mode: bool) {
+fn paint_ingame_footer_hint_strip(
+    ui: &egui::Ui,
+    screen: Rect,
+    s: f32,
+    keyboard_mode: bool,
+    overlay_status: Option<&str>,
+) {
     let strip_h = (34.0 * s).clamp(28.0, 42.0);
     if screen.height() < strip_h * 4.0 || screen.width() < 240.0 {
         return;
@@ -1602,6 +1734,21 @@ fn paint_ingame_footer_hint_strip(ui: &egui::Ui, screen: Rect, s: f32, keyboard_
             egui::Color32::from_rgb(0x0e, 0x14, 0x1b),
         );
         x = badge_rect.left() - 16.0 * s;
+    }
+    if let Some(status) = overlay_status {
+        let left_x = strip.left() + 18.0 * s;
+        let avail_w = x - left_x - 12.0 * s;
+        if avail_w > 80.0 * s {
+            let status_galley = p.layout_no_wrap(
+                status.to_string(),
+                font,
+                egui::Color32::from_rgb(0x1a, 0x9f, 0xff),
+            );
+            if status_galley.size().x <= avail_w {
+                let pos = egui::pos2(left_x, cy - status_galley.size().y * 0.5);
+                p.galley(pos, status_galley, egui::Color32::from_rgb(0x1a, 0x9f, 0xff));
+            }
+        }
     }
 }
 
@@ -1816,5 +1963,73 @@ mod tests {
             ArmadaControllerTarget::Xb360,
             ArmadaControllerTarget::DeckUhid,
         ));
+    }
+
+    #[test]
+    fn toast_overlay_idle_and_expired_suppression_guard() {
+        let live = crate::app::Toast::feedback_for_test("Achievement", "Unlocked", 20.0);
+        let expired = crate::app::Toast::feedback_for_test("Old", "Expired", 5.0);
+
+        // Idle playback never spawns a toast overlay even with live toasts (W15.04).
+        assert!(!can_open_toast_overlay(Playback::Idle, std::slice::from_ref(&live), 10.0));
+        // Empty toast queue never spawns a toast overlay.
+        assert!(!can_open_toast_overlay(Playback::Steam(553420), &[], 10.0));
+        // Only expired toasts never spawn a toast overlay.
+        assert!(!can_open_toast_overlay(
+            Playback::Steam(553420),
+            std::slice::from_ref(&expired),
+            10.0,
+        ));
+        // Active game with at least one unexpired toast is allowed.
+        assert!(can_open_toast_overlay(
+            Playback::Steam(553420),
+            &[expired, live],
+            10.0,
+        ));
+    }
+
+    #[test]
+    fn multi_page_close_teardown_resets_drawer_surface_and_queues() {
+        let mut sheet = BigPicture::game_drawer();
+        assert_eq!(sheet.surface, PictureSurface::Drawer);
+        assert!(drawer_should_close(false, true, sheet.surface, false, false));
+        assert!(!drawer_should_close(false, true, sheet.surface, true, false));
+
+        // Transition into multi-page navigation inside the in-game drawer (W15.03).
+        sheet.switch_tab(Tab::Library, 0.1, true);
+        sheet.open(Page::Settings, 0.2);
+        sheet.queued.push(Press::B);
+        assert_eq!(sheet.surface, PictureSurface::Pages);
+        assert!(!drawer_should_close(false, sheet.active, sheet.surface, false, false));
+
+        // Backing out to close sets active=false -> drawer must tear down immediately.
+        sheet.back(0.3);
+        assert!(sheet.active);
+        sheet.back(0.4);
+        assert!(!sheet.active);
+        assert!(drawer_should_close(false, sheet.active, sheet.surface, false, false));
+
+        // Teardown reset restores clean Drawer surface and drops queued input.
+        reset_drawer_sheet_on_close(&mut sheet);
+        assert_eq!(sheet.surface, PictureSurface::Drawer);
+        assert!(sheet.menu.is_none());
+        assert!(sheet.quick_access.is_none());
+        assert!(sheet.queued.is_empty());
+        assert!(!sheet.active);
+    }
+
+    #[test]
+    fn overlay_panel_status_formats_pinned_and_clamps_opacity() {
+        let pinned = format_overlay_panel_status(true, 0.85);
+        assert!(pinned.contains("85%"));
+        assert!(pinned.contains(i18n::t!("Overlay panels")));
+        assert!(pinned.contains(i18n::t!("Pinned over game")));
+
+        let clamped_low = format_overlay_panel_status(false, 0.05);
+        assert!(clamped_low.contains("20%"));
+        assert!(!clamped_low.contains(i18n::t!("Pinned over game")));
+
+        let nan_fallback = format_overlay_panel_status(false, f32::NAN);
+        assert!(nan_fallback.contains("100%"));
     }
 }
