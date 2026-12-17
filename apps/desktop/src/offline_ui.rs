@@ -660,8 +660,13 @@ pub(crate) fn can_restore_cloud(report: &model::CloudReport) -> bool {
 }
 
 pub(crate) fn cloud_live(state: &client::State) -> bool {
+    if state.account == "demo" {
+        return state.phase == client::state::Phase::LoggedIn
+            && state.steam_id != 0
+            && crate::demo::mock_cloud_active();
+    }
     state.online() && state.phase == client::state::Phase::LoggedIn
-        && state.steam_id != 0 && state.account != "demo"
+        && state.steam_id != 0
 }
 
 // Queue membership alone proves neither ownership nor the presence of a remote copy.

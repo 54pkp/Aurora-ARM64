@@ -993,7 +993,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     } else if let Some(cloud_cfg) = owned.as_ref().and_then(|o| o.cloud.as_ref()) {
         y += 14.0 * s;
         heading(ui, f, &mut y, t!("Steam Cloud"));
-        let live = !f.app.demo && crate::offline_ui::cloud_live(&f.app.state);
+        let live = (!f.app.demo || crate::demo::mock_cloud_active()) && crate::offline_ui::cloud_live(&f.app.state);
         let pending = f.app.state.cloud_pending.contains(&id);
         let global_on = f.app.prefs.cloud;
         let cloud_on = !snap.cloud_off;
@@ -1045,7 +1045,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         } else if !global_on {
             t!("Automatic Steam Cloud sync is off in Settings.").to_string()
         } else if let Some(r) = &report {
-            if r.uploaded > 0 {
+            if r.uploaded > 0 || r.downloaded > 0 {
                 t!("Synced {when}: {up} up, {down} down", when = ui::ago(r.finished), up = r.uploaded, down = r.downloaded)
             } else {
                 format!("{used} / {} · {}", ui::bytes(quota), t!("{n} files in the cloud · checked {when}", n = r.cloud_files, when = ui::ago(r.finished)))
@@ -1164,6 +1164,44 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
                 }
             }
             y += 88.0 * s;
+            if let Some(receipt) = client::cloud::latest_backup(id, f.app.state.steam_id) {
+                let (_, restore_hit) = button(
+                    bp,
+                    ui,
+                    f,
+                    Id::unique(("bp-manage-cloud-rollback", id)),
+                    pos2(left, y),
+                    0.0,
+                    Some(icons::REFRESH),
+                    t!("Restore last rollback backup"),
+                    if cloud_locked { Kind::Muted } else { Kind::Secondary },
+                    None,
+                );
+                if restore_hit.activated {
+                    if cloud_locked {
+                        notify_locked(bp, f, cloud_locked_msg());
+                    } else {
+                        match client::cloud::restore_from_backup(&receipt) {
+                            Ok(outcome) => {
+                                f.actions.push(extensions::Action::Toast(
+                                    t!(
+                                        "Restored {n} local save files from rollback backup.",
+                                        n = outcome.restored_files
+                                    )
+                                    .into(),
+                                ));
+                                ui.ctx().request_repaint();
+                            }
+                            Err(err) => {
+                                f.actions.push(extensions::Action::Toast(
+                                    t!("Could not restore rollback backup: {err}", err = err).into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                y += 88.0 * s;
+            }
             if let Some(rep) = report.as_ref().filter(|r| !r.conflicts.is_empty() && r.errors.is_empty() && r.review.is_some()) {
                 let drive = super::cloud_conflict::DriveLocation::for_install(f.app, &g.install_dir);
                 let conflict_line = if rep.conflicts.len() == 1 {

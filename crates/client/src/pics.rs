@@ -549,30 +549,36 @@ fn art_paths(common: &vdf::Obj) -> Vec<String> {
     found.into_iter().filter(|(_, p)| seen.insert(p.rsplit('/').next().unwrap_or("").to_string())).map(|(_, p)| p).collect()
 }
 
-/// The `ufs` section: Steam Cloud quota and Auto-Cloud save folders.
+/// The `ufs` section: Steam Cloud quota, Auto-Cloud save folders, and
+/// cross-platform `rootoverrides`.
+///
+/// Both Windows and Linux rules are preserved with their `platforms` tags so
+/// `cloud::Target` can select the rule set matching the actual installed/launched
+/// build (Proton vs native Linux) at sync time.
 fn parse_cloud(info: &vdf::Obj) -> Option<model::CloudConfig> {
     let ufs = info.obj("ufs")?;
     let quota = ufs.u64("quota").unwrap_or(0);
-    // SaveRule does not carry its platform into the cache. Switch only
-    // when every launch entry explicitly targets Linux; never mix the
-    // Windows and native GameInstall trees for a dual-build title.
-    let linux_only = cfg!(target_os = "linux") && info.path(&["config", "launch"]).is_some_and(|launch| {
-        launch.iter().next().is_some() && launch.iter().all(|(_, v)| {
-            let Some(entry) = v.as_obj() else { return false };
-            entry.str("executable").is_some_and(|exe| !exe.trim().is_empty())
-                && entry.obj("config").and_then(|o| o.str("oslist")).is_some_and(|s| s.trim() == "linux")
-        })
-    });
-    let platform = if linux_only { "linux" } else { "windows" };
     let save_files: Vec<model::SaveRule> = ufs
         .obj("savefiles")
         .map(|s| {
             s.iter()
                 .filter_map(|(_, v)| {
                     let o = v.as_obj()?;
-                    // Skip rules for other systems.
-                    let platforms: Vec<String> = o.obj("platforms").map(|p| p.iter().filter_map(|(_, v)| v.as_str().map(|s| s.to_lowercase())).collect()).unwrap_or_default();
-                    if !platforms.is_empty() && !platforms.iter().any(|p| p == platform || p == "all") {
+                    let platforms: Vec<String> = o
+                        .obj("platforms")
+                        .map(|p| {
+                            p.iter()
+                                .filter_map(|(_, v)| v.as_str().map(|s| s.trim().to_lowercase()))
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let keep = platforms.is_empty()
+                        || platforms.iter().any(|p| {
+                            matches!(p.as_str(), "windows" | "linux" | "all")
+                                || (cfg!(target_os = "macos") && p == "macos")
+                        });
+                    if !keep {
                         return None;
                     }
                     Some(model::SaveRule {
@@ -580,19 +586,66 @@ fn parse_cloud(info: &vdf::Obj) -> Option<model::CloudConfig> {
                         path: o.str("path").unwrap_or_default().to_string(),
                         pattern: o.str("pattern").unwrap_or("*").to_string(),
                         recursive: o.str("recursive") == Some("1"),
+                        platforms,
                     })
                 })
                 .collect()
         })
         .unwrap_or_default();
-    (quota > 0 || !save_files.is_empty()).then_some(model::CloudConfig { quota, max_files: ufs.u64("maxnumfiles").unwrap_or(0) as u32, save_files })
+    let root_overrides: Vec<model::RootOverride> = ufs
+        .obj("rootoverrides")
+        .map(|overrides| {
+            overrides
+                .iter()
+                .filter_map(|(_, v)| {
+                    let o = v.as_obj()?;
+                    let root = o.str("root").unwrap_or_default().trim().to_string();
+                    let os = o.str("os").unwrap_or_default().trim().to_lowercase();
+                    let use_instead = o.str("useinstead").unwrap_or_default().trim().to_string();
+                    if root.is_empty() || os.is_empty() || use_instead.is_empty() {
+                        return None;
+                    }
+                    let os_compare = o.str("oscompare").unwrap_or("=").trim().to_string();
+                    let add_path = o.str("addpath").unwrap_or_default().to_string();
+                    let path_transforms = o
+                        .obj("pathtransforms")
+                        .map(|pts| {
+                            pts.iter()
+                                .filter_map(|(_, tv)| {
+                                    let to = tv.as_obj()?;
+                                    Some(model::PathTransform {
+                                        find: to.str("find").unwrap_or_default().to_string(),
+                                        replace: to.str("replace").unwrap_or_default().to_string(),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(model::RootOverride {
+                        root,
+                        os,
+                        os_compare,
+                        use_instead,
+                        add_path,
+                        path_transforms,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (quota > 0 || !save_files.is_empty() || !root_overrides.is_empty()).then_some(model::CloudConfig {
+        quota,
+        max_files: ufs.u64("maxnumfiles").unwrap_or(0) as u32,
+        save_files,
+        root_overrides,
+    })
 }
 
 #[cfg(test)]
 mod cloud_platform_tests {
     use super::parse_cloud;
 
-    fn roots(launch: &str) -> Vec<String> {
+    fn parse_rules(launch: &str) -> Vec<(String, Vec<String>)> {
         let data = r#""config" { "launch" { LAUNCH } }
             "ufs" { "savefiles" {
                 "1" { "root" "LinuxHome" "platforms" { "1" "Linux" } }
@@ -601,31 +654,64 @@ mod cloud_platform_tests {
                 "4" { "root" "LinuxXdgDataHome" }
                 "5" { "root" "MacHome" "platforms" { "1" "macos" } }
             } }"#.replace("LAUNCH", launch);
-        parse_cloud(&vdf::parse(&data).unwrap()).unwrap().save_files.into_iter().map(|r| r.root).collect()
+        parse_cloud(&vdf::parse(&data).unwrap())
+            .unwrap()
+            .save_files
+            .into_iter()
+            .map(|r| (r.root, r.platforms))
+            .collect()
     }
 
     #[test]
-    fn native_only_linux_uses_native_rules() {
-        let rows = roots(r#""0" { "executable" "game" "config" { "oslist" "linux" } }"#);
-        if cfg!(target_os = "linux") {
-            assert_eq!(rows, ["LinuxHome", "SteamCloudDocuments", "LinuxXdgDataHome"]);
-        } else {
-            assert_eq!(rows, ["GameInstall", "SteamCloudDocuments", "LinuxXdgDataHome"]);
-        }
-    }
-
-    #[test]
-    fn unknown_and_dual_builds_do_not_merge_platforms() {
+    fn preserves_both_windows_and_linux_rules_with_platforms() {
         for launch in [
-            "",
-            r#""0" { "executable" "game" }"#,
-            r#""0" { "executable" "game.exe" "config" { "oslist" "windows" } }"#,
-            r#""0" { "executable" "game" "config" { "oslist" "linux,windows" } }"#,
+            r#""0" { "executable" "game" "config" { "oslist" "linux" } }"#,
             r#""0" { "executable" "game" "config" { "oslist" "linux" } }
                "1" { "executable" "game.exe" "config" { "oslist" "windows" } }"#,
+            r#""0" { "executable" "game.exe" "config" { "oslist" "windows" } }"#,
         ] {
-            assert_eq!(roots(launch), ["GameInstall", "SteamCloudDocuments", "LinuxXdgDataHome"]);
+            let rows = parse_rules(launch);
+            assert!(rows.iter().any(|(r, p)| r == "LinuxHome" && p == &vec!["linux".to_string()]));
+            assert!(rows.iter().any(|(r, p)| r == "GameInstall" && p == &vec!["windows".to_string()]));
+            assert!(rows.iter().any(|(r, p)| r == "SteamCloudDocuments" && p == &vec!["all".to_string()]));
+            assert!(rows.iter().any(|(r, p)| r == "LinuxXdgDataHome" && p.is_empty()));
+            if !cfg!(target_os = "macos") {
+                assert!(!rows.iter().any(|(r, _)| r == "MacHome"));
+            }
         }
+    }
+
+    #[test]
+    fn parses_ufs_rootoverrides_with_addpath_and_pathtransforms() {
+        let data = r#""ufs" {
+            "quota" "10485760"
+            "rootoverrides" {
+                "0" {
+                    "root" "WinMyDocuments"
+                    "os" "Linux"
+                    "oscompare" "="
+                    "useinstead" "LinuxXdgDataHome"
+                    "addpath" "VVVVVV/saves"
+                    "pathtransforms" {
+                        "0" {
+                            "find" "My Games/VVVVVV"
+                            "replace" ""
+                        }
+                    }
+                }
+            }
+        }"#;
+        let cfg = parse_cloud(&vdf::parse(data).unwrap()).unwrap();
+        assert_eq!(cfg.root_overrides.len(), 1);
+        let ov = &cfg.root_overrides[0];
+        assert_eq!(ov.root, "WinMyDocuments");
+        assert_eq!(ov.os, "linux");
+        assert_eq!(ov.os_compare, "=");
+        assert_eq!(ov.use_instead, "LinuxXdgDataHome");
+        assert_eq!(ov.add_path, "VVVVVV/saves");
+        assert_eq!(ov.path_transforms.len(), 1);
+        assert_eq!(ov.path_transforms[0].find, "My Games/VVVVVV");
+        assert_eq!(ov.path_transforms[0].replace, "");
     }
 }
 
