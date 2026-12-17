@@ -52,6 +52,16 @@
 | 商店和社交 | N01.09、N02.04、N04.08、N07.06 | 愿望单详情、返回退出激活框、表情、挂单加载 |
 | 插件 | D03.04、P02c.01、P04a.01、P05a.02、P06d.01、P08.01、P09a.03 | 许可轮询、服务连接、图层上报、收藏预览与状态刷新 |
 
+## 2026-12-17 第二十一轮实体屏稳态补测
+
+继续在 `df03993`（Sway Vulkan 120 Hz）上稳态推进 15 项主测 + 4 项加测未测条目（全轮 `ZERO_PANEL_DPU_ERRORS`、5 份 Steam VDF SHA-256 100% 一致、`/run/vela-npu/power/` 零写入、`decky-grants` 零永久授权、`NO_1337_CLEAN`、`CLEAN_NO_TMP_R21`）：
+
+- **14 项全部通过（`511 -> 525/842`，`62.4%`）**：
+  - **启动回退与虚拟输出守卫（A05.04、A05.05、W23.03、W23.04）**：隔离 `start-aurora-sway` 沙箱验证首次失败切 stock Sway、连续 3 次失败触发 anti-boot-loop 并干净移交桌面回退；`bwrap` 仅渲染节点虚拟探测明确标注 `HEADLESS-1`/`Virtual-0`/`scope:virtual`，0 呈现帧下 `direct_scanout_active:false` 不误判直出。
+  - **按需组件加载、Proton 参数与显示还原（G01.06、W17.07、P10.07、P10.09）**：实机启动 `VVVVVV` 仅走 FEX 原生 Linux（`/proc/maps` 零 Proton/Wine）；实机启动 `TUNIC` 核验 `/proc/environ` 完整收到 Aurora/Proton ARM64 显示与性能变量；全程 `DSI-1` `hdr:false` 与 120 Hz/旋转一致，退出游戏后焦点与 `/etc/armada` 配置哈希 100% 还原。
+  - **在线重连、断网提示、手柄映射与插件边界（G01c.07、S02.09、G09.06、G09.09、P06a.08、P09b.10）**：CM 断线后自动重连 `ESTAB :27025` 且好友/商店持续可用；`unshare -Urn` 无网隔离清晰显示「连接错误」与重试入口；「设置 → 控制器」互换 A/B 与高摇杆灵敏度即时生效于页脚与 Xbox 360 实时遥测并还原基线；`LSFG-VK + SGSR` QAM 中文界面清晰渲染无乱码；`Vela 0.25.1` 默认`< 拒绝`且未显式确认零发送（`NO_VELA_REPORTS_DIR`）。
+- **受阻登记（P09b.09；加测 P03b.04/05、P04b.05/06）**：`Vela 0.25.1` 报告脱敏预览仅在挂载游戏结束后出现待发报告，超出只读范围；加测 `Armada Emulation`/`Armada Store` 验证了逐次 root 权限弹窗与零永久授权，但 `Armada Store` 自动化方向键触发干净切回桌面会话，遵守安全红线未手动重启 `sddm`。
+
 ## 2026-12-17 第二十轮实体屏补测
 
 继续在 `df03993`（Sway Vulkan 120 Hz）上开展 14 项未测阶段一条目实屏验收（全轮 `ZERO_PANEL_DPU_ERRORS`、5 份 Steam VDF SHA-256 100% 一致、`/run/vela-npu/power/` 零写入、`NO_1337_CLEAN`、所有开关还原并干净回到主页）：
