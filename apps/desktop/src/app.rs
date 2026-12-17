@@ -3604,11 +3604,22 @@ impl eframe::App for SteamApp {
         } else {
             0.0
         };
+        let (toast_scale, toast_bottom_inset, toast_steam_skin) = if big_picture {
+            let (ts, bp_inset) = self.bigpicture.toast_metrics(&ctx, ui.max_rect(), self.prefs.bigpicture_scale);
+            let inset = if keyboard_open {
+                bp_inset.max(keyboard_inset + 12.0 * ts)
+            } else {
+                bp_inset
+            };
+            (ts, inset, self.bigpicture.is_steam_skin())
+        } else {
+            (1.0, 48.0_f32.max(keyboard_inset + 12.0), false)
+        };
         self.refresh_popups();
         if signed_in {
             self.web_fallback_banner(&ctx);
         }
-        crate::shell::toasts(self, &ctx, keyboard_inset);
+        crate::shell::toasts(self, &ctx, toast_bottom_inset, toast_scale, toast_steam_skin);
         crate::builtin::chat_render::show_lightbox(&ctx, &self.prefs.theme);
         if !big_picture || self.bigpicture.is_windowed() {
             if signed_in || self.bigpicture.is_windowed() {

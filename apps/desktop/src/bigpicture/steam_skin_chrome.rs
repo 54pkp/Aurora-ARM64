@@ -667,6 +667,9 @@ pub struct HeaderState<'a> {
     pub avatar_initials: &'a str,
     pub presence: UserPresence,
     pub avatar_focused: bool,
+    /// When `true`, `paint_top_header` skips painting the fallback monogram avatar
+    /// so the caller can paint a real texture avatar without monogram bleed-through.
+    pub skip_avatar_paint: bool,
 }
 
 impl Default for HeaderState<'static> {
@@ -686,6 +689,7 @@ impl Default for HeaderState<'static> {
             avatar_initials: "U",
             presence: UserPresence::Online,
             avatar_focused: false,
+            skip_avatar_paint: false,
         }
     }
 }
@@ -827,7 +831,7 @@ pub fn paint_top_header(p: &Painter, m: &HeaderMetrics, state: &HeaderState<'_>,
     }
 
     // 7. Circular user avatar with online/in-game status ring.
-    if m.avatar_rect.is_positive() {
+    if !state.skip_avatar_paint && m.avatar_rect.is_positive() {
         paint_user_avatar(p, m.avatar_rect, state.avatar_initials, state.presence, state.avatar_focused, s);
     }
 }
@@ -1490,5 +1494,40 @@ mod tests {
         let select_rect = rects.iter().find(|(idx, _)| *idx == 1).unwrap().1;
         assert!(menu_rect.center().x < layout.footer.bar_rect.center().x, "Menu prompt should sit on the left");
         assert!(select_rect.center().x > layout.footer.bar_rect.center().x, "Select prompt should sit on the right");
+    }
+
+    #[test]
+    fn header_skip_avatar_paint_omits_fallback_monogram_behind_loaded_avatar() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let layout = compute_chrome_layout(screen, 1.0);
+
+        let fallback_state = HeaderState {
+            avatar_initials: "K",
+            skip_avatar_paint: false,
+            ..Default::default()
+        };
+        let out_with = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_top_header(ui.painter(), &layout.header, &fallback_state, 1.0);
+        });
+        let has_monogram_with = out_with.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.job.text == "K",
+            _ => false,
+        });
+        assert!(has_monogram_with, "fallback avatar should paint monogram when skip_avatar_paint is false");
+
+        let loaded_state = HeaderState {
+            avatar_initials: "K",
+            skip_avatar_paint: true,
+            ..Default::default()
+        };
+        let out_without = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_top_header(ui.painter(), &layout.header, &loaded_state, 1.0);
+        });
+        let has_monogram_without = out_without.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.job.text == "K",
+            _ => false,
+        });
+        assert!(!has_monogram_without, "skip_avatar_paint must suppress monogram behind real avatar image");
     }
 }
