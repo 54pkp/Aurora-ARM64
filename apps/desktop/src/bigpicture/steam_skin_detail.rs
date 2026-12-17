@@ -138,9 +138,7 @@ impl PrimaryActionKind {
 pub enum CloudBadgeState {
     #[default]
     UpToDate,
-    #[cfg(test)]
     Syncing,
-    #[cfg(test)]
     Conflict,
     OfflineLocal,
     Unsupported,
@@ -156,13 +154,23 @@ impl CloudBadgeState {
         Self::Unsupported,
     ];
 
+    /// Localized cloud status label via `i18n::t!()`.
+    pub fn localized_label(self) -> &'static str {
+        match self {
+            Self::UpToDate => i18n::t!("Up to date"),
+            Self::Syncing => i18n::t!("Syncing"),
+            Self::Conflict => i18n::t!("Cloud conflict"),
+            Self::OfflineLocal => i18n::t!("Offline local"),
+            Self::Unsupported => i18n::t!("Unsupported"),
+        }
+    }
+
+    #[cfg(test)]
     pub fn label(self, zh_cn: bool) -> &'static str {
         if zh_cn {
             match self {
                 Self::UpToDate => "最新",
-                #[cfg(test)]
                 Self::Syncing => "正在同步",
-                #[cfg(test)]
                 Self::Conflict => "云冲突",
                 Self::OfflineLocal => "本地存档",
                 Self::Unsupported => "不支持",
@@ -170,9 +178,7 @@ impl CloudBadgeState {
         } else {
             match self {
                 Self::UpToDate => "Up to date",
-                #[cfg(test)]
                 Self::Syncing => "Syncing",
-                #[cfg(test)]
                 Self::Conflict => "Cloud conflict",
                 Self::OfflineLocal => "Offline local",
                 Self::Unsupported => "Unsupported",
@@ -183,9 +189,7 @@ impl CloudBadgeState {
     pub fn color(self) -> Color32 {
         match self {
             Self::UpToDate => STEAM_PLAY_GREEN,
-            #[cfg(test)]
             Self::Syncing => STEAM_ACTION_BLUE,
-            #[cfg(test)]
             Self::Conflict => STEAM_WARNING_AMBER,
             Self::OfflineLocal => STEAM_TEXT_MUTED,
             Self::Unsupported => STEAM_TEXT_MUTED,
@@ -195,9 +199,7 @@ impl CloudBadgeState {
     pub fn icon(self) -> &'static str {
         match self {
             Self::UpToDate => icons::CLOUD_CHECK,
-            #[cfg(test)]
             Self::Syncing => icons::REFRESH,
-            #[cfg(test)]
             Self::Conflict => icons::WARNING,
             Self::OfflineLocal => icons::DRIVES,
             Self::Unsupported => icons::MINUS,
@@ -226,6 +228,18 @@ impl CompatBadgeKind {
         Self::ProtonFex,
     ];
 
+    /// Localized compatibility badge label via `i18n::t!()`.
+    pub fn localized_label(self) -> &'static str {
+        match self {
+            Self::VerifiedOdin3 => i18n::t!("Odin3 Verified"),
+            Self::Playable => i18n::t!("Playable"),
+            Self::Unsupported => i18n::t!("Unsupported"),
+            Self::NativeLinux => i18n::t!("Linux Native"),
+            Self::ProtonFex => "Proton / FEX",
+        }
+    }
+
+    #[cfg(test)]
     pub fn label(self, zh_cn: bool) -> &'static str {
         if zh_cn {
             match self {
@@ -329,6 +343,7 @@ impl GameDetailSubTab {
         }
     }
 
+    #[cfg(test)]
     pub fn label(self, zh_cn: bool) -> &'static str {
         if zh_cn {
             match self {
@@ -582,45 +597,45 @@ fn paint_clipped_line(
     painter.galley(rect.min, galley, color);
 }
 
+fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.5, 3.0)
+    } else {
+        1.0
+    }
+}
+
 /// Paint the right-side metadata columns: Last Played, Play Time, Cloud Saves, Compatibility.
 pub fn paint_detail_metadata_strip(
     painter: &Painter,
     layout: &DetailLayout,
     spec: &GameDetailHeaderSpec,
-    zh_cn: bool,
+    scale: f32,
 ) {
     if layout.metadata_strip.width() < 24.0 || layout.metadata_strip.height() < 20.0 {
         return;
     }
+    let s = sanitize_scale(scale);
 
-    let cloud_val = format!("{} {}", spec.cloud_state.icon(), spec.cloud_state.label(zh_cn));
-    let compat_val = format!("{} {}", spec.compat_badge.icon(), spec.compat_badge.label(zh_cn));
+    let cloud_val = format!("{} {}", spec.cloud_state.icon(), spec.cloud_state.localized_label());
+    let compat_val = format!("{} {}", spec.compat_badge.icon(), spec.compat_badge.localized_label());
 
-    let columns: [(&str, &str, Color32); 4] = if zh_cn {
-        [
-            ("上次运行", spec.last_played_label.as_str(), STEAM_TEXT_PRIMARY),
-            ("游戏时间", spec.play_time_label.as_str(), STEAM_TEXT_PRIMARY),
-            ("云存档", cloud_val.as_str(), spec.cloud_state.color()),
-            ("兼容性", compat_val.as_str(), spec.compat_badge.color()),
-        ]
-    } else {
-        [
-            ("LAST PLAYED", spec.last_played_label.as_str(), STEAM_TEXT_PRIMARY),
-            ("PLAY TIME", spec.play_time_label.as_str(), STEAM_TEXT_PRIMARY),
-            ("CLOUD STATUS", cloud_val.as_str(), spec.cloud_state.color()),
-            ("COMPATIBILITY", compat_val.as_str(), spec.compat_badge.color()),
-        ]
-    };
+    let columns: [(&str, &str, Color32); 4] = [
+        (i18n::t!("Last played"), spec.last_played_label.as_str(), STEAM_TEXT_PRIMARY),
+        (i18n::t!("Play time"), spec.play_time_label.as_str(), STEAM_TEXT_PRIMARY),
+        (i18n::t!("Steam Cloud"), cloud_val.as_str(), spec.cloud_state.color()),
+        (i18n::t!("Compatibility"), compat_val.as_str(), spec.compat_badge.color()),
+    ];
 
-    let header_size = (layout.metadata_strip.height() * 0.17).clamp(9.0, 11.5);
-    let value_size = (layout.metadata_strip.height() * 0.21).clamp(10.0, 14.0);
+    let header_size = (layout.metadata_strip.height() * 0.17).clamp(9.0 * s, 12.5 * s);
+    let value_size = (layout.metadata_strip.height() * 0.21).clamp(10.0 * s, 15.0 * s);
 
     for (idx, (header, value, value_color)) in columns.into_iter().enumerate() {
         let col = layout.metadata_columns[idx];
         if col.width() < 16.0 || col.height() < 16.0 {
             continue;
         }
-        let max_w = (col.width() - 4.0).max(4.0);
+        let max_w = (col.width() - 4.0 * s).max(4.0);
         let y_header = col.center().y - value_size * 0.65;
         let y_value = col.center().y + header_size * 0.65;
         paint_clipped_line(
@@ -649,13 +664,14 @@ pub fn paint_detail_subtabs(
     painter: &Painter,
     layout: &DetailLayout,
     active_tab: GameDetailSubTab,
-    zh_cn: bool,
     focused_tab: Option<GameDetailSubTab>,
+    scale: f32,
 ) {
     let bar = layout.subtab_bar;
     if !rect_is_finite(bar) || bar.width() <= 0.5 || bar.height() <= 0.5 {
         return;
     }
+    let s = sanitize_scale(scale);
 
     painter.rect_filled(bar, CornerRadius::ZERO, STEAM_STRIP_BG);
     let divider = Rect::from_min_max(
@@ -664,8 +680,8 @@ pub fn paint_detail_subtabs(
     );
     painter.rect_filled(divider, CornerRadius::ZERO, STEAM_BORDER);
 
-    let font_size = (bar.height() * 0.36).clamp(10.0, 15.0);
-    let underline_h = 3.0_f32.min(bar.height());
+    let font_size = (bar.height() * 0.36).clamp(10.0 * s, 16.0 * s);
+    let underline_h = (3.0 * s).min(bar.height());
 
     for (idx, tab) in GameDetailSubTab::ALL.into_iter().enumerate() {
         let rect = layout.subtab_rects[idx];
@@ -676,11 +692,11 @@ pub fn paint_detail_subtabs(
         let is_focused = focused_tab == Some(tab);
 
         if is_focused {
-            let focus_rect = rect.shrink2(vec2(2.0, 4.0));
+            let focus_rect = rect.shrink2(vec2(2.0 * s, 4.0 * s));
             if focus_rect.width() > 2.0 && focus_rect.height() > 2.0 {
                 painter.rect_filled(
                     focus_rect,
-                    corner_radius(4.0),
+                    corner_radius(4.0 * s),
                     Color32::from_white_alpha(22),
                 );
             }
@@ -692,10 +708,10 @@ pub fn paint_detail_subtabs(
             painter,
             rect.center(),
             Align2::CENTER_CENTER,
-            tab.label(zh_cn),
+            tab.localized_label(),
             font,
             fg,
-            (rect.width() - 8.0).max(4.0),
+            (rect.width() - 8.0 * s).max(4.0),
         );
 
         if is_active {
@@ -713,13 +729,14 @@ pub fn paint_achievement_progress_card(
     painter: &Painter,
     rect: Rect,
     progress: &AchievementProgressSpec,
-    zh_cn: bool,
+    scale: f32,
 ) {
     if rect.width() < 24.0 || rect.height() < 24.0 {
         return;
     }
+    let s = sanitize_scale(scale);
 
-    let r = corner_radius(6.0);
+    let r = corner_radius(6.0 * s);
     painter.rect_filled(rect, r, STEAM_CARD_BG);
     painter.rect_stroke(
         rect,
@@ -728,19 +745,15 @@ pub fn paint_achievement_progress_card(
         StrokeKind::Inside,
     );
 
-    let pad = 14.0_f32.min(rect.width() * 0.08).min(rect.height() * 0.18);
+    let pad = (14.0 * s).min(rect.width() * 0.08).min(rect.height() * 0.18);
     let inner = rect.shrink(pad);
     if inner.width() < 8.0 || inner.height() < 8.0 {
         return;
     }
 
-    let title = if zh_cn {
-        format!("{} 成就进度", icons::TROPHY)
-    } else {
-        format!("{} Achievements", icons::TROPHY)
-    };
+    let title = format!("{} {}", icons::TROPHY, i18n::t!("Achievements"));
     let summary = if progress.total == 0 {
-        if zh_cn { "暂无成就".to_string() } else { "No achievements".to_string() }
+        i18n::t!("No achievements").to_string()
     } else {
         format!(
             "{} / {} ({}%)",
@@ -750,13 +763,13 @@ pub fn paint_achievement_progress_card(
         )
     };
 
-    let header_y = inner.top() + 9.0_f32.min(inner.height() * 0.25);
+    let header_y = inner.top() + (9.0 * s).min(inner.height() * 0.25);
     paint_clipped_line(
         painter,
         pos2(inner.left(), header_y),
         Align2::LEFT_CENTER,
         &title,
-        w::font_bold(14.0),
+        w::font_bold(14.0 * s),
         STEAM_TEXT_PRIMARY,
         inner.width() * 0.58,
     );
@@ -765,14 +778,14 @@ pub fn paint_achievement_progress_card(
         pos2(inner.right(), header_y),
         Align2::RIGHT_CENTER,
         &summary,
-        w::font_semibold(13.0),
+        w::font_semibold(13.0 * s),
         STEAM_TEXT_MUTED,
         inner.width() * 0.40,
     );
 
     // Progress bar track + fill (recessed #141a21 well inside #23262e card).
-    let bar_h = 8.0_f32.min((inner.height() * 0.22).max(2.0));
-    let bar_top = (header_y + 16.0).min((inner.bottom() - bar_h).max(inner.top()));
+    let bar_h = (8.0 * s).min((inner.height() * 0.22).max(2.0));
+    let bar_top = (header_y + 16.0 * s).min((inner.bottom() - bar_h).max(inner.top()));
     let bar_rect = Rect::from_min_size(pos2(inner.left(), bar_top), vec2(inner.width(), bar_h));
     let bar_r = corner_radius(bar_h * 0.5);
     painter.rect_filled(bar_rect, bar_r, STEAM_STRIP_BG);
@@ -787,16 +800,15 @@ pub fn paint_achievement_progress_card(
     }
 
     // Recent unlocked achievements summary if vertical space permits.
-    let recent_y = bar_rect.bottom() + 14.0;
-    if !progress.recent_names.is_empty() && recent_y + 6.0 <= inner.bottom() {
-        let prefix = if zh_cn { "最近解锁: " } else { "Recent: " };
-        let joined = format!("{prefix}{}", progress.recent_names.join(" · "));
+    let recent_y = bar_rect.bottom() + 14.0 * s;
+    if !progress.recent_names.is_empty() && recent_y + 6.0 * s <= inner.bottom() {
+        let joined = format!("{}: {}", i18n::t!("Recent"), progress.recent_names.join(" · "));
         paint_clipped_line(
             painter,
             pos2(inner.left(), recent_y),
             Align2::LEFT_CENTER,
             &joined,
-            w::font(12.0),
+            w::font(12.0 * s),
             STEAM_TEXT_MUTED,
             inner.width(),
         );
@@ -808,12 +820,13 @@ pub fn paint_game_notes_card(
     painter: &Painter,
     rect: Rect,
     notes: &[(&str, &str, bool)],
-    zh_cn: bool,
+    scale: f32,
 ) {
     if rect.width() < 24.0 || rect.height() < 24.0 {
         return;
     }
-    let r = corner_radius(6.0);
+    let s = sanitize_scale(scale);
+    let r = corner_radius(6.0 * s);
     painter.rect_filled(rect, r, STEAM_CARD_BG);
     painter.rect_stroke(
         rect,
@@ -822,32 +835,26 @@ pub fn paint_game_notes_card(
         StrokeKind::Inside,
     );
 
-    let pad = 14.0_f32.min(rect.width() * 0.08).min(rect.height() * 0.18);
+    let pad = (14.0 * s).min(rect.width() * 0.08).min(rect.height() * 0.18);
     let inner = rect.shrink(pad);
     if inner.width() < 8.0 || inner.height() < 8.0 {
         return;
     }
 
-    let title = if zh_cn {
-        format!("{} 游戏笔记", icons::NOTE)
-    } else {
-        format!("{} Game Notes", icons::NOTE)
-    };
+    let title = format!("{} {}", icons::NOTE, i18n::t!("Game notes"));
     let count_label = if notes.is_empty() {
-        if zh_cn { "暂无笔记".to_string() } else { "No notes yet".to_string() }
-    } else if zh_cn {
-        format!("{} 条笔记", notes.len())
+        i18n::t!("No notes yet").to_string()
     } else {
-        format!("{} notes", notes.len())
+        i18n::t!("{count} notes", count = notes.len())
     };
 
-    let header_y = inner.top() + 9.0_f32.min(inner.height() * 0.25);
+    let header_y = inner.top() + (9.0 * s).min(inner.height() * 0.25);
     paint_clipped_line(
         painter,
         pos2(inner.left(), header_y),
         Align2::LEFT_CENTER,
         &title,
-        w::font_bold(14.0),
+        w::font_bold(14.0 * s),
         STEAM_TEXT_PRIMARY,
         inner.width() * 0.60,
     );
@@ -856,25 +863,21 @@ pub fn paint_game_notes_card(
         pos2(inner.right(), header_y),
         Align2::RIGHT_CENTER,
         &count_label,
-        w::font_semibold(12.5),
+        w::font_semibold(12.5 * s),
         STEAM_TEXT_MUTED,
         inner.width() * 0.38,
     );
 
-    let mut line_y = header_y + 22.0;
+    let mut line_y = header_y + 22.0 * s;
     if notes.is_empty() {
-        let hint = if zh_cn {
-            "本地保存的游戏笔记会显示在这里。"
-        } else {
-            "Local notes saved for this game appear here."
-        };
-        if line_y + 8.0 <= inner.bottom() {
+        let hint = i18n::t!("Local notes saved for this game appear here.");
+        if line_y + 8.0 * s <= inner.bottom() {
             paint_clipped_line(
                 painter,
                 pos2(inner.left(), line_y),
                 Align2::LEFT_CENTER,
                 hint,
-                w::font(12.5),
+                w::font(12.5 * s),
                 STEAM_TEXT_MUTED,
                 inner.width(),
             );
@@ -883,7 +886,7 @@ pub fn paint_game_notes_card(
     }
 
     for (note_title, note_body, pinned) in notes.iter().take(3) {
-        if line_y + 8.0 > inner.bottom() {
+        if line_y + 8.0 * s > inner.bottom() {
             break;
         }
         let prefix = if *pinned { "★ " } else { "• " };
@@ -903,11 +906,11 @@ pub fn paint_game_notes_card(
             pos2(inner.left(), line_y),
             Align2::LEFT_CENTER,
             &preview,
-            w::font(12.5),
+            w::font(12.5 * s),
             STEAM_TEXT_PRIMARY,
             inner.width(),
         );
-        line_y += 20.0;
+        line_y += 20.0 * s;
     }
 }
 
@@ -1235,5 +1238,18 @@ mod tests {
         }
         assert_eq!(corner_radius(f32::NAN), CornerRadius::ZERO);
         assert_eq!(corner_radius(f32::INFINITY), CornerRadius::ZERO);
+    }
+
+    #[test]
+    fn cloud_syncing_and_conflict_badges_are_live_and_meet_wcag_aa() {
+        for state in [CloudBadgeState::Syncing, CloudBadgeState::Conflict] {
+            assert!(!state.localized_label().is_empty());
+            assert!(!state.icon().is_empty());
+            let ratio = wcag_contrast(STEAM_STRIP_BG, state.color());
+            assert!(
+                ratio >= 4.5,
+                "CloudBadgeState::{state:?} contrast {ratio:.2}:1 must meet WCAG AA (>= 4.5:1)"
+            );
+        }
     }
 }

@@ -1414,12 +1414,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         } else {
                             steam_skin_controller::GYRO_BANNER_HEIGHT
                         };
-                    let panel_h = (steam_skin_controller::HEADER_HEIGHT
-                        + steam_skin_controller::ACTION_SET_BAR_HEIGHT
-                        + min_list_h.max(360.0))
-                    .max(480.0);
+                    let panel_h = ((steam_skin_controller::HEADER_HEIGHT
+                        + steam_skin_controller::ACTION_SET_BAR_HEIGHT)
+                        * s
+                        + min_list_h.max(360.0 * s))
+                    .max(480.0 * s);
                     let panel_rect = Rect::from_min_size(pos2(left, y), vec2(width, panel_h));
-                    let layout = steam_skin_controller::compute_controller_layout(panel_rect);
+                    let layout = steam_skin_controller::compute_controller_layout(panel_rect, s);
 
                     // Paint pane backdrop (#141a21)
                     ui.painter().rect_filled(
@@ -1459,6 +1460,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         &spec,
                         focused_hdr,
                         i18n::language(),
+                        s,
                     );
                     if ready && browse_hit.activated {
                         picker.switch(View::Templates);
@@ -1483,6 +1485,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         &layout,
                         &spec,
                         action_tab_hit.focused,
+                        s,
                     );
                     if ready && action_tab_hit.activated {
                         update_controller_config(id, |c| c.cycle_action_set(1));
@@ -1495,6 +1498,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         rail_rect,
                         picker.steam_section,
                         None,
+                        s,
                     );
                     let mut focused_section = None;
                     for (idx, (sec, item_rect)) in rail_items.into_iter().enumerate() {
@@ -1520,6 +1524,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         picker.steam_section,
                         focused_section,
                         i18n::language(),
+                        s,
                     );
 
                     // Gyro unsupported warning banner (when target has no native gyro)
@@ -1529,6 +1534,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             banner_rect,
                             &spec.target_device_label,
                             i18n::language(),
+                            s,
                         );
                     }
 
@@ -1583,6 +1589,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             row_rect,
                             row_spec,
                             hit.focused,
+                            s,
                         );
                         if ready && hit.activated {
                             match action {

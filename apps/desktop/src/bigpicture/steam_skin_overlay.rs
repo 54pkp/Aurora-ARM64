@@ -497,8 +497,10 @@ pub(crate) const TOAST_MARGIN: f32 = 20.0;
 pub(crate) const RARE_ACHIEVEMENT_THRESHOLD: f32 = 10.0;
 
 /// Privacy redaction placeholders used when `hide_preview` is enabled on friend notifications.
-pub(crate) const REDACTED_FRIEND_TITLE: &str = "好友通知";
-pub(crate) const REDACTED_FRIEND_BODY: &str = "通知内容已隐藏";
+#[cfg(test)]
+pub(crate) const REDACTED_FRIEND_TITLE: &str = "Friend notification";
+#[cfg(test)]
+pub(crate) const REDACTED_FRIEND_BODY: &str = "Notification content hidden";
 
 /// Toast notification variants matching SteamOS Game Mode.
 #[derive(Clone, Debug, PartialEq)]
@@ -546,9 +548,9 @@ impl SteamToastSpec {
                 rare_percent,
             } => {
                 let tag = if is_rare_achievement(*rare_percent) {
-                    "稀有成就已解锁"
+                    i18n::t!("Rare achievement unlocked")
                 } else {
-                    "成就已解锁"
+                    i18n::t!("Achievement unlocked")
                 };
                 (tag, title.clone(), description.clone())
             }
@@ -558,17 +560,17 @@ impl SteamToastSpec {
             } => {
                 if self.hide_preview {
                     (
-                        "好友",
-                        REDACTED_FRIEND_TITLE.to_string(),
-                        REDACTED_FRIEND_BODY.to_string(),
+                        i18n::t!("Friends"),
+                        i18n::t!("Friend notification").to_string(),
+                        i18n::t!("Notification content hidden").to_string(),
                     )
                 } else {
                     let name = if display_name_redacted.trim().is_empty() {
-                        REDACTED_FRIEND_TITLE.to_string()
+                        i18n::t!("Friend notification").to_string()
                     } else {
                         display_name_redacted.clone()
                     };
-                    ("好友", name, status_text.clone())
+                    (i18n::t!("Friends"), name, status_text.clone())
                 }
             }
         }
@@ -802,43 +804,68 @@ pub(crate) struct ChordEntry {
 }
 
 /// Exact Steam Deck / Odin 3 hold-Guide shortcut chords.
-pub(crate) const GUIDE_CHORDS: [ChordEntry; 7] = [
+pub(crate) const GUIDE_CHORDS: [ChordEntry; 8] = [
     ChordEntry {
         key_glyph: "A",
         round_glyph: true,
-        action_label: "打开快速访问菜单",
+        action_label: "Quick Access",
     },
     ChordEntry {
         key_glyph: "X",
         round_glyph: true,
-        action_label: "显示屏幕键盘",
+        action_label: "On-screen keyboard",
     },
     ChordEntry {
         key_glyph: "RB",
         round_glyph: false,
-        action_label: "截取屏幕截图",
+        action_label: "Screenshot",
+    },
+    ChordEntry {
+        key_glyph: "Select",
+        round_glyph: false,
+        action_label: "Save 30s clip",
     },
     ChordEntry {
         key_glyph: "LB",
         round_glyph: false,
-        action_label: "切换屏幕放大镜",
+        action_label: "Toggle magnifier",
     },
     ChordEntry {
-        key_glyph: "方向键",
+        key_glyph: "D-pad",
         round_glyph: false,
-        action_label: "调节亮度 / 快捷导航",
+        action_label: "Brightness / Quick navigation",
     },
     ChordEntry {
         key_glyph: "Start",
         round_glyph: false,
-        action_label: "打开游戏内菜单",
+        action_label: "Open in-game menu",
     },
     ChordEntry {
-        key_glyph: "长按 B",
+        key_glyph: "Hold B",
         round_glyph: false,
-        action_label: "强制退出当前游戏",
+        action_label: "Force quit current game",
     },
 ];
+
+fn localized_chord_copy(entry: &ChordEntry) -> (&'static str, &'static str) {
+    let key = match entry.key_glyph {
+        "D-pad" => i18n::t!("D-pad"),
+        "Hold B" => i18n::t!("Hold B"),
+        other => other,
+    };
+    let action = match entry.action_label {
+        "Quick Access" => i18n::t!("Quick Access"),
+        "On-screen keyboard" => i18n::t!("On-screen keyboard"),
+        "Screenshot" => i18n::t!("Screenshot"),
+        "Save 30s clip" => i18n::t!("Save 30s clip"),
+        "Toggle magnifier" => i18n::t!("Toggle magnifier"),
+        "Brightness / Quick navigation" => i18n::t!("Brightness / Quick navigation"),
+        "Open in-game menu" => i18n::t!("Open in-game menu"),
+        "Force quit current game" => i18n::t!("Force quit current game"),
+        other => other,
+    };
+    (key, action)
+}
 
 /// Positioned cell inside the chord cheat-sheet modal grid.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1068,7 +1095,7 @@ pub(crate) fn paint_chord_sheet(
             &modal_painter,
             pos2(layout.header_rect.left(), layout.header_rect.top() + layout.header_rect.height() * 0.34),
             Align2::LEFT_CENTER,
-            "STEAM 快捷组合键",
+            i18n::t!("STEAM Shortcuts"),
             w::font_bold(title_sz),
             COLOR_TEXT_PRIMARY.gamma_multiply(alpha),
             layout.header_rect.width().max(1.0),
@@ -1077,7 +1104,7 @@ pub(crate) fn paint_chord_sheet(
             &modal_painter,
             pos2(layout.header_rect.left(), layout.header_rect.bottom() - layout.header_rect.height() * 0.18),
             Align2::LEFT_CENTER,
-            "按住 STEAM / Guide 键并按下以下按键",
+            i18n::t!("Hold STEAM / Guide and press a button"),
             w::font(sub_sz),
             COLOR_TEXT_SECONDARY.gamma_multiply(alpha),
             layout.header_rect.width().max(1.0),
@@ -1132,11 +1159,12 @@ pub(crate) fn paint_chord_sheet(
             COLOR_TEXT_SECONDARY.gamma_multiply(alpha),
         );
 
+        let (key_glyph, action_label) = localized_chord_copy(&cell.entry);
         let key_rect = paint_chord_glyph(
             &cell_painter,
             plus_x + 8.0,
             cy,
-            cell.entry.key_glyph,
+            key_glyph,
             cell.entry.round_glyph,
             glyph_h,
             alpha,
@@ -1149,7 +1177,7 @@ pub(crate) fn paint_chord_sheet(
             &cell_painter,
             pos2(label_left, cy),
             Align2::LEFT_CENTER,
-            cell.entry.action_label,
+            action_label,
             w::font_medium((14.0_f32).min((cell.rect.height() * 0.36).max(9.0))),
             COLOR_TEXT_PRIMARY.gamma_multiply(alpha),
             label_w,
@@ -1162,7 +1190,7 @@ pub(crate) fn paint_chord_sheet(
             &modal_painter,
             layout.footer_rect.center(),
             Align2::CENTER_CENTER,
-            "松开 STEAM 键以关闭",
+            i18n::t!("Release STEAM to close"),
             w::font((12.0_f32).min((layout.footer_rect.height() * 0.55).max(8.0))),
             COLOR_TEXT_SECONDARY.gamma_multiply(alpha),
             layout.footer_rect.width().max(1.0),
@@ -1491,8 +1519,8 @@ mod tests {
         assert!(!common_toast.is_rare_achievement());
         assert_eq!(toast_border_color(&rare_toast), COLOR_RARE_GOLD);
         assert_eq!(toast_border_color(&common_toast), COLOR_BORDER_SUBTLE);
-        assert_eq!(rare_toast.resolved_copy().0, "稀有成就已解锁");
-        assert_eq!(common_toast.resolved_copy().0, "成就已解锁");
+        assert_eq!(rare_toast.resolved_copy().0, i18n::t!("Rare achievement unlocked"));
+        assert_eq!(common_toast.resolved_copy().0, i18n::t!("Achievement unlocked"));
     }
 
     #[test]
@@ -1513,8 +1541,10 @@ mod tests {
 
         toast.hide_preview = true;
         let (_, title_hidden, body_hidden) = toast.resolved_copy();
-        assert_eq!(title_hidden, REDACTED_FRIEND_TITLE);
-        assert_eq!(body_hidden, REDACTED_FRIEND_BODY);
+        assert_eq!(title_hidden, i18n::t!("Friend notification"));
+        assert_eq!(body_hidden, i18n::t!("Notification content hidden"));
+        assert!(!REDACTED_FRIEND_TITLE.is_empty());
+        assert!(!REDACTED_FRIEND_BODY.is_empty());
         assert!(!title_hidden.contains("Alice_Secret"));
         assert!(!body_hidden.contains("秘密测试版"));
     }
@@ -1536,7 +1566,7 @@ mod tests {
             assert!((layout.modal_rect.center().x - vp.center().x).abs() < 0.01);
             assert!((layout.modal_rect.center().y - vp.center().y).abs() < 0.01);
 
-            assert_eq!(layout.cells.len(), 7);
+            assert_eq!(layout.cells.len(), 8);
             let mut all_rects = vec![layout.header_rect, layout.footer_rect];
             for cell in &layout.cells {
                 assert_non_negative(cell.rect, name);
@@ -1558,7 +1588,7 @@ mod tests {
 
         // Verify all required SteamOS hold-Guide chords are present.
         let keys: Vec<&str> = GUIDE_CHORDS.iter().map(|c| c.key_glyph).collect();
-        assert_eq!(keys, vec!["A", "X", "RB", "LB", "方向键", "Start", "长按 B"]);
+        assert_eq!(keys, vec!["A", "X", "RB", "Select", "LB", "D-pad", "Start", "Hold B"]);
     }
 
     #[test]

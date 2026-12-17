@@ -1197,7 +1197,10 @@ impl BigPicture {
     pub(crate) fn toast_metrics(&self, ctx: &egui::Context, screen: Rect, user_scale: f32) -> (f32, f32) {
         let s = self.compute_scale(ctx, screen, user_scale);
         let hint_bar_h = if self.is_steam_skin() {
-            (steam_skin_chrome::FOOTER_BASE_HEIGHT * s).min(screen.height() * 0.25).max(0.0)
+            (steam_skin_chrome::FOOTER_BASE_HEIGHT * s)
+                .max(paint::MIN_HIT_TARGET_PX)
+                .min(screen.height() * 0.25)
+                .max(0.0)
         } else {
             hint_bar_height(screen, s)
         };
@@ -1844,6 +1847,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     }
     let Some(rx) = bp.pad.take() else { return false };
     let mut show_window = false;
+    let mut save_clip_requested = false;
     for event in rx.try_iter() {
         match event {
             PadEvent::Connected(n) => bp.controllers_connected(n),
@@ -1874,6 +1878,9 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
             PadEvent::Press(Press::Screenshot) if playing => {
                 app.overlay.request_screenshot();
             }
+            PadEvent::Press(Press::SaveClip) if playing => {
+                save_clip_requested = true;
+            }
             PadEvent::Press(press) if signed_in || bp.active => {
                 if focused && bp.active && bp.menu.as_mut().is_some_and(|m| m.capture_pad(press)) {
                     continue;
@@ -1884,7 +1891,37 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         }
     }
     bp.pad = Some(rx);
+    if save_clip_requested {
+        trigger_save_clip(app, ctx.input(|i| i.time));
+    }
     show_window
+}
+
+/// Save the most recent 30s rolling clip asynchronously via the process-wide
+/// `RecordingManager::global()` and emit a `ToastKind::Feedback` notification.
+pub(crate) fn trigger_save_clip(app: &mut SteamApp, now: f64) {
+    let app_id = app.state.playing.or_else(|| app.overlay.game.map(|(id, _)| id));
+    let res = system::recording::RecordingManager::global()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .save_recent_clip(30, app_id);
+    match res {
+        Ok(path) => {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("clip.mp4")
+                .to_string();
+            app.toast(now, t!("Clip saved locally"), name);
+        }
+        Err(_) => {
+            app.toast(
+                now,
+                t!("Save 30s clip"),
+                t!("Recording backend unavailable on this device"),
+            );
+        }
+    }
 }
 
 /// Size everything for the screen: 1.0 on a 1080p TV, bigger on 4K, readable on 1280×800 handhelds.
@@ -2545,6 +2582,9 @@ impl BigPicture {
                     Press::Screenshot => {
                         app.overlay.request_screenshot();
                     }
+                    Press::SaveClip => {
+                        trigger_save_clip(app, now);
+                    }
                 }
             }
         }
@@ -2673,12 +2713,18 @@ impl BigPicture {
         // ---- draw ----
         let steam_skin = self.is_steam_skin();
         let top_h = if steam_skin {
-            (steam_skin_chrome::HEADER_BASE_HEIGHT * s).min(screen.height() * 0.25).max(0.0)
+            (steam_skin_chrome::HEADER_BASE_HEIGHT * s)
+                .max(paint::MIN_HIT_TARGET_PX + 8.0 * s)
+                .min(screen.height() * 0.25)
+                .max(0.0)
         } else {
             (98.0 * s).min(screen.height() * 0.32).max(0.0)
         };
         let hint_h = if steam_skin {
-            (steam_skin_chrome::FOOTER_BASE_HEIGHT * s).min(screen.height() * 0.25).max(0.0)
+            (steam_skin_chrome::FOOTER_BASE_HEIGHT * s)
+                .max(paint::MIN_HIT_TARGET_PX)
+                .min(screen.height() * 0.25)
+                .max(0.0)
         } else {
             hint_bar_height(screen, s)
         };
@@ -3660,7 +3706,7 @@ impl BigPicture {
                     let (glyph, round) = if !pad_mode && *press == Press::X && keyboard_delete {
                         ("Backspace", false)
                     } else if pad_mode && *press == Press::Start {
-                        ("≡", false)
+                        (icons::LIST, false)
                     } else if pad_mode && *press == Press::QuickAccess {
                         ("···", false)
                     } else {
@@ -3680,7 +3726,20 @@ impl BigPicture {
                 })
                 .collect();
             let p = ui.painter().with_clip_rect(screen);
-            let hit_rects = steam_skin_chrome::paint_contextual_footer_bar(&p, &layout.footer, &prompts, left, s);
+            let in_qam = self.quick_access.is_some();
+            let high_contrast = ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")))
+                .unwrap_or(false);
+            let hit_rects = steam_skin_chrome::paint_contextual_footer_bar_styled(
+                &p,
+                &layout.footer,
+                &prompts,
+                left,
+                s,
+                in_qam,
+                high_contrast,
+            );
             let min_target = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
             for (hint_index, item_rect) in hit_rects {
                 let Some((press, label)) = hints.get(hint_index) else {
@@ -4872,7 +4931,9 @@ mod layout_tests {
         bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
         let (ts_steam, inset_steam) = bp.toast_metrics(&ctx, screen, 1.0);
         assert!((1.0..=2.2).contains(&ts_steam));
-        let steam_footer_h = (steam_skin_chrome::FOOTER_BASE_HEIGHT * s).min(screen.height() * 0.25);
+        let steam_footer_h = (steam_skin_chrome::FOOTER_BASE_HEIGHT * s)
+            .max(paint::MIN_HIT_TARGET_PX)
+            .min(screen.height() * 0.25);
         assert!(inset_steam > steam_footer_h);
     }
 

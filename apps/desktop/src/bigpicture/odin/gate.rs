@@ -30,6 +30,7 @@ pub(super) enum Key {
     // Internal chords only. Never accepted as an external D-Bus action.
     Keyboard,
     Screenshot,
+    SaveClip,
 }
 
 impl Key {
@@ -151,7 +152,7 @@ impl Gate {
         let mask = key.mask();
         if down
             && self.blocked & Key::Guide.mask() != 0
-            && matches!(key, Key::South | Key::East | Key::West | Key::North | Key::R1)
+            && matches!(key, Key::South | Key::East | Key::West | Key::North | Key::R1 | Key::Select)
         {
             self.blocked |= mask;
         }
@@ -236,6 +237,10 @@ impl Gate {
                 self.guide_chord = true;
                 return self.send_screenshot_chord(now);
             }
+            if !self.guide_chord && key == Key::Select {
+                self.guide_chord = true;
+                return self.send_save_clip_chord(now);
+            }
             // Pressing Back (East) while holding Guide before an overlay opens
             // cancels the pending hotkey cleanly so releasing Guide restores mode 0.
             if key == Key::East && !self.visible && !self.open_sent {
@@ -302,6 +307,28 @@ impl Gate {
             return Step::Key(Key::Screenshot);
         }
         self.send(Key::Screenshot, now)
+    }
+
+    fn send_save_clip_chord(&mut self, now: Instant) -> Step {
+        if !self.debouncer.try_accept(ChordTrigger::SaveClip, now) {
+            if !self.visible && !self.open_sent {
+                return self.closed(now);
+            }
+            return Step::Ignore;
+        }
+        if !self.visible && !self.open_sent {
+            // SaveClip does not open an interactive drawer: emit Key::SaveClip
+            // and immediately enter drain so releasing Guide+Select restores InterceptMode = 0.
+            self.repeat = None;
+            self.opening = None;
+            self.escape = None;
+            self.open_sent = false;
+            self.visible = false;
+            self.draining = true;
+            self.awaiting = Some(now + RELEASE_DRAIN_LIMIT);
+            return Step::Key(Key::SaveClip);
+        }
+        self.send(Key::SaveClip, now)
     }
 
     fn send(&mut self, key: Key, now: Instant) -> Step {
@@ -1575,5 +1602,57 @@ mod tests {
         assert_eq!(g.due(t2 + Duration::from_secs(4)), Step::Release);
         assert!(!g.is_captured());
         assert_eq!(g.deadline(), None);
+    }
+
+    #[test]
+    fn guide_select_save_clip_drains_immediately_debounces_and_preserves_other_chords() {
+        let t0 = Instant::now();
+        let mut g = Gate::default();
+
+        // 1. Guide + Select emits Key::SaveClip and enters drain immediately without opening a drawer.
+        assert_eq!(g.event("ui_guide", 1.0, t0), Step::Acquire);
+        assert_eq!(g.event("ui_select", 1.0, t0 + Duration::from_millis(5)), Step::Key(Key::SaveClip));
+        assert!(g.draining());
+        assert_eq!(g.event("ui_select", 0.0, t0 + Duration::from_millis(10)), Step::Ignore);
+        assert_eq!(g.event("ui_guide", 0.0, t0 + Duration::from_millis(15)), Step::Release);
+        assert!(!g.is_captured());
+        assert_eq!(g.deadline(), None);
+
+        // 2. Rapid repeat within CHORD_DEBOUNCE is suppressed and releases cleanly.
+        let t_bounce = t0 + Duration::from_millis(40);
+        assert_eq!(g.event("ui_guide", 1.0, t_bounce), Step::Acquire);
+        assert_eq!(g.event("ui_select", 1.0, t_bounce + Duration::from_millis(5)), Step::Ignore);
+        assert!(g.draining());
+        assert_eq!(g.event("ui_select", 0.0, t_bounce + Duration::from_millis(10)), Step::Ignore);
+        assert_eq!(g.event("ui_guide", 0.0, t_bounce + Duration::from_millis(15)), Step::Release);
+        assert!(!g.is_captured());
+
+        // 3. Guide + North (Y) still triggers OSK (Key::Keyboard) with zero conflict.
+        let t_osk = t0 + Duration::from_millis(80);
+        assert_eq!(g.event("ui_guide", 1.0, t_osk), Step::Acquire);
+        assert_eq!(g.event("ui_context", 1.0, t_osk + Duration::from_millis(5)), Step::Key(Key::Keyboard));
+        assert!(!g.draining());
+        assert_eq!(g.closed(t_osk + Duration::from_millis(10)), Step::Ignore);
+        assert_eq!(g.event("ui_context", 0.0, t_osk + Duration::from_millis(15)), Step::Ignore);
+        assert_eq!(g.event("ui_guide", 0.0, t_osk + Duration::from_millis(20)), Step::Release);
+        assert!(!g.is_captured());
+
+        // 4. After CHORD_DEBOUNCE elapses, Guide + Select is accepted again.
+        let t_ok = t0 + Duration::from_millis(250);
+        assert_eq!(g.event("ui_guide", 1.0, t_ok), Step::Acquire);
+        assert_eq!(g.event("ui_select", 1.0, t_ok + Duration::from_millis(5)), Step::Key(Key::SaveClip));
+        assert!(g.draining());
+        assert_eq!(g.event("ui_select", 0.0, t_ok + Duration::from_millis(10)), Step::Ignore);
+        assert_eq!(g.event("ui_guide", 0.0, t_ok + Duration::from_millis(15)), Step::Release);
+        assert!(!g.is_captured());
+
+        // 5. Blocked Guide absorbs Select presses cleanly after invalidate().
+        let t_inv = t_ok + Duration::from_millis(300);
+        assert_eq!(g.event("ui_guide", 1.0, t_inv), Step::Acquire);
+        g.invalidate();
+        assert_eq!(g.event("ui_select", 1.0, t_inv + Duration::from_millis(5)), Step::Ignore);
+        assert_eq!(g.event("ui_select", 0.0, t_inv + Duration::from_millis(10)), Step::Ignore);
+        assert_eq!(g.event("ui_guide", 0.0, t_inv + Duration::from_millis(15)), Step::Ignore);
+        assert!(!g.is_captured());
     }
 }

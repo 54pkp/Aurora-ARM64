@@ -252,11 +252,28 @@ pub(crate) enum DownloadQueueBucket {
 impl DownloadQueueBucket {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::UpNext => "接下来",
-            Self::Scheduled => "计划中",
-            Self::Completed => "已完成",
+            Self::UpNext => i18n::t!("Up next"),
+            Self::Scheduled => i18n::t!("Scheduled"),
+            Self::Completed => i18n::t!("Completed"),
         }
     }
+}
+
+/// Join non-empty download metadata segments with `"  ·  "` so an empty size or
+/// ETA never leaves a dangling separator.
+pub(crate) fn format_download_meta(parts: &[&str]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str("  ·  ");
+        }
+        out.push_str(trimmed);
+    }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -562,10 +579,10 @@ pub(crate) fn paint_throughput_graph(
 
     // Header stats: 当前 / 峰值 / 总计 / 磁盘
     let entries = [
-        ("当前", format_throughput_bps(stats.current_net_bps), STEAM_DOWNLOAD_NET_BLUE),
-        ("峰值", format_throughput_bps(stats.peak_net_bps), STEAM_TEXT_PRIMARY),
-        ("总计", format_bytes(stats.total_bytes), STEAM_TEXT_PRIMARY),
-        ("磁盘", format_throughput_bps(stats.current_disk_bps), STEAM_DOWNLOAD_DISK_GREEN),
+        (i18n::t!("Current"), format_throughput_bps(stats.current_net_bps), STEAM_DOWNLOAD_NET_BLUE),
+        (i18n::t!("Peak"), format_throughput_bps(stats.peak_net_bps), STEAM_TEXT_PRIMARY),
+        (i18n::t!("TOTAL"), format_bytes(stats.total_bytes), STEAM_TEXT_PRIMARY),
+        (i18n::t!("Disk"), format_throughput_bps(stats.current_disk_bps), STEAM_DOWNLOAD_DISK_GREEN),
     ];
     for (cell, (label, value, color)) in layout.stat_cells.iter().zip(entries.iter()) {
         if cell.width() <= 1.0 || cell.height() <= 1.0 {
@@ -651,7 +668,7 @@ pub(crate) fn paint_active_download_hero(
             STEAM_TEXT_PRIMARY,
             layout.title_rect.width(),
         );
-        let meta = format!("{}  ·  {}  ·  {}", active.subtitle, active.size_text, active.eta_text);
+        let meta = format_download_meta(&[&active.subtitle, &active.size_text, &active.eta_text]);
         paint::line(
             p,
             pos2(layout.title_rect.left(), layout.title_rect.top() + 28.0 * s),
@@ -685,10 +702,10 @@ pub(crate) fn paint_active_download_hero(
     }
 
     // Pause / Resume & Cancel pill buttons.
-    let pause_label = if active.paused { "继续" } else { "暂停" };
+    let pause_label = if active.paused { i18n::t!("Resume") } else { i18n::t!("Pause") };
     let btns = [
         (0usize, layout.pause_resume_btn, pause_label, STEAM_DOWNLOAD_NET_BLUE),
-        (1usize, layout.cancel_btn, "取消", STEAM_SURFACE_HOVER),
+        (1usize, layout.cancel_btn, i18n::t!("Cancel"), STEAM_SURFACE_HOVER),
     ];
     for (idx, rect, label, bg) in btns {
         if rect.width() <= 2.0 || rect.height() <= 2.0 {
@@ -745,7 +762,7 @@ pub(crate) fn paint_queue_section(
                 STEAM_TEXT_PRIMARY,
                 row_layout.text_rect.width(),
             );
-            let sub = format!("{}  ·  {}", item.status_text, item.size_text);
+            let sub = format_download_meta(&[&item.status_text, &item.size_text]);
             paint::line(
                 p,
                 pos2(row_layout.text_rect.left(), row_layout.text_rect.top() + 24.0 * s),
@@ -761,9 +778,9 @@ pub(crate) fn paint_queue_section(
             let ar = paint::radius(row_layout.action_rect.height() * 0.5);
             p.rect_filled(row_layout.action_rect, ar, STEAM_SURFACE_HOVER);
             let action_label = match layout.bucket {
-                DownloadQueueBucket::UpNext => "置顶",
-                DownloadQueueBucket::Scheduled => "立即下载",
-                DownloadQueueBucket::Completed => "开始",
+                DownloadQueueBucket::UpNext => i18n::t!("Move to top"),
+                DownloadQueueBucket::Scheduled => i18n::t!("Download now"),
+                DownloadQueueBucket::Completed => i18n::t!("Play"),
             };
             paint::line(
                 p,
@@ -801,9 +818,9 @@ impl FriendStatus {
 
     pub(crate) fn section_label(self) -> &'static str {
         match self {
-            Self::InGame => "游戏中",
-            Self::Online => "在线",
-            Self::Offline => "离线",
+            Self::InGame => i18n::t!("In-Game"),
+            Self::Online => i18n::t!("Online"),
+            Self::Offline => i18n::t!("Offline"),
         }
     }
 }
@@ -1222,9 +1239,9 @@ pub(crate) fn paint_chat_bubbles(
         p.rect_filled(layout.chat_input_rect, ir, STEAM_BG_DEEP);
         p.rect_stroke(layout.chat_input_rect, ir, Stroke::new(1.0, STEAM_BORDER_SUBTLE), StrokeKind::Inside);
         let hint = if privacy_mode {
-            "隐私模式已开启 · 按 A 输入消息"
+            i18n::t!("Privacy mode on · Press A to type")
         } else {
-            "按 A 发送消息…"
+            i18n::t!("Press A to send a message…")
         };
         paint::line(
             p,
@@ -1414,7 +1431,7 @@ pub(crate) fn paint_filter_dropdown_pill(
 
     let label = match &filter.selected_game {
         Some(game) => format!("{game} ({})", filter.total_matching),
-        None => format!("全部游戏 ({})", filter.total_matching),
+        None => format!("{} ({})", i18n::t!("All Games"), filter.total_matching),
     };
     let arrow_size = 8.5 * s;
     let arrow_right_pad = 14.0 * s;
@@ -1529,7 +1546,7 @@ pub(crate) fn paint_media_tile_with_texture(
             p,
             tile.local_badge_rect.center(),
             Align2::CENTER_CENTER,
-            LOCAL_ONLY_BADGE_TEXT,
+            i18n::t!("Local only"),
             w::font_bold(11.0 * s),
             STEAM_TEXT_PRIMARY,
             (tile.local_badge_rect.width() - 6.0 * s).max(1.0),
@@ -1746,9 +1763,9 @@ mod tests {
             FriendStatus::Offline.accent_color(),
             Color32::from_rgb(0x89, 0x89, 0x89)
         );
-        assert_eq!(FriendStatus::InGame.section_label(), "游戏中");
-        assert_eq!(FriendStatus::Online.section_label(), "在线");
-        assert_eq!(FriendStatus::Offline.section_label(), "离线");
+        assert_eq!(FriendStatus::InGame.section_label(), i18n::t!("In-Game"));
+        assert_eq!(FriendStatus::Online.section_label(), i18n::t!("Online"));
+        assert_eq!(FriendStatus::Offline.section_label(), i18n::t!("Offline"));
     }
 
     #[test]
@@ -2092,5 +2109,17 @@ mod tests {
         let mg_nan = layout_media_gallery(nan_bounds, 2, f32::NAN);
         assert_non_negative(mg_nan.bounds, "nan mg bounds");
         assert_non_negative(mg_nan.filter_pill_rect, "nan mg pill");
+    }
+
+    #[test]
+    fn format_download_meta_suppresses_empty_and_dangling_separators() {
+        assert_eq!(format_download_meta(&["Downloading", "1.2 GB / 4.0 GB", "5 min left"]), "Downloading  ·  1.2 GB / 4.0 GB  ·  5 min left");
+        assert_eq!(format_download_meta(&["Paused", "1.2 GB / 4.0 GB", ""]), "Paused  ·  1.2 GB / 4.0 GB");
+        assert_eq!(format_download_meta(&["Paused", "", "   "]), "Paused");
+        assert_eq!(format_download_meta(&["", "   ", ""]), "");
+        let joined = format_download_meta(&["Verifying", "", "2 min left"]);
+        assert_eq!(joined, "Verifying  ·  2 min left");
+        assert!(!joined.ends_with("  ·  "));
+        assert!(!joined.starts_with("  ·  "));
     }
 }

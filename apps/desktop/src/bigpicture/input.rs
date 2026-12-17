@@ -202,6 +202,8 @@ pub enum Press {
     ToggleOsk,
     /// Guide + RB: capture a local screenshot of the active game.
     Screenshot,
+    /// Guide + Select (Back): save the most recent rolling clip asynchronously.
+    SaveClip,
     /// Guide + LS vertical: step display brightness (+1 up, -1 down).
     BrightnessStep(i8),
     /// Guide + LB: toggle screen magnifier.
@@ -847,7 +849,7 @@ impl HeldDirections {
             // InputPlumber can encode hardware QuickAccess as Guide+South
             // regardless of the user's swap preference.
             let physical_quick = cfg!(all(target_os = "linux", target_arch = "aarch64")) && bit == BTN_A;
-            if physical_quick || mapped == Some(Press::A) || mapped == Some(Press::X) || bit == BTN_RB || bit == BTN_LB {
+            if physical_quick || mapped == Some(Press::A) || mapped == Some(Press::X) || bit == BTN_RB || bit == BTN_LB || bit == BTN_BACK {
                 if let Some(gb) = GamepadButton::from_xinput_bit(bit) {
                     let action = self.chords.on_button(gb, pressed, now_ms);
                     if bit == BTN_LB {
@@ -871,6 +873,8 @@ impl HeldDirections {
                         Press::QuickAccess
                     } else if bit == BTN_RB {
                         Press::Screenshot
+                    } else if bit == BTN_BACK {
+                        Press::SaveClip
                     } else {
                         Press::ToggleOsk
                     });
@@ -1205,11 +1209,11 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         }
                     }
                     if !active {
-                        for p in presses.drain(..).filter(|p| matches!(p, Press::Guide | Press::Screenshot)) {
+                        for p in presses.drain(..).filter(|p| matches!(p, Press::Guide | Press::Screenshot | Press::SaveClip)) {
                             if !send(PadEvent::Press(p)) {
                                 return;
                             }
-                            if p == Press::Screenshot {
+                            if matches!(p, Press::Screenshot | Press::SaveClip) {
                                 ctx.send_viewport_cmd_to(
                                     egui::ViewportId::ROOT,
                                     egui::ViewportCommand::RequestPaintWhileHidden,
@@ -2152,6 +2156,49 @@ mod tests {
     }
 
     #[test]
+    fn guide_select_chord_emits_save_clip_without_bare_guide_or_select() {
+        for swap in [false, true] {
+            let mut held = HeldDirections::default();
+            let mut out = Vec::new();
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ..Default::default() },
+                &mut out,
+                swap,
+            );
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE | BTN_BACK, ..Default::default() },
+                &mut out,
+                swap,
+            );
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ..Default::default() },
+                &mut out,
+                swap,
+            );
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: 0, ..Default::default() },
+                &mut out,
+                swap,
+            );
+            assert_eq!(out, [Press::SaveClip]);
+
+            // Bare Select without Guide still emits Press::Select.
+            out.clear();
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: BTN_BACK, ..Default::default() },
+                &mut out,
+                swap,
+            );
+            held.update_sample_with_swap(
+                &client::LauncherPadSample { id: 1, buttons: 0, ..Default::default() },
+                &mut out,
+                swap,
+            );
+            assert_eq!(out, [Press::Select]);
+        }
+    }
+
+    #[test]
     fn directional_long_press_repeat_cadence_and_no_double_trigger() {
         for level in [0u8, 1, 2] {
             let (first, repeat) = repeat_times(level);
@@ -2337,7 +2384,7 @@ mod tests {
         for boundary in [Press::A, Press::B, Press::Guide, Press::Start, Press::QuickAccess, Press::ToggleOsk] {
             assert!(is_repeat_boundary(boundary));
         }
-        for non_boundary in [Press::X, Press::Y, Press::Screenshot, Press::Lb, Press::Rb] {
+        for non_boundary in [Press::X, Press::Y, Press::Screenshot, Press::SaveClip, Press::Lb, Press::Rb] {
             assert!(!is_repeat_boundary(non_boundary));
         }
 

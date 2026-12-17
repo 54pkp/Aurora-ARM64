@@ -1134,6 +1134,7 @@ fn home_steam_skin(
                 &item,
                 card_focus_t,
                 cfg.card_rounding,
+                s,
             );
         }
         if hit.focused && !hit.activated && hit.response.is_some() && !is_soundtrack_app(&f.app.state, &f.app.local, id) {
@@ -3102,7 +3103,7 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
                     hit.focused,
                     grid_anim_dur,
                 );
-                ssl::paint_library_grid_cell(ui, &cell, &item, cell_focus_t, 2.0);
+                ssl::paint_library_grid_cell(ui, &cell, &item, cell_focus_t, 2.0, s);
                 if hit.focused {
                     bp.focus.hide_ring();
                     bp.bg_want = Some(id);
@@ -3426,7 +3427,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         let hero_u = art::hero(id);
         let header_u = art::header(id);
         let logo_u = art::logo(id);
-        ssl::paint_game_detail_hero(ui, &hero_layout, &[&hero_u, &header_u], &[&logo_u], &name);
+        ssl::paint_game_detail_hero(ui, &hero_layout, &[&hero_u, &header_u], &[&logo_u], &name, s);
         hero_layout.hero_rect.bottom() + 14.0 * s
     } else {
         let (k, dy) = appear_motion(ui, bp, 0, f.app.prefs.bigpicture_instant_menus);
@@ -4019,7 +4020,11 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             let cx = strip_rect.left() + i as f32 * (col_w + col_gap);
             *slot = Rect::from_min_size(pos2(cx, strip_rect.top()), vec2(col_w, strip_h));
         }
-        let cloud_state = if !f.app.state.online() {
+        let cloud_state = if f.app.state.cloud_syncing.contains(&id) {
+            ssd::CloudBadgeState::Syncing
+        } else if f.app.state.cloud.get(&id).is_some_and(|r| !r.conflicts.is_empty()) {
+            ssd::CloudBadgeState::Conflict
+        } else if !f.app.state.online() {
             ssd::CloudBadgeState::OfflineLocal
         } else if installed.is_some() {
             ssd::CloudBadgeState::UpToDate
@@ -4057,7 +4062,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             egui::CornerRadius::ZERO,
             ssd::STEAM_BORDER,
         );
-        ssd::paint_detail_metadata_strip(&p, &meta_layout, &spec, is_zh_cn());
+        ssd::paint_detail_metadata_strip(&p, &meta_layout, &spec, s);
         y = strip_rect.bottom() + 12.0 * s;
 
         let subtab_h = (ssd::SUBTAB_BAR_HEIGHT * s).max(44.0);
@@ -4084,7 +4089,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         }
         meta_layout.subtab_bar = subtab_bar;
         meta_layout.subtab_rects = subtab_rects;
-        ssd::paint_detail_subtabs(&p, &meta_layout, active_subtab, is_zh_cn(), focused_subtab);
+        ssd::paint_detail_subtabs(&p, &meta_layout, active_subtab, focused_subtab, s);
         y = subtab_bar.bottom() + 18.0 * s;
     } else {
         let mut x = f.view.left() + f.pad;
@@ -4201,7 +4206,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
                 let note_rows = game_notes_preview_rows(&notes_doc);
                 let full_w = (right - left).max(200.0);
                 let notes_rect = Rect::from_min_size(pos2(left, y), vec2(full_w, 112.0 * s));
-                ssd::paint_game_notes_card(&p, notes_rect, &note_rows, is_zh_cn());
+                ssd::paint_game_notes_card(&p, notes_rect, &note_rows, s);
                 y = notes_rect.bottom() + 16.0 * s;
                 if id != 0 {
                     let row_w = (right - left).min(960.0 * s);
@@ -4261,7 +4266,6 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         use super::steam_skin_detail as ssd;
         use crate::builtin::achievement_summary::{self as ach_sum, AchievementEntry, SyncFreshness};
 
-        let zh = is_zh_cn();
         let entries: Vec<AchievementEntry> = list
             .iter()
             .enumerate()
@@ -4302,15 +4306,15 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             let half_w = (full_w - gap) * 0.5;
             let ach_rect = Rect::from_min_size(pos2(left, y), vec2(half_w, card_h));
             let notes_rect = Rect::from_min_size(pos2(left + half_w + gap, y), vec2(half_w, card_h));
-            ssd::paint_achievement_progress_card(&p, ach_rect, &ach_spec, zh);
-            ssd::paint_game_notes_card(&p, notes_rect, &note_rows, zh);
+            ssd::paint_achievement_progress_card(&p, ach_rect, &ach_spec, s);
+            ssd::paint_game_notes_card(&p, notes_rect, &note_rows, s);
             y += card_h + 20.0 * s;
         } else {
             let ach_rect = Rect::from_min_size(pos2(left, y), vec2(full_w, card_h));
-            ssd::paint_achievement_progress_card(&p, ach_rect, &ach_spec, zh);
+            ssd::paint_achievement_progress_card(&p, ach_rect, &ach_spec, s);
             y += card_h + 14.0 * s;
             let notes_rect = Rect::from_min_size(pos2(left, y), vec2(full_w, card_h));
-            ssd::paint_game_notes_card(&p, notes_rect, &note_rows, zh);
+            ssd::paint_game_notes_card(&p, notes_rect, &note_rows, s);
             y += card_h + 20.0 * s;
         }
     } else if !f.app.demo && f.app.state.steam_id != 0 {
@@ -5015,14 +5019,30 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
                 activated_action = Some(act);
             }
         }
+        let (original_price_owned, discount_percent) = if !owned {
+            details
+                .as_ref()
+                .and_then(|d| d.price.as_ref())
+                .filter(|p| p.discount > 0)
+                .map(|p| {
+                    let orig = p
+                        .initial
+                        .filter(|&init| Some(init) != p.final_)
+                        .map(|init| store::Price::format(init, &p.currency));
+                    (orig, Some(p.discount))
+                })
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
         let spec = ssse::DiscoveryQueueCardSpec {
             queue_index: pos + 1,
             queue_total: queue.len(),
             title: &title,
             tags: &tag_refs,
             price_label: &price_label,
-            original_price_label: None,
-            discount_percent: None,
+            original_price_label: original_price_owned.as_deref(),
+            discount_percent,
             compat,
             focused_action,
             wishlisted: wished.unwrap_or(false),
@@ -6150,7 +6170,7 @@ fn store_tile(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, r: Rect, hit: &Hit, o
         let (bg, fg, rad) = if steam_skin {
             (
                 super::steam_skin_store_extra::STEAM_STORE_PALETTE.discount_bg,
-                super::steam_skin_store_extra::STEAM_STORE_PALETTE.price_green,
+                super::steam_skin_store_extra::DISCOUNT_BADGE_TEXT,
                 paint::radius(4.0 * f.s),
             )
         } else {
@@ -7307,9 +7327,20 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
         let art_w = (360.0 * s).min(width * 0.28);
         let art_r = Rect::from_min_size(card.min + vec2(18.0 * s, 18.0 * s), vec2(art_w, 174.0 * s));
-        if !w::paint_cover(&c, art_r, &art::header(id), paint::radius(12.0 * s)) {
-            paint::skeleton(&c, &f.t, art_r, paint::radius(12.0 * s));
+        let art_rad = paint::radius(if steam_skin { 4.0 * s } else { 12.0 * s });
+        if !w::paint_cover(&c, art_r, &art::header(id), art_rad) {
+            paint::skeleton(&c, &f.t, art_r, art_rad);
         }
+        let (title_fg, active_fg, paused_fg, meta_fg) = if steam_skin {
+            (
+                super::steam_skin_views::STEAM_TEXT_PRIMARY,
+                super::steam_skin_views::STEAM_ACCENT_BLUE,
+                super::steam_skin::SpPalette::AMBER,
+                super::steam_skin_views::STEAM_TEXT_SECONDARY,
+            )
+        } else {
+            (f.t.text, f.t.accent, f.t.away, f.t.text_dim)
+        };
         let tx = art_r.right() + 28.0 * s;
         let cancel_label = t!("Cancel");
         let cancel_w = paint::pill_width(ui, true, cancel_label, s);
@@ -7318,12 +7349,12 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let right_reserve = (cancel_w + pause_w + 54.0 * s).max(240.0 * s);
         let text_w = (card.right() - tx - right_reserve).max(160.0 * s);
         let name = f.app.state.app_name(id).unwrap_or_default().to_string();
-        paint::line(c.painter(), pos2(tx, art_r.top() + 4.0 * s), Align2::LEFT_TOP, &name, w::font_bold(28.0 * s), f.t.text, text_w);
+        paint::line(c.painter(), pos2(tx, art_r.top() + 4.0 * s), Align2::LEFT_TOP, &name, w::font_bold(28.0 * s), title_fg, text_w);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let status = i18n::tr_dyn(crate::builtin::downloads::held_ui::activity(d));
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let status = if d.paused { t!("Paused").to_string() } else { i18n::tr_dyn(d.activity()) };
-        c.painter().text(pos2(tx, art_r.top() + 48.0 * s), Align2::LEFT_TOP, status, w::font_medium(20.0 * s), if d.paused { f.t.away } else { f.t.accent });
+        c.painter().text(pos2(tx, art_r.top() + 48.0 * s), Align2::LEFT_TOP, status, w::font_medium(20.0 * s), if d.paused { paused_fg } else { active_fg });
         let (done, total) = d.shown();
         let bar = Rect::from_min_size(pos2(tx, art_r.top() + 94.0 * s), vec2(text_w, 12.0 * s));
         paint::bar(&c, &f.t, bar, d.fraction(), !d.paused);
@@ -7338,7 +7369,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         if d.disk_speed > 0 && !d.paused {
             line = format!("{line}  ·  {}", t!("disk {rate}", rate = format!("{}/s", ui::bytes(d.disk_speed))));
         }
-        paint::line(c.painter(), pos2(tx, bar.bottom() + 14.0 * s), Align2::LEFT_TOP, &line, w::font(18.0 * s), f.t.text_dim, text_w);
+        paint::line(c.painter(), pos2(tx, bar.bottom() + 14.0 * s), Align2::LEFT_TOP, &line, w::font(18.0 * s), meta_fg, text_w);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if !crate::builtin::downloads::held_ui::active_controls(d, f.app.state.held.worker()) {
             bp.bg_want = bp.bg_want.or(Some(id));
