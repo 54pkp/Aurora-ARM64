@@ -970,6 +970,11 @@ impl Host {
                 Fault::Renderer => t!("The isolated plugin view stopped. Reopen the plugin to try again."),
                 Fault::Loader(failure) => error_text(failure),
             });
+            if matches!(err, Fault::Loader(failure) if super::is_recoverable_failure(failure))
+                && super::reconnect_button(rows, qa_id("decky-host-reconnect"))
+            {
+                return Some(Navigation::Reconnect);
+            }
             return None;
         }
         if self.save_failed.is_some() {
@@ -1871,5 +1876,70 @@ mod tests {
         let Ok(Action::Page(v)) = input.try_recv() else { panic!("expected visible true") };
         assert_eq!(v, json!({"action": "visible", "data": true}));
         assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn host_failure_shows_reconnect_cta_for_recoverable_faults_and_yields_on_steam() {
+        use super::super::inventory::Status;
+        use super::super::loader::Failure;
+        use crate::bigpicture::focus::{Focus, Place};
+
+        let ctx = egui::Context::default();
+        let plugin = Plugin {
+            name: "Vela".into(),
+            version: Some("1.0.0".into()),
+            api_version: Some(1),
+            root: false,
+            status: Status::Loaded,
+            loaded_version: Some("1.0.0".into()),
+        };
+        let viewport = Rect::from_min_size(pos2(0., 0.), vec2(400., 480.));
+
+        let run_with_failure = |failure: Failure, press_reconnect: bool| {
+            let (mut h, _events, _input) = harness();
+            h.failure = Some(Fault::Loader(failure));
+            let mut focus = Focus::default();
+            if press_reconnect {
+                focus.current = Some(qa_id("decky-host-reconnect"));
+            }
+            let mut nav = None;
+            let mut end_y = 0.0_f32;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                focus.begin_drawer(ui, None, press_reconnect, |_| false, false);
+                let mut rows = DrawerRows {
+                    ui,
+                    theme: &Theme::default(),
+                    focus: &mut focus,
+                    clip: viewport,
+                    span: viewport.x_range().shrink(16.),
+                    y: 16.,
+                    s: 0.67,
+                    active: true,
+                    place: Place::Page,
+                    open_style: true,
+                };
+                nav = h.show(&mut rows, &plugin);
+                end_y = rows.y;
+                let back = qa_id("decky-back");
+                focus.end(&[back], back);
+            })
+            .textures_delta
+            .clear();
+            (nav, end_y)
+        };
+
+        for recoverable in [Failure::Busy, Failure::Auth, Failure::Interrupted, Failure::Timeout] {
+            let (nav, y_recoverable) = run_with_failure(recoverable, true);
+            assert!(
+                matches!(nav, Some(Navigation::Reconnect)),
+                "expected Reconnect CTA activation for {recoverable:?}"
+            );
+            let (steam_nav, y_steam) = run_with_failure(Failure::Steam, true);
+            assert!(steam_nav.is_none(), "Steam failure must never expose Reconnect CTA");
+            assert!(
+                y_recoverable > y_steam,
+                "recoverable fault should render the >=44px Reconnect Decky button"
+            );
+        }
     }
 }
