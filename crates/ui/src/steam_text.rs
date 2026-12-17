@@ -752,9 +752,9 @@ fn is_steam_host(host: &str) -> bool {
 /// which looks like a colon but isn't one.
 const EMOTICON_COLON: char = 'ː';
 
-/// Whether parsed pieces contain inline Steam emoticons or stickers.
+/// Whether parsed pieces contain inline Steam emoticons, Unicode emoji, or stickers.
 pub fn has_inline_media(pieces: &[Piece]) -> bool {
-    pieces.iter().any(|p| matches!(p, Piece::Emoticon(..) | Piece::Sticker(..)))
+    pieces.iter().any(|p| matches!(p, Piece::Emoticon(..) | Piece::Emoji(..) | Piece::Sticker(..)))
 }
 
 /// `:name:` or `ːnameː` at the start of `s` (an emoticon): its byte length and name.
@@ -968,7 +968,7 @@ pub fn show_pieces(ui: &mut Ui, t: &Theme, pieces: &[Piece], size: f32, color: C
                 }
                 Piece::Emoticon(name, st) => {
                     let url = emoticon_url(name, pic > 40.0);
-                    if let Some(resp) = picture(ui, &url, pic, &format!(":{name}:"), size, color) {
+                    if let Some(resp) = picture(ui, &url, pic, &format!(":{name}:"), size, color, PictureFallback::MediaBadge) {
                         let resp = resp.on_hover_text(format!(":{name}:"));
                         if let Some(link) = &st.link {
                             if resp.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -979,14 +979,22 @@ pub fn show_pieces(ui: &mut Ui, t: &Theme, pieces: &[Piece], size: f32, color: C
                     row_empty = false;
                 }
                 Piece::Emoji(file, fallback, _) => {
-                    picture(ui, &emoji_url(file), if only_pictures { pic } else { (size * 1.2).round() }, fallback, size, color);
+                    picture(
+                        ui,
+                        &emoji_url(file),
+                        if only_pictures { pic } else { (size * 1.2).round() },
+                        fallback,
+                        size,
+                        color,
+                        PictureFallback::EmojiGlyph,
+                    );
                     row_empty = false;
                 }
                 Piece::Sticker(kind) => {
                     if !row_empty {
                         ui.end_row();
                     }
-                    let shown = picture(ui, &sticker_url(kind), 128.0, &format!("[{kind}]"), size, color);
+                    let shown = picture(ui, &sticker_url(kind), 128.0, &format!("[{kind}]"), size, color, PictureFallback::MediaBadge);
                     if let Some(r) = shown {
                         r.on_hover_text(kind);
                     }
@@ -1015,17 +1023,79 @@ pub fn show_pieces(ui: &mut Ui, t: &Theme, pieces: &[Piece], size: f32, color: C
     clicked
 }
 
-/// An inline picture, or its text while it can't be shown.
-fn picture(ui: &mut Ui, url: &str, side: f32, fallback: &str, size: f32, color: Color32) -> Option<egui::Response> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PictureFallback {
+    /// Monochrome Unicode emoji glyph (rendered directly at `side`).
+    EmojiGlyph,
+    /// Compact `:name:` / `[sticker]` badge while loading, plain text if permanently missing.
+    MediaBadge,
+}
+
+/// An inline picture, or its fallback glyph / `:name:` badge while loading or offline.
+fn picture(
+    ui: &mut Ui,
+    url: &str,
+    side: f32,
+    fallback: &str,
+    size: f32,
+    color: Color32,
+    kind: PictureFallback,
+) -> Option<egui::Response> {
     match w::image_state(ui, url) {
-        w::ImageState::Missing => {
-            ui.label(w::text(fallback, size, color));
-            None
-        }
+        w::ImageState::Missing => match kind {
+            PictureFallback::EmojiGlyph => {
+                let (r, resp) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+                paint_picture_fallback(ui, r, fallback, size, color, kind);
+                Some(resp)
+            }
+            PictureFallback::MediaBadge => {
+                ui.label(w::text(fallback, size, color));
+                None
+            }
+        },
         _ => {
             let (r, resp) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
-            w::paint_contain(ui, r, url, Align2::CENTER_CENTER);
+            if !w::paint_contain(ui, r, url, Align2::CENTER_CENTER) {
+                paint_picture_fallback(ui, r, fallback, size, color, kind);
+            }
             Some(resp)
+        }
+    }
+}
+
+fn paint_picture_fallback(
+    ui: &Ui,
+    r: egui::Rect,
+    fallback: &str,
+    size: f32,
+    color: Color32,
+    kind: PictureFallback,
+) {
+    match kind {
+        PictureFallback::EmojiGlyph => {
+            let glyph_size = (r.height() * 0.82).clamp(size * 0.9, r.height().max(size));
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, fallback, w::font(glyph_size), color);
+        }
+        PictureFallback::MediaBadge => {
+            let inner = r.shrink(1.0);
+            let radius = egui::CornerRadius::same((inner.height() * 0.22).round().clamp(3.0, 8.0) as u8);
+            ui.painter().rect_filled(inner, radius, color.gamma_multiply(0.12));
+            ui.painter().rect_stroke(inner, radius, Stroke::new(1.0, color.gamma_multiply(0.28)), egui::StrokeKind::Inside);
+            let text_rect = inner.shrink(2.0);
+            let font_size = (size * 0.68).clamp(9.0, (text_rect.height() * 0.65).max(9.0));
+            let galley = ui.painter().layout_no_wrap(fallback.to_string(), w::font(font_size), color.gamma_multiply(0.85));
+            let pos = if galley.size().x <= text_rect.width() {
+                egui::pos2(
+                    text_rect.center().x - galley.size().x * 0.5,
+                    text_rect.center().y - galley.size().y * 0.5,
+                )
+            } else {
+                egui::pos2(
+                    text_rect.left(),
+                    text_rect.center().y - galley.size().y * 0.5,
+                )
+            };
+            ui.painter().with_clip_rect(text_rect).galley(pos, galley, color);
         }
     }
 }
@@ -1162,5 +1232,31 @@ mod tests {
         let plain = parse("meeting at 10:30:45 foo:bar:baz https://example.com:8080/a:b:", Mode::Chat);
         assert!(!has_inline_media(&plain));
         assert_eq!(texts(&plain), "meeting at 10:30:45 foo:bar:baz https://example.com:8080/a:b:");
+    }
+
+    #[test]
+    fn has_inline_media_includes_unicode_emoji() {
+        let emoji_only = parse("🎮😊", Mode::Chat);
+        assert!(has_inline_media(&emoji_only));
+        assert_eq!(texts(&emoji_only), "<emoji 1f3ae><emoji 1f60a>");
+
+        let mixed = parse("你好世界 🎮😊 :steamhappy:", Mode::Chat);
+        assert!(has_inline_media(&mixed));
+        assert_eq!(texts(&mixed), "你好世界 <emoji 1f3ae><emoji 1f60a> <emo steamhappy>");
+    }
+
+    #[test]
+    fn show_pieces_paints_fallback_glyph_and_badge_when_images_not_loaded() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let theme = Theme::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let clicked = show(ui, &theme, "你好世界 🎮😊 :steamhappy:", Mode::Chat, 16.0, Color32::WHITE);
+                assert!(clicked.is_none());
+            });
+        });
+        assert!(!out.shapes.is_empty());
+        out.textures_delta.clear();
     }
 }
