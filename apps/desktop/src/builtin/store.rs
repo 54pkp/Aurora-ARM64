@@ -823,7 +823,9 @@ impl Extension for Store {
             self.discovery_bp_ready = None;
         }
         if let client::Event::DiscoverySkipped { request, confirmed } = event {
-            self.finish_skip(ctx, request, *confirmed);
+            if self.finish_skip(ctx, request, *confirmed) {
+                self.egui.request_repaint();
+            }
         }
         if let client::Event::DiscoveryQueue(r) = event {
             if self.discovery_wait && ctx.state.online() && ctx.state.steam_id != 0 {
@@ -832,6 +834,7 @@ impl Extension for Store {
                 self.discovery_asked = None;
                 // Page content, background, navigation and copied URL share these indices.
                 self.discovery = Some(r.clone().map(discovery::sanitize_queue));
+                self.egui.request_repaint();
             }
         }
         if matches!(event, client::Event::Apps(_)) {
@@ -2844,6 +2847,139 @@ mod tests {
         assert!(super::can_claim_free(&state));
         state.apply(&client::Event::Link(client::Link::Offline));
         assert!(!super::can_claim_free(&state));
+    }
+
+    fn with_ctx<R>(
+        state: &client::State,
+        tx: &tokio::sync::mpsc::UnboundedSender<client::Command>,
+        f: impl FnOnce(&mut extensions::Ctx<'_>) -> R,
+    ) -> R {
+        let local = local::LocalState::default();
+        let theme = ui::Theme::default();
+        let client = client::Client::from_sender(tx.clone());
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let mut ctx = extensions::Ctx::new(state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        f(&mut ctx)
+    }
+
+    #[test]
+    fn big_picture_discovery_queue_survives_multi_frame_ticks_and_advances() {
+        let (_rt, mut store) = offline_store();
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "alice".into() });
+        state.country = "us".into();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // Simulate Big Picture running many frames without desktop Store::page().
+        store.frames = 100;
+        store.drawn_frame = 0;
+
+        // Frame 1: Big Picture opens DiscoveryQueue(0), polling advance then requesting state.
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, 0)), None);
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+        assert!(store.discovery_wait && store.discovery_asked.is_some());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(client::Command::LoadDiscoveryQueue { country, rebuild: false }) if country == "us"
+        ));
+        assert!(rx.try_recv().is_err());
+        run_tick(&mut store, &state);
+
+        // Frames 2..=10: registry ticks must not cancel the in-flight discovery queue request
+        // or cause duplicate LoadDiscoveryQueue commands.
+        for _ in 0..9 {
+            assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, 0)), None);
+            assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+            assert!(store.discovery_wait && store.discovery_asked.is_some());
+            assert!(rx.try_recv().is_err());
+            run_tick(&mut store, &state);
+        }
+
+        // Steam responds with the queue; Store accepts and sanitizes it.
+        run_event(&mut store, &state, &client::Event::DiscoveryQueue(Ok(vec![0, 570, 570, 730])));
+        assert!(!store.discovery_wait && store.discovery_asked.is_none());
+        assert_eq!(
+            with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)),
+            Some(Ok(vec![570, 730]))
+        );
+
+        // Advance from pos 0 to pos 1 and survive multiple Big Picture ticks before confirmation.
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, 0, 570)), None);
+        assert!(store.bp_discovery_advancing());
+        let skip_req = match rx.try_recv() {
+            Ok(client::Command::SkipDiscoveryQueueItem { app_id: 570, owner: 7, request }) => request,
+            _ => panic!("expected SkipDiscoveryQueueItem"),
+        };
+        for _ in 0..5 {
+            assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, 0)), None);
+            assert_eq!(
+                with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)),
+                Some(Ok(vec![570, 730]))
+            );
+            assert!(store.bp_discovery_advancing());
+            assert!(skip_req.upgrade().is_some());
+            run_tick(&mut store, &state);
+        }
+
+        let req_arc = skip_req.upgrade().expect("in-flight skip request must stay alive");
+        run_event(&mut store, &state, &client::Event::DiscoverySkipped { request: req_arc, confirmed: true });
+        assert!(!store.bp_discovery_advancing());
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, 0)), Some(1));
+
+        // Explicit cancel clears wait/asked/late flags immediately as well as skip flags.
+        with_ctx(&state, &tx, |ctx| store.bp_discovery_ask(ctx, true));
+        assert!(store.discovery_wait && store.discovery_asked.is_some());
+        store.discovery_late = true;
+        store.bp_discovery_cancel();
+        assert!(!store.discovery_wait && store.discovery_asked.is_none() && !store.discovery_late);
+        assert!(!store.bp_discovery_advancing());
+    }
+
+    #[test]
+    fn discovery_queue_fast_fails_offline_without_waiting_and_recovers_online() {
+        let (_rt, mut store) = offline_store();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // Signed-out / offline account fails immediately instead of waiting 30s.
+        let mut state = client::State::default();
+        let offline_res = with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx));
+        assert_eq!(
+            offline_res,
+            Some(Err(i18n::t!("Offline. Connect to load your discovery queue.").to_string()))
+        );
+        assert!(!store.discovery_wait && store.discovery_asked.is_none() && !store.discovery_late);
+        assert!(rx.try_recv().is_err());
+
+        // Signed-in account with Link::Offline also fast-fails on retry.
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "alice".into() });
+        state.apply(&client::Event::Link(client::Link::Offline));
+        with_ctx(&state, &tx, |ctx| store.bp_discovery_ask(ctx, false));
+        assert_eq!(
+            with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)),
+            Some(Err(i18n::t!("Offline. Connect to load your discovery queue.").to_string()))
+        );
+        assert!(!store.discovery_wait && rx.try_recv().is_err());
+
+        // Once back online, retrying dispatches LoadDiscoveryQueue and enters loading state.
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.country = "cn".into();
+        with_ctx(&state, &tx, |ctx| store.bp_discovery_ask(ctx, false));
+        assert!(store.discovery_wait && store.discovery_asked.is_some());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(client::Command::LoadDiscoveryQueue { country, rebuild: false }) if country == "cn"
+        ));
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+
+        // Offline demo account still loads DEMO_QUEUE immediately.
+        let mut demo_state = client::State::default();
+        demo_state.apply(&client::Event::LoggedIn { steam_id: 0, account: "demo".into() });
+        demo_state.apply(&client::Event::Link(client::Link::Offline));
+        let (_rt2, mut demo_store) = offline_store();
+        let demo_queue = with_ctx(&demo_state, &tx, |ctx| demo_store.bp_discovery_state(ctx));
+        assert!(matches!(demo_queue, Some(Ok(q)) if !q.is_empty()));
+        assert!(rx.try_recv().is_err());
     }
 }
 

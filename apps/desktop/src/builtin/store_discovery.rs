@@ -52,6 +52,13 @@ impl Store {
             self.discovery = Some(Ok(sanitize_queue(next)));
             return;
         }
+        if !ctx.state.online() || ctx.state.steam_id == 0 {
+            self.discovery_wait = false;
+            self.discovery_late = false;
+            self.discovery_asked = None;
+            self.discovery = Some(Err(t!("Offline. Connect to load your discovery queue.").into()));
+            return;
+        }
         self.discovery_wait = true;
         self.discovery_late = false;
         self.discovery_asked = Some(std::time::Instant::now());
@@ -94,10 +101,10 @@ impl Store {
         }
     }
 
-    pub(super) fn finish_skip(&mut self, ctx: &mut Ctx, request: &std::sync::Arc<()>, confirmed: bool) {
-        let Some((current, started)) = &self.discovery_skip else { return };
+    pub(super) fn finish_skip(&mut self, ctx: &mut Ctx, request: &std::sync::Arc<()>, confirmed: bool) -> bool {
+        let Some((current, started)) = &self.discovery_skip else { return false };
         if !std::sync::Arc::ptr_eq(current, request) {
-            return;
+            return false;
         }
         let success = confirmed && ctx.state.online() && started.elapsed() < QUEUE_WAIT;
         self.discovery_skip = None;
@@ -108,7 +115,7 @@ impl Store {
             } else {
                 ctx.toast(t!("Steam didn't confirm this queue step. Try again."));
             }
-            return;
+            return true;
         }
         if let View::Discovery(pos) = self.view {
             if success {
@@ -117,15 +124,18 @@ impl Store {
                 ctx.toast(t!("Steam didn't confirm this queue step. Try again."));
             }
         }
+        true
     }
 
     /// Big Picture: current discovery queue state (requests the queue if not loaded).
     pub(crate) fn bp_discovery_state(&mut self, ctx: &Ctx) -> Option<Result<Vec<AppId>, String>> {
+        self.drawn_frame = self.frames;
         self.queue_state(ctx)
     }
 
     /// Big Picture: request or rebuild the discovery queue.
     pub(crate) fn bp_discovery_ask(&mut self, ctx: &Ctx, rebuild: bool) {
+        self.drawn_frame = self.frames;
         self.ask_queue(ctx, rebuild);
     }
 
@@ -134,16 +144,20 @@ impl Store {
         self.discovery_skip.is_some()
     }
 
-    /// Big Picture: clear any pending step-advance when exiting the queue.
+    /// Big Picture: clear any pending step-advance and wait state when exiting the queue.
     pub(crate) fn bp_discovery_cancel(&mut self) {
         self.discovery_skip = None;
         self.discovery_bp_pending = None;
         self.discovery_bp_ready = None;
+        self.discovery_wait = false;
+        self.discovery_asked = None;
+        self.discovery_late = false;
     }
 
     /// Big Picture: advance one item forward in the discovery queue.
     /// Returns `Some(next_pos)` immediately in demo mode, or `None` while waiting for Steam confirmation.
     pub(crate) fn bp_discovery_advance(&mut self, ctx: &mut Ctx, pos: usize, id: AppId) -> Option<usize> {
+        self.drawn_frame = self.frames;
         if ctx.state.account == "demo" {
             self.discovery_bp_pending = None;
             self.discovery_bp_ready = None;
@@ -170,6 +184,7 @@ impl Store {
 
     /// Big Picture: poll whether an in-flight step-advance has finished or timed out.
     pub(crate) fn bp_discovery_poll_advance(&mut self, ctx: &mut Ctx, pos: usize) -> Option<usize> {
+        self.drawn_frame = self.frames;
         if let Some((request, started)) = &self.discovery_skip
             && (!ctx.state.online() || started.elapsed() >= QUEUE_WAIT)
         {
