@@ -829,15 +829,16 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         let rail_w = (steam_skin_panels::QAM_RAIL_WIDTH * s)
             .max(paint::MIN_HIT_TARGET_PX)
             .min(width);
-        let rail = Rect::from_min_max(pos2(panel.right() - rail_w, panel.top()), panel.max);
-        let pane = Rect::from_min_max(panel.min, pos2(rail.left(), panel.bottom()));
+        let rail_bg = Rect::from_min_max(pos2(panel.right() - rail_w, panel.top()), panel.max);
+        let rail = qam_rail_slots_rect(panel, s);
+        let pane = Rect::from_min_max(panel.min, pos2(rail_bg.left(), panel.bottom()));
         let p = ui.painter().with_clip_rect(screen);
         p.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(6, 10, 14, (184.0 * e) as u8));
         paint::shadow(&p, panel, 0.0, s, e, Color32::from_black_alpha(200));
         p.rect_filled(pane, 0.0, palette.qam_panel_bg);
-        p.rect_filled(rail, 0.0, palette.qam_rail_bg);
+        p.rect_filled(rail_bg, 0.0, palette.qam_rail_bg);
         p.line_segment(
-            [pos2(rail.left(), panel.top()), pos2(rail.left(), panel.bottom())],
+            [pos2(rail_bg.left(), panel.top()), pos2(rail_bg.left(), rail.bottom())],
             Stroke::new(1.0 * s, palette.qam_rail_divider),
         );
         let visible = panel.intersect(screen);
@@ -1889,6 +1890,55 @@ fn paint_steam_sp_slider_row(
     bar
 }
 
+fn qam_rail_slots_rect(panel: Rect, s: f32) -> Rect {
+    let rail_w = (steam_skin_panels::QAM_RAIL_WIDTH * s)
+        .max(paint::MIN_HIT_TARGET_PX)
+        .min(panel.width());
+    let header_h = steam_skin_panels::QAM_HEADER_HEIGHT * s;
+    let footer_h = qam_footer_height((panel.height() - header_h).max(0.0), s, true);
+    Rect::from_min_max(
+        pos2(panel.right() - rail_w, panel.top()),
+        pos2(panel.right(), (panel.bottom() - footer_h).max(panel.top())),
+    )
+}
+
+fn paint_steam_qam_footer_items(
+    p: &egui::Painter,
+    rect: Rect,
+    theme: &Theme,
+    palette: &SteamSkinPalette,
+    items: &[(&str, &str)],
+    s: f32,
+) -> Vec<Rect> {
+    // Verbatim sp.css .QuickAccessFooter solid #000000 background under SteamGameMode.
+    p.rect_filled(rect, 0.0, Color32::BLACK);
+    p.line_segment(
+        [rect.left_top(), rect.right_top()],
+        Stroke::new(1.0 * s, palette.divider_hairline),
+    );
+    let hint_scale = (s * 0.72).clamp(0.55, 1.35);
+    let label_font = w::font_medium(14.5 * s);
+    let mut x = rect.left() + 14.0 * s;
+    let cy = rect.center().y;
+    let mut out = Vec::with_capacity(items.len());
+    for &(glyph, label) in items {
+        let item_left = x;
+        let g = paint::glyph(p, theme, pos2(x, cy), glyph, false, hint_scale, 0.0);
+        x = g.right() + 6.0 * s;
+        let max_text_w = (rect.right() - x - 12.0 * s).max(0.0);
+        if max_text_w > 12.0 {
+            let measured_w = paint::text_width(p, label, label_font.clone()).min(max_text_w);
+            paint::line(p, pos2(x, cy), Align2::LEFT_CENTER, label, label_font.clone(), palette.text_secondary, max_text_w);
+            out.push(Rect::from_min_max(
+                pos2(item_left, rect.top()),
+                pos2((x + measured_w).min(rect.right()), rect.bottom()),
+            ));
+            x += measured_w + 18.0 * s;
+        }
+    }
+    out
+}
+
 fn paint_steam_qam_footer(
     p: &egui::Painter,
     rect: Rect,
@@ -1897,25 +1947,15 @@ fn paint_steam_qam_footer(
     pad_mode: bool,
     s: f32,
 ) {
-    // Verbatim sp.css .QuickAccessFooter solid #000000 background under SteamGameMode.
-    p.rect_filled(rect, 0.0, Color32::BLACK);
-    p.line_segment(
-        [rect.left_top(), rect.right_top()],
-        Stroke::new(1.0 * s, palette.divider_hairline),
-    );
-    let hint_scale = (s * 0.72).clamp(0.55, 1.35);
     let (accept_key, back_key) = if pad_mode { ("A", "B") } else { ("Enter", "Esc") };
-    let mut x = rect.left() + 14.0 * s;
-    let cy = rect.center().y;
-    for (glyph, label) in [(accept_key, t!("Select")), (back_key, t!("Back"))] {
-        let g = paint::glyph(p, theme, pos2(x, cy), glyph, false, hint_scale, 0.0);
-        x = g.right() + 6.0 * s;
-        let text_w = (rect.right() - x - 12.0 * s).max(0.0);
-        if text_w > 12.0 {
-            paint::line(p, pos2(x, cy), Align2::LEFT_CENTER, label, w::font_medium(14.5 * s), palette.text_secondary, text_w);
-            x += (label.len() as f32 * 7.5 * s).min(text_w) + 18.0 * s;
-        }
-    }
+    let _ = paint_steam_qam_footer_items(
+        p,
+        rect,
+        theme,
+        palette,
+        &[(accept_key, t!("Select")), (back_key, t!("Back"))],
+        s,
+    );
 }
 
 fn qam_footer_height(avail_h: f32, s: f32, steam_skin: bool) -> f32 {
@@ -3332,4 +3372,62 @@ fn steam_qam_footer_reserves_40px_floor_while_aurora_default_stays_unchanged() {
     assert!(steam_h >= 40.0, "SteamGameMode QAM footer must be >= 40px, got {steam_h}");
     let aurora_h = qam_footer_height(600.0, 1.0, false);
     assert!((aurora_h - 16.0).abs() < 1e-3, "AuroraDefault QAM footer must stay untouched at 16px");
+}
+
+#[cfg(test)]
+#[test]
+fn steam_qam_cjk_footer_uses_measured_width_and_rail_clamps_above_footer() {
+    let ctx = egui::Context::default();
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let theme = steam_drawer_theme(&Theme::default(), &palette);
+    for (screen_size, s) in [
+        (vec2(1280.0, 720.0), 0.67_f32),
+        (vec2(1280.0, 720.0), 1.0_f32),
+        (vec2(1920.0, 1080.0), 1.5_f32),
+    ] {
+        let panel_w = (steam_skin_panels::QAM_TOTAL_WIDTH * s).min(screen_size.x * 0.90);
+        let panel = Rect::from_min_size(pos2(screen_size.x - panel_w, 0.0), vec2(panel_w, screen_size.y));
+        let header_h = steam_skin_panels::QAM_HEADER_HEIGHT * s;
+        let footer_h = qam_footer_height((panel.height() - header_h).max(0.0), s, true);
+        let footer_rect = Rect::from_min_max(pos2(panel.left(), panel.bottom() - footer_h), panel.max);
+
+        // Rail slots must clamp cleanly above the >= 40px QAM footer.
+        let rail = qam_rail_slots_rect(panel, s);
+        assert!(rail.bottom() <= footer_rect.top() + 1e-3);
+        let slots = steam_skin_panels::compute_qam_live_rail_slots(rail, 6, s);
+        assert_eq!(slots.len(), 6);
+        for slot in &slots {
+            assert!(slot.rect.bottom() <= footer_rect.top() + 1e-3);
+        }
+
+        // CJK footer labels must stay strictly inside footer_rect and never overlap.
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), screen_size);
+        let mut cjk_rects = Vec::new();
+        let mut en_rects = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            cjk_rects = paint_steam_qam_footer_items(
+                ui.painter(),
+                footer_rect,
+                &theme,
+                &palette,
+                &[("A", "选择"), ("B", "返回")],
+                s,
+            );
+            en_rects = paint_steam_qam_footer_items(
+                ui.painter(),
+                footer_rect,
+                &theme,
+                &palette,
+                &[("A", "Select"), ("B", "Back")],
+                s,
+            );
+        });
+        out.textures_delta.clear();
+        for rects in [&cjk_rects, &en_rects] {
+            assert_eq!(rects.len(), 2);
+            assert!(footer_rect.contains_rect(rects[0]));
+            assert!(footer_rect.contains_rect(rects[1]));
+            assert!(rects[0].right() < rects[1].left(), "footer items must not overlap");
+        }
+    }
 }

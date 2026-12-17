@@ -8,6 +8,7 @@
 use super::focus::{Dir, Focus, Place};
 use super::osk_prefs::{OskInputLanguage, OskPositionMode, OskPreferences, OskThemePreset};
 use super::paint;
+use super::steam_skin::SpOskPalette;
 use super::steam_skin_osk::{self, OskSkinColors};
 use egui::{Align2, Color32, FontId, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 
@@ -1613,7 +1614,10 @@ fn overlay_metrics(screen: Rect, s: f32, state: &OskState) -> (f32, f32, f32, f3
     );
     let extra_rows = usize::from(state.master_bar) + usize::from(state.pinyin_enabled);
     let master_h = if extra_rows > 0 {
-        (key_h * 0.78).clamp(40.0 * scale_mul, 54.0 * scale_mul)
+        (key_h * 0.78).clamp(
+            paint::MIN_HIT_TARGET_PX,
+            (54.0 * scale_mul).max(paint::MIN_HIT_TARGET_PX),
+        )
     } else {
         0.0
     };
@@ -1623,7 +1627,26 @@ fn overlay_metrics(screen: Rect, s: f32, state: &OskState) -> (f32, f32, f32, f3
         + extra_rows as f32 * (master_h + gap * 1.2);
     let max_ratio = (0.55 * scale_mul.max(1.0)).min(0.68);
     let fit = (height * max_ratio / total_h).min(1.0);
-    (total_h * fit, key_h * fit, master_h * fit, gap * fit, pad_y * fit)
+    let out_gap = gap * fit;
+    let out_pad_y = pad_y * fit;
+    let mut out_master_h = master_h * fit;
+    let mut out_key_h = key_h * fit;
+    if extra_rows > 0 && height >= 480.0 && out_master_h < paint::MIN_HIT_TARGET_PX {
+        out_master_h = paint::MIN_HIT_TARGET_PX;
+        let budget = height * max_ratio;
+        let fixed = out_pad_y * 2.0
+            + 4.0 * out_gap
+            + extra_rows as f32 * (out_master_h + out_gap * 1.2);
+        let avail_for_keys = (budget - fixed).max(0.0);
+        out_key_h = out_key_h
+            .min(avail_for_keys / 5.0)
+            .max(paint::MIN_HIT_TARGET_PX);
+    }
+    let out_total_h = out_pad_y * 2.0
+        + 5.0 * out_key_h
+        + 4.0 * out_gap
+        + extra_rows as f32 * (out_master_h + out_gap * 1.2);
+    (out_total_h, out_key_h, out_master_h, out_gap, out_pad_y)
 }
 
 fn wrap_focus_target(caps: &[(Id, Rect)], current: Option<Id>, dir: Dir) -> Option<Id> {
@@ -1956,7 +1979,7 @@ fn draw_panel(
     if steam_skin {
         let mut backdrop_colors = osk_colors;
         backdrop_colors.shell_bg = apply_panel_opacity(osk_colors.shell_bg, state);
-        steam_skin_osk::paint_osk_overlay_backdrop(&p, screen, panel, s, &backdrop_colors);
+        steam_skin_osk::paint_osk_overlay_backdrop(&p, screen, panel, s, &backdrop_colors, dock_top);
     } else {
         let edge_h = (2.0 * s).max(1.5);
         if dock_top {
@@ -2021,7 +2044,7 @@ fn draw_panel(
         let cells = row_rects(grid_left, y, grid_w, master_h, gap, &[2.2, 0.76, 1.35, 1.35, 1.35, 1.35, 1.35, 0.76]);
         let raw = state.pinyin.preedit();
         let page = if raw.is_empty() {
-            "拼音  ·  v = ü".to_owned()
+            t!("Pinyin · v = ü").to_owned()
         } else {
             let tail = &raw[raw.char_indices().rev().nth(13).map_or(0, |(i, _)| i)..];
             let mut label = tail.to_owned();
@@ -2061,10 +2084,13 @@ fn draw_panel(
             let guide = cells[1].union(cells[7]);
             let draft_hint;
             let hint = if state.local_draft {
-                draft_hint = format!("Y 空格    LB / RB 移动光标    X 退格    B 取消    R2 {go_label}");
+                draft_hint = t!(
+                    "Y Space    LB / RB Move cursor    X Backspace    B Cancel    R2 {action}",
+                    action = go_label
+                );
                 &draft_hint
             } else {
-                "Y 空格    LB / RB 移动光标    X 退格    B 隐藏键盘"
+                t!("Y Space    LB / RB Move cursor    X Backspace    B Hide keyboard")
             };
             let hint_col = if steam_skin { osk_colors.key_secondary_text } else { t.text_dim };
             p.with_clip_rect(guide).text(guide.center(), Align2::CENTER_CENTER, hint, w::font((17.0 * s).clamp(11.0, 22.0)), hint_col);
@@ -2115,10 +2141,15 @@ fn draw_panel(
 
     let OskState { cyrillic, caps: caps_lock, shift, master_bar, emoji_mode, .. } = *state;
     let pinyin_enabled = state.pinyin_enabled;
-    let chinese_layout = state.chinese_layout;
     let draft = state.local_draft;
     let composing = pinyin_enabled && !state.pinyin.is_empty();
-    let commit_label = if !composing { None } else if state.pinyin.candidates().is_empty() { Some("输入字母") } else { Some("选首词") };
+    let commit_label = if !composing {
+        None
+    } else if state.pinyin.candidates().is_empty() {
+        Some(t!("Type letters"))
+    } else {
+        Some(t!("Pick 1st"))
+    };
     let next_lang_hint = state.next_layout_short_label();
 
     // Helper closure-style state via method for crisp 5-row layout.
@@ -2198,7 +2229,7 @@ fn draw_panel(
         push_cap(
             Id::unique(("bp-osk-k", 1usize, 0usize)),
             x1[0],
-            if draft && chinese_layout { "行尾" } else if draft { "End" } else if shift { "⇧ Tab" } else { "Tab" },
+            if draft { t!("End") } else if shift { "⇧ Tab" } else { "Tab" },
             None,
             None,
             if shift { CapStyle::ActiveModifier } else { CapStyle::Modifier },
@@ -2225,7 +2256,7 @@ fn draw_panel(
         push_cap(
             Id::unique(("bp-osk-k", 2usize, 0usize)),
             x2[0],
-            if chinese_layout { "大写锁定" } else { "Caps" },
+            t!("Caps"),
             None,
             Some("L3"),
             if caps_lock { CapStyle::ActiveModifier } else { CapStyle::Modifier },
@@ -2287,7 +2318,7 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 0usize)),
         x4[0],
-        if draft && chinese_layout { "行首" } else if draft { "Home" } else { "Fn" },
+        if draft { t!("Line start") } else { "Fn" },
         None,
         None,
         if master_bar { CapStyle::ActiveModifier } else { CapStyle::Utility },
@@ -2298,7 +2329,7 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 1usize)),
         x4[1],
-        if pinyin_enabled { "拼音" } else if cyrillic { "RU" } else { "EN" },
+        if pinyin_enabled { t!("Pinyin") } else if cyrillic { "RU" } else { "EN" },
         next_lang_hint,
         None,
         if (cyrillic || pinyin_enabled) && !emoji_mode { CapStyle::ActiveModifier } else { CapStyle::Modifier },
@@ -2331,7 +2362,7 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 3usize)),
         x4[4],
-        if composing { "上页" } else { "◀" },
+        if composing { t!("Previous") } else { "◀" },
         None,
         Some("LB"),
         CapStyle::Modifier,
@@ -2342,7 +2373,7 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 4usize)),
         x4[5],
-        if composing { "下页" } else { "▶" },
+        if composing { t!("Next") } else { "▶" },
         None,
         Some("RB"),
         CapStyle::Modifier,
@@ -2364,7 +2395,7 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 6usize)),
         x4[7],
-        if composing { "取消拼音" } else if draft { t!("Cancel") } else { t!("Hide") },
+        if composing { t!("Cancel Pinyin") } else if draft { t!("Cancel") } else { t!("Hide") },
         None,
         Some(super::glyph_for(super::input::Press::B, true, super::input::swapped_ab()).0),
         CapStyle::Modifier,
@@ -2645,7 +2676,7 @@ fn draw_panel(
                 w::mix(pill_base, pill_accent, 0.22 + 0.35 * progress)
             };
             let pill_text = if hold.long_fired {
-                if steam_skin { osk_colors.key_text } else { t.on_accent }
+                if steam_skin { SpOskPalette::DARK_TEXT } else { t.on_accent }
             } else {
                 Color32::WHITE
             };
@@ -2918,6 +2949,21 @@ fn find_key_at(caps: &[RenderedCap], pos: Pos2) -> Option<&RenderedCap> {
     })
 }
 
+/// Resolve Steam Game Mode OSK keycap primary ink color.
+///
+/// Active toggles and Pinyin candidate #1 (`CapStyle::ActiveModifier` / `CapStyle::Accent`)
+/// render on `#1A9FFF` (`key_accent`) and MUST use [`SpOskPalette::DARK_TEXT`] (`#0E141B`,
+/// `>= 6.8:1` WCAG AA) rather than white (`2.82:1`).
+fn steam_key_cap_text_color(focused: bool, style: CapStyle, colors: &OskSkinColors) -> Color32 {
+    if focused {
+        colors.key_focus_text
+    } else if matches!(style, CapStyle::ActiveModifier | CapStyle::Accent) {
+        SpOskPalette::DARK_TEXT
+    } else {
+        colors.key_text
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_key_cap(
     state: &mut OskState,
@@ -2987,17 +3033,20 @@ fn paint_key_cap(
                 _ => (1.0, osk_colors.border_subtle),
             }
         };
-        let tc = if hit.focused { osk_colors.key_focus_text } else { osk_colors.key_text };
-        let sc = if hit.focused { osk_colors.border_subtle } else { osk_colors.key_secondary_text };
-        let (bbg, bfg) = if hit.focused {
+        let on_accent = !hit.focused && matches!(style, CapStyle::ActiveModifier | CapStyle::Accent);
+        let tc = steam_key_cap_text_color(hit.focused, style, osk_colors);
+        let sc = if hit.focused {
+            osk_colors.border_subtle
+        } else if on_accent {
+            SpOskPalette::DARK_TEXT
+        } else {
+            osk_colors.key_secondary_text
+        };
+        let (bbg, bfg) = if hit.focused || on_accent {
+            let ink = if hit.focused { osk_colors.key_focus_text } else { SpOskPalette::DARK_TEXT };
             (
-                Color32::from_rgba_unmultiplied(
-                    osk_colors.key_focus_text.r(),
-                    osk_colors.key_focus_text.g(),
-                    osk_colors.key_focus_text.b(),
-                    32,
-                ),
-                osk_colors.key_focus_text,
+                Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 32),
+                ink,
             )
         } else {
             (Color32::from_white_alpha(28), Color32::from_white_alpha(230))
@@ -5380,5 +5429,58 @@ mod tests {
         assert!(ui_haptics_allowed(HapticUiStrength::Low));
         assert!(ui_haptics_allowed(HapticUiStrength::Medium));
         assert!(ui_haptics_allowed(HapticUiStrength::High));
+    }
+
+    #[test]
+    fn osk_active_key_and_pinyin_candidate_one_meet_wcag_aa_contrast() {
+        use crate::bigpicture::steam_skin::wcag_contrast_ratio;
+
+        for preset in [
+            OskThemePreset::SteamDeckDefault,
+            OskThemePreset::NightShift,
+            OskThemePreset::HighContrast,
+            OskThemePreset::OdinDark,
+        ] {
+            let colors = OskSkinColors::for_preset(preset);
+            for style in [CapStyle::ActiveModifier, CapStyle::Accent] {
+                let ink = steam_key_cap_text_color(false, style, &colors);
+                assert_eq!(ink, SpOskPalette::DARK_TEXT);
+                let ratio = wcag_contrast_ratio(ink, colors.key_accent);
+                assert!(
+                    ratio >= 4.5,
+                    "preset {preset:?} accent text contrast must be >= 4.5:1, got {ratio:.2}:1"
+                );
+            }
+        }
+        let default_colors = OskSkinColors::default();
+        assert!(
+            wcag_contrast_ratio(
+                steam_key_cap_text_color(false, CapStyle::ActiveModifier, &default_colors),
+                default_colors.key_accent
+            ) >= 6.8
+        );
+    }
+
+    #[test]
+    fn osk_pinyin_bar_enforces_44px_touch_floor_at_1280x720() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        for (s, master_bar) in [(0.67_f32, false), (1.0_f32, false), (0.67_f32, true), (1.0_f32, true)] {
+            let mut state = OskState::default();
+            state.pinyin_enabled = true;
+            state.master_bar = master_bar;
+            let (total_h, key_h, master_h, _, _) = overlay_metrics(screen, s, &state);
+            assert!(
+                master_h >= paint::MIN_HIT_TARGET_PX - 1e-3,
+                "s={s} master_bar={master_bar}: master_h={master_h:.2} < 44px"
+            );
+            assert!(
+                key_h >= paint::MIN_HIT_TARGET_PX - 1e-3,
+                "s={s} master_bar={master_bar}: key_h={key_h:.2} < 44px"
+            );
+            assert!(
+                total_h <= screen.height() * 0.55 + 0.5,
+                "s={s} master_bar={master_bar}: total_h={total_h:.2} exceeded 55% screen height"
+            );
+        }
     }
 }

@@ -138,6 +138,8 @@ impl SpOskPalette {
     pub const FOCUSED_KEY: Color32 = SpPalette::FOCUS_BG;
     /// Ink color on focused key cap (`#0e141b`).
     pub const FOCUSED_KEY_INK: Color32 = SpPalette::FOCUS_INK;
+    /// High-contrast dark ink on bright accent surfaces (`#0e141b`, `>= 6.8:1` WCAG AA on `#1a9fff`).
+    pub const DARK_TEXT: Color32 = SpPalette::FOCUS_INK;
     /// Active toggle key cap (Shift / Caps / Sym active, `#1a9fff`).
     pub const ACTIVE_TOGGLE: Color32 = SpPalette::BLUE_8;
     /// Standard key glyph ink (`#ffffff`).
@@ -238,8 +240,13 @@ mod tests {
         assert_eq!(SpOskPalette::ONESHOT_KEY, SpPalette::OSK_ONESHOT_BG);
         assert_eq!(to_hex(SpOskPalette::FOCUSED_KEY), 0xffffff);
         assert_eq!(to_hex(SpOskPalette::FOCUSED_KEY_INK), 0x0e141b);
+        assert_eq!(to_hex(SpOskPalette::DARK_TEXT), 0x0e141b);
         assert_eq!(to_hex(SpOskPalette::ACTIVE_TOGGLE), 0x1a9fff);
         assert_eq!(to_hex(SpOskPalette::KEY_INK), 0xffffff);
+        assert!(
+            wcag_contrast_ratio(SpOskPalette::DARK_TEXT, SpOskPalette::ACTIVE_TOGGLE) >= 6.8,
+            "SpOskPalette::DARK_TEXT on ACTIVE_TOGGLE must meet >= 6.8:1 WCAG AA"
+        );
     }
 
     #[test]

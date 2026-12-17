@@ -120,32 +120,64 @@ fn rect_is_finite(r: Rect) -> bool {
     r.min.x.is_finite() && r.min.y.is_finite() && r.max.x.is_finite() && r.max.y.is_finite()
 }
 
-/// Paint the SteamOS OSK overlay backdrop and top transition scrim for `panel`.
+/// Compute `(fade_rect, edge_rect)` for the SteamOS OSK overlay backdrop scrim and border.
+///
+/// - Bottom-docked (`dock_top == false`): fade scrim sits above `panel.top()`, border along `panel.top()`.
+/// - Top-docked (`dock_top == true`): fade scrim sits below `panel.bottom()`, border along `panel.bottom()`.
+pub fn osk_backdrop_rects(screen: Rect, panel: Rect, scale: f32, dock_top: bool) -> (Rect, Rect) {
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let fade_h = 28.0 * safe_scale;
+    let edge_h = (2.0 * safe_scale).max(1.5).min(panel.height().max(0.0));
+    if dock_top {
+        let fade = Rect::from_min_max(
+            pos2(screen.left(), panel.bottom()),
+            pos2(screen.right(), (panel.bottom() + fade_h).min(screen.bottom())),
+        );
+        let edge = Rect::from_min_size(
+            pos2(panel.left(), (panel.bottom() - edge_h).max(panel.top())),
+            vec2(panel.width(), edge_h),
+        );
+        (fade, edge)
+    } else {
+        let fade = Rect::from_min_max(
+            pos2(screen.left(), (panel.top() - fade_h).max(screen.top())),
+            pos2(screen.right(), panel.top()),
+        );
+        let edge = Rect::from_min_size(panel.min, vec2(panel.width(), edge_h));
+        (fade, edge)
+    }
+}
+
+/// Paint the SteamOS OSK overlay backdrop and transition scrim for `panel`.
+///
+/// Honors `dock_top`: when top-docked, paints the fade scrim below `panel.bottom()`
+/// and the accent border along `panel.bottom()`.
 pub fn paint_osk_overlay_backdrop(
     painter: &Painter,
     screen: Rect,
     panel: Rect,
     scale: f32,
     colors: &OskSkinColors,
+    dock_top: bool,
 ) {
     if !rect_is_finite(panel) || !panel.is_positive() {
         return;
     }
-    let fade_top = Rect::from_min_max(
-        pos2(screen.left(), (panel.top() - 28.0 * scale).max(screen.top())),
-        pos2(screen.right(), panel.top()),
-    );
-    let edge = Rect::from_min_size(panel.min, vec2(panel.width(), (2.0 * scale).max(1.5)));
+    let (fade, edge) = osk_backdrop_rects(screen, panel, scale, dock_top);
     let scrim_rgb = colors.key_idle;
-    w::gradient(
-        painter,
-        fade_top,
-        Color32::from_rgba_unmultiplied(scrim_rgb.r(), scrim_rgb.g(), scrim_rgb.b(), 0),
-        Color32::from_rgba_unmultiplied(scrim_rgb.r(), scrim_rgb.g(), scrim_rgb.b(), 170),
-        false,
-    );
+    let transparent = Color32::from_rgba_unmultiplied(scrim_rgb.r(), scrim_rgb.g(), scrim_rgb.b(), 0);
+    let opaque = Color32::from_rgba_unmultiplied(scrim_rgb.r(), scrim_rgb.g(), scrim_rgb.b(), 170);
+    if fade.is_positive() {
+        let (top_col, bottom_col) = if dock_top {
+            (opaque, transparent)
+        } else {
+            (transparent, opaque)
+        };
+        w::gradient(painter, fade, top_col, bottom_col, false);
+    }
     painter.rect_filled(panel, CornerRadius::ZERO, colors.shell_bg);
-    painter.rect_filled(edge, CornerRadius::ZERO, colors.border_subtle);
+    let edge_col = if dock_top { colors.key_accent } else { colors.border_subtle };
+    painter.rect_filled(edge, CornerRadius::ZERO, edge_col);
 }
 
 /// Compute non-overlapping geometry for the inline `s_rgExtendedKeys` accented-character popup
@@ -333,7 +365,7 @@ mod tests {
         let panel = Rect::from_min_size(pos2(0.0, 460.0), vec2(1280.0, 340.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let p = ui.painter();
-            paint_osk_overlay_backdrop(p, screen, panel, 1.0, &colors);
+            paint_osk_overlay_backdrop(p, screen, panel, 1.0, &colors, false);
             let (painted_popup, painted_pills) =
                 paint_extended_keys_popup(p, screen, anchor, &variants, 1, 1.0, &colors, "Hold A");
             assert_eq!(painted_popup, popup);
@@ -341,5 +373,34 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn osk_top_dock_scrim_and_accent_border_anchor_to_panel_bottom() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let top_panel = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 340.0));
+        let (fade_top_dock, edge_top_dock) = osk_backdrop_rects(screen, top_panel, 1.0, true);
+        assert!((fade_top_dock.top() - top_panel.bottom()).abs() < 1e-4);
+        assert!(fade_top_dock.bottom() > top_panel.bottom());
+        assert!(fade_top_dock.bottom() <= screen.bottom());
+        assert!((edge_top_dock.bottom() - top_panel.bottom()).abs() < 1e-4);
+
+        let bottom_panel = Rect::from_min_size(pos2(0.0, 380.0), vec2(1280.0, 340.0));
+        let (fade_bot_dock, edge_bot_dock) = osk_backdrop_rects(screen, bottom_panel, 1.0, false);
+        assert!((fade_bot_dock.bottom() - bottom_panel.top()).abs() < 1e-4);
+        assert!(fade_bot_dock.top() < bottom_panel.top());
+        assert!((edge_bot_dock.top() - bottom_panel.top()).abs() < 1e-4);
+
+        let ctx = egui::Context::default();
+        let colors = OskSkinColors::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_osk_overlay_backdrop(ui.painter(), screen, top_panel, 1.0, &colors, true);
+        });
+        out.textures_delta.clear();
+        let has_accent_edge = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => r.rect == edge_top_dock && r.fill == colors.key_accent,
+            _ => false,
+        });
+        assert!(has_accent_edge, "top-docked OSK must paint accent border along panel.bottom()");
     }
 }
