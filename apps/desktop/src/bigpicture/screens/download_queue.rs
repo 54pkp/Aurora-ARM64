@@ -669,11 +669,13 @@ mod tests {
         }
 
         let state = client::State::default();
-        let target = Target::Active { job: 3, paused: true };
+        let paused_target = Target::Active { job: 3, paused: true };
+        let active_target = Target::Active { job: 3, paused: false };
         assert!(!has_paused_failure(&state, 42));
-        assert_eq!(transfer_state_for_app(&state, 42, target, None), QueueVisualState::Empty);
-        assert_eq!(transfer_state_with_held(true, target, None), QueueVisualState::PausedFailure);
-        assert_eq!(transfer_state_with_held(false, target, None), QueueVisualState::Empty);
+        assert_eq!(transfer_state_for_app(&state, 42, active_target, None), QueueVisualState::Empty);
+        assert_eq!(transfer_state_for_app(&state, 42, paused_target, None), QueueVisualState::Paused);
+        assert_eq!(transfer_state_with_held(true, paused_target, None), QueueVisualState::PausedFailure);
+        assert_eq!(transfer_state_with_held(false, paused_target, None), QueueVisualState::Paused);
 
         // Non-destructive Back default focus: when focus is not on accept (`focused == false`),
         // gamepad activation never confirms cancellation.

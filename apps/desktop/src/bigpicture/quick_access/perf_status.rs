@@ -12,7 +12,9 @@
 //! Zero polling, background work, or repaints when Quick Access is closed or another
 //! tab is active, preserving full game direct scanout.
 
-use super::super::perf_hud_layout::{HudLocale, PerfHudSnapshot, PerfOverlayLevel};
+#[cfg(test)]
+use super::super::perf_hud_layout::PerfHudSnapshot;
+use super::super::perf_hud_layout::{HudLocale, PerfOverlayLevel};
 use super::super::steam_skin_panels::SteamSkinPalette;
 use super::framegen_status::{
     FrameGenSnapshot, detect_framegen_live, format_framegen_fallback_notice,
@@ -1399,7 +1401,7 @@ pub(super) fn format_decky_summary(decky: DeckyPluginsStatus) -> String {
 /// Converts a live read-only `TelemetrySnapshot` plus optional native/framegen FPS
 /// readings into a `PerfHudSnapshot` for the 5-level SteamOS Performance HUD.
 /// `native_fps` and `framegen_output_fps` are strictly preserved as separate fields.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn build_perf_hud_snapshot(
     telemetry: &TelemetrySnapshot,
     native_fps: Option<f32>,

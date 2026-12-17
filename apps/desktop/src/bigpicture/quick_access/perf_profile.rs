@@ -21,13 +21,9 @@ use super::{
     DrawerRows, Frame, Step, game_name, paint, qa_button, qa_caption, qa_choice, qa_id, qa_tile,
     qa_toggle, stepped,
 };
-#[allow(unused_imports)]
-pub use client::perf_profile::{
-    FpsLimit, GameProfileEntry, LoadStatus, MANAGED_AURORA_PERF_KEYS, MAX_SHARPNESS, MIN_SHARPNESS, OverlayLevel,
-    PROFILES_FILENAME, PROTECTED_AUTO_HDR_VARS, PROTECTED_PLUGIN_VARS, PerformanceProfile, ProfileScope, ProfileStore,
-    RefreshTarget, SCHEMA_VERSION, ScalingFilter, apply_profile_to_command_with, apply_to_command, build_runtime_env,
-    clamp_sharpness, clear_runtime_overrides, default_profiles_path, export_env, is_protected_env_key, load_from_path,
-    merge_runtime_env, save_to_path, transition_runtime_env,
+use client::perf_profile::{
+    FpsLimit, LoadStatus, MAX_SHARPNESS, OverlayLevel, PerformanceProfile, ProfileScope, ProfileStore, RefreshTarget,
+    ScalingFilter, clamp_sharpness, default_profiles_path, load_from_path, merge_runtime_env, save_to_path,
 };
 use egui::{Align2, pos2, vec2};
 use i18n::t;
@@ -41,7 +37,7 @@ use ui::{icons, widgets as w};
 
 const SHARPNESS_LEVELS: [u8; 6] = [0, 1, 2, 3, 4, 5];
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(150);
-#[allow(dead_code)]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// Minimum accessible touch/controller target height for QAM performance rows.
 #[cfg(test)]
@@ -284,7 +280,7 @@ impl AsyncSaver {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn flush(&self) {
         if self.worker.is_none() {
             return;
@@ -386,7 +382,7 @@ pub(super) struct Panel {
     pending_load: Option<oneshot::Receiver<(ProfileStore, LoadStatus)>>,
     store: ProfileStore,
     last_app: Option<AppId>,
-    #[allow(dead_code)]
+    #[cfg(test)]
     active_override_app: Option<AppId>,
     corrupt_fallback: bool,
     save_error: bool,
@@ -434,13 +430,17 @@ impl Panel {
         self.dirty = false;
         self.pending_load = None;
         self.last_app = None;
-        self.active_override_app = None;
+        #[cfg(test)]
+        {
+            self.active_override_app = None;
+        }
         self.save_error = false;
         self.armada_requested = false;
         self.armada_pending = None;
         self.armada_telemetry = None;
     }
 
+    #[cfg(test)]
     fn sync_active_override(&mut self, active_app: Option<AppId>) {
         self.active_override_app = match self.store.active_scope(active_app) {
             ProfileScope::PerGame(id) => Some(id),
@@ -457,9 +457,11 @@ impl Panel {
             self.saver.request_flush_async();
             self.last_app = normalized;
             self.save_error = false;
+            #[cfg(test)]
             self.sync_active_override(normalized);
             true
         } else {
+            #[cfg(test)]
             self.sync_active_override(normalized);
             false
         }
@@ -738,14 +740,6 @@ impl Panel {
                 rows.ui.ctx().request_repaint();
             }
         }
-        let synced_extra = self.active_extra(active_app);
-        rows.ui.ctx().data_mut(|d| {
-            d.insert_temp(egui::Id::unique("aurora_perf_scaling_mode"), synced_extra.scaling_mode);
-            d.insert_temp(
-                egui::Id::unique("aurora_perf_half_rate_shading"),
-                synced_extra.half_rate_shading,
-            );
-        });
 
         let overlay_delta = qa_choice(
             rows,
@@ -812,6 +806,7 @@ impl Panel {
             self.reset_active_extra(active_app);
         }
 
+        #[cfg(test)]
         self.sync_active_override(active_app);
 
         if changed {
@@ -900,6 +895,10 @@ fn scope_row(rows: &mut DrawerRows<'_>, scope: ProfileScope, state: &client::Sta
 #[cfg(test)]
 mod tests {
     use super::*;
+    use client::perf_profile::{
+        GameProfileEntry, PROFILES_FILENAME, build_runtime_env, clear_runtime_overrides, is_protected_env_key,
+        transition_runtime_env,
+    };
 
     #[test]
     fn per_game_profiles_are_strictly_isolated_by_app_id() {
@@ -1454,13 +1453,15 @@ mod tests {
     fn s04_04_five_level_overlay_stepper_syncs_per_game_and_roundtrips() {
         let mut store = ProfileStore::default();
         assert_eq!(OverlayLevel::ALL.len(), 5);
-        for level in OverlayLevel::ALL {
+        for (level, expected_hud) in OverlayLevel::ALL.into_iter().zip(PerfOverlayLevel::ALL) {
             let hud = PerfOverlayLevel::from_profile_level(level);
-            assert_eq!(hud.to_profile_level(), level);
+            assert_eq!(hud, expected_hud);
             assert!(!overlay_level_label(level).trim().is_empty());
         }
 
-        // Stepping forward across all 5 levels cycles cleanly and stays isolated to per-game scope.
+        // Stepping forward across all 5 levels stays isolated to per-game scope:
+        // D-pad Right (delta = 1) steps Off -> Full and clamps at Full;
+        // A/click (delta = 2) wraps cleanly from Full back to Off.
         assert!(store.set_per_game_enabled(70300, true));
         let mut cur = store.active_profile(Some(70300)).overlay_level;
         assert_eq!(cur, OverlayLevel::Off);
@@ -1469,7 +1470,6 @@ mod tests {
             OverlayLevel::HorizontalBar,
             OverlayLevel::Detailed,
             OverlayLevel::Full,
-            OverlayLevel::Off,
         ] {
             cur = stepped(&OverlayLevel::ALL, cur, 1);
             assert_eq!(cur, expected);
@@ -1479,6 +1479,14 @@ mod tests {
                 PerfOverlayLevel::from_profile_level(expected)
             );
         }
+        assert_eq!(stepped(&OverlayLevel::ALL, cur, 1), OverlayLevel::Full);
+        cur = stepped(&OverlayLevel::ALL, cur, 2);
+        assert_eq!(cur, OverlayLevel::Off);
+        store.update_active(Some(70300), |p| p.overlay_level = cur);
+        assert_eq!(
+            PerfOverlayLevel::from_profile_level(store.active_profile(Some(70300)).overlay_level),
+            PerfOverlayLevel::Off
+        );
         // Global profile was never mutated by per-game overlay stepping.
         assert_eq!(store.global.overlay_level, OverlayLevel::Off);
     }
