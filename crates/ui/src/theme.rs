@@ -538,6 +538,148 @@ fn has_outline_glyphs(bytes: &[u8], index: u32) -> bool {
         .is_some_and(|f| f.outline_glyphs().format().is_some())
 }
 
+#[cfg(any(target_os = "linux", test))]
+const LINUX_FONT_CACHE_FILE: &str = "linux-fonts-v2.tsv";
+
+#[cfg(any(target_os = "linux", test))]
+const BITMAP_EMOJI_RASTERIZER_KEY: &str = "aurora::ui::bitmap_emoji";
+
+#[cfg(any(target_os = "linux", test))]
+fn clamped_bitmap_dims(src_w: u32, src_h: u32, font_size_px: f32) -> Option<(u32, u32)> {
+    if src_w == 0 || src_h == 0 || !font_size_px.is_finite() || font_size_px <= 0.0 {
+        return None;
+    }
+    let max_dim = egui::MAX_GLYPH_SIZE.min(256) as u32;
+    let target_px = font_size_px.round().clamp(1.0, max_dim as f32);
+    let scale = target_px / (src_w.max(src_h) as f32);
+    let dst_w = ((src_w as f32 * scale).round() as u32).clamp(1, max_dim);
+    let dst_h = ((src_h as f32 * scale).round() as u32).clamp(1, max_dim);
+    Some((dst_w, dst_h))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn bgra_to_safe_rgba(bgra: &[u8], width: u32, height: u32) -> Option<image::RgbaImage> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected_len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if bgra.len() != expected_len {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(expected_len);
+    for px in bgra.chunks_exact(4) {
+        let a = px[3];
+        if a == 0 {
+            // Zero RGB whenever alpha == 0 so egui_glow's LCD coverage detector
+            // (`a == 0 && rgb > 0`) can never false-trigger on color emoji texels.
+            rgba.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            rgba.extend_from_slice(&[px[2], px[1], px[0], a]);
+        }
+    }
+    image::RgbaImage::from_raw(width, height, rgba)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_bitmap_emoji_glyph(font: &skrifa::FontRef<'_>, cluster: &str) -> Option<skrifa::GlyphId> {
+    use skrifa::MetadataProvider as _;
+
+    let is_ignorable_modifier = |c: char| {
+        matches!(
+            c,
+            '\u{FE0E}' | '\u{FE0F}' | '\u{200D}' | '\u{20E3}' | '\u{1F3FB}'..='\u{1F3FF}'
+        )
+    };
+    let mut chars = cluster.chars();
+    let base = chars.by_ref().find(|&c| !is_ignorable_modifier(c) && !c.is_control())?;
+    let vs = chars.find(|&c| matches!(c, '\u{FE0F}' | '\u{FE0E}'));
+
+    let charmap = font.charmap();
+    let gid = if let Some(selector) = vs {
+        match charmap.map_variant(base, selector) {
+            Some(skrifa::charmap::MapVariant::Variant(gid)) => Some(gid),
+            Some(skrifa::charmap::MapVariant::UseDefault) | None => charmap.map(base),
+        }
+    } else {
+        charmap.map(base)
+    }?;
+    (gid.to_u32() != 0).then_some(gid)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn rasterize_bitmap_emoji_face(
+    bytes: &[u8],
+    index: u32,
+    cluster: &str,
+    font_size_px: f32,
+) -> Option<egui::RasterizedGlyph> {
+    use skrifa::MetadataProvider as _;
+
+    let font = skrifa::FontRef::from_index(bytes, index).ok()?;
+    let gid = resolve_bitmap_emoji_glyph(&font, cluster)?;
+    let glyph = font
+        .bitmap_strikes()
+        .glyph_for_size(skrifa::instance::Size::new(font_size_px), gid)?;
+
+    let decoded = match glyph.data {
+        skrifa::bitmap::BitmapData::Png(png_bytes) => {
+            image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
+                .ok()?
+                .to_rgba8()
+        }
+        skrifa::bitmap::BitmapData::Bgra(bgra_bytes) => {
+            bgra_to_safe_rgba(bgra_bytes, glyph.width, glyph.height)?
+        }
+        skrifa::bitmap::BitmapData::Mask(_) => return None,
+    };
+
+    let (dst_w, dst_h) = clamped_bitmap_dims(decoded.width(), decoded.height(), font_size_px)?;
+    let resized = if decoded.width() == dst_w && decoded.height() == dst_h {
+        decoded
+    } else {
+        image::imageops::resize(&decoded, dst_w, dst_h, image::imageops::FilterType::Triangle)
+    };
+
+    let w = resized.width() as usize;
+    let h = resized.height() as usize;
+    let image = egui::ColorImage::from_rgba_unmultiplied([w, h], resized.as_raw());
+    Some(egui::RasterizedGlyph {
+        bitmap: egui::GlyphBitmap {
+            image,
+            offset_px: egui::vec2(0.0, -(h as f32 * 0.85)),
+            is_color: true,
+        },
+        advance_px: font_size_px,
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn rasterize_bitmap_emoji_from_faces(
+    faces: &[(&[u8], u32)],
+    req: &egui::GlyphRasterizerRequest<'_>,
+) -> Option<egui::RasterizedGlyph> {
+    if req.cluster.trim().is_empty()
+        || !req.font_size_px.is_finite()
+        || req.font_size_px <= 0.0
+    {
+        return None;
+    }
+    for &(bytes, index) in faces {
+        if let Some(glyph) = rasterize_bitmap_emoji_face(bytes, index, req.cluster, req.font_size_px) {
+            return Some(glyph);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn make_bitmap_emoji_rasterizer(faces: &'static [(&'static [u8], u32)]) -> egui::GlyphRasterizer {
+    egui::GlyphRasterizer::new(
+        BITMAP_EMOJI_RASTERIZER_KEY,
+        move |req: &egui::GlyphRasterizerRequest<'_>| rasterize_bitmap_emoji_from_faces(faces, req),
+    )
+}
+
 #[cfg(target_os = "linux")]
 mod linux_fonts {
     use std::collections::HashSet;
@@ -570,11 +712,8 @@ mod linux_fonts {
             // recursive `/usr/share/fonts` walks on standard Linux / OdinOS layouts.
             let (probed, has_cjk) = probe_known_font_paths_in(&dirs);
             let mut fonts = dedup_and_cap(probed, MAX_FALLBACK_FONTS);
-            if !(has_cjk && fonts.len() >= 2) {
-                let fc = dedup_and_cap(query_fc_match(), MAX_FALLBACK_FONTS);
-                if !fc.is_empty() {
-                    fonts = fc;
-                }
+            if !has_cjk || !fonts.iter().any(|f| f.is_emoji) {
+                fonts.extend(query_fc_match());
             }
             // Only fall back to a recursive directory walk when both direct probing
             // and `fc-match` produced nothing (previously `< MAX_FALLBACK_FONTS`
@@ -601,7 +740,7 @@ mod linux_fonts {
                     .filter(|v| !v.is_empty())
                     .map(|h| PathBuf::from(h).join(".cache"))
             })?;
-        Some(base.join("aurora").join("linux-fonts-v1.tsv"))
+        Some(base.join("aurora").join(super::LINUX_FONT_CACHE_FILE))
     }
 
     pub fn font_dirs_fingerprint(dirs: &[PathBuf]) -> String {
@@ -740,6 +879,8 @@ mod linux_fonts {
                     "TTF/DejaVuSans.ttf",
                     "truetype/dejavu/DejaVuSans.ttf",
                     "dejavu-sans-fonts/DejaVuSans.ttf",
+                    "dejavu/DejaVuSans.ttf",
+                    "DejaVuSans.ttf",
                 ],
                 false,
                 false,
@@ -749,6 +890,8 @@ mod linux_fonts {
                 &[
                     "noto/NotoSansSymbols-Regular.ttf",
                     "truetype/noto/NotoSansSymbols-Regular.ttf",
+                    "google-noto-sans-symbols-fonts/NotoSansSymbols-Regular.ttf",
+                    "google-noto-fonts/NotoSansSymbols-Regular.ttf",
                 ],
                 false,
                 false,
@@ -758,6 +901,21 @@ mod linux_fonts {
                 &[
                     "noto/NotoSansSymbols2-Regular.ttf",
                     "truetype/noto/NotoSansSymbols2-Regular.ttf",
+                    "google-noto-sans-symbols-2-fonts/NotoSansSymbols2-Regular.ttf",
+                    "google-noto-sans-symbols2-fonts/NotoSansSymbols2-Regular.ttf",
+                    "google-noto-fonts/NotoSansSymbols2-Regular.ttf",
+                ],
+                false,
+                false,
+            ),
+            // FreeSans / Unifont (broad Unicode symbol fallback)
+            (
+                &[
+                    "gnu-free/FreeSans.ttf",
+                    "truetype/freefont/FreeSans.ttf",
+                    "freefont/FreeSans.ttf",
+                    "unifont/unifont.ttf",
+                    "truetype/unifont/unifont.ttf",
                 ],
                 false,
                 false,
@@ -768,7 +926,9 @@ mod linux_fonts {
                     "noto/NotoEmoji-Regular.ttf",
                     "truetype/noto/NotoEmoji-Regular.ttf",
                     "google-noto-emoji-fonts/NotoEmoji-Regular.ttf",
+                    "google-noto-sans-emoji-fonts/NotoEmoji-Regular.ttf",
                     "google-noto-fonts/NotoEmoji-Regular.ttf",
+                    "NotoEmoji-Regular.ttf",
                     "gdouros-symbola/Symbola.ttf",
                     "symbola/Symbola.ttf",
                     "truetype/ancient-scripts/Symbola_hint.ttf",
@@ -784,7 +944,11 @@ mod linux_fonts {
                 &[
                     "noto/NotoColorEmoji.ttf",
                     "truetype/noto/NotoColorEmoji.ttf",
+                    "google-noto-color-emoji-fonts/NotoColorEmoji.ttf",
                     "google-noto-emoji-fonts/NotoColorEmoji.ttf",
+                    "google-noto-fonts/NotoColorEmoji.ttf",
+                    "noto-emoji/NotoColorEmoji.ttf",
+                    "NotoColorEmoji.ttf",
                 ],
                 true,
                 false,
@@ -1112,7 +1276,7 @@ mod linux_fonts {
                 non_emoji.push(f);
             }
         }
-        let reserve_emoji = usize::from(!emoji.is_empty());
+        let reserve_emoji = emoji.len().min(2).min(cap);
         non_emoji.truncate(cap.saturating_sub(reserve_emoji));
         non_emoji.extend(emoji.into_iter().take(cap.saturating_sub(non_emoji.len())));
         non_emoji
@@ -1218,14 +1382,18 @@ pub fn install_fonts_for_theme(
         }
     }
     #[cfg(target_os = "linux")]
+    let mut bitmap_emoji_faces: Vec<(&'static [u8], u32)> = Vec::new();
+    #[cfg(target_os = "linux")]
     for (i, f) in linux_fonts::discover().iter().enumerate() {
         if let Some(bytes) = map_font(&f.path) {
             if !valid_font_header(bytes, f.index) {
                 continue;
             }
-            // Skip bitmap-only emoji fonts (e.g. NotoColorEmoji.ttf) when outline
-            // rasterization is used, so they never shadow outline emoji fallbacks.
+            // Keep bitmap-only emoji fonts (e.g. NotoColorEmoji.ttf) out of
+            // FontDefinitions so they never shadow outline fallbacks, and feed
+            // them to the FontPriority::Lowest bitmap emoji GlyphRasterizer.
             if f.is_emoji && !has_outline_glyphs(bytes, f.index) {
+                bitmap_emoji_faces.push((bytes, f.index));
                 continue;
             }
             let file_name = f.path.file_name().and_then(|n| n.to_str()).unwrap_or("font");
@@ -1284,6 +1452,14 @@ pub fn install_fonts_for_theme(
     mono.push("phosphor".into());
     mono.extend(fallbacks);
     ctx.set_fonts(fonts);
+    #[cfg(target_os = "linux")]
+    if !bitmap_emoji_faces.is_empty() {
+        static BITMAP_EMOJI_FACES: std::sync::OnceLock<Vec<(&'static [u8], u32)>> =
+            std::sync::OnceLock::new();
+        let faces: &'static [(&'static [u8], u32)] =
+            BITMAP_EMOJI_FACES.get_or_init(|| bitmap_emoji_faces);
+        ctx.add_glyph_rasterizer(make_bitmap_emoji_rasterizer(faces));
+    }
 }
 
 #[cfg(test)]
@@ -1423,7 +1599,7 @@ mod tests {
         assert!(deduped[0].path.ends_with("NotoSansCJK-Regular.ttc"));
         assert!(deduped.last().unwrap().is_emoji);
 
-        let cache_file = tmp.join("cache/linux-fonts-v1.tsv");
+        let cache_file = tmp.join("cache").join(LINUX_FONT_CACHE_FILE);
         let fp = linux_fonts::font_dirs_fingerprint(&[tmp.clone()]);
         linux_fonts::save_font_cache(&cache_file, &fp, &deduped);
 
@@ -1682,6 +1858,266 @@ mod tests {
         assert!(probed[0].path.ends_with("NotoEmoji-Regular.ttf"));
         assert!(probed[1].is_emoji);
         assert!(probed[1].path.ends_with("NotoColorEmoji.ttf"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn synthetic_cbdt_png_font() -> Vec<u8> {
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 80, 40, 255]));
+        img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+
+        let glyph_data_len = (5 + 4 + png_bytes.len()) as u32;
+
+        // CBDT v3.0 with one Format 17 glyph (small metrics + PNG) at offset 4.
+        let mut cbdt = Vec::with_capacity(4 + glyph_data_len as usize);
+        cbdt.extend_from_slice(&3u16.to_be_bytes()); // majorVersion
+        cbdt.extend_from_slice(&0u16.to_be_bytes()); // minorVersion
+        cbdt.extend_from_slice(&[4, 4, 0, 4, 4]); // smallGlyphMetrics: h, w, bx, by, adv
+        cbdt.extend_from_slice(&(png_bytes.len() as u32).to_be_bytes()); // dataLen
+        cbdt.extend_from_slice(&png_bytes);
+
+        // CBLC v3.0 with one 16ppem strike covering GID 1 via IndexSubTable1 -> Format 17.
+        let mut cblc = Vec::with_capacity(80);
+        cblc.extend_from_slice(&3u16.to_be_bytes()); // majorVersion
+        cblc.extend_from_slice(&0u16.to_be_bytes()); // minorVersion
+        cblc.extend_from_slice(&1u32.to_be_bytes()); // numSizes
+        // BitmapSize (48 bytes)
+        cblc.extend_from_slice(&56u32.to_be_bytes()); // indexSubtableArrayOffset
+        cblc.extend_from_slice(&24u32.to_be_bytes()); // indexTablesSize
+        cblc.extend_from_slice(&1u32.to_be_bytes()); // numberOfIndexSubtables
+        cblc.extend_from_slice(&0u32.to_be_bytes()); // colorRef
+        cblc.extend_from_slice(&[4, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // hori SbitLineMetrics
+        cblc.extend_from_slice(&[0u8; 12]); // vert SbitLineMetrics
+        cblc.extend_from_slice(&1u16.to_be_bytes()); // startGlyphIndex
+        cblc.extend_from_slice(&1u16.to_be_bytes()); // endGlyphIndex
+        cblc.extend_from_slice(&[16, 16, 32, 1]); // ppemX, ppemY, bitDepth, flags
+        // IndexSubTableArray (8 bytes, at offset 56)
+        cblc.extend_from_slice(&1u16.to_be_bytes()); // firstGlyphIndex
+        cblc.extend_from_slice(&1u16.to_be_bytes()); // lastGlyphIndex
+        cblc.extend_from_slice(&8u32.to_be_bytes()); // additionalOffsetToIndexSubtable
+        // IndexSubTable1 (16 bytes, at offset 64)
+        cblc.extend_from_slice(&1u16.to_be_bytes()); // indexFormat
+        cblc.extend_from_slice(&17u16.to_be_bytes()); // imageFormat
+        cblc.extend_from_slice(&4u32.to_be_bytes()); // imageDataOffset in CBDT
+        cblc.extend_from_slice(&0u32.to_be_bytes()); // sbitOffsets[0]
+        cblc.extend_from_slice(&glyph_data_len.to_be_bytes()); // sbitOffsets[1]
+
+        // cmap Format 12 mapping U+2764 (❤) and U+1F970 (🥰) -> GID 1.
+        let mut cmap = Vec::with_capacity(52);
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+        cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID (Windows)
+        cmap.extend_from_slice(&10u16.to_be_bytes()); // encodingID (Unicode full)
+        cmap.extend_from_slice(&12u32.to_be_bytes()); // subtableOffset
+        cmap.extend_from_slice(&12u16.to_be_bytes()); // format 12
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // reserved
+        cmap.extend_from_slice(&40u32.to_be_bytes()); // length
+        cmap.extend_from_slice(&0u32.to_be_bytes()); // language
+        cmap.extend_from_slice(&2u32.to_be_bytes()); // numGroups
+        for cp in [0x2764u32, 0x1F970u32] {
+            cmap.extend_from_slice(&cp.to_be_bytes()); // startCharCode
+            cmap.extend_from_slice(&cp.to_be_bytes()); // endCharCode
+            cmap.extend_from_slice(&1u32.to_be_bytes()); // startGlyphID
+        }
+
+        // maxp v0.5 (2 glyphs: .notdef + GID 1).
+        let mut maxp = Vec::with_capacity(6);
+        maxp.extend_from_slice(&0x0000_5000u32.to_be_bytes());
+        maxp.extend_from_slice(&2u16.to_be_bytes());
+
+        // Assemble SFNT with tables sorted strictly by ASCII tag.
+        let tables: [([u8; 4], Vec<u8>); 4] = [
+            (*b"CBDT", cbdt),
+            (*b"CBLC", cblc),
+            (*b"cmap", cmap),
+            (*b"maxp", maxp),
+        ];
+        let mut sfnt = Vec::new();
+        sfnt.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]); // sfntVersion
+        sfnt.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+        sfnt.extend_from_slice(&64u16.to_be_bytes()); // searchRange
+        sfnt.extend_from_slice(&2u16.to_be_bytes()); // entrySelector
+        sfnt.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+
+        let mut offset = 12usize + tables.len() * 16;
+        for (tag, data) in &tables {
+            sfnt.extend_from_slice(tag);
+            sfnt.extend_from_slice(&0u32.to_be_bytes()); // checkSum
+            sfnt.extend_from_slice(&(offset as u32).to_be_bytes());
+            sfnt.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            sfnt.extend_from_slice(data);
+            while sfnt.len() % 4 != 0 {
+                sfnt.push(0);
+            }
+        }
+        sfnt
+    }
+
+    #[test]
+    fn linux_font_cache_file_is_v2() {
+        assert_eq!(LINUX_FONT_CACHE_FILE, "linux-fonts-v2.tsv");
+    }
+
+    #[test]
+    fn bgra_to_safe_rgba_swaps_channels_zeros_transparent_rgb_and_checks_len() {
+        // Pixel 0: opaque BGRA (10, 20, 30, 255) -> RGBA (30, 20, 10, 255).
+        // Pixel 1: transparent BGRA with non-zero RGB (255, 128, 64, 0) -> RGBA (0, 0, 0, 0).
+        let bgra = [10u8, 20, 30, 255, 255, 128, 64, 0];
+        let img = bgra_to_safe_rgba(&bgra, 2, 1).unwrap();
+        assert_eq!(img.as_raw(), &[30, 20, 10, 255, 0, 0, 0, 0]);
+
+        let color_img = egui::ColorImage::from_rgba_unmultiplied([2, 1], img.as_raw());
+        assert_eq!(color_img.pixels[0], Color32::from_rgba_premultiplied(30, 20, 10, 255));
+        assert_eq!(color_img.pixels[1], Color32::TRANSPARENT);
+
+        // Reject invalid dimensions or mismatched buffer lengths.
+        assert!(bgra_to_safe_rgba(&bgra, 0, 1).is_none());
+        assert!(bgra_to_safe_rgba(&bgra, 2, 0).is_none());
+        assert!(bgra_to_safe_rgba(&bgra[..7], 2, 1).is_none());
+        assert!(bgra_to_safe_rgba(&bgra, 3, 1).is_none());
+    }
+
+    #[test]
+    fn clamped_bitmap_dims_preserves_aspect_and_bounds() {
+        assert_eq!(clamped_bitmap_dims(136, 128, 16.0), Some((16, 15)));
+        let max_dim = egui::MAX_GLYPH_SIZE.min(256) as u32;
+        assert_eq!(clamped_bitmap_dims(128, 128, 500.0), Some((max_dim, max_dim)));
+        assert_eq!(clamped_bitmap_dims(100, 2, 16.0), Some((16, 1)));
+        assert_eq!(clamped_bitmap_dims(128, 128, 0.2), Some((1, 1)));
+
+        assert!(clamped_bitmap_dims(0, 16, 16.0).is_none());
+        assert!(clamped_bitmap_dims(16, 0, 16.0).is_none());
+        assert!(clamped_bitmap_dims(16, 16, 0.0).is_none());
+        assert!(clamped_bitmap_dims(16, 16, -8.0).is_none());
+        assert!(clamped_bitmap_dims(16, 16, f32::NAN).is_none());
+        assert!(clamped_bitmap_dims(16, 16, f32::INFINITY).is_none());
+    }
+
+    #[test]
+    fn synthetic_cbdt_cblc_bitmap_emoji_rasterizer_handles_emoji_variants_and_guards() {
+        let font_bytes = synthetic_cbdt_png_font();
+        assert!(valid_font_header(&font_bytes, 0));
+        assert!(!has_outline_glyphs(&font_bytes, 0));
+
+        let faces = [(font_bytes.as_slice(), 0u32)];
+        let family = FontFamily::Proportional;
+        let req = |cluster: &'static str, font_size_px: f32| egui::GlyphRasterizerRequest {
+            cluster,
+            family: &family,
+            font_size_px,
+            subpixel_offset_px: 0.0,
+        };
+
+        // Guard rails reject empty/whitespace clusters and invalid sizes.
+        assert!(rasterize_bitmap_emoji_from_faces(&faces, &req("", 16.0)).is_none());
+        assert!(rasterize_bitmap_emoji_from_faces(&faces, &req("   ", 16.0)).is_none());
+        assert!(rasterize_bitmap_emoji_from_faces(&faces, &req("🥰", 0.0)).is_none());
+        assert!(rasterize_bitmap_emoji_from_faces(&faces, &req("🥰", -16.0)).is_none());
+        assert!(rasterize_bitmap_emoji_from_faces(&faces, &req("🥰", f32::NAN)).is_none());
+        assert!(rasterize_bitmap_emoji_from_faces(&faces, &req("🥰", f32::INFINITY)).is_none());
+
+        // Single-codepoint modern Unicode emoji rasterizes as a color bitmap.
+        let glyph = rasterize_bitmap_emoji_from_faces(&faces, &req("🥰", 16.0)).unwrap();
+        assert!(glyph.bitmap.is_color);
+        assert_eq!(glyph.bitmap.image.size, [16, 16]);
+        assert_eq!(glyph.advance_px, 16.0);
+        assert!(glyph.bitmap.image.pixels.iter().any(|p| p.a() > 0 && p.r() > p.b()));
+
+        // Variation selector (VS16), skin-tone modifier, and ZWJ clusters fall back to base glyph.
+        for cluster in ["❤\u{FE0F}", "🥰\u{1F3FD}", "🥰\u{200D}❤"] {
+            let g = rasterize_bitmap_emoji_from_faces(&faces, &req(cluster, 16.0)).unwrap();
+            assert!(g.bitmap.is_color, "expected color bitmap for {cluster:?}");
+            assert_eq!(g.bitmap.image.size, [16, 16]);
+        }
+
+        // Unmapped ASCII characters return None so outline text is never shadowed.
+        assert!(rasterize_bitmap_emoji_from_faces(&faces, &req("A", 16.0)).is_none());
+
+        // Rasterizer registers cleanly with FontPriority::Lowest and stable key.
+        let rasterizer = make_bitmap_emoji_rasterizer(&[]);
+        assert_eq!(&*rasterizer.key, BITMAP_EMOJI_RASTERIZER_KEY);
+        assert_eq!(rasterizer.priority, egui::epaint::text::FontPriority::Lowest);
+        let ctx = egui::Context::default();
+        ctx.add_glyph_rasterizer(rasterizer);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dedup_and_cap_reserves_two_emoji_slots_and_preserves_single_emoji_cap() {
+        let tmp = std::env::temp_dir().join(format!("aurora-emoji-cap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let dummy_ttf = b"\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00";
+        let mut fonts = Vec::new();
+        for i in 0..11 {
+            let path = tmp.join(format!("script-{i}.ttf"));
+            std::fs::write(&path, dummy_ttf).unwrap();
+            fonts.push(linux_fonts::DiscoveredFont {
+                path,
+                index: 0,
+                is_emoji: false,
+            });
+        }
+        let outline_emoji = tmp.join("NotoEmoji-Regular.ttf");
+        let color_emoji = tmp.join("NotoColorEmoji.ttf");
+        std::fs::write(&outline_emoji, dummy_ttf).unwrap();
+        std::fs::write(&color_emoji, dummy_ttf).unwrap();
+        fonts.push(linux_fonts::DiscoveredFont {
+            path: outline_emoji.clone(),
+            index: 0,
+            is_emoji: true,
+        });
+        fonts.push(linux_fonts::DiscoveredFont {
+            path: color_emoji.clone(),
+            index: 0,
+            is_emoji: true,
+        });
+
+        let capped_12 = linux_fonts::dedup_and_cap(fonts.clone(), 12);
+        assert_eq!(capped_12.len(), 12);
+        assert_eq!(capped_12.iter().filter(|f| f.is_emoji).count(), 2);
+        assert!(capped_12.iter().any(|f| f.path == outline_emoji));
+        assert!(capped_12.iter().any(|f| f.path == color_emoji));
+
+        let capped_8 = linux_fonts::dedup_and_cap(fonts, 8);
+        assert_eq!(capped_8.len(), 8);
+        assert_eq!(capped_8.iter().filter(|f| f.is_emoji).count(), 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_known_font_paths_discovers_fedora_odinos_symbol_and_emoji_paths() {
+        let tmp = std::env::temp_dir().join(format!("aurora-fedora-probe-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dummy_ttf = b"\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00";
+
+        let rels = [
+            "dejavu-sans-fonts/DejaVuSans.ttf",
+            "google-noto-sans-symbols-2-fonts/NotoSansSymbols2-Regular.ttf",
+            "gnu-free/FreeSans.ttf",
+            "google-noto-color-emoji-fonts/NotoColorEmoji.ttf",
+        ];
+        for rel in rels {
+            let path = tmp.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, dummy_ttf).unwrap();
+        }
+
+        let (probed, has_cjk) = linux_fonts::probe_known_font_paths_in(&[tmp.clone()]);
+        assert!(!has_cjk);
+        assert_eq!(probed.len(), 4);
+        assert!(probed.iter().any(|f| f.path.ends_with("DejaVuSans.ttf") && !f.is_emoji));
+        assert!(probed.iter().any(|f| f.path.ends_with("NotoSansSymbols2-Regular.ttf") && !f.is_emoji));
+        assert!(probed.iter().any(|f| f.path.ends_with("FreeSans.ttf") && !f.is_emoji));
+        assert!(probed.iter().any(|f| f.path.ends_with("NotoColorEmoji.ttf") && f.is_emoji));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
