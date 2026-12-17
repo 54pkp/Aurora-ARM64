@@ -410,9 +410,27 @@ pub(super) fn show(
     heading(ui, f, y, t!("Compatibility & Runtime"));
 
     // 1. Detected binary type + resolved effective runtime readout card.
+    let steam_skin = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ui.ctx());
+    let (card_bg, card_border, card_radius, text_primary, text_dim, text_warn, text_faint) = if steam_skin {
+        use crate::bigpicture::steam_skin::SpPalette;
+        (
+            SpPalette::GREYNEUTRAL_6,
+            Some(SpPalette::GREYNEUTRAL_8),
+            paint::radius(6.0 * s),
+            SpPalette::HIGH_EMPHASIS,
+            SpPalette::GREYNEUTRAL_12,
+            SpPalette::AMBER,
+            SpPalette::GREYNEUTRAL_11,
+        )
+    } else {
+        (f.t.surface, None, paint::radius(10.0 * s), f.t.text, f.t.text_dim, f.t.away, f.t.text_faint)
+    };
     let card_h = 84.0 * s;
     let card = Rect::from_min_size(pos2(left, *y), vec2(width, card_h));
-    ui.painter().rect_filled(card, paint::radius(10.0 * s), f.t.surface);
+    ui.painter().rect_filled(card, card_radius, card_bg);
+    if let Some(border) = card_border {
+        ui.painter().rect_stroke(card, card_radius, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    }
     let inner_x = left + 18.0 * s;
     let right_x = card.right() - 18.0 * s;
     let label_w = (width * 0.36).max(160.0 * s);
@@ -423,7 +441,7 @@ pub(super) fn show(
         Align2::LEFT_TOP,
         t!("Detected binary"),
         w::font_medium(18.0 * s),
-        f.t.text_dim,
+        text_dim,
         label_w,
     );
     paint::line(
@@ -432,7 +450,7 @@ pub(super) fn show(
         Align2::RIGHT_TOP,
         binary_label(snap.resolution.binary),
         w::font_semibold(19.0 * s),
-        f.t.text,
+        text_primary,
         value_w,
     );
     let (rt_text, rt_warn) = runtime_summary(&snap.resolution.effective);
@@ -442,7 +460,7 @@ pub(super) fn show(
         Align2::LEFT_TOP,
         t!("Active runtime"),
         w::font_medium(18.0 * s),
-        f.t.text_dim,
+        text_dim,
         label_w,
     );
     paint::line(
@@ -451,7 +469,7 @@ pub(super) fn show(
         Align2::RIGHT_TOP,
         &rt_text,
         w::font_semibold(18.5 * s),
-        if rt_warn { f.t.away } else { f.t.text_dim },
+        if rt_warn { text_warn } else { text_dim },
         value_w,
     );
     *y = card.bottom() + 12.0 * s;
@@ -501,7 +519,7 @@ pub(super) fn show(
                 pos2(left + indent, *y),
                 t!("The saved compatibility choice is unavailable for this installation."),
                 w::font(17.5 * s),
-                f.t.away,
+                text_warn,
                 sub_w,
                 usize::MAX,
             )
@@ -513,7 +531,7 @@ pub(super) fn show(
                 pos2(left + indent, *y),
                 t!("No installed Proton versions found."),
                 w::font(17.5 * s),
-                f.t.text_dim,
+                text_dim,
                 sub_w,
                 usize::MAX,
             )
@@ -622,7 +640,7 @@ pub(super) fn show(
             pos2(left + 4.0 * s, *y),
             &notice,
             w::font_medium(17.5 * s),
-            f.t.away,
+            text_warn,
             width - 8.0 * s,
             usize::MAX,
         )
@@ -634,7 +652,7 @@ pub(super) fn show(
         pos2(left + 4.0 * s, *y),
         t!("Opt-in per game (default Off). Uses Aurora's offline-verified 32/64-bit Steamworks compatibility layer (AURORA_ARM_GUEST_STEAMCLIENT) for compatible Windows games. Never bypasses Steam DRM or anti-cheat, and never modifies Steam's global config."),
         w::font(17.0 * s),
-        f.t.text_dim,
+        text_dim,
         width - 8.0 * s,
         usize::MAX,
     )
@@ -680,7 +698,7 @@ pub(super) fn show(
             pos2(left + 4.0 * s, *y),
             &notice,
             w::font_medium(17.5 * s),
-            f.t.away,
+            text_warn,
             width - 8.0 * s,
             usize::MAX,
         )
@@ -692,7 +710,7 @@ pub(super) fn show(
         pos2(left + 4.0 * s, *y),
         t!("Opt-in per game (default Off). Enables PROTON_ENABLE_WAYLAND=1 for compatible Proton builds such as Proton 11 ARM64 while preserving Auto-HDR, game language, and Xwayland fallback."),
         w::font(17.0 * s),
-        f.t.text_dim,
+        text_dim,
         width - 8.0 * s,
         usize::MAX,
     )
@@ -773,7 +791,7 @@ pub(super) fn show(
         pos2(left + 4.0 * s, *y),
         t!("Changes are saved locally for this game only and do not modify Steam's global configuration."),
         w::font(16.5 * s),
-        f.t.text_faint,
+        text_faint,
         width - 8.0 * s,
         usize::MAX,
     )

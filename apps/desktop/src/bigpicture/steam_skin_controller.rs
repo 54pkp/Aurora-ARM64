@@ -377,7 +377,8 @@ impl ControllerSkinLayout {
 }
 
 /// Computes clean, non-overlapping SteamOS Controller Settings rects for any `viewport`.
-pub(crate) fn compute_controller_layout(viewport: Rect) -> ControllerSkinLayout {
+pub(crate) fn compute_controller_layout(viewport: Rect, scale: f32) -> ControllerSkinLayout {
+    let s = sanitize_scale(scale);
     // Normalize degenerate or inverted viewports so widths/heights are never negative.
     let vp_w = if viewport.width().is_finite() { viewport.width().max(0.0) } else { 0.0 };
     let vp_h = if viewport.height().is_finite() { viewport.height().max(0.0) } else { 0.0 };
@@ -387,32 +388,32 @@ pub(crate) fn compute_controller_layout(viewport: Rect) -> ControllerSkinLayout 
     );
     let vp = Rect::from_min_size(origin, vec2(vp_w, vp_h));
 
-    // Vertical split: header (76px) -> action-set bar (38px) -> dual-pane body.
-    let header_h = HEADER_HEIGHT.min(vp.height() * 0.35);
+    // Vertical split: header (76px*s) -> action-set bar (38px*s) -> dual-pane body.
+    let header_h = (HEADER_HEIGHT * s).min(vp.height() * 0.35);
     let header = Rect::from_min_size(vp.min, vec2(vp.width(), header_h));
 
     let rem_after_header = (vp.height() - header_h).max(0.0);
-    let tab_h = ACTION_SET_BAR_HEIGHT.min(rem_after_header * 0.25);
+    let tab_h = (ACTION_SET_BAR_HEIGHT * s).min(rem_after_header * 0.25);
     let action_set_bar = Rect::from_min_size(pos2(vp.left(), header.bottom()), vec2(vp.width(), tab_h));
 
     let body_h = (vp.height() - header_h - tab_h).max(0.0);
     let body = Rect::from_min_size(pos2(vp.left(), action_set_bar.bottom()), vec2(vp.width(), body_h));
 
-    // Header sub-rects: device badge | active template pill | 编辑布局 | 浏览模板
-    let h_pad_x = 16.0_f32.min(header.width() * 0.04);
-    let h_pad_y = 14.0_f32.min(header.height() * 0.18);
+    // Header sub-rects: device badge | active template pill | Edit Layout | Browse Templates
+    let h_pad_x = (16.0 * s).min(header.width() * 0.04);
+    let h_pad_y = (14.0 * s).min(header.height() * 0.18);
     let h_left = header.left() + h_pad_x;
     let h_right = (header.right() - h_pad_x).max(h_left);
     let h_top = header.top() + h_pad_y;
     let h_bottom = (header.bottom() - h_pad_y).max(h_top);
     let inner_w = (h_right - h_left).max(0.0);
-    let gap = 10.0_f32.min(inner_w / 3.0);
+    let gap = (10.0 * s).min(inner_w / 3.0);
     let avail = (inner_w - 3.0 * gap).max(0.0);
 
-    let badge_want = 190.0_f32;
-    let edit_want = 132.0_f32;
-    let browse_want = 132.0_f32;
-    let pill_min = 180.0_f32;
+    let badge_want = 190.0 * s;
+    let edit_want = 132.0 * s;
+    let browse_want = 132.0 * s;
+    let pill_min = 180.0 * s;
 
     let (badge_w, pill_w, edit_w, browse_w) =
         if avail >= badge_want + pill_min + edit_want + browse_want {
@@ -446,14 +447,14 @@ pub(crate) fn compute_controller_layout(viewport: Rect) -> ControllerSkinLayout 
     let r3 = (x3 + browse_w).min(h_right);
     let header_browse_button = Rect::from_min_max(pos2(x3, h_top), pos2(r3, h_bottom));
 
-    // Dual-pane body: 240px left section rail + right binding pane.
-    let rail_w = SECTION_RAIL_WIDTH.min(body.width() * 0.34);
+    // Dual-pane body: 240px*s left section rail + right binding pane.
+    let rail_w = (SECTION_RAIL_WIDTH * s).min(body.width() * 0.34);
     let section_rail = Rect::from_min_size(body.min, vec2(rail_w, body.height()));
     let pane_w = (body.width() - rail_w).max(0.0);
     let binding_pane = Rect::from_min_size(pos2(section_rail.right(), body.top()), vec2(pane_w, body.height()));
 
     // Gyro warning banner slot at the top of binding_pane (when !gyro_supported).
-    let banner_h = GYRO_BANNER_HEIGHT.min(binding_pane.height() * 0.35);
+    let banner_h = (GYRO_BANNER_HEIGHT * s).min(binding_pane.height() * 0.35);
     let gyro_banner_slot = Rect::from_min_size(binding_pane.min, vec2(binding_pane.width(), banner_h));
     let list_h = (binding_pane.height() - banner_h).max(0.0);
     let binding_list_with_banner = Rect::from_min_size(
@@ -461,7 +462,7 @@ pub(crate) fn compute_controller_layout(viewport: Rect) -> ControllerSkinLayout 
         vec2(binding_pane.width(), list_h),
     );
 
-    let binding_row_height = BINDING_ROW_HEIGHT.min(binding_pane.height().max(0.0));
+    let binding_row_height = (BINDING_ROW_HEIGHT * s).max(RAIL_ROW_MIN_HEIGHT).min(binding_pane.height().max(0.0));
 
     ControllerSkinLayout {
         #[cfg(test)]
@@ -494,10 +495,12 @@ pub(crate) fn paint_controller_header(
     spec: &ControllerLayoutSummarySpec,
     focused_action: Option<ControllerHeaderAction>,
     lang: Lang,
+    scale: f32,
 ) {
     if !rect_is_valid(layout.header) {
         return;
     }
+    let s = sanitize_scale(scale);
 
     // Header surface (#171d25) + bottom hairline (#3d4450)
     painter.rect_filled(layout.header, CornerRadius::ZERO, SP_BG_RAIL);
@@ -509,23 +512,23 @@ pub(crate) fn paint_controller_header(
     // 1. Target controller badge (e.g. Steam Deck / Xbox Series / DualSense)
     let badge = layout.header_device_badge;
     if badge.is_positive() {
-        let r = paint::radius(6.0);
+        let r = paint::radius(6.0 * s);
         painter.rect_filled(badge, r, SP_SURFACE_CARD);
         painter.rect_stroke(badge, r, Stroke::new(1.0, SP_BORDER), StrokeKind::Inside);
 
-        let dot_r = 5.0_f32.min(badge.height() * 0.22);
-        let dot_center = pos2(badge.left() + 14.0, badge.center().y);
+        let dot_r = (5.0 * s).min(badge.height() * 0.22);
+        let dot_center = pos2(badge.left() + 14.0 * s, badge.center().y);
         let dot_color = if spec.steam_input_enabled { SP_BADGE_GREEN } else { SP_BORDER };
         painter.circle_filled(dot_center, dot_r, dot_color);
 
-        let text_left = dot_center.x + dot_r + 8.0;
-        let max_w = (badge.right() - text_left - 10.0).max(1.0);
+        let text_left = dot_center.x + dot_r + 8.0 * s;
+        let max_w = (badge.right() - text_left - 10.0 * s).max(1.0);
         paint::line(
             painter,
             pos2(text_left, badge.center().y),
             Align2::LEFT_CENTER,
             &spec.target_device_label,
-            w::font_semibold(14.0),
+            w::font_semibold(14.0 * s),
             SP_TEXT_PRIMARY,
             max_w,
         );
@@ -534,21 +537,21 @@ pub(crate) fn paint_controller_header(
     // 2. Active template pill
     let pill = layout.header_template_pill;
     if pill.is_positive() {
-        let r = paint::radius(6.0);
+        let r = paint::radius(6.0 * s);
         painter.rect_filled(pill, r, SP_SURFACE_CARD);
         painter.rect_stroke(pill, r, Stroke::new(1.0, SP_BORDER), StrokeKind::Inside);
 
         // Left active accent bar (#1a9fff)
         let accent_bar = Rect::from_min_max(
-            pos2(pill.left(), pill.top() + 6.0),
-            pos2((pill.left() + 3.0).min(pill.right()), (pill.bottom() - 6.0).max(pill.top() + 6.0)),
+            pos2(pill.left(), pill.top() + 6.0 * s),
+            pos2((pill.left() + 3.0 * s).min(pill.right()), (pill.bottom() - 6.0 * s).max(pill.top() + 6.0 * s)),
         );
         if accent_bar.is_positive() {
-            painter.rect_filled(accent_bar, paint::radius(2.0), SP_ACCENT_BLUE);
+            painter.rect_filled(accent_bar, paint::radius(2.0 * s), SP_ACCENT_BLUE);
         }
 
-        let text_left = pill.left() + 12.0;
-        let max_w = (pill.right() - text_left - 12.0).max(1.0);
+        let text_left = pill.left() + 12.0 * s;
+        let max_w = (pill.right() - text_left - 12.0 * s).max(1.0);
         let summary_top = pill.top() + pill.height() * 0.30;
         let summary_bot = pill.top() + pill.height() * 0.72;
         paint::line(
@@ -556,7 +559,7 @@ pub(crate) fn paint_controller_header(
             pos2(text_left, summary_top),
             Align2::LEFT_CENTER,
             &spec.game_title,
-            w::font(11.5),
+            w::font(11.5 * s),
             SP_TEXT_SECONDARY,
             max_w,
         );
@@ -565,32 +568,35 @@ pub(crate) fn paint_controller_header(
             pos2(text_left, summary_bot),
             Align2::LEFT_CENTER,
             &spec.active_template_name,
-            w::font_bold(14.0),
+            w::font_bold(14.0 * s),
             SP_TEXT_PRIMARY,
             max_w,
         );
     }
 
-    // 3. Quick actions: 编辑布局 / 浏览模板
+    // 3. Quick actions: Edit Layout / Browse Templates
     paint_header_action_button(
         painter,
         layout.header_edit_button,
         ControllerHeaderAction::EditLayout.label(lang),
         focused_action == Some(ControllerHeaderAction::EditLayout),
+        s,
     );
     paint_header_action_button(
         painter,
         layout.header_browse_button,
         ControllerHeaderAction::BrowseTemplates.label(lang),
         focused_action == Some(ControllerHeaderAction::BrowseTemplates),
+        s,
     );
 }
 
-fn paint_header_action_button(painter: &Painter, rect: Rect, label: &str, focused: bool) {
+fn paint_header_action_button(painter: &Painter, rect: Rect, label: &str, focused: bool, scale: f32) {
     if !rect_is_valid(rect) {
         return;
     }
-    let r = paint::radius(6.0);
+    let s = sanitize_scale(scale);
+    let r = paint::radius(6.0 * s);
     let (fill, ink) = if focused {
         (SP_FOCUS_FILL, SP_FOCUS_INK)
     } else {
@@ -605,9 +611,9 @@ fn paint_header_action_button(painter: &Painter, rect: Rect, label: &str, focuse
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        w::font_semibold(13.5),
+        w::font_semibold(13.5 * s),
         ink,
-        (rect.width() - 14.0).max(1.0),
+        (rect.width() - 14.0 * s).max(1.0),
     );
 }
 
@@ -617,11 +623,13 @@ pub(crate) fn paint_action_set_tabs(
     layout: &ControllerSkinLayout,
     spec: &ControllerLayoutSummarySpec,
     focused: bool,
+    scale: f32,
 ) {
     let bar = layout.action_set_bar;
     if !rect_is_valid(bar) {
         return;
     }
+    let s = sanitize_scale(scale);
     painter.rect_filled(bar, CornerRadius::ZERO, SP_BG_DEEP);
     painter.line_segment(
         [bar.left_bottom(), bar.right_bottom()],
@@ -629,15 +637,15 @@ pub(crate) fn paint_action_set_tabs(
     );
 
     // LB / RB bumper caps
-    let cap_h = 22.0_f32.min((bar.height() - 6.0).max(0.0));
-    let cap_w = 30.0_f32.min(bar.width() * 0.08);
+    let cap_h = (22.0 * s).min((bar.height() - 6.0 * s).max(0.0));
+    let cap_w = (30.0 * s).min(bar.width() * 0.08);
     if cap_h > 4.0 && cap_w > 8.0 {
-        let lb = Rect::from_center_size(pos2(bar.left() + 12.0 + cap_w * 0.5, bar.center().y), vec2(cap_w, cap_h));
-        let rb = Rect::from_center_size(pos2(bar.right() - 12.0 - cap_w * 0.5, bar.center().y), vec2(cap_w, cap_h));
+        let lb = Rect::from_center_size(pos2(bar.left() + 12.0 * s + cap_w * 0.5, bar.center().y), vec2(cap_w, cap_h));
+        let rb = Rect::from_center_size(pos2(bar.right() - 12.0 * s - cap_w * 0.5, bar.center().y), vec2(cap_w, cap_h));
         for (cap, text) in [(lb, "LB"), (rb, "RB")] {
-            painter.rect_filled(cap, paint::radius(4.0), SP_SURFACE_CARD);
-            painter.rect_stroke(cap, paint::radius(4.0), Stroke::new(1.0, SP_BORDER), StrokeKind::Inside);
-            painter.text(cap.center(), Align2::CENTER_CENTER, text, w::font_bold(11.0), SP_TEXT_SECONDARY);
+            painter.rect_filled(cap, paint::radius(4.0 * s), SP_SURFACE_CARD);
+            painter.rect_stroke(cap, paint::radius(4.0 * s), Stroke::new(1.0, SP_BORDER), StrokeKind::Inside);
+            painter.text(cap.center(), Align2::CENTER_CENTER, text, w::font_bold(11.0 * s), SP_TEXT_SECONDARY);
         }
     }
 
@@ -648,7 +656,7 @@ pub(crate) fn paint_action_set_tabs(
             continue;
         }
         let is_active = idx == active_idx;
-        let r = paint::radius(4.0);
+        let r = paint::radius(4.0 * s);
         let (fill, ink) = if is_active && focused {
             (SP_FOCUS_FILL, SP_FOCUS_INK)
         } else if is_active {
@@ -660,14 +668,14 @@ pub(crate) fn paint_action_set_tabs(
             painter.rect_filled(tab_rect, r, fill);
         }
         if is_active && !focused {
-            let ul_left = (tab_rect.left() + 8.0).min(tab_rect.right());
-            let ul_right = (tab_rect.right() - 8.0).max(ul_left);
+            let ul_left = (tab_rect.left() + 8.0 * s).min(tab_rect.right());
+            let ul_right = (tab_rect.right() - 8.0 * s).max(ul_left);
             let underline = Rect::from_min_max(
-                pos2(ul_left, (tab_rect.bottom() - 2.5).max(tab_rect.top())),
+                pos2(ul_left, (tab_rect.bottom() - 2.5 * s).max(tab_rect.top())),
                 pos2(ul_right, tab_rect.bottom()),
             );
             if underline.is_positive() {
-                painter.rect_filled(underline, paint::radius(1.5), SP_ACCENT_BLUE);
+                painter.rect_filled(underline, paint::radius(1.5 * s), SP_ACCENT_BLUE);
             }
         }
         paint::line(
@@ -675,9 +683,9 @@ pub(crate) fn paint_action_set_tabs(
             tab_rect.center(),
             Align2::CENTER_CENTER,
             name,
-            if is_active { w::font_semibold(13.0) } else { w::font(13.0) },
+            if is_active { w::font_semibold(13.0 * s) } else { w::font(13.0 * s) },
             ink,
-            (tab_rect.width() - 12.0).max(1.0),
+            (tab_rect.width() - 12.0 * s).max(1.0),
         );
     }
 }
@@ -689,17 +697,19 @@ pub(crate) fn compute_section_rail_rects(
     rect: Rect,
     active_section: ControllerBindingSection,
     focused_section: Option<ControllerBindingSection>,
+    scale: f32,
 ) -> Vec<(ControllerBindingSection, Rect)> {
     if !rect_is_valid(rect) {
         return Vec::new();
     }
+    let s = sanitize_scale(scale);
 
     let count = ControllerBindingSection::ALL.len();
-    let pad_x = 12.0_f32.min(rect.width() * 0.08);
-    let pad_y = 12.0_f32.min(rect.height() * 0.05);
+    let pad_x = (12.0 * s).min(rect.width() * 0.08);
+    let pad_y = (12.0 * s).min(rect.height() * 0.05);
     let inner_h = (rect.height() - 2.0 * pad_y).max(0.0);
-    let gap = 4.0_f32;
-    let item_h = RAIL_ROW_MIN_HEIGHT;
+    let gap = 4.0 * s;
+    let item_h = (RAIL_ROW_MIN_HEIGHT * s).max(RAIL_ROW_MIN_HEIGHT);
     let total_content_h = count as f32 * item_h + (count.saturating_sub(1) as f32) * gap;
     let max_scroll = (total_content_h - inner_h).max(0.0);
     let scroll_y = if max_scroll <= 0.0 {
@@ -732,10 +742,12 @@ pub(crate) fn paint_controller_section_rail(
     active_section: ControllerBindingSection,
     focused_section: Option<ControllerBindingSection>,
     lang: Lang,
+    scale: f32,
 ) {
     if !rect_is_valid(rect) {
         return;
     }
+    let s = sanitize_scale(scale);
 
     painter.rect_filled(rect, CornerRadius::ZERO, SP_BG_RAIL);
     painter.line_segment(
@@ -743,7 +755,7 @@ pub(crate) fn paint_controller_section_rail(
         Stroke::new(1.0, SP_BORDER),
     );
 
-    let items = compute_section_rail_rects(rect, active_section, focused_section);
+    let items = compute_section_rail_rects(rect, active_section, focused_section, s);
     let clipped = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
 
     for (section, item_rect) in items {
@@ -753,7 +765,7 @@ pub(crate) fn paint_controller_section_rail(
 
         let is_focused = focused_section == Some(section);
         let is_active = active_section == section;
-        let r = paint::radius(5.0);
+        let r = paint::radius(5.0 * s);
 
         let (fill, ink) = if is_focused {
             (SP_FOCUS_FILL, SP_FOCUS_INK)
@@ -769,25 +781,25 @@ pub(crate) fn paint_controller_section_rail(
 
         if is_active && !is_focused {
             let accent = Rect::from_min_max(
-                pos2(item_rect.left(), item_rect.top() + 6.0),
+                pos2(item_rect.left(), item_rect.top() + 6.0 * s),
                 pos2(
-                    (item_rect.left() + 3.0).min(item_rect.right()),
-                    (item_rect.bottom() - 6.0).max(item_rect.top() + 6.0),
+                    (item_rect.left() + 3.0 * s).min(item_rect.right()),
+                    (item_rect.bottom() - 6.0 * s).max(item_rect.top() + 6.0 * s),
                 ),
             );
             if accent.is_positive() {
-                clipped.rect_filled(accent, paint::radius(2.0), SP_ACCENT_BLUE);
+                clipped.rect_filled(accent, paint::radius(2.0 * s), SP_ACCENT_BLUE);
             }
         }
 
-        let text_left = item_rect.left() + 14.0;
-        let max_w = (item_rect.right() - text_left - 10.0).max(1.0);
+        let text_left = item_rect.left() + 14.0 * s;
+        let max_w = (item_rect.right() - text_left - 10.0 * s).max(1.0);
         paint::line(
             &clipped,
             pos2(text_left, item_rect.center().y),
             Align2::LEFT_CENTER,
             section.title(lang),
-            if is_focused || is_active { w::font_semibold(14.5) } else { w::font(14.5) },
+            if is_focused || is_active { w::font_semibold(14.5 * s) } else { w::font(14.5 * s) },
             ink,
             max_w,
         );
@@ -801,12 +813,14 @@ pub(crate) fn paint_binding_row(
     rect: Rect,
     row: &BindingRowSpec,
     focused: bool,
+    scale: f32,
 ) {
     if !rect_is_valid(rect) {
         return;
     }
+    let s = sanitize_scale(scale);
 
-    let r = paint::radius(6.0);
+    let r = paint::radius(6.0 * s);
     let (fill, primary_ink, secondary_ink) = if focused {
         (SP_FOCUS_FILL, SP_FOCUS_INK, SpPalette::GREYNEUTRAL_8)
     } else {
@@ -818,13 +832,13 @@ pub(crate) fn paint_binding_row(
     }
 
     let cy = rect.center().y;
-    let pad_x = 12.0_f32.min(rect.width() * 0.04);
+    let pad_x = (12.0 * s).min(rect.width() * 0.04);
 
     // 1. Input glyph badge on the left
-    let glyph_h = 28.0_f32.min((rect.height() - 10.0).max(0.0));
-    let glyph_font = w::font_bold(12.5);
+    let glyph_h = (28.0 * s).min((rect.height() - 10.0 * s).max(0.0));
+    let glyph_font = w::font_bold(12.5 * s);
     let glyph_tw = paint::text_width(painter, &row.input_glyph, glyph_font.clone());
-    let glyph_w = (glyph_tw + 16.0).max(glyph_h).min(rect.width() * 0.22);
+    let glyph_w = (glyph_tw + 16.0 * s).max(glyph_h).min(rect.width() * 0.22);
     let glyph_rect = Rect::from_min_size(
         pos2(rect.left() + pad_x, cy - glyph_h * 0.5),
         vec2(glyph_w, glyph_h),
@@ -847,18 +861,18 @@ pub(crate) fn paint_binding_row(
             &row.input_glyph,
             glyph_font,
             g_ink,
-            (glyph_rect.width() - 6.0).max(1.0),
+            (glyph_rect.width() - 6.0 * s).max(1.0),
         );
     }
 
     // 2. Optional activator badge pinned to the right
     let mut right_cursor = rect.right() - pad_x;
     if let Some(activator) = row.activator.as_deref().filter(|s| !s.is_empty()) {
-        let act_font = w::font_semibold(11.5);
+        let act_font = w::font_semibold(11.5 * s);
         let act_tw = paint::text_width(painter, activator, act_font.clone());
-        let act_h = 24.0_f32.min((rect.height() - 12.0).max(0.0));
-        let act_w = (act_tw + 16.0).min(rect.width() * 0.26);
-        let act_left = (right_cursor - act_w).max(glyph_rect.right() + 8.0);
+        let act_h = (24.0 * s).min((rect.height() - 12.0 * s).max(0.0));
+        let act_w = (act_tw + 16.0 * s).min(rect.width() * 0.26);
+        let act_left = (right_cursor - act_w).max(glyph_rect.right() + 8.0 * s);
         let act_rect = Rect::from_min_max(
             pos2(act_left, cy - act_h * 0.5),
             pos2(right_cursor.max(act_left), cy + act_h * 0.5),
@@ -879,44 +893,44 @@ pub(crate) fn paint_binding_row(
                 activator,
                 act_font,
                 a_ink,
-                (act_rect.width() - 8.0).max(1.0),
+                (act_rect.width() - 8.0 * s).max(1.0),
             );
-            right_cursor = (act_rect.left() - 10.0).max(glyph_rect.right());
+            right_cursor = (act_rect.left() - 10.0 * s).max(glyph_rect.right());
         }
     }
 
     // 3. Input label -> mapped action in the middle span
-    let mid_left = glyph_rect.right() + 12.0;
+    let mid_left = glyph_rect.right() + 12.0 * s;
     let mid_w = (right_cursor - mid_left).max(0.0);
-    if mid_w > 12.0 {
-        let label_w = (mid_w * 0.42).min(200.0);
+    if mid_w > 12.0 * s {
+        let label_w = (mid_w * 0.42).min(200.0 * s);
         paint::line(
             painter,
             pos2(mid_left, cy),
             Align2::LEFT_CENTER,
             &row.input_label,
-            w::font(13.5),
+            w::font(13.5 * s),
             secondary_ink,
             label_w.max(1.0),
         );
 
-        let arrow_x = mid_left + label_w + 6.0;
-        if arrow_x + 18.0 < right_cursor {
+        let arrow_x = mid_left + label_w + 6.0 * s;
+        if arrow_x + 18.0 * s < right_cursor {
             painter.text(
                 pos2(arrow_x, cy),
                 Align2::LEFT_CENTER,
                 "→",
-                w::font_bold(13.5),
+                w::font_bold(13.5 * s),
                 if focused { SP_FOCUS_INK } else { SP_ACCENT_BLUE },
             );
-            let action_x = arrow_x + 20.0;
+            let action_x = arrow_x + 20.0 * s;
             let action_w = (right_cursor - action_x).max(1.0);
             paint::line(
                 painter,
                 pos2(action_x, cy),
                 Align2::LEFT_CENTER,
                 &row.mapped_action,
-                w::font_semibold(14.0),
+                w::font_semibold(14.0 * s),
                 primary_ink,
                 action_w,
             );
@@ -930,13 +944,15 @@ pub(crate) fn paint_gyro_unsupported_banner(
     rect: Rect,
     target_device_label: &str,
     lang: Lang,
+    scale: f32,
 ) {
     if !rect_is_valid(rect) {
         return;
     }
+    let s = sanitize_scale(scale);
 
-    let pad_x = 16.0_f32.min(rect.width() * 0.05);
-    let pad_y = 6.0_f32.min(rect.height() * 0.14);
+    let pad_x = (16.0 * s).min(rect.width() * 0.05);
+    let pad_y = (6.0 * s).min(rect.height() * 0.14);
     let card = Rect::from_min_max(
         pos2(rect.left() + pad_x, rect.top() + pad_y),
         pos2((rect.right() - pad_x).max(rect.left() + pad_x), (rect.bottom() - pad_y).max(rect.top() + pad_y)),
@@ -945,31 +961,31 @@ pub(crate) fn paint_gyro_unsupported_banner(
         return;
     }
 
-    let r = paint::radius(6.0);
+    let r = paint::radius(6.0 * s);
     painter.rect_filled(card, r, SP_WARN_BG);
     painter.rect_stroke(card, r, Stroke::new(1.0, SP_WARN_AMBER), StrokeKind::Inside);
 
     // Amber left accent strip inset cleanly inside the 1px border (no double-border overlap).
     let strip = Rect::from_min_max(
         pos2(card.left() + 1.0, card.top() + 1.0),
-        pos2((card.left() + 4.0).min(card.right() - 1.0), (card.bottom() - 1.0).max(card.top() + 1.0)),
+        pos2((card.left() + 4.0 * s).min(card.right() - 1.0), (card.bottom() - 1.0).max(card.top() + 1.0)),
     );
     if strip.is_positive() {
-        painter.rect_filled(strip, paint::radius(2.0), SP_WARN_AMBER);
+        painter.rect_filled(strip, paint::radius(2.0 * s), SP_WARN_AMBER);
     }
 
     let msg = match lang {
         Lang::SimplifiedChinese => format!("当前控制器 ({target_device_label}) 不支持陀螺仪输入"),
         _ => format!("Gyro input is not supported on {target_device_label}"),
     };
-    let text_left = card.left() + 14.0;
-    let max_w = (card.right() - text_left - 12.0).max(1.0);
+    let text_left = card.left() + 14.0 * s;
+    let max_w = (card.right() - text_left - 12.0 * s).max(1.0);
     paint::line(
         painter,
         pos2(text_left, card.center().y),
         Align2::LEFT_CENTER,
         &msg,
-        w::font_semibold(13.0),
+        w::font_semibold(13.0 * s),
         SP_WARN_AMBER,
         max_w,
     );
@@ -1497,7 +1513,7 @@ mod tests {
     }
 
     fn assert_layout_invariants(vp: Rect) -> ControllerSkinLayout {
-        let l = compute_controller_layout(vp);
+        let l = compute_controller_layout(vp, 1.0);
         let rects = [
             ("viewport", l.viewport),
             ("header", l.header),
@@ -1684,7 +1700,7 @@ mod tests {
         ];
         for rail_rect in viewports {
             for focused in [None, Some(ControllerBindingSection::Buttons), Some(ControllerBindingSection::ActionSets)] {
-                let items = compute_section_rail_rects(rail_rect, ControllerBindingSection::Gyro, focused);
+                let items = compute_section_rail_rects(rail_rect, ControllerBindingSection::Gyro, focused, 1.0);
                 assert_eq!(items.len(), ControllerBindingSection::ALL.len());
                 for (_, r) in &items {
                     assert_non_negative(*r, "section_rail_item");
@@ -1788,5 +1804,30 @@ mod tests {
         assert!(compute_radial_menu_preview_geometry(zero_rect, 8, Some(0), 1.0).is_none());
         assert!(compute_touch_menu_preview_geometry(nan_rect, 2, 4, Some(0), 1.0).is_none());
         assert!(compute_touch_menu_preview_geometry(zero_rect, 2, 4, Some(0), 1.0).is_none());
+    }
+
+    #[test]
+    fn controller_layout_scales_cleanly_at_150_percent_dpi() {
+        let vp_150 = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let layout_100 = compute_controller_layout(vp_150, 1.0);
+        let layout_150 = compute_controller_layout(vp_150, 1.5);
+
+        assert!(layout_150.header.height() > layout_100.header.height());
+        assert!(layout_150.action_set_bar.height() > layout_100.action_set_bar.height());
+        assert!(layout_150.section_rail.width() >= layout_100.section_rail.width());
+        assert!(layout_150.binding_row_height >= RAIL_ROW_MIN_HEIGHT);
+        assert_no_overlap(layout_150.header, layout_150.action_set_bar, "150% header vs bar");
+        assert_no_overlap(layout_150.section_rail, layout_150.binding_pane, "150% rail vs pane");
+
+        let rail_items = compute_section_rail_rects(
+            layout_150.section_rail,
+            ControllerBindingSection::FaceButtons,
+            Some(ControllerBindingSection::Gyro),
+            1.5,
+        );
+        assert_eq!(rail_items.len(), ControllerBindingSection::ALL.len());
+        for (_, r) in rail_items {
+            assert!(r.height() >= RAIL_ROW_MIN_HEIGHT);
+        }
     }
 }

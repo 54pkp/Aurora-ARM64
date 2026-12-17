@@ -550,10 +550,12 @@ pub fn paint_recent_carousel_card(
     item: &RecentCarouselItem<'_>,
     focus_strength: f32,
     rounding: f32,
+    scale: f32,
 ) {
     if !rect_is_valid(card.base_rect) {
         return;
     }
+    let s = sanitize_scale(scale);
     let painter = ui.painter();
     let safe_rounding = if rounding.is_finite() { rounding.max(0.0) } else { 0.0 };
     let r = radius(safe_rounding);
@@ -585,7 +587,7 @@ pub fn paint_recent_carousel_card(
 
     // Bottom scrim + title overlay on wide hero card.
     if card.is_wide_hero {
-        let scrim_h = (card.base_rect.height() * 0.42).max(56.0);
+        let scrim_h = (card.base_rect.height() * 0.42).max(56.0 * s);
         let scrim_rect = Rect::from_min_max(
             pos2(card.base_rect.left(), card.base_rect.bottom() - scrim_h),
             card.base_rect.max,
@@ -598,20 +600,20 @@ pub fn paint_recent_carousel_card(
         );
         line(
             painter,
-            pos2(card.title_rect.left(), card.title_rect.center().y - 6.0),
+            pos2(card.title_rect.left(), card.title_rect.center().y - 6.0 * s),
             Align2::LEFT_CENTER,
             item.title,
-            w::font_bold(20.0),
+            w::font_bold(20.0 * s),
             STEAM_TEXT_PRIMARY,
             card.title_rect.width(),
         );
         if !item.subtitle.is_empty() {
             line(
                 painter,
-                pos2(card.title_rect.left(), card.title_rect.bottom() + 2.0),
+                pos2(card.title_rect.left(), card.title_rect.bottom() + 2.0 * s),
                 Align2::LEFT_BOTTOM,
                 item.subtitle,
-                w::font(13.0),
+                w::font(13.0 * s),
                 STEAM_TEXT_SECONDARY,
                 card.title_rect.width(),
             );
@@ -620,18 +622,18 @@ pub fn paint_recent_carousel_card(
 
     // Subtle status pill (running or Deck badge) in top-right corner.
     if item.running {
-        painter.rect_filled(card.badge_rect, radius(4.0), STEAM_PLAY_GREEN);
+        painter.rect_filled(card.badge_rect, radius(4.0 * s), STEAM_PLAY_GREEN);
         painter.text(
             card.badge_rect.center(),
             Align2::CENTER_CENTER,
             icons::PLAY,
-            w::font_bold(12.0),
+            w::font_bold(12.0 * s),
             STEAM_TEXT_PRIMARY,
         );
     } else if item.deck_compat != DeckCompatBadge::Unknown {
-        paint_deck_compat_badge(painter, card.badge_rect.center(), 9.0, item.deck_compat);
+        paint_deck_compat_badge(painter, card.badge_rect.center(), 9.0 * s, item.deck_compat);
     } else if item.installed {
-        painter.circle_filled(card.badge_rect.center(), 4.5, STEAM_INSTALL_BLUE);
+        painter.circle_filled(card.badge_rect.center(), 4.5 * s, STEAM_INSTALL_BLUE);
     }
 
     let safe_focus = if focus_strength.is_finite() { focus_strength.clamp(0.0, 1.0) } else { 0.0 };
@@ -944,10 +946,12 @@ pub fn paint_library_grid_cell(
     item: &LibraryGridItemState<'_>,
     focus_t: f32,
     rounding: f32,
+    scale: f32,
 ) {
     if !rect_is_valid(cell.base_rect) {
         return;
     }
+    let s = sanitize_scale(scale);
     let t = if focus_t.is_finite() { focus_t.clamp(0.0, 1.0) } else { 0.0 };
     let eased_t = super::ui_motion::cubic_bezier_steam_focus(t);
     let zoom = lerp(1.0, cell.focused_rect.width() / cell.base_rect.width().max(1.0), eased_t);
@@ -979,9 +983,9 @@ pub fn paint_library_grid_cell(
             pos2(shown.center().x, shown.center().y),
             Align2::CENTER_CENTER,
             item.title,
-            w::font_bold(16.0),
+            w::font_bold(16.0 * s),
             STEAM_TEXT_PRIMARY,
-            (shown.width() - 20.0).max(16.0),
+            (shown.width() - 20.0 * s).max(16.0),
         );
     }
 
@@ -1001,26 +1005,26 @@ pub fn paint_library_grid_cell(
             Color32::from_rgba_unmultiplied(14, 20, 27, 220),
         );
 
-        let mut left_x = strip.left() + 10.0;
+        let mut left_x = strip.left() + 10.0 * s;
         let cy = strip.center().y;
         if item.installed {
-            painter.circle_filled(pos2(left_x + 4.0, cy), 4.0, STEAM_PLAY_GREEN);
-            left_x += 14.0;
+            painter.circle_filled(pos2(left_x + 4.0 * s, cy), 4.0 * s, STEAM_PLAY_GREEN);
+            left_x += 14.0 * s;
         }
         if item.has_update {
             painter.text(
                 pos2(left_x, cy),
                 Align2::LEFT_CENTER,
                 icons::DOWNLOAD,
-                w::font_bold(13.0),
+                w::font_bold(13.0 * s),
                 STEAM_INSTALL_BLUE,
             );
         }
         if item.deck_compat != DeckCompatBadge::Unknown {
             paint_deck_compat_badge(
                 painter,
-                pos2(strip.right() - 14.0, cy),
-                8.5,
+                pos2(strip.right() - 14.0 * s, cy),
+                8.5 * s,
                 item.deck_compat,
             );
         }
@@ -1226,7 +1230,9 @@ pub fn paint_game_detail_hero(
     hero_urls: &[&str],
     logo_urls: &[&str],
     title: &str,
+    scale: f32,
 ) {
+    let s = sanitize_scale(scale);
     let painter = ui.painter();
     painter.rect_filled(layout.hero_rect, CornerRadius::ZERO, STEAM_SURFACE);
 
@@ -1260,16 +1266,18 @@ pub fn paint_game_detail_hero(
     paint_vertical_gradient(painter, upper_fade, Color32::TRANSPARENT, mid_color);
     paint_vertical_gradient(painter, lower_fade, mid_color, STEAM_BG_DARK);
 
-    // Overlaid game logo artwork, falling back to bold typographic title.
-    let drew_logo = !logo_urls.is_empty()
-        && w::paint_cover_first(ui, layout.logo_rect, logo_urls, CornerRadius::ZERO);
+    // Overlaid game logo artwork (contain-fit so transparent logos never crop),
+    // falling back to bold typographic title.
+    let drew_logo = logo_urls
+        .iter()
+        .any(|url| w::paint_contain(ui, layout.logo_rect, url, Align2::LEFT_BOTTOM));
     if !drew_logo {
         line(
             painter,
-            pos2(layout.logo_rect.left(), layout.logo_rect.bottom() - 8.0),
+            pos2(layout.logo_rect.left(), layout.logo_rect.bottom() - 8.0 * s),
             Align2::LEFT_BOTTOM,
             title,
-            w::font_bold(34.0),
+            w::font_bold(34.0 * s),
             STEAM_TEXT_PRIMARY,
             layout.logo_rect.width(),
         );
@@ -1641,7 +1649,7 @@ mod tests {
             deck_compat: DeckCompatBadge::Verified,
         };
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |ui| {
-            paint_library_grid_cell(ui, &layout.cells[0], &item, 1.0, 4.0);
+            paint_library_grid_cell(ui, &layout.cells[0], &item, 1.0, 4.0, 1.0);
         });
         out.textures_delta.clear();
         let strokes: Vec<_> = out
@@ -1657,7 +1665,7 @@ mod tests {
 
         // Non-finite focus_t and rounding must not panic or emit stray focus strokes.
         let mut nan_out = ctx.run_ui(egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |ui| {
-            paint_library_grid_cell(ui, &layout.cells[0], &item, f32::NAN, f32::NAN);
+            paint_library_grid_cell(ui, &layout.cells[0], &item, f32::NAN, f32::NAN, f32::NAN);
             paint_steam_focus_ring(ui.painter(), layout.cells[0].base_rect, f32::NAN, f32::NAN);
         });
         nan_out.textures_delta.clear();
@@ -1731,5 +1739,28 @@ mod tests {
         });
         out_nan.textures_delta.clear();
         assert!(out_nan.shapes.is_empty());
+    }
+
+    #[test]
+    fn game_detail_hero_logo_bounds_stay_contained_at_150_dpi() {
+        let vp = ViewportMetrics::handheld_1080p_150().logical_rect();
+        let cfg = GameDetailConfig {
+            ui_scale: 1.5,
+            ..Default::default()
+        };
+        let layout = compute_game_detail_layout(vp, &cfg);
+        assert!(is_positive_rect(layout.logo_rect));
+        assert!(layout.hero_rect.contains_rect(layout.logo_rect));
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(vp), ..Default::default() },
+            |ui| {
+                paint_game_detail_hero(ui, &layout, &[], &[], "VVVVVV", 1.5);
+                paint_game_detail_hero(ui, &layout, &[], &[], "VVVVVV", f32::NAN);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
     }
 }

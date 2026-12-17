@@ -72,6 +72,7 @@ pub(crate) enum ChordTrigger {
     QuickAccess,
     Keyboard,
     Screenshot,
+    SaveClip,
 }
 
 /// Per-trigger debounce guard that rejects microswitch contact bounce and
@@ -85,6 +86,7 @@ pub(crate) struct ChordDebouncer {
     last_quick: Option<Instant>,
     last_keyboard: Option<Instant>,
     last_screenshot: Option<Instant>,
+    last_save_clip: Option<Instant>,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -105,6 +107,7 @@ impl ChordDebouncer {
             ChordTrigger::QuickAccess => self.last_quick,
             ChordTrigger::Keyboard => self.last_keyboard,
             ChordTrigger::Screenshot => self.last_screenshot,
+            ChordTrigger::SaveClip => self.last_save_clip,
         }
     }
 
@@ -114,6 +117,7 @@ impl ChordDebouncer {
             ChordTrigger::QuickAccess => &mut self.last_quick,
             ChordTrigger::Keyboard => &mut self.last_keyboard,
             ChordTrigger::Screenshot => &mut self.last_screenshot,
+            ChordTrigger::SaveClip => &mut self.last_save_clip,
         }
     }
 
@@ -177,6 +181,9 @@ mod tests {
         assert!(debouncer.try_accept(ChordTrigger::QuickAccess, t0 + Duration::from_millis(50)));
         assert!(debouncer.try_accept(ChordTrigger::Keyboard, t0 + Duration::from_millis(60)));
         assert!(debouncer.try_accept(ChordTrigger::Screenshot, t0 + Duration::from_millis(70)));
+        assert!(debouncer.try_accept(ChordTrigger::SaveClip, t0 + Duration::from_millis(80)));
+        assert!(!debouncer.try_accept(ChordTrigger::SaveClip, t0 + Duration::from_millis(120)));
+        assert!(debouncer.try_accept(ChordTrigger::SaveClip, t0 + Duration::from_millis(80) + CHORD_DEBOUNCE));
 
         // Same trigger is accepted again once CHORD_DEBOUNCE elapses.
         assert!(debouncer.try_accept(ChordTrigger::Guide, t0 + CHORD_DEBOUNCE));

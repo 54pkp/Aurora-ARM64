@@ -58,10 +58,11 @@ pub(crate) const STEAM_STORE_PALETTE: SteamStoreSkinPalette = SteamStoreSkinPale
 };
 
 /// Mandatory read-only banner badge for Community Market views (N07.09 / N07.10).
+#[cfg(test)]
 pub(crate) const READ_ONLY_MARKET_BADGE: &str = "只读浏览 · 不触发交易";
 
 /// High-contrast Steam lime-white ink (`>= 4.5:1` WCAG AA) on `#5c7e10` discount badges.
-const DISCOUNT_BADGE_TEXT: Color32 = Color32::from_rgb(0xf5, 0xff, 0xcc);
+pub(crate) const DISCOUNT_BADGE_TEXT: Color32 = Color32::from_rgb(0xf5, 0xff, 0xcc);
 
 fn sanitize_scale(scale: f32) -> f32 {
     if scale.is_finite() && scale > 0.0 {
@@ -108,12 +109,12 @@ pub(crate) enum CompatTier {
 }
 
 impl CompatTier {
-    pub(crate) const fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::DeckVerified => "Deck · 已验证",
-            Self::Playable => "Odin 3 / Deck · 可玩",
-            Self::Unsupported => "暂不支持",
-            Self::Unknown => "兼容性未知",
+            Self::DeckVerified => i18n::t!("Deck · Verified"),
+            Self::Playable => i18n::t!("Odin 3 / Deck · Playable"),
+            Self::Unsupported => i18n::t!("Unsupported"),
+            Self::Unknown => i18n::t!("Compatibility unknown"),
         }
     }
 
@@ -145,12 +146,12 @@ impl DiscoveryAction {
         Self::Ignore,
     ];
 
-    pub(crate) const fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Next => "下一个",
-            Self::ViewStorePage => "查看商店页",
-            Self::AddToWishlist => "加入愿望单",
-            Self::Ignore => "忽略",
+            Self::Next => i18n::t!("Next"),
+            Self::ViewStorePage => i18n::t!("View store page"),
+            Self::AddToWishlist => i18n::t!("Add to wishlist"),
+            Self::Ignore => i18n::t!("Ignore"),
         }
     }
 }
@@ -176,7 +177,7 @@ impl<'a> DiscoveryQueueCardSpec<'a> {
     pub(crate) fn progress_label(&self) -> String {
         let total = self.queue_total.max(1);
         let index = self.queue_index.clamp(1, total);
-        format!("探索队列 · {index} / {total}")
+        format!("{} · {index} / {total}", i18n::t!("Discovery queue"))
     }
 }
 
@@ -541,7 +542,7 @@ pub(crate) fn paint_discovery_card(
         }
 
         let label = if *action == DiscoveryAction::AddToWishlist && spec.wishlisted {
-            "已在愿望单"
+            i18n::t!("On your wishlist")
         } else {
             action.label()
         };
@@ -572,11 +573,11 @@ pub(crate) enum MarketTab {
 impl MarketTab {
     pub(crate) const ALL: [MarketTab; 3] = [Self::BuyOrders, Self::History, Self::Listings];
 
-    pub(crate) const fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::BuyOrders => "求购单",
-            Self::History => "交易记录",
-            Self::Listings => "我的挂单",
+            Self::BuyOrders => i18n::t!("Buy orders"),
+            Self::History => i18n::t!("History"),
+            Self::Listings => i18n::t!("My listings"),
         }
     }
 }
@@ -610,8 +611,8 @@ pub(crate) struct MarketViewSpec<'a> {
 
 impl<'a> MarketViewSpec<'a> {
     /// Always returns the explicit read-only invariant badge.
-    pub(crate) const fn read_only_badge(&self) -> &'static str {
-        READ_ONLY_MARKET_BADGE
+    pub(crate) fn read_only_badge(&self) -> &'static str {
+        i18n::t!("Read-only · No transactions")
     }
 }
 
@@ -906,15 +907,15 @@ pub(crate) fn paint_market_sparkline(
     let label_font = w::font(12.5 * s);
     let label_max_w = (plot_rect.width() * 0.48).max(1.0);
     if let (Some(min_p), Some(max_p)) = (geom.min_price, geom.max_price) {
-        let max_text = format!("最高 {currency_symbol}{max_p:.2}");
-        let min_text = format!("最低 {currency_symbol}{min_p:.2}");
+        let max_text = format!("{} {currency_symbol}{max_p:.2}", i18n::t!("High"));
+        let min_text = format!("{} {currency_symbol}{min_p:.2}", i18n::t!("Low"));
         let top_y = card_rect.top() + ((plot_rect.top() - card_rect.top()) * 0.5).max(0.0);
         let bot_y = plot_rect.bottom() + ((card_rect.bottom() - plot_rect.bottom()) * 0.5).max(0.0);
         paint::line(
             p,
             pos2(plot_rect.left(), top_y),
             Align2::LEFT_CENTER,
-            "价格走势",
+            i18n::t!("Price history"),
             w::font_semibold(12.5 * s),
             pal.text_secondary,
             label_max_w,
@@ -942,7 +943,7 @@ pub(crate) fn paint_market_sparkline(
             p,
             plot_rect.center(),
             Align2::CENTER_CENTER,
-            "暂无有效价格走势数据",
+            i18n::t!("No valid price history available"),
             w::font(13.5 * s),
             pal.text_muted,
             plot_rect.width().max(1.0),
@@ -1185,7 +1186,7 @@ pub(crate) fn paint_market_view(
                 p,
                 pos2(name_col.left(), name_col.center().y),
                 Align2::LEFT_CENTER,
-                "物品名称",
+                i18n::t!("ITEM"),
                 hdr_font.clone(),
                 pal.text_muted,
                 name_col.width().max(1.0),
@@ -1196,7 +1197,7 @@ pub(crate) fn paint_market_view(
                 p,
                 pos2(price_col.right(), price_col.center().y),
                 Align2::RIGHT_CENTER,
-                "挂单价",
+                i18n::t!("PRICE"),
                 hdr_font.clone(),
                 pal.text_muted,
                 price_col.width().max(1.0),
@@ -1207,7 +1208,7 @@ pub(crate) fn paint_market_view(
                 p,
                 pos2(status_col.right(), status_col.center().y),
                 Align2::RIGHT_CENTER,
-                "状态",
+                i18n::t!("Status"),
                 hdr_font,
                 pal.text_muted,
                 status_col.width().max(1.0),
@@ -1295,18 +1296,26 @@ mod tests {
             price_history: &[],
             rows: &[],
         };
-        assert_eq!(spec.read_only_badge(), "只读浏览 · 不触发交易");
+        assert_eq!(spec.read_only_badge(), i18n::t!("Read-only · No transactions"));
         assert_eq!(READ_ONLY_MARKET_BADGE, "只读浏览 · 不触发交易");
         assert_eq!(MarketTab::ALL.len(), 3);
-        assert_eq!(MarketTab::BuyOrders.label(), "求购单");
-        assert_eq!(MarketTab::History.label(), "交易记录");
-        assert_eq!(MarketTab::Listings.label(), "我的挂单");
+        assert_eq!(MarketTab::BuyOrders.label(), i18n::t!("Buy orders"));
+        assert_eq!(MarketTab::History.label(), i18n::t!("History"));
+        assert_eq!(MarketTab::Listings.label(), i18n::t!("My listings"));
     }
 
     #[test]
     fn discovery_queue_actions_never_trigger_purchases() {
         let labels: Vec<&str> = DiscoveryAction::ALL.iter().map(|a| a.label()).collect();
-        assert_eq!(labels, vec!["下一个", "查看商店页", "加入愿望单", "忽略"]);
+        assert_eq!(
+            labels,
+            vec![
+                i18n::t!("Next"),
+                i18n::t!("View store page"),
+                i18n::t!("Add to wishlist"),
+                i18n::t!("Ignore"),
+            ]
+        );
         let spec = DiscoveryQueueCardSpec {
             queue_index: 1,
             queue_total: 12,
@@ -1319,7 +1328,7 @@ mod tests {
             focused_action: Some(DiscoveryAction::Next),
             wishlisted: false,
         };
-        assert_eq!(spec.progress_label(), "探索队列 · 1 / 12");
+        assert_eq!(spec.progress_label(), format!("{} · 1 / 12", i18n::t!("Discovery queue")));
     }
 
     // --- Sparkline Normalization Tests ---

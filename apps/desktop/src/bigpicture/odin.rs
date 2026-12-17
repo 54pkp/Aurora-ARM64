@@ -1710,12 +1710,19 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let can_open_overlay = probe
         || target != Playback::Idle
         || (active && playing != Playback::Idle && odin_session);
-    let mut bridge_screenshot = false;
+    let mut bridge_instant_action = false;
     for (key, from_bridge) in buttons {
         if key == Press::Screenshot {
             app.overlay.request_screenshot();
             if from_bridge {
-                bridge_screenshot = true;
+                bridge_instant_action = true;
+            }
+            continue;
+        }
+        if key == Press::SaveClip {
+            super::trigger_save_clip(app, main_now);
+            if from_bridge {
+                bridge_instant_action = true;
             }
             continue;
         }
@@ -1848,7 +1855,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             } else if !was_mapped && drawer.mapped {
                 bridge.notify(plumber::MAPPED);
             } else if (was_mapped && had_keys && drawer.keys.is_empty())
-                || (drawer.mapped && bridge_screenshot)
+                || (drawer.mapped && bridge_instant_action)
             {
                 bridge.notify(plumber::ACK);
             }

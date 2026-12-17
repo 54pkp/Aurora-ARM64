@@ -391,6 +391,7 @@ pub(super) fn decode(code: u8, swap: bool) -> Option<Press> {
         k if k == Key::Select as u8 => Press::B,
         k if k == Key::Keyboard as u8 => Press::ToggleOsk,
         k if k == Key::Screenshot as u8 => Press::Screenshot,
+        k if k == Key::SaveClip as u8 => Press::SaveClip,
         _ => return None,
     };
     Some(button)
@@ -427,6 +428,7 @@ mod tests {
             assert_eq!(decode(Key::R1 as u8, swap), Some(Press::Rb));
             assert_eq!(decode(Key::Keyboard as u8, swap), Some(Press::ToggleOsk));
             assert_eq!(decode(Key::Screenshot as u8, swap), Some(Press::Screenshot));
+            assert_eq!(decode(Key::SaveClip as u8, swap), Some(Press::SaveClip));
             assert_eq!(decode(Key::Select as u8, swap), Some(Press::B));
             assert_eq!(decode(Key::South as u8, swap), Some(if swap { Press::B } else { Press::A }));
             assert_eq!(decode(Key::East as u8, swap), Some(if swap { Press::A } else { Press::B }));
@@ -503,6 +505,7 @@ mod tests {
                 (Key::Select as u8, Press::B),
                 (Key::Keyboard as u8, Press::ToggleOsk),
                 (Key::Screenshot as u8, Press::Screenshot),
+                (Key::SaveClip as u8, Press::SaveClip),
             ];
 
             for (code, press) in expected {
@@ -549,6 +552,9 @@ mod tests {
         tx.send(Event::Ready).unwrap();
         tx.send(Event::Press(Key::Screenshot as u8)).unwrap();
         assert_eq!(bridge.next_press(false), Ok(Some(Press::Screenshot)));
+
+        tx.send(Event::Press(Key::SaveClip as u8)).unwrap();
+        assert_eq!(bridge.next_press(false), Ok(Some(Press::SaveClip)));
 
         tx.send(Event::Press(Key::Keyboard as u8)).unwrap();
         assert_eq!(bridge.next_press(true), Ok(Some(Press::ToggleOsk)));
