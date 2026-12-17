@@ -145,16 +145,30 @@ fn detect_suspend_clock_jump(prev_offset_ms: Option<i64>, current_offset_ms: Opt
     }
 }
 
+/// Dynamic keep-alive inhibitor request sent from the GUI policy engine to
+/// [`Monitor::set_keepalive`].
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeepAliveRequest {
+    pub active: bool,
+    pub what: crate::bigpicture::system::display_ergonomics::KeepAliveWhat,
+    pub reason: String,
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[allow(unused_imports)]
 pub(crate) use live::{Monitor, start};
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 #[allow(unused_imports)]
-pub(crate) use live::start_test;
+pub(crate) use live::{start_test, start_test_with_inhibitor};
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod live {
-    use super::{Action, Input, InputStamp, Transition, TransitionTracker, WakeDebouncer, state::State};
+    use super::{
+        Action, Input, InputStamp, KeepAliveRequest, Transition, TransitionTracker, WakeDebouncer,
+        state::State,
+    };
+    use crate::bigpicture::system::display_ergonomics::KeepAliveWhat;
     use futures_util::StreamExt;
     use std::{env, time::Duration};
     use tokio::{
@@ -215,6 +229,7 @@ mod live {
         task: JoinHandle<()>,
         pending: watch::Receiver<InputStamp>,
         quiesce_tx: watch::Sender<u64>,
+        keepalive_tx: watch::Sender<KeepAliveRequest>,
         tracker: TransitionTracker,
     }
 
@@ -253,6 +268,26 @@ mod live {
         /// can be released immediately.
         pub(crate) fn complete_pre_sleep_quiesce(&self) {
             self.quiesce_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+        }
+
+        /// Update the dynamically managed keep-alive block inhibitor (`idle:sleep`
+        /// or `idle`, plus best-effort `org.freedesktop.PowerManagement.Inhibit`
+        /// for Plasma/KWin sessions).
+        pub(crate) fn set_keepalive(&self, request: KeepAliveRequest) {
+            self.keepalive_tx.send_if_modified(|current| {
+                if *current == request {
+                    false
+                } else {
+                    *current = request;
+                    true
+                }
+            });
+        }
+
+        /// Return a cheap thread-safe handle that releases Aurora's keep-alive
+        /// inhibitor immediately before an explicit user-initiated Sleep action.
+        pub(crate) fn keepalive_release_handle(&self) -> watch::Sender<KeepAliveRequest> {
+            self.keepalive_tx.clone()
         }
 
         /// For owners that must await completion before replacing a monitor.
@@ -296,6 +331,7 @@ mod live {
         Private {
             address: String,
             expected_uid: u32,
+            use_inhibitor: bool,
         },
     }
 
@@ -307,18 +343,43 @@ mod live {
         expected_uid: u32,
         notify: impl FnMut(Action) + Send + 'static,
     ) -> Monitor {
-        assert!(
-            address
-                .strip_prefix("tcp:host=127.0.0.1,port=")
-                .and_then(|s| s.strip_suffix(",family=ipv4"))
-                .and_then(|s| s.parse::<std::num::NonZeroU16>().ok())
-                .is_some()
-        );
+        start_test_inner(handle, address, expected_uid, false, notify)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_test_with_inhibitor(
+        handle: &Handle,
+        address: &str,
+        expected_uid: u32,
+        notify: impl FnMut(Action) + Send + 'static,
+    ) -> Monitor {
+        start_test_inner(handle, address, expected_uid, true, notify)
+    }
+
+    #[cfg(test)]
+    fn start_test_inner(
+        handle: &Handle,
+        address: &str,
+        expected_uid: u32,
+        use_inhibitor: bool,
+        notify: impl FnMut(Action) + Send + 'static,
+    ) -> Monitor {
+        let valid_tcp = address
+            .strip_prefix("tcp:host=127.0.0.1,port=")
+            .and_then(|s| s.strip_suffix(",family=ipv4"))
+            .and_then(|s| s.parse::<std::num::NonZeroU16>().ok())
+            .is_some();
+        let valid_unix = use_inhibitor
+            && address
+                .strip_prefix("unix:path=")
+                .is_some_and(|p| !p.is_empty() && !p.contains(','));
+        assert!(valid_tcp || valid_unix, "unexpected private test bus address: {address}");
         spawn(
             handle,
             Endpoint::Private {
                 address: address.into(),
                 expected_uid,
+                use_inhibitor,
             },
             notify,
         )
@@ -331,6 +392,7 @@ mod live {
     ) -> Monitor {
         let (tx, pending) = watch::channel(InputStamp::default());
         let (quiesce_tx, mut quiesce_rx) = watch::channel(0u64);
+        let (keepalive_tx, mut keepalive_rx) = watch::channel(KeepAliveRequest::default());
         let check_clock_jump = matches!(endpoint, Endpoint::System);
         let task = handle.spawn(async move {
             let mut state = State::default();
@@ -376,27 +438,44 @@ mod live {
                     }
                     if !session.preparing {
                         session.reacquire_inhibitor().await;
+                        let req = keepalive_rx.borrow_and_update().clone();
+                        session.sync_keepalive(&req).await;
                     }
                     enum LoopTick {
                         Signal(Result<bool>),
                         Debounce,
                         ClockCheck,
+                        KeepAliveChanged,
                     }
                     loop {
                         let tick = match debouncer.remaining(std::time::Instant::now()) {
                             Some(wait) => tokio::select! {
                                 biased;
                                 res = session.next() => LoopTick::Signal(res),
+                                Ok(()) = keepalive_rx.changed() => LoopTick::KeepAliveChanged,
                                 _ = sleep(wait) => LoopTick::Debounce,
                             },
                             None if check_clock_jump => tokio::select! {
                                 biased;
                                 res = session.next() => LoopTick::Signal(res),
+                                Ok(()) = keepalive_rx.changed() => LoopTick::KeepAliveChanged,
                                 _ = sleep(CLOCK_JUMP_POLL_INTERVAL) => LoopTick::ClockCheck,
                             },
-                            None => LoopTick::Signal(session.next().await),
+                            None => tokio::select! {
+                                biased;
+                                res = session.next() => LoopTick::Signal(res),
+                                Ok(()) = keepalive_rx.changed() => LoopTick::KeepAliveChanged,
+                            },
                         };
                         match tick {
+                            LoopTick::KeepAliveChanged => {
+                                let req = keepalive_rx.borrow_and_update().clone();
+                                if !debouncer.sleeping_emitted {
+                                    session.sync_keepalive(&req).await;
+                                } else if !req.active {
+                                    session.release_keepalive().await;
+                                }
+                            }
                             LoopTick::Signal(Ok(preparing)) => {
                                 if !preparing {
                                     // Immediately re-acquire the delay inhibitor fd on wake
@@ -466,11 +545,14 @@ mod live {
             task,
             pending,
             quiesce_tx,
+            keepalive_tx,
             tracker: TransitionTracker::default(),
         }
     }
 
     const INHIBIT_LIMIT: Duration = Duration::from_millis(500);
+    const KDE_INHIBIT_SERVICE: &str = "org.freedesktop.PowerManagement.Inhibit";
+    const KDE_INHIBIT_PATH: &str = "/org/freedesktop/PowerManagement/Inhibit";
 
     struct Session {
         conn: Connection,
@@ -479,35 +561,142 @@ mod live {
         preparing: bool,
         saw_prepare: bool,
         use_inhibitor: bool,
+        allow_session_power_inhibit: bool,
         inhibitor: Option<zbus::zvariant::OwnedFd>,
+        keepalive_inhibitor: Option<zbus::zvariant::OwnedFd>,
+        keepalive_applied: Option<KeepAliveRequest>,
+        kde_inhibit: Option<(Connection, u32)>,
     }
 
-    async fn acquire_delay_inhibitor(
+    fn is_polkit_access_denied(err: &zbus::Error) -> bool {
+        if let zbus::Error::MethodError(name, detail, _) = err {
+            let n = name.as_str().to_ascii_lowercase();
+            let d = detail.as_deref().unwrap_or_default().to_ascii_lowercase();
+            return n.contains("accessdenied")
+                || n.contains("authfailed")
+                || n.contains("notauthorized")
+                || n.contains("interactiveauthorizationrequired")
+                || d.contains("not authorized")
+                || d.contains("access denied");
+        }
+        false
+    }
+
+    async fn call_logind_inhibit(
         conn: &Connection,
         owner: &str,
-    ) -> Option<zbus::zvariant::OwnedFd> {
-        let reply = timeout(
+        what: &str,
+        why: &str,
+        mode: &str,
+    ) -> std::result::Result<zbus::zvariant::OwnedFd, Option<zbus::Error>> {
+        let reply = match timeout(
             INHIBIT_LIMIT,
             conn.call_method(
                 Some(owner),
                 LOGIN_PATH,
                 Some(MANAGER),
                 "Inhibit",
-                &(
-                    "sleep",
-                    "Aurora",
-                    "Release controller intercept and quiesce input",
-                    "delay",
-                ),
+                &(what, "Aurora", why, mode),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(err)) => return Err(Some(err)),
+            Err(_) => return Err(None),
+        };
+        if reply.header().sender().map(|s| s.as_str()) != Some(owner) {
+            return Err(None);
+        }
+        reply
+            .body()
+            .deserialize::<zbus::zvariant::OwnedFd>()
+            .map_err(|e| Some(e.into()))
+    }
+
+    async fn acquire_delay_inhibitor(
+        conn: &Connection,
+        owner: &str,
+    ) -> Option<zbus::zvariant::OwnedFd> {
+        call_logind_inhibit(
+            conn,
+            owner,
+            "sleep",
+            "Release controller intercept and quiesce input",
+            "delay",
+        )
+        .await
+        .ok()
+    }
+
+    async fn acquire_keepalive_inhibitor(
+        conn: &Connection,
+        owner: &str,
+        what: KeepAliveWhat,
+        why: &str,
+    ) -> Option<zbus::zvariant::OwnedFd> {
+        let why = if why.trim().is_empty() {
+            "Aurora power keep-alive"
+        } else {
+            why
+        };
+        match call_logind_inhibit(conn, owner, what.as_logind_what(), why, "block").await {
+            Ok(fd) => Some(fd),
+            Err(Some(err))
+                if what == KeepAliveWhat::IdleAndSleep && is_polkit_access_denied(&err) =>
+            {
+                // Odin 3 Polkit allows `inhibit-block-idle` unconditionally even outside
+                // an active seat; gracefully fall back from `idle:sleep` to `idle`.
+                tracing::warn!(
+                    "aurora-resume: logind Inhibit(idle:sleep, block) denied by Polkit; falling back to idle"
+                );
+                call_logind_inhibit(conn, owner, KeepAliveWhat::Idle.as_logind_what(), why, "block")
+                    .await
+                    .ok()
+            }
+            Err(_) => None,
+        }
+    }
+
+    async fn acquire_kde_session_inhibit(why: &str) -> Option<(Connection, u32)> {
+        let addr = env::var("DBUS_SESSION_BUS_ADDRESS").ok()?;
+        if addr.trim().is_empty() {
+            return None;
+        }
+        let builder = Builder::address(addr.as_str())
+            .ok()?
+            .auth_mechanism(zbus::AuthMechanism::External);
+        let conn = timeout(INHIBIT_LIMIT, builder.build()).await.ok()?.ok()?;
+        let reply = timeout(
+            INHIBIT_LIMIT,
+            conn.call_method(
+                Some(KDE_INHIBIT_SERVICE),
+                KDE_INHIBIT_PATH,
+                Some(KDE_INHIBIT_SERVICE),
+                "Inhibit",
+                &("Aurora", why),
             ),
         )
         .await
         .ok()?
         .ok()?;
-        if reply.header().sender().map(|s| s.as_str()) != Some(owner) {
-            return None;
-        }
-        reply.body().deserialize::<zbus::zvariant::OwnedFd>().ok()
+        let cookie = reply.body().deserialize::<u32>().ok()?;
+        Some((conn, cookie))
+    }
+
+    async fn release_kde_session_inhibit(handle: (Connection, u32)) {
+        let (conn, cookie) = handle;
+        let _ = timeout(
+            INHIBIT_LIMIT,
+            conn.call_method(
+                Some(KDE_INHIBIT_SERVICE),
+                KDE_INHIBIT_PATH,
+                Some(KDE_INHIBIT_SERVICE),
+                "UnInhibit",
+                &(cookie,),
+            ),
+        )
+        .await;
     }
 
     type Result<T> = zbus::Result<T>;
@@ -531,20 +720,25 @@ mod live {
         async fn open(endpoint: &Endpoint) -> Result<Self> {
             // Do not trust an inherited DBUS_SYSTEM_BUS_ADDRESS or auto-activate
             // a missing service. Only ever query the already verified unique name.
-            let (builder, expected_uid) = match endpoint {
+            let (builder, expected_uid, use_inhibitor, allow_session_power_inhibit) = match endpoint {
                 Endpoint::System => (
                     Builder::address("unix:path=/run/dbus/system_bus_socket")?
                         .auth_mechanism(zbus::AuthMechanism::External),
                     0,
+                    true,
+                    true,
                 ),
                 #[cfg(test)]
                 Endpoint::Private {
                     address,
                     expected_uid,
+                    use_inhibitor,
                 } => (
                     Builder::address(address.as_str())?
                         .auth_mechanism(zbus::AuthMechanism::Anonymous),
                     *expected_uid,
+                    *use_inhibitor,
+                    false,
                 ),
             };
             let conn = builder.build().await?;
@@ -591,7 +785,6 @@ mod live {
             }
             let value: zbus::zvariant::OwnedValue = reply.body().deserialize()?;
             let preparing = bool::try_from(value).map_err(|_| unavailable())?;
-            let use_inhibitor = matches!(endpoint, Endpoint::System);
             let inhibitor = if use_inhibitor && !preparing {
                 acquire_delay_inhibitor(&conn, owner.as_str()).await
             } else {
@@ -604,7 +797,11 @@ mod live {
                 preparing,
                 saw_prepare: false,
                 use_inhibitor,
+                allow_session_power_inhibit,
                 inhibitor,
+                keepalive_inhibitor: None,
+                keepalive_applied: None,
+                kde_inhibit: None,
             };
             loop {
                 let msg = session.read().await?;
@@ -629,6 +826,50 @@ mod live {
             if self.use_inhibitor && self.inhibitor.is_none() {
                 self.inhibitor = acquire_delay_inhibitor(&self.conn, self.owner.as_str()).await;
             }
+        }
+
+        async fn release_keepalive(&mut self) {
+            self.keepalive_inhibitor = None;
+            self.keepalive_applied = None;
+            if let Some(kde) = self.kde_inhibit.take() {
+                release_kde_session_inhibit(kde).await;
+            }
+        }
+
+        async fn sync_keepalive(&mut self, req: &KeepAliveRequest) {
+            if !self.use_inhibitor {
+                return;
+            }
+            if !req.active {
+                if self.keepalive_inhibitor.is_some()
+                    || self.kde_inhibit.is_some()
+                    || self.keepalive_applied.is_some()
+                {
+                    self.release_keepalive().await;
+                }
+                return;
+            }
+            if self.keepalive_applied.as_ref() == Some(req) && self.keepalive_inhibitor.is_some() {
+                return;
+            }
+            let new_fd =
+                acquire_keepalive_inhibitor(&self.conn, self.owner.as_str(), req.what, &req.reason)
+                    .await;
+            // Drop old handle only after acquiring replacement so there is no unguarded gap.
+            self.keepalive_inhibitor = new_fd;
+            if self.allow_session_power_inhibit {
+                let prev_kde = self.kde_inhibit.take();
+                let why = if req.reason.trim().is_empty() {
+                    "Aurora power keep-alive"
+                } else {
+                    req.reason.as_str()
+                };
+                self.kde_inhibit = acquire_kde_session_inhibit(why).await;
+                if let Some(prev) = prev_kde {
+                    release_kde_session_inhibit(prev).await;
+                }
+            }
+            self.keepalive_applied = Some(req.clone());
         }
 
         async fn read(&mut self) -> Result<Message> {

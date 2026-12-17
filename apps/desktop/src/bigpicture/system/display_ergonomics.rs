@@ -10,6 +10,8 @@
 //!   a Chinese notice whenever HDR is active.
 
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Default hardware `max_brightness` for the AYN Odin 3 DSI panel.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -42,7 +44,6 @@ pub(crate) const HDR_NIGHT_MODE_BYPASS_NOTICE: &str =
 /// Computes the minimum safe non-zero backlight floor (`>= 1%` of
 /// `max_brightness`, e.g. `41` for `max_brightness = 4095`) so the physical
 /// DSI panel never blacks out at `0%` UI brightness.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) const fn safe_min_visible_floor(max_brightness: u32) -> u32 {
     if max_brightness == 0 {
         return 0;
@@ -368,6 +369,568 @@ impl NightModeConfig {
     }
 }
 
+// ============================================================================
+// Frozen Power Sleep Policy, Runtime Keep-Alive Decision & Zero-DPMS Idle / Battery Guards
+// ============================================================================
+
+/// Frozen JSON config filename under `client::store::config_dir()` (Contract 1).
+pub(crate) const POWER_SLEEP_POLICY_FILENAME: &str = "power_sleep_policy.json";
+/// Current schema version for `power_sleep_policy.json`.
+pub(crate) const POWER_SLEEP_POLICY_VERSION: u32 = 1;
+/// Upper clamp for sleep / dim timeout minutes (`0` = Never, `1..=240` mins).
+pub(crate) const POWER_SLEEP_MAX_MINS: u16 = 240;
+/// `egui::Context` temp key bumped by `Settings -> Power` on every save.
+pub(crate) const POWER_SLEEP_POLICY_REV_CTX_KEY: &str = "aurora_power_sleep_policy_rev";
+/// `egui::Context` temp key publishing live keep-alive status string for `Settings -> Power`.
+pub(crate) const SLEEP_INHIBIT_STATUS_CTX_KEY: &str = "aurora_sleep_inhibit_status";
+/// Runtime environment override for `inhibit_what` (`idle` or `idle:sleep`).
+pub(crate) const KEEPALIVE_INHIBIT_WHAT_ENV: &str = "AURORA_KEEPALIVE_INHIBIT_WHAT";
+
+const MAX_POLICY_FILE_BYTES: u64 = 64 * 1024;
+const POLICY_MTIME_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const CRITICAL_BATTERY_COUNTDOWN_SECS: u64 = 15;
+
+/// Extensible `systemd-logind` inhibit scope for Aurora's keep-alive lock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum KeepAliveWhat {
+    #[default]
+    #[serde(rename = "idle:sleep", alias = "idle_and_sleep")]
+    IdleAndSleep,
+    #[serde(rename = "idle")]
+    Idle,
+}
+
+impl KeepAliveWhat {
+    pub(crate) const fn as_logind_what(self) -> &'static str {
+        match self {
+            Self::IdleAndSleep => "idle:sleep",
+            Self::Idle => "idle",
+        }
+    }
+
+    pub(crate) fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "idle:sleep" | "idle_and_sleep" => Some(Self::IdleAndSleep),
+            "idle" => Some(Self::Idle),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn from_env_override() -> Option<Self> {
+        std::env::var(KEEPALIVE_INHIBIT_WHAT_ENV)
+            .ok()
+            .as_deref()
+            .and_then(Self::parse_str)
+    }
+}
+
+fn default_policy_version() -> u32 {
+    POWER_SLEEP_POLICY_VERSION
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_battery_sleep_mins() -> u16 {
+    15
+}
+
+fn default_battery_dim_mins() -> u16 {
+    5
+}
+
+/// Frozen `power_sleep_policy.json` schema shared between `Settings -> Power` and runtime keep-alive.
+/// `0` means `"Never sleep"` / `"Never dim"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct PowerSleepPolicy {
+    #[serde(default = "default_policy_version")]
+    pub version: u32,
+    pub ac_sleep_mins: u16,
+    #[serde(default = "default_battery_sleep_mins")]
+    pub battery_sleep_mins: u16,
+    pub ac_dim_mins: u16,
+    #[serde(default = "default_battery_dim_mins")]
+    pub battery_dim_mins: u16,
+    #[serde(default = "default_true")]
+    pub inhibit_during_activity: bool,
+    pub inhibit_what: KeepAliveWhat,
+}
+
+impl Default for PowerSleepPolicy {
+    fn default() -> Self {
+        Self {
+            version: POWER_SLEEP_POLICY_VERSION,
+            ac_sleep_mins: 0,
+            battery_sleep_mins: default_battery_sleep_mins(),
+            ac_dim_mins: 0,
+            battery_dim_mins: default_battery_dim_mins(),
+            inhibit_during_activity: true,
+            inhibit_what: KeepAliveWhat::IdleAndSleep,
+        }
+    }
+}
+
+impl PowerSleepPolicy {
+    pub(crate) const fn sanitized(self) -> Self {
+        let clamp = |v: u16| if v > POWER_SLEEP_MAX_MINS { POWER_SLEEP_MAX_MINS } else { v };
+        Self {
+            version: if self.version == 0 {
+                POWER_SLEEP_POLICY_VERSION
+            } else {
+                self.version
+            },
+            ac_sleep_mins: clamp(self.ac_sleep_mins),
+            battery_sleep_mins: clamp(self.battery_sleep_mins),
+            ac_dim_mins: clamp(self.ac_dim_mins),
+            battery_dim_mins: clamp(self.battery_dim_mins),
+            inhibit_during_activity: self.inhibit_during_activity,
+            inhibit_what: self.inhibit_what,
+        }
+    }
+
+    pub(crate) fn effective_what(self) -> KeepAliveWhat {
+        KeepAliveWhat::from_env_override().unwrap_or(self.inhibit_what)
+    }
+
+    pub(crate) const fn sleep_mins_for(self, on_ac: bool) -> u16 {
+        if on_ac {
+            self.ac_sleep_mins
+        } else {
+            self.battery_sleep_mins
+        }
+    }
+
+    pub(crate) const fn dim_mins_for(self, on_ac: bool) -> u16 {
+        if on_ac {
+            self.ac_dim_mins
+        } else {
+            self.battery_dim_mins
+        }
+    }
+
+    pub(crate) fn default_path() -> PathBuf {
+        client::store::config_dir().join(POWER_SLEEP_POLICY_FILENAME)
+    }
+
+    pub(crate) fn load_from_path(path: &Path) -> Self {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return Self::default();
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_POLICY_FILE_BYTES {
+            return Self::default();
+        }
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str::<Self>(&raw)
+            .map(Self::sanitized)
+            .unwrap_or_default()
+    }
+}
+
+/// Mtime + UI-revision aware cache for `power_sleep_policy.json` (zero frame-path disk churn).
+#[derive(Clone, Debug)]
+pub(crate) struct PowerSleepPolicyCache {
+    path: PathBuf,
+    last_mtime: Option<SystemTime>,
+    last_len: Option<u64>,
+    last_checked: Option<Instant>,
+    last_rev: u64,
+    policy: PowerSleepPolicy,
+}
+
+impl Default for PowerSleepPolicyCache {
+    fn default() -> Self {
+        Self::new(PowerSleepPolicy::default_path())
+    }
+}
+
+impl PowerSleepPolicyCache {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        let mut cache = Self {
+            path,
+            last_mtime: None,
+            last_len: None,
+            last_checked: None,
+            last_rev: 0,
+            policy: PowerSleepPolicy::default(),
+        };
+        cache.reload_now();
+        cache
+    }
+
+    fn reload_now(&mut self) {
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && meta.len() <= MAX_POLICY_FILE_BYTES
+        {
+            self.last_mtime = meta.modified().ok();
+            self.last_len = Some(meta.len());
+            self.policy = PowerSleepPolicy::load_from_path(&self.path);
+        } else {
+            self.last_mtime = None;
+            self.last_len = None;
+            self.policy = PowerSleepPolicy::default();
+        }
+    }
+
+    /// Return the current policy, reloading immediately when `ctx_rev` advances
+    /// or `force` is set, and otherwise polling file mtime at most every 5 seconds.
+    pub(crate) fn get_or_reload(&mut self, now: Instant, ctx_rev: u64, force: bool) -> PowerSleepPolicy {
+        let rev_changed = ctx_rev != self.last_rev;
+        if force || rev_changed {
+            self.last_rev = ctx_rev;
+            self.last_checked = Some(now);
+            self.reload_now();
+            return self.policy;
+        }
+        let due = self
+            .last_checked
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= POLICY_MTIME_POLL_INTERVAL);
+        if due {
+            self.last_checked = Some(now);
+            let meta = std::fs::symlink_metadata(&self.path).ok();
+            let (mtime, len) = match meta {
+                Some(m) if !m.file_type().is_symlink() && m.is_file() => {
+                    (m.modified().ok(), Some(m.len()))
+                }
+                _ => (None, None),
+            };
+            if mtime != self.last_mtime || len != self.last_len {
+                self.reload_now();
+            }
+        }
+        self.policy
+    }
+}
+
+/// Live inputs to [`evaluate_keepalive`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeepAliveInput {
+    pub on_ac: bool,
+    pub active_download: bool,
+    pub active_game: bool,
+    pub idle_secs: u64,
+    pub manual_sleep_releasing: bool,
+}
+
+/// Primary reason why Aurora is holding (or releasing) its runtime sleep inhibitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeepAliveReason {
+    ActiveGame,
+    ActiveDownload,
+    PolicyNeverSleep,
+    PolicyGraceWindow,
+    Inactive,
+}
+
+/// Evaluated runtime keep-alive decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KeepAliveDecision {
+    pub active: bool,
+    pub what: KeepAliveWhat,
+    pub reason: KeepAliveReason,
+}
+
+impl KeepAliveDecision {
+    pub(crate) const fn logind_why(self) -> &'static str {
+        match self.reason {
+            KeepAliveReason::ActiveGame => "Game running in Aurora",
+            KeepAliveReason::ActiveDownload => "Download or install active in Aurora",
+            KeepAliveReason::PolicyNeverSleep => "Aurora power policy set to Never sleep",
+            KeepAliveReason::PolicyGraceWindow => "Aurora idle sleep timer active",
+            KeepAliveReason::Inactive => "Idle",
+        }
+    }
+
+    pub(crate) fn status_summary(self, on_ac: bool) -> String {
+        let power_src = if on_ac { "AC" } else { "Battery" };
+        let what = self.what.as_logind_what();
+        match self.reason {
+            KeepAliveReason::ActiveGame => format!("Active ({what}) · Game running"),
+            KeepAliveReason::ActiveDownload => format!("Active ({what}) · Download active"),
+            KeepAliveReason::PolicyNeverSleep => {
+                format!("Active ({what}) · {power_src} Never sleep")
+            }
+            KeepAliveReason::PolicyGraceWindow => {
+                format!("Active ({what}) · {power_src} timer active")
+            }
+            KeepAliveReason::Inactive => format!("Inactive · {power_src} sleep allowed"),
+        }
+    }
+}
+
+/// Pure decision matrix determining whether Aurora should hold its runtime
+/// keep-alive inhibitor (`idle:sleep` or `idle`, `block`).
+pub(crate) fn evaluate_keepalive(
+    policy: PowerSleepPolicy,
+    input: KeepAliveInput,
+) -> KeepAliveDecision {
+    let policy = policy.sanitized();
+    let what = policy.effective_what();
+    if input.manual_sleep_releasing {
+        return KeepAliveDecision {
+            active: false,
+            what,
+            reason: KeepAliveReason::Inactive,
+        };
+    }
+    if policy.inhibit_during_activity && input.active_game {
+        return KeepAliveDecision {
+            active: true,
+            what,
+            reason: KeepAliveReason::ActiveGame,
+        };
+    }
+    if policy.inhibit_during_activity && input.active_download {
+        return KeepAliveDecision {
+            active: true,
+            what,
+            reason: KeepAliveReason::ActiveDownload,
+        };
+    }
+    let sleep_mins = policy.sleep_mins_for(input.on_ac);
+    if sleep_mins == 0 {
+        return KeepAliveDecision {
+            active: true,
+            what,
+            reason: KeepAliveReason::PolicyNeverSleep,
+        };
+    }
+    let timeout_secs = u64::from(sleep_mins).saturating_mul(60);
+    if input.idle_secs < timeout_secs {
+        KeepAliveDecision {
+            active: true,
+            what,
+            reason: KeepAliveReason::PolicyGraceWindow,
+        }
+    } else {
+        KeepAliveDecision {
+            active: false,
+            what,
+            reason: KeepAliveReason::Inactive,
+        }
+    }
+}
+
+/// Action emitted by [`IdlePowerState::tick`] (strictly zero-DPMS: dim uses
+/// `logind SetBrightness` >= [`safe_min_visible_floor`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdlePowerAction {
+    None,
+    DimBacklight { target_raw: u32 },
+    RestoreBacklight { target_raw: u32 },
+    TriggerAutoSleep,
+}
+
+/// Portable zero-DPMS idle dim & auto-sleep state machine driven by input activity.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IdlePowerState {
+    last_activity: Instant,
+    dimmed_from_raw: Option<u32>,
+    sleep_triggered: bool,
+}
+
+impl IdlePowerState {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            last_activity: now,
+            dimmed_from_raw: None,
+            sleep_triggered: false,
+        }
+    }
+
+    pub(crate) fn idle_secs(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.last_activity).as_secs()
+    }
+
+    /// Record user input (gamepad, touch, pointer, keyboard). If the panel was
+    /// dimmed by the idle timer, returns `RestoreBacklight { target_raw }`.
+    pub(crate) fn on_user_activity(&mut self, now: Instant) -> IdlePowerAction {
+        self.last_activity = now;
+        self.sleep_triggered = false;
+        if let Some(prev_raw) = self.dimmed_from_raw.take() {
+            IdlePowerAction::RestoreBacklight {
+                target_raw: prev_raw,
+            }
+        } else {
+            IdlePowerAction::None
+        }
+    }
+
+    /// Reset idle timer after system wake so a freshly woken device never immediately re-sleeps.
+    pub(crate) fn on_wake(&mut self, now: Instant) {
+        self.last_activity = now;
+        self.dimmed_from_raw = None;
+        self.sleep_triggered = false;
+    }
+
+    /// Evaluate idle dim and auto-sleep timers. Never emits DPMS toggles;
+    /// `DimBacklight` always clamps `target_raw >= safe_min_visible_floor(max_brightness)`.
+    pub(crate) fn tick(
+        &mut self,
+        now: Instant,
+        policy: PowerSleepPolicy,
+        on_ac: bool,
+        activity_inhibited: bool,
+        current_raw_brightness: Option<u32>,
+        max_brightness: u32,
+    ) -> IdlePowerAction {
+        let policy = policy.sanitized();
+        if activity_inhibited {
+            return self.on_user_activity(now);
+        }
+        let idle_secs = self.idle_secs(now);
+        let sleep_mins = policy.sleep_mins_for(on_ac);
+        if sleep_mins > 0
+            && !self.sleep_triggered
+            && idle_secs >= u64::from(sleep_mins).saturating_mul(60)
+        {
+            self.sleep_triggered = true;
+            return IdlePowerAction::TriggerAutoSleep;
+        }
+        let dim_mins = policy.dim_mins_for(on_ac);
+        if dim_mins > 0
+            && self.dimmed_from_raw.is_none()
+            && max_brightness > 0
+            && idle_secs >= u64::from(dim_mins).saturating_mul(60)
+        {
+            let floor = safe_min_visible_floor(max_brightness);
+            if let Some(cur) = current_raw_brightness
+                && cur > floor
+            {
+                self.dimmed_from_raw = Some(cur);
+                return IdlePowerAction::DimBacklight { target_raw: floor };
+            }
+        }
+        IdlePowerAction::None
+    }
+}
+
+/// Discharging low-battery toast tiers (15% / 10% / 5%).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BatteryAlertLevel {
+    Low15,
+    VeryLow10,
+    Critical5,
+}
+
+/// Actions emitted by [`BatteryGuard::update`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BatteryAlertAction {
+    None,
+    Toast(BatteryAlertLevel),
+    StartCriticalCountdown { secs_remaining: u8 },
+    CancelCriticalCountdown,
+    TriggerCriticalSleep,
+}
+
+/// Hysteresis low-battery alert & 15-second cancellable critical-battery sleep guard.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BatteryGuard {
+    notified_15: bool,
+    notified_10: bool,
+    notified_5: bool,
+    countdown_started_at: Option<Instant>,
+    cancelled_this_discharge: bool,
+    triggered_this_discharge: bool,
+}
+
+impl BatteryGuard {
+    /// Cancel an active critical-battery sleep countdown for the current discharge cycle.
+    pub(crate) fn cancel_countdown(&mut self) -> bool {
+        if self.countdown_started_at.take().is_some() {
+            self.cancelled_this_discharge = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn countdown_remaining_secs(&self, now: Instant) -> Option<u8> {
+        let started = self.countdown_started_at?;
+        let elapsed = now.saturating_duration_since(started).as_secs();
+        Some(CRITICAL_BATTERY_COUNTDOWN_SECS.saturating_sub(elapsed) as u8)
+    }
+
+    /// Evaluate battery percentage & discharging status with hysteresis.
+    pub(crate) fn update(
+        &mut self,
+        now: Instant,
+        percent: Option<u8>,
+        discharging: bool,
+    ) -> BatteryAlertAction {
+        let Some(pct) = percent else {
+            return BatteryAlertAction::None;
+        };
+        if !discharging {
+            self.notified_15 = false;
+            self.notified_10 = false;
+            self.notified_5 = false;
+            self.cancelled_this_discharge = false;
+            self.triggered_this_discharge = false;
+            if self.countdown_started_at.take().is_some() {
+                return BatteryAlertAction::CancelCriticalCountdown;
+            }
+            return BatteryAlertAction::None;
+        }
+        // Hysteresis reset if fuel gauge rebounds above threshold + 5%.
+        if pct >= 20 {
+            self.notified_15 = false;
+        }
+        if pct >= 15 {
+            self.notified_10 = false;
+        }
+        if pct >= 10 {
+            self.notified_5 = false;
+            self.cancelled_this_discharge = false;
+            self.triggered_this_discharge = false;
+            if self.countdown_started_at.take().is_some() {
+                return BatteryAlertAction::CancelCriticalCountdown;
+            }
+        }
+
+        if pct <= 5 {
+            if !self.notified_5 {
+                self.notified_5 = true;
+                self.notified_10 = true;
+                self.notified_15 = true;
+                return BatteryAlertAction::Toast(BatteryAlertLevel::Critical5);
+            }
+            if !self.cancelled_this_discharge && !self.triggered_this_discharge {
+                if let Some(started) = self.countdown_started_at {
+                    if now.saturating_duration_since(started).as_secs()
+                        >= CRITICAL_BATTERY_COUNTDOWN_SECS
+                    {
+                        self.countdown_started_at = None;
+                        self.triggered_this_discharge = true;
+                        return BatteryAlertAction::TriggerCriticalSleep;
+                    }
+                } else {
+                    self.countdown_started_at = Some(now);
+                    return BatteryAlertAction::StartCriticalCountdown {
+                        secs_remaining: CRITICAL_BATTERY_COUNTDOWN_SECS as u8,
+                    };
+                }
+            }
+            return BatteryAlertAction::None;
+        }
+        if pct <= 10 && !self.notified_10 {
+            self.notified_10 = true;
+            self.notified_15 = true;
+            return BatteryAlertAction::Toast(BatteryAlertLevel::VeryLow10);
+        }
+        if pct <= 15 && !self.notified_15 {
+            self.notified_15 = true;
+            return BatteryAlertAction::Toast(BatteryAlertLevel::Low15);
+        }
+        BatteryAlertAction::None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,5 +1007,203 @@ mod tests {
         let decoded: NightModeConfig =
             serde_json::from_str(&json).expect("deserialize NightModeConfig");
         assert_eq!(decoded, cfg);
+    }
+
+    #[test]
+    fn power_sleep_policy_decision_matrix_ac_battery_activity_and_manual_drop() {
+        let mut policy = PowerSleepPolicy {
+            version: 1,
+            ac_sleep_mins: 0,
+            battery_sleep_mins: 15,
+            ac_dim_mins: 0,
+            battery_dim_mins: 5,
+            inhibit_during_activity: true,
+            inhibit_what: KeepAliveWhat::IdleAndSleep,
+        };
+
+        // AC Never sleep -> active keep-alive even when idle for hours.
+        let ac_never = evaluate_keepalive(
+            policy,
+            KeepAliveInput {
+                on_ac: true,
+                active_download: false,
+                active_game: false,
+                idle_secs: 7200,
+                manual_sleep_releasing: false,
+            },
+        );
+        assert!(ac_never.active);
+        assert_eq!(ac_never.reason, KeepAliveReason::PolicyNeverSleep);
+        assert_eq!(ac_never.what, KeepAliveWhat::IdleAndSleep);
+
+        // Battery finite 15m timeout: active during grace window (< 900s), inactive at >= 900s.
+        let bat_grace = evaluate_keepalive(
+            policy,
+            KeepAliveInput {
+                on_ac: false,
+                active_download: false,
+                active_game: false,
+                idle_secs: 899,
+                manual_sleep_releasing: false,
+            },
+        );
+        assert!(bat_grace.active);
+        assert_eq!(bat_grace.reason, KeepAliveReason::PolicyGraceWindow);
+
+        let bat_expired = evaluate_keepalive(
+            policy,
+            KeepAliveInput {
+                on_ac: false,
+                active_download: false,
+                active_game: false,
+                idle_secs: 900,
+                manual_sleep_releasing: false,
+            },
+        );
+        assert!(!bat_expired.active);
+        assert_eq!(bat_expired.reason, KeepAliveReason::Inactive);
+
+        // Active download or game overrides expired battery timeout, then releases back on finish.
+        let bat_dl = evaluate_keepalive(
+            policy,
+            KeepAliveInput {
+                on_ac: false,
+                active_download: true,
+                active_game: false,
+                idle_secs: 3600,
+                manual_sleep_releasing: false,
+            },
+        );
+        assert!(bat_dl.active);
+        assert_eq!(bat_dl.reason, KeepAliveReason::ActiveDownload);
+
+        let bat_game = evaluate_keepalive(
+            policy,
+            KeepAliveInput {
+                on_ac: false,
+                active_download: false,
+                active_game: true,
+                idle_secs: 3600,
+                manual_sleep_releasing: false,
+            },
+        );
+        assert!(bat_game.active);
+        assert_eq!(bat_game.reason, KeepAliveReason::ActiveGame);
+
+        // Manual sleep releasing ALWAYS yields immediately even with AC Never sleep + active game.
+        let manual = evaluate_keepalive(
+            policy,
+            KeepAliveInput {
+                on_ac: true,
+                active_download: true,
+                active_game: true,
+                idle_secs: 0,
+                manual_sleep_releasing: true,
+            },
+        );
+        assert!(!manual.active);
+        assert_eq!(manual.reason, KeepAliveReason::Inactive);
+
+        // Clamping 0..=240 and idle-only inhibit_what serde round-trip.
+        policy.ac_sleep_mins = 999;
+        policy.battery_dim_mins = 500;
+        policy.inhibit_what = KeepAliveWhat::Idle;
+        let sanitized = policy.sanitized();
+        assert_eq!(sanitized.ac_sleep_mins, POWER_SLEEP_MAX_MINS);
+        assert_eq!(sanitized.battery_dim_mins, POWER_SLEEP_MAX_MINS);
+        let raw = serde_json::to_string(&sanitized).unwrap();
+        let parsed: PowerSleepPolicy = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed, sanitized);
+    }
+
+    #[test]
+    fn idle_dim_uses_safe_visible_floor_without_dpms_and_restores_on_activity() {
+        let t0 = Instant::now();
+        let mut idle = IdlePowerState::new(t0);
+        let policy = PowerSleepPolicy {
+            battery_dim_mins: 5,
+            battery_sleep_mins: 15,
+            ..Default::default()
+        };
+
+        // Activity-inhibited never dims or sleeps.
+        assert_eq!(
+            idle.tick(
+                t0 + Duration::from_secs(1000),
+                policy,
+                false,
+                true,
+                Some(2048),
+                ODIN3_MAX_BRIGHTNESS,
+            ),
+            IdlePowerAction::None
+        );
+
+        // After 5m idle on battery, dims strictly to safe_min_visible_floor(4095) == 41.
+        let t_dim = t0 + Duration::from_secs(1000) + Duration::from_secs(5 * 60);
+        assert_eq!(
+            idle.tick(t_dim, policy, false, false, Some(2048), ODIN3_MAX_BRIGHTNESS),
+            IdlePowerAction::DimBacklight { target_raw: 41 }
+        );
+        // User activity restores exact pre-dim brightness.
+        assert_eq!(
+            idle.on_user_activity(t_dim + Duration::from_secs(1)),
+            IdlePowerAction::RestoreBacklight { target_raw: 2048 }
+        );
+        // After 15m idle on battery, emits TriggerAutoSleep once.
+        let t_sleep = t_dim + Duration::from_secs(1) + Duration::from_secs(15 * 60);
+        assert_eq!(
+            idle.tick(t_sleep, policy, false, false, Some(2048), ODIN3_MAX_BRIGHTNESS),
+            IdlePowerAction::TriggerAutoSleep
+        );
+        assert_eq!(
+            idle.tick(t_sleep + Duration::from_secs(5), policy, false, false, Some(2048), ODIN3_MAX_BRIGHTNESS),
+            IdlePowerAction::None
+        );
+    }
+
+    #[test]
+    fn battery_guard_hysteresis_and_cancellable_critical_countdown() {
+        let t0 = Instant::now();
+        let mut guard = BatteryGuard::default();
+        assert_eq!(guard.update(t0, Some(50), true), BatteryAlertAction::None);
+        assert_eq!(
+            guard.update(t0, Some(15), true),
+            BatteryAlertAction::Toast(BatteryAlertLevel::Low15)
+        );
+        assert_eq!(guard.update(t0, Some(15), true), BatteryAlertAction::None);
+        assert_eq!(
+            guard.update(t0, Some(10), true),
+            BatteryAlertAction::Toast(BatteryAlertLevel::VeryLow10)
+        );
+        assert_eq!(
+            guard.update(t0, Some(5), true),
+            BatteryAlertAction::Toast(BatteryAlertLevel::Critical5)
+        );
+        assert_eq!(
+            guard.update(t0 + Duration::from_secs(1), Some(5), true),
+            BatteryAlertAction::StartCriticalCountdown { secs_remaining: 15 }
+        );
+        assert!(guard.cancel_countdown());
+        // Once cancelled, does not re-trigger during the same discharge cycle.
+        assert_eq!(
+            guard.update(t0 + Duration::from_secs(30), Some(4), true),
+            BatteryAlertAction::None
+        );
+        // Plugging in resets discharge cycle state.
+        assert_eq!(guard.update(t0 + Duration::from_secs(31), Some(4), false), BatteryAlertAction::None);
+        assert_eq!(
+            guard.update(t0 + Duration::from_secs(32), Some(5), true),
+            BatteryAlertAction::Toast(BatteryAlertLevel::Critical5)
+        );
+        let start_t = t0 + Duration::from_secs(33);
+        assert_eq!(
+            guard.update(start_t, Some(5), true),
+            BatteryAlertAction::StartCriticalCountdown { secs_remaining: 15 }
+        );
+        assert_eq!(
+            guard.update(start_t + Duration::from_secs(15), Some(5), true),
+            BatteryAlertAction::TriggerCriticalSleep
+        );
     }
 }

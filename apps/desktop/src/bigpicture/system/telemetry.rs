@@ -220,6 +220,33 @@ impl SystemStatus {
             if details.fault || details.low || percent.is_some_and(|p| p <= 15))
     }
 
+    /// Returns `true` when the system battery is explicitly discharging.
+    pub(crate) fn battery_discharging(&self) -> bool {
+        matches!(
+            self.health.battery,
+            Battery::Present {
+                charge: Charge::Discharging,
+                ..
+            }
+        )
+    }
+
+    /// Best-effort AC vs battery power source classification from live battery telemetry.
+    pub(crate) fn on_ac_power(&self) -> Option<bool> {
+        match self.health.battery {
+            Battery::Absent => Some(true),
+            Battery::Present {
+                charge: Charge::Charging | Charge::Full | Charge::Stopped,
+                ..
+            } => Some(true),
+            Battery::Present {
+                charge: Charge::Discharging,
+                ..
+            } => Some(false),
+            Battery::Unknown | Battery::Present { charge: Charge::Unknown, .. } => None,
+        }
+    }
+
     /// Uncertain telemetry never resembles a full or actively charging pack.
     pub(crate) fn battery_badge(&self, bolt: &str) -> Option<String> {
         let (pct, charge) = match self.health.battery {

@@ -974,6 +974,11 @@ fn read_sysfs_u32(path: &str) -> Option<u32> {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn read_odin3_dsi_backlight_snapshot() -> Option<PreSleepBacklightSnapshot> {
+    read_odin3_dsi_backlight()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn read_odin3_dsi_backlight() -> Option<PreSleepBacklightSnapshot> {
     let raw = read_sysfs_u32(&format!("{ODIN3_DSI_BACKLIGHT_SYSFS_DIR}/brightness"))?;
     let max = read_sysfs_u32(&format!("{ODIN3_DSI_BACKLIGHT_SYSFS_DIR}/max_brightness"))?;
@@ -1080,11 +1085,98 @@ pub(crate) fn plan_post_wake_refresh_reassert(
     (live != Some(expected)).then_some(expected)
 }
 
+/// Parse `pactl list short sink-inputs` output (`<id>\t<sink_id>\t...`) and return
+/// sink-input IDs that are not routed to `default_sink_id` (or all active inputs when
+/// `default_sink_id` is unknown) so post-wake recovery can re-route orphaned streams.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn parse_pactl_sink_inputs_to_recover(
+    default_sink_id: Option<u32>,
+    pactl_short_list: &str,
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    for line in pactl_short_list.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(id) = cols.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let sink_id = cols.next().and_then(|s| s.parse::<u32>().ok());
+        let needs_move = match (default_sink_id, sink_id) {
+            (Some(def), Some(cur)) => cur != def,
+            _ => true,
+        };
+        if needs_move {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// Best-effort post-wake PipeWire / PulseAudio sink unsuspend & orphaned sink-input
+/// re-routing (`pactl suspend-sink @DEFAULT_SINK@ 0` + `move-sink-input`).
+/// Pure argv commands, zero shell interpolation, zero DPMS toggles.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn reconcile_pipewire_audio_post_wake_linux() -> usize {
+    use std::process::Command;
+
+    let _ = Command::new("pactl")
+        .args(["suspend-sink", "@DEFAULT_SINK@", "0"])
+        .status();
+
+    let default_sink_name = Command::new("pactl")
+        .args(["get-default-sink"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
+
+    let default_sink_id = default_sink_name.as_deref().and_then(|name| {
+        let out = Command::new("pactl")
+            .args(["list", "short", "sinks"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        text.lines().find_map(|line| {
+            let mut cols = line.split_whitespace();
+            let id = cols.next()?.parse::<u32>().ok()?;
+            let sink_name = cols.next()?;
+            (sink_name == name).then_some(id)
+        })
+    });
+
+    let Some(inputs_out) = Command::new("pactl")
+        .args(["list", "short", "sink-inputs"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+    else {
+        return 0;
+    };
+
+    let target_sink = default_sink_name.as_deref().unwrap_or("@DEFAULT_SINK@");
+    let mut moved = 0usize;
+    for input_id in parse_pactl_sink_inputs_to_recover(default_sink_id, &inputs_out) {
+        if Command::new("pactl")
+            .args(["move-sink-input", &input_id.to_string(), target_sink])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            moved += 1;
+        }
+    }
+    moved
+}
+
 /// W06.07 zero-DPMS post-wake effects reconciler for Odin 3:
 /// 1. Restores DSI-1 backlight via `logind` `SetBrightness` if it dropped below
 ///    `BacklightCurve::safe_min_visible_floor(max)`.
 /// 2. Re-applies persisted `panel_refresh` target if `DSI-1` drifted across `s2idle`.
 /// 3. Re-asserts pre-sleep `ArmadaPowerProfile` if `org.armada.Power1.Profile` drifted.
+/// 4. Re-applies persisted `charge_limit.json` (zero `/run/vela-npu/power/` writes).
+/// 5. Unsuspends default PipeWire sink and re-routes orphaned `sink-inputs`.
 /// Never toggles DPMS (`ALLOW_USERLAND_DPMS_TOGGLE == false`) and never writes to
 /// `/run/vela-npu/power/`.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1103,7 +1195,7 @@ async fn reconcile_post_wake_effects_linux() {
         .armada_profile
         .or_else(armada_power::last_requested_profile);
 
-    let _ = tokio::time::timeout(Duration::from_millis(1200), tokio::task::spawn_blocking(move || {
+    let _ = tokio::time::timeout(Duration::from_millis(1600), tokio::task::spawn_blocking(move || {
         let mut backlight_restored = false;
         if let Some(live_bl) = read_odin3_dsi_backlight()
             && let Some(target_raw) =
@@ -1139,10 +1231,15 @@ async fn reconcile_post_wake_effects_linux() {
             }
         }
 
+        let charge_limit_reapplied = armada_power::apply_persisted_charge_limit_blocking();
+        let pipewire_inputs_recovered = reconcile_pipewire_audio_post_wake_linux();
+
         tracing::info!(
             backlight_restored,
             refresh_reapplied,
             armada_reasserted,
+            charge_limit_reapplied,
+            pipewire_inputs_recovered,
             dpms_toggles = 0usize,
             "Odin W06.07 post-wake effects reconciliation completed"
         );
@@ -2531,5 +2628,10 @@ mod tests {
             plan_post_wake_refresh_reassert(OdinRefreshRate::Hz60, None),
             Some(OdinRefreshRate::Hz60)
         );
+
+        // PipeWire post-wake orphaned sink-input parser.
+        let sample = "42\t55\t12\tPipeWire\tfloat32le 2ch 48000Hz\n43\t99\t13\tPipeWire\tfloat32le 2ch 48000Hz\n";
+        assert_eq!(parse_pactl_sink_inputs_to_recover(Some(55), sample), vec![43]);
+        assert_eq!(parse_pactl_sink_inputs_to_recover(None, sample), vec![42, 43]);
     }
 }

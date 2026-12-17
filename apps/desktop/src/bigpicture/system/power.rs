@@ -226,6 +226,65 @@ pub(crate) trait Bus {
     fn perform(&mut self, action: PowerAction) -> Result<(), Failure>;
 }
 
+/// Single entry returned by `org.freedesktop.login1.Manager.ListInhibitors`.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InhibitorEntry {
+    pub what: String,
+    pub who: String,
+    pub why: String,
+    pub mode: String,
+    pub uid: u32,
+    pub pid: u32,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl InhibitorEntry {
+    pub(crate) fn blocks_sleep(&self) -> bool {
+        self.mode.trim().eq_ignore_ascii_case("block")
+            && self
+                .what
+                .split(':')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("sleep"))
+    }
+
+    pub(crate) fn is_aurora_self(&self, self_pid: u32) -> bool {
+        self.who == "Aurora" && self.pid == self_pid
+    }
+}
+
+/// Resolve `CanSuspend` availability while ensuring Aurora's own `"Aurora"`
+/// keep-alive inhibitor never self-disables the Power Menu `Sleep` button.
+/// Only foreign blocking sleep inhibitors report `Blocked::Inhibited`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn resolve_suspend_inhibitor_availability(
+    can_suspend_raw: &str,
+    inhibitors: &[InhibitorEntry],
+    self_pid: u32,
+) -> Availability {
+    let base = capability_from_str(can_suspend_raw);
+    if base != Availability::Blocked(Blocked::Inhibited) {
+        return base;
+    }
+    let has_foreign_sleep_block = inhibitors
+        .iter()
+        .any(|entry| entry.blocks_sleep() && !entry.is_aurora_self(self_pid));
+    if has_foreign_sleep_block {
+        return Availability::Blocked(Blocked::Inhibited);
+    }
+    let has_own_sleep_block = inhibitors
+        .iter()
+        .any(|entry| entry.blocks_sleep() && entry.is_aurora_self(self_pid));
+    if !has_own_sleep_block {
+        return Availability::Blocked(Blocked::Inhibited);
+    }
+    if can_suspend_raw.trim().to_ascii_lowercase().starts_with("challenge") {
+        Availability::Challenge
+    } else {
+        Availability::Ready
+    }
+}
+
 /// Translate the `Can*` string returned by logind. Older logind only uses
 /// `na`/`yes`/`no`/`challenge`; newer versions add inhibitor states.
 pub(crate) fn capability_from_str(value: &str) -> Availability {
@@ -629,6 +688,7 @@ struct State {
     probe_seq: u64,
     probe_done: u64,
     gate: Gate,
+    pre_sleep_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for State {
@@ -641,6 +701,7 @@ impl Default for State {
             probe_seq: 0,
             probe_done: 0,
             gate: Gate::default(),
+            pre_sleep_hook: None,
         }
     }
 }
@@ -873,6 +934,13 @@ impl PowerMonitor {
         state.gate.resume = Some((input.clone(), current));
     }
 
+    /// Register a callback invoked immediately before `PowerAction::Sleep`
+    /// reaches `logind` so Aurora drops its own keep-alive block inhibitor first.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn set_pre_sleep_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        lock(&self.shared).pre_sleep_hook = Some(hook);
+    }
+
     #[cfg(test)]
     fn with_bus(bus: impl Bus + Send + 'static) -> Self {
         let monitor = Self {
@@ -976,6 +1044,14 @@ fn run(shared: Shared, mut bus: impl Bus) {
                 break job;
             }
         };
+        let pre_sleep_hook = if matches!(job, Job::Perform { action: PowerAction::Sleep, .. }) {
+            lock(&shared).pre_sleep_hook.clone()
+        } else {
+            None
+        };
+        if let Some(hook) = pre_sleep_hook {
+            hook();
+        }
         let gate = Arc::clone(&shared);
         let allowed = move |generation: u64| {
             let state = gate.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1402,7 +1478,20 @@ mod live {
                 let can_lock = lock_availability(connection, owner, std::process::id()).await?;
                 Ok(effective_availability(PowerAction::Lock, can_lock))
             }
-            PowerAction::Sleep => can(connection, owner, "CanSuspend").await.map(|value| capability_from_str(&value)),
+            PowerAction::Sleep => {
+                let raw = can(connection, owner, "CanSuspend").await?;
+                let avail = capability_from_str(&raw);
+                if avail == Availability::Blocked(Blocked::Inhibited) {
+                    if let Ok(inhibitors) = list_inhibitors(connection, owner).await {
+                        return Ok(resolve_suspend_inhibitor_availability(
+                            &raw,
+                            &inhibitors,
+                            std::process::id(),
+                        ));
+                    }
+                }
+                Ok(avail)
+            }
             PowerAction::Restart => can(connection, owner, "CanReboot").await.map(|value| capability_from_str(&value)),
             PowerAction::ShutDown => can(connection, owner, "CanPowerOff").await.map(|value| capability_from_str(&value)),
         }
@@ -1428,6 +1517,27 @@ mod live {
     async fn can(connection: &Connection, owner: &str, method: &str) -> Result<String, Failure> {
         let reply = call_verified(connection, owner, LOGIN_PATH, MANAGER, method, &()).await?;
         reply.body().deserialize().map_err(|_| Failure::Failed)
+    }
+
+    async fn list_inhibitors(
+        connection: &Connection,
+        owner: &str,
+    ) -> Result<Vec<InhibitorEntry>, Failure> {
+        let reply =
+            call_verified(connection, owner, LOGIN_PATH, MANAGER, "ListInhibitors", &()).await?;
+        let raw: Vec<(String, String, String, String, u32, u32)> =
+            reply.body().deserialize().map_err(|_| Failure::Failed)?;
+        Ok(raw
+            .into_iter()
+            .map(|(what, who, why, mode, uid, pid)| InhibitorEntry {
+                what,
+                who,
+                why,
+                mode,
+                uid,
+                pid,
+            })
+            .collect())
     }
 
     async fn get_session(connection: &Connection, owner: &str, pid: u32) -> Result<OwnedObjectPath, Failure> {
@@ -2300,5 +2410,97 @@ mod tests {
         ] {
             assert!(!is_forbidden_npu_power_path(allowed), "unexpectedly forbidden: {allowed}");
         }
+    }
+
+    #[test]
+    fn self_inhibitor_filter_allows_manual_sleep_and_blocks_foreign_inhibitors() {
+        let my_pid = 4242u32;
+        let aurora_own = InhibitorEntry {
+            what: "idle:sleep".into(),
+            who: "Aurora".into(),
+            why: "Aurora power policy set to Never sleep".into(),
+            mode: "block".into(),
+            uid: 1000,
+            pid: my_pid,
+        };
+        let aurora_delay = InhibitorEntry {
+            what: "sleep".into(),
+            who: "Aurora".into(),
+            why: "Release controller intercept".into(),
+            mode: "delay".into(),
+            uid: 1000,
+            pid: my_pid,
+        };
+        let foreign_sleep_block = InhibitorEntry {
+            what: "sleep".into(),
+            who: "systemd-update".into(),
+            why: "Firmware update in progress".into(),
+            mode: "block".into(),
+            uid: 0,
+            pid: 9999,
+        };
+        let foreign_idle_only = InhibitorEntry {
+            what: "idle".into(),
+            who: "media-player".into(),
+            why: "Video playback".into(),
+            mode: "block".into(),
+            uid: 1000,
+            pid: 8888,
+        };
+
+        // Aurora's own keep-alive block does NOT self-disable Power Menu Sleep.
+        assert_eq!(
+            resolve_suspend_inhibitor_availability(
+                "inhibitor-blocked",
+                &[aurora_own.clone(), aurora_delay.clone()],
+                my_pid
+            ),
+            Availability::Ready
+        );
+        assert_eq!(
+            resolve_suspend_inhibitor_availability(
+                "challenge-inhibitor-blocked",
+                &[aurora_own.clone()],
+                my_pid
+            ),
+            Availability::Challenge
+        );
+        // Foreign idle-only block does not block manual sleep either.
+        assert_eq!(
+            resolve_suspend_inhibitor_availability(
+                "inhibitor-blocked",
+                &[aurora_own.clone(), foreign_idle_only],
+                my_pid
+            ),
+            Availability::Ready
+        );
+        // Foreign sleep block MUST stay Blocked::Inhibited.
+        assert_eq!(
+            resolve_suspend_inhibitor_availability(
+                "inhibitor-blocked",
+                &[aurora_own, foreign_sleep_block],
+                my_pid
+            ),
+            Availability::Blocked(Blocked::Inhibited)
+        );
+        // Unknown inhibitor (empty list) stays conservatively Blocked::Inhibited.
+        assert_eq!(
+            resolve_suspend_inhibitor_availability("inhibitor-blocked", &[], my_pid),
+            Availability::Blocked(Blocked::Inhibited)
+        );
+
+        // Pre-sleep hook is invoked immediately before PowerAction::Sleep executes.
+        let bus = Fake::with([Availability::Ready; 4]);
+        let monitor = PowerMonitor::with_bus(bus);
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let hook_flag = Arc::clone(&hook_ran);
+        monitor.set_pre_sleep_hook(Arc::new(move || {
+            hook_flag.store(true, Ordering::Release);
+        }));
+        monitor.probe();
+        let _ = loaded(&monitor);
+        assert!(monitor.perform(PowerAction::Sleep));
+        let _ = settled(&monitor);
+        assert!(hook_ran.load(Ordering::Acquire));
     }
 }

@@ -806,6 +806,48 @@ pub fn cmd_set_hardware_charge_limit(
     Ok(cmd)
 }
 
+/// Persisted battery charge limit policy filename under `client::store::config_dir()`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) const CHARGE_LIMIT_FILENAME: &str = "charge_limit.json";
+
+/// Load a persisted [`ChargeLimitPolicy`] from `path`, refusing symlinks, oversized
+/// files, or any path under [`FORBIDDEN_NPU_PREFIX`].
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn load_charge_limit_policy_from_path(path: &Path) -> Option<ChargeLimitPolicy> {
+    if is_forbidden_npu_path(path) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 16 * 1024 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<ChargeLimitPolicy>(&raw)
+        .ok()
+        .map(ChargeLimitPolicy::sanitized)
+}
+
+/// Apply persisted `charge_limit.json` to `com.steampowered.SteamOSManager1` on cold boot
+/// or post-wake if the host battery exposes `charge_control_end_threshold`.
+/// Strictly read-only on `/run/vela-npu/power/`.
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_persisted_charge_limit_blocking() -> bool {
+    let path = client::store::config_dir().join(CHARGE_LIMIT_FILENAME);
+    let Some(policy) = load_charge_limit_policy_from_path(&path) else {
+        return false;
+    };
+    if !probe_system_charge_limit().supported {
+        return false;
+    }
+    let Ok(cmd) = cmd_set_hardware_charge_limit(policy.enabled, policy.threshold_pct) else {
+        return false;
+    };
+    let Ok(mut std_cmd) = cmd.to_std_command() else {
+        return false;
+    };
+    std_cmd.status().is_ok_and(|s| s.success())
+}
+
 /// Strip an optional D-Bus variant prefix (`v `) returned by `Properties.Get`.
 #[cfg(any(test, target_os = "linux"))]
 fn strip_busctl_variant_prefix(raw: &str) -> &str {

@@ -75,10 +75,11 @@ mod bigpicture {
 }
 mod odin_resume;
 
+use bigpicture::system::display_ergonomics::KeepAliveWhat;
 use futures_util::StreamExt;
 use odin_resume::{
     Action::{self, *},
-    Monitor, start_test,
+    KeepAliveRequest, Monitor, start_test, start_test_with_inhibitor,
 };
 use std::time::Duration;
 use tokio::{net::TcpListener, runtime::Handle, sync::mpsc, time::timeout};
@@ -373,6 +374,123 @@ async fn setup_preserves_cycle_before_awake_snapshot() {
     drop(monitor);
     peer.closed().await;
     test.stopped().await;
+}
+
+#[tokio::test]
+async fn dynamic_keepalive_inhibitor_acquires_and_releases() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let sock_path = tmp.path().join("logind-loopback.sock");
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let address = format!("unix:path={}", sock_path.display());
+    let (tx, mut actions) = mpsc::unbounded_channel();
+    let monitor = start_test_with_inhibitor(&Handle::current(), &address, UID, move |a| {
+        let _ = tx.send(a);
+    });
+
+    let (stream, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    let bus = timeout(
+        WAIT,
+        Builder::unix_stream(stream)
+            .server(Guid::generate())
+            .unwrap()
+            .auth_mechanism(AuthMechanism::Anonymous)
+            .p2p()
+            .build(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut messages = MessageStream::from(&bus);
+    let mut delay_rx: Option<tokio::net::UnixStream> = None;
+
+    // Complete setup handshake + initial delay inhibitor acquisition.
+    for _ in 0..12 {
+        let msg = timeout(WAIT, messages.next()).await.unwrap().unwrap().unwrap();
+        let h = msg.header();
+        let member = h.member().unwrap().as_str();
+        let reply = Message::method_return(&h).unwrap();
+        match member {
+            "Hello" => {
+                bus.send(&reply.sender(BUS).unwrap().build(&":1.42").unwrap()).await.unwrap();
+            }
+            "AddMatch" => {
+                bus.send(&reply.sender(BUS).unwrap().build(&()).unwrap()).await.unwrap();
+            }
+            "GetNameOwner" => {
+                bus.send(&reply.sender(BUS).unwrap().build(&OWNER).unwrap()).await.unwrap();
+            }
+            "GetConnectionUnixUser" => {
+                bus.send(&reply.sender(BUS).unwrap().build(&UID).unwrap()).await.unwrap();
+            }
+            "GetConnectionUnixProcessID" => {
+                bus.send(&reply.sender(BUS).unwrap().build(&707u32).unwrap()).await.unwrap();
+            }
+            "Get" => {
+                bus.send(&reply.sender(OWNER).unwrap().build(&Value::from(false)).unwrap())
+                    .await
+                    .unwrap();
+            }
+            "Inhibit" => {
+                let (what, who, _why, mode): (String, String, String, String) =
+                    msg.body().deserialize().unwrap();
+                assert_eq!(what, "sleep");
+                assert_eq!(who, "Aurora");
+                assert_eq!(mode, "delay");
+                let (rx_std, tx_std) = std::os::unix::net::UnixStream::pair().unwrap();
+                rx_std.set_nonblocking(true).unwrap();
+                delay_rx = Some(tokio::net::UnixStream::from_std(rx_std).unwrap());
+                let fd = zbus::zvariant::OwnedFd::from(std::os::fd::OwnedFd::from(tx_std));
+                bus.send(&reply.sender(OWNER).unwrap().build(&fd).unwrap()).await.unwrap();
+                break;
+            }
+            other => panic!("unexpected setup method {other}"),
+        }
+    }
+    let delay_rx = delay_rx.expect("expected initial delay inhibitor");
+
+    // 1. Dynamically acquire keep-alive block inhibitor ("idle:sleep", "Aurora", ..., "block").
+    monitor.set_keepalive(KeepAliveRequest {
+        active: true,
+        what: KeepAliveWhat::IdleAndSleep,
+        reason: "Download or install active in Aurora".into(),
+    });
+    let msg = timeout(WAIT, messages.next()).await.unwrap().unwrap().unwrap();
+    let h = msg.header();
+    assert_eq!(h.member().unwrap().as_str(), "Inhibit");
+    assert_eq!(h.destination().unwrap().as_str(), OWNER);
+    let (what, who, why, mode): (String, String, String, String) =
+        msg.body().deserialize().unwrap();
+    assert_eq!(what, "idle:sleep");
+    assert_eq!(who, "Aurora");
+    assert_eq!(why, "Download or install active in Aurora");
+    assert_eq!(mode, "block");
+    let (ka_rx_std, ka_tx_std) = std::os::unix::net::UnixStream::pair().unwrap();
+    ka_rx_std.set_nonblocking(true).unwrap();
+    let ka_rx = tokio::net::UnixStream::from_std(ka_rx_std).unwrap();
+    let ka_fd = zbus::zvariant::OwnedFd::from(std::os::fd::OwnedFd::from(ka_tx_std));
+    let reply = Message::method_return(&h).unwrap().sender(OWNER).unwrap().build(&ka_fd).unwrap();
+    bus.send(&reply).await.unwrap();
+
+    // Verify keep-alive fd is held open while active.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let mut buf = [0u8; 8];
+    assert_eq!(
+        ka_rx.try_read(&mut buf).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    // 2. Release keep-alive -> OwnedFd closes cleanly (EOF on peer), while delay inhibitor stays held!
+    monitor.set_keepalive(KeepAliveRequest::default());
+    timeout(WAIT, ka_rx.readable()).await.unwrap().unwrap();
+    assert_eq!(ka_rx.try_read(&mut buf).unwrap(), 0, "keepalive fd must close on release");
+    assert_eq!(
+        delay_rx.try_read(&mut buf).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "delay inhibitor fd must remain held independently"
+    );
+
+    timeout(WAIT, monitor.shutdown()).await.unwrap();
+    assert_eq!(timeout(WAIT, actions.recv()).await.unwrap(), None);
 }
 """
 
