@@ -1,0 +1,3767 @@
+//! 1:1 SteamOS Game Mode `⚙` Gear Context Menu (`BasicContextMenuModal`) and
+//! 2-Column Game Properties Multi-Tab Modal (`PagedSettingsDialog`).
+//!
+//! Empirical Odin 3 SteamUI specifications (`sp.js` `mod 6276` / `mod 78023` / `mod 91371` / `mod 2053`):
+//! - **`⚙` Gear Context Menu**: centered `BasicContextMenuModal` (`280px..=420px`, `#23262e`,
+//!   `1px #3d4450`, `rgba(0,0,0,0.40)` scrim) with `Root -> AddToCollection / Manage` submenu
+//!   stack (`B` pops submenu back to `Root` before closing), zero Steam VDF mutations (local
+//!   Aurora `Shelf` JSON only), and strict Soundtrack safety (Soundtracks NEVER emit `Play`,
+//!   `Uninstall`, `Move`, `Compatibility`, `Controller`, or `Properties…`).
+//! - **2-Column Game Properties Multi-Tab Modal**: `240px` (`<= 20%` wide) `#2b2d33` left rail +
+//!   `1px #3d4450` vertical divider + `#1a1c21` right content pane covering all 11 official tabs
+//!   (`General`, `Compatibility` [hosting Linux `runtime_ui`, ARM64 Launch Preview & Refresh
+//!   Launch Preview, `runtime_choice` entry, and Reset Compatibility], `Updates`, `Installed Files`,
+//!   `Game Versions & Betas`, `Controller`, `DLC`, `Workshop`, `Customization`, `Privacy`,
+//!   `Language` via `game_language.rs`), strictly read-only for Soundtracks.
+
+use client::Command;
+use egui::{Align2, Color32, CornerRadius, Id, Pos2, Rect, Stroke, Ui, Vec2, pos2, vec2};
+use i18n::t;
+use model::AppId;
+use ui::{icons, widgets as w};
+
+use super::super::focus::{self, Dir, Focus, Place, Scroller};
+use super::super::input::Press;
+use super::super::screens::with_library;
+use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
+use super::super::{BigPicture, Frame, Page, game_language, identity, manage, menu, osk, paint, remote_play, ui_motion};
+use super::chrome;
+use super::primitives::{self, SpButtonKind, SpDropdownOutcome};
+
+/// Official SteamOS 11-tab Game Properties left-rail enumeration (`sp.js` `mod 78023`).
+/// Replaces legacy 5-tab `manage::GamePropertyTab`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum GamePropertiesTab {
+    #[default]
+    General,
+    Compatibility,
+    Updates,
+    InstalledFiles,
+    Betas,
+    Controller,
+    Dlc,
+    Workshop,
+    Customization,
+    Privacy,
+    Language,
+}
+
+impl GamePropertiesTab {
+    pub(crate) const ALL: [Self; 11] = [
+        Self::General,
+        Self::Compatibility,
+        Self::Updates,
+        Self::InstalledFiles,
+        Self::Betas,
+        Self::Controller,
+        Self::Dlc,
+        Self::Workshop,
+        Self::Customization,
+        Self::Privacy,
+        Self::Language,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::General => t!("General"),
+            Self::Compatibility => t!("Compatibility"),
+            Self::Updates => t!("Updates"),
+            Self::InstalledFiles => t!("Installed Files"),
+            Self::Betas => t!("Game Versions & Betas"),
+            Self::Controller => t!("Controller"),
+            Self::Dlc => t!("DLC"),
+            Self::Workshop => t!("Workshop"),
+            Self::Customization => t!("Customization"),
+            Self::Privacy => t!("Privacy"),
+            Self::Language => t!("Language"),
+        }
+    }
+
+    pub(crate) fn icon(self) -> &'static str {
+        match self {
+            Self::General => icons::GEAR,
+            Self::Compatibility => icons::SLIDERS,
+            Self::Updates => icons::DOWNLOAD,
+            Self::InstalledFiles => icons::FOLDER,
+            Self::Betas => icons::BRANCH,
+            Self::Controller => icons::CONTROLLER,
+            Self::Dlc => icons::PACKAGE,
+            Self::Workshop => icons::CUBE,
+            Self::Customization => icons::PALETTE,
+            Self::Privacy => icons::LOCK,
+            Self::Language => icons::GLOBE,
+        }
+    }
+
+    pub(crate) fn id(self) -> Id {
+        Id::unique(("sp-game-prop-tab", self))
+    }
+
+    fn step(self, delta: isize) -> Self {
+        let len = Self::ALL.len() as isize;
+        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0) as isize;
+        let next = (idx + delta).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
+}
+
+/// Active submenu level inside the `⚙` Gear Context Menu (`BasicContextMenuModal`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GearMenuView {
+    #[default]
+    Root,
+    AddToCollection,
+    Manage,
+}
+
+/// Overlay state for the `⚙` Game Gear Context Menu
+/// (owned by `BigPicture::game_gear_menu`, synced with `FocusArbitratorState`).
+pub(crate) struct GameGearMenuState {
+    pub app_id: AppId,
+    pub view: GearMenuView,
+    pub focus: Focus,
+    pub scroll: Scroller,
+    pub opened_at: f64,
+    pending_dir: Option<Dir>,
+    pending_press: bool,
+    root_return_focus: Option<Id>,
+}
+
+impl GameGearMenuState {
+    pub(crate) fn new(app_id: AppId, now: f64) -> Self {
+        Self {
+            app_id,
+            view: GearMenuView::Root,
+            focus: Focus::default(),
+            scroll: Scroller::default(),
+            opened_at: if now.is_finite() { now } else { 0.0 },
+            pending_dir: None,
+            pending_press: false,
+            root_return_focus: None,
+        }
+    }
+
+    /// Handle overlay-exclusive presses: `B` pops submenu (`AddToCollection`/`Manage`) back to `Root`,
+    /// and returns `true` to close the modal only when already on `Root`.
+    pub(crate) fn handle_press(&mut self, press: Press, _now: f64) -> bool {
+        match press {
+            Press::B => {
+                if self.view != GearMenuView::Root {
+                    self.pop_to_root();
+                    false
+                } else {
+                    true
+                }
+            }
+            Press::Start => true,
+            Press::Move(dir) => {
+                self.pending_dir = Some(dir);
+                false
+            }
+            Press::A => {
+                self.pending_press = true;
+                false
+            }
+            Press::Scroll(delta) => {
+                self.scroll.target += f32::from(delta) * 48.0;
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn push_submenu(&mut self, next: GearMenuView, return_id: Id) {
+        self.root_return_focus = Some(return_id);
+        self.view = next;
+        self.focus.current = None;
+        self.focus.by_pointer = false;
+        self.scroll = Scroller::default();
+    }
+
+    fn pop_to_root(&mut self) {
+        self.view = GearMenuView::Root;
+        self.focus.current = self.root_return_focus.take();
+        self.focus.by_pointer = false;
+        self.scroll = Scroller::default();
+    }
+}
+
+/// One toggleable local collection row inside `GearMenuView::AddToCollection` (ARM64 Shelf JSON only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GearLocalCollectionRow {
+    pub group_key: u64,
+    pub name: String,
+    pub count: usize,
+    pub is_member: bool,
+}
+
+/// Read-only context model for the `⚙` Gear Context Menu.
+#[derive(Clone, Debug)]
+pub(crate) struct GameGearMenuModel {
+    pub app_id: AppId,
+    pub title: String,
+    pub is_soundtrack: bool,
+    pub installed: bool,
+    pub favorite: bool,
+    pub hidden: bool,
+    pub can_move_install: bool,
+    pub has_multiple_copies: bool,
+    pub can_manage_local_collections: bool,
+    pub local_collections: Vec<GearLocalCollectionRow>,
+    pub steam_read_only_collections: Vec<String>,
+}
+
+/// Pure user intent emitted by [`draw_gear_menu`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GameGearAction {
+    ToggleFavorite(AppId),
+    ToggleLocalCollection { app_id: AppId, group_key: u64, member: bool },
+    OpenLocalCollectionsManager(AppId),
+    BrowseLocalFiles(AppId),
+    OpenMoveInstall(AppId),
+    OpenChooseInstalledCopy(AppId),
+    ToggleHidden(AppId),
+    OpenUninstallConfirm(AppId),
+    OpenProperties(AppId, GamePropertiesTab),
+    OpenStorePage(AppId),
+    OpenSupport(AppId),
+}
+
+/// Pure descriptor for a single row inside `GameGearMenu` (headlessly unit-testable, including
+/// Soundtrack safety invariant verification).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GearMenuRowSpec {
+    pub key: &'static str,
+    pub label: String,
+    pub has_submenu: bool,
+    pub danger: bool,
+    pub checked: Option<bool>,
+}
+
+/// Build the exact Gear Menu rows for `(model, view)`, enforcing strict Soundtrack safety
+/// (Soundtracks NEVER emit `Play`, `Uninstall`, `Move`, `Compatibility`, `Controller`, or `Properties…`).
+pub(crate) fn build_gear_menu_rows(
+    model: &GameGearMenuModel,
+    view: GearMenuView,
+) -> Vec<GearMenuRowSpec> {
+    if model.is_soundtrack {
+        // Soundtracks are strictly read-only audio items: NEVER emit Play, Uninstall,
+        // Move, Compatibility, Controller, Manage, Add to collection, or Properties….
+        let mut rows = Vec::with_capacity(4);
+        rows.push(GearMenuRowSpec {
+            key: "favorite",
+            label: if model.favorite {
+                t!("Remove from Favorites").to_owned()
+            } else {
+                t!("Add to Favorites").to_owned()
+            },
+            has_submenu: false,
+            danger: false,
+            checked: Some(model.favorite),
+        });
+        if model.installed {
+            rows.push(GearMenuRowSpec {
+                key: "browse",
+                label: t!("Browse files").to_owned(),
+                has_submenu: false,
+                danger: false,
+                checked: None,
+            });
+        }
+        rows.push(GearMenuRowSpec {
+            key: "store",
+            label: t!("Store Page").to_owned(),
+            has_submenu: false,
+            danger: false,
+            checked: None,
+        });
+        rows.push(GearMenuRowSpec {
+            key: "support",
+            label: t!("Support").to_owned(),
+            has_submenu: false,
+            danger: false,
+            checked: None,
+        });
+        return rows;
+    }
+
+    match view {
+        GearMenuView::Root => vec![
+            GearMenuRowSpec {
+                key: "favorite",
+                label: if model.favorite {
+                    t!("Remove from Favorites").to_owned()
+                } else {
+                    t!("Add to Favorites").to_owned()
+                },
+                has_submenu: false,
+                danger: false,
+                checked: Some(model.favorite),
+            },
+            GearMenuRowSpec {
+                key: "collections",
+                label: t!("Add to collection").to_owned(),
+                has_submenu: true,
+                danger: false,
+                checked: None,
+            },
+            GearMenuRowSpec {
+                key: "manage",
+                label: t!("Manage").to_owned(),
+                has_submenu: true,
+                danger: false,
+                checked: None,
+            },
+            GearMenuRowSpec {
+                key: "properties",
+                label: t!("Properties…").to_owned(),
+                has_submenu: false,
+                danger: false,
+                checked: None,
+            },
+            GearMenuRowSpec {
+                key: "store",
+                label: t!("Store Page").to_owned(),
+                has_submenu: false,
+                danger: false,
+                checked: None,
+            },
+            GearMenuRowSpec {
+                key: "support",
+                label: t!("Support").to_owned(),
+                has_submenu: false,
+                danger: false,
+                checked: None,
+            },
+        ],
+        GearMenuView::AddToCollection => {
+            let mut rows = Vec::with_capacity(
+                2 + model.local_collections.len() + model.steam_read_only_collections.len(),
+            );
+            rows.push(GearMenuRowSpec {
+                key: "back",
+                label: t!("Back").to_owned(),
+                has_submenu: false,
+                danger: false,
+                checked: None,
+            });
+            // Local Aurora collections (Shelf JSON only — zero Steam VDF mutation).
+            for col in &model.local_collections {
+                rows.push(GearMenuRowSpec {
+                    key: "local_collection",
+                    label: format!("{} ({})", col.name, col.count),
+                    has_submenu: false,
+                    danger: false,
+                    checked: Some(col.is_member),
+                });
+            }
+            if model.can_manage_local_collections {
+                rows.push(GearMenuRowSpec {
+                    key: "manage_local_collections",
+                    label: t!("Local collections").to_owned(),
+                    has_submenu: true,
+                    danger: false,
+                    checked: None,
+                });
+            }
+            // Steam collections are strictly read-only in Aurora (never write Steam VDFs).
+            for name in &model.steam_read_only_collections {
+                rows.push(GearMenuRowSpec {
+                    key: "steam_collection_readonly",
+                    label: format!("{name} · {}", t!("Read only")),
+                    has_submenu: false,
+                    danger: false,
+                    checked: Some(true),
+                });
+            }
+            rows
+        }
+        GearMenuView::Manage => {
+            let mut rows = Vec::with_capacity(6);
+            rows.push(GearMenuRowSpec {
+                key: "back",
+                label: t!("Back").to_owned(),
+                has_submenu: false,
+                danger: false,
+                checked: None,
+            });
+            if model.installed {
+                rows.push(GearMenuRowSpec {
+                    key: "browse",
+                    label: t!("Browse local files").to_owned(),
+                    has_submenu: false,
+                    danger: false,
+                    checked: None,
+                });
+            }
+            if model.installed && model.can_move_install {
+                rows.push(GearMenuRowSpec {
+                    key: "move",
+                    label: t!("Move install folder").to_owned(),
+                    has_submenu: false,
+                    danger: false,
+                    checked: None,
+                });
+            }
+            if model.has_multiple_copies {
+                rows.push(GearMenuRowSpec {
+                    key: "choose_copy",
+                    label: t!("Choose an installed copy").to_owned(),
+                    has_submenu: false,
+                    danger: false,
+                    checked: None,
+                });
+            }
+            rows.push(GearMenuRowSpec {
+                key: "hide",
+                label: if model.hidden {
+                    t!("Unhide this game").to_owned()
+                } else {
+                    t!("Hide this game").to_owned()
+                },
+                has_submenu: false,
+                danger: false,
+                checked: Some(model.hidden),
+            });
+            if model.installed {
+                rows.push(GearMenuRowSpec {
+                    key: "uninstall",
+                    label: t!("Uninstall").to_owned(),
+                    has_submenu: false,
+                    danger: true,
+                    checked: None,
+                });
+            }
+            rows
+        }
+    }
+}
+
+fn gear_row_id(app_id: AppId, view: GearMenuView, key: &'static str, ordinal: usize) -> Id {
+    Id::unique(("sp-gear-row", app_id, view as u8, key, ordinal))
+}
+
+fn gear_row_icon(key: &'static str, checked: Option<bool>) -> Option<&'static str> {
+    match key {
+        "back" => Some(icons::CARET_LEFT),
+        "favorite" => Some(icons::STAR),
+        "collections" | "manage_local_collections" => Some(icons::TAG),
+        "local_collection" => Some(if checked == Some(true) { icons::CHECK } else { icons::TAG }),
+        "steam_collection_readonly" => Some(icons::LOCK),
+        "manage" => Some(icons::SLIDERS),
+        "browse" => Some(icons::FOLDER),
+        "move" => Some(icons::DRIVES),
+        "choose_copy" => Some(icons::COPY),
+        "hide" => Some(if checked == Some(true) { icons::EYE } else { icons::EYE_SLASH }),
+        "uninstall" => Some(icons::TRASH),
+        "properties" => Some(icons::GEAR),
+        "store" => Some(icons::STORE),
+        "support" => Some(icons::QUESTION),
+        _ => None,
+    }
+}
+
+/// Authoritative SteamOS `⚙` Gear Context Menu renderer (drawn inside `drawer_screen`).
+/// Returns `(Option<GameGearAction>, close_menu)`.
+pub(crate) fn draw_gear_menu(
+    state: &mut GameGearMenuState,
+    ui: &mut Ui,
+    screen: Rect,
+    scale: f32,
+    now: f64,
+    stick_delta: f32,
+    model: &GameGearMenuModel,
+) -> (Option<GameGearAction>, bool) {
+    let s = primitives::sanitize_scale(scale);
+    if !primitives::rect_is_finite(screen) {
+        return (None, false);
+    }
+
+    if model.is_soundtrack && state.view != GearMenuView::Root {
+        state.view = GearMenuView::Root;
+    }
+
+    let header_h = chrome::header_height(screen, s);
+    let bounds = Rect::from_min_max(
+        pos2(screen.left(), (screen.top() + header_h).min(screen.bottom())),
+        screen.max,
+    );
+    if !primitives::rect_is_finite(bounds) {
+        return (None, false);
+    }
+
+    let view = state.view;
+    let rows = build_gear_menu_rows(model, view);
+    let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
+    let pad_y = 8.0 * s;
+    let header_title: &str = match view {
+        GearMenuView::Root => {
+            if model.title.trim().is_empty() {
+                t!("Manage")
+            } else {
+                model.title.as_str()
+            }
+        }
+        GearMenuView::AddToCollection => t!("Add to collection"),
+        GearMenuView::Manage => t!("Manage"),
+    };
+
+    let min_w = SpMetrics::CONTEXT_MENU_MIN_WIDTH * s;
+    let max_w = (420.0 * s).min((bounds.width() - 32.0 * s).max(min_w));
+    let card_w = (360.0 * s).clamp(min_w.min(bounds.width()), max_w.min(bounds.width()));
+    let title_bar_h = 52.0 * s;
+    let content_h = pad_y * 2.0 + (rows.len() as f32) * row_h;
+    let max_card_h = (bounds.height() - 32.0 * s).max(title_bar_h + row_h);
+    let card_h = (title_bar_h + content_h).min(max_card_h);
+    let card_rect = Rect::from_center_size(bounds.center(), vec2(card_w, card_h));
+
+    let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
+    let extent = if reduced_motion || !now.is_finite() || !state.opened_at.is_finite() {
+        1.0
+    } else {
+        let raw = ((now - state.opened_at).max(0.0) as f32 / 0.22).clamp(0.0, 1.0);
+        if raw < 1.0 {
+            ui.ctx().request_repaint();
+        }
+        focus::ease(raw)
+    };
+
+    let modal_chrome = primitives::sp_modal_shell(
+        ui,
+        bounds,
+        card_rect,
+        extent,
+        Some(header_title),
+        s,
+    );
+    if modal_chrome.dismissed_outside {
+        return (None, true);
+    }
+
+    let dir = state.pending_dir.take();
+    let press = std::mem::take(&mut state.pending_press);
+    state.focus.begin_drawer(ui, dir, press, |_| false, true);
+
+    let viewport = modal_chrome.content_rect;
+    let body_clip = viewport.intersect(bounds);
+    let body_ui = menu::clipped_child(ui, viewport, body_clip);
+    let scroll_pos = if state.scroll.pos.is_finite() {
+        state.scroll.pos
+    } else {
+        0.0
+    };
+
+    let mut y = viewport.top() - scroll_pos + pad_y;
+    let mut first_id: Option<Id> = None;
+    let mut emitted_action: Option<GameGearAction> = None;
+    let mut close_menu = false;
+    let mut submenu_push: Option<(GearMenuView, Id)> = None;
+    let mut pop_submenu = false;
+
+    let mut local_col_idx = 0usize;
+    let pad_x = 14.0 * s;
+
+    for (idx, row) in rows.iter().enumerate() {
+        let id = gear_row_id(model.app_id, view, row.key, idx);
+        if first_id.is_none() {
+            first_id = Some(id);
+        }
+        let rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
+        let hit = state.focus.item(&body_ui, id, rect, body_clip, Place::Page);
+        if hit.focused {
+            state.focus.hide_ring();
+        }
+        if let Some(resp) = hit.response {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+
+        let p = body_ui.painter();
+        let readonly_row = row.key == "steam_collection_readonly";
+        let bg = if hit.focused {
+            if row.danger {
+                SpPalette::DESTRUCTIVE_RED
+            } else {
+                SpPalette::FOCUS_BG
+            }
+        } else if hit.glow > 0.01 {
+            SpPalette::GREYNEUTRAL_7.gamma_multiply(hit.glow.clamp(0.0, 1.0))
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg != Color32::TRANSPARENT {
+            p.rect_filled(rect, CornerRadius::ZERO, bg);
+        }
+
+        let ink = if hit.focused {
+            if row.danger {
+                SpPalette::HIGH_EMPHASIS
+            } else {
+                SpPalette::FOCUS_INK
+            }
+        } else if row.danger {
+            SpPalette::DESTRUCTIVE_RED
+        } else if readonly_row {
+            SpPalette::GREYNEUTRAL_11
+        } else {
+            SpPalette::GREYNEUTRAL_12
+        };
+
+        let cy = rect.center().y;
+        let mut text_x = rect.left() + pad_x;
+        if let Some(icon) = gear_row_icon(row.key, row.checked) {
+            p.text(
+                pos2(text_x + 8.0 * s, cy),
+                Align2::CENTER_CENTER,
+                icon,
+                w::font(16.0 * s),
+                ink,
+            );
+            text_x += 26.0 * s;
+        }
+
+        let mut trailing_w = 0.0;
+        if row.has_submenu {
+            p.text(
+                pos2(rect.right() - pad_x, cy),
+                Align2::RIGHT_CENTER,
+                icons::CARET_RIGHT,
+                w::font(14.0 * s),
+                ink,
+            );
+            trailing_w = 22.0 * s;
+        } else if let Some(checked) = row.checked
+            && row.key == "local_collection"
+        {
+            let badge = if checked { icons::CHECK } else { icons::SQUARE };
+            let badge_ink = if hit.focused {
+                SpPalette::FOCUS_INK
+            } else if checked {
+                SpPalette::BLUE_8
+            } else {
+                SpPalette::GREYNEUTRAL_10
+            };
+            p.text(
+                pos2(rect.right() - pad_x, cy),
+                Align2::RIGHT_CENTER,
+                badge,
+                w::font(15.0 * s),
+                badge_ink,
+            );
+            trailing_w = 22.0 * s;
+        }
+
+        let max_w = (rect.right() - pad_x - trailing_w - text_x).max(1.0);
+        paint::line(
+            p,
+            pos2(text_x, cy),
+            Align2::LEFT_CENTER,
+            &row.label,
+            if hit.focused {
+                w::font_semibold(SpTypography::FIELD_LABEL * s)
+            } else {
+                w::font(SpTypography::FIELD_LABEL * s)
+            },
+            ink,
+            max_w,
+        );
+
+        if idx + 1 < rows.len() {
+            p.line_segment(
+                [
+                    pos2(rect.left() + pad_x, rect.bottom() - 0.5),
+                    pos2(rect.right() - pad_x, rect.bottom() - 0.5),
+                ],
+                Stroke::new(1.0, SpPalette::FIELD_SEPARATOR),
+            );
+        }
+
+        let local_col_snapshot = if row.key == "local_collection" {
+            let entry = model.local_collections.get(local_col_idx).cloned();
+            local_col_idx += 1;
+            entry
+        } else {
+            None
+        };
+
+        if hit.activated {
+            match row.key {
+                "back" => {
+                    pop_submenu = true;
+                }
+                "collections" => {
+                    submenu_push = Some((GearMenuView::AddToCollection, id));
+                }
+                "manage" => {
+                    submenu_push = Some((GearMenuView::Manage, id));
+                }
+                "favorite" => {
+                    emitted_action = Some(GameGearAction::ToggleFavorite(model.app_id));
+                    close_menu = true;
+                }
+                "local_collection" => {
+                    if let Some(col) = local_col_snapshot {
+                        emitted_action = Some(GameGearAction::ToggleLocalCollection {
+                            app_id: model.app_id,
+                            group_key: col.group_key,
+                            member: !col.is_member,
+                        });
+                    }
+                }
+                "manage_local_collections" => {
+                    emitted_action = Some(GameGearAction::OpenLocalCollectionsManager(model.app_id));
+                    close_menu = true;
+                }
+                "steam_collection_readonly" => {
+                    // Read-only Steam collection: zero VDF mutations.
+                }
+                "browse" => {
+                    emitted_action = Some(GameGearAction::BrowseLocalFiles(model.app_id));
+                    close_menu = true;
+                }
+                "move" => {
+                    emitted_action = Some(GameGearAction::OpenMoveInstall(model.app_id));
+                    close_menu = true;
+                }
+                "choose_copy" => {
+                    emitted_action = Some(GameGearAction::OpenChooseInstalledCopy(model.app_id));
+                    close_menu = true;
+                }
+                "hide" => {
+                    emitted_action = Some(GameGearAction::ToggleHidden(model.app_id));
+                    close_menu = true;
+                }
+                "uninstall" => {
+                    emitted_action = Some(GameGearAction::OpenUninstallConfirm(model.app_id));
+                    close_menu = true;
+                }
+                "properties" => {
+                    emitted_action = Some(GameGearAction::OpenProperties(
+                        model.app_id,
+                        GamePropertiesTab::General,
+                    ));
+                    close_menu = true;
+                }
+                "store" => {
+                    emitted_action = Some(GameGearAction::OpenStorePage(model.app_id));
+                    close_menu = true;
+                }
+                "support" => {
+                    emitted_action = Some(GameGearAction::OpenSupport(model.app_id));
+                    close_menu = true;
+                }
+                _ => {}
+            }
+        }
+
+        y += row_h;
+    }
+
+    primitives::sp_scroll_fades(
+        body_ui.painter(),
+        viewport,
+        scroll_pos,
+        content_h,
+        SpPalette::GREYNEUTRAL_6,
+        s,
+    );
+
+    if let Some(first) = first_id {
+        state.focus.end(&[first], first);
+    }
+    let safe_stick = if stick_delta.is_finite() { stick_delta } else { 0.0 };
+    menu::scroll_body(
+        &body_ui,
+        &state.focus,
+        &mut state.scroll,
+        viewport,
+        content_h,
+        safe_stick,
+        true,
+    );
+
+    if let Some((next_view, ret_id)) = submenu_push {
+        state.push_submenu(next_view, ret_id);
+        ui.ctx().request_repaint();
+    } else if pop_submenu {
+        state.pop_to_root();
+        ui.ctx().request_repaint();
+    }
+
+    (emitted_action, close_menu)
+}
+
+/// Pure 2-column geometry for the Game Properties Multi-Tab Modal (`PagedSettingsDialog`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PropertiesModalLayout {
+    pub nav_rect: Rect,
+    pub divider_x: f32,
+    pub content_rect: Rect,
+}
+
+/// Compute `240px` left-rail (`<= 20%` on wide viewports) + `1px` divider + right-pane geometry.
+pub(crate) fn compute_properties_layout(viewport: Rect, scale: f32) -> PropertiesModalLayout {
+    if !primitives::rect_is_finite(viewport) {
+        let zero = Rect::from_min_size(Pos2::ZERO, Vec2::ZERO);
+        return PropertiesModalLayout {
+            nav_rect: zero,
+            divider_x: 0.0,
+            content_rect: zero,
+        };
+    }
+    let s = primitives::sanitize_scale(scale);
+    let preferred_nav = SpMetrics::PROPERTIES_NAV_WIDTH * s;
+    let max_nav = (viewport.width() * 0.20).max(0.0);
+    let nav_w = preferred_nav.min(max_nav).min((viewport.width() - 1.0).max(0.0));
+    let divider_x = viewport.left() + nav_w;
+    let nav_rect = Rect::from_min_max(viewport.min, pos2(divider_x, viewport.bottom()));
+    let content_left = (divider_x + 1.0).min(viewport.right());
+    let content_rect = Rect::from_min_max(pos2(content_left, viewport.top()), viewport.max);
+    PropertiesModalLayout {
+        nav_rect,
+        divider_x,
+        content_rect,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PropertiesDropdownKind {
+    AutoUpdate,
+    BackgroundDownloads,
+    SteamInput,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SoundtrackPropAction {
+    None,
+    BrowseFiles,
+    OpenStorePage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchPreviewAction {
+    None,
+    ResetCompat,
+    RefreshPreview,
+}
+
+/// Paint the left `240px` navigation rail (`#2b2d33`) of the 2-column Properties Modal.
+/// Returns `Some(tab)` if the user selected a tab this frame.
+fn paint_properties_left_rail(
+    ui: &Ui,
+    focus: &mut Focus,
+    layout: PropertiesModalLayout,
+    game_title: &str,
+    active_tab: GamePropertiesTab,
+    locked_tab: bool,
+    s: f32,
+) -> Option<GamePropertiesTab> {
+    let p = ui.painter();
+    p.rect_filled(layout.nav_rect, CornerRadius::ZERO, SpPalette::PROPERTIES_NAV_BG);
+    p.line_segment(
+        [
+            pos2(layout.divider_x + 0.5, layout.nav_rect.top()),
+            pos2(layout.divider_x + 0.5, layout.nav_rect.bottom()),
+        ],
+        Stroke::new(1.0, SpPalette::GREYNEUTRAL_8),
+    );
+
+    let nav_p = p.with_clip_rect(layout.nav_rect.intersect(p.clip_rect()));
+    let pad_x = 16.0 * s;
+    let title_top = layout.nav_rect.top() + 14.0 * s;
+    let title_max_w = (layout.nav_rect.width() - 2.0 * pad_x).max(1.0);
+    let heading = if game_title.trim().is_empty() {
+        t!("Properties")
+    } else {
+        game_title
+    };
+    paint::line(
+        &nav_p,
+        pos2(layout.nav_rect.left() + pad_x, title_top),
+        Align2::LEFT_TOP,
+        heading,
+        w::font_bold(SpTypography::PAGE_TITLE * s),
+        SpPalette::HIGH_EMPHASIS,
+        title_max_w,
+    );
+
+    let mut y = title_top + 36.0 * s;
+    let avail_h = (layout.nav_rect.bottom() - y - 8.0 * s).max(1.0);
+    let ideal_row_h = (avail_h / (GamePropertiesTab::ALL.len() as f32)).clamp(paint::MIN_HIT_TARGET_PX, 48.0 * s);
+    let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
+    let mut chosen: Option<GamePropertiesTab> = None;
+
+    for tab in GamePropertiesTab::ALL {
+        let rect = Rect::from_min_size(
+            pos2(layout.nav_rect.left(), y),
+            vec2(layout.nav_rect.width(), ideal_row_h),
+        );
+        let tab_id = tab.id();
+        let hit = focus.item(ui, tab_id, rect, layout.nav_rect, Place::Bar);
+        if hit.focused {
+            focus.hide_ring();
+        }
+        if let Some(resp) = hit.response {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+
+        let active = tab == active_tab;
+        let emphasized = hit.focused || active;
+        let scale_t = if reduced_motion {
+            if emphasized { 1.0 } else { 0.0 }
+        } else {
+            let raw = ui.ctx().animate_bool_with_time(
+                tab_id.with("sp-prop-rail-scale"),
+                emphasized,
+                SpMotion::ITEM_SCALE_SECS,
+            );
+            ui_motion::cubic_bezier_steam_focus(raw)
+        };
+        let item_scale = if reduced_motion { 1.0 } else { 1.0 + 0.10 * scale_t };
+
+        if hit.focused {
+            primitives::sp_horizontal_gradient(
+                &nav_p,
+                rect,
+                CornerRadius::ZERO,
+                SpPalette::ACTIVE_TAB_BLUE_40,
+                Color32::TRANSPARENT,
+            );
+            let accent = Rect::from_min_size(
+                rect.min,
+                vec2((2.0 * s).max(2.0), rect.height()),
+            );
+            nav_p.rect_filled(accent, CornerRadius::ZERO, SpPalette::BLUE_8);
+        } else if active {
+            primitives::sp_horizontal_gradient(
+                &nav_p,
+                rect,
+                CornerRadius::ZERO,
+                SpPalette::ACTIVE_TAB_BLUE_22,
+                Color32::TRANSPARENT,
+            );
+        }
+
+        let ink = if emphasized {
+            SpPalette::HIGH_EMPHASIS
+        } else {
+            SpPalette::GREYNEUTRAL_12
+        };
+
+        let cy = rect.center().y;
+        let icon_x = rect.left() + pad_x + 8.0 * s;
+        nav_p.text(
+            pos2(icon_x, cy),
+            Align2::CENTER_CENTER,
+            tab.icon(),
+            w::font(16.0 * s * item_scale),
+            ink,
+        );
+
+        let text_x = rect.left() + pad_x + 26.0 * s + (item_scale - 1.0) * 4.0 * s;
+        let text_w = (rect.right() - pad_x - text_x).max(1.0);
+        paint::line(
+            &nav_p,
+            pos2(text_x, cy),
+            Align2::LEFT_CENTER,
+            tab.label(),
+            if emphasized {
+                w::font_semibold(SpTypography::FIELD_LABEL * s * item_scale)
+            } else {
+                w::font(SpTypography::FIELD_LABEL * s * item_scale)
+            },
+            ink,
+            text_w,
+        );
+
+        if !locked_tab && (hit.activated || (hit.focused && !focus.by_pointer && active_tab != tab)) {
+            chosen = Some(tab);
+        }
+        y += ideal_row_h;
+    }
+
+    chosen
+}
+
+/// Strictly read-only Soundtrack Properties surface (ZERO Play/Install/Verify/Move/Compat/Controller/Uninstall).
+#[allow(clippy::too_many_arguments)]
+fn paint_soundtrack_readonly_properties(
+    ui: &Ui,
+    focus: &mut Focus,
+    preferred: &mut Option<Id>,
+    view: Rect,
+    top: f32,
+    id: AppId,
+    name: &str,
+    copy_info: Option<(u64, String)>,
+    s: f32,
+) -> (f32, SoundtrackPropAction) {
+    ui.painter()
+        .rect_filled(view, CornerRadius::ZERO, SpPalette::PROPERTIES_CONTENT_BG);
+
+    let pad_x = (view.width() * SpMetrics::PAGE_GUTTER_VW).clamp(20.0 * s, 48.0 * s);
+    let left = view.left() + pad_x;
+    let width = (view.width() - 2.0 * pad_x)
+        .min(SpMetrics::CONTENT_MAX_WIDTH * s)
+        .max(160.0 * s);
+    let clip = ui.clip_rect();
+    let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
+    let mut y = top + 20.0 * s;
+    let mut action = SoundtrackPropAction::None;
+
+    paint::line(
+        ui.painter(),
+        pos2(left, y),
+        Align2::LEFT_TOP,
+        name,
+        w::font_bold(SpTypography::PAGE_TITLE * s),
+        SpPalette::HIGH_EMPHASIS,
+        width,
+    );
+    y += 34.0 * s;
+
+    let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 28.0 * s));
+    primitives::sp_section_header(ui.painter(), hdr, t!("Soundtracks"), s);
+    y = hdr.bottom() + 4.0 * s;
+
+    if let Some((size_bytes, path_text)) = &copy_info {
+        let size_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+        primitives::sp_row_info(ui.painter(), size_rect, t!("Size on disk"), &ui::bytes(*size_bytes), s);
+        y += row_h;
+
+        let path_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+        primitives::sp_row_info(ui.painter(), path_rect, t!("Location"), path_text, s);
+        y += row_h + 8.0 * s;
+
+        let browse_id = Id::unique(("bp-manage-browse", id));
+        *preferred = Some(browse_id);
+        let browse_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+        if primitives::sp_row_action(
+            ui,
+            focus,
+            browse_id,
+            browse_rect,
+            clip,
+            t!("Browse files"),
+            None,
+            None,
+            false,
+            s,
+        )
+        .activated
+        {
+            action = SoundtrackPropAction::BrowseFiles;
+        }
+        y += row_h;
+    }
+
+    let store_id = Id::unique(("bp-manage-soundtrack-store", id));
+    if copy_info.is_none() {
+        *preferred = Some(store_id);
+    }
+    let store_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+    if primitives::sp_row_action(
+        ui,
+        focus,
+        store_id,
+        store_rect,
+        clip,
+        t!("Store Page"),
+        None,
+        None,
+        false,
+        s,
+    )
+    .activated
+    {
+        action = SoundtrackPropAction::OpenStorePage;
+    }
+    y += row_h + 14.0 * s;
+
+    y = paint::wrapped(
+        ui.painter(),
+        pos2(left, y),
+        t!("Soundtracks are downloaded in Steam. Aurora only browses their files."),
+        w::font(SpTypography::ACTIVITY_META * s),
+        SpPalette::GREYNEUTRAL_12,
+        width,
+        usize::MAX,
+    )
+    .bottom()
+        + 24.0 * s;
+
+    (y - top, action)
+}
+
+/// Render the Launch Preview, optional Reset Compatibility Preference callout, and
+/// Refresh Launch Preview action inside `Properties -> Compatibility` (relocated off Game Detail).
+#[allow(clippy::too_many_arguments)]
+fn paint_launch_preview_section(
+    ui: &Ui,
+    focus: &mut Focus,
+    left: f32,
+    width: f32,
+    mut y: f32,
+    id: AppId,
+    preview_text: &str,
+    missing_tool: Option<&str>,
+    show_refresh: bool,
+    s: f32,
+) -> (f32, LaunchPreviewAction) {
+    let clip = ui.clip_rect();
+    let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
+    let mut action = LaunchPreviewAction::None;
+
+    let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 28.0 * s));
+    primitives::sp_section_header(ui.painter(), hdr, t!("Launch preview"), s);
+    y = hdr.bottom() + 4.0 * s;
+
+    let info_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+    primitives::sp_row_info(ui.painter(), info_rect, t!("Launch preview"), preview_text, s);
+    y += row_h + 6.0 * s;
+
+    if let Some(tool) = missing_tool {
+        let warn_h = 56.0 * s;
+        let warn_rect = Rect::from_min_size(pos2(left, y), vec2(width, warn_h));
+        primitives::sp_warning_callout(
+            ui.painter(),
+            warn_rect,
+            &format!("{} · {tool}", t!("Reset compatibility preference")),
+            false,
+            s,
+        );
+        y = warn_rect.bottom() + 8.0 * s;
+
+        let reset_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+        if primitives::sp_row_action(
+            ui,
+            focus,
+            Id::unique(("bp-manage-reset-compat", id)),
+            reset_rect,
+            clip,
+            t!("Reset compatibility preference"),
+            None,
+            Some(tool),
+            false,
+            s,
+        )
+        .activated
+        {
+            action = LaunchPreviewAction::ResetCompat;
+        }
+        y += row_h + 6.0 * s;
+    }
+
+    if show_refresh {
+        let refresh_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+        let hit = primitives::sp_row_action(
+            ui,
+            focus,
+            Id::unique(("bp-props-refresh-preview", id)),
+            refresh_rect,
+            clip,
+            t!("Refresh launch preview without starting"),
+            None,
+            None,
+            false,
+            s,
+        );
+        y += row_h + 6.0 * s;
+        if hit.activated {
+            action = LaunchPreviewAction::RefreshPreview;
+        }
+        if hit.focused {
+            let advice = t!(
+                "If the launcher closed early, check the library drive and Compatibility. For x86 Linux games, also check FEX and guest libraries. Press Play to retry."
+            );
+            y = paint::wrapped(
+                ui.painter(),
+                pos2(left, y),
+                advice,
+                w::font(SpTypography::FIELD_DESC * s),
+                SpPalette::GREYNEUTRAL_11,
+                width,
+                usize::MAX,
+            )
+            .bottom()
+                + 10.0 * s;
+        }
+    }
+
+    (y, action)
+}
+
+#[cfg(target_os = "linux")]
+fn detect_missing_compat_tool(mode: Option<&client::LaunchMode>) -> Option<String> {
+    let client::LaunchMode::NoSteam { reason } = mode? else {
+        return None;
+    };
+    let raw = client::missing_compat_tool_name(reason)?;
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(96)
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Authoritative SteamOS 2-Column Game Properties Multi-Tab Modal invoked from `manage::page()`
+/// when `bp.is_steam_skin()`. Reuses `manage` business/safety helpers (`manage/runtime_ui`,
+/// `manage/move_ui`, `manage/family_copy`, `manage/install`, `manage/progress`, `manage/retry`,
+/// `game_language`, ARM64 Launch Preview & Refresh Launch Preview in `Compatibility`,
+/// and strict read-only Soundtrack guard).
+/// Returns total scrollable right-pane content height.
+pub(crate) fn draw_properties(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    f: &mut Frame<'_>,
+    top: f32,
+    id: AppId,
+) -> f32 {
+    let s = primitives::sanitize_scale(f.s);
+    bp.bg_want = Some(id);
+
+    // 1. Strict read-only Soundtrack guard (ZERO Play/Uninstall/Compat/Controller controls).
+    if crate::builtin::is_soundtrack_app(&f.app.state, &f.app.local, id) {
+        let copy = crate::builtin::music_copy(&f.app.state, &f.app.local, id);
+        let name = f
+            .app
+            .state
+            .app_name(id)
+            .map(String::from)
+            .or_else(|| copy.as_ref().map(|g| g.name.clone()))
+            .unwrap_or_else(|| format!("App {id}"));
+        let copy_info = copy
+            .as_ref()
+            .map(|g| (g.size_on_disk, g.install_dir.display().to_string()));
+        let (height, action) = paint_soundtrack_readonly_properties(
+            ui,
+            &mut bp.focus,
+            &mut bp.preferred,
+            f.view,
+            top,
+            id,
+            &name,
+            copy_info,
+            s,
+        );
+        match action {
+            SoundtrackPropAction::BrowseFiles => {
+                if let Some(g) = &copy {
+                    local::open_folder(&g.install_dir);
+                }
+            }
+            SoundtrackPropAction::OpenStorePage => {
+                bp.open(Page::StoreApp(id), f.now);
+            }
+            SoundtrackPropAction::None => {}
+        }
+        return height;
+    }
+
+    // 2. Gather authoritative library/install/busy snapshot identically to `manage::page()`.
+    let installed = bp.installation(f.app, id).cloned();
+    let secondary = installed.as_ref().is_some_and(|g| {
+        !f.app
+            .local
+            .games
+            .iter()
+            .any(|row| row.app_id == id && row.library == g.library && row.install_dir == g.install_dir)
+    });
+    let owned = f.app.state.apps.as_ref().and_then(|a| a.get(&id)).cloned();
+    let name = f
+        .app
+        .state
+        .app_name(id)
+        .map(String::from)
+        .or_else(|| installed.as_ref().map(|g| g.name.clone()))
+        .unwrap_or_else(|| format!("App {id}"));
+
+    let (snap, op_busy, launch_pending) = with_library(f.app, f.actions, |lib, cx| {
+        let snapshot = lib.game_manage_snapshot(id);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let snapshot = {
+            let mut value = snapshot;
+            if !installed.as_ref().is_some_and(|g| lib.checked_copy(g)) {
+                value.verify_report = None;
+            }
+            value
+        };
+        (snapshot, lib.is_app_busy(cx, id), lib.launch_dialog_pending())
+    })
+    .unwrap_or_default();
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let op_busy = op_busy
+        || f.app.state.download_held(id)
+        || f.app.state.restoring.as_ref().is_some_and(|job| job.app_id == id);
+    let running = f.app.state.playing == Some(id);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let defer_copy = bp.slot.active(id) && (op_busy || launch_pending || f.app.state.launching == Some(id));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let defer_copy = false;
+    let offline_apply = client::STANDALONE_ARM && !f.app.state.online();
+    bp.manage
+        .refresh_if_needed(id, installed.as_ref(), &f.app.local.libraries, op_busy);
+
+    // 3. 2-column layout geometry (`240px` left rail + `1px` divider + `#1a1c21` right pane).
+    let orig_view = f.view;
+    let orig_pad = f.pad;
+    let layout = compute_properties_layout(orig_view, s);
+    let content_pad = (orig_view.width() * SpMetrics::PAGE_GUTTER_VW).clamp(20.0 * s, 48.0 * s);
+    let left = layout.content_rect.left() + content_pad;
+    let width = (layout.content_rect.width() - 2.0 * content_pad)
+        .min(SpMetrics::CONTENT_MAX_WIDTH * s)
+        .max(160.0 * s);
+    let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
+    let clip = ui.clip_rect().intersect(layout.content_rect);
+
+    let dropdown_key = Id::unique(("sp-props-dropdown", id));
+    let mut active_dropdown = ui
+        .ctx()
+        .data(|d| d.get_temp::<PropertiesDropdownKind>(dropdown_key));
+
+    let pending_focus_key = Id::unique(("sp-props-pending-focus", id));
+    let mut pending_focus = ui.ctx().data(|d| d.get_temp::<Id>(pending_focus_key));
+
+    // Paint right-pane backdrop.
+    ui.painter()
+        .rect_filled(layout.content_rect, CornerRadius::ZERO, SpPalette::PROPERTIES_CONTENT_BG);
+
+    // Keep the owning tab locked while a destructive inline confirmation is armed.
+    let has_inline_confirm = bp.manage.confirm_uninstall
+        || bp.manage.cleanup_plan.is_some()
+        || bp.manage.beta_preview.is_some()
+        || bp.manage.dlc_plan.is_some();
+    if bp.manage.confirm_uninstall || bp.manage.cleanup_plan.is_some() {
+        bp.manage.property_tab = GamePropertiesTab::InstalledFiles;
+    } else if bp.manage.beta_preview.is_some() {
+        bp.manage.property_tab = GamePropertiesTab::Betas;
+    } else if bp.manage.dlc_plan.is_some() {
+        bp.manage.property_tab = GamePropertiesTab::Dlc;
+    }
+
+    // If a dropdown overlay is currently open, paint passive background chrome and route
+    // exclusive gamepad focus into `primitives::sp_dropdown_overlay`.
+    if let Some(dd_kind) = active_dropdown {
+        ui.painter()
+            .rect_filled(layout.nav_rect, CornerRadius::ZERO, SpPalette::PROPERTIES_NAV_BG);
+        ui.painter().line_segment(
+            [
+                pos2(layout.divider_x + 0.5, layout.nav_rect.top()),
+                pos2(layout.divider_x + 0.5, layout.nav_rect.bottom()),
+            ],
+            Stroke::new(1.0, SpPalette::GREYNEUTRAL_8),
+        );
+        let (dd_title, options, selected): (&str, [&str; 3], usize) = match dd_kind {
+            PropertiesDropdownKind::AutoUpdate => (
+                t!("Automatic updates"),
+                [
+                    manage::auto_update_label(0),
+                    manage::auto_update_label(1),
+                    manage::auto_update_label(2),
+                ],
+                usize::from(snap.auto_update.min(2)),
+            ),
+            PropertiesDropdownKind::BackgroundDownloads => (
+                t!("Background downloads"),
+                [
+                    manage::background_dl_label(0),
+                    manage::background_dl_label(1),
+                    manage::background_dl_label(2),
+                ],
+                usize::from(snap.background.min(2)),
+            ),
+            PropertiesDropdownKind::SteamInput => (
+                t!("Steam Input"),
+                [
+                    t!("Use the default settings"),
+                    t!("Enable Steam Input"),
+                    t!("Disable Steam Input"),
+                ],
+                usize::from(client::app_controller(id).min(2)),
+            ),
+        };
+        match primitives::sp_dropdown_overlay(
+            ui,
+            &mut bp.focus,
+            orig_view,
+            dd_title,
+            &options,
+            selected,
+            s,
+        ) {
+            SpDropdownOutcome::Open => {}
+            SpDropdownOutcome::Selected(idx) => {
+                let mode = (idx.min(2)) as u8;
+                match dd_kind {
+                    PropertiesDropdownKind::AutoUpdate => {
+                        with_library(f.app, f.actions, |lib, _| lib.set_game_auto_update(id, mode));
+                    }
+                    PropertiesDropdownKind::BackgroundDownloads => {
+                        with_library(f.app, f.actions, |lib, _| {
+                            lib.set_game_background_downloads(id, mode)
+                        });
+                    }
+                    PropertiesDropdownKind::SteamInput => {
+                        with_library(f.app, f.actions, |lib, _| lib.set_game_controller(id, mode));
+                    }
+                }
+                active_dropdown = None;
+                ui.ctx().request_repaint();
+            }
+            SpDropdownOutcome::Cancelled => {
+                active_dropdown = None;
+                ui.ctx().request_repaint();
+            }
+        }
+        ui.ctx().data_mut(|d| {
+            if let Some(kind) = active_dropdown {
+                d.insert_temp(dropdown_key, kind);
+            } else {
+                d.remove::<PropertiesDropdownKind>(dropdown_key);
+            }
+        });
+        return orig_view.height();
+    }
+
+    // Shoulder / trigger tab stepping when no inline confirmation or OSK launch edit is open.
+    if !has_inline_confirm && bp.manage.launch.is_none() {
+        if f.lb || f.lt {
+            bp.manage.property_tab = bp.manage.property_tab.step(-1);
+            bp.focus.current = Some(bp.manage.property_tab.id());
+            ui.ctx().request_repaint();
+        } else if f.rb || f.rt {
+            bp.manage.property_tab = bp.manage.property_tab.step(1);
+            bp.focus.current = Some(bp.manage.property_tab.id());
+            ui.ctx().request_repaint();
+        }
+    }
+
+    // Paint pinned 240px left rail (`Place::Bar`).
+    if let Some(selected_tab) = paint_properties_left_rail(
+        ui,
+        &mut bp.focus,
+        layout,
+        &name,
+        bp.manage.property_tab,
+        has_inline_confirm || bp.manage.launch.is_some(),
+        s,
+    ) {
+        bp.manage.property_tab = selected_tab;
+        ui.ctx().request_repaint();
+    }
+
+    let active_tab = bp.manage.property_tab;
+    bp.preferred = Some(active_tab.id());
+
+    // Scope `f.view` & `f.pad` to the right content pane so nested `manage::*` helpers
+    // align strictly inside `content_rect` and never overlap the `240px` left rail.
+    f.view = layout.content_rect;
+    f.pad = content_pad;
+
+    let mut y = top + 20.0 * s;
+    paint::line(
+        ui.painter(),
+        pos2(left, y),
+        Align2::LEFT_TOP,
+        active_tab.label(),
+        w::font_bold(SpTypography::PAGE_TITLE * s),
+        SpPalette::HIGH_EMPHASIS,
+        width,
+    );
+    y += 34.0 * s;
+    ui.painter().line_segment(
+        [pos2(left, y), pos2(left + width, y)],
+        Stroke::new(1.0, SpPalette::FIELD_SEPARATOR),
+    );
+    y += 14.0 * s;
+
+    match active_tab {
+        GamePropertiesTab::General => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if manage::progress::show(bp, ui, f, id, &mut y, width) {
+                f.view = orig_view;
+                f.pad = orig_pad;
+                return (y - top).max(orig_view.height());
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if installed.is_none()
+                && !op_busy
+                && !launch_pending
+                && manage::install::entry(bp, ui, f, id, &mut y, width)
+            {
+                f.view = orig_view;
+                f.pad = orig_pad;
+                return (y - top).max(orig_view.height());
+            }
+            let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+            primitives::sp_section_header(ui.painter(), hdr, t!("General"), s);
+            y = hdr.bottom() + 4.0 * s;
+
+            let fav_id = Id::unique(("bp-manage-fav", id));
+            bp.preferred = Some(fav_id);
+            if primitives::sp_row_toggle(
+                ui,
+                &mut bp.focus,
+                fav_id,
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                clip,
+                t!("Favorite"),
+                None,
+                snap.favorite,
+                s,
+            )
+            .activated
+            {
+                with_library(f.app, f.actions, |lib, cx| lib.toggle_favorite(cx, id));
+                bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
+            }
+            y += row_h;
+
+            if primitives::sp_row_toggle(
+                ui,
+                &mut bp.focus,
+                Id::unique(("bp-manage-overlay", id)),
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                clip,
+                t!("In-game overlay"),
+                None,
+                snap.overlay_on,
+                s,
+            )
+            .activated
+            {
+                with_library(f.app, f.actions, |lib, _| {
+                    lib.set_game_overlay(id, !snap.overlay_on)
+                });
+            }
+            y += row_h;
+
+            // Launch options row (supports active OSK draft).
+            let edit_id = Id::unique(("bp-launch-options", id));
+            let edit_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+            let current_opts = with_library(f.app, f.actions, |lib, _| {
+                lib.game_launch_options(id).to_owned()
+            })
+            .unwrap_or_default();
+            let editing = bp.manage.launch.is_some();
+            let val_preview = if editing {
+                None
+            } else if current_opts.is_empty() {
+                Some(t!("Keyboard"))
+            } else {
+                Some(current_opts.as_str())
+            };
+            let hit = primitives::sp_row_action(
+                ui,
+                &mut bp.focus,
+                edit_id,
+                edit_rect,
+                clip,
+                if editing { "" } else { t!("Launch options") },
+                None,
+                val_preview,
+                false,
+                s,
+            );
+            if let Some(draft) = &bp.manage.launch {
+                bp.osk.field_rect = Some(edit_rect);
+                let inner = Rect::from_min_max(
+                    pos2(edit_rect.left() + 14.0 * s, edit_rect.top() + 6.0 * s),
+                    pos2(edit_rect.right() - 14.0 * s, edit_rect.bottom() - 6.0 * s),
+                );
+                osk::paint_single_line_field(
+                    ui.painter(),
+                    inner,
+                    &draft.text,
+                    t!("Launch options"),
+                    w::font_semibold(18.0 * s),
+                    &f.t,
+                    f.now,
+                    true,
+                    bp.osk.caret,
+                    bp.osk.selected_all,
+                );
+            } else if hit.activated {
+                bp.osk.reset_focus();
+                bp.osk.sync_target(edit_id, &current_opts);
+                bp.manage.launch = Some(manage::LaunchEdit::new(
+                    id,
+                    f.app.state.steam_id,
+                    current_opts,
+                ));
+                ui.ctx().request_repaint();
+            }
+            y += row_h;
+
+            if let Some(notice) = remote_play::game_notice(
+                owned.as_ref().map_or(&[], |a| a.categories.as_slice()),
+            ) {
+                y += 8.0 * s;
+                y = paint::wrapped(
+                    ui.painter(),
+                    pos2(left, y),
+                    notice,
+                    w::font(SpTypography::ACTIVITY_META * s),
+                    SpPalette::GREYNEUTRAL_12,
+                    width,
+                    usize::MAX,
+                )
+                .bottom()
+                    + 12.0 * s;
+            }
+
+            // Steam Cloud section.
+            if secondary {
+                y += 10.0 * s;
+                y = paint::wrapped(
+                    ui.painter(),
+                    pos2(left, y),
+                    t!("Cloud management, moving and uninstalling use the default copy."),
+                    w::font(SpTypography::ACTIVITY_META * s),
+                    SpPalette::GREYNEUTRAL_12,
+                    width,
+                    usize::MAX,
+                )
+                .bottom()
+                    + 12.0 * s;
+            } else if let Some(cloud_cfg) = owned.as_ref().and_then(|o| o.cloud.as_ref()) {
+                y += 14.0 * s;
+                let chdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+                primitives::sp_section_header(ui.painter(), chdr, t!("Steam Cloud"), s);
+                y = chdr.bottom() + 4.0 * s;
+
+                let live = (!f.app.demo || crate::demo::mock_cloud_active())
+                    && crate::offline_ui::cloud_live(&f.app.state);
+                let pending = f.app.state.cloud_pending.contains(&id);
+                let global_on = f.app.prefs.cloud;
+                let cloud_on = !snap.cloud_off;
+                let mut checking = false;
+                if let Some(g) = &installed
+                    && global_on
+                    && cloud_on
+                    && live
+                    && !launch_pending
+                    && !op_busy
+                    && !running
+                    && f.app.state.launching != Some(id)
+                    && f.app.state.restoring.is_none()
+                    && !bp.direct_home_manage(id)
+                    && !bp.manage.cloud_checked
+                    && !f.app.state.cloud.contains_key(&id)
+                    && !f.app.state.cloud_syncing.contains(&id)
+                {
+                    checking = true;
+                    bp.manage.cloud_checked = true;
+                    f.app.client.send(Command::CloudSync {
+                        app_id: id,
+                        install_dir: g.install_dir.clone(),
+                        mode: client::cloud::Mode::Check,
+                        keep_local: vec![],
+                        keep_cloud: vec![],
+                        then_launch: None,
+                    });
+                }
+                let report = f.app.state.cloud.get(&id).cloned();
+                let syncing = f.app.state.cloud_syncing.contains(&id);
+                if primitives::sp_row_toggle(
+                    ui,
+                    &mut bp.focus,
+                    Id::unique(("bp-manage-cloud-toggle", id)),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    clip,
+                    t!("Keep saves in sync with Steam Cloud"),
+                    if cloud_on && !global_on {
+                        Some(t!("On (global sync off)"))
+                    } else {
+                        None
+                    },
+                    cloud_on,
+                    s,
+                )
+                .activated
+                {
+                    with_library(f.app, f.actions, |lib, cx| {
+                        lib.set_game_cloud(cx, id, !cloud_on)
+                    });
+                }
+                y += row_h;
+
+                let quota = report
+                    .as_ref()
+                    .map(|r| r.quota_bytes)
+                    .filter(|q| *q > 0)
+                    .unwrap_or(cloud_cfg.quota);
+                let used = report
+                    .as_ref()
+                    .map(|r| ui::bytes(r.cloud_bytes))
+                    .unwrap_or_else(|| "—".into());
+                let notice = crate::offline_ui::cloud_notice(live, syncing, pending, report.as_ref());
+                let summary = if let Some(msg) = notice {
+                    msg
+                } else if !global_on {
+                    t!("Automatic Steam Cloud sync is off in Settings.").to_string()
+                } else if let Some(r) = &report {
+                    if r.uploaded > 0 || r.downloaded > 0 {
+                        t!(
+                            "Synced {when}: {up} up, {down} down",
+                            when = ui::ago(r.finished),
+                            up = r.uploaded,
+                            down = r.downloaded
+                        )
+                    } else {
+                        format!(
+                            "{used} / {} · {}",
+                            ui::bytes(quota),
+                            t!(
+                                "{n} files in the cloud · checked {when}",
+                                n = r.cloud_files,
+                                when = ui::ago(r.finished)
+                            )
+                        )
+                    }
+                } else {
+                    format!("{used} / {}", ui::bytes(quota))
+                };
+                primitives::sp_row_info(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    t!("Steam Cloud"),
+                    &summary,
+                    s,
+                );
+                y += row_h;
+
+                if let Some(g) = &installed {
+                    let cloud_locked = checking
+                        || !live
+                        || launch_pending
+                        || syncing
+                        || op_busy
+                        || running
+                        || f.app.state.launching == Some(id)
+                        || f.app.state.restoring.is_some();
+                    let cloud_locked_msg = || {
+                        if running {
+                            t!("Close the game first.")
+                        } else if syncing || checking {
+                            t!("Syncing…")
+                        } else if !live {
+                            t!("Go online to sync Steam Cloud saves.")
+                        } else {
+                            manage::busy_message()
+                        }
+                    };
+
+                    let refresh_hit = primitives::sp_row_action(
+                        ui,
+                        &mut bp.focus,
+                        Id::unique(("bp-manage-cloud-check", id)),
+                        Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                        clip,
+                        t!("Refresh cloud files"),
+                        None,
+                        if cloud_locked { Some(t!("Busy")) } else { None },
+                        false,
+                        s,
+                    );
+                    y += row_h;
+                    if refresh_hit.activated {
+                        if cloud_locked {
+                            manage::notify_locked(bp, f, cloud_locked_msg());
+                        } else {
+                            f.app.client.send(Command::CloudSync {
+                                app_id: id,
+                                install_dir: g.install_dir.clone(),
+                                mode: client::cloud::Mode::Check,
+                                keep_local: vec![],
+                                keep_cloud: vec![],
+                                then_launch: None,
+                            });
+                        }
+                    }
+
+                    let cloud_locked = cloud_locked || (refresh_hit.activated && !cloud_locked);
+                    let sync_label = if syncing {
+                        t!("Syncing…")
+                    } else if running {
+                        t!("Close the game first.")
+                    } else {
+                        t!("Sync now")
+                    };
+                    if primitives::sp_row_action(
+                        ui,
+                        &mut bp.focus,
+                        Id::unique(("bp-manage-cloud-sync", id)),
+                        Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                        clip,
+                        sync_label,
+                        None,
+                        None,
+                        false,
+                        s,
+                    )
+                    .activated
+                    {
+                        if cloud_locked {
+                            manage::notify_locked(bp, f, cloud_locked_msg());
+                        } else {
+                            f.app.client.send(Command::CloudSync {
+                                app_id: id,
+                                install_dir: g.install_dir.clone(),
+                                mode: client::cloud::Mode::Sync,
+                                keep_local: vec![],
+                                keep_cloud: vec![],
+                                then_launch: None,
+                            });
+                        }
+                    }
+                    y += row_h;
+
+                    if let Some(rep) = report
+                        .as_ref()
+                        .filter(|r| !r.conflicts.is_empty() && r.errors.is_empty() && r.review.is_some())
+                    {
+                        let drive = super::super::cloud_conflict::DriveLocation::for_install(
+                            f.app,
+                            &g.install_dir,
+                        );
+                        let conflict_sub = if rep.conflicts.len() == 1 {
+                            format!(
+                                "{} · {}",
+                                t!("1 conflicting file · Review before syncing"),
+                                drive.label()
+                            )
+                        } else {
+                            format!(
+                                "{} · {}",
+                                t!(
+                                    "{n} conflicting files · Review before syncing",
+                                    n = rep.conflicts.len()
+                                ),
+                                drive.label()
+                            )
+                        };
+                        if primitives::sp_row_action(
+                            ui,
+                            &mut bp.focus,
+                            Id::unique(("bp-manage-cloud-review", id)),
+                            Rect::from_min_size(pos2(left, y), vec2(width, row_h + 12.0 * s)),
+                            clip,
+                            t!("Review conflict"),
+                            Some(&conflict_sub),
+                            None,
+                            false,
+                            s,
+                        )
+                        .activated
+                        {
+                            if cloud_locked {
+                                manage::notify_locked(bp, f, cloud_locked_msg());
+                            } else {
+                                bp.cloud_conflict.open_manual(
+                                    f.app.state.steam_id,
+                                    id,
+                                    g.install_dir.clone(),
+                                    rep.clone(),
+                                    drive,
+                                    ui.ctx().cumulative_frame_nr(),
+                                );
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        y += row_h + 12.0 * s;
+                    }
+
+                    if let Some(receipt) =
+                        client::cloud::latest_backup(id, f.app.state.steam_id)
+                    {
+                        if primitives::sp_row_action(
+                            ui,
+                            &mut bp.focus,
+                            Id::unique(("bp-manage-cloud-rollback", id)),
+                            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                            clip,
+                            t!("Restore last rollback backup"),
+                            None,
+                            None,
+                            false,
+                            s,
+                        )
+                        .activated
+                        {
+                            if cloud_locked {
+                                manage::notify_locked(bp, f, cloud_locked_msg());
+                            } else {
+                                match client::cloud::restore_from_backup(&receipt) {
+                                    Ok(outcome) => {
+                                        f.actions.push(extensions::Action::Toast(
+                                            t!(
+                                                "Restored {n} local save files from rollback backup.",
+                                                n = outcome.restored_files
+                                            ),
+                                        ));
+                                        ui.ctx().request_repaint();
+                                    }
+                                    Err(err) => {
+                                        f.actions.push(extensions::Action::Toast(t!(
+                                            "Could not restore rollback backup: {err}",
+                                            err = err
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                        y += row_h;
+                    }
+                }
+            }
+
+            // Steam Family & ARM64 Local Collections.
+            if !f.app.demo
+                && id != 0
+                && let Some(owner) = identity::viewer(&f.app.state)
+            {
+                let fam_key = (owner, id);
+                let fam_open_key = Id::unique(("sp-props-family-open", owner, id));
+                let mut fam_open = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<bool>(fam_open_key).unwrap_or(false));
+                let can_select = client::STANDALONE_ARM && f.app.state.online();
+                let row_status = if fam_open {
+                    t!("Close").to_string()
+                } else if let Some(conflict) = identity::conflict_notice(&f.app.state, id) {
+                    conflict.title
+                } else if let Some(badge) = identity::borrowed_badge(&f.app.state, id) {
+                    badge.pill
+                } else if can_select {
+                    t!("View copies").to_string()
+                } else {
+                    t!("Read only").to_string()
+                };
+                y += 10.0 * s;
+                if primitives::sp_row_action(
+                    ui,
+                    &mut bp.focus,
+                    Id::unique(("family-source", fam_key)),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    clip,
+                    t!("Steam Family"),
+                    None,
+                    Some(&row_status),
+                    false,
+                    s,
+                )
+                .activated
+                {
+                    fam_open = !fam_open;
+                    ui.ctx().data_mut(|d| d.insert_temp(fam_open_key, fam_open));
+                }
+                y += row_h;
+                if fam_open {
+                    let note = identity::family_note(&f.app.state, id);
+                    y = paint::wrapped(
+                        ui.painter(),
+                        pos2(left, y + 6.0 * s),
+                        &note,
+                        w::font(SpTypography::ACTIVITY_META * s),
+                        SpPalette::GREYNEUTRAL_12,
+                        width,
+                        usize::MAX,
+                    )
+                    .bottom()
+                        + 12.0 * s;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    manage::family_copy::show(bp, ui, f, fam_key, &mut y, left, width);
+                }
+            }
+
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !f.app.demo && f.app.state.steam_id != 0 {
+                let owner = f.app.state.steam_id;
+                if primitives::sp_row_action(
+                    ui,
+                    &mut bp.focus,
+                    Id::unique(("local-groups", owner, id)),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    clip,
+                    t!("Local collections"),
+                    None,
+                    Some(if snap.hidden { t!("Hidden") } else { t!("Visible") }),
+                    false,
+                    s,
+                )
+                .activated
+                {
+                    bp.open(Page::LocalCollections(owner, id), f.now);
+                }
+                y += row_h;
+            }
+        }
+        GamePropertiesTab::Compatibility => {
+            // Relocated Launch Preview & Refresh Launch Preview live strictly here (NOT on Game Detail).
+            if !f.app.demo
+                && let Some(g) = &installed
+                && let Some(app) = owned.as_ref().filter(|a| !a.is_dlc())
+            {
+                let mode = client::launch_mode_peek(app, &g.install_dir);
+                let hint = crate::builtin::library::launch_hint::preview(mode.as_ref());
+                #[cfg(target_os = "linux")]
+                let missing_tool = detect_missing_compat_tool(mode.as_ref())
+                    .filter(|_| client::app_proton(id).is_some());
+                #[cfg(not(target_os = "linux"))]
+                let missing_tool: Option<String> = None;
+
+                let show_refresh = client::STANDALONE_ARM
+                    && !bp.in_game()
+                    && f.app.state.launching.is_none()
+                    && f.app.state.playing.is_none();
+
+                let (next_y, preview_action) = paint_launch_preview_section(
+                    ui,
+                    &mut bp.focus,
+                    left,
+                    width,
+                    y,
+                    id,
+                    &hint,
+                    missing_tool.as_deref(),
+                    show_refresh,
+                    s,
+                );
+                y = next_y;
+
+                match preview_action {
+                    LaunchPreviewAction::ResetCompat => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let compat_busy =
+                                op_busy || running || f.app.state.launching == Some(id);
+                            if compat_busy {
+                                manage::notify_locked(
+                                    bp,
+                                    f,
+                                    if running {
+                                        t!("Close the game first.")
+                                    } else {
+                                        manage::busy_message()
+                                    },
+                                );
+                            } else {
+                                match client::runtime_config::set_compat_tool(id, None) {
+                                    Ok(_) => {
+                                        bp.compat_cache = None;
+                                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                                        {
+                                            client::odin_display::forget_launch_preview(
+                                                id,
+                                                &g.install_dir,
+                                            );
+                                            bp.odin_display_cache = None;
+                                        }
+                                        let _ = client::launch_mode_peek(app, &g.install_dir);
+                                        f.actions.push(extensions::Action::Toast(
+                                            t!("Reset compatibility preference").into(),
+                                        ));
+                                        ui.ctx().request_repaint();
+                                    }
+                                    Err(err) => {
+                                        f.actions.push(extensions::Action::Toast(t!(
+                                            "Compatibility tool could not be saved: {err}",
+                                            err = err.to_string()
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    LaunchPreviewAction::RefreshPreview => {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        {
+                            client::odin_display::forget_launch_preview(id, &g.install_dir);
+                            bp.compat_cache = None;
+                            bp.odin_display_cache = None;
+                        }
+                        let _ = client::launch_mode_peek(app, &g.install_dir);
+                        f.actions.push(extensions::Action::Toast(
+                            t!("Launch preview refreshed").into(),
+                        ));
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(500));
+                    }
+                    LaunchPreviewAction::None => {}
+                }
+            } else {
+                let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+                primitives::sp_section_header(ui.painter(), hdr, t!("Launch preview"), s);
+                y = hdr.bottom() + 4.0 * s;
+                primitives::sp_row_info(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    t!("Launch preview"),
+                    t!("Not installed"),
+                    s,
+                );
+                y += row_h + 8.0 * s;
+            }
+
+            // Linux runtime selector, Proton/Wayland/Device Emulation & `Page::Compatibility` (`runtime_choice`).
+            #[cfg(target_os = "linux")]
+            if let Some(g) = installed.as_ref().filter(|_| !f.app.demo) {
+                manage::runtime_ui::show(
+                    bp,
+                    ui,
+                    f,
+                    id,
+                    g,
+                    owned.as_ref(),
+                    op_busy || running || f.app.state.launching == Some(id),
+                    &mut y,
+                    left,
+                    width,
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+                primitives::sp_section_header(ui.painter(), hdr, t!("Compatibility"), s);
+                y = hdr.bottom() + 4.0 * s;
+                primitives::sp_row_info(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    t!("Compatibility"),
+                    t!("Automatic"),
+                    s,
+                );
+                y += row_h;
+            }
+        }
+        GamePropertiesTab::Updates => {
+            let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+            primitives::sp_section_header(ui.painter(), hdr, t!("Updates"), s);
+            y = hdr.bottom() + 4.0 * s;
+
+            let auto_id = Id::unique(("bp-manage-auto-upd", id));
+            bp.preferred = Some(auto_id);
+            if primitives::sp_row_action(
+                ui,
+                &mut bp.focus,
+                auto_id,
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                clip,
+                t!("Automatic updates"),
+                None,
+                Some(manage::auto_update_label(snap.auto_update)),
+                false,
+                s,
+            )
+            .activated
+            {
+                active_dropdown = Some(PropertiesDropdownKind::AutoUpdate);
+                ui.ctx().request_repaint();
+            }
+            y += row_h;
+
+            if primitives::sp_row_action(
+                ui,
+                &mut bp.focus,
+                Id::unique(("bp-manage-bg-dl", id)),
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                clip,
+                t!("Background downloads"),
+                None,
+                Some(manage::background_dl_label(snap.background)),
+                false,
+                s,
+            )
+            .activated
+            {
+                active_dropdown = Some(PropertiesDropdownKind::BackgroundDownloads);
+                ui.ctx().request_repaint();
+            }
+            y += row_h;
+
+            let build_summary = if bp.manage.installed_build.0 != 0 {
+                format!(
+                    "{} · {} #{}",
+                    bp.manage.installed_build.1,
+                    t!("build"),
+                    bp.manage.installed_build.0
+                )
+            } else {
+                t!("Not installed").to_owned()
+            };
+            primitives::sp_row_info(
+                ui.painter(),
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                t!("Current installation"),
+                &build_summary,
+                s,
+            );
+            y += row_h;
+        }
+        GamePropertiesTab::InstalledFiles => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if manage::progress::show(bp, ui, f, id, &mut y, width) {
+                f.view = orig_view;
+                f.pad = orig_pad;
+                return (y - top).max(orig_view.height());
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if manage::retry::show(
+                bp,
+                ui,
+                f,
+                id,
+                snap.verify_report.is_some_and(|(_, _, healthy)| !healthy),
+                op_busy,
+                &mut y,
+                width,
+            ) {
+                f.view = orig_view;
+                f.pad = orig_pad;
+                return (y - top).max(orig_view.height());
+            }
+
+            let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+            primitives::sp_section_header(ui.painter(), hdr, t!("Installed Files"), s);
+            y = hdr.bottom() + 4.0 * s;
+
+            if let Some(g) = installed.as_ref() {
+                primitives::sp_row_info(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    t!("Size on disk"),
+                    &ui::bytes(g.size_on_disk),
+                    s,
+                );
+                y += row_h;
+
+                let loc = g.install_dir.display().to_string();
+                primitives::sp_row_info(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    t!("Location"),
+                    &loc,
+                    s,
+                );
+                y += row_h;
+
+                if let Some((ok, total, _healthy)) = snap.verify_report {
+                    let msg = t!("Last check: {ok} of {total} files OK", ok = ok, total = total);
+                    primitives::sp_row_info(
+                        ui.painter(),
+                        Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                        t!("Verify integrity of game files"),
+                        &msg,
+                        s,
+                    );
+                    y += row_h;
+                }
+
+                let browse_id = Id::unique(("bp-manage-browse", id));
+                bp.preferred = Some(browse_id);
+                if primitives::sp_row_action(
+                    ui,
+                    &mut bp.focus,
+                    browse_id,
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    clip,
+                    t!("Browse local files"),
+                    None,
+                    None,
+                    false,
+                    s,
+                )
+                .activated
+                {
+                    local::open_folder(&g.install_dir);
+                }
+                y += row_h;
+
+                if primitives::sp_row_action(
+                    ui,
+                    &mut bp.focus,
+                    Id::unique(("bp-manage-verify", id)),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    clip,
+                    t!("Verify integrity of game files"),
+                    None,
+                    if op_busy { Some(t!("Busy")) } else { None },
+                    false,
+                    s,
+                )
+                .activated
+                {
+                    if op_busy {
+                        manage::notify_locked(bp, f, manage::busy_message());
+                    } else {
+                        with_library(f.app, f.actions, |lib, cx| lib.verify_game_quiet(cx, g));
+                    }
+                }
+                y += row_h;
+
+                // Move install folder.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if !secondary {
+                    manage::move_ui::show(bp, ui, f, g, op_busy, &mut y, left, width);
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                if !secondary && !bp.manage.move_targets.is_empty() {
+                    let targets = bp.manage.move_targets.clone();
+                    for (dest, free) in targets {
+                        let free_str = free
+                            .map(|b| t!("{free} free", free = ui::bytes(b)))
+                            .unwrap_or_else(|| "—".into());
+                        let label = t!("Move to {path}", path = dest.display());
+                        let status = if op_busy {
+                            t!("Busy").to_string()
+                        } else {
+                            free_str
+                        };
+                        if primitives::sp_row_action(
+                            ui,
+                            &mut bp.focus,
+                            Id::unique(("bp-manage-move", id, &dest)),
+                            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                            clip,
+                            &label,
+                            None,
+                            Some(&status),
+                            false,
+                            s,
+                        )
+                        .activated
+                        {
+                            if op_busy {
+                                manage::notify_locked(bp, f, manage::busy_message());
+                            } else {
+                                let running_apps: Vec<AppId> = f
+                                    .app
+                                    .state
+                                    .playing
+                                    .into_iter()
+                                    .chain(f.app.state.launching)
+                                    .collect();
+                                match local::storage_breakdown::preflight_move_game(
+                                    g,
+                                    &dest,
+                                    &running_apps,
+                                    None,
+                                ) {
+                                    Ok(_) => {
+                                        f.app.client.send(Command::MoveGame {
+                                            game: g.clone(),
+                                            dest_library: dest,
+                                        });
+                                        f.actions.push(extensions::Action::Toast(
+                                            t!("Moving game…").into(),
+                                        ));
+                                    }
+                                    Err(reason) => {
+                                        f.actions.push(extensions::Action::Toast(t!(
+                                            "Move preflight check failed: {reason}",
+                                            reason = reason
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                        y += row_h;
+                    }
+                }
+
+                // Scoped cache & compatibility prefix cleanup (Cancel focused by default).
+                if !secondary {
+                    let cleanup_locked =
+                        op_busy || running || f.app.state.launching == Some(id);
+                    let shader_id = Id::unique(("bp-manage-clean-shader", id));
+                    let compat_id = Id::unique(("bp-manage-clean-compat", id));
+                    manage::apply_uninstall_focus(
+                        &mut pending_focus,
+                        shader_id,
+                        &mut bp.preferred,
+                        &mut bp.focus.current,
+                    );
+                    if primitives::sp_row_action(
+                        ui,
+                        &mut bp.focus,
+                        shader_id,
+                        Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                        clip,
+                        t!("Clear shader cache (this game only)"),
+                        None,
+                        if cleanup_locked { Some(t!("Busy")) } else { None },
+                        false,
+                        s,
+                    )
+                    .activated
+                    {
+                        if cleanup_locked {
+                            manage::notify_locked(
+                                bp,
+                                f,
+                                if running {
+                                    t!("Close the game first.")
+                                } else {
+                                    manage::busy_message()
+                                },
+                            );
+                        } else {
+                            match local::manage::plan_cleanup(
+                                g,
+                                local::manage::CleanupScope::ShaderCache,
+                            ) {
+                                Ok(plan) => {
+                                    bp.manage.cleanup_plan = Some(plan);
+                                    pending_focus =
+                                        Some(Id::unique(("bp-manage-clean-cancel", id)));
+                                    ui.ctx().request_repaint();
+                                }
+                                Err(e) => f.actions.push(extensions::Action::Toast(e)),
+                            }
+                        }
+                    }
+                    y += row_h;
+
+                    manage::apply_uninstall_focus(
+                        &mut pending_focus,
+                        compat_id,
+                        &mut bp.preferred,
+                        &mut bp.focus.current,
+                    );
+                    if primitives::sp_row_action(
+                        ui,
+                        &mut bp.focus,
+                        compat_id,
+                        Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                        clip,
+                        t!("Clean compatibility prefix (preserves saves)"),
+                        None,
+                        if cleanup_locked { Some(t!("Busy")) } else { None },
+                        false,
+                        s,
+                    )
+                    .activated
+                    {
+                        if cleanup_locked {
+                            manage::notify_locked(
+                                bp,
+                                f,
+                                if running {
+                                    t!("Close the game first.")
+                                } else {
+                                    manage::busy_message()
+                                },
+                            );
+                        } else {
+                            match local::manage::plan_cleanup(
+                                g,
+                                local::manage::CleanupScope::CompatPrefix,
+                            ) {
+                                Ok(plan) => {
+                                    bp.manage.cleanup_plan = Some(plan);
+                                    pending_focus =
+                                        Some(Id::unique(("bp-manage-clean-cancel", id)));
+                                    ui.ctx().request_repaint();
+                                }
+                                Err(e) => f.actions.push(extensions::Action::Toast(e)),
+                            }
+                        }
+                    }
+                    y += row_h;
+
+                    if let Some(plan) =
+                        bp.manage.cleanup_plan.clone().filter(|p| p.app_id == id)
+                    {
+                        y += 10.0 * s;
+                        let title = match plan.scope {
+                            local::manage::CleanupScope::ShaderCache => {
+                                t!("Confirm shader cache cleanup")
+                            }
+                            local::manage::CleanupScope::CompatPrefix => {
+                                t!("Confirm compatibility prefix cleanup")
+                            }
+                        };
+                        let detail = if plan.targets.is_empty() {
+                            format!(
+                                "{title} · {}",
+                                t!("No cleanable files found in this scope.")
+                            )
+                        } else {
+                            format!(
+                                "{title} · {}: {} ({} {}) · {}",
+                                t!("Will free"),
+                                ui::bytes(plan.total_bytes),
+                                plan.total_files,
+                                t!("files"),
+                                t!("Cancel touches zero files. Never touches saves, shared runtimes, or other games.")
+                            )
+                        };
+                        let callout = Rect::from_min_size(pos2(left, y), vec2(width, 68.0 * s));
+                        primitives::sp_warning_callout(ui.painter(), callout, &detail, true, s);
+                        y = callout.bottom() + 10.0 * s;
+
+                        let cancel_id = Id::unique(("bp-manage-clean-cancel", id));
+                        bp.preferred = Some(cancel_id);
+                        manage::apply_uninstall_focus(
+                            &mut pending_focus,
+                            cancel_id,
+                            &mut bp.preferred,
+                            &mut bp.focus.current,
+                        );
+                        let btn_w = ((width - 12.0 * s) * 0.5).min(240.0 * s);
+                        let btn_h = paint::row_height(48.0, s);
+                        let cancel_rect = Rect::from_min_size(pos2(left, y), vec2(btn_w, btn_h));
+                        let confirm_rect = Rect::from_min_size(
+                            pos2(cancel_rect.right() + 12.0 * s, y),
+                            vec2(btn_w, btn_h),
+                        );
+                        let cancel_hit = primitives::sp_button(
+                            ui,
+                            &mut bp.focus,
+                            cancel_id,
+                            cancel_rect,
+                            clip,
+                            Some(icons::X),
+                            t!("Cancel"),
+                            SpButtonKind::Neutral,
+                            None,
+                            s,
+                        );
+                        let confirm_hit = primitives::sp_button(
+                            ui,
+                            &mut bp.focus,
+                            Id::unique(("bp-manage-clean-confirm", id)),
+                            confirm_rect,
+                            clip,
+                            Some(icons::TRASH),
+                            t!("Confirm cleanup"),
+                            if cleanup_locked || plan.targets.is_empty() {
+                                SpButtonKind::Neutral
+                            } else {
+                                SpButtonKind::Danger
+                            },
+                            None,
+                            s,
+                        );
+                        if cancel_hit.activated {
+                            bp.manage.cancel_inline_confirm(&mut bp.focus);
+                            pending_focus = Some(shader_id);
+                            ui.ctx().request_repaint();
+                        } else if confirm_hit.activated {
+                            if cleanup_locked {
+                                manage::notify_locked(
+                                    bp,
+                                    f,
+                                    if running {
+                                        t!("Close the game first.")
+                                    } else {
+                                        manage::busy_message()
+                                    },
+                                );
+                            } else if plan.targets.is_empty() {
+                                manage::notify_locked(
+                                    bp,
+                                    f,
+                                    t!("No cleanable files found in this scope."),
+                                );
+                            } else {
+                                match local::manage::execute_cleanup(&plan, true) {
+                                    Ok(report) => {
+                                        f.actions.push(extensions::Action::Toast(format!(
+                                            "{}: {}",
+                                            t!("Cleanup complete, freed"),
+                                            ui::bytes(report.freed_bytes)
+                                        )));
+                                    }
+                                    Err(e) => f.actions.push(extensions::Action::Toast(e)),
+                                }
+                                bp.manage.cleanup_plan = None;
+                                pending_focus = Some(shader_id);
+                            }
+                        }
+                        y = confirm_rect.bottom() + 14.0 * s;
+                    }
+
+                    // Uninstall with default-Cancel two-step confirmation.
+                    y += 10.0 * s;
+                    let cancel_id = Id::unique(("bp-manage-uninst-cancel", id));
+                    let uninst_id = Id::unique(("bp-manage-uninst", id));
+                    let uninstall_locked = op_busy || running || snap.uninstalling;
+
+                    if bp.manage.confirm_uninstall {
+                        bp.preferred = Some(cancel_id);
+                        manage::apply_uninstall_focus(
+                            &mut pending_focus,
+                            cancel_id,
+                            &mut bp.preferred,
+                            &mut bp.focus.current,
+                        );
+                        let warn_text = format!(
+                            "{} {} {} {}",
+                            t!("Uninstall {name}?", name = name),
+                            t!("This deletes {size} from:", size = ui::bytes(g.size_on_disk)),
+                            g.install_dir.display(),
+                            t!("Saves kept inside the game folder are deleted too. Steam Cloud saves aren't affected.")
+                        );
+                        let callout = Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s));
+                        primitives::sp_warning_callout(ui.painter(), callout, &warn_text, true, s);
+                        y = callout.bottom() + 10.0 * s;
+
+                        let btn_w = ((width - 12.0 * s) * 0.5).min(240.0 * s);
+                        let btn_h = paint::row_height(48.0, s);
+                        let cancel_rect = Rect::from_min_size(pos2(left, y), vec2(btn_w, btn_h));
+                        let go_rect = Rect::from_min_size(
+                            pos2(cancel_rect.right() + 12.0 * s, y),
+                            vec2(btn_w, btn_h),
+                        );
+                        let cancel_hit = primitives::sp_button(
+                            ui,
+                            &mut bp.focus,
+                            cancel_id,
+                            cancel_rect,
+                            clip,
+                            Some(icons::X),
+                            t!("Cancel"),
+                            SpButtonKind::Neutral,
+                            None,
+                            s,
+                        );
+                        let go_hit = primitives::sp_button(
+                            ui,
+                            &mut bp.focus,
+                            Id::unique(("bp-manage-uninst-go", id)),
+                            go_rect,
+                            clip,
+                            Some(icons::TRASH),
+                            t!("Uninstall"),
+                            if uninstall_locked {
+                                SpButtonKind::Neutral
+                            } else {
+                                SpButtonKind::Danger
+                            },
+                            None,
+                            s,
+                        );
+                        if cancel_hit.activated {
+                            bp.manage.cancel_inline_confirm(&mut bp.focus);
+                            pending_focus = Some(uninst_id);
+                            ui.ctx().request_repaint();
+                        } else if go_hit.activated {
+                            if uninstall_locked {
+                                let msg = if running {
+                                    t!("Close the game first.")
+                                } else if snap.uninstalling {
+                                    t!("Uninstalling…")
+                                } else {
+                                    manage::busy_message()
+                                };
+                                manage::notify_locked(bp, f, msg);
+                            } else {
+                                let ctx = ui.ctx().clone();
+                                let started = with_library(f.app, f.actions, |lib, cx| {
+                                    lib.start_uninstall_bg(cx, ctx, g.clone(), name.clone())
+                                })
+                                .unwrap_or(false);
+                                bp.manage.confirm_uninstall = false;
+                                pending_focus = None;
+                                if started {
+                                    bp.back(f.now);
+                                }
+                            }
+                        }
+                        y = go_rect.bottom() + 14.0 * s;
+                    } else {
+                        manage::apply_uninstall_focus(
+                            &mut pending_focus,
+                            uninst_id,
+                            &mut bp.preferred,
+                            &mut bp.focus.current,
+                        );
+                        let label = if running {
+                            t!("Close the game first.")
+                        } else if snap.uninstalling {
+                            t!("Uninstalling…")
+                        } else {
+                            t!("Uninstall")
+                        };
+                        if primitives::sp_row_action(
+                            ui,
+                            &mut bp.focus,
+                            uninst_id,
+                            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                            clip,
+                            label,
+                            None,
+                            None,
+                            true,
+                            s,
+                        )
+                        .activated
+                        {
+                            if uninstall_locked {
+                                let msg = if running {
+                                    t!("Close the game first.")
+                                } else if snap.uninstalling {
+                                    t!("Uninstalling…")
+                                } else {
+                                    manage::busy_message()
+                                };
+                                manage::notify_locked(bp, f, msg);
+                            } else {
+                                bp.manage.confirm_uninstall = true;
+                                pending_focus = Some(cancel_id);
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        y += row_h;
+                    }
+                }
+            } else {
+                primitives::sp_row_info(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    t!("Installed Files"),
+                    t!("Not installed"),
+                    s,
+                );
+                y += row_h + 8.0 * s;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if !op_busy && !launch_pending && manage::install::entry(bp, ui, f, id, &mut y, width) {
+                    f.view = orig_view;
+                    f.pad = orig_pad;
+                    return (y - top).max(orig_view.height());
+                }
+            }
+        }
+        GamePropertiesTab::Betas => {
+            let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+            primitives::sp_section_header(ui.painter(), hdr, t!("Game Versions & Betas"), s);
+            y = hdr.bottom() + 4.0 * s;
+
+            if let Some(o) = &owned {
+                let installed_branch =
+                    crate::builtin::library::display_branch("", &bp.manage.installed_build.1);
+                let chosen =
+                    crate::builtin::library::display_branch(&snap.branch, installed_branch);
+                let public_branches = manage::version_rows(&o.branches, installed_branch, chosen);
+                if public_branches.is_empty() {
+                    primitives::sp_row_info(
+                        ui.painter(),
+                        Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                        t!("Versions & betas"),
+                        t!("None (default version)"),
+                        s,
+                    );
+                    y += row_h;
+                } else {
+                    let switch = (chosen != installed_branch)
+                        .then(|| {
+                            manage::switch_id(id, &bp.manage.installed_build, chosen, &public_branches)
+                        })
+                        .flatten();
+                    let installed_branch = installed_branch.to_owned();
+                    let chosen = chosen.to_owned();
+                    let mut picked = false;
+                    for branch in &public_branches {
+                        let label = if branch.name == "public" {
+                            t!("None (default version)").to_string()
+                        } else if !branch.description.is_empty() {
+                            format!("{} · {}", branch.name, branch.description)
+                        } else {
+                            branch.name.clone()
+                        };
+                        let selected = chosen == branch.name;
+                        let status = if installed.is_some()
+                            && bp.manage.installed_build.0 != 0
+                            && branch.name == installed_branch
+                        {
+                            Some(t!("Installed"))
+                        } else if selected {
+                            Some(t!("Selected"))
+                        } else {
+                            None
+                        };
+                        if primitives::sp_row_action(
+                            ui,
+                            &mut bp.focus,
+                            Id::unique(("bp-manage-beta", id, &branch.name)),
+                            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                            clip,
+                            &label,
+                            None,
+                            status,
+                            false,
+                            s,
+                        )
+                        .activated
+                            && !picked
+                            && (!client::STANDALONE_ARM || (!bp.focus.moved && !bp.launch_dialog))
+                        {
+                            picked = true;
+                            let target = branch.name.clone();
+                            with_library(f.app, f.actions, |lib, _| lib.set_game_branch(id, target));
+                        }
+                        y += row_h;
+                    }
+
+                    if let (Some(g), Some(switch)) = (&installed, switch) {
+                        let switch_btn_id = switch.with((&g.library, &g.install_dir));
+                        let preview_active = bp.manage.beta_preview.as_ref().is_some_and(|p| {
+                            p.app_id == id
+                                && p.to_branch == chosen
+                                && p.target_path == g.install_dir
+                        });
+                        let beta_label = if defer_copy {
+                            t!("Busy")
+                        } else if offline_apply {
+                            t!("Go online to apply changes")
+                        } else {
+                            t!("Switch now")
+                        };
+
+                        y += 10.0 * s;
+                        if preview_active {
+                            let preview = bp.manage.beta_preview.clone().unwrap();
+                            let detail = format!(
+                                "{} · {} (#{}) → {} (#{}) · {}: {} · {}",
+                                t!("Confirm branch switch (preview)"),
+                                preview.from_branch,
+                                preview.from_build,
+                                preview.to_branch,
+                                preview.to_build,
+                                t!("Target path"),
+                                preview.target_path.display(),
+                                t!("Cancel touches zero files. Switching branches never touches saves, shared runtimes, or other games.")
+                            );
+                            let callout = Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s));
+                            primitives::sp_warning_callout(ui.painter(), callout, &detail, false, s);
+                            y = callout.bottom() + 10.0 * s;
+
+                            let cancel_id = Id::unique(("bp-manage-beta-cancel", id));
+                            bp.preferred = Some(cancel_id);
+                            manage::apply_uninstall_focus(
+                                &mut pending_focus,
+                                cancel_id,
+                                &mut bp.preferred,
+                                &mut bp.focus.current,
+                            );
+                            let btn_w = ((width - 12.0 * s) * 0.5).min(240.0 * s);
+                            let btn_h = paint::row_height(48.0, s);
+                            let cancel_rect = Rect::from_min_size(pos2(left, y), vec2(btn_w, btn_h));
+                            let confirm_rect = Rect::from_min_size(
+                                pos2(cancel_rect.right() + 12.0 * s, y),
+                                vec2(btn_w, btn_h),
+                            );
+                            let cancel_hit = primitives::sp_button(
+                                ui,
+                                &mut bp.focus,
+                                cancel_id,
+                                cancel_rect,
+                                clip,
+                                Some(icons::X),
+                                t!("Cancel"),
+                                SpButtonKind::Neutral,
+                                None,
+                                s,
+                            );
+                            let confirm_hit = primitives::sp_button(
+                                ui,
+                                &mut bp.focus,
+                                switch.with((&g.library, &g.install_dir, "confirm")),
+                                confirm_rect,
+                                clip,
+                                Some(icons::DOWNLOAD),
+                                beta_label,
+                                if defer_copy || offline_apply {
+                                    SpButtonKind::Neutral
+                                } else {
+                                    SpButtonKind::InstallBlue
+                                },
+                                None,
+                                s,
+                            );
+                            if cancel_hit.activated {
+                                bp.manage.cancel_inline_confirm(&mut bp.focus);
+                                pending_focus = Some(switch_btn_id);
+                                ui.ctx().request_repaint();
+                            } else if confirm_hit.activated {
+                                if defer_copy {
+                                    manage::notify_locked(bp, f, manage::busy_message());
+                                } else if offline_apply {
+                                    manage::notify_locked(bp, f, t!("Go online to apply changes"));
+                                } else if !picked
+                                    && (!client::STANDALONE_ARM
+                                        || (!bp.focus.moved && !bp.launch_dialog))
+                                {
+                                    bp.manage.beta_preview = None;
+                                    let lib_path = g.library.clone();
+                                    with_library(f.app, f.actions, |lib, cx| {
+                                        lib.apply_game_changes(cx, id, lib_path)
+                                    });
+                                }
+                            }
+                            y = confirm_rect.bottom() + 14.0 * s;
+                        } else {
+                            manage::apply_uninstall_focus(
+                                &mut pending_focus,
+                                switch_btn_id,
+                                &mut bp.preferred,
+                                &mut bp.focus.current,
+                            );
+                            let btn_rect = Rect::from_min_size(
+                                pos2(left, y),
+                                vec2(width.min(280.0 * s), paint::row_height(48.0, s)),
+                            );
+                            if primitives::sp_button(
+                                ui,
+                                &mut bp.focus,
+                                switch_btn_id,
+                                btn_rect,
+                                clip,
+                                Some(icons::DOWNLOAD),
+                                beta_label,
+                                if defer_copy || offline_apply {
+                                    SpButtonKind::Neutral
+                                } else {
+                                    SpButtonKind::InstallBlue
+                                },
+                                None,
+                                s,
+                            )
+                            .activated
+                            {
+                                if defer_copy {
+                                    manage::notify_locked(bp, f, manage::busy_message());
+                                } else if offline_apply {
+                                    manage::notify_locked(bp, f, t!("Go online to apply changes"));
+                                } else if !picked
+                                    && (!client::STANDALONE_ARM
+                                        || (!bp.focus.moved && !bp.launch_dialog))
+                                {
+                                    bp.manage.beta_preview = manage::build_beta_switch_preview(
+                                        id,
+                                        o,
+                                        &installed_branch,
+                                        bp.manage.installed_build.0,
+                                        &chosen,
+                                        g,
+                                        &bp.manage.installed_depots,
+                                    );
+                                    if bp.manage.beta_preview.is_some() {
+                                        pending_focus =
+                                            Some(Id::unique(("bp-manage-beta-cancel", id)));
+                                        ui.ctx().request_repaint();
+                                    }
+                                }
+                            }
+                            y = btn_rect.bottom() + 14.0 * s;
+                        }
+                    }
+                }
+            } else {
+                primitives::sp_row_info(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    t!("Versions & betas"),
+                    t!("None (default version)"),
+                    s,
+                );
+                y += row_h;
+            }
+        }
+        GamePropertiesTab::Controller => {
+            let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+            primitives::sp_section_header(ui.painter(), hdr, t!("Controller"), s);
+            y = hdr.bottom() + 4.0 * s;
+
+            let ctrl_label = match client::app_controller(id) {
+                1 => t!("Enable Steam Input"),
+                2 => t!("Disable Steam Input"),
+                _ => t!("Use the default settings"),
+            };
+            let steam_input_id = Id::unique(("bp-props-steam-input", id));
+            bp.preferred = Some(steam_input_id);
+            if primitives::sp_row_action(
+                ui,
+                &mut bp.focus,
+                steam_input_id,
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                clip,
+                t!("Steam Input"),
+                None,
+                Some(ctrl_label),
+                false,
+                s,
+            )
+            .activated
+            {
+                active_dropdown = Some(PropertiesDropdownKind::SteamInput);
+                ui.ctx().request_repaint();
+            }
+            y += row_h;
+
+            if primitives::sp_row_action(
+                ui,
+                &mut bp.focus,
+                Id::unique(("bp-manage-controller", id)),
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                clip,
+                t!("Controller settings"),
+                None,
+                None,
+                false,
+                s,
+            )
+            .activated
+            {
+                bp.open(Page::Controller(id), f.now);
+            }
+            y += row_h;
+        }
+        GamePropertiesTab::Dlc => {
+            let dlcs = f
+                .app
+                .state
+                .apps
+                .as_ref()
+                .map(|apps| manage::dlc_rows(apps.values(), id))
+                .unwrap_or_default();
+            let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+            primitives::sp_section_header(ui.painter(), hdr, &t!("DLC ({n})", n = dlcs.len()), s);
+            y = hdr.bottom() + 4.0 * s;
+
+            if dlcs.is_empty() {
+                primitives::sp_row_info(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    t!("DLC"),
+                    t!("None"),
+                    s,
+                );
+                y += row_h;
+            } else {
+                for (dlc_id, dlc_name) in &dlcs {
+                    let dlc_id = *dlc_id;
+                    let target = Id::unique(("bp-manage-dlc", id, dlc_id));
+                    let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+                    if !clip.intersects(rect) {
+                        bp.focus.item(ui, target, rect, clip, Place::Page);
+                        y += row_h;
+                        continue;
+                    }
+                    let has_content = owned
+                        .as_ref()
+                        .is_some_and(|o| o.depots.iter().any(|x| x.dlc_app == Some(dlc_id)));
+                    let is_installed = bp
+                        .manage
+                        .installed_depots
+                        .iter()
+                        .any(|x| x.dlc_app == Some(dlc_id));
+                    let on = if installed.is_some() && has_content {
+                        (is_installed && !snap.disabled_dlc.contains(&dlc_id))
+                            || snap.enabled_dlc.contains(&dlc_id)
+                    } else {
+                        !snap.disabled_dlc.contains(&dlc_id)
+                    };
+                    let size: u64 = owned
+                        .as_ref()
+                        .map(|o| {
+                            o.depots
+                                .iter()
+                                .filter(|x| x.dlc_app == Some(dlc_id))
+                                .filter_map(|x| {
+                                    x.manifest(crate::builtin::library::display_branch(
+                                        &snap.branch,
+                                        &bp.manage.installed_build.1,
+                                    ))
+                                    .filter(|m| m.0 != 0)
+                                    .map(|m| m.1)
+                                })
+                                .sum()
+                        })
+                        .unwrap_or(0);
+                    let sub = (size > 0).then(|| ui::bytes(size));
+                    if primitives::sp_row_toggle(
+                        ui,
+                        &mut bp.focus,
+                        target,
+                        rect,
+                        clip,
+                        dlc_name,
+                        sub.as_deref(),
+                        on,
+                        s,
+                    )
+                    .activated
+                    {
+                        bp.manage.dlc_plan = None;
+                        with_library(f.app, f.actions, |lib, _| {
+                            lib.toggle_game_dlc(id, dlc_id, !on)
+                        });
+                    }
+                    y += row_h;
+                }
+
+                if let Some(g) = &installed {
+                    let dlc_apply_id = Id::unique(("bp-manage-dlc-apply", id));
+                    let dlc_label = if defer_copy {
+                        t!("Busy")
+                    } else if offline_apply {
+                        t!("Go online to apply changes")
+                    } else {
+                        t!("Apply DLC changes")
+                    };
+                    let dlc_plan_active = bp
+                        .manage
+                        .dlc_plan
+                        .as_ref()
+                        .is_some_and(|p| p.app_id == id && p.target_path == g.install_dir);
+
+                    y += 10.0 * s;
+                    if dlc_plan_active {
+                        let plan = bp.manage.dlc_plan.clone().unwrap();
+                        let detail = format!(
+                            "{} · {} {} ({}) · {} {} ({}) · {}",
+                            t!("Confirm DLC change plan"),
+                            t!("Install"),
+                            plan.to_install.len(),
+                            ui::bytes(plan.add_bytes),
+                            t!("Remove"),
+                            plan.to_remove.len(),
+                            ui::bytes(plan.remove_bytes),
+                            t!("Cancel touches zero files. Only selected DLC changes; saves, shared runtimes, and other games are untouched.")
+                        );
+                        let callout = Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s));
+                        primitives::sp_warning_callout(ui.painter(), callout, &detail, false, s);
+                        y = callout.bottom() + 10.0 * s;
+
+                        let cancel_id = Id::unique(("bp-manage-dlc-cancel", id));
+                        bp.preferred = Some(cancel_id);
+                        manage::apply_uninstall_focus(
+                            &mut pending_focus,
+                            cancel_id,
+                            &mut bp.preferred,
+                            &mut bp.focus.current,
+                        );
+                        let btn_w = ((width - 12.0 * s) * 0.5).min(240.0 * s);
+                        let btn_h = paint::row_height(48.0, s);
+                        let cancel_rect = Rect::from_min_size(pos2(left, y), vec2(btn_w, btn_h));
+                        let confirm_rect = Rect::from_min_size(
+                            pos2(cancel_rect.right() + 12.0 * s, y),
+                            vec2(btn_w, btn_h),
+                        );
+                        let cancel_hit = primitives::sp_button(
+                            ui,
+                            &mut bp.focus,
+                            cancel_id,
+                            cancel_rect,
+                            clip,
+                            Some(icons::X),
+                            t!("Cancel"),
+                            SpButtonKind::Neutral,
+                            None,
+                            s,
+                        );
+                        let confirm_hit = primitives::sp_button(
+                            ui,
+                            &mut bp.focus,
+                            Id::unique(("bp-manage-dlc-confirm", id)),
+                            confirm_rect,
+                            clip,
+                            Some(icons::DOWNLOAD),
+                            dlc_label,
+                            if defer_copy || offline_apply || !plan.has_changes() {
+                                SpButtonKind::Neutral
+                            } else {
+                                SpButtonKind::InstallBlue
+                            },
+                            None,
+                            s,
+                        );
+                        if cancel_hit.activated {
+                            bp.manage.cancel_inline_confirm(&mut bp.focus);
+                            pending_focus = Some(dlc_apply_id);
+                            ui.ctx().request_repaint();
+                        } else if confirm_hit.activated {
+                            if defer_copy {
+                                manage::notify_locked(bp, f, manage::busy_message());
+                            } else if offline_apply {
+                                manage::notify_locked(bp, f, t!("Go online to apply changes"));
+                            } else if !plan.has_changes() {
+                                manage::notify_locked(bp, f, t!("No DLC changes to apply."));
+                            } else {
+                                bp.manage.dlc_plan = None;
+                                let lib_path = g.library.clone();
+                                with_library(f.app, f.actions, |lib, cx| {
+                                    lib.apply_game_changes(cx, id, lib_path)
+                                });
+                            }
+                        }
+                        y = confirm_rect.bottom() + 14.0 * s;
+                    } else {
+                        manage::apply_uninstall_focus(
+                            &mut pending_focus,
+                            dlc_apply_id,
+                            &mut bp.preferred,
+                            &mut bp.focus.current,
+                        );
+                        let btn_rect = Rect::from_min_size(
+                            pos2(left, y),
+                            vec2(width.min(280.0 * s), paint::row_height(48.0, s)),
+                        );
+                        if primitives::sp_button(
+                            ui,
+                            &mut bp.focus,
+                            dlc_apply_id,
+                            btn_rect,
+                            clip,
+                            Some(icons::DOWNLOAD),
+                            dlc_label,
+                            if defer_copy || offline_apply {
+                                SpButtonKind::Neutral
+                            } else {
+                                SpButtonKind::InstallBlue
+                            },
+                            None,
+                            s,
+                        )
+                        .activated
+                        {
+                            if defer_copy {
+                                manage::notify_locked(bp, f, manage::busy_message());
+                            } else if offline_apply {
+                                manage::notify_locked(bp, f, t!("Go online to apply changes"));
+                            } else {
+                                let dlc_branch = crate::builtin::library::display_branch(
+                                    &snap.branch,
+                                    &bp.manage.installed_build.1,
+                                );
+                                let plan = manage::build_dlc_change_plan(
+                                    id,
+                                    owned.as_ref(),
+                                    &dlcs,
+                                    &bp.manage.installed_depots,
+                                    &snap.enabled_dlc,
+                                    &snap.disabled_dlc,
+                                    dlc_branch,
+                                    g,
+                                );
+                                bp.manage.dlc_plan = Some(plan);
+                                pending_focus = Some(Id::unique(("bp-manage-dlc-cancel", id)));
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        y = btn_rect.bottom() + 14.0 * s;
+                    }
+                }
+            }
+        }
+        GamePropertiesTab::Workshop => {
+            let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+            primitives::sp_section_header(ui.painter(), hdr, t!("Workshop"), s);
+            y = hdr.bottom() + 4.0 * s;
+
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !f.app.demo
+                && f.app.state.steam_id != 0
+                && (bp.workshop.has(id)
+                    || owned.as_ref().is_some_and(|a| a.categories.contains(&30)))
+            {
+                let owner = f.app.state.steam_id;
+                if primitives::sp_row_action(
+                    ui,
+                    &mut bp.focus,
+                    Id::unique(("ws-history", owner, id)),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    clip,
+                    t!("Workshop activity"),
+                    None,
+                    Some(t!("Read only")),
+                    false,
+                    s,
+                )
+                .activated
+                {
+                    bp.open(Page::Workshop(owner, id, None), f.now);
+                }
+                y += row_h;
+            }
+
+            if primitives::sp_row_action(
+                ui,
+                &mut bp.focus,
+                Id::unique(("bp-props-workshop-web", id)),
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                clip,
+                t!("Workshop page"),
+                None,
+                Some(t!("Open on Steam")),
+                false,
+                s,
+            )
+            .activated
+            {
+                bp.open(
+                    Page::Embedded(
+                        format!("https://steamcommunity.com/app/{id}/workshop/"),
+                        Some(t!("Workshop").to_owned()),
+                    ),
+                    f.now,
+                );
+            }
+            y += row_h;
+        }
+        GamePropertiesTab::Customization => {
+            let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+            primitives::sp_section_header(ui.painter(), hdr, t!("Customization"), s);
+            y = hdr.bottom() + 4.0 * s;
+
+            primitives::sp_row_info(
+                ui.painter(),
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                t!("Artwork"),
+                t!("Default"),
+                s,
+            );
+            y += row_h;
+
+            primitives::sp_row_info(
+                ui.painter(),
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                t!("Custom cover"),
+                t!("Read only"),
+                s,
+            );
+            y += row_h;
+        }
+        GamePropertiesTab::Privacy => {
+            let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+            primitives::sp_section_header(ui.painter(), hdr, t!("Privacy"), s);
+            y = hdr.bottom() + 4.0 * s;
+
+            let hide_id = Id::unique(("bp-manage-hidden", id));
+            bp.preferred = Some(hide_id);
+            if primitives::sp_row_toggle(
+                ui,
+                &mut bp.focus,
+                hide_id,
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                clip,
+                t!("Hide this game"),
+                None,
+                snap.hidden,
+                s,
+            )
+            .activated
+            {
+                with_library(f.app, f.actions, |lib, cx| lib.toggle_hidden(cx, id));
+                bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
+            }
+            y += row_h;
+
+            let pin_configured = bp
+                .pin_controller
+                .as_ref()
+                .is_some_and(|ctrl| ctrl.is_configured());
+            primitives::sp_row_info(
+                ui.painter(),
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                t!("Family View PIN"),
+                if pin_configured { t!("On") } else { t!("Off") },
+                s,
+            );
+            y += row_h;
+        }
+        GamePropertiesTab::Language => {
+            let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
+            primitives::sp_section_header(ui.painter(), hdr, t!("Language"), s);
+            y = hdr.bottom() + 4.0 * s;
+
+            let target = if snap.language.is_empty() {
+                bp.manage.installed_language.as_deref()
+            } else {
+                Some(snap.language.as_str())
+            };
+            let status = target
+                .map(game_language::label)
+                .unwrap_or_else(|| t!("Keep game language"))
+                .to_owned();
+            let lang_id = Id::unique(("bp-manage-language", id));
+            bp.preferred = Some(lang_id);
+            if primitives::sp_row_action(
+                ui,
+                &mut bp.focus,
+                lang_id,
+                Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                clip,
+                t!("Game language"),
+                None,
+                Some(&status),
+                false,
+                s,
+            )
+            .activated
+            {
+                bp.open(Page::GameLanguage(id), f.now);
+            }
+            y += row_h;
+
+            if let Some(inst_lang) = bp.manage.installed_language.as_deref() {
+                primitives::sp_row_info(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    t!("Installed"),
+                    game_language::label(inst_lang),
+                    s,
+                );
+                y += row_h;
+            }
+        }
+    }
+
+    // Restore original Frame viewport & padding unconditionally.
+    f.view = orig_view;
+    f.pad = orig_pad;
+
+    ui.ctx().data_mut(|d| {
+        if let Some(kind) = active_dropdown {
+            d.insert_temp(dropdown_key, kind);
+        } else {
+            d.remove::<PropertiesDropdownKind>(dropdown_key);
+        }
+        if let Some(fid) = pending_focus {
+            d.insert_temp(pending_focus_key, fid);
+        } else {
+            d.remove::<Id>(pending_focus_key);
+        }
+    });
+
+    (y - top + 36.0 * s).max(orig_view.height())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_text_strings(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn visit(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        visit(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            visit(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn sample_game_gear_model(is_soundtrack: bool, installed: bool) -> GameGearMenuModel {
+        GameGearMenuModel {
+            app_id: if is_soundtrack { 9900 } else { 440 },
+            title: if is_soundtrack {
+                "Portal 2 Soundtrack".to_owned()
+            } else {
+                "Team Fortress 2".to_owned()
+            },
+            is_soundtrack,
+            installed,
+            favorite: false,
+            hidden: false,
+            can_move_install: installed,
+            has_multiple_copies: installed,
+            can_manage_local_collections: true,
+            local_collections: vec![GearLocalCollectionRow {
+                group_key: 7,
+                name: "Handheld Favorites".to_owned(),
+                count: 5,
+                is_member: true,
+            }],
+            steam_read_only_collections: vec!["Valve Classics".to_owned()],
+        }
+    }
+
+    #[test]
+    fn gear_menu_submenu_stack_and_soundtrack_safety() {
+        // 1. Submenu push/pop lifecycle: `B` pops submenu back to Root before closing.
+        let mut state = GameGearMenuState::new(440, 1.0);
+        assert_eq!(state.view, GearMenuView::Root);
+
+        state.push_submenu(
+            GearMenuView::AddToCollection,
+            gear_row_id(440, GearMenuView::Root, "collections", 1),
+        );
+        assert_eq!(state.view, GearMenuView::AddToCollection);
+        assert!(!state.handle_press(Press::B, 2.0), "B in AddToCollection must pop to Root, not close");
+        assert_eq!(state.view, GearMenuView::Root);
+
+        state.push_submenu(
+            GearMenuView::Manage,
+            gear_row_id(440, GearMenuView::Root, "manage", 2),
+        );
+        assert_eq!(state.view, GearMenuView::Manage);
+        assert!(!state.handle_press(Press::B, 3.0), "B in Manage must pop to Root, not close");
+        assert_eq!(state.view, GearMenuView::Root);
+
+        assert!(state.handle_press(Press::B, 4.0), "B on Root must close Gear Menu");
+
+        // 2. Game Root / AddToCollection / Manage rows.
+        let game_model = sample_game_gear_model(false, true);
+        let root_rows = build_gear_menu_rows(&game_model, GearMenuView::Root);
+        let root_keys: Vec<&str> = root_rows.iter().map(|r| r.key).collect();
+        assert_eq!(
+            root_keys,
+            vec!["favorite", "collections", "manage", "properties", "store", "support"]
+        );
+        assert!(root_rows[1].has_submenu && root_rows[2].has_submenu);
+
+        let col_rows = build_gear_menu_rows(&game_model, GearMenuView::AddToCollection);
+        assert_eq!(col_rows[0].key, "back");
+        assert!(col_rows.iter().any(|r| r.key == "local_collection" && r.checked == Some(true)));
+        assert!(col_rows.iter().any(|r| r.key == "manage_local_collections"));
+        assert!(col_rows.iter().any(|r| r.key == "steam_collection_readonly"));
+
+        let manage_rows = build_gear_menu_rows(&game_model, GearMenuView::Manage);
+        let manage_keys: Vec<&str> = manage_rows.iter().map(|r| r.key).collect();
+        assert_eq!(
+            manage_keys,
+            vec!["back", "browse", "move", "choose_copy", "hide", "uninstall"]
+        );
+        assert!(manage_rows.last().unwrap().danger);
+
+        // 3. Strict Soundtrack safety across ALL views (downloaded and not downloaded).
+        let ost_downloaded = sample_game_gear_model(true, true);
+        for view in [GearMenuView::Root, GearMenuView::AddToCollection, GearMenuView::Manage] {
+            let rows = build_gear_menu_rows(&ost_downloaded, view);
+            let keys: Vec<&str> = rows.iter().map(|r| r.key).collect();
+            assert_eq!(keys, vec!["favorite", "browse", "store", "support"]);
+            for row in &rows {
+                assert!(!row.danger, "soundtrack row must never be destructive");
+                assert!(!row.has_submenu, "soundtrack row must never open Manage/Collections");
+                assert!(
+                    !matches!(
+                        row.key,
+                        "play" | "uninstall" | "move" | "compatibility" | "controller" | "properties" | "manage" | "collections"
+                    ),
+                    "soundtrack leaked forbidden key `{}`",
+                    row.key
+                );
+            }
+        }
+        let ost_not_downloaded = sample_game_gear_model(true, false);
+        let not_dl_keys: Vec<&str> = build_gear_menu_rows(&ost_not_downloaded, GearMenuView::Root)
+            .iter()
+            .map(|r| r.key)
+            .collect();
+        assert_eq!(not_dl_keys, vec!["favorite", "store", "support"]);
+
+        // 4. Headless render + activation test for `draw_gear_menu`.
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 680.0));
+        let mut live = GameGearMenuState::new(440, 1.0);
+        live.focus.current = Some(gear_row_id(440, GearMenuView::Root, "manage", 2));
+        assert!(!live.handle_press(Press::A, 2.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let (action, close) =
+                    draw_gear_menu(&mut live, ui, screen, 1.0, 2.0, 0.0, &game_model);
+                assert_eq!(action, None);
+                assert!(!close);
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(
+            live.view,
+            GearMenuView::Manage,
+            "activating Manage row must push Manage submenu"
+        );
+    }
+
+    #[test]
+    fn properties_modal_has_240px_left_rail_and_all_11_official_tabs() {
+        // 1280x720 @ 1.0x: exact 240px left rail + 1px divider + right pane.
+        let vp_720 = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let layout_720 = compute_properties_layout(vp_720, 1.0);
+        assert!((layout_720.nav_rect.width() - 240.0).abs() < 1e-4);
+        assert!(layout_720.nav_rect.width() <= vp_720.width() * 0.20 + 1e-4);
+        assert!((layout_720.divider_x - 240.0).abs() < 1e-4);
+        assert!((layout_720.content_rect.left() - 241.0).abs() < 1e-4);
+        assert!((layout_720.content_rect.right() - 1280.0).abs() < 1e-4);
+
+        // 1920x1080 @ 1.5x: exact 360px left rail (`<= 20%` of 1920 = 384px).
+        let vp_1080 = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        let layout_1080 = compute_properties_layout(vp_1080, 1.5);
+        assert!((layout_1080.nav_rect.width() - 360.0).abs() < 1e-4);
+        assert!(layout_1080.nav_rect.width() <= vp_1080.width() * 0.20 + 1e-4);
+        assert!((layout_1080.content_rect.left() - 361.0).abs() < 1e-4);
+
+        // Narrower 1000px viewport clamps strictly to `<= 20%` (200px).
+        let vp_narrow = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 640.0));
+        let layout_narrow = compute_properties_layout(vp_narrow, 1.0);
+        assert!((layout_narrow.nav_rect.width() - 200.0).abs() < 1e-4);
+
+        // NaN & degenerate rect guards.
+        let layout_nan = compute_properties_layout(Rect::NOTHING, f32::NAN);
+        assert!(layout_nan.divider_x.is_finite() && layout_nan.nav_rect.width() == 0.0);
+
+        // Exact 11 official tabs in empirical `sp.js mod 78023` order.
+        assert_eq!(GamePropertiesTab::ALL.len(), 11);
+        assert_eq!(
+            GamePropertiesTab::ALL,
+            [
+                GamePropertiesTab::General,
+                GamePropertiesTab::Compatibility,
+                GamePropertiesTab::Updates,
+                GamePropertiesTab::InstalledFiles,
+                GamePropertiesTab::Betas,
+                GamePropertiesTab::Controller,
+                GamePropertiesTab::Dlc,
+                GamePropertiesTab::Workshop,
+                GamePropertiesTab::Customization,
+                GamePropertiesTab::Privacy,
+                GamePropertiesTab::Language,
+            ]
+        );
+        let expected_labels = [
+            t!("General"),
+            t!("Compatibility"),
+            t!("Updates"),
+            t!("Installed Files"),
+            t!("Game Versions & Betas"),
+            t!("Controller"),
+            t!("DLC"),
+            t!("Workshop"),
+            t!("Customization"),
+            t!("Privacy"),
+            t!("Language"),
+        ];
+        let mut ids = std::collections::HashSet::new();
+        for (tab, expected) in GamePropertiesTab::ALL.iter().zip(expected_labels.iter()) {
+            assert_eq!(tab.label(), *expected);
+            assert!(!tab.icon().is_empty());
+            assert!(ids.insert(tab.id()), "duplicate tab focus ID for {tab:?}");
+        }
+    }
+
+    #[test]
+    fn properties_compatibility_hosts_launch_preview_cleanly_and_soundtrack_is_readonly() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let layout = compute_properties_layout(view, 1.0);
+
+        // Part A: Compatibility tab hosts Launch Preview, Reset Compatibility, and Refresh Launch Preview.
+        let mut focus = Focus::default();
+        let mut out_compat = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+                ..Default::default()
+            },
+            |ui| {
+                focus.begin(ui, None, false);
+                let _ = paint_properties_left_rail(
+                    ui,
+                    &mut focus,
+                    layout,
+                    "TUNIC",
+                    GamePropertiesTab::Compatibility,
+                    false,
+                    1.0,
+                );
+                let (next_y, action) = paint_launch_preview_section(
+                    ui,
+                    &mut focus,
+                    layout.content_rect.left() + 36.0,
+                    layout.content_rect.width() - 72.0,
+                    view.top() + 72.0,
+                    553420,
+                    "Proton 11 ARM64 + FEX",
+                    Some("Proton 9.0"),
+                    true,
+                    1.0,
+                );
+                assert!(next_y > view.top() + 72.0);
+                assert_eq!(action, LaunchPreviewAction::None);
+            },
+        );
+        out_compat.textures_delta.clear();
+        let compat_texts = collect_text_strings(&out_compat.shapes);
+        assert!(
+            compat_texts
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(t!("Launch preview")) || s.contains(t!("Launch preview"))),
+            "Properties -> Compatibility must render Launch preview"
+        );
+        assert!(
+            compat_texts
+                .iter()
+                .any(|s| s.contains(t!("Refresh launch preview without starting"))),
+            "Properties -> Compatibility must host Refresh launch preview without starting"
+        );
+        assert!(
+            compat_texts
+                .iter()
+                .any(|s| s.contains(t!("Reset compatibility preference"))),
+            "Properties -> Compatibility must host Reset compatibility preference"
+        );
+
+        // Part B: Soundtrack Properties is strictly read-only (zero Uninstall/Compat/Play/Controller).
+        let mut ost_focus = Focus::default();
+        let mut ost_pref = None;
+        let mut out_ost = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ost_focus.begin(ui, None, false);
+                let (h, action) = paint_soundtrack_readonly_properties(
+                    ui,
+                    &mut ost_focus,
+                    &mut ost_pref,
+                    view,
+                    view.top(),
+                    9900,
+                    "Portal 2 Soundtrack",
+                    Some((128 * 1024 * 1024, "/games/music/Portal2".to_owned())),
+                    1.0,
+                );
+                assert!(h > 100.0);
+                assert_eq!(action, SoundtrackPropAction::None);
+            },
+        );
+        out_ost.textures_delta.clear();
+        let ost_texts = collect_text_strings(&out_ost.shapes);
+        assert!(ost_texts.iter().any(|s| s.contains(t!("Browse files"))));
+        assert!(ost_texts.iter().any(|s| s.contains(t!("Store Page"))));
+        assert!(ost_texts.iter().any(|s| {
+            s.contains(t!("Soundtracks are downloaded in Steam. Aurora only browses their files."))
+        }));
+        for forbidden in [
+            t!("Uninstall"),
+            t!("Compatibility"),
+            t!("Controller"),
+            t!("Verify integrity of game files"),
+            t!("Launch preview"),
+        ] {
+            assert!(
+                ost_texts.iter().all(|s| !s.contains(forbidden)),
+                "Soundtrack Properties must NEVER expose `{forbidden}`"
+            );
+        }
+    }
+}
