@@ -1765,7 +1765,10 @@ fn discount_ends_at(ends: u64, now: u64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{QueryItem, WishView, browse_filter_count, cart_price, discount_ends_at, result_row_price, wishlist_filter_count};
+    use super::{
+        QueryItem, WishSort, WishView, browse_filter_count, cart_price, discount_ends_at,
+        result_row_price, wishlist_filter_count, wishlist_platform_label,
+    };
 
     fn sample_query_item() -> QueryItem {
         QueryItem {

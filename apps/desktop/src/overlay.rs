@@ -2905,7 +2905,7 @@ fn content(
         crate::builtin::chat_render::show_lightbox(&ctx, chrome_t);
         if steam_skin && app.overlay.show_chord_sheet {
             let full = ctx.content_rect();
-            egui::Area::new(egui::Id::new("overlay-steam-chord-sheet"))
+            egui::Area::new(egui::Id::unique("overlay-steam-chord-sheet"))
                 .order(egui::Order::Foreground)
                 .interactable(false)
                 .fixed_pos(full.min)

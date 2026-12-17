@@ -7000,6 +7000,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         entry.is_none() && !activated_row && manual,
         entry.is_some() || dir.is_some() || activated_row,
     );
+    let reveal = adjust_first_row_reveal(reveal, bp.focus.current, first_row, view);
     let sc = bp.scroller("rows");
     sc.target -= wheel;
     if f.stick_scroll != 0.0 {
@@ -7014,7 +7015,6 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     if entry.is_some() {
         sc.target = 0.0;
     }
-    let reveal = adjust_first_row_reveal(reveal, bp.focus.current, first_row, view);
     if let Some((a, b)) = reveal {
         sc.reveal(a, b, view, 20.0 * s);
     }

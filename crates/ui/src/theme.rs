@@ -1224,7 +1224,8 @@ fn rasterize_colr_emoji_glyph(
         return None;
     }
     let color_glyph = font.color_glyphs().get(gid)?;
-    let palette = font.color_palettes().get(0)?;
+    let palettes = font.color_palettes();
+    let palette = palettes.get(0)?;
     let (x_min, y_min, x_max, y_max) = colr_glyph_bounds(font, &color_glyph, gid)?;
     let bw = x_max - x_min;
     let bh = y_max - y_min;
