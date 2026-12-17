@@ -1,6 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {installTransport} from "./transport.js";
+import {installTransport, installLoopbackFetch} from "./transport.js";
 
 function fixture(t) {
   if (typeof globalThis.CloseEvent === "undefined") {
@@ -102,4 +102,127 @@ test("replacement during error dispatch suppresses stale callbacks and retries",
   assert.deepEqual(events, []);
   const retired = new Old("wss://fixture.invalid/a");
   assert.equal(retired.readyState, retired.CLOSED);
+});
+
+test("loopback fetch AbortSignal and ReadableStream.cancel() immediately send loopback_stream_close", async () => {
+  const closedIds = [];
+  const openedIds = [];
+  const scope = {};
+  installLoopbackFetch(scope, {
+    request(method, args, type) {
+      assert.equal(type, "service");
+      if (method === "loopback_stream_open") {
+        openedIds.push(args.streamId);
+        return Promise.resolve({status: 200, statusText: "OK", headers: {}});
+      }
+      if (method === "loopback_stream_close") {
+        closedIds.push(args.streamId);
+        return Promise.resolve({closed: true});
+      }
+      return Promise.resolve({});
+    },
+    warn: () => {},
+  });
+
+  // Pre-aborted signal never hits request().
+  const pre = new AbortController();
+  pre.abort();
+  await assert.rejects(() => scope.fetch("http://127.0.0.1:9090/logs", {signal: pre.signal}), {name: "AbortError"});
+  assert.equal(openedIds.length, 0);
+
+  // Abort while reading stream triggers loopback_stream_close and rejects reader.read().
+  const ac = new AbortController();
+  const res1 = await scope.fetch("http://127.0.0.1:9090/logs", {signal: ac.signal});
+  const reader1 = res1.body.getReader();
+  const pendingRead = reader1.read();
+  ac.abort();
+  await assert.rejects(() => pendingRead, {name: "AbortError"});
+  assert.deepEqual(closedIds, [openedIds[0]]);
+
+  // ReadableStream.cancel() triggers loopback_stream_close once.
+  const res2 = await scope.fetch("http://127.0.0.1:9090/traffic");
+  const reader2 = res2.body.getReader();
+  await reader2.cancel("user_left");
+  assert.deepEqual(closedIds, [openedIds[0], openedIds[1]]);
+});
+
+test("loopback fetch aborts cleanly while loopback_stream_open is still pending", async () => {
+  const closedIds = [];
+  let resolveOpen;
+  let pendingId = 0;
+  const scope = {};
+  installLoopbackFetch(scope, {
+    request(method, args, type) {
+      assert.equal(type, "service");
+      if (method === "loopback_stream_open") {
+        pendingId = args.streamId;
+        return new Promise(resolve => { resolveOpen = resolve; });
+      }
+      if (method === "loopback_stream_close") {
+        closedIds.push(args.streamId);
+        return Promise.resolve({closed: true});
+      }
+      return Promise.resolve({});
+    },
+    warn: () => {},
+  });
+
+  const ac = new AbortController();
+  const pendingFetch = scope.fetch("http://127.0.0.1:9090/slow", {signal: ac.signal});
+  ac.abort();
+  await assert.rejects(() => pendingFetch, {name: "AbortError"});
+  assert.deepEqual(closedIds, [pendingId]);
+  // Late open resolution does not emit duplicate close or throw.
+  resolveOpen({status: 200, statusText: "OK", headers: {}});
+  await Promise.resolve();
+  assert.deepEqual(closedIds, [pendingId]);
+});
+
+test("loopback fetch enforces MAX_ACTIVE_STREAMS = 8 and cleans up all open streams on dispose()", async () => {
+  const closedIds = [];
+  const originalFetch = () => Promise.reject(new Error("original"));
+  const scope = {fetch: originalFetch};
+  const httpFetch = installLoopbackFetch(scope, {
+    request(method, args, type) {
+      assert.equal(type, "service");
+      if (method === "loopback_stream_open") {
+        return Promise.resolve({status: 200, statusText: "OK", headers: {}});
+      }
+      if (method === "loopback_stream_close") {
+        closedIds.push(args.streamId);
+        return Promise.resolve({closed: true});
+      }
+      return Promise.resolve({});
+    },
+    warn: () => {},
+  });
+
+  const responses = [];
+  for (let i = 0; i < 8; i++) {
+    responses.push(await scope.fetch(`http://127.0.0.1:9090/stream/${i}`));
+  }
+
+  // 9th concurrent stream must be rejected.
+  await assert.rejects(
+    () => scope.fetch("http://127.0.0.1:9090/stream/overflow"),
+    {name: "TypeError", message: "Too many active loopback streams"},
+  );
+
+  // Closing one stream frees a slot.
+  await responses[0].body.cancel();
+  assert.equal(closedIds.length, 1);
+  const replacement = await scope.fetch("http://127.0.0.1:9090/stream/replacement");
+  const reader = replacement.body.getReader();
+
+  // dispose() cancels all 8 remaining streams and restores original fetch.
+  httpFetch.dispose();
+  assert.equal(scope.fetch, originalFetch, "dispose must restore original global.fetch");
+  assert.equal(closedIds.length, 9, "all active streams must receive loopback_stream_close");
+  const end = await reader.read();
+  assert.equal(end.done, true, "disposed stream terminates cleanly");
+
+  // Repeated dispose() is a safe no-op and late bridge chunks are ignored.
+  httpFetch.dispose();
+  httpFetch.handleBridge({kind: "http_chunk", id: 9, data: "late"});
+  assert.equal(closedIds.length, 9);
 });
