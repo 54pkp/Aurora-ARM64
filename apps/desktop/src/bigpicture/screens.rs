@@ -77,6 +77,7 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::StoreApp(id) => store_app(bp, ui, f, top, id),
         Page::DiscoveryQueue(pos) => discovery_queue_page(bp, ui, f, top, pos),
         Page::Cart => cart_page(bp, ui, f, top),
+        Page::Wishlist => wishlist_page(bp, ui, f, top),
         Page::Market(tab) => market_page(bp, ui, f, top, tab),
         Page::Review(id, review) => review_page(ui, f, top, id, &review),
         Page::News(id, index) => news_page(bp, ui, f, top, id, index),
@@ -109,7 +110,13 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
 /// What X does on this page, for the hints.
 pub fn x_hint(bp: &BigPicture) -> Option<String> {
     match bp.page() {
-        Page::Tab(Tab::Library) => Some(t!("Search games").into()),
+        Page::Tab(Tab::Library) => {
+            if matches!(bp.skin.active_skin(), super::steam_skin_switch::ActiveSkin::SteamGameMode) {
+                Some(t!("Filter & Sort").into())
+            } else {
+                Some(t!("Search games").into())
+            }
+        }
         Page::Game(_) => Some(t!("Favorite").into()),
         Page::Install(_) => Some(t!("Desktop shortcut").into()),
         Page::Search | Page::Chat(_) => Some(t!("Keyboard").into()),
@@ -636,6 +643,76 @@ fn is_zh_cn() -> bool {
     i18n::language() == i18n::Lang::SimplifiedChinese
 }
 
+fn is_high_contrast(f: &Frame) -> bool {
+    f.app
+        .shared_flags()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .fps_high_contrast
+}
+
+/// Maps vertical scroll offset on Steam Game Mode hero screens (`Home` / `Game`)
+/// to top-header background opacity (`0.0` at top -> `0.90` when scrolled `>= 140px`).
+fn scroll_header_bg_opacity(scroll_y: f32) -> f32 {
+    let y = if scroll_y.is_finite() { scroll_y.max(0.0) } else { 0.0 };
+    (y / 140.0).clamp(0.0, 1.0) * 0.90
+}
+
+fn step_detail_subtab(
+    current: super::steam_skin_detail::GameDetailSubTab,
+    prev: bool,
+    next: bool,
+) -> super::steam_skin_detail::GameDetailSubTab {
+    match (prev, next) {
+        (true, false) => current.step(-1),
+        (false, true) => current.step(1),
+        _ => current,
+    }
+}
+
+/// Steam Deck Verified (`3`) qualifies for the "Great on Deck" tab.
+fn is_great_on_deck_rating(deck: u8) -> bool {
+    deck >= 3
+}
+
+fn matches_steam_library_filter(
+    filter: &library_search::LibraryFilterState,
+    great_on_deck: bool,
+    app: Option<&model::OwnedApp>,
+    installed_local: bool,
+    installed_remote: bool,
+) -> bool {
+    if great_on_deck && !app.is_some_and(|o| is_great_on_deck_rating(o.deck)) {
+        return false;
+    }
+    if filter.deck_verified_only && !app.is_some_and(|o| o.deck >= 3) {
+        return false;
+    }
+    if filter.deck_playable_or_verified && !app.is_some_and(|o| o.deck >= 2) {
+        return false;
+    }
+    if filter.controller_full && !app.is_some_and(|o| o.categories.contains(&28)) {
+        return false;
+    }
+    let scope_ok = match filter.install_scope {
+        library_search::LibraryInstallScope::All => true,
+        library_search::LibraryInstallScope::InstalledLocal => installed_local,
+        library_search::LibraryInstallScope::InstalledRemote => installed_remote,
+        library_search::LibraryInstallScope::NotInstalled => !installed_local && !installed_remote,
+    };
+    if !scope_ok {
+        return false;
+    }
+    if let Some(tag) = filter.genre_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let tag_lower = tag.to_ascii_lowercase();
+        let matches_name = app.is_some_and(|o| o.name.to_ascii_lowercase().contains(&tag_lower));
+        if !matches_name {
+            return false;
+        }
+    }
+    true
+}
+
 fn deck_compat_from_rating(deck: u8) -> super::steam_skin_library::DeckCompatBadge {
     match deck {
         3 => super::steam_skin_library::DeckCompatBadge::Verified,
@@ -868,6 +945,8 @@ fn home_steam_skin(
 ) -> f32 {
     use super::steam_skin_library as ssl;
 
+    bp.set_header_bg_opacity(scroll_header_bg_opacity(f.view.top() - top));
+
     let s = f.s;
     let mut y = top + 12.0 * s;
     let mut manage = None;
@@ -1062,9 +1141,145 @@ fn home_steam_skin(
 
     y = layout.strip_rect.bottom() + 26.0 * s;
 
-    if f.app.shared_flags().lock().unwrap().show_whats_new {
+    if f.app.shared_flags().lock().unwrap_or_else(|e| e.into_inner()).show_whats_new {
         whats_new(bp, ui, f, &mut y, first, recent);
     }
+
+    // SGM-07: "Friends playing now" shelf (live in-game friends).
+    let friends_playing: Vec<(model::SteamId, AppId, String, String)> = f
+        .app
+        .state
+        .friend_list()
+        .into_iter()
+        .filter_map(|p| {
+            let gid = p.game_app_id.filter(|&id| id != 0)?;
+            let game_name = p
+                .game_name
+                .clone()
+                .or_else(|| f.app.state.app_name(gid).map(String::from))
+                .unwrap_or_else(|| format!("App {gid}"));
+            Some((p.steam_id, gid, p.name.clone(), game_name))
+        })
+        .take(12)
+        .collect();
+    if !friends_playing.is_empty() {
+        heading(ui, f, &mut y, t!("Friends playing now"));
+        let tile = vec2(280.0 * s, 158.0 * s);
+        let tiles = shelf(bp, ui, f, &mut y, "steam-home-friends-playing", friends_playing.len(), tile, |i| {
+            Id::unique(("bp-home-fp", friends_playing[i].0, friends_playing[i].1))
+        });
+        for (i, r, hit) in tiles {
+            let (sid, gid, ref fname, ref gname) = friends_playing[i];
+            let header_u = art::header(gid);
+            let cap_u = art::capsule(gid);
+            wide(bp, ui, f, r, &hit, i, &[&header_u, &cap_u], fname, gname, ssl::STEAM_PLAY_GREEN);
+            if hit.activated {
+                let owns = f.app.state.apps.as_ref().is_some_and(|apps| apps.contains_key(&gid));
+                if owns {
+                    open_game(bp, f, gid);
+                } else {
+                    bp.open(Page::Friend(sid), f.now);
+                }
+            }
+        }
+        y += 26.0 * s;
+    }
+
+    // SGM-07: "Play next" shelf powered by client::store_recs::build_play_next_candidates (Contract B4).
+    let owned_for_play_next: Vec<(AppId, u32, bool)> = f
+        .app
+        .state
+        .apps
+        .as_ref()
+        .map(|apps| {
+            let history_map: std::collections::HashMap<AppId, u32> = match f.app.state.player_games.get(&f.app.state.steam_id) {
+                Some(Ok(list)) => list
+                    .iter()
+                    .map(|g| (g.app_id, g.playtime_minutes.min(u32::MAX as u64) as u32))
+                    .collect(),
+                _ => Default::default(),
+            };
+            apps.values()
+                .filter(|a| {
+                    !a.is_dlc()
+                        && !local::is_music_kind(&a.kind)
+                        && !hidden.contains(&a.app_id)
+                        && playing != Some(a.app_id)
+                })
+                .map(|a| {
+                    let mins = history_map.get(&a.app_id).copied().unwrap_or(0);
+                    let is_inst = installed.is_some_and(|rows| rows.contains_key(&a.app_id));
+                    (a.app_id, mins, is_inst)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let play_next = client::store_recs::build_play_next_candidates(&owned_for_play_next, 12);
+    if !play_next.is_empty() {
+        heading(ui, f, &mut y, t!("Play next"));
+        let tile = vec2(170.0 * s, 255.0 * s);
+        let tiles = shelf(bp, ui, f, &mut y, "steam-home-play-next", play_next.len(), tile, |i| {
+            Id::unique(("bp-home-playnext", play_next[i].app_id))
+        });
+        for (i, r, hit) in tiles {
+            let aid = play_next[i].app_id;
+            let title = f
+                .app
+                .state
+                .app_name(aid)
+                .map(String::from)
+                .unwrap_or_else(|| format!("App {aid}"));
+            let is_inst = installed.is_some_and(|rows| rows.contains_key(&aid));
+            let caption = if is_inst { t!("Installed") } else { t!("Not installed") };
+            capsule(bp, ui, f, r, &hit, i, aid, &title, caption, false);
+            if hit.activated {
+                open_game(bp, f, aid);
+            }
+        }
+        y += 26.0 * s;
+    }
+
+    // SGM-07: "Recommended for you" shelf from Steam store recommendations.
+    let mut rec_ids: Vec<AppId> = Vec::new();
+    if let Some(recs) = f.app.state.store_recs.as_ref() {
+        if let Some((_, ml_ids)) = recs.queues.iter().find(|(k, _)| k == "ml") {
+            for &aid in ml_ids {
+                if aid != 0 && !rec_ids.contains(&aid) {
+                    rec_ids.push(aid);
+                }
+            }
+        }
+        for &(aid, _) in &recs.friends {
+            if aid != 0 && !rec_ids.contains(&aid) {
+                rec_ids.push(aid);
+            }
+        }
+    }
+    rec_ids.truncate(12);
+    if !rec_ids.is_empty() {
+        heading(ui, f, &mut y, t!("Recommended for you"));
+        let tile = vec2(280.0 * s, 158.0 * s);
+        let tiles = shelf(bp, ui, f, &mut y, "steam-home-recs", rec_ids.len(), tile, |i| {
+            Id::unique(("bp-home-rec", rec_ids[i]))
+        });
+        for (i, r, hit) in tiles {
+            let aid = rec_ids[i];
+            let title = f
+                .app
+                .state
+                .app_name(aid)
+                .map(String::from)
+                .unwrap_or_else(|| format!("App {aid}"));
+            let header_u = art::header(aid);
+            let cap_u = art::capsule(aid);
+            wide(bp, ui, f, r, &hit, i, &[&header_u, &cap_u], &title, t!("Store page"), ssl::STEAM_TEXT_SECONDARY);
+            if hit.activated {
+                bp.open(Page::StoreApp(aid), f.now);
+            }
+        }
+        y += 26.0 * s;
+    }
+
     let target = manage.filter(|_| ui.is_enabled() && !f.app.demo && bp.menu.is_none() && bp.quick_access.is_none());
     home_manage(bp, &f.app.state, target, installed, f.y, f.now);
     y - top + 40.0 * s
@@ -1612,6 +1827,9 @@ struct LibraryView {
     expanded: bool,
     collection_page: usize,
     filters: LibraryFilters,
+    great_on_deck: bool,
+    filter_drawer_open: bool,
+    steam_filter: library_search::LibraryFilterState,
     // Restore the pre-search tile when the query is cleared in the same source.
     before_search: Option<(super::LibraryFilter, Id)>,
     editing: bool,
@@ -1623,6 +1841,9 @@ fn library_fingerprint(
     bp: &BigPicture,
     f: &Frame,
     filters: LibraryFilters,
+    steam_skin: bool,
+    great_on_deck: bool,
+    steam_filter: &library_search::LibraryFilterState,
     folders: &FolderCheck,
     collections_rev: u64,
 ) -> u64 {
@@ -1632,6 +1853,16 @@ fn library_fingerprint(
     (bp.library_sort as u8).hash(&mut h);
     bp.library_query.trim().hash(&mut h);
     filters.hash(&mut h);
+    steam_skin.hash(&mut h);
+    if steam_skin {
+        great_on_deck.hash(&mut h);
+        steam_filter.deck_verified_only.hash(&mut h);
+        steam_filter.deck_playable_or_verified.hash(&mut h);
+        steam_filter.controller_full.hash(&mut h);
+        (steam_filter.install_scope as u8).hash(&mut h);
+        steam_filter.genre_tag.as_deref().hash(&mut h);
+        (steam_filter.sort_mode as u8).hash(&mut h);
+    }
     (i18n::language() == i18n::Lang::SimplifiedChinese).hash(&mut h);
     folders.fingerprint.hash(&mut h);
     (std::sync::Arc::as_ptr(&folders.ready) as usize).hash(&mut h);
@@ -1678,10 +1909,18 @@ fn library_title<'a>(names: &[&'a str], query: &library_search::Query, prefer_ha
     Some(titles.filter(|&n| n != preferred).find(|n| query.matches(n)).unwrap_or(preferred))
 }
 
-fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame, filters: LibraryFilters, folders: &FolderCheck) {
+fn ensure_library_cache(
+    bp: &mut BigPicture,
+    f: &mut Frame,
+    filters: LibraryFilters,
+    steam_skin: bool,
+    great_on_deck: bool,
+    steam_filter: &library_search::LibraryFilterState,
+    folders: &FolderCheck,
+) {
     let collections_rev =
         with_library(f.app, f.actions, |lib, _| lib.collections_rev()).unwrap_or(0);
-    let fingerprint = library_fingerprint(bp, f, filters, folders, collections_rev);
+    let fingerprint = library_fingerprint(bp, f, filters, steam_skin, great_on_deck, steam_filter, folders, collections_rev);
     if bp.library_cache.as_ref().is_some_and(|c| c.fingerprint == fingerprint) {
         return;
     }
@@ -1689,7 +1928,7 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame, filters: LibraryFilt
         with_library(f.app, f.actions, |lib, _| (lib.favorites_set(), lib.hidden_set(), lib.collections_summary())).unwrap_or_default();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !f.app.demo { bp.local_groups.append(f.app.state.steam_id, &mut collections); }
-    let fingerprint = library_fingerprint(bp, f, filters, folders, collections_rev);
+    let fingerprint = library_fingerprint(bp, f, filters, steam_skin, great_on_deck, steam_filter, folders, collections_rev);
     let query = library_search::Query::new(&bp.library_query);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let aliases = (!query.is_empty() && !f.app.demo).then(|| {
@@ -1723,6 +1962,11 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame, filters: LibraryFilt
             if !filters.matches_entry(e.owned, soundtrack, played_status(minutes, last_played), size, hidden.contains(&e.app_id)) {
                 return None;
             }
+            if steam_skin
+                && !matches_steam_library_filter(steam_filter, great_on_deck, e.owned, game_installed, false)
+            {
+                return None;
+            }
             let local_name = local.map_or("", |g| g.name.as_str());
             let history_name = account.map_or("", |g| g.name.as_str());
             let names = [e.name, local_name, history_name];
@@ -1751,21 +1995,46 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame, filters: LibraryFilt
         .collect();
 
     // Navigation is based on AppId. Even equal names keep a stable order.
-    let sort_mode = match bp.library_sort {
-        super::LibrarySort::Title => crate::builtin::library::sort::SortMode::Alphabetical,
-        super::LibrarySort::Recent => crate::builtin::library::sort::SortMode::RecentlyPlayed,
-        super::LibrarySort::Playtime => crate::builtin::library::sort::SortMode::Playtime,
-        super::LibrarySort::Size => crate::builtin::library::sort::SortMode::DiskSize,
-    };
-    crate::builtin::library::sort::sort_slice(&mut all_games, sort_mode, |g| {
-        crate::builtin::library::sort::SortKey {
-            app_id: g.id,
-            name: &g.name,
-            last_played: (g.last_played > 0).then_some(g.last_played),
-            playtime_minutes: (g.playtime_minutes > 0).then_some(g.playtime_minutes),
-            installed_size_bytes: (g.installed || g.size_on_disk > 0).then_some(g.size_on_disk),
-        }
-    });
+    if steam_skin && steam_filter.sort_mode == library_search::LibrarySortMode::ReleaseDate {
+        all_games.sort_by(|a, b| b.id.cmp(&a.id).then_with(|| a.name.cmp(&b.name)));
+    } else if steam_skin && steam_filter.sort_mode == library_search::LibrarySortMode::ReviewScore {
+        let apps_ref = f.app.state.apps.as_ref();
+        all_games.sort_by(|a, b| {
+            let da = apps_ref.and_then(|m| m.get(&a.id)).map_or(0u8, |o| o.deck);
+            let db = apps_ref.and_then(|m| m.get(&b.id)).map_or(0u8, |o| o.deck);
+            db.cmp(&da)
+                .then_with(|| b.favorite.cmp(&a.favorite))
+                .then_with(|| b.playtime_minutes.cmp(&a.playtime_minutes))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    } else {
+        let effective_sort = if steam_skin {
+            match steam_filter.sort_mode {
+                library_search::LibrarySortMode::Title => super::LibrarySort::Title,
+                library_search::LibrarySortMode::Recent => super::LibrarySort::Recent,
+                library_search::LibrarySortMode::Playtime => super::LibrarySort::Playtime,
+                library_search::LibrarySortMode::Size => super::LibrarySort::Size,
+                library_search::LibrarySortMode::ReleaseDate | library_search::LibrarySortMode::ReviewScore => bp.library_sort,
+            }
+        } else {
+            bp.library_sort
+        };
+        let sort_mode = match effective_sort {
+            super::LibrarySort::Title => crate::builtin::library::sort::SortMode::Alphabetical,
+            super::LibrarySort::Recent => crate::builtin::library::sort::SortMode::RecentlyPlayed,
+            super::LibrarySort::Playtime => crate::builtin::library::sort::SortMode::Playtime,
+            super::LibrarySort::Size => crate::builtin::library::sort::SortMode::DiskSize,
+        };
+        crate::builtin::library::sort::sort_slice(&mut all_games, sort_mode, |g| {
+            crate::builtin::library::sort::SortKey {
+                app_id: g.id,
+                name: &g.name,
+                last_played: (g.last_played > 0).then_some(g.last_played),
+                playtime_minutes: (g.playtime_minutes > 0).then_some(g.playtime_minutes),
+                installed_size_bytes: (g.installed || g.size_on_disk > 0).then_some(g.size_on_disk),
+            }
+        });
+    }
     if !query.is_empty() {
         library_search::rank_filtered_entries(&bp.library_query, &mut all_games, |g| {
             (g.id, g.name.as_str(), g.installed, g.last_played)
@@ -1944,11 +2213,16 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
     let previous = bp.focus.current;
     let had_query = !bp.library_query.trim().is_empty();
     if f.x && !bp.library_search_open {
-        // The opening press belongs to the keyboard, even if A is down too.
-        bp.focus.pause_frame();
-        bp.library_search_open = true;
-        bp.osk.reset_focus();
-        ui.ctx().request_repaint();
+        if is_steam_skin(ui.ctx()) {
+            view.filter_drawer_open = !view.filter_drawer_open;
+            ui.ctx().request_repaint();
+        } else {
+            // The opening press belongs to the keyboard, even if A is down too.
+            bp.focus.pause_frame();
+            bp.library_search_open = true;
+            bp.osk.reset_focus();
+            ui.ctx().request_repaint();
+        }
     }
     let height = library_contents(bp, ui, f, top, &mut view);
     if bp.shortcut_picker.is_none() {
@@ -2009,7 +2283,7 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
         ui.ctx().request_repaint();
     }
     let folders = check_folders(ui, f.app);
-    ensure_library_cache(bp, f, view.filters, &folders);
+    ensure_library_cache(bp, f, view.filters, steam_skin, view.great_on_deck, &view.steam_filter, &folders);
     let cache = bp.library_cache.as_ref().unwrap();
     let mut chips: Vec<(LibraryFilter, Option<&'static str>, String)> = vec![(LibraryFilter::Installed, None, t!("Installed ({n})", n = cache.n_installed))];
     if cache.n_favorites > 0 || current == LibraryFilter::Favorites {
@@ -2060,7 +2334,7 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
     };
     if steam_skin {
         let vp_fill = Rect::from_min_size(pos2(f.view.left(), top), vec2(f.view.width(), f.view.height().max(720.0 * s)));
-        ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, super::steam_skin_library::STEAM_VIEWPORT_BG);
+        super::steam_skin_library::paint_steam_glass_backdrop(ui.painter(), vp_fill, is_high_contrast(f));
     }
 
     // Wrap buttons on small screens. Keep the query itself in the clipped field.
@@ -2078,6 +2352,8 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
     };
 
     let old = view.filters;
+    let old_great_on_deck = view.great_on_deck;
+    let old_steam_filter = view.steam_filter.clone();
     let dynamic_count = if f.app.demo {
         0
     } else {
@@ -2095,6 +2371,16 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
                 cache.collections.first().map(|(name, _)| name.clone()),
             )
         };
+        let n_great_on_deck = f
+            .app
+            .state
+            .apps
+            .as_ref()
+            .map_or(0, |apps| {
+                apps.values()
+                    .filter(|a| !local::is_music_kind(&a.kind) && is_great_on_deck_rating(a.deck))
+                    .count()
+            });
         let n_non_steam = shortcuts
             .as_ref()
             .map(|r| r.0.len())
@@ -2107,55 +2393,63 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
             .map_or(0, |apps| apps.values().filter(|a| local::is_music_kind(&a.kind)).count());
 
         let is_soundtracks_active = view.filters.kind.is_some_and(local::is_music_kind);
-        let steam_tabs: [(&str, &str, usize, bool, Id); 6] = [
+        let _great_on_deck_cat = ssl::LibraryCategory::GreatOnDeck;
+        let steam_tabs: [(&str, &str, usize, bool, Id); 7] = [
             (
-                t!("Installed"),
-                "installed",
-                n_installed,
-                current == LibraryFilter::Installed && !is_soundtracks_active,
-                Id::unique("bp-lib-filter-installed"),
+                t!("Great on Deck"),
+                "great_on_deck",
+                n_great_on_deck,
+                view.great_on_deck && !is_soundtracks_active,
+                Id::unique("bp-lib-steam-great-on-deck"),
             ),
             (
                 t!("All"),
                 "all",
                 n_all,
-                current == LibraryFilter::All && !is_soundtracks_active,
+                current == LibraryFilter::All && !view.great_on_deck && !is_soundtracks_active,
                 Id::unique("bp-lib-filter-all"),
+            ),
+            (
+                t!("Installed"),
+                "installed",
+                n_installed,
+                current == LibraryFilter::Installed && !view.great_on_deck && !is_soundtracks_active,
+                Id::unique("bp-lib-filter-installed"),
             ),
             (
                 t!("Favorites"),
                 "favorites",
                 n_favorites,
-                current == LibraryFilter::Favorites && !is_soundtracks_active,
+                current == LibraryFilter::Favorites && !view.great_on_deck && !is_soundtracks_active,
                 Id::unique("bp-lib-filter-favorites"),
             ),
             (
                 t!("Collections"),
                 "collections",
                 bp.library_cache.as_ref().map_or(0, |c| c.collections.len()),
-                matches!(current, LibraryFilter::Collection(_)) && !is_soundtracks_active,
+                matches!(current, LibraryFilter::Collection(_)) && !view.great_on_deck && !is_soundtracks_active,
                 Id::unique("bp-lib-steam-collections"),
             ),
             (
                 t!("Non-Steam"),
                 "nonsteam",
                 n_non_steam,
-                current == LibraryFilter::NonSteam,
+                current == LibraryFilter::NonSteam && !view.great_on_deck,
                 Id::unique("bp-lib-filter-shortcuts"),
             ),
             (
                 t!("Soundtracks"),
                 "soundtracks",
                 n_soundtracks,
-                is_soundtracks_active,
+                is_soundtracks_active && !view.great_on_deck,
                 Id::unique("bp-lib-steam-soundtracks"),
             ),
         ];
 
         let bar_h = (44.0 * s).max(44.0);
         let bar_w = (right - left).max(160.0);
-        let tab_gap = 8.0 * s;
-        let tab_w = ((bar_w - tab_gap * 5.0) / 6.0).max(40.0);
+        let tab_gap = 6.0 * s;
+        let tab_w = ((bar_w - tab_gap * (steam_tabs.len() as f32 - 1.0)) / steam_tabs.len() as f32).max(40.0);
         let bar_rect = Rect::from_min_size(pos2(left, y), vec2(bar_w, bar_h));
         let p = ui.painter().clone();
         p.rect_filled(
@@ -2186,8 +2480,8 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
             } else {
                 ssl::STEAM_TEXT_SECONDARY
             };
-            let font = if active { w::font_bold(16.0 * s) } else { w::font_semibold(16.0 * s) };
-            paint::line(&p, rect.center(), Align2::CENTER_CENTER, &text, font, fg, (rect.width() - 10.0 * s).max(16.0));
+            let font = if active { w::font_bold(15.0 * s) } else { w::font_semibold(15.0 * s) };
+            paint::line(&p, rect.center(), Align2::CENTER_CENTER, &text, font, fg, (rect.width() - 8.0 * s).max(16.0));
             if active {
                 let underline_h = (3.0 * s).max(2.0);
                 let underline = Rect::from_min_size(
@@ -2198,20 +2492,29 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
             }
             if hit.activated {
                 match tag {
+                    "great_on_deck" => {
+                        bp.library_filter = Some(LibraryFilter::All);
+                        view.filters.kind = None;
+                        view.great_on_deck = true;
+                    }
                     "installed" => {
                         bp.library_filter = Some(LibraryFilter::Installed);
                         view.filters.kind = None;
+                        view.great_on_deck = false;
                     }
                     "all" => {
                         bp.library_filter = Some(LibraryFilter::All);
                         view.filters.kind = None;
+                        view.great_on_deck = false;
                     }
                     "favorites" => {
                         bp.library_filter = Some(LibraryFilter::Favorites);
                         view.filters.kind = None;
+                        view.great_on_deck = false;
                     }
                     "collections" => {
                         view.filters.kind = None;
+                        view.great_on_deck = false;
                         if let Some(col_name) = &first_collection {
                             bp.library_filter = Some(LibraryFilter::Collection(col_name.clone()));
                         } else {
@@ -2226,10 +2529,12 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
                     "nonsteam" => {
                         bp.library_filter = Some(LibraryFilter::NonSteam);
                         view.filters.kind = None;
+                        view.great_on_deck = false;
                     }
                     "soundtracks" => {
                         bp.library_filter = Some(LibraryFilter::All);
                         view.filters.kind = Some("music");
+                        view.great_on_deck = false;
                     }
                     _ => {}
                 }
@@ -2356,78 +2661,247 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
         ui.ctx().request_repaint();
     }
     if current != LibraryFilter::NonSteam {
-        let active = old != LibraryFilters::default();
-        let label = if old.hidden { t!("Hidden Games") } else { t!("Filters") };
-        if place_chip(
-            bp,
-            ui,
-            f,
-            Id::unique("bp-lib-filters"),
-            Some(icons::FUNNEL),
-            label,
-            if active || view.expanded { Kind::Primary } else { Kind::Secondary },
-            &mut x,
-            &mut y,
-        ) {
-            view.expanded = !view.expanded;
-            ui.ctx().request_repaint();
-        }
-        if active && place_chip(bp, ui, f, Id::unique("bp-lib-reset"), Some(icons::X), t!("Clear filters"), Kind::Secondary, &mut x, &mut y) {
-            view.filters = LibraryFilters::default();
-        }
-        if view.expanded {
-            x = left;
-            y += 82.0 * s;
-            let filters = &mut view.filters;
-            let mut control = |id: &str, label: &str, on: bool| {
-                place_chip(bp, ui, f, Id::unique(("bp-lib-option", id)), None, label, if on { Kind::Primary } else { Kind::Secondary }, &mut x, &mut y)
+        if steam_skin {
+            let steam_active_n = view.steam_filter.active_filter_count();
+            let drawer_label = if steam_active_n > 0 {
+                t!("Filters ({n})", n = steam_active_n)
+            } else {
+                t!("Filter & Sort").to_string()
             };
-            let (kind, next) = match filters.kind {
-                None => (t!("Type"), Some("game")),
-                Some("game") => (t!("Games"), Some("demo")),
-                Some("demo") => (t!("Demos"), Some("application")),
-                Some("application") => (t!("Software"), Some("tool")),
-                Some("tool") => (t!("Tools"), Some("music")),
-                _ => (t!("Soundtracks"), None),
-            };
-            if control("type", kind, filters.kind.is_some()) {
-                filters.kind = next;
-            }
-            let next = match filters.deck {
-                None => Some(3),
-                Some(3) => Some(2),
-                Some(2) => Some(1),
-                Some(1) => Some(0),
-                _ => None,
-            };
-            if control(
-                "deck",
-                &crate::builtin::library::compat_label::steam_deck_filter_chip(filters.deck),
-                filters.deck.is_some(),
+            if place_chip(
+                bp,
+                ui,
+                f,
+                Id::unique("bp-lib-steam-filter-drawer"),
+                Some(icons::FUNNEL),
+                &drawer_label,
+                if steam_active_n > 0 || view.filter_drawer_open { Kind::Primary } else { Kind::Secondary },
+                &mut x,
+                &mut y,
             ) {
-                filters.deck = next;
-            }
-            if control("controller", t!("Full controller support"), filters.controller) {
-                filters.controller = !filters.controller;
-            }
-            let (played, next) = match filters.played {
-                None => (t!("Hours played"), Some(true)),
-                Some(true) => (t!("Played"), Some(false)),
-                Some(false) => (t!("Never played"), None),
-            };
-            if control("played", played, filters.played.is_some()) {
-                filters.played = next;
-            }
-            if control("size", &format!("{} ≥ 10 GiB", t!("Size on disk")), filters.large) {
-                filters.large = !filters.large;
-            }
-            if control("hidden", t!("Hidden Games"), filters.hidden) {
-                filters.hidden = !filters.hidden;
-            }
-            if control("refresh", t!("Recheck install folders"), false) && folders.ready.get().is_some() {
-                ui.ctx().data_mut(|d| d.remove::<FolderCheck>(Id::unique("bp-lib-folders")));
-                f.actions.push(Action::Toast(t!("Scanning…").into()));
+                view.filter_drawer_open = !view.filter_drawer_open;
                 ui.ctx().request_repaint();
+            }
+            if steam_active_n > 0
+                && place_chip(bp, ui, f, Id::unique("bp-lib-steam-reset"), Some(icons::X), t!("Clear filters"), Kind::Secondary, &mut x, &mut y)
+            {
+                view.steam_filter.clear_filters();
+                view.filters = LibraryFilters::default();
+                ui.ctx().request_repaint();
+            }
+            if view.filter_drawer_open {
+                use super::steam_skin_library as ssl;
+                use library_search::{LibraryInstallScope, LibrarySortMode};
+
+                x = left;
+                y += 82.0 * s;
+                let drawer_top = y;
+                let drawer_w = (right - left).max(200.0);
+                let pad_in = 16.0 * s;
+                let mut dy = drawer_top + pad_in;
+                let mut dx = left + pad_in;
+                let inner_right = left + drawer_w - pad_in;
+
+                let place_drawer_chip = |bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, icon: Option<&str>, label: &str, on: bool, dx: &mut f32, dy: &mut f32| -> bool {
+                    let wdt = paint::pill_width(ui, icon.is_some(), label, s);
+                    if *dx > left + pad_in && *dx + wdt > inner_right {
+                        *dx = left + pad_in;
+                        *dy += 74.0 * s;
+                    }
+                    let (r, hit) = button(bp, ui, f, id, pos2(*dx, *dy), 0.0, icon, label, if on { Kind::Primary } else { Kind::Secondary }, None);
+                    *dx = r.right() + 12.0 * s;
+                    hit.activated
+                };
+
+                // Compatibility facets
+                if place_drawer_chip(
+                    bp,
+                    ui,
+                    f,
+                    Id::unique("bp-lib-drawer-verified"),
+                    Some(icons::CHECK),
+                    t!("Deck Verified only"),
+                    view.steam_filter.deck_verified_only,
+                    &mut dx,
+                    &mut dy,
+                ) {
+                    view.steam_filter.deck_verified_only = !view.steam_filter.deck_verified_only;
+                    if view.steam_filter.deck_verified_only {
+                        view.steam_filter.deck_playable_or_verified = false;
+                    }
+                }
+                if place_drawer_chip(
+                    bp,
+                    ui,
+                    f,
+                    Id::unique("bp-lib-drawer-playable"),
+                    Some(icons::INFO),
+                    t!("Deck Verified or Playable"),
+                    view.steam_filter.deck_playable_or_verified,
+                    &mut dx,
+                    &mut dy,
+                ) {
+                    view.steam_filter.deck_playable_or_verified = !view.steam_filter.deck_playable_or_verified;
+                    if view.steam_filter.deck_playable_or_verified {
+                        view.steam_filter.deck_verified_only = false;
+                    }
+                }
+                if place_drawer_chip(
+                    bp,
+                    ui,
+                    f,
+                    Id::unique("bp-lib-drawer-controller"),
+                    Some(icons::CONTROLLER),
+                    t!("Full controller support"),
+                    view.steam_filter.controller_full,
+                    &mut dx,
+                    &mut dy,
+                ) {
+                    view.steam_filter.controller_full = !view.steam_filter.controller_full;
+                }
+
+                // Install scope facets
+                dx = left + pad_in;
+                dy += 74.0 * s;
+                let scopes = [
+                    (LibraryInstallScope::All, "scope-all", t!("All")),
+                    (LibraryInstallScope::InstalledLocal, "scope-local", t!("Installed locally")),
+                    (LibraryInstallScope::InstalledRemote, "scope-remote", t!("Installed remotely")),
+                    (LibraryInstallScope::NotInstalled, "scope-uninstalled", t!("Not installed")),
+                ];
+                for (scope, tag, lbl) in scopes {
+                    if place_drawer_chip(
+                        bp,
+                        ui,
+                        f,
+                        Id::unique(("bp-lib-drawer", tag)),
+                        None,
+                        lbl,
+                        view.steam_filter.install_scope == scope,
+                        &mut dx,
+                        &mut dy,
+                    ) {
+                        view.steam_filter.install_scope = scope;
+                    }
+                }
+
+                // Sort modes (all 6 Steam sort modes)
+                dx = left + pad_in;
+                dy += 74.0 * s;
+                let sorts = [
+                    (LibrarySortMode::Title, "sort-title", t!("A–Z")),
+                    (LibrarySortMode::Recent, "sort-recent", t!("Recently played")),
+                    (LibrarySortMode::Playtime, "sort-playtime", t!("Most played")),
+                    (LibrarySortMode::Size, "sort-size", t!("Size on disk")),
+                    (LibrarySortMode::ReleaseDate, "sort-release", t!("Sort by release date")),
+                    (LibrarySortMode::ReviewScore, "sort-review", t!("Sort by review score")),
+                ];
+                for (mode, tag, lbl) in sorts {
+                    if place_drawer_chip(
+                        bp,
+                        ui,
+                        f,
+                        Id::unique(("bp-lib-drawer", tag)),
+                        Some(icons::SORT),
+                        lbl,
+                        view.steam_filter.sort_mode == mode,
+                        &mut dx,
+                        &mut dy,
+                    ) {
+                        view.steam_filter.sort_mode = mode;
+                        match mode {
+                            LibrarySortMode::Title => bp.library_sort = super::LibrarySort::Title,
+                            LibrarySortMode::Recent => bp.library_sort = super::LibrarySort::Recent,
+                            LibrarySortMode::Playtime => bp.library_sort = super::LibrarySort::Playtime,
+                            LibrarySortMode::Size => bp.library_sort = super::LibrarySort::Size,
+                            LibrarySortMode::ReleaseDate | LibrarySortMode::ReviewScore => {}
+                        }
+                    }
+                }
+
+                let drawer_rect = Rect::from_min_max(pos2(left, drawer_top - 6.0 * s), pos2(left + drawer_w, dy + 68.0 * s));
+                ui.painter().rect_stroke(
+                    drawer_rect,
+                    paint::radius(4.0),
+                    egui::Stroke::new(1.0, ssl::STEAM_BORDER),
+                    egui::StrokeKind::Inside,
+                );
+                y = drawer_rect.bottom() - 78.0 * s;
+            }
+        } else {
+            let active = old != LibraryFilters::default();
+            let label = if old.hidden { t!("Hidden Games") } else { t!("Filters") };
+            if place_chip(
+                bp,
+                ui,
+                f,
+                Id::unique("bp-lib-filters"),
+                Some(icons::FUNNEL),
+                label,
+                if active || view.expanded { Kind::Primary } else { Kind::Secondary },
+                &mut x,
+                &mut y,
+            ) {
+                view.expanded = !view.expanded;
+                ui.ctx().request_repaint();
+            }
+            if active && place_chip(bp, ui, f, Id::unique("bp-lib-reset"), Some(icons::X), t!("Clear filters"), Kind::Secondary, &mut x, &mut y) {
+                view.filters = LibraryFilters::default();
+            }
+            if view.expanded {
+                x = left;
+                y += 82.0 * s;
+                let filters = &mut view.filters;
+                let mut control = |id: &str, label: &str, on: bool| {
+                    place_chip(bp, ui, f, Id::unique(("bp-lib-option", id)), None, label, if on { Kind::Primary } else { Kind::Secondary }, &mut x, &mut y)
+                };
+                let (kind, next) = match filters.kind {
+                    None => (t!("Type"), Some("game")),
+                    Some("game") => (t!("Games"), Some("demo")),
+                    Some("demo") => (t!("Demos"), Some("application")),
+                    Some("application") => (t!("Software"), Some("tool")),
+                    Some("tool") => (t!("Tools"), Some("music")),
+                    _ => (t!("Soundtracks"), None),
+                };
+                if control("type", kind, filters.kind.is_some()) {
+                    filters.kind = next;
+                }
+                let next = match filters.deck {
+                    None => Some(3),
+                    Some(3) => Some(2),
+                    Some(2) => Some(1),
+                    Some(1) => Some(0),
+                    _ => None,
+                };
+                if control(
+                    "deck",
+                    &crate::builtin::library::compat_label::steam_deck_filter_chip(filters.deck),
+                    filters.deck.is_some(),
+                ) {
+                    filters.deck = next;
+                }
+                if control("controller", t!("Full controller support"), filters.controller) {
+                    filters.controller = !filters.controller;
+                }
+                let (played, next) = match filters.played {
+                    None => (t!("Hours played"), Some(true)),
+                    Some(true) => (t!("Played"), Some(false)),
+                    Some(false) => (t!("Never played"), None),
+                };
+                if control("played", played, filters.played.is_some()) {
+                    filters.played = next;
+                }
+                if control("size", &format!("{} ≥ 10 GiB", t!("Size on disk")), filters.large) {
+                    filters.large = !filters.large;
+                }
+                if control("hidden", t!("Hidden Games"), filters.hidden) {
+                    filters.hidden = !filters.hidden;
+                }
+                if control("refresh", t!("Recheck install folders"), false) && folders.ready.get().is_some() {
+                    ui.ctx().data_mut(|d| d.remove::<FolderCheck>(Id::unique("bp-lib-folders")));
+                    f.actions.push(Action::Toast(t!("Scanning…").into()));
+                    ui.ctx().request_repaint();
+                }
             }
         }
     }
@@ -2451,8 +2925,13 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
     y = library_search_box(bp, ui, f, y);
     let searching = !bp.library_query.trim().is_empty();
     let active_filter = bp.library_filter.clone().unwrap_or(LibraryFilter::Installed);
-    let changed = old != view.filters || had_query != searching || active_filter != current || previous_sort != bp.library_sort;
-    if active_filter != current || old != view.filters {
+    let changed = old != view.filters
+        || old_great_on_deck != view.great_on_deck
+        || old_steam_filter != view.steam_filter
+        || had_query != searching
+        || active_filter != current
+        || previous_sort != bp.library_sort;
+    if active_filter != current || old != view.filters || old_great_on_deck != view.great_on_deck {
         // s45-w9 QoL: reset vertical scroll cleanly when switching Library filter tabs.
         let sc = bp.scroller("page");
         sc.pos = 0.0;
@@ -2466,7 +2945,7 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
         return super::shortcuts::games(bp, ui, f, top, y, rows, no_games);
     }
     if changed {
-        ensure_library_cache(bp, f, view.filters, &folders);
+        ensure_library_cache(bp, f, view.filters, steam_skin, view.great_on_deck, &view.steam_filter, &folders);
     }
     if active_filter == LibraryFilter::RunsHere || view.filters.deck.is_some() {
         paint::line(
@@ -2973,6 +3452,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     let right = f.view.right() - f.pad;
     let mut y = if steam_skin && !soundtrack {
         use super::steam_skin_library as ssl;
+        bp.set_header_bg_opacity(scroll_header_bg_opacity(f.view.top() - top));
         let vp_fill = Rect::from_min_size(pos2(f.view.left(), top), vec2(f.view.width(), f.view.height().max(720.0 * s)));
         ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, ssl::STEAM_VIEWPORT_BG);
         let detail_vp = Rect::from_min_size(pos2(f.view.left(), top), vec2(f.view.width(), f.view.height().max(540.0 * s)));
@@ -3561,6 +4041,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         facts.push((t!("Achievements").into(), format!("{got} / {total}")));
     }
     let p = ui.painter().clone();
+    let mut active_subtab = super::steam_skin_detail::GameDetailSubTab::Activity;
     if steam_skin {
         use super::steam_skin_detail as ssd;
         let strip_h = 64.0 * s;
@@ -3582,10 +4063,20 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         let owned_app = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id));
         let compat_badge = detail_compat_from_app(owned_app);
         let subtab_key = Id::unique(("bp-game-detail-subtab", id));
-        let mut active_subtab = ui
+        active_subtab = ui
             .ctx()
             .data(|d| d.get_temp::<ssd::GameDetailSubTab>(subtab_key))
             .unwrap_or_default();
+        if ui.is_enabled() && bp.menu.is_none() && bp.quick_access.is_none() {
+            let prev_key = ui.input(|i| i.key_pressed(egui::Key::OpenBracket));
+            let next_key = ui.input(|i| i.key_pressed(egui::Key::CloseBracket));
+            let stepped = step_detail_subtab(active_subtab, f.lt || prev_key, f.rt || next_key);
+            if stepped != active_subtab {
+                active_subtab = stepped;
+                ui.ctx().data_mut(|d| d.insert_temp(subtab_key, active_subtab));
+                ui.ctx().request_repaint();
+            }
+        }
         let spec = ssd::GameDetailHeaderSpec {
             title: name.clone(),
             primary_action: ssd::PrimaryActionKind::Play,
@@ -3608,7 +4099,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         ssd::paint_detail_metadata_strip(&p, &meta_layout, &spec, is_zh_cn());
         y = strip_rect.bottom() + 12.0 * s;
 
-        let subtab_h = (ssd::SUBTAB_BAR_HEIGHT * s).max(ssd::SUBTAB_BAR_HEIGHT);
+        let subtab_h = (ssd::SUBTAB_BAR_HEIGHT * s).max(44.0);
         let subtab_bar = Rect::from_min_size(pos2(left, y), vec2((right - left).max(120.0), subtab_h));
         let tab_gap = 6.0 * s;
         let tab_count = ssd::GameDetailSubTab::ALL.len();
@@ -3627,6 +4118,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             if hit.activated {
                 active_subtab = tab;
                 ui.ctx().data_mut(|d| d.insert_temp(subtab_key, active_subtab));
+                ui.ctx().request_repaint();
             }
         }
         meta_layout.subtab_bar = subtab_bar;
@@ -3645,6 +4137,135 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             paint::bar(ui, &f.t, r, got as f32 / total as f32, false);
         }
         y += 100.0 * s;
+    }
+
+    if steam_skin {
+        use super::steam_skin_detail as ssd;
+        match active_subtab {
+            ssd::GameDetailSubTab::Friends => {
+                heading(ui, f, &mut y, active_subtab.localized_label());
+                let playing_friends: Vec<(model::SteamId, String, String)> = f
+                    .app
+                    .state
+                    .friends_playing(id)
+                    .into_iter()
+                    .map(|p| {
+                        let status = p
+                            .rich_status
+                            .clone()
+                            .or_else(|| p.game_name.clone())
+                            .unwrap_or_else(|| t!("In-Game").to_string());
+                        (p.steam_id, p.name.clone(), status)
+                    })
+                    .collect();
+                if playing_friends.is_empty() {
+                    paint::line(
+                        &p,
+                        pos2(left, y),
+                        Align2::LEFT_TOP,
+                        t!("No friends yet"),
+                        w::font(19.0 * s),
+                        ssd::STEAM_TEXT_MUTED,
+                        (right - left).max(120.0),
+                    );
+                    y += 44.0 * s;
+                } else {
+                    let row_w = (right - left).min(960.0 * s);
+                    let row_h = (52.0 * s).max(44.0);
+                    for (fid, fname, status) in playing_friends {
+                        let rect = Rect::from_min_size(pos2(left, y), vec2(row_w, row_h));
+                        let hit = compact_row(bp, ui, f, Id::unique(("bp-game-friend", id, fid)), rect, icons::USERS, &fname, &status);
+                        y = rect.bottom() + 10.0 * s;
+                        if hit.activated {
+                            bp.open(Page::Friend(fid), f.now);
+                        }
+                    }
+                }
+                return y - top + 40.0 * s;
+            }
+            ssd::GameDetailSubTab::Dlc => {
+                heading(ui, f, &mut y, active_subtab.localized_label());
+                let mut dlcs: Vec<(AppId, String)> = f
+                    .app
+                    .state
+                    .apps
+                    .as_ref()
+                    .map(|apps| {
+                        apps.values()
+                            .filter(|o| o.parent == Some(id))
+                            .map(|o| (o.app_id, o.name.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                dlcs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                let row_w = (right - left).min(960.0 * s);
+                let row_h = (52.0 * s).max(44.0);
+                for (dlc_id, dlc_name) in &dlcs {
+                    let rect = Rect::from_min_size(pos2(left, y), vec2(row_w, row_h));
+                    let hit = compact_row(bp, ui, f, Id::unique(("bp-game-dlc", id, *dlc_id)), rect, icons::PACKAGE, dlc_name, t!("DLC"));
+                    y = rect.bottom() + 10.0 * s;
+                    if hit.activated {
+                        bp.open(Page::StoreApp(*dlc_id), f.now);
+                    }
+                }
+                let store_rect = Rect::from_min_size(pos2(left, y), vec2(row_w, row_h));
+                if compact_row(bp, ui, f, Id::unique(("bp-game-dlc-store", id)), store_rect, icons::STORE, t!("Store page"), t!("DLC")).activated {
+                    bp.open(Page::StoreApp(id), f.now);
+                }
+                y = store_rect.bottom() + 14.0 * s;
+                return y - top + 40.0 * s;
+            }
+            ssd::GameDetailSubTab::Media => {
+                heading(ui, f, &mut y, active_subtab.localized_label());
+                let row_w = (right - left).min(960.0 * s);
+                let row_h = (52.0 * s).max(44.0);
+                #[cfg(target_os = "linux")]
+                if !f.app.demo && id != 0 && f.app.state.steam_id as u32 != 0 {
+                    let rect = Rect::from_min_size(pos2(left, y), vec2(row_w, row_h));
+                    if compact_row(bp, ui, f, Id::unique(("bp-game-subtab-media", id)), rect, icons::CAMERA, t!("Screenshots"), t!("Media")).activated {
+                        bp.open(Page::Media(id), f.now);
+                    }
+                    y = rect.bottom() + 14.0 * s;
+                }
+                let shots_rect = Rect::from_min_size(pos2(left, y), vec2(row_w, row_h));
+                if compact_row(bp, ui, f, Id::unique(("bp-game-subtab-shots", id)), shots_rect, icons::STORE, t!("Store page"), t!("Media")).activated {
+                    bp.open(Page::StoreApp(id), f.now);
+                }
+                y = shots_rect.bottom() + 14.0 * s;
+                return y - top + 40.0 * s;
+            }
+            ssd::GameDetailSubTab::Guides => {
+                heading(ui, f, &mut y, active_subtab.localized_label());
+                let notes_doc = cached_game_notes(ui, f.app.state.steam_id, id);
+                let note_rows = game_notes_preview_rows(&notes_doc);
+                let full_w = (right - left).max(200.0);
+                let notes_rect = Rect::from_min_size(pos2(left, y), vec2(full_w, 112.0 * s));
+                ssd::paint_game_notes_card(&p, notes_rect, &note_rows, is_zh_cn());
+                y = notes_rect.bottom() + 16.0 * s;
+                if id != 0 {
+                    let row_w = (right - left).min(960.0 * s);
+                    let row_h = (52.0 * s).max(44.0);
+                    let guides_rect = Rect::from_min_size(pos2(left, y), vec2(row_w, row_h));
+                    if compact_row(
+                        bp,
+                        ui,
+                        f,
+                        Id::unique(("bp-game-subtab-guides", id)),
+                        guides_rect,
+                        icons::EXTERNAL,
+                        t!("Guides"),
+                        t!("Opens in your browser"),
+                    )
+                    .activated
+                    {
+                        crate::links::open_page(ui.ctx(), &format!("https://steamcommunity.com/app/{id}/guides/"));
+                    }
+                    y = guides_rect.bottom() + 14.0 * s;
+                }
+                return y - top + 40.0 * s;
+            }
+            ssd::GameDetailSubTab::Activity | ssd::GameDetailSubTab::Achievements => {}
+        }
     }
 
     let cached = f.app.state.achievement_list.get(&id);
@@ -4820,6 +5441,223 @@ fn market_history_summary(entry: &model::MarketHistoryEntry) -> (String, String)
         market_money(entry.price, entry.currency)
     };
     (title, price)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WishlistRow {
+    app_id: AppId,
+    rank: usize,
+    added: u64,
+    name: String,
+    discount: u8,
+    price_label: String,
+}
+
+fn filter_and_sort_wishlist_rows(
+    rows: &[WishlistRow],
+    filter: client::wishlist::WishlistFilter,
+    sort: client::wishlist::WishlistSort,
+) -> Vec<WishlistRow> {
+    use client::wishlist::{WishlistFilter, WishlistSort};
+    let mut out: Vec<WishlistRow> = rows
+        .iter()
+        .filter(|r| match filter {
+            WishlistFilter::All => true,
+            WishlistFilter::OnSale => r.discount > 0,
+        })
+        .cloned()
+        .collect();
+    match sort {
+        WishlistSort::Rank => out.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.app_id.cmp(&b.app_id))),
+        WishlistSort::Discount => out.sort_by(|a, b| b.discount.cmp(&a.discount).then_with(|| a.rank.cmp(&b.rank))),
+        WishlistSort::Name => out.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.app_id.cmp(&b.app_id))
+        }),
+        WishlistSort::Added => out.sort_by(|a, b| b.added.cmp(&a.added).then_with(|| a.rank.cmp(&b.rank))),
+    }
+    out
+}
+
+pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
+    use client::wishlist::{WishlistFilter, WishlistSort};
+
+    let s = f.s;
+    let left = f.view.left() + f.pad;
+    let right = f.view.right() - f.pad;
+    let width = (right - left).max(200.0);
+    let mut y = top + 24.0 * s;
+    let steam_skin = paint_steam_viewport_bg(ui, f, top);
+
+    if !f.app.demo
+        && let Some(load) = f.app.state.wishlist_load(false)
+    {
+        f.app.client.send(load);
+    }
+
+    let state_key = Id::unique(("bp-wishlist-view-state", f.app.state.steam_id));
+    let (mut filter, mut sort) = ui
+        .ctx()
+        .data(|d| d.get_temp::<(WishlistFilter, WishlistSort)>(state_key))
+        .unwrap_or((WishlistFilter::All, WishlistSort::Rank));
+
+    heading(ui, f, &mut y, t!("Your wishlist"));
+
+    let raw_entries: Vec<(AppId, u64)> = f.app.state.wishlist.clone().unwrap_or_default();
+    let mut all_rows: Vec<WishlistRow> = Vec::with_capacity(raw_entries.len());
+    for (rank, (app_id, added)) in raw_entries.into_iter().enumerate() {
+        let details = with_store(f.app, f.actions, |st, cx| st.details_for(cx, app_id)).flatten();
+        let name = details
+            .as_ref()
+            .map(|d| d.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| f.app.state.app_name(app_id).map(String::from))
+            .unwrap_or_else(|| format!("App {app_id}"));
+        let discount = details
+            .as_ref()
+            .and_then(|d| d.price.as_ref())
+            .map_or(0, |p| p.discount);
+        let price_label = details
+            .as_deref()
+            .and_then(crate::builtin::localized_details_price)
+            .unwrap_or_default();
+        all_rows.push(WishlistRow {
+            app_id,
+            rank,
+            added,
+            name,
+            discount,
+            price_label,
+        });
+    }
+
+    let on_sale_count = all_rows.iter().filter(|r| r.discount > 0).count();
+    if !all_rows.is_empty() {
+        let summary = t!("{n} games · {sale} on sale now", n = all_rows.len(), sale = on_sale_count);
+        paint::line(
+            ui.painter(),
+            pos2(left, y),
+            Align2::LEFT_TOP,
+            &summary,
+            w::font_medium(19.0 * s),
+            if steam_skin { super::steam_skin_library::STEAM_TEXT_SECONDARY } else { f.t.text_dim },
+            width,
+        );
+        y += 34.0 * s;
+    }
+
+    // Filter & sort chips + safe browser handoff (>= 44px controls).
+    let mut x = left;
+    let chip_gap = 12.0 * s;
+    let place_chip = |bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, icon: Option<&str>, label: &str, active: bool, x: &mut f32, y: &mut f32| -> bool {
+        let wdt = paint::pill_width(ui, icon.is_some(), label, s);
+        if *x > left && *x + wdt > right {
+            *x = left;
+            *y += 76.0 * s;
+        }
+        let (r, hit) = button(bp, ui, f, id, pos2(*x, *y), 0.0, icon, label, if active { Kind::Primary } else { Kind::Secondary }, None);
+        *x = r.right() + chip_gap;
+        hit.activated
+    };
+
+    if place_chip(bp, ui, f, Id::unique("bp-wish-filter-all"), None, t!("All"), filter == WishlistFilter::All, &mut x, &mut y) {
+        filter = WishlistFilter::All;
+    }
+    if place_chip(bp, ui, f, Id::unique("bp-wish-filter-sale"), Some(icons::TAG), t!("On sale"), filter == WishlistFilter::OnSale, &mut x, &mut y) {
+        filter = WishlistFilter::OnSale;
+    }
+    if place_chip(bp, ui, f, Id::unique("bp-wish-sort-rank"), Some(icons::SORT), t!("Default"), sort == WishlistSort::Rank, &mut x, &mut y) {
+        sort = WishlistSort::Rank;
+    }
+    if place_chip(bp, ui, f, Id::unique("bp-wish-sort-discount"), Some(icons::SORT), t!("Specials"), sort == WishlistSort::Discount, &mut x, &mut y) {
+        sort = WishlistSort::Discount;
+    }
+    if place_chip(bp, ui, f, Id::unique("bp-wish-sort-name"), Some(icons::SORT), t!("Name"), sort == WishlistSort::Name, &mut x, &mut y) {
+        sort = WishlistSort::Name;
+    }
+    if !bp.in_game()
+        && place_chip(bp, ui, f, Id::unique("bp-wish-open-browser"), Some(icons::EXTERNAL), t!("Open in browser"), false, &mut x, &mut y)
+    {
+        crate::links::open_page(ui.ctx(), "https://store.steampowered.com/wishlist/");
+    }
+    if !f.app.demo
+        && let Some(retry) = f.app.state.wishlist_load(true)
+        && place_chip(bp, ui, f, Id::unique("bp-wish-reload"), Some(icons::REFRESH), t!("Reload wishlist"), false, &mut x, &mut y)
+    {
+        f.app.client.send(retry);
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(state_key, (filter, sort)));
+    y += 86.0 * s;
+
+    let visible = filter_and_sort_wishlist_rows(&all_rows, filter, sort);
+    if visible.is_empty() {
+        let (title, body) = if all_rows.is_empty() {
+            (
+                t!("Your wishlist is empty"),
+                t!("Add games from their store pages and you'll be told when they go on sale."),
+            )
+        } else {
+            (t!("No matching games"), t!("Clear filters"))
+        };
+        if empty(bp, ui, f, y, icons::HEART, title, body, Some((icons::STORE, t!("Store")))) == Some(true) {
+            bp.switch_tab(Tab::Store, f.now, true);
+        }
+        return y - top + 380.0 * s;
+    }
+
+    let editable = !bp.in_game()
+        && with_store(f.app, f.actions, |st, cx| {
+            st.wishlist_editable(cx) && (!f.app.demo || cx.state.account == "demo")
+        })
+        .unwrap_or(false);
+    let row_h = (60.0 * s).max(44.0);
+    let remove_w = if editable {
+        paint::pill_width(ui, true, t!("Remove from wishlist"), s * 0.9).min(width * 0.36)
+    } else {
+        0.0
+    };
+    let main_w = if editable { (width - remove_w - 14.0 * s).max(160.0) } else { width };
+    for (idx, row) in visible.iter().enumerate() {
+        let value = if row.discount > 0 && !row.price_label.is_empty() {
+            format!("-{}%  ·  {}", row.discount, row.price_label)
+        } else if row.discount > 0 {
+            format!("-{}%", row.discount)
+        } else {
+            row.price_label.clone()
+        };
+        let row_id = Id::unique(("bp-wish-row", row.app_id));
+        if idx == 0 {
+            bp.preferred = Some(row_id);
+        }
+        let rect = Rect::from_min_size(pos2(left, y), vec2(main_w, row_h));
+        let hit = compact_row(bp, ui, f, row_id, rect, icons::HEART, &row.name, &value);
+        if hit.activated {
+            bp.open(Page::StoreApp(row.app_id), f.now);
+        }
+        if editable {
+            let rem_rect = Rect::from_min_size(pos2(rect.right() + 14.0 * s, y), vec2(remove_w, row_h));
+            let rem_hit = compact_row(
+                bp,
+                ui,
+                f,
+                Id::unique(("bp-wish-remove", row.app_id)),
+                rem_rect,
+                icons::X,
+                t!("Remove from wishlist"),
+                "",
+            );
+            if rem_hit.activated {
+                with_store(f.app, f.actions, |st, cx| st.toggle_wishlist(cx, row.app_id, true));
+                ui.ctx().request_repaint();
+            }
+        }
+        y = rect.bottom() + 10.0 * s;
+    }
+
+    y - top + 60.0 * s
 }
 
 // Read-only Community Market view in Big Picture: Buy Orders, Transaction History, and Active Listings.
@@ -6312,7 +7150,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let reduced_motion = f.app.prefs.bigpicture_instant_menus;
     if steam_skin {
         let vp_fill = Rect::from_min_size(pos2(f.view.left(), top), vec2(f.view.width(), f.view.height().max(720.0 * s)));
-        ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, super::steam_skin_views::STEAM_SURFACE);
+        super::steam_skin_library::paint_steam_glass_backdrop(ui.painter(), vp_fill, is_high_contrast(f));
     }
     let mut active: Vec<model::DownloadStatus> = f.app.state.downloads.values().filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).cloned().collect();
     active.sort_by_key(|d| d.app_id);
@@ -8824,5 +9662,133 @@ mod steam_skin_screens_tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], ("Pinned", "body 2", true));
         assert_eq!(rows[1], ("Regular", "body 1", false));
+    }
+
+    #[test]
+    fn great_on_deck_and_steam_library_filter_matching() {
+        use library_search::{LibraryFilterState, LibraryInstallScope};
+
+        let make_app = |app_id: AppId, name: &str, deck: u8, categories: Vec<u32>| model::OwnedApp {
+            app_id,
+            name: name.into(),
+            kind: "game".into(),
+            launch: Vec::new(),
+            icon: None,
+            parent: None,
+            install_dir: String::new(),
+            depots: Vec::new(),
+            supported_languages: Vec::new(),
+            branches: Vec::new(),
+            cloud: None,
+            store_assets: false,
+            art: Vec::new(),
+            categories,
+            genres: Vec::new(),
+            deck,
+            install_script: None,
+        };
+
+        let verified = make_app(10, "Hades", 3, vec![28]);
+        let playable = make_app(20, "Factorio", 2, vec![]);
+        let unsupported = make_app(30, "VR Only", 1, vec![]);
+
+        assert!(is_great_on_deck_rating(3));
+        assert!(!is_great_on_deck_rating(2));
+        assert!(!is_great_on_deck_rating(0));
+
+        let default_filter = LibraryFilterState::default();
+        assert!(matches_steam_library_filter(&default_filter, true, Some(&verified), true, false));
+        assert!(!matches_steam_library_filter(&default_filter, true, Some(&playable), true, false));
+        assert!(!matches_steam_library_filter(&default_filter, true, Some(&unsupported), true, false));
+
+        let multi = LibraryFilterState {
+            deck_verified_only: false,
+            deck_playable_or_verified: true,
+            controller_full: true,
+            install_scope: LibraryInstallScope::InstalledLocal,
+            genre_tag: None,
+            sort_mode: library_search::LibrarySortMode::ReleaseDate,
+        };
+        assert!(matches_steam_library_filter(&multi, false, Some(&verified), true, false));
+        assert!(!matches_steam_library_filter(&multi, false, Some(&verified), false, false));
+        assert!(!matches_steam_library_filter(&multi, false, Some(&playable), true, false));
+    }
+
+    #[test]
+    fn detail_subtab_lb_rb_dispatch_wraps_cleanly() {
+        use super::steam_skin_detail::GameDetailSubTab as Tab;
+
+        let mut tab = Tab::Activity;
+        tab = step_detail_subtab(tab, false, true);
+        assert_eq!(tab, Tab::Friends);
+        tab = step_detail_subtab(tab, true, false);
+        assert_eq!(tab, Tab::Activity);
+        // Wrapping backward from Activity lands on Guides.
+        tab = step_detail_subtab(tab, true, false);
+        assert_eq!(tab, Tab::Guides);
+        // Wrapping forward from Guides lands back on Activity.
+        tab = step_detail_subtab(tab, false, true);
+        assert_eq!(tab, Tab::Activity);
+        // Simultaneous or neither press keeps the current tab unchanged.
+        assert_eq!(step_detail_subtab(Tab::Dlc, true, true), Tab::Dlc);
+        assert_eq!(step_detail_subtab(Tab::Dlc, false, false), Tab::Dlc);
+    }
+
+    #[test]
+    fn scroll_header_opacity_curve_clamps_and_handles_non_finite() {
+        assert!((scroll_header_bg_opacity(0.0) - 0.0).abs() < 1e-6);
+        assert!((scroll_header_bg_opacity(-40.0) - 0.0).abs() < 1e-6);
+        assert!((scroll_header_bg_opacity(70.0) - 0.45).abs() < 1e-6);
+        assert!((scroll_header_bg_opacity(140.0) - 0.90).abs() < 1e-6);
+        assert!((scroll_header_bg_opacity(500.0) - 0.90).abs() < 1e-6);
+        assert!((scroll_header_bg_opacity(f32::NAN) - 0.0).abs() < 1e-6);
+        assert!((scroll_header_bg_opacity(f32::INFINITY) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wishlist_page_filter_sort_and_empty_state_logic() {
+        use client::wishlist::{WishlistFilter, WishlistSort};
+
+        let rows = vec![
+            WishlistRow {
+                app_id: 100,
+                rank: 0,
+                added: 1000,
+                name: "Zelda-like".into(),
+                discount: 0,
+                price_label: "$19.99".into(),
+            },
+            WishlistRow {
+                app_id: 200,
+                rank: 1,
+                added: 3000,
+                name: "Alpha".into(),
+                discount: 50,
+                price_label: "$9.99".into(),
+            },
+            WishlistRow {
+                app_id: 300,
+                rank: 2,
+                added: 2000,
+                name: "Beta".into(),
+                discount: 25,
+                price_label: "$14.99".into(),
+            },
+        ];
+
+        let on_sale = filter_and_sort_wishlist_rows(&rows, WishlistFilter::OnSale, WishlistSort::Discount);
+        assert_eq!(on_sale.iter().map(|r| r.app_id).collect::<Vec<_>>(), vec![200, 300]);
+
+        let by_name = filter_and_sort_wishlist_rows(&rows, WishlistFilter::All, WishlistSort::Name);
+        assert_eq!(by_name.iter().map(|r| r.app_id).collect::<Vec<_>>(), vec![200, 300, 100]);
+
+        let by_rank = filter_and_sort_wishlist_rows(&rows, WishlistFilter::All, WishlistSort::Rank);
+        assert_eq!(by_rank.iter().map(|r| r.app_id).collect::<Vec<_>>(), vec![100, 200, 300]);
+
+        let empty_rows: Vec<WishlistRow> = Vec::new();
+        assert!(filter_and_sort_wishlist_rows(&empty_rows, WishlistFilter::All, WishlistSort::Rank).is_empty());
+
+        let no_sale = vec![rows[0].clone()];
+        assert!(filter_and_sort_wishlist_rows(&no_sale, WishlistFilter::OnSale, WishlistSort::Rank).is_empty());
     }
 }
