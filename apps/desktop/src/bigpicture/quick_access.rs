@@ -4,7 +4,7 @@ use super::focus::{Dir, Focus, Hit, Place, Scroller};
 use super::input::Press;
 use super::menu::{
     DrawerRows, active_downloads, avatar, clipped_child, drawer_panel, drawer_position, friend_is_online, friend_unread,
-    game_name, running_game, scroll_body,
+    game_name, paint_vertical_scroll_fades, running_game, scroll_body,
 };
 use super::nav_sound::{self, Cue};
 use super::steam_skin_panels::{self, SteamSkinPalette};
@@ -952,11 +952,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         drawer.stop.0 = None;
     }
 
-    let banner_top = if steam_skin {
-        (tabs.bottom() + 8.0 * s).min(content_pane.bottom())
-    } else {
-        (tabs.bottom() + 24.0 * s).min(content_pane.bottom())
-    };
+    let banner_top = qam_banner_top(tabs.bottom(), content_pane.bottom(), s, steam_skin);
     let banner_height = if playing.is_some() {
         208.0 * s
     } else {
@@ -1103,6 +1099,16 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         drawer.perf_status.leave();
     }
     let height = rows.y - top + 16.0 * s;
+    if steam_skin {
+        paint_vertical_scroll_fades(
+            body_ui.painter(),
+            viewport,
+            section.scroll.pos,
+            height,
+            16.0 * s,
+            palette.qam_panel_bg,
+        );
+    }
     #[cfg(target_os = "linux")]
     let fallback_focus = if decky_subpage {
         drawer.decky.subpage_default_focus()
@@ -3005,6 +3011,11 @@ fn toggling_night_mode_preserves_use_schedule_flag() {
     assert!(cfg.use_schedule, "toggling Night Mode off must preserve use_schedule");
 }
 
+fn qam_banner_top(tabs_bottom: f32, pane_bottom: f32, s: f32, steam_skin: bool) -> f32 {
+    let gap = if steam_skin { 12.0 * s } else { 24.0 * s };
+    (tabs_bottom + gap).min(pane_bottom)
+}
+
 #[test]
 fn odin_refresh_and_armada_commands_never_emit_forbidden_npu_writes() {
     for rate in [OdinRefreshRate::Hz60, OdinRefreshRate::Hz120] {
@@ -3017,4 +3028,16 @@ fn odin_refresh_and_armada_commands_never_emit_forbidden_npu_writes() {
         assert!(!cmd.program.contains("/run/vela-npu/power"));
         assert!(cmd.args.iter().all(|a| !a.contains("/run/vela-npu/power")));
     }
+}
+
+#[test]
+fn steam_qam_banner_top_gives_12s_clearance_below_header() {
+    let s = 2.07_f32;
+    let tabs_bottom = 120.0;
+    let pane_bottom = 1080.0;
+    let steam_top = qam_banner_top(tabs_bottom, pane_bottom, s, true);
+    let aurora_top = qam_banner_top(tabs_bottom, pane_bottom, s, false);
+    assert!((steam_top - (tabs_bottom + 12.0 * s)).abs() < 1e-3);
+    assert!((aurora_top - (tabs_bottom + 24.0 * s)).abs() < 1e-3);
+    assert_eq!(qam_banner_top(1070.0, 1080.0, s, true), 1080.0);
 }

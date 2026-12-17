@@ -4119,3 +4119,7 @@
 "Face button labels" = "Étiquettes des boutons de façade"
 "Wayland screenshot tool unavailable: {err}" = "Outil de capture d'écran Wayland indisponible : {err}"
 "Wayland screenshot capture failed: {err}" = "Échec de la capture d'écran Wayland : {err}"
+
+# Wave 20 pre-contracted localization keys
+"Offline. Connect to load your discovery queue." = "Hors ligne. Connectez-vous pour charger votre liste de découvertes."
+"Loading your listings…" = "Chargement de vos annonces…"
