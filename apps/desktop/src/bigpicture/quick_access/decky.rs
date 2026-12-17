@@ -157,6 +157,25 @@ fn ready(p: &Plugin) -> bool {
                 && p.version.as_deref() == Some(loader::standard::HostSafetyPolicy::NPU_AUDITED_VERSION)))
 }
 
+type BoundScope = (crate::bigpicture::Playback, Option<u32>, model::SteamId, bool);
+
+/// Reconcile `bound` against `current = (target, detail_game, steam_id, logged_in)`.
+/// Returns `true` when the signed-in account or login phase changed (forcing Host teardown).
+/// When the same account remains signed in (`scope.2 == current.2 && scope.3 == current.3`),
+/// updates `bound` in place so live target-game / detail changes do not tear down `Host`.
+fn reconcile_bound_scope(bound: &mut Option<BoundScope>, current: BoundScope) -> bool {
+    if let Some(scope) = *bound
+        && scope != current
+    {
+        if scope.2 == current.2 && scope.3 == current.3 {
+            *bound = Some(current);
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
 fn needs_collection_disclosure(plugin: &Plugin, owner: u64, logged_in: bool, isolated: bool) -> bool {
     !isolated
         && logged_in
@@ -164,7 +183,7 @@ fn needs_collection_disclosure(plugin: &Plugin, owner: u64, logged_in: bool, iso
         && !plugin.root
         && plugin.version.as_deref().is_some_and(|v| !v.is_empty())
         && !context::is_strictly_read_only_plugin(&plugin.name)
-        && plugin.name.to_ascii_lowercase().contains("collection")
+        && !management::is_npu_protected(&plugin.name)
 }
 
 impl Drop for Panel {
@@ -474,7 +493,7 @@ impl Panel {
                 return Some(Navigation::Back);
             };
             if self.fixture || (snapshot.runtime.is_ok() && ready(plugin)) {
-                if self.bound.is_some_and(|scope| scope != current) {
+                if reconcile_bound_scope(&mut self.bound, current) {
                     return Some(Navigation::Back);
                 }
                 if !self.fixture && !management::plugin_can_load(&plugin.name) {
@@ -1659,7 +1678,7 @@ mod tests {
     }
 
     #[test]
-    fn collection_disclosure_gates_only_non_root_non_npu_collection_plugins() {
+    fn collection_disclosure_gates_only_non_root_non_npu_plugins() {
         let mut tech = loaded_plugin("Tech Collections");
         assert!(needs_collection_disclosure(&tech, 76561198000000001, true, false));
         assert!(!needs_collection_disclosure(&tech, 0, true, false));
@@ -1668,9 +1687,33 @@ mod tests {
         tech.root = true;
         assert!(!needs_collection_disclosure(&tech, 76561198000000001, true, false));
         let clash = loaded_plugin("Decky Clash ARM64");
-        assert!(!needs_collection_disclosure(&clash, 76561198000000001, true, false));
+        assert!(needs_collection_disclosure(&clash, 76561198000000001, true, false));
         let npu = loaded_plugin("Odin3 NPU Power");
         assert!(!needs_collection_disclosure(&npu, 76561198000000001, true, false));
+        let npu_variant = loaded_plugin("Odin3 NPU Helper");
+        assert!(!needs_collection_disclosure(&npu_variant, 76561198000000001, true, false));
+    }
+
+    #[test]
+    fn bound_scope_updates_in_place_for_same_account_and_tears_down_on_account_change() {
+        let user_a: model::SteamId = 76561198000000001;
+        let user_b: model::SteamId = 76561198000000002;
+        let mut bound = Some((crate::bigpicture::Playback::Idle, Some(70300), user_a, true));
+
+        // Same signed-in account, target game & detail_game change: update in place, no teardown.
+        let next_game = (crate::bigpicture::Playback::Steam(553420), Some(553420), user_a, true);
+        assert!(!reconcile_bound_scope(&mut bound, next_game));
+        assert_eq!(bound, Some(next_game));
+
+        // Account switch (steam_id changes): MUST force teardown (return true).
+        let switched_user = (crate::bigpicture::Playback::Steam(553420), Some(553420), user_b, true);
+        assert!(reconcile_bound_scope(&mut bound, switched_user));
+        assert_eq!(bound, Some(next_game));
+
+        // Logout (logged_in flips to false): MUST force teardown (return true).
+        let logged_out = (crate::bigpicture::Playback::Steam(553420), Some(553420), user_a, false);
+        assert!(reconcile_bound_scope(&mut bound, logged_out));
+        assert_eq!(bound, Some(next_game));
     }
 
     fn loaded_plugin(name: &str) -> Plugin {

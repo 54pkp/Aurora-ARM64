@@ -11,10 +11,15 @@ use super::loader::{
     Failure,
     manage::{self, Outcome, Plan},
 };
+use super::native_modal::{
+    PickerEntry, list_scoped_entries, resolve_home_root, validate_scoped_dir, validate_scoped_path,
+};
+use super::services::FilePickerRequest;
 use super::{DrawerRows, Frame, Navigation, SectionState, dedicated_session, qa_id};
 use controls::{Choice, Selection};
 use egui::Id;
 use i18n::t;
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -231,6 +236,134 @@ struct StagePending {
     task: JoinHandle<()>,
     rx: Receiver<StageReply>,
     writing: bool,
+    downloading: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ZipPickerMode {
+    Install,
+    Upgrade { plugin_name: String },
+}
+
+struct ZipPicker {
+    mode: ZipPickerMode,
+    home_root: PathBuf,
+    current_dir: PathBuf,
+    entries: Vec<PickerEntry>,
+}
+
+fn zip_picker_request() -> FilePickerRequest {
+    FilePickerRequest {
+        selection_type: 0,
+        start_path: String::new(),
+        include_files: true,
+        include_folders: false,
+        valid_file_extensions: vec!["zip".to_owned()],
+        file_regex: Some(r"\.zip$".to_owned()),
+        default_hidden: false,
+        allow_all_files: false,
+        max_depth: None,
+    }
+}
+
+impl ZipPicker {
+    fn open(mode: ZipPickerMode) -> Option<Self> {
+        let home_root = resolve_home_root()?;
+        let req = zip_picker_request();
+        let entries = list_scoped_entries(&home_root, &home_root, &req);
+        Some(Self {
+            mode,
+            current_dir: home_root.clone(),
+            home_root,
+            entries,
+        })
+    }
+
+    fn navigate_to(&mut self, dir: PathBuf) {
+        if let Some(valid) = validate_scoped_dir(&self.home_root, &dir) {
+            let req = zip_picker_request();
+            self.entries = list_scoped_entries(&self.home_root, &valid, &req);
+            self.current_dir = valid;
+        }
+    }
+}
+
+struct StorePending {
+    task: JoinHandle<()>,
+    rx: Receiver<Result<Vec<staging::StorePluginEntry>, staging::StageError>>,
+}
+
+#[derive(Default)]
+struct StoreBrowser {
+    open: bool,
+    entries: Option<Vec<staging::StorePluginEntry>>,
+    failed: bool,
+    pending: Option<StorePending>,
+}
+
+impl StoreBrowser {
+    fn open_fresh(&mut self) {
+        self.abort();
+        self.open = true;
+        self.entries = None;
+        self.failed = false;
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+        self.entries = None;
+        self.failed = false;
+        self.abort();
+    }
+
+    fn abort(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            pending.task.abort();
+        }
+    }
+
+    fn launch_fetch(&mut self, f: &Frame<'_>, ctx: egui::Context) {
+        if self.pending.is_some() || !self.open || !available() {
+            return;
+        }
+        self.entries = None;
+        self.failed = false;
+        let (tx, rx) = mpsc::channel();
+        let task = f.app._rt.spawn(async move {
+            let result = if available() {
+                staging::fetch_decky_store_catalog().await
+            } else {
+                Err(staging::StageError::PreconditionChanged)
+            };
+            if tx.send(result).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+        self.pending = Some(StorePending { task, rx });
+    }
+
+    fn collect(&mut self) -> bool {
+        let Some(pending) = &self.pending else {
+            return false;
+        };
+        let result = match pending.rx.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err(staging::StageError::PreconditionChanged),
+            Ok(result) => result,
+        };
+        self.pending = None;
+        match result {
+            Ok(entries) => {
+                self.entries = Some(entries);
+                self.failed = false;
+            }
+            Err(_) => {
+                self.entries = None;
+                self.failed = true;
+            }
+        }
+        true
+    }
 }
 
 enum Reply {
@@ -332,6 +465,8 @@ pub(super) struct Management {
     list: Option<SectionState>,
     review: Option<Review>,
     stage_review: Option<StageReview>,
+    zip_picker: Option<ZipPicker>,
+    store: StoreBrowser,
     pending: Option<Pending>,
     stage_pending: Option<StagePending>,
     grants: Grants,
@@ -369,6 +504,7 @@ async fn scan_staging() -> Option<staging::StagingState> {
 }
 
 fn notice_for_stage_error(err: &staging::StageError) -> Notice {
+    tracing::debug!(error = ?err, "decky staged package operation failed");
     match err {
         staging::StageError::ReadOnlyLocked => Notice::ReadOnlyLocked,
         staging::StageError::NoRollbackBackup => Notice::StageFailed(StageFailure::NoRollbackBackup),
@@ -833,7 +969,7 @@ impl Management {
     pub(super) fn remember_list(&mut self, section: &mut SectionState) {
         if self.grants.open && self.grants.review.is_some() && self.grants.saved_list.is_none() {
             self.grants.saved_list = Some(std::mem::take(section));
-        } else if (self.selected.is_some() || self.grants.open)
+        } else if (self.selected.is_some() || self.grants.open || self.store.open)
             && self.review.is_none()
             && self.stage_review.is_none()
             && self.grants.review.is_none()
@@ -851,6 +987,15 @@ impl Management {
         if self.review.take().is_some() || self.stage_review.take().is_some() {
             *section = SectionState::default();
             section.focus.current = Some(qa_id(BACK));
+            section.focus.by_pointer = false;
+        } else if self.zip_picker.take().is_some() {
+            *section = SectionState::default();
+            section.focus.current = Some(qa_id(BACK));
+            section.focus.by_pointer = false;
+        } else if self.store.open {
+            self.store.close();
+            *section = self.list.take().unwrap_or_default();
+            section.focus.current = Some(qa_id("decky-manage-install-store"));
             section.focus.by_pointer = false;
         } else if let Some(review) = self.grants.review.take() {
             *section = self.grants.saved_list.take().unwrap_or_default();
@@ -893,6 +1038,8 @@ impl Management {
     pub(super) fn blur(&mut self) {
         self.review = None;
         self.stage_review = None;
+        self.zip_picker = None;
+        self.store.close();
         self.grants.blur();
         self.suppress = true;
         if (self.pending.as_ref().is_some_and(|p| !p.writing)
@@ -926,6 +1073,8 @@ impl Management {
     fn leave(&mut self) {
         self.review = None;
         self.stage_review = None;
+        self.zip_picker = None;
+        self.store.close();
         self.selected = None;
         self.list = None;
         self.grants.close();
@@ -935,6 +1084,7 @@ impl Management {
 
     fn abort(&mut self) {
         self.moved_row = None;
+        self.store.abort();
         self.grants.abort();
         if let Some(pending) = self.pending.take() {
             pending.task.abort();
@@ -1082,6 +1232,166 @@ impl Management {
             task,
             rx,
             writing: false,
+            downloading: false,
+        });
+    }
+
+    fn launch_stage_zip(&mut self, f: &Frame<'_>, ctx: egui::Context, zip_path: PathBuf, mode: ZipPickerMode) {
+        if self.has_in_flight() || !self.is_open() || !available() {
+            return;
+        }
+        if let ZipPickerMode::Upgrade { plugin_name } = &mode
+            && is_npu_protected(plugin_name)
+        {
+            self.notice = Notice::ReadOnlyLocked;
+            return;
+        }
+        self.review = None;
+        self.stage_review = None;
+        self.zip_picker = None;
+        self.store.close();
+        self.refresh_error = None;
+        self.suppress = true;
+        let (tx, rx) = mpsc::channel();
+        let task = f.app._rt.spawn(async move {
+            let reply = if !available() {
+                StageReply::Prepared(Err(staging::StageError::PreconditionChanged))
+            } else {
+                let res = tokio::task::spawn_blocking(move || {
+                    let lifecycle = staging::PluginLifecycle::default_local()
+                        .ok_or(staging::StageError::PreconditionChanged)?;
+                    match mode {
+                        ZipPickerMode::Install => lifecycle.preview_install_zip(&zip_path),
+                        ZipPickerMode::Upgrade { plugin_name } => {
+                            let dir_name = lifecycle.find_plugin_dir(&plugin_name)?;
+                            lifecycle.preview_upgrade_zip(&zip_path, &dir_name)
+                        }
+                    }
+                });
+                match tokio::time::timeout(Duration::from_secs(20), res).await {
+                    Ok(Ok(result)) => StageReply::Prepared(result),
+                    _ => StageReply::Prepared(Err(staging::StageError::PreconditionChanged)),
+                }
+            };
+            if tx.send(reply).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+        self.stage_pending = Some(StagePending {
+            task,
+            rx,
+            writing: false,
+            downloading: false,
+        });
+    }
+
+    fn launch_stage_store_entry(&mut self, f: &Frame<'_>, ctx: egui::Context, entry: staging::StorePluginEntry) {
+        if self.has_in_flight() || !self.is_open() || !available() {
+            return;
+        }
+        if is_npu_protected(&entry.name) {
+            self.notice = Notice::ReadOnlyLocked;
+            return;
+        }
+        self.review = None;
+        self.stage_review = None;
+        self.zip_picker = None;
+        self.store.close();
+        self.refresh_error = None;
+        self.suppress = true;
+        let (tx, rx) = mpsc::channel();
+        let task = f.app._rt.spawn(async move {
+            let reply = if !available() {
+                StageReply::Prepared(Err(staging::StageError::PreconditionChanged))
+            } else {
+                let prep = async move {
+                    let (dl_path, existing_dir) = tokio::task::spawn_blocking({
+                        let name = entry.name.clone();
+                        move || {
+                            let lifecycle = staging::PluginLifecycle::default_local()
+                                .ok_or(staging::StageError::PreconditionChanged)?;
+                            let path = lifecycle.allocate_download_zip_path()?;
+                            let existing = lifecycle.find_plugin_dir(&name).ok();
+                            Ok::<_, staging::StageError>((path, existing))
+                        }
+                    })
+                    .await
+                    .map_err(|_| staging::StageError::PreconditionChanged)??;
+
+                    if let Err(err) = staging::download_zip_bounded(&entry.download_url, &dl_path).await {
+                        let _ = std::fs::remove_file(&dl_path);
+                        return Err(err);
+                    }
+
+                    tokio::task::spawn_blocking(move || {
+                        let lifecycle = staging::PluginLifecycle::default_local()
+                            .ok_or(staging::StageError::PreconditionChanged)?;
+                        let res = if let Some(dir_name) = existing_dir {
+                            lifecycle.preview_upgrade_zip(&dl_path, &dir_name)
+                        } else {
+                            lifecycle.preview_install_zip(&dl_path)
+                        };
+                        let _ = std::fs::remove_file(&dl_path);
+                        res
+                    })
+                    .await
+                    .map_err(|_| staging::StageError::PreconditionChanged)?
+                };
+                match tokio::time::timeout(Duration::from_secs(45), prep).await {
+                    Ok(result) => StageReply::Prepared(result),
+                    Err(_) => StageReply::Prepared(Err(staging::StageError::PreconditionChanged)),
+                }
+            };
+            if tx.send(reply).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+        self.stage_pending = Some(StagePending {
+            task,
+            rx,
+            writing: false,
+            downloading: true,
+        });
+    }
+
+    fn launch_stage_uninstall(&mut self, f: &Frame<'_>, ctx: egui::Context, plugin_name: String) {
+        if self.has_in_flight() || !self.is_open() || !available() {
+            return;
+        }
+        if is_npu_protected(&plugin_name) {
+            self.notice = Notice::ReadOnlyLocked;
+            return;
+        }
+        self.review = None;
+        self.stage_review = None;
+        self.zip_picker = None;
+        self.store.close();
+        self.refresh_error = None;
+        self.suppress = true;
+        let (tx, rx) = mpsc::channel();
+        let task = f.app._rt.spawn(async move {
+            let reply = if !available() {
+                StageReply::Prepared(Err(staging::StageError::PreconditionChanged))
+            } else {
+                let res = tokio::task::spawn_blocking(move || {
+                    let lifecycle = staging::PluginLifecycle::default_local()
+                        .ok_or(staging::StageError::PreconditionChanged)?;
+                    lifecycle.preview_uninstall(&plugin_name)
+                });
+                match tokio::time::timeout(Duration::from_secs(10), res).await {
+                    Ok(Ok(result)) => StageReply::Prepared(result),
+                    _ => StageReply::Prepared(Err(staging::StageError::PreconditionChanged)),
+                }
+            };
+            if tx.send(reply).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+        self.stage_pending = Some(StagePending {
+            task,
+            rx,
+            writing: false,
+            downloading: false,
         });
     }
 
@@ -1127,6 +1437,21 @@ impl Management {
                 let commit = tokio::task::spawn_blocking(move || plan.commit(owner));
                 match tokio::time::timeout(Duration::from_secs(20), commit).await {
                     Ok(Ok(result)) => {
+                        if let Ok(outcome) = &result {
+                            let sync_op = match operation {
+                                staging::Operation::Install => manage::PostCommitSync::Import,
+                                staging::Operation::Upgrade | staging::Operation::Rollback => {
+                                    manage::PostCommitSync::Reload
+                                }
+                                staging::Operation::Uninstall => manage::PostCommitSync::Uninstall,
+                            };
+                            let _ = manage::sync_after_stage_commit(
+                                sync_op,
+                                &outcome.plugin_name,
+                                &outcome.dir_name,
+                            )
+                            .await;
+                        }
                         let catalog = match (scan_local().await, manage::inspect().await) {
                             (Ok(local), Ok(state)) => Some(Catalog::new(
                                 local,
@@ -1153,6 +1478,7 @@ impl Management {
             task,
             rx,
             writing: true,
+            downloading: false,
         });
     }
 
@@ -1187,6 +1513,7 @@ impl Management {
                 self.list = None;
                 match result {
                     Ok(outcome) => {
+                        let _ = clear_plugin_quarantine(&outcome.plugin_name);
                         lock_health_guard().on_plugin_reload(&outcome.plugin_name);
                         self.notice = Notice::StageApplied {
                             operation,
@@ -1306,11 +1633,12 @@ impl Management {
             let loader_done = self.collect();
             let stage_focus = self.collect_stage(ctx.cumulative_frame_nr());
             let grants_done = self.grants.collect(owner);
+            let store_done = self.store.collect();
             if let Some(target) = stage_focus {
                 self.suppress = true;
                 return Some(Navigation::Focus(target));
             }
-            if loader_done || grants_done {
+            if loader_done || grants_done || store_done {
                 self.suppress = true;
                 rows.focus.current = Some(qa_id(BACK));
                 rows.focus.by_pointer = false;
@@ -1475,6 +1803,107 @@ impl Management {
                 }
             };
         }
+        if self.zip_picker.is_some() {
+            let blocked = protected || std::mem::take(&mut self.suppress) || ctx.current_pass_index() != 0;
+            if rows.button(qa_id(BACK), icons::BACK, t!("Cancel"), "", false) && !blocked {
+                return Some(Navigation::Back);
+            }
+            rows.heading(t!("Select plugin ZIP package"));
+            let mut next_dir: Option<PathBuf> = None;
+            let mut picked: Option<(PathBuf, ZipPickerMode)> = None;
+            if let Some(picker) = &self.zip_picker {
+                if let ZipPickerMode::Upgrade { plugin_name } = &picker.mode {
+                    rows.note(plugin_name);
+                }
+                rows.note(&picker.current_dir.display().to_string());
+                if picker.current_dir != picker.home_root
+                    && let Some(parent) = picker.current_dir.parent()
+                    && parent.starts_with(picker.home_root.as_path())
+                    && rows.button(qa_id("decky-zip-picker-up"), icons::ARROW_LEFT, "..", "", false)
+                    && !blocked
+                {
+                    next_dir = Some(parent.to_path_buf());
+                }
+                for (idx, entry) in picker.entries.iter().enumerate() {
+                    let icon = if entry.is_dir { icons::FOLDER } else { icons::PACKAGE };
+                    if rows.button(qa_id("decky-zip-picker-entry").with(idx), icon, &entry.name, "", false)
+                        && !blocked
+                    {
+                        if entry.is_dir {
+                            next_dir = Some(entry.path.clone());
+                        } else if let Some(canonical) = validate_scoped_path(&picker.home_root, &entry.path) {
+                            picked = Some((canonical, picker.mode.clone()));
+                        }
+                    }
+                }
+            }
+            if let Some(dir) = next_dir
+                && let Some(picker) = &mut self.zip_picker
+            {
+                picker.navigate_to(dir);
+                self.suppress = true;
+                ctx.request_repaint();
+                return Some(Navigation::Focus(BACK));
+            }
+            if let Some((zip_path, mode)) = picked {
+                self.launch_stage_zip(f, ctx, zip_path, mode);
+                return Some(Navigation::Focus(BACK));
+            }
+            return None;
+        }
+        if self.store.open {
+            if !protected
+                && self.store.entries.is_none()
+                && !self.store.failed
+                && self.store.pending.is_none()
+            {
+                self.store.launch_fetch(f, ctx.clone());
+            }
+            let blocked = protected || std::mem::take(&mut self.suppress) || ctx.current_pass_index() != 0;
+            if rows.button(qa_id(BACK), icons::BACK, t!("Manage plugins"), "", false) && !blocked {
+                return Some(Navigation::Back);
+            }
+            rows.heading(t!("Decky Store"));
+            if self.store.pending.is_some() {
+                rows.note(t!("Loading Decky Store catalog…"));
+                return None;
+            }
+            if rows.button(qa_id("decky-store-refresh"), icons::REFRESH, t!("Refresh"), "", false) && !blocked {
+                self.store.launch_fetch(f, ctx);
+                self.suppress = true;
+                return Some(Navigation::Focus(BACK));
+            }
+            if self.store.failed {
+                rows.note(t!("Could not load Decky Store catalog. Refresh to try again."));
+                return None;
+            }
+            let mut chosen: Option<staging::StorePluginEntry> = None;
+            if let Some(entries) = &self.store.entries {
+                if entries.is_empty() {
+                    rows.note(t!("No plugins available in Decky Store."));
+                } else {
+                    for (idx, entry) in entries.iter().enumerate() {
+                        let detail = format!("{} · {}", entry.version, entry.author);
+                        if rows.button(
+                            qa_id("decky-store-entry").with(idx),
+                            icons::DOWNLOAD,
+                            &entry.name,
+                            &detail,
+                            false,
+                        ) && !blocked
+                        {
+                            chosen = Some(entry.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(entry) = chosen {
+                self.launch_stage_store_entry(f, ctx, entry);
+                return Some(Navigation::Focus(BACK));
+            }
+            return None;
+        }
         let blocked = protected || std::mem::take(&mut self.suppress) || ctx.current_pass_index() != 0;
         if rows.button(
             qa_id(BACK),
@@ -1493,6 +1922,8 @@ impl Management {
         if let Some(job) = &self.stage_pending {
             rows.note(if job.writing {
                 t!("Applying staged package change…")
+            } else if job.downloading {
+                t!("Downloading and verifying plugin package…")
             } else {
                 t!("Verifying staged plugin package…")
             });
@@ -1612,6 +2043,21 @@ impl Management {
                 }
                 None
             }
+            controls::Intent::InstallLocalZip => {
+                if let Some(picker) = ZipPicker::open(ZipPickerMode::Install) {
+                    self.zip_picker = Some(picker);
+                    self.suppress = true;
+                    Some(Navigation::Focus(BACK))
+                } else {
+                    self.notice = Notice::StageFailed(StageFailure::Other);
+                    Some(Navigation::Focus(BACK))
+                }
+            }
+            controls::Intent::InstallStore => {
+                self.store.open_fresh();
+                self.suppress = true;
+                Some(Navigation::Focus(BACK))
+            }
             controls::Intent::Select(index) => {
                 self.selected = Some(index);
                 self.suppress = true;
@@ -1650,12 +2096,50 @@ impl Management {
                     }
                 }
             }
+            controls::Intent::Update => {
+                let catalog = self.catalog.as_ref()?;
+                let runtime_index = self.selected.and_then(Selection::runtime);
+                match catalog.update_target(runtime_index) {
+                    Ok(plugin_name) => {
+                        if let Some(picker) = ZipPicker::open(ZipPickerMode::Upgrade { plugin_name }) {
+                            self.zip_picker = Some(picker);
+                            self.suppress = true;
+                            Some(Navigation::Focus(BACK))
+                        } else {
+                            self.notice = Notice::StageFailed(StageFailure::Other);
+                            Some(Navigation::Focus(BACK))
+                        }
+                    }
+                    Err(err) => {
+                        self.notice = notice_for_stage_error(&err);
+                        self.selected = None;
+                        self.list = None;
+                        Some(Navigation::Focus(BACK))
+                    }
+                }
+            }
             controls::Intent::Rollback => {
                 let catalog = self.catalog.as_ref()?;
                 let runtime_index = self.selected.and_then(Selection::runtime);
                 match catalog.rollback_target(runtime_index) {
                     Ok(plugin_name) => {
                         self.launch_stage_rollback(f, ctx, plugin_name);
+                        Some(Navigation::Focus(BACK))
+                    }
+                    Err(err) => {
+                        self.notice = notice_for_stage_error(&err);
+                        self.selected = None;
+                        self.list = None;
+                        Some(Navigation::Focus(BACK))
+                    }
+                }
+            }
+            controls::Intent::Uninstall => {
+                let catalog = self.catalog.as_ref()?;
+                let selected = self.selected?;
+                match catalog.uninstall_target(selected) {
+                    Ok(plugin_name) => {
+                        self.launch_stage_uninstall(f, ctx, plugin_name);
                         Some(Navigation::Focus(BACK))
                     }
                     Err(err) => {
@@ -2114,7 +2598,15 @@ mod hardening_tests {
     fn stage_job(writing: bool) -> (StagePending, mpsc::Sender<StageReply>) {
         let (tx, rx) = mpsc::channel();
         let task = tokio::spawn(std::future::pending::<()>());
-        (StagePending { task, rx, writing }, tx)
+        (
+            StagePending {
+                task,
+                rx,
+                writing,
+                downloading: false,
+            },
+            tx,
+        )
     }
 
     fn grant_item(id: &str, plugin: &str) -> GrantItem {

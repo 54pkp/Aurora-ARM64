@@ -547,3 +547,46 @@ async fn snapshot_returns_interrupted_on_mid_probe_connection_drop() {
     })
     .await;
 }
+
+#[test]
+fn post_commit_sync_serializes_routes_and_unconditionally_refuses_npu() {
+    let import = post_commit_sync_message(PostCommitSync::Import, "CSS Loader", "css-loader", 11).unwrap();
+    assert_eq!(
+        import,
+        json!({"type": 0, "id": 11, "route": "loader/import_plugin", "args": ["CSS Loader"]})
+    );
+    let reload = post_commit_sync_message(PostCommitSync::Reload, "CSS Loader", "css-loader", 12).unwrap();
+    assert_eq!(
+        reload,
+        json!({"type": 0, "id": 12, "route": "loader/reload_plugin", "args": ["CSS Loader"]})
+    );
+    let uninstall = post_commit_sync_message(PostCommitSync::Uninstall, "CSS Loader", "css-loader", 13).unwrap();
+    assert_eq!(
+        uninstall,
+        json!({"type": 0, "id": 13, "route": "utilities/uninstall_plugin", "args": ["CSS Loader"]})
+    );
+
+    for op in [PostCommitSync::Import, PostCommitSync::Reload, PostCommitSync::Uninstall] {
+        for (name, dir) in [
+            ("Odin3 NPU Power", "odin3-npu-power"),
+            ("Odin3 NPU Power", "safe-dir"),
+            ("SafePlugin", "odin3-npu-power"),
+            ("SafePlugin", "/run/vela-npu/power/mode"),
+            ("/run/vela-npu/power", "safe-dir"),
+        ] {
+            assert_eq!(
+                post_commit_sync_message(op, name, dir, 99),
+                Err(Failure::Rejected),
+                "expected NPU rejection for op={op:?}, name={name}, dir={dir}"
+            );
+        }
+        assert_eq!(
+            post_commit_sync_message(op, "SafePlugin", "../escape", 100),
+            Err(Failure::Invalid)
+        );
+        assert_eq!(
+            post_commit_sync_message(op, "SafePlugin", "a/b", 101),
+            Err(Failure::Invalid)
+        );
+    }
+}
