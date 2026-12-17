@@ -533,6 +533,30 @@ impl ControllerTemplate {
     pub fn binding_for(&self, source: InputSource) -> Option<&InputBinding> {
         self.bindings.iter().find(|binding| binding.source == source)
     }
+
+    /// Validate structural template invariants (non-empty localized metadata,
+    /// unique input sources, and in-range sensitivity percentages).
+    pub fn is_valid(&self) -> bool {
+        if self.name_en.trim().is_empty()
+            || self.name_zh_cn.trim().is_empty()
+            || self.description_en.trim().is_empty()
+            || self.description_zh_cn.trim().is_empty()
+        {
+            return false;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for binding in &self.bindings {
+            if !seen.insert(binding.source) {
+                return false;
+            }
+            if let Some(sens) = binding.sensitivity_percent
+                && !(MIN_SENSITIVITY_PERCENT..=MAX_SENSITIVITY_PERCENT).contains(&sens)
+            {
+                return false;
+            }
+        }
+        seen.len() == InputSource::ALL.len()
+    }
 }
 
 fn clamp_sensitivity(value: u16) -> u16 {
@@ -550,12 +574,9 @@ fn validate_sensitivity(field: &'static str, value: Option<u16>) -> Result<(), L
 
 fn sanitize_optional_label(raw: Option<String>) -> Option<String> {
     raw.and_then(|text| {
-        let cleaned: String = text
-            .trim()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(MAX_CUSTOM_NAME_CHARS)
-            .collect();
+        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+        let cleaned: String = filtered.trim().chars().take(MAX_CUSTOM_NAME_CHARS).collect();
+        let cleaned = cleaned.trim_end().to_owned();
         (!cleaned.is_empty()).then_some(cleaned)
     })
 }
@@ -1451,5 +1472,88 @@ mod tests {
         let (fallback, status) = load_store_from_path(&path);
         assert_eq!(status, LayoutLoadStatus::CorruptFallback);
         assert!(fallback.games.is_empty());
+    }
+
+    #[test]
+    fn all_builtin_templates_pass_structural_validation() {
+        for template in builtin_templates() {
+            assert!(
+                template.is_valid(),
+                "built-in template {:?} failed structural validation",
+                template.id
+            );
+        }
+
+        // Duplicate source fails validation.
+        let mut dup = ControllerTemplateId::GamepadWithJoystickTrackpad.template();
+        dup.bindings.push(InputBinding::simple(
+            InputSource::LeftStick,
+            BindingMode::JoystickMove,
+        ));
+        assert!(!dup.is_valid());
+
+        // Out-of-range sensitivity fails validation.
+        let mut bad_sens = ControllerTemplateId::GamepadWithMouseTrackpad.template();
+        bad_sens.bindings[0].sensitivity_percent = Some(MAX_SENSITIVITY_PERCENT + 1);
+        assert!(!bad_sens.is_valid());
+    }
+
+    #[test]
+    fn sanitize_optional_label_strips_control_chars_before_trimming_and_truncates() {
+        let mut layout = GameControllerLayout::for_app(570, ControllerTemplateId::WebBrowser);
+        layout.custom_name = Some("\x07   \x00   \x1b".to_owned());
+        layout.sanitize();
+        assert_eq!(layout.custom_name, None);
+
+        layout.custom_name = Some("\x07  My Layout \n ".to_owned());
+        layout.sanitize();
+        assert_eq!(layout.custom_name.as_deref(), Some("My Layout"));
+
+        layout.custom_name = Some("x".repeat(MAX_CUSTOM_NAME_CHARS + 20));
+        layout.sanitize();
+        assert_eq!(
+            layout.custom_name.as_ref().map(|s| s.chars().count()),
+            Some(MAX_CUSTOM_NAME_CHARS)
+        );
+    }
+
+    #[test]
+    fn layout_validation_enforces_sensitivity_bounds_and_zero_app_id_for_rebind() {
+        let valid_json = GameControllerLayout::for_app(570, ControllerTemplateId::WebBrowser)
+            .export_json()
+            .expect("export");
+        assert!(matches!(
+            GameControllerLayout::import_json_for_app(&valid_json, 0),
+            Err(LayoutIoError::InvalidAppId)
+        ));
+
+        let low_sens = r#"{
+            "schema_version": 1,
+            "app_id": 570,
+            "template_id": "web_browser",
+            "trackpad_sensitivity_percent": 9
+        }"#;
+        assert!(matches!(
+            GameControllerLayout::import_json(low_sens),
+            Err(LayoutIoError::InvalidSensitivity { value: 9, .. })
+        ));
+
+        let mut store = GameControllerLayoutStore::default();
+        assert!(matches!(
+            store.select_template(0, ControllerTemplateId::WebBrowser),
+            Err(LayoutIoError::InvalidAppId)
+        ));
+        assert!(matches!(
+            store.set_binding_override(
+                570,
+                InputBinding {
+                    source: InputSource::Gyro,
+                    mode: BindingMode::GyroAsMouse,
+                    click_action: None,
+                    sensitivity_percent: Some(500),
+                }
+            ),
+            Err(LayoutIoError::InvalidSensitivity { value: 500, .. })
+        ));
     }
 }

@@ -30,11 +30,12 @@ pub const STICK_DEADZONE_MIN_SPAN: f32 = 0.05;
 pub const STICK_ANTI_DEADZONE_MAX: f32 = 0.50;
 
 fn finite_clamp(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
+    let out = if v.is_finite() {
         v.clamp(min, max)
     } else {
-        fallback
-    }
+        fallback.clamp(min, max)
+    };
+    if out == 0.0 { 0.0 } else { out }
 }
 
 const fn clamp_pct(pct: u8) -> u8 {
@@ -429,7 +430,7 @@ impl DualStageTriggerState {
                 self.soft_armed_hair = false;
             }
             let engage = if self.soft_armed_hair {
-                a >= self.soft_trough + delta
+                a >= (self.soft_trough + delta).min(1.0)
             } else {
                 a >= cfg.soft_pull_threshold
             };
@@ -641,13 +642,20 @@ pub fn apply_stick_curve(x: f32, y: f32, cfg: &StickCurveConfig) -> (f32, f32) {
     if !ox.is_finite() || !oy.is_finite() {
         return (0.0, 0.0);
     }
-    // Guard against 1-ULP overshoot above unit radius.
+    // Guard against 1-ULP overshoot above unit radius and normalize -0.0.
     let out_len = ox.hypot(oy);
-    if out_len > 1.0 {
+    if !out_len.is_finite() {
+        return (0.0, 0.0);
+    }
+    let (fx, fy) = if out_len > 1.0 {
         (ox / out_len, oy / out_len)
     } else {
         (ox, oy)
-    }
+    };
+    (
+        if fx == 0.0 { 0.0 } else { fx },
+        if fy == 0.0 { 0.0 } else { fy },
+    )
 }
 
 // ------------------------------------------------------------------ Ergonomics Profile
@@ -1272,5 +1280,106 @@ mod tests {
             ControllerErgonomicsProfile::thumbstick_led_label(false),
             ControllerErgonomicsProfile::thumbstick_led_label(true)
         );
+    }
+
+    #[test]
+    fn hair_trigger_reengages_at_full_deflection_near_top() {
+        let cfg = DualStageTriggerConfig {
+            soft_pull_threshold: 0.25,
+            full_pull_threshold: 0.90,
+            hair_trigger_release_delta: 0.10,
+            mode: TriggerResponseMode::HairTrigger,
+        };
+        let mut st = DualStageTriggerState::new(cfg);
+
+        // Pull straight to 1.0 -> soft & full active.
+        assert_eq!(
+            st.evaluate(1.0),
+            TriggerOutput {
+                soft_active: true,
+                full_active: true
+            }
+        );
+        // Release by exactly delta to 0.90 -> soft releases with trough = 0.90.
+        assert_eq!(
+            st.evaluate(0.90),
+            TriggerOutput {
+                soft_active: false,
+                full_active: false
+            }
+        );
+        // Pulling back to 1.0 must reliably re-engage soft even with f32 rounding.
+        assert_eq!(
+            st.evaluate(1.0),
+            TriggerOutput {
+                soft_active: true,
+                full_active: true
+            }
+        );
+    }
+
+    #[test]
+    fn dual_stage_config_clamps_inverted_and_non_finite_thresholds() {
+        let inverted = DualStageTriggerConfig {
+            soft_pull_threshold: 0.95,
+            full_pull_threshold: 0.50,
+            hair_trigger_release_delta: f32::NAN,
+            mode: TriggerResponseMode::SimpleThreshold,
+        }
+        .clamped();
+        assert!(inverted.soft_pull_threshold <= inverted.full_pull_threshold);
+        assert_eq!(inverted.full_pull_threshold, FULL_PULL_MIN);
+        assert_eq!(inverted.soft_pull_threshold, FULL_PULL_MIN);
+        assert!(inverted.hair_trigger_release_delta.is_finite());
+
+        let non_finite = DualStageTriggerConfig {
+            soft_pull_threshold: f32::NEG_INFINITY,
+            full_pull_threshold: f32::INFINITY,
+            hair_trigger_release_delta: -5.0,
+            mode: TriggerResponseMode::HipFireExclusive,
+        }
+        .clamped();
+        assert!(non_finite.soft_pull_threshold.is_finite());
+        assert!(non_finite.full_pull_threshold.is_finite());
+        assert_eq!(non_finite.hair_trigger_release_delta, HAIR_TRIGGER_DELTA_MIN);
+    }
+
+    #[test]
+    fn stick_curve_normalizes_negative_zero_and_extreme_deadzone_configs() {
+        let cfg = StickCurveConfig {
+            inner_deadzone: 0.99,
+            outer_deadzone: 0.01,
+            anti_deadzone: -0.0,
+            curve: StickResponseCurve::Linear,
+        }
+        .clamped();
+        assert_eq!(cfg.inner_deadzone, STICK_INNER_DEADZONE_MAX);
+        assert!(cfg.outer_deadzone >= cfg.inner_deadzone + STICK_DEADZONE_MIN_SPAN);
+        assert!(cfg.anti_deadzone.is_sign_positive());
+
+        let (ox, oy) = apply_stick_curve(0.8, -0.0, &StickCurveConfig::default());
+        assert!(ox > 0.0);
+        assert_eq!(oy, 0.0);
+        assert!(oy.is_sign_positive());
+    }
+
+    #[test]
+    fn rumble_motor_scaling_boundary_values() {
+        let zero_pct = RumbleConfig {
+            enabled: true,
+            intensity_pct: 0,
+            ui_haptics: HapticUiStrength::Off,
+        };
+        assert_eq!(zero_pct.scale_motor(u16::MAX), 0);
+        assert_eq!(zero_pct.scale_motor(0), 0);
+
+        let full = RumbleConfig {
+            enabled: true,
+            intensity_pct: 255,
+            ui_haptics: HapticUiStrength::High,
+        };
+        assert_eq!(full.scale_motor(0), 0);
+        assert_eq!(full.scale_motor(1), 1);
+        assert_eq!(full.scale_motor(u16::MAX), u16::MAX);
     }
 }

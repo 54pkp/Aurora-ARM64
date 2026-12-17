@@ -14,6 +14,8 @@ pub const DEFAULT_FORCE_CLOSE_HOLD_MS: u64 = 1_500;
 pub const DEFAULT_REPEAT_INITIAL_DELAY_MS: u64 = 400;
 /// Default repeat interval (in milliseconds) for held brightness/volume chords.
 pub const DEFAULT_REPEAT_INTERVAL_MS: u64 = 120;
+/// Default contact-bounce debounce window (in milliseconds) for one-shot chords and bare Guide taps.
+pub const DEFAULT_CHORD_DEBOUNCE_MS: u64 = 30;
 
 /// Logical gamepad buttons recognized by the Guide chord state machine.
 #[derive(
@@ -133,6 +135,17 @@ impl GamepadButton {
     pub const fn is_repeatable_companion(self) -> bool {
         matches!(self, Self::DpadUp | Self::DpadDown | Self::DpadLeft | Self::DpadRight)
     }
+
+    #[inline]
+    const fn opposite_dpad(self) -> Option<Self> {
+        match self {
+            Self::DpadUp => Some(Self::DpadDown),
+            Self::DpadDown => Some(Self::DpadUp),
+            Self::DpadLeft => Some(Self::DpadRight),
+            Self::DpadRight => Some(Self::DpadLeft),
+            _ => None,
+        }
+    }
 }
 
 /// High-level Steam Game Mode actions triggered by Guide-button chords and holds.
@@ -243,6 +256,8 @@ pub struct GuideChordRecognizer {
     force_close_hold: Option<ForceCloseHold>,
     /// Active key-repeat tracker for held brightness/volume chords.
     active_repeat: Option<RepeatState>,
+    /// Last one-shot chord (or bare Guide menu) action and timestamp for switch-bounce debouncing.
+    last_action_fired: Option<(GuideChordAction, u64)>,
     /// Whether the most recent [`Self::on_button`] event was swallowed.
     last_event_swallowed: bool,
 }
@@ -272,6 +287,7 @@ impl GuideChordRecognizer {
             cheat_sheet_shown: false,
             force_close_hold: None,
             active_repeat: None,
+            last_action_fired: None,
             last_event_swallowed: false,
         }
     }
@@ -292,6 +308,7 @@ impl GuideChordRecognizer {
         self.cheat_sheet_shown = false;
         self.force_close_hold = None;
         self.active_repeat = None;
+        self.last_action_fired = None;
         self.last_event_swallowed = false;
     }
 
@@ -468,6 +485,15 @@ impl GuideChordRecognizer {
             actions.push(action);
         }
 
+        // Detect simultaneous opposing D-pad presses while Guide is held so neither conflicting
+        // direction fires.
+        let vert_conflict = guide_is_down
+            && (buttons_mask & (GamepadButton::DpadUp.bit() | GamepadButton::DpadDown.bit()))
+                == (GamepadButton::DpadUp.bit() | GamepadButton::DpadDown.bit());
+        let horiz_conflict = guide_is_down
+            && (buttons_mask & (GamepadButton::DpadLeft.bit() | GamepadButton::DpadRight.bit()))
+                == (GamepadButton::DpadLeft.bit() | GamepadButton::DpadRight.bit());
+
         // Process all non-Guide button transitions.
         for button in GamepadButton::ALL {
             if button == GamepadButton::Guide {
@@ -476,10 +502,32 @@ impl GuideChordRecognizer {
             let bit = button.bit();
             let was_down = (self.pressed_mask & bit) != 0;
             let is_down = (buttons_mask & bit) != 0;
-            if was_down != is_down
-                && let Some(action) = self.on_button(button, is_down, now_ms)
-            {
-                actions.push(action);
+            if was_down != is_down {
+                let dpad_conflict = is_down
+                    && ((vert_conflict
+                        && matches!(button, GamepadButton::DpadUp | GamepadButton::DpadDown))
+                        || (horiz_conflict
+                            && matches!(
+                                button,
+                                GamepadButton::DpadLeft | GamepadButton::DpadRight
+                            )));
+                if dpad_conflict {
+                    self.pressed_mask |= bit;
+                    if (self.pre_guide_held_mask & bit) == 0 {
+                        self.swallowed_mask |= bit;
+                        self.companion_pressed_during_hold = true;
+                        self.last_event_swallowed = true;
+                    }
+                    if let Some(rep) = self.active_repeat
+                        && (rep.button == button || rep.button.opposite_dpad() == Some(button))
+                    {
+                        self.active_repeat = None;
+                    }
+                    continue;
+                }
+                if let Some(action) = self.on_button(button, is_down, now_ms) {
+                    actions.push(action);
+                }
             }
         }
 
@@ -553,6 +601,13 @@ impl GuideChordRecognizer {
             && !cheat_sheet_shown
             && now_ms.saturating_sub(since) < self.config.cheat_sheet_hold_ms
         {
+            if let Some((last_action, last_ms)) = self.last_action_fired
+                && last_action == GuideChordAction::OpenSteamMenu
+                && now_ms.saturating_sub(last_ms) < DEFAULT_CHORD_DEBOUNCE_MS
+            {
+                return None;
+            }
+            self.last_action_fired = Some((GuideChordAction::OpenSteamMenu, now_ms));
             Some(GuideChordAction::OpenSteamMenu)
         } else {
             None
@@ -570,11 +625,27 @@ impl GuideChordRecognizer {
         self.companion_pressed_during_hold = true;
 
         if button == GamepadButton::B {
+            self.active_repeat = None;
             self.force_close_hold = Some(ForceCloseHold {
                 started_at_ms: now_ms,
                 fired: false,
             });
             return self.check_force_close(now_ms);
+        }
+
+        // Pressing any other chord companion cancels a pending Guide + B force-close hold.
+        self.force_close_hold = None;
+
+        // Suppress conflicting opposing D-pad directions (e.g. Up while Down is held).
+        if let Some(opposite) = button.opposite_dpad()
+            && (self.pressed_mask & opposite.bit()) != 0
+        {
+            if let Some(rep) = self.active_repeat
+                && (rep.button == opposite || rep.button == button)
+            {
+                self.active_repeat = None;
+            }
+            return None;
         }
 
         let action = match button {
@@ -600,6 +671,15 @@ impl GuideChordRecognizer {
                 last_fired_at_ms: now_ms,
                 repeated: false,
             });
+        } else {
+            self.active_repeat = None;
+            if let Some((last_action, last_ms)) = self.last_action_fired
+                && last_action == action
+                && now_ms.saturating_sub(last_ms) < DEFAULT_CHORD_DEBOUNCE_MS
+            {
+                return None;
+            }
+            self.last_action_fired = Some((action, now_ms));
         }
 
         Some(action)
@@ -636,10 +716,11 @@ impl GuideChordRecognizer {
 
     fn check_repeat(&mut self, now_ms: u64) -> Option<GuideChordAction> {
         let rep = self.active_repeat.as_mut()?;
+        let interval_ms = self.config.repeat_interval_ms.max(1);
         let due = if !rep.repeated {
             now_ms.saturating_sub(rep.pressed_at_ms) >= self.config.repeat_initial_delay_ms
         } else {
-            now_ms.saturating_sub(rep.last_fired_at_ms) >= self.config.repeat_interval_ms
+            now_ms.saturating_sub(rep.last_fired_at_ms) >= interval_ms
         };
         if due {
             rep.repeated = true;
@@ -1159,5 +1240,110 @@ mod tests {
             .expect("ForceCloseActiveGame hint");
         assert_eq!(force_close.hold_ms, Some(DEFAULT_FORCE_CLOSE_HOLD_MS));
         assert_eq!(force_close.companion, Some(GamepadButton::B));
+    }
+
+    #[test]
+    fn one_shot_chord_and_guide_menu_debounce_blocks_contact_bounce() {
+        let mut rec = GuideChordRecognizer::new();
+        assert_eq!(rec.on_button(GamepadButton::Guide, true, 100), None);
+        assert_eq!(
+            rec.on_button(GamepadButton::A, true, 120),
+            Some(GuideChordAction::ToggleQuickAccess)
+        );
+        // Mechanical switch bounce 10 ms later must be debounced.
+        assert_eq!(rec.on_button(GamepadButton::A, false, 125), None);
+        assert_eq!(rec.on_button(GamepadButton::A, true, 130), None);
+        // Different companion chord within the same window still fires immediately.
+        assert_eq!(
+            rec.on_button(GamepadButton::X, true, 135),
+            Some(GuideChordAction::ToggleOnScreenKeyboard)
+        );
+        // Intentional re-press after debounce window fires cleanly.
+        assert_eq!(rec.on_button(GamepadButton::A, false, 140), None);
+        assert_eq!(
+            rec.on_button(GamepadButton::A, true, 120 + DEFAULT_CHORD_DEBOUNCE_MS),
+            Some(GuideChordAction::ToggleQuickAccess)
+        );
+        assert_eq!(rec.on_button(GamepadButton::Guide, false, 200), None);
+
+        // Bare Guide menu tap bounce within DEFAULT_CHORD_DEBOUNCE_MS is suppressed.
+        let mut menu_rec = GuideChordRecognizer::new();
+        assert_eq!(menu_rec.on_button(GamepadButton::Guide, true, 100), None);
+        assert_eq!(
+            menu_rec.on_button(GamepadButton::Guide, false, 150),
+            Some(GuideChordAction::OpenSteamMenu)
+        );
+        assert_eq!(menu_rec.on_button(GamepadButton::Guide, true, 155), None);
+        assert_eq!(menu_rec.on_button(GamepadButton::Guide, false, 160), None);
+        // Tap after debounce window fires normally.
+        assert_eq!(menu_rec.on_button(GamepadButton::Guide, true, 200), None);
+        assert_eq!(
+            menu_rec.on_button(GamepadButton::Guide, false, 220),
+            Some(GuideChordAction::OpenSteamMenu)
+        );
+    }
+
+    #[test]
+    fn pressing_other_companion_cancels_pending_force_close_hold() {
+        let mut rec = GuideChordRecognizer::new();
+        assert_eq!(rec.on_button(GamepadButton::Guide, true, 0), None);
+        assert_eq!(rec.on_button(GamepadButton::B, true, 100), None);
+        assert!(rec.force_close_progress(500).is_some());
+
+        // Pressing A mid-hold cancels the pending force-close countdown.
+        assert_eq!(
+            rec.on_button(GamepadButton::A, true, 600),
+            Some(GuideChordAction::ToggleQuickAccess)
+        );
+        assert_eq!(rec.force_close_progress(600), None);
+        assert_eq!(rec.tick(2_500), Vec::<GuideChordAction>::new());
+    }
+
+    #[test]
+    fn opposing_dpad_conflict_is_suppressed_and_cancels_repeat() {
+        let mut rec = GuideChordRecognizer::new();
+        assert_eq!(rec.on_button(GamepadButton::Guide, true, 0), None);
+        assert_eq!(
+            rec.on_button(GamepadButton::DpadUp, true, 100),
+            Some(GuideChordAction::BrightnessUp)
+        );
+        // Pressing opposing DpadDown while DpadUp is held must NOT fire and must cancel repeat.
+        assert_eq!(rec.on_button(GamepadButton::DpadDown, true, 150), None);
+        assert!(rec.last_event_swallowed());
+        assert_eq!(rec.tick(1_000), Vec::<GuideChordAction>::new());
+
+        // Simultaneous opposing D-pad bits in update_xinput_mask emit neither direction.
+        let mut mask_rec = GuideChordRecognizer::new();
+        let conflict_mask = GamepadButton::Guide.bit()
+            | GamepadButton::DpadLeft.bit()
+            | GamepadButton::DpadRight.bit();
+        assert_eq!(
+            mask_rec.update_xinput_mask(conflict_mask, 100),
+            Vec::<GuideChordAction>::new()
+        );
+        assert!(mask_rec.should_swallow_button(GamepadButton::DpadLeft));
+        assert!(mask_rec.should_swallow_button(GamepadButton::DpadRight));
+        // Releasing all does not emit OpenSteamMenu.
+        assert_eq!(mask_rec.update_xinput_mask(0, 200), Vec::<GuideChordAction>::new());
+    }
+
+    #[test]
+    fn zero_repeat_interval_is_clamped_to_prevent_same_ms_spam() {
+        let mut rec = GuideChordRecognizer::with_config(GuideChordConfig {
+            repeat_initial_delay_ms: 100,
+            repeat_interval_ms: 0,
+            ..GuideChordConfig::default()
+        });
+        assert_eq!(rec.on_button(GamepadButton::Guide, true, 0), None);
+        assert_eq!(
+            rec.on_button(GamepadButton::DpadRight, true, 50),
+            Some(GuideChordAction::VolumeUp)
+        );
+        // First repeat fires at 50 + 100 = 150.
+        assert_eq!(rec.tick(150), vec![GuideChordAction::VolumeUp]);
+        // Calling tick again at the exact same millisecond must not spam.
+        assert_eq!(rec.tick(150), Vec::<GuideChordAction>::new());
+        // Next millisecond fires cleanly.
+        assert_eq!(rec.tick(151), vec![GuideChordAction::VolumeUp]);
     }
 }
