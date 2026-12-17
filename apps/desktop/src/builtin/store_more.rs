@@ -38,16 +38,38 @@ impl WishSort {
         WishSort::Reviews,
     ];
 
-    fn label(self) -> &'static str {
+    fn label(self) -> String {
         match self {
-            WishSort::Rank => "Your rank",
-            WishSort::Discount => "Discount",
-            WishSort::PriceLow => "Price: low to high",
-            WishSort::PriceHigh => "Price: high to low",
-            WishSort::Name => "Name",
-            WishSort::Released => "Release date",
-            WishSort::Reviews => "Reviews",
+            WishSort::Rank => {
+                if i18n::language() == i18n::Lang::SimplifiedChinese {
+                    "您的排序".to_string()
+                } else {
+                    i18n::tr_dyn("Your rank")
+                }
+            }
+            WishSort::Discount => i18n::tr_dyn("Discount"),
+            WishSort::PriceLow => i18n::tr_dyn("Price: low to high"),
+            WishSort::PriceHigh => i18n::tr_dyn("Price: high to low"),
+            WishSort::Name => i18n::tr_dyn("Name"),
+            WishSort::Released => i18n::tr_dyn("Release date"),
+            WishSort::Reviews => i18n::tr_dyn("Reviews"),
         }
+    }
+}
+
+fn wishlist_platform_label(platform: u8) -> String {
+    match platform {
+        0 => {
+            if i18n::language() == i18n::Lang::SimplifiedChinese {
+                "不限平台".to_string()
+            } else {
+                i18n::tr_dyn("Any platform")
+            }
+        }
+        1 => i18n::tr_dyn("Windows"),
+        2 => i18n::tr_dyn("macOS"),
+        3 => i18n::tr_dyn("Linux"),
+        _ => i18n::tr_dyn("Any platform"),
     }
 }
 
@@ -633,10 +655,10 @@ impl Store {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 egui::ComboBox::from_id_salt("wish-sort")
-                    .selected_text(i18n::tr_dyn(self.wish.sort.label()))
+                    .selected_text(self.wish.sort.label())
                     .show_ui(ui, |ui| {
                         for s in WishSort::ALL {
-                            ui.selectable_value(&mut self.wish.sort, s, i18n::tr_dyn(s.label()));
+                            ui.selectable_value(&mut self.wish.sort, s, s.label());
                         }
                     });
                 ui.label(w::text(t!("Sort by"), 12.5, t.text_dim));
@@ -694,8 +716,8 @@ impl Store {
                     w::check(ui, t, &mut v.on_sale, t!("Special offers only"));
                     ui.add_space(10.0);
                     ui.label(w::caption_text(t, t!("PLATFORM")));
-                    for (p, label) in [(0u8, "Any platform"), (1, "Windows"), (2, "macOS"), (3, "Linux")] {
-                        if w::radio(ui, t, v.platform == p, i18n::tr_dyn(label)).clicked() {
+                    for p in 0u8..=3 {
+                        if w::radio(ui, t, v.platform == p, wishlist_platform_label(p)).clicked() {
                             v.platform = p;
                         }
                     }
@@ -1867,6 +1889,24 @@ mod tests {
             assert_eq!(cart_price("¥ 68.00"), "¥ 68.00");
             assert_eq!(cart_price("$19.99"), "$19.99");
             assert_eq!(cart_price("   "), i18n::tr("Unknown"));
+        });
+    }
+
+    #[test]
+    fn wishlist_rank_and_platform_labels_localize_en_and_zh() {
+        crate::builtin::with_language(i18n::Lang::English, || {
+            assert_eq!(WishSort::Rank.label(), "Your rank");
+            assert_eq!(wishlist_platform_label(0), "Any platform");
+            assert_eq!(wishlist_platform_label(1), "Windows");
+            assert_eq!(wishlist_platform_label(2), "macOS");
+            assert_eq!(wishlist_platform_label(3), "Linux");
+        });
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            assert_eq!(WishSort::Rank.label(), "您的排序");
+            assert_eq!(wishlist_platform_label(0), "不限平台");
+            assert_eq!(wishlist_platform_label(1), "Windows");
+            assert_eq!(wishlist_platform_label(2), "macOS");
+            assert_eq!(wishlist_platform_label(3), "Linux");
         });
     }
 }
