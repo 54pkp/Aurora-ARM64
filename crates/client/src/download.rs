@@ -547,27 +547,54 @@ fn dropped_depots(app: &OwnedApp, owned: &HashSet<AppId>, req: &InstallRequest, 
         .collect()
 }
 
+pub(crate) fn cdn_proxy_config() -> depot::ProxyConfig {
+    match net::connection::resolve_steam_proxy() {
+        net::connection::ProxyResolution::Direct => depot::ProxyConfig::Direct,
+        net::connection::ProxyResolution::Url(url) => depot::ProxyConfig::Url(url),
+    }
+}
+
 fn filter_content_servers(
     servers: Vec<CContentServerDirectoryServerInfo>,
-    app_id: Option<AppId>,
+    app_ids: &[AppId],
 ) -> Vec<depot::Server> {
     servers
         .into_iter()
-        .filter(|s| matches!(s.r#type(), "SteamCache" | "CDN"))
-        .filter(|s| !s.steam_china_only() && !s.use_as_proxy())
-        .filter(|s| s.allowed_app_ids.is_empty() || app_id.is_some_and(|id| s.allowed_app_ids.contains(&id)))
-        .map(|s| depot::Server {
-            host: if s.vhost().is_empty() { s.host().to_string() } else { s.vhost().to_string() },
-            https: s.https_support().eq_ignore_ascii_case("mandatory")
-                || s.https_support().eq_ignore_ascii_case("optional"),
-            load: s.weighted_load(),
+        .filter_map(|s| {
+            let server_type = depot::ServerType::parse(s.r#type())?;
+            if s.steam_china_only() || s.use_as_proxy() {
+                return None;
+            }
+            if !s.allowed_app_ids.is_empty() && !app_ids.iter().any(|id| s.allowed_app_ids.contains(id)) {
+                return None;
+            }
+            let host = s.host().trim().to_string();
+            let raw_vhost = s.vhost().trim();
+            let vhost = if raw_vhost.is_empty() { host.clone() } else { raw_vhost.to_string() };
+            if !depot::cdn::valid_host(&host) || !depot::cdn::valid_host(&vhost) {
+                return None;
+            }
+            let https_support = depot::HttpsSupport::parse(s.https_support());
+            let weighted_load = s.weighted_load();
+            Some(depot::Server {
+                host,
+                vhost,
+                https: https_support.supports_https(),
+                https_support,
+                server_type,
+                priority_class: s.priority_class(),
+                load: weighted_load,
+                weighted_load,
+                allowed_app_ids: s.allowed_app_ids,
+                cell_id: s.cell_id().max(0) as u32,
+                use_as_proxy: false,
+            })
         })
-        .filter(|s| s.https && depot::cdn::valid_host(&s.host))
         .collect()
 }
 
 pub async fn content_servers(conn: &Connection, cell_id: u32) -> Result<Vec<depot::Server>, String> {
-    content_servers_for_app(conn, cell_id, None).await
+    content_servers_for_apps(conn, cell_id, &[]).await.map_err(|e| e.to_string())
 }
 
 pub async fn content_servers_for_app(
@@ -575,38 +602,113 @@ pub async fn content_servers_for_app(
     cell_id: u32,
     app_id: Option<AppId>,
 ) -> Result<Vec<depot::Server>, String> {
-    let r: CContentServerDirectoryGetServersForSteamPipeResponse = conn
-        .call(
-            "ContentServerDirectory.GetServersForSteamPipe#1",
-            &CContentServerDirectoryGetServersForSteamPipeRequest { cell_id: Some(cell_id), max_servers: Some(20), ..Default::default() },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(filter_content_servers(r.servers, app_id))
+    let ids: Vec<AppId> = app_id.into_iter().collect();
+    content_servers_for_apps(conn, cell_id, &ids).await.map_err(|e| e.to_string())
+}
+
+pub(crate) async fn content_servers_for_apps(
+    conn: &Connection,
+    cell_id: u32,
+    app_ids: &[AppId],
+) -> Result<Vec<depot::Server>, depot::Error> {
+    let fetch = |cid: u32| async move {
+        let r: CContentServerDirectoryGetServersForSteamPipeResponse = conn
+            .call(
+                "ContentServerDirectory.GetServersForSteamPipe#1",
+                &CContentServerDirectoryGetServersForSteamPipeRequest {
+                    cell_id: Some(cid),
+                    max_servers: Some(40),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| depot::Error::Format(e.to_string()))?;
+        let total = r.servers.len();
+        let filtered = filter_content_servers(r.servers, app_ids);
+        Ok::<(Vec<depot::Server>, usize), depot::Error>((filtered, total))
+    };
+
+    let (servers, mut total_returned) = fetch(cell_id).await?;
+    if !servers.is_empty() {
+        return Ok(servers);
+    }
+    if cell_id != 0 {
+        tracing::info!(cell_id, total_returned, "no eligible servers in cell; falling back to global cell_id=0");
+        let (global_servers, global_total) = fetch(0).await?;
+        total_returned = total_returned.saturating_add(global_total);
+        if !global_servers.is_empty() {
+            return Ok(global_servers);
+        }
+    }
+    Err(depot::Error::NoEligibleServers {
+        cell_id,
+        total_returned,
+        https_only_filtered: 0,
+    })
 }
 
 struct SteamCdnAuth {
-    conn: Connection,
+    conn_rx: tokio::sync::watch::Receiver<Connection>,
     app_id: AppId,
+}
+
+impl SteamCdnAuth {
+    async fn live_connection(conn_rx: &mut tokio::sync::watch::Receiver<Connection>) -> Option<Connection> {
+        let current = conn_rx.borrow().clone();
+        if !current.is_closed() {
+            return Some(current);
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            match tokio::time::timeout(deadline - now, conn_rx.changed()).await {
+                Ok(Ok(())) => {
+                    let next = conn_rx.borrow().clone();
+                    if !next.is_closed() {
+                        return Some(next);
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
 }
 
 impl depot::cdn::AuthTokenProvider for SteamCdnAuth {
     fn token(&self, depot: u32, host: &str) -> depot::cdn::TokenFuture {
-        let conn = self.conn.clone();
+        let mut conn_rx = self.conn_rx.clone();
         let app_id = self.app_id;
         let host = host.to_string();
         Box::pin(async move {
-            let reply: CContentServerDirectoryGetCdnAuthTokenResponse = conn
-                .call(
-                    "ContentServerDirectory.GetCDNAuthToken#1",
-                    &CContentServerDirectoryGetCdnAuthTokenRequest {
-                        depot_id: Some(depot),
-                        host_name: Some(host),
-                        app_id: Some(app_id),
-                    },
-                )
+            let req = CContentServerDirectoryGetCdnAuthTokenRequest {
+                depot_id: Some(depot),
+                host_name: Some(host),
+                app_id: Some(app_id),
+            };
+            let mut conn = Self::live_connection(&mut conn_rx)
                 .await
-                .map_err(|e| e.to_string())?;
+                .ok_or_else(|| "CM connection unavailable for CDN auth token".to_string())?;
+            let reply: CContentServerDirectoryGetCdnAuthTokenResponse = match conn
+                .call("ContentServerDirectory.GetCDNAuthToken#1", &req)
+                .await
+            {
+                Ok(r) => r,
+                Err(net::Error::Disconnected) => {
+                    // Retry once if the session reconnected while this request was in flight.
+                    if let Some(fresh) = Self::live_connection(&mut conn_rx).await {
+                        conn = fresh;
+                        conn.call("ContentServerDirectory.GetCDNAuthToken#1", &req)
+                            .await
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        return Err("disconnected from Steam".to_string());
+                    }
+                }
+                Err(e) => return Err(e.to_string()),
+            };
             let token = reply.token().trim().to_string();
             if token.is_empty() {
                 Ok(None)
@@ -621,7 +723,15 @@ impl depot::cdn::AuthTokenProvider for SteamCdnAuth {
 }
 
 pub(crate) fn cdn_auth_provider(conn: Connection, app_id: AppId) -> Arc<dyn depot::cdn::AuthTokenProvider> {
-    Arc::new(SteamCdnAuth { conn, app_id })
+    let (_tx, rx) = tokio::sync::watch::channel(conn);
+    cdn_auth_provider_live(rx, app_id)
+}
+
+pub(crate) fn cdn_auth_provider_live(
+    conn_rx: tokio::sync::watch::Receiver<Connection>,
+    app_id: AppId,
+) -> Arc<dyn depot::cdn::AuthTokenProvider> {
+    Arc::new(SteamCdnAuth { conn_rx, app_id })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -659,27 +769,65 @@ fn classify_depot_key(r: CMsgClientGetDepotDecryptionKeyResponse, depot: u32) ->
     Ok(r.depot_encryption_key().to_vec())
 }
 
-const REQUEST_CODE_FAILED: &str = "Could not get the manifest request code from Steam. Try again later.";
-
-// Only a successful reply can select the zero-code manifest path. Never
-// forward transport details or server-provided text to reports or logs.
-fn manifest_code(reply: net::Result<CContentServerDirectoryGetManifestRequestCodeResponse>) -> Result<u64, &'static str> {
-    reply.map(|r| r.manifest_request_code()).map_err(|_| REQUEST_CODE_FAILED)
+// Reject zero or failed manifest request codes as a hard error. Never forward
+// transport details or server-provided text to reports or logs (numeric EResult only).
+fn manifest_code(
+    reply: net::Result<CContentServerDirectoryGetManifestRequestCodeResponse>,
+    depot: u32,
+    gid: u64,
+) -> Result<u64, depot::Error> {
+    match reply {
+        Ok(r) => {
+            let code = r.manifest_request_code();
+            if code == 0 {
+                tracing::warn!(depot, gid, "GetManifestRequestCode returned 0 (denied)");
+                Err(depot::Error::ManifestRequestCodeDenied { depot, gid, eresult: 0 })
+            } else {
+                Ok(code)
+            }
+        }
+        Err(e) => {
+            let eresult = match e {
+                net::Error::EResult(code, _) => code,
+                _ => 0,
+            };
+            tracing::warn!(depot, gid, eresult, "GetManifestRequestCode failed");
+            Err(depot::Error::ManifestRequestCodeDenied { depot, gid, eresult })
+        }
+    }
 }
 
-pub(crate) async fn request_code(conn: &Connection, app: AppId, depot: u32, gid: u64, branch: &str) -> Result<u64, &'static str> {
-    let reply = conn.call(
-        "ContentServerDirectory.GetManifestRequestCode#1",
-        &CContentServerDirectoryGetManifestRequestCodeRequest {
-            app_id: Some(app),
-            depot_id: Some(depot),
-            manifest_id: Some(gid),
-            app_branch: Some(branch.to_string()),
-            branch_password_hash: None,
-        },
-    )
-    .await;
-    manifest_code(reply)
+pub(crate) async fn request_code(
+    conn: &Connection,
+    app: AppId,
+    depot: u32,
+    gid: u64,
+    branch: &str,
+) -> Result<u64, depot::Error> {
+    request_code_with_password(conn, app, depot, gid, branch, None).await
+}
+
+pub(crate) async fn request_code_with_password(
+    conn: &Connection,
+    app: AppId,
+    depot: u32,
+    gid: u64,
+    branch: &str,
+    branch_password_hash: Option<&str>,
+) -> Result<u64, depot::Error> {
+    let reply = conn
+        .call(
+            "ContentServerDirectory.GetManifestRequestCode#1",
+            &CContentServerDirectoryGetManifestRequestCodeRequest {
+                app_id: Some(app),
+                depot_id: Some(depot),
+                manifest_id: Some(gid),
+                app_branch: Some(branch.to_string()),
+                branch_password_hash: branch_password_hash.map(str::to_string),
+            },
+        )
+        .await;
+    manifest_code(reply, depot, gid)
 }
 
 fn matches_manifest(manifest: &depot::Manifest, depot: u32, gid: u64) -> bool {
@@ -747,7 +895,8 @@ pub async fn run(
     owner: u64,
     progress: Arc<depot::Progress>,
 ) -> Result<depot::Report, String> {
-    run_tracked(conn, app, owned, req, cell_id, preferred_host, owner, progress)
+    let (_tx, conn_rx) = tokio::sync::watch::channel(conn);
+    run_tracked(conn_rx, app, owned, req, cell_id, preferred_host, owner, progress)
         .await
         .map_err(|e| e.message)
 }
@@ -829,7 +978,7 @@ pub(crate) fn validate_install_library(req: &InstallRequest) -> Result<PathBuf, 
 /// Session-only entry point. Preserve typed storage failures until the job
 /// has been either removed or placed on hold.
 pub(crate) async fn run_tracked(
-    conn: Connection,
+    conn_rx: tokio::sync::watch::Receiver<Connection>,
     app: OwnedApp,
     owned: HashSet<AppId>,
     req: InstallRequest,
@@ -862,15 +1011,40 @@ pub(crate) async fn run_tracked(
         let system = if platform_for(&app, &req, &on_disk) == "linux" { "Linux" } else { "Windows" };
         return Err(format!("{} has no downloadable content for {system}", app.name).into());
     }
-    let mut servers = content_servers_for_app(&conn, cell_id, Some(app.app_id)).await?;
-    // A host the player picked goes first (the others stay as fallbacks).
-    if let Some(host) = preferred_host.filter(|h| depot::cdn::valid_host(h)) {
-        servers.retain(|s| s.host != host);
-        servers.insert(0, depot::Server { host, https: true, load: 0.0 });
+    let mut filter_app_ids = vec![app.app_id];
+    for d in &depots {
+        if let Some(dlc) = d.dlc_app {
+            if !filter_app_ids.contains(&dlc) {
+                filter_app_ids.push(dlc);
+            }
+        }
     }
-    let cdn = Arc::new(depot::Cdn::new(servers).with_auth_provider(cdn_auth_provider(conn.clone(), app.app_id)));
+    let conn = conn_rx.borrow().clone();
+    let mut servers = content_servers_for_apps(&conn, cell_id, &filter_app_ids).await?;
+    // A host the player picked goes first (preserving its rich Server metadata if present).
+    let valid_preferred = preferred_host.filter(|h| depot::cdn::valid_host(h));
+    if let Some(host) = valid_preferred.as_ref() {
+        if let Some(pos) = servers.iter().position(|s| s.host == *host || s.effective_vhost() == host.as_str()) {
+            let entry = servers.remove(pos);
+            servers.insert(0, entry);
+        } else {
+            servers.insert(0, depot::Server::simple(host.clone(), true, 0.0));
+        }
+    }
+    let mut cdn_builder = depot::Cdn::new(servers)
+        .with_proxy(cdn_proxy_config())
+        .with_auth_provider(cdn_auth_provider_live(conn_rx.clone(), app.app_id));
+    if let Some(host) = valid_preferred {
+        cdn_builder = cdn_builder.with_preferred_host(host);
+    }
+    let cdn = Arc::new(cdn_builder);
     if cdn.server_count() == 0 {
-        return Err("Steam returned no HTTPS content servers".into());
+        return Err(depot::Error::NoEligibleServers {
+            cell_id,
+            total_returned: 0,
+            https_only_filtered: 0,
+        }
+        .into());
     }
     cdn.rank().await;
 
@@ -881,7 +1055,8 @@ pub(crate) async fn run_tracked(
     let picked: HashSet<u32> = depots.iter().map(|d| d.id).collect();
     for d in depots {
         let Some((gid, size)) = d.manifest(&req.branch) else { continue };
-        let key = match depot_key(&conn, app.app_id, d.id).await {
+        let live_conn = conn_rx.borrow().clone();
+        let key = match depot_key(&live_conn, app.app_id, d.id).await {
             Ok(k) => k,
             Err(DepotKeyError::Failed(e)) => return Err(e.into()),
             Err(e @ DepotKeyError::Excluded(_)) => {
@@ -898,8 +1073,24 @@ pub(crate) async fn run_tracked(
                 continue;
             }
         };
-        let code = request_code(&conn, app.app_id, d.id, gid, &req.branch).await?;
-        let raw = cdn.manifest(d.id, gid, code).await?;
+        let code = request_code(&live_conn, app.app_id, d.id, gid, &req.branch).await?;
+        let raw = match cdn.manifest(d.id, gid, code).await {
+            Ok(raw) => raw,
+            Err(err) if err.is_auth_forbidden() => {
+                // MRCs rotate on 5-minute buckets; refresh MRC once on 401/403 before failing.
+                let fresh_conn = conn_rx.borrow().clone();
+                if let Ok(fresh_code) = request_code(&fresh_conn, app.app_id, d.id, gid, &req.branch).await {
+                    if fresh_code != code {
+                        cdn.manifest(d.id, gid, fresh_code).await?
+                    } else {
+                        return Err(err.into());
+                    }
+                } else {
+                    return Err(err.into());
+                }
+            }
+            Err(err) => return Err(err.into()),
+        };
         let mut manifest = depot::Manifest::from_cdn(&raw)?;
         if !matches_manifest(&manifest, d.id, gid) {
             return Err("Depot manifest identity mismatch".into());
@@ -1245,22 +1436,71 @@ mod tests {
 
     #[test]
     fn manifest_code_preserves_successful_zero_and_nonzero_replies() {
-        for code in [None, Some(0), Some(u64::MAX)] {
-            let reply = CContentServerDirectoryGetManifestRequestCodeResponse { manifest_request_code: code };
-            assert_eq!(manifest_code(Ok(reply)), Ok(code.unwrap_or_default()));
+        for zero in [None, Some(0)] {
+            let reply = CContentServerDirectoryGetManifestRequestCodeResponse { manifest_request_code: zero };
+            let err = manifest_code(Ok(reply), 42, 99).unwrap_err();
+            assert!(matches!(err, depot::Error::ManifestRequestCodeDenied { depot: 42, gid: 99, eresult: 0 }));
         }
+        let ok_reply = CContentServerDirectoryGetManifestRequestCodeResponse { manifest_request_code: Some(u64::MAX) };
+        assert_eq!(manifest_code(Ok(ok_reply), 42, 99).unwrap(), u64::MAX);
     }
 
     #[test]
     fn manifest_code_failure_never_becomes_a_request_or_exposes_service_text() {
-        for error in [net::Error::Timeout, net::Error::Disconnected, net::Error::Truncated,
-            net::Error::EResult(2, "private server detail".into())]
-        {
-            let reason = manifest_code(Err(error)).unwrap_err();
-            assert_eq!(reason, REQUEST_CODE_FAILED);
-            assert_eq!(Failure::from(reason).message, REQUEST_CODE_FAILED);
-            assert_eq!(String::from(reason), REQUEST_CODE_FAILED);
+        for (error, expected_eresult) in [
+            (net::Error::Timeout, 0),
+            (net::Error::Disconnected, 0),
+            (net::Error::Truncated, 0),
+            (net::Error::EResult(2, "private server detail".into()), 2),
+        ] {
+            let err = manifest_code(Err(error), 7, 88).unwrap_err();
+            assert!(matches!(
+                err,
+                depot::Error::ManifestRequestCodeDenied { depot: 7, gid: 88, eresult } if eresult == expected_eresult
+            ));
+            let text = format!("{err} | {err:?}");
+            assert!(!text.contains("private server detail"), "{text}");
         }
+    }
+
+    #[test]
+    fn filter_content_servers_supports_opencache_http_fallback_vhost_and_dlc_ids() {
+        let mk = |ty: &str, host: &str, vhost: &str, https: &str, allowed: Vec<u32>, cn: bool, proxy: bool| {
+            CContentServerDirectoryServerInfo {
+                r#type: Some(ty.into()),
+                host: Some(host.into()),
+                vhost: Some(vhost.into()),
+                https_support: Some(https.into()),
+                allowed_app_ids: allowed,
+                steam_china_only: Some(cn),
+                use_as_proxy: Some(proxy),
+                weighted_load: Some(12.5),
+                priority_class: Some(1),
+                cell_id: Some(47),
+                ..Default::default()
+            }
+        };
+        let filtered = filter_content_servers(
+            vec![
+                mk("OpenCache", "isp-cache.example.net", "cdn.vhost.example.net", "unavailable", vec![], false, false),
+                mk("SteamCache", "dlc-edge.example.net", "", "mandatory", vec![999], false, false),
+                mk("CDN", "cn-only.example.net", "", "optional", vec![], true, false),
+                mk("CDN", "proxy-only.example.net", "", "optional", vec![], false, true),
+                mk("CDN", "other-app.example.net", "", "optional", vec![777], false, false),
+            ],
+            &[100, 999],
+        );
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].host, "isp-cache.example.net");
+        assert_eq!(filtered[0].vhost, "cdn.vhost.example.net");
+        assert_eq!(filtered[0].https_support, depot::HttpsSupport::Unavailable);
+        assert_eq!(filtered[0].server_type, depot::ServerType::OpenCache);
+        assert_eq!(filtered[0].scheme(), "http");
+
+        assert_eq!(filtered[1].host, "dlc-edge.example.net");
+        assert_eq!(filtered[1].vhost, "dlc-edge.example.net");
+        assert_eq!(filtered[1].https_support, depot::HttpsSupport::Mandatory);
+        assert_eq!(filtered[1].scheme(), "https");
     }
 
     #[test]

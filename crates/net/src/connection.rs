@@ -34,7 +34,7 @@ impl Connection {
     /// Open a WebSocket to one CM endpoint (`host:port`).
     pub async fn connect(endpoint: &str) -> Result<(Connection, Events)> {
         let request = format!("wss://{endpoint}/cmsocket/").as_str().into_client_request()?;
-        let proxy = proxy();
+        let proxy = proxy_for_endpoint(endpoint);
         let via_proxy = proxy.is_some();
         let address = match proxy {
             Some(p) => p, // Do not resolve the CM locally for a CONNECT tunnel.
@@ -140,6 +140,10 @@ impl Connection {
 
     pub fn endpoint(&self) -> &str {
         &self.inner.endpoint
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.out.is_closed()
     }
 
     pub fn steam_id(&self) -> u64 {
@@ -390,14 +394,130 @@ where
     measured(Stage::TlsWebSocket, handshake(tcp), report).await
 }
 
-/// `host:port` of the HTTP proxy for the Steam connection, from
-/// `STEAMINRUST_PROXY` (`http://host:port`). Opt-in, so a system-wide
-/// `HTTPS_PROXY` doesn't change how the app reaches Steam.
-fn proxy() -> Option<String> {
-    let raw = std::env::var("STEAMINRUST_PROXY").ok().filter(|v| !v.trim().is_empty())?;
-    let rest = raw.trim().strip_prefix("http://").unwrap_or(raw.trim());
+/// Unified proxy resolution shared across Steam CM (`net::Connection`) and
+/// CDN (`depot::Cdn`) so Clash/mihomo egress is identical for both transports.
+///
+/// Precedence:
+/// 1. `STEAMINRUST_PROXY` (`"direct"` / `"none"` forces direct; otherwise explicit proxy URL).
+/// 2. Ambient `HTTPS_PROXY` / `https_proxy` / `HTTP_PROXY` / `http_proxy` / `ALL_PROXY` / `all_proxy`,
+///    honoring `NO_PROXY` / `no_proxy` bypass rules for `target_host`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyResolution {
+    Direct,
+    Url(String),
+}
+
+fn strip_host_port(endpoint: &str) -> &str {
+    let trimmed = endpoint.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(trimmed)
+    } else {
+        trimmed.split(':').next().unwrap_or(trimmed)
+    }
+}
+
+fn no_proxy_matches(target_host: &str, no_proxy: &str) -> bool {
+    let host = strip_host_port(target_host).to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    for raw_entry in no_proxy.split(',') {
+        let entry = raw_entry.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        let pattern = strip_host_port(&entry);
+        if let Some(suffix) = pattern.strip_prefix('.') {
+            if host == suffix || host.ends_with(&format!(".{suffix}")) {
+                return true;
+            }
+        } else if host == pattern || host.ends_with(&format!(".{pattern}")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("http://{trimmed}"))
+    }
+}
+
+fn resolve_proxy_from_values(
+    target_host: &str,
+    explicit: Option<&str>,
+    ambient: Option<&str>,
+    no_proxy: Option<&str>,
+) -> ProxyResolution {
+    if let Some(raw) = explicit.map(str::trim).filter(|v| !v.is_empty()) {
+        if raw.eq_ignore_ascii_case("direct") || raw.eq_ignore_ascii_case("none") {
+            return ProxyResolution::Direct;
+        }
+        return normalize_proxy_url(raw)
+            .map(ProxyResolution::Url)
+            .unwrap_or(ProxyResolution::Direct);
+    }
+    if let Some(np) = no_proxy.filter(|v| !v.trim().is_empty()) {
+        if no_proxy_matches(target_host, np) {
+            return ProxyResolution::Direct;
+        }
+    }
+    ambient
+        .and_then(normalize_proxy_url)
+        .map(ProxyResolution::Url)
+        .unwrap_or(ProxyResolution::Direct)
+}
+
+/// Resolve the effective proxy for `target_host` using the unified precedence
+/// (`STEAMINRUST_PROXY` > system proxy honoring `NO_PROXY`).
+pub fn resolve_proxy_for_host(target_host: &str) -> ProxyResolution {
+    let explicit = std::env::var("STEAMINRUST_PROXY").ok();
+    let ambient = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+        .into_iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
+    let no_proxy = ["NO_PROXY", "no_proxy"]
+        .into_iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
+    resolve_proxy_from_values(
+        target_host,
+        explicit.as_deref(),
+        ambient.as_deref(),
+        no_proxy.as_deref(),
+    )
+}
+
+/// Resolve the effective proxy for Steam CDN hosts, matching CM proxy parity.
+pub fn resolve_steam_proxy() -> ProxyResolution {
+    resolve_proxy_for_host("steamcontent.com")
+}
+
+/// `host:port` of the HTTP CONNECT proxy for the Steam CM connection.
+fn proxy_for_endpoint(endpoint: &str) -> Option<String> {
+    let ProxyResolution::Url(raw) = resolve_proxy_for_host(endpoint) else {
+        return None;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("socks") {
+        tracing::warn!("CM WebSocket transport does not support SOCKS proxy; connecting directly");
+        return None;
+    }
+    let rest = raw
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| raw.trim().strip_prefix("https://"))
+        .unwrap_or(raw.trim());
     let host = rest.split('/').next().unwrap_or(rest);
-    (!host.is_empty() && !rest.starts_with("socks")).then(|| host.to_string())
+    (!host.is_empty()).then(|| host.to_string())
 }
 
 /// A TCP tunnel to `endpoint` through an HTTP proxy (`CONNECT`).
@@ -526,5 +646,49 @@ mod tests {
         assert!(mutex.is_poisoned());
         let guard = lock_unpoisoned(&mutex);
         assert_eq!(guard.get(&1), Some(&42));
+    }
+
+    #[test]
+    fn proxy_resolution_precedence_and_no_proxy_matching() {
+        // Explicit STEAMINRUST_PROXY overrides ambient proxy and NO_PROXY.
+        assert_eq!(
+            resolve_proxy_from_values(
+                "cm01-hkg1.cm.steampowered.com:443",
+                Some("127.0.0.1:7890"),
+                Some("http://10.0.0.1:8080"),
+                Some("*"),
+            ),
+            ProxyResolution::Url("http://127.0.0.1:7890".into())
+        );
+        // Explicit "direct" / "none" disables ambient proxy.
+        assert_eq!(
+            resolve_proxy_from_values("steamcontent.com", Some("direct"), Some("http://127.0.0.1:7890"), None),
+            ProxyResolution::Direct
+        );
+        assert_eq!(
+            resolve_proxy_from_values("steamcontent.com", Some("NONE"), Some("http://127.0.0.1:7890"), None),
+            ProxyResolution::Direct
+        );
+        // Ambient proxy applies when STEAMINRUST_PROXY is unset and host is not in NO_PROXY.
+        assert_eq!(
+            resolve_proxy_from_values(
+                "cache1-hkg1.steamcontent.com",
+                None,
+                Some("http://127.0.0.1:7890"),
+                Some("localhost,127.0.0.1,.local"),
+            ),
+            ProxyResolution::Url("http://127.0.0.1:7890".into())
+        );
+        // NO_PROXY suffix match bypasses ambient proxy.
+        assert_eq!(
+            resolve_proxy_from_values(
+                "cache1-sha1.steamcontent.com:443",
+                None,
+                Some("http://127.0.0.1:7890"),
+                Some("localhost,.steamcontent.com"),
+            ),
+            ProxyResolution::Direct
+        );
+        assert!(Connection::closed().is_closed());
     }
 }

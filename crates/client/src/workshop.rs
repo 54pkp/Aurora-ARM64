@@ -153,16 +153,24 @@ pub async fn sync(
         let result = if manifest != 0 {
             if cdn.is_none() {
                 let mut servers = crate::download::content_servers_for_app(conn, cell_id, Some(app)).await?;
-                if let Some(host) = options.preferred_host.clone().filter(|h| depot::cdn::valid_host(h)) {
-                    servers.retain(|s| s.host != host);
-                    servers.insert(0, depot::Server { host, https: true, load: 0.0 });
+                let valid_preferred = options.preferred_host.clone().filter(|h| depot::cdn::valid_host(h));
+                if let Some(host) = valid_preferred.as_ref() {
+                    if let Some(pos) = servers.iter().position(|s| s.host == *host || s.effective_vhost() == host.as_str()) {
+                        let entry = servers.remove(pos);
+                        servers.insert(0, entry);
+                    } else {
+                        servers.insert(0, depot::Server::simple(host.clone(), true, 0.0));
+                    }
                 }
-                let c = Arc::new(
-                    depot::Cdn::new(servers)
-                        .with_auth_provider(crate::download::cdn_auth_provider(conn.clone(), app)),
-                );
+                let mut builder = depot::Cdn::new(servers)
+                    .with_proxy(crate::download::cdn_proxy_config())
+                    .with_auth_provider(crate::download::cdn_auth_provider(conn.clone(), app));
+                if let Some(host) = valid_preferred {
+                    builder = builder.with_preferred_host(host);
+                }
+                let c = Arc::new(builder);
                 if c.server_count() == 0 {
-                    report.failed.push((id, title, "Steam returned no HTTPS content servers".into()));
+                    report.failed.push((id, title, "Steam returned no eligible content servers".into()));
                     continue;
                 }
                 c.rank().await;
@@ -217,7 +225,7 @@ async fn depot_item(
     limit_kbps: u64,
 ) -> Result<u64, String> {
     let key = crate::download::depot_key(conn, app, app).await.map_err(|e| e.to_string())?;
-    let code = crate::download::request_code(conn, app, app, gid, "public").await?;
+    let code = crate::download::request_code(conn, app, app, gid, "public").await.map_err(|e| e.to_string())?;
     let raw = cdn.manifest(app, gid, code).await.map_err(|e| e.to_string())?;
     let mut manifest = depot::Manifest::from_cdn(&raw).map_err(|e| e.to_string())?;
     manifest.decrypt_names(&key).map_err(|e| e.to_string())?;
