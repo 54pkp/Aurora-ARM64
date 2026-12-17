@@ -1540,7 +1540,9 @@ fn steam_drawer_header(bp: &BigPicture, focus: &mut Focus, ui: &Ui, f: &Frame<'_
 fn steam_drawer_sections(panel: Rect, s: f32) -> (Rect, Rect, Rect) {
     let header_h = (64.0 * s).min(panel.height() * 0.25);
     let header = Rect::from_min_max(panel.min, pos2(panel.right(), panel.top() + header_h));
-    let footer_h = (56.0 * s).min(panel.height() * 0.25);
+    let footer_h = (56.0 * s)
+        .max(paint::MIN_HIT_TARGET_PX + (12.0 * s).max(12.0))
+        .min(panel.height() * 0.25);
     let footer = Rect::from_min_max(pos2(panel.left(), panel.bottom() - footer_h), panel.max);
     let viewport = Rect::from_min_max(pos2(panel.left(), header.bottom()), footer.right_top());
     (header, viewport, footer)
@@ -3353,5 +3355,25 @@ mod power_tests {
         assert!(!gate_desktop_switch(&mut bp, &mut actions, 203));
         assert!(actions.is_empty());
         assert!(!bp.pin_modal_open());
+    }
+
+    #[test]
+    fn steam_left_menu_footer_has_at_least_6px_bottom_clearance_at_1280x720() {
+        for (screen_size, s) in [
+            (vec2(1280.0, 720.0), 0.67_f32),
+            (vec2(1280.0, 720.0), 1.0_f32),
+            (vec2(1920.0, 1080.0), 1.5_f32),
+        ] {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), screen_size);
+            let panel = Rect::from_min_size(pos2(0.0, 0.0), vec2(steam_drawer_width(screen, s), screen.height()));
+            let (_header, _viewport, footer) = steam_drawer_sections(panel, s);
+            let exit_top = footer.top() + 6.0 * s;
+            let exit_bottom = exit_top + steam_row_height(s);
+            let clearance = footer.bottom() - exit_bottom;
+            assert!(
+                clearance >= 6.0 - 1e-3,
+                "Left Steam Menu Exit row must have >= 6px bottom clearance at {screen_size:?} s={s}, got {clearance:.2}px"
+            );
+        }
     }
 }

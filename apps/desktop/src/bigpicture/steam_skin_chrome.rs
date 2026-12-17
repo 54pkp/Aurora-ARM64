@@ -593,7 +593,7 @@ pub fn paint_top_header_with_opacity(
         p.hline(
             m.bar_rect.x_range(),
             m.bar_rect.bottom() - 0.5,
-            Stroke::new(1.0, palette::HAIRLINE.gamma_multiply(bg_opacity)),
+            Stroke::new((1.0 * s).clamp(1.0, 2.0), palette::HAIRLINE.gamma_multiply(bg_opacity)),
         );
     }
 
@@ -638,7 +638,12 @@ pub fn paint_top_header_with_opacity(
         };
         p.rect_filled(r, pill_r, bg);
         if !state.search_focused {
-            p.rect_stroke(r, pill_r, Stroke::new(1.0, palette::HAIRLINE), StrokeKind::Inside);
+            p.rect_stroke(
+                r,
+                pill_r,
+                Stroke::new((1.0 * s).clamp(1.0, 2.0), palette::HAIRLINE),
+                StrokeKind::Inside,
+            );
         }
         let icon_pos = pos2(r.left() + 14.0 * s, r.center().y);
         p.text(icon_pos, Align2::LEFT_CENTER, icons::SEARCH, w::font(15.0 * s), fg);
@@ -680,7 +685,7 @@ pub fn paint_top_header_with_opacity(
                 vec2(badge_w, badge_h),
             );
             p.rect_filled(badge_r, paint::radius(badge_h * 0.5), palette::ACCENT_BLUE);
-            p.text(badge_r.center(), Align2::CENTER_CENTER, count_text, badge_font, Color32::WHITE);
+            p.text(badge_r.center(), Align2::CENTER_CENTER, count_text, badge_font, palette::SIDEBAR_FOCUS_FG);
         }
     }
 

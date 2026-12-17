@@ -534,14 +534,26 @@ pub fn bar(ui: &Ui, t: &Theme, rect: Rect, value: f32, animate: bool) {
 
 /// Static, battery-friendly loading placeholder for Big Picture (never spins an idle 30fps loop).
 pub fn skeleton(ui: &Ui, t: &Theme, rect: Rect, r: CornerRadius) {
-    ui.painter().rect_filled(rect, r, t.surface);
+    let steam = is_steam_skin_ctx(ui.ctx());
+    let base = if steam { SpPalette::GREYNEUTRAL_5 } else { t.surface };
+    let hi = if steam {
+        SpPalette::GREYNEUTRAL_7.gamma_multiply(0.55)
+    } else {
+        t.surface_hover.gamma_multiply(0.55)
+    };
+    let lo = if steam {
+        SpPalette::GREYNEUTRAL_5.gamma_multiply(0.85)
+    } else {
+        t.surface.gamma_multiply(0.85)
+    };
+    ui.painter().rect_filled(rect, r, base);
     let inner = rect.shrink(1.0);
     if inner.is_positive() {
         w::gradient(
             &ui.painter().with_clip_rect(inner),
             inner,
-            t.surface_hover.gamma_multiply(0.55),
-            t.surface.gamma_multiply(0.85),
+            hi,
+            lo,
             true,
         );
     }
@@ -569,19 +581,34 @@ pub fn badge(p: &Painter, pos: Pos2, align: Align2, text: &str, s: f32, bg: Colo
 
 /// A clean horizontal level bar with thumb (for volume, brightness, calibration).
 pub fn level_bar(p: &Painter, t: &Theme, rect: Rect, fraction: f32, active: bool) {
+    let steam = is_steam_skin_ctx(p.ctx());
     let f = if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { 0.0 };
     let r = rect.height() / 2.0;
     let r_corner = radius(r);
-    p.rect_filled(rect, r_corner, track_bg(t));
+    let track = if steam { SpPalette::SLIDER_TRACK_UNFILLED } else { track_bg(t) };
+    p.rect_filled(rect, r_corner, track);
     let filled = Rect::from_min_size(rect.min, vec2((rect.width() * f).max(rect.height()), rect.height()));
     if f > 0.005 {
-        p.rect_filled(filled, r_corner, if active { t.accent } else { t.text_dim });
+        let fill = if steam {
+            if active { SpPalette::BLUE_8 } else { SpPalette::GREYNEUTRAL_10 }
+        } else if active {
+            t.accent
+        } else {
+            t.text_dim
+        };
+        p.rect_filled(filled, r_corner, fill);
     }
     let knob_x = rect.left() + r + (rect.width() - rect.height()).max(0.0) * f;
     let knob_center = pos2(knob_x, rect.center().y);
     let knob_r = rect.height() * 0.72;
-    p.circle_filled(knob_center, knob_r, Color32::WHITE);
-    p.circle_stroke(knob_center, knob_r, Stroke::new(1.0, Color32::from_black_alpha(120)));
+    let knob_fill = if steam { SpPalette::FOCUS_BG } else { Color32::WHITE };
+    let knob_stroke = if steam {
+        SpPalette::GREYNEUTRAL_2.gamma_multiply(0.75)
+    } else {
+        Color32::from_black_alpha(120)
+    };
+    p.circle_filled(knob_center, knob_r, knob_fill);
+    p.circle_stroke(knob_center, knob_r, Stroke::new(1.0, knob_stroke));
 }
 
 pub fn glyph_width(p: &Painter, label: &str, round: bool, s: f32) -> f32 {
@@ -638,11 +665,21 @@ pub fn action_glyph(
 
 /// A button glyph for the hints: a round "A", a pill "LB", or a key cap.
 pub fn glyph(p: &Painter, t: &Theme, left_center: Pos2, label: &str, round: bool, s: f32, flash: f32) -> Rect {
+    let steam = is_steam_skin_ctx(p.ctx());
     let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
     let flash = if flash.is_finite() { flash.clamp(0.0, 1.0) } else { 0.0 };
     let h = 34.0 * s;
-    let fill = w::mix(Color32::from_gray(32), t.accent, flash);
-    let fg = w::mix(Color32::WHITE, t.on_accent, flash);
+    let (fill, fg) = if steam {
+        (
+            w::mix(SpPalette::GREYNEUTRAL_6, SpPalette::BLUE_8, flash),
+            w::mix(SpPalette::HIGH_EMPHASIS, SpPalette::FOCUS_INK, flash),
+        )
+    } else {
+        (
+            w::mix(Color32::from_gray(32), t.accent, flash),
+            w::mix(Color32::WHITE, t.on_accent, flash),
+        )
+    };
     let galley = (!label.is_empty()).then(|| p.layout_no_wrap(label.to_string(), w::font_bold(18.0 * s), fg));
     let wdt = if round {
         h
@@ -650,12 +687,17 @@ pub fn glyph(p: &Painter, t: &Theme, left_center: Pos2, label: &str, round: bool
         (galley.as_ref().map_or(0.0, |g| g.size().x) + 18.0 * s).max(h)
     };
     let rect = Rect::from_min_size(pos2(left_center.x, left_center.y - h / 2.0), vec2(wdt, h));
-    let stroke = Stroke::new(s.max(1.0), Color32::from_white_alpha(145));
+    let stroke_color = if steam {
+        SpPalette::GREYNEUTRAL_9
+    } else {
+        Color32::from_white_alpha(145)
+    };
+    let stroke = Stroke::new(s.max(1.0), stroke_color);
     if round {
         p.circle_filled(rect.center(), h / 2.0, fill);
         p.circle_stroke(rect.center(), (h / 2.0 - stroke.width * 0.5).max(0.0), stroke);
     } else {
-        let r_corner = radius(8.0 * s);
+        let r_corner = radius(if steam { 4.0 * s } else { 8.0 * s });
         p.rect_filled(rect, r_corner, fill);
         p.rect_stroke(rect, r_corner, stroke, StrokeKind::Inside);
     }
@@ -943,5 +985,62 @@ mod tests {
         });
         nan_out.textures_delta.clear();
         assert!(nan_out.shapes.is_empty(), "non-finite sample/rect must emit zero shapes");
+    }
+
+    #[test]
+    fn steam_skin_uses_sp_palette_in_skeleton_level_bar_and_glyph_while_preserving_aurora_default() {
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 200.0));
+        let skel_rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 40.0));
+        let bar_rect = Rect::from_min_size(pos2(10.0, 70.0), vec2(180.0, 12.0));
+        let theme = Theme::nevko();
+
+        // SteamGameMode uses SpPalette tokens.
+        let steam_ctx = egui::Context::default();
+        steam_ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::unique("aurora_active_skin"),
+                super::super::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+        });
+        let mut steam_out = steam_ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            skeleton(ui, &theme, skel_rect, CornerRadius::same(4));
+            level_bar(ui.painter(), &theme, bar_rect, 0.5, true);
+            let _ = glyph(ui.painter(), &theme, pos2(10.0, 130.0), "LB", false, 1.0, 0.0);
+        });
+        steam_out.textures_delta.clear();
+        let has_steam_skel = steam_out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => r.rect == skel_rect && r.fill == SpPalette::GREYNEUTRAL_5,
+            _ => false,
+        });
+        let has_steam_bar = steam_out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => r.rect == bar_rect && r.fill == SpPalette::SLIDER_TRACK_UNFILLED,
+            _ => false,
+        });
+        let has_steam_glyph = steam_out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => r.fill == SpPalette::GREYNEUTRAL_6 && r.corner_radius == CornerRadius::same(4),
+            _ => false,
+        });
+        assert!(has_steam_skel, "SteamGameMode skeleton must use SpPalette::GREYNEUTRAL_5");
+        assert!(has_steam_bar, "SteamGameMode level_bar track must use SpPalette::SLIDER_TRACK_UNFILLED");
+        assert!(has_steam_glyph, "SteamGameMode glyph pill must use SpPalette::GREYNEUTRAL_6 and 4px radius");
+
+        // AuroraDefault remains untouched (uses Theme::nevko surface & 8px glyph radius).
+        let aurora_ctx = egui::Context::default();
+        let mut aurora_out = aurora_ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            skeleton(ui, &theme, skel_rect, CornerRadius::same(10));
+            level_bar(ui.painter(), &theme, bar_rect, 0.5, true);
+            let _ = glyph(ui.painter(), &theme, pos2(10.0, 130.0), "LB", false, 1.0, 0.0);
+        });
+        aurora_out.textures_delta.clear();
+        let has_aurora_skel = aurora_out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => r.rect == skel_rect && r.fill == theme.surface,
+            _ => false,
+        });
+        let has_aurora_glyph = aurora_out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => r.fill == Color32::from_gray(32) && r.corner_radius == CornerRadius::same(8),
+            _ => false,
+        });
+        assert!(has_aurora_skel, "AuroraDefault skeleton must preserve Theme::surface");
+        assert!(has_aurora_glyph, "AuroraDefault glyph must preserve 8px radius and gray(32) fill");
     }
 }

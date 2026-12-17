@@ -59,6 +59,18 @@ fn rect_is_finite(r: Rect) -> bool {
     r.min.x.is_finite() && r.min.y.is_finite() && r.max.x.is_finite() && r.max.y.is_finite()
 }
 
+/// Derive a proportional layout/typography scale factor from a row's rendered height
+/// relative to its 100% baseline height (`STANDARD_ROW_HEIGHT` or `16.0` for bars),
+/// keeping all existing `pub fn` signatures unchanged while scaling cleanly at 150% DPI.
+#[inline]
+fn scale_from_height(height: f32, base_height: f32) -> f32 {
+    if height.is_finite() && base_height.is_finite() && base_height > 0.0 && height > 0.0 {
+        (height / base_height).clamp(0.625, 2.5)
+    } else {
+        1.0
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. Live Steam Game Mode Settings Categories
 // ---------------------------------------------------------------------------
@@ -200,24 +212,25 @@ pub fn paint_settings_rail_row(
         return;
     }
 
-    let rounding = CornerRadius::same(4);
+    let s = scale_from_height(rect.height(), STANDARD_ROW_HEIGHT);
+    let rounding = paint::radius(4.0 * s);
 
     if focused {
         painter.rect_filled(rect, rounding, COLOR_FOCUS_PILL);
         painter.rect_stroke(
             rect,
             rounding,
-            Stroke::new(1.5, COLOR_ACCENT),
+            Stroke::new((1.5 * s).clamp(1.0, 3.0), COLOR_ACCENT),
             StrokeKind::Inside,
         );
     } else if selected {
         painter.rect_filled(rect, rounding, COLOR_RAIL_ACTIVE_IDLE);
         let indicator = Rect::from_min_size(
-            pos2(rect.left() + 2.0, rect.top() + 8.0),
-            vec2(3.0, (rect.height() - 16.0).max(0.0)),
+            pos2(rect.left() + 2.0 * s, rect.top() + 8.0 * s),
+            vec2((3.0 * s).max(2.0), (rect.height() - 16.0 * s).max(0.0)),
         );
         if indicator.height() > 0.0 {
-            painter.rect_filled(indicator, CornerRadius::same(2), COLOR_ACCENT);
+            painter.rect_filled(indicator, paint::radius(2.0 * s), COLOR_ACCENT);
         }
     }
 
@@ -230,25 +243,25 @@ pub fn paint_settings_rail_row(
     };
 
     let center_y = rect.center().y;
-    let icon_x = rect.left() + 14.0;
-    let text_x = rect.left() + 42.0;
+    let icon_x = rect.left() + 14.0 * s;
+    let text_x = rect.left() + 42.0 * s;
 
-    if rect.width() > 36.0 {
+    if rect.width() > 36.0 * s {
         painter.text(
             pos2(icon_x, center_y),
             Align2::LEFT_CENTER,
             category.icon(),
-            w::font(18.0),
+            w::font(18.0 * s),
             icon_color,
         );
     }
 
-    let max_text_w = (rect.right() - text_x - 10.0).max(0.0);
+    let max_text_w = (rect.right() - text_x - 10.0 * s).max(0.0);
     if max_text_w > 4.0 {
         let font = if focused || selected {
-            w::font_semibold(16.0)
+            w::font_semibold(16.0 * s)
         } else {
-            w::font(16.0)
+            w::font(16.0 * s)
         };
         paint::line(
             painter,
@@ -337,13 +350,14 @@ pub fn paint_settings_value_row(
         return;
     }
 
-    let rounding = CornerRadius::same(4);
+    let s = scale_from_height(rect.height(), STANDARD_ROW_HEIGHT);
+    let rounding = paint::radius(4.0 * s);
     if focused {
         painter.rect_filled(rect, rounding, COLOR_FOCUS_PILL);
         painter.rect_stroke(
             rect,
             rounding,
-            Stroke::new(1.5, COLOR_ACCENT),
+            Stroke::new((1.5 * s).clamp(1.0, 3.0), COLOR_ACCENT),
             StrokeKind::Inside,
         );
     } else {
@@ -356,7 +370,7 @@ pub fn paint_settings_value_row(
         (COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY, COLOR_ACCENT)
     };
 
-    let pad_x = 16.0;
+    let pad_x = 16.0 * s;
     let inner_left = rect.left() + pad_x;
     let inner_right = rect.right() - pad_x;
     let inner_w = (inner_right - inner_left).max(0.0);
@@ -364,7 +378,7 @@ pub fn paint_settings_value_row(
         return;
     }
 
-    let value_font = w::font_semibold(15.0);
+    let value_font = w::font_semibold(15.0 * s);
     let value_max_w = if value.is_empty() {
         0.0
     } else {
@@ -383,21 +397,21 @@ pub fn paint_settings_value_row(
         );
     }
 
-    let label_gap = if value_max_w > 0.0 { 16.0 } else { 0.0 };
+    let label_gap = if value_max_w > 0.0 { 16.0 * s } else { 0.0 };
     let label_max_w = (inner_w - value_max_w - label_gap).max(0.0);
     if label_max_w <= 4.0 {
         return;
     }
 
     let label_font = if focused {
-        w::font_semibold(16.0)
+        w::font_semibold(16.0 * s)
     } else {
-        w::font(16.0)
+        w::font(16.0 * s)
     };
 
     if let Some(desc) = description.filter(|d| !d.is_empty()) {
-        let top_y = rect.center().y - 9.0;
-        let bottom_y = rect.center().y + 10.0;
+        let top_y = rect.center().y - 9.0 * s;
+        let bottom_y = rect.center().y + 10.0 * s;
         paint::line(
             painter,
             pos2(inner_left, top_y),
@@ -412,7 +426,7 @@ pub fn paint_settings_value_row(
             pos2(inner_left, bottom_y),
             Align2::LEFT_CENTER,
             desc,
-            w::font(12.5),
+            w::font(12.5 * s),
             desc_color,
             label_max_w,
         );
@@ -438,15 +452,18 @@ pub fn paint_storage_breakdown_bar(
     if !rect_is_finite(rect) || !rect.is_positive() {
         return;
     }
-    let rounding = CornerRadius::same(4);
+    let s = scale_from_height(rect.height(), 16.0);
+    let rounding = paint::radius((4.0 * s).min(rect.height() * 0.5));
+    let seg_rounding = paint::radius((2.0 * s).min(rect.height() * 0.5));
+    let min_seg_w = (0.5 * s).max(0.5);
     painter.rect_filled(rect, rounding, COLOR_RAIL_ACTIVE_IDLE);
     let mut x = rect.left();
     for &(frac, color) in segments {
         let f = if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 };
         let w = (rect.width() * f).min(rect.right() - x).max(0.0);
-        if w > 0.5 {
+        if w > min_seg_w {
             let seg = Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height()));
-            painter.rect_filled(seg, CornerRadius::same(2), color);
+            painter.rect_filled(seg, seg_rounding, color);
             x += w;
         }
     }
@@ -520,5 +537,46 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn settings_rows_and_storage_bar_scale_proportionally_at_150_dpi() {
+        assert!((scale_from_height(STANDARD_ROW_HEIGHT, STANDARD_ROW_HEIGHT) - 1.0).abs() < 1e-4);
+        assert!((scale_from_height(STANDARD_ROW_HEIGHT * 1.5, STANDARD_ROW_HEIGHT) - 1.5).abs() < 1e-4);
+        assert!((scale_from_height(24.0, 16.0) - 1.5).abs() < 1e-4);
+        assert_eq!(scale_from_height(f32::NAN, STANDARD_ROW_HEIGHT), 1.0);
+        assert_eq!(scale_from_height(0.0, STANDARD_ROW_HEIGHT), 1.0);
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let mut out_100 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            paint_settings_rail_row(p, Rect::from_min_size(pos2(12.0, 16.0), vec2(256.0, 52.0)), SteamSettingsCategory::Display, Lang::English, true, false);
+            paint_settings_value_row(p, Rect::from_min_size(pos2(300.0, 80.0), vec2(600.0, 52.0)), "Refresh", Some("Panel Hz"), "120 Hz", true);
+            paint_storage_breakdown_bar(p, Rect::from_min_size(pos2(300.0, 150.0), vec2(600.0, 16.0)), &[(0.5, COLOR_ACCENT), (0.25, COLOR_TEXT_SECONDARY)]);
+        });
+        out_100.textures_delta.clear();
+
+        let mut out_150 = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            paint_settings_rail_row(p, Rect::from_min_size(pos2(18.0, 24.0), vec2(384.0, 78.0)), SteamSettingsCategory::Display, Lang::English, true, false);
+            paint_settings_value_row(p, Rect::from_min_size(pos2(450.0, 120.0), vec2(900.0, 78.0)), "Refresh", Some("Panel Hz"), "120 Hz", true);
+            paint_storage_breakdown_bar(p, Rect::from_min_size(pos2(450.0, 225.0), vec2(900.0, 24.0)), &[(0.5, COLOR_ACCENT), (0.25, COLOR_TEXT_SECONDARY)]);
+        });
+        out_150.textures_delta.clear();
+
+        let max_text_h = |shapes: &[egui::epaint::ClippedShape]| -> f32 {
+            shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.size().y),
+                    _ => None,
+                })
+                .fold(0.0_f32, f32::max)
+        };
+        assert!(
+            max_text_h(&out_150.shapes) > max_text_h(&out_100.shapes),
+            "150% DPI settings row typography must scale larger than 100% baseline"
+        );
     }
 }
