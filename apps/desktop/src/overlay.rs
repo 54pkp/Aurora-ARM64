@@ -485,6 +485,8 @@ pub struct Overlay {
     manager: Option<GlobalHotKeyManager>,
     hotkey: HotKey,
     registered: bool,
+    shot_hotkey: HotKey,
+    shot_registered: bool,
     /// The overlay is turned on for the running game.
     enabled: bool,
     /// When the foreground window was last checked.
@@ -600,20 +602,46 @@ pub struct Overlay {
     /// Steam Game Recording compact `#AppOverlay_GR` toolbar state (Contract B6).
     recording_toolbar_open: bool,
     recording_status: Option<(String, bool)>,
+    /// Last rendered in-game toast signature, used to wake `ingame::Session` when toasts change.
+    last_toast_sig: Vec<(String, String, u64)>,
+}
+
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        if let Some(m) = &self.manager {
+            if self.registered {
+                let _ = m.unregister(self.hotkey);
+                self.registered = false;
+            }
+            if self.shot_registered {
+                let _ = m.unregister(self.shot_hotkey);
+                self.shot_registered = false;
+            }
+        }
+    }
 }
 
 impl Overlay {
     pub fn new(ctx: &egui::Context) -> Self {
         let pressed = Arc::new(AtomicBool::new(false));
+        let shot_pressed = Arc::new(AtomicBool::new(false));
         let hotkey = HotKey::new(Some(Modifiers::SHIFT), Code::Tab);
         let hotkey_id = hotkey.id();
+        let shot_hotkey = HotKey::new(None, Code::F12);
+        let shot_hotkey_id = shot_hotkey.id();
         let manager = GlobalHotKeyManager::new().map_err(|e| tracing::warn!("global hotkeys unavailable: {e}")).ok();
-        let (flag, repaint) = (pressed.clone(), ctx.clone());
+        let (flag, shot_flag, repaint) = (pressed.clone(), shot_pressed.clone(), ctx.clone());
         GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-            if e.id == hotkey_id && e.state == HotKeyState::Pressed {
-                flag.store(true, Ordering::Relaxed);
-                repaint.request_repaint_of(egui::ViewportId::ROOT);
-                repaint.request_repaint_of(overlay_viewport());
+            if e.state == HotKeyState::Pressed {
+                if e.id == hotkey_id {
+                    flag.store(true, Ordering::Relaxed);
+                    repaint.request_repaint_of(egui::ViewportId::ROOT);
+                    repaint.request_repaint_of(overlay_viewport());
+                } else if e.id == shot_hotkey_id {
+                    shot_flag.store(true, Ordering::Release);
+                    repaint.request_repaint_of(egui::ViewportId::ROOT);
+                    repaint.request_repaint_of(overlay_viewport());
+                }
             }
         }));
         // A game's in-game overlay sent something: run the UI.
@@ -625,6 +653,8 @@ impl Overlay {
             manager,
             hotkey,
             registered: false,
+            shot_hotkey,
+            shot_registered: false,
             enabled: false,
             checked: None,
             foreground_check: None,
@@ -674,7 +704,7 @@ impl Overlay {
             screenshot_saves: Vec::new(),
             screenshot_receipts: Default::default(),
             take_shot_requested: false,
-            shot_pressed: Arc::new(AtomicBool::new(false)),
+            shot_pressed,
             #[cfg(target_os = "linux")]
             sway_ipc_started: false,
             #[cfg(target_os = "linux")]
@@ -693,6 +723,7 @@ impl Overlay {
             guide_toc_selected: None,
             recording_toolbar_open: false,
             recording_status: None,
+            last_toast_sig: Vec::new(),
         }
     }
 
@@ -810,6 +841,7 @@ impl Overlay {
         self.screenshots_dirty = true;
         self.take_shot_requested = false;
         self.shot_pressed.store(false, Ordering::Relaxed);
+        self.last_toast_sig.clear();
         self.notes_app = None;
         self.notes_steam_id = 0;
         self.notes_doc = None;
@@ -825,8 +857,7 @@ impl Overlay {
     /// Register Shift+Tab only while the game is the focused window (or the
     /// overlay is open, so Shift+Tab can close it).
     fn sync_hotkey(&mut self, game_dir: Option<&std::path::Path>, ctx: &egui::Context, rt: &tokio::runtime::Runtime) {
-        let fallback =
-            self.ingame.is_none() && self.game.is_some() && (self.enabled || self.any_pinned()) && !is_odin_session();
+        let fallback = self.ingame.is_none() && self.game.is_some() && !is_odin_session();
         if fallback {
             if let Some(rx) = self.foreground_check.as_mut() {
                 match rx.try_recv() {
@@ -874,12 +905,19 @@ impl Overlay {
             repaint_fallback(ctx);
         }
         let want = fallback && self.enabled && ((self.open && !self.suspended) || self.game_front);
+        let want_shot = fallback && self.game_front;
         let Some(m) = &self.manager else { return };
         if want && !self.registered {
             self.registered = m.register(self.hotkey).map_err(|e| tracing::warn!("Shift+Tab: {e}")).is_ok();
         } else if !want && self.registered {
             let _ = m.unregister(self.hotkey);
             self.registered = false;
+        }
+        if want_shot && !self.shot_registered {
+            self.shot_registered = m.register(self.shot_hotkey).map_err(|e| tracing::warn!("F12: {e}")).is_ok();
+        } else if !want_shot && self.shot_registered {
+            let _ = m.unregister(self.shot_hotkey);
+            self.shot_registered = false;
         }
     }
 
@@ -916,6 +954,7 @@ impl Overlay {
         self.screenshot_receipts.clear();
         self.take_shot_requested = false;
         self.shot_pressed.store(false, Ordering::Relaxed);
+        self.last_toast_sig.clear();
         self.retire_game_tools();
         self.chat_with = None;
         self.group_ui = Default::default();
@@ -934,6 +973,12 @@ impl Overlay {
                 let _ = m.unregister(self.hotkey);
             }
             self.registered = false;
+        }
+        if self.shot_registered {
+            if let Some(m) = &self.manager {
+                let _ = m.unregister(self.shot_hotkey);
+            }
+            self.shot_registered = false;
         }
     }
 
@@ -1300,6 +1345,7 @@ impl Overlay {
         self.screenshots_dirty = true;
         self.take_shot_requested = false;
         self.shot_pressed.store(false, Ordering::Relaxed);
+        self.last_toast_sig.clear();
         // Preserve the running game, hotkeys, and controller routing while isolating
         // per-account notes and overlay panel state.
         self.notes_app = None;
@@ -1710,7 +1756,9 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
                 } else {
                     app.state.app_name(origin_app).map(str::to_owned).unwrap_or_else(|| t!("App {id}", id = origin_app))
                 };
-                app.toast(now, t!("Screenshot saved"), source);
+                if app.refresh_popups().screenshots {
+                    app.toast(now, t!("Screenshot saved"), source);
+                }
             }
             Err(e) => {
                 tracing::warn!("saving streamed screenshot failed: {e}");
@@ -1877,7 +1925,9 @@ fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, r
         if ok {
             app.overlay.screenshots_dirty = true;
             app.overlay.screenshot_receipts.record_saved(origin_app, account_id, None);
-            app.toast(now, t!("Screenshot saved"), "");
+            if app.refresh_popups().screenshots {
+                app.toast(now, t!("Screenshot saved"), "");
+            }
         } else {
             #[cfg(target_os = "linux")]
             let fell_back = spawn_wayland_screenshot_capture(app, ctx, origin_app);
@@ -2138,9 +2188,23 @@ fn load_once(app: &mut SteamApp) {
     }
 }
 
+fn overlay_toast_signature(toasts: &[crate::app::Toast], hide_chat_previews: bool) -> Vec<(String, String, u64)> {
+    toasts
+        .iter()
+        .rev()
+        .take(3)
+        .map(|toast| {
+            let (title, body) = toast.display_parts(hide_chat_previews);
+            (title, body, toast.until.to_bits())
+        })
+        .collect()
+}
+
 /// One in-game overlay frame, when one is due: the game's input in, the UI
 /// run, the triangles out to the game.
 fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    let main_now = ctx.input(|i| i.time);
+    app.toasts.retain(|t| t.until > main_now);
     let popups = app.refresh_popups();
     app.overlay.set_achievement_private(app.prefs.hide_chat_previews);
     load_once(app);
@@ -2154,13 +2218,21 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
     s.set_open_for(active_game, app.overlay.open && enabled);
     let active = app.overlay.open && enabled && session_ok;
     let fps_visible = app.prefs.fps_counter != crate::builtin::settings::FpsCorner::Off && app.overlay.fps.is_some();
+    let toast_sig = overlay_toast_signature(&app.toasts, app.prefs.hide_chat_previews);
+    if toast_sig != app.overlay.last_toast_sig {
+        app.overlay.last_toast_sig = toast_sig;
+        s.wake_now();
+    }
     let has_toasts = !app.toasts.is_empty();
-    let notifications_visible = enabled && popups.steam && app.overlay.achievement_notifications.visible();
+    let notifications_visible = enabled && popups.achievements && app.overlay.achievement_notifications.visible();
     let draw = active || (enabled && session_ok && app.overlay.any_pinned()) || fps_visible || has_toasts || notifications_visible;
     let mut close = false;
     // The session is taken out of Overlay while drawing. Window content has no capture endpoint.
     let capture = session_ok.then_some(s.conn.app_id);
-    s.run(ctx, draw, |ui| close |= content(app, ui, &t, actions, active, capture));
+    s.run(ctx, draw, |ui| close |= content(app, ui, &t, actions, active, capture, main_now));
+    if has_toasts {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
     if !app.overlay.pending_steam_links.is_empty() {
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
@@ -2274,9 +2346,11 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
         app.overlay.toggle();
         repaint_fallback(ctx);
     }
+    let main_now = ctx.input(|i| i.time);
+    app.toasts.retain(|t| t.until > main_now);
     let popups = app.refresh_popups();
     app.overlay.set_achievement_private(app.prefs.hide_chat_previews);
-    let notifications_enabled = app.overlay.enabled && app.prefs.overlay_enabled && popups.steam;
+    let notifications_enabled = app.overlay.enabled && app.prefs.overlay_enabled && popups.achievements;
     if notifications_enabled && app.overlay.game.is_some_and(|(id, _)| matches!(app.state.launch_modes.get(&id), Some(client::LaunchMode::HeadlessHost { .. }))) {
         app.overlay.achievement_notifications.poll(&app.client, ctx);
     }
@@ -2295,17 +2369,23 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
             return;
         }
         if app.overlay.game.is_some() {
-            let want_fallback_ui = app.overlay.open || (app.overlay.any_pinned() && app.overlay.game_front);
+            let toast_fallback_visible = !app.toasts.is_empty() && app.overlay.game_front;
+            let want_fallback_ui =
+                app.overlay.open || (app.overlay.any_pinned() && app.overlay.game_front) || toast_fallback_visible;
             if want_fallback_ui != app.overlay.fallback_vp_active
                 || !app.overlay.pending.is_empty()
                 || toggled
                 || app.overlay.preview.is_some()
+                || toast_fallback_visible
             {
                 ctx.send_viewport_cmd_to(
                     egui::ViewportId::ROOT,
                     egui::ViewportCommand::RequestPaintWhileHidden,
                 );
                 ctx.request_repaint();
+            }
+            if toast_fallback_visible {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }
         } else if app.overlay.fallback_vp_active {
             // Game exited while the fallback overlay viewport was open: ask ROOT for
@@ -2338,8 +2418,16 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
     }
     let active = app.overlay.open;
     let ingame = app.overlay.ingame.is_some();
-    // Pinned windows only float over the game, not over other apps.
-    if !ingame && !active && !app.overlay.achievement_window_visible && !(app.overlay.any_pinned() && app.overlay.game_front) {
+    let main_now = ctx.input(|i| i.time);
+    app.toasts.retain(|t| t.until > main_now);
+    let toast_fallback_visible = !app.toasts.is_empty() && app.overlay.game_front && !is_odin_session();
+    // Pinned windows and passive toasts only float over the game, not over other apps.
+    if !ingame
+        && !active
+        && !app.overlay.achievement_window_visible
+        && !(app.overlay.any_pinned() && app.overlay.game_front)
+        && !toast_fallback_visible
+    {
         app.overlay.passthrough = None;
         app.overlay.fallback_vp_active = false;
         return;
@@ -2493,7 +2581,8 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
             }
             let t = app.prefs.theme.clone();
             let mut actions = std::mem::take(&mut app.overlay.pending);
-            if content(app, ui, &t, &mut actions, active, None) {
+            let now = ui.ctx().input(|i| i.time);
+            if content(app, ui, &t, &mut actions, active, None, now) {
                 app.overlay.close();
             }
             app.overlay.pending = actions;
@@ -2534,7 +2623,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::MousePassthrough(!active));
             app.overlay.passthrough = Some(!active);
         }
-        if content(app, ui, &t, actions, active, None) {
+        if content(app, ui, &t, actions, active, None, main_now) {
             app.overlay.close();
         }
         // As in the deferred viewport, never enqueue Focus after a same-pass
@@ -2619,7 +2708,49 @@ fn prepare_overlay_return(events: &mut Vec<egui::Event>, local_shift_tab: bool, 
     close || (toggle && local_shift_tab)
 }
 
-fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>, active: bool, capture: Option<AppId>) -> bool {
+/// Build a `SteamGameMode` `SpPalette`-derived `Theme` for floating overlay
+/// chrome (`top_strip`, `fallback_banner`, and the 10 `ov_window` panels) while
+/// keeping `AuroraDefault` (`steam_skin == false`) 100% untouched.
+fn steam_overlay_theme(base: &Theme) -> Theme {
+    use crate::bigpicture::steam_skin::SpPalette;
+    Theme {
+        name: "SteamGameMode".into(),
+        dark: true,
+        bg: SpPalette::GREYNEUTRAL_3,
+        chrome: SpPalette::GREYNEUTRAL_2,
+        surface: SpPalette::GREYNEUTRAL_6,
+        surface_hover: SpPalette::GREYNEUTRAL_7,
+        raised: SpPalette::GREYNEUTRAL_6,
+        border: SpPalette::GREYNEUTRAL_8,
+        text: SpPalette::HIGH_EMPHASIS,
+        text_dim: SpPalette::GREYNEUTRAL_11,
+        text_faint: SpPalette::GREYNEUTRAL_10,
+        accent: SpPalette::BLUE_8,
+        accent_2: SpPalette::BLUE_9,
+        on_accent: SpPalette::FOCUS_INK,
+        play: SpPalette::PLAY_GREEN,
+        online: SpPalette::FRIEND_ONLINE,
+        in_game: SpPalette::FRIEND_IN_GAME,
+        away: SpPalette::AMBER,
+        danger: SpPalette::DANGER,
+        discount: SpPalette::STORE_GREEN,
+        radius: 4,
+        weight_preset: base.weight_preset,
+        widget_style: base.widget_style,
+        native_metrics: base.native_metrics.clone(),
+        font_scale: base.font_scale,
+    }
+}
+
+fn content(
+    app: &mut SteamApp,
+    ui: &mut Ui,
+    t: &Theme,
+    actions: &mut Vec<Action>,
+    active: bool,
+    capture: Option<AppId>,
+    main_now: f64,
+) -> bool {
     let first_action = actions.len();
     let ctx = ui.ctx().clone();
     // Popups may observe Escape without consuming it. Remember their state
@@ -2636,6 +2767,8 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     });
     // Dim the game, like Steam does (nothing but pinned windows when closed).
     let steam_skin = is_steam_skin(app, &ctx);
+    let steam_theme = steam_skin.then(|| steam_overlay_theme(t));
+    let chrome_t: &Theme = steam_theme.as_ref().unwrap_or(t);
     let mut drawer_resume = false;
     let fill = if active {
         if steam_skin {
@@ -2649,9 +2782,9 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     };
     egui::CentralPanel::default().frame(egui::Frame::new().fill(fill)).show(ui, |ui| {
         if active {
-            top_strip(app, ui, t);
+            top_strip(app, ui, chrome_t);
             if let Some(notice) = session_isolation::fallback_banner_notice(app.overlay.game.map(|(id, _)| id), capture.is_some()) {
-                fallback_banner(app, ui, t, notice);
+                fallback_banner(app, ui, chrome_t, notice);
             }
             if steam_skin
                 && let Some((app_id, since)) = app.overlay.game
@@ -2741,26 +2874,27 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
             }
         }
     });
-    fps_hud(app, &ctx, t);
+    let in_game_renderer = capture.is_some();
+    fps_hud(app, &ctx, chrome_t, in_game_renderer);
     let popups = app.refresh_popups();
     app.overlay.set_achievement_private(app.prefs.hide_chat_previews);
-    let notifications_enabled = popups.steam && app.overlay.enabled && app.prefs.overlay_enabled;
+    let notifications_enabled = popups.achievements && app.overlay.enabled && app.prefs.overlay_enabled;
     let achievement_shown = notifications_enabled && app.overlay.achievement_notifications.visible();
-    toasts_hud(app, &ctx, t, achievement_shown);
+    toasts_hud(app, &ctx, chrome_t, achievement_shown, main_now, in_game_renderer, popups.corner);
     if notifications_enabled {
         app.overlay.achievement_notifications.show(&ctx, t);
     }
-    overview_window(app, &ctx, t);
-    achievements_window(app, &ctx, t);
-    friends_window(app, &ctx, t, actions);
-    chat_window(app, &ctx, t, actions);
-    notes_window(app, &ctx, t);
-    timer_window(app, &ctx, t);
-    screenshots_window(app, &ctx, t, capture);
-    controller_window(app, &ctx, t, actions);
-    community_window(app, &ctx, t, actions);
-    steam_pages_window(app, &ctx, t, actions);
-    game_recording_toolbar(app, &ctx, t, active, steam_skin);
+    overview_window(app, &ctx, chrome_t);
+    achievements_window(app, &ctx, chrome_t);
+    friends_window(app, &ctx, chrome_t, actions);
+    chat_window(app, &ctx, chrome_t, actions);
+    notes_window(app, &ctx, chrome_t);
+    timer_window(app, &ctx, chrome_t);
+    screenshots_window(app, &ctx, chrome_t, capture);
+    controller_window(app, &ctx, chrome_t, actions);
+    community_window(app, &ctx, chrome_t, actions);
+    steam_pages_window(app, &ctx, chrome_t, actions);
+    game_recording_toolbar(app, &ctx, chrome_t, active, steam_skin);
     if popup && !egui::Popup::is_any_open(&ctx) {
         // The menu just closed on Escape without consuming the key. Do
         // not let the same edge also close a chat modal or image preview.
@@ -2769,8 +2903,8 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     // A pinned chat may still be painted while the game owns input.
     // Keep its draft, but never draw an interactive dialog over the game.
     if active && app.overlay.open {
-        crate::builtin::group_chat::modals(&ctx, t, &app.state, &app.client, &mut app.overlay.group_ui);
-        crate::builtin::chat_render::show_lightbox(&ctx, t);
+        crate::builtin::group_chat::modals(&ctx, chrome_t, &app.state, &app.client, &mut app.overlay.group_ui);
+        crate::builtin::chat_render::show_lightbox(&ctx, chrome_t);
     }
     if active && ctx.embed_viewports() {
         software_cursor(&ctx);
@@ -2794,8 +2928,13 @@ fn content(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
     }
     let routed = actions.split_off(first_action);
     app.route_overlay_actions(routed, actions);
-    // The clock and session time.
-    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    // The clock and session time (faster cadence while toasts are visible so
+    // fade/expiry clears promptly).
+    if !app.toasts.is_empty() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    } else {
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    }
     // Chat previews and dialogs get the first opportunity to consume back.
     let back = active && take_overlay_back(&ctx, nested);
     let close = active && app.overlay.open && (exit || back || drawer_resume);
@@ -4407,7 +4546,7 @@ fn perf_hud_snapshot_for_overlay(
     snap
 }
 
-fn fps_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme) {
+fn fps_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme, in_game_renderer: bool) {
     use crate::bigpicture::perf_hud_layout::{self, HudCorner, PerfOverlayLevel};
     use crate::builtin::settings::FpsCorner;
     let corner = app.prefs.fps_counter;
@@ -4427,7 +4566,7 @@ fn fps_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme) {
             fps,
             &app.overlay.frametime_history,
             app.bigpicture.sys_status.battery_percent.map(f32::from),
-            app.overlay.ingame.is_some(),
+            in_game_renderer,
         );
         let _ = perf_hud_layout::paint_perf_hud_current_locale(ctx, active_level, &snapshot, hud_corner);
         return;
@@ -4479,19 +4618,62 @@ mod win_path_tests {
     }
 }
 
-fn toasts_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme, achievement_shown: bool) {
-    if app.toasts.is_empty() || app.overlay.ingame.is_none() {
+fn toast_remaining_ms(until: f64, main_now: f64) -> u32 {
+    ((until - main_now).max(0.0) * 1000.0) as u32
+}
+
+fn toasts_hud(
+    app: &SteamApp,
+    ctx: &egui::Context,
+    t: &Theme,
+    achievement_shown: bool,
+    main_now: f64,
+    in_game_renderer: bool,
+    corner: crate::bigpicture::system::notif_rules::ToastCorner,
+) {
+    render_toasts_hud(
+        &app.toasts,
+        app.prefs.hide_chat_previews,
+        app.overlay.open,
+        is_steam_skin(app, ctx),
+        ctx,
+        t,
+        achievement_shown,
+        main_now,
+        in_game_renderer,
+        corner,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_toasts_hud(
+    toasts: &[crate::app::Toast],
+    hide_chat_previews: bool,
+    overlay_open: bool,
+    steam_skin: bool,
+    ctx: &egui::Context,
+    t: &Theme,
+    achievement_shown: bool,
+    main_now: f64,
+    in_game_renderer: bool,
+    corner: crate::bigpicture::system::notif_rules::ToastCorner,
+) {
+    use crate::bigpicture::system::notif_rules::ToastCorner;
+    if toasts.is_empty() || (!in_game_renderer && is_odin_session()) {
         return;
     }
     let content = ctx.content_rect();
     let max_w = achievement_notifications::toast_max_width(content.width());
     let max_h = achievement_notifications::toast_max_height(content.height());
-    if is_steam_skin(app, ctx) {
+    if steam_skin {
         use crate::bigpicture::steam_skin_overlay::{
-            self, SteamToastKind, SteamToastSpec, TOAST_HEIGHT,
+            self, SteamToastKind, SteamToastSpec, TOAST_HEIGHT, TOAST_MARGIN, TOAST_WIDTH,
         };
-        let now = ctx.input(|i| i.time);
-        let base_bottom_offset = if achievement_shown { max_h + 18.0 } else { 0.0 };
+        let base_bottom_offset = if achievement_shown && corner == ToastCorner::BottomRight {
+            max_h + 18.0
+        } else {
+            0.0
+        };
         egui::Area::new(egui::Id::unique("ov-toasts-hud-steam"))
             .fixed_pos(content.min)
             .default_size(content.size())
@@ -4500,17 +4682,17 @@ fn toasts_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme, achievement_shown:
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 let p = ui.painter();
-                for (idx, toast) in app.toasts.iter().rev().take(3).enumerate() {
-                    let (raw_title, raw_body) = toast.display_parts(app.prefs.hide_chat_previews);
+                for (idx, toast) in toasts.iter().rev().take(3).enumerate() {
+                    let (raw_title, raw_body) = toast.display_parts(hide_chat_previews);
                     let (title, body) = achievement_notifications::format_hud_toast(
                         &raw_title,
                         &raw_body,
-                        app.prefs.hide_chat_previews,
+                        hide_chat_previews,
                     );
                     if title.is_empty() && body.is_empty() {
                         continue;
                     }
-                    let remaining_ms = ((toast.until - now).max(0.0) * 1000.0) as u32;
+                    let remaining_ms = toast_remaining_ms(toast.until, main_now);
                     let duration_ms = 4000_u32;
                     let elapsed_ms = duration_ms
                         .saturating_sub(remaining_ms)
@@ -4522,31 +4704,59 @@ fn toasts_hud(app: &SteamApp, ctx: &egui::Context, t: &Theme, achievement_shown:
                         },
                         elapsed_ms,
                         duration_ms,
-                        hide_preview: app.prefs.hide_chat_previews,
+                        hide_preview: hide_chat_previews,
                     };
-                    let y_shift = base_bottom_offset + (idx as f32) * (TOAST_HEIGHT + 10.0);
-                    let slot_vp = Rect::from_min_max(
-                        content.min,
-                        pos2(content.max.x, (content.max.y - y_shift).max(content.min.y)),
-                    );
+                    let slot_vp = match corner {
+                        ToastCorner::BottomRight => {
+                            let y_shift = base_bottom_offset + (idx as f32) * (TOAST_HEIGHT + 10.0);
+                            Rect::from_min_max(
+                                content.min,
+                                pos2(content.max.x, (content.max.y - y_shift).max(content.min.y)),
+                            )
+                        }
+                        ToastCorner::TopRight => {
+                            let top_inset = if overlay_open { STRIP + 12.0 } else { 0.0 };
+                            let y_top = content.min.y + top_inset + (idx as f32) * (TOAST_HEIGHT + 10.0);
+                            let y_bottom = (y_top + TOAST_HEIGHT + 2.0 * TOAST_MARGIN).min(content.max.y);
+                            Rect::from_min_max(pos2(content.min.x, y_top), pos2(content.max.x, y_bottom))
+                        }
+                        ToastCorner::BottomLeft => {
+                            let y_shift = (idx as f32) * (TOAST_HEIGHT + 10.0);
+                            let max_x = (content.min.x + TOAST_WIDTH + 2.0 * TOAST_MARGIN).min(content.max.x);
+                            Rect::from_min_max(
+                                content.min,
+                                pos2(max_x, (content.max.y - y_shift).max(content.min.y)),
+                            )
+                        }
+                    };
                     let _ = steam_skin_overlay::paint_steam_toast(p, slot_vp, &spec);
                 }
             });
         return;
     }
-    let bottom_y = if achievement_shown { -(22.0 + max_h + 12.0) } else { -16.0 };
+    let (align, offset) = match corner {
+        ToastCorner::BottomRight => {
+            let bottom_y = if achievement_shown { -(22.0 + max_h + 12.0) } else { -16.0 };
+            (Align2::RIGHT_BOTTOM, vec2(-16.0, bottom_y))
+        }
+        ToastCorner::TopRight => {
+            let top_y = if overlay_open { STRIP + 12.0 } else { 16.0 };
+            (Align2::RIGHT_TOP, vec2(-16.0, top_y))
+        }
+        ToastCorner::BottomLeft => (Align2::LEFT_BOTTOM, vec2(16.0, -16.0)),
+    };
     egui::Area::new(egui::Id::unique("ov-toasts-hud"))
-        .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, bottom_y))
+        .anchor(align, offset)
         .interactable(false)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             ui.set_max_width(max_w);
-            for toast in app.toasts.iter().rev().take(3) {
-                let (raw_title, raw_body) = toast.display_parts(app.prefs.hide_chat_previews);
+            for toast in toasts.iter().rev().take(3) {
+                let (raw_title, raw_body) = toast.display_parts(hide_chat_previews);
                 let (title, body) = achievement_notifications::format_hud_toast(
                     &raw_title,
                     &raw_body,
-                    app.prefs.hide_chat_previews,
+                    hide_chat_previews,
                 );
                 if title.is_empty() && body.is_empty() {
                     continue;
@@ -5067,5 +5277,85 @@ mod overlay_page_tests {
         std::fs::write(&path, b"{not valid json").unwrap();
         let (_recovered, recovered_text) = load_notes_from_store(&store, 76561198000000001, 440).unwrap();
         assert!(recovered_text.is_empty());
+    }
+
+    #[test]
+    fn toasts_hud_renders_shapes_while_ingame_taken_and_uses_main_clock() {
+        use crate::bigpicture::system::notif_rules::ToastCorner;
+        let theme = Theme::default();
+        let toasts = vec![crate::app::Toast::feedback_for_test("Screenshot saved", "TUNIC", 504.5)];
+        for (steam_skin, corner) in [
+            (false, ToastCorner::BottomRight),
+            (true, ToastCorner::BottomRight),
+            (true, ToastCorner::TopRight),
+            (true, ToastCorner::BottomLeft),
+        ] {
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+                // Simulate s.ctx starting at 2.0 s while main_ctx is at 500.0 s.
+                time: Some(2.0),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(raw, |ui| {
+                render_toasts_hud(
+                    &toasts,
+                    false,
+                    false,
+                    steam_skin,
+                    ui.ctx(),
+                    &theme,
+                    false,
+                    500.0,
+                    true,
+                    corner,
+                );
+            });
+            assert!(
+                !out.shapes.is_empty(),
+                "in-game toasts_hud must emit shapes even after overlay.ingame.take() (steam_skin={steam_skin}, corner={corner:?})"
+            );
+        }
+        // Remaining duration uses main_now (500.0), not s.ctx clock (2.0).
+        assert_eq!(toast_remaining_ms(504.5, 500.0), 4500);
+        assert_eq!(toast_remaining_ms(499.0, 500.0), 0);
+    }
+
+    #[test]
+    fn overlay_toast_signature_tracks_second_toast_and_expiry_clearing() {
+        let mut toasts = vec![crate::app::Toast::feedback_for_test("Screenshot saved", "", 105.0)];
+        let sig1 = overlay_toast_signature(&toasts, false);
+        assert_eq!(sig1.len(), 1);
+
+        // Second toast arriving while already drawing changes the signature so ingame_frame wakes Session.
+        toasts.push(crate::app::Toast::feedback_for_test("Screenshot saved", "TUNIC", 107.0));
+        let sig2 = overlay_toast_signature(&toasts, false);
+        assert_ne!(sig1, sig2);
+        assert_eq!(sig2.len(), 2);
+
+        // Expiring all toasts yields an empty signature so ingame_frame sends a clearing frame.
+        toasts.retain(|t| t.until > 108.0);
+        let sig3 = overlay_toast_signature(&toasts, false);
+        assert!(sig3.is_empty());
+        assert_ne!(sig2, sig3);
+    }
+
+    #[test]
+    fn steam_overlay_theme_uses_sp_palette_and_preserves_aurora_default() {
+        use crate::bigpicture::steam_skin::SpPalette;
+        let aurora = Theme::default();
+        let steam = steam_overlay_theme(&aurora);
+        assert_eq!(steam.chrome, SpPalette::GREYNEUTRAL_2);
+        assert_eq!(steam.bg, SpPalette::GREYNEUTRAL_3);
+        assert_eq!(steam.surface, SpPalette::GREYNEUTRAL_6);
+        assert_eq!(steam.raised, SpPalette::GREYNEUTRAL_6);
+        assert_eq!(steam.border, SpPalette::GREYNEUTRAL_8);
+        assert_eq!(steam.accent, SpPalette::BLUE_8);
+        assert_eq!(steam.text, SpPalette::HIGH_EMPHASIS);
+        assert_eq!(steam.text_dim, SpPalette::GREYNEUTRAL_11);
+        assert_eq!(steam.font_scale, aurora.font_scale);
+        assert_eq!(steam.weight_preset, aurora.weight_preset);
+        // AuroraDefault theme remains untouched.
+        assert_eq!(aurora, Theme::default());
     }
 }

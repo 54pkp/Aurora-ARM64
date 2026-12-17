@@ -318,6 +318,17 @@ impl Drop for Drawer {
     }
 }
 
+fn steamworks_keyboard_owner(
+    req: &SteamworksTextInputRequest,
+    has_swaysock: bool,
+) -> Option<Owner> {
+    if req.floating || has_swaysock {
+        Some(Owner::Game(req.app_id))
+    } else {
+        None
+    }
+}
+
 impl Drawer {
     fn take_warm(&mut self) -> Option<WarmLayer> {
         self.runtime.take()
@@ -383,8 +394,12 @@ impl Drawer {
         bridge_owned: bool,
     ) -> std::io::Result<Self> {
         let mut warm_pool = None;
-        let owner = Owner::Game(req.app_id);
-        let mut drawer = Self::open(main, app, Press::ToggleOsk, Some(owner), false, bridge_owned, &mut warm_pool)?;
+        let has_swaysock = std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty());
+        let owner = steamworks_keyboard_owner(&req, has_swaysock);
+        let mut drawer = Self::open(main, app, Press::ToggleOsk, owner, false, bridge_owned, &mut warm_pool)?;
+        if owner.is_none() {
+            super::nav_sound::play(super::nav_sound::Cue::Confirm, app.prefs.ui_nav_sounds);
+        }
         drawer.editor = Some(game_keyboard::Editor::for_steamworks(req));
         Ok(drawer)
     }
@@ -807,6 +822,7 @@ impl Drawer {
                     overlay_status.as_deref(),
                 );
                 if app.overlay.ingame.is_none() && !app.toasts.is_empty() {
+                    let corner = super::system::notif_rules::live_policy().corner;
                     paint_ingame_toasts(
                         ui,
                         screen,
@@ -814,6 +830,7 @@ impl Drawer {
                         &app.prefs.theme,
                         app.prefs.hide_chat_previews,
                         56.0,
+                        corner,
                     );
                 }
             } else if was_open {
@@ -1096,6 +1113,11 @@ fn direct_scanout_toast_suppressed() -> bool {
         && std::env::var("AURORA_TOAST_ALLOW_COMPOSITION").as_deref() != Ok("1")
 }
 
+fn has_visible_feedback_toasts(toasts: &[crate::app::Toast], main_now: f64) -> bool {
+    toasts.iter().any(|toast| toast.until > main_now && toast.is_feedback())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn should_show_ingame_toast_layer(
     active: bool,
     playing: Playback,
@@ -1103,6 +1125,7 @@ fn should_show_ingame_toast_layer(
     probe: bool,
     ingame_connected: bool,
     has_toasts: bool,
+    has_feedback_toasts: bool,
     odin_session: bool,
     direct_scanout_suppressed: bool,
 ) -> bool {
@@ -1111,9 +1134,9 @@ fn should_show_ingame_toast_layer(
         && !paused
         && !probe
         && !ingame_connected
-        && !direct_scanout_suppressed
-        && has_toasts
         && odin_session
+        && has_toasts
+        && (!direct_scanout_suppressed || has_feedback_toasts)
 }
 
 fn toast_signature(toasts: &[crate::app::Toast], hide_chat_previews: bool) -> Vec<(String, String, u64)> {
@@ -1166,7 +1189,12 @@ impl Drop for ToastOverlay {
 }
 
 impl ToastOverlay {
-    fn open(main: &Context, app: &SteamApp, playing: Playback) -> std::io::Result<Self> {
+    fn open(
+        main: &Context,
+        app: &SteamApp,
+        playing: Playback,
+        allow_scanout_bypass: bool,
+    ) -> std::io::Result<Self> {
         let main_now = main.input(|i| i.time);
         if !can_open_toast_overlay(playing, &app.toasts, main_now) {
             return Err(std::io::Error::new(
@@ -1174,7 +1202,11 @@ impl ToastOverlay {
                 "toast overlay requires active game and visible notifications",
             ));
         }
-        let host = Host::open_passive(main.clone(), false)?;
+        let host = if allow_scanout_bypass {
+            Host::open_passive_feedback(main.clone(), false)?
+        } else {
+            Host::open_passive(main.clone(), false)?
+        };
         let ctx = Context::default();
         let t = &app.prefs.theme;
         ui::install_fonts_for_theme(&ctx, false, t.weight_preset, None);
@@ -1255,7 +1287,13 @@ impl ToastOverlay {
             app.toasts.retain(|t| t.until > cutoff);
             self.monotonic_expiry = None;
         }
-        if app.toasts.is_empty() || app.overlay.ingame.is_some() || direct_scanout_toast_suppressed() {
+        let suppressed = direct_scanout_toast_suppressed();
+        let has_renderable = if suppressed {
+            has_visible_feedback_toasts(&app.toasts, main_now)
+        } else {
+            !app.toasts.is_empty()
+        };
+        if !has_renderable || app.overlay.ingame.is_some() {
             self.close();
             return true;
         }
@@ -1296,9 +1334,14 @@ impl ToastOverlay {
         vp.focused = Some(false);
         let t = &app.prefs.theme;
         let hide_chat = app.prefs.hide_chat_previews;
-        let toasts = &app.toasts;
+        let corner = super::system::notif_rules::live_policy().corner;
+        let toasts: Vec<&crate::app::Toast> = if suppressed {
+            app.toasts.iter().filter(|toast| toast.is_feedback()).collect()
+        } else {
+            app.toasts.iter().collect()
+        };
         let mut out = self.ctx.run_ui(raw, |ui| {
-            paint_ingame_toasts(ui, screen, toasts, t, hide_chat, 20.0);
+            paint_ingame_toasts_refs(ui, screen, &toasts, t, hide_chat, 20.0, corner);
         });
         let ppp = out.pixels_per_point;
         let primitives = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
@@ -1446,6 +1489,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         app.toasts.retain(|t| t.until > main_now);
     }
     let toast_suppressed_for_scanout = direct_scanout_toast_suppressed();
+    let has_feedback_toasts = has_visible_feedback_toasts(&app.toasts, main_now);
     let has_ingame_toasts = should_show_ingame_toast_layer(
         active,
         playing,
@@ -1453,6 +1497,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         probe,
         app.overlay.ingame.is_some(),
         has_visible_toasts(&app.toasts, main_now),
+        has_feedback_toasts,
         odin_session,
         toast_suppressed_for_scanout,
     );
@@ -1809,6 +1854,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             }
         }
     }
+    let has_feedback_toasts = has_visible_feedback_toasts(&app.toasts, main_now);
     let want_toast_layer = layer.drawer.is_none()
         && should_show_ingame_toast_layer(
             active,
@@ -1817,6 +1863,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             probe,
             app.overlay.ingame.is_some(),
             has_visible_toasts(&app.toasts, main_now),
+            has_feedback_toasts,
             odin_session,
             toast_suppressed_for_scanout,
         );
@@ -1826,7 +1873,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     {
         let now = Instant::now();
         if layer.toast_retry.should_retry(now) || layer.toast_retry.remaining(now).is_none() {
-            match ToastOverlay::open(main, app, playing) {
+            let allow_scanout_bypass = toast_suppressed_for_scanout && has_feedback_toasts;
+            match ToastOverlay::open(main, app, playing, allow_scanout_bypass) {
                 Ok(tl) => {
                     layer.toast_layer = Some(tl);
                     layer.toast_retry.on_started();
@@ -1997,7 +2045,22 @@ fn paint_ingame_toasts(
     t: &ui::Theme,
     hide_chat_previews: bool,
     bottom_margin: f32,
+    corner: super::system::notif_rules::ToastCorner,
 ) {
+    let refs: Vec<&crate::app::Toast> = toasts.iter().collect();
+    paint_ingame_toasts_refs(ui, screen, &refs, t, hide_chat_previews, bottom_margin, corner);
+}
+
+fn paint_ingame_toasts_refs(
+    ui: &egui::Ui,
+    screen: Rect,
+    toasts: &[&crate::app::Toast],
+    t: &ui::Theme,
+    hide_chat_previews: bool,
+    bottom_margin: f32,
+    corner: super::system::notif_rules::ToastCorner,
+) {
+    use super::system::notif_rules::ToastCorner;
     if toasts.is_empty() || screen.width() < 220.0 || screen.height() < 120.0 {
         return;
     }
@@ -2010,8 +2073,10 @@ fn paint_ingame_toasts(
     let title_font = ui::widgets::font_semibold(15.0);
     let body_font = ui::widgets::font(13.5);
     let bg = egui::Color32::from_rgba_unmultiplied(t.raised.r(), t.raised.g(), t.raised.b(), 242);
-    let right_x = screen.right() - 20.0;
-    let mut bottom_y = screen.bottom() - bottom_margin;
+    let mut cursor_y = match corner {
+        ToastCorner::TopRight => screen.top() + 20.0,
+        ToastCorner::BottomRight | ToastCorner::BottomLeft => screen.bottom() - bottom_margin,
+    };
 
     for toast in toasts.iter().rev().take(3) {
         let (title, body) = toast.display_parts(hide_chat_previews);
@@ -2019,12 +2084,34 @@ fn paint_ingame_toasts(
         let body_galley = (!body.is_empty()).then(|| p.layout(body, body_font.clone(), t.text_dim, inner_w));
         let body_h = body_galley.as_ref().map_or(0.0, |g| g.size().y + 4.0);
         let card_h = (pad_y * 2.0 + title_galley.size().y + body_h).max(46.0);
-        let top_y = bottom_y - card_h;
-        if top_y < screen.top() + 16.0 {
-            break;
-        }
+        let (top_y, bottom_y) = match corner {
+            ToastCorner::TopRight => {
+                let top = cursor_y;
+                let bottom = top + card_h;
+                if bottom > screen.bottom() - 16.0 {
+                    break;
+                }
+                cursor_y = bottom + 10.0;
+                (top, bottom)
+            }
+            ToastCorner::BottomRight | ToastCorner::BottomLeft => {
+                let bottom = cursor_y;
+                let top = bottom - card_h;
+                if top < screen.top() + 16.0 {
+                    break;
+                }
+                cursor_y = top - 10.0;
+                (top, bottom)
+            }
+        };
+        let (left_x, right_x) = match corner {
+            ToastCorner::BottomLeft => (screen.left() + 20.0, screen.left() + 20.0 + card_w),
+            ToastCorner::BottomRight | ToastCorner::TopRight => {
+                (screen.right() - 20.0 - card_w, screen.right() - 20.0)
+            }
+        };
         let card_rect = Rect::from_min_max(
-            egui::pos2(right_x - card_w, top_y),
+            egui::pos2(left_x, top_y),
             egui::pos2(right_x, bottom_y),
         );
         p.rect_filled(card_rect, t.corner(), bg);
@@ -2046,7 +2133,6 @@ fn paint_ingame_toasts(
             let body_pos = egui::pos2(card_rect.left() + pad_left, title_pos.y + title_h + 4.0);
             p.galley(body_pos, body_galley, t.text_dim);
         }
-        bottom_y = top_y - 10.0;
     }
 }
 
@@ -2130,6 +2216,7 @@ mod tests {
             false,
             false,
             true,
+            false,
             true,
             false,
         ));
@@ -2142,10 +2229,23 @@ mod tests {
             true,
             true,
             true,
+            true,
             false,
         ));
-        // Dedicated DRM direct scanout session -> suppress Wayland Layer::Overlay toast surface.
+        // Dedicated DRM direct scanout session -> suppress passive Steam/Chat toasts.
         assert!(!should_show_ingame_toast_layer(
+            true,
+            Playback::Steam(553420),
+            false,
+            false,
+            false,
+            true,
+            false,
+            true,
+            true,
+        ));
+        // Explicit user-initiated Feedback toast (e.g. screenshot receipt) bypasses direct-scanout suppression when vk_overlay is absent.
+        assert!(should_show_ingame_toast_layer(
             true,
             Playback::Steam(553420),
             false,
@@ -2154,14 +2254,15 @@ mod tests {
             true,
             true,
             true,
+            true,
         ));
         // Idle (Big Picture), paused, probe, empty toasts, or non-Odin session -> never spawn.
-        assert!(!should_show_ingame_toast_layer(true, Playback::Idle, false, false, false, true, true, false));
-        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), true, false, false, true, true, false));
-        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, true, false, true, true, false));
-        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, false, false, false, true, false));
-        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, false, false, true, false, false));
-        assert!(!should_show_ingame_toast_layer(false, Playback::Steam(553420), false, false, false, true, true, false));
+        assert!(!should_show_ingame_toast_layer(true, Playback::Idle, false, false, false, true, true, true, false));
+        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), true, false, false, true, true, true, false));
+        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, true, false, true, true, true, false));
+        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, false, false, false, false, true, false));
+        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, false, false, true, true, false, false));
+        assert!(!should_show_ingame_toast_layer(false, Playback::Steam(553420), false, false, false, true, true, true, false));
     }
 
     #[test]
@@ -2424,5 +2525,41 @@ mod tests {
         assert_eq!(menu.pending_text_replies[1].request_id, 905);
         assert!(menu.pending_text_replies[1].floating);
         assert!(!menu.pending_text_replies[1].submitted);
+    }
+
+    #[test]
+    fn steamworks_modal_osk_does_not_require_swaysock_under_kwin() {
+        let modal_req = SteamworksTextInputRequest {
+            app_id: 70300,
+            token: "tok-modal".into(),
+            pid: 42,
+            request_id: 1,
+            floating: false,
+            password: false,
+            multiline: false,
+            description: "Name".into(),
+            char_max: 32,
+            existing_text: String::new(),
+            rect: None,
+        };
+        // Modal request without SWAYSOCK (KWin/Plasma): owner is None so Guard::connect is skipped.
+        assert!(steamworks_keyboard_owner(&modal_req, false).is_none());
+        // Modal request with SWAYSOCK (Sway): attaches Owner::Game.
+        assert!(steamworks_keyboard_owner(&modal_req, true).is_some());
+
+        // Floating request always requires Owner::Game regardless of SWAYSOCK.
+        let mut floating_req = modal_req;
+        floating_req.floating = true;
+        assert!(steamworks_keyboard_owner(&floating_req, false).is_some());
+        assert!(steamworks_keyboard_owner(&floating_req, true).is_some());
+    }
+
+    #[test]
+    fn feedback_vs_passive_toast_visibility_under_direct_scanout() {
+        let chat = crate::app::Toast::chat_for_test("Alice", "Hey", 20.0);
+        let feedback = crate::app::Toast::feedback_for_test("Screenshot saved", "VVVVVV", 20.0);
+        assert!(!has_visible_feedback_toasts(std::slice::from_ref(&chat), 10.0));
+        assert!(has_visible_feedback_toasts(std::slice::from_ref(&feedback), 10.0));
+        assert!(!has_visible_feedback_toasts(std::slice::from_ref(&feedback), 25.0));
     }
 }
