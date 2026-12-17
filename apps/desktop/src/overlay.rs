@@ -1081,6 +1081,10 @@ impl Overlay {
                     }
                 }
             }
+            #[cfg(target_arch = "aarch64")]
+            if !suspended && crate::odin_sway::text_target::restore_game_focus_via_sway(self.game.map(|(id, _)| id)) {
+                return;
+            }
         }
         if !suspended {
             give_focus(self.game_window);

@@ -213,6 +213,22 @@ impl FocusArbitratorState {
         }
     }
 
+    /// Returns the running game `app_id` if an overlay/QAM/Menu/OSK is currently
+    /// stacked above it (for emitting `GameOverlayActivated_t`, k_iCallback = 331).
+    pub(crate) fn overlay_active_for_game(&self) -> Option<u32> {
+        let app_id = self.running_game_app_id()?;
+        self.active_layer().is_overlay().then_some(app_id)
+    }
+
+    /// Returns the running game `app_id` when the game itself is topmost again
+    /// after closing an overlay/QAM/Menu/OSK (Sway `con_id` focus restore target).
+    pub(crate) fn active_game_for_focus_restore(&self) -> Option<u32> {
+        match self.active_layer() {
+            ForegroundLayer::InGameActive { app_id } => Some(app_id),
+            _ => None,
+        }
+    }
+
     /// Derives the current [`InputRoutingTarget`] from the layer stack.
     pub(crate) fn routing_target(&self) -> InputRoutingTarget {
         match self.active_layer() {
@@ -695,5 +711,34 @@ mod tests {
         assert!(eff.routing_changed);
         assert!(eff.intercept_changed);
         assert!(!state.requires_default_focus());
+    }
+
+    #[test]
+    fn overlay_active_and_game_focus_restore_track_in_game_transitions() {
+        let mut st = FocusArbitratorState::new();
+        assert_eq!(st.overlay_active_for_game(), None);
+        assert_eq!(st.active_game_for_focus_restore(), None);
+
+        st.apply_event(FocusEvent::GameStarted { app_id: 553420 });
+        assert_eq!(st.overlay_active_for_game(), None);
+        assert_eq!(st.active_game_for_focus_restore(), Some(553420));
+
+        st.apply_event(FocusEvent::OpenRightQam);
+        assert_eq!(st.overlay_active_for_game(), Some(553420));
+        assert_eq!(st.active_game_for_focus_restore(), None);
+        assert_eq!(st.intercept_desired(), InterceptDesired::InterceptUi2);
+
+        st.apply_event(FocusEvent::OpenOsk);
+        assert_eq!(st.overlay_active_for_game(), Some(553420));
+        assert_eq!(st.routing_target(), InputRoutingTarget::OskCapture);
+
+        st.apply_event(FocusEvent::CloseTopOverlay);
+        assert_eq!(st.overlay_active_for_game(), Some(553420));
+        assert_eq!(st.active_layer(), ForegroundLayer::RightQam);
+
+        st.apply_event(FocusEvent::CloseTopOverlay);
+        assert_eq!(st.overlay_active_for_game(), None);
+        assert_eq!(st.active_game_for_focus_restore(), Some(553420));
+        assert_eq!(st.intercept_desired(), InterceptDesired::Passthrough0);
     }
 }

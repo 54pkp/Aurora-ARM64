@@ -2,6 +2,8 @@
 //! Validate the game scope, native surface and both peer sockets. Re-check
 //! before a UTF-8 commit. No titles or process environments leave the worker.
 use super::{Result, ipc};
+#[cfg(target_os = "linux")]
+pub(crate) use super::focus::restore_game_focus_via_sway;
 use serde_json::Value;
 use std::{
     env, fs,
@@ -41,10 +43,20 @@ fn focused(tree: &Value, demo: bool) -> Option<View> {
             Some("xwayland") if !demo => Some(TargetShell::XWayland),
             _ => None,
         };
+        let valid_type = if demo {
+            node["type"] == "con"
+        } else {
+            matches!(node["type"].as_str(), Some("con" | "floating_con"))
+        };
+        let valid_fs = if demo {
+            matches!(node["fullscreen_mode"].as_u64(), Some(1 | 2))
+        } else {
+            matches!(node["fullscreen_mode"].as_u64(), Some(0 | 1 | 2))
+        };
         if node["focused"] == true
-            && node["type"] == "con"
+            && valid_type
             && let Some(shell) = shell
-            && matches!(node["fullscreen_mode"].as_u64(), Some(1 | 2))
+            && valid_fs
             && node["app_id"] != "SteamInRust"
             && (!demo || node["app_id"] == "org.aurora.Odin3Present")
             && let Some(con) = node["id"].as_u64().filter(|&id| id > 0)
@@ -131,14 +143,26 @@ impl Session {
     async fn view(&self) -> Result<View> {
         let mut socket = self.connect(&self.path).await?;
         let tree = ipc::window_tree(&mut socket).await?;
-        let v = focused(&tree, matches!(self.owner, Owner::Demo)).ok_or("no focused fullscreen game")?;
+        let v = focused(&tree, matches!(self.owner, Owner::Demo)).ok_or("no focused game window")?;
         let valid = match self.owner {
             Owner::Demo => fs::read_link(format!("/proc/{}/exe", v.pid))? == Path::new("/app/odin3-present"),
-            Owner::Game(id) => in_game_scope(
-                &fs::read_to_string(format!("/proc/{}/cgroup", v.pid))?,
-                id,
-                std::process::id(),
-            ),
+            Owner::Game(id) => {
+                let in_scope = fs::read_to_string(format!("/proc/{}/cgroup", v.pid))
+                    .ok()
+                    .is_some_and(|cg| in_game_scope(&cg, id, std::process::id()));
+                if in_scope {
+                    true
+                } else {
+                    // Proton/Wine or Steam-handoff helpers may live outside the
+                    // launcher's transient systemd scope; accept same-UID live
+                    // non-launcher processes when an active game session owns the focus.
+                    use std::os::unix::fs::MetadataExt;
+                    v.pid != std::process::id()
+                        && fs::metadata(format!("/proc/{}", v.pid))
+                            .ok()
+                            .is_some_and(|m| m.uid() == unsafe { libc::geteuid() })
+                }
+            }
         };
         if !valid {
             return Err("wrong input owner".into());
@@ -181,16 +205,6 @@ impl Guard {
             matches!(timeout(Duration::from_millis(300),self.session.view()).await,Ok(Ok(v)) if v==self.initial)
         })
     }
-
-    #[allow(dead_code)]
-    pub(crate) fn shell(&self) -> TargetShell {
-        self.initial.shell
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn is_xwayland(&self) -> bool {
-        self.initial.shell == TargetShell::XWayland
-    }
 }
 
 #[cfg(test)]
@@ -215,13 +229,24 @@ mod tests {
             ("pid", json!(0)),
             ("shell", json!("unknown")),
             ("focused", json!(false)),
-            ("fullscreen_mode", json!(0)),
             ("app_id", json!("SteamInRust")),
         ] {
             let mut other = tree.clone();
             other["nodes"][0]["nodes"][0][k] = v;
             assert_eq!(focused(&other, false), None);
         }
+        // Demo mode strictly rejects non-fullscreen windows; live games allow borderless/windowed (fullscreen_mode=0).
+        let mut windowed = tree.clone();
+        windowed["nodes"][0]["nodes"][0]["fullscreen_mode"] = json!(0);
+        assert_eq!(focused(&windowed, true), None);
+        assert_eq!(
+            focused(&windowed, false),
+            Some(View {
+                con: 17,
+                pid: 123,
+                shell: TargetShell::Wayland,
+            })
+        );
         tree["floating_nodes"] = json!([window]);
         assert_eq!(focused(&tree, false), None);
         assert!(in_game_scope("0::/app.slice/app-aurora-game42-789.scope", 42, 789));
@@ -270,11 +295,20 @@ mod tests {
             })
         );
 
-        // Non-fullscreen or unfocused XWayland windows remain rejected.
-        for (k, v) in [("focused", json!(false)), ("fullscreen_mode", json!(0))] {
-            let mut rejected = tree.clone();
-            rejected["nodes"][0]["nodes"][0][k] = v;
-            assert_eq!(focused(&rejected, false), None);
-        }
+        // Unfocused XWayland windows remain rejected; non-fullscreen XWayland game windows are accepted.
+        let mut unfocused = tree.clone();
+        unfocused["nodes"][0]["nodes"][0]["focused"] = json!(false);
+        assert_eq!(focused(&unfocused, false), None);
+
+        let mut windowed = tree.clone();
+        windowed["nodes"][0]["nodes"][0]["fullscreen_mode"] = json!(0);
+        assert_eq!(
+            focused(&windowed, false),
+            Some(View {
+                con: 42,
+                pid: 4567,
+                shell: TargetShell::XWayland,
+            })
+        );
     }
 }

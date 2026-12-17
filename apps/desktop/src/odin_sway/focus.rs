@@ -837,6 +837,123 @@ fn scene<'a>(v: &'a Value, mut workspace: Option<&'a Value>, found: &mut Vec<(&'
 #[path = "focus/split.rs"]
 pub(super) mod split;
 
+/// Find the Sway container id (`con_id`) of the running game window in a
+/// `GET_TREE` response so dismissing an overlay/QAM/OSK restores focus back
+/// to the game instead of stranding Sway on an empty workspace.
+pub(crate) fn find_game_con_id(tree: &Value, launcher_pid: u32, app_id: Option<u32>) -> Option<u64> {
+    fn walk(
+        node: &Value,
+        launcher_pid: u32,
+        wanted_class: Option<&str>,
+        best_exact: &mut Option<u64>,
+        best_fs: &mut Option<u64>,
+        best_any: &mut Option<u64>,
+    ) {
+        let is_window = matches!(node["type"].as_str(), Some("con" | "floating_con"))
+            && matches!(node["shell"].as_str(), Some("xdg_shell" | "xwayland"))
+            && node["app_id"] != "SteamInRust"
+            && !is_placeholder_surface(node);
+        if is_window
+            && let Some(con_id) = node["id"].as_u64().filter(|&id| id > 0 && id <= i32::MAX as u64)
+            && let Some(pid) = node["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).filter(|&p| p > 1)
+            && pid != launcher_pid
+        {
+            if let Some(class) = wanted_class
+                && node["window_properties"]["class"].as_str() == Some(class)
+                && best_exact.is_none()
+            {
+                *best_exact = Some(con_id);
+            }
+            if matches!(node["fullscreen_mode"].as_u64(), Some(1 | 2)) && best_fs.is_none() {
+                *best_fs = Some(con_id);
+            }
+            if best_any.is_none() {
+                *best_any = Some(con_id);
+            }
+        }
+        for list in ["nodes", "floating_nodes"] {
+            for child in node[list].as_array().into_iter().flatten() {
+                walk(child, launcher_pid, wanted_class, best_exact, best_fs, best_any);
+            }
+        }
+    }
+    let wanted_class = app_id.filter(|&id| id != 0).map(|id| format!("steam_app_{id}"));
+    let (mut exact, mut fs, mut any) = (None, None, None);
+    walk(tree, launcher_pid, wanted_class.as_deref(), &mut exact, &mut fs, &mut any);
+    exact.or(fs).or(any)
+}
+
+pub(crate) fn format_focus_con_id_cmd(con_id: u64) -> String {
+    format!("[con_id={con_id}] focus")
+}
+
+/// Restore Sway container focus to the running game's `con_id` via Sway IPC
+/// (`GET_TREE` + `RUN_COMMAND [con_id=<id>] focus`). Non-blocking bounded I/O.
+#[cfg(target_os = "linux")]
+pub(crate) fn restore_game_focus_via_sway(app_id: Option<u32>) -> bool {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    const MAGIC: &[u8; 6] = b"i3-ipc";
+    const RUN_COMMAND: u32 = 0;
+    const GET_TREE: u32 = 4;
+
+    let Ok(sock_path) = std::env::var("SWAYSOCK") else {
+        return false;
+    };
+    if sock_path.is_empty() {
+        return false;
+    }
+    let Ok(mut stream) = UnixStream::connect(&sock_path) else {
+        return false;
+    };
+    let timeout = Some(Duration::from_millis(250));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+
+    let send_recv = |s: &mut UnixStream, kind: u32, payload: &[u8]| -> Option<Vec<u8>> {
+        let mut hdr = [0u8; 14];
+        hdr[..6].copy_from_slice(MAGIC);
+        hdr[6..10].copy_from_slice(&(payload.len() as u32).to_ne_bytes());
+        hdr[10..14].copy_from_slice(&kind.to_ne_bytes());
+        s.write_all(&hdr).ok()?;
+        if !payload.is_empty() {
+            s.write_all(payload).ok()?;
+        }
+        s.flush().ok()?;
+        let mut rhdr = [0u8; 14];
+        s.read_exact(&mut rhdr).ok()?;
+        if &rhdr[..6] != MAGIC {
+            return None;
+        }
+        let len = u32::from_ne_bytes(rhdr[6..10].try_into().ok()?) as usize;
+        if len > 2 * 1024 * 1024 {
+            return None;
+        }
+        let mut body = vec![0u8; len];
+        s.read_exact(&mut body).ok()?;
+        Some(body)
+    };
+
+    let Some(tree_bytes) = send_recv(&mut stream, GET_TREE, &[]) else {
+        return false;
+    };
+    let Ok(tree) = serde_json::from_slice::<Value>(&tree_bytes) else {
+        return false;
+    };
+    let Some(con_id) = find_game_con_id(&tree, std::process::id(), app_id) else {
+        return false;
+    };
+    let cmd = format_focus_con_id_cmd(con_id);
+    let Some(reply_bytes) = send_recv(&mut stream, RUN_COMMAND, cmd.as_bytes()) else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&reply_bytes)
+        .ok()
+        .and_then(|v| v.as_array().and_then(|a| a.first()).and_then(|r| r["success"].as_bool()))
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 #[path = "focus/tests.rs"]
 mod tests;
@@ -1172,5 +1289,35 @@ mod robustness_tests {
             "rect": {"width": 800, "height": 600}, "geometry": {"width": 800, "height": 600}
         });
         assert_eq!(watch.select(&with_stranger, why, now), None);
+    }
+
+    #[test]
+    fn find_game_con_id_selects_running_game_and_skips_launcher_and_placeholders() {
+        let tree = json!({
+            "type": "root",
+            "nodes": [{
+                "type": "workspace",
+                "nodes": [
+                    {
+                        "id": 7, "pid": APP, "type": "con", "shell": "xdg_shell",
+                        "app_id": "SteamInRust", "fullscreen_mode": 0,
+                        "rect": {"width": 1920, "height": 1080}
+                    },
+                    {
+                        "id": 218, "pid": 203, "type": "con", "shell": "xwayland",
+                        "fullscreen_mode": 0, "rect": {"width": 1, "height": 1}
+                    },
+                    {
+                        "id": 512, "pid": 201, "type": "con", "shell": "xwayland",
+                        "fullscreen_mode": 1,
+                        "window_properties": {"class": "steam_app_553420"},
+                        "rect": {"width": 1920, "height": 1080}
+                    }
+                ]
+            }]
+        });
+        assert_eq!(find_game_con_id(&tree, APP, Some(553420)), Some(512));
+        assert_eq!(find_game_con_id(&tree, APP, None), Some(512));
+        assert_eq!(format_focus_con_id_cmd(512), "[con_id=512] focus");
     }
 }

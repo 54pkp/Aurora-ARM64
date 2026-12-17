@@ -728,6 +728,25 @@ fn apply(e: GameEvent) {
                 lock().post(GAME_RICH_PRESENCE_JOIN_REQUESTED, b.0);
             }
         }
+        GameEvent::GamepadTextInputDismissed { request_id, app_id, submitted, text } => {
+            crate::ifaces::finish_gamepad_text_input(
+                request_id,
+                app_id,
+                submitted,
+                submitted.then_some(text.as_str()),
+            );
+        }
+        GameEvent::FloatingGamepadTextInputDismissed { request_id } => {
+            let _ = crate::ifaces::finish_floating_gamepad_text_input(request_id);
+        }
+        GameEvent::GameOverlayActivated { active, user_initiated, app_id } => {
+            let mut g = lock();
+            let resolved = if app_id != 0 { app_id } else { g.app_id() };
+            g.post(
+                crate::state::cb::GAME_OVERLAY_ACTIVATED,
+                crate::state::game_overlay_activated(active, user_initiated, resolved),
+            );
+        }
     }
 }
 
@@ -748,5 +767,27 @@ mod tests {
         assert_eq!(find(&pairs, "name").map(String::as_str), Some("a"));
         set_pair(&mut pairs, "Name".into(), "b".into());
         assert_eq!(pairs.len(), 1);
+    }
+
+    #[test]
+    fn apply_posts_game_overlay_activated_callback() {
+        apply(GameEvent::GameOverlayActivated {
+            active: true,
+            user_initiated: true,
+            app_id: 553420,
+        });
+        let payload = {
+            let mut g = lock();
+            let pos = g
+                .queue
+                .iter()
+                .rposition(|(k, _)| *k == crate::state::cb::GAME_OVERLAY_ACTIVATED)
+                .expect("GameOverlayActivated_t queued");
+            g.queue.remove(pos).unwrap().1
+        };
+        assert_eq!(payload.len(), 12);
+        assert_eq!(payload[0], 1);
+        assert_eq!(payload[1], 1);
+        assert_eq!(u32::from_le_bytes(payload[4..8].try_into().unwrap()), 553420);
     }
 }

@@ -945,7 +945,10 @@ impl State {
                 self.group_member_search.insert(*group_id, results.clone());
             }
             // A developer attaching a game by hand: nothing to show.
-            Event::GameAttached { .. } | Event::GameOverlay { .. } => {}
+            Event::GameAttached { .. }
+            | Event::GameOverlay { .. }
+            | Event::GameTextInputOpen { .. }
+            | Event::GameTextInputDismiss { .. } => {}
             Event::GameLaunching { app_id } => {
                 self.launching = Some(*app_id);
             }

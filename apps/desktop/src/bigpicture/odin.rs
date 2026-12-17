@@ -14,6 +14,7 @@ pub(crate) mod controller_target;
 mod damage;
 mod gate;
 mod game_keyboard;
+pub(crate) use game_keyboard::SteamworksTextInputRequest;
 use crate::odin_sway::text_target::Owner;
 pub(crate) mod language_probe;
 mod pinyin_probe;
@@ -324,7 +325,7 @@ impl Drawer {
         self.events.clear();
     }
 
-    fn close(&mut self, submission: Option<String>) {
+    fn close(&mut self, submission: Option<game_keyboard::Submission>) -> Option<game_keyboard::SteamworksTextReply> {
         if self.trace { eprintln!("aurora-layer-step: close"); }
         self.drawer_opened_at = None;
         self.dirty = false;
@@ -335,23 +336,53 @@ impl Drawer {
         }
         self.revoke_input();
         reset_drawer_sheet_on_close(&mut self.sheet);
+        if submission.is_none()
+            && let Some(ed) = self.editor.as_mut()
+        {
+            ed.dismiss_from_game();
+        }
+        let reply = submission.as_ref().and_then(|s| s.steamworks_reply.clone());
+        let wayland_commit = submission.as_ref().and_then(|s| s.wayland_commit.clone());
+        let vkbd_commit = submission.as_ref().and_then(|s| s.virtual_keyboard_commit.clone());
         self.editor = None;
         self.closing = true;
         if let Some(rt) = &mut self.runtime {
-            if let Some(text) = submission {
+            if let Some(text) = wayland_commit {
                 self.warm = false;
                 if rt.host.commit_text(text) {
-                    return;
+                    return reply;
                 }
                 rt.host.close();
-                return;
+                return reply;
+            }
+            if let Some(text) = vkbd_commit {
+                self.warm = false;
+                if rt.host.commit_fallback_text(text) {
+                    return reply;
+                }
+                rt.host.close();
+                return reply;
             }
             if self.warm && rt.host.hide() {
-                return;
+                return reply;
             }
             self.warm = false;
             rt.host.close();
         }
+        reply
+    }
+
+    fn open_steamworks_keyboard(
+        main: &Context,
+        app: &SteamApp,
+        req: SteamworksTextInputRequest,
+        bridge_owned: bool,
+    ) -> std::io::Result<Self> {
+        let mut warm_pool = None;
+        let owner = Owner::Game(req.app_id);
+        let mut drawer = Self::open(main, app, Press::ToggleOsk, Some(owner), false, bridge_owned, &mut warm_pool)?;
+        drawer.editor = Some(game_keyboard::Editor::for_steamworks(req));
+        Ok(drawer)
     }
 
     fn open(
@@ -517,8 +548,18 @@ impl Drawer {
                     if let Some(editor) = &mut self.editor {
                         editor.change(status);
                         // A suspended output may never grant another frame to retire the keyboard.
-                        if status == odin_layer::text::Status::Lost {
-                            self.close(None);
+                        if status == odin_layer::text::Status::Lost && editor.label().is_none() {
+                            let sub = editor.take_submission();
+                            if let Some(reply) = self.close(sub) {
+                                app.client.send(client::Command::TextInputReply {
+                                    token: reply.token,
+                                    request_id: reply.request_id,
+                                    app_id: reply.app_id,
+                                    floating: reply.floating,
+                                    submitted: reply.submitted,
+                                    text: reply.text,
+                                });
+                            }
                         }
                         self.dirty = true;
                     }
@@ -858,7 +899,16 @@ impl Drawer {
         ) || label.is_none()
         {
             let submission = self.editor.as_mut().and_then(game_keyboard::Editor::take_submission);
-            self.close(submission);
+            if let Some(reply) = self.close(submission) {
+                app.client.send(client::Command::TextInputReply {
+                    token: reply.token,
+                    request_id: reply.request_id,
+                    app_id: reply.app_id,
+                    floating: reply.floating,
+                    submitted: reply.submitted,
+                    text: reply.text,
+                });
+            }
             return true;
         }
         if let Some(vp) = out.viewport_output.get(&ViewportId::ROOT)
@@ -1274,6 +1324,87 @@ impl ToastOverlay {
     }
 }
 
+pub(crate) fn open_game_keyboard_for_request(
+    app: &mut SteamApp,
+    main: &Context,
+    req: SteamworksTextInputRequest,
+) -> bool {
+    let app_id = req.app_id;
+    tracing::debug!(
+        app_id,
+        pid = req.pid,
+        request_id = req.request_id,
+        floating = req.floating,
+        "opening Steamworks game keyboard"
+    );
+    let bridge_owned = app.bigpicture.odin.controller.is_some();
+    if let Some(prev) = &mut app.bigpicture.odin.drawer {
+        let sub = prev.editor.as_mut().and_then(game_keyboard::Editor::take_submission);
+        if let Some(reply) = prev.close(sub) {
+            app.client.send(client::Command::TextInputReply {
+                token: reply.token,
+                request_id: reply.request_id,
+                app_id: reply.app_id,
+                floating: reply.floating,
+                submitted: reply.submitted,
+                text: reply.text,
+            });
+        }
+    }
+    match Drawer::open_steamworks_keyboard(main, app, req, bridge_owned) {
+        Ok(drawer) => {
+            if let Some(tl) = &mut app.bigpicture.odin.toast_layer
+                && !tl.closing
+            {
+                tl.close();
+            }
+            app.bigpicture.odin.drawer = Some(drawer);
+            app.bigpicture
+                .apply_focus_event(super::focus_arbitrator::FocusEvent::OpenOsk);
+            app.client.send(client::Command::OverlayActivated {
+                app_id,
+                active: true,
+                user_initiated: false,
+            });
+            main.request_repaint_of(ViewportId::ROOT);
+            true
+        }
+        Err(e) => {
+            eprintln!("aurora-layer: steamworks keyboard failed to start: {e}");
+            false
+        }
+    }
+}
+
+pub(crate) fn dismiss_game_keyboard_request(app: &mut SteamApp, request_id: u64) {
+    let matched = app
+        .bigpicture
+        .odin
+        .drawer
+        .as_ref()
+        .and_then(|d| d.editor.as_ref())
+        .is_some_and(|ed| ed.matches_steamworks_request(request_id));
+    if !matched {
+        return;
+    }
+    if let Some(drawer) = &mut app.bigpicture.odin.drawer {
+        if let Some(ed) = &mut drawer.editor {
+            ed.dismiss_from_game();
+        }
+        let _ = drawer.close(None);
+    }
+    app.bigpicture
+        .apply_focus_event(super::focus_arbitrator::FocusEvent::CloseTopOverlay);
+    if let Some(app_id) = app.bigpicture.focus_arbitrator.active_game_for_focus_restore() {
+        app.client.send(client::Command::OverlayActivated {
+            app_id,
+            active: false,
+            user_initiated: false,
+        });
+        let _ = crate::odin_sway::text_target::restore_game_focus_via_sway(Some(app_id));
+    }
+}
+
 pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     app.bigpicture.sync_input_tuning(
         app.prefs.bigpicture_swap_ab,
@@ -1555,6 +1686,19 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                         tl.close();
                     }
                     layer.drawer = Some(drawer);
+                    let focus_ev = match key {
+                        Press::Guide => super::focus_arbitrator::FocusEvent::OpenLeftMenu,
+                        Press::QuickAccess => super::focus_arbitrator::FocusEvent::OpenRightQam,
+                        _ => super::focus_arbitrator::FocusEvent::OpenOsk,
+                    };
+                    bp.apply_focus_event(focus_ev);
+                    if let Some(app_id) = bp.focus_arbitrator.overlay_active_for_game().or_else(|| playing.profile()) {
+                        app.client.send(client::Command::OverlayActivated {
+                            app_id,
+                            active: true,
+                            user_initiated: true,
+                        });
+                    }
                 }
                 Err(e) => {
                     eprintln!("aurora-layer: failed to start: {e}");
@@ -1582,6 +1726,21 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 && target != Playback::Idle
             {
                 layer.warm = retired.take_warm();
+            }
+            bp.apply_focus_event(super::focus_arbitrator::FocusEvent::CloseTopOverlay);
+            if let Some(app_id) = bp
+                .focus_arbitrator
+                .active_game_for_focus_restore()
+                .or_else(|| playing.profile())
+            {
+                app.client.send(client::Command::OverlayActivated {
+                    app_id,
+                    active: false,
+                    user_initiated: true,
+                });
+                if !probe {
+                    let _ = crate::odin_sway::text_target::restore_game_focus_via_sway(Some(app_id));
+                }
             }
             if bridge_owned
                 && let Some(bridge) = &mut layer.controller

@@ -478,6 +478,23 @@ pub enum Command {
     CartRemove { line_item_id: u64, ticket: Arc<()> },
     /// Community pages: Workshop items, guides, discussions, hub, achievements.
     Hub(hub::Request),
+    /// Reply to a game's `ISteamUtils::ShowGamepadTextInput` or
+    /// `ShowFloatingGamepadTextInput` request (`714` / `738`).
+    TextInputReply {
+        token: String,
+        request_id: u64,
+        app_id: AppId,
+        floating: bool,
+        submitted: bool,
+        text: String,
+    },
+    /// Notify a running game that the host overlay / QAM / Menu / OSK opened
+    /// or closed (`GameOverlayActivated_t`, `331`).
+    OverlayActivated {
+        app_id: AppId,
+        active: bool,
+        user_initiated: bool,
+    },
     LogOut,
 }
 
@@ -520,6 +537,20 @@ impl std::fmt::Debug for Command {
             Command::StopGame { app_id } => f.debug_struct("StopGame").field("app_id", app_id).finish(),
             Command::AttachGame { app_id, install_dir } => f.debug_struct("AttachGame").field("app_id", app_id).field("install_dir", install_dir).finish(),
             Command::JoinRunningGame { app_id, friend, connect } => f.debug_struct("JoinRunningGame").field("app_id", app_id).field("friend", friend).field("connect", connect).finish(),
+            Command::TextInputReply { request_id, app_id, floating, submitted, text, .. } => f
+                .debug_struct("TextInputReply")
+                .field("request_id", request_id)
+                .field("app_id", app_id)
+                .field("floating", floating)
+                .field("submitted", submitted)
+                .field("text_len", &text.len())
+                .finish(),
+            Command::OverlayActivated { app_id, active, user_initiated } => f
+                .debug_struct("OverlayActivated")
+                .field("app_id", app_id)
+                .field("active", active)
+                .field("user_initiated", user_initiated)
+                .finish(),
             Command::SendMessage { to, text } => f.debug_struct("SendMessage").field("to", to).field("text", text).finish(),
             Command::SendChatAttachment { recipient, .. } => f.debug_struct("SendChatAttachment").field("recipient", recipient).finish_non_exhaustive(),
             Command::InviteToLobby { owner: _, app_id, lobby, friend } => f.debug_struct("InviteToLobby").field("app_id", app_id).field("lobby", lobby).field("friend", friend).finish(),
@@ -736,6 +767,28 @@ pub enum Event {
     /// A game asked for Steam's overlay (see `ipc::protocol::Request::Overlay`
     /// for `dialog` and `target`): Aurora's overlay should open there.
     GameOverlay { app_id: AppId, dialog: String, target: String },
+    /// A running game requested the on-screen keyboard (`ShowGamepadTextInput`
+    /// or `ShowFloatingGamepadTextInput`).
+    GameTextInputOpen {
+        app_id: AppId,
+        token: String,
+        pid: u32,
+        request_id: u64,
+        floating: bool,
+        password: bool,
+        multiline: bool,
+        description: String,
+        char_max: u32,
+        existing_text: String,
+        rect: Option<(i32, i32, i32, i32)>,
+    },
+    /// A running game dismissed its active on-screen keyboard request.
+    GameTextInputDismiss {
+        app_id: AppId,
+        token: String,
+        pid: u32,
+        request_id: u64,
+    },
     /// Launch paused before a detected anti-cheat game uses the headless host.
     AntiCheatWarning { app_id: AppId, install_dir: PathBuf, args: LaunchArgs, skip_cloud: bool },
     SteamHandoffRequested { app_id: AppId, request_id: u64, reason: String, by_preference: bool },

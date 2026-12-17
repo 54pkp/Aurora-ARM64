@@ -3228,6 +3228,25 @@ async fn online(
                     let lobby = lobby_of(&connect);
                     st.ipc.push(app_id, crate::ipc::protocol::GameEvent::JoinRequested { lobby, friend, connect });
                 }
+                Some(Command::TextInputReply { token, request_id, app_id, floating, submitted, text }) => {
+                    let result = crate::ingame::TextInputResult {
+                        app_id,
+                        floating,
+                        submitted,
+                        text,
+                    };
+                    st.ipc.push_to(&token, result.into_ipc_event(request_id));
+                }
+                Some(Command::OverlayActivated { app_id, active, user_initiated }) => {
+                    st.ipc.push(
+                        app_id,
+                        crate::ipc::protocol::GameEvent::GameOverlayActivated {
+                            active,
+                            user_initiated,
+                            app_id,
+                        },
+                    );
+                }
                 Some(Command::AttachGame { app_id, install_dir }) => {
                     st.launched_dirs.insert(app_id, install_dir);
                     let token = st.ipc.register(app_id);
@@ -7117,6 +7136,40 @@ impl Online {
                 _sink(Event::GameOverlay { app_id, dialog, target });
                 let _ = reply.send(Reply::Ok);
             }
+            Request::TextInputOpen {
+                request_id,
+                kind,
+                input_mode,
+                line_mode,
+                description,
+                char_max,
+                existing_text,
+                rect,
+            } => {
+                _sink(Event::GameTextInputOpen {
+                    app_id,
+                    token,
+                    pid,
+                    request_id,
+                    floating: kind == crate::ipc::protocol::TextInputKind::Floating,
+                    password: input_mode == 1,
+                    multiline: line_mode == 1,
+                    description,
+                    char_max,
+                    existing_text,
+                    rect,
+                });
+                let _ = reply.send(Reply::Ok);
+            }
+            Request::TextInputDismiss { request_id } => {
+                _sink(Event::GameTextInputDismiss {
+                    app_id,
+                    token,
+                    pid,
+                    request_id,
+                });
+                let _ = reply.send(Reply::Ok);
+            }
             Request::GameInvite { friend, connect } => {
                 // Official clients drop invite markup from other clients; a
                 // steam://run link arrives as a normal, clickable message.
@@ -7266,6 +7319,8 @@ impl Online {
         let ui_language = crate::ipc::steam_ui_language().unwrap_or_else(|| "english".into());
         let languages = crate::game_language::for_runtime(self.apps.get(&app_id), language.as_deref(), Some(&ui_language));
         let me = self.personas.get(&self.me);
+        let odin_session = std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1");
+        let big_picture = odin_session || std::env::args().any(|a| a == "--big-picture");
         Session {
             app_id,
             steam_id: self.me,
@@ -7303,6 +7358,9 @@ impl Online {
             beta,
             stats: None,
             offline: self.link != Link::Online,
+            overlay_enabled: true,
+            big_picture,
+            steam_deck: odin_session,
         }
     }
 }
