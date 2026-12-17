@@ -221,6 +221,109 @@ fn create_interface(version: usize, err: usize) -> usize {
     p as usize
 }
 
+fn normalize_module_name(m: &str) -> String {
+    m.rsplit(['\\', '/']).next().unwrap_or_default().to_ascii_lowercase()
+}
+
+fn is_steamworks_module(name: &str) -> bool {
+    name.ends_with(".dll")
+        && (name.starts_with("steam_api")
+            || name.starts_with("gameoverlayrenderer")
+            || name.starts_with("steamclient")
+            || name.starts_with("lsteamclient"))
+}
+
+fn is_os_or_bridge_module(name: &str) -> bool {
+    if !name.ends_with(".dll") {
+        return false;
+    }
+    matches!(
+        name,
+        "ntdll.dll" | "kernelbase.dll" | "kernel32.dll" | "libwow64fex.dll" | "libarm64ecfex.dll"
+    ) || name.starts_with("wow64")
+        || name.starts_with("arm64ec")
+        || name.starts_with("fex")
+        || name.starts_with("wine")
+        || name.starts_with("xtajit")
+}
+
+/// Classify a captured stack trace for SteamStub / packer DRM.
+///
+/// Returns `Some(offending_caller)` when the call looks like a Steam DRM
+/// wrapper (a PE module calling `CreateInterface` without any Steamworks DLL
+/// on the stack, or unmapped code on native 64-bit Windows), and `None` for
+/// normal Steamworks calls or ambiguous Wine/Proton/FEX/32-bit unwinds.
+fn classify_steam_drm_caller(
+    ours: Option<&str>,
+    frames: &[Option<String>],
+    is_wine: bool,
+    is_64bit: bool,
+) -> Option<String> {
+    let ours_norm = ours.map(normalize_module_name);
+    let non_ours: Vec<Option<String>> = frames
+        .iter()
+        .filter_map(|frame| match frame {
+            Some(m) => {
+                let norm = normalize_module_name(m);
+                if ours_norm.as_deref() == Some(norm.as_str()) {
+                    None
+                } else {
+                    Some(Some(norm))
+                }
+            }
+            None => Some(None),
+        })
+        .collect();
+
+    // Any Steamworks DLL anywhere on the stack indicates a normal Steam API call.
+    if non_ours.iter().any(|f| f.as_deref().is_some_and(is_steamworks_module)) {
+        return None;
+    }
+
+    // Skip OS / Wine / FEX-EMU bridge DLLs to locate the first real caller frame.
+    let first_caller = non_ours.iter().find(|frame| match frame {
+        Some(name) => !is_os_or_bridge_module(name),
+        None => true,
+    });
+
+    match first_caller {
+        // Code mapped by hand (SteamStub's loader). On 32-bit without frame
+        // pointers, or under Wine/Proton (e.g. ARM64 FEX-EMU JIT/thunk frames),
+        // stack walks can land outside any PE module, so never restart on a guess.
+        Some(None) => {
+            if is_64bit && !is_wine {
+                Some("code outside any module".to_owned())
+            } else {
+                None
+            }
+        }
+        // A real PE module (e.g. game.exe or packer.dll) with no Steamworks DLL on stack.
+        Some(Some(real_pe)) => Some(real_pe.clone()),
+        // Couldn't tell: never restart a game on a guess.
+        None => None,
+    }
+}
+
+fn format_stack_frames(ours: Option<&str>, frames: &[Option<String>]) -> String {
+    let ours_norm = ours.map(normalize_module_name);
+    frames
+        .iter()
+        .filter_map(|frame| match frame {
+            Some(m) => {
+                let norm = normalize_module_name(m);
+                if ours_norm.as_deref() == Some(norm.as_str()) {
+                    None
+                } else {
+                    Some(norm)
+                }
+            }
+            None => Some("<unmapped>".to_owned()),
+        })
+        .take(8)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Games reach Steam through steam_api. CreateInterface called from anywhere
 /// else at startup is Steam's DRM wrapper (SteamStub, or a packer carrying
 /// it, like PRAGMATA's) checking for Valve's client: it would show
@@ -235,22 +338,34 @@ fn steam_drm_check(version: usize) {
     if !cfg!(windows) || since_load > std::time::Duration::from_secs(60) || SENT.load(Ordering::Relaxed) {
         return;
     }
-    let caller = crate::win::caller_module();
-    let drm = match &caller {
-        // Valve's own libraries: a normal start.
-        Some(Some(m)) => !(m.starts_with("steam_api") || m.starts_with("gameoverlayrenderer") || m.starts_with("steamclient")),
-        // Code mapped by hand (SteamStub's loader). 32-bit stack walks can go
-        // astray without frame pointers, so only trust this on 64-bit.
-        Some(None) => cfg!(target_pointer_width = "64"),
-        // Couldn't tell: never restart a game on a guess.
-        None => false,
-    };
-    if !drm || SENT.swap(true, Ordering::Relaxed) {
+    let (ours, frames) = crate::win::caller_modules();
+    let is_wine = crate::win::running_under_wine();
+    let is_64bit = cfg!(target_pointer_width = "64");
+    let offender = classify_steam_drm_caller(ours.as_deref(), &frames, is_wine, is_64bit);
+    let debug_ipc = debug_ipc_enabled();
+    if !debug_ipc && offender.is_none() {
         return;
     }
-    let name = unsafe { std::ffi::CStr::from_ptr(version as *const c_char) }.to_string_lossy().into_owned();
-    let from = caller.flatten().unwrap_or_else(|| "code outside any module".into());
-    log!("Steam DRM: {name} asked for from {from}");
+    let name = if version == 0 {
+        "<null>".to_owned()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(version as *const c_char) }.to_string_lossy().into_owned()
+    };
+    let stack = format_stack_frames(ours.as_deref(), &frames);
+    if debug_ipc {
+        logfile::debug_ipc(format_args!(
+            "steam_drm_check({name}): drm={} offender={} wine={is_wine} 64bit={is_64bit} stack=[{stack}]",
+            offender.is_some(),
+            offender.as_deref().unwrap_or("<none>"),
+        ));
+    }
+    let Some(from) = offender else {
+        return;
+    };
+    if SENT.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    log!("Steam DRM: {name} asked for from {from} (wine={is_wine}, stack=[{stack}])");
     std::thread::spawn(|| crate::ipc::request(crate::protocol::Request::SteamDrm));
 }
 
@@ -353,5 +468,126 @@ mod tests {
         let null_ptr = create_interface(unknown.as_ptr() as usize, (&mut err_fail as *mut i32) as usize);
         assert_eq!(null_ptr, 0);
         assert_eq!(err_fail, 1, "IFACE_FAILED (1) must be written to *pReturnCode on failure");
+    }
+
+    fn s(v: &str) -> Option<String> {
+        Some(v.to_owned())
+    }
+
+    #[test]
+    fn steam_drm_normal_steam_api64_caller_is_allowed() {
+        let frames = [
+            s("steamclient64.dll"),
+            s("C:\\Game\\Steam_API64.DLL"),
+            s("game.exe"),
+        ];
+        assert_eq!(
+            classify_steam_drm_caller(Some("steamclient64.dll"), &frames, false, true),
+            None
+        );
+        assert_eq!(
+            classify_steam_drm_caller(Some("steamclient64.dll"), &frames, true, true),
+            None
+        );
+    }
+
+    #[test]
+    fn steam_drm_bridge_and_trampoline_frames_before_steam_api_are_allowed() {
+        let frames = [
+            s("steamclient64.dll"),
+            s("ntdll.dll"),
+            s("libwow64fex.dll"),
+            s("libarm64ecfex.dll"),
+            None,
+            s("steam_api64.dll"),
+            s("tunic.exe"),
+        ];
+        assert_eq!(
+            classify_steam_drm_caller(Some("steamclient64.dll"), &frames, true, true),
+            None
+        );
+        assert_eq!(
+            classify_steam_drm_caller(Some("steamclient64.dll"), &frames, false, true),
+            None
+        );
+    }
+
+    #[test]
+    fn steam_drm_wine_64bit_unmapped_only_unwind_is_not_drm() {
+        let frames = [
+            s("steamclient64.dll"),
+            s("ntdll.dll"),
+            s("libwow64fex.dll"),
+            None,
+            None,
+        ];
+        assert_eq!(
+            classify_steam_drm_caller(Some("steamclient64.dll"), &frames, true, true),
+            None
+        );
+    }
+
+    #[test]
+    fn steam_drm_native_64bit_unmapped_caller_is_drm() {
+        let frames = [s("steamclient64.dll"), None];
+        assert_eq!(
+            classify_steam_drm_caller(Some("steamclient64.dll"), &frames, false, true),
+            Some("code outside any module".to_owned())
+        );
+    }
+
+    #[test]
+    fn steam_drm_32bit_unmapped_caller_is_not_drm() {
+        let frames = [s("steamclient.dll"), None];
+        assert_eq!(
+            classify_steam_drm_caller(Some("steamclient.dll"), &frames, false, false),
+            None
+        );
+        assert_eq!(
+            classify_steam_drm_caller(Some("steamclient.dll"), &frames, true, false),
+            None
+        );
+    }
+
+    #[test]
+    fn steam_drm_pe_backed_stub_or_packer_triggers_on_native_and_wine() {
+        let game_frames = [s("steamclient64.dll"), s("ntdll.dll"), s("game.exe")];
+        assert_eq!(
+            classify_steam_drm_caller(Some("steamclient64.dll"), &game_frames, false, true),
+            Some("game.exe".to_owned())
+        );
+        assert_eq!(
+            classify_steam_drm_caller(Some("steamclient64.dll"), &game_frames, true, true),
+            Some("game.exe".to_owned())
+        );
+
+        let packer_frames = [
+            s("steamclient64.dll"),
+            s("kernelbase.dll"),
+            s("libarm64ecfex.dll"),
+            s("packer.dll"),
+            s("game.exe"),
+        ];
+        assert_eq!(
+            classify_steam_drm_caller(Some("steamclient64.dll"), &packer_frames, false, true),
+            Some("packer.dll".to_owned())
+        );
+        assert_eq!(
+            classify_steam_drm_caller(Some("steamclient64.dll"), &packer_frames, true, true),
+            Some("packer.dll".to_owned())
+        );
+    }
+
+    #[test]
+    fn steam_drm_fexgame_exe_is_not_skipped_as_fex_bridge_dll() {
+        let frames = [s("steamclient64.dll"), s("fexgame.exe")];
+        assert_eq!(
+            classify_steam_drm_caller(Some("steamclient64.dll"), &frames, false, true),
+            Some("fexgame.exe".to_owned())
+        );
+        assert_eq!(
+            classify_steam_drm_caller(Some("steamclient64.dll"), &frames, true, true),
+            Some("fexgame.exe".to_owned())
+        );
     }
 }
