@@ -24,10 +24,55 @@ publish = false
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 zbus = { version = "5", default-features = false, features = ["tokio", "p2p"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+i18n = { path = "stubs/i18n" }
+client = { path = "stubs/client" }
+
+[dev-dependencies]
+tempfile = "3"
+"""
+
+STUB_I18N_TOML = """\
+[package]
+name = "i18n"
+version = "0.0.0"
+edition = "2024"
+"""
+
+STUB_I18N_LIB = """\
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lang {
+    English,
+    SimplifiedChinese,
+}
+"""
+
+STUB_CLIENT_TOML = """\
+[package]
+name = "client"
+version = "0.0.0"
+edition = "2024"
+"""
+
+STUB_CLIENT_LIB = """\
+pub mod store {
+    pub fn config_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join("odin3-resume-probe-config")
+    }
+}
 """
 
 PROBE = r"""
 #![allow(dead_code)]
+mod bigpicture {
+    pub(crate) mod system {
+        pub(crate) mod armada_power;
+        pub(crate) mod display_ergonomics;
+        pub(crate) mod panel_refresh;
+    }
+}
 mod odin_resume;
 
 use futures_util::StreamExt;
@@ -342,6 +387,18 @@ def main():
         shutil.copyfile(ROOT / "Cargo.lock", project / "Cargo.lock")
         shutil.copyfile(DESKTOP / "odin_resume.rs", src / "odin_resume.rs")
         shutil.copytree(DESKTOP / "odin_resume", src / "odin_resume")
+        system_dst = src / "bigpicture" / "system"
+        system_dst.mkdir(parents=True)
+        for name in ("armada_power.rs", "display_ergonomics.rs", "panel_refresh.rs"):
+            shutil.copyfile(DESKTOP / "bigpicture" / "system" / name, system_dst / name)
+        for stub_name, toml_text, lib_text in (
+            ("i18n", STUB_I18N_TOML, STUB_I18N_LIB),
+            ("client", STUB_CLIENT_TOML, STUB_CLIENT_LIB),
+        ):
+            stub_src = project / "stubs" / stub_name / "src"
+            stub_src.mkdir(parents=True)
+            (stub_src.parent / "Cargo.toml").write_text(toml_text, encoding="utf-8")
+            (stub_src / "lib.rs").write_text(lib_text, encoding="utf-8")
         (src / "lib.rs").write_text(PROBE, encoding="utf-8")
         subprocess.run(
             [
