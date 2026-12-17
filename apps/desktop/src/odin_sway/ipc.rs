@@ -834,9 +834,9 @@ async fn correct<F: Fn(u32) -> Option<Process>, S: AsyncRead + AsyncWrite + Unpi
     #[cfg(test)]
     eprintln!("focus probe correction");
     let ok = match reason {
-        Reason::XwaylandGame { .. } => fullscreen_borderless(commands, target).await?,
+        Reason::XwaylandGame { .. } | Reason::RefocusGame { .. } => fullscreen_borderless(commands, target).await?,
         Reason::SteamHandoffGame { .. } => focus_fullscreen_borderless(commands, target).await?,
-        Reason::Console { .. } | Reason::Return { .. } | Reason::RefocusGame { .. } => fullscreen(commands, target).await?,
+        Reason::Console { .. } | Reason::Return { .. } => fullscreen(commands, target).await?,
     };
     if !ok {
         eprintln!("aurora-sway: game no longer eligible");

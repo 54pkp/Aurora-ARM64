@@ -3926,6 +3926,7 @@ pub(crate) fn diagnose_launch_steam_api_init(app: &OwnedApp, install_dir: &Path)
 /// `SteamClientDll64` (for 64-bit / unknown) or `SteamClientDll` (for 32-bit)
 /// registry value strictly inside `[Software\\Valve\\Steam\\ActiveProcess]`
 /// so `PROTON_DISABLE_LSTEAMCLIENT=1` can safely hand off to Aurora's staged DLL.
+#[cfg_attr(all(windows, not(test)), allow(dead_code))]
 pub(crate) fn user_reg_knows_client(reg_text: &str, is64: Option<bool>) -> bool {
     const ACTIVE_PROCESS_SECTION: &str = "Software\\\\Valve\\\\Steam\\\\ActiveProcess";
     let has_non_empty = |key: &str| {

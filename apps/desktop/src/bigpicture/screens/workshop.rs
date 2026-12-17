@@ -554,7 +554,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         ui.ctx().request_repaint();
         return 0.0;
     }
-    y += 78.0 * s;
+    y += row_h + (14.0 * s).max(8.0);
     if access == AccessState::Unauthenticated {
         caption(ui, f, &mut y, t!("Sign in to view Workshop activity."));
         return y - top + 24.0 * s;
@@ -679,7 +679,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     activated = Some(anchor);
                 }
             }
-            y += 74.0 * s;
+            y += row_h + (10.0 * s).max(6.0);
         }
         return finish_list(bp, activated, f.now, y - top + 24.0 * s);
     }

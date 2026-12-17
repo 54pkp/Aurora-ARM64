@@ -368,6 +368,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     }
     if let Some(update) = update {
         let row_h = (54.0 * s).max(44.0);
+        let step = row_h + (10.0 * s).max(6.0);
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         let update_id = Id::unique(("language-update", id, &update.language, update.target_build));
         let already_focused = bp.focus.current == Some(update_id);
@@ -393,15 +394,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
                     Ok(target) => selected.target = Some(target),
                     Err(error) => {
                         f.actions.push(extensions::Action::Toast(crate::builtin::library::install_storage::message(error).into()));
-                        return y - top + 64.0 * s;
+                        return y - top + step;
                     }
                 }
                 selected
             };
             bp.open(Page::LanguageUpdate(update), f.now);
-            return y - top + 64.0 * s;
+            return y - top + step;
         }
-        y += 64.0 * s;
+        y += step;
     }
     let installed = bp.manage.installed_language.clone();
     for code in std::iter::once("").chain(options.iter().map(String::as_str)) {

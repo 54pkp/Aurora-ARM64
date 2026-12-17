@@ -2607,6 +2607,11 @@ fn count_badge(p: &egui::Painter, theme: &Theme, pos: egui::Pos2, align: Align2,
     paint::badge(p, pos, align, &label, s, theme.accent, theme.on_accent)
 }
 
+fn qam_banner_top(tabs_bottom: f32, pane_bottom: f32, s: f32, steam_skin: bool) -> f32 {
+    let gap = if steam_skin { 12.0 * s } else { 24.0 * s };
+    (tabs_bottom + gap).min(pane_bottom)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2983,6 +2988,7 @@ fn friend_rows_cache_sorts_in_game_and_unread_without_rebuilding_on_unchanged_st
     assert_ne!(cache.fingerprint, fp1);
 }
 
+#[cfg(test)]
 #[test]
 fn s04_10_perf_profile_app_falls_back_to_game_detail_and_manage_pages() {
     // Running game takes priority over any viewed page.
@@ -2995,6 +3001,7 @@ fn s04_10_perf_profile_app_falls_back_to_game_detail_and_manage_pages() {
     assert_eq!(perf_profile_app(None, &Page::Tab(Tab::Home)), None);
 }
 
+#[cfg(test)]
 #[test]
 fn toggling_night_mode_preserves_use_schedule_flag() {
     let mut cfg = NightModeConfig {
@@ -3011,11 +3018,7 @@ fn toggling_night_mode_preserves_use_schedule_flag() {
     assert!(cfg.use_schedule, "toggling Night Mode off must preserve use_schedule");
 }
 
-fn qam_banner_top(tabs_bottom: f32, pane_bottom: f32, s: f32, steam_skin: bool) -> f32 {
-    let gap = if steam_skin { 12.0 * s } else { 24.0 * s };
-    (tabs_bottom + gap).min(pane_bottom)
-}
-
+#[cfg(test)]
 #[test]
 fn odin_refresh_and_armada_commands_never_emit_forbidden_npu_writes() {
     for rate in [OdinRefreshRate::Hz60, OdinRefreshRate::Hz120] {
@@ -3030,6 +3033,7 @@ fn odin_refresh_and_armada_commands_never_emit_forbidden_npu_writes() {
     }
 }
 
+#[cfg(test)]
 #[test]
 fn steam_qam_banner_top_gives_12s_clearance_below_header() {
     let s = 2.07_f32;

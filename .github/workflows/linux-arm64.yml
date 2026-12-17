@@ -47,6 +47,7 @@ jobs:
       - name: Install Rust MSVC targets for odin-standalone guest DLLs
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
           rustup target add --toolchain stable-x86_64-pc-windows-msvc x86_64-pc-windows-msvc i686-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
@@ -56,15 +57,18 @@ jobs:
       - name: Build odin-standalone guest steamclient DLL pair
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo build --release --locked --lib -p steamclient --no-default-features --features odin-standalone --target x86_64-pc-windows-msvc --target i686-pc-windows-msvc
       - name: Verify odin-standalone loopback invariants
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo test --release --locked --lib -p steamclient --no-default-features --features odin-standalone --target x86_64-pc-windows-msvc -- odin_guest_accepts_only_the_host_loopback_format state::tests::api_call_
           cargo test --release --locked --lib -p steamclient --no-default-features --features odin-standalone --target i686-pc-windows-msvc -- odin_guest_accepts_only_the_host_loopback_format state::tests::api_call_
       - name: Verify PE headers and stage odin-standalone guest DLL pair
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           @'
           import hashlib, importlib.util, shutil
           from pathlib import Path
@@ -179,7 +183,7 @@ jobs:
       - name: Compile Aurora and Linux helpers
         run: cargo build --release --locked -p aurora -p vk_overlay -p html_shim -p html_helper
       - name: Download verified odin-standalone guest DLL pair
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: odin3-steamclient-guest
           path: ${{ runner.temp }}/odin3-guest-pair

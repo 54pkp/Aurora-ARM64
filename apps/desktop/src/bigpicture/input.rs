@@ -1192,13 +1192,16 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         state.update_sample(sample, &mut presses);
                         if !active {
                             // Keep Guide edges/chords for background wake, but
-                            // never arm a direction timer in a hidden window.
+                            // never arm a direction or chord timer in a hidden window.
                             state.dpad = [false; 4];
                             state.stick = [false; 4];
                             state.next = [None; 4];
                             state.repeat_count = [0; 4];
                             state.scroll_dir = 0;
                             state.next_scroll = None;
+                            state.guide_b_deadline = None;
+                            state.guide_ls_dir = 0;
+                            state.next_guide_ls = None;
                         }
                     }
                     if !active {
@@ -1284,9 +1287,11 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     return;
                 }
             }
-            for chord in state.due_chords(now) {
-                if !send(PadEvent::Press(chord)) {
-                    return;
+            if active {
+                for chord in state.due_chords(now) {
+                    if !send(PadEvent::Press(chord)) {
+                        return;
+                    }
                 }
             }
         }

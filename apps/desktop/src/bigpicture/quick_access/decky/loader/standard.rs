@@ -198,6 +198,15 @@ impl HostSafetyPolicy {
         }
         Access::Confirm
     }
+
+    /// Known side-effecting getters that must not be silently promoted through
+    /// the static reviewed-reads table without explicit session trust.
+    fn is_non_readonly_getter(plugin_name: &str, method: &str) -> bool {
+        matches!(
+            (plugin_name, method),
+            ("LSFG-VK + SGSR", "get_panel_state") | ("Armada Control", "get_initial_config")
+        )
+    }
 }
 
 /// Format RPC arguments for native review with a 64 KiB cap (replacing the
@@ -458,6 +467,7 @@ impl Session {
             && args.is_empty()
             && !super::super::redaction::is_outbound_report_method(method)
             && !super::super::redaction::is_update_or_upgrade_method(method)
+            && !HostSafetyPolicy::is_non_readonly_getter(&plugin.name, method)
             && self
                 .reads
                 .iter()

@@ -408,6 +408,7 @@ impl Overlay {
     /// Drain queued in-game Odin actions received via Sway IPC (`binding` / `tick`),
     /// such as `Press::Guide`, `Press::QuickAccess`, `Press::ToggleOsk`, and
     /// drawer-only navigation ticks.
+    #[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "aarch64"))), allow(dead_code))]
     pub(crate) fn drain_sway_odin_presses(&mut self) -> Vec<crate::bigpicture::input::Press> {
         #[cfg(target_os = "linux")]
         {
@@ -421,6 +422,7 @@ impl Overlay {
     }
 
     /// Whether any Sway IPC Odin action is queued for `bigpicture::odin::logic`.
+    #[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "aarch64"))), allow(dead_code))]
     pub(crate) fn has_sway_odin_presses(&self) -> bool {
         #[cfg(target_os = "linux")]
         {

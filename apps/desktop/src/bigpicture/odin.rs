@@ -1448,7 +1448,11 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         if !want_toast_layer && !tl.closing {
             tl.close();
         }
+        let closing = tl.closing;
         if !tl.draw(main, app) {
+            if !closing {
+                layer.toast_retry.on_failure(Instant::now());
+            }
             layer.toast_layer = None;
         }
     }

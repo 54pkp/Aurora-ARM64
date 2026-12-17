@@ -1049,6 +1049,19 @@ pub fn set_sink_mute(sink_id: &str, muted: bool) -> Result<ArgvCommand, AudioCom
     })
 }
 
+/// Build a safe argv command to mute or unmute a capture source (microphone).
+pub fn set_source_mute(source_id: &str, muted: bool) -> Result<ArgvCommand, AudioCommandError> {
+    let id = validate_audio_target_id(source_id)?;
+    Ok(ArgvCommand {
+        program: "pactl".into(),
+        args: vec![
+            "set-source-mute".into(),
+            id.into(),
+            if muted { "1" } else { "0" }.into(),
+        ],
+    })
+}
+
 /// Build a safe argv command to set microphone/source gain clamped to `0..=150%`.
 pub fn set_source_gain_clamped(
     source_id: &str,
@@ -1444,6 +1457,9 @@ Sink Input #203
 
         let mute = set_sink_mute("46", true).unwrap();
         assert_eq!(mute.args, vec!["set-sink-mute", "46", "1"]);
+
+        let src_mute = set_source_mute("alsa_input.mic", true).unwrap();
+        assert_eq!(src_mute.args, vec!["set-source-mute", "alsa_input.mic", "1"]);
 
         let gain = set_source_gain_clamped("alsa_input.mic", 190).unwrap();
         assert_eq!(gain.args, vec!["set-source-volume", "alsa_input.mic", "150%"]);

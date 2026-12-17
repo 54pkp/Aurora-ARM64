@@ -1376,27 +1376,53 @@ impl BigPicture {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             #[cfg(target_os = "linux")]
-            for cmd in system::clock_recovery::build_recovery_ladder_commands() {
-                let _ = std::process::Command::new(&cmd.program)
-                    .args(&cmd.args)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-            }
+            let ntp_ok = {
+                let mut ok = false;
+                for cmd in system::clock_recovery::build_recovery_ladder_commands() {
+                    if std::process::Command::new(&cmd.program)
+                        .args(&cmd.args)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success())
+                    {
+                        ok = true;
+                    }
+                }
+                ok
+            };
+            #[cfg(not(target_os = "linux"))]
+            let ntp_ok = false;
             let after = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(before);
-            let mut delta = i64::try_from(after.saturating_sub(before)).unwrap_or(0);
-            if delta <= 60 {
+            let step = after.abs_diff(before);
+            let mut delta = i64::try_from(step).unwrap_or(i64::MAX);
+            let mut probe_aligned = false;
+            if step <= 60 {
                 // Fallback: probe plain-HTTP `Date:` header (works even when TLS certs are not yet valid).
                 let cfg = system::clock_recovery::PlainHttpDateProbeConfig::default();
                 if let Some(net_utc) = probe_plain_http_date_utc(&cfg) {
                     let skew = i128::from(net_utc) - i128::from(after);
-                    delta = skew.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+                    let skew_i64 = skew.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+                    if skew_i64.saturating_abs() <= 60 {
+                        probe_aligned = true;
+                    } else {
+                        delta = skew_i64;
+                    }
                 }
             }
-            let _ = tx.send(Ok(delta.abs().max(61)));
+            let outcome = if step > 60 {
+                Ok(delta.saturating_abs().max(61))
+            } else if delta.saturating_abs() > 60 {
+                Err("system clock is still skewed; NTP sync did not step the clock".to_owned())
+            } else if ntp_ok || probe_aligned {
+                Ok(61)
+            } else {
+                Err("clock sync did not reach NTP or HTTP Date".to_owned())
+            };
+            let _ = tx.send(outcome);
             wake_ctx.request_repaint();
         });
         ctx.request_repaint();
@@ -2104,7 +2130,12 @@ impl BigPicture {
                     }
                     Press::ToggleMagnifier => {
                         self.magnifier_active = !self.magnifier_active;
-                        ctx.set_zoom_factor(if self.magnifier_active { 1.5 } else { 1.0 });
+                        let base_zoom = app.prefs.zoom.clamp(0.7, 2.0);
+                        ctx.set_zoom_factor(if self.magnifier_active {
+                            (base_zoom * 1.5).clamp(1.0, 2.5)
+                        } else {
+                            base_zoom
+                        });
                         nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
                     }
                     Press::ForceQuitPrompt => {

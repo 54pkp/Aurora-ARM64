@@ -270,17 +270,16 @@ impl Host {
                     }
                     Err(super::services::ServiceError::Unavailable) if method == "loopback_fetch" => {
                         let raw_url = args.get("url").and_then(Value::as_str).map(str::to_owned);
-                        let approved_port = args
-                            .get("approved_port")
-                            .and_then(Value::as_u64)
-                            .and_then(|p| u16::try_from(p).ok());
                         let plugin_name = plugin_for_hooks.clone();
                         Some(Box::pin(async move {
+                            const MAX_LOOPBACK_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
                             let Some(url) = raw_url else {
                                 return Err(t!("Cannot review this request"));
                             };
+                            // Never accept `approved_port` from untrusted plugin JS;
+                            // enforce procfs PluginLoader subtree ownership.
                             let (target, _) = tokio::task::spawn_blocking(move || {
-                                super::local_bridge::verify_plugin_loopback(&plugin_name, &url, approved_port)
+                                super::local_bridge::verify_plugin_loopback(&plugin_name, &url, None)
                             })
                             .await
                             .map_err(|_| t!("Aurora service unavailable"))?
@@ -293,13 +292,24 @@ impl Host {
                             };
                             let host = if target.host == "::1" { "[::1]" } else { target.host.as_str() };
                             let endpoint = format!("http://{host}:{}{}", target.port, target.path);
-                            let resp = http
+                            let mut resp = http
                                 .get(&endpoint)
                                 .send()
                                 .await
                                 .map_err(|_| t!("Aurora service unavailable"))?;
                             let status = resp.status().as_u16();
-                            let body = resp.text().await.map_err(|_| t!("Aurora service unavailable"))?;
+                            let mut bytes = Vec::new();
+                            while let Some(chunk) = resp
+                                .chunk()
+                                .await
+                                .map_err(|_| t!("Aurora service unavailable"))?
+                            {
+                                if bytes.len().saturating_add(chunk.len()) > MAX_LOOPBACK_RESPONSE_BYTES {
+                                    return Err(t!("Aurora service unavailable"));
+                                }
+                                bytes.extend_from_slice(&chunk);
+                            }
+                            let body = String::from_utf8_lossy(&bytes).into_owned();
                             Ok(json!({"status": status, "body": body}))
                         }))
                     }

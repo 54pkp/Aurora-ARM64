@@ -1362,9 +1362,7 @@ impl SteamApp {
                 Ok((mut manager, last_error)) => {
                     let mut st = self.themes.lock().unwrap();
                     if st.revision > 1 {
-                        if let Some(user_id) = st.manager.active_id.clone() {
-                            let _ = manager.activate(Some(&user_id));
-                        }
+                        let _ = manager.activate(st.manager.active_id.as_deref());
                     } else {
                         st.last_error = last_error;
                     }
@@ -2062,15 +2060,20 @@ impl SteamApp {
             let native = st.manager.uses_native_appearance();
             if !st.dirty && st.revision == self.synced_revision && !native && !st.hot_reload
                 && !self.prefs.hot_reload_themes && self.applied_theme.as_ref() == Some(&self.prefs.theme)
+                && self.bg_tex_pending.is_none() && self.logo_tex_pending.is_none()
                 && st.manager.resolved.as_ref().is_none_or(|theme| {
                     let want_wrap = if theme.background_fit == themes::BackgroundFit::Tile {
                         egui::TextureWrapMode::Repeat
                     } else {
                         egui::TextureWrapMode::ClampToEdge
                     };
-                    (theme.background_path.is_none()
-                        || self.bg_tex.as_ref().is_some_and(|(_, w, _)| *w == want_wrap))
-                        && (theme.logo_path.is_none() || self.logo_tex.is_some())
+                    theme.background_path.as_ref().is_none_or(|p| {
+                        self.bg_tex.as_ref().is_some_and(|(c, w, _)| c == p && *w == want_wrap)
+                            || self.bg_tex_failed.as_ref().is_some_and(|(fp, fw)| fp == p && *fw == want_wrap)
+                    }) && theme.logo_path.as_ref().is_none_or(|p| {
+                        self.logo_tex.as_ref().is_some_and(|(c, _, _)| c == p)
+                            || self.logo_tex_failed.as_ref().is_some_and(|(fp, _)| fp == p)
+                    })
                 })
             {
                 return;

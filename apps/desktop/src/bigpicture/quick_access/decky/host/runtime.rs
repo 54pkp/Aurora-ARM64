@@ -385,6 +385,14 @@ fn record_plugin_healthy(plugin_name: &str) {
     }
 }
 
+/// Reset per-plugin recovery backoff for the isolated `odin3-decky-host-check`
+/// harness, which exercises intentional fault cases sequentially against the
+/// same synthetic plugin name.
+#[allow(dead_code)]
+pub(super) fn clear_plugin_recovery(plugin_name: &str) {
+    record_plugin_healthy(plugin_name);
+}
+
 enum RequestTarget {
     Loader,
     Shortcut(shortcuts::Operation),

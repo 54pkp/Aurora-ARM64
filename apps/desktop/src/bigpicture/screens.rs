@@ -6714,9 +6714,17 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                         status: status_kind,
                         activity,
                         last_preview: None,
-                        unread_count: unread_n,
+                        unread_count: u32::try_from(unread_n).unwrap_or(u32::MAX),
                     });
                 }
+            } else {
+                entries.resize_with(section.members.len(), || ssv::FriendEntryView {
+                    name: String::new(),
+                    status: status_kind,
+                    activity: String::new(),
+                    last_preview: None,
+                    unread_count: 0,
+                });
             }
 
             let sec_layout = ssv::FriendSectionLayout {

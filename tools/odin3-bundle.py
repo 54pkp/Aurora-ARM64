@@ -233,12 +233,13 @@ def add(out, recorded, arg, prefix, dest, webkit=False, legacy_no_decky=False):
                     )
                     require(target.startswith("Aurora/webkit/"), "escaping WebKit link")
                 if is_aurora_guest:
+                    # Validate CI guest DLLs in the input Aurora archive, but keep
+                    # private bundle guest admission strictly opt-in via --client-evidence.
                     raw = archive.extractfile(member).read()
                     validate_guest_pe(raw, AURORA_GUEST_FILES[new.parts[1]])
                     guest_digests[new.parts[1]] = hashlib.sha256(raw).hexdigest()
-                    data = io.BytesIO(raw)
-                else:
-                    data = archive.extractfile(member) if member.isfile() else None
+                    continue
+                data = archive.extractfile(member) if member.isfile() else None
                 out.addfile(info, data)
                 recorded[new] = info
             if guest_digests:

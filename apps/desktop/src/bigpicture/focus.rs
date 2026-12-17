@@ -315,8 +315,13 @@ impl Focus {
             .unwrap_or((Id::NULL, bounds, 0.0, None));
         let reduced_motion = super::paint::is_reduced_motion_ctx(ui.ctx());
         if self.ring_spring_id == self.current {
-            // Same focused item scrolling or resizing in place: track 1:1 with zero lag.
-            self.ring_spring.snap_to(target_rect);
+            if self.ring_spring.is_animating() {
+                // Continue active glide toward the focused item (and retarget if scrolling shifts it).
+                self.ring_spring.set_target(target_rect, reduced_motion);
+            } else {
+                // Same settled focused item scrolling or resizing in place: track 1:1 with zero lag.
+                self.ring_spring.snap_to(target_rect);
+            }
         } else {
             self.ring_spring_id = self.current;
             self.ring_spring.set_target(target_rect, reduced_motion);

@@ -113,9 +113,10 @@ pub fn focus_ring(p: &Painter, t: &Theme, rect: Rect, r: f32, s: f32, glow: f32)
     }
     if is_steam_skin_ctx(p.ctx()) {
         let g = glow.clamp(0.0, 1.0);
-        let steam_r = radius(r.clamp(2.0 * s, 4.0 * s));
-        let inner_w = (1.25 * s).clamp(1.0, 2.0);
-        let ring_w = (2.0 * s).clamp(1.5, 3.5);
+        let safe_s = if s.is_finite() { s.max(0.1) } else { 1.0 };
+        let steam_r = radius(r.clamp(2.0 * safe_s, 4.0 * safe_s));
+        let inner_w = (1.25 * safe_s).clamp(1.0, 2.0);
+        let ring_w = (2.0 * safe_s).clamp(1.5, 3.5);
         p.rect_stroke(
             rect,
             steam_r,

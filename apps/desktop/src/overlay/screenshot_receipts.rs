@@ -152,6 +152,7 @@ fn validate_and_resolve_local_target(
 /// `steam_root` itself, such as `~/.steam/steam`), is a directory, and contains
 /// no symlink or non-directory component along `userdata/.../screenshots/`.
 /// `app_id == 0` is permitted for Big Picture UI screenshots.
+#[cfg(any(test, target_os = "linux"))]
 pub(super) fn validate_local_target(
     steam_root: &Path,
     account_id: u32,

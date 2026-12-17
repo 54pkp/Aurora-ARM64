@@ -4,9 +4,9 @@ use crate::builtin::{is_soundtrack_app, is_soundtrack_entry};
 use crate::odin_resume::{Input, InputStamp};
 use client::odin_storage::Selection;
 use local::odin_storage::{LibraryId, StorageError};
-use local::storage_breakdown::{
-    self, MovePreflightError, MovePreflightReport, TargetLibraryProbe,
-};
+use local::storage_breakdown::{self, MovePreflightError, MovePreflightReport};
+#[cfg(test)]
+use local::storage_breakdown::TargetLibraryProbe;
 use std::path::Path;
 
 const MOVE_MIN_SAFETY_MARGIN: u64 = 64 * 1024 * 1024;
@@ -106,6 +106,7 @@ fn preflight_error_label(error: StorageError) -> String {
     }
 }
 
+#[cfg(test)]
 fn run_move_preflight_with_probe(
     game: &model::InstalledGame,
     dest: &Path,

@@ -3393,7 +3393,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     let target = mute_src_id.unwrap_or_else(|| "@DEFAULT_AUDIO_SOURCE@".into());
                     spawn_wpctl_or_pactl(
                         f,
-                        audio_mixer::set_sink_mute(&target, muted),
+                        audio_mixer::set_source_mute(&target, muted),
                         Some(vec![
                             "set-mute".into(),
                             target,
@@ -4272,6 +4272,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let surface_col = f.t.surface;
     let surface_hover_col = f.t.surface_hover;
     let register_row = |bp: &mut BigPicture,
+                        child: &Ui,
                         rendered_rows: &mut Vec<(Id, f32, f32)>,
                         first_row: &mut Option<(Id, f32, f32)>,
                         reveal: &mut Option<(Id, f32, f32)>,
@@ -4282,7 +4283,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         let row_idx = rendered_rows.len();
         rendered_rows.push(bounds);
         first_row.get_or_insert(bounds);
-        let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
+        let hit = bp.focus.item(child, id, r, row_clip, Place::Bar);
         if hit.focused {
             bp.settings.last_row_index = Some(row_idx);
             *reveal = Some(bounds);
@@ -4517,7 +4518,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let h = compute_row_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some(), s);
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + 10.0 * s;
-                let (id, hit, shown) = register_row(bp, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
+                let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
                 if steam_skin && hit.focused != predicted_focus {
                     let (lc, nc) = toggle_colors(hit.focused);
                     label_col = lc;
@@ -4601,7 +4602,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let h = compute_row_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some(), s);
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + 10.0 * s;
-                let (id, hit, shown) = register_row(bp, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
+                let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
                 if steam_skin && hit.focused != predicted_focus {
                     let (lc, nc, vc, fc) = choice_colors(hit.focused);
                     label_col = lc;
@@ -4682,7 +4683,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let h = compute_row_height(label_g.size().y, 0.0, false, s);
                 let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                 y += h + 10.0 * s;
-                let (_, hit, shown) = register_row(bp, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
+                let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r);
                 if steam_skin && hit.focused != predicted_focus {
                     c = btn_color(hit.focused);
                     label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), c, room, 2);

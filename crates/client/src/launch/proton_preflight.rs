@@ -281,6 +281,7 @@ impl ToolPreflightError {
     /// Missing tool directory / entry binary errors use the pre-contracted
     /// template so desktop UI can extract `{name}` via
     /// [`missing_compat_tool_name`] and localize it in all 5 locales.
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn ui_message(&self) -> String {
         match self {
             Self::MissingToolDir { tool_name, .. }

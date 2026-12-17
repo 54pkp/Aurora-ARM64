@@ -2,6 +2,7 @@
 
 #![allow(clippy::upper_case_acronyms)]
 
+#[cfg(windows)]
 use std::ffi::c_void;
 
 #[cfg(windows)]
@@ -25,11 +26,12 @@ unsafe extern "system" {
     fn RegGetValueW(key: isize, sub: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut c_void, len: *mut u32) -> i32;
 }
 
-#[cfg(not(feature = "odin-standalone"))]
+#[cfg(all(windows, not(feature = "odin-standalone")))]
 const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
-#[cfg(not(feature = "odin-standalone"))]
+#[cfg(all(windows, not(feature = "odin-standalone")))]
 const RRF_RT_REG_SZ: u32 = 0x2;
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -51,6 +53,7 @@ pub fn reg_string(sub: &str, value: &str) -> Option<String> {
 
 #[cfg(not(feature = "odin-standalone"))]
 #[cfg(not(windows))]
+#[allow(dead_code)]
 pub fn reg_string(_sub: &str, _value: &str) -> Option<String> {
     None
 }
