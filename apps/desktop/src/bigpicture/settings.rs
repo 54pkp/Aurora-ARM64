@@ -277,18 +277,11 @@ pub struct SettingsState {
     /// Stage 2: BlueZ Bluetooth async snapshot (SSH-safe hci*-only).
     bt_cache: Option<(Instant, BluetoothProbeSnapshot)>,
     bt_rx: Option<std::sync::mpsc::Receiver<BluetoothProbeSnapshot>>,
-    /// Stage 2: Family View / Lock Screen PIN controller.
-    pub(crate) pin_controller: Option<family_pin::PinLockController>,
     /// P-P1-4: Async picture cache clear in flight.
     cache_clearing: bool,
 }
 
 impl SettingsState {
-    pub(crate) fn pin_controller_mut(&mut self) -> &mut family_pin::PinLockController {
-        self.pin_controller
-            .get_or_insert_with(family_pin::PinLockController::unconfigured)
-    }
-
     pub(super) fn stop_input_test(&mut self) {
         self.input_test = None;
     }
@@ -1480,7 +1473,7 @@ fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
     let now_secs = net_diag::current_unix_secs().unwrap_or(0);
     let restricted = bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
         || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Store);
-    let pin_ctrl = bp.settings.pin_controller_mut();
+    let pin_ctrl = bp.pin_controller_mut();
     pin_ctrl.tick(now_secs);
     let pin_configured = pin_ctrl.is_configured();
     let pin_state = pin_ctrl.state();
@@ -1526,7 +1519,7 @@ fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
             danger: false,
             checked: false,
             act: act(|bp, f, _| {
-                bp.settings.pin_controller_mut().lock();
+                bp.pin_controller_mut().lock();
                 f.actions.push(Action::Toast(t!("Lock Family View").into()));
             }),
         });
@@ -1565,7 +1558,7 @@ fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
             ),
             pin_policy.lock_on_wake,
             act(|bp, _, _| {
-                let ctrl = bp.settings.pin_controller_mut();
+                let ctrl = bp.pin_controller_mut();
                 let mut pol = ctrl.policy();
                 pol.lock_on_wake = !pol.lock_on_wake;
                 ctrl.set_policy(pol);
@@ -1580,7 +1573,7 @@ fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
             ),
             pin_policy.lock_on_login,
             act(|bp, _, _| {
-                let ctrl = bp.settings.pin_controller_mut();
+                let ctrl = bp.pin_controller_mut();
                 let mut pol = ctrl.policy();
                 pol.lock_on_login = !pol.lock_on_login;
                 ctrl.set_policy(pol);
@@ -1595,7 +1588,7 @@ fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
             ),
             pin_policy.lock_on_desktop_switch,
             act(|bp, _, _| {
-                let ctrl = bp.settings.pin_controller_mut();
+                let ctrl = bp.pin_controller_mut();
                 let mut pol = ctrl.policy();
                 pol.lock_on_desktop_switch = !pol.lock_on_desktop_switch;
                 ctrl.set_policy(pol);
@@ -1610,7 +1603,7 @@ fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
             ),
             pin_policy.restrict_store_and_settings,
             act(|bp, _, _| {
-                let ctrl = bp.settings.pin_controller_mut();
+                let ctrl = bp.pin_controller_mut();
                 let mut pol = ctrl.policy();
                 pol.restrict_store_and_settings = !pol.restrict_store_and_settings;
                 ctrl.set_policy(pol);
@@ -5331,16 +5324,20 @@ mod tests {
 
     #[test]
     fn family_pin_controller_mut_initializes_and_locks_when_configured() {
-        let mut st = SettingsState::default();
-        let ctrl = st.pin_controller_mut();
-        assert!(!ctrl.is_configured());
-        assert_eq!(ctrl.state(), family_pin::PinLockState::Unlocked);
+        let mut bp = BigPicture::default();
+        {
+            let ctrl = bp.pin_controller_mut();
+            assert!(!ctrl.is_configured());
+            assert_eq!(ctrl.state(), family_pin::PinLockState::Unlocked);
 
-        let pin = family_pin::PinCode::from_digits("1234").expect("valid 4-digit pin");
-        ctrl.set_pin(&pin);
-        assert!(ctrl.is_configured());
-        ctrl.lock();
-        assert_eq!(ctrl.state(), family_pin::PinLockState::Locked);
+            let pin = family_pin::PinCode::from_digits("1234").expect("valid 4-digit pin");
+            ctrl.set_pin(&pin);
+            assert!(ctrl.is_configured());
+            ctrl.lock();
+            assert_eq!(ctrl.state(), family_pin::PinLockState::Locked);
+        }
+        assert!(bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings));
+        assert!(bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Store));
     }
 
     #[test]

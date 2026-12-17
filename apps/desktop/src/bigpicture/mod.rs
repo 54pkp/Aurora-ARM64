@@ -671,6 +671,12 @@ impl BigPicture {
             .is_some_and(|ctrl| !ctrl.can_access_surface(surface))
     }
 
+    /// Mutable access to the single shared Family View / Lock Screen PIN controller.
+    pub(crate) fn pin_controller_mut(&mut self) -> &mut system::family_pin::PinLockController {
+        self.pin_controller
+            .get_or_insert_with(system::family_pin::PinLockController::unconfigured)
+    }
+
     /// Close the PIN modal (if open) and wipe any buffered PIN digits.
     pub(crate) fn close_pin_modal(&mut self) {
         if let Some(mut modal) = self.pin_modal.take() {
