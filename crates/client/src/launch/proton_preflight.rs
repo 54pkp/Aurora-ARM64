@@ -134,6 +134,7 @@ impl HostTranslationProbe {
 
     /// Construct a probe simulating an ARM64 Linux (`aarch64`) host with
     /// caller-supplied FEX binary paths and `binfmt_misc` directory.
+    #[cfg(test)]
     pub fn for_arm64_linux(fex_binary_paths: Vec<PathBuf>, binfmt_misc_dir: PathBuf) -> Self {
         Self {
             host_arch: HostArch::Aarch64,

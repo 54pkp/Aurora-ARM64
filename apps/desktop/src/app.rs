@@ -2030,8 +2030,25 @@ impl SteamApp {
                         self.toast(now, i18n::t!("Launch request expired or already handled."), "");
                         ctx.request_repaint();
                     } else {
+                        let online = self.state.online();
                         match self.launch_popup.as_mut().filter(|p| matches!(p.stage, crate::launch_popup::Stage::Launching)) {
-                            Some(p) => p.stage = crate::launch_popup::Stage::Failed(msg.clone()),
+                            Some(p) => {
+                                let failure_msg = if !online {
+                                    let diag = client::diagnose_ordinary_launch_error(msg);
+                                    if diag.fault == client::OrdinaryLaunchFault::OfflineUnavailable {
+                                        if i18n::language() == i18n::Lang::SimplifiedChinese {
+                                            client::offline_launch_prompt(&p.name).full_message()
+                                        } else {
+                                            diag.full_message()
+                                        }
+                                    } else {
+                                        msg.clone()
+                                    }
+                                } else {
+                                    msg.clone()
+                                };
+                                p.stage = crate::launch_popup::Stage::Failed(failure_msg);
+                            }
                             None => {
                                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                                 let suppress = self.suppress_resume_network_error(msg);
@@ -3519,9 +3536,9 @@ enum PendingPolicySleepStep {
 fn step_pending_policy_sleep(
     snap: &crate::bigpicture::system::power::PowerStatus,
 ) -> PendingPolicySleepStep {
-    if !snap.supported {
+    if !snap.supported || snap.indeterminate.is_some() {
         PendingPolicySleepStep::Clear
-    } else if snap.loading || snap.in_flight.is_some() || snap.indeterminate.is_some() {
+    } else if snap.loading || snap.in_flight.is_some() {
         PendingPolicySleepStep::Wait
     } else if snap.capabilities.is_some() {
         PendingPolicySleepStep::ExecuteSleep
@@ -5436,7 +5453,7 @@ mod steam_handoff_fallback_tests {
                 indeterminate: Some(PowerAction::Sleep),
                 ..PowerStatus::default()
             }),
-            PendingPolicySleepStep::Wait
+            PendingPolicySleepStep::Clear
         );
 
         // 4. Stale-dropped probe (e.g., PowerMonitor::drop_stale() cancelled probe without sleep/resume):
