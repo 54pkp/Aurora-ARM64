@@ -5,6 +5,9 @@ use crate::bigpicture::steam_skin_switch::ActiveSkin;
 use crate::bigpicture::steam_skin_views::{
     self, LOCAL_ONLY_BADGE_TEXT, MediaFilterState, MediaGalleryLayout, MediaItemView,
 };
+use crate::bigpicture::system::recording::{
+    self, ClipTrimRange, RecordingManager,
+};
 use crate::builtin::screenshots::Screenshots;
 use local::media_manager::{
     LocalMediaItem, MediaFilter, MediaKind, MediaSortOrder, ShareMediaAction, ShareMediaOutcome,
@@ -105,6 +108,7 @@ impl SortOrder {
 struct MediaEntry {
     modified: SystemTime,
     name: std::ffi::OsString,
+    size_bytes: u64,
 }
 
 fn cmp_os_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> std::cmp::Ordering {
@@ -170,6 +174,7 @@ struct Album {
     dir: File,
     path: PathBuf,
     names: Vec<std::ffi::OsString>,
+    sizes: Vec<u64>,
     at: usize,
     label: String,
     inspected: Option<FileStamp>,
@@ -350,12 +355,13 @@ fn scan_filtered(
         };
         if meta.is_file() {
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            files.push(MediaEntry { modified, name: entry.file_name() });
+            files.push(MediaEntry { modified, name: entry.file_name(), size_bytes: meta.len() });
         }
     }
     sort_entries(&mut files, order);
+    let sizes = files.iter().map(|entry| entry.size_bytes).collect();
     let names = files.into_iter().map(|entry| entry.name).collect();
-    Ok(Some(Album { dir, path, names, at: 0, label: String::new(), inspected: None, selected_id: None }))
+    Ok(Some(Album { dir, path, names, sizes, at: 0, label: String::new(), inspected: None, selected_id: None }))
 }
 
 fn load_with_missing_fallback<T>(
@@ -471,6 +477,12 @@ impl Album {
         media_kind_for_path(Path::new(name))
     }
 
+    fn current_size_bytes(&self) -> Option<u64> {
+        self.inspected
+            .map(|s| s.2)
+            .or_else(|| self.sizes.get(self.at).copied())
+    }
+
     fn load_current(&mut self) -> Option<Result<Option<egui::ColorImage>, ShotError>> {
         self.inspected = None;
         self.selected_id = None;
@@ -567,12 +579,23 @@ fn build_steam_media_items(
     local::media_manager::query_media(&items_only, &filter)
         .into_iter()
         .map(|item| {
-            let title = item
+            let (parsed_idx, title) = item
                 .id
                 .split_once(':')
-                .map(|(_, title)| title.to_owned())
-                .unwrap_or_else(|| item.id.clone());
+                .map(|(prefix, title)| (prefix.parse::<usize>().ok(), title.to_owned()))
+                .unwrap_or_else(|| (None, item.id.clone()));
+            let size = parsed_idx
+                .and_then(|i| album.sizes.get(i).copied())
+                .unwrap_or(0);
             let timestamp = match item.kind {
+                MediaKind::Clip if size > 0 => {
+                    let dur = recording::estimate_clip_duration_secs(size, recording::RecordingQuality::Medium);
+                    format!(
+                        "{} · {}",
+                        recording::format_duration_secs(dur),
+                        recording::format_size_bytes(size)
+                    )
+                }
                 MediaKind::Clip => t!("Game clips").to_owned(),
                 MediaKind::Screenshot => String::new(),
             };
@@ -690,6 +713,71 @@ impl ConfirmState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrimModalState {
+    source_path: PathBuf,
+    label: String,
+    size_bytes: u64,
+    total_duration_secs: u32,
+    range: ClipTrimRange,
+    return_focus: Id,
+    reviewed: bool,
+}
+
+impl TrimModalState {
+    const STEP_SECS: i32 = 5;
+
+    fn open(
+        source_path: PathBuf,
+        label: String,
+        size_bytes: u64,
+        total_duration_secs: u32,
+        return_focus: Id,
+    ) -> Option<Self> {
+        if !is_clip_file(&source_path) {
+            return None;
+        }
+        let max_end = total_duration_secs.max(2);
+        Some(Self {
+            source_path,
+            label,
+            size_bytes,
+            total_duration_secs: max_end,
+            range: ClipTrimRange {
+                start_secs: 0,
+                end_secs: max_end,
+            },
+            return_focus,
+            reviewed: false,
+        })
+    }
+
+    fn step_start(&mut self, delta_secs: i32) {
+        let max_start = self.range.end_secs.saturating_sub(1);
+        let next = if delta_secs < 0 {
+            self.range.start_secs.saturating_sub(delta_secs.unsigned_abs())
+        } else {
+            self.range.start_secs.saturating_add(delta_secs as u32)
+        };
+        self.range.start_secs = next.min(max_start);
+    }
+
+    fn step_end(&mut self, delta_secs: i32) {
+        let min_end = self.range.start_secs.saturating_add(1);
+        let max_end = self.total_duration_secs.max(min_end);
+        let next = if delta_secs < 0 {
+            self.range.end_secs.saturating_sub(delta_secs.unsigned_abs())
+        } else {
+            self.range.end_secs.saturating_add(delta_secs as u32)
+        };
+        self.range.end_secs = next.clamp(min_end, max_end);
+    }
+
+    fn can_export(&self) -> bool {
+        self.range.is_valid()
+    }
+}
+
 type Reply = std::io::Result<Option<(Album, Option<Result<Option<egui::ColorImage>, ShotError>>)>>;
 
 #[derive(Default)]
@@ -710,6 +798,8 @@ pub(in crate::bigpicture) struct Gallery {
     focus_before_fullscreen: Option<Id>,
     pending_focus: Option<Id>,
     confirm: Option<ConfirmState>,
+    trim: Option<TrimModalState>,
+    pending_clip_op: Option<oneshot::Receiver<Result<Option<PathBuf>, &'static str>>>,
     pub(in crate::bigpicture) step: i8,
 }
 
@@ -739,6 +829,42 @@ fn confirm_cancel_id() -> Id {
 
 fn confirm_ok_id(kind: ConfirmKind) -> Id {
     Id::unique(("media-confirm-ok", kind as u8))
+}
+
+fn trim_cancel_id() -> Id {
+    Id::unique("media-trim-cancel")
+}
+
+fn trim_export_id() -> Id {
+    Id::unique("media-trim-export")
+}
+
+fn trim_start_dec_id() -> Id {
+    Id::unique("media-trim-start-dec")
+}
+
+fn trim_start_inc_id() -> Id {
+    Id::unique("media-trim-start-inc")
+}
+
+fn trim_end_dec_id() -> Id {
+    Id::unique("media-trim-end-dec")
+}
+
+fn trim_end_inc_id() -> Id {
+    Id::unique("media-trim-end-inc")
+}
+
+fn clip_trim_action_id() -> Id {
+    control_id(5)
+}
+
+fn recording_toggle_id() -> Id {
+    control_id(6)
+}
+
+fn recording_save_clip_id() -> Id {
+    control_id(7)
 }
 
 fn advance(i: usize, len: usize, step: i8) -> usize {
@@ -849,11 +975,18 @@ impl Gallery {
         restore_focus(focus, target);
     }
 
-    /// Dismiss any active confirmation modal (Delete / Share) or fullscreen
-    /// preview without exiting the Media page, clearing any armed destructive
-    /// flag and scheduling focus restoration to the triggering control (Q-P0-4).
+    /// Dismiss any active confirmation modal (Delete / Share), clip trim modal,
+    /// or fullscreen preview without exiting the Media page, clearing any armed
+    /// destructive flag and scheduling focus restoration to the triggering control (Q-P0-4).
     #[allow(dead_code)]
     pub(crate) fn dismiss_active_dialog_or_fullscreen(&mut self) -> bool {
+        if let Some(trim) = self.trim.take() {
+            self.step = 0;
+            self.page_step = 0;
+            self.select_index = None;
+            self.pending_focus = Some(trim.return_focus);
+            return true;
+        }
         if let Some(confirm) = self.confirm.take() {
             self.step = 0;
             self.page_step = 0;
@@ -876,10 +1009,10 @@ impl Gallery {
         false
     }
 
-    /// Guard Left/Right carousel stepping while a confirmation modal is open (Scene 9).
+    /// Guard Left/Right carousel stepping while a confirmation or trim modal is open (Scene 9).
     #[allow(dead_code)]
     pub(crate) fn step_carousel(&mut self, delta: i8) -> bool {
-        if self.confirm.is_some() {
+        if self.confirm.is_some() || self.trim.is_some() {
             self.step = 0;
             self.page_step = 0;
             return false;
@@ -891,14 +1024,14 @@ impl Gallery {
         true
     }
 
-    /// Returns `true` while a Delete/Share confirmation modal is open.
+    /// Returns `true` while a Delete/Share confirmation or Clip Trim modal is open.
     #[allow(dead_code)]
     pub(crate) fn has_open_confirm(&self) -> bool {
-        self.confirm.is_some()
+        self.confirm.is_some() || self.trim.is_some()
     }
 
     fn take_carousel_steps(&mut self) -> (i8, i8, Option<usize>) {
-        if self.confirm.is_some() {
+        if self.confirm.is_some() || self.trim.is_some() {
             self.step = 0;
             self.page_step = 0;
             self.select_index = None;
@@ -927,6 +1060,22 @@ impl Gallery {
         restore_focus(focus, target);
     }
 
+    fn begin_trim(&mut self, focus: &mut super::super::focus::Focus, state: TrimModalState) {
+        self.trim = Some(state);
+        self.step = 0;
+        self.page_step = 0;
+        self.select_index = None;
+        // Cancel is always the default focused button on clip trim modals.
+        self.pending_focus = Some(trim_cancel_id());
+        restore_focus(focus, trim_cancel_id());
+    }
+
+    fn cancel_trim(&mut self, focus: &mut super::super::focus::Focus) {
+        let target = self.trim.take().map_or_else(shot_focus_id, |t| t.return_focus);
+        self.pending_focus = Some(target);
+        restore_focus(focus, target);
+    }
+
     fn apply_pending_focus(&mut self, focus: &mut super::super::focus::Focus) {
         if let Some(target) = self.pending_focus.take() {
             restore_focus(focus, target);
@@ -934,11 +1083,13 @@ impl Gallery {
     }
 
     fn reset_for_scope_change(&mut self, focus: &mut super::super::focus::Focus) {
-        let was_modal = self.fullscreen || self.confirm.is_some();
+        let was_modal = self.fullscreen || self.confirm.is_some() || self.trim.is_some();
         self.fullscreen = false;
         self.focus_before_fullscreen = None;
         self.pending_focus = None;
         self.confirm = None;
+        self.trim = None;
+        self.pending_clip_op = None;
         self.select_index = None;
         if was_modal
             || focus.current.is_some_and(|id| {
@@ -946,8 +1097,15 @@ impl Gallery {
                     || id == confirm_cancel_id()
                     || id == confirm_ok_id(ConfirmKind::Delete)
                     || id == confirm_ok_id(ConfirmKind::Share)
+                    || id == trim_cancel_id()
+                    || id == trim_export_id()
+                    || id == trim_start_dec_id()
+                    || id == trim_start_inc_id()
+                    || id == trim_end_dec_id()
+                    || id == trim_end_inc_id()
                     || id == control_id(2)
                     || id == control_id(3)
+                    || id == clip_trim_action_id()
             })
         {
             restore_focus(focus, shot_focus_id());
@@ -989,6 +1147,7 @@ impl Gallery {
         {
             self.tab = next_tab;
             self.confirm = None;
+            self.trim = None;
             self.fullscreen = false;
             self.texture = None;
             self.shot_error = None;
@@ -998,6 +1157,7 @@ impl Gallery {
         if cycle_sort && !fresh && !switch {
             self.sort = self.sort.next();
             self.confirm = None;
+            self.trim = None;
             sort_changed = true;
         }
         let shared = self.shared;
@@ -1120,6 +1280,31 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         bp.media.reset_for_scope_change(&mut bp.focus);
     } else {
         bp.media.apply_pending_focus(&mut bp.focus);
+    }
+
+    // Poll any background local recording/clip export without blocking UI frames.
+    if let Some(rx) = &mut bp.media.pending_clip_op {
+        match rx.try_recv() {
+            Err(oneshot::error::TryRecvError::Empty) => {}
+            Ok(Ok(Some(_path))) => {
+                bp.media.pending_clip_op = None;
+                bp.media.refresh = true;
+                f.app.toast(f.now, t!("Clip saved locally"), "");
+                ui.ctx().request_repaint();
+            }
+            Ok(Ok(None)) => {
+                bp.media.pending_clip_op = None;
+                ui.ctx().request_repaint();
+            }
+            Ok(Err(err_msg)) => {
+                bp.media.pending_clip_op = None;
+                f.app.toast(f.now, err_msg, "");
+                ui.ctx().request_repaint();
+            }
+            Err(oneshot::error::TryRecvError::Closed) => {
+                bp.media.pending_clip_op = None;
+            }
+        }
     }
 
     // Confirmation modal (Delete / Share): Cancel is always first and default-focused.
@@ -1270,6 +1455,194 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         }
     }
 
+    // Gamepad-operable local clip trimmer modal: Cancel is always default-focused.
+    if bp.media.trim.is_some() {
+        bp.media.step = 0;
+        bp.media.page_step = 0;
+        bp.media.select_index = None;
+        if !same {
+            bp.media.cancel_trim(&mut bp.focus);
+            ui.ctx().request_repaint();
+        } else {
+            let (ready, label, size_bytes, total_duration_secs, range) = {
+                let trim = bp.media.trim.as_mut().unwrap();
+                let ready = trim.reviewed;
+                trim.reviewed = true;
+                (
+                    ready,
+                    trim.label.clone(),
+                    trim.size_bytes,
+                    trim.total_duration_secs,
+                    trim.range,
+                )
+            };
+            let s = f.s.min(area.height() / 520.0).min(area.width() / 540.0).max(0.1);
+            let card_w = area.width().min(760.0 * s);
+            let card_h = area.height().min(500.0 * s);
+            let card = Rect::from_center_size(area.center(), vec2(card_w, card_h));
+            let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+            if steam_skin {
+                p.rect_filled(area, egui::CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0x06, 0x0a, 0x0e, 184));
+                p.rect_filled(card, paint::radius(8.0 * s), steam_skin_views::STEAM_SURFACE_ELEVATED);
+                p.rect_stroke(
+                    card,
+                    paint::radius(8.0 * s),
+                    egui::Stroke::new(1.0, steam_skin_views::STEAM_BORDER_SUBTLE),
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                p.rect_filled(card, paint::radius(16.0 * s), f.t.surface);
+                p.rect_stroke(
+                    card,
+                    paint::radius(16.0 * s),
+                    egui::Stroke::new(1.5 * s, f.t.border),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let inner = card.shrink2(vec2(26.0 * s, 22.0 * s));
+            let mut y = inner.top();
+            let title_col = if steam_skin { steam_skin_views::STEAM_TEXT_PRIMARY } else { f.t.text };
+            let accent_col = if steam_skin { steam_skin_views::STEAM_DOWNLOAD_NET_BLUE } else { f.t.accent };
+            let dim_col = if steam_skin { steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim };
+
+            paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, t!("Trim clip"), w::font_bold(24.0 * s), title_col, inner.width());
+            y += 32.0 * s;
+            let meta_line = format!(
+                "{label} · {} · {}",
+                recording::format_duration_secs(total_duration_secs),
+                recording::format_size_bytes(size_bytes),
+            );
+            paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, &meta_line, w::font_semibold(16.0 * s), accent_col, inner.width());
+            y += 28.0 * s;
+
+            let btn_h = (48.0 * s).max(MIN_MEDIA_ACTION_PILL_HEIGHT);
+            let row_gap = (10.0 * s).max(6.0);
+            let step_w = (108.0 * s).min(inner.width() * 0.24).max(76.0);
+            let val_w = (96.0 * s).min(inner.width() * 0.22).max(64.0);
+            let label_w = (inner.width() - step_w * 2.0 - val_w - 24.0 * s).max(40.0);
+
+            let mut step_row = |bp: &mut BigPicture, row_y: f32, row_label: &str, secs: u32, dec_id: Id, inc_id: Id| -> i32 {
+                paint::line(
+                    &p,
+                    pos2(inner.left(), row_y + btn_h * 0.5),
+                    Align2::LEFT_CENTER,
+                    row_label,
+                    w::font_semibold(17.0 * s),
+                    title_col,
+                    label_w,
+                );
+                let dec_x = inner.left() + label_w + 8.0 * s;
+                let dec_rect = Rect::from_min_size(pos2(dec_x, row_y), vec2(step_w, btn_h));
+                let dec_hit = bp.focus.item(ui, dec_id, dec_rect, ui.clip_rect(), Place::Page);
+                let dec_shown = paint::pill(ui, &f.t, dec_rect, Some(icons::MINUS), "-5s", Kind::Secondary, &dec_hit, s, None);
+                if dec_hit.focused {
+                    if steam_skin {
+                        bp.focus.hide_ring();
+                        steam_skin_views::paint_focus_glow_ring(&p, dec_shown, dec_shown.height() * 0.5, s);
+                    } else {
+                        bp.focus.ring_around(dec_shown, dec_shown.height() / 2.0);
+                    }
+                }
+                let val_x = dec_rect.right() + 8.0 * s;
+                paint::line(
+                    &p,
+                    pos2(val_x + val_w * 0.5, row_y + btn_h * 0.5),
+                    Align2::CENTER_CENTER,
+                    &recording::format_duration_secs(secs),
+                    w::font_bold(18.0 * s),
+                    dim_col,
+                    val_w,
+                );
+                let inc_x = val_x + val_w + 8.0 * s;
+                let inc_rect = Rect::from_min_size(pos2(inc_x, row_y), vec2(step_w, btn_h));
+                let inc_hit = bp.focus.item(ui, inc_id, inc_rect, ui.clip_rect(), Place::Page);
+                let inc_shown = paint::pill(ui, &f.t, inc_rect, Some(icons::PLUS), "+5s", Kind::Secondary, &inc_hit, s, None);
+                if inc_hit.focused {
+                    if steam_skin {
+                        bp.focus.hide_ring();
+                        steam_skin_views::paint_focus_glow_ring(&p, inc_shown, inc_shown.height() * 0.5, s);
+                    } else {
+                        bp.focus.ring_around(inc_shown, inc_shown.height() / 2.0);
+                    }
+                }
+                if dec_hit.activated && !bp.focus.moved {
+                    -TrimModalState::STEP_SECS
+                } else if inc_hit.activated && !bp.focus.moved {
+                    TrimModalState::STEP_SECS
+                } else {
+                    0
+                }
+            };
+
+            let start_delta = step_row(bp, y, t!("Trim start"), range.start_secs, trim_start_dec_id(), trim_start_inc_id());
+            y += btn_h + row_gap;
+            let end_delta = step_row(bp, y, t!("Trim end"), range.end_secs, trim_end_dec_id(), trim_end_inc_id());
+            y += btn_h + row_gap * 1.4;
+
+            if start_delta != 0
+                && let Some(trim) = bp.media.trim.as_mut()
+            {
+                trim.step_start(start_delta);
+            }
+            if end_delta != 0
+                && let Some(trim) = bp.media.trim.as_mut()
+            {
+                trim.step_end(end_delta);
+            }
+
+            let cancel_id = trim_cancel_id();
+            let export_id = trim_export_id();
+            bp.preferred = Some(cancel_id);
+            let cancel_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), btn_h));
+            let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, ui.clip_rect(), Place::Page);
+            let cancel_shown = paint::pill(ui, &f.t, cancel_rect, Some(icons::X), t!("Cancel"), Kind::Secondary, &cancel_hit, s, None);
+            if cancel_hit.focused {
+                if steam_skin {
+                    bp.focus.hide_ring();
+                    steam_skin_views::paint_focus_glow_ring(&p, cancel_shown, cancel_shown.height() * 0.5, s);
+                } else {
+                    bp.focus.ring_around(cancel_shown, cancel_shown.height() / 2.0);
+                }
+            }
+
+            let export_rect = Rect::from_min_size(pos2(inner.left(), y + btn_h + row_gap), vec2(inner.width(), btn_h));
+            let export_hit = bp.focus.item(ui, export_id, export_rect, ui.clip_rect(), Place::Page);
+            let export_shown = paint::pill(ui, &f.t, export_rect, Some(icons::CHECK), t!("Export trimmed clip"), Kind::Primary, &export_hit, s, None);
+            if export_hit.focused {
+                if steam_skin {
+                    bp.focus.hide_ring();
+                    steam_skin_views::paint_focus_glow_ring(&p, export_shown, export_shown.height() * 0.5, s);
+                } else {
+                    bp.focus.ring_around(export_shown, export_shown.height() / 2.0);
+                }
+            }
+
+            if cancel_hit.activated && !bp.focus.moved {
+                bp.media.cancel_trim(&mut bp.focus);
+                ui.ctx().request_repaint();
+            } else if ready && export_hit.activated && !bp.focus.moved && bp.media.pending_clip_op.is_none() {
+                if let Some(trim) = bp.media.trim.as_ref()
+                    && trim.can_export()
+                {
+                    let source = trim.source_path.clone();
+                    let trim_range = trim.range;
+                    let (tx, rx) = oneshot::channel();
+                    bp.media.pending_clip_op = Some(rx);
+                    let ctx_bg = ui.ctx().clone();
+                    f.app._rt.spawn_blocking(move || {
+                        let res = RecordingManager::trim_clip_local(&source, trim_range).map(Some);
+                        let _ = tx.send(res);
+                        ctx_bg.request_repaint();
+                    });
+                    bp.media.cancel_trim(&mut bp.focus);
+                }
+                ui.ctx().request_repaint();
+            }
+            bp.media.update(f.app, ui.ctx(), id, false, false, None);
+            return f.view.height();
+        }
+    }
+
     // Full-screen preview mode: Left/Right still step screenshots; closing restores focus cleanly.
     if bp.media.fullscreen {
         if same && bp.media.pending.is_none() && bp.media.texture.is_none() {
@@ -1343,10 +1716,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let has_decoded = bp.media.texture.is_some() && has_inspected;
     let has_entry = same && bp.media.album.as_ref().is_some_and(|a| a.at < a.names.len());
     let (show_shared, show_share) = frame_controls(same, bp.media.shared, has_inspected);
+    let show_trim = has_inspected
+        && bp.media.album.as_ref().is_some_and(|a| a.current_kind() == Some(MediaKind::Clip));
     let show_delete = has_entry
         && !show_shared
         && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
-    let action_count = 3 + usize::from(show_share) + usize::from(show_delete);
+    let action_count = 3 + usize::from(show_share) + usize::from(show_trim) + usize::from(show_delete);
     stage_area.max.y = (stage_area.max.y - action_count as f32 * row_pitch).max(stage_area.top() + 120.0 * scale);
 
     let control = |bp: &mut BigPicture, slot: usize, id_idx: usize, icon: Option<&str>, label: &str, kind: Kind| {
@@ -1378,6 +1753,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     slot += 1;
     let share_req = show_share && {
         let pressed = control(bp, slot, 2, Some(icons::COPY), t!("Share screenshot path"), Kind::Secondary);
+        slot += 1;
+        pressed
+    };
+    let trim_req = show_trim && {
+        let pressed = control(bp, slot, 5, Some(icons::SLIDERS), t!("Trim clip"), Kind::Secondary);
         slot += 1;
         pressed
     };
@@ -1414,6 +1794,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             return f.view.height();
         } else if bp.media.failed || bp.media.shot_error.is_some() {
             bp.media.refresh = true;
+        }
+    }
+
+    if trim_req && !toggle && !cycle_sort && next_tab.is_none() && bp.media.step == 0 && bp.media.page_step == 0 {
+        let pending_trim = bp.media.album.as_ref().and_then(|album| {
+            let source_path = album.current_local_path()?;
+            let size_bytes = album.current_size_bytes().unwrap_or(0);
+            let duration = recording::estimate_clip_duration_secs(size_bytes, recording::RecordingQuality::Medium);
+            TrimModalState::open(source_path, album.label.clone(), size_bytes, duration, clip_trim_action_id())
+        });
+        if let Some(trim_state) = pending_trim {
+            bp.media.begin_trim(&mut bp.focus, trim_state);
+            ui.ctx().request_repaint();
+            return f.view.height();
         }
     }
 
@@ -1518,7 +1912,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         let dst = Rect::from_center_size(center.center(), vec2(w, h));
         p.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     } else if album.is_some_and(|a| a.current_kind() == Some(MediaKind::Clip) && a.inspected.is_some()) {
-        let label = format!("{}  {}", icons::PLAY, t!("Game clips"));
+        let meta_suffix = album
+            .and_then(|a| a.current_size_bytes())
+            .filter(|&sz| sz > 0)
+            .map(|sz| {
+                let dur = recording::estimate_clip_duration_secs(sz, recording::RecordingQuality::Medium);
+                format!(
+                    " · {} · {}",
+                    recording::format_duration_secs(dur),
+                    recording::format_size_bytes(sz)
+                )
+            })
+            .unwrap_or_default();
+        let label = format!("{}  {}{meta_suffix}", icons::PLAY, t!("Game clips"));
         paint::line(&p, center.center(), Align2::CENTER_CENTER, &label, w::font_semibold(24.0 * s), f.t.accent, center.width());
     } else {
         let text = if gallery.pending.is_some() {
@@ -1545,20 +1951,36 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let has_decoded = bp.media.texture.is_some() && has_inspected;
     let has_entry = same && bp.media.album.as_ref().is_some_and(|a| a.at < a.names.len());
     let (show_shared, show_share) = frame_controls(same, bp.media.shared, has_inspected);
+    let show_trim = has_inspected
+        && bp.media.album.as_ref().is_some_and(|a| a.current_kind() == Some(MediaKind::Clip));
     let show_delete = has_entry
         && !show_shared
         && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
+    let (rec_active, rec_elapsed_secs) = {
+        let mgr = RecordingManager::global()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let active = mgr.is_recording();
+        let elapsed = if active {
+            mgr.elapsed_secs(recording::now_unix_secs())
+        } else {
+            0
+        };
+        (active, elapsed)
+    };
+    let on_clips_tab = bp.media.tab == MediaTab::Clips;
+    let show_rec_controls = on_clips_tab;
 
     let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
     p.rect_filled(area, egui::CornerRadius::ZERO, steam_skin_views::STEAM_SURFACE);
 
-    let bottom_bar_h = if show_share || show_delete {
+    let bottom_bar_h = if show_share || show_trim || show_delete || show_rec_controls {
         row_pitch + 8.0 * scale
     } else {
         0.0
     };
     let tab_bar_h = pill_h + 10.0 * scale;
-    let notice_bar_h = 22.0 * scale;
+    let notice_bar_h = if rec_active { 32.0 * scale } else { 22.0 * scale };
     let mut gallery_area = area;
     gallery_area.max.y = (gallery_area.max.y - bottom_bar_h).max(gallery_area.top() + 180.0 * scale);
 
@@ -1736,16 +2158,46 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         }
     }
 
-    // Explicit read-only VDF disclosure line.
-    paint::line(
-        &p,
-        pos2(grid_layout.header_rect.left(), notice_top + notice_bar_h * 0.5),
-        Align2::LEFT_CENTER,
-        t!("Local media only (never modifies Steam VDF)"),
-        w::font(13.0 * scale),
-        steam_skin_views::STEAM_TEXT_SECONDARY,
-        grid_layout.header_rect.width().max(1.0),
-    );
+    // Explicit read-only VDF disclosure line, or live Recording Active banner when capturing.
+    if rec_active {
+        let banner_rect = Rect::from_min_size(
+            pos2(grid_layout.header_rect.left(), notice_top + 2.0 * scale),
+            vec2(grid_layout.header_rect.width().max(1.0), (notice_bar_h - 4.0 * scale).max(20.0)),
+        );
+        let br = paint::radius(4.0 * scale);
+        p.rect_filled(banner_rect, br, Color32::from_rgba_unmultiplied(0xd9, 0x41, 0x26, 48));
+        p.rect_stroke(
+            banner_rect,
+            br,
+            egui::Stroke::new(1.0, Color32::from_rgb(0xd9, 0x41, 0x26)),
+            egui::StrokeKind::Inside,
+        );
+        let banner_text = format!(
+            "{}  {} · {}",
+            icons::CIRCLE,
+            t!("Recording active"),
+            recording::format_duration_secs(rec_elapsed_secs.min(u32::MAX as u64) as u32),
+        );
+        paint::line(
+            &p,
+            pos2(banner_rect.left() + 10.0 * scale, banner_rect.center().y),
+            Align2::LEFT_CENTER,
+            &banner_text,
+            w::font_semibold(13.5 * scale),
+            steam_skin_views::STEAM_TEXT_PRIMARY,
+            (banner_rect.width() - 20.0 * scale).max(1.0),
+        );
+    } else {
+        paint::line(
+            &p,
+            pos2(grid_layout.header_rect.left(), notice_top + notice_bar_h * 0.5),
+            Align2::LEFT_CENTER,
+            t!("Local media only (never modifies Steam VDF)"),
+            w::font(13.0 * scale),
+            steam_skin_views::STEAM_TEXT_SECONDARY,
+            grid_layout.header_rect.width().max(1.0),
+        );
+    }
 
     // 3-column 16:9 thumbnail grid.
     if !page_items.is_empty() {
@@ -1824,11 +2276,19 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         );
     }
 
-    // Bottom action pills (>= 42 px tall): Share path & Delete screenshot.
+    // Bottom action pills (>= 44 px tall): Game Recording controls, Trim clip, Share path, Delete.
     let mut share_req = false;
+    let mut trim_req = false;
     let mut delete_req = false;
-    if show_share || show_delete {
-        let count = usize::from(show_share) + usize::from(show_delete);
+    let mut rec_toggle_req = false;
+    let mut rec_save_clip_req = false;
+    let show_save_clip = show_rec_controls && rec_active;
+    if show_share || show_trim || show_delete || show_rec_controls {
+        let count = usize::from(show_rec_controls)
+            + usize::from(show_save_clip)
+            + usize::from(show_trim)
+            + usize::from(show_share)
+            + usize::from(show_delete);
         let bar_y = gallery_area.bottom() + pill_gap * 0.5 + 4.0 * scale;
         let btn_gap = 12.0 * scale;
         let total_w = grid_layout.header_rect.width();
@@ -1866,11 +2326,82 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             );
             hit.activated && !bp.focus.moved
         };
+        if show_rec_controls {
+            let rec_label = if rec_active {
+                t!("Stop recording")
+            } else {
+                t!("Start recording")
+            };
+            let rec_bg = if rec_active {
+                Color32::from_rgb(0xd9, 0x41, 0x26)
+            } else {
+                steam_skin_views::STEAM_DOWNLOAD_NET_BLUE
+            };
+            rec_toggle_req = steam_action(bp, 6, rec_label, rec_bg);
+        }
+        if show_save_clip {
+            rec_save_clip_req = steam_action(bp, 7, t!("Save 30s clip"), steam_skin_views::STEAM_SURFACE_ELEVATED);
+        }
+        if show_trim {
+            trim_req = steam_action(bp, 5, t!("Trim clip"), steam_skin_views::STEAM_SURFACE_ELEVATED);
+        }
         if show_share {
             share_req = steam_action(bp, 2, t!("Share screenshot path"), steam_skin_views::STEAM_SURFACE_ELEVATED);
         }
         if show_delete {
             delete_req = steam_action(bp, 3, t!("Delete screenshot"), Color32::from_rgb(0xd9, 0x41, 0x26));
+        }
+    }
+
+    if rec_toggle_req && bp.media.pending_clip_op.is_none() {
+        let (tx, rx) = oneshot::channel();
+        bp.media.pending_clip_op = Some(rx);
+        let ctx_bg = ui.ctx().clone();
+        f.app._rt.spawn_blocking(move || {
+            let res = {
+                let mut mgr = RecordingManager::global()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if mgr.is_recording() {
+                    mgr.stop_and_save()
+                } else {
+                    mgr.start_manual(Some(id), recording::now_unix_secs())
+                        .map(|()| None)
+                }
+            };
+            let _ = tx.send(res);
+            ctx_bg.request_repaint();
+        });
+        ui.ctx().request_repaint();
+    } else if rec_save_clip_req && bp.media.pending_clip_op.is_none() {
+        let (tx, rx) = oneshot::channel();
+        bp.media.pending_clip_op = Some(rx);
+        let ctx_bg = ui.ctx().clone();
+        f.app._rt.spawn_blocking(move || {
+            let res = {
+                let mut mgr = RecordingManager::global()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                mgr.save_recent_clip(recording::DEFAULT_CLIP_DURATION_SECS, Some(id))
+                    .map(Some)
+            };
+            let _ = tx.send(res);
+            ctx_bg.request_repaint();
+        });
+        ui.ctx().request_repaint();
+    }
+
+    if trim_req && !toggle && !cycle_sort && next_tab.is_none() && bp.media.step == 0 && bp.media.page_step == 0 {
+        let pending_trim = bp.media.album.as_ref().and_then(|album| {
+            let source_path = album.current_local_path()?;
+            let size_bytes = album.current_size_bytes().unwrap_or(0);
+            let duration = recording::estimate_clip_duration_secs(size_bytes, recording::RecordingQuality::Medium);
+            TrimModalState::open(source_path, album.label.clone(), size_bytes, duration, clip_trim_action_id())
+        });
+        if let Some(trim_state) = pending_trim {
+            bp.media.begin_trim(&mut bp.focus, trim_state);
+            ui.ctx().request_repaint();
+            return f.view.height();
         }
     }
 
@@ -2089,7 +2620,11 @@ mod tests {
     fn deterministic_sort_breaks_timestamp_and_case_ties_consistently() {
         let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
         let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
-        let entry = |secs: SystemTime, name: &str| MediaEntry { modified: secs, name: name.into() };
+        let entry = |secs: SystemTime, name: &str| MediaEntry {
+            modified: secs,
+            name: name.into(),
+            size_bytes: 0,
+        };
         let mut forward = vec![
             entry(t1, "b.png"),
             entry(t2, "Shot_b.png"),
@@ -2541,5 +3076,66 @@ mod tests {
             Err(local::media_manager::MediaError::UploadConsentRequired)
         ));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trim_modal_enforces_start_less_than_end_and_cancel_default_focus() {
+        // Reject non-clip files cleanly.
+        assert!(TrimModalState::open(
+            PathBuf::from("/tmp/shot.png"),
+            "shot.png".into(),
+            1024,
+            30,
+            clip_trim_action_id(),
+        )
+        .is_none());
+
+        let mut trim = TrimModalState::open(
+            PathBuf::from("/tmp/clip_01.mp4"),
+            "clip_01.mp4".into(),
+            8 * 1024 * 1024,
+            20,
+            clip_trim_action_id(),
+        )
+        .unwrap();
+        assert_eq!(trim.range, ClipTrimRange { start_secs: 0, end_secs: 20 });
+        assert!(trim.can_export());
+
+        // Stepping start cannot cross or equal end (start < end invariant).
+        trim.step_start(15);
+        assert_eq!(trim.range, ClipTrimRange { start_secs: 15, end_secs: 20 });
+        trim.step_start(100);
+        assert_eq!(trim.range, ClipTrimRange { start_secs: 19, end_secs: 20 });
+        assert!(trim.range.start_secs < trim.range.end_secs);
+        assert!(trim.can_export());
+
+        // Stepping end cannot cross or equal start, nor exceed total duration.
+        trim.step_end(-50);
+        assert_eq!(trim.range, ClipTrimRange { start_secs: 19, end_secs: 20 });
+        trim.step_start(-10);
+        assert_eq!(trim.range, ClipTrimRange { start_secs: 9, end_secs: 20 });
+        trim.step_end(-5);
+        assert_eq!(trim.range, ClipTrimRange { start_secs: 9, end_secs: 15 });
+        trim.step_end(100);
+        assert_eq!(trim.range, ClipTrimRange { start_secs: 9, end_secs: 20 });
+        assert!(trim.range.start_secs < trim.range.end_secs);
+
+        // Begin trim modal defaults focus to Cancel, guards carousel, and restores focus on dismiss.
+        let mut bp = BigPicture::default();
+        let mut gallery = Gallery::default();
+        bp.focus.by_pointer = true;
+        gallery.step = 1;
+        gallery.begin_trim(&mut bp.focus, trim);
+        assert_eq!(bp.focus.current, Some(trim_cancel_id()));
+        assert!(!bp.focus.by_pointer);
+        assert!(gallery.has_open_confirm());
+        assert!(!gallery.step_carousel(1));
+        assert_eq!(gallery.take_carousel_steps(), (0, 0, None));
+
+        assert!(gallery.dismiss_active_dialog_or_fullscreen());
+        assert!(!gallery.has_open_confirm());
+        assert_eq!(gallery.pending_focus, Some(clip_trim_action_id()));
+        gallery.apply_pending_focus(&mut bp.focus);
+        assert_eq!(bp.focus.current, Some(clip_trim_action_id()));
     }
 }
