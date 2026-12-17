@@ -8,40 +8,137 @@
 
 #![allow(dead_code)]
 
+use super::osk_prefs::OskThemePreset;
 use super::paint;
+use super::steam_sp_tokens::{SpOskPalette, SpPalette};
 use egui::epaint::Shadow;
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Rect, Stroke, StrokeKind, pos2, vec2};
 use ui::widgets as w;
 
 // ---------------------------------------------------------------------------
-// Exact SteamOS / Steam Deck Game Mode OSK palette
+// Exact SteamOS / Odin 3 `virtualkeyboard.css` OSK palette (via SpPalette)
 // ---------------------------------------------------------------------------
 
-/// Outer OSK panel backdrop (`#23262e`, matching `virtualkeyboard.css`).
-pub const OSK_BACKDROP: Color32 = Color32::from_rgb(0x23, 0x26, 0x2e);
-/// Standard character / space keycap fill (`#2a2f3a`).
-pub const KEY_IDLE: Color32 = Color32::from_rgb(0x2a, 0x2f, 0x3a);
-/// Modifier / utility keycap fill (`#1f242e`).
-pub const KEY_MODIFIER: Color32 = Color32::from_rgb(0x1f, 0x24, 0x2e);
+/// Outer OSK panel backdrop (`#23262e`, verbatim `virtualkeyboard.css` `--background-color`).
+pub const OSK_BACKDROP: Color32 = SpOskPalette::SHELL;
+/// Standard character / space keycap fill (`#0e141b`, verbatim `--key-background-color`).
+pub const KEY_IDLE: Color32 = SpOskPalette::NORMAL_KEY;
+/// Modifier / utility keycap fill (`#000000`, verbatim `--key-shift/caps/backspace/enter-background-color`).
+pub const KEY_MODIFIER: Color32 = SpOskPalette::MODIFIER_KEY;
 /// Focused keycap / active candidate fill (`#ffffff`).
-pub const KEY_FOCUSED: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+pub const KEY_FOCUSED: Color32 = SpOskPalette::FOCUSED_KEY;
 /// High-contrast dark ink on focused white surfaces (`#0e141b`).
-pub const KEY_FOCUS_TEXT: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
-/// SteamOS signature blue accent for Enter, active modifiers, focus ring (`#1a9fff`).
-pub const KEY_ACCENT: Color32 = Color32::from_rgb(0x1a, 0x9f, 0xff);
+pub const KEY_FOCUS_TEXT: Color32 = SpOskPalette::FOCUSED_KEY_INK;
+/// SteamOS signature blue accent for Enter, active toggles, focus border (`#1a9fff`).
+pub const KEY_ACCENT: Color32 = SpOskPalette::ACTIVE_TOGGLE;
+/// One-shot Shift latched fill (`rgba(10, 70, 73, 0.44)`, verbatim `virtualkeyboard.css`).
+pub const KEY_ONESHOT_SHIFT: Color32 = Color32::from_rgba_unmultiplied(10, 70, 73, 112);
 /// Pinyin / IME candidate strip surface (`#0e141b`, matching `virtualkeyboard.css`).
-pub const CANDIDATE_BAR: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
+pub const CANDIDATE_BAR: Color32 = SpOskPalette::NORMAL_KEY;
 
-/// Primary keycap label ink on dark surfaces.
-pub const KEY_TEXT: Color32 = Color32::from_rgb(0xe6, 0xed, 0xf3);
-/// Secondary keycap legend / muted hint ink.
-pub const KEY_SECONDARY_TEXT: Color32 = Color32::from_rgb(0x8f, 0x98, 0xa0);
-/// Subtle panel & divider hairline stroke.
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x32, 0x3a, 0x47);
-/// Footer strip fill slightly recessed under the key grid.
-pub const FOOTER_BG: Color32 = Color32::from_rgb(0x12, 0x15, 0x1b);
-/// Controller glyph badge fill in the footer hint bar.
-pub const HINT_BADGE_BG: Color32 = Color32::from_rgb(0x2b, 0x32, 0x40);
+/// Primary keycap label ink on dark surfaces (`#ffffff`).
+pub const KEY_TEXT: Color32 = SpOskPalette::KEY_INK;
+/// Secondary keycap legend / muted hint ink (`#8b929a`).
+pub const KEY_SECONDARY_TEXT: Color32 = SpPalette::GREYNEUTRAL_11;
+/// Subtle panel & divider hairline stroke (`#3d4450`).
+pub const BORDER_SUBTLE: Color32 = SpPalette::GREYNEUTRAL_8;
+/// Footer strip fill recessed under the key grid (`#060a0e`).
+pub const FOOTER_BG: Color32 = SpPalette::GREYNEUTRAL_1;
+/// Controller glyph badge fill in the footer hint bar (`#2d323d`).
+pub const HINT_BADGE_BG: Color32 = SpPalette::GREYNEUTRAL_7;
+
+/// Resolved OSK color set for any [`OskThemePreset`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OskSkinColors {
+    pub shell_bg: Color32,
+    pub key_idle: Color32,
+    pub key_modifier: Color32,
+    pub key_focused: Color32,
+    pub key_focus_text: Color32,
+    pub key_accent: Color32,
+    pub key_oneshot_shift: Color32,
+    pub candidate_bar: Color32,
+    pub key_text: Color32,
+    pub key_secondary_text: Color32,
+    pub border_subtle: Color32,
+    pub footer_bg: Color32,
+    pub hint_badge_bg: Color32,
+}
+
+impl Default for OskSkinColors {
+    fn default() -> Self {
+        Self::for_preset(OskThemePreset::SteamDeckDefault)
+    }
+}
+
+impl OskSkinColors {
+    /// Resolve the exact color tokens for `preset`.
+    /// `SteamDeckDefault` matches Odin 3 `virtualkeyboard.css` 1:1.
+    pub const fn for_preset(preset: OskThemePreset) -> Self {
+        match preset {
+            OskThemePreset::SteamDeckDefault => Self {
+                shell_bg: OSK_BACKDROP,
+                key_idle: KEY_IDLE,
+                key_modifier: KEY_MODIFIER,
+                key_focused: KEY_FOCUSED,
+                key_focus_text: KEY_FOCUS_TEXT,
+                key_accent: KEY_ACCENT,
+                key_oneshot_shift: KEY_ONESHOT_SHIFT,
+                candidate_bar: CANDIDATE_BAR,
+                key_text: KEY_TEXT,
+                key_secondary_text: KEY_SECONDARY_TEXT,
+                border_subtle: BORDER_SUBTLE,
+                footer_bg: FOOTER_BG,
+                hint_badge_bg: HINT_BADGE_BG,
+            },
+            OskThemePreset::NightShift => Self {
+                shell_bg: Color32::from_rgb(0x24, 0x1f, 0x1b),
+                key_idle: Color32::from_rgb(0x16, 0x13, 0x10),
+                key_modifier: Color32::from_rgb(0x0d, 0x0b, 0x09),
+                key_focused: Color32::from_rgb(0xff, 0xf5, 0xe6),
+                key_focus_text: Color32::from_rgb(0x14, 0x10, 0x0c),
+                key_accent: Color32::from_rgb(0xe8, 0x9b, 0x3c),
+                key_oneshot_shift: Color32::from_rgba_unmultiplied(96, 62, 24, 140),
+                candidate_bar: Color32::from_rgb(0x16, 0x13, 0x10),
+                key_text: Color32::from_rgb(0xf7, 0xed, 0xe0),
+                key_secondary_text: Color32::from_rgb(0xb5, 0xa5, 0x92),
+                border_subtle: Color32::from_rgb(0x4a, 0x3e, 0x33),
+                footer_bg: Color32::from_rgb(0x10, 0x0d, 0x0b),
+                hint_badge_bg: Color32::from_rgb(0x33, 0x2b, 0x23),
+            },
+            OskThemePreset::HighContrast => Self {
+                shell_bg: Color32::BLACK,
+                key_idle: Color32::BLACK,
+                key_modifier: Color32::from_rgb(0x0a, 0x0a, 0x0a),
+                key_focused: Color32::WHITE,
+                key_focus_text: Color32::BLACK,
+                key_accent: Color32::from_rgb(0x38, 0xb6, 0xff),
+                key_oneshot_shift: Color32::from_rgba_unmultiplied(0, 128, 128, 192),
+                candidate_bar: Color32::BLACK,
+                key_text: Color32::WHITE,
+                key_secondary_text: Color32::from_rgb(0xe0, 0xe0, 0xe0),
+                border_subtle: Color32::WHITE,
+                footer_bg: Color32::BLACK,
+                hint_badge_bg: Color32::from_rgb(0x1a, 0x1a, 0x1a),
+            },
+            OskThemePreset::OdinDark => Self {
+                shell_bg: Color32::from_rgb(0x14, 0x17, 0x1d),
+                key_idle: Color32::from_rgb(0x09, 0x0c, 0x11),
+                key_modifier: Color32::BLACK,
+                key_focused: Color32::WHITE,
+                key_focus_text: Color32::from_rgb(0x09, 0x0c, 0x11),
+                key_accent: KEY_ACCENT,
+                key_oneshot_shift: Color32::from_rgba_unmultiplied(10, 70, 73, 132),
+                candidate_bar: Color32::from_rgb(0x09, 0x0c, 0x11),
+                key_text: Color32::WHITE,
+                key_secondary_text: SpPalette::GREYNEUTRAL_11,
+                border_subtle: Color32::from_rgb(0x2b, 0x31, 0x3d),
+                footer_bg: Color32::from_rgb(0x05, 0x07, 0x0a),
+                hint_badge_bg: Color32::from_rgb(0x1d, 0x22, 0x2b),
+            },
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Layout geometry constants
@@ -55,6 +152,8 @@ pub const OSK_MIN_HEIGHT: f32 = 240.0;
 pub const OSK_MAX_HEIGHT: f32 = 380.0;
 /// Nominal Pinyin / IME candidate strip height in logical px (`>= 44px` touch floor).
 pub const CANDIDATE_BAR_HEIGHT: f32 = 44.0;
+/// Verbatim `virtualkeyboard.css` IME candidate pill height (`28px`).
+pub const CANDIDATE_PILL_HEIGHT: f32 = 28.0;
 /// Minimum interactive keycap height floor on standard handheld viewports (`>= 44px`).
 pub const MIN_KEYCAP_HEIGHT: f32 = 44.0;
 /// Nominal bottom controller hint bar height in logical px.
@@ -394,6 +493,161 @@ pub fn compute_osk_layout(
 // egui 0.37 Painting helpers
 // ---------------------------------------------------------------------------
 
+/// Paint the SteamOS OSK overlay backdrop and top transition scrim for `panel`.
+pub fn paint_osk_overlay_backdrop(
+    painter: &Painter,
+    screen: Rect,
+    panel: Rect,
+    scale: f32,
+    colors: &OskSkinColors,
+) {
+    if !rect_is_finite(panel) || !panel.is_positive() {
+        return;
+    }
+    let fade_top = Rect::from_min_max(
+        pos2(screen.left(), (panel.top() - 28.0 * scale).max(screen.top())),
+        pos2(screen.right(), panel.top()),
+    );
+    let edge = Rect::from_min_size(panel.min, vec2(panel.width(), (2.0 * scale).max(1.5)));
+    let scrim_rgb = colors.key_idle;
+    w::gradient(
+        painter,
+        fade_top,
+        Color32::from_rgba_unmultiplied(scrim_rgb.r(), scrim_rgb.g(), scrim_rgb.b(), 0),
+        Color32::from_rgba_unmultiplied(scrim_rgb.r(), scrim_rgb.g(), scrim_rgb.b(), 170),
+        false,
+    );
+    painter.rect_filled(panel, CornerRadius::ZERO, colors.shell_bg);
+    painter.rect_filled(edge, CornerRadius::ZERO, colors.border_subtle);
+}
+
+/// Compute non-overlapping geometry for the inline `s_rgExtendedKeys` accented-character popup
+/// strip anchored above `anchor` (or below if near the top of `screen`).
+pub fn compute_extended_keys_popup_layout(
+    screen: Rect,
+    anchor: Rect,
+    count: usize,
+    scale: f32,
+    has_hint: bool,
+) -> (Rect, Vec<Rect>) {
+    if count == 0 || !rect_is_finite(screen) || !rect_is_finite(anchor) {
+        return (Rect::NOTHING, Vec::new());
+    }
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let pad = (6.0 * safe_scale).clamp(4.0, 10.0);
+    let gap = (4.0 * safe_scale).clamp(3.0, 7.0);
+    let pill_w = (44.0 * safe_scale).clamp(38.0, 56.0);
+    let pill_h = (44.0 * safe_scale).clamp(40.0, 54.0);
+    let hint_h = if has_hint { (16.0 * safe_scale).clamp(13.0, 20.0) } else { 0.0 };
+
+    let total_pills_w = count as f32 * pill_w + count.saturating_sub(1) as f32 * gap;
+    let max_popup_w = (screen.width() - 16.0).max(pill_w + pad * 2.0);
+    let popup_w = (total_pills_w + pad * 2.0).min(max_popup_w);
+    let effective_pill_w = ((popup_w - pad * 2.0 - count.saturating_sub(1) as f32 * gap) / count as f32).max(20.0);
+    let popup_h = pad * 2.0 + pill_h + hint_h;
+
+    let min_x = screen.left() + 8.0;
+    let max_x = (screen.right() - 8.0 - popup_w).max(min_x);
+    let popup_x = (anchor.center().x - popup_w * 0.5).clamp(min_x, max_x);
+
+    let above_y = anchor.top() - popup_h - (6.0 * safe_scale).clamp(4.0, 10.0);
+    let popup_y = if above_y >= screen.top() + 4.0 {
+        above_y
+    } else {
+        (anchor.bottom() + (6.0 * safe_scale).clamp(4.0, 10.0))
+            .min((screen.bottom() - popup_h - 4.0).max(screen.top() + 4.0))
+    };
+
+    let popup_rect = Rect::from_min_size(pos2(popup_x, popup_y), vec2(popup_w, popup_h));
+    let mut pill_rects = Vec::with_capacity(count);
+    let mut x = popup_rect.left() + pad;
+    let pill_y = popup_rect.top() + pad;
+    for _ in 0..count {
+        pill_rects.push(Rect::from_min_size(pos2(x, pill_y), vec2(effective_pill_w, pill_h)));
+        x += effective_pill_w + gap;
+    }
+    (popup_rect, pill_rects)
+}
+
+/// Paint the inline `#1A9FFF` / `#FFFFFF` extended accented-character popup strip above a
+/// long-pressed key, returning `(popup_rect, pill_rects)` for pointer/touch hit-testing.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_extended_keys_popup(
+    painter: &Painter,
+    screen: Rect,
+    anchor: Rect,
+    variants: &[char],
+    selected: usize,
+    scale: f32,
+    colors: &OskSkinColors,
+    hint: &str,
+) -> (Rect, Vec<Rect>) {
+    let has_hint = !hint.is_empty();
+    let (popup_rect, pill_rects) =
+        compute_extended_keys_popup_layout(screen, anchor, variants.len(), scale, has_hint);
+    if pill_rects.is_empty() || !popup_rect.is_positive() {
+        return (popup_rect, pill_rects);
+    }
+
+    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let r = paint::radius((6.0 * safe_scale).clamp(4.0, 9.0));
+    let shadow = Shadow {
+        offset: [0, 4],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_black_alpha(180),
+    };
+    painter.add(shadow.as_shape(popup_rect, r));
+    painter.rect_filled(popup_rect, r, colors.shell_bg);
+    painter.rect_stroke(
+        popup_rect,
+        r,
+        Stroke::new((2.0 * safe_scale).clamp(1.5, 2.5), colors.key_accent),
+        StrokeKind::Inside,
+    );
+
+    let font_size = (20.0 * safe_scale).clamp(15.0, 26.0);
+    let pill_r = paint::radius((4.0 * safe_scale).clamp(3.0, 6.0));
+    for (idx, (&ch, &pill_rect)) in variants.iter().zip(pill_rects.iter()).enumerate() {
+        let is_sel = idx == selected;
+        let fill = if is_sel { colors.key_focused } else { colors.key_idle };
+        let fg = if is_sel { colors.key_focus_text } else { colors.key_text };
+        painter.rect_filled(pill_rect, pill_r, fill);
+        let stroke = if is_sel {
+            Stroke::new((2.0 * safe_scale).clamp(1.5, 2.5), colors.key_accent)
+        } else {
+            Stroke::new(1.0, colors.border_subtle)
+        };
+        painter.rect_stroke(pill_rect, pill_r, stroke, StrokeKind::Inside);
+        let mut buf = [0u8; 4];
+        let label = ch.encode_utf8(&mut buf);
+        paint::line(
+            painter,
+            pill_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(font_size),
+            fg,
+            (pill_rect.width() - 4.0).max(1.0),
+        );
+    }
+
+    if has_hint {
+        let hint_y = popup_rect.bottom() - (8.0 * safe_scale).clamp(6.0, 11.0);
+        paint::line(
+            painter,
+            pos2(popup_rect.center().x, hint_y),
+            Align2::CENTER_CENTER,
+            hint,
+            FontId::proportional((10.5 * safe_scale).clamp(9.0, 13.0)),
+            colors.key_secondary_text,
+            (popup_rect.width() - 10.0).max(1.0),
+        );
+    }
+
+    (popup_rect, pill_rects)
+}
+
 /// Paint the SteamOS OSK outer panel backdrop, directional drop shadow,
 /// exposed edge highlight, and footer divider.
 pub fn paint_osk_backdrop(painter: &Painter, layout: &OskLayout) {
@@ -456,7 +710,7 @@ pub fn paint_osk_candidate_strip(
 
     let pad_x = (rect.width() * 0.015).clamp(6.0, 16.0);
     let cy = rect.center().y;
-    let pill_h = (rect.height() - 10.0).clamp(16.0, 30.0);
+    let pill_h = CANDIDATE_PILL_HEIGHT.min((rect.height() - 8.0).max(14.0));
     let font_size = (pill_h * 0.56).clamp(11.0, 16.0);
     let font = FontId::proportional(font_size);
     let small_font = FontId::proportional((font_size * 0.85).clamp(10.0, 13.5));
@@ -886,15 +1140,97 @@ mod tests {
     fn palette_constants_match_steamos_hex() {
         assert_eq!(OSK_BACKDROP, Color32::from_rgb(0x23, 0x26, 0x2e));
         assert_ne!(OSK_BACKDROP, Color32::from_rgb(0x17, 0x1a, 0x21));
-        assert_eq!(KEY_IDLE, Color32::from_rgb(0x2a, 0x2f, 0x3a));
-        assert_eq!(KEY_MODIFIER, Color32::from_rgb(0x1f, 0x24, 0x2e));
+        assert_eq!(KEY_IDLE, Color32::from_rgb(0x0e, 0x14, 0x1b));
+        assert_ne!(KEY_IDLE, Color32::from_rgb(0x2a, 0x2f, 0x3a));
+        assert_eq!(KEY_MODIFIER, Color32::from_rgb(0x00, 0x00, 0x00));
+        assert_ne!(KEY_MODIFIER, Color32::from_rgb(0x1f, 0x24, 0x2e));
         assert_eq!(KEY_FOCUSED, Color32::from_rgb(0xff, 0xff, 0xff));
         assert_eq!(KEY_FOCUS_TEXT, Color32::from_rgb(0x0e, 0x14, 0x1b));
         assert_eq!(KEY_ACCENT, Color32::from_rgb(0x1a, 0x9f, 0xff));
+        assert_eq!(KEY_ONESHOT_SHIFT, Color32::from_rgba_unmultiplied(10, 70, 73, 112));
         assert_eq!(CANDIDATE_BAR, Color32::from_rgb(0x0e, 0x14, 0x1b));
         assert_ne!(CANDIDATE_BAR, Color32::from_rgb(0x1b, 0x28, 0x38));
+        assert_eq!(CANDIDATE_PILL_HEIGHT, 28.0);
         assert!(CANDIDATE_BAR_HEIGHT >= 44.0);
         assert!(FOOTER_BAR_HEIGHT >= 40.0);
+    }
+
+    fn relative_luminance(c: Color32) -> f32 {
+        fn channel(v: u8) -> f32 {
+            let s = f32::from(v) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn all_four_osk_theme_presets_satisfy_contrast_and_virtualkeyboard_css_defaults() {
+        let default_colors = OskSkinColors::for_preset(OskThemePreset::SteamDeckDefault);
+        assert_eq!(default_colors.shell_bg, Color32::from_rgb(0x23, 0x26, 0x2e));
+        assert_eq!(default_colors.key_idle, Color32::from_rgb(0x0e, 0x14, 0x1b));
+        assert_eq!(default_colors.key_modifier, Color32::BLACK);
+        assert_eq!(default_colors.key_focused, Color32::WHITE);
+        assert_eq!(default_colors.key_focus_text, Color32::from_rgb(0x0e, 0x14, 0x1b));
+        assert_eq!(default_colors.key_accent, Color32::from_rgb(0x1a, 0x9f, 0xff));
+        assert_eq!(default_colors.key_oneshot_shift, KEY_ONESHOT_SHIFT);
+
+        for preset in OskThemePreset::ALL {
+            let c = OskSkinColors::for_preset(preset);
+            let idle_contrast = contrast_ratio(c.key_text, c.key_idle);
+            let mod_contrast = contrast_ratio(c.key_text, c.key_modifier);
+            let focus_contrast = contrast_ratio(c.key_focus_text, c.key_focused);
+            assert!(
+                idle_contrast >= 7.0,
+                "{preset:?} idle key text contrast too low: {idle_contrast:.2}"
+            );
+            assert!(
+                mod_contrast >= 7.0,
+                "{preset:?} modifier key text contrast too low: {mod_contrast:.2}"
+            );
+            assert!(
+                focus_contrast >= 7.0,
+                "{preset:?} focused key text contrast too low: {focus_contrast:.2}"
+            );
+        }
+
+        let hc = OskSkinColors::for_preset(OskThemePreset::HighContrast);
+        assert_eq!(hc.shell_bg, Color32::BLACK);
+        assert_eq!(hc.key_focused, Color32::WHITE);
+        assert_eq!(hc.key_focus_text, Color32::BLACK);
+        assert!(contrast_ratio(hc.key_text, hc.key_idle) >= 20.0);
+        assert!(contrast_ratio(hc.key_focus_text, hc.key_focused) >= 20.0);
+    }
+
+    #[test]
+    fn extended_keys_popup_layout_is_clamped_and_non_overlapping() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let anchor = Rect::from_min_size(pos2(120.0, 560.0), vec2(60.0, 50.0));
+        let (popup, pills) = compute_extended_keys_popup_layout(screen, anchor, 8, 1.0, true);
+        assert_contained(popup, screen, "extended popup");
+        assert_eq!(pills.len(), 8);
+        for (i, pill) in pills.iter().enumerate() {
+            assert_contained(*pill, popup, &format!("ext pill {i}"));
+            assert!(pill.height() >= 40.0);
+            if i > 0 {
+                assert_no_overlap(pills[i - 1], *pill, "extended popup pills");
+            }
+        }
+
+        // Edge anchor near left border stays inside screen.
+        let left_anchor = Rect::from_min_size(pos2(2.0, 560.0), vec2(40.0, 50.0));
+        let (left_popup, _) = compute_extended_keys_popup_layout(screen, left_anchor, 6, 1.0, false);
+        assert_contained(left_popup, screen, "left-edge extended popup");
     }
 
     #[test]
