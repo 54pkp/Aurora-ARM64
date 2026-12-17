@@ -1062,4 +1062,152 @@ controller_type=deck-uhid
         let loaded = GameControllerTargetMap::load_from_path(&path).expect("reload");
         assert_eq!(loaded, map);
     }
+
+    #[test]
+    fn armada_ip_targets_strictly_forbid_switch_pro_and_round_trip_every_allowlisted_target() {
+        assert_eq!(ARMADA_IP_TARGETS.len(), ArmadaControllerTarget::ALL.len());
+        assert!(
+            !ARMADA_IP_TARGETS
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case("switch-pro"))
+        );
+
+        for id in ARMADA_IP_TARGETS {
+            let target = ArmadaControllerTarget::from_armada_id(id)
+                .expect("every ARMADA_IP_TARGETS entry must parse");
+            assert_eq!(target.id_str(), id);
+            assert!(
+                !target
+                    .dbus_target_array()
+                    .iter()
+                    .any(|dev| dev.eq_ignore_ascii_case("switch-pro"))
+            );
+            let argv = build_set_target_devices_argv(DEFAULT_COMPOSITE_DEVICE_PATH, target);
+            assert!(!argv.iter().any(|arg| arg.eq_ignore_ascii_case("switch-pro")));
+
+            let serialized = serde_json::to_string(&target).expect("serialize target");
+            assert_eq!(serialized, format!("\"{id}\""));
+            let deserialized: ArmadaControllerTarget =
+                serde_json::from_str(&serialized).expect("deserialize target");
+            assert_eq!(deserialized, target);
+        }
+
+        for rejected in [
+            "switch-pro",
+            "switch_pro",
+            "nintendo-switch-pro",
+            "pro-controller",
+            "joycon",
+            "ds4",
+            "ds5-edge",
+            "hori-steam",
+            "xbox-elite",
+            "xbox-360",
+            "deck",
+            "keyboard",
+            "mouse",
+            "touchpad",
+            "",
+            "   \t\n ",
+        ] {
+            assert_eq!(
+                ArmadaControllerTarget::from_armada_id(rejected),
+                None,
+                "target '{rejected}' must be rejected"
+            );
+            let json = format!("\"{rejected}\"");
+            assert!(
+                serde_json::from_str::<ArmadaControllerTarget>(&json).is_err(),
+                "JSON target '{rejected}' must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn armada_controller_conf_edge_cases_and_fallback_never_accept_switch_pro() {
+        // Last controller_type= wins (matching shell `source` semantics).
+        let override_valid = "controller_type=switch-pro\nCONTROLLER_TYPE = '  ds5  '\n";
+        let cfg = parse_armada_controller_conf(override_valid).expect("last valid entry wins");
+        assert_eq!(cfg.controller_type, ArmadaControllerTarget::Ds5);
+        assert_eq!(cfg.raw_controller_type, "ds5");
+
+        let override_invalid = "controller_type=ds5\ncontroller_type=\"switch-pro\"\n";
+        assert!(matches!(
+            parse_armada_controller_conf(override_invalid),
+            Err(ControllerConfError::InvalidControllerType(v)) if v == "switch-pro"
+        ));
+
+        // Lines without '=' and comments are ignored; single-quoted xb360 parses cleanly.
+        let single_quoted = "\n# header\nmalformed_line_without_equals\ncontroller_type='xb360'\n";
+        let cfg2 = parse_armada_controller_conf(single_quoted).expect("single-quoted xb360");
+        assert_eq!(cfg2.controller_type, ArmadaControllerTarget::Xb360);
+
+        // read_previous_target_or_default falls back to DeckUhid when missing or invalid switch-pro.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_path = dir.path().join("missing.conf");
+        assert_eq!(
+            read_previous_target_or_default(&missing_path),
+            ArmadaControllerTarget::DeckUhid
+        );
+
+        let bad_path = dir.path().join("bad.conf");
+        std::fs::write(&bad_path, "controller_type=switch-pro\n").expect("write bad conf");
+        assert_eq!(
+            read_previous_target_or_default(&bad_path),
+            ArmadaControllerTarget::DeckUhid
+        );
+
+        let good_path = dir.path().join("good.conf");
+        std::fs::write(&good_path, "controller_type=xbox-series\n").expect("write good conf");
+        assert_eq!(
+            read_previous_target_or_default(&good_path),
+            ArmadaControllerTarget::XboxSeries
+        );
+    }
+
+    #[test]
+    fn target_switch_guard_and_override_edge_cases() {
+        // Whitespace composite_path defaults to DEFAULT_COMPOSITE_DEVICE_PATH.
+        let guard = TargetSwitchGuard::new(
+            "  ",
+            ["deck-uhid", "keyboard", "mouse"],
+            ArmadaControllerTarget::Ds5,
+        );
+        assert_eq!(guard.composite_path(), DEFAULT_COMPOSITE_DEVICE_PATH);
+        assert_eq!(guard.game_targets(), ArmadaControllerTarget::Ds5.dbus_target_array());
+        assert_eq!(
+            guard.switch_argv(),
+            build_set_target_devices_argv(DEFAULT_COMPOSITE_DEVICE_PATH, ArmadaControllerTarget::Ds5)
+        );
+        assert_eq!(
+            guard.restore_argv(),
+            build_set_target_devices_argv(
+                DEFAULT_COMPOSITE_DEVICE_PATH,
+                ArmadaControllerTarget::DeckUhid
+            )
+        );
+        let restored = guard.finish();
+        assert_eq!(restored, vec!["deck-uhid", "keyboard", "mouse"]);
+
+        // Override helpers and map removal invariants.
+        let empty_override = GameControllerOverride::default();
+        assert!(empty_override.is_empty());
+        assert_eq!(empty_override.sdl_env(), None);
+        assert_eq!(empty_override.gyro_warning(i18n::Lang::English), None);
+
+        let mut map = GameControllerTargetMap::new();
+        map.set_override(42, empty_override);
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+
+        map.set_target(42, Some(ArmadaControllerTarget::Xb360));
+        map.set_face_labels(42, Some(FaceLabelStyle::Nintendo));
+        assert_eq!(map.len(), 1);
+        assert_eq!(
+            map.get(42).and_then(GameControllerOverride::sdl_env),
+            Some((SDL_GAMECONTROLLER_USE_BUTTON_LABELS_ENV, "1"))
+        );
+        assert!(map.remove(42).is_some());
+        assert!(map.is_empty());
+    }
 }
