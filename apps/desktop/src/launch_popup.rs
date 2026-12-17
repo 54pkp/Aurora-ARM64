@@ -3,6 +3,7 @@
 
 use crate::app::SteamApp;
 use crate::bigpicture::nav_sound::{self, Cue, PlaybackPolicy};
+use crate::bigpicture::steam_skin_modals::{SteamModalPalette, steam_surface_theme};
 use client::Command;
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, Sense, Stroke, StrokeKind, vec2};
 use i18n::t;
@@ -217,6 +218,106 @@ fn popup_pill_button(
     resp
 }
 
+fn has_external_url_or_non_drm_marker(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("steam://")
+        || lower.contains("external url")
+        || lower.contains("uri handler")
+        || lower.contains("non-drm")
+}
+
+/// Format a launch failure error into `(translated_raw_error, optional_localized_guidance)`.
+/// Ordinary local/environment faults never request an official Steam handoff.
+fn format_launch_failure_copy(error: &str, zh_cn: bool) -> (String, Option<String>) {
+    let raw = i18n::tr_dyn(error).trim().to_owned();
+    let diag = client::diagnose_ordinary_launch_error(error);
+    if diag.fault == client::OrdinaryLaunchFault::ExternalUrlOrNonDrmError
+        && !has_external_url_or_non_drm_marker(error)
+    {
+        return (raw, None);
+    }
+    let candidate = if zh_cn {
+        client::localized_launch_guidance_zh(&diag)
+    } else {
+        diag.recovery
+    };
+    let candidate = candidate.trim().to_owned();
+    let guidance = if candidate.is_empty()
+        || raw == candidate
+        || raw.contains(&candidate)
+        || error.trim().contains(&candidate)
+    {
+        None
+    } else {
+        Some(candidate)
+    };
+    (raw, guidance)
+}
+
+fn steam_pill_button(
+    ui: &mut egui::Ui,
+    pal: &SteamModalPalette,
+    label: &str,
+    danger: bool,
+    focused: bool,
+    enabled: bool,
+    s: f32,
+) -> egui::Response {
+    let font = w::font_bold((15.0 * s).max(14.0));
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), pal.button_text);
+    let btn_h = (48.0 * s).max(48.0);
+    let btn_w = (galley.size().x + 36.0 * s).max(112.0 * s).min(ui.available_width().max(80.0));
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(btn_w, btn_h), sense);
+    let p = ui.painter();
+    let radius = CornerRadius::same(6);
+    let (fill, text_col, stroke_col) = if !enabled {
+        (pal.disabled_fill, pal.disabled_text, pal.card_border)
+    } else if focused {
+        (
+            pal.button_focused_fill,
+            pal.button_focused_text,
+            if danger { pal.destructive_accent } else { pal.accent_blue },
+        )
+    } else if danger {
+        let base = pal.destructive_accent.gamma_multiply(0.88);
+        let f = if resp.hovered() {
+            w::mix(base, pal.destructive_accent, 0.24)
+        } else {
+            base
+        };
+        (f, pal.button_text, pal.destructive_accent)
+    } else {
+        let f = if resp.hovered() {
+            w::mix(pal.button_fill, pal.accent_blue, 0.16)
+        } else {
+            pal.button_fill
+        };
+        (f, pal.button_text, pal.card_border)
+    };
+    p.rect_filled(rect, radius, fill);
+    p.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(if focused { 2.0 * s } else { 1.0 * s }, stroke_col),
+        StrokeKind::Inside,
+    );
+    if focused {
+        let outer = rect.expand(3.0 * s);
+        let outer_r = CornerRadius::same(9);
+        p.rect_stroke(
+            outer,
+            outer_r,
+            Stroke::new(2.5 * s, if danger { pal.destructive_accent } else { pal.accent_blue }),
+            StrokeKind::Outside,
+        );
+    }
+    p.text(rect.center(), Align2::CENTER_CENTER, label, font, text_col);
+    resp
+}
+
 /// In Big Picture the separate, always-on-top viewport cannot consume
 /// launcher pad events. Keep the error visible until explicitly dismissed.
 pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: bool) {
@@ -226,6 +327,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         ctx.request_repaint();
         return;
     }
+    let steam_skin = crate::bigpicture::is_steam_skin_ctx(ctx);
     let t = app.prefs.theme.clone();
     let policy = nav_policy(app);
     let screen = ctx.content_rect();
@@ -233,17 +335,59 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let card_w = (screen.width() - 64.0 * s).clamp(300.0, 540.0 * s);
     let app_id = *app_id;
     let name = name.clone();
-    let error = error.clone();
+    let zh_cn = i18n::language() == i18n::Lang::SimplifiedChinese;
+    let (headline, guidance) = format_launch_failure_copy(error, zh_cn);
     let mut close = false;
-    let modal = w::modal(ctx, egui::Id::unique(("bp-launch-failure", app_id))).show(ctx, |ui| {
-        ui.set_width(card_w);
-        ui.label(w::text_bold(&name, (20.0 * s).max(18.0), t.text));
-        ui.add_space(6.0 * s);
-        ui.add(egui::Label::new(w::text(i18n::tr_dyn(error.as_str()), (15.5 * s).max(14.5), t.danger)).wrap());
-        ui.add_space(14.0 * s);
-        let resp = popup_pill_button(ui, &t, t!("Close"), false, true, true, s);
-        close = resp.clicked();
-    });
+    let modal_id = egui::Id::unique(("bp-launch-failure", app_id));
+    let modal = if steam_skin {
+        let pal = SteamModalPalette::steam_deck();
+        egui::Modal::new(modal_id)
+            .backdrop_color(pal.backdrop)
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.card_surface)
+                    .stroke(Stroke::new(1.0, pal.card_border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same((24.0 * s).round().clamp(16.0, 36.0) as i8)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(card_w);
+                ui.label(w::text_bold(&name, (20.0 * s).max(18.0), pal.header_text));
+                ui.add_space(6.0 * s);
+                ui.add(egui::Label::new(w::text(&headline, (15.5 * s).max(14.5), pal.destructive_accent)).wrap());
+                if let Some(guide) = &guidance {
+                    ui.add_space(10.0 * s);
+                    egui::Frame::new()
+                        .fill(pal.warning_surface)
+                        .stroke(Stroke::new(1.0, pal.card_border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(
+                            (12.0 * s).round().clamp(8.0, 20.0) as i8,
+                            (10.0 * s).round().clamp(6.0, 16.0) as i8,
+                        ))
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(w::text(guide, (14.0 * s).max(13.0), pal.body_text)).wrap());
+                        });
+                }
+                ui.add_space(14.0 * s);
+                let resp = steam_pill_button(ui, &pal, t!("Close"), false, true, true, s);
+                close = resp.clicked();
+            })
+    } else {
+        w::modal(ctx, modal_id).show(ctx, |ui| {
+            ui.set_width(card_w);
+            ui.label(w::text_bold(&name, (20.0 * s).max(18.0), t.text));
+            ui.add_space(6.0 * s);
+            ui.add(egui::Label::new(w::text(&headline, (15.5 * s).max(14.5), t.danger)).wrap());
+            if let Some(guide) = &guidance {
+                ui.add_space(8.0 * s);
+                ui.add(egui::Label::new(w::text(guide, (14.0 * s).max(13.0), t.text_dim)).wrap());
+            }
+            ui.add_space(14.0 * s);
+            let resp = popup_pill_button(ui, &t, t!("Close"), false, true, true, s);
+            close = resp.clicked();
+        })
+    };
     let key_dismiss = ctx.input_mut(|i| {
         i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
             || i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
@@ -379,7 +523,7 @@ enum ProgressAction {
     Cancel,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn progress_card(
     ctx: &egui::Context, t: &ui::Theme, popup: &LaunchPopup, preparation: Preparation,
 ) -> Option<ProgressAction> {
@@ -397,6 +541,11 @@ fn progress_card_scaled(
 ) -> Option<ProgressAction> {
     use egui::PointerButton::Primary;
 
+    let steam_skin = crate::bigpicture::is_steam_skin_ctx(ctx);
+    let pal = steam_skin.then(SteamModalPalette::steam_deck);
+    let steam_t = steam_skin.then(|| steam_surface_theme(t));
+    let theme = steam_t.as_ref().unwrap_or(t);
+
     let preparing = matches!(popup.stage, Stage::Launching);
     let can_cancel = preparing && preparation == Preparation::Local;
     let focused = crate::bigpicture::handoff::focused(ctx);
@@ -409,37 +558,56 @@ fn progress_card_scaled(
         .fade_in(false)
         .movable(false)
         .show(ctx, |ui| {
-            w::card(t).stroke(Stroke::new(1.0, t.border)).show(ui, |ui| {
+            let frame = if let Some(pal) = pal {
+                egui::Frame::new()
+                    .fill(pal.card_surface)
+                    .stroke(Stroke::new(1.0, pal.card_border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same((16.0 * s).round().clamp(12.0, 24.0) as i8))
+            } else {
+                w::card(t).stroke(Stroke::new(1.0, t.border))
+            };
+            frame.show(ui, |ui| {
                 ui.set_width(width);
-                ui.add(egui::Label::new(w::text_bold(&popup.name, (18.0 * s).max(16.0), t.text)).truncate());
+                ui.add(egui::Label::new(w::text_bold(&popup.name, (18.0 * s).max(16.0), theme.text)).truncate());
                 ui.add_space(6.0 * s);
                 ui.horizontal_wrapped(|ui| {
                     if preparing {
                         if reduced_motion {
-                            ui.label(w::text(icons::CLOCK, (16.0 * s).max(15.0), t.accent));
+                            ui.label(w::text(icons::CLOCK, (16.0 * s).max(15.0), theme.accent));
                         } else {
-                            ui.add(egui::Spinner::new().size((20.0 * s).max(18.0)).color(t.accent));
+                            ui.add(egui::Spinner::new().size((20.0 * s).max(18.0)).color(theme.accent));
                         }
                     } else {
-                        ui.label(w::text(icons::CHECK, (16.0 * s).max(15.0), t.play));
+                        ui.label(w::text(icons::CHECK, (16.0 * s).max(15.0), theme.play));
                     }
                     if preparing && preparation == Preparation::Steam {
-                        ui.label(w::text(t!("Steam is starting the game. Closing this message won’t cancel the launch."), (14.5 * s).max(13.5), t.text_dim));
+                        ui.label(w::text(t!("Steam is starting the game. Closing this message won’t cancel the launch."), (14.5 * s).max(13.5), theme.text_dim));
                     } else if preparing {
-                        ui.label(w::text(t!("Preparing to launch…"), (14.5 * s).max(13.5), t.text_dim));
+                        ui.label(w::text(t!("Preparing to launch…"), (14.5 * s).max(13.5), theme.text_dim));
                     } else {
-                        ui.label(w::text(t!("Running"), (14.5 * s).max(13.5), t.play));
+                        ui.label(w::text(t!("Running"), (14.5 * s).max(13.5), theme.play));
                     }
                 });
                 ui.add_space(10.0 * s);
                 ui.horizontal_wrapped(|ui| {
                     let close_focused = focused && focused_action == Some(ProgressAction::Close);
-                    if popup_pill_button(ui, t, t!("Close"), false, close_focused, focused, s).clicked_by(Primary) {
+                    let close_resp = if let Some(pal) = pal {
+                        steam_pill_button(ui, &pal, t!("Close"), false, close_focused, focused, s)
+                    } else {
+                        popup_pill_button(ui, t, t!("Close"), false, close_focused, focused, s)
+                    };
+                    if close_resp.clicked_by(Primary) {
                         action = Some(ProgressAction::Close);
                     }
                     if can_cancel {
                         let cancel_focused = focused && focused_action == Some(ProgressAction::Cancel);
-                        if popup_pill_button(ui, t, t!("Cancel"), true, cancel_focused, focused, s).clicked_by(Primary) {
+                        let cancel_resp = if let Some(pal) = pal {
+                            steam_pill_button(ui, &pal, t!("Cancel"), true, cancel_focused, focused, s)
+                        } else {
+                            popup_pill_button(ui, t, t!("Cancel"), true, cancel_focused, focused, s)
+                        };
+                        if cancel_resp.clicked_by(Primary) {
                             action = Some(ProgressAction::Cancel);
                         }
                     }
@@ -657,5 +825,57 @@ mod tests {
         let popup = LaunchPopup::new(42, "Stale Game".into(), 10.0);
         assert_eq!(progress_deadline(&popup, None, Some(99)), Some(0.0));
         assert_eq!(progress_deadline(&popup, Some(42), Some(99)), None);
+    }
+
+    #[test]
+    fn format_launch_failure_copy_localizes_ordinary_faults_without_steam_handoff() {
+        let cases = [
+            ("Executable not found in game files", "可执行文件"),
+            ("SD card /run/media/mmcblk0p1 appmanifest missing", "SD 卡"),
+            ("The selected Proton version 'Proton 9.0' is not installed", "Proton"),
+            ("Cannot launch while offline: network unavailable", "离线"),
+        ];
+        for (raw_err, zh_marker) in cases {
+            let diag = client::diagnose_ordinary_launch_error(raw_err);
+            assert!(!diag.should_request_steam_handoff);
+            assert!(!diag.may_start_steam_or_host);
+            assert!(!diag.mutates_steam_vdf);
+
+            let (zh_head, zh_guide) = format_launch_failure_copy(raw_err, true);
+            assert!(!zh_head.is_empty());
+            let zh_guide = zh_guide.unwrap_or_else(|| panic!("expected zh guidance for: {raw_err}"));
+            assert!(zh_guide.contains(zh_marker), "expected '{zh_marker}' in '{zh_guide}'");
+
+            let (en_head, en_guide) = format_launch_failure_copy(raw_err, false);
+            assert!(!en_head.is_empty());
+            let en_guide = en_guide.unwrap_or_else(|| panic!("expected en guidance for: {raw_err}"));
+            assert!(!en_guide.is_empty());
+            assert!(!en_guide.to_ascii_lowercase().contains("official steam"));
+        }
+
+        // Generic non-URL errors must not receive a misleading external-URL hint.
+        let generic = "Unexpected exit code 127";
+        let (zh_head, zh_guide) = format_launch_failure_copy(generic, true);
+        assert_eq!(zh_head, generic);
+        assert_eq!(zh_guide, None);
+        let (en_head, en_guide) = format_launch_failure_copy(generic, false);
+        assert_eq!(en_head, generic);
+        assert_eq!(en_guide, None);
+
+        // Actual external-URL errors still receive localized URL guidance.
+        let url_err = "Failed to open external url https://example.com";
+        let (_, zh_url_guide) = format_launch_failure_copy(url_err, true);
+        assert!(zh_url_guide.as_deref().is_some_and(|g| g.contains("外部链接")));
+        let (_, en_url_guide) = format_launch_failure_copy(url_err, false);
+        assert!(en_url_guide.as_deref().is_some_and(|g| !g.is_empty()));
+
+        // Deduplicate when raw error already contains the guidance.
+        let offline_zh = client::offline_launch_prompt("TUNIC").full_message();
+        assert_eq!(format_launch_failure_copy(&offline_zh, true).1, None);
+        let offline_en = client::diagnose_ordinary_launch_error(
+            "Cannot launch while offline: network unavailable",
+        )
+        .full_message();
+        assert_eq!(format_launch_failure_copy(&offline_en, false).1, None);
     }
 }
