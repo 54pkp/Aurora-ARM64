@@ -604,3 +604,43 @@ fn bluetooth_and_airplane_mode_details_combine_telemetry_and_radio_controls() {
     assert_eq!(sys.bluetooth_toggle_target(), None);
     assert_eq!(sys.airplane_mode_detail(), t!("Unavailable"));
 }
+
+#[test]
+fn effective_bluetooth_power_unifies_detail_toggle_and_active_indicator() {
+    use super::super::controls::RadioState;
+
+    // Fresh controls.radios.bluetooth == On overrides stale health.bluetooth.power == Off.
+    let mut sys = SystemStatus::default();
+    sys.health.bluetooth = Bluetooth { power: BluetoothPower::Off, connected_devices: Vec::new() };
+    sys.controls.radios.bluetooth = RadioState::On;
+    assert_eq!(sys.effective_bluetooth_power(), BluetoothPower::On);
+    assert_eq!(sys.bluetooth_detail(), t!("On"));
+    assert_eq!(sys.bluetooth_toggle_target(), Some(false));
+    assert!(sys.bluetooth_active());
+
+    // Fresh controls.radios.bluetooth == Off overrides stale health.bluetooth.power == On
+    // (including stale connected_devices and top-bar bluetooth_active indicator).
+    sys.health.bluetooth = Bluetooth {
+        power: BluetoothPower::On,
+        connected_devices: vec!["Odin Controller".into()],
+    };
+    sys.controls.radios.bluetooth = RadioState::Off;
+    assert_eq!(sys.effective_bluetooth_power(), BluetoothPower::Off);
+    assert_eq!(sys.bluetooth_detail(), t!("Off"));
+    assert_eq!(sys.bluetooth_toggle_target(), Some(true));
+    assert!(!sys.bluetooth_active());
+
+    // Unavailable radio blocks toggle and clears active indicator even if health is stale On.
+    sys.controls.radios.bluetooth = RadioState::Unavailable;
+    assert_eq!(sys.effective_bluetooth_power(), BluetoothPower::Unavailable);
+    assert_eq!(sys.bluetooth_detail(), t!("Unavailable"));
+    assert_eq!(sys.bluetooth_toggle_target(), None);
+    assert!(!sys.bluetooth_active());
+
+    // When controls.radios.bluetooth is Unknown, all three fall back consistently to health.
+    sys.controls.radios.bluetooth = RadioState::Unknown;
+    assert_eq!(sys.effective_bluetooth_power(), BluetoothPower::On);
+    assert_eq!(sys.bluetooth_detail(), format!("{} · Odin Controller", t!("Connected")));
+    assert_eq!(sys.bluetooth_toggle_target(), Some(false));
+    assert!(sys.bluetooth_active());
+}

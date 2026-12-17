@@ -45,6 +45,7 @@ impl host::Executor for Script {
         assert_eq!(expected, actual);
         out
     }
+    fn sleep_settle(&mut self, _duration: Duration) {}
 }
 
 const SINKS: &str = r#"[
@@ -1385,4 +1386,115 @@ fn pipewire_raw_sink_names_map_to_friendly_labels_and_mute_preserves_volume() {
     assert!(!unmuted_after.muted);
     assert_eq!(unmuted_after.volume, 68);
     assert!(host.exec.0.is_empty());
+}
+
+#[test]
+fn bluetooth_power_on_unblocks_rfkill_first_and_settles_with_bounded_retries() {
+    const TCP_SSH: &str = "  sl  local_address rem_address   st\n   0: 0A000005:0016 0A000001:C350 01\n";
+    let rf_bt_blocked = "wlan unblocked unblocked\nbluetooth blocked unblocked\n";
+    let rf_unblocked = "wlan unblocked unblocked\nbluetooth unblocked unblocked\n";
+    let bt_off = "Controller AA:BB:CC:DD:EE:FF (public)\n\tPowered: no\n";
+    let bt_on_ansi = "\x1b[0;94mController AA:BB:CC:DD:EE:FF (public)\x1b[0m\n\t\x1b[1mPowered:\x1b[0m yes\n";
+
+    // S02.07: Turning Bluetooth ON while soft-blocked & SSH-active must run
+    // `rfkill unblock bluetooth` BEFORE `bluetoothctl power on` (strictly BT-only,
+    // never touching wifi/all), then settle across transient `Powered: no` with up
+    // to 2 `bluetoothctl power on` retries.
+    let mut script = Script::default();
+    script.radios(Some(rf_bt_blocked), Some("enabled\n"), Some(bt_off), Some(TCP_SSH), None);
+    script.push("rfkill unblock bluetooth", Some(""));
+    script.push("bluetoothctl power on", None);
+    // Initial post-write readback still sees transient Powered: no.
+    script.radios(Some(rf_unblocked), Some("enabled\n"), Some(bt_off), Some(TCP_SSH), None);
+    // Settle poll 1: still Powered: no -> retry #1 fails -> readback still Powered: no.
+    script.radios(Some(rf_unblocked), Some("enabled\n"), Some(bt_off), Some(TCP_SSH), None);
+    script.push("bluetoothctl power on", None);
+    script.radios(Some(rf_unblocked), Some("enabled\n"), Some(bt_off), Some(TCP_SSH), None);
+    // Settle poll 2: still Powered: no -> retry #2 succeeds -> readback confirms Powered: yes (ANSI).
+    script.radios(Some(rf_unblocked), Some("enabled\n"), Some(bt_off), Some(TCP_SSH), None);
+    script.push("bluetoothctl power on", Some(""));
+    script.radios(Some(rf_unblocked), Some("enabled\n"), Some(bt_on_ansi), Some(TCP_SSH), None);
+
+    let mut host = script.host();
+    let report = execute(&mut host, &Job { radio: Some(RadioRequest::Bluetooth(true)), ..Default::default() });
+    assert_eq!(report.radio_error, RadioError::None);
+    let radios = report.radios.unwrap();
+    assert_eq!(radios.bluetooth, RadioState::On);
+    assert_eq!(radios.wifi, RadioState::On);
+    assert!(radios.ssh_active);
+    assert!(host.exec.0.is_empty());
+}
+
+#[test]
+fn bluetooth_write_timeout_ansi_strip_and_complete_job_health_mirror() {
+    use super::super::telemetry::{Bluetooth, BluetoothPower};
+
+    // BT write commands get 2500ms timeout; read-only probes and non-BT commands stay 900ms.
+    assert_eq!(host::command_timeout("bluetoothctl", &["power", "on"]), Duration::from_millis(2500));
+    assert_eq!(host::command_timeout("bluetoothctl", &["power", "off"]), Duration::from_millis(2500));
+    assert_eq!(host::command_timeout("rfkill", &["unblock", "bluetooth"]), Duration::from_millis(2500));
+    assert_eq!(host::command_timeout("rfkill", &["block", "bluetooth"]), Duration::from_millis(2500));
+    assert_eq!(host::command_timeout("bluetoothctl", &["show"]), Duration::from_millis(900));
+    assert_eq!(host::command_timeout("rfkill", &["-n", "-o", "TYPE,SOFT,HARD"]), Duration::from_millis(900));
+    assert_eq!(host::command_timeout("rfkill", &["block", "all"]), Duration::from_millis(900));
+    assert_eq!(RADIO_FRESH_WINDOW, Duration::from_secs(4));
+    assert_eq!(RADIO_JOB_DEADLINE, Duration::from_secs(5));
+
+    // ANSI CSI stripping in parse_bluetoothctl_show.
+    assert_eq!(
+        host::parse_bluetoothctl_show("\x1b[0;94mController AA:BB\x1b[0m\n\t\x1b[1mPowered:\x1b[0m yes\n"),
+        RadioState::On
+    );
+    assert_eq!(
+        host::parse_bluetoothctl_show("\x1b[0;94mController AA:BB\x1b[0m\n\tPowered: \x1b[31mno\x1b[0m\n"),
+        RadioState::Off
+    );
+    assert_eq!(
+        host::parse_bluetoothctl_show("\x1b[0;91mNo default controller available\x1b[0m\n"),
+        RadioState::Unavailable
+    );
+
+    // complete_job immediately mirrors radios.bluetooth into health.bluetooth so QAM never
+    // stays stuck on stale 15s sysfs health.
+    let mut state = State::default();
+    state.report.health.bluetooth = Bluetooth {
+        power: BluetoothPower::Off,
+        connected_devices: Vec::new(),
+    };
+    state.queued.radio = Some(RadioRequest::Bluetooth(true));
+    let _ = state.next();
+    state.complete(Report {
+        radios: Some(Radios {
+            wifi: RadioState::On,
+            bluetooth: RadioState::On,
+            airplane_mode: RadioState::Off,
+            ssh_active: true,
+        }),
+        radio_error: RadioError::None,
+        ..Default::default()
+    });
+    let on_status = state.cached();
+    assert_eq!(on_status.health.bluetooth.power, BluetoothPower::On);
+    assert!(on_status.bluetooth_active());
+    assert_eq!(on_status.bluetooth_toggle_target(), Some(false));
+
+    // Turning Bluetooth off also clears stale connected_devices immediately.
+    state.report.health.bluetooth.connected_devices = vec!["DualSense".into()];
+    state.queued.radio = Some(RadioRequest::Bluetooth(false));
+    let _ = state.next();
+    state.complete(Report {
+        radios: Some(Radios {
+            wifi: RadioState::On,
+            bluetooth: RadioState::Off,
+            airplane_mode: RadioState::Off,
+            ssh_active: true,
+        }),
+        radio_error: RadioError::None,
+        ..Default::default()
+    });
+    let off_status = state.cached();
+    assert_eq!(off_status.health.bluetooth.power, BluetoothPower::Off);
+    assert!(off_status.health.bluetooth.connected_devices.is_empty());
+    assert!(!off_status.bluetooth_active());
+    assert_eq!(off_status.bluetooth_toggle_target(), Some(true));
 }
