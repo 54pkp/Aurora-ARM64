@@ -52,6 +52,14 @@
 | 商店和社交 | N01.09、N02.04、N04.08、N07.06 | 愿望单详情、返回退出激活框、表情、挂单加载 |
 | 插件 | D03.04、P02c.01、P04a.01、P05a.02、P06d.01、P08.01、P09a.03 | 许可轮询、服务连接、图层上报、收藏预览与状态刷新 |
 
+## 2026-12-17 第二十五轮实体屏稳态补测
+
+继续在 `df03993`（`armada-plasma-session` / `kwin_wayland` 120 Hz `DSI-1`）上稳态推进 15 项未测阶段一条目，**8 通过 / 1 失败 / 6 受阻（`559 -> 567/842`，`67.3%`，未测降至 `32` 项，几乎全部为 Hard-6 关联项）**；全轮 `ZERO_PANEL_DPU_ERRORS`、5 份 Steam VDF 与 `VVVVVV` 存档 SHA-256 100% 一致、`/run/vela-npu/power/` 零写入、`decky-grants` 零永久授权、`CLEAN_NO_TMP_R25`、`ZERO_RESIDUAL_TEST_PROCS`（另如实披露：`W17.08` 探针期间一次误触 `SPACE` 令 `TUNIC` 10 槽自动存档轮转新增 1 份 `251 B` 槽位，其余 9 份未动）：
+
+- **8 项全部通过（W17.08、W06.01、W06.04、W21.06、P06a.06、P06a.07、P06a.09、P06d.06）**：原生 Wayland（Aurora）与 XWayland（`VVVVVV`/`TUNIC`）跨接口输入均正常无卡键；非 Gamescope 下 QAM `FSR` + 锐度 `3/5` 注入 `WINE_FULLSCREEN_FSR=1` / `STRENGTH=2` 实屏渲染清晰并还原；非 Gamescope 夜间模式 `3400K` SDR 暖色滤镜零 DPU 报错并还原；`TUNIC` 同开 `60 FPS` + 详细 HUD + `FSR` + 锐度时游戏/Vulkan 覆盖层/QAM 控制均 100% 响应并还原；`LSFG-VK + SGSR` 单次只读许可核验分区作用域、配置重置守卫、`lsfg-vk.dll` 就绪及退出重开单次许可立即失效重询（默认 `< 拒绝`、`decky-grants` 保持 `"records":[]`）。
+- **1 项失败登记（P02a.07）**：`VVVVVV`（`70300`）与 `TUNIC`（`553420`）均复现 `/run/armada/perf-state.json` 将 `"override.pid"` 绑定为 Aurora 主进程 PID 而非游戏 PID，导致游戏干净退出后 `"override"` 持续残留直至 Aurora 自身退出（已排入 Wave 24 根因修复）。
+- **6 项受阻登记（W17.10、G08.10、S07.09、W06.02、S05.09、W06.05）**：`DSI-1` 双接口硬件 `HDR: incapable` 且未安装 `VK_LAYER_HDR_wsi`（隔离 `ENABLE_HDR_WSI=1` 无崩溃）；`gpio-keys-paddles` 被 InputPlumber 屏蔽且未导出背键能力；PipeWire 实测 `VVVVVV` → 扬声器 `ERR=0` 零欠载，但主观人耳听感无法经 SSH 验收；启用实时 LSFG-VK 补帧与插帧计数需改写配置受非破坏红线约束。
+
 ## 2026-12-17 第二十四轮实体屏稳态补测
 
 继续在 `df03993`（`armada-plasma-session` / `kwin_wayland` 120 Hz `DSI-1`）上稳态推进 15 项未测阶段一条目，**8 通过 / 1 失败 / 6 受阻（`551 -> 559/842`，`66.4%`，未测降至 `47` 项）**；全轮 `ZERO_PANEL_DPU_ERRORS`、5 份 Steam VDF 与 `TUNIC`/`VVVVVV` 存档 SHA-256 100% 一致、`/run/vela-npu/power/` 零写入、`decky-grants` 零永久授权、Steam 截图计数保持 `67`、`CLEAN_NO_TMP_R24`、`ZERO_RESIDUAL_TEST_PROCS`：

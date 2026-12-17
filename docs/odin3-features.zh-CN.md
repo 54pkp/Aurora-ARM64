@@ -91,11 +91,11 @@
 | W05.03 | 菜单开闭帧间隔对比 | 通过 | [第十轮](odin3-game-mode.zh-CN.md#2026-12-17-第十轮实体屏补测) · 菜单前/中/后 DRM vblank 均 8.32ms 零跳帧 |
 | W05.04 | 外屏帧间隔 | 受阻 | [W05](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 外屏未连接 |
 | W05.05 | 按键到显示延迟 | 受阻 | [W05](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 缺外部测量 |
-| W06.01 | 脱离Gamescope后超分输出 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
-| W06.02 | 脱离Gamescope后补帧输出 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W06.01 | 脱离Gamescope后超分输出 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` `TUNIC` QAM `FSR`+锐度 `3/5` 注入 `WINE_FULLSCREEN_FSR=1` 并实屏验证后还原 |
+| W06.02 | 脱离Gamescope后补帧输出 | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · 已核验 `LSFG-VK` 层与 `lsfg-vk.dll` 就绪，实机启用需改动配置受非破坏红线约束 |
 | W06.03 | 独立限帧效果 | 通过 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` `TUNIC` QAM `60 FPS` 锁定 `16.7ms`，关闭恢复 `120 FPS / 8.3ms` 并还原 |
-| W06.04 | 色调映射输出 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
-| W06.05 | HDR图层兼容 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W06.04 | 色调映射输出 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 非 Gamescope 夜间模式 `3400K` SDR 暖色滤镜实屏生效且零 DPU 报错并还原 |
+| W06.05 | HDR图层兼容 | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `DSI-1` `HDR: incapable` 且未装 `VK_LAYER_HDR_wsi`；隔离 `ENABLE_HDR_WSI=1` 启动无崩溃 |
 | W06.06 | 覆盖层按键坐标 | 通过 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` `TUNIC` 旋转屏 `1920x1002` Vulkan 覆盖层 4/4 点击坐标精确命中 |
 | W06.07 | 特效睡眠恢复 | 未测 | [W06](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W06.08 | 特效不可用时回退提示 | 通过 | [第二十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十二轮实体屏稳态补测) · `df03993` 隔离 `ENABLE_HDR_WSI=1` 下显示颜色页明确呈现 HDR 保护回退单位矩阵提示 |
@@ -148,9 +148,9 @@
 | W17.05 | Proton驱动偏好重进保持 | 通过 | [收尾](odin3-game-mode.zh-CN.md#2026-12-17-实体屏补充与剩余条件) |
 | W17.06 | 重启后保留显示偏好 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
 | W17.07 | 逐游戏偏好传入Proton进程 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 TUNIC /proc/environ 实证收到完整 Aurora/Proton ARM64 参数 |
-| W17.08 | 跨接口输入转译 | 未测 | [W17](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W17.08 | 跨接口输入转译 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 原生 Wayland（Aurora）与 XWayland（`VVVVVV`/`TUNIC`）输入均正常无卡键 |
 | W17.09 | 交换链清理 | 失败 | [W17](odin3-game-mode.zh-CN.md#原生-wayland-和显示) · 记录过一次异常 |
-| W17.10 | 双接口HDR | 未测 | [W17](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W17.10 | 双接口HDR | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · Wayland 与 XWayland 均实证 `DSI-1` `HDR: incapable`，Aurora 如实呈报 SDR |
 | W18.01 | 全屏遮挡后启动器空闲 | 通过 | [W18](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W18.02 | 菜单反复开关 | 通过 | [W18](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W18.03 | 游戏内即时菜单开关还原 | 通过 | [W18](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
@@ -170,7 +170,7 @@
 | W21.03 | AR24无特效直出 | 通过 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W21.04 | 补帧与直出同时工作 | 未测 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W21.05 | 自动HDR与补帧同时工作 | 未测 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
-| W21.06 | 组合开启后保留掌机控制 | 未测 | [W21](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
+| W21.06 | 组合开启后保留掌机控制 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` `TUNIC` 同开 `60 FPS`+详细 HUD+`FSR`+锐度时游戏/覆盖层/QAM 控制均正常并还原 |
 | W22.01 | 能力回放简中提示 | 通过 | [W22](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W22.02 | 展开检测结果焦点跟随 | 通过 | [W22](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
 | W22.03 | 底部按钮焦点框完整 | 通过 | [W22](odin3-game-mode.zh-CN.md#原生-wayland-和显示) |
@@ -451,7 +451,7 @@
 | G08.07 | 右摇杆全轴 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
 | G08.08 | 左扳机阈值 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
 | G08.09 | 右扳机阈值 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
-| G08.10 | 背键响应 | 未测 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
+| G08.10 | 背键响应 | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `gpio-keys-paddles` 被 InputPlumber 屏蔽且 `Capabilities` 未导出背键，SSH 无法远程物理按压 |
 | G08.11 | 长按连发 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
 | G08.12 | 互换AB提示翻转 | 通过 | [G08](odin3-game-mode.zh-CN.md#启动叠加界面手柄和云存档) |
 | G08.13 | 互换AB实际操作 | 通过 | [第十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第十三轮实体屏补测) |
@@ -589,7 +589,7 @@
 | S05.06 | 线程级负载 | 通过 | [第十轮](odin3-game-mode.zh-CN.md#2026-12-17-第十轮实体屏补测) · 首页空闲 31 线程 2s 采样主线程 1.50%、tokio 0.50%、其余 29 线程 0.00% |
 | S05.07 | 整机功耗 | 受阻 | [S05](odin3-game-mode.zh-CN.md#系统与性能) · 缺独立仪表 |
 | S05.08 | 游戏渲染帧时间 | 通过 | [第二十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十四轮实体屏稳态补测) · `df03993` `TUNIC` 详细 HUD 实时输出 `16.7ms`/`8.3ms` 帧时间与曲线 |
-| S05.09 | 插帧输出计数 | 未测 | [S05](odin3-game-mode.zh-CN.md#系统与性能) |
+| S05.09 | 插帧输出计数 | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · 依赖启用 LSFG-VK 实时插帧，受非破坏红线约束 |
 | S06.01 | 短时反复开关后资源释放 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S06.02 | 长时游玩无卡死 | 通过 | [第二十三轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十三轮实体屏稳态补测) · `df03993` `VVVVVV` 连续稳态运行 60s（`Rl` 36–44% CPU）无卡死 |
 | S06.03 | 持续内存增长检查 | 通过 | [第十四轮](odin3-game-mode.zh-CN.md#2026-12-17-第十四轮实体屏补测) |
@@ -604,7 +604,7 @@
 | S07.06 | 恢复原游戏焦点 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S07.07 | 唤醒后键盘响应 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | S07.08 | 实体手柄回交 | 未测 | [S07](odin3-game-mode.zh-CN.md#系统与性能) |
-| S07.09 | 扬声器听感 | 未测 | [S07](odin3-game-mode.zh-CN.md#系统与性能) |
+| S07.09 | 扬声器听感 | 受阻 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · PipeWire `VVVVVV` 音频流 `ERR=0` 零欠载已核验，人耳主观听感与休眠后听感无法经 SSH 远程验收 |
 | S07.10 | 连续快速睡醒 | 未测 | [S07](odin3-game-mode.zh-CN.md#系统与性能) |
 | S07.11 | 下载中恢复 | 受阻 | [S07](odin3-game-mode.zh-CN.md#系统与性能) · 传输前403 |
 | S07.12 | 存档完整性 | 受阻 | [S07](odin3-game-mode.zh-CN.md#系统与性能) · 缺测试存档 |
@@ -784,7 +784,7 @@
 | P02a.04 | Armada Control · 风扇曲线 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02a.05 | Armada Control · 充电与散热 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02a.06 | Armada Control · 灯效 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
-| P02a.07 | Armada Control · 退出游戏还原 | 未测 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P02a.07 | Armada Control · 退出游戏还原 | 失败 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` `/run/armada/perf-state.json` 将 `override.pid` 绑到 Aurora PID，退游后残留直至 Aurora 退出 |
 | P02b.01 | Armada Control · 控制器类型切换 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02b.02 | Armada Control · 陀螺仪方向 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02b.03 | Armada Control · 手势 | 受阻 | [P02b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
@@ -844,16 +844,16 @@
 | P06a.03 | LSFG-VK + SGSR · 全局补帧 | 受阻 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 面板停在连接 |
 | P06a.04 | LSFG-VK + SGSR · 逐游戏补帧 | 受阻 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 面板停在连接 |
 | P06a.05 | LSFG-VK + SGSR · 帧数优化 | 受阻 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 面板停在连接 |
-| P06a.06 | LSFG-VK + SGSR · 分区覆盖 | 未测 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P06a.07 | LSFG-VK + SGSR · 配置重置 | 未测 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P06a.06 | LSFG-VK + SGSR · 分区覆盖 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 单次只读许可核验 `LSFG 全局默认`/`未选中游戏` 分区作用域与默认拒绝写入守卫 |
+| P06a.07 | LSFG-VK + SGSR · 配置重置 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 核验全局视图隐藏 `reset_game_override` 防误清且写路径受默认拒绝守卫 |
 | P06a.08 | LSFG-VK + SGSR · 界面语言 | 通过 | [第二十一轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十一轮实体屏稳态补测) · df03993 LSFG-VK + SGSR QAM 中文界面渲染清晰无乱码，零永久授权 |
-| P06a.09 | LSFG-VK + SGSR · DLL重扫 | 未测 | [P06a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P06a.09 | LSFG-VK + SGSR · DLL重扫 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 信息页准确显示 `lsfg-vk.dll` 就绪并与磁盘一致，重扫受权限守卫保护 |
 | P06d.01 | LSFG-VK + SGSR · 读取层最新上报 | 失败 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · 面板停在连接 |
 | P06d.02 | LSFG-VK + SGSR · 识别游戏目标 | 受阻 | [P06d](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
 | P06d.03 | LSFG-VK + SGSR · 全局状态 | 受阻 | [P06d](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
 | P06d.04 | LSFG-VK + SGSR · 逐游戏状态 | 受阻 | [P06d](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
 | P06d.05 | LSFG-VK + SGSR · 原生与输出帧区分 | 受阻 | [P06d](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
-| P06d.06 | LSFG-VK + SGSR · 过期上报处理 | 未测 | [P06d](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P06d.06 | LSFG-VK + SGSR · 过期上报处理 | 通过 | [第二十五轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十五轮实体屏稳态补测) · `df03993` 单次许可退出重开后立即失效重询且默认 `< 拒绝`，`decky-grants` 零持久记录 |
 | P06d.07 | LSFG-VK + SGSR · 读取未改写Vela配置 | 通过 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) |
 | P06e.01 | LSFG-VK + SGSR · 补帧编辑 | 受阻 | [P06e](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
 | P06e.02 | LSFG-VK + SGSR · 超分编辑 | 受阻 | [P06e](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 连接受阻 |
