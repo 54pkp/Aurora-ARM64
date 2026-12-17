@@ -180,11 +180,21 @@ mod live {
     const CLOCK_JUMP_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
     fn clock_suspend_offset_ms() -> Option<i64> {
-        let mut boot = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        let mut mono = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: both timespec pointers are valid stack allocations.
-        let rc_boot = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut boot) };
-        let rc_mono = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut mono) };
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+        const CLOCK_MONOTONIC: i32 = 1;
+        const CLOCK_BOOTTIME: i32 = 7;
+        unsafe extern "C" {
+            fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+        }
+        let mut boot = Timespec { tv_sec: 0, tv_nsec: 0 };
+        let mut mono = Timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: both Timespec pointers are valid stack allocations on aarch64-linux.
+        let rc_boot = unsafe { clock_gettime(CLOCK_BOOTTIME, &raw mut boot) };
+        let rc_mono = unsafe { clock_gettime(CLOCK_MONOTONIC, &raw mut mono) };
         if rc_boot != 0 || rc_mono != 0 {
             return None;
         }
