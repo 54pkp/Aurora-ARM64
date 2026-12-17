@@ -1,6 +1,6 @@
 //! Custom `egui::Painter` SteamOS Game Mode widget primitives (`sp.css` empirical 1:1 spec).
 //!
-//! M1+M2-active primitives (every item has a verified live caller):
+//! M1+M2+M3-active primitives (every item has a verified live caller):
 //! - Geometry & sanitization helpers ([`sanitize_scale`], [`rect_is_finite`], [`corner_radius`])
 //! - Verbatim `mod 52733` slim slider ([`SpSliderGeometry`], [`compute_sp_slider_geometry`],
 //!   [`paint_sp_slider_track`]): `6px` track (`3px` radius) + `24x24px` white circular handle
@@ -14,21 +14,27 @@
 //!   [`sp_capsule_card`]): `1.04x` focus zoom, zero overlaid text inside capsule
 //! - Verbatim `mod 62645` centered tab strip ([`SpTabItem`], [`sp_tab_bar`]) flanked by vector `[LB]`/`[RB]`
 //! - Verbatim `mod 18831` slide-over drawer shell ([`sp_slide_drawer`]) & vertical scroll fades ([`sp_scroll_fades`])
+//! - Verbatim `mod 19390` / `mod 44658` / `mod 96821` / `mod 2053` / `mod 6276` M3 gradients, buttons,
+//!   flat `Field.Classic` rows, modal shell, warning callout, and dropdown overlay
+//!   ([`sp_radial_backdrop`], [`sp_horizontal_gradient`], [`sp_vertical_gradient`], [`SpButtonKind`],
+//!   [`sp_button`], [`sp_section_header`], [`sp_row_action`], [`sp_row_toggle`], [`sp_row_info`],
+//!   [`SpModalChrome`], [`sp_modal_shell`], [`sp_warning_callout`], [`SpDropdownOutcome`],
+//!   [`sp_dropdown_overlay`])
 
 use std::sync::Arc;
 
 use egui::epaint::Shadow;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align2, Color32, CornerRadius, Galley, Id, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
-    Vec2, pos2, vec2,
+    Align2, Color32, CornerRadius, FontId, Galley, Id, Painter, Pos2, Rect, Sense, Stroke,
+    StrokeKind, Ui, Vec2, pos2, vec2,
 };
-use ui::widgets as w;
+use ui::{icons, widgets as w};
 
 use super::super::focus::{Focus, Hit, Place};
 use super::super::input::Press;
 use super::super::paint::{self, GlyphFamily};
-use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
+use super::super::steam_skin::{SpMetrics, SpMotion, SpPalette, SpTypography};
 use super::super::ui_motion::{self, SteamFocusRingSample};
 use super::glyphs::{self, GlyphStyle, SteamGlyph};
 
@@ -789,7 +795,7 @@ pub(crate) fn sp_tab_bar(
         };
 
         let tab_p = p.with_clip_rect(pill_rect.intersect(p.clip_rect()));
-        let mut cx = pill_rect.center().x - m.content_w * 0.5;
+        let mut cx = (pill_rect.center().x - m.content_w * 0.5).max(pill_rect.left() + 4.0 * s);
         if let Some(galley) = layout_tab_label(p, tab.label, s, label_color) {
             let g_pos = Align2::LEFT_CENTER
                 .anchor_size(pos2(cx, cy), galley.size())
@@ -946,6 +952,1125 @@ pub(crate) fn sp_scroll_fades(
             viewport.max,
         );
         w::gradient(p, bottom_rect, Color32::TRANSPARENT, bg, false);
+    }
+}
+
+#[inline]
+fn empty_hit() -> Hit {
+    Hit {
+        focused: false,
+        activated: false,
+        glow: 0.0,
+        response: None,
+    }
+}
+
+fn layout_single_line(
+    p: &Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+) -> Option<Arc<Galley>> {
+    if text.is_empty() {
+        return None;
+    }
+    let width = if max_w.is_finite() { max_w.max(1.0) } else { 1.0 };
+    let mut job = LayoutJob::simple(text.to_owned(), font, color, width);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    Some(p.layout_job(job))
+}
+
+fn paint_row_titles(
+    p: &Painter,
+    bounds: Rect,
+    title: &str,
+    subtitle: Option<&str>,
+    colors: (Color32, Color32),
+    s: f32,
+) {
+    let (title_color, sub_color) = colors;
+    let avail_w = bounds.width().max(1.0);
+    let title_galley = layout_single_line(
+        p,
+        title,
+        w::font_medium(SpTypography::FIELD_LABEL * s),
+        title_color,
+        avail_w,
+    );
+    let sub_galley = subtitle
+        .filter(|sub| !sub.is_empty())
+        .and_then(|sub| {
+            layout_single_line(p, sub, w::font(SpTypography::FIELD_DESC * s), sub_color, avail_w)
+        });
+    match (title_galley, sub_galley) {
+        (Some(tg), Some(sg)) => {
+            let gap = 2.0 * s;
+            let title_h = tg.size().y;
+            let total_h = title_h + gap + sg.size().y;
+            let top_y = bounds.center().y - total_h * 0.5;
+            p.galley(pos2(bounds.left(), top_y), tg, title_color);
+            p.galley(pos2(bounds.left(), top_y + title_h + gap), sg, sub_color);
+        }
+        (Some(tg), None) => {
+            let g_pos = Align2::LEFT_CENTER
+                .anchor_size(pos2(bounds.left(), bounds.center().y), tg.size())
+                .min;
+            p.galley(g_pos, tg, title_color);
+        }
+        (None, Some(sg)) => {
+            let g_pos = Align2::LEFT_CENTER
+                .anchor_size(pos2(bounds.left(), bounds.center().y), sg.size())
+                .min;
+            p.galley(g_pos, sg, sub_color);
+        }
+        (None, None) => {}
+    }
+}
+
+/// Paint a smooth 2-stop radial viewport backdrop (`center_color` at normalized `center_uv`
+/// fading to `edge_color`), collapsing to flat `center_color` when `high_contrast` is true.
+/// Live callers: `steam_ui::library::draw` (`#060a0e -> #0e141b` at `(0.0, 0.0)`),
+/// `screens::downloads` (`GLASS_RADIAL_CENTER -> GLASS_RADIAL_EDGE` at `(0.45, 0.35)`).
+pub(crate) fn sp_radial_backdrop(
+    p: &Painter,
+    rect: Rect,
+    center_color: Color32,
+    edge_color: Color32,
+    center_uv: (f32, f32),
+    high_contrast: bool,
+) {
+    if !rect_is_finite(rect) {
+        return;
+    }
+    if high_contrast {
+        p.rect_filled(rect, CornerRadius::ZERO, center_color);
+        return;
+    }
+
+    p.rect_filled(rect, CornerRadius::ZERO, edge_color);
+
+    let u = if center_uv.0.is_finite() {
+        center_uv.0.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let v = if center_uv.1.is_finite() {
+        center_uv.1.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let center = pos2(rect.left() + rect.width() * u, rect.top() + rect.height() * v);
+    let max_dx = (center.x - rect.left()).max(rect.right() - center.x);
+    let max_dy = (center.y - rect.top()).max(rect.bottom() - center.y);
+    let radius_px = max_dx.hypot(max_dy);
+    if !radius_px.is_finite() || radius_px <= 0.0 {
+        return;
+    }
+
+    const SEGMENTS: usize = 48;
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(SEGMENTS + 1);
+    mesh.indices.reserve(SEGMENTS * 3);
+    mesh.colored_vertex(center, center_color);
+    let step = std::f32::consts::TAU / SEGMENTS as f32;
+    for i in 0..SEGMENTS {
+        let (sin, cos) = (i as f32 * step).sin_cos();
+        mesh.colored_vertex(center + vec2(cos, sin) * radius_px, edge_color);
+    }
+    for i in 1..SEGMENTS as u32 {
+        mesh.add_triangle(0, i, i + 1);
+    }
+    mesh.add_triangle(0, SEGMENTS as u32, 1);
+
+    let clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    clipped.add(mesh);
+}
+
+/// Paint a smooth 2-stop horizontal linear gradient clipped to `rect` with `rounding`.
+/// Live callers: `sp_button` (`PlayGreen`, `InstallBlue`), `steam_ui::game_menus::draw_properties`
+/// (left-rail `.Active` / `:focus` blue fade).
+pub(crate) fn sp_horizontal_gradient(
+    p: &Painter,
+    rect: Rect,
+    rounding: CornerRadius,
+    left_color: Color32,
+    right_color: Color32,
+) {
+    if !rect_is_finite(rect) || (left_color.a() == 0 && right_color.a() == 0) {
+        return;
+    }
+    let clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    if rounding == CornerRadius::ZERO {
+        let mut mesh = egui::Mesh::default();
+        mesh.vertices.reserve(4);
+        mesh.indices.reserve(6);
+        mesh.colored_vertex(rect.left_top(), left_color);
+        mesh.colored_vertex(rect.right_top(), right_color);
+        mesh.colored_vertex(rect.right_bottom(), right_color);
+        mesh.colored_vertex(rect.left_bottom(), left_color);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        clipped.add(mesh);
+        return;
+    }
+
+    fn push_arc(pts: &mut Vec<Pos2>, center: Pos2, radius: f32, start_angle: f32, end_angle: f32) {
+        const ARC_STEPS: usize = 4;
+        if radius <= 0.0 {
+            pts.push(center);
+            return;
+        }
+        for i in 0..=ARC_STEPS {
+            let frac = i as f32 / ARC_STEPS as f32;
+            let angle = start_angle + (end_angle - start_angle) * frac;
+            let (sin, cos) = angle.sin_cos();
+            pts.push(center + vec2(cos, sin) * radius);
+        }
+    }
+
+    let max_r = (rect.width() * 0.5).min(rect.height() * 0.5);
+    let r_nw = f32::from(rounding.nw).min(max_r);
+    let r_ne = f32::from(rounding.ne).min(max_r);
+    let r_se = f32::from(rounding.se).min(max_r);
+    let r_sw = f32::from(rounding.sw).min(max_r);
+
+    let mut ring: Vec<Pos2> = Vec::with_capacity(20);
+    let pi = std::f32::consts::PI;
+    let half_pi = std::f32::consts::FRAC_PI_2;
+    push_arc(&mut ring, pos2(rect.left() + r_nw, rect.top() + r_nw), r_nw, pi, 1.5 * pi);
+    push_arc(&mut ring, pos2(rect.right() - r_ne, rect.top() + r_ne), r_ne, -half_pi, 0.0);
+    push_arc(&mut ring, pos2(rect.right() - r_se, rect.bottom() - r_se), r_se, 0.0, half_pi);
+    push_arc(&mut ring, pos2(rect.left() + r_sw, rect.bottom() - r_sw), r_sw, half_pi, pi);
+
+    let width = rect.width();
+    let color_at_x = |x: f32| -> Color32 {
+        let t = ((x - rect.left()) / width).clamp(0.0, 1.0);
+        w::mix(left_color, right_color, if t.is_finite() { t } else { 0.0 })
+    };
+
+    let center = rect.center();
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(ring.len() + 1);
+    mesh.indices.reserve(ring.len() * 3);
+    mesh.colored_vertex(center, color_at_x(center.x));
+    for &pt in &ring {
+        mesh.colored_vertex(pt, color_at_x(pt.x));
+    }
+    let count = ring.len() as u32;
+    for i in 1..count {
+        mesh.add_triangle(0, i, i + 1);
+    }
+    if count >= 2 {
+        mesh.add_triangle(0, count, 1);
+    }
+    clipped.add(mesh);
+}
+
+/// Paint a smooth 2-stop vertical linear gradient filling `rect`.
+/// Live caller: `steam_ui::detail::draw` (Hero `75px` `.TopGradient` & bottom `#0e141b` blend).
+pub(crate) fn sp_vertical_gradient(
+    p: &Painter,
+    rect: Rect,
+    top_color: Color32,
+    bottom_color: Color32,
+) {
+    if !rect_is_finite(rect) || (top_color.a() == 0 && bottom_color.a() == 0) {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(4);
+    mesh.indices.reserve(6);
+    mesh.colored_vertex(rect.left_top(), top_color);
+    mesh.colored_vertex(rect.right_top(), top_color);
+    mesh.colored_vertex(rect.right_bottom(), bottom_color);
+    mesh.colored_vertex(rect.left_bottom(), bottom_color);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.add(mesh);
+}
+
+/// Visual variant for [`sp_button`] (`mod 44658` / `mod 96821`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpButtonKind {
+    /// Installed Play / Resume CTA (`#70d61d -> #01a75b` horizontal gradient).
+    PlayGreen,
+    /// Install / Update CTA (`#47bfff -> #1a44c2` horizontal gradient).
+    InstallBlue,
+    /// Standard SteamOS flat neutral button (`#2d323d` idle, `#ffffff/#0e141b` focused).
+    Neutral,
+    /// Destructive action button (`Uninstall` / running-game `Stop`, `#de3618` white ink on focus).
+    Danger,
+    /// `48×48px` icon-only square (`rgba(172,178,201,0.141)` idle, `#ffffff/#0e141b` focused, `2px` radius).
+    IconSquare,
+}
+
+/// SteamOS gamepad-native button (`2px` radius, focus inversion/glow, optional `0.0..=1.0` progress fill).
+/// Registers `focus.item(ui, id, rect, clip, Place::Page)` and calls `focus.hide_ring()` when focused.
+/// Live callers: `steam_ui::detail::draw`, `steam_ui::library::draw`, `steam_ui::game_menus`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sp_button(
+    ui: &Ui,
+    focus: &mut Focus,
+    id: Id,
+    rect: Rect,
+    clip: Rect,
+    icon: Option<&str>,
+    label: &str,
+    kind: SpButtonKind,
+    progress: Option<f32>,
+    scale: f32,
+) -> Hit {
+    if !rect_is_finite(rect) {
+        return empty_hit();
+    }
+    let s = sanitize_scale(scale);
+    let hit_rect = Rect::from_center_size(
+        rect.center(),
+        vec2(
+            rect.width().max(paint::MIN_HIT_TARGET_PX),
+            rect.height().max(paint::MIN_HIT_TARGET_PX),
+        ),
+    );
+    let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
+    if let Some(resp) = hit.response.take() {
+        hit.response = Some(resp.on_hover_cursor(egui::CursorIcon::PointingHand));
+    }
+
+    let p = ui.painter();
+    let cr = corner_radius(SpMetrics::RADIUS_SM * s);
+    let high_contrast = is_high_contrast_ctx(ui.ctx());
+
+    if hit.focused {
+        focus.hide_ring();
+        let drop = Shadow {
+            offset: [0, (3.0 * s).clamp(0.0, 127.0) as i8],
+            blur: (12.0 * s).clamp(1.0, 255.0) as u8,
+            spread: 0,
+            color: SpPalette::SHADOW_SUBTLE,
+        };
+        p.add(drop.as_shape(rect, cr));
+    }
+
+    let has_progress = progress.is_some();
+    let ink = if let Some(raw_frac) = progress {
+        let frac = if raw_frac.is_finite() {
+            raw_frac.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        p.rect_filled(rect, cr, SpPalette::GREYNEUTRAL_6);
+        if frac > 0.001 {
+            let done = Rect::from_min_size(rect.min, vec2(rect.width() * frac, rect.height()));
+            let fill_col = match kind {
+                SpButtonKind::PlayGreen => SpPalette::PLAY_GREEN,
+                SpButtonKind::Danger => SpPalette::DESTRUCTIVE_RED,
+                _ => SpPalette::BLUE_8,
+            };
+            let prog_p = p.with_clip_rect(done.intersect(p.clip_rect()));
+            prog_p.rect_filled(rect, cr, fill_col);
+        }
+        SpPalette::HIGH_EMPHASIS
+    } else {
+        match kind {
+            SpButtonKind::PlayGreen => {
+                sp_horizontal_gradient(
+                    p,
+                    rect,
+                    cr,
+                    SpPalette::PLAY_GRADIENT_START,
+                    SpPalette::PLAY_GRADIENT_END,
+                );
+                if hit.focused {
+                    p.rect_filled(rect, cr, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+                }
+                SpPalette::HIGH_EMPHASIS
+            }
+            SpButtonKind::InstallBlue => {
+                sp_horizontal_gradient(
+                    p,
+                    rect,
+                    cr,
+                    SpPalette::INSTALL_GRADIENT_START,
+                    SpPalette::INSTALL_GRADIENT_END,
+                );
+                if hit.focused {
+                    p.rect_filled(rect, cr, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+                }
+                SpPalette::HIGH_EMPHASIS
+            }
+            SpButtonKind::Neutral => {
+                if hit.focused {
+                    p.rect_filled(rect, cr, SpPalette::FOCUS_BG);
+                    SpPalette::FOCUS_INK
+                } else {
+                    p.rect_filled(rect, cr, SpPalette::GREYNEUTRAL_7);
+                    SpPalette::HIGH_EMPHASIS
+                }
+            }
+            SpButtonKind::Danger => {
+                if hit.focused {
+                    p.rect_filled(rect, cr, SpPalette::DESTRUCTIVE_RED);
+                    SpPalette::HIGH_EMPHASIS
+                } else {
+                    p.rect_filled(rect, cr, SpPalette::GREYNEUTRAL_7);
+                    p.rect_stroke(
+                        rect,
+                        cr,
+                        Stroke::new((1.0 * s).max(1.0), SpPalette::DESTRUCTIVE_RED.gamma_multiply(0.55)),
+                        StrokeKind::Inside,
+                    );
+                    SpPalette::HIGH_EMPHASIS
+                }
+            }
+            SpButtonKind::IconSquare => {
+                if hit.focused {
+                    p.rect_filled(rect, cr, SpPalette::FOCUS_BG);
+                    SpPalette::FOCUS_INK
+                } else {
+                    p.rect_filled(rect, cr, SpPalette::ICON_BTN_BG);
+                    SpPalette::FIELD_LABEL
+                }
+            }
+        }
+    };
+
+    if hit.focused {
+        let needs_white_outline = has_progress
+            || matches!(
+                kind,
+                SpButtonKind::PlayGreen | SpButtonKind::InstallBlue | SpButtonKind::Danger
+            );
+        if needs_white_outline {
+            p.rect_stroke(
+                rect.expand(1.5 * s),
+                cr,
+                Stroke::new((2.0 * s).max(1.5), SpPalette::FOCUS_BG),
+                StrokeKind::Outside,
+            );
+        } else if high_contrast {
+            p.rect_stroke(
+                rect.expand(1.5 * s),
+                cr,
+                Stroke::new((2.0 * s).max(1.5), SpPalette::BLUE_8),
+                StrokeKind::Outside,
+            );
+        }
+    }
+
+    let btn_p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    let icon_str = icon.filter(|i| !i.is_empty());
+
+    if kind == SpButtonKind::IconSquare {
+        if let Some(ic) = icon_str {
+            let g = p.layout_no_wrap(ic.to_owned(), w::font(20.0 * s), ink);
+            let pos = Align2::CENTER_CENTER.anchor_size(rect.center(), g.size()).min;
+            btn_p.galley(pos, g, ink);
+        } else if let Some(lg) = layout_single_line(
+            p,
+            label,
+            w::font_bold(SpTypography::FIELD_LABEL * s),
+            ink,
+            (rect.width() - 8.0 * s).max(1.0),
+        ) {
+            let pos = Align2::CENTER_CENTER.anchor_size(rect.center(), lg.size()).min;
+            btn_p.galley(pos, lg, ink);
+        }
+        return hit;
+    }
+
+    let is_cta = matches!(kind, SpButtonKind::PlayGreen | SpButtonKind::InstallBlue);
+    let pad_x = 14.0 * s;
+    let gap = 8.0 * s;
+    let icon_size = if is_cta {
+        18.0 * s
+    } else if label.is_empty() {
+        20.0 * s
+    } else {
+        16.0 * s
+    };
+    let icon_galley = icon_str.map(|ic| p.layout_no_wrap(ic.to_owned(), w::font(icon_size), ink));
+    let icon_w = icon_galley.as_ref().map_or(0.0, |g| g.size().x);
+    let max_label_w = (rect.width() - pad_x * 2.0 - icon_w - if icon_w > 0.0 { gap } else { 0.0 }).max(1.0);
+    let label_galley = if label.is_empty() {
+        None
+    } else if is_cta {
+        let upper = label.to_uppercase();
+        let mut job = LayoutJob::default();
+        job.append(
+            &upper,
+            0.0,
+            TextFormat {
+                font_id: w::font_bold(SpTypography::PLAY_BUTTON * s),
+                extra_letter_spacing: 1.0 * s,
+                color: ink,
+                ..Default::default()
+            },
+        );
+        job.wrap.max_width = max_label_w;
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        Some(p.layout_job(job))
+    } else {
+        layout_single_line(
+            p,
+            label,
+            w::font_bold(SpTypography::FIELD_LABEL * s),
+            ink,
+            max_label_w,
+        )
+    };
+    let label_w = label_galley.as_ref().map_or(0.0, |g| g.size().x);
+    let total_w = icon_w + label_w + if icon_w > 0.0 && label_w > 0.0 { gap } else { 0.0 };
+    let mut cx = (rect.center().x - total_w * 0.5).max(rect.left() + pad_x);
+    let cy = rect.center().y;
+    if let Some(ig) = icon_galley {
+        let pos = Align2::LEFT_CENTER.anchor_size(pos2(cx, cy), ig.size()).min;
+        btn_p.galley(pos, ig, ink);
+        cx += icon_w + if label_w > 0.0 { gap } else { 0.0 };
+    }
+    if let Some(lg) = label_galley {
+        let pos = Align2::LEFT_CENTER.anchor_size(pos2(cx, cy), lg.size()).min;
+        btn_p.galley(pos, lg, ink);
+    }
+
+    hit
+}
+
+/// Uppercase `12px` bold section heading (`SpPalette::LABEL_SUBTEXT`, `0.5px` tracking).
+/// Live callers: `steam_ui::library::draw_filter_drawer`, `steam_ui::game_menus::draw_properties`.
+pub(crate) fn sp_section_header(p: &Painter, rect: Rect, title: &str, scale: f32) {
+    if !rect_is_finite(rect) || title.is_empty() {
+        return;
+    }
+    let s = sanitize_scale(scale);
+    let upper = title.to_uppercase();
+    let mut job = LayoutJob::default();
+    job.append(
+        &upper,
+        0.0,
+        TextFormat {
+            font_id: w::font_bold(SpTypography::FIELD_DESC * s),
+            extra_letter_spacing: 0.5 * s,
+            color: SpPalette::LABEL_SUBTEXT,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = rect.width().max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = p.layout_job(job);
+    let pos = Align2::LEFT_CENTER
+        .anchor_size(pos2(rect.left(), rect.center().y), galley.size())
+        .min;
+    let clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    clipped.galley(pos, galley, SpPalette::LABEL_SUBTEXT);
+}
+
+/// Flat `Field.Classic` action / navigation / value row (`1px` `FIELD_SEPARATOR` bottom hairline,
+/// `#3d4450` focused highlight or `#de3618` when `danger && focused`, `focus.hide_ring()` when focused).
+/// Live callers: `steam_ui::library::draw_filter_drawer`, `steam_ui::game_menus::draw_properties`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sp_row_action(
+    ui: &Ui,
+    focus: &mut Focus,
+    id: Id,
+    rect: Rect,
+    clip: Rect,
+    title: &str,
+    subtitle: Option<&str>,
+    value_label: Option<&str>,
+    danger: bool,
+    scale: f32,
+) -> Hit {
+    if !rect_is_finite(rect) {
+        return empty_hit();
+    }
+    let s = sanitize_scale(scale);
+    let hit_rect = Rect::from_center_size(
+        rect.center(),
+        vec2(
+            rect.width().max(paint::MIN_HIT_TARGET_PX),
+            rect.height().max(paint::MIN_HIT_TARGET_PX),
+        ),
+    );
+    let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
+    if let Some(resp) = hit.response.take() {
+        hit.response = Some(resp.on_hover_cursor(egui::CursorIcon::PointingHand));
+    }
+
+    let p = ui.painter();
+    let cr = corner_radius(SpMetrics::RADIUS_SM * s);
+    let high_contrast = is_high_contrast_ctx(ui.ctx());
+    if hit.focused {
+        focus.hide_ring();
+        let bg = if danger {
+            SpPalette::DESTRUCTIVE_RED
+        } else {
+            SpPalette::GREYNEUTRAL_8
+        };
+        p.rect_filled(rect, cr, bg);
+        if high_contrast {
+            p.rect_stroke(
+                rect,
+                cr,
+                Stroke::new((2.0 * s).max(1.5), SpPalette::FOCUS_BG),
+                StrokeKind::Inside,
+            );
+        }
+    } else if hit.glow.is_finite() && hit.glow > 0.01 {
+        p.rect_filled(
+            rect,
+            cr,
+            SpPalette::GREYNEUTRAL_8.gamma_multiply(hit.glow.clamp(0.0, 1.0) * 0.45),
+        );
+    }
+
+    p.line_segment(
+        [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+        Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
+    );
+
+    let pad_x = 14.0 * s;
+    let row_p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    let mut right_reserved = 0.0_f32;
+    if let Some(val) = value_label.filter(|v| !v.is_empty()) {
+        let val_color = if hit.focused {
+            SpPalette::HIGH_EMPHASIS
+        } else {
+            SpPalette::GREYNEUTRAL_11
+        };
+        let max_val_w = ((rect.width() - pad_x * 2.0) * 0.45).max(1.0);
+        if let Some(vg) = layout_single_line(
+            p,
+            val,
+            w::font(SpTypography::ACTIVITY_META * s),
+            val_color,
+            max_val_w,
+        ) {
+            right_reserved = vg.size().x + 12.0 * s;
+            let v_pos = Align2::RIGHT_CENTER
+                .anchor_size(pos2(rect.right() - pad_x, rect.center().y), vg.size())
+                .min;
+            row_p.galley(v_pos, vg, val_color);
+        }
+    }
+
+    let title_color = if hit.focused {
+        SpPalette::HIGH_EMPHASIS
+    } else if danger {
+        SpPalette::DESTRUCTIVE_RED
+    } else {
+        SpPalette::FIELD_LABEL
+    };
+    let sub_color = if hit.focused {
+        SpPalette::HIGH_EMPHASIS.gamma_multiply(0.85)
+    } else {
+        SpPalette::GREYNEUTRAL_11
+    };
+    let left_x = rect.left() + pad_x;
+    let title_w = (rect.right() - pad_x - right_reserved - left_x).max(1.0);
+    let title_bounds = Rect::from_min_size(pos2(left_x, rect.top()), vec2(title_w, rect.height()));
+    paint_row_titles(&row_p, title_bounds, title, subtitle, (title_color, sub_color), s);
+
+    hit
+}
+
+/// Flat `Field.Classic` toggle row pairing left `title`/`subtitle` with right `38×22px` [`sp_toggle`].
+/// Live callers: `steam_ui::library::draw_filter_drawer`, `steam_ui::game_menus::draw_properties`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sp_row_toggle(
+    ui: &Ui,
+    focus: &mut Focus,
+    id: Id,
+    rect: Rect,
+    clip: Rect,
+    title: &str,
+    subtitle: Option<&str>,
+    enabled: bool,
+    scale: f32,
+) -> Hit {
+    if !rect_is_finite(rect) {
+        return empty_hit();
+    }
+    let s = sanitize_scale(scale);
+    let hit_rect = Rect::from_center_size(
+        rect.center(),
+        vec2(
+            rect.width().max(paint::MIN_HIT_TARGET_PX),
+            rect.height().max(paint::MIN_HIT_TARGET_PX),
+        ),
+    );
+    let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
+    if let Some(resp) = hit.response.take() {
+        hit.response = Some(resp.on_hover_cursor(egui::CursorIcon::PointingHand));
+    }
+
+    let p = ui.painter();
+    let cr = corner_radius(SpMetrics::RADIUS_SM * s);
+    let high_contrast = is_high_contrast_ctx(ui.ctx());
+    if hit.focused {
+        focus.hide_ring();
+        p.rect_filled(rect, cr, SpPalette::GREYNEUTRAL_8);
+        if high_contrast {
+            p.rect_stroke(
+                rect,
+                cr,
+                Stroke::new((2.0 * s).max(1.5), SpPalette::FOCUS_BG),
+                StrokeKind::Inside,
+            );
+        }
+    } else if hit.glow.is_finite() && hit.glow > 0.01 {
+        p.rect_filled(
+            rect,
+            cr,
+            SpPalette::GREYNEUTRAL_8.gamma_multiply(hit.glow.clamp(0.0, 1.0) * 0.45),
+        );
+    }
+
+    p.line_segment(
+        [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+        Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
+    );
+
+    let pad_x = 14.0 * s;
+    let inner = Rect::from_min_max(
+        pos2(rect.left() + pad_x, rect.top()),
+        pos2((rect.right() - pad_x).max(rect.left() + pad_x), rect.bottom()),
+    );
+    let toggle_rect = toggle_track_rect(inner, s);
+    let switch_secs = if paint::is_reduced_motion_ctx(ui.ctx()) {
+        0.0
+    } else {
+        SpMotion::TOGGLE_SECS
+    };
+    let anim_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("sp-toggle"), enabled, switch_secs);
+    sp_toggle(p, toggle_rect, enabled, hit.focused, anim_t, s);
+
+    let title_color = if hit.focused {
+        SpPalette::HIGH_EMPHASIS
+    } else {
+        SpPalette::FIELD_LABEL
+    };
+    let sub_color = if hit.focused {
+        SpPalette::HIGH_EMPHASIS.gamma_multiply(0.85)
+    } else {
+        SpPalette::GREYNEUTRAL_11
+    };
+    let title_w = (toggle_rect.left() - inner.left() - 12.0 * s).max(1.0);
+    let title_bounds = Rect::from_min_size(pos2(inner.left(), rect.top()), vec2(title_w, rect.height()));
+    let row_p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    paint_row_titles(&row_p, title_bounds, title, subtitle, (title_color, sub_color), s);
+
+    hit
+}
+
+/// Non-interactive `Field.Classic` key/value info row (`#b8bcbf` label, `#ffffff` value, `1px` hairline).
+/// Live callers: `steam_ui::game_menus::draw_properties`, `steam_ui::detail::draw`.
+pub(crate) fn sp_row_info(p: &Painter, rect: Rect, title: &str, value: &str, scale: f32) {
+    if !rect_is_finite(rect) {
+        return;
+    }
+    let s = sanitize_scale(scale);
+    p.line_segment(
+        [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+        Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
+    );
+
+    let pad_x = 14.0 * s;
+    let row_p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    let inner_w = (rect.width() - pad_x * 2.0).max(1.0);
+    let mut right_reserved = 0.0_f32;
+    if let Some(vg) = layout_single_line(
+        p,
+        value,
+        w::font(SpTypography::ACTIVITY_META * s),
+        SpPalette::HIGH_EMPHASIS,
+        (inner_w * 0.55).max(1.0),
+    ) {
+        right_reserved = vg.size().x + 12.0 * s;
+        let v_pos = Align2::RIGHT_CENTER
+            .anchor_size(pos2(rect.right() - pad_x, rect.center().y), vg.size())
+            .min;
+        row_p.galley(v_pos, vg, SpPalette::HIGH_EMPHASIS);
+    }
+
+    let title_w = (inner_w - right_reserved).max(1.0);
+    if let Some(tg) = layout_single_line(
+        p,
+        title,
+        w::font(SpTypography::FIELD_LABEL * s),
+        SpPalette::GREYNEUTRAL_12,
+        title_w,
+    ) {
+        let t_pos = Align2::LEFT_CENTER
+            .anchor_size(pos2(rect.left() + pad_x, rect.center().y), tg.size())
+            .min;
+        row_p.galley(t_pos, tg, SpPalette::GREYNEUTRAL_12);
+    }
+}
+
+/// Returned layout & outside-click dismissal flag from [`sp_modal_shell`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SpModalChrome {
+    pub content_rect: Rect,
+    pub dismissed_outside: bool,
+}
+
+/// SteamOS centered modal / context menu shell (`mod 6276` / `mod 2053`):
+/// `MODAL_SCRIM_40` dimmed scrim (`× extent`), `#23262e` card, `1px #3d4450` stroke, optional title header.
+/// Live callers: `steam_ui::game_menus::{draw_gear_menu, draw_properties}`.
+pub(crate) fn sp_modal_shell(
+    ui: &Ui,
+    screen: Rect,
+    card_rect: Rect,
+    extent: f32,
+    title: Option<&str>,
+    scale: f32,
+) -> SpModalChrome {
+    if !rect_is_finite(screen) || !rect_is_finite(card_rect) {
+        return SpModalChrome {
+            content_rect: Rect::from_min_size(sanitize_rect(card_rect).min, Vec2::ZERO),
+            dismissed_outside: false,
+        };
+    }
+    let s = sanitize_scale(scale);
+    let e = if extent.is_finite() {
+        extent.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let p = ui.painter().with_clip_rect(screen);
+
+    if e > 0.001 {
+        let scrim_a = (f32::from(SpPalette::MODAL_SCRIM_40.a()) * e)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        if scrim_a > 0 {
+            p.rect_filled(
+                screen,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(
+                    SpPalette::MODAL_SCRIM_40.r(),
+                    SpPalette::MODAL_SCRIM_40.g(),
+                    SpPalette::MODAL_SCRIM_40.b(),
+                    scrim_a,
+                ),
+            );
+        }
+    }
+
+    let clamped_card = card_rect.intersect(screen);
+    let outside_strips = [
+        Rect::from_min_max(screen.min, pos2(screen.right(), clamped_card.top())),
+        Rect::from_min_max(pos2(screen.left(), clamped_card.bottom()), screen.max),
+        Rect::from_min_max(
+            pos2(screen.left(), clamped_card.top()),
+            pos2(clamped_card.left(), clamped_card.bottom()),
+        ),
+        Rect::from_min_max(
+            pos2(clamped_card.right(), clamped_card.top()),
+            pos2(screen.right(), clamped_card.bottom()),
+        ),
+    ];
+    let modal_key = title.unwrap_or("modal");
+    let mut dismissed_outside = false;
+    for (idx, strip) in outside_strips.into_iter().enumerate() {
+        if strip.is_positive()
+            && ui
+                .interact(
+                    strip,
+                    Id::unique(("sp-modal-outside", modal_key, idx)),
+                    Sense::click(),
+                )
+                .clicked()
+        {
+            dismissed_outside = true;
+        }
+    }
+
+    let cr = corner_radius(SpMetrics::RADIUS_SM * s);
+    let drop = Shadow {
+        offset: [0, (6.0 * s).clamp(0.0, 127.0) as i8],
+        blur: (24.0 * s).clamp(1.0, 255.0) as u8,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+    };
+    p.add(drop.as_shape(card_rect, cr));
+    p.rect_filled(card_rect, cr, SpPalette::GREYNEUTRAL_6);
+    p.rect_stroke(
+        card_rect,
+        cr,
+        Stroke::new((1.0 * s).max(1.0), SpPalette::GREYNEUTRAL_8),
+        StrokeKind::Inside,
+    );
+
+    let content_rect = if let Some(t) = title.filter(|t| !t.is_empty()) {
+        let header_h = (48.0 * s).min(card_rect.height());
+        let pad_x = 16.0 * s;
+        let title_size = (SpTypography::PAGE_TITLE * s).min((header_h * 0.55).max(12.0));
+        if let Some(tg) = layout_single_line(
+            &p,
+            t,
+            w::font_bold(title_size),
+            SpPalette::HIGH_EMPHASIS,
+            (card_rect.width() - pad_x * 2.0).max(1.0),
+        ) {
+            let header_rect = Rect::from_min_size(card_rect.min, vec2(card_rect.width(), header_h));
+            let hp = p.with_clip_rect(header_rect.intersect(p.clip_rect()));
+            let t_pos = Align2::LEFT_CENTER
+                .anchor_size(pos2(header_rect.left() + pad_x, header_rect.center().y), tg.size())
+                .min;
+            hp.galley(t_pos, tg, SpPalette::HIGH_EMPHASIS);
+        }
+        let sep_y = (card_rect.top() + header_h).min(card_rect.bottom());
+        p.line_segment(
+            [pos2(card_rect.left(), sep_y), pos2(card_rect.right(), sep_y)],
+            Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
+        );
+        Rect::from_min_max(pos2(card_rect.left(), sep_y), card_rect.max)
+    } else {
+        card_rect
+    };
+
+    SpModalChrome {
+        content_rect,
+        dismissed_outside,
+    }
+}
+
+/// Inline SteamOS warning / destructive confirmation callout banner (`#ffc53d` amber or `#de3618` red).
+/// Live caller: `steam_ui::game_menus::draw_properties` (Uninstall & Beta switch confirmations).
+pub(crate) fn sp_warning_callout(
+    p: &Painter,
+    rect: Rect,
+    text: &str,
+    destructive: bool,
+    scale: f32,
+) {
+    if !rect_is_finite(rect) {
+        return;
+    }
+    let s = sanitize_scale(scale);
+    let accent = if destructive {
+        SpPalette::DESTRUCTIVE_RED
+    } else {
+        SpPalette::AMBER
+    };
+    let cr = corner_radius(SpMetrics::RADIUS_SM * s);
+
+    p.rect_filled(rect, cr, SpPalette::GREYNEUTRAL_5);
+    p.rect_stroke(
+        rect,
+        cr,
+        Stroke::new((1.0 * s).max(1.0), accent.gamma_multiply(0.65)),
+        StrokeKind::Inside,
+    );
+    let bar = Rect::from_min_max(
+        rect.min,
+        pos2((rect.left() + 3.0 * s).min(rect.right()), rect.bottom()),
+    );
+    p.rect_filled(bar, cr, accent);
+
+    let clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    let icon_x = rect.left() + 14.0 * s;
+    let icon_galley = p.layout_no_wrap(icons::WARNING.to_owned(), w::font(16.0 * s), accent);
+    let icon_w = icon_galley.size().x;
+    let icon_pos = Align2::LEFT_CENTER
+        .anchor_size(pos2(icon_x, rect.center().y), icon_galley.size())
+        .min;
+    clipped.galley(icon_pos, icon_galley, accent);
+
+    if !text.is_empty() {
+        let text_left = icon_x + icon_w + 10.0 * s;
+        let max_w = (rect.right() - text_left - 12.0 * s).max(1.0);
+        let mut job = LayoutJob::simple(
+            text.to_owned(),
+            w::font(SpTypography::ACTIVITY_META * s),
+            SpPalette::HIGH_EMPHASIS,
+            max_w,
+        );
+        job.wrap.max_rows = 3;
+        job.wrap.overflow_character = Some('…');
+        let galley = p.layout_job(job);
+        let t_pos = Align2::LEFT_CENTER
+            .anchor_size(pos2(text_left, rect.center().y), galley.size())
+            .min;
+        clipped.galley(t_pos, galley, SpPalette::HIGH_EMPHASIS);
+    }
+}
+
+/// Result returned by [`sp_dropdown_overlay`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpDropdownOutcome {
+    Open,
+    Selected(usize),
+    Cancelled,
+}
+
+/// Gamepad-native SteamOS dropdown picker overlay (`BasicContextMenuModal` with active checkmark,
+/// `#ffffff/#0e141b` focus pill, and outside-click dismissal). Caller passes its dedicated modal `Focus`.
+/// Live caller: `steam_ui::game_menus::draw_properties` (Auto-Update / Background DL / Steam Input / Betas).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sp_dropdown_overlay(
+    ui: &Ui,
+    focus: &mut Focus,
+    screen: Rect,
+    title: &str,
+    options: &[&str],
+    selected: usize,
+    scale: f32,
+) -> SpDropdownOutcome {
+    if !rect_is_finite(screen) || options.is_empty() {
+        return SpDropdownOutcome::Cancelled;
+    }
+    let s = sanitize_scale(scale);
+    let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
+    let header_h = if title.is_empty() { 0.0 } else { 48.0 * s };
+    let pad_y = 8.0 * s;
+    let pad_x = 8.0 * s;
+    let max_card_w = (420.0 * s).min(screen.width() * 0.90);
+    let min_card_w = (SpMetrics::CONTEXT_MENU_MIN_WIDTH * s).min(max_card_w);
+
+    let p = ui.painter();
+    let label_font = w::font_medium(SpTypography::FIELD_LABEL * s);
+    let mut max_text_w = if title.is_empty() {
+        0.0
+    } else {
+        paint::text_width(p, title, w::font_bold(SpTypography::PAGE_TITLE * s)) + 32.0 * s
+    };
+    for opt in options {
+        let w_px = paint::text_width(p, opt, label_font.clone()) + 72.0 * s;
+        if w_px > max_text_w {
+            max_text_w = w_px;
+        }
+    }
+    let card_w = max_text_w.clamp(min_card_w, max_card_w.max(min_card_w));
+    let ideal_h = header_h + pad_y * 2.0 + row_h * (options.len() as f32);
+    let card_h = ideal_h.min(screen.height() * 0.85).max(row_h);
+    let card_rect = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
+
+    let chrome = sp_modal_shell(
+        ui,
+        screen,
+        card_rect,
+        1.0,
+        (!title.is_empty()).then_some(title),
+        s,
+    );
+
+    let opt_id = |idx: usize| Id::unique(("sp-dropdown-opt", title, idx));
+    let clamped_sel = selected.min(options.len().saturating_sub(1));
+    let valid_current = focus
+        .current
+        .is_some_and(|cur| (0..options.len()).any(|i| opt_id(i) == cur));
+    if !valid_current {
+        focus.current = Some(opt_id(clamped_sel));
+    }
+
+    let list_rect = Rect::from_min_max(
+        pos2(chrome.content_rect.left() + pad_x, chrome.content_rect.top() + pad_y),
+        pos2(
+            (chrome.content_rect.right() - pad_x).max(chrome.content_rect.left() + pad_x),
+            (chrome.content_rect.bottom() - pad_y).max(chrome.content_rect.top() + pad_y),
+        ),
+    );
+    let total_list_h = row_h * (options.len() as f32);
+    let focused_idx = focus
+        .current
+        .and_then(|cur| (0..options.len()).find(|&i| opt_id(i) == cur))
+        .unwrap_or(clamped_sel);
+    let max_scroll = (total_list_h - list_rect.height()).max(0.0);
+    let scroll_y = if max_scroll > 0.0 {
+        let focus_center = (focused_idx as f32 + 0.5) * row_h;
+        (focus_center - list_rect.height() * 0.5).clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+
+    let cr = corner_radius(SpMetrics::RADIUS_SM * s);
+    let high_contrast = is_high_contrast_ctx(ui.ctx());
+    let mut picked = None;
+
+    for (idx, opt) in options.iter().enumerate() {
+        let row_rect = Rect::from_min_size(
+            pos2(list_rect.left(), list_rect.top() + idx as f32 * row_h - scroll_y),
+            vec2(list_rect.width(), row_h),
+        );
+        let hit = focus.item(ui, opt_id(idx), row_rect, list_rect, Place::Page);
+        if let Some(resp) = hit.response {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        if hit.activated {
+            picked = Some(idx);
+        }
+        if !row_rect.intersects(list_rect) {
+            continue;
+        }
+
+        let row_p = ui.painter().with_clip_rect(list_rect.intersect(ui.painter().clip_rect()));
+        let is_selected = idx == selected;
+        if hit.focused {
+            focus.hide_ring();
+            row_p.rect_filled(row_rect, cr, SpPalette::FOCUS_BG);
+            if high_contrast {
+                row_p.rect_stroke(
+                    row_rect,
+                    cr,
+                    Stroke::new((2.0 * s).max(1.5), SpPalette::BLUE_8),
+                    StrokeKind::Inside,
+                );
+            }
+        } else if is_selected {
+            row_p.rect_filled(row_rect, cr, SpPalette::SURFACE_TRANSLUCENT_15);
+        }
+
+        let ink = if hit.focused {
+            SpPalette::FOCUS_INK
+        } else if is_selected {
+            SpPalette::HIGH_EMPHASIS
+        } else {
+            SpPalette::FIELD_LABEL
+        };
+        let item_pad_x = 14.0 * s;
+        let check_reserved = if is_selected { 26.0 * s } else { 0.0 };
+        let max_w = (row_rect.width() - item_pad_x * 2.0 - check_reserved).max(1.0);
+        if let Some(lg) = layout_single_line(&row_p, opt, label_font.clone(), ink, max_w) {
+            let l_pos = Align2::LEFT_CENTER
+                .anchor_size(pos2(row_rect.left() + item_pad_x, row_rect.center().y), lg.size())
+                .min;
+            row_p.galley(l_pos, lg, ink);
+        }
+        if is_selected {
+            let check_color = if hit.focused {
+                SpPalette::FOCUS_INK
+            } else {
+                SpPalette::BLUE_8
+            };
+            let cg = row_p.layout_no_wrap(icons::CHECK.to_owned(), w::font(16.0 * s), check_color);
+            let c_pos = Align2::RIGHT_CENTER
+                .anchor_size(pos2(row_rect.right() - item_pad_x, row_rect.center().y), cg.size())
+                .min;
+            row_p.galley(c_pos, cg, check_color);
+        }
+    }
+
+    if max_scroll > 0.0 {
+        sp_scroll_fades(ui.painter(), list_rect, scroll_y, total_list_h, SpPalette::GREYNEUTRAL_6, s);
+    }
+
+    if let Some(idx) = picked {
+        SpDropdownOutcome::Selected(idx)
+    } else if chrome.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        SpDropdownOutcome::Cancelled
+    } else {
+        SpDropdownOutcome::Open
     }
 }
 
@@ -2052,5 +3177,745 @@ mod tests {
         );
         out_nan.textures_delta.clear();
         assert!(out_nan.shapes.is_empty(), "NaN inputs must emit zero shapes");
+    }
+
+    #[test]
+    fn gradients_and_radial_backdrop_emit_finite_shapes_and_guard_nan() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let btn = Rect::from_min_size(pos2(40.0, 40.0), vec2(218.0, 48.0));
+        let hero_top = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 75.0));
+
+        // 1. Standard radial backdrop emits base rect + radial fan mesh with finite vertices.
+        let mut out_rad = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                sp_radial_backdrop(
+                    ui.painter(),
+                    screen,
+                    SpPalette::GREYNEUTRAL_1,
+                    SpPalette::GREYNEUTRAL_2,
+                    (0.0, 0.0),
+                    false,
+                );
+            },
+        );
+        out_rad.textures_delta.clear();
+        assert_all_shapes_finite(&out_rad.shapes);
+        let rad_flat = flatten_clipped_shapes(&out_rad.shapes);
+        assert!(
+            rad_flat
+                .iter()
+                .any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_2)),
+            "radial backdrop must fill base edge color"
+        );
+        assert!(
+            rad_flat.iter().any(|s| matches!(s, egui::Shape::Mesh(m) if !m.vertices.is_empty())),
+            "radial backdrop must emit radial gradient mesh"
+        );
+
+        // 2. High-contrast radial backdrop collapses to flat `center_color` rect with 0 meshes.
+        let mut out_hc = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                sp_radial_backdrop(
+                    ui.painter(),
+                    screen,
+                    SpPalette::GREYNEUTRAL_1,
+                    SpPalette::GREYNEUTRAL_2,
+                    (0.45, 0.35),
+                    true,
+                );
+            },
+        );
+        out_hc.textures_delta.clear();
+        assert_all_shapes_finite(&out_hc.shapes);
+        let hc_flat = flatten_clipped_shapes(&out_hc.shapes);
+        assert_eq!(hc_flat.len(), 1);
+        assert!(matches!(
+            hc_flat[0],
+            egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_1
+        ));
+
+        // 3. Horizontal (square + rounded) and vertical gradients emit finite meshes.
+        let mut out_grad = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                sp_horizontal_gradient(
+                    ui.painter(),
+                    btn,
+                    CornerRadius::ZERO,
+                    SpPalette::ACTIVE_TAB_BLUE_22,
+                    Color32::TRANSPARENT,
+                );
+                sp_horizontal_gradient(
+                    ui.painter(),
+                    btn,
+                    corner_radius(SpMetrics::RADIUS_SM),
+                    SpPalette::PLAY_GRADIENT_START,
+                    SpPalette::PLAY_GRADIENT_END,
+                );
+                sp_vertical_gradient(
+                    ui.painter(),
+                    hero_top,
+                    SpPalette::BAR_TRANSLUCENT_BG,
+                    Color32::TRANSPARENT,
+                );
+            },
+        );
+        out_grad.textures_delta.clear();
+        assert_all_shapes_finite(&out_grad.shapes);
+        let meshes: Vec<_> = flatten_clipped_shapes(&out_grad.shapes)
+            .into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::Mesh(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(meshes.len(), 3, "expected 2 horizontal + 1 vertical gradient meshes");
+        assert_eq!(meshes[0].vertices.len(), 4);
+        assert!(meshes[1].vertices.len() > 4, "rounded horizontal gradient uses perimeter fan");
+        assert_eq!(meshes[2].vertices.len(), 4);
+        assert_eq!(meshes[2].vertices[0].color, SpPalette::BAR_TRANSLUCENT_BG);
+        assert_eq!(meshes[2].vertices[2].color, Color32::TRANSPARENT);
+
+        // 4. NaN, Inf, Rect::ZERO, Rect::NOTHING, and fully transparent gradients emit 0 shapes.
+        let nan_rect = Rect::from_min_size(pos2(f32::NAN, 0.0), vec2(200.0, 50.0));
+        let mut out_bad = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                sp_radial_backdrop(
+                    ui.painter(),
+                    nan_rect,
+                    SpPalette::GREYNEUTRAL_1,
+                    SpPalette::GREYNEUTRAL_2,
+                    (0.0, 0.0),
+                    false,
+                );
+                sp_radial_backdrop(
+                    ui.painter(),
+                    Rect::ZERO,
+                    SpPalette::GREYNEUTRAL_1,
+                    SpPalette::GREYNEUTRAL_2,
+                    (f32::NAN, f32::INFINITY),
+                    false,
+                );
+                sp_horizontal_gradient(
+                    ui.painter(),
+                    nan_rect,
+                    CornerRadius::same(2),
+                    SpPalette::PLAY_GRADIENT_START,
+                    SpPalette::PLAY_GRADIENT_END,
+                );
+                sp_horizontal_gradient(
+                    ui.painter(),
+                    Rect::ZERO,
+                    CornerRadius::ZERO,
+                    SpPalette::PLAY_GRADIENT_START,
+                    SpPalette::PLAY_GRADIENT_END,
+                );
+                sp_horizontal_gradient(
+                    ui.painter(),
+                    btn,
+                    CornerRadius::ZERO,
+                    Color32::TRANSPARENT,
+                    Color32::TRANSPARENT,
+                );
+                sp_vertical_gradient(
+                    ui.painter(),
+                    Rect::NOTHING,
+                    SpPalette::BAR_TRANSLUCENT_BG,
+                    Color32::TRANSPARENT,
+                );
+                sp_vertical_gradient(
+                    ui.painter(),
+                    Rect::ZERO,
+                    SpPalette::BAR_TRANSLUCENT_BG,
+                    Color32::TRANSPARENT,
+                );
+            },
+        );
+        out_bad.textures_delta.clear();
+        assert!(out_bad.shapes.is_empty(), "degenerate/NaN gradient calls must emit 0 shapes");
+
+        // 5. Non-finite center_uv on a valid rect sanitizes safely without panicking.
+        let mut out_uv = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                sp_radial_backdrop(
+                    ui.painter(),
+                    screen,
+                    SpPalette::GREYNEUTRAL_1,
+                    SpPalette::GREYNEUTRAL_2,
+                    (f32::NAN, f32::INFINITY),
+                    false,
+                );
+            },
+        );
+        out_uv.textures_delta.clear();
+        assert_all_shapes_finite(&out_uv.shapes);
+    }
+
+    #[test]
+    fn sp_button_all_kinds_and_progress_bar_render_and_activate() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let kinds = [
+            (SpButtonKind::PlayGreen, Some(icons::PLAY), "Play", Rect::from_min_size(pos2(40.0, 40.0), vec2(218.0, 48.0))),
+            (SpButtonKind::InstallBlue, Some(icons::DOWNLOAD), "Install", Rect::from_min_size(pos2(280.0, 40.0), vec2(218.0, 48.0))),
+            (SpButtonKind::Neutral, None, "Browse files", Rect::from_min_size(pos2(520.0, 40.0), vec2(160.0, 48.0))),
+            (SpButtonKind::Danger, Some(icons::STOP), "Stop", Rect::from_min_size(pos2(700.0, 40.0), vec2(120.0, 48.0))),
+            // Intentionally smaller than 44px to assert >= 44px hit-target enforcement.
+            (SpButtonKind::IconSquare, Some(icons::GEAR), "", Rect::from_min_size(pos2(840.0, 40.0), vec2(32.0, 32.0))),
+        ];
+
+        let mut focus = Focus::default();
+        for (idx, &(kind, icon, label, rect)) in kinds.iter().enumerate() {
+            let id = Id::unique(("sp-btn-test", idx));
+            focus.current = Some(id);
+            let mut hit_activated = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1.0 + idx as f64 * 0.1),
+                    ..Default::default()
+                },
+                |ui| {
+                    focus.begin(ui, None, true);
+                    let hit = sp_button(ui, &mut focus, id, rect, screen, icon, label, kind, None, 1.0);
+                    assert!(hit.focused);
+                    hit_activated = hit.activated;
+                    let (hit_rect, place) = focus.focused().expect("focused button must be registered");
+                    assert_eq!(place, Place::Page);
+                    assert!(
+                        hit_rect.width() >= paint::MIN_HIT_TARGET_PX
+                            && hit_rect.height() >= paint::MIN_HIT_TARGET_PX,
+                        "button {kind:?} hit target {hit_rect:?} must be >= 44x44px"
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            assert!(hit_activated, "button {kind:?} must activate on gamepad A press");
+            assert_all_shapes_finite(&out.shapes);
+
+            // Focused `sp_button` must suppress external focus ring.
+            let mut out_ring = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1.05 + idx as f64 * 0.1),
+                    ..Default::default()
+                },
+                |ui| {
+                    focus.paint_ring(ui, &ui::Theme::default(), 1.0, 2.0, screen);
+                },
+            );
+            out_ring.textures_delta.clear();
+            assert!(out_ring.shapes.is_empty(), "sp_button must call focus.hide_ring() when focused");
+
+            let flat = flatten_clipped_shapes(&out.shapes);
+            match kind {
+                SpButtonKind::PlayGreen | SpButtonKind::InstallBlue => {
+                    assert!(
+                        flat.iter().any(|s| matches!(s, egui::Shape::Mesh(_))),
+                        "{kind:?} must paint horizontal gradient mesh"
+                    );
+                }
+                SpButtonKind::Neutral | SpButtonKind::IconSquare => {
+                    assert!(
+                        flat.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG)),
+                        "{kind:?} focused must invert to #ffffff"
+                    );
+                }
+                SpButtonKind::Danger => {
+                    assert!(
+                        flat.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == SpPalette::DESTRUCTIVE_RED)),
+                        "Danger focused must fill with #de3618"
+                    );
+                }
+            }
+        }
+
+        // Progress bar overlay (`progress: Some(0.55)` and `Some(f32::NAN)` safety).
+        let prog_id = Id::unique("sp-btn-progress");
+        let prog_rect = Rect::from_min_size(pos2(40.0, 120.0), vec2(218.0, 48.0));
+        focus.current = None;
+        let mut out_prog = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(2.0),
+                ..Default::default()
+            },
+            |ui| {
+                focus.begin(ui, None, false);
+                let h = sp_button(
+                    ui,
+                    &mut focus,
+                    prog_id,
+                    prog_rect,
+                    screen,
+                    None,
+                    "Downloading 55%",
+                    SpButtonKind::InstallBlue,
+                    Some(0.55),
+                    1.0,
+                );
+                assert!(!h.activated);
+                let _ = sp_button(
+                    ui,
+                    &mut focus,
+                    Id::unique("sp-btn-prog-nan"),
+                    Rect::from_min_size(pos2(300.0, 120.0), vec2(218.0, 48.0)),
+                    screen,
+                    None,
+                    "Sync",
+                    SpButtonKind::InstallBlue,
+                    Some(f32::NAN),
+                    f32::NAN,
+                );
+            },
+        );
+        out_prog.textures_delta.clear();
+        assert_all_shapes_finite(&out_prog.shapes);
+        assert!(
+            flatten_clipped_shapes(&out_prog.shapes)
+                .iter()
+                .any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == SpPalette::BLUE_8)),
+            "progress button must paint #1a9fff progress fill"
+        );
+
+        // Non-finite rect returns empty Hit and emits 0 shapes.
+        let mut out_nan = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(2.5),
+                ..Default::default()
+            },
+            |ui| {
+                focus.begin(ui, None, true);
+                let hit = sp_button(
+                    ui,
+                    &mut focus,
+                    Id::unique("sp-btn-nan"),
+                    Rect::from_min_size(pos2(f32::NAN, 0.0), vec2(218.0, 48.0)),
+                    screen,
+                    Some(icons::PLAY),
+                    "Play",
+                    SpButtonKind::PlayGreen,
+                    None,
+                    1.0,
+                );
+                assert!(!hit.focused && !hit.activated);
+            },
+        );
+        out_nan.textures_delta.clear();
+        assert!(out_nan.shapes.is_empty());
+    }
+
+    #[test]
+    fn field_rows_modal_shell_and_dropdown_overlay_work_headlessly() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+
+        // 1. `sp_section_header`, `sp_row_action` (normal + danger), `sp_row_toggle`, `sp_row_info`, `sp_warning_callout`.
+        let mut focus = Focus::default();
+        let act_id = Id::unique("sp-row-action-normal");
+        let danger_id = Id::unique("sp-row-action-danger");
+        let toggle_id = Id::unique("sp-row-toggle");
+        focus.current = Some(act_id);
+
+        let mut act_hit = false;
+        let mut out_rows = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ui| {
+                focus.begin(ui, None, true);
+                sp_section_header(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(40.0, 20.0), vec2(400.0, 24.0)),
+                    "General",
+                    1.0,
+                );
+                let h1 = sp_row_action(
+                    ui,
+                    &mut focus,
+                    act_id,
+                    Rect::from_min_size(pos2(40.0, 50.0), vec2(400.0, 48.0)),
+                    screen,
+                    "Auto-Updates",
+                    Some("Always keep this game updated"),
+                    Some("High Priority"),
+                    false,
+                    1.0,
+                );
+                act_hit = h1.activated;
+                assert!(h1.focused);
+
+                let h2 = sp_row_toggle(
+                    ui,
+                    &mut focus,
+                    toggle_id,
+                    Rect::from_min_size(pos2(40.0, 100.0), vec2(400.0, 48.0)),
+                    screen,
+                    "Enable Steam Overlay",
+                    Some("Available while in-game"),
+                    true,
+                    1.0,
+                );
+                assert!(!h2.focused);
+
+                sp_row_info(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(40.0, 152.0), vec2(400.0, 48.0)),
+                    "Build ID",
+                    "14289012",
+                    1.0,
+                );
+                sp_warning_callout(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(40.0, 210.0), vec2(400.0, 56.0)),
+                    "Switching beta branch will download updated files.",
+                    false,
+                    1.0,
+                );
+                sp_warning_callout(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(40.0, 276.0), vec2(400.0, 56.0)),
+                    "Uninstalling removes all local game files.",
+                    true,
+                    1.0,
+                );
+            },
+        );
+        out_rows.textures_delta.clear();
+        assert!(act_hit, "focused sp_row_action must activate on A press");
+        assert_all_shapes_finite(&out_rows.shapes);
+        let flat_rows = flatten_clipped_shapes(&out_rows.shapes);
+        assert!(
+            flat_rows.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_8)),
+            "focused sp_row_action must fill with #3d4450"
+        );
+        assert!(
+            flat_rows.iter().any(|s| matches!(s, egui::Shape::LineSegment { stroke, .. } if stroke.color == SpPalette::FIELD_SEPARATOR)),
+            "Field.Classic rows must paint FIELD_SEPARATOR hairline"
+        );
+        assert!(
+            flat_rows.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == SpPalette::AMBER)),
+            "non-destructive callout must paint amber accent bar"
+        );
+        assert!(
+            flat_rows.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == SpPalette::DESTRUCTIVE_RED)),
+            "destructive callout must paint red accent bar"
+        );
+
+        // Focused danger action row paints `#de3618`.
+        focus.current = Some(danger_id);
+        let mut out_danger = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.2),
+                ..Default::default()
+            },
+            |ui| {
+                focus.begin(ui, None, false);
+                let hd = sp_row_action(
+                    ui,
+                    &mut focus,
+                    danger_id,
+                    Rect::from_min_size(pos2(40.0, 340.0), vec2(400.0, 48.0)),
+                    screen,
+                    "Uninstall",
+                    None,
+                    None,
+                    true,
+                    1.0,
+                );
+                assert!(hd.focused);
+            },
+        );
+        out_danger.textures_delta.clear();
+        assert!(
+            flatten_clipped_shapes(&out_danger.shapes)
+                .iter()
+                .any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == SpPalette::DESTRUCTIVE_RED)),
+            "danger focused sp_row_action must fill with #de3618"
+        );
+
+        // 2. `sp_modal_shell` layout + outside-click dismissal vs inside-click non-dismissal.
+        let card = Rect::from_center_size(screen.center(), vec2(320.0, 260.0));
+        let outside_pt = pos2(20.0, 20.0);
+        let mut out_m0 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(2.0),
+                events: vec![egui::Event::PointerMoved(outside_pt)],
+                ..Default::default()
+            },
+            |ui| {
+                let chrome = sp_modal_shell(ui, screen, card, 1.0, Some("Manage"), 1.0);
+                assert!(!chrome.dismissed_outside);
+                assert!(chrome.content_rect.top() > card.top(), "title header must reserve top space");
+                assert_eq!(chrome.content_rect.bottom(), card.bottom());
+            },
+        );
+        out_m0.textures_delta.clear();
+        assert_all_shapes_finite(&out_m0.shapes);
+        let m0_flat = flatten_clipped_shapes(&out_m0.shapes);
+        assert!(m0_flat.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == SpPalette::MODAL_SCRIM_40)));
+        assert!(m0_flat.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_6)));
+
+        let mut out_m1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(2.1),
+                events: vec![
+                    egui::Event::PointerMoved(outside_pt),
+                    egui::Event::PointerButton {
+                        pos: outside_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let chrome = sp_modal_shell(ui, screen, card, 1.0, Some("Manage"), 1.0);
+                assert!(!chrome.dismissed_outside);
+            },
+        );
+        out_m1.textures_delta.clear();
+
+        let mut dismissed = false;
+        let mut out_m2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(2.15),
+                events: vec![egui::Event::PointerButton {
+                    pos: outside_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let chrome = sp_modal_shell(ui, screen, card, 1.0, Some("Manage"), 1.0);
+                dismissed = chrome.dismissed_outside;
+            },
+        );
+        out_m2.textures_delta.clear();
+        assert!(dismissed, "clicking scrim outside sp_modal_shell must set dismissed_outside");
+
+        // Inside-card click must NOT dismiss.
+        let inside_pt = card.center();
+        let mut out_in1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(2.3),
+                events: vec![
+                    egui::Event::PointerMoved(inside_pt),
+                    egui::Event::PointerButton {
+                        pos: inside_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = sp_modal_shell(ui, screen, card, 1.0, Some("Manage"), 1.0);
+            },
+        );
+        out_in1.textures_delta.clear();
+        let mut inside_dismissed = true;
+        let mut out_in2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(2.35),
+                events: vec![egui::Event::PointerButton {
+                    pos: inside_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let chrome = sp_modal_shell(ui, screen, card, 1.0, Some("Manage"), 1.0);
+                inside_dismissed = chrome.dismissed_outside;
+            },
+        );
+        out_in2.textures_delta.clear();
+        assert!(!inside_dismissed, "clicking inside sp_modal_shell card must not dismiss");
+
+        // 3. `sp_dropdown_overlay`: Open -> Selected(1) via A press -> Cancelled via outside click & empty options.
+        let options = ["Always keep updated", "Only update on launch", "High Priority"];
+        let mut dd_focus = Focus::default();
+
+        // Frame 1: Open, initializes focus to `selected = 1` and renders checkmark.
+        let mut outcome_open = SpDropdownOutcome::Cancelled;
+        let mut out_dd1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(3.0),
+                ..Default::default()
+            },
+            |ui| {
+                dd_focus.begin(ui, None, false);
+                outcome_open = sp_dropdown_overlay(
+                    ui,
+                    &mut dd_focus,
+                    screen,
+                    "Automatic Updates",
+                    &options,
+                    1,
+                    1.0,
+                );
+            },
+        );
+        out_dd1.textures_delta.clear();
+        assert_eq!(outcome_open, SpDropdownOutcome::Open);
+        assert_all_shapes_finite(&out_dd1.shapes);
+        let dd_texts: Vec<String> = flatten_clipped_shapes(&out_dd1.shapes)
+            .into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(dd_texts.iter().any(|t| t == icons::CHECK), "selected option must render checkmark");
+
+        // Frame 2: Gamepad A press selects the focused option (`1`).
+        let mut outcome_sel = SpDropdownOutcome::Open;
+        let mut out_dd2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(3.1),
+                ..Default::default()
+            },
+            |ui| {
+                dd_focus.begin(ui, None, true);
+                outcome_sel = sp_dropdown_overlay(
+                    ui,
+                    &mut dd_focus,
+                    screen,
+                    "Automatic Updates",
+                    &options,
+                    1,
+                    1.0,
+                );
+            },
+        );
+        out_dd2.textures_delta.clear();
+        assert_eq!(outcome_sel, SpDropdownOutcome::Selected(1));
+
+        // Frame 3-4: Outside click cancels the dropdown.
+        let dd_out_pt = pos2(12.0, 12.0);
+        let mut out_dd3 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(3.2),
+                events: vec![
+                    egui::Event::PointerMoved(dd_out_pt),
+                    egui::Event::PointerButton {
+                        pos: dd_out_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                dd_focus.begin(ui, None, false);
+                let _ = sp_dropdown_overlay(
+                    ui,
+                    &mut dd_focus,
+                    screen,
+                    "Automatic Updates",
+                    &options,
+                    1,
+                    1.0,
+                );
+            },
+        );
+        out_dd3.textures_delta.clear();
+
+        let mut outcome_cancel = SpDropdownOutcome::Open;
+        let mut out_dd4 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(3.25),
+                events: vec![egui::Event::PointerButton {
+                    pos: dd_out_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                dd_focus.begin(ui, None, false);
+                outcome_cancel = sp_dropdown_overlay(
+                    ui,
+                    &mut dd_focus,
+                    screen,
+                    "Automatic Updates",
+                    &options,
+                    1,
+                    1.0,
+                );
+            },
+        );
+        out_dd4.textures_delta.clear();
+        assert_eq!(outcome_cancel, SpDropdownOutcome::Cancelled);
+
+        // Empty options & NaN screen cancel cleanly with 0 shapes.
+        let mut out_dd_empty = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(3.4),
+                ..Default::default()
+            },
+            |ui| {
+                assert_eq!(
+                    sp_dropdown_overlay(ui, &mut dd_focus, screen, "Empty", &[], 0, 1.0),
+                    SpDropdownOutcome::Cancelled
+                );
+                assert_eq!(
+                    sp_dropdown_overlay(
+                        ui,
+                        &mut dd_focus,
+                        Rect::from_min_size(pos2(f32::NAN, 0.0), vec2(400.0, 400.0)),
+                        "Bad",
+                        &options,
+                        0,
+                        f32::NAN,
+                    ),
+                    SpDropdownOutcome::Cancelled
+                );
+            },
+        );
+        out_dd_empty.textures_delta.clear();
+        assert!(out_dd_empty.shapes.is_empty());
     }
 }

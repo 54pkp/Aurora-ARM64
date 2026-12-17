@@ -161,6 +161,47 @@ impl SpPalette {
     /// Verbatim `mod 20566` `GoToLibrary` tile diagonal gradient end (`rgba(85, 85, 85, 0.67)`).
     /// Live caller: `steam_ui::home` tail `GoToLibrary` tile.
     pub const GO_TO_LIBRARY_END: Color32 = Color32::from_rgba_unmultiplied_const(85, 85, 85, 171);
+
+    // -------------------------------------------------------------------------
+    // M3 empirical sp.css Library, Game Detail & Properties tokens
+    // -------------------------------------------------------------------------
+
+    /// Verbatim `mod 44658 .PlayButton` installed Play gradient start (`#70d61d`).
+    /// Live caller: `steam_ui::primitives::sp_button` (`SpButtonKind::PlayGreen`).
+    pub const PLAY_GRADIENT_START: Color32 = Color32::from_rgb(0x70, 0xd6, 0x1d);
+    /// Verbatim `mod 44658 .PlayButton` installed Play gradient end (`#01a75b`).
+    /// Live caller: `steam_ui::primitives::sp_button` (`SpButtonKind::PlayGreen`).
+    pub const PLAY_GRADIENT_END: Color32 = Color32::from_rgb(0x01, 0xa7, 0x5b);
+    /// Verbatim `mod 44658 .InstallButton` Install/Update gradient start (`#47bfff`).
+    /// Live caller: `steam_ui::primitives::sp_button` (`SpButtonKind::InstallBlue`).
+    pub const INSTALL_GRADIENT_START: Color32 = Color32::from_rgb(0x47, 0xbf, 0xff);
+    /// Verbatim `mod 44658 .InstallButton` Install/Update gradient end (`#1a44c2`).
+    /// Live caller: `steam_ui::primitives::sp_button` (`SpButtonKind::InstallBlue`).
+    pub const INSTALL_GRADIENT_END: Color32 = Color32::from_rgb(0x1a, 0x44, 0xc2);
+    /// Verbatim `mod 96821 .BasicUI .MenuButton` idle icon-square fill (`rgba(172, 178, 201, 0.141)`).
+    /// Live caller: `steam_ui::primitives::sp_button` (`SpButtonKind::IconSquare`).
+    pub const ICON_BTN_BG: Color32 = Color32::from_rgba_unmultiplied_const(172, 178, 201, 36);
+    /// Verbatim `mod 2053 .Field.Classic` bottom separator hairline (`hsla(0, 0%, 100%, 0.10)`).
+    /// Live callers: `steam_ui::primitives::{sp_row_action, sp_row_toggle, sp_row_info}`.
+    pub const FIELD_SEPARATOR: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 26);
+    /// Verbatim `mod 91371 .PagedSettingsDialog_PageListColumn` left-rail background (`#2b2d33`).
+    /// Live caller: `steam_ui::game_menus::draw_properties`.
+    pub const PROPERTIES_NAV_BG: Color32 = Color32::from_rgb(0x2b, 0x2d, 0x33);
+    /// Verbatim `mod 91371 .PagedSettingDialog_ContentColumn` right-pane background (`#1a1c21`).
+    /// Live caller: `steam_ui::game_menus::draw_properties`.
+    pub const PROPERTIES_CONTENT_BG: Color32 = Color32::from_rgb(0x1a, 0x1c, 0x21);
+    /// Verbatim `mod 6276` modal/context scrim (`rgba(0, 0, 0, 0.40)`).
+    /// Live caller: `steam_ui::primitives::sp_modal_shell`.
+    pub const MODAL_SCRIM_40: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 102);
+    /// Verbatim `mod 19390 .AppGridFilterHeader` hairline rule (`rgba(139, 146, 154, 0.40)`).
+    /// Live caller: `steam_ui::library::draw`.
+    pub const FILTER_LINE: Color32 = Color32::from_rgba_unmultiplied_const(139, 146, 154, 102);
+    /// Verbatim `mod 91371 .PagedSettingsDialog_PageListItem.Active` gradient start (`rgba(26, 159, 255, 0.22)`).
+    /// Live caller: `steam_ui::game_menus::draw_properties`.
+    pub const ACTIVE_TAB_BLUE_22: Color32 = Color32::from_rgba_unmultiplied_const(26, 159, 255, 56);
+    /// Verbatim `mod 91371 .PagedSettingsDialog_PageListItem:focus` gradient start (`rgba(26, 159, 255, 0.40)`).
+    /// Live caller: `steam_ui::game_menus::draw_properties`.
+    pub const ACTIVE_TAB_BLUE_40: Color32 = Color32::from_rgba_unmultiplied_const(26, 159, 255, 102);
 }
 
 /// Empirical SteamOS Game Mode logical pixel metrics (`1280px` logical width baseline = 1.0x).
@@ -222,6 +263,26 @@ impl SpMetrics {
     pub const MAIN_MENU_ITEM_HEIGHT: f32 = 48.0;
     /// Left Steam Main Menu icon size (`--menu-icon-size: 20px`, `mod 64617`).
     pub const MAIN_MENU_ICON_SIZE: f32 = 20.0;
+    /// Library `.TabHeaderRowWrapper` height (`58px`, `mod 62645`).
+    pub const LIBRARY_TAB_BAR_HEIGHT: f32 = 58.0;
+    /// Slide-over right Library Filter & Sort Drawer width (`348px`, matching QAM drawer geometry).
+    pub const LIBRARY_DRAWER_WIDTH: f32 = 348.0;
+    /// Game Detail `.BasicUI .Header` max Hero height (`406px`, `mod 20297`).
+    pub const DETAIL_HERO_HEIGHT: f32 = 406.0;
+    /// Game Detail `.TopGradient` top safe gradient height (`75px`, `mod 4527`).
+    pub const DETAIL_TOP_GRADIENT_HEIGHT: f32 = 75.0;
+    /// Game Detail `.BasicUI .PlayButtonContainer` min width (`218px`, `mod 44658`).
+    pub const DETAIL_PLAY_MIN_WIDTH: f32 = 218.0;
+    /// Game Detail `.BasicUI .PlayButtonContainer` height (`48px`, `mod 44658`).
+    pub const DETAIL_PLAY_HEIGHT: f32 = 48.0;
+    /// Game Detail `.BasicUI .MenuButton` / icon square size (`48×48px`, `mod 96821`).
+    pub const DETAIL_ICON_BTN_SIZE: f32 = 48.0;
+    /// `BasicContextMenuModal` minimum width (`280px`, `mod 6276`).
+    pub const CONTEXT_MENU_MIN_WIDTH: f32 = 280.0;
+    /// `PagedSettingsDialog` left navigation column width (`240px`, `mod 91371`).
+    pub const PROPERTIES_NAV_WIDTH: f32 = 240.0;
+    /// Standard `Field.Classic` flat row height (`48px`, floored at `MIN_HIT_TARGET_PX = 44px`).
+    pub const FIELD_ROW_HEIGHT: f32 = 48.0;
 }
 
 /// Empirical SteamOS Game Mode typography scale (logical `px` at 1.0x).
@@ -243,6 +304,14 @@ impl SpTypography {
     pub const ACTIVITY_META: f32 = 14.0;
     /// Tab bar label (`12px` bold uppercase, `0.5px` tracking, `mod 62645 .Tab`).
     pub const TAB_LABEL: f32 = 12.0;
+    /// `PagedSettingsDialog_Title` / modal header (`22px` bold, `mod 91371`).
+    pub const PAGE_TITLE: f32 = 22.0;
+    /// Game Detail Play/Install primary button text (`20px` uppercase, `1px` tracking, `mod 44658`).
+    pub const PLAY_BUTTON: f32 = 20.0;
+    /// `FieldLabel` / `PageListItem` standard row text (`16px`, `mod 2053` / `mod 91371`).
+    pub const FIELD_LABEL: f32 = 16.0;
+    /// `FieldDescription` / uppercase section header / metadata label (`12px`, `mod 2053`).
+    pub const FIELD_DESC: f32 = 12.0;
 }
 
 /// Empirical SteamOS Game Mode motion durations (seconds; collapse to `0.0` under `reduced_motion`).
@@ -544,5 +613,55 @@ mod tests {
             SpPalette::GO_TO_LIBRARY_END,
             Color32::from_rgba_unmultiplied(85, 85, 85, 171)
         );
+    }
+
+    #[test]
+    fn m3_empirical_library_detail_properties_tokens_exact() {
+        assert_eq!(to_hex(SpPalette::PLAY_GRADIENT_START), 0x70d61d);
+        assert_eq!(to_hex(SpPalette::PLAY_GRADIENT_END), 0x01a75b);
+        assert_eq!(to_hex(SpPalette::INSTALL_GRADIENT_START), 0x47bfff);
+        assert_eq!(to_hex(SpPalette::INSTALL_GRADIENT_END), 0x1a44c2);
+        assert_eq!(
+            SpPalette::ICON_BTN_BG,
+            Color32::from_rgba_unmultiplied(172, 178, 201, 36)
+        );
+        assert_eq!(
+            SpPalette::FIELD_SEPARATOR,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+        );
+        assert_eq!(to_hex(SpPalette::PROPERTIES_NAV_BG), 0x2b2d33);
+        assert_eq!(to_hex(SpPalette::PROPERTIES_CONTENT_BG), 0x1a1c21);
+        assert_eq!(
+            SpPalette::MODAL_SCRIM_40,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 102)
+        );
+        assert_eq!(
+            SpPalette::FILTER_LINE,
+            Color32::from_rgba_unmultiplied(139, 146, 154, 102)
+        );
+        assert_eq!(
+            SpPalette::ACTIVE_TAB_BLUE_22,
+            Color32::from_rgba_unmultiplied(26, 159, 255, 56)
+        );
+        assert_eq!(
+            SpPalette::ACTIVE_TAB_BLUE_40,
+            Color32::from_rgba_unmultiplied(26, 159, 255, 102)
+        );
+
+        assert_eq!(SpMetrics::LIBRARY_TAB_BAR_HEIGHT, 58.0);
+        assert_eq!(SpMetrics::LIBRARY_DRAWER_WIDTH, 348.0);
+        assert_eq!(SpMetrics::DETAIL_HERO_HEIGHT, 406.0);
+        assert_eq!(SpMetrics::DETAIL_TOP_GRADIENT_HEIGHT, 75.0);
+        assert_eq!(SpMetrics::DETAIL_PLAY_MIN_WIDTH, 218.0);
+        assert_eq!(SpMetrics::DETAIL_PLAY_HEIGHT, 48.0);
+        assert_eq!(SpMetrics::DETAIL_ICON_BTN_SIZE, 48.0);
+        assert_eq!(SpMetrics::CONTEXT_MENU_MIN_WIDTH, 280.0);
+        assert_eq!(SpMetrics::PROPERTIES_NAV_WIDTH, 240.0);
+        assert_eq!(SpMetrics::FIELD_ROW_HEIGHT, 48.0);
+
+        assert_eq!(SpTypography::PAGE_TITLE, 22.0);
+        assert_eq!(SpTypography::PLAY_BUTTON, 20.0);
+        assert_eq!(SpTypography::FIELD_LABEL, 16.0);
+        assert_eq!(SpTypography::FIELD_DESC, 12.0);
     }
 }
