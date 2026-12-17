@@ -126,6 +126,22 @@ impl PanelRefreshMode {
             Self::Hz60 => 60,
         }
     }
+
+    /// Map a detected display refresh rate (Hz) to the closest supported pacer mode.
+    pub const fn from_hz(hz: u32) -> Self {
+        if hz >= 90 { Self::Hz120 } else { Self::Hz60 }
+    }
+
+    /// Returns `true` when `frametime_us` strictly exceeds this mode's frame budget.
+    pub const fn is_frame_dropped(self, frametime_us: u64) -> bool {
+        frametime_us > self.target_frame_interval_us()
+    }
+
+    /// Remaining pacing sleep budget in microseconds after spending `render_us`
+    /// rendering the current frame (saturates at `0` when over budget).
+    pub const fn sleep_budget_us(self, render_us: u64) -> u64 {
+        self.target_frame_interval_us().saturating_sub(render_us)
+    }
 }
 
 /// Repaint schedule emitted at the end of a frame.
@@ -245,6 +261,29 @@ impl FramePacerState {
         self.telemetry_coalesce_ms = coalesce_ms.max(1);
     }
 
+    /// Returns `true` when no immediate (interaction/animation/scroll/video)
+    /// repaint reason is active for the current frame.
+    pub const fn is_idle(&self) -> bool {
+        !self.active_reasons.has_immediate()
+    }
+
+    /// Returns `true` when a background telemetry tick is coalesced and awaiting
+    /// the next coalesce window edge.
+    pub const fn has_pending_telemetry(&self) -> bool {
+        self.pending_telemetry
+    }
+
+    /// Remaining frame pacing sleep duration for the active 60/120 Hz mode
+    /// after spending `render_us` microseconds on the current frame.
+    pub const fn pacing_sleep_duration(&self, render_us: u64) -> Duration {
+        Duration::from_micros(self.refresh_mode.sleep_budget_us(render_us))
+    }
+
+    /// Clear any deferred telemetry wakeup (e.g. when entering deep idle or suspend).
+    pub fn clear_pending_telemetry(&mut self) {
+        self.pending_telemetry = false;
+    }
+
     /// Reset per-frame repaint reasons at the start of a new frame.
     ///
     /// Preserves telemetry coalescing timestamps and the rolling jitter buffer.
@@ -260,16 +299,20 @@ impl FramePacerState {
     }
 
     /// Schedule a top-bar clock rollover wakeup at the next minute boundary
-    /// (clamped strictly to `1..=60_000` ms).
+    /// (clamped strictly to `1..=60_000` ms). Multiple calls within the same
+    /// frame retain the earliest deadline.
     pub fn set_clock_boundary_ms(&mut self, ms_until_next_minute: u64) {
         self.active_reasons.insert(RepaintReason::ClockMinuteBoundary);
-        self.clock_boundary_ms = Some(ms_until_next_minute.clamp(1, MAX_CLOCK_BOUNDARY_MS));
+        let clamped = ms_until_next_minute.clamp(1, MAX_CLOCK_BOUNDARY_MS);
+        self.clock_boundary_ms = Some(min_opt(self.clock_boundary_ms, clamped));
     }
 
     /// Schedule a wakeup for when an active toast notification should dismiss.
+    /// Multiple calls within the same frame retain the earliest expiry.
     pub fn set_toast_remaining_ms(&mut self, remaining_ms: u64) {
         self.active_reasons.insert(RepaintReason::ToastVisible);
-        self.toast_remaining_ms = Some(remaining_ms.max(1));
+        let clamped = remaining_ms.max(1);
+        self.toast_remaining_ms = Some(min_opt(self.toast_remaining_ms, clamped));
     }
 
     /// Coalesce a background telemetry or network wakeup arriving outside an
@@ -285,6 +328,12 @@ impl FramePacerState {
                 self.last_telemetry_paint_ms = Some(now_ms);
                 self.pending_telemetry = false;
                 RepaintPlan::ImmediateNextFrame
+            }
+            Some(last) if now_ms < last => {
+                // Guard against non-monotonic clock jump without spinning or stalling.
+                self.last_telemetry_paint_ms = Some(now_ms);
+                self.pending_telemetry = true;
+                RepaintPlan::AfterDurationMs(self.telemetry_coalesce_ms.max(1))
             }
             Some(last) => {
                 let elapsed = now_ms.saturating_sub(last);
@@ -327,6 +376,12 @@ impl FramePacerState {
                     // First telemetry paint after idle: satisfied by this frame.
                     self.last_telemetry_paint_ms = Some(now_ms);
                     self.pending_telemetry = false;
+                }
+                Some(last) if now_ms < last => {
+                    // Non-monotonic clock jump: re-anchor and defer by one coalesce window.
+                    self.last_telemetry_paint_ms = Some(now_ms);
+                    self.pending_telemetry = true;
+                    min_delay_ms = Some(min_opt(min_delay_ms, self.telemetry_coalesce_ms.max(1)));
                 }
                 Some(last) => {
                     let elapsed = now_ms.saturating_sub(last);
@@ -691,5 +746,76 @@ mod tests {
         // Reset clears both the ring buffer and cumulative counters.
         pacer.reset_metrics();
         assert_eq!(pacer.metrics(), JitterMetrics::default());
+    }
+
+    #[test]
+    fn pacing_budgets_and_mode_detection_cover_60hz_and_120hz_boundaries() {
+        assert_eq!(PanelRefreshMode::from_hz(120), PanelRefreshMode::Hz120);
+        assert_eq!(PanelRefreshMode::from_hz(90), PanelRefreshMode::Hz120);
+        assert_eq!(PanelRefreshMode::from_hz(60), PanelRefreshMode::Hz60);
+        assert_eq!(PanelRefreshMode::from_hz(0), PanelRefreshMode::Hz60);
+
+        // Exact budget boundary is not a dropped frame; +1 us is dropped.
+        assert!(!PanelRefreshMode::Hz120.is_frame_dropped(FRAME_INTERVAL_120HZ_US));
+        assert!(PanelRefreshMode::Hz120.is_frame_dropped(FRAME_INTERVAL_120HZ_US + 1));
+        assert!(!PanelRefreshMode::Hz60.is_frame_dropped(FRAME_INTERVAL_60HZ_US));
+        assert!(PanelRefreshMode::Hz60.is_frame_dropped(FRAME_INTERVAL_60HZ_US + 1));
+
+        let mut pacer = FramePacerState::new(PanelRefreshMode::Hz120);
+        assert_eq!(pacer.pacing_sleep_duration(3_333), Duration::from_micros(5_000));
+        assert_eq!(pacer.pacing_sleep_duration(12_000), Duration::ZERO);
+
+        pacer.set_refresh_mode(PanelRefreshMode::Hz60);
+        assert_eq!(pacer.pacing_sleep_duration(6_667), Duration::from_micros(10_000));
+        assert_eq!(pacer.pacing_sleep_duration(20_000), Duration::ZERO);
+    }
+
+    #[test]
+    fn idle_wakeup_suppression_handles_multiple_deadlines_and_clock_rollback() {
+        let mut pacer = FramePacerState::new(PanelRefreshMode::Hz60)
+            .with_telemetry_coalesce_ms(250);
+
+        // Multiple toast/clock deadlines in one frame retain the earliest expiry.
+        pacer.begin_frame();
+        pacer.set_toast_remaining_ms(4_000);
+        pacer.set_toast_remaining_ms(600);
+        pacer.set_toast_remaining_ms(2_500);
+        pacer.set_clock_boundary_ms(50_000);
+        pacer.set_clock_boundary_ms(12_000);
+        assert!(pacer.is_idle());
+        assert_eq!(pacer.plan_repaint(10_000), RepaintPlan::AfterDurationMs(600));
+
+        // Consecutive idle TelemetryTick frames inside the coalesce window never spin.
+        assert_eq!(
+            pacer.plan_repaint_for(&[RepaintReason::TelemetryTick], 10_000),
+            RepaintPlan::WaitForEvent
+        );
+        assert!(!pacer.has_pending_telemetry());
+        assert_eq!(
+            pacer.plan_repaint_for(&[RepaintReason::TelemetryTick], 10_016),
+            RepaintPlan::AfterDurationMs(234)
+        );
+        assert!(pacer.has_pending_telemetry());
+
+        // Non-monotonic clock jump (now_ms < last) re-anchors without spinning or stalling.
+        assert_eq!(
+            pacer.request_telemetry_wakeup(5_000),
+            RepaintPlan::AfterDurationMs(250)
+        );
+        assert_eq!(
+            pacer.request_telemetry_wakeup(5_250),
+            RepaintPlan::ImmediateNextFrame
+        );
+        assert!(!pacer.has_pending_telemetry());
+
+        // Clearing pending telemetry allows immediate WaitForEvent.
+        assert_eq!(
+            pacer.request_telemetry_wakeup(5_260),
+            RepaintPlan::AfterDurationMs(240)
+        );
+        assert!(pacer.has_pending_telemetry());
+        pacer.clear_pending_telemetry();
+        pacer.begin_frame();
+        assert_eq!(pacer.plan_repaint(5_270), RepaintPlan::WaitForEvent);
     }
 }

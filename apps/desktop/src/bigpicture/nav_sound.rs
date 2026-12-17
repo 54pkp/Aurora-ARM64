@@ -24,6 +24,13 @@ const BITS_PER_SAMPLE: u16 = 16;
 const FOCUS_DEBOUNCE: Duration = Duration::from_millis(45);
 /// Minimum interval between other UI cues.
 const ACTION_DEBOUNCE: Duration = Duration::from_millis(25);
+/// Sliding burst-rate window used to cap sustained 120 Hz D-pad repeat or
+/// rapid alternating input before it can crackle or flood PipeWire.
+const BURST_WINDOW: Duration = Duration::from_millis(500);
+/// Maximum `FocusMove` ticks allowed within `BURST_WINDOW` (<= 12 ticks/sec sustained).
+const MAX_FOCUS_CUES_PER_WINDOW: usize = 6;
+/// Maximum total UI cues (any kind) allowed within `BURST_WINDOW` (<= 20 cues/sec hard cap).
+const MAX_TOTAL_CUES_PER_WINDOW: usize = 10;
 /// Drop a queued cue if it waited too long behind an in-flight sound.
 const MAX_QUEUE_AGE: Duration = Duration::from_millis(120);
 /// Hard upper bound for a single short UI cue subprocess (all cues are <= 64 ms).
@@ -122,6 +129,15 @@ impl Cue {
             Cue::Confirm => "confirm.wav",
             Cue::Back => "back.wav",
             Cue::TabSwitch => "tab_switch.wav",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Cue::FocusMove => 0,
+            Cue::Confirm => 1,
+            Cue::Back => 2,
+            Cue::TabSwitch => 3,
         }
     }
 
@@ -235,18 +251,65 @@ pub fn encode_wav_pcm16(samples: &[i16], sample_rate: u32) -> Vec<u8> {
     wav
 }
 
-/// Pure rate-limiter/debouncer used to prevent audio spam during fast scrolling.
-#[derive(Default)]
+/// Zero-allocation sliding-window rate-limiter and debouncer used to prevent
+/// audio crackle and PipeWire flooding during fast 120 Hz D-pad repeat or
+/// rapid alternating inputs.
 pub(crate) struct RateLimiter {
     last_played: Option<(Cue, Instant)>,
+    last_per_cue: [Option<Instant>; 4],
+    focus_window: [Option<Instant>; MAX_FOCUS_CUES_PER_WINDOW],
+    focus_head: usize,
+    total_window: [Option<Instant>; MAX_TOTAL_CUES_PER_WINDOW],
+    total_head: usize,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self {
+            last_played: None,
+            last_per_cue: [None; 4],
+            focus_window: [None; MAX_FOCUS_CUES_PER_WINDOW],
+            focus_head: 0,
+            total_window: [None; MAX_TOTAL_CUES_PER_WINDOW],
+            total_head: 0,
+        }
+    }
 }
 
 impl RateLimiter {
+    fn window_saturated<const N: usize>(window: &[Option<Instant>; N], now: Instant) -> bool {
+        let mut active = 0usize;
+        for slot in window.iter().flatten() {
+            if now.saturating_duration_since(*slot) < BURST_WINDOW {
+                active += 1;
+            }
+        }
+        active >= N
+    }
+
+    fn record_in_window<const N: usize>(
+        window: &mut [Option<Instant>; N],
+        head: &mut usize,
+        now: Instant,
+    ) {
+        window[*head] = Some(now);
+        *head = (*head + 1) % N;
+    }
+
     pub(crate) fn allow(&mut self, cue: Cue, now: Instant) -> bool {
+        // 1. Per-cue debounce prevents alternating-cue bursts from bypassing
+        //    each cue's minimum interval.
+        if let Some(prev_same_at) = self.last_per_cue[cue.index()] {
+            if now.saturating_duration_since(prev_same_at) < cue.min_interval() {
+                return false;
+            }
+        }
+
+        // 2. Focus-move ticks also respect FOCUS_DEBOUNCE after any other cue
+        //    so a scroll tick right after confirm/tab doesn't overlap/crackle,
+        //    while distinct action cues remain immediately responsive after focus.
         if let Some((prev_cue, prev_at)) = self.last_played {
             let elapsed = now.saturating_duration_since(prev_at);
-            // Always allow a distinct non-focus action cue unless it's a duplicate burst;
-            // throttle rapid focus-move ticks strictly.
             let min_gap = if prev_cue == cue {
                 cue.min_interval()
             } else if cue == Cue::FocusMove {
@@ -258,7 +321,22 @@ impl RateLimiter {
                 return false;
             }
         }
+
+        // 3. Sliding-window burst ceiling: caps sustained 120 Hz D-pad repeat
+        //    and overall PipeWire spawn rate without heap allocations.
+        if cue == Cue::FocusMove && Self::window_saturated(&self.focus_window, now) {
+            return false;
+        }
+        if Self::window_saturated(&self.total_window, now) {
+            return false;
+        }
+
         self.last_played = Some((cue, now));
+        self.last_per_cue[cue.index()] = Some(now);
+        if cue == Cue::FocusMove {
+            Self::record_in_window(&mut self.focus_window, &mut self.focus_head, now);
+        }
+        Self::record_in_window(&mut self.total_window, &mut self.total_head, now);
         true
     }
 }
@@ -710,5 +788,76 @@ mod tests {
         mb.backoff.lock().unwrap().record_success();
         mb.available.store(false, Ordering::Release);
         assert!(!mb.try_enqueue(Cue::TabSwitch, t1 + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn fast_120hz_dpad_repeat_is_burst_limited_and_recovers_cleanly() {
+        let mut limiter = RateLimiter::default();
+        let t0 = Instant::now();
+
+        // Simulate 1 second of continuous 120 Hz D-pad repeat (120 events, ~8.33 ms apart).
+        let mut allowed_first_half = 0usize;
+        let mut allowed_total = 0usize;
+        for frame in 0..120u64 {
+            let ts = t0 + Duration::from_micros(frame * 8_333);
+            if limiter.allow(Cue::FocusMove, ts) {
+                allowed_total += 1;
+                if ts.saturating_duration_since(t0) < BURST_WINDOW {
+                    allowed_first_half += 1;
+                }
+            }
+        }
+        assert!(
+            allowed_first_half <= MAX_FOCUS_CUES_PER_WINDOW,
+            "120 Hz burst emitted {allowed_first_half} focus cues in 500ms (cap {MAX_FOCUS_CUES_PER_WINDOW})"
+        );
+        assert!(
+            allowed_total <= MAX_FOCUS_CUES_PER_WINDOW * 2,
+            "120 Hz 1s burst emitted {allowed_total} focus cues (cap {})",
+            MAX_FOCUS_CUES_PER_WINDOW * 2
+        );
+        assert!(allowed_total >= MAX_FOCUS_CUES_PER_WINDOW);
+
+        // Even right after focus burst saturation, a distinct Confirm cue remains responsive
+        // because MAX_TOTAL_CUES_PER_WINDOW reserves headroom above MAX_FOCUS_CUES_PER_WINDOW.
+        let mut sat = RateLimiter::default();
+        for i in 0..MAX_FOCUS_CUES_PER_WINDOW {
+            assert!(sat.allow(Cue::FocusMove, t0 + FOCUS_DEBOUNCE * i as u32));
+        }
+        let sat_time = t0 + FOCUS_DEBOUNCE * MAX_FOCUS_CUES_PER_WINDOW as u32;
+        assert!(!sat.allow(Cue::FocusMove, sat_time));
+        assert!(sat.allow(Cue::Confirm, sat_time + Duration::from_millis(5)));
+
+        // After the burst window ages out, focus ticks resume normally.
+        assert!(sat.allow(Cue::FocusMove, t0 + BURST_WINDOW + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn alternating_action_spam_respects_per_cue_debounce_and_global_burst_cap() {
+        let mut limiter = RateLimiter::default();
+        let t0 = Instant::now();
+
+        // Alternating Confirm / Back at 8 ms (120 Hz) must still enforce per-cue ACTION_DEBOUNCE.
+        assert!(limiter.allow(Cue::Confirm, t0));
+        assert!(limiter.allow(Cue::Back, t0 + Duration::from_millis(8)));
+        assert!(!limiter.allow(Cue::Confirm, t0 + Duration::from_millis(16)));
+        assert!(!limiter.allow(Cue::Back, t0 + Duration::from_millis(24)));
+        assert!(limiter.allow(Cue::Confirm, t0 + ACTION_DEBOUNCE));
+
+        // Sustained 120 Hz alternating spam over 500 ms never exceeds MAX_TOTAL_CUES_PER_WINDOW.
+        let mut mixed = RateLimiter::default();
+        let cues = [Cue::Confirm, Cue::Back, Cue::TabSwitch];
+        let mut allowed = 0usize;
+        for frame in 0..60u64 {
+            let cue = cues[(frame as usize) % cues.len()];
+            let ts = t0 + Duration::from_micros(frame * 8_333);
+            if mixed.allow(cue, ts) {
+                allowed += 1;
+            }
+        }
+        assert!(
+            allowed <= MAX_TOTAL_CUES_PER_WINDOW,
+            "mixed 120 Hz spam emitted {allowed} cues in 500ms (cap {MAX_TOTAL_CUES_PER_WINDOW})"
+        );
     }
 }

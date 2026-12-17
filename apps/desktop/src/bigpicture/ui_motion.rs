@@ -69,21 +69,61 @@ pub fn ease_out_cubic(t: f32) -> f32 {
 }
 
 /// Linear interpolation between `a` and `b` with `t` clamped to `[0.0, 1.0]`.
+///
+/// Hardened against non-finite inputs (`NaN`, `±inf`) and large-magnitude
+/// `b - a` overflow so interpolation never produces `NaN` or `±inf`.
 #[inline]
 pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
-    a + (b - a) * t
+    let t = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else if t.is_infinite() && t.is_sign_positive() {
+        1.0
+    } else {
+        0.0
+    };
+    match (a.is_finite(), b.is_finite()) {
+        (false, false) => return 0.0,
+        (false, true) => return b,
+        (true, false) => return a,
+        (true, true) => {}
+    }
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    let res = a + (b - a) * t;
+    if res.is_finite() {
+        res
+    } else {
+        let alt = a * (1.0 - t) + b * t;
+        if alt.is_finite() {
+            alt
+        } else if t < 0.5 {
+            a
+        } else {
+            b
+        }
+    }
 }
 
 /// Scale `rect` uniformly around its center by `scale`.
+///
+/// Non-finite input rectangles safely fall back to `Rect::ZERO`, and
+/// non-finite/negative scales or overflow fall back cleanly to finite bounds.
 #[inline]
 pub fn scale_rect_around_center(rect: Rect, scale: f32) -> Rect {
+    if !rect_is_finite(rect) {
+        return Rect::ZERO;
+    }
     let s = if scale.is_finite() && scale >= 0.0 {
         scale
     } else {
         1.0
     };
-    Rect::from_center_size(rect.center(), rect.size() * s)
+    let scaled = Rect::from_center_size(rect.center(), rect.size() * s);
+    if rect_is_finite(scaled) { scaled } else { rect }
 }
 
 #[inline]
@@ -260,6 +300,8 @@ impl AnimValue {
         let duration = self.preset.duration_secs();
         if duration <= 0.0 {
             1.0
+        } else if !self.elapsed.is_finite() || self.elapsed <= 0.0 {
+            0.0
         } else {
             (self.elapsed / duration).clamp(0.0, 1.0)
         }
@@ -328,13 +370,34 @@ impl AnimValue {
     /// Returns the updated value.
     pub fn advance(&mut self, dt: f32, reduced_motion: bool) -> f32 {
         if reduced_motion {
-            self.snap_to(self.target);
+            if self.target.is_finite() {
+                self.snap_to(self.target);
+            } else {
+                self.snap_to(if self.current.is_finite() { self.current } else { 0.0 });
+            }
             return self.current;
         }
         if !self.animating {
             return self.current;
         }
+        if !self.start.is_finite() || !self.target.is_finite() {
+            let safe = if self.target.is_finite() {
+                self.target
+            } else if self.current.is_finite() {
+                self.current
+            } else {
+                0.0
+            };
+            self.snap_to(safe);
+            return self.current;
+        }
+        if !self.elapsed.is_finite() || self.elapsed < 0.0 {
+            self.elapsed = 0.0;
+        }
         let dt = clamp_dt(dt);
+        if dt == 0.0 {
+            return self.current;
+        }
         self.elapsed += dt;
         let duration = self.preset.duration_secs();
         if duration <= 0.0 || self.elapsed >= duration {
@@ -452,6 +515,10 @@ impl FocusRectSpring {
             self.snap_to(target);
             return;
         };
+        if !rect_is_finite(current) {
+            self.snap_to(target);
+            return;
+        }
         if self
             .target
             .is_some_and(|prev_target| rect_approx_eq(prev_target, target, RECT_EPSILON_PX))
@@ -475,7 +542,13 @@ impl FocusRectSpring {
     pub fn advance(&mut self, dt: f32, reduced_motion: bool) -> Option<Rect> {
         if reduced_motion {
             if let Some(target) = self.target {
-                self.snap_to(target);
+                if rect_is_finite(target) {
+                    self.snap_to(target);
+                } else {
+                    self.reset();
+                }
+            } else {
+                self.animating = false;
             }
             return self.current;
         }
@@ -486,7 +559,21 @@ impl FocusRectSpring {
             self.animating = false;
             return self.current;
         };
+        if !rect_is_finite(start) || !rect_is_finite(target) {
+            if rect_is_finite(target) {
+                self.snap_to(target);
+            } else {
+                self.reset();
+            }
+            return self.current;
+        }
+        if !self.elapsed.is_finite() || self.elapsed < 0.0 {
+            self.elapsed = 0.0;
+        }
         let dt = clamp_dt(dt);
+        if dt == 0.0 {
+            return self.current;
+        }
         self.elapsed += dt;
         let duration = self.preset.duration_secs();
         if duration <= 0.0 || self.elapsed >= duration {
@@ -636,7 +723,8 @@ impl ScrollMomentum {
         if !delta_px.is_finite() {
             return;
         }
-        self.set_target(self.target + delta_px, reduced_motion);
+        let next = (self.target + delta_px).clamp(0.0, self.max_scroll);
+        self.set_target(next, reduced_motion);
     }
 
     /// Advance critically damped scroll physics by `dt` seconds (clamped to `0.0..=0.05` s).
@@ -931,5 +1019,100 @@ mod tests {
         scroll.set_target(0.4, false);
         assert!(!scroll.is_animating());
         assert_eq!(scroll.offset(), 0.4);
+    }
+
+    #[test]
+    fn lerp_and_scale_rect_harden_against_nan_inf_and_overflow() {
+        assert_eq!(lerp(f32::NAN, 10.0, 0.5), 10.0);
+        assert_eq!(lerp(10.0, f32::NAN, 0.5), 10.0);
+        assert_eq!(lerp(f32::NAN, f32::INFINITY, 0.5), 0.0);
+        assert_eq!(lerp(5.0, 15.0, f32::NAN), 5.0);
+        assert_eq!(lerp(5.0, 15.0, f32::NEG_INFINITY), 5.0);
+        assert_eq!(lerp(5.0, 15.0, f32::INFINITY), 15.0);
+
+        // Large-magnitude difference that would overflow `b - a` stays finite.
+        let wide = lerp(-f32::MAX, f32::MAX, 0.5);
+        assert!(wide.is_finite());
+        assert_eq!(lerp(-f32::MAX, f32::MAX, 0.0), -f32::MAX);
+        assert_eq!(lerp(-f32::MAX, f32::MAX, 1.0), f32::MAX);
+
+        // Non-finite input rect or scale never produces NaN/Inf.
+        assert_eq!(scale_rect_around_center(Rect::NOTHING, 1.04), Rect::ZERO);
+        let finite = Rect::from_min_size(pos2(10.0, 20.0), vec2(100.0, 50.0));
+        assert_eq!(scale_rect_around_center(finite, f32::NAN), finite);
+        assert_eq!(scale_rect_around_center(finite, -2.0), finite);
+        assert_eq!(scale_rect_around_center(finite, f32::INFINITY), finite);
+        assert!(rect_is_finite(scale_rect_around_center(finite, f32::MAX)));
+    }
+
+    #[test]
+    fn focus_rect_spring_resists_nan_inf_targets_suspend_spikes_and_midflight_reduced_motion() {
+        let r1 = Rect::from_min_size(pos2(16.0, 24.0), vec2(120.0, 60.0));
+        let r2 = Rect::from_min_size(pos2(400.0, 200.0), vec2(180.0, 90.0));
+        let nan_rect = Rect::from_min_max(pos2(f32::NAN, 0.0), pos2(100.0, 50.0));
+        let inf_rect = Rect::from_min_max(pos2(0.0, f32::INFINITY), pos2(100.0, 50.0));
+
+        let mut spring = FocusRectSpring::new();
+        // Non-finite initial targets are ignored without initializing poison state.
+        spring.set_target(nan_rect, false);
+        spring.set_target(inf_rect, true);
+        spring.set_target(Rect::NOTHING, false);
+        assert_eq!(spring.rect(), None);
+        assert!(!spring.is_animating());
+
+        spring.set_target(r1, false);
+        spring.set_target(r2, false);
+        assert!(spring.is_animating());
+
+        // Non-finite targets mid-flight do not poison current/target rects.
+        spring.set_target(nan_rect, false);
+        spring.set_target(inf_rect, false);
+        assert_eq!(spring.target(), Some(r2));
+
+        // Non-finite / negative dt leaves state untouched; suspend/resume spike (3600s) clamps to MAX_DT_SECS.
+        for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0] {
+            let cur = spring.advance(bad_dt, false).unwrap();
+            assert_eq!(cur, r1);
+            assert!(spring.is_animating());
+        }
+        let after_suspend = spring.advance(3_600.0, false).unwrap();
+        assert!(rect_is_finite(after_suspend));
+        assert!(after_suspend.min.x > r1.min.x && after_suspend.min.x < r2.min.x);
+        assert!(spring.is_animating());
+
+        // Enabling reduced_motion mid-flight snaps immediately to target with 0 extra frames.
+        let snapped = spring.advance(0.008, true).unwrap();
+        assert_eq!(snapped, r2);
+        assert!(!spring.is_animating());
+    }
+
+    #[test]
+    fn scroll_momentum_handles_overflow_nan_suspend_and_midflight_reduced_motion() {
+        let mut scroll = ScrollMomentum::new(1_000.0);
+        scroll.scroll_by(f32::MAX, false);
+        assert_eq!(scroll.target(), 1_000.0);
+        assert!(scroll.is_animating());
+
+        // Non-finite delta/target ignored safely.
+        scroll.scroll_by(f32::NAN, false);
+        scroll.scroll_by(f32::INFINITY, false);
+        scroll.set_target(f32::NEG_INFINITY, false);
+        assert_eq!(scroll.target(), 1_000.0);
+
+        // Suspend/resume spike clamps to MAX_DT_SECS without overshoot.
+        let after_suspend = scroll.advance(7_200.0, false);
+        assert!(after_suspend.is_finite());
+        assert!(after_suspend > 0.0 && after_suspend <= 1_000.0);
+
+        // Enabling reduced_motion mid-flight snaps immediately and zeroes velocity.
+        let snapped = scroll.advance(0.008, true);
+        assert_eq!(snapped, 1_000.0);
+        assert_eq!(scroll.velocity(), 0.0);
+        assert!(!scroll.is_animating());
+
+        // Negative overflow clamps cleanly to 0.0.
+        scroll.scroll_by(-f32::MAX, true);
+        assert_eq!(scroll.offset(), 0.0);
+        assert_eq!(scroll.target(), 0.0);
     }
 }
