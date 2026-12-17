@@ -1001,10 +1001,11 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         && !decky_subpage
         && nav == Some(Dir::Left)
         && prev_focus.is_some_and(is_qa_tab)
-        && section.focus.current == prev_focus
+        && section.focus.current.is_some_and(is_qa_tab)
     {
         // Empty tab fallback: move focus into the content header's Close button
-        // so D-pad Left from any right-rail tab never traps the user on the rail.
+        // so D-pad Left from any right-rail tab never traps the user on the rail
+        // (including when compact chip-strip wrap lands on an adjacent rail icon).
         section.focus.current = Some(qa_id("close"));
         section.focus.by_pointer = false;
         section.focus.moved = true;
@@ -3682,7 +3683,7 @@ fn p1_04_steam_qam_right_rail_vertical_nav_and_content_return() {
                     focus.moved = true;
                 } else if nav == Some(Dir::Left)
                     && prev_focus.is_some_and(is_qa_tab)
-                    && focus.current == prev_focus
+                    && focus.current.is_some_and(is_qa_tab)
                 {
                     focus.current = Some(close_id);
                     focus.by_pointer = false;
