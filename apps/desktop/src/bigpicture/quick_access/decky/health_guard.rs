@@ -9,8 +9,153 @@
 
 #![allow(dead_code)]
 
+use super::loader::Failure;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
+
+/// Bounded exponential backoff schedule for automatic Decky disconnect recovery
+/// (`D02.07`): `500ms -> 1500ms -> 4000ms`. After 3 automatic attempts, Aurora
+/// stops auto-retrying and waits for an explicit manual `"Reconnect Decky"` press.
+pub(super) const RECONNECT_BACKOFF_SCHEDULE: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_millis(1_500),
+    Duration::from_millis(4_000),
+];
+
+/// Decision returned by [`DisconnectRecovery::poll`] describing whether an
+/// automatic reconnect attempt may proceed now, is waiting on backoff, requires
+/// manual intervention, or is hard-yielded to official Steam.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecoveryDecision {
+    /// No active failure / ready immediately.
+    Ready,
+    /// Backoff window elapsed; caller may run one bounded reconnect attempt.
+    RetryNow { attempt: u8 },
+    /// Waiting for backoff deadline before the next automatic reconnect attempt.
+    Wait { remaining: Duration, attempt: u8 },
+    /// Automatic retries exhausted or manual-only failure; user must press `"Reconnect Decky"`.
+    ManualRequired,
+    /// Official Steam owns Decky's frontend slot (`Failure::Steam`). Hard yield:
+    /// never auto-retry and never fight official Steam's session.
+    YieldedToSteam,
+}
+
+/// Bounded disconnect-recovery state machine for Decky Loader (`D02.04`/`D02.05`/`D02.07`).
+///
+/// - Enforces exponential backoff `500ms -> 1500ms -> 4000ms` (max 3 auto retries).
+/// - Resets immediately when the user presses `"Reconnect Decky"`.
+/// - Hard-yields whenever `Failure::Steam` is active so Aurora never fights
+///   official Steam's Decky frontend session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct DisconnectRecovery {
+    attempts: u8,
+    next_retry_at: Option<Instant>,
+    last_failure: Option<Failure>,
+    yielded_to_steam: bool,
+    exhausted: bool,
+}
+
+impl DisconnectRecovery {
+    pub(super) const fn new() -> Self {
+        Self {
+            attempts: 0,
+            next_retry_at: None,
+            last_failure: None,
+            yielded_to_steam: false,
+            exhausted: false,
+        }
+    }
+
+    pub(super) const fn is_auto_recoverable(failure: Failure) -> bool {
+        matches!(
+            failure,
+            Failure::Interrupted | Failure::Timeout | Failure::Busy | Failure::Unreachable
+        )
+    }
+
+    /// Records a Loader connection/runtime failure at `now`.
+    /// Returns `Some(delay)` if a bounded automatic retry was scheduled, or
+    /// `None` if hard-yielded to official Steam or manual retry is required.
+    pub(super) fn record_failure(&mut self, failure: Failure, now: Instant) -> Option<Duration> {
+        self.last_failure = Some(failure);
+        if failure == Failure::Steam {
+            self.yielded_to_steam = true;
+            self.exhausted = false;
+            self.next_retry_at = None;
+            return None;
+        }
+        self.yielded_to_steam = false;
+        if !Self::is_auto_recoverable(failure) {
+            self.exhausted = true;
+            self.next_retry_at = None;
+            return None;
+        }
+        let idx = usize::from(self.attempts);
+        if let Some(&delay) = RECONNECT_BACKOFF_SCHEDULE.get(idx) {
+            self.attempts = self.attempts.saturating_add(1);
+            self.exhausted = false;
+            self.next_retry_at = now.checked_add(delay);
+            Some(delay)
+        } else {
+            self.exhausted = true;
+            self.next_retry_at = None;
+            None
+        }
+    }
+
+    /// Evaluates the current recovery state at `now`.
+    pub(super) fn poll(&self, now: Instant) -> RecoveryDecision {
+        if self.yielded_to_steam {
+            return RecoveryDecision::YieldedToSteam;
+        }
+        if self.exhausted {
+            return RecoveryDecision::ManualRequired;
+        }
+        match self.next_retry_at {
+            Some(deadline) if now < deadline => RecoveryDecision::Wait {
+                remaining: deadline.saturating_duration_since(now),
+                attempt: self.attempts,
+            },
+            Some(_) => RecoveryDecision::RetryNow {
+                attempt: self.attempts,
+            },
+            None => RecoveryDecision::Ready,
+        }
+    }
+
+    /// Marks that the currently due automatic reconnect attempt has started so
+    /// the same deadline cannot fire twice while the request is in flight.
+    pub(super) fn on_attempt_started(&mut self) {
+        self.next_retry_at = None;
+    }
+
+    /// Immediately resets backoff, exhaustion, and yield state when the user
+    /// explicitly presses `"Reconnect Decky"`.
+    pub(super) fn on_manual_reconnect(&mut self) {
+        self.attempts = 0;
+        self.next_retry_at = None;
+        self.last_failure = None;
+        self.yielded_to_steam = false;
+        self.exhausted = false;
+    }
+
+    /// Clears disconnect recovery state after a healthy Decky Loader response.
+    pub(super) fn on_connected(&mut self) {
+        self.on_manual_reconnect();
+    }
+
+    pub(super) const fn attempts(&self) -> u8 {
+        self.attempts
+    }
+
+    pub(super) const fn is_yielded_to_steam(&self) -> bool {
+        self.yielded_to_steam
+    }
+
+    pub(super) const fn last_failure(&self) -> Option<Failure> {
+        self.last_failure
+    }
+}
 
 /// Maximum number of WebKit/renderer crashes allowed within [`WINDOW_SECS`]
 /// before a plugin is quarantined.
@@ -435,5 +580,111 @@ mod tests {
         assert!(guard.quarantined_plugins().is_empty());
         assert!(guard.can_load("PluginA"));
         assert!(guard.can_load("PluginB"));
+    }
+
+    #[test]
+    fn disconnect_recovery_follows_500_1500_4000_schedule_and_bounds_retries() {
+        let mut recovery = DisconnectRecovery::new();
+        let t0 = Instant::now();
+        assert_eq!(recovery.poll(t0), RecoveryDecision::Ready);
+
+        // Attempt 1: 500ms
+        assert_eq!(
+            recovery.record_failure(Failure::Interrupted, t0),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(recovery.attempts(), 1);
+        assert_eq!(
+            recovery.poll(t0 + Duration::from_millis(200)),
+            RecoveryDecision::Wait {
+                remaining: Duration::from_millis(300),
+                attempt: 1,
+            }
+        );
+        assert_eq!(
+            recovery.poll(t0 + Duration::from_millis(500)),
+            RecoveryDecision::RetryNow { attempt: 1 }
+        );
+        recovery.on_attempt_started();
+        assert_eq!(recovery.poll(t0 + Duration::from_millis(500)), RecoveryDecision::Ready);
+
+        // Attempt 2: 1500ms
+        let t1 = t0 + Duration::from_millis(500);
+        assert_eq!(
+            recovery.record_failure(Failure::Timeout, t1),
+            Some(Duration::from_millis(1_500))
+        );
+        assert_eq!(recovery.attempts(), 2);
+        assert_eq!(
+            recovery.poll(t1 + Duration::from_millis(1_499)),
+            RecoveryDecision::Wait {
+                remaining: Duration::from_millis(1),
+                attempt: 2,
+            }
+        );
+        assert_eq!(
+            recovery.poll(t1 + Duration::from_millis(1_500)),
+            RecoveryDecision::RetryNow { attempt: 2 }
+        );
+        recovery.on_attempt_started();
+
+        // Attempt 3: 4000ms
+        let t2 = t1 + Duration::from_millis(1_500);
+        assert_eq!(
+            recovery.record_failure(Failure::Busy, t2),
+            Some(Duration::from_millis(4_000))
+        );
+        assert_eq!(recovery.attempts(), 3);
+        assert_eq!(
+            recovery.poll(t2 + Duration::from_millis(4_000)),
+            RecoveryDecision::RetryNow { attempt: 3 }
+        );
+        recovery.on_attempt_started();
+
+        // 4th failure exhausts automatic retries -> ManualRequired (no infinite loop).
+        let t3 = t2 + Duration::from_millis(4_000);
+        assert_eq!(recovery.record_failure(Failure::Interrupted, t3), None);
+        assert_eq!(
+            recovery.poll(t3 + Duration::from_secs(60)),
+            RecoveryDecision::ManualRequired
+        );
+    }
+
+    #[test]
+    fn disconnect_recovery_resets_immediately_on_manual_reconnect_and_hard_yields_to_steam() {
+        let mut recovery = DisconnectRecovery::new();
+        let t0 = Instant::now();
+
+        // Hard yield when official Steam is running: never schedules automatic retry.
+        assert_eq!(recovery.record_failure(Failure::Steam, t0), None);
+        assert!(recovery.is_yielded_to_steam());
+        assert_eq!(recovery.last_failure(), Some(Failure::Steam));
+        assert_eq!(
+            recovery.poll(t0 + Duration::from_secs(300)),
+            RecoveryDecision::YieldedToSteam
+        );
+
+        // Auth failure requires manual intervention immediately (no auto-retry spam).
+        recovery.on_manual_reconnect();
+        assert!(!recovery.is_yielded_to_steam());
+        assert_eq!(recovery.poll(t0), RecoveryDecision::Ready);
+        assert_eq!(recovery.record_failure(Failure::Auth, t0), None);
+        assert_eq!(recovery.poll(t0), RecoveryDecision::ManualRequired);
+
+        // Manual "Reconnect Decky" resets backoff and restores fresh 500ms first step.
+        recovery.on_manual_reconnect();
+        assert_eq!(recovery.attempts(), 0);
+        assert_eq!(recovery.last_failure(), None);
+        assert_eq!(recovery.poll(t0), RecoveryDecision::Ready);
+        assert_eq!(
+            recovery.record_failure(Failure::Interrupted, t0),
+            Some(Duration::from_millis(500))
+        );
+
+        // Successful connection clears all disconnect state.
+        recovery.on_connected();
+        assert_eq!(recovery.attempts(), 0);
+        assert_eq!(recovery.last_failure(), None);
+        assert_eq!(recovery.poll(t0), RecoveryDecision::Ready);
     }
 }

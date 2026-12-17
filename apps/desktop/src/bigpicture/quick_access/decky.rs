@@ -20,10 +20,12 @@ pub(crate) mod theme_bridge;
 
 use super::{DrawerRows, Frame, SectionState, paint, qa_id};
 use egui::{Align2, Id, vec2};
+use health_guard::{DisconnectRecovery, RecoveryDecision};
 use i18n::t;
 use inventory::{Inventory, Plugin, Status};
 use loader::Failure;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use ui::{icons, widgets as w};
 
@@ -56,6 +58,7 @@ enum CollectionDisclosure {
 pub(super) struct Panel {
     snapshot: Option<Snapshot>,
     management: management::Management,
+    recovery: DisconnectRecovery,
     pending: Option<(Receiver<Snapshot>, JoinHandle<()>)>,
     detail: Option<(usize, Option<Id>, SectionState)>,
     collection_disclosure: Option<CollectionDisclosure>,
@@ -76,6 +79,7 @@ pub(super) enum Navigation {
     Manage,
     Focus(&'static str),
     Back,
+    Reconnect,
 }
 
 fn ready(p: &Plugin) -> bool {
@@ -212,13 +216,14 @@ impl Panel {
         if self.pending.is_some() || !dedicated_session() {
             return;
         }
-        // A cancelled refresh must not leave a previous successful snapshot active.
+        // A cancelled refresh must not leave a previous successful runtime
+        // snapshot active, while keeping local plugin inventory visible.
         if let Some(snapshot) = &mut self.snapshot {
             snapshot.runtime = Err(Failure::Interrupted);
-            snapshot.local = Inventory {
-                unavailable: true,
-                ..Default::default()
-            };
+            for plugin in &mut snapshot.local.plugins {
+                plugin.status = Status::Unknown;
+                plugin.loaded_version = None;
+            }
         }
         let saved_order = f.app.prefs.decky_plugin_order.clone();
         let (tx, rx) = mpsc::channel();
@@ -247,6 +252,13 @@ impl Panel {
         self.pending = Some((rx, task));
     }
 
+    fn manual_reconnect(&mut self, f: &Frame<'_>, ctx: egui::Context) {
+        self.recovery.on_manual_reconnect();
+        loader::reset_connect_backoff();
+        self.start(f, ctx.clone());
+        ctx.request_repaint();
+    }
+
     fn collect(&mut self) {
         let Some((rx, _)) = &self.pending else {
             return;
@@ -254,14 +266,32 @@ impl Panel {
         let snapshot = match rx.try_recv() {
             Ok(snapshot) => snapshot,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Snapshot {
-                local: Inventory {
-                    unavailable: true,
-                    ..Default::default()
-                },
-                runtime: Err(Failure::Interrupted),
-            },
+            Err(TryRecvError::Disconnected) => {
+                let local = match self.snapshot.take() {
+                    Some(mut prev) => {
+                        for p in &mut prev.local.plugins {
+                            p.status = Status::Unknown;
+                            p.loaded_version = None;
+                        }
+                        prev.local
+                    }
+                    None => Inventory {
+                        unavailable: true,
+                        ..Default::default()
+                    },
+                };
+                Snapshot {
+                    local,
+                    runtime: Err(Failure::Interrupted),
+                }
+            }
         };
+        match snapshot.runtime {
+            Ok(()) => self.recovery.on_connected(),
+            Err(failure) => {
+                let _ = self.recovery.record_failure(failure, Instant::now());
+            }
+        }
         self.snapshot = Some(snapshot);
         self.pending = None;
     }
@@ -343,22 +373,61 @@ impl Panel {
                         h.resume();
                     }
                     h.drain_ui_actions(f);
-                    return h.show(rows, plugin);
+                    let nav = h.show(rows, plugin);
+                    if matches!(nav, Some(Navigation::Reconnect)) {
+                        self.host = None;
+                        self.manual_reconnect(f, rows.ui.ctx().clone());
+                        return Some(Navigation::Back);
+                    }
+                    return nav;
                 }
                 return None;
             }
             if self.host.take().is_some() {
                 return Some(Navigation::Focus("decky-back"));
             }
-            return details(rows, plugin, snapshot.runtime);
+            let nav = details(rows, plugin, snapshot.runtime);
+            if matches!(nav, Some(Navigation::Reconnect)) {
+                self.manual_reconnect(f, rows.ui.ctx().clone());
+                return Some(Navigation::Back);
+            }
+            return nav;
+        }
+        if self.pending.is_none() && self.snapshot.is_some() && rows.active {
+            match self.recovery.poll(Instant::now()) {
+                RecoveryDecision::RetryNow { .. } => {
+                    self.recovery.on_attempt_started();
+                    self.start(f, rows.ui.ctx().clone());
+                }
+                RecoveryDecision::Wait { remaining, .. } => {
+                    rows.ui
+                        .ctx()
+                        .request_repaint_after(remaining.max(Duration::from_millis(50)));
+                }
+                RecoveryDecision::Ready
+                | RecoveryDecision::ManualRequired
+                | RecoveryDecision::YieldedToSteam => {}
+            }
         }
         if self.pending.is_some() || self.snapshot.is_none() {
             rows.heading(t!("Decky"));
             rows.note(t!("Checking installed plugins and Decky Loader…"));
+            if let Some(snapshot) = self.snapshot.as_ref()
+                && context_ready
+                && !snapshot.local.unavailable
+            {
+                for (i, plugin) in snapshot.local.plugins.iter().enumerate() {
+                    if plugin_row(rows, plugin) && !returning {
+                        self.bound = Some(current);
+                        return Some(Navigation::Open(i));
+                    }
+                }
+            }
             return None;
         }
         let snapshot = self.snapshot.as_ref()?;
         let installed = &snapshot.local;
+        let recoverable_failure = snapshot.runtime.err().filter(|&err| is_recoverable_failure(err));
         if let Some(version) = installed.version.as_deref() {
             rows.heading(&t!("Decky Loader {version}", version = version));
         } else {
@@ -366,6 +435,14 @@ impl Panel {
         }
         if let Some(notice) = self.status_notice() {
             rows.note(notice);
+        }
+        if recoverable_failure.is_some()
+            && !self.steam_reserved()
+            && reconnect_button(rows, qa_id("decky-reconnect"))
+            && !returning
+        {
+            self.manual_reconnect(f, rows.ui.ctx().clone());
+            return None;
         }
         if installed.unavailable {
             if snapshot.runtime.is_ok() {
@@ -523,7 +600,7 @@ impl Panel {
                 section.focus.current = Some(qa_id(key));
                 section.focus.by_pointer = false;
             }
-            Navigation::Back => {
+            Navigation::Back | Navigation::Reconnect => {
                 self.back(section);
             }
         }
@@ -570,18 +647,48 @@ fn condition_error_text(condition: loader::standard::LoaderCondition) -> &'stati
     }
 }
 
+pub(super) const MIN_RECONNECT_BUTTON_HEIGHT: f32 = 44.0;
+
+pub(super) const fn is_recoverable_failure(failure: Failure) -> bool {
+    matches!(
+        failure,
+        Failure::Busy
+            | Failure::Auth
+            | Failure::Timeout
+            | Failure::Interrupted
+            | Failure::Unreachable
+            | Failure::NoLoader
+    )
+}
+
+pub(super) fn reconnect_button_logical_height(scale: f32) -> f32 {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    (56.0 * s).max(MIN_RECONNECT_BUTTON_HEIGHT) / s
+}
+
+pub(super) fn reconnect_button(rows: &mut DrawerRows<'_>, id: Id) -> bool {
+    let r = rows.next_rect(reconnect_button_logical_height(rows.s));
+    let hit = rows.tile(id, r);
+    rows.button_text(r, icons::REFRESH, t!("Reconnect Decky"), "", rows.theme.accent);
+    hit.activated
+}
+
 fn error_text(error: Failure) -> &'static str {
     match error {
         Failure::Session => t!("Could not verify the Aurora handheld session. Decky was not contacted."),
         Failure::Steam => t!("Steam is running. Its Decky connection is reserved."),
         Failure::NoLoader => t!("Decky Loader is not running. Showing local installations."),
-        Failure::Busy => t!("Another Decky check is in progress. Try again shortly."),
+        Failure::Busy => t!("Decky Loader port is occupied by another frontend. Close it and retry."),
         Failure::Unreachable => t!("Could not connect to Decky Loader. Showing local installations."),
-        Failure::Auth => t!("Decky authentication failed. Plugin status is unknown."),
+        Failure::Auth => t!("Decky Loader rejected authentication. Restart Decky Loader or retry."),
         Failure::Timeout => t!("Decky Loader did not respond in time."),
         Failure::Invalid => t!("Decky returned an invalid plugin list."),
         Failure::Rejected => t!("Decky Loader rejected the plugin list request."),
-        Failure::Interrupted => t!("The Decky check was interrupted. Refresh to try again."),
+        Failure::Interrupted => t!("Connection to Decky Loader was lost. Select Retry to reconnect."),
         Failure::Version => t!("The plugin version changed. Refresh the plugin list."),
         Failure::Unavailable => t!("The plugin is disabled or no longer loaded."),
     }
@@ -714,6 +821,9 @@ fn details(rows: &mut DrawerRows<'_>, plugin: &Plugin, runtime: Result<(), Failu
     }
     if let Err(reason) = runtime {
         rows.note(error_text(reason));
+        if is_recoverable_failure(reason) && reconnect_button(rows, qa_id("decky-detail-reconnect")) {
+            return Some(Navigation::Reconnect);
+        }
     }
     if plugin.status == Status::Loaded && !ready(plugin) {
         rows.note(error_text(Failure::Version));
@@ -891,11 +1001,37 @@ mod tests {
             let steam = error_text(Failure::Steam);
 
             assert!(no_loader.contains("Decky Loader") && no_loader.contains("刷新"));
-            assert!(busy.contains("占用") && busy.contains("刷新"));
-            assert!(auth.contains("身份验证") && auth.contains("刷新"));
+            assert!(busy.contains("占用") && busy.contains("重试"));
+            assert!(auth.contains("认证") && auth.contains("重试"));
             assert!(timeout.contains("超时") && timeout.contains("手动"));
-            assert!(interrupted.contains("中断") && interrupted.contains("刷新"));
+            assert!(interrupted.contains("断开") && interrupted.contains("重试"));
             assert!(steam.contains("Steam") && steam.contains("抢占") && steam.contains("刷新"));
+
+            // Every Failure variant maps to a non-empty, localized non-English string in zh-CN.
+            let all_failures = [
+                Failure::Session,
+                Failure::Steam,
+                Failure::NoLoader,
+                Failure::Busy,
+                Failure::Unreachable,
+                Failure::Auth,
+                Failure::Timeout,
+                Failure::Invalid,
+                Failure::Rejected,
+                Failure::Interrupted,
+                Failure::Version,
+                Failure::Unavailable,
+            ];
+            for failure in all_failures {
+                let localized = error_text(failure);
+                assert!(!localized.is_empty(), "{failure:?} must have non-empty message");
+                assert!(
+                    localized.chars().any(|c| !c.is_ascii()),
+                    "{failure:?} must be localized in zh-CN, got: {localized}"
+                );
+            }
+            let cta = t!("Reconnect Decky");
+            assert!(cta.chars().any(|c| !c.is_ascii()), "Reconnect Decky CTA must be localized in zh-CN");
 
             // Passive panel snapshot distinguishes uninstalled vs stopped Loader and
             // retains the fault snapshot without spawning background retries.
@@ -915,5 +1051,58 @@ mod tests {
             assert!(not_installed_notice.contains("Decky Loader") && not_installed_notice.contains("安装"));
             assert!(not_installed.pending.is_none() && stopped.pending.is_none());
         });
+    }
+
+    #[test]
+    fn reconnect_cta_enforces_44px_floor_and_excludes_official_steam() {
+        for scale in [0.67_f32, 0.85, 1.0, 1.25, 1.5] {
+            let logical_h = reconnect_button_logical_height(scale);
+            assert!(logical_h.is_finite());
+            let px_h = logical_h * scale;
+            assert!(
+                px_h + 1e-3 >= MIN_RECONNECT_BUTTON_HEIGHT,
+                "scale={scale} produced {px_h}px < 44px"
+            );
+        }
+        for bad in [0.0_f32, -1.0, f32::NAN, f32::INFINITY] {
+            let logical_h = reconnect_button_logical_height(bad);
+            assert!(logical_h.is_finite() && logical_h >= MIN_RECONNECT_BUTTON_HEIGHT);
+        }
+
+        for recoverable in [
+            Failure::Busy,
+            Failure::Auth,
+            Failure::Timeout,
+            Failure::Interrupted,
+            Failure::Unreachable,
+            Failure::NoLoader,
+        ] {
+            assert!(is_recoverable_failure(recoverable), "{recoverable:?} should offer Reconnect Decky");
+        }
+        // Official Steam hard-yields and never offers a fighting reconnect CTA.
+        assert!(!is_recoverable_failure(Failure::Steam));
+        assert!(!is_recoverable_failure(Failure::Session));
+        assert!(!is_recoverable_failure(Failure::Version));
+    }
+
+    #[test]
+    fn local_plugin_inventory_stays_visible_while_disconnected() {
+        for failure in [Failure::Busy, Failure::Auth, Failure::Interrupted, Failure::Timeout] {
+            let mut panel = Panel::default();
+            panel.snapshot = Some(Snapshot {
+                local: Inventory {
+                    loader_installed: true,
+                    plugins: vec![loaded_plugin("Vela"), loaded_plugin("LSFG-VK + SGSR")],
+                    ..Default::default()
+                },
+                runtime: Err(failure),
+            });
+            assert!(matches!(
+                panel.plugin_counts(),
+                super::super::perf_status::DeckyPluginsStatus::InstalledLocal { installed: 2 }
+            ));
+            assert!(panel.status_notice().is_some());
+            assert_eq!(panel.snapshot.as_ref().unwrap().local.plugins.len(), 2);
+        }
     }
 }

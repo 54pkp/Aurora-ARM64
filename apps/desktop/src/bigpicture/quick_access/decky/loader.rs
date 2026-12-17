@@ -135,17 +135,17 @@ impl ReconnectBackoff {
 }
 
 pub(super) fn check_connect_backoff(now: StdInstant) -> Result<(), Failure> {
-    match CONNECT_BACKOFF.lock() {
-        Ok(guard) => guard.check(now),
-        Err(_) => Err(Failure::Busy),
-    }
+    let guard = CONNECT_BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
+    guard.check(now)
+}
+
+pub(super) fn reset_connect_backoff() {
+    let mut guard = CONNECT_BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
+    guard.record_success();
 }
 
 pub(super) fn record_connect_outcome<T>(result: &Result<T, Failure>, cancelled: bool, now: StdInstant) {
-    let mut guard = match CONNECT_BACKOFF.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut guard = CONNECT_BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
     match result {
         Ok(_) => guard.record_success(),
         Err(failure) if !cancelled => {
@@ -268,18 +268,60 @@ fn classify_auth_body_error(is_timeout: bool) -> Failure {
 }
 
 fn classify_auth_status(status: reqwest::StatusCode) -> Result<(), Failure> {
-    if status == reqwest::StatusCode::OK {
-        Ok(())
-    } else {
-        Err(Failure::Auth)
+    match status {
+        reqwest::StatusCode::OK => Ok(()),
+        reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::GATEWAY_TIMEOUT => Err(Failure::Timeout),
+        reqwest::StatusCode::CONFLICT
+        | reqwest::StatusCode::LOCKED
+        | reqwest::StatusCode::TOO_MANY_REQUESTS
+        | reqwest::StatusCode::SERVICE_UNAVAILABLE => Err(Failure::Busy),
+        _ => Err(Failure::Auth),
+    }
+}
+
+fn classify_tcp_connect_error(err: std::io::Error) -> Failure {
+    match err.kind() {
+        std::io::ErrorKind::TimedOut => Failure::Timeout,
+        std::io::ErrorKind::AddrInUse => Failure::Busy,
+        std::io::ErrorKind::PermissionDenied => Failure::Auth,
+        _ => Failure::Unreachable,
+    }
+}
+
+fn classify_ws_http_status(status: u16) -> Failure {
+    match status {
+        408 | 504 => Failure::Timeout,
+        409 | 423 | 429 | 503 => Failure::Busy,
+        401 | 403 => Failure::Auth,
+        _ => Failure::Auth,
     }
 }
 
 fn classify_ws_handshake_error(err: tokio_tungstenite::tungstenite::Error) -> Failure {
-    use tokio_tungstenite::tungstenite::Error;
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
     match err {
-        Error::ConnectionClosed | Error::AlreadyClosed | Error::Io(_) => Failure::Interrupted,
+        Error::ConnectionClosed | Error::AlreadyClosed => Failure::Interrupted,
+        Error::Io(io_err) => match io_err.kind() {
+            std::io::ErrorKind::TimedOut => Failure::Timeout,
+            std::io::ErrorKind::ConnectionRefused => Failure::Unreachable,
+            _ => Failure::Interrupted,
+        },
+        Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => Failure::Interrupted,
+        Error::Http(resp) => classify_ws_http_status(resp.status().as_u16()),
         _ => Failure::Auth,
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn classify_ws_stream_error(err: &tokio_tungstenite::tungstenite::Error) -> Failure {
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+    match err {
+        Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::TimedOut => Failure::Timeout,
+        Error::ConnectionClosed
+        | Error::AlreadyClosed
+        | Error::Io(_)
+        | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => Failure::Interrupted,
+        _ => Failure::Interrupted,
     }
 }
 
@@ -444,7 +486,7 @@ async fn connect() -> Result<Socket, Failure> {
     check_session().await?;
     let stream = tokio::net::TcpStream::connect("127.0.0.1:1337")
         .await
-        .map_err(|_| Failure::Unreachable)?;
+        .map_err(classify_tcp_connect_error)?;
     let _ = stream.set_nodelay(true);
     let own_port = stream.local_addr().map_err(|_| Failure::Session)?.port();
     retry_transient_busy(BUSY_RETRY_DELAY, || async move {
@@ -472,7 +514,7 @@ async fn inventory_exchange(ws: &mut Socket) -> Result<Vec<Loaded>, Failure> {
         .await
         .map_err(|_| Failure::Interrupted)?;
     while let Some(msg) = ws.next().await {
-        match msg.map_err(|_| Failure::Interrupted)? {
+        match msg.map_err(|e| classify_ws_stream_error(&e))? {
             Message::Text(data) => {
                 if let Some(response) = reply(data.as_str(), id) {
                     ws.send(Message::Text(acknowledge(id).to_string().into()))
@@ -680,5 +722,76 @@ mod tests {
             assert_eq!(res, Err(non_retryable));
             assert_eq!(count.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[test]
+    fn classifies_occupied_port_steam_auth_401_403_timeout_and_socket_eof_distinctly() {
+        use tokio_tungstenite::tungstenite::{Error as WsError, error::ProtocolError};
+
+        // 1. Occupied port (foreign established connection on 1337 / 0x0539) => Failure::Busy
+        //    vs official Steam running => Failure::Steam.
+        let header = "sl local_address rem_address st\n";
+        let foreign_established = format!(
+            "{header}0: 0100007F:0539 0100007F:9999 01\n1: 0100007F:0539 0100007F:8135 01\n"
+        );
+        assert_eq!(check_frontend_slot(&foreign_established, 0x8135), Err(Failure::Busy));
+        assert_eq!(process_gate(["PluginLoader", "steam"].into_iter()), Err(Failure::Steam));
+        assert_eq!(
+            classify_tcp_connect_error(std::io::Error::new(std::io::ErrorKind::AddrInUse, "in use")),
+            Failure::Busy
+        );
+
+        // 2. Auth rejection: HTTP 401/403 on token endpoint or WS upgrade => Failure::Auth.
+        assert_eq!(classify_auth_status(reqwest::StatusCode::UNAUTHORIZED), Err(Failure::Auth));
+        assert_eq!(classify_auth_status(reqwest::StatusCode::FORBIDDEN), Err(Failure::Auth));
+        for status in [401u16, 403u16] {
+            assert_eq!(classify_ws_http_status(status), Failure::Auth);
+        }
+
+        // 3. Busy HTTP status codes (409/423/503) => Failure::Busy (never collapsed to Auth).
+        assert_eq!(classify_auth_status(reqwest::StatusCode::CONFLICT), Err(Failure::Busy));
+        assert_eq!(classify_auth_status(reqwest::StatusCode::SERVICE_UNAVAILABLE), Err(Failure::Busy));
+        for status in [409u16, 423u16, 503u16] {
+            assert_eq!(classify_ws_http_status(status), Failure::Busy);
+        }
+
+        // 4. Timeouts => Failure::Timeout.
+        assert_eq!(classify_auth_status(reqwest::StatusCode::REQUEST_TIMEOUT), Err(Failure::Timeout));
+        assert_eq!(classify_auth_status(reqwest::StatusCode::GATEWAY_TIMEOUT), Err(Failure::Timeout));
+        for status in [408u16, 504u16] {
+            assert_eq!(classify_ws_http_status(status), Failure::Timeout);
+        }
+        assert_eq!(
+            classify_tcp_connect_error(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
+            Failure::Timeout
+        );
+        assert_eq!(
+            classify_ws_handshake_error(WsError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "ws timeout"
+            ))),
+            Failure::Timeout
+        );
+
+        // 5. Socket EOF / mid-stream close => Failure::Interrupted.
+        let eof = WsError::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
+        assert_eq!(classify_ws_handshake_error(eof), Failure::Interrupted);
+        let reset = WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake);
+        assert_eq!(classify_ws_handshake_error(reset), Failure::Interrupted);
+        assert_eq!(
+            classify_ws_stream_error(&WsError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "mid-stream eof"
+            ))),
+            Failure::Interrupted
+        );
+        assert_eq!(
+            classify_ws_stream_error(&WsError::ConnectionClosed),
+            Failure::Interrupted
+        );
+        assert_eq!(
+            classify_ws_stream_error(&WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake)),
+            Failure::Interrupted
+        );
     }
 }
