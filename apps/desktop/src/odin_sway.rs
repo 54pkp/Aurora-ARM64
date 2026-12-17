@@ -216,7 +216,7 @@ impl Settings {
                  focus_on_window_activation focus\n\
                  for_window [tiling] fullscreen enable\n\
                  {xwayland_rules}\
-                 seat * hide_cursor 500\n\
+                 seat * hide_cursor 150\n\
                  seat * hide_cursor when-typing enable\n\
                  bindsym --no-repeat F12 nop aurora-screenshot\n\
                  bindsym --no-repeat Mod4+1 nop aurora-guide\n\
@@ -698,7 +698,7 @@ mod tests {
     fn sway_config_hides_cursor_promptly_for_direct_scanout_recovery() {
         for args in [vec!["--drm"], vec!["--drm", "--vulkan", "--lab-on"], vec!["--virtual"]] {
             let cfg = Settings::parse(&args).unwrap().config();
-            assert!(cfg.contains("seat * hide_cursor 500\n"), "{cfg}");
+            assert!(cfg.contains("seat * hide_cursor 150\n"), "{cfg}");
             assert!(cfg.contains("seat * hide_cursor when-typing enable\n"), "{cfg}");
             assert!(!command_toggles_dpms(&cfg));
         }

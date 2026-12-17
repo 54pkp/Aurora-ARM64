@@ -63,6 +63,28 @@ fn flags(value: Option<&str>) -> impl Iterator<Item = &str> {
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|s| !s.is_empty())
 }
+
+/// Remove `noubwc` from an inherited/tweak `TU_DEBUG` string so Qualcomm UBWC
+/// (`DRM_FORMAT_MOD_QCOM_COMPRESSED`, required for SM8750 `msm_dpu` inline
+/// rotation direct scanout) is never silently disabled.
+///
+/// Returns `(sanitized_value, stripped_noubwc)`.
+pub fn sanitize_tu_debug_for_scanout(value: &str) -> (String, bool) {
+    let mut kept = Vec::new();
+    let mut stripped = false;
+    for flag in flags(Some(value)) {
+        if flag.eq_ignore_ascii_case("noubwc") {
+            stripped = true;
+        } else {
+            kept.push(flag);
+        }
+    }
+    if stripped {
+        (kept.join(","), true)
+    } else {
+        (value.to_owned(), false)
+    }
+}
 type Object = Map<String, Value>;
 fn section<'a>(parent: &'a Object, key: &str) -> Result<Option<&'a Object>> {
     parent.get(key).map(|v| v.as_object().ok_or(Error::Invalid)).transpose()
@@ -166,11 +188,32 @@ impl Settings {
 
     fn apply(&self, cmd: &mut Command) {
         // Explicit game options (including an intentional removal or empty
-        // value) have already been applied. Do not change them or the shell.
-        if let Some(value) = self.effective()
-            && !cmd.get_envs().any(|(key, _)| key == TU)
-        {
-            cmd.env(TU, value);
+        // value) have already been applied. Do not change them or the shell,
+        // but warn in diagnostics if an explicit override disables UBWC.
+        if let Some((_, existing)) = cmd.get_envs().find(|(key, _)| *key == TU) {
+            if let Some(val) = existing.and_then(|v| v.to_str())
+                && flags(Some(val)).any(|f| f.eq_ignore_ascii_case("noubwc"))
+            {
+                eprintln!(
+                    "aurora-turnip: warning: explicit TU_DEBUG contains noubwc (disables UBWC direct scanout) for app {}",
+                    self.id
+                );
+            }
+            return;
+        }
+        if let Some(value) = self.effective() {
+            let (sanitized, stripped) = sanitize_tu_debug_for_scanout(value);
+            if stripped {
+                eprintln!(
+                    "aurora-turnip: stripped TU_DEBUG=noubwc to preserve UBWC direct scanout for app {}",
+                    self.id
+                );
+                if !sanitized.is_empty() {
+                    cmd.env(TU, sanitized);
+                }
+            } else {
+                cmd.env(TU, sanitized);
+            }
         }
     }
 }
@@ -345,5 +388,32 @@ mod tests {
         std::os::unix::fs::symlink(&base, &custom).unwrap();
         assert!(matches!(load_at(7, &base, &custom), Err(Error::Unavailable)));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn noubwc_is_stripped_from_tweaks_but_explicit_cmd_override_is_preserved() {
+        assert_eq!(sanitize_tu_debug_for_scanout("noubwc,gmem"), ("gmem".to_owned(), true));
+        assert_eq!(sanitize_tu_debug_for_scanout("NOUBWC"), (String::new(), true));
+        assert_eq!(sanitize_tu_debug_for_scanout("noprefetch,gmem"), ("noprefetch,gmem".to_owned(), false));
+
+        // Inherited tweak with noubwc + gmem strips noubwc and keeps gmem.
+        let mixed = sample("noubwc,gmem", json!({}));
+        let mut cmd = Command::new("private-test");
+        mixed.apply(&mut cmd);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert_eq!(envs, vec![(TU.as_ref(), Some("gmem".as_ref()))]);
+
+        // Inherited tweak with ONLY noubwc omits TU_DEBUG completely.
+        let only_noubwc = sample("noubwc", json!({}));
+        let mut cmd_only = Command::new("private-test");
+        only_noubwc.apply(&mut cmd_only);
+        assert!(cmd_only.get_envs().next().is_none());
+
+        // Explicit user launch option TU_DEBUG=noubwc on cmd is never overwritten.
+        let mut explicit = Command::new("private-test");
+        explicit.env(TU, "noubwc");
+        mixed.apply(&mut explicit);
+        let envs_exp: Vec<_> = explicit.get_envs().collect();
+        assert_eq!(envs_exp, vec![(TU.as_ref(), Some("noubwc".as_ref()))]);
     }
 }

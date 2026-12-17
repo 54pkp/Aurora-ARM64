@@ -1042,6 +1042,14 @@ fn format_overlay_panel_status_with_recording(
     )
 }
 
+/// Suppress full-screen `aurora-game-toast` Wayland `Layer::Overlay` during
+/// dedicated Odin DRM direct-scanout sessions so transient toasts never force
+/// GPU composition over a fullscreen game unless explicitly opted in.
+fn direct_scanout_toast_suppressed() -> bool {
+    std::env::var("AURORA_WAYLAND_SESSION").as_deref() == Ok("drm")
+        && std::env::var("AURORA_TOAST_ALLOW_COMPOSITION").as_deref() != Ok("1")
+}
+
 fn should_show_ingame_toast_layer(
     active: bool,
     playing: Playback,
@@ -1050,12 +1058,14 @@ fn should_show_ingame_toast_layer(
     ingame_connected: bool,
     has_toasts: bool,
     odin_session: bool,
+    direct_scanout_suppressed: bool,
 ) -> bool {
     active
         && playing != Playback::Idle
         && !paused
         && !probe
         && !ingame_connected
+        && !direct_scanout_suppressed
         && has_toasts
         && odin_session
 }
@@ -1199,7 +1209,7 @@ impl ToastOverlay {
             app.toasts.retain(|t| t.until > cutoff);
             self.monotonic_expiry = None;
         }
-        if app.toasts.is_empty() || app.overlay.ingame.is_some() {
+        if app.toasts.is_empty() || app.overlay.ingame.is_some() || direct_scanout_toast_suppressed() {
             self.close();
             return true;
         }
@@ -1279,6 +1289,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     if app.bigpicture.odin.toast_layer.is_none() && main_now.is_finite() {
         app.toasts.retain(|t| t.until > main_now);
     }
+    let toast_suppressed_for_scanout = direct_scanout_toast_suppressed();
     let has_ingame_toasts = should_show_ingame_toast_layer(
         active,
         playing,
@@ -1287,6 +1298,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         app.overlay.ingame.is_some(),
         has_visible_toasts(&app.toasts, main_now),
         odin_session,
+        toast_suppressed_for_scanout,
     );
     let state = &mut app.bigpicture.odin;
     let target = if state.enabled && active { playing } else { Playback::Idle };
@@ -1612,6 +1624,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             app.overlay.ingame.is_some(),
             has_visible_toasts(&app.toasts, main_now),
             odin_session,
+            toast_suppressed_for_scanout,
         );
     if layer.toast_layer.is_none()
         && want_toast_layer
@@ -1915,7 +1928,7 @@ mod tests {
 
     #[test]
     fn ingame_toast_layer_gate_requires_active_game_no_vk_overlay_and_nonempty_toasts() {
-        // Active Steam game, no vk_overlay, non-empty toasts, Odin session -> show toast layer.
+        // Active Steam game, no vk_overlay, non-empty toasts, Odin session, not scanout-suppressed -> show toast layer.
         assert!(should_show_ingame_toast_layer(
             true,
             Playback::Steam(553420),
@@ -1924,6 +1937,7 @@ mod tests {
             false,
             true,
             true,
+            false,
         ));
         // vk_overlay connected -> vk_overlay draws its own HUD toasts, never spawn odin_layer.
         assert!(!should_show_ingame_toast_layer(
@@ -1934,14 +1948,26 @@ mod tests {
             true,
             true,
             true,
+            false,
+        ));
+        // Dedicated DRM direct scanout session -> suppress Wayland Layer::Overlay toast surface.
+        assert!(!should_show_ingame_toast_layer(
+            true,
+            Playback::Steam(553420),
+            false,
+            false,
+            false,
+            true,
+            true,
+            true,
         ));
         // Idle (Big Picture), paused, probe, empty toasts, or non-Odin session -> never spawn.
-        assert!(!should_show_ingame_toast_layer(true, Playback::Idle, false, false, false, true, true));
-        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), true, false, false, true, true));
-        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, true, false, true, true));
-        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, false, false, false, true));
-        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, false, false, true, false));
-        assert!(!should_show_ingame_toast_layer(false, Playback::Steam(553420), false, false, false, true, true));
+        assert!(!should_show_ingame_toast_layer(true, Playback::Idle, false, false, false, true, true, false));
+        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), true, false, false, true, true, false));
+        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, true, false, true, true, false));
+        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, false, false, false, true, false));
+        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, false, false, true, false, false));
+        assert!(!should_show_ingame_toast_layer(false, Playback::Steam(553420), false, false, false, true, true, false));
     }
 
     #[test]
