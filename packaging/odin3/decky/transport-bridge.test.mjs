@@ -1,6 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {installTransport} from "./transport.js";
+import {installTransport, installLoopbackFetch} from "./transport.js";
 
 // Fake clock plus fake bridge callbacks. No WebSocket/network exists here: the
 // host-side URL, authorization, backend ownership, protocol and limits are
@@ -198,4 +198,122 @@ test("a bridge open failure reports asynchronously once", () => {
   assert.equal(socket.readyState, socket.CONNECTING);
   drain();
   assert.deepEqual(events, ["error", ["close", 1006, socket.CLOSED]]);
+});
+
+test("loopback fetch handles one-shot GET and PATCH over service envelope with Headers and Request", async () => {
+  const calls = [];
+  const scope = {};
+  const httpFetch = installLoopbackFetch(scope, {
+    request(method, args, type) {
+      calls.push({method, args, type});
+      if (method === "loopback_fetch") {
+        return Promise.resolve({
+          status: 204,
+          statusText: "No Content",
+          headers: [["X-Daemon", "clash"], ["Content-Type", "application/json"]],
+          body: '{"updated":true}',
+        });
+      }
+      if (method === "loopback_stream_open") {
+        queueMicrotask(() => {
+          httpFetch.handleBridge({kind: "http_chunk", id: args.streamId, data: '{"mode":'});
+          httpFetch.handleBridge({kind: "http_chunk", id: args.streamId, data: '"rule"}'});
+          httpFetch.handleBridge({kind: "http_close", id: args.streamId});
+        });
+        return Promise.resolve({
+          status: 200,
+          statusText: "OK",
+          headers: {"Content-Type": "application/json"},
+        });
+      }
+      return Promise.resolve({closed: true});
+    },
+    warn: () => assert.fail("valid loopback fetch must not warn"),
+  });
+
+  // One-shot GET via stream collected by .json()
+  const getRes = await scope.fetch("http://127.0.0.1:9090/configs", {
+    headers: new Headers({"Authorization": "Bearer secret-token"}),
+  });
+  assert.equal(getRes.ok, true);
+  assert.equal(getRes.status, 200);
+  assert.equal(getRes.statusText, "OK");
+  assert.equal(getRes.url, "http://127.0.0.1:9090/configs");
+  assert.equal(getRes.headers.get("content-type"), "application/json");
+  assert.deepEqual(await getRes.json(), {mode: "rule"});
+  assert.equal(calls[0].method, "loopback_stream_open");
+  assert.equal(calls[0].type, "service");
+  assert.equal(calls[0].args.method, "GET");
+  assert.equal(calls[0].args.headers.authorization, "Bearer secret-token");
+
+  // One-shot PATCH via loopback_fetch
+  const patchReq = new Request("http://[::1]:9090/configs", {
+    method: "PATCH",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({mode: "global"}),
+  });
+  const patchRes = await scope.fetch(patchReq);
+  assert.equal(patchRes.ok, true);
+  assert.equal(patchRes.status, 204);
+  assert.equal(patchRes.headers.get("x-daemon"), "clash");
+  const cloned = patchRes.clone();
+  assert.deepEqual(await patchRes.json(), {updated: true});
+  assert.equal(await cloned.text(), '{"updated":true}');
+  assert.equal(calls[1].method, "loopback_fetch");
+  assert.equal(calls[1].type, "service");
+  assert.equal(calls[1].args.method, "PATCH");
+  assert.equal(calls[1].args.body, '{"mode":"global"}');
+});
+
+test("loopback fetch streams NDJSON chunks through response.body.getReader() and propagates host errors", async () => {
+  const scope = {};
+  let openedId = 0;
+  const httpFetch = installLoopbackFetch(scope, {
+    request(method, args, type) {
+      assert.equal(type, "service");
+      if (method === "loopback_stream_open") {
+        openedId = args.streamId;
+        return Promise.resolve({
+          status: 200,
+          statusText: "OK",
+          headers: {"Content-Type": "application/x-ndjson"},
+        });
+      }
+      return Promise.resolve({closed: true});
+    },
+    warn: () => assert.fail("unexpected warn"),
+  });
+
+  const res = await scope.fetch(new URL("http://localhost:9090/logs?level=info"));
+  assert.equal(res.ok, true);
+  assert.ok(res.body instanceof ReadableStream);
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  const lines = [];
+
+  httpFetch.handleBridge({kind: "http_chunk", id: openedId, data: '{"up":12,"down":34}\n'});
+  const first = await reader.read();
+  assert.equal(first.done, false);
+  assert.ok(first.value instanceof Uint8Array);
+  lines.push(decoder.decode(first.value));
+
+  httpFetch.handleBridge({kind: "http_chunk", id: openedId, data: '{"up":56,"down":78}\n'});
+  // Unrelated bridge frames and unknown stream IDs are ignored.
+  httpFetch.handleBridge({event: "message", id: openedId, data: "ws-frame"});
+  httpFetch.handleBridge({kind: "http_chunk", id: 9999, data: "wrong"});
+  const second = await reader.read();
+  assert.equal(second.done, false);
+  lines.push(decoder.decode(second.value));
+
+  httpFetch.handleBridge({kind: "http_close", id: openedId});
+  const end = await reader.read();
+  assert.equal(end.done, true);
+  assert.deepEqual(lines, ['{"up":12,"down":34}\n', '{"up":56,"down":78}\n']);
+
+  // Host error mid-stream rejects reader.read() cleanly.
+  const errRes = await scope.fetch("http://127.0.0.1:9090/traffic");
+  const errReader = errRes.body.getReader();
+  httpFetch.handleBridge({kind: "http_close", id: openedId, error: "daemon_reset"});
+  await assert.rejects(() => errReader.read(), {message: "daemon_reset"});
 });
