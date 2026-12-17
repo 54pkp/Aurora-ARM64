@@ -27,8 +27,9 @@ pub(super) enum Key {
     R3,
     Start,
     Select,
-    // Internal chord only. Never accepted as an external D-Bus action.
+    // Internal chords only. Never accepted as an external D-Bus action.
     Keyboard,
+    Screenshot,
 }
 
 impl Key {
@@ -148,7 +149,10 @@ impl Gate {
         };
         let down = key.is_down(value, self.held | self.blocked);
         let mask = key.mask();
-        if down && self.blocked & Key::Guide.mask() != 0 && matches!(key, Key::South | Key::East | Key::West | Key::North) {
+        if down
+            && self.blocked & Key::Guide.mask() != 0
+            && matches!(key, Key::South | Key::East | Key::West | Key::North | Key::R1)
+        {
             self.blocked |= mask;
         }
         if self.blocked & mask != 0 {
@@ -228,6 +232,10 @@ impl Gate {
                 };
                 return self.send_chord(trigger, emitted, now);
             }
+            if !self.guide_chord && key == Key::R1 {
+                self.guide_chord = true;
+                return self.send_screenshot_chord(now);
+            }
             // Pressing Back (East) while holding Guide before an overlay opens
             // cancels the pending hotkey cleanly so releasing Guide restores mode 0.
             if key == Key::East && !self.visible && !self.open_sent {
@@ -272,6 +280,28 @@ impl Gate {
             self.open_sent = true;
         }
         self.send(key, now)
+    }
+
+    fn send_screenshot_chord(&mut self, now: Instant) -> Step {
+        if !self.debouncer.try_accept(ChordTrigger::Screenshot, now) {
+            if !self.visible && !self.open_sent {
+                return self.closed(now);
+            }
+            return Step::Ignore;
+        }
+        if !self.visible && !self.open_sent {
+            // Screenshot does not open an interactive drawer: emit Key::Screenshot
+            // and immediately enter drain so releasing Guide+RB restores InterceptMode = 0.
+            self.repeat = None;
+            self.opening = None;
+            self.escape = None;
+            self.open_sent = false;
+            self.visible = false;
+            self.draining = true;
+            self.awaiting = Some(now + RELEASE_DRAIN_LIMIT);
+            return Step::Key(Key::Screenshot);
+        }
+        self.send(Key::Screenshot, now)
     }
 
     fn send(&mut self, key: Key, now: Instant) -> Step {
@@ -1298,5 +1328,60 @@ mod tests {
         assert_eq!(g.event("ui_down", 0.0, t0 + Duration::from_millis(60)), Step::Ignore);
         assert!(!g.is_captured());
         assert_eq!(g.held_mask(), 0);
+    }
+
+    #[test]
+    fn guide_rb_triggers_screenshot_and_drains_immediately_without_opening_menu() {
+        use crate::bigpicture::quick_access::chord_bridge::CHORD_DEBOUNCE;
+        let t0 = Instant::now();
+
+        for (first, last) in [("ui_r1", "ui_guide"), ("ui_guide", "ui_r1")] {
+            let mut g = Gate::default();
+            // Idle RB never acquires capture.
+            assert_eq!(g.event("ui_r1", 1.0, t0), Step::Ignore);
+            assert!(!g.is_captured());
+
+            // Guide + RB emits Key::Screenshot and enters draining immediately.
+            assert_eq!(g.event("ui_guide", 1.0, t0), Step::Acquire);
+            assert_eq!(g.event("ui_r1", 1.0, t0 + Duration::from_millis(5)), Step::Key(Key::Screenshot));
+            assert!(g.draining());
+            // A subsequent closed() from UI is an idempotent no-op while draining.
+            assert_eq!(g.closed(t0 + Duration::from_millis(6)), Step::Ignore);
+            // Releasing both keys in either order immediately restores InterceptMode = 0.
+            assert_eq!(g.event(first, 0.0, t0 + Duration::from_millis(15)), Step::Ignore);
+            assert_eq!(g.event(last, 0.0, t0 + Duration::from_millis(25)), Step::Release);
+            assert!(!g.is_captured());
+            assert!(!g.draining());
+            assert_eq!(g.deadline(), None);
+
+            // Rapid bounce inside CHORD_DEBOUNCE drains cleanly without a second screenshot.
+            let t_bounce = t0 + Duration::from_millis(60);
+            assert_eq!(g.event("ui_guide", 1.0, t_bounce), Step::Acquire);
+            assert_eq!(g.event("ui_r1", 1.0, t_bounce + Duration::from_millis(5)), Step::Ignore);
+            assert!(g.draining());
+            assert_eq!(g.event(first, 0.0, t_bounce + Duration::from_millis(10)), Step::Ignore);
+            assert_eq!(g.event(last, 0.0, t_bounce + Duration::from_millis(15)), Step::Release);
+            assert!(!g.is_captured());
+
+            // After CHORD_DEBOUNCE, Guide+RB works again cleanly.
+            let t_next = t0 + CHORD_DEBOUNCE + Duration::from_millis(10);
+            assert_eq!(g.event("ui_guide", 1.0, t_next), Step::Acquire);
+            assert_eq!(g.event("ui_r1", 1.0, t_next + Duration::from_millis(5)), Step::Key(Key::Screenshot));
+            assert_eq!(g.event("ui_r1", 0.0, t_next + Duration::from_millis(10)), Step::Ignore);
+            assert_eq!(g.event("ui_guide", 0.0, t_next + Duration::from_millis(15)), Step::Release);
+        }
+
+        // Guide+RB while a drawer is already open emits Key::Screenshot without closing/draining the drawer.
+        let mut g = Gate::default();
+        open(&mut g, t0);
+        assert_eq!(g.event("ui_guide", 1.0, t0 + Duration::from_millis(20)), Step::Ignore);
+        assert_eq!(g.event("ui_r1", 1.0, t0 + Duration::from_millis(25)), Step::Key(Key::Screenshot));
+        assert!(!g.draining());
+        g.ack();
+        assert_eq!(g.deadline(), None);
+        assert_eq!(g.event("ui_r1", 0.0, t0 + Duration::from_millis(30)), Step::Ignore);
+        assert_eq!(g.event("ui_guide", 0.0, t0 + Duration::from_millis(35)), Step::Ignore);
+        // Drawer stays interactive afterwards.
+        assert_eq!(g.event("ui_r1", 1.0, t0 + Duration::from_millis(40)), Step::Key(Key::R1));
     }
 }

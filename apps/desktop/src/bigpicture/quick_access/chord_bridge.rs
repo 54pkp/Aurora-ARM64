@@ -102,6 +102,7 @@ pub(crate) enum ChordTrigger {
     Guide,
     QuickAccess,
     Keyboard,
+    Screenshot,
 }
 
 /// Per-trigger debounce guard that rejects microswitch contact bounce and
@@ -113,6 +114,7 @@ pub(crate) struct ChordDebouncer {
     last_guide: Option<Instant>,
     last_quick: Option<Instant>,
     last_keyboard: Option<Instant>,
+    last_screenshot: Option<Instant>,
 }
 
 impl ChordDebouncer {
@@ -129,6 +131,7 @@ impl ChordDebouncer {
             ChordTrigger::Guide => self.last_guide,
             ChordTrigger::QuickAccess => self.last_quick,
             ChordTrigger::Keyboard => self.last_keyboard,
+            ChordTrigger::Screenshot => self.last_screenshot,
         }
     }
 
@@ -137,6 +140,7 @@ impl ChordDebouncer {
             ChordTrigger::Guide => &mut self.last_guide,
             ChordTrigger::QuickAccess => &mut self.last_quick,
             ChordTrigger::Keyboard => &mut self.last_keyboard,
+            ChordTrigger::Screenshot => &mut self.last_screenshot,
         }
     }
 
@@ -184,12 +188,15 @@ pub(crate) enum OverlayKind {
     GameKeyboard,
 }
 
-impl From<ChordTrigger> for OverlayKind {
-    fn from(trigger: ChordTrigger) -> Self {
+impl TryFrom<ChordTrigger> for OverlayKind {
+    type Error = ();
+
+    fn try_from(trigger: ChordTrigger) -> Result<Self, Self::Error> {
         match trigger {
-            ChordTrigger::Guide => Self::GuideMenu,
-            ChordTrigger::QuickAccess => Self::QuickAccess,
-            ChordTrigger::Keyboard => Self::GameKeyboard,
+            ChordTrigger::Guide => Ok(Self::GuideMenu),
+            ChordTrigger::QuickAccess => Ok(Self::QuickAccess),
+            ChordTrigger::Keyboard => Ok(Self::GameKeyboard),
+            ChordTrigger::Screenshot => Err(()),
         }
     }
 }
@@ -377,7 +384,11 @@ impl QamOverlayLifecycle {
                 LifecycleAction::None
             }
             LifecycleEvent::ChordTriggered { trigger, now } => {
-                let kind = OverlayKind::from(trigger);
+                let Ok(kind) = OverlayKind::try_from(trigger) else {
+                    // Screenshot (`Guide+RB`) does not open or switch an interactive overlay.
+                    let _ = self.debouncer.try_accept(trigger, now);
+                    return LifecycleAction::None;
+                };
                 match self.phase {
                     OverlayPhase::Closed => {
                         if self.active_game.is_none() || !self.debouncer.try_accept(trigger, now) {
@@ -1378,5 +1389,33 @@ mod tests {
             lc.on_event(LifecycleEvent::LayerDestroyed),
             LifecycleAction::RestoreGameFocus { game_window: 88 }
         );
+    }
+
+    #[test]
+    fn screenshot_chord_debounces_independently_and_never_opens_interactive_overlay() {
+        let mut debouncer = ChordDebouncer::new();
+        let t0 = Instant::now();
+
+        assert!(debouncer.try_accept(ChordTrigger::Screenshot, t0));
+        assert!(!debouncer.can_accept(ChordTrigger::Screenshot, t0 + Duration::from_millis(50)));
+        assert!(!debouncer.try_accept(ChordTrigger::Screenshot, t0 + Duration::from_millis(179)));
+        // Other chord triggers remain unaffected by Screenshot debounce.
+        assert!(debouncer.try_accept(ChordTrigger::Guide, t0 + Duration::from_millis(20)));
+        assert!(debouncer.try_accept(ChordTrigger::QuickAccess, t0 + Duration::from_millis(25)));
+        assert!(debouncer.try_accept(ChordTrigger::Screenshot, t0 + CHORD_DEBOUNCE));
+
+        let mut lc = QamOverlayLifecycle::new(CompositorBackend::SwayVulkan);
+        lc.on_event(LifecycleEvent::GameEnteredFullscreen { game_window: 55 });
+        assert_eq!(
+            lc.on_event(LifecycleEvent::ChordTriggered {
+                trigger: ChordTrigger::Screenshot,
+                now: t0,
+            }),
+            LifecycleAction::None
+        );
+        assert_eq!(lc.phase(), OverlayPhase::Closed);
+        assert_eq!(lc.active_overlay(), None);
+        assert!(lc.has_zero_background_overhead());
+        assert!(lc.overhead().direct_scanout_eligible);
     }
 }

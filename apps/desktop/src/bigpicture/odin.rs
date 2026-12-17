@@ -105,8 +105,10 @@ pub(super) struct GameMenu {
     game: Playback,
     controller: Option<bridge::Bridge>,
     drawer: Option<Drawer>,
+    toast_layer: Option<ToastOverlay>,
     warm: Option<WarmLayer>,
     retry: BridgeRetry,
+    toast_retry: BridgeRetry,
 }
 
 impl GameMenu {
@@ -121,6 +123,11 @@ impl GameMenu {
 
     pub(super) fn close_for_account_change(&mut self) {
         self.warm = None;
+        if let Some(tl) = &mut self.toast_layer
+            && !tl.closing
+        {
+            tl.close();
+        }
         if let Some(drawer) = &mut self.drawer {
             drawer.warm = false;
             drawer.sheet.drafts = Default::default();
@@ -136,6 +143,11 @@ impl GameMenu {
         self.paused = preparing;
         if preparing {
             self.warm = None;
+        }
+        if let Some(tl) = &mut self.toast_layer
+            && !tl.closing
+        {
+            tl.close();
         }
         // Retain the receiver until the worker finishes tearing down EGL.
         // Queued input and plugin permissions are revoked immediately.
@@ -244,6 +256,7 @@ struct Drawer {
     runtime: Option<WarmLayer>,
     warm: bool,
     parked: bool,
+    bridge_owned: bool,
     size: Option<[u32; 2]>,
     slot: bool,
     submitted: bool,
@@ -325,6 +338,7 @@ impl Drawer {
         press: Press,
         keyboard: Option<Owner>,
         probe: bool,
+        bridge_owned: bool,
         warm_pool: &mut Option<WarmLayer>,
     ) -> std::io::Result<Self> {
         let started = Instant::now();
@@ -418,6 +432,7 @@ impl Drawer {
             runtime: Some(runtime),
             warm,
             parked: false,
+            bridge_owned,
             size: None,
             slot: false,
             submitted: false,
@@ -707,6 +722,16 @@ impl Drawer {
             }
             if bp.menu.is_some() || bp.quick_access.is_some() {
                 paint_ingame_footer_hint_strip(ui, screen, s, bp.device == Device::Keyboard);
+                if app.overlay.ingame.is_none() && !app.toasts.is_empty() {
+                    paint_ingame_toasts(
+                        ui,
+                        screen,
+                        &app.toasts,
+                        &app.prefs.theme,
+                        app.prefs.hide_chat_previews,
+                        56.0,
+                    );
+                }
             } else if was_open {
                 self.drawer_opened_at = None;
                 super::nav_sound::play(super::nav_sound::Cue::Back, sound_enabled);
@@ -855,6 +880,219 @@ impl Drawer {
 const INPUT_LIMIT: Duration = Duration::from_secs(1);
 const TCG_LIMIT: Duration = Duration::from_secs(60);
 
+fn odin_session_active() -> bool {
+    std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1")
+        && std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+fn should_show_ingame_toast_layer(
+    active: bool,
+    playing: Playback,
+    paused: bool,
+    probe: bool,
+    ingame_connected: bool,
+    has_toasts: bool,
+    odin_session: bool,
+) -> bool {
+    active
+        && playing != Playback::Idle
+        && !paused
+        && !probe
+        && !ingame_connected
+        && has_toasts
+        && odin_session
+}
+
+fn toast_signature(toasts: &[crate::app::Toast], hide_chat_previews: bool) -> Vec<(String, String, u64)> {
+    toasts
+        .iter()
+        .rev()
+        .take(3)
+        .map(|toast| {
+            let (title, body) = toast.display_parts(hide_chat_previews);
+            (title, body, toast.until.to_bits())
+        })
+        .collect()
+}
+
+fn toast_remaining_duration(toasts: &[crate::app::Toast], main_now: f64) -> Duration {
+    let max_rem = toasts
+        .iter()
+        .map(|toast| toast.until - main_now)
+        .filter(|rem| rem.is_finite())
+        .fold(0.0_f64, f64::max);
+    let secs = if max_rem <= 0.0 {
+        5.0
+    } else {
+        max_rem.clamp(0.2, 5.5)
+    };
+    Duration::from_secs_f64(secs)
+}
+
+/// Lightweight non-interactive (`KeyboardInteractivity::None`) `odin_layer`
+/// surface for rendering in-game toast banners when `app.overlay.ingame` is
+/// absent (e.g. OpenGL/SDL/Wayland games or failed `vk_overlay` attach).
+struct ToastOverlay {
+    host: Host,
+    ctx: Context,
+    size: Option<[u32; 2]>,
+    slot: bool,
+    closing: bool,
+    dirty: bool,
+    started: Instant,
+    last_signature: Vec<(String, String, u64)>,
+    monotonic_expiry: Option<Instant>,
+    max_shown_until: f64,
+    damage: damage::Damage,
+}
+
+impl Drop for ToastOverlay {
+    fn drop(&mut self) {
+        self.host.close();
+    }
+}
+
+impl ToastOverlay {
+    fn open(main: &Context, app: &SteamApp, owner_id: u32) -> std::io::Result<Self> {
+        let host = Host::open(main.clone(), Some(Owner::Game(owner_id)), false)?;
+        let ctx = Context::default();
+        let t = &app.prefs.theme;
+        ui::install_fonts_for_theme(&ctx, false, t.weight_preset, None);
+        t.apply(&ctx);
+        ctx.set_pixels_per_point(layer_pixels_per_point(main));
+        Ok(Self {
+            host,
+            ctx,
+            size: None,
+            slot: false,
+            closing: false,
+            dirty: true,
+            started: Instant::now(),
+            last_signature: Vec::new(),
+            monotonic_expiry: None,
+            max_shown_until: 0.0,
+            damage: damage::Damage::default(),
+        })
+    }
+
+    fn close(&mut self) {
+        self.closing = true;
+        self.host.close();
+    }
+
+    fn receive(&mut self) -> bool {
+        loop {
+            match self.host.events.try_recv() {
+                Ok(Message::Closed | Message::Hidden) | Err(mpsc::TryRecvError::Disconnected) => {
+                    return false;
+                }
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Ok(Message::Configure(size)) => {
+                    self.size = Some(size);
+                    self.damage = damage::Damage::default();
+                    self.dirty = true;
+                }
+                Ok(Message::Redraw) => {
+                    self.slot = true;
+                    self.dirty = true;
+                }
+                Ok(Message::Ready) => {
+                    self.slot = true;
+                }
+                Ok(Message::Input(_) | Message::KeyboardFocus(_) | Message::Text(_) | Message::NotInserted) => {}
+            }
+        }
+    }
+
+    fn draw(&mut self, main: &Context, app: &mut SteamApp) -> bool {
+        if !self.receive() {
+            return false;
+        }
+        if self.closing {
+            return true;
+        }
+        let now_instant = Instant::now();
+        let main_now = main.input(|i| i.time);
+        app.toasts.retain(|t| t.until > main_now);
+        let sig = toast_signature(&app.toasts, app.prefs.hide_chat_previews);
+        if sig != self.last_signature {
+            self.last_signature = sig;
+            self.max_shown_until = app.toasts.iter().map(|t| t.until).fold(0.0_f64, f64::max);
+            self.monotonic_expiry = (!app.toasts.is_empty())
+                .then(|| now_instant + toast_remaining_duration(&app.toasts, main_now));
+            self.dirty = true;
+        } else if self.monotonic_expiry.is_some_and(|exp| now_instant >= exp) {
+            // Monotonic expiry fallback when ROOT is parked off-screen and
+            // `main.input(|i| i.time)` does not advance.
+            let cutoff = self.max_shown_until;
+            app.toasts.retain(|t| t.until > cutoff);
+            self.monotonic_expiry = None;
+        }
+        if app.toasts.is_empty() || app.overlay.ingame.is_some() {
+            self.close();
+            return true;
+        }
+        if let Some(exp) = self.monotonic_expiry {
+            let delay = exp
+                .saturating_duration_since(now_instant)
+                .max(Duration::from_millis(100));
+            main.request_repaint_after_for(delay, ViewportId::ROOT);
+        }
+        let Some([w, h]) = self.size else {
+            if self.started.elapsed() >= Duration::from_secs(4) {
+                self.close();
+            }
+            return true;
+        };
+        if !self.slot || !self.dirty {
+            return true;
+        }
+        self.dirty = false;
+        let target_ppp = layer_pixels_per_point(main);
+        self.ctx.set_pixels_per_point(target_ppp);
+        let screen = Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(w as f32 / target_ppp, h as f32 / target_ppp),
+        );
+        let now = self.started.elapsed().as_secs_f64();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(now),
+            focused: false,
+            events: Vec::new(),
+            max_texture_side: Some(8192),
+            ..Default::default()
+        };
+        let vp = raw.viewports.entry(ViewportId::ROOT).or_default();
+        vp.native_pixels_per_point = Some(target_ppp);
+        vp.monitor_size = Some(screen.size());
+        vp.focused = Some(false);
+        let t = &app.prefs.theme;
+        let hide_chat = app.prefs.hide_chat_previews;
+        let toasts = &app.toasts;
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            paint_ingame_toasts(ui, screen, toasts, t, hide_chat, 20.0);
+        });
+        let ppp = out.pixels_per_point;
+        let primitives = self.ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+        let Some(primitives) = self.damage.prepare(primitives, ppp, &out.textures_delta, None, true) else {
+            return true;
+        };
+        self.slot = false;
+        let submitted = self.host.submit(odin_layer::Frame {
+            layout_size: [w, h],
+            primitives,
+            probe_label: None,
+            ppp,
+            textures: out.textures_delta,
+        });
+        if !submitted {
+            self.close();
+        }
+        true
+    }
+}
+
 pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     app.bigpicture.sync_input_tuning(
         app.prefs.bigpicture_swap_ab,
@@ -863,8 +1101,19 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     );
     let playing = app.bigpicture.playback;
     let active = app.bigpicture.active && !app.demo && !app.exiting;
+    let has_sway = app.overlay.has_sway_odin_presses();
+    let odin_session = odin_session_active();
+    let probe = app.bigpicture.odin.test.is_some() && app.demo;
+    let has_ingame_toasts = should_show_ingame_toast_layer(
+        active,
+        playing,
+        app.bigpicture.odin.paused,
+        probe,
+        app.overlay.ingame.is_some(),
+        !app.toasts.is_empty(),
+        odin_session,
+    );
     let state = &mut app.bigpicture.odin;
-    let probe = state.test.is_some() && app.demo;
     let target = if state.enabled && active { playing } else { Playback::Idle };
     let mut failed = false;
     if state.game != target && (!state.paused || target == Playback::Idle) {
@@ -876,6 +1125,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         state.invalidate_input(state.paused);
         state.game = target;
         state.retry.reset();
+        state.toast_retry.reset();
         if target == Playback::Idle {
             state.warm = None;
             if state.drawer.is_none() {
@@ -912,14 +1162,21 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             }
         }
     }
-    if !probe && state.controller.is_none() && state.drawer.is_none() && !failed {
+    if !probe
+        && state.controller.is_none()
+        && state.drawer.is_none()
+        && state.toast_layer.is_none()
+        && !has_sway
+        && !has_ingame_toasts
+        && !failed
+    {
         return;
     }
-    let mut buttons = vec![];
+    let mut buttons: Vec<(Press, bool)> = vec![];
     if probe && let Some(keys) = &state.test {
         for event in keys.try_iter() {
             match event {
-                ProbeEvent::Key(key) => buttons.push(key),
+                ProbeEvent::Key(key) => buttons.push((key, false)),
                 ProbeEvent::ActivatePlugin => {
                     if let Some(drawer) = &mut state.drawer
                         && !drawer.closing
@@ -984,11 +1241,12 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 }
             };
             bridge_pressed = true;
-            buttons.push(press);
+            buttons.push((press, true));
         }
     }
     if failed {
         state.drawer = None;
+        state.toast_layer = None;
         state.warm = None;
         state.controller = None;
         if target != Playback::Idle {
@@ -1006,6 +1264,9 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             }
         }
         return;
+    }
+    for press in app.overlay.drain_sway_odin_presses() {
+        buttons.push((press, false));
     }
     // A wake scheduled while draining the bridge will invalidate the
     // drawer in SteamApp::logic. Never dispatch these keys in the meantime.
@@ -1028,14 +1289,32 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         }
         return;
     }
-    if buttons.is_empty() && state.drawer.is_none() {
+    if buttons.is_empty()
+        && state.drawer.is_none()
+        && state.toast_layer.is_none()
+        && !has_ingame_toasts
+    {
         return;
     }
     let mut bp = std::mem::take(&mut app.bigpicture);
     let mut layer = std::mem::take(&mut bp.odin);
     let mut actions = vec![];
-    for key in buttons {
+    let can_open_overlay = probe
+        || target != Playback::Idle
+        || (active && playing != Playback::Idle && odin_session);
+    let mut bridge_screenshot = false;
+    for (key, from_bridge) in buttons {
+        if key == Press::Screenshot {
+            app.overlay.request_screenshot();
+            if from_bridge {
+                bridge_screenshot = true;
+            }
+            continue;
+        }
         if let Some(drawer) = &mut layer.drawer {
+            if from_bridge {
+                drawer.bridge_owned = true;
+            }
             if probe
                 && key == Press::A
                 && (!drawer.keys.is_empty()
@@ -1052,11 +1331,11 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 drawer.keys.push(key);
                 drawer.dirty = true;
             }
-        } else if (probe || target != Playback::Idle) && matches!(key, Press::Guide | Press::QuickAccess | Press::ToggleOsk) {
+        } else if can_open_overlay && matches!(key, Press::Guide | Press::QuickAccess | Press::ToggleOsk) {
             let keyboard = if key == Press::ToggleOsk {
                 if probe {
                     Some(Owner::Demo)
-                } else if let Some(id) = target.profile()
+                } else if let Some(id) = playing.profile()
                     && std::env::var("AURORA_GAME_KEYBOARD").as_deref() != Ok("0")
                 {
                     Some(Owner::Game(id))
@@ -1066,16 +1345,23 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             } else {
                 None
             };
-            match Drawer::open(main, app, key, keyboard, probe, &mut layer.warm) {
-                Ok(drawer) => layer.drawer = Some(drawer),
+            match Drawer::open(main, app, key, keyboard, probe, from_bridge, &mut layer.warm) {
+                Ok(drawer) => {
+                    if let Some(tl) = &mut layer.toast_layer
+                        && !tl.closing
+                    {
+                        tl.close();
+                    }
+                    layer.drawer = Some(drawer);
+                }
                 Err(e) => {
                     eprintln!("aurora-layer: failed to start: {e}");
                 }
             }
         }
     }
-    // Never leak InputPlumber InterceptMode = ON if drained presses were
-    // discarded without opening a drawer (Idle, disabled OSK, non-open key, or open failure).
+    // Never leak InputPlumber InterceptMode = ON if drained bridge presses were
+    // discarded without opening a drawer (Idle, disabled OSK, Screenshot, non-open key, or open failure).
     if bridge_pressed
         && layer.drawer.is_none()
         && let Some(bridge) = &mut layer.controller
@@ -1086,6 +1372,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         let was_closing = drawer.closing;
         let was_mapped = drawer.mapped;
         let had_keys = !drawer.keys.is_empty();
+        let bridge_owned = drawer.bridge_owned;
         if !drawer.draw(main, &mut bp, app, &mut actions, probe) {
             if let Some(mut retired) = layer.drawer.take()
                 && retired.parked
@@ -1094,7 +1381,9 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             {
                 layer.warm = retired.take_warm();
             }
-            if let Some(bridge) = &mut layer.controller {
+            if bridge_owned
+                && let Some(bridge) = &mut layer.controller
+            {
                 if !was_closing {
                     // Menu worker crashed or disconnected without a logical close:
                     // restore InputPlumber InterceptMode to 0 immediately instead of
@@ -1108,22 +1397,68 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                     bridge.invalidate(false);
                 }
             }
-        } else if let Some(bridge) = &mut layer.controller {
+        } else if bridge_owned
+            && let Some(bridge) = &mut layer.controller
+        {
             if drawer.closing {
                 if !was_closing {
                     bridge.notify(plumber::RETIRE);
                 }
             } else if !was_mapped && drawer.mapped {
                 bridge.notify(plumber::MAPPED);
-            } else if was_mapped && had_keys && drawer.keys.is_empty() {
+            } else if (was_mapped && had_keys && drawer.keys.is_empty())
+                || (drawer.mapped && bridge_screenshot)
+            {
                 bridge.notify(plumber::ACK);
             }
+        }
+    }
+    let want_toast_layer = layer.drawer.is_none()
+        && should_show_ingame_toast_layer(
+            active,
+            playing,
+            layer.paused,
+            probe,
+            app.overlay.ingame.is_some(),
+            !app.toasts.is_empty(),
+            odin_session,
+        );
+    if layer.toast_layer.is_none() && want_toast_layer {
+        let now = Instant::now();
+        if layer.toast_retry.should_retry(now) || layer.toast_retry.remaining(now).is_none() {
+            let owner_id = playing
+                .profile()
+                .or_else(|| app.overlay.game.map(|(id, _)| id))
+                .filter(|&id| id != 0)
+                .unwrap_or(1);
+            match ToastOverlay::open(main, app, owner_id) {
+                Ok(tl) => {
+                    layer.toast_layer = Some(tl);
+                    layer.toast_retry.on_started();
+                }
+                Err(e) => {
+                    if layer.toast_retry.on_failure(now) {
+                        eprintln!("aurora-toast-layer: failed to start: {e}");
+                    }
+                }
+            }
+        }
+    }
+    if let Some(tl) = &mut layer.toast_layer {
+        if !want_toast_layer && !tl.closing {
+            tl.close();
+        }
+        if !tl.draw(main, app) {
+            layer.toast_layer = None;
         }
     }
     if target == Playback::Idle && layer.drawer.is_none() {
         layer.controller = None;
         layer.warm = None;
         layer.retry.reset();
+        if layer.toast_layer.is_none() {
+            layer.toast_retry.reset();
+        }
     }
     bp.odin = layer;
     app.bigpicture = bp;
@@ -1235,6 +1570,66 @@ fn paint_ingame_footer_hint_strip(ui: &egui::Ui, screen: Rect, s: f32, keyboard_
     }
 }
 
+fn paint_ingame_toasts(
+    ui: &egui::Ui,
+    screen: Rect,
+    toasts: &[crate::app::Toast],
+    t: &ui::Theme,
+    hide_chat_previews: bool,
+    bottom_margin: f32,
+) {
+    if toasts.is_empty() || screen.width() < 220.0 || screen.height() < 120.0 {
+        return;
+    }
+    let p = ui.painter();
+    let card_w = 340.0_f32.min((screen.width() - 40.0).max(200.0));
+    let pad_left = 22.0;
+    let pad_right = 16.0;
+    let pad_y = 12.0;
+    let inner_w = (card_w - pad_left - pad_right).max(80.0);
+    let title_font = ui::widgets::font_semibold(15.0);
+    let body_font = ui::widgets::font(13.5);
+    let bg = egui::Color32::from_rgba_unmultiplied(t.raised.r(), t.raised.g(), t.raised.b(), 242);
+    let right_x = screen.right() - 20.0;
+    let mut bottom_y = screen.bottom() - bottom_margin;
+
+    for toast in toasts.iter().rev().take(3) {
+        let (title, body) = toast.display_parts(hide_chat_previews);
+        let title_galley = p.layout(title, title_font.clone(), t.text, inner_w);
+        let body_galley = (!body.is_empty()).then(|| p.layout(body, body_font.clone(), t.text_dim, inner_w));
+        let body_h = body_galley.as_ref().map_or(0.0, |g| g.size().y + 4.0);
+        let card_h = (pad_y * 2.0 + title_galley.size().y + body_h).max(46.0);
+        let top_y = bottom_y - card_h;
+        if top_y < screen.top() + 16.0 {
+            break;
+        }
+        let card_rect = Rect::from_min_max(
+            egui::pos2(right_x - card_w, top_y),
+            egui::pos2(right_x, bottom_y),
+        );
+        p.rect_filled(card_rect, t.corner(), bg);
+        p.rect_stroke(
+            card_rect,
+            t.corner(),
+            egui::Stroke::new(1.0, t.border),
+            egui::StrokeKind::Inside,
+        );
+        let bar_rect = Rect::from_min_max(
+            egui::pos2(card_rect.left() + 9.0, card_rect.top() + 10.0),
+            egui::pos2(card_rect.left() + 12.0, card_rect.bottom() - 10.0),
+        );
+        p.rect_filled(bar_rect, egui::CornerRadius::same(2), t.accent);
+        let title_pos = egui::pos2(card_rect.left() + pad_left, card_rect.top() + pad_y);
+        let title_h = title_galley.size().y;
+        p.galley(title_pos, title_galley, t.text);
+        if let Some(body_galley) = body_galley {
+            let body_pos = egui::pos2(card_rect.left() + pad_left, title_pos.y + title_h + 4.0);
+            p.galley(body_pos, body_galley, t.text_dim);
+        }
+        bottom_y = top_y - 10.0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1303,5 +1698,64 @@ mod tests {
         assert_eq!(nav_cue_for_press(Press::A), Some(super::super::nav_sound::Cue::Confirm));
         assert_eq!(nav_cue_for_press(Press::B), Some(super::super::nav_sound::Cue::Back));
         assert_eq!(nav_cue_for_press(Press::Rb), Some(super::super::nav_sound::Cue::TabSwitch));
+    }
+
+    #[test]
+    fn ingame_toast_layer_gate_requires_active_game_no_vk_overlay_and_nonempty_toasts() {
+        // Active Steam game, no vk_overlay, non-empty toasts, Odin session -> show toast layer.
+        assert!(should_show_ingame_toast_layer(
+            true,
+            Playback::Steam(553420),
+            false,
+            false,
+            false,
+            true,
+            true,
+        ));
+        // vk_overlay connected -> vk_overlay draws its own HUD toasts, never spawn odin_layer.
+        assert!(!should_show_ingame_toast_layer(
+            true,
+            Playback::Steam(553420),
+            false,
+            false,
+            true,
+            true,
+            true,
+        ));
+        // Idle (Big Picture), paused, probe, empty toasts, or non-Odin session -> never spawn.
+        assert!(!should_show_ingame_toast_layer(true, Playback::Idle, false, false, false, true, true));
+        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), true, false, false, true, true));
+        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, true, false, true, true));
+        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, false, false, false, true));
+        assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, false, false, true, false));
+        assert!(!should_show_ingame_toast_layer(false, Playback::Steam(553420), false, false, false, true, true));
+    }
+
+    #[test]
+    fn toast_signature_and_remaining_duration_track_changes_and_clamp_bounds() {
+        let t1 = crate::app::Toast::feedback_for_test("Screenshot saved", "TUNIC", 15.0);
+        let t2 = crate::app::Toast::feedback_for_test("Screenshot saved", "Brotato", 17.0);
+        let sig1 = toast_signature(std::slice::from_ref(&t1), false);
+        let sig2 = toast_signature(&[t1, t2], false);
+        assert_ne!(sig1, sig2);
+        assert_eq!(sig2.len(), 2);
+        assert_eq!(sig2[0].1, "Brotato");
+
+        let rem = toast_remaining_duration(
+            &[crate::app::Toast::feedback_for_test("Shot", "", 15.0)],
+            12.0,
+        );
+        assert_eq!(rem, Duration::from_secs(3));
+        // Clamped upper bound (5.5s) and fallback (5.0s) when main clock is ahead.
+        let clamped_hi = toast_remaining_duration(
+            &[crate::app::Toast::feedback_for_test("Shot", "", 100.0)],
+            10.0,
+        );
+        assert_eq!(clamped_hi, Duration::from_millis(5500));
+        let fallback = toast_remaining_duration(
+            &[crate::app::Toast::feedback_for_test("Shot", "", 5.0)],
+            10.0,
+        );
+        assert_eq!(fallback, Duration::from_secs(5));
     }
 }
