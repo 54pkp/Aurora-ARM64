@@ -1008,6 +1008,8 @@ static SNAPSHOT: OnceLock<Mutex<DetectionSnapshot>> = OnceLock::new();
 static SUMMARY: OnceLock<Mutex<ConnectedPadSummary>> = OnceLock::new();
 static UI_LAST_POLL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FORCE_RESCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SOFT_REPROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FLUSH_NEUTRAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static TEST_RUMBLE_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static RUMBLE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 enum LauncherSubscriber {
@@ -1208,6 +1210,20 @@ pub fn refresh_ui() {
     platform::ensure_ui_reader();
 }
 
+/// Non-destructive controller reprobe safe while a game is running.
+/// Never calls `SDL_QuitSubSystem` or tears down live `VirtualXboxPad` handles;
+/// probes device health, reopens dead/stale evdev/hidraw fds, and triggers an immediate scan.
+pub fn soft_reprobe_controllers() {
+    SOFT_REPROBE.store(true, std::sync::atomic::Ordering::Release);
+    platform::ensure_ui_reader();
+}
+
+/// Flush neutral state (all buttons released, all sticks/triggers centered) to all
+/// active virtual gamepads before entering suspend so no button or axis stays latched.
+pub fn flush_neutral_for_sleep() {
+    FLUSH_NEUTRAL.store(true, std::sync::atomic::Ordering::Release);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HapticSide {
     Left,
@@ -1383,9 +1399,10 @@ pub(crate) use platform::native_xinput_slots;
 mod platform {
     use super::shm::{self, Shared, State};
     use super::{
-        ConnectedPadSummary, ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot, FORCE_RESCAN,
-        FamilyToggles, LauncherPadFrame, SettingsCache, build_launcher_sample, build_live_input,
-        device_calibration_key, emit_launcher_frame, has_launcher_subscriber, publish_summary_if_changed,
+        ConnectedPadSummary, ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot, FLUSH_NEUTRAL,
+        FORCE_RESCAN, FamilyToggles, LauncherPadFrame, SOFT_REPROBE, SettingsCache, build_launcher_sample,
+        build_live_input, device_calibration_key, emit_launcher_frame, has_launcher_subscriber,
+        publish_summary_if_changed,
         sdl_dyn::{self, Gp, Sdl},
         take_test_rumble, ui_active, vpad_active, vpad_include_xbox,
     };
@@ -1596,10 +1613,18 @@ mod platform {
             }
             unsafe { (sdl.update)() };
             let force = FORCE_RESCAN.swap(false, Ordering::AcqRel);
+            let soft = SOFT_REPROBE.swap(false, Ordering::AcqRel);
+            if FLUSH_NEUTRAL.swap(false, Ordering::AcqRel) {
+                for o in &mut pads {
+                    if let Some(vp) = o.vpad.as_mut() {
+                        let _ = vp.update(crate::vpad::VirtualPadState::default());
+                    }
+                }
+            }
             if force {
                 sdl_dyn::load_user_mappings(sdl);
             }
-            if force || scanned.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
+            if force || soft || scanned.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
                 scanned = Some(Instant::now());
                 real_xinput_count = native_xinput_slots().unwrap_or_default().count_ones() as usize;
                 let mut n = 0;
@@ -1688,10 +1713,30 @@ mod platform {
             let mut vpad_idx = 0usize;
             let mut xbox_skipped = 0usize;
 
+            if !virtual_on {
+                parked_vpads.clear();
+            } else {
+                parked_vpads.retain(|p| p.parked_at.elapsed() < VPAD_DISCONNECT_GRACE);
+            }
             pads.retain_mut(|o| {
                 if !unsafe { (sdl.connected)(o.gp) } {
-                    tracing::info!("controllers: {} disconnected", o.name);
-                    drop(o.vpad.take());
+                    if virtual_on && let Some(mut vp) = o.vpad.take() {
+                        let _ = vp.flush_neutral();
+                        tracing::info!(
+                            "controllers: {} disconnected; retaining virtual Xbox pad for {} ms grace",
+                            o.name,
+                            VPAD_DISCONNECT_GRACE.as_millis()
+                        );
+                        parked_vpads.push(ParkedVpad {
+                            cal_key: o.cal_key.clone(),
+                            name: o.name.clone(),
+                            vpad: vp,
+                            parked_at: Instant::now(),
+                        });
+                    } else {
+                        tracing::info!("controllers: {} disconnected", o.name);
+                        drop(o.vpad.take());
+                    }
                     unsafe { (sdl.close)(o.gp) };
                     summary_dirty = true;
                     return false;
@@ -2041,10 +2086,11 @@ mod platform {
 mod platform {
     use super::shm::State;
     use super::{
-        ConnectedPadSummary, ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot, FORCE_RESCAN,
-        FamilyToggles, LauncherPadFrame, LiveInput, SettingsCache, adaptive_sdl_interval_ms, build_launcher_sample,
-        build_live_input, device_calibration_key, emit_launcher_frame, has_active_launcher_input,
-        has_launcher_subscriber, haptics_pending, publish_summary_if_changed,
+        ConnectedPadSummary, ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot, FLUSH_NEUTRAL,
+        FORCE_RESCAN, FamilyToggles, LauncherPadFrame, LiveInput, SOFT_REPROBE, SettingsCache,
+        adaptive_sdl_interval_ms, build_launcher_sample, build_live_input, device_calibration_key,
+        emit_launcher_frame, has_active_launcher_input, has_launcher_subscriber, haptics_pending,
+        publish_summary_if_changed,
         sdl_dyn::{self, Gp, Sdl},
         take_test_rumble, ui_active, vpad_active, vpad_include_xbox,
     };
@@ -2293,10 +2339,129 @@ mod platform {
         }
     }
 
+    /// Grace window keeping `/dev/uinput` `VirtualXboxPad` alive across transient
+    /// suspend/resume or InputPlumber target reconnects so running games never lose their handle.
+    const VPAD_DISCONNECT_GRACE: Duration = Duration::from_millis(1500);
+
+    struct ParkedVpad {
+        cal_key: String,
+        name: String,
+        vpad: crate::vpad::VirtualXboxPad,
+        parked_at: Instant,
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn is_input_or_hidraw_uevent(payload: &[u8]) -> bool {
+        payload.split(|&b| b == 0).any(|field| {
+            field == b"SUBSYSTEM=input"
+                || field == b"SUBSYSTEM=hidraw"
+                || field.windows(7).any(|w| w == b"/input/")
+                || field.windows(8).any(|w| w == b"/hidraw/")
+        })
+    }
+
+    /// Lightweight `NETLINK_KOBJECT_UEVENT` listener waking the controller thread
+    /// in `< 5 ms` when `/dev/input` or `/dev/hidraw` devices are added/removed/rebound.
+    struct UeventMonitor {
+        #[cfg(target_os = "linux")]
+        fd: std::os::fd::OwnedFd,
+    }
+
+    impl UeventMonitor {
+        #[cfg(target_os = "linux")]
+        fn open() -> Option<Self> {
+            use std::os::fd::FromRawFd;
+            let fd = unsafe {
+                libc::socket(
+                    libc::AF_NETLINK,
+                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    libc::NETLINK_KOBJECT_UEVENT,
+                )
+            };
+            if fd < 0 {
+                return None;
+            }
+            let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+            addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+            addr.nl_groups = 1; // KOBJ_UEVENT
+            let rc = unsafe {
+                libc::bind(
+                    fd,
+                    (&raw const addr).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+                )
+            };
+            if rc < 0 {
+                unsafe { libc::close(fd) };
+                return None;
+            }
+            Some(Self {
+                fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            })
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        fn open() -> Option<Self> {
+            None
+        }
+
+        #[cfg(target_os = "linux")]
+        fn raw_fd(&self) -> libc::c_int {
+            self.fd.as_raw_fd()
+        }
+
+        #[cfg(target_os = "linux")]
+        fn drain_hotplug(&self) -> bool {
+            let mut relevant = false;
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = unsafe {
+                    libc::recv(
+                        self.fd.as_raw_fd(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+                if is_input_or_hidraw_uevent(&buf[..n as usize]) {
+                    relevant = true;
+                }
+            }
+            relevant
+        }
+
+        #[cfg(target_os = "linux")]
+        fn wait_or_sleep(&self, timeout_ms: u64) -> bool {
+            let mut pfd = libc::pollfd {
+                fd: self.fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe {
+                libc::poll(&raw mut pfd, 1, timeout_ms.min(i32::MAX as u64) as libc::c_int)
+            };
+            if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                return self.drain_hotplug();
+            }
+            false
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        fn wait_or_sleep(&self, timeout_ms: u64) -> bool {
+            std::thread::sleep(Duration::from_millis(timeout_ms));
+            false
+        }
+    }
+
     fn run_sdl_linux(sdl: &'static Sdl) {
         sdl_dyn::load_user_mappings(sdl);
         tracing::info!("controllers: SDL3 unified host reader active (Linux)");
         let mut pads: Vec<SdlPad> = Vec::new();
+        let mut parked_vpads: Vec<ParkedVpad> = Vec::new();
+        let uevent = UeventMonitor::open();
         let mut seen_unmapped: HashSet<u32> = HashSet::new();
         let mut last_launcher = super::inspection::LauncherOutput::default();
         let mut settings_cache = SettingsCache::new();
@@ -2313,6 +2478,7 @@ mod platform {
                 let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
                 if !reader_needed() {
                     publish_summary_if_changed(&mut last_summary, ConnectedPadSummary::default());
+                    parked_vpads.clear();
                     for o in pads.drain(..) {
                         drop(o.vpad);
                         unsafe { (sdl.close)(o.gp) };
@@ -2327,11 +2493,32 @@ mod platform {
             }
             unsafe { (sdl.update)() };
             let force = FORCE_RESCAN.swap(false, Ordering::AcqRel);
+            let soft_reprobe = SOFT_REPROBE.swap(false, Ordering::AcqRel);
+            let flush_neutral = FLUSH_NEUTRAL.swap(false, Ordering::AcqRel);
+            if flush_neutral {
+                for o in &mut pads {
+                    let mut needs_recreate = false;
+                    if let Some(vp) = o.vpad.as_mut() {
+                        if let Err(e) = vp.flush_neutral() {
+                            tracing::warn!("controllers: neutral flush failed for {} ({e}); recreating vpad", o.name);
+                            needs_recreate = true;
+                        }
+                    }
+                    if needs_recreate {
+                        o.vpad = crate::vpad::VirtualXboxPad::create(&o.name).ok();
+                    }
+                }
+                for parked in &mut parked_vpads {
+                    let _ = parked.vpad.flush_neutral();
+                }
+                emit_launcher_frame(&mut last_launcher, LauncherPadFrame::default());
+            }
             if force {
                 // Retire the old launch inventory before SDL teardown. A
                 // concurrent launch must not inherit the previous device.
                 publish_summary_if_changed(&mut last_summary, ConnectedPadSummary::default());
                 summary_dirty = true;
+                parked_vpads.clear();
                 for o in pads.drain(..) {
                     drop(o.vpad);
                     unsafe { (sdl.close)(o.gp) };
@@ -2352,8 +2539,12 @@ mod platform {
                 }
                 sdl_dyn::load_user_mappings(sdl);
                 scanned = None;
+            } else if soft_reprobe {
+                // Non-destructive in-game SoftReprobe: never tear down live VirtualXboxPad
+                // handles or call SDL_QuitSubSystem; force an immediate gamepad enumeration.
+                scanned = None;
             }
-            if force || scanned.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
+            if force || soft_reprobe || scanned.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
                 scanned = Some(Instant::now());
                 let mut n = 0;
                 let ids = unsafe { (sdl.get_gamepads)(&mut n) };
@@ -2432,10 +2623,30 @@ mod platform {
             let mut slot_idx = 0usize;
             let mut vpad_idx = 0usize;
             let mut rumble_dispatched = false;
+            if !virtual_on {
+                parked_vpads.clear();
+            } else {
+                parked_vpads.retain(|p| p.parked_at.elapsed() < VPAD_DISCONNECT_GRACE);
+            }
             pads.retain_mut(|o| {
                 if !unsafe { (sdl.connected)(o.gp) } {
-                    tracing::info!("controllers: {} disconnected", o.name);
-                    drop(o.vpad.take());
+                    if virtual_on && let Some(mut vp) = o.vpad.take() {
+                        let _ = vp.flush_neutral();
+                        tracing::info!(
+                            "controllers: {} disconnected; retaining virtual Xbox pad for {} ms grace",
+                            o.name,
+                            VPAD_DISCONNECT_GRACE.as_millis()
+                        );
+                        parked_vpads.push(ParkedVpad {
+                            cal_key: o.cal_key.clone(),
+                            name: o.name.clone(),
+                            vpad: vp,
+                            parked_at: Instant::now(),
+                        });
+                    } else {
+                        tracing::info!("controllers: {} disconnected", o.name);
+                        drop(o.vpad.take());
+                    }
                     unsafe { (sdl.close)(o.gp) };
                     summary_dirty = true;
                     return false;
@@ -2477,14 +2688,28 @@ mod platform {
                     && (virtual_include_xbox || o.family != ControllerFamily::Xbox);
                 if want_vpad {
                     if o.vpad.is_none() {
-                        match crate::vpad::VirtualXboxPad::create(&o.name) {
-                            Ok(vp) => {
-                                tracing::info!("controllers: created {} virtual Xbox pad for {}", crate::vpad::backend_name(), o.name);
-                                o.vpad = Some(vp);
+                        let reused = parked_vpads
+                            .iter()
+                            .position(|p| p.cal_key == o.cal_key || p.name == o.name)
+                            .or_else(|| (!parked_vpads.is_empty()).then_some(0))
+                            .map(|idx| parked_vpads.remove(idx).vpad);
+                        if let Some(vp) = reused {
+                            tracing::info!(
+                                "controllers: re-attached grace-window virtual Xbox pad for {}",
+                                o.name
+                            );
+                            o.vpad = Some(vp);
+                        } else {
+                            match crate::vpad::VirtualXboxPad::create(&o.name) {
+                                Ok(vp) => {
+                                    tracing::info!("controllers: created {} virtual Xbox pad for {}", crate::vpad::backend_name(), o.name);
+                                    o.vpad = Some(vp);
+                                }
+                                Err(e) => tracing::warn!("controllers: virtual pad for {} failed: {e}", o.name),
                             }
-                            Err(e) => tracing::warn!("controllers: virtual pad for {} failed: {e}", o.name),
                         }
                     }
+                    let mut recreate_failed = false;
                     if let Some(vp) = o.vpad.as_mut() {
                         let raw_state = State {
                             buttons,
@@ -2498,7 +2723,7 @@ mod platform {
                             ..Default::default()
                         };
                         let calibrated = pad_cal.apply_to_state(raw_state);
-                        let _ = vp.update(crate::vpad::VirtualPadState {
+                        let vstate = crate::vpad::VirtualPadState {
                             buttons: calibrated.buttons,
                             lx: calibrated.lx,
                             ly: calibrated.ly,
@@ -2506,8 +2731,24 @@ mod platform {
                             ry: calibrated.ry,
                             lt: calibrated.lt,
                             rt: calibrated.rt,
-                        });
-                        if let Some((low, high)) = vp.poll_rumble() {
+                        };
+                        if let Err(e) = vp.update(vstate) {
+                            tracing::warn!(
+                                "controllers: virtual pad write failed for {} ({e}); recreating uinput device",
+                                o.name
+                            );
+                            match crate::vpad::VirtualXboxPad::create(&o.name) {
+                                Ok(mut fresh) => {
+                                    let _ = fresh.update(vstate);
+                                    *vp = fresh;
+                                }
+                                Err(create_err) => {
+                                    tracing::warn!("controllers: virtual pad recreate for {} failed: {create_err}", o.name);
+                                    recreate_failed = true;
+                                }
+                            }
+                        }
+                        if !recreate_failed && let Some((low, high)) = vp.poll_rumble() {
                             if pad_cal.rumble_enabled {
                                 let ms = if low == 0 && high == 0 { 0 } else { 30_000 };
                                 let ok = unsafe { (sdl.rumble)(o.gp, low, high, ms) };
@@ -2516,6 +2757,10 @@ mod platform {
                                 }
                             }
                         }
+                    }
+                    if recreate_failed {
+                        o.vpad = None;
+                    } else if o.vpad.is_some() {
                         vpad_idx += 1;
                     }
                 } else if o.vpad.is_some() {
@@ -2589,7 +2834,18 @@ mod platform {
                 });
             }
             let interval = adaptive_sdl_interval_ms(virtual_on, pads.is_empty(), last_activity, now);
-            std::thread::sleep(Duration::from_millis(interval));
+            if !FORCE_RESCAN.load(Ordering::Acquire)
+                && !SOFT_REPROBE.load(Ordering::Acquire)
+                && !FLUSH_NEUTRAL.load(Ordering::Acquire)
+            {
+                if let Some(uev) = &uevent {
+                    if uev.wait_or_sleep(interval) {
+                        scanned = None;
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(interval));
+                }
+            }
         }
     }
 
@@ -2902,6 +3158,47 @@ mod platform {
         assert_eq!(input_batch(&mut &[1_u8; 16][..], &mut buf, 8).unwrap(), 16);
     }
 
+    /// Recover full button + axis state after `SYN_DROPPED` via `EVIOCGKEY` and `EVIOCGABS`
+    /// so transient kernel queue overflows across suspend/resume never drop a live evdev node.
+    fn resync_evdev_state(
+        fd: libc::c_int,
+        bounds: &HashMap<u16, (i32, i32)>,
+        raw: &mut RawLinuxState,
+        is_deck: bool,
+    ) -> bool {
+        let mut key_bits = [0u8; 96]; // Covers KEY_MAX (0x2ff = 767 bits).
+        let key_req = ((2u32 << 30)
+            | ((key_bits.len() as u32) << 16)
+            | ((b'E' as u32) << 8)
+            | 0x18) as libc::Ioctl;
+        if unsafe { libc::ioctl(fd, key_req, key_bits.as_mut_ptr()) } < 0 {
+            return false;
+        }
+        *raw = RawLinuxState::default();
+        const KEY_CODES: &[u16] = &[
+            0x100, 0x121, 0x122, 0x126, 0x127, 0x130, 0x131, 0x133, 0x134, 0x136, 0x137, 0x138,
+            0x139, 0x13a, 0x13b, 0x13c, 0x13d, 0x13e, 0x220, 0x221, 0x222, 0x223,
+        ];
+        for &code in KEY_CODES {
+            let idx = (code as usize) / 8;
+            let bit = 1u8 << ((code as usize) % 8);
+            if idx < key_bits.len() && (key_bits[idx] & bit) != 0 {
+                apply_evdev_event(bounds, raw, is_deck, 0x01, code, 1);
+            }
+        }
+        for &code in bounds.keys() {
+            let mut info = [0i32; 6];
+            let abs_req = ((2u32 << 30)
+                | (24u32 << 16)
+                | ((b'E' as u32) << 8)
+                | (0x40 + code as u32)) as libc::Ioctl;
+            if unsafe { libc::ioctl(fd, abs_req, info.as_mut_ptr()) } >= 0 {
+                apply_evdev_event(bounds, raw, is_deck, 0x03, code, info[0]);
+            }
+        }
+        true
+    }
+
     fn poll_open_node(node: &mut OpenNode) -> std::io::Result<()> {
         match node {
             OpenNode::Evdev { file, bounds, raw, is_deck } => {
@@ -2914,9 +3211,13 @@ mod platform {
                     }
                     for chunk in buf[..n].chunks_exact(sz) {
                         let ev = unsafe { std::ptr::read_unaligned(chunk.as_ptr().cast::<InputEvent>()) };
-                        // SYN_DROPPED means a release may have been lost.
+                        // SYN_DROPPED: resync full button/axis state via EVIOCGKEY/EVIOCGABS;
+                        // only retire the node if the ioctl itself fails (dead fd).
                         if ev.kind == 0 && ev.code == 3 {
-                            return Err(std::io::ErrorKind::InvalidData.into());
+                            if !resync_evdev_state(file.as_raw_fd(), bounds, raw, *is_deck) {
+                                return Err(std::io::ErrorKind::InvalidData.into());
+                            }
+                            continue;
                         }
                         apply_evdev_event(bounds, raw, *is_deck, ev.kind, ev.code, ev.value);
                     }
@@ -3036,11 +3337,18 @@ mod platform {
             });
             if let Some(pos) = old {
                 let (previous, node) = nodes.swap_remove(pos);
-                if !force || !matches!(node, OpenNode::MetadataOnly) {
+                if !force {
                     pad.launcher_id = previous.launcher_id;
                     next.push((pad, node));
                     continue;
                 }
+                // On force/SoftReprobe, reopen stale/dead evdev & js fds cleanly
+                // while preserving the existing launcher_id slot identity.
+                drop(node);
+                pad.launcher_id = previous.launcher_id;
+                let reopened = open_node(&pad);
+                next.push((pad, reopened));
+                continue;
             }
             *serial = serial.wrapping_add(1).max(1);
             pad.launcher_id = *serial;
@@ -3091,6 +3399,15 @@ mod platform {
         reconcile_nodes(&mut nodes, vec![pad(5, 60)], &mut serial, false);
         assert_ne!(nodes[0].0.launcher_id, second);
         assert!(matches!(nodes[0].1, OpenNode::MetadataOnly));
+
+        // Force/SoftReprobe preserves launcher_id while reopening nodes cleanly.
+        let id_before = nodes[0].0.launcher_id;
+        reconcile_nodes(&mut nodes, vec![pad(5, 60)], &mut serial, true);
+        assert_eq!(nodes[0].0.launcher_id, id_before);
+
+        assert!(is_input_or_hidraw_uevent(b"add@/devices/virtual/input/input12/event12\0SUBSYSTEM=input\0"));
+        assert!(is_input_or_hidraw_uevent(b"add@/devices/virtual/misc/uhid/0003:28DE:12F0/hidraw/hidraw0\0SUBSYSTEM=hidraw\0"));
+        assert!(!is_input_or_hidraw_uevent(b"change@/devices/platform/soc/battery\0SUBSYSTEM=power_supply\0"));
     }
 
     /// Event-driven wait on open evdev/js descriptors with a bounded timeout so
@@ -3159,6 +3476,8 @@ mod platform {
         let mut nodes: Vec<(SysfsPad, OpenNode)> = Vec::new();
         let mut pad_keys: HashMap<u32, (String, String)> = HashMap::new();
         let mut pollfds: Vec<libc::pollfd> = Vec::new();
+        let mut poll_node_indices: Vec<usize> = Vec::new();
+        let uevent = UeventMonitor::open();
         let mut scanned: Option<Instant> = None;
         let mut last_launcher = super::inspection::LauncherOutput::default();
         let mut settings_cache = SettingsCache::new();
@@ -3176,7 +3495,16 @@ mod platform {
                     return;
                 }
             }
-            let force = FORCE_RESCAN.swap(false, Ordering::AcqRel);
+            let force = FORCE_RESCAN.swap(false, Ordering::AcqRel)
+                | SOFT_REPROBE.swap(false, Ordering::AcqRel);
+            if FLUSH_NEUTRAL.swap(false, Ordering::AcqRel) {
+                for (_, node) in &mut nodes {
+                    if let OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } = node {
+                        *raw = RawLinuxState::default();
+                    }
+                }
+                emit_launcher_frame(&mut last_launcher, LauncherPadFrame::default());
+            }
             if force || scanned.is_none_or(|t| t.elapsed() > Duration::from_millis(800)) {
                 scanned = Some(Instant::now());
                 let found = discover_sysfs_pads(Path::new("/sys/class/input"), Path::new("/dev/input"));
@@ -3291,21 +3619,65 @@ mod platform {
                     note,
                 });
             }
-            if !FORCE_RESCAN.load(Ordering::Acquire) && !haptics_pending() && reader_needed() {
+            if !FORCE_RESCAN.load(Ordering::Acquire)
+                && !SOFT_REPROBE.load(Ordering::Acquire)
+                && !FLUSH_NEUTRAL.load(Ordering::Acquire)
+                && !haptics_pending()
+                && reader_needed()
+            {
                 pollfds.clear();
-                for (_, node) in &nodes {
+                poll_node_indices.clear();
+                for (node_idx, (_, node)) in nodes.iter().enumerate() {
                     if let OpenNode::Evdev { file, .. } | OpenNode::Js { file, .. } = node {
                         pollfds.push(libc::pollfd {
                             fd: file.as_raw_fd(),
                             events: libc::POLLIN,
                             revents: 0,
                         });
+                        poll_node_indices.push(node_idx);
                     }
                 }
+                #[cfg(target_os = "linux")]
+                let uevent_poll_idx = if let Some(uev) = &uevent {
+                    let idx = pollfds.len();
+                    pollfds.push(libc::pollfd {
+                        fd: uev.raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                    Some(idx)
+                } else {
+                    None
+                };
                 let timeout_ms = if ui_on { 50 } else { 100 };
                 let rc = poll_fds(&mut pollfds, timeout_ms);
                 if rc < 0 {
                     std::thread::sleep(Duration::from_millis(16));
+                } else if rc > 0 {
+                    #[cfg(target_os = "linux")]
+                    if let (Some(idx), Some(uev)) = (uevent_poll_idx, &uevent)
+                        && (pollfds[idx].revents & libc::POLLIN) != 0
+                        && uev.drain_hotplug()
+                    {
+                        scanned = None;
+                    }
+                    let mut dead_nodes: Vec<usize> = Vec::new();
+                    for (poll_idx, &node_idx) in poll_node_indices.iter().enumerate() {
+                        if (pollfds[poll_idx].revents
+                            & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL))
+                            != 0
+                        {
+                            dead_nodes.push(node_idx);
+                        }
+                    }
+                    if !dead_nodes.is_empty() {
+                        for idx in dead_nodes.into_iter().rev() {
+                            nodes.remove(idx);
+                        }
+                        sync_native_pad_keys(&nodes, &mut pad_keys);
+                        summary_dirty = true;
+                        scanned = None;
+                    }
                 }
             }
         }

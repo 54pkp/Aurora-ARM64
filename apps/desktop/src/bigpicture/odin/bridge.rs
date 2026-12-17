@@ -19,8 +19,8 @@ use std::{
     },
     path::Path,
     process::{Command, Stdio},
-    sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc},
-    time::Duration,
+    sync::{Arc, Condvar, Mutex, atomic::{AtomicBool, Ordering}, mpsc},
+    time::{Duration, Instant},
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
@@ -34,12 +34,77 @@ enum Event {
     Ended,
 }
 
+/// Bounded wait for `--odin-menu-guard` to confirm `CompositeDevice0.InterceptMode == 0`
+/// via `plumber::INVALIDATED` in response to pre-sleep `PAUSE` before releasing the
+/// `logind` sleep delay inhibitor fd.
+const PRE_SLEEP_PAUSE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(400);
+
+#[derive(Default)]
+struct PauseState {
+    active: bool,
+    invalidated_seq: u64,
+}
+
+struct PauseSync {
+    state: Mutex<PauseState>,
+    cv: Condvar,
+}
+
+impl PauseSync {
+    fn new_active() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(PauseState {
+                active: true,
+                invalidated_seq: 0,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn snapshot_seq(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).invalidated_seq
+    }
+
+    fn notify_invalidated(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.invalidated_seq = guard.invalidated_seq.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    fn notify_ended(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.active = false;
+        self.cv.notify_all();
+    }
+
+    fn wait_confirmed(&self, before_seq: u64, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.active && guard.invalidated_seq == before_seq {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, res) = self
+                .cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+        !guard.active || guard.invalidated_seq != before_seq
+    }
+}
+
 pub(super) struct Bridge {
     events: mpsc::Receiver<Event>,
     socket: UnixStream,
     reset: Reset,
     // Fail closed immediately, but keep the reader alive through guard rollback.
     lost: Arc<AtomicBool>,
+    pause_sync: Option<Arc<PauseSync>>,
 }
 
 /// Never put a command ahead of the receipt handshake. At most one reset
@@ -133,6 +198,8 @@ impl Bridge {
         let (tx, events) = mpsc::sync_channel(64);
         let lost = Arc::new(AtomicBool::new(false));
         let reader_lost = lost.clone();
+        let pause_sync = PauseSync::new_active();
+        let reader_pause_sync = Arc::clone(&pause_sync);
         let wake = Wake::new(ctx);
         let mut cmd = Command::new(env::current_exe()?);
         cmd.arg("--odin-menu-guard")
@@ -162,6 +229,7 @@ impl Bridge {
                             continue;
                         }
                         let event = if buf[0] == plumber::INVALIDATED {
+                            reader_pause_sync.notify_invalidated();
                             Event::Invalidated
                         } else if decode(buf[0], false).is_some() {
                             Event::Press(buf[0])
@@ -195,16 +263,36 @@ impl Bridge {
             }
             // A full queue cannot take Ended. Drop the sender before waking
             // so the UI can still observe disconnection after draining it.
+            reader_pause_sync.notify_ended();
             let _ = tx.try_send(Event::Ended);
             drop(tx);
             wake.request();
         })?;
-        Ok(Self { events, socket, reset: Reset::default(), lost })
+        Ok(Self { events, socket, reset: Reset::default(), lost, pause_sync: Some(pause_sync) })
     }
 
     pub(super) fn invalidate(&mut self, paused: bool) {
+        let before_seq = if paused {
+            self.pause_sync.as_ref().map(|sync| sync.snapshot_seq())
+        } else {
+            None
+        };
+        let was_sent = self.reset.sent;
         self.reset.invalidate(paused);
         self.flush_reset();
+        if paused
+            && !was_sent
+            && self.reset.sent
+            && !self.lost.load(Ordering::Acquire)
+            && let (Some(sync), Some(seq)) = (self.pause_sync.as_ref(), before_seq)
+        {
+            if !sync.wait_confirmed(seq, PRE_SLEEP_PAUSE_CONFIRM_TIMEOUT) {
+                eprintln!(
+                    "aurora-menu-input: pre-sleep PAUSE confirmation timed out after {} ms",
+                    PRE_SLEEP_PAUSE_CONFIRM_TIMEOUT.as_millis()
+                );
+            }
+        }
     }
 
     fn flush_reset(&mut self) {
@@ -317,7 +405,7 @@ mod tests {
     fn input_loss_drops_queued_confirmation_before_guard_rollback_ends() {
         let (socket, _guard) = UnixStream::pair().unwrap();
         let (tx, events) = mpsc::sync_channel(1);
-        let mut bridge = Bridge { socket, events, reset: Reset::default(), lost: Arc::default() };
+        let mut bridge = Bridge { socket, events, reset: Reset::default(), lost: Arc::default(), pause_sync: None };
         tx.send(Event::Ready).unwrap();
         assert_eq!(bridge.next_press(false), Ok(None));
         tx.send(Event::Press(Key::South as u8)).unwrap();
@@ -333,7 +421,7 @@ mod tests {
         let (socket, mut guard) = UnixStream::pair().unwrap();
         guard.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let (tx, events) = mpsc::channel();
-        let mut bridge = Bridge { socket, events, reset: Reset::default(), lost: Arc::default() };
+        let mut bridge = Bridge { socket, events, reset: Reset::default(), lost: Arc::default(), pause_sync: None };
         bridge.invalidate(true);
         tx.send(Event::Ready).unwrap();
         tx.send(Event::Press(Key::Guide as u8)).unwrap();
@@ -414,7 +502,7 @@ mod tests {
     fn next_press_handles_screenshot_osk_spurious_events_and_broken_pipe_fail_closed() {
         let (socket, guard) = UnixStream::pair().unwrap();
         let (tx, events) = mpsc::channel();
-        let mut bridge = Bridge { socket, events, reset: Reset::default(), lost: Arc::default() };
+        let mut bridge = Bridge { socket, events, reset: Reset::default(), lost: Arc::default(), pause_sync: None };
 
         // Presses before Ready are dropped.
         tx.send(Event::Press(Key::Screenshot as u8)).unwrap();
@@ -442,7 +530,7 @@ mod tests {
         // Broken peer socket causes notify() to mark lost=true and drop queued presses fail-closed.
         let (socket2, guard2) = UnixStream::pair().unwrap();
         let (tx2, events2) = mpsc::channel();
-        let mut bridge2 = Bridge { socket: socket2, events: events2, reset: Reset::default(), lost: Arc::default() };
+        let mut bridge2 = Bridge { socket: socket2, events: events2, reset: Reset::default(), lost: Arc::default(), pause_sync: None };
         tx2.send(Event::Ready).unwrap();
         assert_eq!(bridge2.next_press(false), Ok(None));
         drop(guard2);
@@ -451,5 +539,33 @@ mod tests {
         tx2.send(Event::Press(Key::Screenshot as u8)).unwrap();
         assert_eq!(bridge2.next_press(false), Ok(None));
         drop(guard);
+    }
+
+    #[test]
+    fn pre_sleep_pause_confirms_invalidated_within_timeout_and_bounds_stall() {
+        let sync = PauseSync::new_active();
+        let before = sync.snapshot_seq();
+        let worker_sync = Arc::clone(&sync);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            worker_sync.notify_invalidated();
+        });
+        assert!(sync.wait_confirmed(before, PRE_SLEEP_PAUSE_CONFIRM_TIMEOUT));
+        handle.join().unwrap();
+
+        // When the guard never replies, wait_confirmed returns false within the bound.
+        let stalled_seq = sync.snapshot_seq();
+        let started = Instant::now();
+        assert!(!sync.wait_confirmed(stalled_seq, Duration::from_millis(25)));
+        assert!(started.elapsed() >= Duration::from_millis(20));
+
+        // Guard exit unblocks waiting immediately.
+        let exit_sync = Arc::clone(&sync);
+        let exit_handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            exit_sync.notify_ended();
+        });
+        assert!(sync.wait_confirmed(stalled_seq, PRE_SLEEP_PAUSE_CONFIRM_TIMEOUT));
+        exit_handle.join().unwrap();
     }
 }

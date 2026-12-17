@@ -805,6 +805,15 @@ struct PadRebindReconciler {
 }
 
 impl PadRebindReconciler {
+    /// Snapshot connected pad bindings right before entering sleep so post-wake
+    /// reconciliation preserves exact player slots across `s2idle`.
+    pub(crate) fn begin_sleep(
+        previous: &[PadSlotBinding],
+        observed: &[PadDeviceSnapshot],
+    ) -> Vec<PadSlotBinding> {
+        assign_pad_slots(previous, observed)
+    }
+
     fn new(now: Instant, pre_sleep_bindings: Vec<PadSlotBinding>) -> Self {
         Self {
             pre_sleep_bindings,
@@ -875,6 +884,116 @@ impl PadRebindReconciler {
     }
 }
 
+/// Read-only post-wake InputPlumber `CompositeDevice0` D-Bus health snapshot.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ControllerDbusHealth {
+    pub enabled: bool,
+    pub intercept_mode: u32,
+    pub target_devices: Vec<String>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ControllerDbusHealth {
+    /// Returns `true` when InputPlumber reports `Enabled == true`,
+    /// `InterceptMode == 0` (not stuck in menu intercept), and at least one
+    /// active gamepad target device.
+    pub(crate) fn is_healthy(&self) -> bool {
+        self.enabled
+            && self.intercept_mode == 0
+            && self.target_devices.iter().any(|path| {
+                path.contains("/target/gamepad") || path.contains("gamepad")
+            })
+    }
+}
+
+/// Strictly read-only post-wake D-Bus health check against InputPlumber
+/// (`Enabled == true`, `InterceptMode == 0`, `TargetDevices` intact).
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) async fn check_inputplumber_wake_health() -> Option<ControllerDbusHealth> {
+    use zbus::{
+        Connection, Proxy,
+        proxy::{CacheProperties, MethodFlags},
+        zvariant::OwnedValue,
+    };
+
+    const BUS: &str = "org.shadowblip.InputPlumber";
+    const DEVICE: &str = "/org/shadowblip/InputPlumber/CompositeDevice0";
+    const COMPOSITE: &str = "org.shadowblip.Input.CompositeDevice";
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let bus = Connection::system().await.ok()?;
+        let dbus = zbus::proxy::Builder::<Proxy>::new(&bus)
+            .destination("org.freedesktop.DBus")
+            .ok()?
+            .path("/org/freedesktop/DBus")
+            .ok()?
+            .interface("org.freedesktop.DBus")
+            .ok()?
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .ok()?;
+        let owner: String = dbus
+            .call_with_flags("GetNameOwner", MethodFlags::NoAutoStart.into(), &(BUS,))
+            .await
+            .ok()??;
+        if !owner.starts_with(':') {
+            return None;
+        }
+        let props = zbus::proxy::Builder::<Proxy>::new(&bus)
+            .destination(owner.as_str())
+            .ok()?
+            .path(DEVICE)
+            .ok()?
+            .interface("org.freedesktop.DBus.Properties")
+            .ok()?
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .ok()?;
+
+        // `Enabled` may not exist on all InputPlumber versions; default true if property is absent.
+        let enabled = match props
+            .call_with_flags::<_, _, OwnedValue>(
+                "Get",
+                MethodFlags::NoAutoStart.into(),
+                &(COMPOSITE, "Enabled"),
+            )
+            .await
+        {
+            Ok(Some(val)) => bool::try_from(val).unwrap_or(true),
+            _ => true,
+        };
+        let intercept_val: OwnedValue = props
+            .call_with_flags(
+                "Get",
+                MethodFlags::NoAutoStart.into(),
+                &(COMPOSITE, "InterceptMode"),
+            )
+            .await
+            .ok()??;
+        let intercept_mode = u32::try_from(intercept_val).ok()?;
+        let targets_val: OwnedValue = props
+            .call_with_flags(
+                "Get",
+                MethodFlags::NoAutoStart.into(),
+                &(COMPOSITE, "TargetDevices"),
+            )
+            .await
+            .ok()??;
+        let target_devices = Vec::<String>::try_from(targets_val).ok()?;
+        Some(ControllerDbusHealth {
+            enabled,
+            intercept_mode,
+            target_devices,
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Stateful suspend/resume recovery coordinator owned by `SteamApp`.
 #[derive(Default, Debug)]
 pub(crate) struct Recovery {
@@ -942,6 +1061,11 @@ impl Recovery {
             pause_network_popups: true,
             display: DisplayRecoveryPlan::before_sleep(),
         }
+    }
+
+    /// Snapshot connected pads right before releasing the `logind` sleep delay inhibitor.
+    pub(crate) fn begin_sleep_pads(&mut self, pads: &[PadDeviceSnapshot]) {
+        self.pad_bindings = PadRebindReconciler::begin_sleep(&self.pad_bindings, pads);
     }
 
     /// Handle `logind` `PrepareForSleep(false)`.
@@ -2046,5 +2170,54 @@ mod tests {
         assert!(recovery.is_destructive_input_suppressed(t2 + Duration::from_millis(100)));
         assert!(!recovery.is_destructive_input_suppressed(t2 + POST_WAKE_INPUT_SETTLE));
         assert_eq!(recovery.dpms_toggles(), 0);
+    }
+
+    #[test]
+    fn controller_dbus_health_and_begin_sleep_snapshot_validate_wake_invariants() {
+        let healthy = ControllerDbusHealth {
+            enabled: true,
+            intercept_mode: 0,
+            target_devices: vec![
+                "/org/shadowblip/InputPlumber/devices/target/gamepad0".into(),
+                "/org/shadowblip/InputPlumber/devices/target/gamepad1".into(),
+            ],
+        };
+        assert!(healthy.is_healthy());
+
+        let stuck_intercept = ControllerDbusHealth {
+            enabled: true,
+            intercept_mode: 3,
+            target_devices: healthy.target_devices.clone(),
+        };
+        assert!(!stuck_intercept.is_healthy());
+
+        let disabled = ControllerDbusHealth {
+            enabled: false,
+            intercept_mode: 0,
+            target_devices: healthy.target_devices.clone(),
+        };
+        assert!(!disabled.is_healthy());
+
+        let missing_gamepad = ControllerDbusHealth {
+            enabled: true,
+            intercept_mode: 0,
+            target_devices: vec!["/org/shadowblip/InputPlumber/devices/target/keyboard0".into()],
+        };
+        assert!(!missing_gamepad.is_healthy());
+
+        let mut recovery = Recovery::default();
+        let pads = vec![PadDeviceSnapshot {
+            device_id: "odin-pad-0".into(),
+            transport: PadTransport::BuiltIn,
+            connected: true,
+        }];
+        recovery.begin_sleep_pads(&pads);
+        let now = Instant::now();
+        let state = big_picture_state(None, true);
+        let _ = recovery.on_wake(now, state, false);
+        let step = recovery
+            .tick_pad_rebind(now, false, false, || pads.clone())
+            .expect("expected settled step");
+        assert!(matches!(step, PadRebindStep::Settled { bindings } if bindings.len() == 1 && bindings[0].slot == 0));
     }
 }

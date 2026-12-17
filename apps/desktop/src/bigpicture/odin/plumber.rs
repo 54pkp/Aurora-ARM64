@@ -3,8 +3,8 @@
 use super::{
     controller_target::{
         ARMADA_CONTROLLER_CONF_PATH, ArmadaControllerTarget, DEFAULT_COMPOSITE_DEVICE_PATH,
-        TargetSwitchGuard, build_set_target_devices_argv, build_set_target_devices_argv_from_slice,
-        read_previous_target_or_default,
+        TargetSwitchGuard, build_set_target_devices_argv_from_slice,
+        build_set_target_devices_argv_preserving_xb360, read_previous_target_or_default,
     },
     gate::{Gate, Step},
 };
@@ -592,6 +592,10 @@ fn spawn_busctl_argv(argv: Vec<String>) {
 /// Apply an InputPlumber v0.83.0 virtual controller target via a custom
 /// dispatcher and return an RAII [`TargetSwitchGuard`] that restores the
 /// previous target (read strictly read-only from `conf_path`) on drop.
+///
+/// When `AURORA_ODIN_SESSION=1` (`--odin-controller-guard` active), `"xb360"`
+/// is preserved in both the switched and restored target lists so `"xb360"` is
+/// never silently dropped from `["deck-uhid", "keyboard", "mouse", "xb360"]`.
 pub(crate) fn apply_virtual_controller_target_with<F>(
     composite_path: &str,
     conf_path: &std::path::Path,
@@ -601,13 +605,16 @@ pub(crate) fn apply_virtual_controller_target_with<F>(
 where
     F: FnMut(Vec<String>) + Send + 'static,
 {
+    let preserve_xb360 = std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1");
     let previous = read_previous_target_or_default(conf_path);
-    let switch_argv = build_set_target_devices_argv(composite_path, target);
+    let switch_argv =
+        build_set_target_devices_argv_preserving_xb360(composite_path, target, preserve_xb360);
     dispatch(switch_argv);
-    TargetSwitchGuard::from_previous_target(
+    TargetSwitchGuard::from_previous_target_preserving_xb360(
         composite_path,
         previous,
         target,
+        preserve_xb360,
         move |path, prev_targets| {
             let restore_argv = build_set_target_devices_argv_from_slice(path, prev_targets);
             dispatch(restore_argv);
@@ -632,6 +639,8 @@ pub(crate) fn apply_virtual_controller_target(
 pub(super) struct Lease {
     bus: Connection,
     unique: String,
+    tag: String,
+    stock: String,
     original: State,
     active: String,
     owns_mode: bool,
@@ -657,6 +666,8 @@ impl Lease {
         Ok(Self {
             bus,
             unique,
+            tag: tag.into(),
+            stock: stock.into(),
             original,
             active,
             owns_mode: false,
@@ -837,6 +848,36 @@ impl Lease {
         Err("profile restoration not confirmed".into())
     }
 
+    /// Re-bind `CompositeDevice0` cleanly after an InputPlumber D-Bus restart or
+    /// target-list refresh across suspend/resume, instead of permanently latching
+    /// failure on `RESYNC`.
+    async fn rebind_after_restart(&mut self) -> Result<()> {
+        let new_owner = owner(&self.bus).await?;
+        let fresh = State::read(&proxy(&self.bus, &new_owner).await?).await?;
+        if fresh.name != self.original.name
+            || fresh.dbus.len() != 1
+            || !fresh.dbus[0].starts_with("/org/shadowblip/InputPlumber/devices/target/dbus")
+        {
+            return Err("controller identity changed after InputPlumber restart".into());
+        }
+        if fresh.eligible(&self.stock) {
+            self.unique = new_owner;
+            self.original = fresh;
+            self.active = temporary(&self.original.yaml, &self.tag)?;
+            self.owns_mode = false;
+            self.attempted = false;
+            self.arm().await?;
+        } else if self.owns(&fresh) && fresh.mode == 0 {
+            self.unique = new_owner;
+            self.original.targets = fresh.targets;
+            self.original.dbus = fresh.dbus;
+            self.owns_mode = false;
+        } else {
+            return Err("menu ownership changed during sleep or InputPlumber restart".into());
+        }
+        Ok(())
+    }
+
     pub(super) async fn run(&mut self, mut channel: UnixStream) -> Result<()> {
         let bus = self.bus.clone();
         let device = Proxy::new(&bus, self.unique.clone(), self.original.dbus[0].clone(), EVENT).await?;
@@ -848,12 +889,59 @@ impl Lease {
         let mut gate = Gate::default();
         let mut paused = false;
         let mut retiring = false;
+        let mut needs_rebind = false;
         let mut cutoff = None;
         loop {
             let next = gate.deadline();
             let step = tokio::select! {
                 biased;
-                _=changes.next()=>return Err("InputPlumber left".into()),
+                change = changes.next() => {
+                    let Some(sig) = change else {
+                        return Err("InputPlumber owner watch ended".into());
+                    };
+                    let body = sig.body();
+                    let (_name, _old_owner, new_owner): (&str, &str, &str) = body.deserialize()?;
+                    gate.invalidate();
+                    self.owns_mode = false;
+                    if new_owner.is_empty() {
+                        // Service stopped (e.g. systemctl restart or sleep bounce);
+                        // wait for new owner or RESYNC to rebind cleanly.
+                        needs_rebind = true;
+                        continue;
+                    }
+                    if new_owner != self.unique || needs_rebind {
+                        let rebind_res = timeout(Duration::from_secs(3), async {
+                            self.rebind_after_restart().await?;
+                            let fresh_device = Proxy::new(
+                                &self.bus,
+                                self.unique.clone(),
+                                self.original.dbus[0].clone(),
+                                EVENT,
+                            )
+                            .await?;
+                            Ok::<_, Box<dyn std::error::Error>>(
+                                fresh_device.receive_signal("InputEvent").await?,
+                            )
+                        })
+                        .await;
+                        match rebind_res {
+                            Ok(Ok(fresh_events)) => {
+                                events = fresh_events;
+                                needs_rebind = false;
+                                eprintln!("aurora-menu-input: rebound to restarted InputPlumber ({new_owner})");
+                            }
+                            Ok(Err(e)) => {
+                                eprintln!("aurora-menu-input: rebind after InputPlumber restart failed: {e}");
+                                needs_rebind = true;
+                            }
+                            Err(_) => {
+                                eprintln!("aurora-menu-input: rebind after InputPlumber restart timed out");
+                                needs_rebind = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 result=channel.read_u8()=>match result{
                     Ok(command @ (PAUSE | RESYNC)) => {
                         // EGL teardown may finish before the closing button
@@ -865,24 +953,41 @@ impl Lease {
                         }
                         gate.invalidate();
                         paused = command == PAUSE;
-                        // Use the existing lease exclusively. No write when
-                        // idle, no re-arm, and never release another owner.
-                        timeout(Duration::from_secs(2), async {
-                            if self.owns_mode {
+                        // Use the existing lease exclusively when healthy; on RESYNC
+                        // after an InputPlumber restart or target refresh, cleanly rebind
+                        // CompositeDevice0 + dbus0 instead of latching permanent failure.
+                        timeout(Duration::from_secs(3), async {
+                            if self.owns_mode && !needs_rebind {
                                 self.capture(false, None).await?;
                                 channel.write_u8(RELEASED).await?;
                             }
                             if !paused {
-                                let current = self.current().await?;
-                                if !self.owns(&current) || current.mode != 0 {
-                                    return Err("menu ownership changed during sleep".into());
+                                let healthy = if needs_rebind {
+                                    false
+                                } else {
+                                    match self.current().await {
+                                        Ok(current) => self.owns(&current) && current.mode == 0,
+                                        Err(_) => false,
+                                    }
+                                };
+                                if !healthy {
+                                    self.rebind_after_restart().await?;
+                                    let fresh_device = Proxy::new(
+                                        &self.bus,
+                                        self.unique.clone(),
+                                        self.original.dbus[0].clone(),
+                                        EVENT,
+                                    )
+                                    .await?;
+                                    events = fresh_device.receive_signal("InputEvent").await?;
+                                    needs_rebind = false;
                                 }
                                 // The reply and InputEvent share one bus
                                 // sequence. Ignore signals queued before it.
                                 let reply = d.call_method("GetNameOwner", &(BUS,)).await?;
                                 if reply.header().sender().map(|s| s.as_str()) != Some("org.freedesktop.DBus")
                                     || reply.body().deserialize::<String>()? != self.unique {
-                                    return Err("InputPlumber owner changed during sleep".into());
+                                    return Err("InputPlumber owner changed during resync".into());
                                 }
                                 cutoff = Some(reply.recv_position());
                             }

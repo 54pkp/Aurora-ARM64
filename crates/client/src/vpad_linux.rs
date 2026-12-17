@@ -147,6 +147,13 @@ impl VirtualXboxPad {
         self.previous = Some(state);
         Ok(())
     }
+    /// Force-write a complete neutral state (all buttons released, all sticks and
+    /// triggers centered/zeroed) to `/dev/uinput`, bypassing the delta cache so
+    /// no button or axis stays stuck across suspend/resume boundaries.
+    pub fn flush_neutral(&mut self) -> Result<(), String> {
+        self.previous = None;
+        self.update(VirtualPadState::default())
+    }
     pub fn poll_rumble(&mut self) -> Option<(u16, u16)> {
         let fd = self.file.as_raw_fd();
         for _ in 0..32 {

@@ -1,13 +1,17 @@
 //! Short-lived setup, then one blocking wait for Aurora's exit or a stop signal.
 //! This is a separate process launched immediately before the shell execs Aurora.
 
-use futures_util::future::{try_join, try_join_all};
+use futures_util::{
+    StreamExt,
+    future::{try_join, try_join_all},
+};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::{fs::MetadataExt, process::parent_id};
 use std::path::Path;
 use std::time::Duration;
+use tokio::io::unix::AsyncFd;
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::{sleep, timeout};
 use zbus::{Connection, Proxy, proxy::MethodFlags, zvariant::OwnedValue};
@@ -18,6 +22,9 @@ const SERVICE: &str = "org.shadowblip.InputPlumber";
 const DEVICE: &str = "/org/shadowblip/InputPlumber/CompositeDevice0";
 const COMPOSITE: &str = "org.shadowblip.Input.CompositeDevice";
 const TARGET: &str = "org.shadowblip.Input.Target";
+const LOGIN_BUS: &str = "org.freedesktop.login1";
+const LOGIN_PATH: &str = "/org/freedesktop/login1";
+const LOGIN_MANAGER: &str = "org.freedesktop.login1.Manager";
 const ORIGINAL: [&str; 3] = ["deck-uhid", "keyboard", "mouse"];
 const AUGMENTED: [&str; 4] = ["deck-uhid", "keyboard", "mouse", "xb360"];
 /// Short bounded backoff when waiting for the parent shell to finish `exec`ing Aurora.
@@ -83,9 +90,177 @@ fn guard() -> Result<()> {
             Activation::Confirmed(_) => {}
         }
         eprintln!("aurora-pad: temporary xb360 target active");
-        watch.stopped(-1)?;
+        if let Err(e) = rt.block_on(watch_and_reconcile(&watch, &mut session)) {
+            eprintln!("aurora-pad: wake/restart watcher exited ({e}); falling back to blocking wait");
+            watch.stopped(-1)?;
+        }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconcilePlan {
+    ReapplyXb360,
+    RefreshOwner,
+    NoOp,
+}
+
+fn plan_wake_or_restart_reconcile(
+    previous_owner: &str,
+    current: &Controller,
+) -> ReconcilePlan {
+    if current.matches(&ORIGINAL) {
+        ReconcilePlan::ReapplyXb360
+    } else if current.matches(&AUGMENTED) && current.owner != previous_owner {
+        ReconcilePlan::RefreshOwner
+    } else {
+        ReconcilePlan::NoOp
+    }
+}
+
+async fn reconcile_after_event(
+    watch: &Watch,
+    session: &mut Session<'_>,
+    reason: &str,
+    clear_intercept: bool,
+) {
+    let Ok(Ok(Some(current))) = timeout(
+        Duration::from_secs(3),
+        Controller::read_when_ready(READ_READY_BACKOFF_MS, || watch.stopped(0), Controller::read),
+    )
+    .await
+    else {
+        return;
+    };
+    match plan_wake_or_restart_reconcile(&session.original.owner, &current) {
+        ReconcilePlan::ReapplyXb360 => {
+            if let Ok(Ok(())) = timeout(Duration::from_secs(5), current.add_xbox()).await {
+                if let Ok(Ok(Activation::Confirmed(confirmed))) =
+                    timeout(Duration::from_secs(3), current.confirm(watch)).await
+                {
+                    eprintln!("aurora-pad: re-applied xb360 target after {reason}");
+                    session.original = current;
+                    session.activation = Activation::Confirmed(confirmed);
+                    let _ = timeout(
+                        Duration::from_secs(2),
+                        session.original.ensure_intercept_clear(),
+                    )
+                    .await;
+                }
+            }
+        }
+        ReconcilePlan::RefreshOwner => {
+            eprintln!("aurora-pad: refreshed InputPlumber owner after {reason}");
+            session.original.owner = current.owner.clone();
+            session.activation = Activation::Confirmed(current);
+            if clear_intercept {
+                let _ = timeout(
+                    Duration::from_secs(2),
+                    session.original.ensure_intercept_clear(),
+                )
+                .await;
+            }
+        }
+        ReconcilePlan::NoOp => {
+            if clear_intercept && current.matches(&AUGMENTED) {
+                let _ = timeout(Duration::from_secs(2), current.ensure_intercept_clear()).await;
+            }
+        }
+    }
+}
+
+/// Multiplex parent-exit `pidfd` + signal `signalfd` with system D-Bus
+/// `PrepareForSleep(false)` and `NameOwnerChanged(org.shadowblip.InputPlumber)`
+/// so waking from `s2idle` or restarting `inputplumber.service` immediately
+/// re-applies healthy `AUGMENTED` (`xb360`) targets and clears stuck intercept state.
+async fn watch_and_reconcile(watch: &Watch, session: &mut Session<'_>) -> Result<()> {
+    let parent_fd = AsyncFd::new(&watch.parent)?;
+    let signal_fd = AsyncFd::new(&watch.signals)?;
+    let mut backoff = Duration::from_secs(1);
+
+    loop {
+        if watch.stopped(0)? {
+            return Ok(());
+        }
+        let bus = match timeout(Duration::from_secs(3), Connection::system()).await {
+            Ok(Ok(b)) => b,
+            _ => {
+                tokio::select! {
+                    biased;
+                    _ = parent_fd.readable() => return Ok(()),
+                    _ = signal_fd.readable() => return Ok(()),
+                    _ = sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(15));
+                continue;
+            }
+        };
+        let Ok(dbus) =
+            Proxy::new(&bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
+                .await
+        else {
+            tokio::select! {
+                biased;
+                _ = parent_fd.readable() => return Ok(()),
+                _ = signal_fd.readable() => return Ok(()),
+                _ = sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(15));
+            continue;
+        };
+        let Ok(mut owner_changes) = dbus
+            .receive_signal_with_args("NameOwnerChanged", &[(0, SERVICE)])
+            .await
+        else {
+            tokio::select! {
+                biased;
+                _ = parent_fd.readable() => return Ok(()),
+                _ = signal_fd.readable() => return Ok(()),
+                _ = sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(15));
+            continue;
+        };
+        let mut sleep_signals = match Proxy::new(&bus, LOGIN_BUS, LOGIN_PATH, LOGIN_MANAGER).await {
+            Ok(login) => login.receive_signal("PrepareForSleep").await.ok(),
+            Err(_) => None,
+        };
+        backoff = Duration::from_secs(1);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = parent_fd.readable() => return Ok(()),
+                _ = signal_fd.readable() => return Ok(()),
+                change = owner_changes.next() => {
+                    let Some(sig) = change else {
+                        break;
+                    };
+                    let body = sig.body();
+                    if let Ok((_name, _old_owner, new_owner)) =
+                        body.deserialize::<(String, String, String)>()
+                        && !new_owner.is_empty()
+                    {
+                        reconcile_after_event(watch, session, "InputPlumber restart", true).await;
+                    }
+                }
+                sleep_ev = async {
+                    match sleep_signals.as_mut() {
+                        Some(stream) => stream.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(sig) = sleep_ev else {
+                        sleep_signals = None;
+                        continue;
+                    };
+                    if let Ok(false) = sig.body().deserialize::<bool>() {
+                        reconcile_after_event(watch, session, "PrepareForSleep(false)", false).await;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Poll for the parent shell to finish `exec`ing Aurora without an unconditional sleep.
@@ -307,6 +482,16 @@ impl Controller {
         targets.push("xb360".into());
         self.set(&targets).await
     }
+
+    async fn ensure_intercept_clear(&self) -> Result<()> {
+        let bus = Connection::system().await?;
+        let pad = Proxy::new(&bus, self.owner.as_str(), DEVICE, COMPOSITE).await?;
+        let mode: u32 = pad.get_property("InterceptMode").await?;
+        if mode != 0 {
+            pad.set_property("InterceptMode", 0u32).await?;
+        }
+        Ok(())
+    }
 }
 
 enum Activation {
@@ -418,7 +603,7 @@ impl Watch {
             if libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0 {
                 return Err(io::Error::last_os_error());
             }
-            let fd = libc::signalfd(-1, &mask, libc::SFD_CLOEXEC);
+            let fd = libc::signalfd(-1, &mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -426,6 +611,10 @@ impl Watch {
             let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0) as libc::c_int;
             if fd < 0 {
                 return Err(io::Error::last_os_error());
+            }
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
             }
             Ok(Self { parent: OwnedFd::from_raw_fd(fd), signals })
         }
@@ -718,5 +907,33 @@ mod tests {
             .block_on(original.confirm_with(&[0, 1], || Ok(true), || async { Ok(odin(&AUGMENTED)) }))
             .unwrap();
         assert!(matches!(act, Activation::Pending));
+    }
+
+    #[test]
+    fn wake_and_restart_reconcile_plan_reapplies_dropped_xb360_and_refreshes_owner() {
+        let dropped = odin(&ORIGINAL);
+        assert_eq!(
+            plan_wake_or_restart_reconcile(":1.10", &dropped),
+            ReconcilePlan::ReapplyXb360
+        );
+
+        let healthy_same_owner = odin(&AUGMENTED);
+        assert_eq!(
+            plan_wake_or_restart_reconcile(":1.10", &healthy_same_owner),
+            ReconcilePlan::NoOp
+        );
+
+        let mut healthy_new_owner = odin(&AUGMENTED);
+        healthy_new_owner.owner = ":1.99".into();
+        assert_eq!(
+            plan_wake_or_restart_reconcile(":1.10", &healthy_new_owner),
+            ReconcilePlan::RefreshOwner
+        );
+
+        let custom = odin(&["ds5", "keyboard", "mouse"]);
+        assert_eq!(
+            plan_wake_or_restart_reconcile(":1.10", &custom),
+            ReconcilePlan::NoOp
+        );
     }
 }
