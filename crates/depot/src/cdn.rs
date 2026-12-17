@@ -10,16 +10,137 @@ use crate::{Error, Result};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HttpsSupport {
+    #[default]
+    Mandatory,
+    Optional,
+    Unavailable,
+}
+
+impl HttpsSupport {
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("mandatory") {
+            Self::Mandatory
+        } else if trimmed.eq_ignore_ascii_case("optional") || trimmed.is_empty() {
+            Self::Optional
+        } else {
+            Self::Unavailable
+        }
+    }
+
+    pub fn supports_https(self) -> bool {
+        matches!(self, Self::Mandatory | Self::Optional)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServerType {
+    #[default]
+    SteamCache,
+    Cdn,
+    OpenCache,
+}
+
+impl ServerType {
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.eq_ignore_ascii_case("SteamCache") {
+            Some(Self::SteamCache)
+        } else if raw.eq_ignore_ascii_case("CDN") {
+            Some(Self::Cdn)
+        } else if raw.eq_ignore_ascii_case("OpenCache") {
+            Some(Self::OpenCache)
+        } else {
+            None
+        }
+    }
+}
+
+/// Proxy configuration passed from `crates/client` into [`Cdn::with_proxy`] so
+/// CDN HTTP(S) traffic shares the exact egress path as the Steam CM socket.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ProxyConfig {
+    /// Inherit system proxy environment (`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`).
+    #[default]
+    System,
+    /// Connect directly without any proxy (ignoring ambient environment variables).
+    Direct,
+    /// Route all CDN traffic through an explicit proxy URL (e.g. `http://127.0.0.1:7890`).
+    Url(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct Server {
+    /// Canonical server host (`server.host` from `GetServersForSteamPipe#1`).
+    /// Used for `GetCDNAuthToken#1` `host_name` and HTTP connect target.
     pub host: String,
+    /// Virtual host (`server.vhost`, defaults to `host` when empty).
+    /// Used as the HTTP `Host` header and HTTPS SNI/authority when distinct from `host`.
+    pub vhost: String,
+    /// Convenience flag kept aligned with `https_support.supports_https()`.
     pub https: bool,
+    pub https_support: HttpsSupport,
+    pub server_type: ServerType,
+    pub priority_class: u32,
     /// Steam's reported load (lower is better).
     pub load: f32,
+    pub weighted_load: f32,
+    pub allowed_app_ids: Vec<u32>,
+    pub cell_id: u32,
+    pub use_as_proxy: bool,
+}
+
+impl Server {
+    pub fn simple(host: impl Into<String>, https: bool, load: f32) -> Self {
+        let host = host.into();
+        let https_support = if https { HttpsSupport::Optional } else { HttpsSupport::Unavailable };
+        Self {
+            vhost: host.clone(),
+            host,
+            https,
+            https_support,
+            server_type: ServerType::SteamCache,
+            priority_class: 0,
+            load,
+            weighted_load: load,
+            allowed_app_ids: Vec::new(),
+            cell_id: 0,
+            use_as_proxy: false,
+        }
+    }
+
+    pub fn effective_vhost(&self) -> &str {
+        if self.vhost.is_empty() {
+            &self.host
+        } else {
+            &self.vhost
+        }
+    }
+
+    pub fn auth_host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn scheme(&self) -> &'static str {
+        if self.https && self.https_support.supports_https() {
+            "https"
+        } else {
+            "http"
+        }
+    }
+
+    pub fn effective_load(&self) -> f32 {
+        if self.weighted_load > 0.0 {
+            self.weighted_load
+        } else {
+            self.load
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,19 +160,25 @@ pub trait AuthTokenProvider: Send + Sync {
 #[derive(Debug, Clone)]
 struct CachedToken {
     query: String,
-    expiration_time: Option<u32>,
+    expires_at: Option<Instant>,
+    generation: u64,
 }
 
 impl CachedToken {
     fn is_expired(&self) -> bool {
-        let Some(exp) = self.expiration_time.filter(|&t| t > 0) else {
-            return false;
-        };
-        let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-            return false;
-        };
-        now.as_secs() >= (exp as u64).saturating_sub(30)
+        self.expires_at.is_some_and(|exp| Instant::now() >= exp)
     }
+}
+
+fn compute_monotonic_expiry(expiration_time: Option<u32>) -> Option<Instant> {
+    let exp = expiration_time.filter(|&t| t > 0)? as u64;
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let raw_ttl = exp.saturating_sub(now_unix).saturating_sub(30);
+    let clamped_ttl = raw_ttl.clamp(60, 86_400);
+    Some(Instant::now() + Duration::from_secs(clamped_ttl))
 }
 
 pub struct Cdn {
@@ -59,14 +186,17 @@ pub struct Cdn {
     /// Servers best-first, with their average download speed in bytes/s
     /// (0 until measured); reordered as we learn which are fast.
     servers: Mutex<Vec<(Server, f64)>>,
+    preferred_host: Option<String>,
     requests: AtomicUsize,
     auth: Option<Arc<dyn AuthTokenProvider>>,
     tokens: Mutex<HashMap<(u32, String), CachedToken>>,
+    token_locks: Mutex<HashMap<(u32, String), Arc<tokio::sync::Mutex<()>>>>,
+    token_gen: AtomicU64,
     /// Per-`(depot, host)` cooldown after HTTP 401/403 persists past a fresh
     /// auth-token refresh, preventing tight retry loops against a broken edge.
     auth_cooldown: Mutex<HashMap<(u32, String), Instant>>,
     #[cfg(test)]
-    scheme: &'static str,
+    force_http_for_test: bool,
     #[cfg(test)]
     retry_backoff: Duration,
     #[cfg(test)]
@@ -139,40 +269,106 @@ fn format_auth_query(token: &str) -> Option<String> {
     }
 }
 
+fn build_http_client(proxy: &ProxyConfig) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .user_agent("Valve/Steam HTTP Client 1.0")
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(32)
+        // Downloads spread over many connections; HTTP/2 would put them
+        // all on one.
+        .http1_only()
+        // Allow HTTP only when explicitly selected for `https_support="unavailable"`
+        // cells, and strictly forbid HTTPS -> HTTP downgrade redirects.
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            let was_https = attempt.previous().iter().any(|u| u.scheme() == "https");
+            if was_https && attempt.url().scheme() != "https" {
+                return attempt.error("refusing HTTPS to HTTP downgrade redirect");
+            }
+            attempt.follow()
+        }));
+
+    builder = match proxy {
+        ProxyConfig::System => builder,
+        ProxyConfig::Direct => builder.no_proxy(),
+        ProxyConfig::Url(raw) => match reqwest::Proxy::all(raw) {
+            Ok(p) => builder.no_proxy().proxy(p),
+            Err(_) => {
+                tracing::warn!("invalid CDN proxy URL configured; falling back to direct");
+                builder.no_proxy()
+            }
+        },
+    };
+
+    builder.build().expect("http client")
+}
+
+fn sort_servers(servers: &mut [(Server, f64)]) {
+    servers.sort_by(|a, b| {
+        a.0.priority_class
+            .cmp(&b.0.priority_class)
+            .then_with(|| {
+                let a_https = a.0.https && a.0.https_support.supports_https();
+                let b_https = b.0.https && b.0.https_support.supports_https();
+                b_https.cmp(&a_https)
+            })
+            .then_with(|| a.0.effective_load().total_cmp(&b.0.effective_load()))
+    });
+}
+
 impl Cdn {
     pub fn new(servers: Vec<Server>) -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent("Valve/Steam HTTP Client 1.0")
-            .connect_timeout(Duration::from_secs(5))
-            .read_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(32)
-            .https_only(true)
-            // Downloads spread over many connections; HTTP/2 would put them
-            // all on one.
-            .http1_only()
-            .build()
-            .expect("http client");
+        let http = build_http_client(&ProxyConfig::System);
         let mut s: Vec<(Server, f64)> = servers
             .into_iter()
-            .filter(|s| s.https && valid_host(&s.host))
+            .filter(|s| {
+                !s.use_as_proxy
+                    && valid_host(&s.host)
+                    && (s.vhost.is_empty() || valid_host(&s.vhost))
+            })
             .map(|s| (s, 0.0))
             .collect();
-        s.sort_by(|a, b| a.0.load.total_cmp(&b.0.load));
+        sort_servers(&mut s);
         Self {
             http,
             servers: Mutex::new(s),
+            preferred_host: None,
             requests: AtomicUsize::new(0),
             auth: None,
             tokens: Mutex::new(HashMap::new()),
+            token_locks: Mutex::new(HashMap::new()),
+            token_gen: AtomicU64::new(0),
             auth_cooldown: Mutex::new(HashMap::new()),
             #[cfg(test)]
-            scheme: "https",
+            force_http_for_test: false,
             #[cfg(test)]
             retry_backoff: Duration::from_millis(250),
             #[cfg(test)]
             auth_cooldown_duration: AUTH_COOLDOWN,
         }
+    }
+
+    pub fn with_proxy(mut self, proxy: ProxyConfig) -> Self {
+        self.http = build_http_client(&proxy);
+        self
+    }
+
+    pub fn with_preferred_host(mut self, host: impl Into<String>) -> Self {
+        let host = host.into();
+        if valid_host(&host) {
+            let mut servers = lock_unpoisoned(&self.servers);
+            if let Some(pos) = servers.iter().position(|(s, _)| s.host == host || s.effective_vhost() == host) {
+                let entry = servers.remove(pos);
+                servers.insert(0, entry);
+            }
+            drop(servers);
+            self.preferred_host = Some(host);
+        }
+        self
     }
 
     pub fn with_auth_provider(mut self, provider: Arc<dyn AuthTokenProvider>) -> Self {
@@ -182,42 +378,41 @@ impl Cdn {
 
     #[cfg(test)]
     fn new_http_for_test(servers: Vec<Server>) -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent("Valve/Steam HTTP Client 1.0")
-            .connect_timeout(Duration::from_secs(5))
-            .read_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(60))
-            .http1_only()
-            .build()
-            .expect("http client");
+        let http = build_http_client(&ProxyConfig::Direct);
         let mut s: Vec<(Server, f64)> = servers
             .into_iter()
-            .filter(|s| valid_host(&s.host))
+            .filter(|s| {
+                !s.use_as_proxy
+                    && valid_host(&s.host)
+                    && (s.vhost.is_empty() || valid_host(&s.vhost))
+            })
             .map(|s| (s, 0.0))
             .collect();
-        s.sort_by(|a, b| a.0.load.total_cmp(&b.0.load));
+        sort_servers(&mut s);
         Self {
             http,
             servers: Mutex::new(s),
+            preferred_host: None,
             requests: AtomicUsize::new(0),
             auth: None,
             tokens: Mutex::new(HashMap::new()),
+            token_locks: Mutex::new(HashMap::new()),
+            token_gen: AtomicU64::new(0),
             auth_cooldown: Mutex::new(HashMap::new()),
-            scheme: "http",
+            force_http_for_test: true,
             retry_backoff: Duration::ZERO,
             auth_cooldown_duration: AUTH_COOLDOWN,
         }
     }
 
-    fn scheme(&self) -> &'static str {
+    fn scheme_for(&self, server: &Server) -> &'static str {
         #[cfg(test)]
         {
-            self.scheme
+            if self.force_http_for_test {
+                return "http";
+            }
         }
-        #[cfg(not(test))]
-        {
-            "https"
-        }
+        server.scheme()
     }
 
     fn retry_delay(&self, attempt: usize) -> Duration {
@@ -231,10 +426,28 @@ impl Cdn {
         }
     }
 
-    fn build_url(&self, host: &str, path: &str, auth_query: Option<&str>) -> String {
-        match auth_query {
-            Some(query) => format!("{}://{}{}{}", self.scheme(), host, path, query),
-            None => format!("{}://{}{}", self.scheme(), host, path),
+    fn build_request(
+        &self,
+        method: reqwest::Method,
+        server: &Server,
+        path: &str,
+        auth_query: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let scheme = self.scheme_for(server);
+        let url_host = if scheme == "https" {
+            server.effective_vhost()
+        } else {
+            &server.host
+        };
+        let url = match auth_query {
+            Some(query) => format!("{scheme}://{url_host}{path}{query}"),
+            None => format!("{scheme}://{url_host}{path}"),
+        };
+        let req = self.http.request(method, &url);
+        if scheme == "http" && !server.vhost.is_empty() && server.vhost != server.host {
+            req.header(reqwest::header::HOST, &server.vhost)
+        } else {
+            req
         }
     }
 
@@ -275,42 +488,85 @@ impl Cdn {
         lock_unpoisoned(&self.auth_cooldown).remove(&(depot, host.to_string()));
     }
 
-    fn invalidate_token(&self, depot: u32, host: &str) {
-        lock_unpoisoned(&self.tokens).remove(&(depot, host.to_string()));
+    fn invalidate_token_if_gen(&self, depot: u32, host: &str, expected_gen: u64) {
+        let mut tokens = lock_unpoisoned(&self.tokens);
+        let key = (depot, host.to_string());
+        if tokens.get(&key).is_some_and(|entry| entry.generation == expected_gen) {
+            tokens.remove(&key);
+        }
     }
 
-    fn cached_token(&self, depot: u32, host: &str) -> Option<String> {
+    fn cached_token_entry(&self, depot: u32, host: &str) -> Option<(String, u64)> {
         let mut tokens = lock_unpoisoned(&self.tokens);
         let key = (depot, host.to_string());
         if let Some(entry) = tokens.get(&key) {
             if !entry.is_expired() {
-                return Some(entry.query.clone());
+                return Some((entry.query.clone(), entry.generation));
             }
             tokens.remove(&key);
         }
         None
     }
 
-    async fn refresh_token(&self, depot: u32, host: &str, previous: Option<&str>) -> Option<String> {
+    #[cfg(test)]
+    fn cached_token(&self, depot: u32, host: &str) -> Option<String> {
+        self.cached_token_entry(depot, host).map(|(q, _)| q)
+    }
+
+    fn token_singleflight_lock(&self, depot: u32, host: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = lock_unpoisoned(&self.token_locks);
+        locks
+            .entry((depot, host.to_string()))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Per-`(depot, host)` singleflight token refresh: concurrent workers that
+    /// hit 401/403 on the same generation serialize here; only the first worker
+    /// calls `GetCDNAuthToken#1`, and waiting workers adopt the fresh token
+    /// without evicting it.
+    async fn refresh_token_singleflight(
+        &self,
+        depot: u32,
+        host: &str,
+        failed_query: Option<&str>,
+        failed_gen: u64,
+    ) -> Option<(String, u64)> {
         let provider = self.auth.as_ref()?;
+        let lock = self.token_singleflight_lock(depot, host);
+        let _guard = lock.lock().await;
+
+        // If another worker already stored a newer token while we waited, adopt it.
+        if let Some((current_query, current_gen)) = self.cached_token_entry(depot, host) {
+            if current_gen != failed_gen && failed_query != Some(current_query.as_str()) {
+                return Some((current_query, current_gen));
+            }
+        }
+
         match provider.token(depot, host).await {
             Ok(Some(auth)) => {
                 let query = format_auth_query(&auth.token)?;
+                let generation = self.token_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                let expires_at = compute_monotonic_expiry(auth.expiration_time);
                 {
                     let mut tokens = lock_unpoisoned(&self.tokens);
                     tokens.insert(
                         (depot, host.to_string()),
-                        CachedToken { query: query.clone(), expiration_time: auth.expiration_time },
+                        CachedToken {
+                            query: query.clone(),
+                            expires_at,
+                            generation,
+                        },
                     );
                 }
-                if previous == Some(query.as_str()) {
+                if failed_query == Some(query.as_str()) {
                     None
                 } else {
-                    Some(query)
+                    Some((query, generation))
                 }
             }
             Ok(None) => {
-                self.invalidate_token(depot, host);
+                self.invalidate_token_if_gen(depot, host, failed_gen);
                 None
             }
             Err(e) => {
@@ -328,19 +584,43 @@ impl Cdn {
     /// Starting order: the servers that answer a tiny request quickest first
     /// (Steam just takes the directory's order). Download speed takes over
     /// once chunks arrive (see [`Cdn::record`]).
+    ///
+    /// Rejects HTTP 401/403 and 5xx edges so fast-rejecting edges are never
+    /// promoted to rank #1, and preserves any user-pinned `preferred_host` at
+    /// index 0.
     pub async fn rank(&self) {
-        let list: Vec<Server> = lock_unpoisoned(&self.servers).iter().take(8).map(|s| s.0.clone()).collect();
-        let scheme = self.scheme();
+        let pinned_first = {
+            let servers = lock_unpoisoned(&self.servers);
+            self.preferred_host.as_ref().is_some_and(|pref| {
+                servers
+                    .first()
+                    .is_some_and(|(s, _)| s.host == *pref || s.effective_vhost() == *pref)
+            })
+        };
+        let skip = usize::from(pinned_first);
+        let list: Vec<Server> = lock_unpoisoned(&self.servers)
+            .iter()
+            .skip(skip)
+            .take(8)
+            .map(|s| s.0.clone())
+            .collect();
         let mut timed: Vec<(Server, f64)> = futures_util::future::join_all(list.into_iter().map(|s| {
-            let http = self.http.clone();
+            let req = self.build_request(reqwest::Method::HEAD, &s, "/", None);
             async move {
-                let url = format!("{scheme}://{}/", s.host);
                 let start = Instant::now();
-                let ok = matches!(
-                    tokio::time::timeout(Duration::from_secs(3), http.head(&url).send()).await,
-                    Ok(Ok(_))
-                );
-                let ms = if ok { start.elapsed().as_secs_f64() * 1000.0 } else { 10_000.0 };
+                let ms = match tokio::time::timeout(Duration::from_secs(3), req.send()).await {
+                    Ok(Ok(resp)) => {
+                        let st = resp.status();
+                        if st.is_success() || st == reqwest::StatusCode::NOT_FOUND {
+                            start.elapsed().as_secs_f64() * 1000.0
+                        } else if access_denied(Some(st)) {
+                            20_000.0
+                        } else {
+                            15_000.0
+                        }
+                    }
+                    _ => 10_000.0,
+                };
                 (s, ms)
             }
         }))
@@ -349,7 +629,18 @@ impl Cdn {
             timed.sort_by(|a, b| a.1.total_cmp(&b.1));
             tracing::info!("fastest content server: {} ({:.0} ms)", timed[0].0.host, timed[0].1);
             let mut servers = lock_unpoisoned(&self.servers);
-            let rest: Vec<(Server, f64)> = servers.drain(..).filter(|s| !timed.iter().any(|t| t.0.host == s.0.host)).collect();
+            let pinned = if pinned_first && !servers.is_empty() {
+                Some(servers.remove(0))
+            } else {
+                None
+            };
+            let rest: Vec<(Server, f64)> = servers
+                .drain(..)
+                .filter(|s| !timed.iter().any(|t| t.0.host == s.0.host))
+                .collect();
+            if let Some(p) = pinned {
+                servers.push(p);
+            }
             // Only an order: speeds start unmeasured.
             servers.extend(timed.into_iter().map(|(s, _)| (s, 0.0)));
             servers.extend(rest);
@@ -375,7 +666,7 @@ impl Cdn {
         if servers.is_empty() {
             return Err(Error::NoServers);
         }
-        let is_healthy = |s: &Server| !cooled_down.contains(&s.host);
+        let is_healthy = |s: &Server| !cooled_down.contains(s.auth_host());
         if attempt > 0 {
             if !tried.is_empty() {
                 if let Some((s, _)) = servers
@@ -465,12 +756,16 @@ impl Cdn {
         for attempt in 0..max_attempts {
             let s = self.pick_unvisited(depot, attempt, &tried)?;
             tried.push(s.host.clone());
+            let auth_host = s.auth_host();
             let mut refreshed_token = false;
-            let mut auth_query = self.cached_token(depot, &s.host);
+            let (mut auth_query, mut token_gen) = match self.cached_token_entry(depot, auth_host) {
+                Some((q, g)) => (Some(q), g),
+                None => (None, 0),
+            };
             let (server_err, immediate_failover) = loop {
-                let url = self.build_url(&s.host, path, auth_query.as_deref());
+                let req = self.build_request(reqwest::Method::GET, &s, path, auth_query.as_deref());
                 let start = Instant::now();
-                match self.http.get(&url).send().await.and_then(|r| r.error_for_status()) {
+                match req.send().await.and_then(|r| r.error_for_status()) {
                     Ok(mut r) => {
                         if r.content_length().is_some_and(|n| n > max_bytes as u64) {
                             return Err(Error::Format(format!("CDN response exceeds {} byte limit", max_bytes)));
@@ -496,7 +791,7 @@ impl Cdn {
                         if let Some(e) = stream_err {
                             break (e, false);
                         } else {
-                            self.clear_auth_cooldown(depot, &s.host);
+                            self.clear_auth_cooldown(depot, auth_host);
                             self.record(&s.host, buf.len(), start.elapsed());
                             return Ok(buf);
                         }
@@ -505,15 +800,26 @@ impl Cdn {
                         if access_denied(e.status()) {
                             if !refreshed_token {
                                 refreshed_token = true;
-                                self.invalidate_token(depot, &s.host);
-                                if let Some(fresh) = self.refresh_token(depot, &s.host, auth_query.as_deref()).await {
+                                if let Some((fresh, fresh_gen)) = self
+                                    .refresh_token_singleflight(depot, auth_host, auth_query.as_deref(), token_gen)
+                                    .await
+                                {
                                     auth_query = Some(fresh);
+                                    token_gen = fresh_gen;
                                     continue;
                                 }
                             }
-                            self.invalidate_token(depot, &s.host);
-                            self.mark_auth_cooldown(depot, &s.host);
-                            tracing::warn!(depot, host = %s.host, "{CDN_AUTH_EXPIRED_NOTICE}");
+                            self.invalidate_token_if_gen(depot, auth_host, token_gen);
+                            self.mark_auth_cooldown(depot, auth_host);
+                            tracing::warn!(
+                                depot,
+                                host = %s.host,
+                                vhost = %s.effective_vhost(),
+                                cell_id = s.cell_id,
+                                status = ?e.status().map(|c| c.as_u16()),
+                                has_token = auth_query.is_some(),
+                                "{CDN_AUTH_EXPIRED_NOTICE}"
+                            );
                             break (http_error(e), true);
                         }
                         break (http_error(e), false);
@@ -530,11 +836,10 @@ impl Cdn {
     }
 
     pub async fn manifest(&self, depot: u32, gid: u64, request_code: u64) -> Result<Vec<u8>> {
-        let path = if request_code > 0 {
-            format!("/depot/{depot}/manifest/{gid}/5/{request_code}")
-        } else {
-            format!("/depot/{depot}/manifest/{gid}/5")
-        };
+        if request_code == 0 {
+            return Err(Error::ManifestRequestCodeDenied { depot, gid, eresult: 0 });
+        }
+        let path = format!("/depot/{depot}/manifest/{gid}/5/{request_code}");
         self.get(depot, &path, Self::MAX_MANIFEST_BYTES).await
     }
 
@@ -657,7 +962,7 @@ mod tests {
             token: "st=good-token&e=9999999999".into(),
             expiration_time: None,
         })]);
-        let cdn = Cdn::new_http_for_test(vec![Server { host, https: true, load: 0.0 }])
+        let cdn = Cdn::new_http_for_test(vec![Server::simple(host, true, 0.0)])
             .with_auth_provider(auth.clone());
 
         let first = cdn.manifest(100, 200, 300).await.unwrap();
@@ -686,8 +991,8 @@ mod tests {
             expiration_time: None,
         })]);
         let cdn = Cdn::new_http_for_test(vec![
-            Server { host: bad_host.clone(), https: true, load: 0.0 },
-            Server { host: good_host.clone(), https: true, load: 10.0 },
+            Server::simple(bad_host.clone(), true, 0.0),
+            Server::simple(good_host.clone(), true, 10.0),
         ])
         .with_auth_provider(auth.clone());
 
@@ -707,8 +1012,8 @@ mod tests {
             Some(AuthToken { token: "?st=secret-token-2".into(), expiration_time: None }),
         ]);
         let cdn = Cdn::new_http_for_test(vec![
-            Server { host: host1.clone(), https: true, load: 0.0 },
-            Server { host: host2.clone(), https: true, load: 1.0 },
+            Server::simple(host1.clone(), true, 0.0),
+            Server::simple(host2.clone(), true, 1.0),
         ])
         .with_auth_provider(auth);
 
@@ -721,7 +1026,7 @@ mod tests {
     }
 
     fn cdn(hosts: &[&str]) -> Cdn {
-        Cdn::new(hosts.iter().map(|h| Server { host: h.to_string(), https: true, load: 0.0 }).collect())
+        Cdn::new(hosts.iter().map(|h| Server::simple(*h, true, 0.0)).collect())
     }
 
     #[test]
@@ -746,17 +1051,31 @@ mod tests {
     }
 
     #[test]
-    fn filters_out_plaintext_http_servers() {
+    fn prefers_https_and_allows_http_only_fallback() {
         let c = Cdn::new(vec![
-            Server { host: "plain.example.com".into(), https: false, load: 0.0 },
-            Server { host: "tls.example.com".into(), https: true, load: 50.0 },
+            Server::simple("plain.example.com", false, 0.0),
+            Server::simple("tls.example.com", true, 50.0),
         ]);
-        assert_eq!(c.server_count(), 1);
-        assert_eq!(c.pick(0).unwrap().host, "tls.example.com");
+        assert_eq!(c.server_count(), 2);
+        // HTTPS server is ordered before HTTP-only even with higher load.
+        assert_eq!(c.servers.lock().unwrap()[0].0.host, "tls.example.com");
+        assert_eq!(c.servers.lock().unwrap()[0].0.scheme(), "https");
+        assert_eq!(c.servers.lock().unwrap()[1].0.host, "plain.example.com");
+        assert_eq!(c.servers.lock().unwrap()[1].0.scheme(), "http");
 
-        let only_http = Cdn::new(vec![Server { host: "plain.example.com".into(), https: false, load: 0.0 }]);
-        assert_eq!(only_http.server_count(), 0);
-        assert!(matches!(only_http.pick(0), Err(Error::NoServers)));
+        // HTTP-only CN cells remain usable instead of returning NoServers.
+        let only_http = Cdn::new(vec![Server::simple("plain.example.com", false, 0.0)]);
+        assert_eq!(only_http.server_count(), 1);
+        let picked = only_http.pick(0).unwrap();
+        assert_eq!(picked.host, "plain.example.com");
+        assert_eq!(picked.scheme(), "http");
+
+        // Proxy-only servers are rejected.
+        let mut proxy_srv = Server::simple("proxy.example.com", true, 0.0);
+        proxy_srv.use_as_proxy = true;
+        let only_proxy = Cdn::new(vec![proxy_srv]);
+        assert_eq!(only_proxy.server_count(), 0);
+        assert!(matches!(only_proxy.pick(0), Err(Error::NoServers)));
     }
 
     #[test]
@@ -835,8 +1154,8 @@ mod tests {
             Some(AuthToken { token: "?st=unused-second-token".into(), expiration_time: None }),
         ]);
         let mut cdn = Cdn::new_http_for_test(vec![
-            Server { host: bad_host.clone(), https: true, load: 0.0 },
-            Server { host: good_host.clone(), https: true, load: 5.0 },
+            Server::simple(bad_host.clone(), true, 0.0),
+            Server::simple(good_host.clone(), true, 5.0),
         ])
         .with_auth_provider(auth.clone());
         // Even with a large retry_backoff, 403 failover must be immediate.
@@ -873,8 +1192,8 @@ mod tests {
             Some(AuthToken { token: "?st=secret-beta".into(), expiration_time: None }),
         ]);
         let cdn = Cdn::new_http_for_test(vec![
-            Server { host: host1.clone(), https: true, load: 0.0 },
-            Server { host: host2.clone(), https: true, load: 1.0 },
+            Server::simple(host1.clone(), true, 0.0),
+            Server::simple(host2.clone(), true, 1.0),
         ])
         .with_auth_provider(auth);
 
@@ -892,5 +1211,76 @@ mod tests {
         assert!(!text.contains(&host1), "{text}");
         assert!(!text.contains(&host2), "{text}");
         assert_eq!(sanitize_log_detail("rpc failed?st=secret&e=1"), "rpc failed");
+    }
+
+    #[tokio::test]
+    async fn rank_rejects_fast_403_edge_and_preserves_preferred_host() {
+        let fast_403 = spawn_mock_cdn(|_| (403, Vec::new())).await;
+        let healthy = spawn_mock_cdn(|_| (200, Vec::new())).await;
+        let pinned = spawn_mock_cdn(|_| (404, Vec::new())).await;
+
+        let cdn = Cdn::new_http_for_test(vec![
+            Server::simple(fast_403.clone(), true, 0.0),
+            Server::simple(healthy.clone(), true, 5.0),
+            Server::simple(pinned.clone(), true, 10.0),
+        ])
+        .with_preferred_host(pinned.clone());
+
+        cdn.rank().await;
+        let order: Vec<String> = cdn.servers.lock().unwrap().iter().map(|(s, _)| s.host.clone()).collect();
+        assert_eq!(order[0], pinned, "preferred host must stay pinned at index 0");
+        assert_eq!(order[1], healthy, "healthy 200 edge must beat fast 403 edge");
+        assert_eq!(order[2], fast_403, "403 edge must be demoted behind healthy edges");
+    }
+
+    #[tokio::test]
+    async fn singleflight_token_refresh_deduplicates_concurrent_403_workers() {
+        let host = spawn_mock_cdn(|target| {
+            if target.ends_with("?st=singleflight-ok") {
+                (200, b"payload".to_vec())
+            } else {
+                (403, Vec::new())
+            }
+        })
+        .await;
+
+        struct SlowMockAuth {
+            calls: AtomicUsize,
+        }
+        impl AuthTokenProvider for SlowMockAuth {
+            fn token(&self, _depot: u32, _host: &str) -> TokenFuture {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    Ok(Some(AuthToken {
+                        token: "?st=singleflight-ok".into(),
+                        expiration_time: None,
+                    }))
+                })
+            }
+        }
+
+        let auth = Arc::new(SlowMockAuth { calls: AtomicUsize::new(0) });
+        let cdn = Arc::new(
+            Cdn::new_http_for_test(vec![Server::simple(host, true, 0.0)])
+                .with_auth_provider(auth.clone()),
+        );
+
+        let mut handles = Vec::new();
+        for i in 0..8u8 {
+            let cdn = cdn.clone();
+            handles.push(tokio::spawn(async move { cdn.chunk(500, &[i, 0x01]).await }));
+        }
+        for h in handles {
+            assert_eq!(h.await.unwrap().unwrap(), b"payload");
+        }
+        assert_eq!(auth.calls.load(Ordering::SeqCst), 1, "concurrent 403s must coalesce into one token RPC");
+    }
+
+    #[tokio::test]
+    async fn manifest_rejects_zero_request_code() {
+        let cdn = Cdn::new_http_for_test(vec![Server::simple("127.0.0.1:9", true, 0.0)]);
+        let err = cdn.manifest(10, 20, 0).await.unwrap_err();
+        assert!(matches!(err, Error::ManifestRequestCodeDenied { depot: 10, gid: 20, eresult: 0 }));
     }
 }

@@ -14,7 +14,7 @@ pub mod crypto;
 pub mod install;
 pub mod manifest;
 
-pub use cdn::{Cdn, Server};
+pub use cdn::{Cdn, HttpsSupport, ProxyConfig, Server, ServerType};
 pub use install::{DepotJob, Phase, Progress, Report, install};
 pub use manifest::Manifest;
 
@@ -32,6 +32,18 @@ pub enum Error {
     Crypto(String),
     #[error("no content servers available")]
     NoServers,
+    #[error("no eligible content servers (cell {cell_id}, returned {total_returned}, https_filtered {https_only_filtered})")]
+    NoEligibleServers {
+        cell_id: u32,
+        total_returned: usize,
+        https_only_filtered: usize,
+    },
+    #[error("manifest request code denied for depot {depot} manifest {gid} (EResult {eresult})")]
+    ManifestRequestCodeDenied {
+        depot: u32,
+        gid: u64,
+        eresult: i32,
+    },
     #[error("cancelled")]
     Cancelled,
 }

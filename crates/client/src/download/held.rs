@@ -351,12 +351,13 @@ impl Queue {
     /// The worker can fail while paused (including before its first progress
     /// tick). Manual intent survives failures even if Progress was reset.
     pub(crate) fn complete(&mut self, id: AppId, req: Option<&InstallRequest>,
-        result: Result<(), Option<StorageError>>) {
+        result: Result<(), &super::Failure>) {
         if !self.worker.as_ref().is_some_and(|w| w.app_id == id) { return; }
         let paused = self.manually_paused(id);
         let previous = self.paused.take().filter(|(app, _)| *app == id).map(|(_, e)| e);
         self.finish(id, req, result.is_ok());
-        if let (Err(storage), Some(req)) = (result, req.filter(|r| r.app_id == id)) {
+        if let (Err(failure), Some(req)) = (result, req.filter(|r| r.app_id == id)) {
+            let storage = failure.storage;
             if paused {
                 let detail = storage.or(previous).map(|e| e.to_string());
                 self.hold(req.clone(), Reason::PausedFailure(detail));
@@ -1139,7 +1140,11 @@ mod tests {
             q.manual_control(17, true);
             assert!(q.manually_paused(17));
             assert!(!q.game_pause(job, 5, false, true));
-            q.complete(17, Some(&req), Err(storage));
+            let failure = match storage {
+                Some(err) => super::Failure::from(err),
+                None => super::Failure::from("network error"),
+            };
+            q.complete(17, Some(&req), Err(&failure));
             assert!(q.worker().is_none() && q.has(17));
             let mut next = restart(&q, &VecDeque::new());
             next.catalog_ready = true;
@@ -1160,7 +1165,8 @@ mod tests {
         let next = app("public", 13);
         assert!(q.admit_manual(&mut req, Some(&next)));
         assert!(q.dispatch(&mut req, &next));
-        q.complete(17, Some(&req), Err(None));
+        let failure = super::Failure::from("transient error");
+        q.complete(17, Some(&req), Err(&failure));
         assert!(q.skip_auto(17, Some(&release(13))));
         assert!(!q.skip_auto(17, Some(&release(14))));
         let mut later = restart(&q, &VecDeque::new());
@@ -1181,7 +1187,8 @@ mod tests {
         assert!(q.dispatch(&mut req, &app("public", 13)));
         q.manual_control(17, true);
         q.dismiss(&req);
-        q.complete(17, None, Err(Some(StorageError::Full)));
+        let failure = super::Failure::from(StorageError::Full);
+        q.complete(17, None, Err(&failure));
         assert!(!q.has(17) && q.has_skip(17));
         assert!(!q.skip_auto(17, Some(&release(14))));
     }
@@ -1304,12 +1311,14 @@ mod tests {
         // Internal game fails while manually paused with a transient network/403 error (storage = None).
         assert!(q.dispatch(&mut internal_req, &internal_app));
         q.manual_control(17, true);
-        q.complete(17, Some(&internal_req), Err(None));
+        let net_failure = super::Failure::from("network error");
+        q.complete(17, Some(&internal_req), Err(&net_failure));
 
         // SD card game fails while manually paused with StorageError::Unavailable (e.g. card unmounted).
         assert!(q.dispatch(&mut sd_req, &sd_app));
         q.manual_control(42, true);
-        q.complete(42, Some(&sd_req), Err(Some(StorageError::Unavailable)));
+        let sd_failure = super::Failure::from(StorageError::Unavailable);
+        q.complete(42, Some(&sd_req), Err(&sd_failure));
 
         let bytes = q.encode(None, false, &VecDeque::new()).unwrap();
         let mut reloaded = Queue::load(Ok(bytes.clone()));

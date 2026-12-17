@@ -2117,6 +2117,7 @@ struct Online {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     steam_exit: SteamExitReview,
     conn: Connection,
+    conn_tx: tokio::sync::watch::Sender<Connection>,
     me: SteamId,
     account: String,
     friends: HashMap<SteamId, Relationship>,
@@ -2691,8 +2692,10 @@ async fn online(
     let me = info.steam_id;
     let (cloud_tx, mut cloud_rx) = mpsc::unbounded_channel();
     let mut achievement_reads = achievement_reads::Reads::default();
+    let (conn_tx, _) = tokio::sync::watch::channel(conn.clone());
     let mut st = Online {
         conn: conn.clone(),
+        conn_tx,
         me,
         account: account.account_name.clone(),
         friends: HashMap::new(),
@@ -4489,7 +4492,7 @@ async fn online(
                 st.active = None;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
-                    st.held.complete(app_id, st.active_req.as_ref(), result.as_ref().map(|_| ()).map_err(|e| e.storage));
+                    st.held.complete(app_id, st.active_req.as_ref(), result.as_ref().map(|_| ()));
                 }
                 st.active_req = None;
                 st.auto_paused = false;
@@ -5472,7 +5475,7 @@ impl Online {
         progress.concurrency.store(self.concurrency, std::sync::atomic::Ordering::Relaxed);
         self.active = Some((app_id, progress.clone()));
         let owned: std::collections::HashSet<AppId> = self.apps.keys().copied().collect();
-        let (conn, cell, me, done, sink2) = (self.conn.clone(), self.download_cell.unwrap_or(self.cell_id), self.me, done.clone(), sink.clone());
+        let (conn_rx, cell, me, done, sink2) = (self.conn_tx.subscribe(), self.download_cell.unwrap_or(self.cell_id), self.me, done.clone(), sink.clone());
         let host = self.download_host.clone();
 
         // Progress ticker: speed over a sliding window, ~2 updates per second.
@@ -5521,7 +5524,7 @@ impl Online {
         });
         tokio::spawn(async move {
             let ended = progress.clone();
-            let task = crate::download::run_tracked(conn, app, owned, req, cell, host, me, progress);
+            let task = crate::download::run_tracked(conn_rx, app, owned, req, cell, host, me, progress);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let result = {
                 tokio::pin!(task);
@@ -7349,6 +7352,7 @@ impl Online {
         }
         crate::state::retire_presence(self.me, self.personas.values_mut());
         self.conn = Connection::closed();
+        let _ = self.conn_tx.send(self.conn.clone());
         self.generation += 1;
         self.handoffs.invalidate();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7375,6 +7379,7 @@ impl Online {
     fn reconnected(&mut self, conn: Connection, info: Logon, sink: &Sink) {
         tracing::info!("reconnected to Steam");
         self.conn = conn;
+        let _ = self.conn_tx.send(self.conn.clone());
         self.generation += 1;
         self.handoffs.invalidate();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

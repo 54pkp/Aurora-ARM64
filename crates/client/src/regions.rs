@@ -98,13 +98,20 @@ fn test_chunk(steam_root: &std::path::Path) -> Option<(u32, Vec<u8>, u32)> {
 /// KB/s for downloading the test chunk from `host`, best of two on the same
 /// connection (the first one also pays for TLS and TCP slow start); 0 if
 /// the server didn't deliver it.
-async fn speed(http: &reqwest::Client, host: &str, chunk: &(u32, Vec<u8>, u32)) -> u32 {
+async fn speed(http: &reqwest::Client, host: &str, vhost: &str, https: bool, chunk: &(u32, Vec<u8>, u32)) -> u32 {
     let hex: String = chunk.1.iter().map(|b| format!("{b:02x}")).collect();
-    let url = format!("https://{host}/depot/{}/chunk/{hex}", chunk.0);
+    let scheme = if https { "https" } else { "http" };
+    let authority = if https && !vhost.is_empty() { vhost } else { host };
+    let url = format!("{scheme}://{authority}/depot/{}/chunk/{hex}", chunk.0);
     let mut best = 0;
     for _ in 0..2 {
         let start = Instant::now();
-        let got = tokio::time::timeout(Duration::from_secs(8), async { http.get(&url).send().await?.error_for_status()?.bytes().await }).await;
+        let req = if !https && !vhost.is_empty() && vhost != host {
+            http.get(&url).header(reqwest::header::HOST, vhost)
+        } else {
+            http.get(&url)
+        };
+        let got = tokio::time::timeout(Duration::from_secs(8), async { req.send().await?.error_for_status()?.bytes().await }).await;
         let Ok(Ok(body)) = got else { break };
         if (body.len() as u32) < chunk.2 / 2 {
             break;
@@ -114,16 +121,27 @@ async fn speed(http: &reqwest::Client, host: &str, chunk: &(u32, Vec<u8>, u32)) 
     best
 }
 
+fn build_probe_http() -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .user_agent("Valve/Steam HTTP Client 1.0")
+        .timeout(Duration::from_secs(10));
+    builder = match net::connection::resolve_steam_proxy() {
+        net::connection::ProxyResolution::Direct => builder.no_proxy(),
+        net::connection::ProxyResolution::Url(url) => match reqwest::Proxy::all(&url) {
+            Ok(p) => builder.no_proxy().proxy(p),
+            Err(_) => builder.no_proxy(),
+        },
+    };
+    builder.build().unwrap_or_default()
+}
+
 /// Look up every region, time a connection to one server in each, then
 /// measure download speed from the closest ones.
 pub async fn probe(steam_root: Option<std::path::PathBuf>) -> Vec<model::DownloadRegion> {
-    static HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
-        reqwest::Client::builder().user_agent("Valve/Steam HTTP Client 1.0").timeout(Duration::from_secs(10)).build().unwrap_or_default()
-    });
-    let http = HTTP.clone();
-    // 1) Which regions exist.
-    let mut found: BTreeMap<u32, (String, u32)> = BTreeMap::new(); // cell -> (host, load)
-    let mut cdns: BTreeMap<String, u32> = BTreeMap::new(); // partner CDN host -> load
+    let http = build_probe_http();
+    // 1) Which regions exist: (host, vhost, https, load).
+    let mut found: BTreeMap<u32, (String, String, bool, u32)> = BTreeMap::new();
+    let mut cdns: BTreeMap<String, (String, bool, u32)> = BTreeMap::new();
     let cells: Vec<u32> = CELLS.collect();
     for chunk in cells.chunks(24) {
         let replies = futures_util::future::join_all(chunk.iter().map(|cell| {
@@ -144,15 +162,29 @@ pub async fn probe(steam_root: Option<std::path::PathBuf>) -> Vec<model::Downloa
         .await;
         for v in replies.into_iter().flatten() {
             for s in v.pointer("/response/servers").and_then(|s| s.as_array()).into_iter().flatten() {
+                if s.get("steam_china_only").and_then(|b| b.as_bool()).unwrap_or(false)
+                    || s.get("use_as_proxy").and_then(|b| b.as_bool()).unwrap_or(false)
+                {
+                    continue;
+                }
                 let cell = s.get("cell_id").and_then(|c| c.as_u64()).unwrap_or(0) as u32;
-                let host = s.get("host").and_then(|h| h.as_str()).unwrap_or_default().to_string();
+                let host = s.get("host").and_then(|h| h.as_str()).unwrap_or_default().trim().to_string();
+                let raw_vhost = s.get("vhost").and_then(|h| h.as_str()).unwrap_or_default().trim();
+                let vhost = if raw_vhost.is_empty() { host.clone() } else { raw_vhost.to_string() };
+                if !depot::cdn::valid_host(&host) || !depot::cdn::valid_host(&vhost) {
+                    continue;
+                }
+                let https = depot::HttpsSupport::parse(
+                    s.get("https_support").and_then(|h| h.as_str()).unwrap_or_default(),
+                )
+                .supports_https();
                 let load = s.get("load").and_then(|l| l.as_u64()).unwrap_or(0) as u32;
                 match s.get("type").and_then(|t| t.as_str()) {
-                    Some("SteamCache") if cell != 0 && code(&host).is_some() => {
-                        found.entry(cell).or_insert((host, load));
+                    Some("SteamCache" | "OpenCache") if cell != 0 && code(&host).is_some() => {
+                        found.entry(cell).or_insert((host, vhost, https, load));
                     }
                     Some("CDN") if !host.is_empty() => {
-                        cdns.entry(host).or_insert(load);
+                        cdns.entry(host).or_insert((vhost, https, load));
                     }
                     _ => {}
                 }
@@ -160,13 +192,21 @@ pub async fn probe(steam_root: Option<std::path::PathBuf>) -> Vec<model::Downloa
         }
     }
     // 2) Time a TCP connection to each (best of three).
-    let mut targets: Vec<(u32, String, u32, Option<String>)> = found.into_iter().map(|(cell, (host, load))| (cell, host, load, None)).collect();
-    targets.extend(cdns.into_iter().map(|(host, load)| (0, host.clone(), load, Some(cdn_name(&host)))));
-    let timed = futures_util::future::join_all(targets.into_iter().map(|(cell, host, load, cdn)| async move {
+    let mut targets: Vec<(u32, String, String, bool, u32, Option<String>)> = found
+        .into_iter()
+        .map(|(cell, (host, vhost, https, load))| (cell, host, vhost, https, load, None))
+        .collect();
+    targets.extend(cdns.into_iter().map(|(host, (vhost, https, load))| {
+        let label = cdn_name(&host);
+        (0, host, vhost, https, load, Some(label))
+    }));
+    let timed = futures_util::future::join_all(targets.into_iter().map(|(cell, host, vhost, https, load, cdn)| async move {
+        let port = if https { 443 } else { 80 };
+        let connect_host = if https && !vhost.is_empty() { vhost.as_str() } else { host.as_str() };
         let mut best: Option<u32> = None;
         for _ in 0..3 {
             let start = Instant::now();
-            let ok = tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect((host.as_str(), 443))).await;
+            let ok = tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect((connect_host, port))).await;
             if matches!(ok, Ok(Ok(_))) {
                 let ms = start.elapsed().as_millis() as u32;
                 best = Some(best.map_or(ms, |b| b.min(ms)));
@@ -174,11 +214,15 @@ pub async fn probe(steam_root: Option<std::path::PathBuf>) -> Vec<model::Downloa
         }
         let code = code(&host).unwrap_or_default();
         let name = cdn.unwrap_or_else(|| city(&code));
-        model::DownloadRegion { cell_id: cell, name, code, host, load, ping_ms: best, speed_kbps: None }
+        (
+            model::DownloadRegion { cell_id: cell, name, code, host, load, ping_ms: best, speed_kbps: None },
+            vhost,
+            https,
+        )
     }))
     .await;
-    let mut out: Vec<model::DownloadRegion> = timed;
-    out.sort_by_key(|r| (r.ping_ms.unwrap_or(u32::MAX), r.load));
+    let mut out: Vec<(model::DownloadRegion, String, bool)> = timed;
+    out.sort_by_key(|(r, _, _)| (r.ping_ms.unwrap_or(u32::MAX), r.load));
     // 3) Download speed, one server at a time so they don't share the line.
     let chunk = match steam_root {
         Some(root) => tokio::task::spawn_blocking(move || test_chunk(&root)).await.ok().flatten(),
@@ -186,22 +230,23 @@ pub async fn probe(steam_root: Option<std::path::PathBuf>) -> Vec<model::Downloa
     };
     if let Some(chunk) = &chunk {
         let mut tested = 0;
-        for r in out.iter_mut().filter(|r| r.ping_ms.is_some()) {
+        for (r, vhost, https) in out.iter_mut().filter(|(r, _, _)| r.ping_ms.is_some()) {
             if r.cell_id != 0 && tested >= SPEED_TESTS {
                 continue;
             }
             tested += usize::from(r.cell_id != 0);
-            r.speed_kbps = Some(speed(&http, &r.host, chunk).await);
+            r.speed_kbps = Some(speed(&http, &r.host, vhost, *https, chunk).await);
         }
         tracing::info!("download regions: speed-tested with a {} KB chunk of depot {}", chunk.2 / 1024, chunk.0);
         // Measured ones first, fastest first; then the untested ones in ping
         // order; servers that failed the test last.
-        out.sort_by_key(|r| (r.speed_kbps == Some(0), r.speed_kbps.is_none(), std::cmp::Reverse(r.speed_kbps.unwrap_or(0))));
+        out.sort_by_key(|(r, _, _)| (r.speed_kbps == Some(0), r.speed_kbps.is_none(), std::cmp::Reverse(r.speed_kbps.unwrap_or(0))));
     }
+    let mut regions: Vec<model::DownloadRegion> = out.into_iter().map(|(r, _, _)| r).collect();
     // One entry per city: keep the fastest.
     let mut seen = std::collections::HashSet::new();
-    out.retain(|r| seen.insert(r.name.clone()));
-    for r in &mut out {
+    regions.retain(|r| seen.insert(r.name.clone()));
+    for r in &mut regions {
         if r.cell_id == 0 {
             match r.name.as_str() {
                 "CDN (CDN)" => r.name = "CDN".into(),
@@ -212,7 +257,7 @@ pub async fn probe(steam_root: Option<std::path::PathBuf>) -> Vec<model::Downloa
             r.name = name;
         }
     }
-    out
+    regions
 }
 
 #[cfg(test)]
