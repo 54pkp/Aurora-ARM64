@@ -421,6 +421,7 @@ fn build_steam_controller_spec(
     game_title: String,
     active_template_name: String,
     active_target: client::pads::emulation::EmulatedDevice,
+    target_row_value: String,
     face_layout: FaceButtonLayout,
     steam_input_enabled: bool,
     cfg: &GameControllerConfig,
@@ -441,8 +442,8 @@ fn build_steam_controller_spec(
     rows.push(BindingRowSpec::new(
         ControllerBindingSection::Buttons,
         "PAD",
-        zh("Virtual controller target", "虚拟控制器目标"),
-        active_target.label_localized(is_zh()),
+        t!("Virtual controller target"),
+        target_row_value,
         Some(zh("Cycle", "切换").to_owned()),
     ));
     actions.push((ControllerBindingSection::Buttons, SteamRowAction::CycleVirtualTarget));
@@ -1293,6 +1294,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 };
                 // Per-game virtual controller target selector (Aurora JSON only, never Steam VDF).
                 let active_target = game_input::virtual_target(id);
+                let target_row_value = game_input::virtual_target_row_value(id);
                 let active_face = game_input::virtual_face_layout(id);
                 let (tpl_store, _) = templates::load_store();
                 let active_tpl_layout = tpl_store.layout_for(id);
@@ -1320,6 +1322,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         game_title,
                         active_tpl_layout.template_id.name(locale_code()).to_owned(),
                         active_target,
+                        target_row_value,
                         active_face,
                         steam_input_enabled,
                         &cfg,
@@ -1490,7 +1493,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         if ready && hit.activated {
                             match action {
                                 SteamRowAction::CycleVirtualTarget => {
-                                    let _ = game_input::cycle_virtual_target(id, 1);
+                                    let _ = game_input::cycle_virtual_target_with_global(id, 1);
                                 }
                                 SteamRowAction::ToggleFaceLayout => {
                                     let _ = toggle_face_layout(id);
@@ -1541,19 +1544,6 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
 
                     y = panel_rect.bottom() + 16.0 * s;
                 } else {
-                    let target_value = if active_target.is_motion_capable() {
-                        format!(
-                            "{} · {}",
-                            active_target.label_localized(is_zh()),
-                            zh("Gyro OK", "支持陀螺仪")
-                        )
-                    } else {
-                        format!(
-                            "{} · {}",
-                            active_target.label_localized(is_zh()),
-                            zh("No Gyro", "无陀螺仪")
-                        )
-                    };
                     let target_hit = compact_row(
                         bp,
                         ui,
@@ -1561,12 +1551,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         stage2_key("virtual-target"),
                         rect(y),
                         icons::CONTROLLER,
-                        zh("Virtual controller target", "虚拟控制器目标"),
-                        &target_value,
+                        t!("Virtual controller target"),
+                        &target_row_value,
                     );
                     y += step;
                     if ready && target_hit.activated {
-                        let _ = game_input::cycle_virtual_target(id, 1);
+                        let _ = game_input::cycle_virtual_target_with_global(id, 1);
                         ui.ctx().request_repaint();
                     }
 
@@ -2430,12 +2420,18 @@ mod tests {
             "Hades II".to_owned(),
             "Gamepad".to_owned(),
             client::pads::emulation::EmulatedDevice::XboxSeries,
+            client::pads::emulation::EmulatedDevice::XboxSeries
+                .label_localized(false)
+                .to_owned(),
             FaceButtonLayout::NintendoABXY,
             true,
             &cfg,
         );
         assert!(!spec.gyro_supported);
         assert_eq!(spec.binding_rows.len(), actions.len());
+        assert!(spec.binding_rows.iter().any(|r| {
+            r.input_glyph == "PAD" && r.mapped_action == "Xbox Series (xbox-series)"
+        }));
         assert!(spec.rows_for_section(ControllerBindingSection::BackPaddles).len() == 4);
         assert!(spec.rows_for_section(ControllerBindingSection::ActionSets).len() >= 7);
     }
