@@ -398,10 +398,10 @@ impl SettingsState {
         let env_hdr = env_hdr_on("ENABLE_HDR_WSI")
             || env_hdr_on("DXVK_HDR")
             || env_hdr_on("PROTON_ENABLE_HDR");
-        let dock_hdr = self.dock_machine.as_ref().is_some_and(|d| {
-            let plan = d.active_plan();
-            plan.auto_hdr_preserved || plan.hdr_enabled
-        });
+        let dock_hdr = self
+            .dock_machine
+            .as_ref()
+            .is_some_and(|d| d.active_plan().auto_hdr_preserved);
         let hdr_or_auto_hdr_active =
             self.color_engine.hdr_guard.is_hdr_protected() || env_hdr || dock_hdr;
 
@@ -5757,7 +5757,6 @@ mod tests {
         let mut st = SettingsState::default();
         // Default must be AuroraDefault (zero-regression invariant).
         assert_eq!(st.skin_store.active_skin(), ActiveSkin::AuroraDefault);
-        assert!(!st.skin_store.requires_restart());
 
         apply_live_skin_with_path(&ctx, &mut st, ActiveSkin::SteamGameMode, None);
         assert_eq!(

@@ -57,6 +57,11 @@ impl PinInputKey {
         }
     }
 
+    /// Returns `true` if this key is valid (`Digit` must be in `0..=9`).
+    pub(crate) const fn is_valid(self) -> bool {
+        self.canonical_byte().is_some()
+    }
+
     /// Unique injective single-byte encoding for collision-free hashing.
     const fn canonical_byte(self) -> Option<u8> {
         match self {

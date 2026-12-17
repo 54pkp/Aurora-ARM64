@@ -1476,6 +1476,7 @@ fn project_trackpad_pos_with_sensitivity(
 
 /// Project normalized `(x, y)` coordinates from left (`0`) or right (`1`) controller touchpad
 /// onto the keyboard grid with a slight center overlap (`0.0..0.55` and `0.45..1.0`).
+#[cfg(test)]
 pub fn project_trackpad_pos(grid_rect: Rect, pad_idx: usize, x: f32, y: f32) -> Pos2 {
     project_trackpad_pos_with_sensitivity(grid_rect, pad_idx, x, y, 1.0)
 }

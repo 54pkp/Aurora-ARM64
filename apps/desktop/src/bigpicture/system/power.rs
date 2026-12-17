@@ -465,7 +465,6 @@ impl ConfirmModal {
         self.focus
     }
 
-    #[cfg(test)]
     pub(crate) const fn is_invalidated(&self) -> bool {
         self.invalidated
     }

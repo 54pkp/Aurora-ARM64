@@ -49,6 +49,7 @@ pub fn grow(rect: Rect, factor: f32) -> Rect {
 }
 
 /// Expands `rect` around its center so both axes meet [`MIN_HIT_TARGET_PX`].
+#[cfg(test)]
 pub fn hit_target_rect(rect: Rect) -> Rect {
     let w = if rect.width().is_finite() { rect.width().max(MIN_HIT_TARGET_PX) } else { MIN_HIT_TARGET_PX };
     let h = if rect.height().is_finite() { rect.height().max(MIN_HIT_TARGET_PX) } else { MIN_HIT_TARGET_PX };
