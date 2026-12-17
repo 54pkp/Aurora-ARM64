@@ -1,6 +1,7 @@
 //! Fixed, local library-search exercise. No text or key IDs are accepted
 //! from the socket. A press goes through normal controller hit testing.
 use super::{BigPicture, Drawer, Page, PictureSurface, Press, Tab};
+use crate::bigpicture::osk_prefs::{OskInputLanguage, OskPreferences};
 use egui::Id;
 
 #[derive(Clone, Copy)]
@@ -62,11 +63,20 @@ pub(super) fn letter(osk: &super::super::osk::OskState, text: &str) -> Option<Pr
     }
 }
 
+fn enable_probe_layouts(osk: &mut super::super::osk::OskState) {
+    let mut prefs = OskPreferences::default();
+    prefs.enable_language(OskInputLanguage::RuRu);
+    osk.apply_preferences(prefs);
+}
+
 impl Trial {
     const LIMIT: u8 = 100;
 
     pub(super) fn start(d: &mut Drawer) {
         if !d.closing && d.keys.is_empty() && d.events.is_empty() && d.ime.begin(&d.sheet, d.last_label) {
+            if d.ime.done == 0 {
+                enable_probe_layouts(&mut d.sheet.osk);
+            }
             d.dirty = true;
         }
     }
@@ -169,6 +179,7 @@ mod tests {
         let mut bp = BigPicture::game_drawer();
         bp.switch_tab(Tab::Library, 0., true);
         bp.osk.allow_pinyin(true);
+        enable_probe_layouts(&mut bp.osk);
         let mut trial = Trial::default();
         let mut last = "library";
         let mut now = 0.;
