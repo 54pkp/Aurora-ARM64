@@ -150,6 +150,7 @@ pub(crate) struct ScanoutWatchdog {
     total_recreate_events: u64,
     blank_frame_recoveries: u64,
     safe_refresh_60hz_active: bool,
+    #[allow(dead_code)]
     last_healthy_present_ms: Option<u64>,
     active_transition: Option<(TransitionKind, u64)>,
     transition_deadline_tripped: bool,

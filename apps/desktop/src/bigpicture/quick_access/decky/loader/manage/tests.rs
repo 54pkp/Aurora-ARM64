@@ -149,7 +149,14 @@ async fn plans_reject_stale_versions_invalid_transitions_and_frozen_npu() {
             assert!(state.prepare(&plugin(name), action).is_err());
         }
         values["version"]["current"] = json!("v3.3.2");
-        assert!(matches!(read(&values).await.set_alphabetical(true), Err(Failure::Version)));
+        assert!(read(&values).await.set_alphabetical(true).is_ok());
+        for unsupported in ["v3.3.0", "v2.9.0", "v4.0.0"] {
+            values["version"]["current"] = json!(unsupported);
+            assert!(
+                matches!(read(&values).await.set_alphabetical(true), Err(Failure::Version)),
+                "expected {unsupported} to be rejected"
+            );
+        }
         let mut values = data();
         values["plugins"][0]["name"] = json!("Odin3 NPU Power");
         let frozen = read(&values).await;

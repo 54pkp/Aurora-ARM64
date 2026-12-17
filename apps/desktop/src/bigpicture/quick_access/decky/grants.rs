@@ -691,6 +691,7 @@ pub(super) fn is_npu_plugin(name: &str) -> bool {
     name.eq_ignore_ascii_case(NPU) || has_npu_token(name)
 }
 
+#[allow(dead_code)]
 pub(super) fn is_forbidden_npu_method(method: &str) -> bool {
     has_npu_token(method) || method.eq_ignore_ascii_case("set_vela_service_enabled")
 }
