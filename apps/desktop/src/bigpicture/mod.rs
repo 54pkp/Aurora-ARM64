@@ -12,7 +12,7 @@ mod chat_drafts;
 pub(crate) mod cloud_conflict;
 pub(crate) mod color_pass;
 pub(crate) mod cover_prefetch;
-mod focus;
+pub(crate) mod focus;
 pub(crate) mod frame_pacer;
 pub(crate) mod focus_arbitrator;
 pub(crate) mod handoff;
@@ -21,7 +21,7 @@ mod collections;
 pub(crate) mod game_language;
 pub(crate) mod game_properties;
 mod identity;
-mod input;
+pub(crate) mod input;
 pub mod login;
 mod manage;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
