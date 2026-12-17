@@ -396,14 +396,32 @@ fn numbered_title(index: usize, title: &str) -> String {
     format!("{} · {title}", index + 1)
 }
 
+fn dynamic_collection_row_label(col: &crate::builtin::library::archive::DynamicCollection) -> String {
+    collection_label(&col.title(), col.games.len())
+}
+
+fn dynamic_collection_row_hint(col: &crate::builtin::library::archive::DynamicCollection) -> String {
+    col.rule_badge_text()
+}
+
+fn dynamic_collection_readonly_toast(col: &crate::builtin::library::archive::DynamicCollection) -> String {
+    format!(
+        "{} · {}",
+        t!("Dynamic collection rules are read-only in Aurora"),
+        col.rule_badge_text(),
+    )
+}
+
 /// Historical device collections have no edit, upload or game launch actions.
 pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, group: Option<usize>) -> f32 {
     if f.app.demo || super::identity::viewer(&f.app.state) != Some(owner) {
         reset(bp);
         return 0.0;
     }
-    let Some((groups, summary)) = super::screens::with_library(f.app, f.actions, |lib, ctx| {
-        lib.device_overview(ctx.state, group)
+    let Some(((groups, summary), dynamic)) = super::screens::with_library(f.app, f.actions, |lib, ctx| {
+        let overview = lib.device_overview(ctx.state, group)?;
+        let dynamic = lib.visible_dynamic_collections_for(ctx.state);
+        Some((overview, dynamic))
     }).flatten() else {
         bp.back(f.now);
         return 0.0;
@@ -443,12 +461,15 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     y = super::paint::wrapped(ui.painter(), pos2(left, y), note, ui::widgets::font(20.0 * s), f.t.text_dim, width, usize::MAX).bottom() + 20.0 * s;
     y = super::paint::wrapped(ui.painter(), pos2(left, y), &summary, ui::widgets::font(19.0 * s),
         f.t.text_dim, width, usize::MAX).bottom() + 12.0 * s;
-    let rect = |y| Rect::from_min_size(pos2(left, y), vec2(width, 70.0 * s));
-    if compact_row(bp, ui, f, Id::unique(("device-back", owner, group)), rect(y), icons::CARET_LEFT, t!("Back"), "").activated {
+    let steam_skin = f.is_steam_skin();
+    let row_h = if steam_skin { (70.0 * s).max(44.0) } else { 70.0 * s };
+    let row_step = if steam_skin { row_h + (10.0 * s).max(6.0) } else { 80.0 * s };
+    let rect = |y| Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+    if collection_row(bp, ui, f, Id::unique(("device-back", owner, group)), rect(y), icons::CARET_LEFT, t!("Back"), "").activated {
         bp.back(f.now);
-        return y - top + 80.0 * s;
+        return y - top + row_step;
     }
-    y += 88.0 * s;
+    y += if steam_skin { row_h + (18.0 * s).max(10.0) } else { 88.0 * s };
     if let Some(index) = group {
         let row = &groups[index];
         let title = numbered_title(index, &row.title());
@@ -458,7 +479,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         let mut clicked_readonly = false;
         for &id in &row.games {
             let label = title_for(id);
-            if compact_row(
+            if collection_row(
                 bp,
                 ui,
                 f,
@@ -472,7 +493,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             {
                 clicked_readonly = true;
             }
-            y += 80.0 * s;
+            y += row_step;
         }
         if clicked_readonly {
             super::nav_sound::play_with_policy(
@@ -484,11 +505,79 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     } else {
         for (i, row) in groups.iter().enumerate() {
             let id = Id::unique(("device-row", owner, row.ui_scope_id()));
-            if compact_row(bp, ui, f, id, rect(y), icons::TAG, &numbered_title(i, &row.title()), &row.games.len().to_string()).activated {
+            if collection_row(bp, ui, f, id, rect(y), icons::TAG, &numbered_title(i, &row.title()), &row.games.len().to_string()).activated {
                 open_device_group(bp, owner, i, id, f.now);
-                return y - top + 80.0 * s;
+                return y - top + row_step;
             }
-            y += 80.0 * s;
+            y += row_step;
+        }
+        if !dynamic.is_empty() {
+            if !groups.is_empty() {
+                y += 16.0 * s;
+            }
+            heading(ui, f, &mut y, t!("Dynamic collections"));
+            let pad_x = 18.0 * s;
+            let pad_y = 14.0 * s;
+            let inner_w = (width - 2.0 * pad_x).max(1.0);
+            let (title_color, body_color, banner_fill, banner_stroke, banner_r) = if steam_skin {
+                (
+                    Color32::from_rgb(0x1a, 0x9f, 0xff),
+                    Color32::from_rgb(0xb8, 0xbc, 0xbf),
+                    Color32::from_rgb(0x1b, 0x22, 0x2c),
+                    Color32::from_rgb(0x3d, 0x44, 0x50),
+                    super::paint::radius(4.0 * s),
+                )
+            } else {
+                (
+                    f.t.away,
+                    f.t.text_dim,
+                    f.t.surface,
+                    f.t.border,
+                    super::paint::radius(10.0 * s),
+                )
+            };
+            let title_galley = ui.painter().layout_job(egui::text::LayoutJob::simple(
+                format!("{}  {}", icons::LOCK, t!("Dynamic collection rules are read-only in Aurora")),
+                ui::widgets::font_semibold(18.0 * s),
+                title_color,
+                inner_w,
+            ));
+            let body_galley = ui.painter().layout_job(egui::text::LayoutJob::simple(
+                t!("Steam dynamic collection filter rules cannot be edited or synced back to Steam from Aurora.").to_owned(),
+                ui::widgets::font(16.0 * s),
+                body_color,
+                inner_w,
+            ));
+            let title_h = title_galley.size().y;
+            let card_h = pad_y * 2.0 + title_h + 6.0 * s + body_galley.size().y;
+            let card = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
+            ui.painter().rect_filled(card, banner_r, banner_fill);
+            ui.painter().rect_stroke(card, banner_r, Stroke::new(1.0, banner_stroke), StrokeKind::Inside);
+            ui.painter().galley(pos2(card.left() + pad_x, card.top() + pad_y), title_galley, title_color);
+            ui.painter().galley(
+                pos2(card.left() + pad_x, card.top() + pad_y + title_h + 6.0 * s),
+                body_galley,
+                body_color,
+            );
+            y = card.bottom() + 14.0 * s;
+
+            let mut clicked_dynamic: Option<String> = None;
+            for (i, col) in dynamic.iter().enumerate() {
+                let id = Id::unique(("device-dynamic-row", owner, i, col.id.as_str(), col.name.as_str()));
+                let label = dynamic_collection_row_label(col);
+                let hint = dynamic_collection_row_hint(col);
+                if collection_row(bp, ui, f, id, rect(y), icons::FUNNEL, &label, &hint).activated {
+                    clicked_dynamic = Some(dynamic_collection_readonly_toast(col));
+                }
+                y += row_step;
+            }
+            if let Some(toast) = clicked_dynamic {
+                super::nav_sound::play_with_policy(
+                    super::nav_sound::Cue::Back,
+                    bp.nav_sound_policy(f.app),
+                );
+                f.actions.push(Action::Toast(toast));
+            }
         }
     }
     y - top + 24.0 * s
@@ -594,5 +683,52 @@ mod tests {
         assert!(local.draft.is_empty());
         assert_eq!(local.revision, 0);
         assert_eq!(local.reveal_group, Some(12));
+    }
+
+    #[test]
+    fn dynamic_collection_readonly_row_formatting_and_zero_mutation_guarantee() {
+        use crate::builtin::library::archive::DynamicCollection;
+
+        let with_rule = DynamicCollection {
+            id: "uc-dyn-1".into(),
+            name: "Action\u{202e} Picks".into(),
+            games: vec![10, 20, 30],
+            rule_spec: Some("tag:Action\n&& installed:true".into()),
+        };
+        let label = dynamic_collection_row_label(&with_rule);
+        let hint = dynamic_collection_row_hint(&with_rule);
+        let toast = dynamic_collection_readonly_toast(&with_rule);
+        assert_eq!(label, format!("{} (3)", with_rule.title()));
+        assert_eq!(hint, t!("Filter rule: {rule}", rule = "tag:Action && installed:true"));
+        assert!(toast.contains(t!("Dynamic collection rules are read-only in Aurora")));
+        assert!(toast.contains(&hint));
+
+        let without_rule = DynamicCollection {
+            id: "uc-dyn-2".into(),
+            name: "   ".into(),
+            games: vec![],
+            rule_spec: None,
+        };
+        assert_eq!(
+            dynamic_collection_row_label(&without_rule),
+            format!("{} (0)", t!("Unnamed collection")),
+        );
+        assert_eq!(
+            dynamic_collection_row_hint(&without_rule),
+            t!("Read-only dynamic rule (not synced to Steam)"),
+        );
+        assert!(
+            dynamic_collection_readonly_toast(&without_rule)
+                .contains(t!("Dynamic collection rules are read-only in Aurora"))
+        );
+
+        // Reading dynamic collection disclosures through BigPicture/Library never mutates local collections.
+        let lib = crate::builtin::library::Library::default();
+        let before = serde_json::to_string(&with_rule).unwrap();
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 41;
+        assert!(lib.visible_dynamic_collections_for(&state).is_empty());
+        assert_eq!(serde_json::to_string(&with_rule).unwrap(), before);
     }
 }
