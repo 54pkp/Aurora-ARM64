@@ -277,7 +277,8 @@ pub(crate) enum PinVerifyOutcome {
 
 /// Persistent JSON-serializable PIN & lock screen policy record.
 ///
-/// Stores only a salted SHA-256 hex digest and salt — never raw plaintext PINs.
+/// Stores only a salted SHA-256 hex digest and salt — never raw plaintext PINs —
+/// along with persisted brute-force backoff counters so cooldowns survive restarts.
 /// `Debug` redacts salt and digest values so secrets never leak into logs.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PinLockRecord {
@@ -291,10 +292,18 @@ pub(crate) struct PinLockRecord {
     pin_hash_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pin_len: Option<u8>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    failed_attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cooldown_until_secs: Option<u64>,
 }
 
 const fn default_record_version() -> u32 {
     PIN_RECORD_VERSION
+}
+
+const fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl Default for PinLockRecord {
@@ -305,6 +314,8 @@ impl Default for PinLockRecord {
             pin_salt_hex: None,
             pin_hash_hex: None,
             pin_len: None,
+            failed_attempts: 0,
+            cooldown_until_secs: None,
         }
     }
 }
@@ -331,6 +342,8 @@ impl fmt::Debug for PinLockRecord {
                 },
             )
             .field("pin_len", &self.pin_len)
+            .field("failed_attempts", &self.failed_attempts)
+            .field("cooldown_until_secs", &self.cooldown_until_secs)
             .finish()
     }
 }
@@ -356,7 +369,19 @@ impl PinLockRecord {
             pin_salt_hex: Some(salt),
             pin_hash_hex: Some(digest),
             pin_len: Some(pin.len() as u8),
+            failed_attempts: 0,
+            cooldown_until_secs: None,
         }
+    }
+
+    /// Persisted consecutive failed verification attempts.
+    pub(crate) const fn failed_attempts(&self) -> u32 {
+        self.failed_attempts
+    }
+
+    /// Persisted cooldown expiry timestamp in seconds, if a cooldown is active.
+    pub(crate) const fn cooldown_until_secs(&self) -> Option<u64> {
+        self.cooldown_until_secs
     }
 
     /// Returns `true` when both salt and a well-formed 64-char SHA-256 hex digest exist.
@@ -385,6 +410,8 @@ impl PinLockRecord {
         self.pin_salt_hex = Some(salt);
         self.pin_hash_hex = Some(digest);
         self.pin_len = Some(pin.len() as u8);
+        self.failed_attempts = 0;
+        self.cooldown_until_secs = None;
     }
 
     /// Remove the configured PIN digest and salt.
@@ -392,6 +419,8 @@ impl PinLockRecord {
         self.pin_salt_hex = None;
         self.pin_hash_hex = None;
         self.pin_len = None;
+        self.failed_attempts = 0;
+        self.cooldown_until_secs = None;
     }
 
     /// Verify `candidate` against the stored salted SHA-256 digest in constant time.
@@ -435,10 +464,25 @@ pub(crate) struct PinLockController {
 impl PinLockController {
     /// Create a controller from a persisted [`PinLockRecord`].
     ///
-    /// Starts `Locked` when a PIN is configured and `policy.lock_on_login` is enabled;
-    /// otherwise starts `Unlocked`.
-    pub(crate) fn from_record(record: PinLockRecord) -> Self {
-        let state = if record.has_pin() && record.policy.lock_on_login {
+    /// Restores any persisted brute-force failure count and active cooldown so
+    /// restarting the app cannot bypass exponential backoff. Otherwise starts
+    /// `Locked` when a PIN is configured and `policy.lock_on_login` is enabled,
+    /// or `Unlocked` if not.
+    pub(crate) fn from_record(mut record: PinLockRecord) -> Self {
+        if !record.has_pin() {
+            record.failed_attempts = 0;
+            record.cooldown_until_secs = None;
+            return Self {
+                record,
+                state: PinLockState::Unlocked,
+                failed_attempts: 0,
+            };
+        }
+
+        let failed_attempts = record.failed_attempts;
+        let state = if let Some(until) = record.cooldown_until_secs {
+            PinLockState::CooldownUntil(until)
+        } else if record.policy.lock_on_login {
             PinLockState::Locked
         } else {
             PinLockState::Unlocked
@@ -446,8 +490,17 @@ impl PinLockController {
         Self {
             record,
             state,
-            failed_attempts: 0,
+            failed_attempts,
         }
+    }
+
+    /// Create a controller from a persisted [`PinLockRecord`] and immediately
+    /// advance the clock to `now_secs` so an expired persisted cooldown transitions
+    /// to `Locked` while retaining the persisted `failed_attempts` count.
+    pub(crate) fn from_record_at(record: PinLockRecord, now_secs: u64) -> Self {
+        let mut ctrl = Self::from_record(record);
+        ctrl.tick(now_secs);
+        ctrl
     }
 
     /// Create an unlocked controller with no PIN configured.
@@ -497,6 +550,7 @@ impl PinLockController {
         if let PinLockState::CooldownUntil(until) = self.state {
             if now_secs >= until {
                 self.state = PinLockState::Locked;
+                self.record.cooldown_until_secs = None;
             }
         }
     }
@@ -564,6 +618,8 @@ impl PinLockController {
         if !self.record.has_pin() {
             self.state = PinLockState::Unlocked;
             self.failed_attempts = 0;
+            self.record.failed_attempts = 0;
+            self.record.cooldown_until_secs = None;
             return PinVerifyOutcome::NotConfigured;
         }
 
@@ -574,24 +630,30 @@ impl PinLockController {
                 };
             }
             self.state = PinLockState::Locked;
+            self.record.cooldown_until_secs = None;
         }
 
         if self.record.verify_pin(attempt) {
             self.failed_attempts = 0;
+            self.record.failed_attempts = 0;
+            self.record.cooldown_until_secs = None;
             self.state = PinLockState::Unlocked;
             return PinVerifyOutcome::Unlocked;
         }
 
         self.failed_attempts = self.failed_attempts.saturating_add(1);
+        self.record.failed_attempts = self.failed_attempts;
         if let Some(cooldown_secs) = cooldown_secs_for_failures(self.failed_attempts) {
             let until = now_secs.saturating_add(cooldown_secs);
             self.state = PinLockState::CooldownUntil(until);
+            self.record.cooldown_until_secs = Some(until);
             PinVerifyOutcome::WrongPinCooldown {
                 failed_attempts: self.failed_attempts,
                 cooldown_secs,
             }
         } else {
             self.state = PinLockState::Locked;
+            self.record.cooldown_until_secs = None;
             PinVerifyOutcome::WrongPin {
                 failed_attempts: self.failed_attempts,
                 attempts_until_cooldown: COOLDOWN_THRESHOLD.saturating_sub(self.failed_attempts),
@@ -725,11 +787,11 @@ pub(crate) fn hash_salted_pin(pin: &PinCode, salt_hex: &str) -> String {
 /// mismatching bytes, preventing timing side channels during digest verification.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let max_len = a.len().max(b.len());
-    let mut diff: u8 = if a.len() == b.len() { 0 } else { 1 };
+    let mut diff: u8 = u8::from(a.len() != b.len());
     for i in 0..max_len {
         let lhs = a.get(i).copied().unwrap_or(0);
         let rhs = b.get(i).copied().unwrap_or(0);
-        diff |= lhs ^ rhs;
+        diff = std::hint::black_box(diff | (lhs ^ rhs));
     }
     std::hint::black_box(diff) == 0
 }
@@ -1157,5 +1219,67 @@ mod tests {
             ctrl.surface_blocked_message(RestrictedSurface::Library, PinLocale::ZhCn),
             None
         );
+    }
+
+    #[test]
+    fn brute_force_backoff_persists_across_json_restart() {
+        let correct = PinCode::from_digits("2580").unwrap();
+        let wrong = PinCode::from_digits("9999").unwrap();
+        let record = PinLockRecord::with_salt(
+            &correct,
+            "aabbccddeeff00112233445566778899",
+            LockScreenPolicy::default(),
+        );
+        let mut ctrl = PinLockController::from_record(record);
+
+        // Two failed attempts: no cooldown yet, but failure count persists.
+        ctrl.verify_pin(&wrong, 1_000);
+        ctrl.verify_pin(&wrong, 1_001);
+        assert_eq!(ctrl.record().failed_attempts(), 2);
+        assert_eq!(ctrl.record().cooldown_until_secs(), None);
+
+        let json_after_2 = ctrl.record().to_json().expect("serialize after 2 failures");
+        let restored_2 = PinLockRecord::from_json(&json_after_2).expect("deserialize");
+        let mut ctrl2 = PinLockController::from_record(restored_2);
+        assert_eq!(ctrl2.failed_attempts(), 2);
+
+        // Next wrong attempt immediately hits 3rd-failure 5s cooldown.
+        assert_eq!(
+            ctrl2.verify_pin(&wrong, 1_002),
+            PinVerifyOutcome::WrongPinCooldown {
+                failed_attempts: 3,
+                cooldown_secs: 5,
+            }
+        );
+        assert_eq!(ctrl2.record().failed_attempts(), 3);
+        assert_eq!(ctrl2.record().cooldown_until_secs(), Some(1_007));
+
+        // Simulate app restart during active cooldown.
+        let json_cooldown = ctrl2.record().to_json().expect("serialize during cooldown");
+        let restored_cd = PinLockRecord::from_json(&json_cooldown).expect("deserialize");
+        let mut ctrl3 = PinLockController::from_record(restored_cd.clone());
+        assert_eq!(ctrl3.state(), PinLockState::CooldownUntil(1_007));
+        assert_eq!(
+            ctrl3.verify_pin(&correct, 1_004),
+            PinVerifyOutcome::CooldownActive { remaining_secs: 3 }
+        );
+
+        // Restart after cooldown expiry via from_record_at: transitions to Locked,
+        // keeps failed_attempts == 3 so another wrong attempt escalates to 15s.
+        let mut ctrl4 = PinLockController::from_record_at(restored_cd, 1_010);
+        assert_eq!(ctrl4.state(), PinLockState::Locked);
+        assert_eq!(ctrl4.failed_attempts(), 3);
+        assert_eq!(
+            ctrl4.verify_pin(&wrong, 1_010),
+            PinVerifyOutcome::WrongPinCooldown {
+                failed_attempts: 4,
+                cooldown_secs: 15,
+            }
+        );
+
+        // Successful unlock after expiry clears persisted failure count and cooldown.
+        assert_eq!(ctrl4.verify_pin(&correct, 1_025), PinVerifyOutcome::Unlocked);
+        assert_eq!(ctrl4.record().failed_attempts(), 0);
+        assert_eq!(ctrl4.record().cooldown_until_secs(), None);
     }
 }

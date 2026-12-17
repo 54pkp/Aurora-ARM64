@@ -10,6 +10,17 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// Total minutes in a 24-hour day.
+pub const MINUTES_PER_DAY: u16 = 24 * 60;
+/// Default Quiet Hours start (`22:00`, minute 1320).
+pub const DEFAULT_QUIET_HOURS_START_MIN: u16 = 22 * 60;
+/// Default Quiet Hours end (`07:00`, minute 420).
+pub const DEFAULT_QUIET_HOURS_END_MIN: u16 = 7 * 60;
+/// Default deduplication window in seconds for suppressing rapid duplicate bursts.
+pub const DEFAULT_DEDUP_WINDOW_SECS: u64 = 5;
+/// Default maximum number of tracked deduplication keys.
+pub const DEFAULT_DEDUP_MAX_ENTRIES: usize = 64;
+
 /// Steam Game Mode notification categories configurable under Settings -> Notifications.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum NotificationCategory {
@@ -201,6 +212,242 @@ pub fn evaluate_notification(
         play_sound,
         redact_content,
         steal_focus: false,
+    }
+}
+
+/// Scheduled Quiet Hours window using half-open `[start_minute, end_minute)`
+/// minute-of-day boundaries (`0..1440`), supporting midnight-wrap ranges such as
+/// the default `22:00–07:00`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuietHoursSchedule {
+    pub enabled: bool,
+    /// Inclusive start minute of day (`0..1440`, default `1320` = 22:00).
+    pub start_minute: u16,
+    /// Exclusive end minute of day (`0..1440`, default `420` = 07:00).
+    pub end_minute: u16,
+}
+
+impl Default for QuietHoursSchedule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_minute: DEFAULT_QUIET_HOURS_START_MIN,
+            end_minute: DEFAULT_QUIET_HOURS_END_MIN,
+        }
+    }
+}
+
+impl QuietHoursSchedule {
+    /// Construct a Quiet Hours schedule with endpoints normalized modulo `MINUTES_PER_DAY`.
+    #[must_use]
+    pub const fn new(enabled: bool, start_minute: u16, end_minute: u16) -> Self {
+        Self {
+            enabled,
+            start_minute: start_minute % MINUTES_PER_DAY,
+            end_minute: end_minute % MINUTES_PER_DAY,
+        }
+    }
+
+    /// Return a copy with both endpoints normalized modulo `MINUTES_PER_DAY`.
+    #[must_use]
+    pub const fn sanitized(self) -> Self {
+        Self::new(self.enabled, self.start_minute, self.end_minute)
+    }
+
+    /// Whether Quiet Hours are active at `minute_of_day` (normalized modulo 1440).
+    #[must_use]
+    pub const fn is_active_at(&self, minute_of_day: u16) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let m = minute_of_day % MINUTES_PER_DAY;
+        let start = self.start_minute % MINUTES_PER_DAY;
+        let end = self.end_minute % MINUTES_PER_DAY;
+        if start == end {
+            false
+        } else if start < end {
+            m >= start && m < end
+        } else {
+            m >= start || m < end
+        }
+    }
+
+    /// Whether Quiet Hours are active at 24-hour clock `(hour, minute)`.
+    /// Invalid times (`hour >= 24` or `minute >= 60`) return `false`.
+    #[must_use]
+    pub const fn is_active_at_hm(&self, hour: u8, minute: u8) -> bool {
+        if hour >= 24 || minute >= 60 {
+            return false;
+        }
+        self.is_active_at((hour as u16) * 60 + (minute as u16))
+    }
+}
+
+/// Evaluate how a notification of `category` should be presented under `policy`
+/// and an optional [`QuietHoursSchedule`] at `minute_of_day`.
+///
+/// Guarantees:
+/// - `steal_focus` is ALWAYS `false` (N05.09).
+/// - `LowBattery` bypasses manual DND, auto-DND in-game, AND Quiet Hours when
+///   `policy.critical_battery_bypasses_dnd` is `true`.
+#[must_use]
+pub fn evaluate_notification_at(
+    policy: &NotificationPolicy,
+    quiet_hours: Option<&QuietHoursSchedule>,
+    minute_of_day: u16,
+    category: NotificationCategory,
+    in_game: bool,
+) -> NotificationDecision {
+    let rule = policy.rule_for(category);
+    let quiet_active = quiet_hours.is_some_and(|q| q.is_active_at(minute_of_day));
+    let dnd_active = policy.is_dnd_active(in_game) || quiet_active;
+    let bypasses_dnd = category.is_critical_battery() && policy.critical_battery_bypasses_dnd;
+    let redact_content = policy.hide_chat_previews && category.is_chat();
+
+    let suppressed_by_dnd = dnd_active && !bypasses_dnd;
+    let suppressed_in_game = in_game && !rule.show_in_game && !bypasses_dnd;
+
+    let (display_toast, play_sound) = if suppressed_by_dnd || suppressed_in_game {
+        (false, false)
+    } else {
+        (rule.show_toast, rule.play_sound)
+    };
+
+    NotificationDecision {
+        display_toast,
+        play_sound,
+        redact_content,
+        steal_focus: false,
+    }
+}
+
+/// Composite key identifying a notification source for burst deduplication.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NotificationDedupKey {
+    pub category: NotificationCategory,
+    pub dedup_id: String,
+}
+
+impl NotificationDedupKey {
+    #[must_use]
+    pub fn new(category: NotificationCategory, dedup_id: impl Into<String>) -> Self {
+        Self {
+            category,
+            dedup_id: dedup_id.into(),
+        }
+    }
+}
+
+/// Bounded time-window deduplicator that suppresses rapid duplicate notification bursts.
+#[derive(Clone, Debug)]
+pub struct NotificationDeduplicator {
+    window_secs: u64,
+    max_entries: usize,
+    last_seen: BTreeMap<NotificationDedupKey, u64>,
+}
+
+impl Default for NotificationDeduplicator {
+    fn default() -> Self {
+        Self::new(DEFAULT_DEDUP_WINDOW_SECS, DEFAULT_DEDUP_MAX_ENTRIES)
+    }
+}
+
+impl NotificationDeduplicator {
+    /// Construct a deduplicator with `window_secs` suppression window and bounded `max_entries`.
+    #[must_use]
+    pub fn new(window_secs: u64, max_entries: usize) -> Self {
+        Self {
+            window_secs,
+            max_entries: max_entries.max(1),
+            last_seen: BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub const fn window_secs(&self) -> u64 {
+        self.window_secs
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.last_seen.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.last_seen.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.last_seen.clear();
+    }
+
+    /// Remove entries whose deduplication window has elapsed at `now_secs`.
+    pub fn prune_expired(&mut self, now_secs: u64) {
+        if self.window_secs == 0 {
+            self.last_seen.clear();
+            return;
+        }
+        let window = self.window_secs;
+        self.last_seen
+            .retain(|_, &mut ts| now_secs >= ts && (now_secs - ts) < window);
+    }
+
+    /// Returns `true` if `key` should be allowed at `now_secs`, recording it;
+    /// returns `false` if an identical key was seen within `window_secs`.
+    pub fn should_allow(&mut self, key: NotificationDedupKey, now_secs: u64) -> bool {
+        if self.window_secs == 0 {
+            return true;
+        }
+        if let Some(&prev_ts) = self.last_seen.get(&key) {
+            if now_secs >= prev_ts && (now_secs - prev_ts) < self.window_secs {
+                return false;
+            }
+        }
+        if self.last_seen.len() >= self.max_entries && !self.last_seen.contains_key(&key) {
+            self.prune_expired(now_secs);
+            if self.last_seen.len() >= self.max_entries {
+                if let Some(oldest_key) = self
+                    .last_seen
+                    .iter()
+                    .min_by_key(|(_, &ts)| ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.last_seen.remove(&oldest_key);
+                }
+            }
+        }
+        self.last_seen.insert(key, now_secs);
+        true
+    }
+
+    /// Evaluate policy + Quiet Hours + burst deduplication in one step.
+    ///
+    /// Notifications already suppressed by DND / Quiet Hours / category rules do
+    /// not populate the deduplication cache. `steal_focus` is always `false`.
+    #[must_use]
+    pub fn evaluate_and_dedup(
+        &mut self,
+        policy: &NotificationPolicy,
+        quiet_hours: Option<&QuietHoursSchedule>,
+        minute_of_day: u16,
+        category: NotificationCategory,
+        dedup_id: &str,
+        in_game: bool,
+        now_secs: u64,
+    ) -> NotificationDecision {
+        let mut decision =
+            evaluate_notification_at(policy, quiet_hours, minute_of_day, category, in_game);
+        if !decision.display_toast && !decision.play_sound {
+            return decision;
+        }
+        let key = NotificationDedupKey::new(category, dedup_id);
+        if !self.should_allow(key, now_secs) {
+            decision.display_toast = false;
+            decision.play_sound = false;
+        }
+        decision
     }
 }
 
@@ -463,5 +710,140 @@ mod tests {
             let back: ToastCorner = serde_json::from_str(&s).expect("deserialize ToastCorner");
             assert_eq!(back, corner);
         }
+    }
+
+    #[test]
+    fn quiet_hours_midnight_wrap_boundaries_and_critical_battery_bypass() {
+        let mut quiet = QuietHoursSchedule::default();
+        assert!(!quiet.enabled);
+        assert!(!quiet.is_active_at_hm(23, 0));
+
+        quiet.enabled = true;
+        // Default 22:00–07:00 half-open boundaries.
+        assert!(!quiet.is_active_at_hm(21, 59));
+        assert!(quiet.is_active_at_hm(22, 0));
+        assert!(quiet.is_active_at_hm(23, 59));
+        assert!(quiet.is_active_at_hm(0, 0));
+        assert!(quiet.is_active_at(MINUTES_PER_DAY));
+        assert!(quiet.is_active_at_hm(6, 59));
+        assert!(!quiet.is_active_at_hm(7, 0));
+        assert!(!quiet.is_active_at_hm(24, 0));
+        assert!(!quiet.is_active_at_hm(22, 60));
+
+        let policy = NotificationPolicy::default();
+        // Inside Quiet Hours: ChatMessage is suppressed, LowBattery bypasses.
+        let chat_quiet = evaluate_notification_at(
+            &policy,
+            Some(&quiet),
+            23 * 60 + 30,
+            NotificationCategory::ChatMessage,
+            false,
+        );
+        assert!(!chat_quiet.display_toast);
+        assert!(!chat_quiet.play_sound);
+        assert!(!chat_quiet.steal_focus);
+
+        let batt_quiet = evaluate_notification_at(
+            &policy,
+            Some(&quiet),
+            23 * 60 + 30,
+            NotificationCategory::LowBattery,
+            false,
+        );
+        assert!(batt_quiet.display_toast);
+        assert!(batt_quiet.play_sound);
+        assert!(!batt_quiet.steal_focus);
+
+        // At 07:00 exact boundary (exclusive end), ChatMessage displays again.
+        let chat_morning = evaluate_notification_at(
+            &policy,
+            Some(&quiet),
+            7 * 60,
+            NotificationCategory::ChatMessage,
+            false,
+        );
+        assert!(chat_morning.display_toast);
+        assert!(chat_morning.play_sound);
+        assert!(!chat_morning.steal_focus);
+    }
+
+    #[test]
+    fn notification_deduplicator_window_eviction_and_policy_integration() {
+        let policy = NotificationPolicy::default();
+        let mut dedup = NotificationDeduplicator::new(5, 2);
+
+        // First notification allowed.
+        let d1 = dedup.evaluate_and_dedup(
+            &policy,
+            None,
+            12 * 60,
+            NotificationCategory::FriendOnline,
+            "steam:1001",
+            false,
+            100,
+        );
+        assert!(d1.display_toast);
+        assert!(!d1.steal_focus);
+
+        // Duplicate within 5s window (t=104) is suppressed.
+        let d2 = dedup.evaluate_and_dedup(
+            &policy,
+            None,
+            12 * 60,
+            NotificationCategory::FriendOnline,
+            "steam:1001",
+            false,
+            104,
+        );
+        assert!(!d2.display_toast);
+        assert!(!d2.play_sound);
+        assert!(!d2.steal_focus);
+
+        // At t=105 (window elapsed) it is allowed again.
+        let d3 = dedup.evaluate_and_dedup(
+            &policy,
+            None,
+            12 * 60,
+            NotificationCategory::FriendOnline,
+            "steam:1001",
+            false,
+            105,
+        );
+        assert!(d3.display_toast);
+
+        // Different dedup_id is independent and bounded max_entries evicts oldest.
+        assert!(dedup.should_allow(
+            NotificationDedupKey::new(NotificationCategory::ChatMessage, "peer:a"),
+            106,
+        ));
+        assert!(dedup.should_allow(
+            NotificationDedupKey::new(NotificationCategory::ChatMessage, "peer:b"),
+            107,
+        ));
+        assert_eq!(dedup.len(), 2);
+
+        // Clock rollback does not permanently deadlock the key.
+        assert!(dedup.should_allow(
+            NotificationDedupKey::new(NotificationCategory::ChatMessage, "peer:b"),
+            50,
+        ));
+
+        // DND-suppressed notifications must not pollute the dedup cache.
+        dedup.clear();
+        let dnd_policy = NotificationPolicy {
+            do_not_disturb: true,
+            ..NotificationPolicy::default()
+        };
+        let suppressed = dedup.evaluate_and_dedup(
+            &dnd_policy,
+            None,
+            12 * 60,
+            NotificationCategory::ChatMessage,
+            "peer:dnd",
+            false,
+            200,
+        );
+        assert!(!suppressed.display_toast);
+        assert!(dedup.is_empty());
     }
 }
