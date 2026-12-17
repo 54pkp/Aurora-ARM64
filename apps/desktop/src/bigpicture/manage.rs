@@ -472,6 +472,22 @@ fn auto_update_label(mode: u8) -> &'static str {
     }
 }
 
+fn steam_manage_tab_colors(focused: bool, active: bool) -> (Color32, Color32) {
+    if focused {
+        (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
+    } else if active {
+        (SpPalette::GREYNEUTRAL_6, SpPalette::HIGH_EMPHASIS)
+    } else {
+        (Color32::TRANSPARENT, SpPalette::GREYNEUTRAL_11)
+    }
+}
+
+fn suppress_manage_tab_ring(focus: &mut Focus, steam_skin: bool, focused: bool) {
+    if steam_skin && focused {
+        focus.hide_ring();
+    }
+}
+
 fn background_dl_label(mode: u8) -> &'static str {
     match mode {
         1 => t!("Always allow"),
@@ -651,15 +667,10 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             );
             let tab_id = Id::unique(("bp-manage-prop-tab", id, tab.index()));
             let hit = bp.focus.item(ui, tab_id, trect, ui.clip_rect(), Place::Page);
+            suppress_manage_tab_ring(&mut bp.focus, steam_skin, hit.focused);
             let active = bp.manage.property_tab == tab;
             let tr = paint::radius(4.0 * s);
-            let (fill, ink) = if hit.focused {
-                (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
-            } else if active {
-                (SpPalette::GREYNEUTRAL_6, SpPalette::HIGH_EMPHASIS)
-            } else {
-                (Color32::TRANSPARENT, SpPalette::GREYNEUTRAL_11)
-            };
+            let (fill, ink) = steam_manage_tab_colors(hit.focused, active);
             if fill != Color32::TRANSPARENT {
                 ui.painter().rect_filled(trect, tr, fill);
             }
@@ -2511,5 +2522,54 @@ mod dlc_tests {
             assert!(!tab.title().trim().is_empty());
         }
         assert!(!super::busy_message().trim().is_empty());
+    }
+
+    #[test]
+    fn steam_manage_tabs_suppress_outer_ring_only_in_steam_skin_when_focused() {
+        use super::super::focus::{Focus, Place};
+        use super::super::steam_skin::SpPalette;
+        use super::super::steam_skin_switch::ActiveSkin;
+        use egui::{Color32, Id, Rect, pos2, vec2};
+
+        assert_eq!(super::steam_manage_tab_colors(true, false), (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK));
+        assert_eq!(super::steam_manage_tab_colors(true, true), (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK));
+        assert_eq!(super::steam_manage_tab_colors(false, true), (SpPalette::GREYNEUTRAL_6, SpPalette::HIGH_EMPHASIS));
+        assert_eq!(super::steam_manage_tab_colors(false, false), (Color32::TRANSPARENT, SpPalette::GREYNEUTRAL_11));
+
+        let count_ring_shapes = |steam_skin: bool, tab_focused: bool| -> usize {
+            let ctx = egui::Context::default();
+            if steam_skin {
+                ctx.data_mut(|d| {
+                    d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+                });
+            }
+            let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(640.0, 200.0));
+            let tab_id = Id::unique(("bp-manage-prop-tab", 70300u32, 0usize));
+            let other_id = Id::unique(("bp-manage-prop-tab", 70300u32, 1usize));
+            let tab_rect = Rect::from_min_size(pos2(16.0, 40.0), vec2(120.0, 40.0));
+            let other_rect = Rect::from_min_size(pos2(144.0, 40.0), vec2(120.0, 40.0));
+            let mut focus = Focus::default();
+            focus.current = Some(if tab_focused { tab_id } else { other_id });
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    focus.begin(ui, None, false);
+                    let hit = focus.item(ui, tab_id, tab_rect, screen, Place::Page);
+                    super::suppress_manage_tab_ring(&mut focus, steam_skin, hit.focused);
+                    focus.item(ui, other_id, other_rect, screen, Place::Page);
+                    focus.paint_ring(ui, &ui::Theme::default(), 1.0, 4.0, screen);
+                },
+            );
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(&shape.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0))
+                .count()
+        };
+
+        assert_eq!(count_ring_shapes(true, true), 0);
+        assert!(count_ring_shapes(false, true) > 0);
+        assert!(count_ring_shapes(true, false) > 0);
     }
 }

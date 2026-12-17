@@ -9340,8 +9340,12 @@ fn draw_inventory_focus_strip(
         }
         let max_w = (rect.right() - text_x - 14.0 * s).max(16.0 * s);
         paint::line(p, pos2(text_x, rect.center().y), Align2::LEFT_CENTER, &ctrl.label, w::font_semibold(font_size), fg, max_w);
-        if hit.focused && !steam_skin {
-            focus.ring_around(rect, r);
+        if hit.focused {
+            if steam_skin {
+                focus.hide_ring();
+            } else {
+                focus.ring_around(rect, r);
+            }
         }
         hit.activated
     };
@@ -9929,6 +9933,74 @@ mod inventory_focus_tests {
 
         bp.back(3.0);
         assert_eq!(bp.page(), Page::Profile(owner));
+    }
+
+    #[test]
+    fn inventory_chips_suppress_outer_ring_only_in_steam_skin_when_focused() {
+        use super::super::steam_skin_switch::ActiveSkin;
+
+        let owner = 76561198000000001;
+        let target = InventoryTarget { owner, app_id: Some(753), listings: false };
+        let apps = vec![model::InventoryApp {
+            app_id: 753,
+            name: "Steam".into(),
+            icon: None,
+            contexts: vec![(6, "Community".into(), 2)],
+        }];
+        let items = vec![
+            model::InventoryItem { asset_id: 101, name: "Trading Card A".into(), ..Default::default() },
+        ];
+        let (primary, item_controls) = build_inventory_controls(&target, owner, false, &apps, Some(753), &items);
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 720.0));
+        let bar_id = Id::unique("bp-inv-ring-top-bar");
+        let bar_rect = Rect::from_min_size(pos2(40.0, 16.0), vec2(180.0, 48.0));
+        let area = Rect::from_min_max(pos2(24.0, 98.0), pos2(1256.0, 680.0));
+        let theme = ui::Theme::default();
+
+        let run_stroke_count = |steam_skin: bool, focused: Id, with_ring: bool| -> usize {
+            let ctx = egui::Context::default();
+            if steam_skin {
+                ctx.data_mut(|d| {
+                    d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+                });
+            }
+            let mut focus = Focus::default();
+            focus.current = Some(focused);
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    focus.begin(ui, None, false);
+                    focus.item(ui, bar_id, bar_rect, screen, Place::Bar);
+                    let _ = draw_inventory_focus_strip(
+                        &mut focus,
+                        ui,
+                        &theme,
+                        1.0,
+                        area,
+                        &primary,
+                        &item_controls,
+                    );
+                    if with_ring {
+                        focus.paint_ring(ui, &theme, 1.0, 8.0, screen);
+                    }
+                },
+            );
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter(|shape| matches!(&shape.shape, egui::Shape::Rect(r) if r.stroke.width > 0.0))
+                .count()
+        };
+        let ring_delta = |steam_skin: bool, focused: Id| -> usize {
+            run_stroke_count(steam_skin, focused, true)
+                .saturating_sub(run_stroke_count(steam_skin, focused, false))
+        };
+
+        assert_eq!(ring_delta(true, primary[0].id), 0);
+        assert_eq!(ring_delta(true, item_controls[0].id), 0);
+        assert!(ring_delta(true, bar_id) > 0);
+        assert!(ring_delta(false, primary[0].id) > 0);
+        assert!(ring_delta(false, item_controls[0].id) > 0);
     }
 }
 
