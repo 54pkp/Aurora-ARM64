@@ -923,6 +923,7 @@ pub struct SteamApp {
     native_appearance_probe_until: Option<f64>,
     applied_native_artwork: Option<Arc<ui::native_style::NativeControlArtwork>>,
     drained_in_logic: bool,
+    last_synced_active_game_app_id: Option<model::AppId>,
 }
 
 // Only localized read results are filtered. Never drop mutation receipts or unlock events.
@@ -1262,6 +1263,7 @@ impl SteamApp {
             native_appearance_probe_until: None,
             applied_native_artwork: None,
             drained_in_logic: false,
+            last_synced_active_game_app_id: None,
         };
         // `--page=inventory --arg=listings`: open a page at startup (handy with --demo).
         let flag = |name: &str| std::env::args().find_map(|a| a.strip_prefix(&format!("--{name}=")).map(String::from));
@@ -1980,6 +1982,15 @@ impl SteamApp {
             };
             self.registry.broadcast(&e, env);
             self.bigpicture.on_event(&e, &self.client, self.state.steam_id, actions);
+        }
+        self.sync_active_game_app_id();
+    }
+
+    fn sync_active_game_app_id(&mut self) {
+        let active = self.state.playing.unwrap_or(0);
+        if self.last_synced_active_game_app_id != Some(active) {
+            client::pads::set_active_game_app_id(active);
+            self.last_synced_active_game_app_id = Some(active);
         }
     }
 

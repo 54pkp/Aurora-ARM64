@@ -707,6 +707,15 @@ impl Drawer {
         let mut transitioned = false;
         let mut out = ctx.run_ui(raw, |ui| {
             transitioned = false;
+            sync_drawer_skin_and_decky_prefs(
+                bp,
+                root.skin.active_skin(),
+                ui.ctx(),
+                app.prefs.bigpicture_instant_menus,
+                app.prefs.fps_high_contrast,
+                app.prefs.bigpicture_scale,
+            );
+            let _skin_frame_guard = super::SteamSkinFrameGuard::enter(bp.is_steam_skin());
             if let Some(editor) = &mut self.editor {
                 let s = bp.compute_scale(ui.ctx(), screen, app.prefs.bigpicture_scale);
                 editor.frame(ui, screen, s, &app.prefs.theme, now, &mut self.keys);
@@ -1111,6 +1120,41 @@ fn format_overlay_panel_status_with_recording(
 fn direct_scanout_toast_suppressed() -> bool {
     std::env::var("AURORA_WAYLAND_SESSION").as_deref() == Ok("drm")
         && std::env::var("AURORA_TOAST_ALLOW_COMPOSITION").as_deref() != Ok("1")
+}
+
+fn sync_drawer_skin_and_decky_prefs(
+    bp: &mut BigPicture,
+    active_skin: super::steam_skin_switch::ActiveSkin,
+    ctx: &egui::Context,
+    reduced_motion: bool,
+    high_contrast: bool,
+    bigpicture_scale: f32,
+) {
+    bp.skin.set_skin(active_skin);
+    super::paint::set_reduced_motion_ctx(ctx, reduced_motion);
+    let decky_scale_pct = if bigpicture_scale.is_finite() && bigpicture_scale > 0.0 {
+        (bigpicture_scale * 100.0).round().clamp(100.0, 150.0) as u8
+    } else {
+        100_u8
+    };
+    ctx.data_mut(|d| {
+        let skin_key = egui::Id::unique("aurora_active_skin");
+        let rm_key = egui::Id::unique("aurora_decky_live_reduced_motion");
+        let hc_key = egui::Id::unique("aurora_decky_live_high_contrast");
+        let sc_key = egui::Id::unique("aurora_decky_live_scale_pct");
+        let changed = d.get_temp::<super::steam_skin_switch::ActiveSkin>(skin_key) != Some(active_skin)
+            || d.get_temp::<bool>(rm_key) != Some(reduced_motion)
+            || d.get_temp::<bool>(hc_key) != Some(high_contrast)
+            || d.get_temp::<u8>(sc_key) != Some(decky_scale_pct);
+        d.insert_temp(skin_key, active_skin);
+        d.insert_temp(rm_key, reduced_motion);
+        d.insert_temp(hc_key, high_contrast);
+        d.insert_temp(sc_key, decky_scale_pct);
+        if changed {
+            let _ = d.remove_temp::<String>(egui::Id::unique("aurora_decky_live_theme_css"));
+        }
+    });
+    bp.sync_skin_with_ctx(ctx);
 }
 
 fn has_visible_feedback_toasts(toasts: &[crate::app::Toast], main_now: f64) -> bool {
@@ -2568,5 +2612,45 @@ mod tests {
         assert!(!has_visible_feedback_toasts(std::slice::from_ref(&chat), 10.0));
         assert!(has_visible_feedback_toasts(std::slice::from_ref(&feedback), 10.0));
         assert!(!has_visible_feedback_toasts(std::slice::from_ref(&feedback), 25.0));
+    }
+
+    #[test]
+    fn drawer_syncs_skin_and_decky_prefs_into_drawer_ctx() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let mut bp = BigPicture::game_drawer();
+        let ctx = egui::Context::default();
+        let css_key = egui::Id::unique("aurora_decky_live_theme_css");
+
+        ctx.data_mut(|d| d.insert_temp(css_key, String::from("stale-css")));
+        sync_drawer_skin_and_decky_prefs(&mut bp, ActiveSkin::SteamGameMode, &ctx, true, true, 1.25);
+
+        assert_eq!(bp.skin.active_skin(), ActiveSkin::SteamGameMode);
+        assert!(crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&ctx));
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("aurora_decky_live_reduced_motion"))),
+            Some(true)
+        );
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("aurora_decky_live_high_contrast"))),
+            Some(true)
+        );
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<u8>(egui::Id::unique("aurora_decky_live_scale_pct"))),
+            Some(125_u8)
+        );
+        assert_eq!(ctx.data(|d| d.get_temp::<String>(css_key)), None);
+
+        // Unchanged sync preserves cached CSS; changing any value invalidates it.
+        ctx.data_mut(|d| d.insert_temp(css_key, String::from("cached-css")));
+        sync_drawer_skin_and_decky_prefs(&mut bp, ActiveSkin::SteamGameMode, &ctx, true, true, 1.25);
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<String>(css_key)),
+            Some(String::from("cached-css"))
+        );
+
+        sync_drawer_skin_and_decky_prefs(&mut bp, ActiveSkin::AuroraDefault, &ctx, true, true, 1.25);
+        assert_eq!(bp.skin.active_skin(), ActiveSkin::AuroraDefault);
+        assert!(!crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&ctx));
+        assert_eq!(ctx.data(|d| d.get_temp::<String>(css_key)), None);
     }
 }

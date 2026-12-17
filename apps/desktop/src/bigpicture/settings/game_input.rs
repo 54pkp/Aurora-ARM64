@@ -231,9 +231,6 @@ pub(in crate::bigpicture) fn per_game_virtual_target_override(
 }
 
 pub(in crate::bigpicture) fn virtual_target(app_id: model::AppId) -> EmulatedDevice {
-    if app_id != 0 {
-        client::pads::set_active_game_app_id(app_id);
-    }
     let system_default = armada_default_target();
     virtual_store()
         .lock()
@@ -909,5 +906,18 @@ mod tests {
             format_target_row_value(Some(EmulatedDevice::DualSense), EmulatedDevice::DeckUhid),
             EmulatedDevice::DualSense.label_localized(is_zh())
         );
+    }
+
+    #[test]
+    fn virtual_target_is_read_only_and_does_not_mutate_active_game_app_id() {
+        let prev = client::pads::active_game_app_id();
+        client::pads::set_active_game_app_id(0);
+        let _ = virtual_target(730);
+        let _ = virtual_target(440);
+        assert_eq!(client::pads::active_game_app_id(), 0);
+        client::pads::set_active_game_app_id(570);
+        let _ = virtual_target(730);
+        assert_eq!(client::pads::active_game_app_id(), 570);
+        client::pads::set_active_game_app_id(prev);
     }
 }
