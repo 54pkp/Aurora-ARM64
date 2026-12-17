@@ -1156,7 +1156,12 @@ try:
             fd = os.open(target, flags, mode)
             written = 0
             try:
-                with os.fdopen(fd, "wb") as dst, zf.open(info, "r") as src:
+                try:
+                    dst = os.fdopen(fd, "wb")
+                except Exception:
+                    os.close(fd)
+                    raise
+                with dst, zf.open(info, "r") as src:
                     while True:
                         chunk = src.read(16384)
                         if not chunk:
@@ -1166,11 +1171,12 @@ try:
                         if written > max_file_bytes or total_bytes > max_total_bytes:
                             sys.exit(12)
                         dst.write(chunk)
+                    dst.flush()
+                    os.fchmod(dst.fileno(), mode)
             except SystemExit:
                 raise
             except Exception:
                 sys.exit(13)
-            os.chmod(target, mode)
 except SystemExit:
     raise
 except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError):
@@ -1319,52 +1325,177 @@ pub(super) struct StoreUpdateCandidate {
     pub available: StorePluginEntry,
 }
 
-/// Validate a remote Decky Store / direct HTTPS `.zip` URL fail-closed.
-pub(super) fn validate_store_zip_url(raw: &str) -> Result<(), StageError> {
+const MAX_REDIRECT_HOPS: usize = 5;
+
+fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        || a == 0
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 240)
+}
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_public_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return is_public_ipv4(v4);
+            }
+            let segs = v6.segments();
+            !((segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xffc0) == 0xfec0
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8))
+        }
+    }
+}
+
+fn is_obfuscated_ipv4_host(raw_host: &str) -> bool {
+    let host = raw_host.trim_end_matches('.');
+    if host.is_empty() || host.starts_with('[') {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let all_numeric = !labels.is_empty()
+        && labels.iter().all(|label| {
+            if label.is_empty() {
+                return false;
+            }
+            if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+                !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            } else {
+                label.bytes().all(|b| b.is_ascii_digit())
+            }
+        });
+    if !all_numeric {
+        return false;
+    }
+    let is_canonical_ipv4 = labels.len() == 4
+        && labels.iter().all(|label| {
+            !label.starts_with("0x")
+                && !label.starts_with("0X")
+                && (label.len() == 1 || !label.starts_with('0'))
+        });
+    !is_canonical_ipv4
+}
+
+fn validate_https_public_parsed_url(url: &reqwest::Url) -> Result<(), StageError> {
+    let raw = url.as_str();
+    if raw.is_empty() || raw.len() > 2048 || raw.chars().any(char::is_control) {
+        return Err(StageError::CorruptManifest("invalid download url"));
+    }
+    if raw.to_ascii_lowercase().contains("/run/vela-npu/power") {
+        return Err(StageError::ReadOnlyLocked);
+    }
+    if url.scheme() != "https" {
+        return Err(StageError::CorruptManifest("only https urls are allowed"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(StageError::CorruptManifest("credentials in url are forbidden"));
+    }
+    let Some(host_str) = url.host_str() else {
+        return Err(StageError::CorruptManifest("invalid download url"));
+    };
+    let clean = host_str.trim_end_matches('.');
+    let unbracketed = clean
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(clean);
+    if unbracketed.is_empty() {
+        return Err(StageError::UnsafeFileType("private or loopback download host"));
+    }
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err(StageError::UnsafeFileType("private or loopback download host"));
+        }
+        return Ok(());
+    }
+    if is_obfuscated_ipv4_host(unbracketed) {
+        return Err(StageError::UnsafeFileType("private or loopback download host"));
+    }
+    let lower = unbracketed.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || !lower.contains('.')
+    {
+        return Err(StageError::UnsafeFileType("private or loopback download host"));
+    }
+    Ok(())
+}
+
+fn validate_https_public_url(raw: &str) -> Result<reqwest::Url, StageError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
         return Err(StageError::CorruptManifest("invalid download url"));
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("/run/vela-npu/power") {
+    if trimmed.to_ascii_lowercase().contains("/run/vela-npu/power") {
         return Err(StageError::ReadOnlyLocked);
     }
-    let rest = trimmed
-        .strip_prefix("https://")
-        .ok_or(StageError::CorruptManifest("only https urls are allowed"))?;
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => return Err(StageError::CorruptManifest("missing url path")),
-    };
-    if authority.is_empty() || authority.contains('@') {
-        return Err(StageError::CorruptManifest("credentials in url are forbidden"));
+    if let Some((_, after_scheme)) = trimmed.split_once("://") {
+        let raw_authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        if raw_authority.contains('@') {
+            return Err(StageError::CorruptManifest("credentials in url are forbidden"));
+        }
+        let raw_host = if raw_authority.starts_with('[') {
+            raw_authority
+        } else {
+            raw_authority.split(':').next().unwrap_or("")
+        };
+        if is_obfuscated_ipv4_host(raw_host) {
+            return Err(StageError::UnsafeFileType("private or loopback download host"));
+        }
     }
-    let host_raw = authority.split(':').next().unwrap_or("");
-    let host = host_raw.trim_matches(['[', ']']).to_ascii_lowercase();
-    if host.is_empty()
-        || host == "localhost"
-        || host == "::1"
-        || host == "0.0.0.0"
-        || host.ends_with(".local")
-        || host.starts_with("127.")
-        || host.starts_with("10.")
-        || host.starts_with("192.168.")
-        || host.starts_with("169.254.")
-        || host.starts_with("172.16.")
-        || host.starts_with("172.17.")
-        || host.starts_with("172.18.")
-        || host.starts_with("172.19.")
-        || host.starts_with("172.2")
-        || host.starts_with("172.30.")
-        || host.starts_with("172.31.")
-    {
-        return Err(StageError::UnsafeFileType("private or loopback download host"));
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| StageError::CorruptManifest("invalid download url"))?;
+    validate_https_public_parsed_url(&parsed)?;
+    Ok(parsed)
+}
+
+fn validate_redirect_hop(previous_hops: usize, next_url: &reqwest::Url) -> Result<(), &'static str> {
+    if previous_hops >= MAX_REDIRECT_HOPS {
+        return Err("too many redirects");
     }
-    let path_only = path_and_query
-        .split(['?', '#'])
-        .next()
+    validate_https_public_parsed_url(next_url).map_err(|err| match err {
+        StageError::ReadOnlyLocked => "forbidden npu redirect target",
+        StageError::UnsafeFileType(_) => "blocked non-public redirect host",
+        _ => "invalid redirect target url",
+    })
+}
+
+fn public_https_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match validate_redirect_hop(attempt.previous().len(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
+/// Validate a remote Decky Store / direct HTTPS `.zip` URL fail-closed.
+pub(super) fn validate_store_zip_url(raw: &str) -> Result<(), StageError> {
+    let parsed = validate_https_public_url(raw)?;
+    if parsed.path().is_empty() || parsed.path() == "/" {
+        return Err(StageError::CorruptManifest("missing url path"));
+    }
+    let host = parsed
+        .host_str()
         .unwrap_or("")
+        .trim_end_matches('.')
         .to_ascii_lowercase();
+    let path_only = parsed.path().to_ascii_lowercase();
     let allowed_host = host == "plugins.deckbrew.xyz"
         || host.ends_with(".deckbrew.xyz")
         || host == "cdn.tzatzikiweeb.moe"
@@ -1380,7 +1511,7 @@ pub(super) fn validate_store_zip_url(raw: &str) -> Result<(), StageError> {
 pub(super) async fn download_zip_bounded(url: &str, dest_path: &Path) -> Result<u64, StageError> {
     validate_store_zip_url(url)?;
     let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(public_https_redirect_policy())
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| StageError::Io(e.to_string()))?;
@@ -1452,7 +1583,7 @@ struct RawStorePlugin {
 /// unconditionally excluding any NPU-locked plugin entry.
 pub(super) async fn fetch_decky_store_catalog() -> Result<Vec<StorePluginEntry>, StageError> {
     let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(public_https_redirect_policy())
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| StageError::Io(e.to_string()))?;
@@ -3738,5 +3869,140 @@ with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as zf:
         assert_eq!(updates[0].plugin_name, "CSS Loader");
         assert_eq!(updates[0].installed_version, "2.0.0");
         assert_eq!(updates[0].available.version, "2.1.0");
+    }
+
+    #[test]
+    fn ssrf_and_redirect_policy_rejects_ipv6_obfuscated_private_and_excess_hops_while_allowing_public_cdns() {
+        for bad in [
+            "http://plugins.deckbrew.xyz/a.zip",
+            "file:///etc/passwd.zip",
+            "https://user:pass@github.com/org/repo/releases/download/v1/p.zip",
+            "https://user@example.org/p.zip",
+            "https://127.0.0.1/p.zip",
+            "https://10.0.0.1/p.zip",
+            "https://172.16.0.1/p.zip",
+            "https://192.168.1.1/p.zip",
+            "https://169.254.169.254/latest/meta-data/p.zip",
+            "https://0.0.0.0/p.zip",
+            "https://[::1]/p.zip",
+            "https://[::1]:443/p.zip",
+            "https://[::]/p.zip",
+            "https://[fe80::1]/p.zip",
+            "https://[fc00::1]/p.zip",
+            "https://[fd12:3456:789a::1]/p.zip",
+            "https://[::ffff:127.0.0.1]/p.zip",
+            "https://[::ffff:10.0.0.1]/p.zip",
+            "https://[::ffff:169.254.169.254]/p.zip",
+            "https://[::ffff:192.168.1.1]/p.zip",
+            "https://2130706433/p.zip",
+            "https://0x7f000001/p.zip",
+            "https://0x7f.0.0.1/p.zip",
+            "https://0177.0.0.1/p.zip",
+            "https://127.1/p.zip",
+            "https://010.010.010.010/p.zip",
+            "https://intranet/p.zip",
+            "https://metadata/p.zip",
+            "https://localhost/p.zip",
+            "https://foo.localhost/p.zip",
+            "https://printer.local/p.zip",
+            "https://svc.internal/p.zip",
+            "https://example.org",
+        ] {
+            assert!(
+                validate_store_zip_url(bad).is_err(),
+                "expected validate_store_zip_url to reject {bad}"
+            );
+        }
+        assert_eq!(
+            validate_store_zip_url("https://objects.githubusercontent.com/run/vela-npu/power/p.zip"),
+            Err(StageError::ReadOnlyLocked)
+        );
+
+        // Public HTTPS CDN redirect hops (even without .zip suffix on signed URLs) succeed under hop cap.
+        for good_hop in [
+            "https://objects.githubusercontent.com/github-production-release-asset-123/456?X-Amz-Signature=deadbeef",
+            "https://release-assets.githubusercontent.com/assets/signed-payload",
+            "https://cdn.tzatzikiweeb.moe/file/steam-deck-homebrew/versions/abcd",
+            "https://plugins.deckbrew.xyz/plugins",
+        ] {
+            let parsed = reqwest::Url::parse(good_hop).unwrap();
+            assert!(
+                validate_redirect_hop(0, &parsed).is_ok(),
+                "expected redirect hop {good_hop} to be allowed"
+            );
+            assert!(
+                validate_redirect_hop(4, &parsed).is_ok(),
+                "expected 5th hop {good_hop} to be allowed"
+            );
+            assert_eq!(
+                validate_redirect_hop(5, &parsed),
+                Err("too many redirects"),
+                "expected hop cap at 5 for {good_hop}"
+            );
+        }
+
+        // Redirect hops to HTTP, loopback, RFC1918, link-local, ULA, IPv4-mapped IPv6, single-label, userinfo, or NPU fail closed.
+        for bad_hop in [
+            "http://objects.githubusercontent.com/assets/signed",
+            "https://127.0.0.1/internal",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.5/secret",
+            "https://172.16.1.2/secret",
+            "https://192.168.0.1/secret",
+            "https://[::1]/secret",
+            "https://[::ffff:127.0.0.1]/secret",
+            "https://[fe80::1]/secret",
+            "https://[fc00::1]/secret",
+            "https://[::]/secret",
+            "https://intranet/secret",
+            "https://box.local/secret",
+            "https://user:pass@objects.githubusercontent.com/secret",
+            "https://objects.githubusercontent.com/run/vela-npu/power/mode",
+        ] {
+            let parsed = reqwest::Url::parse(bad_hop).unwrap();
+            assert!(
+                validate_redirect_hop(1, &parsed).is_err(),
+                "expected redirect hop {bad_hop} to be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_zip_extract_uses_fd_fchmod_and_preserves_exec_and_regular_modes() {
+        assert!(SAFE_ZIP_EXTRACT_PY.contains("os.fchmod(dst.fileno(), mode)"));
+        assert!(!SAFE_ZIP_EXTRACT_PY.contains("os.chmod("));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("modes.zip");
+        let extract_dir = tmp.path().join("out");
+        fs::create_dir_all(&extract_dir).unwrap();
+        build_zip_with_python(
+            &zip_path,
+            r#"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as zf:
+    exe = zipfile.ZipInfo("demo/bin/helper.sh")
+    exe.create_system = 3
+    exe.external_attr = (0o100755 << 16)
+    zf.writestr(exe, "#!/bin/sh\necho hi\n")
+    reg = zipfile.ZipInfo("demo/data.txt")
+    reg.create_system = 3
+    reg.external_attr = (0o100644 << 16)
+    zf.writestr(reg, "hello\n")
+"#,
+        );
+        extract_zip_with_python(&zip_path, &extract_dir).unwrap();
+        let exe_mode = fs::symlink_metadata(extract_dir.join("demo/bin/helper.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let reg_mode = fs::symlink_metadata(extract_dir.join("demo/data.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(exe_mode, 0o755);
+        assert_eq!(reg_mode, 0o644);
     }
 }
