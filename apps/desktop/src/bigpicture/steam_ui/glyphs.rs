@@ -44,14 +44,17 @@ pub(crate) enum SteamGlyph {
     KeyCap(&'static str),
 }
 
-/// Visual rendering variant for SteamOS vector glyphs (M1 active variants only;
-/// M2 adds `TabFlank`, M5 adds `OskInline`).
+/// Visual rendering variant for SteamOS vector glyphs (M1+M2 active variants;
+/// M5 adds `OskInline`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum GlyphStyle {
     /// Standard `.BasicFooter` badge: `#ffffff` silhouette with `#0e141b` ink/vectors.
     FooterLight,
     /// Active press flash (`bp.flash` within `0.3s`): `#1a9fff` fill with `#0e141b` ink.
     PressedFlash,
+    /// Subtle flanking shoulder badge beside tab bars (`LB`/`RB`, `mod 62645`):
+    /// translucent `SpPalette::SURFACE_TRANSLUCENT_15` silhouette with `SpPalette::FIELD_LABEL` ink.
+    TabFlank,
 }
 
 impl GlyphStyle {
@@ -60,6 +63,7 @@ impl GlyphStyle {
         match self {
             Self::FooterLight => (SpPalette::HIGH_EMPHASIS, SpPalette::FOCUS_INK),
             Self::PressedFlash => (SpPalette::BLUE_8, SpPalette::FOCUS_INK),
+            Self::TabFlank => (SpPalette::SURFACE_TRANSLUCENT_15, SpPalette::FIELD_LABEL),
         }
     }
 }
@@ -654,6 +658,56 @@ mod tests {
             .collect()
     }
 
+    fn assert_shapes_finite(shapes: &[Shape]) {
+        for shape in shapes {
+            match shape {
+                Shape::Rect(r) => {
+                    assert!(rect_is_finite(r.rect), "non-finite rect shape: {:?}", r.rect);
+                    assert!(r.stroke.width.is_finite(), "non-finite rect stroke width");
+                }
+                Shape::Circle(c) => {
+                    assert!(
+                        c.center.x.is_finite()
+                            && c.center.y.is_finite()
+                            && c.radius.is_finite()
+                            && c.radius >= 0.0,
+                        "non-finite circle shape: {c:?}"
+                    );
+                    assert!(c.stroke.width.is_finite(), "non-finite circle stroke width");
+                }
+                Shape::LineSegment { points, stroke } => {
+                    assert!(
+                        points[0].x.is_finite()
+                            && points[0].y.is_finite()
+                            && points[1].x.is_finite()
+                            && points[1].y.is_finite()
+                            && stroke.width.is_finite(),
+                        "non-finite line segment"
+                    );
+                }
+                Shape::Path(path) => {
+                    for pt in &path.points {
+                        assert!(pt.x.is_finite() && pt.y.is_finite(), "non-finite path point: {pt:?}");
+                    }
+                    assert!(path.stroke.width.is_finite(), "non-finite path stroke width");
+                }
+                Shape::Text(t) => {
+                    assert!(t.pos.x.is_finite() && t.pos.y.is_finite(), "non-finite text pos");
+                }
+                Shape::Mesh(m) => {
+                    for v in &m.vertices {
+                        assert!(
+                            v.pos.x.is_finite() && v.pos.y.is_finite(),
+                            "non-finite mesh vertex: {:?}",
+                            v.pos
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     #[test]
     fn gamepad_families_never_emit_keycaps_or_keyboard_strings() {
         let all_presses = [
@@ -840,7 +894,11 @@ mod tests {
             GlyphFamily::Nintendo,
             GlyphFamily::Keyboard,
         ];
-        let all_styles = [GlyphStyle::FooterLight, GlyphStyle::PressedFlash];
+        let all_styles = [
+            GlyphStyle::FooterLight,
+            GlyphStyle::PressedFlash,
+            GlyphStyle::TabFlank,
+        ];
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 200.0));
 
         // 1. Exhaustive rendering across all SteamGlyph × GlyphFamily × GlyphStyle combinations.
@@ -869,6 +927,7 @@ mod tests {
                         !shapes.is_empty(),
                         "must emit shapes for {glyph:?} ({family:?}, {style:?})"
                     );
+                    assert_shapes_finite(&shapes);
                     let texts = emitted_texts(&shapes);
                     assert!(
                         texts.iter().any(|t| t == "SELECT"),
@@ -877,6 +936,31 @@ mod tests {
                 }
             }
         }
+
+        // 1b. TabFlank uses translucent white 15% silhouette + FIELD_LABEL ink.
+        assert_eq!(
+            GlyphStyle::TabFlank.colors(),
+            (SpPalette::SURFACE_TRANSLUCENT_15, SpPalette::FIELD_LABEL)
+        );
+        let tab_flank_shapes = run_shapes(screen, |p| {
+            let h = 22.0;
+            let w = measure_glyph(p, SteamGlyph::Lb, GlyphFamily::SteamDeck, h, 1.0);
+            paint_glyph(
+                p,
+                Rect::from_min_size(pos2(10.0, 10.0), vec2(w, h)),
+                SteamGlyph::Lb,
+                GlyphFamily::SteamDeck,
+                GlyphStyle::TabFlank,
+                1.0,
+            );
+        });
+        assert_shapes_finite(&tab_flank_shapes);
+        assert!(
+            tab_flank_shapes
+                .iter()
+                .any(|s| matches!(s, Shape::Rect(r) if r.fill == SpPalette::SURFACE_TRANSLUCENT_15)),
+            "TabFlank LB badge must fill with SURFACE_TRANSLUCENT_15"
+        );
 
         // 2. QuickAccess emits 3 vector circle dots and zero text.
         let qa_shapes = run_shapes(screen, |p| {
