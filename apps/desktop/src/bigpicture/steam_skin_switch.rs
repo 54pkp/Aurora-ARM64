@@ -77,6 +77,55 @@ pub(crate) fn is_steam_skin_ctx(ctx: &egui::Context) -> bool {
     })
 }
 
+/// Derives the canonical dark Steam Game Mode [`ui::Theme`] from [`super::steam_skin::SpPalette`],
+/// preserving typography/metrics from `base` without mutating `base` or `app.prefs.theme`.
+///
+/// Applied strictly to the scoped Big Picture `Frame.t` while [`ActiveSkin::SteamGameMode`] is
+/// active so Light Aurora themes can never leak dark-on-dark text into Steam sub-surfaces.
+pub(crate) fn steam_frame_theme(base: &ui::Theme) -> ui::Theme {
+    use super::steam_skin::SpPalette;
+
+    ui::Theme {
+        name: "Steam Game Mode".to_string(),
+        dark: true,
+        bg: SpPalette::GREYNEUTRAL_3,
+        chrome: SpPalette::GREYNEUTRAL_2,
+        surface: SpPalette::GREYNEUTRAL_6,
+        surface_hover: SpPalette::GREYNEUTRAL_7,
+        raised: SpPalette::GREYNEUTRAL_5,
+        border: SpPalette::GREYNEUTRAL_8,
+        text: SpPalette::HIGH_EMPHASIS,
+        text_dim: SpPalette::GREYNEUTRAL_12,
+        text_faint: SpPalette::GREYNEUTRAL_11,
+        accent: SpPalette::BLUE_8,
+        accent_2: SpPalette::BLUE_10,
+        on_accent: SpPalette::FOCUS_INK,
+        play: SpPalette::PLAY_GREEN,
+        online: SpPalette::FRIEND_ONLINE,
+        in_game: SpPalette::FRIEND_IN_GAME,
+        away: SpPalette::AMBER,
+        danger: SpPalette::DANGER,
+        discount: SpPalette::STORE_GREEN,
+        radius: 4,
+        weight_preset: base.weight_preset,
+        widget_style: base.widget_style,
+        native_metrics: base.native_metrics.clone(),
+        font_scale: base.font_scale,
+    }
+}
+
+/// Resolves the scoped Big Picture `Frame.t` for `skin` without mutating `base`.
+///
+/// - [`ActiveSkin::AuroraDefault`] returns `base.clone()` verbatim (100% pixel-identical).
+/// - [`ActiveSkin::SteamGameMode`] returns [`steam_frame_theme(base)`].
+pub(crate) fn resolved_frame_theme(base: &ui::Theme, skin: ActiveSkin) -> ui::Theme {
+    if skin.is_steam_game_mode() {
+        steam_frame_theme(base)
+    } else {
+        base.clone()
+    }
+}
+
 const fn default_schema_version() -> u32 {
     SKIN_PREFERENCE_SCHEMA_VERSION
 }
@@ -692,5 +741,57 @@ mod tests {
         assert_eq!(steam_palette::FOCUS_INK, SpPalette::FOCUS_INK);
         assert_eq!(steam_palette::TEXT_PRIMARY, SpPalette::GREYNEUTRAL_12);
         assert_eq!(steam_palette::TEXT_SECONDARY, SpPalette::GREYNEUTRAL_11);
+    }
+
+    #[test]
+    fn steam_frame_theme_blocks_light_leak_and_preserves_aurora_default_invariance() {
+        use super::super::steam_skin::wcag_contrast_ratio;
+
+        let light_base = ui::Theme::daylight();
+        let light_snapshot = light_base.clone();
+
+        // AuroraDefault must return an exact clone of the user's theme (pixel-identical).
+        let aurora_frame = resolved_frame_theme(&light_base, ActiveSkin::AuroraDefault);
+        assert_eq!(aurora_frame, light_snapshot);
+        assert!(!aurora_frame.dark);
+
+        // SteamGameMode overrides all palette tokens to dark SpPalette without mutating base.
+        let steam_frame = resolved_frame_theme(&light_base, ActiveSkin::SteamGameMode);
+        assert_eq!(light_base, light_snapshot, "app.prefs.theme base must never be mutated");
+        assert!(steam_frame.dark);
+        assert_eq!(steam_frame.bg, SpPalette::GREYNEUTRAL_3);
+        assert_eq!(steam_frame.chrome, SpPalette::GREYNEUTRAL_2);
+        assert_eq!(steam_frame.surface, SpPalette::GREYNEUTRAL_6);
+        assert_eq!(steam_frame.raised, SpPalette::GREYNEUTRAL_5);
+        assert_eq!(steam_frame.border, SpPalette::GREYNEUTRAL_8);
+        assert_eq!(steam_frame.accent, SpPalette::BLUE_8);
+        assert_eq!(steam_frame.radius, 4);
+        assert_eq!(steam_frame.font_scale, light_base.font_scale);
+        assert_eq!(steam_frame.weight_preset, light_base.weight_preset);
+        assert_eq!(steam_frame.widget_style, light_base.widget_style);
+        assert_ne!(steam_frame.bg, DESKTOP_NAVY_SENTINEL);
+        assert_ne!(steam_frame.surface, DESKTOP_NAVY_SENTINEL);
+
+        // WCAG AA contrast (>= 4.5:1) for text on bg/surface and on_accent on accent.
+        assert!(
+            wcag_contrast_ratio(steam_frame.text, steam_frame.bg) >= 4.5,
+            "primary text on bg must meet WCAG AA"
+        );
+        assert!(
+            wcag_contrast_ratio(steam_frame.text, steam_frame.surface) >= 4.5,
+            "primary text on surface must meet WCAG AA"
+        );
+        assert!(
+            wcag_contrast_ratio(steam_frame.text_dim, steam_frame.surface) >= 4.5,
+            "secondary text on surface must meet WCAG AA"
+        );
+        assert!(
+            wcag_contrast_ratio(steam_frame.text_faint, steam_frame.surface) >= 4.5,
+            "faint text on surface must meet WCAG AA"
+        );
+        assert!(
+            wcag_contrast_ratio(steam_frame.on_accent, steam_frame.accent) >= 4.5,
+            "on_accent ink on Steam blue must meet WCAG AA"
+        );
     }
 }
