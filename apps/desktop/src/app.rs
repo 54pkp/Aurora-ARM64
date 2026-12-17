@@ -880,6 +880,8 @@ pub struct SteamApp {
     last_policy_rev: u64,
     last_sleep_inhibit_status: String,
     critical_battery_banner_secs: Option<u8>,
+    pending_policy_sleep: bool,
+    last_manual_sleep_releasing: bool,
     pub(crate) _rt: tokio::runtime::Runtime,
     pub client: Client,
     events: mpsc::Receiver<Event>,
@@ -1265,6 +1267,8 @@ impl SteamApp {
             last_policy_rev: 0,
             last_sleep_inhibit_status: String::new(),
             critical_battery_banner_secs: None,
+            pending_policy_sleep: false,
+            last_manual_sleep_releasing: false,
             _rt: rt,
             client,
             events,
@@ -2122,7 +2126,8 @@ impl SteamApp {
         }
     }
 
-    fn on_user_input_activity(&mut self) {
+    pub(crate) fn on_user_input_activity(&mut self) {
+        self.pending_policy_sleep = false;
         use crate::bigpicture::system::display_ergonomics::IdlePowerAction;
         if let IdlePowerAction::RestoreBacklight { target_raw } =
             self.idle_power_state.on_user_activity(std::time::Instant::now())
@@ -2151,14 +2156,18 @@ impl SteamApp {
         let _ = target_raw;
     }
 
-    fn trigger_policy_sleep(&self) {
+    fn trigger_policy_sleep(&mut self) {
         use crate::bigpicture::system::power::PowerAction;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(monitor) = &self.resume {
             monitor.set_keepalive(crate::odin_resume::KeepAliveRequest::default());
         }
         if !self.bigpicture.power.perform(PowerAction::Sleep) {
-            self.bigpicture.power.probe();
+            let snap = self.bigpicture.power.snapshot();
+            if should_arm_pending_policy_sleep(&snap) {
+                self.pending_policy_sleep = true;
+                self.bigpicture.power.probe();
+            }
         }
     }
 
@@ -2167,6 +2176,7 @@ impl SteamApp {
             BatteryAlertAction, BatteryAlertLevel, IdlePowerAction, KeepAliveInput,
             POWER_SLEEP_POLICY_REV_CTX_KEY, SLEEP_INHIBIT_STATUS_CTX_KEY, evaluate_keepalive,
         };
+        use crate::bigpicture::system::power::PowerAction;
 
         let now = std::time::Instant::now();
         let ctx_rev = ctx.data(|d| {
@@ -2175,6 +2185,37 @@ impl SteamApp {
         });
         let policy = self.power_sleep_policy_cache.get_or_reload(now, ctx_rev, false);
 
+        let mut power_snap = self.bigpicture.power.snapshot();
+        if self.pending_policy_sleep {
+            if !power_snap.supported || power_snap.indeterminate.is_some() {
+                self.pending_policy_sleep = false;
+            } else if !power_snap.loading && power_snap.capabilities.is_some() {
+                self.pending_policy_sleep = false;
+                if !self.demo {
+                    let _ = self.bigpicture.power.perform(PowerAction::Sleep);
+                    power_snap = self.bigpicture.power.snapshot();
+                }
+            } else if power_snap.loading {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let preparing_for_sleep = self
+            .resume
+            .as_ref()
+            .is_some_and(|m| m.preparing() || m.has_pending());
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let preparing_for_sleep = false;
+
+        let manual_sleep_releasing = compute_manual_sleep_releasing(
+            &power_snap,
+            self.pending_policy_sleep,
+            preparing_for_sleep,
+        );
+        let sleep_release_started = manual_sleep_releasing && !self.last_manual_sleep_releasing;
+        self.last_manual_sleep_releasing = manual_sleep_releasing;
+
         let rev_changed = ctx_rev != self.last_policy_rev;
         if rev_changed {
             self.last_policy_rev = ctx_rev;
@@ -2182,7 +2223,7 @@ impl SteamApp {
         let periodic_due = self
             .last_power_policy_tick
             .is_none_or(|prev| now.saturating_duration_since(prev) >= std::time::Duration::from_secs(1));
-        if !periodic_due && !rev_changed {
+        if !periodic_due && !rev_changed && !sleep_release_started {
             return;
         }
         self.last_power_policy_tick = Some(now);
@@ -2219,7 +2260,7 @@ impl SteamApp {
                 active_download,
                 active_game,
                 idle_secs,
-                manual_sleep_releasing: false,
+                manual_sleep_releasing,
             },
         );
         let summary = decision.status_summary(on_ac);
@@ -2351,8 +2392,11 @@ impl SteamApp {
                         });
                     });
             });
-        if cancel && self.battery_guard.cancel_countdown() {
-            self.critical_battery_banner_secs = None;
+        if cancel {
+            self.pending_policy_sleep = false;
+            if self.battery_guard.cancel_countdown() {
+                self.critical_battery_banner_secs = None;
+            }
         }
     }
 
@@ -3452,6 +3496,25 @@ fn has_active_downloads(state: &client::State) -> bool {
             .any(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
 }
 
+fn should_arm_pending_policy_sleep(
+    snap: &crate::bigpicture::system::power::PowerStatus,
+) -> bool {
+    snap.supported
+        && snap.capabilities.is_none()
+        && snap.in_flight.is_none()
+        && snap.indeterminate.is_none()
+}
+
+fn compute_manual_sleep_releasing(
+    power_snap: &crate::bigpicture::system::power::PowerStatus,
+    pending_policy_sleep: bool,
+    preparing_for_sleep: bool,
+) -> bool {
+    power_snap.in_flight == Some(crate::bigpicture::system::power::PowerAction::Sleep)
+        || pending_policy_sleep
+        || preparing_for_sleep
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 fn resolve_exit_dialog(escape: bool, cancel: bool, tray: bool, exit: bool) -> ExitDialogAction {
     resolve_exit_dialog_with_focus(escape, cancel, tray, exit, None)
@@ -3705,6 +3768,7 @@ impl SteamApp {
         let current = self.current_resume_state();
         match action {
             crate::odin_resume::Action::PrepareForSleep => {
+                self.pending_policy_sleep = false;
                 self.pending_wake_focus_restore = false;
                 if !self.demo {
                     client::pads::flush_neutral_for_sleep();
@@ -3743,11 +3807,18 @@ impl SteamApp {
                 }
             }
             crate::odin_resume::Action::Resume => {
+                self.pending_policy_sleep = false;
                 // Deterministically enforce lock_on_wake on ALL Action::Resume paths
                 // (normal, overtaken PrepareForSleep, and CLOCK_BOOTTIME jump wakes).
                 self.bigpicture.on_wake_from_sleep(crate::bigpicture::pin_modal::current_unix_secs());
                 self.idle_power_state.on_wake(std::time::Instant::now());
-                let _ = self.power_sleep_policy_cache.get_or_reload(std::time::Instant::now(), 0, true);
+                let ctx_rev = ctx.data(|d| {
+                    d.get_temp::<u64>(egui::Id::unique(
+                        crate::bigpicture::system::display_ergonomics::POWER_SLEEP_POLICY_REV_CTX_KEY,
+                    ))
+                    .unwrap_or(0)
+                });
+                let _ = self.power_sleep_policy_cache.get_or_reload(std::time::Instant::now(), ctx_rev, true);
                 if !self.demo {
                     for app_id in std::mem::take(&mut self.paused_downloads_for_sleep) {
                         self.client.send(Command::ResumeDownload { app_id });
@@ -5207,5 +5278,87 @@ mod steam_handoff_fallback_tests {
         assert!(!prefs.is_favorite_friend(acct_a, 76561198000000003));
         assert!(!prefs.toggle_favorite_friend(acct_b, 76561198000000003));
         assert!(!prefs.is_favorite_friend(acct_b, 76561198000000003));
+    }
+
+    #[test]
+    fn p1_01_cold_power_probe_retry_and_manual_sleep_releasing_guards() {
+        use crate::bigpicture::system::display_ergonomics::{
+            KeepAliveInput, PowerSleepPolicy, evaluate_keepalive,
+        };
+        use crate::bigpicture::system::power::{
+            Availability, Capabilities, PowerAction, PowerStatus,
+        };
+
+        let cold_supported = PowerStatus {
+            supported: true,
+            ..PowerStatus::default()
+        };
+        assert!(super::should_arm_pending_policy_sleep(&cold_supported));
+
+        // Unsupported, already probed, in-flight, or indeterminate snapshots must never arm retry.
+        assert!(!super::should_arm_pending_policy_sleep(&PowerStatus::default()));
+        assert!(!super::should_arm_pending_policy_sleep(&PowerStatus {
+            supported: true,
+            capabilities: Some(Capabilities {
+                actions: [Availability::Ready; 4],
+            }),
+            ..PowerStatus::default()
+        }));
+        assert!(!super::should_arm_pending_policy_sleep(&PowerStatus {
+            supported: true,
+            in_flight: Some(PowerAction::Sleep),
+            ..PowerStatus::default()
+        }));
+        assert!(!super::should_arm_pending_policy_sleep(&PowerStatus {
+            supported: true,
+            indeterminate: Some(PowerAction::Sleep),
+            ..PowerStatus::default()
+        }));
+
+        // manual_sleep_releasing must hold true for in-flight Sleep, pending_policy_sleep,
+        // or preparing_for_sleep, and stay false for unrelated actions (e.g. Lock) or idle.
+        assert!(!super::compute_manual_sleep_releasing(&cold_supported, false, false));
+        assert!(!super::compute_manual_sleep_releasing(
+            &PowerStatus {
+                supported: true,
+                in_flight: Some(PowerAction::Lock),
+                ..PowerStatus::default()
+            },
+            false,
+            false,
+        ));
+        assert!(super::compute_manual_sleep_releasing(
+            &PowerStatus {
+                supported: true,
+                in_flight: Some(PowerAction::Sleep),
+                ..PowerStatus::default()
+            },
+            false,
+            false,
+        ));
+        assert!(super::compute_manual_sleep_releasing(&cold_supported, true, false));
+        assert!(super::compute_manual_sleep_releasing(&cold_supported, false, true));
+
+        // Passing manual_sleep_releasing = true into evaluate_keepalive must release keep-alive
+        // even on AC with active downloads/games.
+        let decision = evaluate_keepalive(
+            PowerSleepPolicy::default(),
+            KeepAliveInput {
+                on_ac: true,
+                active_download: true,
+                active_game: true,
+                idle_secs: 0,
+                manual_sleep_releasing: super::compute_manual_sleep_releasing(
+                    &PowerStatus {
+                        supported: true,
+                        in_flight: Some(PowerAction::Sleep),
+                        ..PowerStatus::default()
+                    },
+                    false,
+                    false,
+                ),
+            },
+        );
+        assert!(!decision.active);
     }
 }

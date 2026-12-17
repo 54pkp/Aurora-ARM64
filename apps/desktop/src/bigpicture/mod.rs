@@ -1877,7 +1877,11 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     let Some(rx) = bp.pad.take() else { return false };
     let mut show_window = false;
     let mut save_clip_requested = false;
+    let mut had_pad_activity = false;
     for event in rx.try_iter() {
+        if pad_event_counts_as_user_activity(&event) {
+            had_pad_activity = true;
+        }
         match event {
             PadEvent::Connected(n) => bp.controllers_connected(n),
             // Guide raised a different input surface. Keep connection changes,
@@ -1920,10 +1924,24 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         }
     }
     bp.pad = Some(rx);
+    if had_pad_activity {
+        app.on_user_input_activity();
+    }
     if save_clip_requested {
         trigger_save_clip(app, ctx.input(|i| i.time));
     }
     show_window
+}
+
+fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
+    match event {
+        PadEvent::Press(_) => true,
+        PadEvent::ConfirmDown(true, _) => true,
+        PadEvent::Touchpads(pads) => pads.iter().any(|t| t.down || t.click),
+        PadEvent::ConfirmDown(false, _)
+        | PadEvent::Connected(_)
+        | PadEvent::CancelTouchpads => false,
+    }
 }
 
 /// Save the most recent 30s rolling clip asynchronously via the process-wide
@@ -5398,5 +5416,46 @@ mod layout_tests {
             !bp.saw_prepare_for_sleep,
             "on_wake_from_sleep must clear saw_prepare_for_sleep so poll_resume_pin_lock never double-fires"
         );
+    }
+
+    #[test]
+    fn p1_02_pad_activity_trigger_ignores_neutral_and_release_events() {
+        let neutral = [client::TouchpadFinger::default(); 2];
+        let touched = [
+            client::TouchpadFinger {
+                down: true,
+                click: false,
+                x: 0.5,
+                y: 0.5,
+            },
+            client::TouchpadFinger::default(),
+        ];
+        let clicked = [
+            client::TouchpadFinger::default(),
+            client::TouchpadFinger {
+                down: false,
+                click: true,
+                x: 0.0,
+                y: 0.0,
+            },
+        ];
+
+        assert!(super::pad_event_counts_as_user_activity(&PadEvent::Press(Press::Down)));
+        assert!(super::pad_event_counts_as_user_activity(&PadEvent::ConfirmDown(
+            true,
+            Some(std::time::Instant::now()),
+        )));
+        assert!(super::pad_event_counts_as_user_activity(&PadEvent::Touchpads(touched)));
+        assert!(super::pad_event_counts_as_user_activity(&PadEvent::Touchpads(clicked)));
+
+        // Neutral touchpads, button release, connection updates, and touchpad cancels must NOT reset idle.
+        assert!(!super::pad_event_counts_as_user_activity(&PadEvent::Touchpads(neutral)));
+        assert!(!super::pad_event_counts_as_user_activity(&PadEvent::ConfirmDown(
+            false,
+            Some(std::time::Instant::now()),
+        )));
+        assert!(!super::pad_event_counts_as_user_activity(&PadEvent::ConfirmDown(false, None)));
+        assert!(!super::pad_event_counts_as_user_activity(&PadEvent::Connected(1)));
+        assert!(!super::pad_event_counts_as_user_activity(&PadEvent::CancelTouchpads));
     }
 }
