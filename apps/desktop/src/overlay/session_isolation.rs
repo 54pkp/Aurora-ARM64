@@ -5,6 +5,7 @@ use model::AppId;
 pub(super) const DEFAULT_OPACITY: f32 = 0.85;
 pub(super) const MIN_OPACITY: f32 = 0.20;
 pub(super) const MAX_OPACITY: f32 = 1.0;
+pub(super) const OPACITY_STEP: f32 = 0.10;
 
 pub(super) fn sanitize_opacity(opacity: f32) -> f32 {
     if opacity.is_finite() {
@@ -104,6 +105,7 @@ pub(super) struct PanelScope {
     active_app: Option<AppId>,
     epoch: u64,
     wins: [WinState; Win::ALL.len()],
+    last_active_panel: Win,
 }
 
 impl PanelScope {
@@ -112,6 +114,7 @@ impl PanelScope {
             active_app: None,
             epoch: 0,
             wins: Self::default_wins(),
+            last_active_panel: Win::Overview,
         }
     }
 
@@ -145,6 +148,7 @@ impl PanelScope {
         self.epoch = self.epoch.wrapping_add(1);
         self.active_app = Some(app_id);
         self.wins = Self::default_wins();
+        self.last_active_panel = Win::Overview;
         true
     }
 
@@ -154,6 +158,7 @@ impl PanelScope {
         self.epoch = self.epoch.wrapping_add(1);
         self.active_app = None;
         self.wins = Self::default_wins();
+        self.last_active_panel = Win::Overview;
     }
 
     pub(super) fn clear_for_account(&mut self) {
@@ -172,6 +177,15 @@ impl PanelScope {
         ] {
             self.close_panel(win);
         }
+        self.last_active_panel = Win::Overview;
+    }
+
+    pub(super) fn active_panel(&self) -> Win {
+        self.last_active_panel
+    }
+
+    pub(super) fn set_active_panel(&mut self, win: Win) {
+        self.last_active_panel = win;
     }
 
     pub(super) fn get(&self, win: Win) -> WinState {
@@ -184,6 +198,7 @@ impl PanelScope {
 
     pub(super) fn show_panel(&mut self, win: Win) {
         self.wins[win as usize].open = true;
+        self.last_active_panel = win;
     }
 
     pub(super) fn close_panel(&mut self, win: Win) {
@@ -191,6 +206,13 @@ impl PanelScope {
         state.open = false;
         state.pinned = false;
         state.opacity = DEFAULT_OPACITY;
+        if self.last_active_panel == win {
+            self.last_active_panel = Win::ALL
+                .iter()
+                .copied()
+                .find(|&w| self.wins[w as usize].open)
+                .unwrap_or(Win::Overview);
+        }
     }
 
     pub(super) fn can_pin(&self, enabled: bool, win: Win) -> bool {
@@ -203,6 +225,44 @@ impl PanelScope {
 
     pub(super) fn set_opacity(&mut self, win: Win, opacity: f32) {
         self.wins[win as usize].opacity = sanitize_opacity(opacity);
+    }
+
+    /// Adjust `win`'s pinned opacity by `delta`, clamping strictly to
+    /// `[MIN_OPACITY, MAX_OPACITY]` and ignoring non-finite deltas (`NaN`/`Inf`).
+    pub(super) fn step_opacity(&mut self, win: Win, delta: f32) -> f32 {
+        let current = sanitize_opacity(self.wins[win as usize].opacity);
+        let next = if delta.is_finite() {
+            ((current + delta) * 1000.0).round() / 1000.0
+        } else {
+            current
+        };
+        let clamped = sanitize_opacity(next);
+        self.wins[win as usize].opacity = clamped;
+        clamped
+    }
+
+    pub(super) fn toggle_active_pin(&mut self, enabled: bool) -> bool {
+        let win = self.last_active_panel;
+        if !self.can_pin(enabled, win) {
+            self.wins[win as usize].pinned = false;
+            return false;
+        }
+        self.wins[win as usize].open = true;
+        let next = !self.wins[win as usize].pinned;
+        self.wins[win as usize].pinned = next;
+        next
+    }
+
+    pub(super) fn step_active_opacity(&mut self, delta: f32) -> f32 {
+        let win = self.last_active_panel;
+        self.step_opacity(win, delta)
+    }
+
+    pub(super) fn active_pin_opacity(&self, enabled: bool) -> (bool, f32) {
+        let win = self.last_active_panel;
+        let state = self.wins[win as usize];
+        let pinned = self.can_pin(enabled, win) && state.open && state.pinned;
+        (pinned, sanitize_opacity(state.opacity))
     }
 
     pub(super) fn is_panel_visible(&self, enabled: bool, overlay_open: bool, has_chat: bool, win: Win) -> bool {
@@ -375,5 +435,62 @@ mod tests {
             assert!((scope.effective_opacity(false, win) - opacity).abs() < 1e-6);
         }
         assert!(scope.any_pinned(true, true));
+    }
+
+    #[test]
+    fn step_opacity_clamps_bounds_and_ignores_non_finite_deltas() {
+        let mut scope = PanelScope::new();
+        assert!(scope.begin_game(440));
+        scope.show_panel(Win::Notes);
+        assert_eq!(scope.active_panel(), Win::Notes);
+
+        let down = scope.step_opacity(Win::Notes, -OPACITY_STEP);
+        assert!((down - 0.75).abs() < 1e-6);
+
+        // Non-finite deltas preserve current opacity cleanly.
+        assert!((scope.step_opacity(Win::Notes, f32::NAN) - 0.75).abs() < 1e-6);
+        assert!((scope.step_opacity(Win::Notes, f32::INFINITY) - 0.75).abs() < 1e-6);
+        assert!((scope.step_opacity(Win::Notes, f32::NEG_INFINITY) - 0.75).abs() < 1e-6);
+
+        // Stepping beyond min/max clamps strictly to [MIN_OPACITY, MAX_OPACITY].
+        assert_eq!(scope.step_opacity(Win::Notes, -10.0), MIN_OPACITY);
+        assert_eq!(scope.step_opacity(Win::Notes, 10.0), MAX_OPACITY);
+    }
+
+    #[test]
+    fn active_panel_and_pin_toggle_reset_across_game_and_account_switches() {
+        let mut scope = PanelScope::new();
+        assert_eq!(scope.active_panel(), Win::Overview);
+        // Without an active game, toggling pin is rejected.
+        assert!(!scope.toggle_active_pin(true));
+        assert_eq!(scope.active_pin_opacity(true), (false, DEFAULT_OPACITY));
+
+        assert!(scope.begin_game(440));
+        scope.show_panel(Win::Achievements);
+        assert_eq!(scope.active_panel(), Win::Achievements);
+        assert!(scope.toggle_active_pin(true));
+        assert_eq!(scope.step_active_opacity(-OPACITY_STEP), 0.75);
+        assert_eq!(scope.active_pin_opacity(true), (true, 0.75));
+        // Unpin via toggle.
+        assert!(!scope.toggle_active_pin(true));
+        assert_eq!(scope.active_pin_opacity(true), (false, 0.75));
+        // Re-pin then clear for account: active panel and pin/opacity reset.
+        assert!(scope.toggle_active_pin(true));
+        scope.clear_for_account();
+        assert_eq!(scope.active_panel(), Win::Overview);
+        assert_eq!(scope.active_pin_opacity(true), (false, DEFAULT_OPACITY));
+
+        // Switch to another game resets active_panel to Overview.
+        scope.show_panel(Win::Notes);
+        assert_eq!(scope.active_panel(), Win::Notes);
+        assert!(scope.begin_game(730));
+        assert_eq!(scope.active_panel(), Win::Overview);
+        assert_eq!(scope.active_pin_opacity(true), (false, DEFAULT_OPACITY));
+
+        // End game resets active_panel to Overview.
+        scope.show_panel(Win::Friends);
+        assert_eq!(scope.active_panel(), Win::Friends);
+        scope.end_game();
+        assert_eq!(scope.active_panel(), Win::Overview);
     }
 }
