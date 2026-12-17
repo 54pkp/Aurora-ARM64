@@ -220,6 +220,7 @@ async fn rollback_commit_clears_quarantine_and_uninstall_notice_is_localized() {
             grants: staging::GrantInvalidation::Cleared { revoked: 0 },
         }),
         catalog: None,
+        armada_tweaks_active: false,
     })
     .unwrap();
 

@@ -5440,7 +5440,9 @@ mod layout_tests {
             },
         ];
 
-        assert!(super::pad_event_counts_as_user_activity(&PadEvent::Press(Press::Down)));
+        assert!(super::pad_event_counts_as_user_activity(&PadEvent::Press(
+            Press::Move(super::focus::Dir::Down),
+        )));
         assert!(super::pad_event_counts_as_user_activity(&PadEvent::ConfirmDown(
             true,
             Some(std::time::Instant::now()),

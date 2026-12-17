@@ -3978,7 +3978,7 @@ with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as zf:
         fs::create_dir_all(&extract_dir).unwrap();
         build_zip_with_python(
             &zip_path,
-            r#"
+            r##"
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as zf:
     exe = zipfile.ZipInfo("demo/bin/helper.sh")
@@ -3989,7 +3989,7 @@ with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as zf:
     reg.create_system = 3
     reg.external_attr = (0o100644 << 16)
     zf.writestr(reg, "hello\n")
-"#,
+"##,
         );
         extract_zip_with_python(&zip_path, &extract_dir).unwrap();
         let exe_mode = fs::symlink_metadata(extract_dir.join("demo/bin/helper.sh"))
