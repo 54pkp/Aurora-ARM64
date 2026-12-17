@@ -24,11 +24,12 @@ use std::ffi::{CString, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem::MaybeUninit;
+use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1356,8 +1357,49 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
             !((segs[0] & 0xfe00) == 0xfc00
                 || (segs[0] & 0xffc0) == 0xfe80
                 || (segs[0] & 0xffc0) == 0xfec0
-                || (segs[0] == 0x2001 && segs[1] == 0x0db8))
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+                || segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0]
+                || segs[..3] == [0x0064, 0xff9b, 0x0001]
+                || segs[..6] == [0, 0, 0, 0, 0xffff, 0]
+                || segs[..4] == [0x0100, 0, 0, 0]
+                || (segs[0] == 0x2001 && segs[1] == 0)
+                || segs[..3] == [0x2001, 0x0002, 0]
+                || segs[0] == 0x2002)
         }
+    }
+}
+
+fn validate_resolved_addrs(addrs: &[SocketAddr]) -> Result<Vec<SocketAddr>, StageError> {
+    if addrs.is_empty() {
+        return Err(StageError::UnsafeFileType("dns resolution returned no addresses"));
+    }
+    if addrs.iter().any(|addr| !is_public_ip(addr.ip())) {
+        return Err(StageError::UnsafeFileType("private or loopback download host"));
+    }
+    Ok(addrs.to_vec())
+}
+
+struct PublicOnlyDnsResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0u16))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            let valid = validate_resolved_addrs(&resolved).map_err(|err| {
+                let reason = match err {
+                    StageError::UnsafeFileType(msg) => msg,
+                    _ => "blocked non-public dns resolution",
+                };
+                Box::new(io::Error::new(ErrorKind::PermissionDenied, reason))
+                    as Box<dyn std::error::Error + Send + Sync>
+            })?;
+            let addrs: reqwest::dns::Addrs = Box::new(valid.into_iter());
+            Ok(addrs)
+        })
     }
 }
 
@@ -1511,6 +1553,7 @@ pub(super) fn validate_store_zip_url(raw: &str) -> Result<(), StageError> {
 pub(super) async fn download_zip_bounded(url: &str, dest_path: &Path) -> Result<u64, StageError> {
     validate_store_zip_url(url)?;
     let client = reqwest::Client::builder()
+        .dns_resolver(Arc::new(PublicOnlyDnsResolver))
         .redirect(public_https_redirect_policy())
         .timeout(std::time::Duration::from_secs(30))
         .build()
@@ -1583,6 +1626,7 @@ struct RawStorePlugin {
 /// unconditionally excluding any NPU-locked plugin entry.
 pub(super) async fn fetch_decky_store_catalog() -> Result<Vec<StorePluginEntry>, StageError> {
     let client = reqwest::Client::builder()
+        .dns_resolver(Arc::new(PublicOnlyDnsResolver))
         .redirect(public_https_redirect_policy())
         .timeout(std::time::Duration::from_secs(15))
         .build()
@@ -4004,5 +4048,74 @@ with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as zf:
             & 0o777;
         assert_eq!(exe_mode, 0o755);
         assert_eq!(reg_mode, 0o644);
+    }
+
+    #[test]
+    fn is_public_ip_rejects_nat64_siit_special_ipv6_and_allows_public_addrs() {
+        for bad in [
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::1",
+            "100::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "2001:2::1",
+            "2002:7f00:1::1",
+            "::ffff:127.0.0.1",
+        ] {
+            let ip: std::net::IpAddr = bad.parse().unwrap();
+            assert!(!is_public_ip(ip), "expected is_public_ip to reject {bad}");
+        }
+
+        // RFC 2765 SIIT / IPv4-translated prefix `::ffff:0:0:0/96` (`::ffff:0:127.0.0.1`).
+        let siit_loopback =
+            std::net::IpAddr::V6(std::net::Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0x7f00, 1));
+        assert!(!is_public_ip(siit_loopback));
+        let siit_public_tail =
+            std::net::IpAddr::V6(std::net::Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0x0101, 0x0101));
+        assert!(!is_public_ip(siit_public_tail));
+
+        for good in ["1.1.1.1", "140.82.121.4", "2606:4700:4700::1111"] {
+            let ip: std::net::IpAddr = good.parse().unwrap();
+            assert!(is_public_ip(ip), "expected is_public_ip to accept {good}");
+        }
+    }
+
+    #[test]
+    fn validate_resolved_addrs_is_fail_closed_against_empty_and_private_dns_rebinding() {
+        assert!(matches!(
+            validate_resolved_addrs(&[]),
+            Err(StageError::UnsafeFileType(_))
+        ));
+
+        let public_v4: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let public_v4_github: SocketAddr = "140.82.121.4:443".parse().unwrap();
+        let public_v6: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        let loopback_v4: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let loopback_v6: SocketAddr = "[::1]:443".parse().unwrap();
+        let nat64_loopback: SocketAddr = "[64:ff9b::7f00:1]:443".parse().unwrap();
+        let siit_loopback = SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0x7f00, 1)),
+            443,
+        );
+
+        assert!(matches!(
+            validate_resolved_addrs(&[public_v4, loopback_v4]),
+            Err(StageError::UnsafeFileType(_))
+        ));
+        assert!(matches!(
+            validate_resolved_addrs(&[loopback_v6]),
+            Err(StageError::UnsafeFileType(_))
+        ));
+        assert!(matches!(
+            validate_resolved_addrs(&[nat64_loopback]),
+            Err(StageError::UnsafeFileType(_))
+        ));
+        assert!(matches!(
+            validate_resolved_addrs(&[public_v6, siit_loopback]),
+            Err(StageError::UnsafeFileType(_))
+        ));
+
+        let all_public = vec![public_v4, public_v4_github, public_v6];
+        assert_eq!(validate_resolved_addrs(&all_public), Ok(all_public));
     }
 }
