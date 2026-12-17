@@ -882,7 +882,7 @@ fn linux_read_battery() -> Option<(u8, bool)> {
     best
 }
 
-#[cfg(any(all(target_os = "linux", not(target_arch = "aarch64")), test))]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_battery_reading(capacity: &str, status: &str) -> Option<(u8, bool)> {
     let pct = capacity.trim().parse::<u8>().ok().filter(|p| *p <= 100)?;
     Some((pct, status.trim().eq_ignore_ascii_case("charging")))

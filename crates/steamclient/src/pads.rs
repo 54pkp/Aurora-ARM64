@@ -79,6 +79,7 @@ mod non_windows {
     pub unsafe fn GetProcAddress(_: *mut c_void, _: *const u8) -> *mut c_void { std::ptr::null_mut() }
 }
 #[cfg(not(windows))]
+#[allow(unused_imports)]
 use non_windows::*;
 
 const ERROR_SUCCESS: u32 = 0;

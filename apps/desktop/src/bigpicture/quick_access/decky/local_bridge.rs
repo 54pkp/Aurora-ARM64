@@ -589,6 +589,7 @@ pub(super) fn verify_loopback_ws_for_plugin(
 /// Parse, validate, and procfs-verify a loopback target URL against `policy`.
 /// Strictly blocks port `1337`, privileged ports `< 1024`, non-loopback hosts,
 /// path traversal, and `/run/vela-npu/power/` paths.
+#[allow(dead_code)]
 pub(super) fn verify_loopback_target(
     raw_url: &str,
     policy: &LoopbackPolicy,

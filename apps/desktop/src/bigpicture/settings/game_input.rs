@@ -248,7 +248,7 @@ pub(in crate::bigpicture) fn virtual_target_row_value(app_id: model::AppId) -> S
     format_target_row_value(override_target, global_target)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub(in crate::bigpicture) fn set_virtual_target(
     app_id: model::AppId,
     target: EmulatedDevice,
@@ -281,7 +281,7 @@ pub(in crate::bigpicture) fn cycle_virtual_target_with_global(
     next
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub(in crate::bigpicture) fn cycle_virtual_target(
     app_id: model::AppId,
     delta: isize,

@@ -7334,7 +7334,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let (title_fg, active_fg, paused_fg, meta_fg) = if steam_skin {
             (
                 super::steam_skin_views::STEAM_TEXT_PRIMARY,
-                super::steam_skin_views::STEAM_ACCENT_BLUE,
+                super::steam_skin_views::STEAM_DOWNLOAD_NET_BLUE,
                 super::steam_skin::SpPalette::AMBER,
                 super::steam_skin_views::STEAM_TEXT_SECONDARY,
             )

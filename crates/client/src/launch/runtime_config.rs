@@ -3980,7 +3980,8 @@ mod tests {
         })
         .unwrap();
 
-        // Game B with GameDefault leaves PROTON_ENABLE_WAYLAND unset while keeping custom env/args.
+        // Game B (WC-Proton-GE-10 on ARM64) with GameDefault auto-enables native Wayland
+        // because GE-Proton ships winewayland.drv by default, while keeping custom env/args.
         let spec_b_default = prepare_per_game_launch(&PerGameLaunchRequest {
             app_id: 1145360,
             install_dir: &dir_b,
@@ -3991,6 +3992,26 @@ mod tests {
             wayland_preference: ProtonWaylandPreference::GameDefault,
             wayland_ctx,
             resolve: windows_input(BinaryKind::WindowsX64ViaProtonFex, &cfg_b, &tools),
+            prefer_arm64: true,
+        })
+        .unwrap();
+
+        // Stock Valve Proton (proton_11-arm64) with prefer_wayland_proton=false and
+        // GameDefault leaves PROTON_ENABLE_WAYLAND unset while keeping custom env/args.
+        let cfg_a_default = AppRuntimeConfig {
+            prefer_wayland_proton: false,
+            ..cfg_a.clone()
+        };
+        let spec_a_stock_default = prepare_per_game_launch(&PerGameLaunchRequest {
+            app_id: 553420,
+            install_dir: &dir_a,
+            require_manifest: true,
+            offline: false,
+            launch_options: r#"PROTON_LOG=1 %command% -skipintro"#,
+            extra_env: &extra_a,
+            wayland_preference: ProtonWaylandPreference::GameDefault,
+            wayland_ctx,
+            resolve: windows_input(BinaryKind::WindowsX64ViaProtonFex, &cfg_a_default, &tools),
             prefer_arm64: true,
         })
         .unwrap();
@@ -4023,11 +4044,24 @@ mod tests {
         assert!(!spec_b.env.contains_key("FEX_TSOENABLED"));
         assert!(!spec_b.env.contains_key("DXVK_HDR"));
 
-        // Verify GameDefault leaves PROTON_ENABLE_WAYLAND untouched.
-        assert!(!spec_b_default.env.contains_key(ENV_PROTON_ENABLE_WAYLAND));
+        // Verify GameDefault auto-enables native Wayland for WC-Proton-GE-10 on ARM64,
+        // while leaving stock Proton (proton_11-arm64, prefer_wayland_proton=false) untouched.
+        assert_eq!(
+            spec_b_default.env.get(ENV_PROTON_ENABLE_WAYLAND).map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            spec_b_default.env.get(ENV_DISABLE_WINE_WAYLAND_OVERLAY).map(String::as_str),
+            Some("1")
+        );
         assert!(!spec_b_default.env.contains_key("WINE_GRAPHICS_DRIVER"));
         assert_eq!(spec_b_default.args, vec!["-skipintro"]);
         assert_eq!(spec_b_default.env.get("PROTON_LOG").map(String::as_str), Some("1"));
+
+        assert!(!spec_a_stock_default.env.contains_key(ENV_PROTON_ENABLE_WAYLAND));
+        assert!(!spec_a_stock_default.env.contains_key("WINE_GRAPHICS_DRIVER"));
+        assert_eq!(spec_a_stock_default.args, vec!["-skipintro"]);
+        assert_eq!(spec_a_stock_default.env.get("PROTON_LOG").map(String::as_str), Some("1"));
 
         // Explicit user PROTON_ENABLE_WAYLAND=0 in Launch Options wins over PreferWayland.
         let spec_a_override = prepare_per_game_launch(&PerGameLaunchRequest {

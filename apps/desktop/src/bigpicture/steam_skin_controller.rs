@@ -1821,7 +1821,7 @@ mod tests {
 
         let rail_items = compute_section_rail_rects(
             layout_150.section_rail,
-            ControllerBindingSection::FaceButtons,
+            ControllerBindingSection::Buttons,
             Some(ControllerBindingSection::Gyro),
             1.5,
         );

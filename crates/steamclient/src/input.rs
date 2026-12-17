@@ -320,10 +320,10 @@ fn origin_text(o: i32) -> &'static str {
 enum LoadState {
     #[default]
     Idle,
-    Loading(Instant),
+    Loading(#[allow(dead_code)] Instant),
     Loaded,
     Absent,
-    TransientError(Instant),
+    TransientError(#[allow(dead_code)] Instant),
 }
 
 #[derive(Default)]

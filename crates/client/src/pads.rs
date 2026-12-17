@@ -567,9 +567,6 @@ fn build_launcher_sample(
     }
 }
 
-/// Build a [`LiveInput`] from raw normalized axes + XInput buttons and apply [`PadCalibration`].
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 fn sanitize_gyro(raw: [f32; 3]) -> [f32; 3] {
     [
         if raw[0].is_finite() { raw[0] } else { 0.0 },
@@ -578,6 +575,9 @@ fn sanitize_gyro(raw: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Build a [`LiveInput`] from raw normalized axes + XInput buttons and apply [`PadCalibration`].
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn build_live_input(
     buttons: u16,
     misc: bool,

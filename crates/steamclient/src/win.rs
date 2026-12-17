@@ -152,6 +152,7 @@ pub fn module_of(addr: usize) -> Option<String> {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 pub fn module_of(_addr: usize) -> Option<String> {
     None
 }

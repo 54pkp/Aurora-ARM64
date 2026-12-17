@@ -4015,7 +4015,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         bp.settings.audio_input_idx = next_idx;
                         let target_id = sources[next_idx].id.clone();
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        bp.sys.set_default_source(&target_id, ctx);
+                        bp.system.set_default_source(&target_id, ctx);
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         let _ = ctx;
                         spawn_wpctl_or_pactl(
@@ -4123,7 +4123,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     act(move |bp, f, ctx| {
                         let next_muted = !stream_muted;
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        bp.sys.set_stream_mute(&mute_stream_id, next_muted, ctx);
+                        bp.system.set_stream_mute(&mute_stream_id, next_muted, ctx);
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         let _ = ctx;
                         spawn_wpctl_or_pactl(
@@ -4153,7 +4153,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                             !bp.settings.audio_prefs.auto_mute_on_unplug;
                         save_audio_prefs_to_disk(&bp.settings.audio_prefs);
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        bp.sys.set_audio_prefs(bp.settings.audio_prefs, ctx);
+                        bp.system.set_audio_prefs(bp.settings.audio_prefs, ctx);
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         let _ = ctx;
                     }),
@@ -4182,7 +4182,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                         bp.settings.audio_prefs = bp.settings.audio_prefs.sanitized();
                         save_audio_prefs_to_disk(&bp.settings.audio_prefs);
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        bp.sys.set_audio_prefs(bp.settings.audio_prefs, ctx);
+                        bp.system.set_audio_prefs(bp.settings.audio_prefs, ctx);
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         let _ = ctx;
                     }),
