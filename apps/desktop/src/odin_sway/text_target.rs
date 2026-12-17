@@ -17,9 +17,10 @@ use tokio::{
 };
 use wayland_client::Connection;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Owner {
     Game(u32),
+    Shortcut,
     Demo,
 }
 
@@ -92,6 +93,39 @@ fn in_game_scope(cgroup: &str, app: u32, owner: u32) -> bool {
         .any(|s| s.split('/').any(|part| part == scope))
 }
 
+fn private_session_owner_allowed(
+    owner: Owner,
+    odin_session: Option<&str>,
+    wayland_probe_set: bool,
+    isolated_probe_set: bool,
+) -> bool {
+    if odin_session != Some("1") || wayland_probe_set || isolated_probe_set {
+        return false;
+    }
+    match owner {
+        Owner::Game(id) => id != 0,
+        Owner::Shortcut => true,
+        Owner::Demo => false,
+    }
+}
+
+fn is_same_uid_non_launcher_pid(
+    view_pid: u32,
+    launcher_pid: u32,
+    view_uid: Option<u32>,
+    launcher_uid: u32,
+) -> bool {
+    view_pid > 1 && view_pid != launcher_pid && view_uid == Some(launcher_uid)
+}
+
+fn same_uid_non_launcher(pid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let view_uid = fs::metadata(format!("/proc/{pid}")).ok().map(|m| m.uid());
+    // SAFETY: geteuid has no arguments and cannot fail.
+    let launcher_uid = unsafe { libc::geteuid() };
+    is_same_uid_non_launcher_pid(pid, std::process::id(), view_uid, launcher_uid)
+}
+
 struct Session {
     path: PathBuf,
     compositor: i32,
@@ -102,9 +136,12 @@ impl Session {
     fn current(owner: Owner) -> Result<Self> {
         // launch-aurora consumes AURORA_WAYLAND_SESSION and exports these
         // flags after selecting the private DRM or signed-out probe mode.
-        if env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1") {
+        let odin_session = env::var("AURORA_ODIN_SESSION").ok();
+        if odin_session.as_deref() != Some("1") {
             return Err("missing session marker".into());
         }
+        let wayland_probe_set = env::var_os("AURORA_WAYLAND_PROBE").is_some();
+        let isolated_probe_set = env::var_os("AURORA_ISOLATED_PROBE").is_some();
         match owner {
             Owner::Demo
                 if env::var("AURORA_WAYLAND_PROBE").as_deref() == Ok("1")
@@ -117,9 +154,13 @@ impl Session {
                     && ["--demo", "--no-local", "--no-auto-login", "--separate"]
                         .iter()
                         .all(|k| env::args().any(|a| a == *k)) => {}
-            Owner::Game(id)
-                if id != 0 && env::var_os("AURORA_WAYLAND_PROBE").is_none() && env::var_os("AURORA_ISOLATED_PROBE").is_none() => {
-            }
+            Owner::Game(_) | Owner::Shortcut
+                if private_session_owner_allowed(
+                    owner,
+                    odin_session.as_deref(),
+                    wayland_probe_set,
+                    isolated_probe_set,
+                ) => {}
             _ => return Err("keyboard outside a private game session".into()),
         }
         let path = PathBuf::from(env::var_os("SWAYSOCK").ok_or("no private IPC socket")?);
@@ -150,19 +191,12 @@ impl Session {
                 let in_scope = fs::read_to_string(format!("/proc/{}/cgroup", v.pid))
                     .ok()
                     .is_some_and(|cg| in_game_scope(&cg, id, std::process::id()));
-                if in_scope {
-                    true
-                } else {
-                    // Proton/Wine or Steam-handoff helpers may live outside the
-                    // launcher's transient systemd scope; accept same-UID live
-                    // non-launcher processes when an active game session owns the focus.
-                    use std::os::unix::fs::MetadataExt;
-                    v.pid != std::process::id()
-                        && fs::metadata(format!("/proc/{}", v.pid))
-                            .ok()
-                            .is_some_and(|m| m.uid() == unsafe { libc::geteuid() })
-                }
+                // Proton/Wine or Steam-handoff helpers may live outside the
+                // launcher's transient systemd scope; accept same-UID live
+                // non-launcher processes when an active game session owns the focus.
+                in_scope || same_uid_non_launcher(v.pid)
             }
+            Owner::Shortcut => same_uid_non_launcher(v.pid),
         };
         if !valid {
             return Err("wrong input owner".into());
@@ -310,5 +344,51 @@ mod tests {
                 shell: TargetShell::XWayland,
             })
         );
+    }
+
+    #[test]
+    fn shortcut_owner_enforces_private_session_gate_and_non_launcher_view() {
+        // Private session gate: requires AURORA_ODIN_SESSION=1 and rejects probe envs.
+        assert!(private_session_owner_allowed(Owner::Shortcut, Some("1"), false, false));
+        assert!(!private_session_owner_allowed(Owner::Shortcut, None, false, false));
+        assert!(!private_session_owner_allowed(Owner::Shortcut, Some("0"), false, false));
+        assert!(!private_session_owner_allowed(Owner::Shortcut, Some("1"), true, false));
+        assert!(!private_session_owner_allowed(Owner::Shortcut, Some("1"), false, true));
+        assert!(!private_session_owner_allowed(Owner::Shortcut, Some("1"), true, true));
+
+        // Game(0) and Demo are rejected by the live private-session gate; Game(id > 0) is accepted.
+        assert!(private_session_owner_allowed(Owner::Game(42), Some("1"), false, false));
+        assert!(!private_session_owner_allowed(Owner::Game(0), Some("1"), false, false));
+        assert!(!private_session_owner_allowed(Owner::Demo, Some("1"), false, false));
+
+        // Non-launcher same-UID validation rejects launcher PID, wrong UID, missing /proc, and PID <= 1.
+        assert!(is_same_uid_non_launcher_pid(4567, 1000, Some(1000), 1000));
+        assert!(!is_same_uid_non_launcher_pid(1000, 1000, Some(1000), 1000));
+        assert!(!is_same_uid_non_launcher_pid(4567, 1000, Some(0), 1000));
+        assert!(!is_same_uid_non_launcher_pid(4567, 1000, None, 1000));
+        assert!(!is_same_uid_non_launcher_pid(1, 1000, Some(1000), 1000));
+
+        // Shortcut views use focused(&tree, false): accept non-SteamInRust windows, reject Aurora itself.
+        let shortcut_window = json!({
+            "id": 88,
+            "pid": 9001,
+            "shell": "xdg_shell",
+            "focused": true,
+            "fullscreen_mode": 1,
+            "type": "con",
+            "app_id": "org.nonsteam.Game"
+        });
+        let shortcut_tree = json!({"nodes": [{"nodes": [shortcut_window]}]});
+        assert_eq!(
+            focused(&shortcut_tree, false),
+            Some(View {
+                con: 88,
+                pid: 9001,
+                shell: TargetShell::Wayland,
+            })
+        );
+        let mut launcher_tree = shortcut_tree;
+        launcher_tree["nodes"][0]["nodes"][0]["app_id"] = json!("SteamInRust");
+        assert_eq!(focused(&launcher_tree, false), None);
     }
 }
