@@ -216,15 +216,31 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
     let state = transfer_state(review.target, status);
     let layout = confirm_layout(left, y, width, s, state);
     let title = display_title(review.id, f.app.state.app_name(review.id));
+    let steam_skin = super::is_steam_skin(ui.ctx());
     let p = ui.painter();
-    p.rect_filled(layout.card, paint::radius(16.0 * s), egui::Color32::from_black_alpha(110));
-    paint::line(p, layout.title_pos, egui::Align2::LEFT_TOP, &title, w::font_bold(26.0 * s), f.t.text, layout.text_w);
+    if steam_skin {
+        let card_r = paint::radius(4.0 * s);
+        p.rect_filled(layout.card, card_r, super::super::steam_skin_views::STEAM_SURFACE_ELEVATED);
+        p.rect_stroke(
+            layout.card,
+            card_r,
+            egui::Stroke::new(1.0, super::super::steam_skin_views::STEAM_BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        p.rect_filled(layout.card, paint::radius(16.0 * s), egui::Color32::from_black_alpha(110));
+    }
+    let title_color = if steam_skin { super::super::steam_skin_views::STEAM_TEXT_PRIMARY } else { f.t.text };
+    paint::line(p, layout.title_pos, egui::Align2::LEFT_TOP, &title, w::font_bold(26.0 * s), title_color, layout.text_w);
     let (badge, badge_color) = match state {
-        QueueVisualState::Queued => (t!("Queued").to_owned(), f.t.text_dim),
+        QueueVisualState::Queued => (
+            t!("Queued").to_owned(),
+            if steam_skin { super::super::steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim },
+        ),
         QueueVisualState::Paused => (t!("Paused").to_owned(), f.t.away),
         QueueVisualState::Active => (
             status.map(|d| i18n::tr_dyn(held_ui::activity(d))).unwrap_or_default(),
-            f.t.accent,
+            if steam_skin { super::super::steam_skin_views::STEAM_DOWNLOAD_NET_BLUE } else { f.t.accent },
         ),
         QueueVisualState::Error => (t!("Failed").to_owned(), f.t.away),
         QueueVisualState::Empty => (String::new(), f.t.text_dim),
@@ -242,7 +258,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
                 egui::Align2::LEFT_TOP,
                 &metrics.bytes_line,
                 w::font(18.0 * s),
-                f.t.text_dim,
+                if steam_skin { super::super::steam_skin_views::STEAM_TEXT_SECONDARY } else { f.t.text_dim },
                 layout.text_w * 0.56,
             );
         }
@@ -253,7 +269,13 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
                 egui::Align2::RIGHT_TOP,
                 &metrics.rate_eta_line,
                 w::font_medium(18.0 * s),
-                if state == QueueVisualState::Paused { f.t.away } else { f.t.text_dim },
+                if state == QueueVisualState::Paused {
+                    f.t.away
+                } else if steam_skin {
+                    super::super::steam_skin_views::STEAM_TEXT_SECONDARY
+                } else {
+                    f.t.text_dim
+                },
                 layout.text_w * 0.42,
             );
         }
@@ -279,10 +301,58 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
         .max(paint::pill_width(ui, true, label, s))
         .max(layout.button_min_w)
         .min(width);
-    let (_, keep) = button(bp, ui, f, back, pos2(left, y), btn_w, None, back_label, Kind::Primary, None);
+    let keep = if steam_skin {
+        let btn_h = (56.0 * s).max(44.0);
+        let rect = egui::Rect::from_min_size(pos2(left, y), egui::vec2(btn_w, btn_h));
+        let hit = bp.focus.item(ui, back, rect, ui.clip_rect(), super::Place::Page);
+        let rad = paint::radius(4.0 * s);
+        let (fill, fg) = if hit.focused {
+            (egui::Color32::WHITE, super::super::steam_skin_views::STEAM_TEXT_ON_FOCUS)
+        } else {
+            (super::super::steam_skin_views::STEAM_SURFACE_ELEVATED, super::super::steam_skin_views::STEAM_TEXT_PRIMARY)
+        };
+        ui.painter().rect_filled(rect, rad, fill);
+        if !hit.focused {
+            ui.painter().rect_stroke(
+                rect,
+                rad,
+                egui::Stroke::new(1.0, super::super::steam_skin_views::STEAM_BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+        }
+        paint::line(ui.painter(), rect.center(), egui::Align2::CENTER_CENTER, back_label, w::font_bold(20.0 * s), fg, (rect.width() - 20.0 * s).max(16.0));
+        hit
+    } else {
+        button(bp, ui, f, back, pos2(left, y), btn_w, None, back_label, Kind::Primary, None).1
+    };
     y += layout.button_step;
     let focused = bp.focus.current == Some(accept);
-    let (_, cancel) = button(bp, ui, f, accept, pos2(left, y), btn_w, Some(icons::TRASH), label, Kind::Danger, None);
+    let cancel = if steam_skin {
+        let btn_h = (56.0 * s).max(44.0);
+        let rect = egui::Rect::from_min_size(pos2(left, y), egui::vec2(btn_w, btn_h));
+        let hit = bp.focus.item(ui, accept, rect, ui.clip_rect(), super::Place::Page);
+        let rad = paint::radius(4.0 * s);
+        let (fill, fg) = if hit.focused {
+            (egui::Color32::from_rgb(0xd9, 0x41, 0x26), egui::Color32::WHITE)
+        } else {
+            (super::super::steam_skin_views::STEAM_SURFACE_ELEVATED, egui::Color32::from_rgb(0xe9, 0x6b, 0x6b))
+        };
+        ui.painter().rect_filled(rect, rad, fill);
+        ui.painter().rect_stroke(
+            rect,
+            rad,
+            egui::Stroke::new(
+                if hit.focused { 2.0 } else { 1.0 },
+                if hit.focused { egui::Color32::WHITE } else { super::super::steam_skin_views::STEAM_BORDER_SUBTLE },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        let text = format!("{}  {label}", icons::TRASH);
+        paint::line(ui.painter(), rect.center(), egui::Align2::CENTER_CENTER, &text, w::font_semibold(20.0 * s), fg, (rect.width() - 20.0 * s).max(16.0));
+        hit
+    } else {
+        button(bp, ui, f, accept, pos2(left, y), btn_w, Some(icons::TRASH), label, Kind::Danger, None).1
+    };
     let clicked = cancel.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
     if keep.activated {
         bp.back(f.now);
@@ -347,7 +417,9 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
     };
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
-    let rect = egui::Rect::from_min_size(pos2(left, *y), egui::vec2(width, 68.0 * f.s));
+    let steam_skin = super::is_steam_skin(ui.ctx());
+    let row_h = if steam_skin { (68.0 * f.s).max(44.0) } else { 68.0 * f.s };
+    let rect = egui::Rect::from_min_size(pos2(left, *y), egui::vec2(width, row_h));
     let key = Id::unique(("bp-dl-done", state.steam_id, id, manage));
     if super::compact_row(bp, ui, f, key, rect, icon, &name, label).activated {
         // Management already checks ownership, installed copy, connectivity
@@ -361,20 +433,33 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
     *y = rect.bottom() + 10.0 * f.s;
     if result == Outcome::Failed {
         let reason = detail(d.error.as_deref().unwrap_or_default());
+        let warn_col = if steam_skin { egui::Color32::from_rgb(0xff, 0xc5, 0x3d) } else { f.t.away };
         let text_rect = paint::wrapped(
             ui.painter(),
             pos2(left + 20.0 * f.s, *y),
             &reason,
             w::font(20.0 * f.s),
-            f.t.away,
+            warn_col,
             (width - 36.0 * f.s).max(120.0 * f.s),
             4,
         );
+        if steam_skin {
+            let panel = egui::Rect::from_min_max(
+                pos2(left, text_rect.top() - 4.0 * f.s),
+                pos2(left + width, text_rect.bottom() + 4.0 * f.s),
+            );
+            ui.painter().rect_stroke(
+                panel,
+                paint::radius(4.0 * f.s),
+                egui::Stroke::new(1.0, super::super::steam_skin_views::STEAM_BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+        }
         let accent = egui::Rect::from_min_max(
             pos2(left + 8.0 * f.s, text_rect.top() + 2.0 * f.s),
             pos2(left + 11.0 * f.s, text_rect.bottom() - 2.0 * f.s),
         );
-        ui.painter().rect_filled(accent, paint::radius(1.5 * f.s), f.t.away);
+        ui.painter().rect_filled(accent, paint::radius(1.5 * f.s), warn_col);
         *y = text_rect.bottom() + 18.0 * f.s;
     }
 }

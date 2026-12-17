@@ -67,6 +67,51 @@ impl Query {
     }
 }
 
+/// Rank already-filtered library entries in-place using `search_rank::rank_candidates`
+/// so exact, prefix, and acronym matches surface ahead of substring/Pinyin matches
+/// while keeping unmatched-by-literal (e.g. Pinyin-only) matches in their existing order.
+pub(crate) fn rank_filtered_entries<T>(
+    raw_query: &str,
+    entries: &mut Vec<T>,
+    mut to_candidate: impl FnMut(&T) -> (model::AppId, &str, bool, u64),
+) {
+    use crate::bigpicture::search_rank::{SearchCandidate, rank_candidates};
+
+    if raw_query.trim().is_empty() || entries.len() <= 1 {
+        return;
+    }
+    let meta: Vec<(model::AppId, String, bool, u64)> = entries
+        .iter()
+        .map(|entry| {
+            let (app_id, title, installed, last_played) = to_candidate(entry);
+            (app_id, title.to_owned(), installed, last_played)
+        })
+        .collect();
+    let candidates: Vec<SearchCandidate<'_>> = meta
+        .iter()
+        .map(|(app_id, title, installed, last_played)| SearchCandidate {
+            app_id: *app_id,
+            title: title.as_str(),
+            localized_title: None,
+            installed: *installed,
+            last_played: *last_played,
+        })
+        .collect();
+    let ranked = rank_candidates(raw_query, &candidates);
+    let mut rank_pos: std::collections::HashMap<model::AppId, usize> =
+        std::collections::HashMap::with_capacity(ranked.len());
+    for (idx, item) in ranked.iter().enumerate() {
+        rank_pos.entry(item.candidate.app_id).or_insert(idx);
+    }
+    let fallback_base = ranked.len();
+    let mut indexed: Vec<(usize, T)> = entries.drain(..).enumerate().collect();
+    indexed.sort_by_key(|(orig_idx, _)| {
+        let app_id = meta[*orig_idx].0;
+        rank_pos.get(&app_id).copied().unwrap_or(fallback_base + *orig_idx)
+    });
+    entries.extend(indexed.into_iter().map(|(_, entry)| entry));
+}
+
 #[inline]
 fn is_han(ch: char) -> bool {
     matches!(ch, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{323af}')
@@ -678,5 +723,18 @@ mod tests {
         let over_128 = "a".repeat(129);
         assert!(Query::new(&over_128).matches(&format!("星{}", over_128.to_uppercase())));
         assert!(!Query::new(&over_128).matches(&format!("星{}", "A".repeat(128))));
+    }
+
+    #[test]
+    fn rank_filtered_entries_orders_exact_and_prefix_above_substring() {
+        let mut entries = vec![
+            (1u32, "Super Hades Quest", true, 500u64),
+            (2u32, "Hades II", true, 400u64),
+            (3u32, "Hades", true, 300u64),
+            (4u32, "星河列车", false, 200u64),
+        ];
+        rank_filtered_entries("hades", &mut entries, |e| (e.0, e.1, e.2, e.3));
+        let ids: Vec<u32> = entries.iter().map(|e| e.0).collect();
+        assert_eq!(ids, vec![3, 2, 1, 4]);
     }
 }

@@ -1125,21 +1125,23 @@ pub(crate) fn paint_chat_bubbles(
     p.rect_stroke(layout.chat_rect, r, Stroke::new(1.0, STEAM_BORDER_SUBTLE), StrokeKind::Inside);
 
     // Chat header.
-    let status_dot_r = 5.0 * s;
-    let dot_center = pos2(
-        layout.chat_header_rect.left() + status_dot_r,
-        layout.chat_header_rect.center().y,
-    );
-    p.circle_filled(dot_center, status_dot_r, peer_status.accent_color());
-    paint::line(
-        p,
-        pos2(dot_center.x + 12.0 * s, layout.chat_header_rect.center().y),
-        Align2::LEFT_CENTER,
-        peer_name,
-        w::font_bold(18.0 * s),
-        STEAM_TEXT_PRIMARY,
-        (layout.chat_header_rect.width() - 24.0 * s).max(1.0),
-    );
+    if layout.chat_header_rect.width() > 4.0 && layout.chat_header_rect.height() > 4.0 {
+        let status_dot_r = 5.0 * s;
+        let dot_center = pos2(
+            layout.chat_header_rect.left() + status_dot_r,
+            layout.chat_header_rect.center().y,
+        );
+        p.circle_filled(dot_center, status_dot_r, peer_status.accent_color());
+        paint::line(
+            p,
+            pos2(dot_center.x + 12.0 * s, layout.chat_header_rect.center().y),
+            Align2::LEFT_CENTER,
+            peer_name,
+            w::font_bold(18.0 * s),
+            STEAM_TEXT_PRIMARY,
+            (layout.chat_header_rect.width() - 24.0 * s).max(1.0),
+        );
+    }
 
     // Clipped message area.
     let clip_p = p.with_clip_rect(layout.chat_messages_rect.intersect(p.clip_rect()));
@@ -1181,23 +1183,25 @@ pub(crate) fn paint_chat_bubbles(
     }
 
     // Input bar placeholder.
-    let ir = paint::radius(8.0 * s);
-    p.rect_filled(layout.chat_input_rect, ir, STEAM_BG_DEEP);
-    p.rect_stroke(layout.chat_input_rect, ir, Stroke::new(1.0, STEAM_BORDER_SUBTLE), StrokeKind::Inside);
-    let hint = if privacy_mode {
-        "隐私模式已开启 · 按 A 输入消息"
-    } else {
-        "按 A 发送消息…"
-    };
-    paint::line(
-        p,
-        pos2(layout.chat_input_rect.left() + 12.0 * s, layout.chat_input_rect.center().y),
-        Align2::LEFT_CENTER,
-        hint,
-        w::font(14.0 * s),
-        STEAM_TEXT_MUTED,
-        (layout.chat_input_rect.width() - 24.0 * s).max(1.0),
-    );
+    if layout.chat_input_rect.width() > 4.0 && layout.chat_input_rect.height() > 4.0 {
+        let ir = paint::radius(8.0 * s);
+        p.rect_filled(layout.chat_input_rect, ir, STEAM_BG_DEEP);
+        p.rect_stroke(layout.chat_input_rect, ir, Stroke::new(1.0, STEAM_BORDER_SUBTLE), StrokeKind::Inside);
+        let hint = if privacy_mode {
+            "隐私模式已开启 · 按 A 输入消息"
+        } else {
+            "按 A 发送消息…"
+        };
+        paint::line(
+            p,
+            pos2(layout.chat_input_rect.left() + 12.0 * s, layout.chat_input_rect.center().y),
+            Align2::LEFT_CENTER,
+            hint,
+            w::font(14.0 * s),
+            STEAM_TEXT_MUTED,
+            (layout.chat_input_rect.width() - 24.0 * s).max(1.0),
+        );
+    }
 }
 
 /// Paint the complete Friends & Chat Page.

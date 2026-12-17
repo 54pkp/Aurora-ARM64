@@ -8,13 +8,10 @@ pub(super) const MAX_DISPLAY_CHARS: usize = 4096;
 /// Exact Steam Game Mode Friends & Chat color tokens (`sp.css` / `steam_skin_views.rs`).
 pub(super) const STEAM_ROSTER_BG: egui::Color32 = egui::Color32::from_rgb(0x17, 0x1D, 0x25);
 pub(super) const STEAM_TRANSCRIPT_BG: egui::Color32 = egui::Color32::from_rgb(0x14, 0x1A, 0x21);
-#[allow(dead_code)]
 pub(super) const STEAM_BUBBLE_INCOMING: egui::Color32 = egui::Color32::from_rgb(0x24, 0x2A, 0x34);
-#[allow(dead_code)]
 pub(super) const STEAM_BUBBLE_OUTGOING: egui::Color32 = egui::Color32::from_rgb(0x1A, 0x4B, 0x73);
 pub(super) const STEAM_FRIEND_IN_GAME: egui::Color32 = egui::Color32::from_rgb(0x90, 0xBA, 0x3C);
 pub(super) const STEAM_FRIEND_ONLINE: egui::Color32 = egui::Color32::from_rgb(0x57, 0xCB, 0xDE);
-#[allow(dead_code)]
 pub(super) const STEAM_FRIEND_OFFLINE: egui::Color32 = egui::Color32::from_rgb(0x89, 0x89, 0x89);
 pub(super) const STEAM_BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(0x3D, 0x44, 0x50);
 pub(super) const STEAM_TEXT_SECONDARY: egui::Color32 = egui::Color32::from_rgb(0xB8, 0xBC, 0xBF);
@@ -40,7 +37,6 @@ fn is_zh_cn() -> bool {
 /// Resolve friend status accent color: exact Steam Game Mode hex values
 /// (`#90ba3c` In-Game / `#57cbde` Online / `#898989` Offline) when `steam_skin`
 /// is active, or the untouched Aurora default theme color otherwise.
-#[allow(dead_code)]
 pub(super) fn presence_accent_color(persona: &model::Persona, theme: &ui::Theme, steam_skin: bool) -> egui::Color32 {
     if !steam_skin {
         return crate::shell::status_color(theme, persona);
@@ -56,7 +52,6 @@ pub(super) fn presence_accent_color(persona: &model::Persona, theme: &ui::Theme,
 
 /// Chat bubble fill color for incoming (`#242a34`) / outgoing (`#1a4b73`) messages
 /// in Steam Game Mode, preserving exact Aurora defaults when inactive.
-#[allow(dead_code)]
 pub(super) fn bubble_fill(outgoing: bool, theme: &ui::Theme, steam_skin: bool) -> egui::Color32 {
     if steam_skin {
         if outgoing { STEAM_BUBBLE_OUTGOING } else { STEAM_BUBBLE_INCOMING }
@@ -68,7 +63,6 @@ pub(super) fn bubble_fill(outgoing: bool, theme: &ui::Theme, steam_skin: bool) -
 }
 
 /// Split-pane roster (`#171d25`) and chat transcript (`#141a21`) surfaces for Steam Game Mode.
-#[allow(dead_code)]
 pub(super) fn pane_surfaces(steam_skin: bool) -> (egui::Color32, egui::Color32) {
     if steam_skin {
         (STEAM_ROSTER_BG, STEAM_TRANSCRIPT_BG)
@@ -96,7 +90,6 @@ pub(super) fn preview_text(raw: &str, hide_chat_previews: bool) -> String {
 /// Scene 8 QoL: default Friends focus lands on the first non-collapsed
 /// In-Game or Online friend when available, falling back to the first visible
 /// Offline friend before section headers.
-#[allow(dead_code)]
 pub(super) fn default_friend_focus_target(
     friends: &[model::Persona],
     collapsed_groups: &std::collections::BTreeSet<u8>,
@@ -182,7 +175,6 @@ pub(super) fn send_guard_feedback(guard: SendGuard) -> Option<&'static str> {
 
 /// Scene 8 QoL: caret alpha respects input focus and reduced-motion preferences
 /// (hidden when unfocused, steady solid when `reduced_motion` is active).
-#[allow(dead_code)]
 pub(super) fn caret_alpha(now: f64, focused: bool, reduced_motion: bool) -> f32 {
     if !focused {
         0.0
