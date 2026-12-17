@@ -1146,6 +1146,43 @@ impl RecordingManager {
         self.state.clone()
     }
 
+    /// Reconcile an unexpectedly exited recorder child process back to retryable
+    /// [`RecordingState::Idle`], clearing stale handles and staging paths without
+    /// blocking or touching `async_save`.
+    ///
+    /// Genuine missing-backend states (`RecordingState::Unavailable` or `Idle`
+    /// with no recorder capability) are left strictly untouched.
+    pub(crate) fn reconcile_early_exit(&mut self) -> Option<&'static str> {
+        #[cfg(target_os = "linux")]
+        {
+            if !matches!(self.state, RecordingState::Recording { .. }) {
+                return None;
+            }
+            let exited = {
+                let mut child_guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                let exited = child_guard
+                    .as_mut()
+                    .is_some_and(|c| !matches!(c.try_wait(), Ok(None)));
+                if exited {
+                    *child_guard = None;
+                }
+                exited
+            };
+            if !exited {
+                return None;
+            }
+            self.active_output = None;
+            self.active_staging = None;
+            self.state = RecordingState::Idle;
+            Some(capture_exited_reason())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self;
+            None
+        }
+    }
+
     /// Returns `true` while a manual capture is actively recording.
     pub(crate) fn is_recording(&self) -> bool {
         matches!(self.state(), RecordingState::Recording { .. })
@@ -2355,6 +2392,13 @@ mod tests {
                 reason: expected_reason,
             }
         );
+        assert_eq!(mgr.reconcile_early_exit(), None);
+        assert_eq!(
+            mgr.state(),
+            RecordingState::Unavailable {
+                reason: expected_reason,
+            }
+        );
         assert_eq!(mgr.start_manual(Some(730), 1000), Err(expected_reason));
     }
 
@@ -2535,5 +2579,116 @@ mod tests {
         assert_eq!(mgr.state, RecordingState::Idle);
         assert_eq!(mgr.state(), RecordingState::Idle);
         assert_eq!(mgr.last_completed_clip(), Some(clip_b));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_early_exit_reconciles_to_idle_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recordings");
+        fs::create_dir_all(&rec_dir).unwrap();
+
+        let mut mgr = RecordingManager::new_for_test(
+            dir.path().join("recording.json"),
+            rec_dir.clone(),
+            BackendCaps {
+                recorder: Some(RecorderBackend::WfRecorder(PathBuf::from("/bin/true"))),
+                ffmpeg: None,
+                unavailable_reason: BackendUnavailableReason::Generic,
+            },
+        );
+
+        let child = std::process::Command::new("/bin/true")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn /bin/true");
+
+        let out_path = rec_dir.join("early_exit_clip.mp4");
+        let staging_path = rec_dir.join(".early_exit_clip.part.mkv");
+        mgr.state = RecordingState::Recording {
+            started_unix_secs: 1_700_000_000,
+            app_id: Some(730),
+        };
+        mgr.active_output = Some(out_path);
+        mgr.active_staging = Some(staging_path);
+        {
+            let mut guard = mgr.child.lock().unwrap();
+            *guard = Some(child);
+        }
+
+        // Wait up to 1s for `/bin/true` to finish exiting before checking state.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while std::time::Instant::now() < deadline {
+            if !matches!(mgr.state(), RecordingState::Recording { .. }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            mgr.state(),
+            RecordingState::Unavailable {
+                reason: capture_exited_reason(),
+            }
+        );
+        assert!(!mgr.is_recording());
+        assert_eq!(mgr.elapsed_secs(1_700_000_042), 0);
+
+        // Reconciling clears stale handle/paths, transitions back to retryable Idle,
+        // and returns the localized early-exit notice.
+        assert_eq!(mgr.reconcile_early_exit(), Some(capture_exited_reason()));
+        assert_eq!(mgr.state(), RecordingState::Idle);
+        assert!(mgr.active_output.is_none());
+        assert!(mgr.active_staging.is_none());
+        assert!(mgr.child.lock().unwrap().is_none());
+
+        // Second call is idempotent and preserves Idle.
+        assert_eq!(mgr.reconcile_early_exit(), None);
+        assert_eq!(mgr.state(), RecordingState::Idle);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_finalize_manual_recording_worker_rejects_empty_or_missing_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recordings");
+        fs::create_dir_all(&rec_dir).unwrap();
+
+        let missing_out = rec_dir.join("missing_clip.mp4");
+        let child_missing = std::process::Command::new("/bin/true")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn /bin/true");
+        let res_missing = finalize_manual_recording_worker(
+            Some(child_missing),
+            None,
+            Some(missing_out),
+            Some(rec_dir.clone()),
+            BYTES_PER_GIB,
+            None,
+        );
+        assert_eq!(res_missing, Err("Recording produced no video data"));
+
+        let empty_out = rec_dir.join("empty_clip.mp4");
+        fs::write(&empty_out, b"").unwrap();
+        let child_empty = std::process::Command::new("/bin/true")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn /bin/true");
+        let res_empty = finalize_manual_recording_worker(
+            Some(child_empty),
+            None,
+            Some(empty_out),
+            Some(rec_dir),
+            BYTES_PER_GIB,
+            None,
+        );
+        assert_eq!(res_empty, Err("Recording produced no video data"));
     }
 }

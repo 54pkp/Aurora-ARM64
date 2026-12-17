@@ -3966,7 +3966,11 @@ fn timer_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
 fn game_recording_toolbar(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, active: bool, steam_skin: bool) {
     use crate::bigpicture::system::recording::{RecordingManager, RecordingState};
     let state = {
-        let rec = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+        let mut rec = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reason) = rec.reconcile_early_exit() {
+            app.overlay.recording_status = Some((reason.to_owned(), true));
+            app.overlay.recording_toolbar_open = true;
+        }
         rec.state()
     };
     let is_recording = matches!(state, RecordingState::Recording { .. });
