@@ -325,7 +325,7 @@
 | L07.02 | SD卡安装位置预览 | 通过 | [L07](odin3-game-mode.zh-CN.md#首页库安装与数据) |
 | L07.03 | 可用空间核对 | 通过 | [L07](odin3-game-mode.zh-CN.md#首页库安装与数据) |
 | L07.04 | 取消安装无文件写入 | 通过 | [L07](odin3-game-mode.zh-CN.md#首页库安装与数据) |
-| L07.05 | 实装不回落到机身 | 未测 | [L07](odin3-game-mode.zh-CN.md#首页库安装与数据) |
+| L07.05 | 实装不回落到机身 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 实装 `#435790`（307.3 MB）至 microSD `EG8Y7` 100% 完成，机身零回落且卸载后双盘零残留 |
 | L08.01 | 新任务进入队列 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | L08.02 | 机身下载开始传输 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` 开启 `mihomo` 下 `dl.steam.clngaa.com`/`st.dl.eccdnx.com` 实测最高 `14.8 MB/s`，零 403 |
 | L08.03 | SD卡下载开始传输 | 通过 | [第二十九轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十九轮实体屏-wave-26-28-验收) · `2ca7b01` 实测向 `/run/media/armada/EG8Y7` 下载《10 Second Ninja X》（`9.4 MB/s`，峰值 `10.1 MB/s`，零 HTTP 403）并干净取消清理 |
@@ -775,7 +775,7 @@
 | P01b.05 | Decky Clash ARM64 · 更新订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 |
 | P01b.06 | Decky Clash ARM64 · 删除订阅 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离订阅 |
 | P01b.07 | Decky Clash ARM64 · 地理数据更新 | 未测 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P01b.08 | Decky Clash ARM64 · 升级取消 | 未测 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P01b.08 | Decky Clash ARM64 · 升级取消 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 触发 `Geo 文件 -> 重新安装` 时默认 `< 拒绝` 拦截并安全取消，`mihomo` 与配置零改动 |
 | P01b.09 | Decky Clash ARM64 · WebDAV备份 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试端 |
 | P01b.10 | Decky Clash ARM64 · WebDAV恢复 | 受阻 | [P01b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺测试端 |
 | P02a.01 | Armada Control · 全局电源配置 | 受阻 | [P02a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
@@ -799,8 +799,8 @@
 | P02c.06 | Armada Control · 日志查看 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02c.07 | Armada Control · 兼容映射 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
 | P02c.08 | Armada Control · 游戏缓存取消清理 | 受阻 | [P02c](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 授权循环 |
-| P03a.01 | Armada Emulation · 模拟器目录 | 受阻 | [第八轮](odin3-game-mode.zh-CN.md#2026-12-17-第八轮实体屏补测) · 调用涉及旧记录接管 |
-| P03a.02 | Armada Emulation · 安装状态 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 目录受阻 |
+| P03a.01 | Armada Emulation · 模拟器目录 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 单次只读许可完整渲染 `ARMSX2`/`Azahar`/`BigPEmu` 等模拟器目录 |
+| P03a.02 | Armada Emulation · 安装状态 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 工具页准确呈现已安装状态（`Steam ROM Manager ✓`）且零改动 |
 | P03a.03 | Armada Emulation · 安装 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
 | P03a.04 | Armada Emulation · 替换 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
 | P03a.05 | Armada Emulation · 更新 | 受阻 | [P03a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离样本 |
@@ -893,7 +893,7 @@
 | P09a.03 | Vela · 状态持续刷新 | 通过 | [第二十六轮](odin3-game-mode.zh-CN.md#2026-12-17-第二十六轮实体屏硬骨头与修复验收) · `605857d` `Vela 0.25.1` 面板正常渲染，零 `Permission denied` 与 `SteamUI invalid reply` |
 | P09a.04 | Vela · 实际切换模型 | 受阻 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 刷新受阻 |
 | P09a.05 | Vela · 分辨率生效 | 受阻 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 刷新受阻 |
-| P09a.06 | Vela · 快速网格 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P09a.06 | Vela · 快速网格 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 只读渲染快速网格（`关闭 原生 ✓`/`CuNNy 均衡`/`CuNNy HQ`）与自动目标 `Tunic.exe`，零写入 |
 | P09a.07 | Vela · 精确模式 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P09a.08 | Vela · 实际NPU超分 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
 | P09a.09 | Vela · 实际补帧 | 未测 | [P09a](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
@@ -903,7 +903,7 @@
 | P09b.01 | Vela · NPU就绪状态 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | P09b.02 | Vela · 自动功耗模式显示 | 通过 | [第九轮](odin3-game-mode.zh-CN.md#2026-12-17-第九轮实体屏补测) |
 | P09b.03 | Vela · 功耗切换联动 | 未测 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
-| P09b.04 | Vela · 冲突提示 | 未测 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) |
+| P09b.04 | Vela · 冲突提示 | 通过 | [第三十二轮](odin3-game-mode.zh-CN.md#2026-12-17-第三十二轮实体屏-wave-32-与非破坏补测) · `8bbda04` 实屏确认双帧生成冲突横幅（`LSFG-VK + SGSR / Vela`）与 NPU 只读保护提示 |
 | P09b.05 | Vela · 更新准备 | 受阻 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离副本 |
 | P09b.06 | Vela · 迁移 | 受阻 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离副本 |
 | P09b.07 | Vela · 取消更新 | 受阻 | [P09b](odin3-game-mode.zh-CN.md#decky-loader-与插件原装界面) · 缺隔离副本 |

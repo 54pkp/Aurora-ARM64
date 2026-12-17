@@ -52,6 +52,14 @@
 | 商店和社交 | N01.09、N02.04、N04.08、N07.06 | 愿望单详情、返回退出激活框、表情、挂单加载 |
 | 插件 | D03.04、P02c.01、P04a.01、P05a.02、P06d.01、P08.01、P09a.03 | 许可轮询、服务连接、图层上报、收藏预览与状态刷新 |
 
+## 2026-12-17 第三十二轮实体屏 Wave 32 与非破坏补测
+
+按 A/B 流程将全绿 Wave 32 里程碑包 `8bbda04` 并行部署至 `.aurora-iso-r11-8bbda04/Aurora/`（完整保留 `.aurora-iso-r10-7fc87de/` 与 `.aurora-iso-r9-8806de2/`，通过 3 分钟冒烟与 `odin3-host-check` **5/5 通过**；并续期双 4 小时内存态 QA 保活锁 `187669`/`187670`），全轮实测新增 **6 项通过（`605 -> 611/842`，`72.6%`）** 并通过 Wave 32 全部验证；8/8 Steam VDF、29/29 云存档与 SDK、`perf_profiles.json`、`mihomo` 与 `running_config.yaml` 100% 一致，`/run/vela-npu/power/` 零写入，`decky-grants` 保持 `"records":[]`，`ZERO_RESIDUAL_435790`、`ZERO_PANEL_DPU_ERRORS`、`CLEAN_NO_TMP_R32`、`ZERO_RESIDUAL_TEST_PROCS`：
+
+- **Wave 32 实机全通过（`W32-A`/`W32-C`/`W32-E`）**：大屏 `商店` 顶栏新增直达 `♡ 愿望单` 胶囊，6,548 项愿望单 `<= 1.00 s` 出首屏交互、`<= 2.00 s` 首屏名称与价格就绪（`正在加载... (49 / 6548)`），30 条有界分页（`1 / 219` ↔ `2 / 219`）与桌面端渐进加载正常（记 1 条非阻塞 P3 翻页首焦落回 `全部` 筛选芯片）；`SteamGameMode` 下 `支持`/`社区新闻`/`兼容性运行时` 与电源弹窗无双焦点框且 `#0e141b` 背景干净，随后无损切回 `极光默认`。
+- **`L07.05` microSD 实装不回落到机身**：向 `2 · 附加游戏库 · EG8Y7` 实装《10 Second Ninja X》（`#435790`，307.3 MB）至 100%（`StateFlags "4"`），确认 manifest 与 308 MB 文件 100% 落于 `/run/media/armada/EG8Y7/steamapps`、机身零残留且未改写 `libraryfolders.vdf`，经 Aurora UI 卸载后双盘 `ZERO_RESIDUAL_435790`。
+- **Decky 非破坏实机补测（`P01b.08`、`P03a.01`、`P03a.02`、`P09a.06`、`P09b.04`）**：`Decky Clash ARM64 1.3.4` 触发 `Geo 文件 -> 重新安装` 时被根权限门禁拦截（默认聚焦 `< 拒绝`），取消后 `mihomo` 与配置零变动（`P01b.08`）；`Armada Emulation 0.1.2` 单次只读放行 `check_updates`/`get_catalog` 后完整展示模拟器目录（`ARMSX2`/`Azahar`/`BigPEmu` 等）与已装状态（`Steam ROM Manager ✓`）（`P03a.01`/`P03a.02`）；`Vela 0.25.1` 只读核验双帧生成冲突横幅（`LSFG-VK + SGSR / Vela`）+ NPU 只读保护条（`P09b.04`）及快速网格（`关闭 原生 ✓`/`CuNNy 均衡`/`CuNNy HQ`）与自动目标识别 `Tunic.exe`（`P09a.06`），`/run/vela-npu/power/` 零写入。
+
 ## 2026-12-17 第三十一轮实体屏 Wave 30-31 验收
 
 按 A/B 流程将合体全绿 Wave 30（`COLR` v0/v1 矢量彩色 Emoji）+ Wave 31（`W31-A` 单 `AtomicU8` `STEAM_API_SEEN` 锁存）里程碑包 `7fc87de` 并行部署至 `.aurora-iso-r10-7fc87de/Aurora/`（保留 `.aurora-iso-r9-8806de2/` 与 `.aurora-iso-r8-2ca7b01/`，带 `AURORA_ODIN_SESSION=1` 与 `XAUTHORITY` 启动），通过 3 分钟冒烟（终态运行 21m58s 零异常）与 `odin3-host-check` **5/5 通过**；一次性实屏转绿全部 **6 项剩余非 Sway 失败项（`599 -> 605/842`，`71.9%`，失败项 `15 -> 9`，非 Sway 代码失败项清零）**，并全部通过 Wave 30 抛光项；全轮 8/8 Steam VDF、15/15 `TUNIC`、4/4 `VVVVVV`、6/6 `Megabonk` 云存档与 2/2 `~/.steam/sdk64/` SHA-256 100% 一致（仅 `Megabonk` 自身本地 `config.json` 写入一次无害分辨率项），`/run/vela-npu/power/` 零写入，`decky-grants` 保持 `"records":[]`，`ZERO_PANEL_DPU_ERRORS`、`CLEAN_NO_TMP_R31`、`ZERO_RESIDUAL_TEST_PROCS`：
@@ -514,7 +522,7 @@ Odin 3 实体内屏，`c009c82`，Sway Vulkan，DSI-1 120 Hz，原生 Wayland《
 | L04 | 实机已验证 | 打开[快捷方式选择器](../apps/desktop/src/bigpicture/shortcuts.rs)，预览花生等已有快捷方式默认勾选 0 项，向下移焦不自动勾选，取消后保持 0 项导入且不改动原 Steam `shortcuts.vdf`（实机 `L11` + `shortcuts.rs` 边界单测）。 | 默认无选中项，取消无变化。只导入所选项，相同命令不同参数可区分，重复导入不覆盖已有元数据 |
 | L05 | 开发中 | 用含中文、空格、引号和自定义封面的测试项执行启动、编辑、移除、账号切换 | 工作目录和参数准确，删除仅影响 Aurora 对应记录。导入前后原 Steam 文件摘要和元数据不变 |
 | L06 | 实机已验证 | 查看游戏详情、新闻、时长、成就、截图、控制器支持和属性。12 月 16 日 120 Hz Sway Vulkan 实体屏：《Anodyne》详情显示时长 4.1 小时、最后运行、大小 225.3 MB、成就 1/6（隐藏成就显示全球比例与「解锁后可见」）；截图页如实显示「还没有截图」；控制器进入 Steam 输入页（默认/启用/禁用/控制器设置/本机布局）；客服进入「游戏相关帮助」并可转入管理（收藏、隐藏、叠加界面、启动选项、语言、Steam 家庭）；兼容性显示当前 Proton；各页 B 返回且焦点回到原按钮（`l1`–`l8.png`）。本轮补齐详情页「新闻」入口：《Toukiden 2》进入即自动加载、同一公告去重、日期改为「2017年4月11日」，文章阅读器可滚动，B 逐级返回到「新闻」按钮；未请求/失败显示「无法加载新闻·重试」，离线与无新闻各有独立文案（`n2`–`n8.png`）。 | [成就刷新和账号时长](odin3-core-coverage.zh-CN.md)已接入，需用手柄核对所有入口。每个入口可用手柄进入和返回。数据缺失与网络失败可辨别，状态更新及时 |
-| L07 | 实机已验证 | 对未安装游戏《Portal》分别选择机身 Btrfs 主库（`47.2 GB`）与 SD 卡附加库（`145.7 GB`），核对容量预览、子卷识别与取消无副作用；叠加 `wave14-agy1` 双盘移动/空间预检与只读/未挂载保护单测（实机 `I01..I04` + `r2-i02-selected.png`）。 | [安装位置](odin3-library.zh-CN.md#机身与-sd-卡的安装位置)和可用空间准确，不偷偷改放机身，不生成重复游戏或空目录覆盖原库 |
+| L07 | 实机已验证 | 对未安装游戏《Portal》分别选择机身 Btrfs 主库（`47.2 GB`）与 SD 卡附加库（`145.7 GB`），核对容量预览、子卷识别与取消无副作用；叠加 `wave14-agy1` 双盘移动/空间预检与只读/未挂载保护单测（实机 `I01..I04` + `r2-i02-selected.png`）；第三十二轮于 `8bbda04` 向 microSD（`/run/media/armada/EG8Y7`）实装《10 Second Ninja X》（307.3 MB）至 100% 并核验零机身回落、零 `libraryfolders.vdf` 写回与卸载零残留（`L07.05`）。 | [安装位置](odin3-library.zh-CN.md#机身与-sd-卡的安装位置)和可用空间准确，不偷偷改放机身，不生成重复游戏或空目录覆盖原库 |
 | L08 | 开发中 | 运行下载、暂停、恢复、排队、取消、断线恢复、退出再进 | 进度、网络和磁盘速率区分明确，续传不重复下载已校验内容。退出提示可取消 |
 | L09 | 实机已验证 | 选择下载地区、限速、更新时段、游玩时下载和单游戏更新策略。12 月 16 日 Odin 3 实机真屏已全链路复核：全局「设置 → 下载」验证自动更新、允许游戏时下载、下载地区（`自动 (推荐)` ↔ `Vienna` ↔ `Dallas` 并恢复）、限制带宽（开启后动态展开 `速度限制 10000 KiB/s`）、更新时段与并行连接数 `16`（`dl_real1`–`dl_auto2.png`）；单游戏管理页「更新」验证 `自动更新`（`始终保持此游戏为最新版本` ↔ `仅在启动时更新` 并恢复）与 `后台下载`（`使用全局设置` ↔ `始终允许` 并恢复）（`l09_prop3`–`l09_prop7.png`），配合 [下载策略](../apps/desktop/src/builtin/downloads.rs) 窗口/优先级/运行中设置单测通过。 | 队列按设置运行，手动更新与自动策略可区分，游戏时不会意外抢占资源 |
 | L10 | 开发中 | 对隔离游戏样本测试 DLC、版本分支、验证修复、移动、卸载、缓存与兼容前缀管理 | [迁移与备份](../crates/local/src/manage.rs)已增加库身份和内容核对，尚未在 SD 卡上验证。计划范围清晰，取消不动文件，完成后清单匹配。存档、共享文件和其他游戏不受影响 |
