@@ -49,13 +49,20 @@ fn linear_to_srgb8(v: f32) -> u8 {
     (s * 255.0 + 0.5) as u8
 }
 
+/// Maximum time `OverlayRenderer::destroy` waits for in-flight swapchain fences
+/// before proceeding with teardown (prevents hangs on GPU reset / device loss).
+const DESTROY_FENCE_WAIT_NS: u64 = 2_000_000_000;
+const VK_TIMEOUT: VkResult = 2;
+const VK_ERROR_DEVICE_LOST: VkResult = -4;
+
 /// Convert packed swapchain pixels (`raw` must fit `width * height * bpp`) into tightly packed RGB.
 pub fn vk_pixels_to_rgb(kind: PixelKind, raw: &[u8], width: u32, height: u32) -> Vec<u8> {
     let bpp = if kind == PixelKind::Half { 8 } else { 4 };
     let px = (width as usize).saturating_mul(height as usize);
     let len = px.saturating_mul(bpp).min(raw.len());
     let src = &raw[..len];
-    let mut out = Vec::with_capacity(px.saturating_mul(3));
+    let actual_px = len / bpp;
+    let mut out = Vec::with_capacity(actual_px.saturating_mul(3));
     match kind {
         PixelKind::Rgba8 => src.chunks_exact(4).for_each(|p| out.extend_from_slice(&p[..3])),
         PixelKind::Bgra8 => src.chunks_exact(4).for_each(|p| out.extend_from_slice(&[p[2], p[1], p[0]])),
@@ -702,17 +709,29 @@ impl OverlayRenderer {
 
     unsafe fn destroy_buf(&self, b: GpuBuf) {
         unsafe {
-            (self.dd.destroy_buffer)(self.device, b.buf, ptr::null());
-            (self.dd.free_memory)(self.device, b.mem, ptr::null());
+            if b.buf != 0 {
+                (self.dd.destroy_buffer)(self.device, b.buf, ptr::null());
+            }
+            if b.mem != 0 {
+                (self.dd.free_memory)(self.device, b.mem, ptr::null());
+            }
         }
     }
 
     unsafe fn destroy_tex(&self, t: Texture) {
         unsafe {
-            let _ = (self.dd.free_descriptor_sets)(self.device, self.ds_pool, 1, &t.set);
-            (self.dd.destroy_image_view)(self.device, t.view, ptr::null());
-            (self.dd.destroy_image)(self.device, t.image, ptr::null());
-            (self.dd.free_memory)(self.device, t.mem, ptr::null());
+            if self.ds_pool != 0 && t.set != 0 {
+                let _ = (self.dd.free_descriptor_sets)(self.device, self.ds_pool, 1, &t.set);
+            }
+            if t.view != 0 {
+                (self.dd.destroy_image_view)(self.device, t.view, ptr::null());
+            }
+            if t.image != 0 {
+                (self.dd.destroy_image)(self.device, t.image, ptr::null());
+            }
+            if t.mem != 0 {
+                (self.dd.free_memory)(self.device, t.mem, ptr::null());
+            }
         }
     }
 
@@ -1423,20 +1442,24 @@ impl OverlayRenderer {
             // Wait only on this swapchain's own pending fences rather than calling
             // `vkDeviceWaitIdle`, which requires host synchronization across every
             // queue on the device and would race with concurrent swapchain presents.
+            // Use a bounded timeout so GPU reset / VK_ERROR_DEVICE_LOST never hangs.
             let pending_fences: Vec<VkFence> = self
                 .slots
                 .iter()
-                .filter(|s| s.fence_pending)
+                .filter(|s| s.fence_pending && s.fence != 0)
                 .map(|s| s.fence)
                 .collect();
             if !pending_fences.is_empty() {
-                let _ = (self.dd.wait_for_fences)(
+                let wait_res = (self.dd.wait_for_fences)(
                     self.device,
                     pending_fences.len() as u32,
                     pending_fences.as_ptr(),
                     VK_TRUE,
-                    u64::MAX,
+                    DESTROY_FENCE_WAIT_NS,
                 );
+                // Proceed with handle teardown even on VK_TIMEOUT / VK_ERROR_DEVICE_LOST
+                // so swapchain destruction always completes and zeroes all handles.
+                let _ = wait_res == VK_SUCCESS || wait_res == VK_TIMEOUT || wait_res == VK_ERROR_DEVICE_LOST;
             }
             let slots = std::mem::take(&mut self.slots);
             for slot in slots {
@@ -1449,10 +1472,18 @@ impl OverlayRenderer {
                 if let Some(b) = slot.ib {
                     self.destroy_buf(b);
                 }
-                (self.dd.destroy_semaphore)(self.device, slot.done_sem, ptr::null());
-                (self.dd.destroy_fence)(self.device, slot.fence, ptr::null());
-                (self.dd.destroy_framebuffer)(self.device, slot.fb, ptr::null());
-                (self.dd.destroy_image_view)(self.device, slot.view, ptr::null());
+                if slot.done_sem != 0 {
+                    (self.dd.destroy_semaphore)(self.device, slot.done_sem, ptr::null());
+                }
+                if slot.fence != 0 {
+                    (self.dd.destroy_fence)(self.device, slot.fence, ptr::null());
+                }
+                if slot.fb != 0 {
+                    (self.dd.destroy_framebuffer)(self.device, slot.fb, ptr::null());
+                }
+                if slot.view != 0 {
+                    (self.dd.destroy_image_view)(self.device, slot.view, ptr::null());
+                }
             }
             let textures = std::mem::take(&mut self.textures);
             for (_, t) in textures {
@@ -1464,28 +1495,320 @@ impl OverlayRenderer {
             }
             if self.pipeline != 0 {
                 (self.dd.destroy_pipeline)(self.device, self.pipeline, ptr::null());
+                self.pipeline = 0;
             }
             if self.pipe_layout != 0 {
                 (self.dd.destroy_pipeline_layout)(self.device, self.pipe_layout, ptr::null());
+                self.pipe_layout = 0;
             }
             if self.sampler_nearest != 0 {
                 (self.dd.destroy_sampler)(self.device, self.sampler_nearest, ptr::null());
+                self.sampler_nearest = 0;
             }
             if self.sampler_linear != 0 {
                 (self.dd.destroy_sampler)(self.device, self.sampler_linear, ptr::null());
+                self.sampler_linear = 0;
             }
             if self.ds_pool != 0 {
                 (self.dd.destroy_descriptor_pool)(self.device, self.ds_pool, ptr::null());
+                self.ds_pool = 0;
             }
             if self.ds_layout != 0 {
                 (self.dd.destroy_descriptor_set_layout)(self.device, self.ds_layout, ptr::null());
+                self.ds_layout = 0;
             }
             if self.render_pass != 0 {
                 (self.dd.destroy_render_pass)(self.device, self.render_pass, ptr::null());
+                self.render_pass = 0;
             }
             if self.cmd_pool != 0 {
                 (self.dd.destroy_command_pool)(self.device, self.cmd_pool, ptr::null());
+                self.cmd_pool = 0;
             }
         }
+    }
+}
+
+impl Drop for OverlayRenderer {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::c_char;
+    use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+
+    struct MockCounters {
+        wait_result: AtomicI32,
+        wait_calls: AtomicU32,
+        last_wait_timeout: AtomicU64,
+        destroy_calls: AtomicU32,
+        free_ds_calls: AtomicU32,
+    }
+
+    impl MockCounters {
+        fn new(wait_result: VkResult) -> Self {
+            Self {
+                wait_result: AtomicI32::new(wait_result),
+                wait_calls: AtomicU32::new(0),
+                last_wait_timeout: AtomicU64::new(0),
+                destroy_calls: AtomicU32::new(0),
+                free_ds_calls: AtomicU32::new(0),
+            }
+        }
+    }
+
+    unsafe fn counters(dev: VkDevice) -> &'static MockCounters {
+        unsafe { &*(dev as *const MockCounters) }
+    }
+
+    unsafe extern "C" fn stub_gdpa(_: VkDevice, _: *const c_char) -> PFN_vkVoidFunction { None }
+    unsafe extern "C" fn stub_destroy_dev(_: VkDevice, _: *const c_void) {}
+    unsafe extern "C" fn stub_get_queue(_: VkDevice, _: u32, _: u32, _: *mut VkQueue) {}
+    unsafe extern "C" fn stub_queue_submit(_: VkQueue, _: u32, _: *const VkSubmitInfo, _: VkFence) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_dev_wait_idle(_: VkDevice) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_create_u64_cp(_: VkDevice, _: *const VkCommandPoolCreateInfo, _: *const c_void, _: *mut u64) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_alloc_cb(_: VkDevice, _: *const VkCommandBufferAllocateInfo, _: *mut VkCommandBuffer) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_begin_cb(_: VkCommandBuffer, _: *const VkCommandBufferBeginInfo) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_end_cb(_: VkCommandBuffer) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_reset_cb(_: VkCommandBuffer, _: VkFlags) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_create_sem(_: VkDevice, _: *const VkSemaphoreCreateInfo, _: *const c_void, _: *mut u64) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_create_fence(_: VkDevice, _: *const VkFenceCreateInfo, _: *const c_void, _: *mut u64) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_reset_fences(_: VkDevice, _: u32, _: *const VkFence) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_create_img(_: VkDevice, _: *const VkImageCreateInfo, _: *const c_void, _: *mut u64) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_mem_req(_: VkDevice, _: u64, _: *mut VkMemoryRequirements) {}
+    unsafe extern "C" fn stub_bind_mem(_: VkDevice, _: u64, _: VkDeviceMemory, _: VkDeviceSize) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_create_iv(_: VkDevice, _: *const VkImageViewCreateInfo, _: *const c_void, _: *mut u64) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_create_buf(_: VkDevice, _: *const VkBufferCreateInfo, _: *const c_void, _: *mut u64) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_alloc_mem(_: VkDevice, _: *const VkMemoryAllocateInfo, _: *const c_void, _: *mut u64) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_map_mem(_: VkDevice, _: VkDeviceMemory, _: VkDeviceSize, _: VkDeviceSize, _: VkFlags, _: *mut *mut c_void) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_unmap_mem(_: VkDevice, _: VkDeviceMemory) {}
+    unsafe extern "C" fn stub_create_sm(_: VkDevice, _: *const VkShaderModuleCreateInfo, _: *const c_void, _: *mut u64) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_create_rp(_: VkDevice, _: *const VkRenderPassCreateInfo, _: *const c_void, _: *mut u64) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_create_fb(_: VkDevice, _: *const VkFramebufferCreateInfo, _: *const c_void, _: *mut u64) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_create_dsl(_: VkDevice, _: *const VkDescriptorSetLayoutCreateInfo, _: *const c_void, _: *mut u64) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_create_dp(_: VkDevice, _: *const VkDescriptorPoolCreateInfo, _: *const c_void, _: *mut u64) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_alloc_ds(_: VkDevice, _: *const VkDescriptorSetAllocateInfo, _: *mut u64) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_update_ds(_: VkDevice, _: u32, _: *const VkWriteDescriptorSet, _: u32, _: *const c_void) {}
+    unsafe extern "C" fn stub_create_sampler(_: VkDevice, _: *const VkSamplerCreateInfo, _: *const c_void, _: *mut u64) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_create_pl(_: VkDevice, _: *const VkPipelineLayoutCreateInfo, _: *const c_void, _: *mut u64) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_create_gp(_: VkDevice, _: u64, _: u32, _: *const VkGraphicsPipelineCreateInfo, _: *const c_void, _: *mut u64) -> VkResult { VK_SUCCESS }
+    unsafe extern "C" fn stub_barrier(_: VkCommandBuffer, _: VkFlags, _: VkFlags, _: VkFlags, _: u32, _: *const c_void, _: u32, _: *const c_void, _: u32, _: *const VkImageMemoryBarrier) {}
+    unsafe extern "C" fn stub_copy_b2i(_: VkCommandBuffer, _: VkBuffer, _: VkImage, _: i32, _: u32, _: *const VkBufferImageCopy) {}
+    unsafe extern "C" fn stub_begin_rp(_: VkCommandBuffer, _: *const VkRenderPassBeginInfo, _: i32) {}
+    unsafe extern "C" fn stub_end_rp(_: VkCommandBuffer) {}
+    unsafe extern "C" fn stub_bind_pipe(_: VkCommandBuffer, _: i32, _: VkPipeline) {}
+    unsafe extern "C" fn stub_set_vp(_: VkCommandBuffer, _: u32, _: u32, _: *const VkViewport) {}
+    unsafe extern "C" fn stub_set_sc(_: VkCommandBuffer, _: u32, _: u32, _: *const VkRect2D) {}
+    unsafe extern "C" fn stub_push_const(_: VkCommandBuffer, _: VkPipelineLayout, _: VkFlags, _: u32, _: u32, _: *const c_void) {}
+    unsafe extern "C" fn stub_bind_vb(_: VkCommandBuffer, _: u32, _: u32, _: *const VkBuffer, _: *const VkDeviceSize) {}
+    unsafe extern "C" fn stub_bind_ib(_: VkCommandBuffer, _: VkBuffer, _: VkDeviceSize, _: i32) {}
+    unsafe extern "C" fn stub_bind_ds(_: VkCommandBuffer, _: i32, _: VkPipelineLayout, _: u32, _: u32, _: *const VkDescriptorSet, _: u32, _: *const u32) {}
+    unsafe extern "C" fn stub_draw_idx(_: VkCommandBuffer, _: u32, _: u32, _: u32, _: i32, _: u32) {}
+
+    unsafe extern "C" fn mock_wait_fences(dev: VkDevice, _count: u32, _fences: *const VkFence, _wait_all: VkBool32, timeout: u64) -> VkResult {
+        let c = unsafe { counters(dev) };
+        c.wait_calls.fetch_add(1, Ordering::Relaxed);
+        c.last_wait_timeout.store(timeout, Ordering::Relaxed);
+        c.wait_result.load(Ordering::Relaxed)
+    }
+
+    unsafe extern "C" fn mock_destroy_handle(dev: VkDevice, handle: u64, _: *const c_void) {
+        assert_ne!(handle, 0, "must never destroy a zeroed handle");
+        let c = unsafe { counters(dev) };
+        c.destroy_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe extern "C" fn mock_free_ds(dev: VkDevice, pool: VkDescriptorPool, count: u32, _sets: *const VkDescriptorSet) -> VkResult {
+        assert_ne!(pool, 0, "must never free descriptor sets from a zeroed pool");
+        let c = unsafe { counters(dev) };
+        c.free_ds_calls.fetch_add(count, Ordering::Relaxed);
+        VK_SUCCESS
+    }
+
+    fn mock_dispatch() -> DeviceDispatch {
+        DeviceDispatch {
+            get_device_proc_addr: stub_gdpa,
+            destroy_device: stub_destroy_dev,
+            get_device_queue: stub_get_queue,
+            get_device_queue2: None,
+            create_swapchain: None,
+            destroy_swapchain: None,
+            get_swapchain_images: None,
+            queue_present: None,
+            queue_submit: stub_queue_submit,
+            device_wait_idle: stub_dev_wait_idle,
+            create_command_pool: stub_create_u64_cp,
+            destroy_command_pool: mock_destroy_handle,
+            allocate_command_buffers: stub_alloc_cb,
+            begin_command_buffer: stub_begin_cb,
+            end_command_buffer: stub_end_cb,
+            reset_command_buffer: stub_reset_cb,
+            create_semaphore: stub_create_sem,
+            destroy_semaphore: mock_destroy_handle,
+            create_fence: stub_create_fence,
+            destroy_fence: mock_destroy_handle,
+            wait_for_fences: mock_wait_fences,
+            reset_fences: stub_reset_fences,
+            create_image: stub_create_img,
+            destroy_image: mock_destroy_handle,
+            get_image_memory_requirements: stub_mem_req,
+            bind_image_memory: stub_bind_mem,
+            create_image_view: stub_create_iv,
+            destroy_image_view: mock_destroy_handle,
+            create_buffer: stub_create_buf,
+            destroy_buffer: mock_destroy_handle,
+            get_buffer_memory_requirements: stub_mem_req,
+            bind_buffer_memory: stub_bind_mem,
+            allocate_memory: stub_alloc_mem,
+            free_memory: mock_destroy_handle,
+            map_memory: stub_map_mem,
+            unmap_memory: stub_unmap_mem,
+            create_shader_module: stub_create_sm,
+            destroy_shader_module: mock_destroy_handle,
+            create_render_pass: stub_create_rp,
+            destroy_render_pass: mock_destroy_handle,
+            create_framebuffer: stub_create_fb,
+            destroy_framebuffer: mock_destroy_handle,
+            create_descriptor_set_layout: stub_create_dsl,
+            destroy_descriptor_set_layout: mock_destroy_handle,
+            create_descriptor_pool: stub_create_dp,
+            destroy_descriptor_pool: mock_destroy_handle,
+            allocate_descriptor_sets: stub_alloc_ds,
+            free_descriptor_sets: mock_free_ds,
+            update_descriptor_sets: stub_update_ds,
+            create_sampler: stub_create_sampler,
+            destroy_sampler: mock_destroy_handle,
+            create_pipeline_layout: stub_create_pl,
+            destroy_pipeline_layout: mock_destroy_handle,
+            create_graphics_pipelines: stub_create_gp,
+            destroy_pipeline: mock_destroy_handle,
+            cmd_pipeline_barrier: stub_barrier,
+            cmd_copy_buffer_to_image: stub_copy_b2i,
+            cmd_copy_image_to_buffer: None,
+            cmd_begin_render_pass: stub_begin_rp,
+            cmd_end_render_pass: stub_end_rp,
+            cmd_bind_pipeline: stub_bind_pipe,
+            cmd_set_viewport: stub_set_vp,
+            cmd_set_scissor: stub_set_sc,
+            cmd_push_constants: stub_push_const,
+            cmd_bind_vertex_buffers: stub_bind_vb,
+            cmd_bind_index_buffer: stub_bind_ib,
+            cmd_bind_descriptor_sets: stub_bind_ds,
+            cmd_draw_indexed: stub_draw_idx,
+        }
+    }
+
+    fn mock_renderer(c: &MockCounters) -> OverlayRenderer {
+        let mut textures = HashMap::new();
+        textures.insert(
+            0,
+            Texture { image: 101, mem: 102, view: 103, set: 104, width: 16, height: 16, linear: true },
+        );
+        OverlayRenderer {
+            queue_family: 0,
+            device: (c as *const MockCounters) as VkDevice,
+            dd: mock_dispatch(),
+            mem_props: VkPhysicalDeviceMemoryProperties::default(),
+            format: VK_FORMAT_B8G8R8A8_SRGB,
+            can_copy_src: true,
+            width: 1280,
+            height: 720,
+            linear_out: true,
+            cmd_pool: 1,
+            render_pass: 2,
+            ds_layout: 3,
+            ds_pool: 4,
+            sampler_linear: 5,
+            sampler_nearest: 6,
+            pipe_layout: 7,
+            pipeline: 8,
+            slots: vec![FrameSlot {
+                image: 20,
+                view: 21,
+                fb: 22,
+                cmd: ptr::null_mut(),
+                fence: 23,
+                fence_pending: true,
+                last_submit_gen: 1,
+                done_sem: 24,
+                vb: Some(GpuBuf { buf: 25, mem: 26, cap: 256 }),
+                ib: None,
+                uploaded: None,
+                staging: vec![GpuBuf { buf: 27, mem: 28, cap: 256 }],
+            }],
+            textures,
+            submit_gen: 1,
+            retired_tex: vec![(
+                1,
+                Texture { image: 201, mem: 202, view: 203, set: 204, width: 8, height: 8, linear: false },
+            )],
+        }
+    }
+
+    #[test]
+    fn destroy_is_idempotent_zeroes_handles_and_uses_bounded_fence_wait() {
+        let c = MockCounters::new(VK_SUCCESS);
+        let mut r = mock_renderer(&c);
+        r.destroy();
+
+        assert_eq!(c.wait_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(c.last_wait_timeout.load(Ordering::Relaxed), DESTROY_FENCE_WAIT_NS);
+        assert_ne!(c.last_wait_timeout.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(c.free_ds_calls.load(Ordering::Relaxed), 2);
+        assert!(r.slots.is_empty());
+        assert!(r.textures.is_empty());
+        assert!(r.retired_tex.is_empty());
+        assert_eq!(r.pipeline, 0);
+        assert_eq!(r.pipe_layout, 0);
+        assert_eq!(r.sampler_nearest, 0);
+        assert_eq!(r.sampler_linear, 0);
+        assert_eq!(r.ds_pool, 0);
+        assert_eq!(r.ds_layout, 0);
+        assert_eq!(r.render_pass, 0);
+        assert_eq!(r.cmd_pool, 0);
+
+        let after_first = c.destroy_calls.load(Ordering::Relaxed);
+        assert!(after_first > 0);
+
+        // Second destroy() and Drop must issue zero additional Vulkan calls.
+        r.destroy();
+        drop(r);
+        assert_eq!(c.wait_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(c.destroy_calls.load(Ordering::Relaxed), after_first);
+        assert_eq!(c.free_ds_calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn destroy_recovers_cleanly_on_timeout_and_device_lost() {
+        for status in [VK_TIMEOUT, VK_ERROR_DEVICE_LOST] {
+            let c = MockCounters::new(status);
+            let mut r = mock_renderer(&c);
+            r.destroy();
+            assert_eq!(c.wait_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(r.pipeline, 0);
+            assert_eq!(r.cmd_pool, 0);
+            assert!(r.slots.is_empty());
+        }
+    }
+
+    #[test]
+    fn vk_pixels_to_rgb_bounds_safety() {
+        // Zero dimensions produce empty output without panicking.
+        assert!(vk_pixels_to_rgb(PixelKind::Rgba8, &[1, 2, 3, 4], 0, 10).is_empty());
+        assert!(vk_pixels_to_rgb(PixelKind::Half, &[0; 16], 10, 0).is_empty());
+
+        // Truncated raw slice only converts complete pixels.
+        assert_eq!(vk_pixels_to_rgb(PixelKind::Rgba8, &[10, 20, 30, 255, 99, 88], 2, 2), vec![10, 20, 30]);
+        assert!(vk_pixels_to_rgb(PixelKind::Half, &[0; 7], 1, 1).is_empty());
+
+        // Huge overflowing dimensions with small raw buffer must not panic or OOM.
+        assert_eq!(
+            vk_pixels_to_rgb(PixelKind::Bgra8, &[30, 20, 10, 255], u32::MAX, u32::MAX),
+            vec![10, 20, 30]
+        );
     }
 }
