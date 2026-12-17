@@ -4,12 +4,15 @@ use super::super::{
     bundle::{self, Bundle},
     grants,
     inventory::Plugin,
-    local_bridge::{self, BridgeCommand, BridgeOutput, BridgeStatus, Prepared},
+    local_bridge::{
+        self, BridgeCommand, BridgeOutput, BridgeStatus, LoopbackHttpRequest, LoopbackHttpStreams,
+        LoopbackStreamEvent, Prepared,
+    },
     loader::{
         self,
         standard::{self, Access, Approval, Session},
     },
-    redaction, renderer, services,
+    native_modal, redaction, renderer, services, theme_bridge,
 };
 use super::{Action, Notice, Review, ReviewKind, shortcuts, t};
 use crate::bigpicture::system::process_guard;
@@ -59,6 +62,164 @@ const MAX_STORAGE_KEYS: usize = 512;
 const MAX_STORAGE_KEY_LEN: usize = 512;
 static STORAGE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static STORAGE_IO_LOCK: Mutex<()> = Mutex::new(());
+static NEXT_VIEW_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+const MAX_LOOPBACK_HTTP_HEADERS: usize = 32;
+const MAX_LOOPBACK_HTTP_HEADER_BYTES: usize = 8 * 1024;
+const MAX_LOOPBACK_HTTP_BODY_BYTES: usize = 1024 * 1024;
+const MAX_COLLECTION_SYNC_APPIDS: usize = 4096;
+const MAX_COLLECTION_SYNC_NAME_CHARS: usize = 128;
+
+fn read_live_theme_and_lock(ctx: &egui::Context) -> (String, bool) {
+    let theme_css = ctx
+        .data(|d| d.get_temp::<String>(egui::Id::unique(native_modal::LIVE_THEME_CTX_KEY)))
+        .unwrap_or_else(|| {
+            let skin = ctx
+                .data(|d| {
+                    d.get_temp::<crate::bigpicture::steam_skin_switch::ActiveSkin>(egui::Id::unique(
+                        "aurora_active_skin",
+                    ))
+                })
+                .unwrap_or_default();
+            theme_bridge::DeckyVisualPrefs::from_active_skin(skin, false, false, 100).render_css_variables()
+        });
+    let lock_screen = ctx
+        .data(|d| {
+            d.get_temp::<bool>(egui::Id::unique(native_modal::LIVE_LOCK_CTX_KEY))
+                .or_else(|| d.get_temp::<bool>(egui::Id::unique(native_modal::LOCK_SCREEN_CTX_KEY)))
+        })
+        .unwrap_or(false);
+    (theme_css, lock_screen)
+}
+
+fn lookup_modal_hub(ctx: &egui::Context) -> Option<native_modal::NativeModalHub> {
+    ctx.data(|d| d.get_temp::<native_modal::NativeModalHub>(egui::Id::unique(native_modal::HUB_CTX_KEY)))
+}
+
+fn parse_loopback_http_request(args: &Value) -> Result<LoopbackHttpRequest, &'static str> {
+    let obj = args.as_object().ok_or_else(|| t!("Cannot review this request"))?;
+    let raw_url = obj
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| t!("Cannot review this request"))?;
+    let target = local_bridge::parse_loopback_target(raw_url)
+        .map_err(|_| t!("Loopback daemon request blocked by safety policy."))?;
+    if target.scheme != local_bridge::LoopbackScheme::Http {
+        return Err(t!("Loopback daemon request blocked by safety policy."));
+    }
+    let method = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
+    if !matches!(method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE") {
+        return Err(t!("Cannot review this request"));
+    }
+    let mut headers = Vec::new();
+    let mut header_bytes = 0usize;
+    if let Some(hdrs) = obj.get("headers").and_then(Value::as_object) {
+        if hdrs.len() > MAX_LOOPBACK_HTTP_HEADERS {
+            return Err(t!("Cannot review this request"));
+        }
+        for (k, v) in hdrs {
+            let val = v.as_str().ok_or_else(|| t!("Cannot review this request"))?;
+            if k.is_empty() || k.chars().any(|c| c.is_control() || c == ':') || val.chars().any(char::is_control) {
+                return Err(t!("Cannot review this request"));
+            }
+            header_bytes = header_bytes.saturating_add(k.len()).saturating_add(val.len());
+            if header_bytes > MAX_LOOPBACK_HTTP_HEADER_BYTES {
+                return Err(t!("Cannot review this request"));
+            }
+            headers.push((k.clone(), val.to_owned()));
+        }
+    }
+    let body = match obj.get("body") {
+        Some(Value::String(s)) if s.len() <= MAX_LOOPBACK_HTTP_BODY_BYTES => Some(s.clone()),
+        Some(Value::Null) | None => None,
+        _ => return Err(t!("Cannot review this request")),
+    };
+    let host = if target.host == "::1" {
+        "[::1]"
+    } else {
+        target.host.as_str()
+    };
+    let url = format!("http://{host}:{}{}", target.port, target.path);
+    Ok(LoopbackHttpRequest {
+        url,
+        method,
+        headers,
+        body,
+    })
+}
+
+fn loopback_headers_json(headers: &[(String, String)]) -> Value {
+    let mut map = serde_json::Map::with_capacity(headers.len());
+    for (k, v) in headers {
+        map.insert(k.clone(), Value::String(v.clone()));
+    }
+    Value::Object(map)
+}
+
+fn parse_collection_sync_args(args: &Value) -> Result<(String, Vec<u32>), &'static str> {
+    let obj = args.as_object().ok_or_else(|| t!("Cannot review this request"))?;
+    let raw_name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .ok_or_else(|| t!("Cannot review this request"))?;
+    let name_len = raw_name.chars().count();
+    if name_len == 0
+        || name_len > MAX_COLLECTION_SYNC_NAME_CHARS
+        || raw_name.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}'
+                )
+        })
+    {
+        return Err(t!("Cannot review this request"));
+    }
+    let raw_appids = obj
+        .get("appids")
+        .and_then(Value::as_array)
+        .ok_or_else(|| t!("Cannot review this request"))?;
+    if raw_appids.len() > MAX_COLLECTION_SYNC_APPIDS {
+        return Err(t!("Cannot review this request"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut appids = Vec::with_capacity(raw_appids.len());
+    for item in raw_appids {
+        let id = item
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&id| id != 0)
+            .ok_or_else(|| t!("Cannot review this request"))?;
+        if seen.insert(id) {
+            appids.push(id);
+        }
+    }
+    Ok((raw_name.to_owned(), appids))
+}
+
+fn parse_decky_backend_args(args: &Value) -> Result<(String, Vec<Value>), &'static str> {
+    let obj = args.as_object().ok_or_else(|| t!("Cannot review this request"))?;
+    let route = obj
+        .get("route")
+        .and_then(Value::as_str)
+        .ok_or_else(|| t!("Cannot review this request"))?;
+    let call_args = match obj.get("args") {
+        Some(Value::Array(items)) => items.clone(),
+        Some(Value::Null) | None => Vec::new(),
+        _ => return Err(t!("Cannot review this request")),
+    };
+    loader::manage::validate_backend_call(route, &call_args).map_err(|_| t!("Permission denied"))?;
+    Ok((route.to_owned(), call_args))
+}
 
 fn sanitize_storage_filename(plugin_name: &str) -> Option<String> {
     let trimmed = plugin_name.trim();
@@ -1554,6 +1715,13 @@ async fn run_inner(
     let read_only = npu_locked || matches!(&bridge, Prepared::Ready(_));
     info["readOnly"] = Value::Bool(read_only);
     let shortcut_ctx = shortcuts::Context::for_view(owner, &plugin, fixture, read_only);
+    let (boot_theme_css, boot_lock_screen) = read_live_theme_and_lock(&client.ctx);
+    if !info.get("themeCss").is_some_and(Value::is_string) {
+        info["themeCss"] = Value::String(boot_theme_css);
+    }
+    if !info.get("lockScreenActive").is_some_and(Value::is_boolean) {
+        info["lockScreenActive"] = Value::Bool(boot_lock_screen);
+    }
     let mut data = info.clone();
     data["source"] = Value::String(source);
     if let Prepared::Ready(config) = &bridge {
@@ -1634,10 +1802,16 @@ fn teardown_view<'a>(
     grant_ops: &mut BTreeMap<u64, Pin<Box<dyn Future<Output = GrantOp> + Send>>>,
     session_grants: &mut grants::SessionGrants,
     requests: &mut Queue,
+    http_streams: &mut LoopbackHttpStreams,
+    view_token: u64,
     client: &Client,
 ) {
     let _ = fence.close();
     view_gen.advance();
+    http_streams.close_all();
+    if let Some(hub) = lookup_modal_hub(&client.ctx) {
+        hub.cancel_for_view(view_token);
+    }
     calls.clear();
     call_ids.clear();
     call_gens.clear();
@@ -1706,6 +1880,13 @@ async fn serve<'a>(
     let mut warnings = 0_u8;
     let mut session_trusted = false;
     let mut storage_tx: Option<mpsc::Sender<Value>> = None;
+    let view_token = NEXT_VIEW_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let mut http_streams = LoopbackHttpStreams::new();
+    let (http_stream_tx, mut http_stream_rx) = mpsc::channel::<LoopbackStreamEvent>(64);
+    let mut last_theme_css = info["themeCss"].as_str().unwrap_or_default().to_owned();
+    let mut last_lock_screen = info["lockScreenActive"].as_bool().unwrap_or(false);
+    let mut live_sync_tick = tokio::time::interval(Duration::from_millis(500));
+    live_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if client.events.is_closed() {
             teardown_view(
@@ -1719,6 +1900,8 @@ async fn serve<'a>(
                 &mut grant_ops,
                 &mut session_grants,
                 &mut requests,
+                &mut http_streams,
+                view_token,
                 client,
             );
             return Ok(());
@@ -1775,6 +1958,8 @@ async fn serve<'a>(
                     &mut grant_ops,
                     &mut session_grants,
                     &mut requests,
+                    &mut http_streams,
+                    view_token,
                     client,
                 );
                 return Ok(());
@@ -1791,6 +1976,8 @@ async fn serve<'a>(
                     &mut grant_ops,
                     &mut session_grants,
                     &mut requests,
+                    &mut http_streams,
+                    view_token,
                     client,
                 );
                 return Err(Fault::Renderer);
@@ -1816,6 +2003,8 @@ async fn serve<'a>(
                             &mut grant_ops,
                             &mut session_grants,
                             &mut requests,
+                            &mut http_streams,
+                            view_token,
                             client,
                         );
                         return Ok(());
@@ -1831,6 +2020,10 @@ async fn serve<'a>(
                             session_grants.clear();
                             if transition.account_changed {
                                 session_trusted = false;
+                                http_streams.close_all();
+                                if let Some(hub) = lookup_modal_hub(&client.ctx) {
+                                    hub.cancel_for_view(view_token);
+                                }
                                 invalidate_grants(&mut grants, &view_gen);
                                 if let Some(dst) = info.as_object_mut() {
                                     dst.remove("apps");
@@ -2141,6 +2334,8 @@ async fn serve<'a>(
                         &mut grant_ops,
                         &mut session_grants,
                         &mut requests,
+                        &mut http_streams,
+                        view_token,
                         client,
                     );
                     return Err(Fault::Renderer);
@@ -2173,6 +2368,8 @@ async fn serve<'a>(
                             &mut grant_ops,
                             &mut session_grants,
                             &mut requests,
+                            &mut http_streams,
+                            view_token,
                             client,
                         );
                         client.post(Notice::Back)?;
@@ -2231,6 +2428,279 @@ async fn serve<'a>(
                         if let Some(value)=services::answer(&info,method,&msg["args"]){
                             if client.events.is_closed(){return Ok(())}
                             reply(write,id,Ok(value)).await?;
+                            continue;
+                        }
+                        if method == "open_file_picker" {
+                            if fixture || npu_locked {
+                                reply(write, id, Err(t!("Permission denied"))).await?;
+                                continue;
+                            }
+                            let req = match services::parse_host_action(method, &msg["args"]) {
+                                Ok(services::HostServiceAction::OpenFilePicker(req)) => req,
+                                Err(services::ServiceError::ForbiddenTarget) => {
+                                    reply(write, id, Err(t!("Permission denied"))).await?;
+                                    continue;
+                                }
+                                _ => {
+                                    reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                    continue;
+                                }
+                            };
+                            let Some(home_root) = native_modal::resolve_home_root() else {
+                                reply(write, id, Err(t!("Aurora service unavailable"))).await?;
+                                continue;
+                            };
+                            let start_dir = if req.start_path.trim().is_empty() {
+                                Some(home_root.clone())
+                            } else {
+                                native_modal::validate_scoped_dir(&home_root, std::path::Path::new(&req.start_path))
+                            };
+                            let Some(current_dir) = start_dir else {
+                                reply(write, id, Err(t!("Permission denied"))).await?;
+                                continue;
+                            };
+                            let Some(hub) = lookup_modal_hub(&client.ctx) else {
+                                reply(write, id, Err(t!("Aurora service unavailable"))).await?;
+                                continue;
+                            };
+                            if calls.len() >= PENDING {
+                                reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            }
+                            let entries = native_modal::list_scoped_entries(&home_root, &current_dir, &req);
+                            let Some(rx) = hub.request(
+                                view_token,
+                                native_modal::NativeModalKind::FilePicker {
+                                    plugin_name: plugin_name.to_owned(),
+                                    req,
+                                    current_dir,
+                                    home_root,
+                                    entries,
+                                },
+                            ) else {
+                                reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            };
+                            client.ctx.request_repaint();
+                            next_call += 1;
+                            call_ids.insert(id, next_call);
+                            call_gens.insert(next_call, fence.generation());
+                            calls.insert(
+                                next_call,
+                                Box::pin(async move {
+                                    let outcome = match timeout(REVIEW_MAX, rx).await {
+                                        Ok(Ok(native_modal::NativeModalOutcome::FilePicked { path, realpath })) => {
+                                            Ok(json!({ "path": path, "realpath": realpath }))
+                                        }
+                                        _ => Err(CallError::Service(t!("Not approved"))),
+                                    };
+                                    (id, outcome)
+                                }),
+                            );
+                            continue;
+                        }
+                        if method == "loopback_fetch" {
+                            if fixture || npu_locked {
+                                reply(write, id, Err(t!("Loopback daemon request blocked by safety policy."))).await?;
+                                continue;
+                            }
+                            let req = match parse_loopback_http_request(&msg["args"]) {
+                                Ok(req) => req,
+                                Err(err) => {
+                                    reply(write, id, Err(err)).await?;
+                                    continue;
+                                }
+                            };
+                            if calls.len() >= PENDING {
+                                reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            }
+                            next_call += 1;
+                            call_ids.insert(id, next_call);
+                            call_gens.insert(next_call, fence.generation());
+                            calls.insert(
+                                next_call,
+                                Box::pin(async move {
+                                    let res = LoopbackHttpStreams::execute_oneshot(&req)
+                                        .await
+                                        .map(|resp| {
+                                            json!({
+                                                "status": resp.status,
+                                                "statusText": resp.status_text,
+                                                "headers": loopback_headers_json(&resp.headers),
+                                                "body": resp.body,
+                                            })
+                                        })
+                                        .map_err(|_| {
+                                            CallError::Service(t!("Loopback daemon request blocked by safety policy."))
+                                        });
+                                    (id, res)
+                                }),
+                            );
+                            continue;
+                        }
+                        if method == "loopback_stream_open" {
+                            if fixture || npu_locked {
+                                reply(write, id, Err(t!("Loopback daemon request blocked by safety policy."))).await?;
+                                continue;
+                            }
+                            let Some(stream_id) = msg["args"]["streamId"]
+                                .as_u64()
+                                .filter(|&sid| sid > 0 && sid <= MAX_ID)
+                            else {
+                                reply(write, id, Err(t!("Cannot review this request"))).await?;
+                                continue;
+                            };
+                            let req = match parse_loopback_http_request(&msg["args"]) {
+                                Ok(req) => req,
+                                Err(err) => {
+                                    reply(write, id, Err(err)).await?;
+                                    continue;
+                                }
+                            };
+                            match http_streams.open_stream(stream_id, req, http_stream_tx.clone()).await {
+                                Ok(resp) => {
+                                    reply(
+                                        write,
+                                        id,
+                                        Ok(json!({
+                                            "status": resp.status,
+                                            "statusText": resp.status_text,
+                                            "headers": loopback_headers_json(&resp.headers),
+                                        })),
+                                    )
+                                    .await?;
+                                }
+                                Err(_) => {
+                                    reply(write, id, Err(t!("Loopback daemon request blocked by safety policy.")))
+                                        .await?;
+                                }
+                            }
+                            continue;
+                        }
+                        if method == "loopback_stream_close" {
+                            let closed = msg["args"]["streamId"]
+                                .as_u64()
+                                .is_some_and(|sid| http_streams.close_stream(sid));
+                            reply(write, id, Ok(json!({ "closed": closed }))).await?;
+                            continue;
+                        }
+                        if method == "collection_sync_local" {
+                            if fixture || npu_locked {
+                                reply(write, id, Err(t!("Permission denied"))).await?;
+                                continue;
+                            }
+                            let Some(owner_id) = owner else {
+                                reply(write, id, Err(t!("Not approved"))).await?;
+                                continue;
+                            };
+                            let (name, appids) = match parse_collection_sync_args(&msg["args"]) {
+                                Ok(parsed) => parsed,
+                                Err(err) => {
+                                    reply(write, id, Err(err)).await?;
+                                    continue;
+                                }
+                            };
+                            let Some(hub) = lookup_modal_hub(&client.ctx) else {
+                                reply(write, id, Err(t!("Aurora service unavailable"))).await?;
+                                continue;
+                            };
+                            if calls.len() >= PENDING {
+                                reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            }
+                            let Some(rx) = hub.request(
+                                view_token,
+                                native_modal::NativeModalKind::CollectionSync {
+                                    plugin_name: plugin_name.to_owned(),
+                                    name: name.clone(),
+                                    appid_count: appids.len(),
+                                },
+                            ) else {
+                                reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            };
+                            client.ctx.request_repaint();
+                            next_call += 1;
+                            call_ids.insert(id, next_call);
+                            call_gens.insert(next_call, fence.generation());
+                            calls.insert(
+                                next_call,
+                                Box::pin(async move {
+                                    let res = match timeout(REVIEW_MAX, rx).await {
+                                        Ok(Ok(native_modal::NativeModalOutcome::Confirmed)) => {
+                                            let name_copy = name.clone();
+                                            match tokio::task::spawn_blocking(move || {
+                                                crate::bigpicture::collections::upsert_local_shelf_collection(
+                                                    owner_id, &name, &appids,
+                                                )
+                                            })
+                                            .await
+                                            {
+                                                Ok(Ok(count)) => {
+                                                    hub.set_status_toast(t!("Synced to Aurora local shelf"));
+                                                    Ok(json!({ "ok": true, "count": count, "name": name_copy }))
+                                                }
+                                                _ => Err(CallError::Service(t!("Aurora service unavailable"))),
+                                            }
+                                        }
+                                        _ => Err(CallError::Service(t!("Not approved"))),
+                                    };
+                                    (id, res)
+                                }),
+                            );
+                            continue;
+                        }
+                        if method == "decky_backend_call" {
+                            if fixture || npu_locked {
+                                reply(write, id, Err(t!("Permission denied"))).await?;
+                                continue;
+                            }
+                            let (route, call_args) = match parse_decky_backend_args(&msg["args"]) {
+                                Ok(parsed) => parsed,
+                                Err(err) => {
+                                    reply(write, id, Err(err)).await?;
+                                    continue;
+                                }
+                            };
+                            let args_preview = reviewable(&call_args).unwrap_or_default();
+                            let Some(hub) = lookup_modal_hub(&client.ctx) else {
+                                reply(write, id, Err(t!("Aurora service unavailable"))).await?;
+                                continue;
+                            };
+                            if calls.len() >= PENDING {
+                                reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            }
+                            let Some(rx) = hub.request(
+                                view_token,
+                                native_modal::NativeModalKind::DeckyBackendCall {
+                                    plugin_name: plugin_name.to_owned(),
+                                    route: route.clone(),
+                                    args_preview,
+                                },
+                            ) else {
+                                reply(write, id, Err(t!("Too many outstanding calls"))).await?;
+                                continue;
+                            };
+                            client.ctx.request_repaint();
+                            next_call += 1;
+                            call_ids.insert(id, next_call);
+                            call_gens.insert(next_call, fence.generation());
+                            calls.insert(
+                                next_call,
+                                Box::pin(async move {
+                                    let res = match timeout(REVIEW_MAX, rx).await {
+                                        Ok(Ok(native_modal::NativeModalOutcome::Confirmed)) => {
+                                            loader::manage::call_allowlisted_backend_route(&route, call_args)
+                                                .await
+                                                .map_err(CallError::Loader)
+                                        }
+                                        _ => Err(CallError::Service(t!("Not approved"))),
+                                    };
+                                    (id, res)
+                                }),
+                            );
                             continue;
                         }
                         if let Some(dispatch) = hooks.service_dispatch.as_ref()
@@ -2479,6 +2949,8 @@ async fn serve<'a>(
                             &mut grant_ops,
                             &mut session_grants,
                             &mut requests,
+                            &mut http_streams,
+                            view_token,
                             client,
                         );
                         return Err(Fault::Renderer);
@@ -2502,10 +2974,41 @@ async fn serve<'a>(
                             &mut grant_ops,
                             &mut session_grants,
                             &mut requests,
+                            &mut http_streams,
+                            view_token,
                             client,
                         );
                         return Err(Fault::Renderer);
                     }
+                }
+            }
+            Some(ev) = http_stream_rx.recv() => {
+                if client.events.is_closed() || fence.closed {
+                    http_streams.close_all();
+                    return Ok(());
+                }
+                let cmd = match ev {
+                    LoopbackStreamEvent::Chunk { stream_id, data } => {
+                        renderer::http_stream_chunk_command(stream_id, data)
+                    }
+                    LoopbackStreamEvent::Closed { stream_id, error } => {
+                        renderer::http_stream_close_command(stream_id, error)
+                    }
+                };
+                send(write, cmd).await?;
+            }
+            _ = live_sync_tick.tick(), if mounted => {
+                let (next_css, next_lock) = read_live_theme_and_lock(&client.ctx);
+                let css_diff = (next_css != last_theme_css).then(|| {
+                    last_theme_css.clone_from(&next_css);
+                    next_css
+                });
+                let lock_diff = (next_lock != last_lock_screen).then(|| {
+                    last_lock_screen = next_lock;
+                    next_lock
+                });
+                if let Some(cmd) = renderer::live_state_update_command(css_diff, lock_diff) {
+                    send(write, cmd).await?;
                 }
             }
             out = async { match bridge_out.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } }, if bridge_alive => {
@@ -2550,6 +3053,8 @@ async fn serve<'a>(
                             &mut grant_ops,
                             &mut session_grants,
                             &mut requests,
+                            &mut http_streams,
+                            view_token,
                             client,
                         );
                         return Err(Fault::Loader(failure));
@@ -3815,5 +4320,100 @@ mod tests {
         };
         assert!(standard::HostSafetyPolicy::is_forbidden_npu_write(&npu_write.method, &npu_write.args));
         assert!(!can_dispatch_confirm(&npu_write, None, None, false));
+    }
+
+    #[test]
+    fn wave23_loopback_collection_and_backend_parsers_enforce_safety_policy() {
+        // Loopback HTTP parser allows valid loopback ports >= 1024 != 1337 and blocks external / port 1337.
+        let ok_req = parse_loopback_http_request(&json!({
+            "url": "http://127.0.0.1:9090/configs",
+            "method": "PATCH",
+            "headers": {"Content-Type": "application/json"},
+            "body": "{\"mode\":\"rule\"}"
+        }))
+        .expect("valid loopback request accepted");
+        assert_eq!(ok_req.url, "http://127.0.0.1:9090/configs");
+        assert_eq!(ok_req.method, "PATCH");
+        assert!(parse_loopback_http_request(&json!({"url": "http://127.0.0.1:1337/auth"})).is_err());
+        assert!(parse_loopback_http_request(&json!({"url": "https://example.com/api"})).is_err());
+        assert!(parse_loopback_http_request(&json!({"url": "http://127.0.0.1:80/api"})).is_err());
+
+        // Collection sync parser deduplicates non-zero appids and enforces 1..=128 char names.
+        let (name, appids) = parse_collection_sync_args(&json!({
+            "name": "  Handheld Favorites  ",
+            "appids": [400, 620, 400]
+        }))
+        .expect("valid collection sync accepted");
+        assert_eq!(name, "Handheld Favorites");
+        assert_eq!(appids, vec![400, 620]);
+        assert!(parse_collection_sync_args(&json!({"name": "", "appids": [400]})).is_err());
+        assert!(parse_collection_sync_args(&json!({"name": "a".repeat(129), "appids": [400]})).is_err());
+        assert!(parse_collection_sync_args(&json!({"name": "Bad\u{202e}Name", "appids": [400]})).is_err());
+        assert!(parse_collection_sync_args(&json!({"name": "Valid", "appids": [0]})).is_err());
+
+        // DeckyBackend parser allows ONLY the 4 allowlisted routes and blocks Odin3 NPU Power reload.
+        assert!(parse_decky_backend_args(&json!({"route": "loader/get_plugins", "args": []})).is_ok());
+        assert!(parse_decky_backend_args(&json!({"route": "utilities/get_user_info"})).is_ok());
+        assert!(parse_decky_backend_args(&json!({"route": "utilities/disable_plugin", "args": ["Vela"]})).is_err());
+        assert!(
+            parse_decky_backend_args(&json!({"route": "loader/reload_plugin", "args": ["Odin3 NPU Power"]})).is_err()
+        );
+    }
+
+    #[test]
+    fn teardown_view_closes_http_streams_and_cancels_pending_native_modal() {
+        let ctx = egui::Context::default();
+        let hub = native_modal::NativeModalHub::default();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(native_modal::HUB_CTX_KEY), hub.clone()));
+        let mut rx = hub
+            .request(
+                99,
+                native_modal::NativeModalKind::DeckyBackendCall {
+                    plugin_name: "Decky Clash ARM64".into(),
+                    route: "loader/reload_plugin".into(),
+                    args_preview: "[\"Decky Clash ARM64\"]".into(),
+                },
+            )
+            .expect("modal registered");
+        assert_eq!(hub.default_focus_key(), native_modal::CANCEL_BUTTON_KEY);
+        assert!(hub.has_active());
+
+        let (events_tx, _events_rx) = mpsc::channel(8);
+        let client = Client {
+            events: events_tx,
+            ctx,
+            frames: Arc::new(Mutex::new(None)),
+        };
+        let mut fence = ContextFence::new(&json!({}));
+        let view_gen = ViewGen::new();
+        let mut calls: BTreeMap<u64, CallFuture<'_>> = BTreeMap::new();
+        let mut call_ids = BTreeMap::new();
+        let mut call_gens = BTreeMap::new();
+        let mut approvals = Approvals::default();
+        let mut grant_meta = BTreeMap::new();
+        let mut grant_ops = BTreeMap::new();
+        let mut session_grants = grants::SessionGrants::new();
+        let mut requests = Queue::default();
+        let mut http_streams = LoopbackHttpStreams::new();
+
+        teardown_view(
+            &mut fence,
+            &view_gen,
+            &mut calls,
+            &mut call_ids,
+            &mut call_gens,
+            &mut approvals,
+            &mut grant_meta,
+            &mut grant_ops,
+            &mut session_grants,
+            &mut requests,
+            &mut http_streams,
+            99,
+            &client,
+        );
+
+        assert!(fence.closed);
+        assert!(!hub.has_active());
+        assert_eq!(rx.try_recv().ok(), Some(native_modal::NativeModalOutcome::Cancelled));
     }
 }

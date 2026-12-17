@@ -1,8 +1,55 @@
 //! Duplex transport for the packaged, isolated GTK renderer. The only protocol
 //! is JSON lines plus a length-delimited PNG immediately after a frame header.
 //! There is no polling, WebKit address, plugin filename or token in argv.
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc::{Receiver, Sender};
+
+/// Build a `"bridge"` envelope forwarding a loopback HTTP stream chunk to JS
+/// (Contract A1/A3 — reuses existing whitelisted `"bridge"` action, zero `bridge.py` changes).
+pub(super) fn http_stream_chunk_command(stream_id: u64, data: String) -> Value {
+    json!({
+        "action": "bridge",
+        "data": {
+            "kind": "http_chunk",
+            "id": stream_id,
+            "data": data,
+        }
+    })
+}
+
+/// Build a `"bridge"` envelope closing a loopback HTTP stream on JS
+/// (Contract A1/A3 — reuses existing whitelisted `"bridge"` action, zero `bridge.py` changes).
+pub(super) fn http_stream_close_command(stream_id: u64, error: Option<String>) -> Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert("kind".to_owned(), Value::String("http_close".to_owned()));
+    payload.insert("id".to_owned(), json!(stream_id));
+    if let Some(code) = error {
+        payload.insert("error".to_owned(), Value::String(code));
+    }
+    json!({
+        "action": "bridge",
+        "data": Value::Object(payload),
+    })
+}
+
+/// Build an `"update"` envelope pushing live `themeCss` and/or `lockScreenActive`
+/// changes to JS (Contracts A4 & A6 — reuses existing whitelisted `"update"` action).
+pub(super) fn live_state_update_command(theme_css: Option<String>, lock_screen_active: Option<bool>) -> Option<Value> {
+    let mut data = serde_json::Map::new();
+    if let Some(css) = theme_css {
+        data.insert("themeCss".to_owned(), Value::String(css));
+    }
+    if let Some(locked) = lock_screen_active {
+        data.insert("lockScreenActive".to_owned(), Value::Bool(locked));
+    }
+    if data.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "action": "update",
+        "data": Value::Object(data),
+    }))
+}
 
 pub(super) enum Event {
     Frame(egui::ColorImage),
@@ -1437,5 +1484,31 @@ IFS= read -r line < "$dir/block"
             timeout(WAIT, task).await.unwrap().unwrap().unwrap();
             assert!(passed, "expected mounted, nonblank frame and back");
         }
+    }
+
+    #[test]
+    fn wave23_bridge_and_update_envelopes_serialize_cleanly() {
+        let chunk = http_stream_chunk_command(42, "{\"up\":128}\n".into());
+        assert_eq!(chunk["action"], "bridge");
+        assert_eq!(chunk["data"]["kind"], "http_chunk");
+        assert_eq!(chunk["data"]["id"], 42);
+        assert!(codec::line(&chunk).is_ok());
+
+        let close_ok = http_stream_close_command(42, None);
+        assert_eq!(close_ok["action"], "bridge");
+        assert_eq!(close_ok["data"]["kind"], "http_close");
+        assert!(close_ok["data"].get("error").is_none());
+        assert!(codec::line(&close_ok).is_ok());
+
+        let close_err = http_stream_close_command(42, Some("stream_closed".into()));
+        assert_eq!(close_err["data"]["error"], "stream_closed");
+        assert!(codec::line(&close_err).is_ok());
+
+        assert!(live_state_update_command(None, None).is_none());
+        let upd = live_state_update_command(Some(":root{--gpColor-Blue:#1a9fff;}".into()), Some(true)).unwrap();
+        assert_eq!(upd["action"], "update");
+        assert_eq!(upd["data"]["lockScreenActive"], true);
+        assert!(upd["data"]["themeCss"].as_str().unwrap().contains("--gpColor-Blue"));
+        assert!(codec::line(&upd).is_ok());
     }
 }

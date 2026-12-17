@@ -12,6 +12,13 @@ cd "$(dirname "$0")"
 for file in start-host bridge.py dist/host.js dist/NOTICE; do
     test -f "$file" && test ! -L "$file" && test -s "$file" || exit 1
 done
+for src in *.js *.jsx *.css services/*.js ui/*.js ui/*.jsx; do
+    [ -e "$src" ] || continue
+    if [ "$src" -nt dist/host.js ]; then
+        echo "error: dist/host.js is older than $src; rebuild with node packaging/odin3/decky/build.mjs" >&2
+        exit 1
+    fi
+done
 test ! -e "$dest" && test ! -L "$dest" || exit 1
 install -d -m 755 "$dest"
 install -m 755 start-host "$dest/"

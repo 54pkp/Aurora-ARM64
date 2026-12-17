@@ -398,10 +398,10 @@ impl Identity {
         if matches!(plugin.status, Status::Disabled | Status::Missing) {
             return Err(Failure::Unavailable);
         }
-        // Accept both modern (API 1) and legacy (API 0) backend manifests.
-        // Odin3 NPU Power remains pinned to audited API 1 / version 0.1.1.
+        // Accept modern (API 1 & API 2) and legacy (API 0) backend manifests.
+        // Odin3 NPU Power remains strictly pinned to audited API 1 / version 0.1.1.
         let version = plugin.version.as_deref().filter(|v| displayable(v)).ok_or(Failure::Version)?;
-        let Some(api_version @ (0 | 1)) = plugin.api_version else {
+        let Some(api_version @ (0 | 1 | 2)) = plugin.api_version else {
             return Err(Failure::Version);
         };
         if (HostSafetyPolicy::is_npu_plugin(&plugin.name)
@@ -428,6 +428,8 @@ impl Identity {
                 p["name"] == self.name
                     && if self.api_version == 0 {
                         p["load_type"] == 0 || p["load_type"] == 1
+                    } else if self.api_version == 2 {
+                        p["load_type"] == 1 || p["load_type"] == 2
                     } else {
                         p["load_type"] == 1
                     }
@@ -1038,31 +1040,49 @@ mod resilience_tests {
         plugin.loaded_version = Some("0.1.1".into());
         plugin.api_version = Some(0);
         assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+        plugin.api_version = Some(2);
+        assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
     }
 
     #[test]
-    fn legacy_api_version_0_is_accepted_for_non_npu_plugins() {
-        let mut legacy = Plugin {
-            name: "Legacy Decky Plugin".into(),
+    fn api_version_0_1_2_accepted_for_non_npu_plugins() {
+        let mut plugin = Plugin {
+            name: "Universal Decky Plugin".into(),
             version: Some("1.2.0".into()),
             api_version: Some(0),
             root: false,
             status: Status::Loaded,
             loaded_version: Some("1.2.0".into()),
         };
-        let id = Identity::from_plugin(&legacy).expect("api_version 0 accepted");
+        let id0 = Identity::from_plugin(&plugin).expect("api_version 0 accepted");
         assert!(
-            id.verify(json!([{"name": "Legacy Decky Plugin", "version": "1.2.0", "disabled": false, "load_type": 0}]))
+            id0.verify(json!([{"name": "Universal Decky Plugin", "version": "1.2.0", "disabled": false, "load_type": 0}]))
                 .is_ok()
         );
         assert!(
-            id.verify(json!([{"name": "Legacy Decky Plugin", "version": "1.2.0", "disabled": false, "load_type": 1}]))
+            id0.verify(json!([{"name": "Universal Decky Plugin", "version": "1.2.0", "disabled": false, "load_type": 1}]))
                 .is_ok()
         );
-        legacy.api_version = Some(2);
-        assert!(matches!(Identity::from_plugin(&legacy), Err(Failure::Version)));
-        legacy.api_version = None;
-        assert!(matches!(Identity::from_plugin(&legacy), Err(Failure::Version)));
+        plugin.api_version = Some(1);
+        let id1 = Identity::from_plugin(&plugin).expect("api_version 1 accepted");
+        assert!(
+            id1.verify(json!([{"name": "Universal Decky Plugin", "version": "1.2.0", "disabled": false, "load_type": 1}]))
+                .is_ok()
+        );
+        plugin.api_version = Some(2);
+        let id2 = Identity::from_plugin(&plugin).expect("api_version 2 accepted");
+        assert!(
+            id2.verify(json!([{"name": "Universal Decky Plugin", "version": "1.2.0", "disabled": false, "load_type": 1}]))
+                .is_ok()
+        );
+        assert!(
+            id2.verify(json!([{"name": "Universal Decky Plugin", "version": "1.2.0", "disabled": false, "load_type": 2}]))
+                .is_ok()
+        );
+        plugin.api_version = Some(3);
+        assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
+        plugin.api_version = None;
+        assert!(matches!(Identity::from_plugin(&plugin), Err(Failure::Version)));
     }
 
     #[test]
