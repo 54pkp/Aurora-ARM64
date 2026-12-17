@@ -58,7 +58,7 @@ impl LaunchProgress {
 pub enum Stage {
     Launching,
     Running(f64),
-    Failed(String),
+    Failed { message: String, preformatted: bool },
 }
 
 pub struct LaunchPopup {
@@ -228,9 +228,18 @@ fn has_external_url_or_non_drm_marker(error: &str) -> bool {
         || lower.contains("non-drm")
 }
 
+fn is_preformatted_offline_prompt(error: &str) -> bool {
+    let trimmed = error.trim();
+    trimmed.starts_with("当前处于离线模式，")
+        && trimmed.contains("普通本地启动不会切到官方 Steam。")
+}
+
 /// Format a launch failure error into `(translated_raw_error, optional_localized_guidance)`.
 /// Ordinary local/environment faults never request an official Steam handoff.
 fn format_launch_failure_copy(error: &str, zh_cn: bool) -> (String, Option<String>) {
+    if is_preformatted_offline_prompt(error) {
+        return (error.trim().to_owned(), None);
+    }
     let raw = i18n::tr_dyn(error).trim().to_owned();
     let diag = client::diagnose_ordinary_launch_error(error);
     if diag.fault == client::OrdinaryLaunchFault::ExternalUrlOrNonDrmError
@@ -254,6 +263,13 @@ fn format_launch_failure_copy(error: &str, zh_cn: bool) -> (String, Option<Strin
         Some(candidate)
     };
     (raw, guidance)
+}
+
+fn format_launch_failure_for_stage(error: &str, preformatted: bool, zh_cn: bool) -> (String, Option<String>) {
+    if preformatted {
+        return (error.trim().to_owned(), None);
+    }
+    format_launch_failure_copy(error, zh_cn)
 }
 
 fn steam_pill_button(
@@ -321,8 +337,14 @@ fn steam_pill_button(
 /// In Big Picture the separate, always-on-top viewport cannot consume
 /// launcher pad events. Keep the error visible until explicitly dismissed.
 pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: bool) {
-    let Some(LaunchPopup { app_id, name, stage: Stage::Failed(error), .. }) = &app.launch_popup else { return };
-    if is_stale_or_cancelled_launch_error(error) {
+    let Some(LaunchPopup {
+        app_id,
+        name,
+        stage: Stage::Failed { message: error, preformatted },
+        ..
+    }) = &app.launch_popup else { return };
+    let preformatted = *preformatted;
+    if !preformatted && is_stale_or_cancelled_launch_error(error) {
         app.launch_popup = None;
         ctx.request_repaint();
         return;
@@ -336,7 +358,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let app_id = *app_id;
     let name = name.clone();
     let zh_cn = i18n::language() == i18n::Lang::SimplifiedChinese;
-    let (headline, guidance) = format_launch_failure_copy(error, zh_cn);
+    let (headline, guidance) = format_launch_failure_for_stage(error, preformatted, zh_cn);
     let mut close = false;
     let modal_id = egui::Id::unique(("bp-launch-failure", app_id));
     let modal = if steam_skin {
@@ -404,7 +426,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
 // a second Wayland toplevel or a modal that takes the game's pad input.
 pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context) {
     let Some(p) = &app.launch_popup else { return };
-    if matches!(p.stage, Stage::Failed(_)) {
+    if matches!(p.stage, Stage::Failed { .. }) {
         return; // show_failure owns dismissal.
     }
     let now = ctx.input(|i| i.time);
@@ -512,7 +534,7 @@ fn progress_deadline(p: &LaunchPopup, launching: Option<AppId>, playing: Option<
         Stage::Launching => Some(p.since + 45.0),
         Stage::Running(at) if playing == Some(p.app_id) => Some(at + 2.5),
         Stage::Running(_) => Some(0.0),
-        Stage::Failed(_) => None,
+        Stage::Failed { .. } => None,
     }
 }
 
@@ -624,7 +646,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
     let done = match &p.stage {
         Stage::Running(at) => now - at > 2.5,
         Stage::Launching => now - p.since > 45.0,
-        Stage::Failed(_) => false,
+        Stage::Failed { .. } => false,
     };
     if done {
         app.launch_popup = None;
@@ -660,8 +682,13 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
                             Some(Stage::Running(_)) => {
                                 ui.label(w::text(format!("{}  {}", icons::CHECK, t!("Running")), 13.5, t.play));
                             }
-                            Some(Stage::Failed(e)) => {
-                                ui.add(egui::Label::new(w::text(format!("{}  {}", icons::WARNING, i18n::tr_dyn(e.as_str())), 13.0, t.danger)).wrap());
+                            Some(Stage::Failed { message, preformatted }) => {
+                                let label = if *preformatted {
+                                    format!("{}  {}", icons::WARNING, message.trim())
+                                } else {
+                                    format!("{}  {}", icons::WARNING, i18n::tr_dyn(message.as_str()))
+                                };
+                                ui.add(egui::Label::new(w::text(label, 13.0, t.danger)).wrap());
                             }
                             None => {}
                         }
@@ -736,7 +763,7 @@ mod tests {
         assert_eq!(progress_deadline(&popup, None, Some(42)), Some(82.5));
         assert_eq!(progress_deadline(&popup, None, None), Some(0.0));
         assert_eq!(progress_deadline(&popup, None, Some(7)), Some(0.0));
-        popup.stage = Stage::Failed("fixture".into());
+        popup.stage = Stage::Failed { message: "fixture".into(), preformatted: false };
         assert_eq!(progress_deadline(&popup, None, None), None);
     }
 
@@ -879,5 +906,58 @@ mod tests {
         )
         .full_message();
         assert_eq!(format_launch_failure_copy(&offline_en, false).1, None);
+    }
+
+    #[test]
+    fn offline_prompt_with_diagnostic_keywords_in_title_skips_secondary_guidance() {
+        let titles = [
+            "Proton Prefix Runner http://example.com",
+            "Proton 9.0",
+            "Prefix Builder",
+            "Executable Arena",
+            "Steam Link http://example.com",
+        ];
+        for title in titles {
+            let prompt = client::offline_launch_prompt(title);
+            assert!(!prompt.should_request_steam_handoff);
+            assert!(!prompt.may_start_steam_or_host);
+            assert!(!prompt.mutates_steam_vdf);
+            let formatted = prompt.full_message();
+
+            for zh_cn in [true, false] {
+                let (head, guidance) = format_launch_failure_copy(&formatted, zh_cn);
+                assert_eq!(head, formatted.trim());
+                assert_eq!(
+                    guidance, None,
+                    "unexpected secondary guidance for offline title '{title}' (zh_cn={zh_cn})"
+                );
+                let lower = head.to_ascii_lowercase();
+                assert!(!lower.contains("launching official steam"));
+                assert!(!lower.contains("open official steam"));
+
+                let (stage_head, stage_guidance) =
+                    format_launch_failure_for_stage(&formatted, true, zh_cn);
+                assert_eq!(stage_head, formatted.trim());
+                assert_eq!(
+                    stage_guidance, None,
+                    "preformatted stage must skip secondary guidance for '{title}' (zh_cn={zh_cn})"
+                );
+            }
+        }
+
+        // Preformatted English offline messages with diagnostic keywords also bypass re-diagnosis.
+        let preformatted_en = "Offline: Proton Prefix Executable http://example.com";
+        for zh_cn in [true, false] {
+            let (head, guidance) = format_launch_failure_for_stage(preformatted_en, true, zh_cn);
+            assert_eq!(head, preformatted_en);
+            assert_eq!(guidance, None);
+        }
+
+        // Non-preformatted raw errors still receive localized diagnostic guidance.
+        let raw_proton = "The selected Proton version 'Proton 9.0' is not installed";
+        for zh_cn in [true, false] {
+            let (_, guidance) = format_launch_failure_for_stage(raw_proton, false, zh_cn);
+            assert!(guidance.is_some(), "expected raw error guidance when preformatted=false");
+        }
     }
 }

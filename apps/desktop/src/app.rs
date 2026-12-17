@@ -2033,21 +2033,25 @@ impl SteamApp {
                         let online = self.state.online();
                         match self.launch_popup.as_mut().filter(|p| matches!(p.stage, crate::launch_popup::Stage::Launching)) {
                             Some(p) => {
-                                let failure_msg = if !online {
+                                let (failure_msg, preformatted) = if !online {
                                     let diag = client::diagnose_ordinary_launch_error(msg);
                                     if diag.fault == client::OrdinaryLaunchFault::OfflineUnavailable {
-                                        if i18n::language() == i18n::Lang::SimplifiedChinese {
+                                        let formatted = if i18n::language() == i18n::Lang::SimplifiedChinese {
                                             client::offline_launch_prompt(&p.name).full_message()
                                         } else {
                                             diag.full_message()
-                                        }
+                                        };
+                                        (formatted, true)
                                     } else {
-                                        msg.clone()
+                                        (msg.clone(), false)
                                     }
                                 } else {
-                                    msg.clone()
+                                    (msg.clone(), false)
                                 };
-                                p.stage = crate::launch_popup::Stage::Failed(failure_msg);
+                                p.stage = crate::launch_popup::Stage::Failed {
+                                    message: failure_msg,
+                                    preformatted,
+                                };
                             }
                             None => {
                                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4378,7 +4382,7 @@ impl eframe::App for SteamApp {
         let launch_dialog = launch_dialog || !self.anti_cheat_notices.is_empty() || !self.steam_handoffs.is_empty() || self.confirm_exit;
         let bp_failure = self.bigpicture.active && signed_in_now && !launch_dialog && !cloud_hold_pending
             && !self.exiting && !self.confirm_exit
-            && matches!(self.launch_popup.as_ref().map(|p| &p.stage), Some(crate::launch_popup::Stage::Failed(_)));
+            && matches!(self.launch_popup.as_ref().map(|p| &p.stage), Some(crate::launch_popup::Stage::Failed { .. }));
         let dismiss_failure = bp_failure && self.bigpicture.take_launch_failure(handoff::focused(&ctx));
         let launch_dialog = launch_dialog || bp_failure;
         self.bigpicture.launch_dialog = launch_dialog;
