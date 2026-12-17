@@ -116,6 +116,35 @@ fn menu_route(game: Option<AppId>, enabled: bool, session: Option<(AppId, bool)>
     }
 }
 
+#[cfg(target_os = "linux")]
+struct LinuxWake {
+    ctx: egui::Context,
+    #[cfg(target_arch = "aarch64")]
+    odin: crate::odin_layer::Wake,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxWake {
+    fn new(ctx: &egui::Context) -> Self {
+        Self {
+            ctx: ctx.clone(),
+            #[cfg(target_arch = "aarch64")]
+            odin: crate::odin_layer::Wake::new(ctx),
+        }
+    }
+
+    fn request(&self) {
+        #[cfg(target_arch = "aarch64")]
+        self.odin.request();
+        self.ctx.send_viewport_cmd_to(
+            egui::ViewportId::ROOT,
+            egui::ViewportCommand::RequestPaintWhileHidden,
+        );
+        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+        crate::ingame::wake(&self.ctx, std::time::Duration::ZERO);
+    }
+}
+
 /// True when running inside the dedicated Odin handheld Sway session, where
 /// `odin_layer` owns the native layer-shell in-game overlay and a competing
 /// desktop fullscreen fallback window must not be spawned.
@@ -259,11 +288,14 @@ pub struct Overlay {
     screenshot_receipts: screenshot_receipts::ReceiptLog,
     /// Pending screenshot request from the overlay UI button, F12, or controller chord.
     take_shot_requested: bool,
-    /// Cross-thread flag set by the Sway global F12 binding IPC listener.
+    /// Cross-thread flag set by the Sway IPC listener for `aurora-screenshot`.
     shot_pressed: Arc<AtomicBool>,
-    /// Whether the Sway `["binding"]` IPC listener has been spawned.
+    /// Whether the Sway `["binding", "tick"]` IPC listener has been spawned.
     #[cfg(target_os = "linux")]
-    sway_shot_started: bool,
+    sway_ipc_started: bool,
+    /// Cross-thread queue of Odin overlay/drawer actions received via Sway IPC.
+    #[cfg(target_os = "linux")]
+    sway_odin_presses: Arc<std::sync::Mutex<Vec<crate::bigpicture::input::Press>>>,
     /// App ID whose notes are currently loaded, and debounce timestamp for saving.
     notes_app: Option<AppId>,
     // Notes and pasted links share game/account boundaries. TextEdit keeps
@@ -350,7 +382,9 @@ impl Overlay {
             take_shot_requested: false,
             shot_pressed: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
-            sway_shot_started: false,
+            sway_ipc_started: false,
+            #[cfg(target_os = "linux")]
+            sway_odin_presses: Arc::new(std::sync::Mutex::new(Vec::new())),
             notes_app: None,
             editor_epoch: 0,
             notes_dirty: None,
@@ -365,31 +399,59 @@ impl Overlay {
         }
     }
 
-    /// Queue a screenshot capture for the active running game (e.g. from F12 or Guide+RB).
+    /// Queue a screenshot capture for the active running game or Big Picture UI
+    /// (e.g. from F12, Guide+RB, or Sway IPC).
     pub fn request_screenshot(&mut self) {
-        if self.game.is_some() {
-            self.take_shot_requested = true;
+        self.take_shot_requested = true;
+    }
+
+    /// Drain queued in-game Odin actions received via Sway IPC (`binding` / `tick`),
+    /// such as `Press::Guide`, `Press::QuickAccess`, `Press::ToggleOsk`, and
+    /// drawer-only navigation ticks.
+    pub(crate) fn drain_sway_odin_presses(&mut self) -> Vec<crate::bigpicture::input::Press> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut q = self.sway_odin_presses.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *q)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Whether any Sway IPC Odin action is queued for `bigpicture::odin::logic`.
+    pub(crate) fn has_sway_odin_presses(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let q = self.sway_odin_presses.lock().unwrap_or_else(|e| e.into_inner());
+            !q.is_empty()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
         }
     }
 
     #[cfg(target_os = "linux")]
-    fn ensure_sway_screenshot_listener(&mut self, ctx: &egui::Context, rt: &tokio::runtime::Runtime) {
-        if self.sway_shot_started {
+    fn ensure_sway_ipc_listener(&mut self, ctx: &egui::Context, rt: &tokio::runtime::Runtime) {
+        if self.sway_ipc_started {
             return;
         }
-        self.sway_shot_started = true;
         let Ok(sock_path) = std::env::var("SWAYSOCK") else { return };
         if sock_path.is_empty() {
             return;
         }
+        self.sway_ipc_started = true;
         let expected_pid = std::env::var("AURORA_SWAY_PID")
             .ok()
             .and_then(|v| v.parse::<i32>().ok())
             .filter(|&p| p > 0);
-        let flag = self.shot_pressed.clone();
-        let ctx = ctx.clone();
+        let shot_flag = self.shot_pressed.clone();
+        let odin_presses = self.sway_odin_presses.clone();
+        let wake = LinuxWake::new(ctx);
         rt.spawn(async move {
-            run_sway_screenshot_listener(sock_path, expected_pid, flag, ctx).await;
+            run_sway_ipc_listener(sock_path, expected_pid, shot_flag, odin_presses, wake).await;
         });
     }
 
@@ -458,8 +520,6 @@ impl Overlay {
     /// Register Shift+Tab only while the game is the focused window (or the
     /// overlay is open, so Shift+Tab can close it).
     fn sync_hotkey(&mut self, game_dir: Option<&std::path::Path>, ctx: &egui::Context, rt: &tokio::runtime::Runtime) {
-        #[cfg(target_os = "linux")]
-        self.ensure_sway_screenshot_listener(ctx, rt);
         let fallback =
             self.ingame.is_none() && self.game.is_some() && (self.enabled || self.any_pinned()) && !is_odin_session();
         if fallback {
@@ -1127,7 +1187,11 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
                 }
                 let current = same_account && app.overlay.game.is_some_and(|(id, _)| id == origin_app);
                 app.overlay.screenshots_dirty |= current;
-                let source = if current { String::new() } else {
+                let source = if current {
+                    String::new()
+                } else if origin_app == 0 {
+                    t!("Big Picture").into()
+                } else {
                     app.state.app_name(origin_app).map(str::to_owned).unwrap_or_else(|| t!("App {id}", id = origin_app))
                 };
                 app.toast(now, t!("Screenshot saved"), source);
@@ -1176,12 +1240,12 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         app.overlay.suspended = false;
     }
     let enabled = app.overlay.enabled && app.prefs.overlay_enabled;
-    // Consume global Sway F12 binding or direct F12 keypress while a game is running.
-    if app.overlay.shot_pressed.swap(false, Ordering::AcqRel) && current.is_some() {
+    // Consume global Sway screenshot binding/tick or direct F12 keypress in
+    // both Big Picture and in-game modes.
+    if app.overlay.shot_pressed.swap(false, Ordering::AcqRel) {
         app.overlay.take_shot_requested = true;
     }
-    if current.is_some()
-        && !ctx.egui_wants_keyboard_input()
+    if !ctx.egui_wants_keyboard_input()
         && ctx.input(|i| i.key_pressed(egui::Key::F12) && i.modifiers.is_none())
     {
         app.overlay.take_shot_requested = true;
@@ -1299,8 +1363,18 @@ fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, r
             app.overlay.screenshot_receipts.record_saved(origin_app, account_id, None);
             app.toast(now, t!("Screenshot saved"), "");
         } else {
-            app.overlay.screenshot_receipts.record_failed(origin_app, account_id, t!("Capture unavailable."));
-            app.toast(now, t!("Couldn't save screenshot"), "");
+            #[cfg(target_os = "linux")]
+            let fell_back = spawn_wayland_screenshot_capture(app, ctx, origin_app);
+            #[cfg(not(target_os = "linux"))]
+            let fell_back = false;
+            if fell_back {
+                tracing::debug!(
+                    "in-process screenshot capture unavailable for app {origin_app}; falling back to Wayland grim"
+                );
+            } else {
+                app.overlay.screenshot_receipts.record_failed(origin_app, account_id, t!("Capture unavailable."));
+                app.toast(now, t!("Couldn't save screenshot"), "");
+            }
         }
     }
     if let Some((w, h, rgb)) = res.screenshot_rgb {
@@ -1308,6 +1382,9 @@ fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, r
         let logged_in = app.state.phase == client::state::Phase::LoggedIn;
         let demo = app.demo;
         let steam_root = app.local.steam_root.clone();
+        #[cfg(target_os = "linux")]
+        let wake = LinuxWake::new(ctx);
+        #[cfg(not(target_os = "linux"))]
         let ctx_clone = ctx.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.overlay.screenshot_saves.push((app_id, account_id, rx));
@@ -1324,58 +1401,64 @@ fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, r
             )
             .map_err(|e| e.detail());
             let _ = tx.send(res);
+            #[cfg(target_os = "linux")]
+            wake.request();
+            #[cfg(not(target_os = "linux"))]
             ctx_clone.request_repaint();
         });
     }
 }
 
+#[cfg(target_os = "linux")]
+fn spawn_wayland_screenshot_capture(app: &mut SteamApp, ctx: &egui::Context, app_id: AppId) -> bool {
+    if !std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    let account_id = model::account_id(app.state.steam_id);
+    let logged_in = app.state.phase == client::state::Phase::LoggedIn;
+    let demo = app.demo;
+    let steam_root = app.local.steam_root.clone();
+    let wake = LinuxWake::new(ctx);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.overlay.screenshot_saves.push((app_id, account_id, rx));
+    app._rt.spawn_blocking(move || {
+        let res = screenshot_receipts::validate_local_target(&steam_root, account_id, app_id, logged_in, demo)
+            .map_err(|e| e.detail())
+            .and_then(|_| screenshot_receipts::capture_wayland_screenshot_png())
+            .and_then(|png| {
+                screenshot_receipts::save_local_screenshot_png(
+                    &steam_root,
+                    account_id,
+                    app_id,
+                    logged_in,
+                    demo,
+                    &png,
+                )
+                .map_err(|e| e.detail())
+            });
+        let _ = tx.send(res);
+        wake.request();
+    });
+    true
+}
+
 /// Dispatch a pending screenshot request via the in-process renderer when
-/// connected, or via Wayland compositor capture (`grim`) for SDL/OpenGL/Wayland
-/// games without an in-process overlay hook.
+/// connected, or via Wayland compositor capture (`grim`) for Big Picture and
+/// SDL/OpenGL/Wayland games without an in-process overlay hook.
 fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_game: Option<AppId>) {
     if !std::mem::take(&mut app.overlay.take_shot_requested) {
         return;
     }
-    let Some(app_id) = active_game else {
-        return;
-    };
-    if let Some(s) = app.overlay.ingame.as_ref()
-        && s.is_active_for(Some(app_id))
+    if let Some(game_id) = active_game
+        && let Some(s) = app.overlay.ingame.as_ref()
+        && s.is_active_for(Some(game_id))
         && s.take_screenshot()
     {
         return;
     }
+    let app_id = active_game.unwrap_or(0);
     #[cfg(target_os = "linux")]
-    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
-        let account_id = model::account_id(app.state.steam_id);
-        let logged_in = app.state.phase == client::state::Phase::LoggedIn;
-        let demo = app.demo;
-        let steam_root = app.local.steam_root.clone();
-        let ctx_clone = ctx.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        app.overlay.screenshot_saves.push((app_id, account_id, rx));
-        app._rt.spawn_blocking(move || {
-            let res = screenshot_receipts::validate_local_target(&steam_root, account_id, app_id, logged_in, demo)
-                .map_err(|e| e.detail())
-                .and_then(|_| screenshot_receipts::capture_wayland_screenshot_png())
-                .and_then(|png| {
-                    screenshot_receipts::save_local_screenshot_png(
-                        &steam_root,
-                        account_id,
-                        app_id,
-                        logged_in,
-                        demo,
-                        &png,
-                    )
-                    .map_err(|e| e.detail())
-                });
-            let _ = tx.send(res);
-            ctx_clone.send_viewport_cmd_to(
-                egui::ViewportId::ROOT,
-                egui::ViewportCommand::RequestPaintWhileHidden,
-            );
-            ctx_clone.request_repaint();
-        });
+    if spawn_wayland_screenshot_capture(app, ctx, app_id) {
         return;
     }
     let account = model::account_id(app.state.steam_id);
@@ -1387,71 +1470,138 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
     );
 }
 
+#[cfg(any(test, target_os = "linux"))]
+const MAX_QUEUED_SWAY_PRESSES: usize = 32;
+
+#[cfg(any(test, target_os = "linux"))]
+fn sway_action_to_press(
+    action: screenshot_receipts::SwayIpcAction,
+) -> Option<crate::bigpicture::input::Press> {
+    use crate::bigpicture::focus::Dir;
+    use crate::bigpicture::input::Press;
+    use screenshot_receipts::SwayIpcAction;
+    match action {
+        SwayIpcAction::Screenshot => None,
+        SwayIpcAction::Guide => Some(Press::Guide),
+        SwayIpcAction::QuickAccess => Some(Press::QuickAccess),
+        SwayIpcAction::ToggleOsk => Some(Press::ToggleOsk),
+        SwayIpcAction::Up => Some(Press::Move(Dir::Up)),
+        SwayIpcAction::Down => Some(Press::Move(Dir::Down)),
+        SwayIpcAction::Left => Some(Press::Move(Dir::Left)),
+        SwayIpcAction::Right => Some(Press::Move(Dir::Right)),
+        SwayIpcAction::Accept => Some(Press::A),
+        SwayIpcAction::Back => Some(Press::B),
+        SwayIpcAction::Lb => Some(Press::Lb),
+        SwayIpcAction::Rb => Some(Press::Rb),
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn dispatch_sway_ipc_action(
+    action: screenshot_receipts::SwayIpcAction,
+    shot_flag: &AtomicBool,
+    odin_presses: &std::sync::Mutex<Vec<crate::bigpicture::input::Press>>,
+) -> bool {
+    if action == screenshot_receipts::SwayIpcAction::Screenshot {
+        shot_flag.store(true, Ordering::Release);
+        return true;
+    }
+    if let Some(press) = sway_action_to_press(action) {
+        let mut q = odin_presses.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < MAX_QUEUED_SWAY_PRESSES {
+            q.push(press);
+        }
+        return true;
+    }
+    false
+}
+
 #[cfg(target_os = "linux")]
-async fn run_sway_screenshot_listener(
+async fn run_sway_ipc_listener(
     sock_path: String,
     expected_pid: Option<i32>,
-    flag: Arc<AtomicBool>,
-    ctx: egui::Context,
+    shot_flag: Arc<AtomicBool>,
+    odin_presses: Arc<std::sync::Mutex<Vec<crate::bigpicture::input::Press>>>,
+    wake: LinuxWake,
 ) {
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const MAGIC: &[u8; 6] = b"i3-ipc";
     const SUBSCRIBE: u32 = 2;
     const BINDING_EVENT: u32 = 0x8000_0005;
+    const TICK_EVENT: u32 = 0x8000_0007;
+    const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+    const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
-    let Ok(mut stream) = tokio::net::UnixStream::connect(&sock_path).await else {
-        tracing::debug!("sway screenshot listener: could not connect to {sock_path}");
-        return;
-    };
-    let Ok(cred) = stream.peer_cred() else {
-        tracing::warn!("sway screenshot listener: could not verify IPC peer credentials");
-        return;
-    };
-    // SAFETY: geteuid has no preconditions.
-    let uid_ok = cred.uid() == unsafe { libc::geteuid() };
-    let pid_ok = expected_pid.is_none_or(|p| cred.pid() == Some(p));
-    if !uid_ok || !pid_ok {
-        tracing::warn!("sway screenshot listener: refusing unexpected IPC peer");
-        return;
-    }
-    let body = br#"["binding"]"#;
-    let mut req = Vec::with_capacity(14 + body.len());
-    req.extend_from_slice(MAGIC);
-    req.extend_from_slice(&(body.len() as u32).to_ne_bytes());
-    req.extend_from_slice(&SUBSCRIBE.to_ne_bytes());
-    req.extend_from_slice(body);
-    if stream.write_all(&req).await.is_err() {
-        return;
-    }
+    let mut backoff = INITIAL_BACKOFF;
     loop {
-        let mut hdr = [0u8; 14];
-        if stream.read_exact(&mut hdr).await.is_err() {
+        let mut stream = match tokio::net::UnixStream::connect(&sock_path).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!("sway ipc listener: could not connect to {sock_path}: {e}");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                continue;
+            }
+        };
+        let Ok(cred) = stream.peer_cred() else {
+            tracing::warn!("sway ipc listener: could not verify IPC peer credentials");
+            return;
+        };
+        // SAFETY: geteuid has no preconditions.
+        let uid_ok = cred.uid() == unsafe { libc::geteuid() };
+        let pid_ok = expected_pid.is_none_or(|p| cred.pid() == Some(p));
+        if !uid_ok || !pid_ok {
+            tracing::warn!("sway ipc listener: refusing unexpected IPC peer");
             return;
         }
-        if &hdr[..6] != MAGIC {
-            return;
+        let body = br#"["binding","tick"]"#;
+        let mut req = Vec::with_capacity(14 + body.len());
+        req.extend_from_slice(MAGIC);
+        req.extend_from_slice(&(body.len() as u32).to_ne_bytes());
+        req.extend_from_slice(&SUBSCRIBE.to_ne_bytes());
+        req.extend_from_slice(body);
+        if stream.write_all(&req).await.is_err() {
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+            continue;
         }
-        let len = u32::from_ne_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
-        let kind = u32::from_ne_bytes([hdr[10], hdr[11], hdr[12], hdr[13]]);
-        if len > 256 * 1024 {
-            return;
+        backoff = INITIAL_BACKOFF;
+        loop {
+            let mut hdr = [0u8; 14];
+            if stream.read_exact(&mut hdr).await.is_err() {
+                break;
+            }
+            if &hdr[..6] != MAGIC {
+                break;
+            }
+            let len = u32::from_ne_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]) as usize;
+            let kind = u32::from_ne_bytes([hdr[10], hdr[11], hdr[12], hdr[13]]);
+            if len > 256 * 1024 {
+                break;
+            }
+            let mut payload = vec![0u8; len];
+            if stream.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            let action = match kind {
+                BINDING_EVENT => serde_json::from_slice::<serde_json::Value>(&payload)
+                    .ok()
+                    .and_then(|val| screenshot_receipts::parse_sway_binding_event(&val)),
+                TICK_EVENT => serde_json::from_slice::<serde_json::Value>(&payload)
+                    .ok()
+                    .and_then(|val| screenshot_receipts::parse_sway_tick_event(&val)),
+                _ => None,
+            };
+            if let Some(action) = action
+                && dispatch_sway_ipc_action(action, &shot_flag, &odin_presses)
+            {
+                wake.request();
+            }
         }
-        let mut payload = vec![0u8; len];
-        if stream.read_exact(&mut payload).await.is_err() {
-            return;
-        }
-        if kind == BINDING_EVENT
-            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&payload)
-            && screenshot_receipts::is_sway_screenshot_binding(&val)
-        {
-            flag.store(true, Ordering::Release);
-            ctx.send_viewport_cmd_to(
-                egui::ViewportId::ROOT,
-                egui::ViewportCommand::RequestPaintWhileHidden,
-            );
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
-            crate::ingame::wake(&ctx, std::time::Duration::ZERO);
-        }
+        tracing::debug!("sway ipc listener: disconnected from {sock_path}, reconnecting");
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 
@@ -1572,6 +1722,8 @@ fn keep_ticking(app: &mut SteamApp, ctx: &egui::Context) {
 
 /// Drive the overlay from `App::logic`, including when the main window is hidden.
 pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
+    #[cfg(target_os = "linux")]
+    app.overlay.ensure_sway_ipc_listener(ctx, &app._rt);
     // A closed/suspended overlay may never draw another content frame.
     if app.overlay.notes_dirty.is_some() && (!app.overlay.is_visible() || !app.overlay.win(Win::Notes).open) {
         app.overlay.flush_notes();
@@ -3740,5 +3892,73 @@ mod overlay_page_tests {
                 assert_eq!(res.is_some(), level.is_visible());
             }
         });
+    }
+
+    #[test]
+    fn request_screenshot_queues_even_without_active_game() {
+        let ctx = egui::Context::default();
+        let mut overlay = Overlay::new(&ctx);
+        assert!(overlay.game.is_none());
+        assert!(!overlay.take_shot_requested);
+        overlay.request_screenshot();
+        assert!(overlay.take_shot_requested);
+    }
+
+    #[test]
+    fn sway_ipc_action_dispatch_routes_screenshot_and_bounds_odin_press_queue() {
+        use crate::bigpicture::focus::Dir;
+        use crate::bigpicture::input::Press;
+        use screenshot_receipts::SwayIpcAction;
+
+        let shot = AtomicBool::new(false);
+        let queue = std::sync::Mutex::new(Vec::new());
+
+        assert!(dispatch_sway_ipc_action(SwayIpcAction::Screenshot, &shot, &queue));
+        assert!(shot.load(Ordering::Acquire));
+        assert!(queue.lock().unwrap().is_empty());
+
+        assert!(dispatch_sway_ipc_action(SwayIpcAction::Guide, &shot, &queue));
+        assert!(dispatch_sway_ipc_action(SwayIpcAction::QuickAccess, &shot, &queue));
+        assert!(dispatch_sway_ipc_action(SwayIpcAction::ToggleOsk, &shot, &queue));
+        assert!(dispatch_sway_ipc_action(SwayIpcAction::Up, &shot, &queue));
+        assert!(dispatch_sway_ipc_action(SwayIpcAction::Accept, &shot, &queue));
+        assert!(dispatch_sway_ipc_action(SwayIpcAction::Back, &shot, &queue));
+        assert!(dispatch_sway_ipc_action(SwayIpcAction::Lb, &shot, &queue));
+        assert!(dispatch_sway_ipc_action(SwayIpcAction::Rb, &shot, &queue));
+
+        assert_eq!(
+            *queue.lock().unwrap(),
+            vec![
+                Press::Guide,
+                Press::QuickAccess,
+                Press::ToggleOsk,
+                Press::Move(Dir::Up),
+                Press::A,
+                Press::B,
+                Press::Lb,
+                Press::Rb,
+            ]
+        );
+
+        for _ in 0..(MAX_QUEUED_SWAY_PRESSES + 10) {
+            assert!(dispatch_sway_ipc_action(SwayIpcAction::Down, &shot, &queue));
+        }
+        assert_eq!(queue.lock().unwrap().len(), MAX_QUEUED_SWAY_PRESSES);
+    }
+
+    #[test]
+    fn sway_odin_press_contract_methods_drain_and_report_empty() {
+        let ctx = egui::Context::default();
+        let mut overlay = Overlay::new(&ctx);
+        assert!(!overlay.has_sway_odin_presses());
+        assert!(overlay.drain_sway_odin_presses().is_empty());
+        #[cfg(target_os = "linux")]
+        {
+            use crate::bigpicture::input::Press;
+            overlay.sway_odin_presses.lock().unwrap().push(Press::Guide);
+            assert!(overlay.has_sway_odin_presses());
+            assert_eq!(overlay.drain_sway_odin_presses(), vec![Press::Guide]);
+            assert!(!overlay.has_sway_odin_presses());
+        }
     }
 }
