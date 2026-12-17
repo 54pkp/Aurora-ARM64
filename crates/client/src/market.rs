@@ -607,6 +607,69 @@ fn parse_my_listings_page(v: &Value, include_extra: bool) -> Result<MyListingsPa
     Ok(MyListingsPage { active, extra, buy_orders, total })
 }
 
+const MARKET_PAGE_SIZE: u64 = 100;
+const MARKET_MAX_OFFSET: u64 = 2000;
+
+struct SsrPage<T> {
+    items: Vec<T>,
+    raw_count: u64,
+    total: u64,
+}
+
+fn query_my_listings_params(start: u64, count: u64, category: &str) -> Value {
+    serde_json::json!([start, count, { "category": category, "bGetAllData": true }])
+}
+
+fn query_my_buy_orders_params(start: u64, count: u64) -> Value {
+    serde_json::json!([start, count, true])
+}
+
+fn query_my_history_params(start: u64, count: u64) -> Value {
+    // Strictly 2 params — Steam returns HTTP 400 if a 3rd param is passed.
+    serde_json::json!([start, count])
+}
+
+fn non_empty_str(v: Option<&Value>, key: &str) -> Option<String> {
+    let s = str_of(v?, key);
+    (!s.is_empty()).then_some(s)
+}
+
+fn id_of(v: Option<&Value>) -> String {
+    v.and_then(|x| x.as_str().map(str::to_owned).or_else(|| x.as_u64().map(|n| n.to_string())))
+        .unwrap_or_default()
+}
+
+fn listing_fee(v: &Value) -> u64 {
+    v.get("fee").and_then(num).unwrap_or_else(|| {
+        v.get("steam_fee")
+            .and_then(num)
+            .unwrap_or(0)
+            .saturating_add(v.get("publisher_fee").and_then(num).unwrap_or(0))
+    })
+}
+
+fn unwrap_ssr_data<'a>(v: &'a Value, default_err: &str) -> Result<&'a Value, MyListingsError> {
+    let data = v.get("data").ok_or_else(|| MyListingsError::Other(default_err.into()))?;
+    if !data.is_object() {
+        return Err(MyListingsError::Other(default_err.into()));
+    }
+    if let Some(eresult) = data.get("eResult").or_else(|| v.get("eResult")).and_then(num) {
+        match eresult {
+            1 => {}
+            21 => return Err(MyListingsError::Auth("Your Steam web session expired. Try again.".into())),
+            84 => return Err(MyListingsError::RateLimited("Steam is limiting market requests. Try again in a minute.".into())),
+            other => {
+                let msg = non_empty_str(Some(data), "strError")
+                    .or_else(|| non_empty_str(Some(data), "message"))
+                    .or_else(|| non_empty_str(Some(v), "message"))
+                    .unwrap_or_else(|| format!("{default_err} (eResult {other})"));
+                return Err(MyListingsError::Other(msg));
+            }
+        }
+    }
+    Ok(data)
+}
+
 fn classify_my_listings_response(status: reqwest::StatusCode, final_url: &str, body: &str) -> Result<Value, MyListingsError> {
     if status.as_u16() == 429 {
         return Err(MyListingsError::RateLimited("Steam is limiting market requests. Try again in a minute.".into()));
@@ -621,41 +684,125 @@ fn classify_my_listings_response(status: reqwest::StatusCode, final_url: &str, b
     if trimmed.is_empty() || trimmed.starts_with('<') {
         return Err(MyListingsError::Auth("Your Steam web session expired. Try again.".into()));
     }
-    serde_json::from_str::<Value>(trimmed)
-        .map_err(|_| MyListingsError::Other("Couldn't read your listings. Is the market available on your account?".into()))
+    let v = serde_json::from_str::<Value>(trimmed)
+        .map_err(|_| MyListingsError::Other("Couldn't read your listings. Is the market available on your account?".into()))?;
+    if let Some(eresult) = v.get("data").and_then(|d| d.get("eResult")).or_else(|| v.get("eResult")).and_then(num) {
+        if eresult == 21 {
+            return Err(MyListingsError::Auth("Your Steam web session expired. Try again.".into()));
+        }
+        if eresult == 84 {
+            return Err(MyListingsError::RateLimited("Steam is limiting market requests. Try again in a minute.".into()));
+        }
+    }
+    Ok(v)
+}
+
+async fn market_query_action(web: &Web, action: &str, qp: &Value) -> Result<Value, MyListingsError> {
+    let qp_json = qp.to_string();
+    let resp = web
+        .http
+        .get(format!("{COMMUNITY}/market/actions"))
+        .header("x-valve-request-type", "queryAction")
+        .header("Referer", format!("{COMMUNITY}/market/"))
+        .header("Accept", "application/json")
+        .query(&[("q", action), ("qp", qp_json.as_str())])
+        .send()
+        .await
+        .map_err(|e| MyListingsError::Other(e.to_string()))?;
+    let status = resp.status();
+    let final_url = resp.url().as_str().to_string();
+    let body = resp.text().await.map_err(|e| MyListingsError::Other(e.to_string()))?;
+    classify_my_listings_response(status, &final_url, &body)
+}
+
+fn parse_ssr_listings_page(v: &Value, status: model::ListingStatus) -> Result<SsrPage<model::MyListing>, MyListingsError> {
+    if v.get("data").is_none() && v.get("success").is_some() {
+        let legacy = parse_my_listings_page(v, status != model::ListingStatus::Active)?;
+        let items: Vec<model::MyListing> = match status {
+            model::ListingStatus::Active => legacy.active,
+            other => legacy.extra.into_iter().filter(|l| l.status == other).collect(),
+        };
+        let raw_count = items.len() as u64;
+        let total = if status == model::ListingStatus::Active { legacy.total } else { raw_count };
+        return Ok(SsrPage { items, raw_count, total });
+    }
+    let data = unwrap_ssr_data(v, "Steam didn't return your listings")?;
+    let raw = value_entries(data, "rgItems");
+    let raw_count = raw.len() as u64;
+    let items = raw.into_iter().filter_map(|x| ssr_listing(x, status)).collect();
+    let total = data
+        .get("cTotal")
+        .or_else(|| data.get("total_count"))
+        .and_then(num)
+        .unwrap_or(raw_count);
+    Ok(SsrPage { items, raw_count, total })
+}
+
+fn parse_ssr_buy_orders_page(v: &Value) -> Result<SsrPage<model::BuyOrder>, MyListingsError> {
+    if v.get("data").is_none() && v.get("success").is_some() {
+        let legacy = parse_my_listings_page(v, true)?;
+        let raw_count = legacy.buy_orders.len() as u64;
+        return Ok(SsrPage { items: legacy.buy_orders, raw_count, total: raw_count });
+    }
+    let data = unwrap_ssr_data(v, "Steam didn't return your buy orders")?;
+    let raw = value_entries(data, "rgItems");
+    let raw_count = raw.len() as u64;
+    let items = raw.into_iter().filter_map(ssr_buy_order).collect();
+    let total = data
+        .get("cTotal")
+        .or_else(|| data.get("total_count"))
+        .and_then(num)
+        .unwrap_or(raw_count);
+    Ok(SsrPage { items, raw_count, total })
+}
+
+async fn fetch_ssr_listings_category(
+    web: &Web,
+    category: &str,
+    status: model::ListingStatus,
+) -> Result<Vec<model::MyListing>, MyListingsError> {
+    let mut out = Vec::new();
+    let mut start = 0u64;
+    loop {
+        let qp = query_my_listings_params(start, MARKET_PAGE_SIZE, category);
+        let v = market_query_action(web, "QueryMyListings", &qp).await?;
+        let page = parse_ssr_listings_page(&v, status)?;
+        let raw_count = page.raw_count;
+        let total = page.total;
+        out.extend(page.items);
+        start += MARKET_PAGE_SIZE;
+        if raw_count < MARKET_PAGE_SIZE || start >= total || start >= MARKET_MAX_OFFSET {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+async fn fetch_ssr_buy_orders(web: &Web) -> Result<Vec<model::BuyOrder>, MyListingsError> {
+    let mut out = Vec::new();
+    let mut start = 0u64;
+    loop {
+        let qp = query_my_buy_orders_params(start, MARKET_PAGE_SIZE);
+        let v = market_query_action(web, "QueryMyBuyOrders", &qp).await?;
+        let page = parse_ssr_buy_orders_page(&v)?;
+        let raw_count = page.raw_count;
+        let total = page.total;
+        out.extend(page.items);
+        start += MARKET_PAGE_SIZE;
+        if raw_count < MARKET_PAGE_SIZE || start >= total || start >= MARKET_MAX_OFFSET {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// Your active listings, ones waiting for confirmation, and buy orders (with classified errors).
 pub async fn my_listings_checked(web: &Web) -> Result<model::MyListings, MyListingsError> {
     let mut out = model::MyListings::default();
-    let mut start = 0u64;
-    loop {
-        let resp = web
-            .http
-            .get(format!("{COMMUNITY}/market/mylistings/"))
-            .header("Referer", format!("{COMMUNITY}/market/"))
-            .header("Accept", "application/json, text/javascript, */*; q=0.01")
-            .header("X-Requested-With", "XMLHttpRequest")
-            .query(&[("norender", "1".to_string()), ("start", start.to_string()), ("count", "100".to_string())])
-            .send()
-            .await
-            .map_err(|e| MyListingsError::Other(e.to_string()))?;
-        let status = resp.status();
-        let final_url = resp.url().as_str().to_string();
-        let body = resp.text().await.map_err(|e| MyListingsError::Other(e.to_string()))?;
-        let v = classify_my_listings_response(status, &final_url, &body)?;
-        let parsed = parse_my_listings_page(&v, start == 0)?;
-        let n = parsed.active.len() as u64;
-        out.listings.extend(parsed.active);
-        if start == 0 {
-            out.listings.extend(parsed.extra);
-            out.buy_orders = parsed.buy_orders;
-        }
-        start += 100;
-        if n < 100 || start >= parsed.total || start >= 2000 {
-            break;
-        }
-    }
+    out.listings.extend(fetch_ssr_listings_category(web, "active", model::ListingStatus::Active).await?);
+    out.listings.extend(fetch_ssr_listings_category(web, "pendingconfirmation", model::ListingStatus::NeedsConfirmation).await?);
+    out.listings.extend(fetch_ssr_listings_category(web, "onhold", model::ListingStatus::OnHold).await?);
+    out.buy_orders = fetch_ssr_buy_orders(web).await?;
     Ok(out)
 }
 
@@ -714,9 +861,105 @@ fn buy_order(x: &Value) -> Option<model::BuyOrder> {
     })
 }
 
+fn ssr_listing(x: &Value, status: model::ListingStatus) -> Option<model::MyListing> {
+    let l = x.get("listing").unwrap_or(x);
+    let d = x.get("description");
+    let a = x.get("asset").or_else(|| l.get("asset"));
+    let listing_id = num(l.get("listingid")?)?;
+    let app_id = d
+        .and_then(|v| v.get("appid"))
+        .or_else(|| a.and_then(|v| v.get("appid")))
+        .or_else(|| l.get("appid"))
+        .and_then(num)
+        .unwrap_or(0) as AppId;
+    let market_hash_name = non_empty_str(d, "market_hash_name")
+        .or_else(|| non_empty_str(a, "market_hash_name"))
+        .unwrap_or_default();
+    let name = non_empty_str(d, "market_name")
+        .or_else(|| non_empty_str(d, "name"))
+        .or_else(|| non_empty_str(a, "market_name"))
+        .or_else(|| non_empty_str(a, "name"))
+        .unwrap_or_else(|| market_hash_name.clone());
+    let game = non_empty_str(d, "type")
+        .or_else(|| non_empty_str(a, "type"))
+        .unwrap_or_default();
+    let icon = non_empty_str(d, "icon_url")
+        .or_else(|| non_empty_str(d, "icon_url_large"))
+        .or_else(|| non_empty_str(a, "icon_url"))
+        .unwrap_or_default();
+    let name_color = non_empty_str(d, "name_color").or_else(|| non_empty_str(a, "name_color"));
+    let receive = l
+        .get("original_price")
+        .or_else(|| l.get("price"))
+        .and_then(num)
+        .unwrap_or(0);
+    let fee = listing_fee(l);
+    let currency = decode_market_currency(l.get("currencyid").or_else(|| l.get("wallet_currency")));
+    let amount = a
+        .and_then(|v| v.get("amount"))
+        .or_else(|| l.get("original_amount_listed"))
+        .or_else(|| l.get("amount"))
+        .and_then(num)
+        .unwrap_or(1)
+        .max(1);
+    let created = l.get("time_created").and_then(num).unwrap_or(0);
+    Some(model::MyListing {
+        listing_id,
+        app_id,
+        name,
+        game,
+        icon,
+        name_color,
+        you_receive: receive,
+        buyer_pays: receive.saturating_add(fee),
+        currency,
+        amount,
+        created,
+        status,
+        market_hash_name,
+    })
+}
+
+fn ssr_buy_order(x: &Value) -> Option<model::BuyOrder> {
+    let o = x.get("order").unwrap_or(x);
+    let d = x.get("description").or_else(|| o.get("description"));
+    let order_id = num(o.get("buy_orderid")?)?;
+    let app_id = o
+        .get("appid")
+        .or_else(|| d.and_then(|v| v.get("appid")))
+        .and_then(num)
+        .unwrap_or(0) as AppId;
+    let market_hash_name = non_empty_str(Some(o), "hash_name")
+        .or_else(|| non_empty_str(Some(o), "market_hash_name"))
+        .or_else(|| non_empty_str(d, "market_hash_name"))
+        .unwrap_or_default();
+    let name = non_empty_str(d, "market_name")
+        .or_else(|| non_empty_str(d, "name"))
+        .unwrap_or_else(|| market_hash_name.clone());
+    let icon = non_empty_str(d, "icon_url")
+        .or_else(|| non_empty_str(d, "icon_url_large"))
+        .unwrap_or_default();
+    let currency = o
+        .get("wallet_currency")
+        .and_then(code)
+        .filter(|c| *c > 0)
+        .unwrap_or_else(|| decode_market_currency(o.get("currencyid")));
+    Some(model::BuyOrder {
+        order_id,
+        app_id,
+        name,
+        icon,
+        price: o.get("price").and_then(num).unwrap_or(0),
+        currency,
+        quantity: o.get("quantity").and_then(num).unwrap_or(0),
+        remaining: o.get("quantity_remaining").and_then(num).unwrap_or(0),
+        market_hash_name,
+    })
+}
+
 fn decode_market_currency(v: Option<&Value>) -> i32 {
     v.and_then(code)
-        .map(|c| if c > 2000 { c - 2000 } else { c })
+        .map(|c| if c >= 2000 { c - 2000 } else { c })
         .filter(|c| *c > 0)
         .unwrap_or(0)
 }
@@ -728,7 +971,168 @@ fn lookup_history_asset<'a>(assets: Option<&'a Value>, app_id: AppId, context_id
     ctx.get(asset_id)
 }
 
+fn parse_ssr_market_history_page(v: &Value) -> Result<model::MarketHistory, MyListingsError> {
+    let data = unwrap_ssr_data(v, "Steam didn't return your market history")?;
+    let mut entries = Vec::new();
+
+    for (idx, item) in value_entries(data, "rgItems").into_iter().enumerate() {
+        let ev = item.get("event").unwrap_or(item);
+        let purchase = item.get("purchase");
+        let listing_obj = item.get("listing");
+        let desc = item.get("description");
+        let asset = item
+            .get("asset")
+            .or_else(|| purchase.and_then(|p| p.get("asset")))
+            .or_else(|| listing_obj.and_then(|l| l.get("asset")));
+
+        let event_type = ev
+            .get("event_type")
+            .or_else(|| item.get("event_type"))
+            .and_then(num)
+            .unwrap_or(0) as u32;
+        let kind = match event_type {
+            1 => model::MarketHistoryKind::Listed,
+            2 => model::MarketHistoryKind::Cancelled,
+            3 => model::MarketHistoryKind::Sold,
+            4 => model::MarketHistoryKind::Purchased,
+            other => model::MarketHistoryKind::Other(other),
+        };
+        let listing_id = id_of(
+            ev.get("listingid")
+                .or_else(|| item.get("listingid"))
+                .or_else(|| listing_obj.and_then(|l| l.get("listingid")))
+                .or_else(|| purchase.and_then(|p| p.get("listingid"))),
+        );
+        let purchase_id = id_of(
+            ev.get("purchaseid")
+                .or_else(|| item.get("purchaseid"))
+                .or_else(|| purchase.and_then(|p| p.get("purchaseid"))),
+        );
+        let purchase_key = if !listing_id.is_empty() && !purchase_id.is_empty() {
+            format!("{listing_id}_{purchase_id}")
+        } else {
+            purchase_id.clone()
+        };
+        let app_id = desc
+            .and_then(|d| d.get("appid"))
+            .or_else(|| asset.and_then(|a| a.get("appid")))
+            .or_else(|| listing_obj.and_then(|l| l.get("appid")))
+            .or_else(|| item.get("appid"))
+            .and_then(num)
+            .unwrap_or(0) as AppId;
+        let amount = asset
+            .and_then(|a| a.get("amount"))
+            .or_else(|| listing_obj.and_then(|l| l.get("original_amount_listed")))
+            .or_else(|| item.get("amount"))
+            .and_then(num)
+            .unwrap_or(1)
+            .max(1);
+        let market_hash_name = non_empty_str(desc, "market_hash_name")
+            .or_else(|| non_empty_str(asset, "market_hash_name"))
+            .or_else(|| non_empty_str(Some(item), "market_hash_name"))
+            .unwrap_or_default();
+        let name = non_empty_str(desc, "market_name")
+            .or_else(|| non_empty_str(desc, "name"))
+            .or_else(|| non_empty_str(asset, "market_name"))
+            .or_else(|| non_empty_str(asset, "name"))
+            .or_else(|| (!market_hash_name.is_empty()).then(|| market_hash_name.clone()))
+            .unwrap_or_else(|| format!("#{listing_id}"));
+        let icon = non_empty_str(desc, "icon_url")
+            .or_else(|| non_empty_str(desc, "icon_url_large"))
+            .or_else(|| non_empty_str(asset, "icon_url"))
+            .unwrap_or_default();
+
+        let (price, currency) = match kind {
+            model::MarketHistoryKind::Sold => {
+                let amt = purchase
+                    .and_then(|p| p.get("received_amount").or_else(|| p.get("paid_amount")))
+                    .or_else(|| listing_obj.and_then(|l| l.get("original_price").or_else(|| l.get("price"))))
+                    .or_else(|| item.get("received_amount").or_else(|| item.get("price")))
+                    .and_then(num)
+                    .unwrap_or(0);
+                let cur = decode_market_currency(
+                    purchase
+                        .and_then(|p| p.get("received_currencyid").or_else(|| p.get("currencyid")))
+                        .or_else(|| listing_obj.and_then(|l| l.get("currencyid")))
+                        .or_else(|| item.get("currencyid")),
+                );
+                (amt, cur)
+            }
+            model::MarketHistoryKind::Purchased => {
+                let paid = purchase
+                    .and_then(|p| p.get("paid_amount"))
+                    .or_else(|| listing_obj.and_then(|l| l.get("price")))
+                    .or_else(|| item.get("paid_amount").or_else(|| item.get("price")))
+                    .and_then(num)
+                    .unwrap_or(0);
+                let fee = purchase
+                    .and_then(|p| p.get("paid_fee").and_then(num).or_else(|| Some(listing_fee(p))))
+                    .unwrap_or(0);
+                let cur = decode_market_currency(
+                    purchase
+                        .and_then(|p| p.get("currencyid"))
+                        .or_else(|| listing_obj.and_then(|l| l.get("currencyid")))
+                        .or_else(|| item.get("currencyid")),
+                );
+                (paid.saturating_add(fee), cur)
+            }
+            _ => {
+                let base = listing_obj
+                    .and_then(|l| l.get("original_price").or_else(|| l.get("price")))
+                    .or_else(|| purchase.and_then(|p| p.get("paid_amount")))
+                    .or_else(|| item.get("original_price").or_else(|| item.get("price")))
+                    .and_then(num)
+                    .unwrap_or(0);
+                let fee = listing_obj.map(listing_fee).unwrap_or(0);
+                let cur = decode_market_currency(
+                    listing_obj
+                        .and_then(|l| l.get("currencyid"))
+                        .or_else(|| purchase.and_then(|p| p.get("currencyid")))
+                        .or_else(|| item.get("currencyid")),
+                );
+                (base.saturating_add(fee), cur)
+            }
+        };
+        let time = ev
+            .get("time_event")
+            .or_else(|| item.get("time_event"))
+            .and_then(num)
+            .or_else(|| purchase.and_then(|p| p.get("time_sold")).and_then(num))
+            .or_else(|| listing_obj.and_then(|l| l.get("time_created")).and_then(num))
+            .unwrap_or(0);
+        let event_id = if !purchase_key.is_empty() {
+            format!("{event_type}:{purchase_key}")
+        } else if !listing_id.is_empty() {
+            format!("{event_type}:{listing_id}:{time}")
+        } else {
+            format!("{event_type}:{idx}:{time}")
+        };
+        entries.push(model::MarketHistoryEntry {
+            event_id,
+            kind,
+            app_id,
+            name,
+            icon,
+            price,
+            currency,
+            amount,
+            time,
+            market_hash_name,
+        });
+    }
+
+    let total = data
+        .get("cTotal")
+        .or_else(|| data.get("total_count"))
+        .and_then(num)
+        .unwrap_or(entries.len() as u64);
+    Ok(model::MarketHistory { entries, total })
+}
+
 fn parse_market_history_page(v: &Value) -> Result<model::MarketHistory, MyListingsError> {
+    if v.get("data").is_some() {
+        return parse_ssr_market_history_page(v);
+    }
     if !is_json_success(v.get("success")) {
         let msg = Some(str_of(v, "message"))
             .filter(|m| !m.is_empty())
@@ -859,21 +1263,9 @@ fn parse_market_history_page(v: &Value) -> Result<model::MarketHistory, MyListin
 
 /// Read-only Community Market transaction history (with classified errors).
 pub async fn market_history_checked(web: &Web, count: u64) -> Result<model::MarketHistory, MyListingsError> {
-    let count = count.clamp(1, 100);
-    let resp = web
-        .http
-        .get(format!("{COMMUNITY}/market/myhistory/render/"))
-        .header("Referer", format!("{COMMUNITY}/market/"))
-        .header("Accept", "application/json, text/javascript, */*; q=0.01")
-        .header("X-Requested-With", "XMLHttpRequest")
-        .query(&[("norender", "1".to_string()), ("start", "0".to_string()), ("count", count.to_string())])
-        .send()
-        .await
-        .map_err(|e| MyListingsError::Other(e.to_string()))?;
-    let status = resp.status();
-    let final_url = resp.url().as_str().to_string();
-    let body = resp.text().await.map_err(|e| MyListingsError::Other(e.to_string()))?;
-    let v = classify_my_listings_response(status, &final_url, &body)?;
+    let count = count.clamp(1, MARKET_PAGE_SIZE);
+    let qp = query_my_history_params(0, count);
+    let v = market_query_action(web, "QueryMyHistory", &qp).await?;
     parse_market_history_page(&v)
 }
 
@@ -1118,6 +1510,303 @@ mod tests {
         assert!(matches!(
             super::parse_market_history_page(&serde_json::json!({"success": false, "message": "History unavailable"})),
             Err(super::MyListingsError::Other(m)) if m == "History unavailable"
+        ));
+    }
+
+    #[test]
+    fn query_action_params_match_steam_ssr_contract() {
+        let active = super::query_my_listings_params(0, 100, "active");
+        assert_eq!(active, serde_json::json!([0, 100, { "category": "active", "bGetAllData": true }]));
+
+        let pending = super::query_my_listings_params(100, 100, "pendingconfirmation");
+        assert_eq!(pending, serde_json::json!([100, 100, { "category": "pendingconfirmation", "bGetAllData": true }]));
+
+        let onhold = super::query_my_listings_params(0, 100, "onhold");
+        assert_eq!(onhold, serde_json::json!([0, 100, { "category": "onhold", "bGetAllData": true }]));
+
+        let orders = super::query_my_buy_orders_params(0, 100);
+        assert_eq!(orders, serde_json::json!([0, 100, true]));
+
+        let history = super::query_my_history_params(0, 50);
+        assert_eq!(history.as_array().unwrap().len(), 2);
+        assert_eq!(history, serde_json::json!([0, 50]));
+    }
+
+    #[test]
+    fn parses_ssr_my_listings_and_buy_orders_and_classifies_eresult() {
+        let active_ssr = serde_json::json!({
+            "data": {
+                "eResult": 1,
+                "cTotal": 2,
+                "rgItems": [
+                    {
+                        "listing": {
+                            "listingid": "5566778899",
+                            "price": 1000,
+                            "steam_fee": 50,
+                            "publisher_fee": 100,
+                            "currencyid": 2023,
+                            "status": 2,
+                            "time_created": 1710000000
+                        },
+                        "description": {
+                            "appid": 730,
+                            "name": "AK-47 | Slate",
+                            "market_name": "AK-47 | 黑曜石 (久经沙场)",
+                            "market_hash_name": "AK-47 | Slate (Field-Tested)",
+                            "type": "Restricted Rifle",
+                            "icon_url": "slate_small",
+                            "icon_url_large": "slate_large",
+                            "name_color": "D2D2D2"
+                        },
+                        "asset": {
+                            "amount": "2"
+                        }
+                    },
+                    {
+                        "listing": {
+                            "listingid": "5566778900",
+                            "price": 250,
+                            "steam_fee": 12,
+                            "publisher_fee": 25,
+                            "currencyid": "2001",
+                            "time_created": 1710000500,
+                            "time_finish_hold": 1711200000
+                        },
+                        "description": {
+                            "appid": 753,
+                            "name": "Foil Card",
+                            "market_hash_name": "753-Foil Card",
+                            "icon_url": "",
+                            "icon_url_large": "foil_large"
+                        }
+                    }
+                ]
+            }
+        });
+        let page = super::parse_ssr_listings_page(&active_ssr, model::ListingStatus::Active).unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.raw_count, 2);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].listing_id, 5566778899);
+        assert_eq!(page.items[0].app_id, 730);
+        assert_eq!(page.items[0].name, "AK-47 | 黑曜石 (久经沙场)");
+        assert_eq!(page.items[0].game, "Restricted Rifle");
+        assert_eq!(page.items[0].icon, "slate_small");
+        assert_eq!(page.items[0].name_color.as_deref(), Some("D2D2D2"));
+        assert_eq!(page.items[0].you_receive, 1000);
+        assert_eq!(page.items[0].buyer_pays, 1150);
+        assert_eq!(page.items[0].currency, 23);
+        assert_eq!(page.items[0].amount, 2);
+        assert_eq!(page.items[0].created, 1710000000);
+        assert_eq!(page.items[0].status, model::ListingStatus::Active);
+        assert_eq!(page.items[0].market_hash_name, "AK-47 | Slate (Field-Tested)");
+
+        assert_eq!(page.items[1].listing_id, 5566778900);
+        assert_eq!(page.items[1].icon, "foil_large");
+        assert_eq!(page.items[1].you_receive, 250);
+        assert_eq!(page.items[1].buyer_pays, 287);
+        assert_eq!(page.items[1].currency, 1);
+        assert_eq!(page.items[1].amount, 1);
+
+        // Currency 2000 (invalid offset) decodes to 0 rather than 2000.
+        assert_eq!(super::decode_market_currency(Some(&serde_json::json!(2000))), 0);
+
+        let orders_ssr = serde_json::json!({
+            "data": {
+                "eResult": 1,
+                "cTotal": 1,
+                "rgItems": [
+                    {
+                        "order": {
+                            "buy_orderid": "9001122",
+                            "price": "4200",
+                            "currencyid": 2023,
+                            "quantity": 3,
+                            "quantity_remaining": 2
+                        },
+                        "description": {
+                            "appid": 730,
+                            "name": "Kilowatt Case",
+                            "market_name": "千瓦武器箱",
+                            "market_hash_name": "Kilowatt Case",
+                            "icon_url": "kilowatt_icon"
+                        }
+                    }
+                ]
+            }
+        });
+        let bo_page = super::parse_ssr_buy_orders_page(&orders_ssr).unwrap();
+        assert_eq!(bo_page.total, 1);
+        assert_eq!(bo_page.items.len(), 1);
+        assert_eq!(bo_page.items[0].order_id, 9001122);
+        assert_eq!(bo_page.items[0].app_id, 730);
+        assert_eq!(bo_page.items[0].name, "千瓦武器箱");
+        assert_eq!(bo_page.items[0].market_hash_name, "Kilowatt Case");
+        assert_eq!(bo_page.items[0].icon, "kilowatt_icon");
+        assert_eq!(bo_page.items[0].price, 4200);
+        assert_eq!(bo_page.items[0].currency, 23);
+        assert_eq!(bo_page.items[0].quantity, 3);
+        assert_eq!(bo_page.items[0].remaining, 2);
+
+        // HTTP 401/403 and data.eResult == 21 all classify as Auth so session refreshes & retries.
+        let not_logged_on = r#"{"data":{"eResult":21}}"#;
+        assert!(matches!(
+            super::classify_my_listings_response(
+                reqwest::StatusCode::UNAUTHORIZED,
+                "https://steamcommunity.com/market/actions?q=QueryMyListings",
+                not_logged_on,
+            ),
+            Err(super::MyListingsError::Auth(_))
+        ));
+        assert!(matches!(
+            super::classify_my_listings_response(
+                reqwest::StatusCode::FORBIDDEN,
+                "https://steamcommunity.com/market/actions?q=QueryMyListings",
+                "{}",
+            ),
+            Err(super::MyListingsError::Auth(_))
+        ));
+        assert!(matches!(
+            super::classify_my_listings_response(
+                reqwest::StatusCode::OK,
+                "https://steamcommunity.com/market/actions?q=QueryMyListings",
+                not_logged_on,
+            ),
+            Err(super::MyListingsError::Auth(_))
+        ));
+        assert!(matches!(
+            super::parse_ssr_listings_page(&serde_json::json!({"data": {"eResult": 21}}), model::ListingStatus::Active),
+            Err(super::MyListingsError::Auth(_))
+        ));
+        assert!(matches!(
+            super::parse_ssr_buy_orders_page(&serde_json::json!({"data": {"eResult": 84}})),
+            Err(super::MyListingsError::RateLimited(_))
+        ));
+        assert!(matches!(
+            super::parse_ssr_listings_page(
+                &serde_json::json!({"data": {"eResult": 2, "strError": "Unavailable"}}),
+                model::ListingStatus::OnHold,
+            ),
+            Err(super::MyListingsError::Other(m)) if m == "Unavailable"
+        ));
+    }
+
+    #[test]
+    fn parses_ssr_market_history_envelope() {
+        let ssr_history = serde_json::json!({
+            "data": {
+                "eResult": 1,
+                "cTotal": 4,
+                "rgItems": [
+                    {
+                        "event_type": 3,
+                        "time_event": 1710000400,
+                        "listingid": "601",
+                        "purchaseid": "901",
+                        "description": {
+                            "appid": 730,
+                            "market_name": "AK-47 | Redline (Field-Tested)",
+                            "market_hash_name": "AK-47 | Redline (Field-Tested)",
+                            "icon_url": "redline_icon"
+                        },
+                        "asset": { "appid": 730, "amount": "1" },
+                        "purchase": {
+                            "received_amount": 1500,
+                            "received_currencyid": 2023,
+                            "paid_amount": 1500,
+                            "paid_fee": 225,
+                            "currencyid": 2023
+                        }
+                    },
+                    {
+                        "event": {
+                            "event_type": 4,
+                            "time_event": 1710000300,
+                            "listingid": "602",
+                            "purchaseid": "902"
+                        },
+                        "description": {
+                            "appid": 730,
+                            "name": "Kilowatt Case",
+                            "market_hash_name": "Kilowatt Case",
+                            "icon_url": "case_icon"
+                        },
+                        "asset": { "amount": "3" },
+                        "purchase": {
+                            "paid_amount": 600,
+                            "steam_fee": 30,
+                            "publisher_fee": 60,
+                            "currencyid": "2023"
+                        }
+                    },
+                    {
+                        "event_type": 1,
+                        "time_event": 1710000200,
+                        "listingid": "603",
+                        "description": {
+                            "appid": 440,
+                            "market_name": "Mann Co. Supply Crate Key",
+                            "market_hash_name": "Mann Co. Supply Crate Key",
+                            "icon_url_large": "key_large"
+                        },
+                        "listing": {
+                            "listingid": "603",
+                            "price": 1700,
+                            "steam_fee": 85,
+                            "publisher_fee": 170,
+                            "currencyid": 2001
+                        }
+                    },
+                    {
+                        "event_type": 2,
+                        "time_event": 1710000100,
+                        "listingid": "603",
+                        "description": {
+                            "appid": 440,
+                            "name": "Mann Co. Supply Crate Key",
+                            "market_hash_name": "Mann Co. Supply Crate Key",
+                            "icon_url": "key_small"
+                        },
+                        "listing": {
+                            "listingid": "603",
+                            "price": 1700,
+                            "fee": 255,
+                            "currencyid": 2001
+                        }
+                    }
+                ]
+            }
+        });
+        let hist = super::parse_market_history_page(&ssr_history).unwrap();
+        assert_eq!(hist.total, 4);
+        assert_eq!(hist.entries.len(), 4);
+
+        assert_eq!(hist.entries[0].kind, model::MarketHistoryKind::Sold);
+        assert_eq!(hist.entries[0].event_id, "3:601_901");
+        assert_eq!(hist.entries[0].name, "AK-47 | Redline (Field-Tested)");
+        assert_eq!(hist.entries[0].price, 1500);
+        assert_eq!(hist.entries[0].currency, 23);
+        assert_eq!(hist.entries[0].time, 1710000400);
+
+        assert_eq!(hist.entries[1].kind, model::MarketHistoryKind::Purchased);
+        assert_eq!(hist.entries[1].event_id, "4:602_902");
+        assert_eq!(hist.entries[1].price, 690);
+        assert_eq!(hist.entries[1].amount, 3);
+        assert_eq!(hist.entries[1].currency, 23);
+
+        assert_eq!(hist.entries[2].kind, model::MarketHistoryKind::Listed);
+        assert_eq!(hist.entries[2].icon, "key_large");
+        assert_eq!(hist.entries[2].price, 1955);
+        assert_eq!(hist.entries[2].currency, 1);
+
+        assert_eq!(hist.entries[3].kind, model::MarketHistoryKind::Cancelled);
+        assert_eq!(hist.entries[3].price, 1955);
+        assert_eq!(hist.entries[3].currency, 1);
+
+        assert!(matches!(
+            super::parse_market_history_page(&serde_json::json!({"data": {"eResult": 21}})),
+            Err(super::MyListingsError::Auth(_))
         ));
     }
 

@@ -144,6 +144,7 @@ fn account_event(event: &Event) -> bool {
             | Inventory(_)
             | InventoryApps { .. }
             | MyListings(_)
+            | MarketHistory(_)
             | MarketPrice { .. }
             | FeeRules(_)
             | PlayerGames { .. }
@@ -215,6 +216,20 @@ mod tests {
     fn recorder() -> (Sink, mpsc::Receiver<Event>) {
         let (tx, rx) = mpsc::channel();
         (Arc::new(move |e| tx.send(e).unwrap()), rx)
+    }
+
+    #[test]
+    fn market_history_retires_with_its_login() {
+        let (out, rx) = recorder();
+        let old = LoginEvents::new(&out).events.clone();
+        let fresh = LoginEvents::new(&out);
+        old(Event::MyListings(Ok(Default::default())));
+        old(Event::MarketHistory(Ok(Default::default())));
+        old(Event::MarketHistory(Err("stale".into())));
+        assert!(rx.try_recv().is_err());
+        (fresh.events)(Event::MarketHistory(Ok(Default::default())));
+        assert!(matches!(rx.try_recv(), Ok(Event::MarketHistory(Ok(_)))));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
