@@ -852,18 +852,74 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         y += row_step;
 
         #[cfg(target_os = "linux")]
-        runtime_ui::show(
-            bp,
-            ui,
-            f,
-            id,
-            g,
-            owned.as_ref(),
-            op_busy || running || f.app.state.launching == Some(id),
-            &mut y,
-            left,
-            width,
-        );
+        {
+            if let Some(missing_tool) = owned
+                .as_ref()
+                .and_then(|app| client::launch_mode_peek(app, &g.install_dir))
+                .as_ref()
+                .and_then(|res| res.as_ref().err())
+                .and_then(|err| client::missing_compat_tool_name(err))
+                .map(|raw| raw.trim().chars().filter(|c| !c.is_control()).take(96).collect::<String>())
+                .filter(|name| !name.is_empty())
+                && client::app_proton(id).is_some()
+            {
+                let compat_busy = op_busy || running || f.app.state.launching == Some(id);
+                let hit = compact_row(
+                    bp,
+                    ui,
+                    f,
+                    Id::unique(("bp-manage-reset-compat", id)),
+                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                    icons::REFRESH,
+                    t!("Reset compatibility preference"),
+                    &missing_tool,
+                );
+                y += row_step;
+                if hit.activated {
+                    if compat_busy {
+                        notify_locked(
+                            bp,
+                            f,
+                            if running { t!("Close the game first.") } else { busy_message() },
+                        );
+                    } else {
+                        match client::runtime_config::set_compat_tool(id, None) {
+                            Ok(_) => {
+                                bp.manage.runtime.invalidate();
+                                bp.compat_cache = None;
+                                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                                {
+                                    client::odin_display::forget_launch_preview(id, &g.install_dir);
+                                    bp.odin_display_cache = None;
+                                }
+                                f.actions.push(extensions::Action::Toast(
+                                    t!("Reset compatibility preference").into(),
+                                ));
+                                ui.ctx().request_repaint();
+                            }
+                            Err(err) => {
+                                f.actions.push(extensions::Action::Toast(t!(
+                                    "Compatibility tool could not be saved: {err}",
+                                    err = err.to_string()
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            runtime_ui::show(
+                bp,
+                ui,
+                f,
+                id,
+                g,
+                owned.as_ref(),
+                op_busy || running || f.app.state.launching == Some(id),
+                &mut y,
+                left,
+                width,
+            );
+        }
         #[cfg(not(target_os = "linux"))]
         let _ = g;
     }

@@ -110,7 +110,10 @@ fn classify_failure(error: Option<&str>) -> FailureKind {
         "502",
         "503",
         "504",
+        "403",
         "429",
+        "forbidden",
+        "authorization expired",
         "too many requests",
         "rate limit",
         "temporary",
@@ -442,17 +445,18 @@ pub(super) fn show(
         String::new()
     };
     let selected = path.map(|g| g.library.clone());
+    let row_h = (58.0 * s).max(44.0);
     let hit = compact_row(
         bp,
         ui,
         f,
         Id::unique(("manage-reselect", st.steam_id, id, &selected)),
-        Rect::from_min_size(pos2(left, *y), vec2(width, 58.0 * s)),
+        Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
         icons::DOWNLOAD,
         label,
         &row_status,
     );
-    *y += 66.0 * s;
+    *y += row_h + (8.0 * s).max(6.0);
     if !hit.activated
         || !ui.is_enabled()
         || !super::super::handoff::focused(ui.ctx())
@@ -728,4 +732,28 @@ fn storage_fatal_error_routes_to_check_location() {
         route_choice(Choice::InstallOptions, Some(dir), &libs, &[], Some(FailureKind::StorageFatal)),
         Choice::CheckLocation
     );
+}
+
+#[cfg(test)]
+#[test]
+fn cdn_403_auth_expired_uses_transient_network_backoff_and_handles_non_finite_clock() {
+    for raw in [
+        "HTTP 403 Forbidden",
+        "CDN authorization expired. Retrying on another server…",
+        "403 cdn auth rejected",
+    ] {
+        assert_eq!(classify_failure(Some(raw)), FailureKind::TransientNetwork, "{raw}");
+    }
+
+    let mut tracker = RetryTracker::default();
+    tracker.observe(11, TransferLifecycle::Failed, Some(FailureKind::TransientNetwork), f64::NAN);
+    assert_eq!(tracker.attempts, 1);
+    assert_eq!(tracker.remaining_cooldown(f64::NAN), 0);
+    assert_eq!(tracker.remaining_cooldown(100.0), 0);
+
+    tracker.reset(11);
+    tracker.observe(11, TransferLifecycle::Failed, Some(FailureKind::TransientNetwork), 10.0);
+    assert_eq!(tracker.remaining_cooldown(10.0), 2);
+    assert_eq!(tracker.remaining_cooldown(f64::INFINITY), 0);
+    assert_eq!(tracker.remaining_cooldown(f64::NAN), 0);
 }
