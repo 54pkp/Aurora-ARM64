@@ -52,6 +52,14 @@
 | 商店和社交 | N01.09、N02.04、N04.08、N07.06 | 愿望单详情、返回退出激活框、表情、挂单加载 |
 | 插件 | D03.04、P02c.01、P04a.01、P05a.02、P06d.01、P08.01、P09a.03 | 许可轮询、服务连接、图层上报、收藏预览与状态刷新 |
 
+## 2026-12-17 第二十四轮实体屏稳态补测
+
+继续在 `df03993`（`armada-plasma-session` / `kwin_wayland` 120 Hz `DSI-1`）上稳态推进 15 项未测阶段一条目，**8 通过 / 1 失败 / 6 受阻（`551 -> 559/842`，`66.4%`，未测降至 `47` 项）**；全轮 `ZERO_PANEL_DPU_ERRORS`、5 份 Steam VDF 与 `TUNIC`/`VVVVVV` 存档 SHA-256 100% 一致、`/run/vela-npu/power/` 零写入、`decky-grants` 零永久授权、Steam 截图计数保持 `67`、`CLEAN_NO_TMP_R24`、`ZERO_RESIDUAL_TEST_PROCS`：
+
+- **8 项全部通过（W06.03、S05.08、W06.06、G09.04、G13.05、G13.07、C02.06、P05a.06）**：`TUNIC` QAM `60 FPS` 限帧实测注入 `AURORA_PERF_FPS_LIMIT=60` / `fps_limit=60` 并稳定锁定 `DXVK 60 FPS / 16.7ms`，切回无限制立即恢复 `120 FPS / 8.3ms` 并还原；详细性能 HUD 实时输出帧时间与绿线曲线；旋转内屏 `1920x1002` `TUNIC` Vulkan 覆盖层 4/4 点击坐标精确命中（成就/笔记/截图/关闭）；`VVVVVV` ↔ QAM 及 `TUNIC` ↔ 覆盖层往返切焦输入持续响应；`管理 Toukiden 2` 只读准确列出 `DLC (13)` 体积与开关；好友页与覆盖层实时显示 `游戏中 (39)` 及 Rich Presence（如 `正在玩 Unturned · In Menu`）；100% 无网隔离 `--separate` 卡片 `×` 成功移除虚拟测试账号并清空 `accounts.json`；`Wine Cellar 0.1.7` 拒绝本机只读连接后优雅展示重开再询提示并稳定落回 `Manage`。
+- **1 项失败登记（N05.05）**：通知全开且非免打扰时，`TUNIC` 按 `F12` 后台成功落盘截图并入队 Toast，但游戏画面上方 `+0.5s`/`+1.2s` 均未弹出可见通知浮窗，仅打开覆盖层「截图」页才见提示（待纳入游戏内 Toast/覆盖层通知修复）。
+- **6 项受阻登记（S03.05、S03.07、G09.07、C02.05、N02.10、P10.08）**：`kscreen-doctor -o` 实证 `DSI-1` 硬件 `HDR: incapable` 与 `Vrr: incapable`，Aurora 如实呈报 SDR 未伪造开关；Plasma 会话未拉起 `xb360` 目标导致仅见 `deck-uhid` `/dev/hidraw0`（`SDL_GetGamepads()==0`，待独立 Sway 会话复测震动）；`C02.05` 需真实登录态且红线禁退真实账号；`N02.10` 受只读商店区域过滤约束；`P10.08` 触发多插件冲突需改写多插件实机配置超出只读红线。
+
 ## 2026-12-17 第二十三轮实体屏稳态补测
 
 继续在 `df03993`（`kwin_wayland` 120 Hz `DSI-1`）上稳态推进 14 项未测阶段一条目，**14/14 全部通过（`537 -> 551/842`，`65.4%`，仅剩 `62` 项未测）**；全轮 `ZERO_PANEL_DPU_ERRORS`、5 份 Steam VDF 与 `TUNIC`/`VVVVVV` 存档 SHA-256 100% 一致、`/run/vela-npu/power/` 零写入、`decky-grants` 零永久授权、`CLEAN_NO_TMP_R23`、`ZERO_RESIDUAL_TEST_PROCS`：
