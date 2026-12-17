@@ -8,6 +8,7 @@
 //! menu, Guide opens the menu and, pressed again there, leaves Big Picture.
 
 pub(crate) mod action_feedback;
+pub(crate) mod activate_product;
 mod chat_drafts;
 pub(crate) mod cloud_conflict;
 pub(crate) mod color_pass;
@@ -423,6 +424,8 @@ pub struct BigPicture {
     pub(crate) odin_display_cache: Option<(AppId, client::odin_display::Support)>,
     pub(crate) manage: manage::ManageState,
     pub(crate) cloud_conflict: cloud_conflict::ReviewModal,
+    pub(super) activate_product: activate_product::ActivateProductModal,
+    pub(super) chat_emoticon_picker: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     slot: slot::Slot,
     pub(crate) profile: profile::ProfileState,
@@ -592,8 +595,10 @@ impl BigPicture {
         self.stack.clear();
         self.menu = None;
         self.quick_access = None;
+        self.activate_product.close();
         self.focus.current = None;
         self.chat_keys = false;
+        self.chat_emoticon_picker = false;
         self.library_search_open = false;
         self.search_osk_open = false;
         self.osk.reset_focus();
@@ -618,6 +623,16 @@ impl BigPicture {
         self.store_handoff = None;
         self.quick_access = None;
         self.menu = Some(menu::Menu::new(now));
+    }
+
+    pub(super) fn open_activate_product(&mut self, owner: SteamId, frame: u64) {
+        self.menu = None;
+        self.quick_access = None;
+        self.support_pending = None;
+        self.store_handoff = None;
+        self.chat_emoticon_picker = false;
+        self.osk.reset_focus();
+        self.activate_product.open(owner, frame);
     }
 
     pub fn is_deck_preview(&self) -> bool {
@@ -673,6 +688,9 @@ impl BigPicture {
         }
         self.profile.on_event(event, client, my_id, actions);
         self.observe_clock_event(event);
+        if let client::Event::KeyActivated(res) = event {
+            self.activate_product.on_key_activated(res);
+        }
         if matches!(event, client::Event::Link(link) if !matches!(link, client::Link::Online))
             || matches!(event, client::Event::ConnectionError { .. } | client::Event::LoginFailed(_)
                 | client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. } | client::Event::LoginCancelled)
@@ -681,6 +699,13 @@ impl BigPicture {
             self.store_handoff = None;
             self.market_requested = None;
             self.cloud_conflict.close();
+            self.activate_product.on_disconnect_or_account_change(matches!(
+                event,
+                client::Event::LoggedIn { .. }
+                    | client::Event::LoggedOut { .. }
+                    | client::Event::LoginFailed(_)
+                    | client::Event::LoginCancelled
+            ));
         }
     }
 
@@ -746,6 +771,7 @@ impl BigPicture {
         self.chat_nudge = 0.0;
         self.chat_edges = (false, false);
         self.chat_keys = false;
+        self.chat_emoticon_picker = false;
         self.osk.reset_focus();
         self.osk.cancel_confirm();
         self.handoff_tap = None;
@@ -755,6 +781,7 @@ impl BigPicture {
         self.quick_access = None;
         self.menu = None;
         self.cloud_conflict.close();
+        self.activate_product.close();
         self.focus = Default::default();
         self.memory.clear();
         self.scroll.clear();
@@ -774,7 +801,8 @@ impl BigPicture {
 
     fn chat_visible(&self, target: ChatTarget, ctx: &egui::Context) -> bool {
         self.active && !self.chat_input_blocked && !self.launch_dialog && self.menu.is_none()
-            && self.quick_access.is_none() && self.stack.last() == Some(&Page::Chat(target))
+            && self.quick_access.is_none() && !self.activate_product.is_open()
+            && self.stack.last() == Some(&Page::Chat(target))
             && ctx.input(|i| i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true)
                 && !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
     }
@@ -879,6 +907,8 @@ impl BigPicture {
         self.menu = None;
         self.quick_access = None;
         self.cloud_conflict.close();
+        self.activate_product.close();
+        self.chat_emoticon_picker = false;
         self.queued.clear();
         self.pointer_hint = None;
         self.modal_keys.clear();
@@ -920,6 +950,9 @@ impl BigPicture {
     }
 
     pub(crate) fn osk_open(&self) -> bool {
+        if self.activate_product.is_open() {
+            return self.activate_product.osk_open();
+        }
         let page = self.page();
         matches!(page, Page::GameManage(id) if self.manage.launch.as_ref().is_some_and(|edit| edit.app == id))
             || (page == Page::Search && self.search_osk_open)
@@ -945,8 +978,12 @@ impl BigPicture {
     }
 
     pub(crate) fn close_osk(&mut self) -> bool {
+        self.chat_emoticon_picker = false;
         if self.osk_open() {
             self.osk.reset_focus();
+        }
+        if self.activate_product.is_open() {
+            return self.activate_product.close_osk();
         }
         let page = self.page();
         if page == Page::Search && self.search_osk_open {
@@ -969,8 +1006,16 @@ impl BigPicture {
     }
 
     pub(crate) fn toggle_osk(&mut self) -> bool {
+        self.chat_emoticon_picker = false;
         if self.close_osk() {
             return true;
+        }
+        if self.activate_product.is_open() {
+            if self.activate_product.open_osk() {
+                self.osk.reset_focus();
+                return true;
+            }
+            return false;
         }
         let page = self.page();
         match page {
@@ -1102,6 +1147,7 @@ impl BigPicture {
         self.select_page();
         shortcuts::close_picker(self);
         self.chat_keys = false;
+        self.chat_emoticon_picker = false;
         self.library_search_open = false;
         self.support_pending = None;
         self.store_handoff = None;
@@ -1211,6 +1257,11 @@ impl BigPicture {
             return;
         }
         if shortcuts::close_picker(self) {
+            return;
+        }
+        if self.chat_emoticon_picker {
+            self.chat_emoticon_picker = false;
+            self.focus.current = Some(screens::chat_input_id());
             return;
         }
         if !self.stack.is_empty() {
@@ -1897,12 +1948,13 @@ impl BigPicture {
         let _skin_frame_guard = SteamSkinFrameGuard::enter(self.is_steam_skin());
         cloud_conflict::sync_state(self, app, actions, ctx.cumulative_frame_nr());
         let conflict_open = self.cloud_conflict.is_open();
+        let activate_open = self.activate_product.is_open();
         let t = app.prefs.theme.clone();
         let screen = ui.max_rect();
         let s = self.compute_scale(&ctx, screen, app.prefs.bigpicture_scale);
         let now = ctx.input(|i| i.time);
         self.sys_status = self.system.snapshot(self.quick_access.is_some(), Some(&ctx));
-        if !self.launch_dialog && !conflict_open && exit_shortcut(&ctx) {
+        if !self.launch_dialog && !conflict_open && !activate_open && exit_shortcut(&ctx) {
             self.leave(&ctx);
             return;
         }
@@ -1936,26 +1988,38 @@ impl BigPicture {
         });
         let lib_typing = page.library_field() && self.library_search_open;
         let prof_typing = self.profile.active_text_open(&page);
-        let typing = (page == Page::Search || chat || lib_typing || prof_typing || self.manage.launch.is_some()) && !drawer_open && !conflict_open && !self.launch_dialog;
-        self.osk.allow_pinyin(i18n::language() == i18n::Lang::SimplifiedChinese);
+        let activate_typing = activate_open && !self.activate_product.is_busy();
+        let typing = if activate_open {
+            activate_typing && !drawer_open && !conflict_open && !self.launch_dialog
+        } else {
+            (page == Page::Search || chat || lib_typing || prof_typing || self.manage.launch.is_some())
+                && !drawer_open && !conflict_open && !self.launch_dialog
+        };
+        self.osk.allow_pinyin(!activate_open && i18n::language() == i18n::Lang::SimplifiedChinese);
         let osk_active = self.osk_open() && !drawer_open && !conflict_open && !self.launch_dialog;
         let mut submit = false;
 
-        let field_focused = match page {
-            Page::Search => self.focus.current == Some(screens::search_input_id()),
-            Page::Chat(_) => self.focus.current == Some(screens::chat_input_id()),
-            _ => true,
+        let field_focused = if activate_open {
+            self.activate_product.field_focused()
+        } else {
+            match page {
+                Page::Search => self.focus.current == Some(screens::search_input_id()),
+                Page::Chat(_) => self.focus.current == Some(screens::chat_input_id()),
+                _ => true,
+            }
         };
-        while typing && (!chat || self.drafts.accepts_editor_input(&app.state))
+        while typing && (activate_open || !chat || self.drafts.accepts_editor_input(&app.state))
             && let Some(id) = typing_target_id(self, &page)
             && let Some((osk, field)) = split_osk_field(self, &page)
         {
             osk.sync_target(id, field);
             let (edited, tab) = osk::edit_physical_segment(
-                osk, field, &ctx, osk_active || !field_focused, false, true, page == Page::ProfileEdit,
+                osk, field, &ctx, osk_active || !field_focused, false, true, !activate_open && page == Page::ProfileEdit,
             );
             if edited {
-                if page == Page::Search {
+                if activate_open {
+                    self.activate_product.on_key_edited();
+                } else if page == Page::Search {
                     self.query_changed = now;
                 }
                 self.device = Device::Keyboard;
@@ -1963,7 +2027,7 @@ impl BigPicture {
             if tab == 0 {
                 break;
             }
-            if self.profile.cycle_edit_field(tab) {
+            if !activate_open && self.profile.cycle_edit_field(tab) {
                 self.device = Device::Keyboard;
             }
         }
@@ -1997,6 +2061,11 @@ impl BigPicture {
             return;
         }
         let conflict_presses = if conflict_open {
+            std::mem::take(&mut presses)
+        } else {
+            Vec::new()
+        };
+        let activate_presses = if activate_open && !conflict_open && !drawer_open && !osk_active {
             std::mem::take(&mut presses)
         } else {
             Vec::new()
@@ -2047,11 +2116,15 @@ impl BigPicture {
                     Press::Scroll(delta) => stick_scroll += delta as f32 * 110.0 * s,
                     Press::Start | Press::Guide => {
                         self.close_osk();
-                        self.open_menu(now);
+                        if !activate_open {
+                            self.open_menu(now);
+                        }
                     }
                     Press::QuickAccess => {
                         self.close_osk();
-                        self.open_quick_access(&ctx, quick_access::Section::System, now);
+                        if !activate_open {
+                            self.open_quick_access(&ctx, quick_access::Section::System, now);
+                        }
                     }
                     _ => osk_input.handle_press(p, from_keys),
                 }
@@ -2269,7 +2342,7 @@ impl BigPicture {
             dir = None;
         }
         let drawer_open = self.menu.is_some() || self.quick_access.is_some();
-        let overlay_blocks_bg = drawer_open || osk_active || conflict_open;
+        let overlay_blocks_bg = drawer_open || osk_active || conflict_open || activate_open;
         let before = self.focus.current;
         if overlay_blocks_bg {
             self.focus.pause_frame();
@@ -2439,13 +2512,20 @@ impl BigPicture {
         if self.cloud_conflict.is_open() {
             cloud_conflict::show(self, ui, &mut f, drawer_screen, &conflict_presses);
         }
+        if !self.cloud_conflict.is_open() && self.activate_product.is_open() {
+            activate_product::show(self, ui, &mut f, drawer_screen, &activate_presses);
+        }
         if !drawer_open && !self.cloud_conflict.is_open() && !self.launch_dialog && self.osk_open() {
-            let go_label = match self.page() {
-                Page::Search | Page::ProfileGames(_) => t!("Search"),
-                Page::Chat(_) => t!("Send"),
-                Page::GameManage(_) => t!("Save"),
-                Page::Profile(_) => t!("Post comment"),
-                _ => t!("Done"),
+            let go_label = if self.activate_product.is_open() {
+                t!("Done")
+            } else {
+                match self.page() {
+                    Page::Search | Page::ProfileGames(_) => t!("Search"),
+                    Page::Chat(_) => t!("Send"),
+                    Page::GameManage(_) => t!("Save"),
+                    Page::Profile(_) => t!("Post comment"),
+                    _ => t!("Done"),
+                }
             };
             for action in osk::draw_overlay(&mut self.osk, ui, &t, s, screen, now, go_label, osk_input) {
                 ctx.request_repaint();
@@ -3148,7 +3228,9 @@ impl BigPicture {
         let shoulders = if pad_mode { "LB / RB" } else { "Q / E" };
         let arrows = hint_arrows(pad_mode);
         let conflict_open = self.cloud_conflict.is_open();
-        let left = if conflict_open {
+        let activate_open = self.activate_product.is_open();
+        let modal_open = conflict_open || activate_open;
+        let left = if modal_open {
             String::new()
         } else if self.quick_access.is_some() {
             format!("{shoulders}  {}     {arrows}  {}", t!("Switch section"), t!("Adjust"))
@@ -3166,6 +3248,8 @@ impl BigPicture {
         let osk_open = self.osk_open();
         let back = if conflict_open {
             t!("Cancel")
+        } else if activate_open {
+            if self.activate_product.is_activated() { t!("Close") } else { t!("Cancel") }
         } else if let Some(menu) = &self.menu {
             menu.back_label()
         } else if drawer_open || osk_open {
@@ -3174,7 +3258,7 @@ impl BigPicture {
             t!("Back")
         };
         let mut hints = vec![(Press::A, t!("Select").into()), (Press::B, back.into())];
-        if !drawer_open && !conflict_open {
+        if !drawer_open && !modal_open {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if matches!(self.page(), Page::Broadcasts(_, Some(_))) {
                 hints[0].1 = t!("Play / pause").into();
@@ -3261,7 +3345,10 @@ impl BigPicture {
         }
         let bar = Rect::from_min_max(pos2(screen.left(), screen.bottom() - hint_bar_height(screen, s)), screen.max);
         let p = ui.painter().with_clip_rect(screen);
-        let drawer_open = self.menu.is_some() || self.quick_access.is_some() || self.cloud_conflict.is_open();
+        let drawer_open = self.menu.is_some()
+            || self.quick_access.is_some()
+            || self.cloud_conflict.is_open()
+            || self.activate_product.is_open();
         if drawer_open {
             p.rect_filled(bar, 0.0, t.bg);
         } else {
@@ -3435,6 +3522,9 @@ impl ModeLabelsInput {
 }
 
 fn typing_target_id(bp: &BigPicture, page: &Page) -> Option<Id> {
+    if bp.activate_product.is_open() {
+        return Some(activate_product::key_field_id());
+    }
     match page {
         Page::GameManage(id) if bp.manage.launch.is_some() => Some(Id::unique(("bp-launch-options", *id))),
         Page::Search => Some(Id::unique("bp-osk-search")),
@@ -3447,6 +3537,10 @@ fn typing_target_id(bp: &BigPicture, page: &Page) -> Option<Id> {
 }
 
 fn split_osk_field<'a>(bp: &'a mut BigPicture, page: &Page) -> Option<(&'a mut osk::OskState, &'a mut String)> {
+    if bp.activate_product.is_open() {
+        let field = bp.activate_product.key_mut()?;
+        return Some((&mut bp.osk, field));
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if matches!(page, Page::LocalCollections(..)) && bp.library_search_open {
         return Some((&mut bp.osk, &mut bp.local_groups.draft));
@@ -3492,6 +3586,17 @@ fn apply_field_overlay_action(
     };
     if outcome.request_paste {
         ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+    }
+    if bp.activate_product.is_open() {
+        if outcome.changed {
+            bp.activate_product.on_key_edited();
+        }
+        if outcome.submitted {
+            bp.activate_product.on_osk_submit();
+        } else if outcome.hide {
+            bp.close_osk();
+        }
+        return Some(outcome);
     }
     if outcome.tab_dir != 0 && *page == Page::ProfileEdit {
         if bp.profile.cycle_edit_field(outcome.tab_dir) {
@@ -4404,5 +4509,83 @@ mod layout_tests {
         assert!((1.0..=2.2).contains(&ts_steam));
         let steam_footer_h = (steam_skin_chrome::FOOTER_BASE_HEIGHT * s).min(screen.height() * 0.25);
         assert!(inset_steam > steam_footer_h);
+    }
+
+    #[test]
+    fn chat_emoticon_picker_dismisses_before_popping_chat_and_clears_on_transitions() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.bind_chat_account(1);
+        let target = ChatTarget::Friend(99);
+        bp.open(Page::Chat(target), 1.0);
+        bp.chat_emoticon_picker = true;
+
+        // First back() dismisses picker and focuses chat input without popping Page::Chat.
+        bp.back(2.0);
+        assert!(!bp.chat_emoticon_picker);
+        assert_eq!(bp.page(), Page::Chat(target));
+        assert_eq!(bp.focus.current, Some(screens::chat_input_id()));
+
+        // toggle_osk() and close_osk() clear chat_emoticon_picker.
+        bp.chat_emoticon_picker = true;
+        assert!(bp.toggle_osk());
+        assert!(!bp.chat_emoticon_picker && bp.chat_keys);
+        bp.chat_emoticon_picker = true;
+        assert!(bp.close_osk());
+        assert!(!bp.chat_emoticon_picker && !bp.chat_keys);
+
+        // arrive() (via open) clears chat_emoticon_picker.
+        bp.chat_emoticon_picker = true;
+        bp.open(Page::Settings, 3.0);
+        assert!(!bp.chat_emoticon_picker);
+
+        // leave(), enter(), and account switch clear chat_emoticon_picker.
+        bp.chat_emoticon_picker = true;
+        bp.leave(&ctx);
+        assert!(!bp.chat_emoticon_picker);
+
+        bp.chat_emoticon_picker = true;
+        bp.enter(&ctx);
+        assert!(!bp.chat_emoticon_picker);
+
+        bp.chat_emoticon_picker = true;
+        bp.bind_chat_account(2);
+        assert!(!bp.chat_emoticon_picker);
+    }
+
+    #[test]
+    fn activate_product_modal_hooks_and_account_switch_wipe_draft() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.bind_chat_account(10);
+        bp.open_activate_product(10, 5);
+        assert!(bp.activate_product.is_open());
+        assert!(!bp.osk_open());
+
+        assert!(bp.toggle_osk());
+        assert!(bp.osk_open());
+        let cur_page = bp.page();
+        assert_eq!(typing_target_id(&bp, &cur_page), Some(activate_product::key_field_id()));
+        {
+            let (_osk, field) = split_osk_field(&mut bp, &cur_page).expect("modal key field");
+            field.push_str("ABCDE-12345");
+        }
+        assert!(bp.close_osk());
+        assert!(!bp.osk_open());
+        assert!(bp.activate_product.is_open());
+
+        // Account switch wipes draft and closes modal.
+        bp.bind_chat_account(11);
+        assert!(!bp.activate_product.is_open());
+
+        // leave() and enter() also close modal cleanly.
+        bp.open_activate_product(11, 20);
+        assert!(bp.activate_product.is_open());
+        bp.leave(&ctx);
+        assert!(!bp.activate_product.is_open());
+
+        bp.open_activate_product(11, 30);
+        bp.enter(&ctx);
+        assert!(!bp.activate_product.is_open());
     }
 }

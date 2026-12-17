@@ -1,0 +1,924 @@
+//! Big Picture native "Activate a Product on Steam" (CD-Key) modal.
+//!
+//! Safety invariants:
+//! - `B` / `Esc` closes the on-screen keyboard first, or cancels the modal cleanly
+//!   with ZERO `client::Command::ActivateKey` sent.
+//! - On-screen keyboard Submit closes the OSK and moves focus to `Activate`
+//!   (never auto-submits a CD key).
+//! - `Activate` is disabled whenever `busy || key.trim().len() < 5 || !online || demo || frame <= opened_frame`.
+//! - Opening-frame guard (`frame > opened_frame`) prevents a stale `A`/`Enter`
+//!   press from immediately submitting on the frame the modal opens.
+//! - Account switches, `enter()`, `leave()`, and explicit `close()` wipe the draft.
+//! - Uses `SteamModalPalette` under `ActiveSkin::SteamGameMode` and Aurora's
+//!   theme tokens under `ActiveSkin::AuroraDefault`.
+
+use super::{
+    BigPicture, Dir, Frame, Press, handoff,
+    nav_sound::{self, Cue},
+    osk, paint,
+    steam_skin_modals::SteamModalPalette,
+};
+use egui::{Align2, Color32, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use i18n::t;
+use model::SteamId;
+use ui::{icons, widgets as w};
+
+/// Minimum trimmed character length before a product key may be submitted.
+pub(crate) const MIN_KEY_LEN: usize = 5;
+
+/// Focusable control inside the Activate Product modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModalControl {
+    KeyField,
+    Activate,
+    Cancel,
+}
+
+/// Action returned by processing a single controller/keyboard press.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ModalOutcome {
+    None,
+    Close,
+    OpenOsk,
+    Submit(String),
+}
+
+/// Active state for one open "Activate a product on Steam" modal session.
+#[derive(Clone, Debug)]
+struct Session {
+    owner: SteamId,
+    key: String,
+    busy: bool,
+    result: Option<Result<Vec<String>, String>>,
+    focused: ModalControl,
+    osk_open: bool,
+    opened_frame: u64,
+}
+
+impl Session {
+    fn new(owner: SteamId, frame: u64) -> Self {
+        Self {
+            owner,
+            key: String::new(),
+            busy: false,
+            result: None,
+            focused: ModalControl::KeyField,
+            osk_open: false,
+            opened_frame: frame,
+        }
+    }
+
+    fn armed(&self, frame: u64) -> bool {
+        frame > self.opened_frame
+    }
+
+    fn can_submit(&self, online: bool, demo: bool, frame: u64) -> bool {
+        !self.busy
+            && self.key.trim().len() >= MIN_KEY_LEN
+            && online
+            && !demo
+            && self.armed(frame)
+    }
+
+    fn move_focus(&mut self, dir: Dir) {
+        self.focused = match (self.focused, dir) {
+            (ModalControl::KeyField, Dir::Down) => ModalControl::Activate,
+            (ModalControl::Activate | ModalControl::Cancel, Dir::Up) => ModalControl::KeyField,
+            (ModalControl::Activate, Dir::Right) => ModalControl::Cancel,
+            (ModalControl::Cancel, Dir::Left) => ModalControl::Activate,
+            (cur, _) => cur,
+        };
+    }
+
+    fn handle_press(
+        &mut self,
+        press: Press,
+        from_keys: bool,
+        online: bool,
+        demo: bool,
+        frame: u64,
+    ) -> ModalOutcome {
+        match press {
+            Press::B => ModalOutcome::Close,
+            Press::Move(dir) => {
+                self.move_focus(dir);
+                ModalOutcome::None
+            }
+            Press::ToggleOsk => {
+                if !self.busy {
+                    self.focused = ModalControl::KeyField;
+                    self.osk_open = true;
+                    ModalOutcome::OpenOsk
+                } else {
+                    ModalOutcome::None
+                }
+            }
+            Press::A => {
+                if !self.armed(frame) {
+                    return ModalOutcome::None;
+                }
+                match self.focused {
+                    ModalControl::KeyField => {
+                        if self.busy {
+                            ModalOutcome::None
+                        } else if from_keys {
+                            // Physical Enter on the input moves focus to Activate; never auto-submits.
+                            self.focused = ModalControl::Activate;
+                            ModalOutcome::None
+                        } else {
+                            self.osk_open = true;
+                            ModalOutcome::OpenOsk
+                        }
+                    }
+                    ModalControl::Activate => {
+                        if self.can_submit(online, demo, frame) {
+                            ModalOutcome::Submit(self.key.trim().to_string())
+                        } else {
+                            ModalOutcome::None
+                        }
+                    }
+                    ModalControl::Cancel => ModalOutcome::Close,
+                }
+            }
+            _ => ModalOutcome::None,
+        }
+    }
+}
+
+/// Controller for Big Picture's native "Activate a product on Steam" modal.
+#[derive(Default)]
+pub(crate) struct ActivateProductModal {
+    session: Option<Session>,
+}
+
+impl ActivateProductModal {
+    pub(crate) fn is_open(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.busy)
+    }
+
+    pub(crate) fn osk_open(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.osk_open && !s.busy)
+    }
+
+    pub(crate) fn field_focused(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.focused == ModalControl::KeyField)
+    }
+
+    pub(crate) fn is_activated(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| matches!(s.result, Some(Ok(_))))
+    }
+
+    /// Open a fresh product-key activation session for `owner` on `frame`.
+    pub(crate) fn open(&mut self, owner: SteamId, frame: u64) {
+        self.session = Some(Session::new(owner, frame));
+    }
+
+    /// Close the modal and wipe any draft key / result state.
+    pub(crate) fn close(&mut self) {
+        if let Some(mut s) = self.session.take() {
+            s.key.clear();
+        }
+    }
+
+    pub(crate) fn open_osk(&mut self) -> bool {
+        let Some(s) = self.session.as_mut() else {
+            return false;
+        };
+        if s.busy {
+            return false;
+        }
+        s.focused = ModalControl::KeyField;
+        s.osk_open = true;
+        true
+    }
+
+    pub(crate) fn close_osk(&mut self) -> bool {
+        let Some(s) = self.session.as_mut() else {
+            return false;
+        };
+        if !s.osk_open {
+            return false;
+        }
+        s.osk_open = false;
+        s.focused = ModalControl::KeyField;
+        true
+    }
+
+    /// Handle OSK Submit: close the keyboard and focus `Activate` without auto-submitting.
+    pub(crate) fn on_osk_submit(&mut self) {
+        if let Some(s) = self.session.as_mut() {
+            s.osk_open = false;
+            s.focused = ModalControl::Activate;
+        }
+    }
+
+    /// Clear any previous error/result banner when the user edits the key text.
+    pub(crate) fn on_key_edited(&mut self) {
+        if let Some(s) = self.session.as_mut() {
+            if !s.busy {
+                s.result = None;
+            }
+        }
+    }
+
+    /// Mutable access to the key draft while open and not currently activating.
+    pub(crate) fn key_mut(&mut self) -> Option<&mut String> {
+        let s = self.session.as_mut()?;
+        if s.busy {
+            None
+        } else {
+            Some(&mut s.key)
+        }
+    }
+
+    /// Observe `client::Event::KeyActivated`.
+    pub(crate) fn on_key_activated(&mut self, result: &Result<Vec<String>, String>) {
+        if let Some(s) = self.session.as_mut() {
+            s.busy = false;
+            s.result = Some(result.clone());
+            if result.is_ok() {
+                s.focused = ModalControl::Cancel;
+            }
+        }
+    }
+
+    /// Handle connection loss or account/session change.
+    pub(crate) fn on_disconnect_or_account_change(&mut self, account_changed: bool) {
+        if account_changed {
+            self.close();
+        } else if let Some(s) = self.session.as_mut() {
+            s.busy = false;
+        }
+    }
+
+    /// Whether `Activate` is currently enabled and ready to submit.
+    pub(crate) fn can_submit(&self, online: bool, demo: bool, frame: u64) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.can_submit(online, demo, frame))
+    }
+
+    /// Submit a key if allowed, marking the session busy and sending `Command::ActivateKey`.
+    pub(crate) fn submit_with(
+        &mut self,
+        client: &client::Client,
+        online: bool,
+        demo: bool,
+        frame: u64,
+    ) -> bool {
+        let Some(s) = self.session.as_mut() else {
+            return false;
+        };
+        if !s.can_submit(online, demo, frame) {
+            return false;
+        }
+        let key = s.key.trim().to_string();
+        s.busy = true;
+        s.osk_open = false;
+        s.result = None;
+        client.send(client::Command::ActivateKey { key });
+        true
+    }
+
+    fn handle_press(
+        &mut self,
+        press: Press,
+        from_keys: bool,
+        online: bool,
+        demo: bool,
+        frame: u64,
+    ) -> ModalOutcome {
+        let Some(s) = self.session.as_mut() else {
+            return ModalOutcome::None;
+        };
+        s.handle_press(press, from_keys, online, demo, frame)
+    }
+}
+
+pub(crate) fn key_field_id() -> Id {
+    Id::unique("bp-activate-product-key")
+}
+
+fn activate_btn_id() -> Id {
+    Id::unique("bp-activate-product-submit")
+}
+
+fn cancel_btn_id() -> Id {
+    Id::unique("bp-activate-product-cancel")
+}
+
+/// Draw the Big Picture "Activate a product on Steam" modal overlay and handle
+/// gamepad, keyboard, and pointer interactions.
+pub(crate) fn show(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    f: &mut Frame,
+    screen: Rect,
+    presses: &[(Press, bool)],
+) {
+    if !bp.activate_product.is_open() {
+        return;
+    }
+    let owner = bp.activate_product.session.as_ref().map_or(0, |s| s.owner);
+    if owner != 0 && f.app.state.steam_id != owner {
+        bp.activate_product.close();
+        return;
+    }
+
+    let frame = ui.ctx().cumulative_frame_nr();
+    let online = f.app.state.online();
+    let demo = f.app.demo;
+    let window_focused = handoff::focused(ui.ctx()) && !bp.launch_dialog && !f.app.exiting;
+    let nav_sounds = bp.nav_sound_policy(f.app);
+
+    let mut outcome = ModalOutcome::None;
+    if window_focused && !bp.activate_product.osk_open() {
+        for &(press, from_keys) in presses {
+            let before = bp.activate_product.session.as_ref().map(|s| s.focused);
+            let next = bp
+                .activate_product
+                .handle_press(press, from_keys, online, demo, frame);
+            let after = bp.activate_product.session.as_ref().map(|s| s.focused);
+            if matches!(press, Press::Move(_)) && before != after {
+                nav_sound::play_with_policy(Cue::FocusMove, nav_sounds);
+            }
+            if next != ModalOutcome::None {
+                outcome = next;
+                break;
+            }
+        }
+    }
+
+    match outcome {
+        ModalOutcome::Close => {
+            bp.activate_product.close();
+            nav_sound::play_with_policy(Cue::Back, nav_sounds);
+            ui.ctx().request_repaint();
+            return;
+        }
+        ModalOutcome::OpenOsk => {
+            bp.osk.reset_focus();
+            nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
+            ui.ctx().request_repaint();
+        }
+        ModalOutcome::Submit(_) => {
+            if bp.activate_product.submit_with(&f.app.client, online, demo, frame) {
+                nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
+                ui.ctx().request_repaint();
+            }
+        }
+        ModalOutcome::None => {}
+    }
+
+    let Some(session) = bp.activate_product.session.as_ref() else {
+        return;
+    };
+    let armed = session.armed(frame);
+    if !armed {
+        ui.ctx().request_repaint();
+    }
+    let can_submit = session.can_submit(online, demo, frame);
+    let busy = session.busy;
+    let osk_is_open = session.osk_open && !busy;
+    let focused = session.focused;
+    let key_text = session.key.clone();
+    let result_clone = session.result.clone();
+    let is_activated = matches!(result_clone, Some(Ok(_)));
+
+    let s = f.s;
+    let t = &f.t;
+    let steam_skin = f.is_steam_skin();
+    let palette = SteamModalPalette::steam_deck();
+    let p = ui.painter().clone();
+
+    // Full-screen scrim backdrop.
+    let scrim_color = if steam_skin {
+        palette.backdrop
+    } else {
+        Color32::from_black_alpha(204)
+    };
+    p.rect_filled(screen, 0.0, scrim_color);
+
+    // Compute available vertical area, lifting the card above the OSK when open.
+    let osk_h = if osk_is_open {
+        osk::overlay_height(screen, s, &bp.osk)
+    } else {
+        0.0
+    };
+    let avail_bottom = (screen.bottom() - osk_h).max(screen.top() + 260.0 * s);
+    let avail_rect = Rect::from_min_max(screen.min, pos2(screen.right(), avail_bottom));
+
+    // Measure card geometry.
+    let max_card_w = (screen.width() - 2.0 * f.pad).max(320.0 * s);
+    let card_w = max_card_w.min(720.0 * s);
+    let inner_pad = 28.0 * s;
+    let inner_w = (card_w - inner_pad * 2.0).max(200.0 * s);
+
+    let header_h = 56.0 * s;
+    let subtitle_h = 46.0 * s;
+    let field_h = (56.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let status_h = compute_status_height(&result_clone, online, demo, busy, &key_text, s);
+    let btn_h = (52.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let total_h = (inner_pad * 2.0
+        + header_h
+        + subtitle_h
+        + 10.0 * s
+        + field_h
+        + 14.0 * s
+        + status_h
+        + 16.0 * s
+        + btn_h)
+        .min((avail_rect.height() - 28.0 * s).max(260.0 * s));
+
+    let card = Rect::from_center_size(avail_rect.center(), vec2(card_w, total_h));
+    let card_r = paint::radius(if steam_skin { 8.0 * s } else { 18.0 * s });
+
+    // Card surface & border.
+    if steam_skin {
+        p.rect_filled(card, card_r, palette.card_surface);
+        p.rect_stroke(card, card_r, Stroke::new(1.0, palette.card_border), StrokeKind::Inside);
+    } else {
+        paint::shadow(&p, card, 18.0 * s, s, 0.55, Color32::BLACK);
+        p.rect_filled(card, card_r, t.raised);
+        p.rect_stroke(card, card_r, Stroke::new(1.5, t.border), StrokeKind::Inside);
+    }
+
+    let left_x = card.left() + inner_pad;
+    let mut y = card.top() + inner_pad;
+
+    let accent = if steam_skin { palette.accent_blue } else { t.accent };
+    let header_fg = if steam_skin { palette.header_text } else { t.text };
+    let body_fg = if steam_skin { palette.body_text } else { t.text_dim };
+    let error_fg = if steam_skin { palette.destructive_accent } else { t.danger };
+    let success_fg = if steam_skin { Color32::from_rgb(0x59, 0xbf, 0x40) } else { t.play };
+
+    // Header: key icon + title.
+    p.text(
+        pos2(left_x, y + header_h * 0.5),
+        Align2::LEFT_CENTER,
+        icons::KEY,
+        w::font(30.0 * s),
+        accent,
+    );
+    paint::line(
+        &p,
+        pos2(left_x + 42.0 * s, y + header_h * 0.5),
+        Align2::LEFT_CENTER,
+        t!("Activate a product on Steam"),
+        w::font_bold(24.0 * s),
+        header_fg,
+        (inner_w - 42.0 * s).max(40.0),
+    );
+    y += header_h;
+
+    // Subtitle.
+    paint::wrapped(
+        &p,
+        pos2(left_x, y),
+        t!("Enter a product key from a retail box, a bundle or a gift email."),
+        w::font(16.0 * s),
+        body_fg,
+        inner_w,
+        2,
+    );
+    y += subtitle_h + 10.0 * s;
+
+    // Key input field.
+    let field_rect = Rect::from_min_size(pos2(left_x, y), vec2(inner_w, field_h));
+    let field_r = paint::radius(if steam_skin { 4.0 * s } else { 10.0 * s });
+    let field_focused = focused == ModalControl::KeyField;
+    let field_bg = if steam_skin {
+        palette.warning_surface
+    } else {
+        t.surface
+    };
+    let field_border = if field_focused || osk_is_open {
+        if steam_skin { palette.button_focused_fill } else { t.accent }
+    } else if steam_skin {
+        palette.card_border
+    } else {
+        t.border
+    };
+    let field_stroke_w = if field_focused || osk_is_open { 2.0 * s } else { 1.0 };
+    p.rect_filled(field_rect, field_r, field_bg);
+    p.rect_stroke(
+        field_rect,
+        field_r,
+        Stroke::new(field_stroke_w, field_border),
+        StrokeKind::Inside,
+    );
+
+    // Keyboard icon on right side of field to hint OSK trigger.
+    let icon_pad = 42.0 * s;
+    p.text(
+        pos2(field_rect.right() - 18.0 * s, field_rect.center().y),
+        Align2::RIGHT_CENTER,
+        icons::KEYBOARD,
+        w::font(20.0 * s),
+        if field_focused || osk_is_open { accent } else { body_fg },
+    );
+
+    let text_inner = Rect::from_min_max(
+        pos2(field_rect.left() + 14.0 * s, field_rect.top() + 6.0 * s),
+        pos2((field_rect.right() - icon_pad).max(field_rect.left() + 24.0 * s), field_rect.bottom() - 6.0 * s),
+    );
+    let mut field_theme = t.clone();
+    if steam_skin {
+        field_theme.text = palette.header_text;
+        field_theme.text_faint = palette.disabled_text;
+        field_theme.accent = palette.accent_blue;
+    }
+    osk::paint_single_line_field(
+        &p,
+        text_inner,
+        &key_text,
+        "XXXXX-XXXXX-XXXXX",
+        w::font_semibold(20.0 * s),
+        &field_theme,
+        f.now,
+        (field_focused || osk_is_open) && !busy,
+        bp.osk.caret,
+        bp.osk.selected_all,
+    );
+    bp.osk.field_rect = Some(field_rect);
+
+    let field_resp = ui.interact(field_rect, key_field_id(), Sense::click());
+    if field_resp.hovered() && armed && !osk_is_open {
+        if let Some(sess) = bp.activate_product.session.as_mut() {
+            sess.focused = ModalControl::KeyField;
+        }
+    }
+    if field_resp.clicked() && armed && !busy {
+        if bp.activate_product.open_osk() {
+            bp.osk.reset_focus();
+            nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    y += field_h + 14.0 * s;
+
+    // Inline status / validation / result area.
+    if status_h > 0.0 {
+        let status_y = y;
+        if busy {
+            let spinner_rect = Rect::from_min_size(pos2(left_x, status_y + 2.0 * s), vec2(22.0 * s, 22.0 * s));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(spinner_rect), |ui| {
+                ui.add(egui::Spinner::new().size(20.0 * s).color(accent));
+            });
+            paint::line(
+                &p,
+                pos2(left_x + 30.0 * s, status_y + 13.0 * s),
+                Align2::LEFT_CENTER,
+                t!("Activating…"),
+                w::font_medium(16.0 * s),
+                accent,
+                (inner_w - 30.0 * s).max(40.0),
+            );
+        } else if demo {
+            paint::line(
+                &p,
+                pos2(left_x, status_y + 13.0 * s),
+                Align2::LEFT_CENTER,
+                &format!("{}  {}", icons::WARNING, t!("Product key activation is unavailable in Demo mode.")),
+                w::font_medium(15.5 * s),
+                error_fg,
+                inner_w,
+            );
+        } else if !online {
+            paint::line(
+                &p,
+                pos2(left_x, status_y + 13.0 * s),
+                Align2::LEFT_CENTER,
+                &format!("{}  {}", icons::WARNING, t!("Offline — connect to Steam to activate a product key.")),
+                w::font_medium(15.5 * s),
+                error_fg,
+                inner_w,
+            );
+        } else if let Some(Ok(items)) = &result_clone {
+            let mut ry = status_y;
+            paint::line(
+                &p,
+                pos2(left_x, ry + 12.0 * s),
+                Align2::LEFT_CENTER,
+                &format!("{}  {}", icons::CHECK, t!("Activated!")),
+                w::font_semibold(16.5 * s),
+                success_fg,
+                inner_w,
+            );
+            ry += 26.0 * s;
+            for item in items.iter().take(4) {
+                paint::line(
+                    &p,
+                    pos2(left_x + 12.0 * s, ry + 10.0 * s),
+                    Align2::LEFT_CENTER,
+                    &format!("•  {item}"),
+                    w::font(15.0 * s),
+                    header_fg,
+                    (inner_w - 12.0 * s).max(40.0),
+                );
+                ry += 22.0 * s;
+            }
+        } else if let Some(Err(err)) = &result_clone {
+            paint::wrapped(
+                &p,
+                pos2(left_x, status_y),
+                &format!("{}  {}", icons::WARNING, i18n::tr_dyn(err)),
+                w::font_medium(15.5 * s),
+                error_fg,
+                inner_w,
+                2,
+            );
+        } else if !key_text.trim().is_empty() && key_text.trim().len() < MIN_KEY_LEN {
+            paint::line(
+                &p,
+                pos2(left_x, status_y + 13.0 * s),
+                Align2::LEFT_CENTER,
+                t!("Enter at least 5 characters."),
+                w::font(15.0 * s),
+                body_fg,
+                inner_w,
+            );
+        }
+    }
+
+    // Action buttons row pinned near the bottom of the card.
+    let btn_y = (card.bottom() - inner_pad - btn_h).max(y + 8.0 * s);
+    let btn_gap = 14.0 * s;
+    let btn_w = ((inner_w - btn_gap) * 0.5).max(110.0 * s);
+
+    let act_rect = Rect::from_min_size(pos2(left_x, btn_y), vec2(btn_w, btn_h));
+    let cancel_rect = Rect::from_min_size(pos2(left_x + btn_w + btn_gap, btn_y), vec2(btn_w, btn_h));
+
+    let act_label = if busy { t!("Activating…") } else { t!("Activate") };
+    let cancel_label = if is_activated { t!("Close") } else { t!("Cancel") };
+
+    let act_focused = focused == ModalControl::Activate && !osk_is_open;
+    let cancel_focused = focused == ModalControl::Cancel && !osk_is_open;
+
+    paint_modal_button(
+        &p,
+        t,
+        &palette,
+        steam_skin,
+        act_rect,
+        act_label,
+        true,
+        act_focused,
+        can_submit,
+        s,
+    );
+    paint_modal_button(
+        &p,
+        t,
+        &palette,
+        steam_skin,
+        cancel_rect,
+        cancel_label,
+        false,
+        cancel_focused,
+        true,
+        s,
+    );
+
+    let mut pointer_submit = false;
+    let mut pointer_close = false;
+    if !osk_is_open {
+        let act_resp = ui.interact(act_rect, activate_btn_id(), Sense::click());
+        if act_resp.hovered() && armed {
+            if let Some(sess) = bp.activate_product.session.as_mut() {
+                sess.focused = ModalControl::Activate;
+            }
+        }
+        if act_resp.clicked() && can_submit {
+            pointer_submit = true;
+        }
+
+        let cancel_resp = ui.interact(cancel_rect, cancel_btn_id(), Sense::click());
+        if cancel_resp.hovered() && armed {
+            if let Some(sess) = bp.activate_product.session.as_mut() {
+                sess.focused = ModalControl::Cancel;
+            }
+        }
+        if cancel_resp.clicked() {
+            pointer_close = true;
+        }
+    }
+
+    if pointer_submit {
+        if bp.activate_product.submit_with(&f.app.client, online, demo, frame) {
+            nav_sound::play_with_policy(Cue::Confirm, nav_sounds);
+            ui.ctx().request_repaint();
+        }
+    } else if pointer_close {
+        bp.activate_product.close();
+        nav_sound::play_with_policy(Cue::Back, nav_sounds);
+        ui.ctx().request_repaint();
+    }
+}
+
+fn compute_status_height(
+    result: &Option<Result<Vec<String>, String>>,
+    online: bool,
+    demo: bool,
+    busy: bool,
+    key: &str,
+    s: f32,
+) -> f32 {
+    if busy || demo || !online {
+        return 30.0 * s;
+    }
+    match result {
+        Some(Ok(items)) => 28.0 * s + items.len().min(4) as f32 * 22.0 * s,
+        Some(Err(_)) => 44.0 * s,
+        None => {
+            if !key.trim().is_empty() && key.trim().len() < MIN_KEY_LEN {
+                28.0 * s
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_modal_button(
+    p: &egui::Painter,
+    t: &ui::Theme,
+    palette: &SteamModalPalette,
+    steam_skin: bool,
+    rect: Rect,
+    label: &str,
+    primary: bool,
+    focused: bool,
+    enabled: bool,
+    s: f32,
+) {
+    let r = paint::radius(if steam_skin { 4.0 * s } else { 12.0 * s });
+    let (fill, fg) = if steam_skin {
+        if !enabled {
+            (palette.disabled_fill, palette.disabled_text)
+        } else if focused {
+            (palette.button_focused_fill, palette.button_focused_text)
+        } else if primary {
+            (palette.accent_blue, palette.header_text)
+        } else {
+            (palette.button_fill, palette.button_text)
+        }
+    } else if !enabled {
+        (t.surface, t.text_faint)
+    } else if focused {
+        (Color32::WHITE, Color32::from_rgb(0x0e, 0x14, 0x1b))
+    } else if primary {
+        (t.accent, t.on_accent)
+    } else {
+        (t.surface, t.text)
+    };
+
+    p.rect_filled(rect, r, fill);
+    if focused && !enabled {
+        let border = if steam_skin { palette.card_border } else { t.border };
+        p.rect_stroke(rect, r, Stroke::new(2.0 * s, border), StrokeKind::Inside);
+    } else if !steam_skin && focused {
+        paint::focus_ring(p, t, rect, 12.0 * s, s, 1.0);
+    } else if !steam_skin && !primary {
+        p.rect_stroke(rect, r, Stroke::new(1.0, t.border), StrokeKind::Inside);
+    }
+    paint::line(
+        p,
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        w::font_semibold(17.5 * s),
+        fg,
+        (rect.width() - 20.0 * s).max(16.0),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_client() -> (client::Client, tokio::sync::mpsc::UnboundedReceiver<client::Command>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (client::Client::from_sender(tx), rx)
+    }
+
+    #[test]
+    fn cancel_and_b_send_zero_activate_commands() {
+        let (client, mut rx) = fake_client();
+        let mut modal = ActivateProductModal::default();
+        modal.open(42, 10);
+        *modal.key_mut().unwrap() = "AAAAA-BBBBB-CCCCC".into();
+
+        // B cancels cleanly on any frame without sending ActivateKey.
+        assert_eq!(
+            modal.handle_press(Press::B, false, true, false, 11),
+            ModalOutcome::Close
+        );
+        modal.close();
+        assert!(!modal.is_open());
+        assert!(rx.try_recv().is_err());
+
+        // Re-open, navigate to Cancel, confirm with A: also sends zero commands.
+        modal.open(42, 20);
+        *modal.key_mut().unwrap() = "AAAAA-BBBBB-CCCCC".into();
+        modal.handle_press(Press::Move(Dir::Down), false, true, false, 21);
+        modal.handle_press(Press::Move(Dir::Right), false, true, false, 21);
+        assert_eq!(
+            modal.handle_press(Press::A, false, true, false, 21),
+            ModalOutcome::Close
+        );
+        modal.close();
+        assert!(!modal.is_open());
+        assert!(rx.try_recv().is_err());
+        let _ = client;
+    }
+
+    #[test]
+    fn osk_submit_closes_osk_and_focuses_activate_without_auto_submitting() {
+        let (_client, mut rx) = fake_client();
+        let mut modal = ActivateProductModal::default();
+        modal.open(7, 1);
+        assert!(modal.open_osk());
+        assert!(modal.osk_open());
+        *modal.key_mut().unwrap() = "12345-67890-ABCDE".into();
+
+        modal.on_osk_submit();
+        assert!(!modal.osk_open());
+        assert!(!modal.is_busy());
+        assert_eq!(modal.session.as_ref().unwrap().focused, ModalControl::Activate);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn activate_disabled_for_short_key_offline_demo_busy_and_opening_frame() {
+        let (client, mut rx) = fake_client();
+        let mut modal = ActivateProductModal::default();
+        modal.open(9, 100);
+
+        // Opening frame (frame <= 100): disabled even with valid key & online.
+        *modal.key_mut().unwrap() = "AAAAA-BBBBB-CCCCC".into();
+        assert!(!modal.can_submit(true, false, 100));
+        assert!(!modal.submit_with(&client, true, false, 100));
+        assert!(rx.try_recv().is_err());
+
+        // Offline: disabled.
+        assert!(!modal.can_submit(false, false, 101));
+        assert!(!modal.submit_with(&client, false, false, 101));
+        assert!(rx.try_recv().is_err());
+
+        // Demo mode: disabled.
+        assert!(!modal.can_submit(true, true, 101));
+        assert!(!modal.submit_with(&client, true, true, 101));
+        assert!(rx.try_recv().is_err());
+
+        // Short key (< 5 trimmed chars): disabled.
+        *modal.key_mut().unwrap() = "  1234  ".into();
+        assert!(!modal.can_submit(true, false, 101));
+        assert!(!modal.submit_with(&client, true, false, 101));
+        assert!(rx.try_recv().is_err());
+
+        // Valid key, online, non-demo, armed frame: submits once and becomes busy.
+        *modal.key_mut().unwrap() = "  ABCDE-12345  ".into();
+        assert!(modal.can_submit(true, false, 101));
+        assert!(modal.submit_with(&client, true, false, 101));
+        assert!(modal.is_busy());
+        assert!(!modal.can_submit(true, false, 102));
+        assert!(modal.key_mut().is_none());
+
+        let cmd = rx.try_recv().expect("single ActivateKey command");
+        assert!(matches!(cmd, client::Command::ActivateKey { key } if key == "ABCDE-12345"));
+        assert!(rx.try_recv().is_err());
+
+        // Receiving KeyActivated clears busy and stores result.
+        modal.on_key_activated(&Ok(vec!["Test Product".into()]));
+        assert!(!modal.is_busy());
+        assert!(modal.is_activated());
+        assert_eq!(modal.session.as_ref().unwrap().focused, ModalControl::Cancel);
+    }
+
+    #[test]
+    fn close_and_account_change_wipe_draft() {
+        let mut modal = ActivateProductModal::default();
+        modal.open(1, 5);
+        *modal.key_mut().unwrap() = "SECRET-KEY-12345".into();
+        modal.on_disconnect_or_account_change(false);
+        // Transient disconnect keeps modal open so offline banner is visible.
+        assert!(modal.is_open());
+
+        modal.on_disconnect_or_account_change(true);
+        assert!(!modal.is_open());
+
+        modal.open(2, 10);
+        assert!(modal.key_mut().unwrap().is_empty());
+    }
+}
