@@ -28,6 +28,75 @@ mod micro;
 #[path = "store_points.rs"]
 mod points;
 
+struct WishItemsProgress {
+    items: Vec<store::query::QueryItem>,
+    by_id: HashSet<AppId>,
+    snapshot: Arc<[store::query::QueryItem]>,
+    total_requested: usize,
+    done: bool,
+    error: Option<String>,
+}
+
+impl WishItemsProgress {
+    fn new(total_requested: usize) -> Self {
+        Self {
+            items: Vec::with_capacity(total_requested.min(256)),
+            by_id: HashSet::with_capacity(total_requested.min(256)),
+            snapshot: Arc::from(Vec::new()),
+            total_requested,
+            done: total_requested == 0,
+            error: None,
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: Vec<store::query::QueryItem>) -> bool {
+        let mut added = false;
+        for item in chunk {
+            if item.app_id != 0 && self.by_id.insert(item.app_id) {
+                self.items.push(item);
+                added = true;
+            }
+        }
+        if added {
+            self.snapshot = Arc::from(self.items.as_slice());
+        }
+        added
+    }
+
+    fn finish(&mut self, result: store::Result<Vec<store::query::QueryItem>>) {
+        match result {
+            Ok(final_items) => {
+                self.push_chunk(final_items);
+                self.error = None;
+            }
+            Err(e) => {
+                if self.items.is_empty() {
+                    self.error = Some(e.to_string());
+                }
+            }
+        }
+        self.done = true;
+    }
+
+    fn batch(&self) -> WishlistItemsBatch {
+        WishlistItemsBatch {
+            items: self.snapshot.clone(),
+            total_requested: self.total_requested,
+            done: self.done,
+            error: self.error.clone(),
+        }
+    }
+}
+
+/// Lightweight per-frame snapshot of progressively hydrated wishlist items.
+#[derive(Clone)]
+pub(crate) struct WishlistItemsBatch {
+    pub items: Arc<[store::query::QueryItem]>,
+    pub total_requested: usize,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
 enum Load<T> {
     Loading,
     Ready(T),
@@ -140,7 +209,7 @@ pub struct Store {
     query: Option<(store::query::Filters, u32, Shared<Arc<(Vec<store::query::QueryItem>, u64)>>)>,
     hide_owned: bool,
     wish: more::WishView,
-    wish_items: Option<(Vec<AppId>, Shared<Arc<[store::query::QueryItem]>>)>,
+    wish_items: Option<(Vec<AppId>, Arc<Mutex<WishItemsProgress>>)>,
     cart_names: Option<(Vec<u32>, Shared<Vec<(u32, String, String, AppId)>>)>,
     /// Steam's "Added to your cart!" popup, for one game.
     cart_popup: Option<more::CartPopup>,
@@ -503,7 +572,7 @@ impl Store {
         if self.query.as_ref().is_some_and(|(_, _, s)| is_loading(s)) {
             self.query = None;
         }
-        if self.wish_items.as_ref().is_some_and(|(_, s)| is_loading(s)) {
+        if self.wish_items.as_ref().is_some_and(|(_, p)| !p.lock().unwrap().done) {
             self.wish_items = None;
         }
         if self.cart_names.as_ref().is_some_and(|(_, s)| is_loading(s)) {
@@ -705,12 +774,25 @@ impl Store {
     }
 }
 
-/// Normalize wishlist app IDs for chunked batch hydration (removes `0`, sorts, deduplicates).
+/// Normalize wishlist app IDs for shared cache keying (removes `0`, sorts, deduplicates).
 pub(crate) fn normalize_wishlist_batch_ids(app_ids: &[AppId]) -> Vec<AppId> {
     let mut ids: Vec<AppId> = app_ids.iter().copied().filter(|&id| id != 0).collect();
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+/// Normalize wishlist app IDs in caller rank order (removes `0`, deduplicates in-order)
+/// so progressive hydration fetches Page 1 items in the very first HTTP chunk.
+pub(crate) fn normalize_wishlist_rank_ids(app_ids: &[AppId]) -> Vec<AppId> {
+    let mut seen = HashSet::with_capacity(app_ids.len());
+    let mut out = Vec::with_capacity(app_ids.len());
+    for &id in app_ids {
+        if id != 0 && seen.insert(id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 /// What Big Picture reads from the store: the same data, cache and
@@ -779,32 +861,87 @@ impl Store {
         self.details(id)
     }
 
-    /// Batch-hydrate wishlist items using `IStoreBrowseService/GetItems` (`api.items`),
-    /// sharing the same `wish_items` cache as desktop Wishlist so large wishlists never
-    /// issue N+1 `/api/appdetails` requests and trigger HTTP 429 rate limits.
+    /// Shared progressive wishlist hydration for both Desktop and Big Picture.
+    /// Keys the cache by sorted deduped IDs (so drag-reordering doesn't invalidate the cache),
+    /// while fetching in rank order so Page 1 hydrates in the very first HTTP request.
+    pub(super) fn wishlist_items_progressive(&mut self, app_ids: &[AppId]) -> WishlistItemsBatch {
+        let cache_key = normalize_wishlist_batch_ids(app_ids);
+        if cache_key.is_empty() {
+            return WishlistItemsBatch {
+                items: Arc::from(Vec::new()),
+                total_requested: 0,
+                done: true,
+                error: None,
+            };
+        }
+        if self.wish_items.as_ref().is_none_or(|(k, _)| *k != cache_key) {
+            let rank_ids = normalize_wishlist_rank_ids(app_ids);
+            let progress = Arc::new(Mutex::new(WishItemsProgress::new(rank_ids.len())));
+            let weak = Arc::downgrade(&progress);
+            let epoch_ref = self.fetch_epoch.clone();
+            let epoch = epoch_ref.load(Ordering::Acquire);
+            let api = self.api.clone();
+            let egui = self.egui.clone();
+            let weak_cancel = weak.clone();
+            let epoch_cancel = epoch_ref.clone();
+            let weak_chunk = weak.clone();
+            let epoch_chunk = epoch_ref.clone();
+            let egui_chunk = egui.clone();
+            self.rt.spawn(async move {
+                let result = api
+                    .items_progressive(
+                        &rank_ids,
+                        move || {
+                            epoch_cancel.load(Ordering::Acquire) != epoch
+                                || weak_cancel.strong_count() == 0
+                        },
+                        move |chunk| {
+                            if epoch_chunk.load(Ordering::Acquire) != epoch {
+                                return;
+                            }
+                            let Some(slot) = weak_chunk.upgrade() else {
+                                return;
+                            };
+                            let updated = {
+                                let mut guard = slot.lock().unwrap();
+                                guard.push_chunk(chunk)
+                            };
+                            if updated {
+                                egui_chunk.request_repaint();
+                            }
+                        },
+                    )
+                    .await;
+                if epoch_ref.load(Ordering::Acquire) != epoch {
+                    return;
+                }
+                let Some(slot) = weak.upgrade() else {
+                    return;
+                };
+                {
+                    let mut guard = slot.lock().unwrap();
+                    guard.finish(result);
+                }
+                egui.request_repaint();
+            });
+            self.wish_items = Some((cache_key, progress));
+        }
+        let (_, progress) = self.wish_items.as_ref().expect("just set");
+        progress.lock().unwrap().batch()
+    }
+
+    /// Progressively hydrate wishlist items using `IStoreBrowseService/GetItems`
+    /// (`api.items_progressive`), sharing the same `wish_items` cache as desktop Wishlist
+    /// so Page 1 appears after chunk 1 without N+1 `/api/appdetails` requests.
     pub(crate) fn bp_wishlist_items(
         &mut self,
         ctx: &Ctx,
         app_ids: &[AppId],
-    ) -> Option<Result<Arc<[store::query::QueryItem]>, String>> {
+    ) -> Option<WishlistItemsBatch> {
         if !self.sync_locale(ctx) {
             return None;
         }
-        let sorted_ids = normalize_wishlist_batch_ids(app_ids);
-        if sorted_ids.is_empty() {
-            return Some(Ok(Arc::from(Vec::new())));
-        }
-        if self.wish_items.as_ref().is_none_or(|(k, _)| *k != sorted_ids) {
-            let (api, ids2) = (self.api.clone(), sorted_ids.clone());
-            let slot = self.fetch(async move { api.items(&ids2).await.map(Arc::from) });
-            self.wish_items = Some((sorted_ids, slot));
-        }
-        let (_, slot) = self.wish_items.as_ref()?;
-        match &*slot.lock().unwrap() {
-            Load::Loading => None,
-            Load::Ready(v) => Some(Ok(v.clone())),
-            Load::Failed(e) => Some(Err(e.clone())),
-        }
+        Some(self.wishlist_items_progressive(app_ids))
     }
 
     /// Clear cached batch wishlist hydration so Big Picture can retry after a failure.
@@ -3035,6 +3172,93 @@ mod tests {
         assert!(normalized.windows(2).all(|w| w[0] < w[1]));
         let chunks = normalized.chunks(50).count();
         assert_eq!(chunks, 7, "308 wishlisted apps must hydrate in <= ceil(N/50) batches");
+    }
+
+    #[test]
+    fn wishlist_rank_ids_preserve_order_and_progressive_cache_handles_chunks_and_cancellation() {
+        let rank_ids = super::normalize_wishlist_rank_ids(&[0, 900, 42, 900, 0, 777, 42]);
+        assert_eq!(rank_ids, vec![900, 42, 777]);
+        assert_eq!(
+            super::normalize_wishlist_batch_ids(&[900, 42, 777]),
+            super::normalize_wishlist_batch_ids(&[777, 900, 42])
+        );
+
+        let fake_item = |app_id: AppId| store::query::QueryItem {
+            app_id,
+            name: format!("App {app_id}"),
+            header: String::new(),
+            capsule: None,
+            price: store::Price::default(),
+            formatted_price: Some("$9.99".into()),
+            formatted_original: None,
+            package_id: None,
+            giftable: false,
+            review_label: None,
+            review_percent: 0,
+            review_score: 0,
+            review_count: 0,
+            platforms: (true, false, true),
+            released: 0,
+            tags: Vec::new(),
+            coming_soon: false,
+            release_text: String::new(),
+            is_free: false,
+            demo: None,
+            discount_ends: 0,
+        };
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let state = client::State::default();
+        let (_rt, mut store) = offline_store();
+        crate::builtin::with_language(i18n::Lang::English, || {
+            assert!(with_ctx(&state, &tx, |ctx| store.sync_locale(ctx)));
+            let epoch_before = store.fetch_epoch.load(std::sync::atomic::Ordering::Acquire);
+
+            let progress = std::sync::Arc::new(std::sync::Mutex::new(super::WishItemsProgress::new(3)));
+            let weak = std::sync::Arc::downgrade(&progress);
+            let cache_key = super::normalize_wishlist_batch_ids(&[900, 42, 777]);
+            store.wish_items = Some((cache_key.clone(), progress.clone()));
+
+            // Chunk 1 arrives: bp_wishlist_items exposes partial results while done == false.
+            assert!(progress.lock().unwrap().push_chunk(vec![fake_item(900), fake_item(42)]));
+            let snap1 = with_ctx(&state, &tx, |ctx| store.bp_wishlist_items(ctx, &[900, 42, 777]))
+                .expect("locale ready");
+            assert_eq!(snap1.items.len(), 2);
+            assert_eq!(snap1.total_requested, 3);
+            assert!(!snap1.done);
+            assert!(snap1.error.is_none());
+
+            // Reordering wishlist entries reuses the shared sorted cache key & cached Arc snapshot.
+            let snap_reordered = with_ctx(&state, &tx, |ctx| store.bp_wishlist_items(ctx, &[777, 900, 42]))
+                .expect("locale ready");
+            assert!(std::sync::Arc::ptr_eq(&snap1.items, &snap_reordered.items));
+
+            // Bumping fetch_epoch invalidates stale in-flight tasks.
+            let epoch_after = store.bump_fetch_epoch();
+            assert_ne!(epoch_after, epoch_before);
+
+            // Going offline cancels in-flight (!done) wishlist hydration and releases the strong Arc.
+            drop(progress);
+            assert_eq!(weak.strong_count(), 1);
+            store.cancel_transient_on_offline();
+            assert!(store.wish_items.is_none());
+            assert_eq!(weak.strong_count(), 0);
+
+            // Retry drops strong Arc immediately so weak.strong_count() == 0 cancels the old task.
+            let progress2 = std::sync::Arc::new(std::sync::Mutex::new(super::WishItemsProgress::new(2)));
+            let weak2 = std::sync::Arc::downgrade(&progress2);
+            store.wish_items = Some((cache_key.clone(), progress2));
+            assert_eq!(weak2.strong_count(), 1);
+            store.bp_retry_wishlist_items();
+            assert_eq!(weak2.strong_count(), 0);
+
+            // Completed (done == true) wishlist cache survives offline transitions.
+            let progress3 = std::sync::Arc::new(std::sync::Mutex::new(super::WishItemsProgress::new(1)));
+            progress3.lock().unwrap().finish(Ok(vec![fake_item(900)]));
+            store.wish_items = Some((cache_key, progress3));
+            store.cancel_transient_on_offline();
+            assert!(store.wish_items.is_some());
+        });
     }
 
     #[test]
