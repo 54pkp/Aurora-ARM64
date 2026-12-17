@@ -51,6 +51,17 @@ pub const CHARGE_LIMIT_MAX_PERCENT: i32 = 100;
 /// Sentinel value disabling battery charge limiting in `SetMaxChargeLevel`.
 pub const CHARGE_LIMIT_DISABLED: i32 = 0;
 
+/// Linux sysfs root directory for read-only battery charge-control probing.
+pub const SYSFS_POWER_SUPPLY_DIR: &str = "/sys/class/power_supply";
+/// Standard Linux kernel battery charge-limit threshold attribute (read-only probe).
+pub const CHARGE_CONTROL_END_THRESHOLD_ATTR: &str = "charge_control_end_threshold";
+/// Handheld UI minimum hardware battery charge limit percentage (`60%`).
+pub const HARDWARE_CHARGE_LIMIT_MIN_PCT: u8 = 60;
+/// Handheld UI maximum hardware battery charge limit percentage (`100%`).
+pub const HARDWARE_CHARGE_LIMIT_MAX_PCT: u8 = 100;
+/// Handheld UI default hardware battery charge limit percentage (`80%`).
+pub const HARDWARE_CHARGE_LIMIT_DEFAULT_PCT: u8 = 80;
+
 /// Cap for reading small `/run/vpower/*` text files.
 const MAX_VPOWER_FILE_BYTES: usize = 256;
 
@@ -87,8 +98,13 @@ const _: () = {
         STEAMOS_MANAGER_OBJECT_PATH.as_bytes(),
         FORBIDDEN_NPU_PREFIX.as_bytes()
     ));
+    assert!(!bytes_start_with(
+        SYSFS_POWER_SUPPLY_DIR.as_bytes(),
+        FORBIDDEN_NPU_PREFIX.as_bytes()
+    ));
     assert!(GPU_CLOCK_MIN_MHZ < GPU_CLOCK_MAX_MHZ);
     assert!(CHARGE_LIMIT_MIN_PERCENT < CHARGE_LIMIT_MAX_PERCENT);
+    assert!(HARDWARE_CHARGE_LIMIT_MIN_PCT < HARDWARE_CHARGE_LIMIT_MAX_PCT);
 };
 
 /// Errors produced by Armada power command validation, parsing, or safety guards.
@@ -1194,6 +1210,135 @@ pub fn cmd_set_max_charge_level(level: i32) -> ArgvCommand {
     )
 }
 
+/// Clamp a handheld hardware charge limit threshold to `60..=100%`.
+pub const fn clamp_hardware_charge_limit_pct(pct: u8) -> u8 {
+    if pct < HARDWARE_CHARGE_LIMIT_MIN_PCT {
+        HARDWARE_CHARGE_LIMIT_MIN_PCT
+    } else if pct > HARDWARE_CHARGE_LIMIT_MAX_PCT {
+        HARDWARE_CHARGE_LIMIT_MAX_PCT
+    } else {
+        pct
+    }
+}
+
+/// Read-only probe result for kernel `charge_control_end_threshold` support.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HardwareChargeLimitProbe {
+    pub supported: bool,
+    pub current_threshold_pct: Option<u8>,
+    pub supply_name: Option<String>,
+}
+
+impl HardwareChargeLimitProbe {
+    pub const fn unsupported() -> Self {
+        Self {
+            supported: false,
+            current_threshold_pct: None,
+            supply_name: None,
+        }
+    }
+}
+
+/// Probe a `/sys/class/power_supply`-compatible directory read-only for a primary
+/// battery exposing `charge_control_end_threshold`. Strictly forbids [`FORBIDDEN_NPU_PREFIX`].
+pub fn probe_charge_control_from_dir(power_supply_root: &Path) -> HardwareChargeLimitProbe {
+    if is_forbidden_npu_path(power_supply_root) {
+        return HardwareChargeLimitProbe::unsupported();
+    }
+    let Ok(entries) = std::fs::read_dir(power_supply_root) else {
+        return HardwareChargeLimitProbe::unsupported();
+    };
+    let mut best: Option<(u8, String, u8)> = None;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() || is_forbidden_npu_path(&dir) {
+            continue;
+        }
+        let kind = read_small_text(&dir.join("type"), MAX_VPOWER_FILE_BYTES)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if kind != "battery" {
+            continue;
+        }
+        if let Some(scope) = read_small_text(&dir.join("scope"), MAX_VPOWER_FILE_BYTES)
+            && scope.trim().eq_ignore_ascii_case("device")
+        {
+            continue;
+        }
+        if let Some(present) = read_small_text(&dir.join("present"), MAX_VPOWER_FILE_BYTES)
+            && present.trim() == "0"
+        {
+            continue;
+        }
+        let Some(raw_thresh) =
+            read_small_text(&dir.join(CHARGE_CONTROL_END_THRESHOLD_ATTR), MAX_VPOWER_FILE_BYTES)
+        else {
+            continue;
+        };
+        let Ok(parsed) = raw_thresh.trim().parse::<u16>() else {
+            continue;
+        };
+        if parsed == 0 || parsed > 100 {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let lower = name.to_ascii_lowercase();
+        let priority = if lower == "battery" || lower.contains("qcom-battmgr") {
+            3
+        } else if lower.starts_with("bat") {
+            2
+        } else {
+            1
+        };
+        let clamped = clamp_hardware_charge_limit_pct(parsed as u8);
+        if best.as_ref().is_none_or(|(p, _, _)| priority > *p) {
+            best = Some((priority, name, clamped));
+        }
+    }
+    match best {
+        Some((_, supply_name, pct)) => HardwareChargeLimitProbe {
+            supported: true,
+            current_threshold_pct: Some(pct),
+            supply_name: Some(supply_name),
+        },
+        None => HardwareChargeLimitProbe::unsupported(),
+    }
+}
+
+/// Probe `/sys/class/power_supply` read-only on Linux for `charge_control_end_threshold`.
+pub fn probe_system_charge_control() -> HardwareChargeLimitProbe {
+    #[cfg(target_os = "linux")]
+    {
+        probe_charge_control_from_dir(Path::new(SYSFS_POWER_SUPPLY_DIR))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        HardwareChargeLimitProbe::unsupported()
+    }
+}
+
+/// Build a validated `SetMaxChargeLevel` command for the handheld battery charge-limit UI.
+/// Never touches [`FORBIDDEN_NPU_PREFIX`].
+pub fn cmd_set_hardware_charge_limit(
+    enabled: bool,
+    threshold_pct: u8,
+) -> Result<ArgvCommand, ArmadaPowerError> {
+    let level = if enabled {
+        let clamped = clamp_hardware_charge_limit_pct(threshold_pct);
+        if clamped >= HARDWARE_CHARGE_LIMIT_MAX_PCT {
+            CHARGE_LIMIT_DISABLED
+        } else {
+            i32::from(clamped)
+        }
+    } else {
+        CHARGE_LIMIT_DISABLED
+    };
+    let cmd = cmd_set_max_charge_level(level);
+    cmd.validate()?;
+    Ok(cmd)
+}
+
 /// Build `busctl --system call` for `com.steampowered.SteamOSManager1.SetWifiPowerManagementState(u32)`.
 pub fn cmd_set_wifi_power_management_state(state: WifiPowerManagementState) -> ArgvCommand {
     ArgvCommand::new(
@@ -1819,5 +1964,24 @@ mod tests {
             ..ArmadaPowerTelemetry::default()
         };
         assert_eq!(glitch.sanitized_temperature_c(), None);
+    }
+
+    #[test]
+    fn hardware_charge_limit_probe_clamps_and_forbids_npu_path() {
+        assert_eq!(clamp_hardware_charge_limit_pct(10), 60);
+        assert_eq!(clamp_hardware_charge_limit_pct(80), 80);
+        assert_eq!(clamp_hardware_charge_limit_pct(150), 100);
+
+        // Forbidden NPU directory is strictly rejected without probing.
+        let npu_probe = probe_charge_control_from_dir(Path::new(FORBIDDEN_NPU_PREFIX));
+        assert!(!npu_probe.supported);
+        assert_eq!(npu_probe.current_threshold_pct, None);
+
+        let cmd_on = cmd_set_hardware_charge_limit(true, 80).expect("valid charge limit cmd");
+        assert_eq!(cmd_on.args.last().map(String::as_str), Some("80"));
+        assert!(!cmd_on.args.iter().any(|a| is_forbidden_npu_str(a)));
+
+        let cmd_off = cmd_set_hardware_charge_limit(false, 80).expect("valid disable cmd");
+        assert_eq!(cmd_off.args.last().map(String::as_str), Some("0"));
     }
 }

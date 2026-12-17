@@ -815,6 +815,113 @@ impl IdleTimerPolicy {
 }
 
 // ============================================================================
+// Part 3: Hardware Battery Charge Limit Policy & Read-Only Kernel Probe
+// ============================================================================
+
+/// Minimum selectable battery charge limit percentage in Settings -> Power.
+pub(crate) const CHARGE_LIMIT_MIN_PCT: u8 = 60;
+/// Maximum selectable battery charge limit percentage (100% = full charge).
+pub(crate) const CHARGE_LIMIT_MAX_PCT: u8 = 100;
+/// Default battery charge limit percentage when enabled (`80%`).
+pub(crate) const CHARGE_LIMIT_DEFAULT_PCT: u8 = 80;
+
+/// Clamp a requested battery charge limit threshold to `60..=100%`.
+pub(crate) const fn clamp_charge_limit_pct(pct: u8) -> u8 {
+    if pct < CHARGE_LIMIT_MIN_PCT {
+        CHARGE_LIMIT_MIN_PCT
+    } else if pct > CHARGE_LIMIT_MAX_PCT {
+        CHARGE_LIMIT_MAX_PCT
+    } else {
+        pct
+    }
+}
+
+/// User-facing battery charge limit policy (`60%..=100%`, default `80%`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ChargeLimitPolicy {
+    pub enabled: bool,
+    pub threshold_pct: u8,
+}
+
+impl Default for ChargeLimitPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold_pct: CHARGE_LIMIT_DEFAULT_PCT,
+        }
+    }
+}
+
+impl ChargeLimitPolicy {
+    /// Return a sanitized copy with `threshold_pct` clamped to `60..=100`.
+    pub(crate) const fn sanitized(self) -> Self {
+        Self {
+            enabled: self.enabled,
+            threshold_pct: clamp_charge_limit_pct(self.threshold_pct),
+        }
+    }
+
+    /// Update the threshold percentage, clamping cleanly to `60..=100`.
+    pub(crate) fn set_threshold_pct(&mut self, pct: u8) {
+        self.threshold_pct = clamp_charge_limit_pct(pct);
+    }
+
+    /// Convert to `com.steampowered.SteamOSManager1.SetMaxChargeLevel(i32)` value
+    /// (`0` when disabled or `100%`, otherwise `60..=99`).
+    pub(crate) const fn effective_dbus_level(self) -> i32 {
+        if !self.enabled {
+            return 0;
+        }
+        let clamped = clamp_charge_limit_pct(self.threshold_pct);
+        if clamped >= CHARGE_LIMIT_MAX_PCT {
+            0
+        } else {
+            clamped as i32
+        }
+    }
+}
+
+/// Read-only hardware capability snapshot for `charge_control_end_threshold`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChargeLimitSupport {
+    pub supported: bool,
+    pub current_threshold_pct: Option<u8>,
+    pub supply_name: Option<String>,
+}
+
+impl ChargeLimitSupport {
+    pub(crate) const fn unsupported() -> Self {
+        Self {
+            supported: false,
+            current_threshold_pct: None,
+            supply_name: None,
+        }
+    }
+}
+
+/// Probe a `/sys/class/power_supply`-compatible directory strictly read-only for
+/// `charge_control_end_threshold`. Rejects `/run/vela-npu/power` unconditionally.
+pub(crate) fn probe_charge_limit_from_dir(power_supply_root: &Path) -> ChargeLimitSupport {
+    let probe = super::armada_power::probe_charge_control_from_dir(power_supply_root);
+    ChargeLimitSupport {
+        supported: probe.supported,
+        current_threshold_pct: probe.current_threshold_pct.map(clamp_charge_limit_pct),
+        supply_name: probe.supply_name,
+    }
+}
+
+/// Probe `/sys/class/power_supply` read-only on Linux for battery charge-limit support.
+pub(crate) fn probe_system_charge_limit() -> ChargeLimitSupport {
+    let probe = super::armada_power::probe_system_charge_control();
+    ChargeLimitSupport {
+        supported: probe.supported,
+        current_threshold_pct: probe.current_threshold_pct.map(clamp_charge_limit_pct),
+        supply_name: probe.supply_name,
+    }
+}
+
+// ============================================================================
 // Unit Tests
 // ============================================================================
 
@@ -1277,5 +1384,74 @@ mod tests {
         assert_eq!(PolicyLocale::from_lang_tag("en-US"), PolicyLocale::En);
         assert_eq!(IdleTimeout::Disabled.label(PolicyLocale::ZhCn), "关闭");
         assert_eq!(IdleTimeout::Minutes15.label(PolicyLocale::En), "15 min");
+    }
+
+    #[test]
+    fn charge_limit_policy_clamps_60_to_100_and_defaults_to_80() {
+        let mut pol = ChargeLimitPolicy::default();
+        assert!(!pol.enabled);
+        assert_eq!(pol.threshold_pct, 80);
+        assert_eq!(pol.effective_dbus_level(), 0);
+
+        pol.enabled = true;
+        assert_eq!(pol.effective_dbus_level(), 80);
+
+        pol.set_threshold_pct(25);
+        assert_eq!(pol.threshold_pct, CHARGE_LIMIT_MIN_PCT);
+        assert_eq!(pol.effective_dbus_level(), 60);
+
+        pol.set_threshold_pct(150);
+        assert_eq!(pol.threshold_pct, CHARGE_LIMIT_MAX_PCT);
+        assert_eq!(pol.effective_dbus_level(), 0);
+
+        let sanitized = ChargeLimitPolicy {
+            enabled: true,
+            threshold_pct: 10,
+        }
+        .sanitized();
+        assert_eq!(sanitized.threshold_pct, 60);
+    }
+
+    #[test]
+    fn charge_limit_probe_handles_supported_unsupported_and_forbids_npu_path() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("aurora-charge-limit-test-{unique}"));
+
+        // 1. Unsupported kernel (battery present, but no charge_control_end_threshold).
+        let bat_dir = root.join("qcom-battmgr-bat");
+        std::fs::create_dir_all(&bat_dir).expect("create fake battery dir");
+        std::fs::write(bat_dir.join("type"), "Battery\n").expect("write type");
+        std::fs::write(bat_dir.join("present"), "1\n").expect("write present");
+        let unsupported = probe_charge_limit_from_dir(&root);
+        assert!(!unsupported.supported);
+        assert_eq!(unsupported.current_threshold_pct, None);
+
+        // Peripheral battery with attribute must be ignored.
+        let pad_dir = root.join("hid-gamepad-bat");
+        std::fs::create_dir_all(&pad_dir).expect("create fake pad dir");
+        std::fs::write(pad_dir.join("type"), "Battery\n").expect("write pad type");
+        std::fs::write(pad_dir.join("scope"), "Device\n").expect("write pad scope");
+        std::fs::write(pad_dir.join("charge_control_end_threshold"), "85\n")
+            .expect("write pad threshold");
+        assert!(!probe_charge_limit_from_dir(&root).supported);
+
+        // 2. Supported kernel: primary battery exposes charge_control_end_threshold.
+        std::fs::write(bat_dir.join("charge_control_end_threshold"), "80\n")
+            .expect("write threshold");
+        let supported = probe_charge_limit_from_dir(&root);
+        assert!(supported.supported);
+        assert_eq!(supported.current_threshold_pct, Some(80));
+        assert_eq!(supported.supply_name.as_deref(), Some("qcom-battmgr-bat"));
+
+        // 3. Zero NPU path invariant: /run/vela-npu/power is strictly rejected.
+        let npu_probe = probe_charge_limit_from_dir(Path::new("/run/vela-npu/power"));
+        assert!(!npu_probe.supported);
+        assert_eq!(npu_probe.current_threshold_pct, None);
+        assert_eq!(npu_probe.supply_name, None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

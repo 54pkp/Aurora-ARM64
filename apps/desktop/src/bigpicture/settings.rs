@@ -10,19 +10,24 @@ mod pad_test;
 pub(super) use pad_test::input_test;
 
 use super::focus::{Dir, Place};
+use super::osk_prefs::{self, OskInputLanguage, OskPositionMode, OskPreferences, OskThemePreset};
 use super::steam_skin_settings;
 use super::steam_skin_switch::{ActiveSkin, SkinPreferenceStore};
+use super::steam_skin_widgets;
+#[cfg(target_os = "linux")]
+use super::system::armada_power;
 use super::system::{
-    accessibility, audio_mixer, bluez_manager, clock_recovery, color_adjust, display_ergonomics,
-    dock_profile, family_pin, hardware_info, net_diag, notif_rules, panel_refresh,
+    accessibility, audio_mixer, bluez_manager, clock_recovery, color_adjust,
+    display_ergonomics, dock_profile, family_pin, hardware_info, net_diag, notif_rules,
+    panel_refresh,
     power::{ConfirmContext, ConfirmFocus, ConfirmModal, DestructiveAction, active_download_id},
-    wifi_clock,
+    power_policy, recording, wifi_clock,
 };
 use super::{BigPicture, ButtonHintMode, Frame, Page, paint};
 use crate::builtin::downloads::{DownloadSettings, Downloads};
 use crate::builtin::settings::{AppFlags, FpsCorner};
 use client::Command;
-use egui::{Align2, Color32, CornerRadius, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Id, Rect, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
 use model::PersonaState;
@@ -44,6 +49,7 @@ struct HardwareProbeSnapshot {
     system: hardware_info::OdinSystemSummary,
     battery: hardware_info::BatteryHealthTelemetry,
     npu: hardware_info::ReadOnlyNpuSummary,
+    charge_limit: power_policy::ChargeLimitSupport,
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +80,7 @@ const DISPLAY_COLOR_FILENAME: &str = "display-color.json";
 const AUDIO_PREFS_FILENAME: &str = "audio_prefs.json";
 const ACCESSIBILITY_FILENAME: &str = "accessibility.json";
 const NOTIF_RULES_FILENAME: &str = "notif_rules.json";
+const CHARGE_LIMIT_FILENAME: &str = "charge_limit.json";
 
 fn load_display_color_from_path(path: &std::path::Path) -> DisplayColorPersist {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -168,6 +175,42 @@ fn save_notif_policy_to_disk(policy: &notif_rules::NotificationPolicy) {
     let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
     if let Ok(json) = serde_json::to_string_pretty(policy) {
         let _ = save_json_atomic(&path, &json);
+    }
+}
+
+fn load_charge_limit_policy_from_disk() -> power_policy::ChargeLimitPolicy {
+    let path = client::store::config_dir().join(CHARGE_LIMIT_FILENAME);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<power_policy::ChargeLimitPolicy>(&raw).ok())
+        .map(power_policy::ChargeLimitPolicy::sanitized)
+        .unwrap_or_default()
+}
+
+fn save_charge_limit_policy_to_disk(policy: power_policy::ChargeLimitPolicy) {
+    let path = client::store::config_dir().join(CHARGE_LIMIT_FILENAME);
+    if let Ok(json) = serde_json::to_string_pretty(&policy.sanitized()) {
+        let _ = save_json_atomic(&path, &json);
+    }
+}
+
+fn spawn_hardware_charge_limit(f: &Frame, policy: power_policy::ChargeLimitPolicy) {
+    let clean = policy.sanitized();
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(cmd) =
+            armada_power::cmd_set_hardware_charge_limit(clean.enabled, clean.threshold_pct)
+        {
+            f.app._rt.spawn_blocking(move || {
+                if let Ok(mut std_cmd) = cmd.to_std_command() {
+                    let _ = std_cmd.status();
+                }
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (f, clean);
     }
 }
 
@@ -277,6 +320,14 @@ pub struct SettingsState {
     /// Stage 2: BlueZ Bluetooth async snapshot (SSH-safe hci*-only).
     bt_cache: Option<(Instant, BluetoothProbeSnapshot)>,
     bt_rx: Option<std::sync::mpsc::Receiver<BluetoothProbeSnapshot>>,
+    /// Wave 23: Live OSK preferences (`$XDG_CONFIG_HOME/aurora/osk_prefs.json`).
+    osk_prefs: OskPreferences,
+    osk_prefs_loaded: bool,
+    /// Wave 23: Battery charge-limit policy (`60..=100%`, default `80%`).
+    charge_limit_policy: power_policy::ChargeLimitPolicy,
+    charge_limit_loaded: bool,
+    /// Wave 23: Local Steam Game Recording manager (Contract B6).
+    recording_mgr: Option<recording::RecordingManager>,
     /// P-P1-4: Async picture cache clear in flight.
     cache_clearing: bool,
 }
@@ -424,8 +475,33 @@ pub(super) const POWER: usize = 14;
 pub(super) const SECURITY: usize = 16;
 #[cfg(not(target_os = "linux"))]
 pub(super) const SECURITY: usize = 15;
+#[cfg(target_os = "linux")]
+pub(super) const KEYBOARD: usize = 17;
+#[cfg(not(target_os = "linux"))]
+pub(super) const KEYBOARD: usize = 16;
+#[cfg(target_os = "linux")]
+pub(super) const GAME_RECORDING: usize = 18;
+#[cfg(not(target_os = "linux"))]
+pub(super) const GAME_RECORDING: usize = 17;
 
 const ACTIVE_SKIN_CTX_KEY: &str = "aurora_active_skin";
+const OSK_PREFS_CTX_KEY: &str = "aurora_osk_prefs";
+const OSK_SCALE_STEPS_PCT: [u8; 11] = [75, 80, 85, 90, 95, 100, 105, 110, 115, 120, 125];
+const OSK_OPACITY_STEPS_PCT: [u8; 9] = [60, 65, 70, 75, 80, 85, 90, 95, 100];
+const OSK_TRACKPAD_SENS_STEPS_PCT: [u8; 7] = [50, 75, 100, 125, 150, 175, 200];
+const CHARGE_LIMIT_STEPS_PCT: [u8; 9] = [60, 65, 70, 75, 80, 85, 90, 95, 100];
+const RECORDING_MODES: [recording::RecordingMode; 3] = [
+    recording::RecordingMode::Off,
+    recording::RecordingMode::Manual,
+    recording::RecordingMode::Background,
+];
+const RECORDING_QUALITIES: [recording::RecordingQuality; 3] = [
+    recording::RecordingQuality::Low,
+    recording::RecordingQuality::Medium,
+    recording::RecordingQuality::High,
+];
+const RECORDING_BUFFER_STEPS_MIN: [u16; 7] = [5, 15, 30, 45, 60, 90, 120];
+const RECORDING_STORAGE_STEPS_GB: [u16; 7] = [1, 4, 8, 16, 32, 48, 64];
 const DISPLAY_VIBRANCY_STEPS: [f32; 16] = [
     0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0,
 ];
@@ -604,6 +680,7 @@ enum Row {
         value: String,
         at_start: bool,
         at_end: bool,
+        slider_fraction: Option<f32>,
         step: StepAct,
     },
     Button {
@@ -646,7 +723,171 @@ fn choice(
     at_end: bool,
     step: StepAct,
 ) -> Row {
-    Row::Choice { key: key.into(), label: label.into(), note: note.into(), value, at_start, at_end, step }
+    Row::Choice {
+        key: key.into(),
+        label: label.into(),
+        note: note.into(),
+        value,
+        at_start,
+        at_end,
+        slider_fraction: None,
+        step,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slider_choice(
+    key: impl Into<String>,
+    label: &str,
+    note: &str,
+    value: String,
+    at_start: bool,
+    at_end: bool,
+    fraction: f32,
+    step: StepAct,
+) -> Row {
+    let clamped = if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { 0.0 };
+    Row::Choice {
+        key: key.into(),
+        label: label.into(),
+        note: note.into(),
+        value,
+        at_start,
+        at_end,
+        slider_fraction: Some(clamped),
+        step,
+    }
+}
+
+/// Map every Big Picture settings section index onto a unified [`steam_skin_settings::SteamSettingsCategory`].
+pub(crate) fn section_to_steam_category(
+    section: usize,
+) -> steam_skin_settings::SteamSettingsCategory {
+    use steam_skin_settings::SteamSettingsCategory as C;
+    match section {
+        GENERAL => C::General,
+        DOWNLOADS => C::Downloads,
+        STORAGE => C::Storage,
+        LIBRARY => C::Library,
+        NOTIFICATIONS => C::Notifications,
+        CONTROLLER => C::Controller,
+        OVERLAY => C::Overlay,
+        APPEARANCE => C::Customization,
+        ACCOUNT => C::Account,
+        #[cfg(target_os = "linux")]
+        COMPATIBILITY => C::Compatibility,
+        SYSTEM => C::System,
+        DISPLAY => C::Display,
+        AUDIO => C::Audio,
+        BLUETOOTH => C::Bluetooth,
+        INTERNET => C::Internet,
+        POWER => C::Power,
+        SECURITY => C::Security,
+        KEYBOARD => C::Keyboard,
+        GAME_RECORDING => C::GameRecording,
+        _ => C::General,
+    }
+}
+
+pub(crate) fn step_osk_theme(current: OskThemePreset, delta: i32) -> OskThemePreset {
+    step_in(&OskThemePreset::ALL, current, delta)
+}
+
+pub(crate) fn step_osk_position(current: OskPositionMode, delta: i32) -> OskPositionMode {
+    step_in(&OskPositionMode::ALL, current, delta)
+}
+
+fn step_nearest_u8(steps: &[u8], current: u8, delta: i32) -> u8 {
+    let idx = steps
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &v)| v.abs_diff(current))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    steps[step_index(steps.len(), idx, delta, delta > 1)]
+}
+
+fn step_nearest_u16(steps: &[u16], current: u16, delta: i32) -> u16 {
+    let idx = steps
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &v)| v.abs_diff(current))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    steps[step_index(steps.len(), idx, delta, delta > 1)]
+}
+
+pub(crate) fn step_osk_scale_pct(current: u8, delta: i32) -> u8 {
+    step_nearest_u8(
+        &OSK_SCALE_STEPS_PCT,
+        current.clamp(osk_prefs::SCALE_PCT_MIN, osk_prefs::SCALE_PCT_MAX),
+        delta,
+    )
+}
+
+pub(crate) fn step_osk_opacity_pct(current: u8, delta: i32) -> u8 {
+    step_nearest_u8(
+        &OSK_OPACITY_STEPS_PCT,
+        current.clamp(osk_prefs::OPACITY_PCT_MIN, osk_prefs::OPACITY_PCT_MAX),
+        delta,
+    )
+}
+
+pub(crate) fn step_osk_trackpad_sensitivity_pct(current: u8, delta: i32) -> u8 {
+    step_nearest_u8(
+        &OSK_TRACKPAD_SENS_STEPS_PCT,
+        current.clamp(
+            osk_prefs::TRACKPAD_SENSITIVITY_MIN,
+            osk_prefs::TRACKPAD_SENSITIVITY_MAX,
+        ),
+        delta,
+    )
+}
+
+pub(crate) fn step_charge_limit_pct(current: u8, delta: i32) -> u8 {
+    step_nearest_u8(
+        &CHARGE_LIMIT_STEPS_PCT,
+        power_policy::clamp_charge_limit_pct(current),
+        delta,
+    )
+}
+
+pub(crate) fn step_recording_mode(
+    current: recording::RecordingMode,
+    delta: i32,
+) -> recording::RecordingMode {
+    step_in(&RECORDING_MODES, current, delta)
+}
+
+pub(crate) fn step_recording_quality(
+    current: recording::RecordingQuality,
+    delta: i32,
+) -> recording::RecordingQuality {
+    step_in(&RECORDING_QUALITIES, current, delta)
+}
+
+pub(crate) fn step_recording_buffer_minutes(current: u16, delta: i32) -> u16 {
+    step_nearest_u16(&RECORDING_BUFFER_STEPS_MIN, current.clamp(5, 120), delta)
+}
+
+pub(crate) fn step_recording_storage_gb(current: u16, delta: i32) -> u16 {
+    step_nearest_u16(&RECORDING_STORAGE_STEPS_GB, current.clamp(1, 64), delta)
+}
+
+fn recording_mode_label(mode: recording::RecordingMode) -> &'static str {
+    match mode {
+        recording::RecordingMode::Off => t!("Off"),
+        recording::RecordingMode::Manual => t!("Manual recording"),
+        recording::RecordingMode::Background => t!("Background recording"),
+    }
+}
+
+fn recording_quality_label(quality: recording::RecordingQuality) -> &'static str {
+    match quality {
+        recording::RecordingQuality::Low => t!("Low"),
+        recording::RecordingQuality::Medium => t!("Normal"),
+        recording::RecordingQuality::High => t!("High"),
+    }
 }
 
 /// Step through a list by `delta`: `-1` clamps at 0, `+1` wraps on A (or steps forward).
@@ -797,7 +1038,7 @@ fn layout_wrapped(
 fn flag(get: fn(&mut AppFlags) -> &mut bool) -> Act {
     act(move |_, f, _| {
         let flags = f.app.shared_flags();
-        let mut l = flags.lock().unwrap();
+        let mut l = flags.lock().unwrap_or_else(|e| e.into_inner());
         let v = get(&mut l);
         *v = !*v;
     })
@@ -889,6 +1130,8 @@ fn sections() -> Vec<(&'static str, &'static str)> {
     list.push((icons::GLOBE, t!("Internet")));
     list.push((icons::POWER, t!("Power")));
     list.push((icons::SHIELD, t!("Security")));
+    list.push((icons::KEYBOARD, t!("Keyboard")));
+    list.push((icons::CAMERA, t!("Game Recording")));
     list
 }
 
@@ -1182,6 +1425,7 @@ fn start_hardware_probe(
                 ddr.as_deref(),
             );
         }
+        snap.charge_limit = power_policy::probe_system_charge_limit();
         debug_assert!(snap.npu.is_read_only());
         debug_assert!(!snap.npu.writable());
         let _ = tx.send(snap);
@@ -1519,7 +1763,9 @@ fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
             danger: false,
             checked: false,
             act: act(|bp, f, _| {
-                bp.pin_controller_mut().lock();
+                let ctrl = bp.pin_controller_mut();
+                ctrl.lock();
+                let _ = ctrl.save_to_disk();
                 f.actions.push(Action::Toast(t!("Lock Family View").into()));
             }),
         });
@@ -1551,7 +1797,7 @@ fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
     rows.extend([
         toggle(
             format!("{key_prefix}-wake"),
-            bi("Lock on wake from sleep", "休眠唤醒时锁定"),
+            t!("Lock on wake from sleep"),
             bi(
                 "Require your Family View PIN after waking the handheld from sleep.",
                 "从休眠唤醒掌机时需要输入锁屏 PIN 码。",
@@ -1562,6 +1808,7 @@ fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
                 let mut pol = ctrl.policy();
                 pol.lock_on_wake = !pol.lock_on_wake;
                 ctrl.set_policy(pol);
+                let _ = ctrl.save_to_disk();
             }),
         ),
         toggle(
@@ -1577,6 +1824,7 @@ fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
                 let mut pol = ctrl.policy();
                 pol.lock_on_login = !pol.lock_on_login;
                 ctrl.set_policy(pol);
+                let _ = ctrl.save_to_disk();
             }),
         ),
         toggle(
@@ -1592,6 +1840,7 @@ fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
                 let mut pol = ctrl.policy();
                 pol.lock_on_desktop_switch = !pol.lock_on_desktop_switch;
                 ctrl.set_policy(pol);
+                let _ = ctrl.save_to_disk();
             }),
         ),
         toggle(
@@ -1607,6 +1856,7 @@ fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
                 let mut pol = ctrl.policy();
                 pol.restrict_store_and_settings = !pol.restrict_store_and_settings;
                 ctrl.set_policy(pol);
+                let _ = ctrl.save_to_disk();
             }),
         ),
     ]);
@@ -1616,7 +1866,7 @@ fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
 
 fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     let screen = ctx.content_rect().size();
-    let flags = *f.app.shared_flags().lock().unwrap();
+    let flags = *f.app.shared_flags().lock().unwrap_or_else(|e| e.into_inner());
     match bp.settings.section {
         DOWNLOADS => {
             use crate::builtin::downloads::download_step;
@@ -2469,7 +2719,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     corner_idx + 1 >= CORNERS.len(),
                     step_act(|_, f, _, delta| {
                         let flags = f.app.shared_flags();
-                        let mut l = flags.lock().unwrap();
+                        let mut l = flags.lock().unwrap_or_else(|e| e.into_inner());
                         l.fps_counter = step_in(&CORNERS, l.fps_counter, delta);
                     }),
                 ),
@@ -2503,7 +2753,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                 .settings
                 .themes
                 .get_or_insert_with(|| {
-                    let state = f.app.themes.lock().unwrap();
+                    let state = f.app.themes.lock().unwrap_or_else(|e| e.into_inner());
                     std::iter::once((None, t!("Default").into()))
                         .chain(state.manager.installed.iter().map(|theme| {
                             let meta = &theme.manifest.meta;
@@ -2555,7 +2805,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
 
             // Active theme options (Bool, Select, Slider) right inside Big Picture!
             let active_options = {
-                let st = f.app.themes.lock().unwrap();
+                let st = f.app.themes.lock().unwrap_or_else(|e| e.into_inner());
                 st.manager.active_manifest().and_then(|m| {
                     if m.options.is_empty() {
                         None
@@ -3880,6 +4130,10 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             out
         }
         POWER => {
+            if !bp.settings.charge_limit_loaded {
+                bp.settings.charge_limit_loaded = true;
+                bp.settings.charge_limit_policy = load_charge_limit_policy_from_disk();
+            }
             if let Some(rx) = &bp.settings.hw_rx {
                 match rx.try_recv() {
                     Ok(snap) => {
@@ -3911,6 +4165,63 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     value: format!("{pct}%"),
                 });
             }
+            let charge_limit_supported = bp
+                .settings
+                .hw_probe
+                .as_ref()
+                .is_some_and(|(_, hw)| hw.charge_limit.supported);
+            if charge_limit_supported {
+                let pol = bp.settings.charge_limit_policy.sanitized();
+                let pct = pol.threshold_pct;
+                let thresh_label = t!("Charge limit threshold ({pct}%)", pct = pct);
+                let frac = f32::from(pct.saturating_sub(power_policy::CHARGE_LIMIT_MIN_PCT))
+                    / f32::from(power_policy::CHARGE_LIMIT_MAX_PCT - power_policy::CHARGE_LIMIT_MIN_PCT);
+                out.push(toggle(
+                    "power-charge-limit-enable",
+                    t!("Battery charge limit"),
+                    bi(
+                        "Cap maximum battery charge to extend long-term battery health (default 80%).",
+                        "限制最高充电电量以延长电池寿命（默认 80%）。",
+                    ),
+                    pol.enabled,
+                    act(|bp, f, _| {
+                        bp.settings.charge_limit_policy.enabled =
+                            !bp.settings.charge_limit_policy.enabled;
+                        let updated = bp.settings.charge_limit_policy.sanitized();
+                        bp.settings.charge_limit_policy = updated;
+                        save_charge_limit_policy_to_disk(updated);
+                        spawn_hardware_charge_limit(f, updated);
+                    }),
+                ));
+                out.push(slider_choice(
+                    "power-charge-limit-pct",
+                    &thresh_label,
+                    bi(
+                        "Stop charging once battery reaches this percentage (60%–100%).",
+                        "电量达到该阈值时停止充电（60%–100%）。",
+                    ),
+                    format!("{pct}%"),
+                    pct <= power_policy::CHARGE_LIMIT_MIN_PCT,
+                    pct >= power_policy::CHARGE_LIMIT_MAX_PCT,
+                    frac,
+                    step_act(|bp, f, _, delta| {
+                        let cur = bp.settings.charge_limit_policy.threshold_pct;
+                        let next = step_charge_limit_pct(cur, delta);
+                        bp.settings.charge_limit_policy.set_threshold_pct(next);
+                        let updated = bp.settings.charge_limit_policy.sanitized();
+                        bp.settings.charge_limit_policy = updated;
+                        save_charge_limit_policy_to_disk(updated);
+                        if updated.enabled {
+                            spawn_hardware_charge_limit(f, updated);
+                        }
+                    }),
+                ));
+            } else {
+                out.push(Row::Info {
+                    label: t!("Battery charge limit").into(),
+                    value: t!("Charge limit unsupported on this kernel").into(),
+                });
+            }
             if let Some((_, hw)) = &bp.settings.hw_probe {
                 out.push(Row::Info {
                     label: bi("Battery health", "电池健康状态").into(),
@@ -3933,6 +4244,315 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
             out
         }
         SECURITY => family_pin_rows(bp, "sec-pin"),
+        KEYBOARD => {
+            if !bp.settings.osk_prefs_loaded {
+                bp.settings.osk_prefs_loaded = true;
+                bp.settings.osk_prefs = OskPreferences::load_or_default();
+                let loaded = bp.settings.osk_prefs.clone();
+                ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), loaded));
+            }
+            let lang = i18n::language();
+            let prefs = bp.settings.osk_prefs.clone().sanitized();
+            let theme_idx = OskThemePreset::ALL
+                .iter()
+                .position(|&p| p == prefs.theme)
+                .unwrap_or(0);
+            let pos_idx = OskPositionMode::ALL
+                .iter()
+                .position(|&p| p == prefs.position)
+                .unwrap_or(0);
+            let scale_frac = f32::from(prefs.scale_pct.saturating_sub(osk_prefs::SCALE_PCT_MIN))
+                / f32::from(osk_prefs::SCALE_PCT_MAX - osk_prefs::SCALE_PCT_MIN);
+            let opacity_frac =
+                f32::from(prefs.opacity_pct.saturating_sub(osk_prefs::OPACITY_PCT_MIN))
+                    / f32::from(osk_prefs::OPACITY_PCT_MAX - osk_prefs::OPACITY_PCT_MIN);
+            let sens_frac = f32::from(
+                prefs
+                    .trackpad_sensitivity_pct
+                    .saturating_sub(osk_prefs::TRACKPAD_SENSITIVITY_MIN),
+            ) / f32::from(
+                osk_prefs::TRACKPAD_SENSITIVITY_MAX - osk_prefs::TRACKPAD_SENSITIVITY_MIN,
+            );
+            let active_langs_summary: String = prefs
+                .enabled_languages
+                .iter()
+                .map(|l| l.short_label())
+                .collect::<Vec<_>>()
+                .join(" · ");
+
+            let mut out = vec![
+                choice(
+                    "osk-theme",
+                    t!("Keyboard theme"),
+                    bi(
+                        "Visual style for the Big Picture on-screen keyboard.",
+                        "大屏幕虚拟键盘的视觉主题。",
+                    ),
+                    prefs.theme.display_name(lang).to_string(),
+                    theme_idx == 0,
+                    theme_idx + 1 >= OskThemePreset::ALL.len(),
+                    step_act(|bp, _, ctx, delta| {
+                        bp.settings.osk_prefs.theme =
+                            step_osk_theme(bp.settings.osk_prefs.theme, delta);
+                        bp.settings.osk_prefs.sanitize();
+                        let _ = bp.settings.osk_prefs.save_to_disk();
+                        let updated = bp.settings.osk_prefs.clone();
+                        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
+                    }),
+                ),
+                choice(
+                    "osk-position",
+                    t!("Keyboard position"),
+                    bi(
+                        "Dock at bottom, top, or automatically avoid the active text field.",
+                        "固定底部、顶部，或自动避让当前焦点输入框。",
+                    ),
+                    prefs.position.display_name(lang).to_string(),
+                    pos_idx == 0,
+                    pos_idx + 1 >= OskPositionMode::ALL.len(),
+                    step_act(|bp, _, ctx, delta| {
+                        bp.settings.osk_prefs.position =
+                            step_osk_position(bp.settings.osk_prefs.position, delta);
+                        bp.settings.osk_prefs.sanitize();
+                        let _ = bp.settings.osk_prefs.save_to_disk();
+                        let updated = bp.settings.osk_prefs.clone();
+                        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
+                    }),
+                ),
+                slider_choice(
+                    "osk-scale",
+                    t!("Keyboard scale"),
+                    bi(
+                        "Resize the on-screen keyboard (75%–125%).",
+                        "调整虚拟键盘尺寸缩放（75%–125%）。",
+                    ),
+                    format!("{}%", prefs.scale_pct),
+                    prefs.scale_pct <= osk_prefs::SCALE_PCT_MIN,
+                    prefs.scale_pct >= osk_prefs::SCALE_PCT_MAX,
+                    scale_frac,
+                    step_act(|bp, _, ctx, delta| {
+                        let next = step_osk_scale_pct(bp.settings.osk_prefs.scale_pct, delta);
+                        bp.settings.osk_prefs.set_scale_pct(next);
+                        let _ = bp.settings.osk_prefs.save_to_disk();
+                        let updated = bp.settings.osk_prefs.clone();
+                        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
+                    }),
+                ),
+                slider_choice(
+                    "osk-opacity",
+                    t!("Keyboard opacity"),
+                    bi(
+                        "Adjust on-screen keyboard translucency (60%–100%).",
+                        "调整虚拟键盘不透明度（60%–100%）。",
+                    ),
+                    format!("{}%", prefs.opacity_pct),
+                    prefs.opacity_pct <= osk_prefs::OPACITY_PCT_MIN,
+                    prefs.opacity_pct >= osk_prefs::OPACITY_PCT_MAX,
+                    opacity_frac,
+                    step_act(|bp, _, ctx, delta| {
+                        let next = step_osk_opacity_pct(bp.settings.osk_prefs.opacity_pct, delta);
+                        bp.settings.osk_prefs.set_opacity_pct(next);
+                        let _ = bp.settings.osk_prefs.save_to_disk();
+                        let updated = bp.settings.osk_prefs.clone();
+                        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
+                    }),
+                ),
+                slider_choice(
+                    "osk-trackpad-sens",
+                    t!("Dual-trackpad sensitivity"),
+                    bi(
+                        "Pointer speed when typing with dual trackpads or thumbsticks (50%–200%).",
+                        "使用双触控板或摇杆打字时的指针灵敏度（50%–200%）。",
+                    ),
+                    format!("{}%", prefs.trackpad_sensitivity_pct),
+                    prefs.trackpad_sensitivity_pct <= osk_prefs::TRACKPAD_SENSITIVITY_MIN,
+                    prefs.trackpad_sensitivity_pct >= osk_prefs::TRACKPAD_SENSITIVITY_MAX,
+                    sens_frac,
+                    step_act(|bp, _, ctx, delta| {
+                        let next = step_osk_trackpad_sensitivity_pct(
+                            bp.settings.osk_prefs.trackpad_sensitivity_pct,
+                            delta,
+                        );
+                        bp.settings.osk_prefs.set_trackpad_sensitivity_pct(next);
+                        let _ = bp.settings.osk_prefs.save_to_disk();
+                        let updated = bp.settings.osk_prefs.clone();
+                        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
+                    }),
+                ),
+                toggle(
+                    "osk-hover-haptics",
+                    t!("Key hover haptics"),
+                    bi(
+                        "Play a subtle rumble pulse when moving focus across virtual keys.",
+                        "在虚拟按键间移动焦点时触发轻微触觉震动反馈。",
+                    ),
+                    prefs.key_hover_haptics,
+                    act(|bp, _, ctx| {
+                        bp.settings.osk_prefs.key_hover_haptics =
+                            !bp.settings.osk_prefs.key_hover_haptics;
+                        let _ = bp.settings.osk_prefs.save_to_disk();
+                        let updated = bp.settings.osk_prefs.clone();
+                        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
+                    }),
+                ),
+                Row::Info {
+                    label: t!("Active input languages").into(),
+                    value: active_langs_summary,
+                },
+            ];
+
+            for input_lang in [
+                OskInputLanguage::EnUsQwerty,
+                OskInputLanguage::RuRu,
+                OskInputLanguage::ZhCnPinyin,
+            ] {
+                let enabled_now = prefs.enabled_languages.contains(&input_lang);
+                let is_last_enabled = enabled_now && prefs.enabled_languages.len() <= 1;
+                let note = if is_last_enabled {
+                    bi(
+                        "At least one input language must remain active.",
+                        "至少需要保留一种已启用的输入语言。",
+                    )
+                } else if input_lang == OskInputLanguage::ZhCnPinyin {
+                    bi(
+                        "Local-only Chinese Pinyin IME (zero cloud keystroke telemetry).",
+                        "纯本地中文拼音输入法（绝不上传任何按键数据）。",
+                    )
+                } else {
+                    ""
+                };
+                out.push(toggle_enabled(
+                    format!("osk-lang-{}", input_lang.bcp47()),
+                    input_lang.display_name(lang),
+                    note,
+                    enabled_now,
+                    !is_last_enabled,
+                    act(move |bp, _, ctx| {
+                        if bp.settings.osk_prefs.toggle_language(input_lang) {
+                            let _ = bp.settings.osk_prefs.save_to_disk();
+                            let updated = bp.settings.osk_prefs.clone();
+                            ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), updated));
+                        }
+                    }),
+                ));
+            }
+            out
+        }
+        GAME_RECORDING => {
+            let mgr = bp
+                .settings
+                .recording_mgr
+                .get_or_insert_with(recording::RecordingManager::load_or_default);
+            let cfg = mgr.config().clone();
+            let unavailable = matches!(mgr.state(), recording::RecordingState::Unavailable { .. });
+            let mode_idx = RECORDING_MODES
+                .iter()
+                .position(|&m| m == cfg.mode)
+                .unwrap_or(0);
+            let qual_idx = RECORDING_QUALITIES
+                .iter()
+                .position(|&q| q == cfg.quality)
+                .unwrap_or(1);
+            let buf_min = cfg.buffer_minutes.clamp(5, 120);
+            let buf_frac = f32::from(buf_min.saturating_sub(5)) / 115.0;
+            let storage_gb = cfg.max_storage_gb.clamp(1, 64);
+            let storage_frac = f32::from(storage_gb.saturating_sub(1)) / 63.0;
+
+            let mut out = Vec::new();
+            if unavailable {
+                out.push(Row::Info {
+                    label: t!("Game Recording").into(),
+                    value: t!("Recording backend unavailable on this device").into(),
+                });
+            }
+            out.extend([
+                choice(
+                    "rec-mode",
+                    t!("Recording mode"),
+                    bi(
+                        "Store clips strictly inside Aurora local storage (never touches Steam VDFs).",
+                        "录像片段仅保存在 Aurora 本地存储目录中（绝不修改 Steam VDF）。",
+                    ),
+                    recording_mode_label(cfg.mode).to_string(),
+                    mode_idx == 0,
+                    mode_idx + 1 >= RECORDING_MODES.len(),
+                    step_act(|bp, _, _, delta| {
+                        let mgr = bp
+                            .settings
+                            .recording_mgr
+                            .get_or_insert_with(recording::RecordingManager::load_or_default);
+                        let mut next_cfg = mgr.config().clone();
+                        next_cfg.mode = step_recording_mode(next_cfg.mode, delta);
+                        let _ = mgr.update_config(next_cfg);
+                    }),
+                ),
+                slider_choice(
+                    "rec-buffer-min",
+                    &t!("Ring buffer duration ({min} min)", min = buf_min),
+                    bi(
+                        "Rolling background capture length (5–120 min).",
+                        "后台循环缓冲录制时长（5–120 分钟）。",
+                    ),
+                    format!("{buf_min} min"),
+                    buf_min <= 5,
+                    buf_min >= 120,
+                    buf_frac,
+                    step_act(|bp, _, _, delta| {
+                        let mgr = bp
+                            .settings
+                            .recording_mgr
+                            .get_or_insert_with(recording::RecordingManager::load_or_default);
+                        let mut next_cfg = mgr.config().clone();
+                        next_cfg.buffer_minutes =
+                            step_recording_buffer_minutes(next_cfg.buffer_minutes, delta);
+                        let _ = mgr.update_config(next_cfg);
+                    }),
+                ),
+                choice(
+                    "rec-quality",
+                    t!("Recording quality"),
+                    bi(
+                        "Encoder bitrate preset for local H.264/HEVC clips.",
+                        "本地 H.264/HEVC 录像片段的编码画质预设。",
+                    ),
+                    recording_quality_label(cfg.quality).to_string(),
+                    qual_idx == 0,
+                    qual_idx + 1 >= RECORDING_QUALITIES.len(),
+                    step_act(|bp, _, _, delta| {
+                        let mgr = bp
+                            .settings
+                            .recording_mgr
+                            .get_or_insert_with(recording::RecordingManager::load_or_default);
+                        let mut next_cfg = mgr.config().clone();
+                        next_cfg.quality = step_recording_quality(next_cfg.quality, delta);
+                        let _ = mgr.update_config(next_cfg);
+                    }),
+                ),
+                slider_choice(
+                    "rec-max-storage",
+                    &t!("Max local recording storage ({gb} GB)", gb = storage_gb),
+                    bi(
+                        "Automatically prune oldest local clips when quota is exceeded (1–64 GB).",
+                        "超过本地存储上限时自动清理最早的录像片段（1–64 GB）。",
+                    ),
+                    format!("{storage_gb} GB"),
+                    storage_gb <= 1,
+                    storage_gb >= 64,
+                    storage_frac,
+                    step_act(|bp, _, _, delta| {
+                        let mgr = bp
+                            .settings
+                            .recording_mgr
+                            .get_or_insert_with(recording::RecordingManager::load_or_default);
+                        let mut next_cfg = mgr.config().clone();
+                        next_cfg.max_storage_gb =
+                            step_recording_storage_gb(next_cfg.max_storage_gb, delta);
+                        let _ = mgr.update_config(next_cfg);
+                    }),
+                ),
+            ]);
+            out
+        }
         _ => {
             let lang = i18n::language();
             let langs = i18n::Lang::ALL;
@@ -4010,7 +4630,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     step_act(|_, f, _, delta| {
                         let next = {
                             let flags = f.app.shared_flags();
-                            let mut l = flags.lock().unwrap();
+                            let mut l = flags.lock().unwrap_or_else(|e| e.into_inner());
                             l.scroll_speed = step_scroll_speed(l.scroll_speed, delta);
                             l.scroll_speed
                         };
@@ -4025,7 +4645,7 @@ fn rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
                     act(|_, f, _| {
                         let next = {
                             let flags = f.app.shared_flags();
-                            let mut l = flags.lock().unwrap();
+                            let mut l = flags.lock().unwrap_or_else(|e| e.into_inner());
                             l.smooth_scroll = !l.smooth_scroll;
                             l.smooth_scroll
                         };
@@ -4237,68 +4857,15 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         }
         let on = bp.settings.section == i;
         if steam_skin {
-            let steam_cat = match i {
-                GENERAL => Some(steam_skin_settings::SteamSettingsCategory::General),
-                DOWNLOADS => Some(steam_skin_settings::SteamSettingsCategory::Downloads),
-                STORAGE => Some(steam_skin_settings::SteamSettingsCategory::Storage),
-                NOTIFICATIONS => Some(steam_skin_settings::SteamSettingsCategory::Notifications),
-                CONTROLLER => Some(steam_skin_settings::SteamSettingsCategory::Controller),
-                APPEARANCE => Some(steam_skin_settings::SteamSettingsCategory::Customization),
-                SYSTEM => Some(steam_skin_settings::SteamSettingsCategory::System),
-                DISPLAY => Some(steam_skin_settings::SteamSettingsCategory::Display),
-                AUDIO => Some(steam_skin_settings::SteamSettingsCategory::Audio),
-                BLUETOOTH => Some(steam_skin_settings::SteamSettingsCategory::Bluetooth),
-                INTERNET => Some(steam_skin_settings::SteamSettingsCategory::Internet),
-                SECURITY => Some(steam_skin_settings::SteamSettingsCategory::SecurityAndFamily),
-                _ => None,
-            };
-            if let Some(cat) = steam_cat {
-                steam_skin_settings::paint_settings_rail_row(
-                    &np,
-                    r,
-                    cat,
-                    i18n::language(),
-                    on,
-                    hit.focused,
-                );
-            } else {
-                let rounding = CornerRadius::same(4);
-                if hit.focused {
-                    np.rect_filled(r, rounding, steam_skin_settings::COLOR_FOCUS_PILL);
-                    np.rect_stroke(
-                        r,
-                        rounding,
-                        Stroke::new(1.5, steam_skin_settings::COLOR_ACCENT),
-                        StrokeKind::Inside,
-                    );
-                } else if on {
-                    np.rect_filled(r, rounding, steam_skin_settings::COLOR_RAIL_ACTIVE_IDLE);
-                    let bar = Rect::from_min_size(
-                        pos2(r.left() + 2.0, r.top() + 8.0 * s),
-                        vec2(3.0, (r.height() - 16.0 * s).max(0.0)),
-                    );
-                    if bar.height() > 0.0 {
-                        np.rect_filled(bar, CornerRadius::same(2), steam_skin_settings::COLOR_ACCENT);
-                    }
-                }
-                let (icon_c, text_c) = if hit.focused {
-                    (steam_skin_settings::COLOR_FOCUS_TEXT, steam_skin_settings::COLOR_FOCUS_TEXT)
-                } else if on {
-                    (steam_skin_settings::COLOR_ACCENT, steam_skin_settings::COLOR_TEXT_PRIMARY)
-                } else {
-                    (steam_skin_settings::COLOR_TEXT_SECONDARY, steam_skin_settings::COLOR_TEXT_PRIMARY)
-                };
-                np.text(pos2(r.left() + 26.0 * s, r.center().y), Align2::CENTER_CENTER, *icon, w::font(20.0 * s), icon_c);
-                paint::line(
-                    &np,
-                    pos2(r.left() + 50.0 * s, r.center().y),
-                    Align2::LEFT_CENTER,
-                    label,
-                    if hit.focused || on { w::font_semibold(18.0 * s) } else { w::font(18.0 * s) },
-                    text_c,
-                    (r.width() - 60.0 * s).max(40.0),
-                );
-            }
+            let cat = section_to_steam_category(i);
+            steam_skin_settings::paint_settings_rail_row(
+                &np,
+                r,
+                cat,
+                i18n::language(),
+                on,
+                hit.focused,
+            );
         } else {
             let fill = if on {
                 f.t.accent.gamma_multiply(0.32 + 0.2 * hit.glow)
@@ -4386,18 +4953,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
             *reveal = Some(bounds);
         }
         if steam_skin {
-            let rounding = CornerRadius::same(4);
-            if hit.focused {
-                q.rect_filled(r, rounding, steam_skin_settings::COLOR_FOCUS_PILL);
-                q.rect_stroke(
-                    r,
-                    rounding,
-                    Stroke::new(1.5, steam_skin_settings::COLOR_ACCENT),
-                    StrokeKind::Inside,
-                );
-            } else {
-                q.rect_filled(r, rounding, steam_skin_settings::COLOR_ROW_SURFACE);
-            }
+            steam_skin_widgets::paint_sp_settings_row_bg(&q, r, hit.focused, s);
             (id, hit, r)
         } else {
             let shown = if reduced_motion { r } else { paint::grow(r, 1.0 + 0.01 * hit.glow) };
@@ -4446,18 +5002,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     first_row.get_or_insert(bounds);
                     let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
                     if steam_skin {
-                        let rounding = CornerRadius::same(4);
-                        if hit.focused {
-                            q.rect_filled(r, rounding, steam_skin_settings::COLOR_FOCUS_PILL);
-                            q.rect_stroke(
-                                r,
-                                rounding,
-                                Stroke::new(1.5, steam_skin_settings::COLOR_ACCENT),
-                                StrokeKind::Inside,
-                            );
-                        } else {
-                            q.rect_filled(r, rounding, steam_skin_settings::COLOR_ROW_SURFACE);
-                        }
+                        steam_skin_widgets::paint_sp_settings_row_bg(&q, r, hit.focused, s);
                         if hit.focused != predicted_focus {
                             text_col = if hit.focused {
                                 steam_skin_settings::COLOR_FOCUS_TEXT
@@ -4625,31 +5170,24 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 }
                 let text_x = shown.left() + 24.0 * s;
                 let right = shown.right() - 24.0 * s;
-                let switch_secs = if reduced_motion { 0.0 } else { 0.14 };
-                let k = child.ctx().animate_bool_with_time(id.with("switch"), on, switch_secs);
                 let track = Rect::from_center_size(pos2(right - 34.0 * s, shown.center().y), vec2(68.0 * s, 36.0 * s));
-                let fill = if steam_skin {
-                    let off_track = if hit.focused {
-                        steam_skin_settings::COLOR_DIVIDER
-                    } else {
-                        Color32::from_rgb(0x48, 0x50, 0x5e)
-                    };
-                    if enabled {
-                        w::mix(off_track, steam_skin_settings::COLOR_ACCENT, k)
-                    } else {
-                        off_track.gamma_multiply(0.5)
-                    }
-                } else if enabled {
-                    w::mix(f.t.raised, f.t.accent, k)
+                if steam_skin {
+                    steam_skin_widgets::paint_sp_toggle_pill(&q, track, on && enabled, hit.focused, s);
                 } else {
-                    f.t.raised.gamma_multiply(0.5)
-                };
-                q.rect_filled(track, paint::radius(18.0 * s), fill);
-                q.circle_filled(
-                    pos2(track.left() + 18.0 * s + k * 32.0 * s, track.center().y),
-                    13.0 * s,
-                    if enabled { Color32::WHITE } else { f.t.text_faint },
-                );
+                    let switch_secs = if reduced_motion { 0.0 } else { 0.14 };
+                    let k = child.ctx().animate_bool_with_time(id.with("switch"), on, switch_secs);
+                    let fill = if enabled {
+                        w::mix(f.t.raised, f.t.accent, k)
+                    } else {
+                        f.t.raised.gamma_multiply(0.5)
+                    };
+                    q.rect_filled(track, paint::radius(18.0 * s), fill);
+                    q.circle_filled(
+                        pos2(track.left() + 18.0 * s + k * 32.0 * s, track.center().y),
+                        13.0 * s,
+                        if enabled { Color32::WHITE } else { f.t.text_faint },
+                    );
+                }
                 let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| 6.0 * s + g.size().y);
                 let label_y = shown.center().y - total_h * 0.5;
                 q.galley(pos2(text_x, label_y), label_g, label_col);
@@ -4664,7 +5202,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                     }
                 }
             }
-            Row::Choice { key, label, note, value, at_start, at_end, step } => {
+            Row::Choice { key, label, note, value, at_start, at_end, slider_fraction, step } => {
                 let predicted_focus =
                     steam_skin && bp.focus.current == Some(Id::unique(("bp-set-row", section, key.as_str())));
                 let choice_colors = |focused: bool| -> (Color32, Color32, Color32, Color32) {
@@ -4692,7 +5230,13 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let val_max = choice_value_max_width(width, s);
                 let mut val_g = layout_wrapped(&q, &value, w::font_medium(22.0 * s), val_col, val_max, 1);
                 let val_w = val_g.size().x.min(val_max);
-                let controls_w = 10.0 * s + 18.0 * s + val_w + 18.0 * s + 18.0 * s;
+                let slider_w = if steam_skin && slider_fraction.is_some() {
+                    (120.0 * s).min((width * 0.22).max(64.0 * s))
+                } else {
+                    0.0
+                };
+                let slider_reserve = if slider_w > 0.0 { slider_w + 18.0 * s } else { 0.0 };
+                let controls_w = 10.0 * s + 18.0 * s + val_w + 18.0 * s + 18.0 * s + slider_reserve;
                 let room = (width - 48.0 * s - controls_w).max(100.0 * s);
                 let mut label_g = layout_wrapped(&q, &label, w::font_semibold(22.0 * s), label_col, room, 2);
                 let mut note_g = (!note.is_empty()).then(|| layout_wrapped(&q, &note, w::font(17.5 * s), note_col, room, 3));
@@ -4727,6 +5271,18 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
                 let left_arrow = pos2(left_arrow_x, shown.center().y);
                 let left_col = if at_start { faint_col } else { val_col };
                 q.text(left_arrow, Align2::CENTER_CENTER, icons::CARET_LEFT, w::font(20.0 * s), left_col);
+
+                if steam_skin && let Some(frac) = slider_fraction && slider_w >= 36.0 * s {
+                    let slider_right = left_hit.left() - 10.0 * s;
+                    let slider_left = slider_right - slider_w;
+                    if slider_left > text_x + 40.0 * s {
+                        let slider_rect = Rect::from_center_size(
+                            pos2((slider_left + slider_right) * 0.5, shown.center().y),
+                            vec2(slider_w, 28.0 * s),
+                        );
+                        steam_skin_widgets::paint_sp_slider_track(&q, slider_rect, frac, hit.focused, s);
+                    }
+                }
 
                 // Pointer/touch clicks on the symmetric >= 46*s arrow targets step backward/forward directly.
                 let left_clicked = child
@@ -5357,5 +5913,82 @@ mod tests {
         let badge = mount.format_drive_health_badge(hardware_info::DisplayLocale::En);
         assert!(badge.contains("Healthy"));
         assert!(badge.contains("btrfs"));
+    }
+
+    #[test]
+    fn keyboard_and_game_recording_sections_map_to_steam_categories() {
+        let s = sections();
+        assert_eq!(s[KEYBOARD].1, t!("Keyboard"));
+        assert_eq!(s[GAME_RECORDING].1, t!("Game Recording"));
+
+        use steam_skin_settings::SteamSettingsCategory as C;
+        assert_eq!(section_to_steam_category(GENERAL), C::General);
+        assert_eq!(section_to_steam_category(LIBRARY), C::Library);
+        assert_eq!(section_to_steam_category(OVERLAY), C::Overlay);
+        assert_eq!(section_to_steam_category(ACCOUNT), C::Account);
+        assert_eq!(section_to_steam_category(POWER), C::Power);
+        assert_eq!(section_to_steam_category(SECURITY), C::Security);
+        assert_eq!(section_to_steam_category(KEYBOARD), C::Keyboard);
+        assert_eq!(section_to_steam_category(GAME_RECORDING), C::GameRecording);
+        #[cfg(target_os = "linux")]
+        assert_eq!(section_to_steam_category(COMPATIBILITY), C::Compatibility);
+    }
+
+    #[test]
+    fn keyboard_settings_state_transitions_clamp_and_preserve_languages() {
+        assert_eq!(step_osk_theme(OskThemePreset::SteamDeckDefault, 1), OskThemePreset::NightShift);
+        assert_eq!(step_osk_theme(OskThemePreset::OdinDark, 2), OskThemePreset::SteamDeckDefault);
+        assert_eq!(step_osk_position(OskPositionMode::AutoAvoidFocus, 1), OskPositionMode::DockBottom);
+        assert_eq!(step_osk_position(OskPositionMode::DockTop, 2), OskPositionMode::AutoAvoidFocus);
+
+        assert_eq!(step_osk_scale_pct(75, -1), 75);
+        assert_eq!(step_osk_scale_pct(100, 1), 105);
+        assert_eq!(step_osk_scale_pct(125, 1), 125);
+        assert_eq!(step_osk_opacity_pct(60, -1), 60);
+        assert_eq!(step_osk_opacity_pct(90, 1), 95);
+        assert_eq!(step_osk_opacity_pct(100, 1), 100);
+        assert_eq!(step_osk_trackpad_sensitivity_pct(50, -1), 50);
+        assert_eq!(step_osk_trackpad_sensitivity_pct(100, 1), 125);
+        assert_eq!(step_osk_trackpad_sensitivity_pct(200, 1), 200);
+
+        let mut prefs = OskPreferences::default();
+        assert!(prefs.toggle_language(OskInputLanguage::RuRu));
+        assert!(prefs.enabled_languages.contains(&OskInputLanguage::RuRu));
+        assert!(prefs.toggle_language(OskInputLanguage::RuRu));
+        assert!(!prefs.enabled_languages.contains(&OskInputLanguage::RuRu));
+        assert!(prefs.toggle_language(OskInputLanguage::EnUsQwerty));
+        // Final remaining language cannot be disabled.
+        assert!(!prefs.toggle_language(OskInputLanguage::ZhCnPinyin));
+        assert_eq!(prefs.enabled_languages, vec![OskInputLanguage::ZhCnPinyin]);
+    }
+
+    #[test]
+    fn game_recording_and_charge_limit_state_transitions_clamp_cleanly() {
+        use recording::{RecordingMode, RecordingQuality};
+        assert_eq!(step_recording_mode(RecordingMode::Off, 1), RecordingMode::Manual);
+        assert_eq!(step_recording_mode(RecordingMode::Manual, 1), RecordingMode::Background);
+        assert_eq!(step_recording_mode(RecordingMode::Background, 1), RecordingMode::Background);
+        assert_eq!(step_recording_mode(RecordingMode::Background, 2), RecordingMode::Off);
+        assert_eq!(recording_mode_label(RecordingMode::Off), t!("Off"));
+        assert_eq!(recording_mode_label(RecordingMode::Manual), t!("Manual recording"));
+        assert_eq!(recording_mode_label(RecordingMode::Background), t!("Background recording"));
+
+        assert_eq!(step_recording_quality(RecordingQuality::Low, 1), RecordingQuality::Medium);
+        assert_eq!(step_recording_quality(RecordingQuality::Medium, 1), RecordingQuality::High);
+        assert_eq!(step_recording_quality(RecordingQuality::High, 2), RecordingQuality::Low);
+        assert_eq!(recording_quality_label(RecordingQuality::Low), t!("Low"));
+        assert_eq!(recording_quality_label(RecordingQuality::Medium), t!("Normal"));
+        assert_eq!(recording_quality_label(RecordingQuality::High), t!("High"));
+
+        assert_eq!(step_recording_buffer_minutes(5, -1), 5);
+        assert_eq!(step_recording_buffer_minutes(30, 1), 45);
+        assert_eq!(step_recording_buffer_minutes(120, 1), 120);
+        assert_eq!(step_recording_storage_gb(1, -1), 1);
+        assert_eq!(step_recording_storage_gb(16, 1), 32);
+        assert_eq!(step_recording_storage_gb(64, 1), 64);
+
+        assert_eq!(step_charge_limit_pct(60, -1), 60);
+        assert_eq!(step_charge_limit_pct(80, 1), 85);
+        assert_eq!(step_charge_limit_pct(100, 1), 100);
     }
 }

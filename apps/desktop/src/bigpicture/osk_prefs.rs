@@ -9,6 +9,8 @@
 #![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::{Path, PathBuf};
 
 /// Minimum allowed OSK scale percentage.
 pub const SCALE_PCT_MIN: u8 = 75;
@@ -23,6 +25,18 @@ pub const OPACITY_PCT_MIN: u8 = 60;
 pub const OPACITY_PCT_MAX: u8 = 100;
 /// Default OSK opacity percentage.
 pub const DEFAULT_OPACITY_PCT: u8 = 92;
+
+/// Minimum allowed dual-trackpad typing sensitivity percentage.
+pub const TRACKPAD_SENSITIVITY_MIN: u8 = 50;
+/// Maximum allowed dual-trackpad typing sensitivity percentage.
+pub const TRACKPAD_SENSITIVITY_MAX: u8 = 200;
+/// Default dual-trackpad typing sensitivity percentage.
+pub const DEFAULT_TRACKPAD_SENSITIVITY_PCT: u8 = 100;
+
+/// Filename under `$XDG_CONFIG_HOME/aurora/` for OSK preferences persistence.
+pub const OSK_PREFS_FILENAME: &str = "osk_prefs.json";
+/// Maximum size in bytes accepted when loading `osk_prefs.json`.
+const MAX_PREFS_FILE_BYTES: u64 = 64 * 1024;
 
 /// Minimum allowed key repeat initial delay in milliseconds.
 pub const KEY_REPEAT_DELAY_MS_MIN: u16 = 200;
@@ -233,6 +247,8 @@ pub struct OskPreferences {
     pub scale_pct: u8,
     pub opacity_pct: u8,
     pub dual_thumb_mode: bool,
+    pub trackpad_sensitivity_pct: u8,
+    pub key_hover_haptics: bool,
     pub key_repeat_delay_ms: u16,
     pub key_repeat_interval_ms: u16,
     pub enabled_languages: Vec<OskInputLanguage>,
@@ -250,6 +266,8 @@ impl Default for OskPreferences {
             scale_pct: DEFAULT_SCALE_PCT,
             opacity_pct: DEFAULT_OPACITY_PCT,
             dual_thumb_mode: false,
+            trackpad_sensitivity_pct: DEFAULT_TRACKPAD_SENSITIVITY_PCT,
+            key_hover_haptics: true,
             key_repeat_delay_ms: DEFAULT_KEY_REPEAT_DELAY_MS,
             key_repeat_interval_ms: DEFAULT_KEY_REPEAT_INTERVAL_MS,
             enabled_languages: Self::default_enabled_languages(),
@@ -270,6 +288,9 @@ impl OskPreferences {
     pub fn sanitize(&mut self) {
         self.scale_pct = self.scale_pct.clamp(SCALE_PCT_MIN, SCALE_PCT_MAX);
         self.opacity_pct = self.opacity_pct.clamp(OPACITY_PCT_MIN, OPACITY_PCT_MAX);
+        self.trackpad_sensitivity_pct = self
+            .trackpad_sensitivity_pct
+            .clamp(TRACKPAD_SENSITIVITY_MIN, TRACKPAD_SENSITIVITY_MAX);
         self.key_repeat_delay_ms = self
             .key_repeat_delay_ms
             .clamp(KEY_REPEAT_DELAY_MS_MIN, KEY_REPEAT_DELAY_MS_MAX);
@@ -311,6 +332,12 @@ impl OskPreferences {
     /// Set OSK opacity percentage, clamped to `60..=100`.
     pub fn set_opacity_pct(&mut self, pct: u8) {
         self.opacity_pct = pct.clamp(OPACITY_PCT_MIN, OPACITY_PCT_MAX);
+    }
+
+    /// Set dual-trackpad sensitivity percentage, clamped to `50..=200`.
+    pub fn set_trackpad_sensitivity_pct(&mut self, pct: u8) {
+        self.trackpad_sensitivity_pct =
+            pct.clamp(TRACKPAD_SENSITIVITY_MIN, TRACKPAD_SENSITIVITY_MAX);
     }
 
     /// Set key repeat initial delay in milliseconds, clamped to `200..=800`.
@@ -357,6 +384,18 @@ impl OskPreferences {
             self.active_language = self.enabled_languages[0];
         }
         true
+    }
+
+    /// Toggle an input language on or off, refusing to disable the final remaining language.
+    /// Returns `true` if the language list was modified.
+    pub fn toggle_language(&mut self, lang: OskInputLanguage) -> bool {
+        self.ensure_valid_languages();
+        if self.enabled_languages.contains(&lang) {
+            self.disable_language(lang)
+        } else {
+            self.enable_language(lang);
+            true
+        }
     }
 
     /// Replace the enabled language list, deduplicating and guaranteeing at least 1 language.
@@ -425,6 +464,76 @@ impl OskPreferences {
     /// Deserialize preferences from JSON and sanitize, returning any parse error.
     pub fn try_from_json(raw: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str::<Self>(raw).map(Self::sanitized)
+    }
+
+    /// Default Aurora-owned persistence path (`$XDG_CONFIG_HOME/aurora/osk_prefs.json`
+    /// on Linux/macOS, `%APPDATA%\aurora\osk_prefs.json` on Windows). Never touches Steam VDFs.
+    pub fn default_store_path() -> Option<PathBuf> {
+        #[cfg(target_os = "windows")]
+        {
+            std::env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(|dir| PathBuf::from(dir).join("aurora").join(OSK_PREFS_FILENAME))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Some(cfg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+                return Some(PathBuf::from(cfg).join("aurora").join(OSK_PREFS_FILENAME));
+            }
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| {
+                    PathBuf::from(home)
+                        .join(".config")
+                        .join("aurora")
+                        .join(OSK_PREFS_FILENAME)
+                })
+        }
+    }
+
+    /// Load preferences from `path`, falling back to defaults on missing, oversized,
+    /// symlinked, or malformed files.
+    pub fn load_from_path(path: &Path) -> Self {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return Self::default();
+        };
+        if !meta.file_type().is_file() || meta.len() > MAX_PREFS_FILE_BYTES {
+            return Self::default();
+        }
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|raw| Self::from_json(&raw))
+            .unwrap_or_default()
+    }
+
+    /// Atomically persist sanitized preferences to `path` via a sibling temp file + rename.
+    pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = self
+            .to_json()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, path)
+    }
+
+    /// Load OSK preferences from [`Self::default_store_path()`], or return defaults.
+    pub fn load_or_default() -> Self {
+        Self::default_store_path()
+            .map(|path| Self::load_from_path(&path))
+            .unwrap_or_default()
+    }
+
+    /// Atomically persist OSK preferences to [`Self::default_store_path()`].
+    pub fn save_to_disk(&self) -> io::Result<()> {
+        let path = Self::default_store_path().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "no Aurora config directory available")
+        })?;
+        self.save_to_path(&path)
     }
 }
 
@@ -606,6 +715,8 @@ mod tests {
             scale_pct: 115,
             opacity_pct: 85,
             dual_thumb_mode: true,
+            trackpad_sensitivity_pct: 140,
+            key_hover_haptics: false,
             key_repeat_delay_ms: 320,
             key_repeat_interval_ms: 45,
             enabled_languages: vec![
@@ -655,6 +766,44 @@ mod tests {
         );
         assert_eq!(OskPreferences::from_json(""), OskPreferences::default());
         assert!(OskPreferences::try_from_json("{bad").is_err());
+    }
+
+    #[test]
+    fn disk_atomic_persistence_round_trip_clamping_and_fallback() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("aurora-osk-prefs-test-{unique}"));
+        let path = dir.join(OSK_PREFS_FILENAME);
+
+        // Missing file falls back safely to defaults.
+        assert_eq!(OskPreferences::load_from_path(&path), OskPreferences::default());
+
+        let mut prefs = OskPreferences::default();
+        prefs.theme = OskThemePreset::NightShift;
+        prefs.position = OskPositionMode::DockBottom;
+        prefs.set_scale_pct(150); // clamps to 125
+        prefs.set_opacity_pct(30); // clamps to 60
+        prefs.set_trackpad_sensitivity_pct(240); // clamps to 200
+        prefs.key_hover_haptics = false;
+        assert!(prefs.toggle_language(OskInputLanguage::RuRu));
+        assert!(prefs.enabled_languages.contains(&OskInputLanguage::RuRu));
+
+        prefs.save_to_path(&path).expect("atomic save osk_prefs.json");
+        let loaded = OskPreferences::load_from_path(&path);
+        assert_eq!(loaded, prefs);
+        assert_eq!(loaded.scale_pct, SCALE_PCT_MAX);
+        assert_eq!(loaded.opacity_pct, OPACITY_PCT_MIN);
+        assert_eq!(loaded.trackpad_sensitivity_pct, TRACKPAD_SENSITIVITY_MAX);
+        assert!(!loaded.key_hover_haptics);
+        assert!(!path.with_extension("json.tmp").exists());
+
+        // Corrupt file on disk falls back cleanly to defaults.
+        std::fs::write(&path, "{not valid json").expect("write corrupt json");
+        assert_eq!(OskPreferences::load_from_path(&path), OskPreferences::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
