@@ -1893,7 +1893,12 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         match event {
             PadEvent::Connected(n) => bp.controllers_connected(n),
             PadEvent::GuideChordSheet(shown) => {
-                bp.guide_chord_sheet = shown && focused && bp.active && !bp.in_game() && !show_window;
+                if shown && focused && bp.active && !bp.in_game() && !show_window {
+                    bp.device = Device::Pad;
+                    bp.guide_chord_sheet = true;
+                } else {
+                    bp.guide_chord_sheet = false;
+                }
             }
             // Guide raised a different input surface. Keep connection changes,
             // but do not deliver the desktop batch to its first tile or modal.

@@ -2870,13 +2870,6 @@ fn content(
                     }
                 }
             }
-            if steam_skin && app.overlay.show_chord_sheet {
-                let _ = crate::bigpicture::steam_skin_overlay::paint_chord_sheet(
-                    ui.painter(),
-                    ui.max_rect(),
-                    1.0,
-                );
-            }
         }
     });
     let in_game_renderer = capture.is_some();
@@ -2910,6 +2903,22 @@ fn content(
     if active && app.overlay.open {
         crate::builtin::group_chat::modals(&ctx, chrome_t, &app.state, &app.client, &mut app.overlay.group_ui);
         crate::builtin::chat_render::show_lightbox(&ctx, chrome_t);
+        if steam_skin && app.overlay.show_chord_sheet {
+            let full = ctx.content_rect();
+            egui::Area::new(egui::Id::new("overlay-steam-chord-sheet"))
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .fixed_pos(full.min)
+                .default_size(full.size())
+                .constrain(false)
+                .show(&ctx, |ui| {
+                    let _ = crate::bigpicture::steam_skin_overlay::paint_chord_sheet(
+                        ui.painter(),
+                        full,
+                        1.0,
+                    );
+                });
+        }
     }
     if active && ctx.embed_viewports() {
         software_cursor(&ctx);
@@ -3120,7 +3129,8 @@ fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme, steam_skin: bool) {
             app.overlay.show_chord_sheet = !app.overlay.show_chord_sheet;
         }
     }
-    if right.width() < 128.0 {
+    let min_clock_w = if steam_skin { 172.0 } else { 128.0 };
+    if right.width() < min_clock_w {
         return;
     }
     r.add_space(10.0);

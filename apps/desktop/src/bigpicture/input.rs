@@ -907,6 +907,8 @@ impl HeldDirections {
                 let _ = self.chords.on_button(GamepadButton::B, pressed, now_ms);
                 if pressed {
                     self.guide_b_deadline = Some(now + Duration::from_millis(DEFAULT_FORCE_CLOSE_HOLD_MS));
+                    self.guide_sheet_deadline = None;
+                    self.guide_sheet_shown = false;
                 } else {
                     self.guide_b_deadline = None;
                 }
@@ -2615,6 +2617,42 @@ mod tests {
             &mut out,
             false,
         );
+    }
+
+    #[test]
+    fn hold_guide_b_force_quit_never_flashes_chord_sheet() {
+        let mut held = HeldDirections::default();
+        let mut out = Vec::new();
+
+        // Press Guide, then press B to begin a sustained ForceQuitPrompt hold.
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ..Default::default() },
+            &mut out,
+            false,
+        );
+        let sheet_deadline = held.guide_sheet_deadline.expect("Guide press arms chord sheet deadline");
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE | BTN_B, ..Default::default() },
+            &mut out,
+            false,
+        );
+        assert!(out.is_empty());
+        assert_eq!(held.guide_sheet_deadline, None, "Guide+B press must cancel pending chord sheet deadline");
+        assert!(!held.guide_sheet_shown, "Guide+B press must not show chord sheet");
+        assert!(!held.guide_chorded, "Guide+B initial press must not mark guide_chorded before ForceQuitPrompt");
+
+        let force_quit_deadline = held.guide_b_deadline.expect("Guide+B press arms force-quit deadline");
+        // Crossing 550ms (CHORD_SHEET_HOLD_DELAY) while holding Guide+B must never flash the chord sheet.
+        let before_force_quit = (sheet_deadline + Duration::from_millis(50))
+            .min(force_quit_deadline - Duration::from_millis(1));
+        assert!(held.due_chords(before_force_quit).is_empty());
+        assert!(!held.guide_sheet_shown, "crossing 550ms during Guide+B hold must never activate chord sheet");
+
+        // Completing the sustained hold fires ForceQuitPrompt without ever showing the chord sheet.
+        let fired = held.due_chords(force_quit_deadline + Duration::from_millis(10));
+        assert_eq!(fired, [Press::ForceQuitPrompt]);
+        assert!(!held.guide_sheet_shown);
+        assert!(held.guide_chorded);
     }
 }
 
