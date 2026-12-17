@@ -80,15 +80,89 @@ impl AudioDeviceKind {
 }
 
 /// Active Bluetooth audio codec negotiated by PipeWire / BlueZ5.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BluetoothAudioCodec {
     Sbc,
     Aac,
     AptX,
     AptXAdaptive,
     Ldac,
+    #[default]
     Unknown,
+}
+
+impl BluetoothAudioCodec {
+    /// Human-readable codec label for Settings -> Audio / Bluetooth.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sbc => "SBC",
+            Self::Aac => "AAC",
+            Self::AptX => "aptX",
+            Self::AptXAdaptive => "aptX Adaptive",
+            Self::Ldac => "LDAC",
+            Self::Unknown => "Unknown",
+        }
+    }
+
+    /// Parse a PipeWire / BlueZ5 codec string or profile name into [`BluetoothAudioCodec`].
+    #[cfg(any(test, target_os = "linux"))]
+    pub fn parse(raw: &str) -> Self {
+        let low = raw.trim().to_ascii_lowercase();
+        if low.contains("ldac") {
+            Self::Ldac
+        } else if low.contains("aptx_adaptive")
+            || low.contains("aptx-adaptive")
+            || low.contains("aptx adaptive")
+        {
+            Self::AptXAdaptive
+        } else if low.contains("aptx") {
+            Self::AptX
+        } else if low.contains("aac") {
+            Self::Aac
+        } else if low.contains("sbc") || low.contains("msbc") || low.contains("cvsd") {
+            Self::Sbc
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// Available PipeWire / PulseAudio profile on a Bluetooth audio card (`A2DP` vs `HFP/HSP`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BluetoothAudioCardProfileOption {
+    pub name: String,
+    pub description: String,
+    pub available: bool,
+    pub is_a2dp: bool,
+    pub is_headset: bool,
+}
+
+/// Active Bluetooth audio card codec & profile state parsed from `pactl list cards`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BluetoothAudioCardInfo {
+    pub card_name: String,
+    pub device_name: String,
+    pub active_profile: String,
+    pub active_codec: BluetoothAudioCodec,
+    pub profiles: Vec<BluetoothAudioCardProfileOption>,
+}
+
+impl BluetoothAudioCardInfo {
+    /// Short localized summary of the active profile mode (`A2DP` vs `HFP/HSP`).
+    pub fn active_mode_label(&self, zh_cn: bool) -> &'static str {
+        let low = self.active_profile.to_ascii_lowercase();
+        if low.contains("a2dp") {
+            if zh_cn { "高音质 (A2DP)" } else { "High Fidelity (A2DP)" }
+        } else if low.contains("headset") || low.contains("hfp") || low.contains("hsp") {
+            if zh_cn { "通话耳机 (HFP/HSP)" } else { "Handsfree (HFP/HSP)" }
+        } else if low == "off" {
+            if zh_cn { "已关闭" } else { "Off" }
+        } else if zh_cn {
+            "默认配置"
+        } else {
+            "Default"
+        }
+    }
 }
 
 /// Output sink exposed in Settings -> Audio and the Quick Access Menu.
@@ -556,13 +630,13 @@ pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
     streams
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(any(test, target_os = "linux"))]
 struct PactlBlock<'a> {
     header_id: &'a str,
     body: &'a str,
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(any(test, target_os = "linux"))]
 fn split_pactl_blocks<'a>(raw: &'a str, prefix: &str) -> Vec<PactlBlock<'a>> {
     let mut starts: Vec<(usize, &'a str, usize)> = Vec::new();
     let mut offset = 0usize;
@@ -590,7 +664,7 @@ fn split_pactl_blocks<'a>(raw: &'a str, prefix: &str) -> Vec<PactlBlock<'a>> {
     blocks
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(any(test, target_os = "linux"))]
 fn parse_pactl_property_line(trimmed: &str) -> Option<(&str, &str)> {
     let (key, val) = trimmed.split_once('=')?;
     let key = key.trim();
@@ -800,6 +874,140 @@ pub fn set_source_gain_clamped(
     Ok(ArgvCommand {
         program: "pactl".into(),
         args: vec!["set-source-volume".into(), id.into(), format!("{clamped}%")],
+    })
+}
+
+/// Parse `pactl list cards` output for Bluetooth (`bluez_card.*`) audio cards,
+/// extracting the negotiated codec (`SBC`/`AAC`/`aptX`/`LDAC`) and selectable
+/// `A2DP` / `HFP/HSP` profiles.
+#[cfg(any(test, target_os = "linux"))]
+pub fn parse_pactl_list_cards_bluetooth(raw: &str) -> Vec<BluetoothAudioCardInfo> {
+    let mut cards = Vec::new();
+    for block in split_pactl_blocks(raw, "Card #") {
+        let card_idx = block.header_id.trim();
+        if card_idx.is_empty() || !card_idx.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let mut card_name = String::new();
+        let mut device_name = String::new();
+        let mut alias = String::new();
+        let mut active_profile = String::new();
+        let mut prop_codec = String::new();
+        let mut profiles: Vec<BluetoothAudioCardProfileOption> = Vec::new();
+        let mut in_properties = false;
+        let mut in_profiles = false;
+
+        for line in block.body.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                in_properties = false;
+                in_profiles = false;
+                continue;
+            }
+            if trimmed == "Properties:" {
+                in_properties = true;
+                in_profiles = false;
+                continue;
+            }
+            if trimmed == "Profiles:" {
+                in_profiles = true;
+                in_properties = false;
+                continue;
+            }
+            if trimmed == "Ports:" || trimmed.starts_with("Active Profile:") {
+                in_profiles = false;
+                in_properties = false;
+            }
+            if let Some(val) = trimmed.strip_prefix("Name:") {
+                card_name = val.trim().to_owned();
+                continue;
+            }
+            if let Some(val) = trimmed.strip_prefix("Active Profile:") {
+                active_profile = val.trim().to_owned();
+                continue;
+            }
+            if in_properties {
+                if let Some((k, v)) = parse_pactl_property_line(trimmed) {
+                    match k {
+                        "device.description" => device_name = v.to_owned(),
+                        "api.bluez5.alias" | "device.alias" => alias = v.to_owned(),
+                        "api.bluez5.codec" => prop_codec = v.to_owned(),
+                        _ => {}
+                    }
+                    continue;
+                }
+                if !line.starts_with("\t\t") && !line.starts_with("        ") {
+                    in_properties = false;
+                }
+            }
+            if in_profiles {
+                if let Some((prof_name, desc_part)) = trimmed.split_once(':') {
+                    let pname = prof_name.trim();
+                    if pname.is_empty() || pname.contains(' ') {
+                        continue;
+                    }
+                    let low = pname.to_ascii_lowercase();
+                    let is_a2dp = low.contains("a2dp");
+                    let is_headset = low.contains("headset") || low.contains("hfp") || low.contains("hsp");
+                    if !is_a2dp && !is_headset {
+                        continue;
+                    }
+                    let available = !desc_part.to_ascii_lowercase().contains("available: no");
+                    let description = desc_part
+                        .split("(sinks:")
+                        .next()
+                        .unwrap_or(desc_part)
+                        .trim()
+                        .to_owned();
+                    profiles.push(BluetoothAudioCardProfileOption {
+                        name: pname.to_owned(),
+                        description,
+                        available,
+                        is_a2dp,
+                        is_headset,
+                    });
+                }
+            }
+        }
+
+        if !card_name.starts_with("bluez_card.") {
+            continue;
+        }
+        let resolved_name = if !alias.trim().is_empty() {
+            alias
+        } else if !device_name.trim().is_empty() {
+            device_name
+        } else {
+            card_name.clone()
+        };
+        let active_codec = if !prop_codec.is_empty() {
+            BluetoothAudioCodec::parse(&prop_codec)
+        } else {
+            BluetoothAudioCodec::parse(&active_profile)
+        };
+        profiles.retain(|p| p.available || p.name == active_profile);
+        profiles.sort_by_key(|p| (!p.is_a2dp, p.is_headset));
+        cards.push(BluetoothAudioCardInfo {
+            card_name,
+            device_name: resolved_name,
+            active_profile,
+            active_codec,
+            profiles,
+        });
+    }
+    cards
+}
+
+/// Build a safe argv command to switch a Bluetooth audio card profile (`A2DP` / `HFP`).
+pub fn set_card_profile(
+    card_name: &str,
+    profile_name: &str,
+) -> Result<ArgvCommand, AudioCommandError> {
+    let card = validate_audio_target_id(card_name)?;
+    let profile = validate_audio_target_id(profile_name)?;
+    Ok(ArgvCommand {
+        program: "pactl".into(),
+        args: vec!["set-card-profile".into(), card.into(), profile.into()],
     })
 }
 
@@ -1108,5 +1316,51 @@ Clients
         assert!(set_default_source("").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_pactl_bluetooth_cards_codec_and_profiles() {
+        let sample = r#"Card #40
+	Name: alsa_card.platform-sound
+	Driver: alsa
+	Active Profile: HiFi
+
+Card #52
+	Name: bluez_card.AA_BB_CC_DD_EE_FF
+	Driver: module-bluez5-device.c
+	Properties:
+		device.description = "WH-1000XM5"
+		api.bluez5.alias = "Sony WH-1000XM5"
+		api.bluez5.codec = "ldac"
+	Profiles:
+		a2dp-sink-ldac: High Fidelity Playback (A2DP Sink, codec LDAC) (sinks: 1, sources: 0, priority: 20, available: yes)
+		a2dp-sink-aac: High Fidelity Playback (A2DP Sink, codec AAC) (sinks: 1, sources: 0, priority: 18, available: no)
+		headset-head-unit-msbc: Headset Head Unit (HSP/HFP, codec mSBC) (sinks: 1, sources: 1, priority: 10, available: yes)
+		off: Off (sinks: 0, sources: 0, priority: 0, available: yes)
+	Active Profile: a2dp-sink-ldac
+"#;
+        let cards = parse_pactl_list_cards_bluetooth(sample);
+        assert_eq!(cards.len(), 1);
+        let card = &cards[0];
+        assert_eq!(card.card_name, "bluez_card.AA_BB_CC_DD_EE_FF");
+        assert_eq!(card.device_name, "Sony WH-1000XM5");
+        assert_eq!(card.active_codec, BluetoothAudioCodec::Ldac);
+        assert_eq!(card.active_profile, "a2dp-sink-ldac");
+        assert_eq!(card.profiles.len(), 2);
+        assert!(card.profiles[0].is_a2dp);
+        assert!(card.profiles[1].is_headset);
+
+        let cmd = set_card_profile(&card.card_name, "headset-head-unit-msbc").unwrap();
+        assert_eq!(cmd.program, "pactl");
+        assert_eq!(
+            cmd.args,
+            vec![
+                "set-card-profile",
+                "bluez_card.AA_BB_CC_DD_EE_FF",
+                "headset-head-unit-msbc",
+            ]
+        );
+        assert!(set_card_profile("-bad", "a2dp-sink").is_err());
+        assert!(set_card_profile("bluez_card.1", "a2dp;rm").is_err());
     }
 }

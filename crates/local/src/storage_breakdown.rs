@@ -95,6 +95,147 @@ pub fn libraries_storage_breakdown(libraries: &[PathBuf]) -> Vec<LibraryStorageB
     libraries.iter().map(|lib| library_storage_breakdown(lib)).collect()
 }
 
+/// Real per-game auxiliary storage footprint inside a Steam library
+/// (`shadercache/<app_id>`, `compatdata/<app_id>`, `workshop/content/<app_id>`).
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PerGameStorageBreakdown {
+    pub app_id: AppId,
+    pub shader_cache_bytes: u64,
+    pub compatdata_bytes: u64,
+    pub workshop_bytes: u64,
+}
+
+/// Orphaned `shadercache/<app_id>` and `compatdata/<app_id>` directories whose
+/// `app_id` is no longer present in the library's installed games list.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OrphanedStorageSummary {
+    pub orphaned_shader_apps: Vec<AppId>,
+    pub orphaned_shader_bytes: u64,
+    pub orphaned_compat_apps: Vec<AppId>,
+    pub orphaned_compat_bytes: u64,
+}
+
+impl OrphanedStorageSummary {
+    /// Total bytes occupied by orphaned shader caches and Proton compatdata prefixes.
+    pub fn total_bytes(&self) -> u64 {
+        self.orphaned_shader_bytes
+            .saturating_add(self.orphaned_compat_bytes)
+    }
+
+    /// Total count of distinct orphaned directories across shadercache and compatdata.
+    pub fn total_dirs(&self) -> usize {
+        self.orphaned_shader_apps.len() + self.orphaned_compat_apps.len()
+    }
+}
+
+/// Combined library breakdown + per-game shader/compatdata/workshop sizes + orphaned dirs.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LibraryDetailedStorage {
+    pub breakdown: LibraryStorageBreakdown,
+    pub per_game: std::collections::BTreeMap<AppId, PerGameStorageBreakdown>,
+    pub orphaned: OrphanedStorageSummary,
+}
+
+/// Inspect `<library>/steamapps/{shadercache,compatdata,workshop/content}/<app_id>`
+/// read-only without following symlinks, returning real per-game sizes and orphaned
+/// cache/compatdata totals for apps not in `installed_app_ids`.
+pub fn library_detailed_storage(
+    library: &Path,
+    installed_app_ids: &[AppId],
+) -> LibraryDetailedStorage {
+    let breakdown = library_storage_breakdown(library);
+    let mut per_game: std::collections::BTreeMap<AppId, PerGameStorageBreakdown> =
+        std::collections::BTreeMap::new();
+    let mut orphaned = OrphanedStorageSummary::default();
+
+    let steamapps = library.join("steamapps");
+    if !is_real_dir(library) || !is_real_dir(&steamapps) {
+        return LibraryDetailedStorage {
+            breakdown,
+            per_game,
+            orphaned,
+        };
+    }
+
+    let installed_set: std::collections::HashSet<AppId> =
+        installed_app_ids.iter().copied().collect();
+
+    let scan_numeric_subdirs = |parent: &Path| -> Vec<(AppId, u64)> {
+        if !is_real_dir(parent) {
+            return Vec::new();
+        }
+        let Ok(entries) = fs::read_dir(parent) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            if let Ok(ft) = entry.file_type()
+                && ft.is_symlink()
+            {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Ok(app_id) = name_str.parse::<AppId>() else {
+                continue;
+            };
+            if app_id == 0 {
+                continue;
+            }
+            let bytes = dir_size_no_symlinks(&entry.path());
+            if bytes > 0 {
+                out.push((app_id, bytes));
+            }
+        }
+        out.sort_by_key(|(id, _)| *id);
+        out
+    };
+
+    for (app_id, bytes) in scan_numeric_subdirs(&steamapps.join("shadercache")) {
+        if installed_set.contains(&app_id) {
+            let entry = per_game.entry(app_id).or_insert(PerGameStorageBreakdown {
+                app_id,
+                ..Default::default()
+            });
+            entry.shader_cache_bytes = entry.shader_cache_bytes.saturating_add(bytes);
+        } else {
+            orphaned.orphaned_shader_apps.push(app_id);
+            orphaned.orphaned_shader_bytes = orphaned.orphaned_shader_bytes.saturating_add(bytes);
+        }
+    }
+
+    for (app_id, bytes) in scan_numeric_subdirs(&steamapps.join("compatdata")) {
+        if installed_set.contains(&app_id) {
+            let entry = per_game.entry(app_id).or_insert(PerGameStorageBreakdown {
+                app_id,
+                ..Default::default()
+            });
+            entry.compatdata_bytes = entry.compatdata_bytes.saturating_add(bytes);
+        } else {
+            orphaned.orphaned_compat_apps.push(app_id);
+            orphaned.orphaned_compat_bytes = orphaned.orphaned_compat_bytes.saturating_add(bytes);
+        }
+    }
+
+    for (app_id, bytes) in scan_numeric_subdirs(&steamapps.join("workshop").join("content")) {
+        if installed_set.contains(&app_id) {
+            let entry = per_game.entry(app_id).or_insert(PerGameStorageBreakdown {
+                app_id,
+                ..Default::default()
+            });
+            entry.workshop_bytes = entry.workshop_bytes.saturating_add(bytes);
+        }
+    }
+
+    LibraryDetailedStorage {
+        breakdown,
+        per_game,
+        orphaned,
+    }
+}
+
 /// Recursively sum regular file sizes under `root` without following symlinks
 /// or Windows reparse points, and with cycle/depth guards so symlink loops or
 /// bind-mount cycles can never recurse infinitely.
@@ -697,5 +838,37 @@ mod tests {
         write_bytes(&cursor.join("too_deep.bin"), 2048);
 
         assert_eq!(dir_size_no_symlinks(&root), 128);
+    }
+
+    #[test]
+    fn library_detailed_storage_computes_per_game_and_orphaned_breakdown() {
+        let tmp = TempDir::new("detailed");
+        let lib = tmp.path().join("LibDetailed");
+        let apps = lib.join("steamapps");
+
+        write_bytes(&apps.join("common/GameA/main.bin"), 4096);
+        write_bytes(&apps.join("shadercache/100/pipeline.foz"), 512);
+        write_bytes(&apps.join("compatdata/100/pfx/system.reg"), 1024);
+        write_bytes(&apps.join("workshop/content/100/mod1.pak"), 256);
+        // Orphaned app 999 not in installed list:
+        write_bytes(&apps.join("shadercache/999/old.foz"), 300);
+        write_bytes(&apps.join("compatdata/999/pfx/user.reg"), 700);
+
+        let detailed = library_detailed_storage(&lib, &[100]);
+        assert_eq!(detailed.breakdown.games_bytes, 4096);
+        assert_eq!(detailed.breakdown.shader_cache_bytes, 812);
+        assert_eq!(detailed.breakdown.compat_prefixes_bytes, 1724);
+
+        let pg = detailed.per_game.get(&100).expect("per-game entry for app 100");
+        assert_eq!(pg.shader_cache_bytes, 512);
+        assert_eq!(pg.compatdata_bytes, 1024);
+        assert_eq!(pg.workshop_bytes, 256);
+
+        assert_eq!(detailed.orphaned.orphaned_shader_apps, vec![999]);
+        assert_eq!(detailed.orphaned.orphaned_shader_bytes, 300);
+        assert_eq!(detailed.orphaned.orphaned_compat_apps, vec![999]);
+        assert_eq!(detailed.orphaned.orphaned_compat_bytes, 700);
+        assert_eq!(detailed.orphaned.total_bytes(), 1000);
+        assert_eq!(detailed.orphaned.total_dirs(), 2);
     }
 }
