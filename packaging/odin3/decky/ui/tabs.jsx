@@ -71,13 +71,24 @@ export function Tabs({tabs = [], activeTab, onShowTab, autoFocusContents = false
 // A horizontal tab strip leaves enough space for page content in the narrow panel.
 export function sidebarFor(router) {
   return function SidebarNavigation({title, showTitle, pages = []}) {
-    const path = router.currentPath ?? router.WindowStore?.GamepadUIMainWindowInstance?.m_history?.location?.pathname;
+    const readPath = () =>
+      router?.currentPath ?? router?.WindowStore?.GamepadUIMainWindowInstance?.m_history?.location?.pathname;
+    const path = readPath();
     const [route, setRoute] = React.useState(path);
     React.useEffect(() => setRoute(path), [path]);
+    const visiblePages = (Array.isArray(pages) ? pages : [])
+      .filter(p => p && p !== "separator" && typeof p === "object" && p.visible !== false);
+    function handleShowTab(nextRoute) {
+      setRoute(nextRoute);
+      const currentPath = readPath();
+      if (typeof nextRoute === "string" && nextRoute.startsWith("/") && nextRoute !== currentPath) {
+        router?.Navigate?.(nextRoute);
+      }
+    }
     return <>
       {showTitle && <div className="dfl-header">{title}</div>}
-      <Tabs activeTab={route} onShowTab={setRoute}
-        tabs={pages.map((page, i) => ({...page, id: page.route ?? page.id ?? i}))}/>
+      <Tabs activeTab={route} onShowTab={handleShowTab}
+        tabs={visiblePages.map((page, i) => ({...page, id: page.route ?? page.id ?? i}))}/>
     </>;
   };
 }

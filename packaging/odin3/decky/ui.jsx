@@ -33,7 +33,7 @@ const classMap = [staticClasses, gamepadDialogClasses, gamepadSliderClasses,
 
 const QuickAccessTab = Object.freeze({
   Notifications: 0, RemotePlayTogetherControls: 1, VoiceChat: 2, Friends: 3,
-  Settings: 4, Perf: 5, Help: 6, Soundtracks: 7, Decky: 999,
+  Settings: 4, Perf: 5, Help: 6, Soundtrack: 7, Soundtracks: 7, VRBatteries: 8, Decky: 999,
 });
 
 function patch(target, key, callback, mode) {

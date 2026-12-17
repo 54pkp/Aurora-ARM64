@@ -141,13 +141,16 @@ export function PanelSectionRow({children, className, ...props}) {
 }
 
 export function Field({label, description, icon, children, childrenLayout, layout, className,
-  childrenContainerWidth, bottomSeparator, padding, spacingBetweenLabelAndChild, ...props}) {
+  childrenContainerWidth, bottomSeparator, padding, spacingBetweenLabelAndChild, ref, ...props}) {
   const below = (childrenLayout ?? layout) === "below" || (!label && !description);
   const hints = [["A", props.onOKActionDescription], ["B", props.onCancelActionDescription],
     ["X", props.onSecondaryActionDescription], ["Y", props.onOptionsActionDescription]]
     .filter(([, hint]) => hint);
-  return <Focusable {...props} className={classes("dfl-field", below && "dfl-below", className)}
-    data-separator={bottomSeparator} data-padding={padding} data-spacing={spacingBetweenLabelAndChild}>
+  return <Focusable ref={ref} {...props}
+    className={classes("dfl-field", below && "dfl-below",
+      childrenContainerWidth === "max" && "dfl-full-width", className)}
+    data-separator={bottomSeparator} data-padding={padding} data-spacing={spacingBetweenLabelAndChild}
+    data-children-width={childrenContainerWidth}>
     {icon != null && <span className="dfl-icon">{icon}</span>}
     {(label != null || description != null) && <div className="dfl-copy">
       {label != null && <div className="dfl-label">{label}</div>}
