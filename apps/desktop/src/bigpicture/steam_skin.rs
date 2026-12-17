@@ -141,6 +141,26 @@ impl SpPalette {
     pub const BATTERY_LOW_YELLOW: Color32 = Color32::from_rgb(0xff, 0xc8, 0x2c);
     /// Critical battery / destructive / recording indicator red (`#de3618`, `mod 34544 .ReallyLow` / `mod 6276`).
     pub const DESTRUCTIVE_RED: Color32 = Color32::from_rgb(0xde, 0x36, 0x18);
+
+    // -------------------------------------------------------------------------
+    // M2 empirical sp.css Home & Left Main Menu tokens (`mod 20566` / `18831` / `64617`)
+    // -------------------------------------------------------------------------
+
+    /// Verbatim `sp.css` `ItemFocusAnim-translucent-white-20` (`rgba(255, 255, 255, 0.20)`).
+    /// Live caller: `steam_ui::main_menu` focused row highlight.
+    pub const SURFACE_TRANSLUCENT_20: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 51);
+    /// Verbatim `mod 20566` `.CarouselGameLabelWrapper` secondary text (`hsla(0, 0%, 100%, 0.5)`).
+    /// Live callers: `steam_ui::home` below-card status metadata & `steam_ui::primitives::sp_tab_bar`.
+    pub const LABEL_SUBTEXT: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 128);
+    /// Verbatim `mod 20566` `.FeaturedSeparator` vertical light-pillar peak (`rgba(187, 187, 187, 0.933)`).
+    /// Live caller: `steam_ui::home` separator between card `0` (`460:215`) and card `1` (`2:3`).
+    pub const FEATURED_SEPARATOR: Color32 = Color32::from_rgba_unmultiplied_const(187, 187, 187, 238);
+    /// Verbatim `mod 20566` `GoToLibrary` tile diagonal gradient start (`rgba(51, 51, 51, 0.67)`).
+    /// Live caller: `steam_ui::home` tail `GoToLibrary` tile.
+    pub const GO_TO_LIBRARY_START: Color32 = Color32::from_rgba_unmultiplied_const(51, 51, 51, 171);
+    /// Verbatim `mod 20566` `GoToLibrary` tile diagonal gradient end (`rgba(85, 85, 85, 0.67)`).
+    /// Live caller: `steam_ui::home` tail `GoToLibrary` tile.
+    pub const GO_TO_LIBRARY_END: Color32 = Color32::from_rgba_unmultiplied_const(85, 85, 85, 171);
 }
 
 /// Empirical SteamOS Game Mode logical pixel metrics (`1280px` logical width baseline = 1.0x).
@@ -184,6 +204,24 @@ impl SpMetrics {
     pub const SLIDER_FOCUS_HALO_PX: f32 = 3.0;
     /// `.FocusRing` outline offset (`2px`, `mod 18402`).
     pub const FOCUS_RING_OFFSET: f32 = 2.0;
+    /// Official SteamOS Home featured first capsule aspect ratio (`460:215` ≈ `2.1395:1`, `sp.js @ 10435123`).
+    pub const HOME_FEATURED_ASPECT: f32 = 460.0 / 215.0;
+    /// Official SteamOS vertical capsule aspect ratio (`2:3` = `600x900`, `mod 39287`).
+    pub const CAPSULE_PORTRAIT_ASPECT: f32 = 2.0 / 3.0;
+    /// Default Home portrait capsule width at `1280px` logical width (`172px`, `mod 39287`).
+    pub const HOME_PORTRAIT_WIDTH: f32 = 172.0;
+    /// Horizontal gap between Recent Games carousel capsules (`12px`, `mod 20566 ItemMarginRight`).
+    pub const CAROUSEL_CARD_GAP: f32 = 12.0;
+    /// Reserved height beneath carousel for focused `.CarouselGameLabelWrapper` (`52px`, `mod 20566`).
+    pub const CAROUSEL_LABEL_HEIGHT: f32 = 52.0;
+    /// Page content max width (`--gamepad-page-content-max-width: 1100px`, `sp.css`).
+    pub const CONTENT_MAX_WIDTH: f32 = 1100.0;
+    /// Left Steam Main Menu drawer width (`240px`, `mod 18831 .Menu`).
+    pub const MAIN_MENU_WIDTH: f32 = 240.0;
+    /// Left Steam Main Menu item height (`--menu-item-height: 48px`, `mod 64617`).
+    pub const MAIN_MENU_ITEM_HEIGHT: f32 = 48.0;
+    /// Left Steam Main Menu icon size (`--menu-icon-size: 20px`, `mod 64617`).
+    pub const MAIN_MENU_ICON_SIZE: f32 = 20.0;
 }
 
 /// Empirical SteamOS Game Mode typography scale (logical `px` at 1.0x).
@@ -199,6 +237,12 @@ impl SpTypography {
     pub const FOOTER_LABEL: f32 = 12.0;
     /// Compact status badge / download % (`10px` bold, `mod 52733`).
     pub const BADGE_TINY: f32 = 10.0;
+    /// Left Steam Main Menu item label & Home focused carousel title (`18px`, `mod 64617 .ItemLabel`).
+    pub const MENU_ITEM: f32 = 18.0;
+    /// Activity / card date & secondary metadata (`14px`, `mod 17076`).
+    pub const ACTIVITY_META: f32 = 14.0;
+    /// Tab bar label (`12px` bold uppercase, `0.5px` tracking, `mod 62645 .Tab`).
+    pub const TAB_LABEL: f32 = 12.0;
 }
 
 /// Empirical SteamOS Game Mode motion durations (seconds; collapse to `0.0` under `reduced_motion`).
@@ -210,6 +254,14 @@ impl SpMotion {
     pub const SEARCH_EXPAND_SECS: f32 = 0.16;
     /// Toggle switch travel transition (`200ms`, `mod 2053 .ToggleSwitch`).
     pub const TOGGLE_SECS: f32 = 0.20;
+    /// Left Steam Main Menu slide open/close duration (`300ms`, `mod 18831 mainMenuCloseDurationMS`).
+    pub const MAIN_MENU_SLIDE_SECS: f32 = 0.30;
+    /// Left Steam Main Menu item focus `1.1x` scale transition (`320ms`, `mod 64617`).
+    pub const ITEM_SCALE_SECS: f32 = 0.32;
+    /// Home carousel `.CarouselCapsuleBackgroundGlow` fade duration (`400ms`, `mod 20566`).
+    pub const CAROUSEL_GLOW_SECS: f32 = 0.40;
+    /// Home carousel `.CarouselGameLabelWrapper` focus reveal delay/fade (`140ms`, `mod 20566`).
+    pub const CAROUSEL_LABEL_DELAY_SECS: f32 = 0.14;
 }
 
 /// Verified on-screen keyboard colors from `virtualkeyboard.css`.
@@ -449,5 +501,48 @@ mod tests {
         assert_eq!(to_hex(SpPalette::FIELD_LABEL), 0xdcdedf);
         assert_eq!(to_hex(SpPalette::BATTERY_LOW_YELLOW), 0xffc82c);
         assert_eq!(to_hex(SpPalette::DESTRUCTIVE_RED), 0xde3618);
+    }
+
+    #[test]
+    fn m2_empirical_home_and_main_menu_tokens_exact() {
+        assert!((SpMetrics::HOME_FEATURED_ASPECT - (460.0 / 215.0)).abs() < 1e-6);
+        assert!((SpMetrics::CAPSULE_PORTRAIT_ASPECT - (2.0 / 3.0)).abs() < 1e-6);
+        assert_eq!(SpMetrics::HOME_PORTRAIT_WIDTH, 172.0);
+        assert_eq!(SpMetrics::CAROUSEL_CARD_GAP, 12.0);
+        assert_eq!(SpMetrics::CAROUSEL_LABEL_HEIGHT, 52.0);
+        assert_eq!(SpMetrics::CONTENT_MAX_WIDTH, 1100.0);
+        assert_eq!(SpMetrics::MAIN_MENU_WIDTH, 240.0);
+        assert_eq!(SpMetrics::MAIN_MENU_ITEM_HEIGHT, 48.0);
+        assert_eq!(SpMetrics::MAIN_MENU_ICON_SIZE, 20.0);
+
+        assert_eq!(SpTypography::MENU_ITEM, 18.0);
+        assert_eq!(SpTypography::ACTIVITY_META, 14.0);
+        assert_eq!(SpTypography::TAB_LABEL, 12.0);
+
+        assert!((SpMotion::MAIN_MENU_SLIDE_SECS - 0.30).abs() < 1e-6);
+        assert!((SpMotion::ITEM_SCALE_SECS - 0.32).abs() < 1e-6);
+        assert!((SpMotion::CAROUSEL_GLOW_SECS - 0.40).abs() < 1e-6);
+        assert!((SpMotion::CAROUSEL_LABEL_DELAY_SECS - 0.14).abs() < 1e-6);
+
+        assert_eq!(
+            SpPalette::SURFACE_TRANSLUCENT_20,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 51)
+        );
+        assert_eq!(
+            SpPalette::LABEL_SUBTEXT,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 128)
+        );
+        assert_eq!(
+            SpPalette::FEATURED_SEPARATOR,
+            Color32::from_rgba_unmultiplied(187, 187, 187, 238)
+        );
+        assert_eq!(
+            SpPalette::GO_TO_LIBRARY_START,
+            Color32::from_rgba_unmultiplied(51, 51, 51, 171)
+        );
+        assert_eq!(
+            SpPalette::GO_TO_LIBRARY_END,
+            Color32::from_rgba_unmultiplied(85, 85, 85, 171)
+        );
     }
 }
