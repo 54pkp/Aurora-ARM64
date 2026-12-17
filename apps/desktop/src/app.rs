@@ -1208,6 +1208,8 @@ impl SteamApp {
     }
 
     fn push_toast(&mut self, kind: ToastKind, now: f64, title: impl Into<String>, body: impl Into<String>) {
+        self.bigpicture
+            .apply_focus_event(crate::bigpicture::focus_arbitrator::FocusEvent::ToastArrived);
         self.toasts.push(Toast { kind, title: title.into(), body: body.into(), until: now + 5.0 });
     }
 
@@ -1678,6 +1680,9 @@ impl SteamApp {
                     }
                 }
                 Event::GameStarted { app_id } => {
+                    self.bigpicture.apply_focus_event(
+                        crate::bigpicture::focus_arbitrator::FocusEvent::GameStarted { app_id: *app_id },
+                    );
                     self.steam_handoff_tracker.on_started(self.state.steam_id, *app_id, now);
                     if let Some((previous, _)) = self.overlay.game.filter(|(id, _)| id != app_id) {
                         crate::overlay::retire_game(self, ctx, previous);
@@ -1688,6 +1693,9 @@ impl SteamApp {
                     }
                 }
                 Event::GameStopped { app_id } => {
+                    self.bigpicture.apply_focus_event(
+                        crate::bigpicture::focus_arbitrator::FocusEvent::GameExited { app_id: *app_id },
+                    );
                     if let Some(kind) = self.steam_handoff_tracker.on_stopped(self.state.steam_id, *app_id, now) {
                         if self.launch_popup.as_ref().is_some_and(|p| p.app_id == *app_id) {
                             self.launch_popup = None;
@@ -1994,7 +2002,20 @@ impl SteamApp {
                 Action::JoinGroupInvite { group_id, chat_id, code } => {
                     self.client.send(Command::JoinChatGroup { group_id, chat_id, invite_code: code });
                 }
-                Action::ToggleOverlay => self.overlay.toggle(),
+                Action::ToggleOverlay => {
+                    self.overlay.toggle();
+                    if self.overlay.open {
+                        if let Some((app_id, _)) = self.overlay.game {
+                            self.bigpicture.apply_focus_event(
+                                crate::bigpicture::focus_arbitrator::FocusEvent::OpenInGameOverlay { app_id },
+                            );
+                        }
+                    } else {
+                        self.bigpicture.apply_focus_event(
+                            crate::bigpicture::focus_arbitrator::FocusEvent::CloseTopOverlay,
+                        );
+                    }
+                }
                 Action::ToggleSmallMode => self.prefs.small_mode = !self.prefs.small_mode,
                 Action::EnterBigPicture => self.bigpicture.enter(ctx),
                 Action::JoinGame { app_id, connect } => {
@@ -3007,6 +3028,22 @@ impl SteamApp {
         });
     }
 
+    fn connected_pad_snapshots() -> Vec<crate::odin_resume::recovery::PadDeviceSnapshot> {
+        use crate::odin_resume::recovery::{PadDeviceSnapshot, PadTransport};
+        let summary = client::connected_pad_summary();
+        (0..summary.total)
+            .map(|idx| PadDeviceSnapshot {
+                device_id: format!("pad-{idx}"),
+                transport: if idx == 0 {
+                    PadTransport::BuiltIn
+                } else {
+                    PadTransport::Usb
+                },
+                connected: true,
+            })
+            .collect()
+    }
+
     fn apply_pad_refresh(&mut self, action: crate::odin_resume::recovery::PadRefreshAction) {
         use crate::odin_resume::recovery::PadRefreshAction;
         match action {
@@ -3071,6 +3108,7 @@ impl SteamApp {
             }
             _ => {}
         }
+        let reset = self.resume_recovery.last_controller_reset();
         tracing::info!(
             pre_sleep = ?effects.snapshot.activity,
             reconciliation = ?effects.reconciliation,
@@ -3078,6 +3116,10 @@ impl SteamApp {
             pad_refresh = ?effects.pad_refresh,
             reconnect_grace = effects.reconnect_grace_started,
             overtook_prepare = effects.overtook_prepare,
+            wake_epoch = self.resume_recovery.wake_epoch(),
+            cleared_buttons = reset.cleared_buttons_mask,
+            disarmed_chord = reset.disarmed_chord,
+            awaiting_release = reset.awaiting_release_mask,
             dpms_toggles = self.resume_recovery.dpms_toggles(),
             "Odin post-wake recovery scheduled"
         );
@@ -3119,17 +3161,25 @@ impl SteamApp {
             crate::odin_resume::Action::PrepareForSleep => {
                 self.pending_wake_focus_restore = false;
                 let effects = self.resume_recovery.on_prepare_for_sleep(current.as_snapshot());
+                let reset = self.resume_recovery.last_controller_reset();
                 debug_assert!(!effects.display.allow_dpms_toggle);
                 tracing::info!(
                     activity = ?effects.snapshot.activity,
                     bigpicture = effects.snapshot.bigpicture_active,
+                    launcher_hidden = effects.snapshot.launcher_hidden,
                     pause_network_popups = effects.pause_network_popups,
                     display_mode = ?effects.display.mode,
+                    cleared_buttons = reset.cleared_buttons_mask,
+                    disarmed_chord = reset.disarmed_chord,
+                    awaiting_release = reset.awaiting_release_mask,
                     dpms_toggles = self.resume_recovery.dpms_toggles(),
                     "Odin prepare-for-sleep snapshot captured; network popups paused"
                 );
             }
             crate::odin_resume::Action::Resume => {
+                self.bigpicture.apply_focus_event(
+                    crate::bigpicture::focus_arbitrator::FocusEvent::SystemWakeFromSleep,
+                );
                 let effects = self.resume_recovery.on_wake(
                     std::time::Instant::now(),
                     current,
@@ -3182,6 +3232,48 @@ impl SteamApp {
         let now = std::time::Instant::now();
         let current = self.current_resume_state();
         self.resume_recovery.observe_awake(current.as_snapshot());
+        let pad_snapshots = Self::connected_pad_snapshots();
+        self.resume_recovery.observe_connected_pads(&pad_snapshots);
+
+        if let Some(pad_step) = self.resume_recovery.tick_pad_rebind(
+            now,
+            current.game_running(),
+            self.demo,
+            Self::connected_pad_snapshots,
+        ) {
+            match pad_step {
+                crate::odin_resume::recovery::PadRebindStep::Wait(delay) => {
+                    ctx.request_repaint_after_for(delay, egui::ViewportId::ROOT);
+                }
+                crate::odin_resume::recovery::PadRebindStep::Rebind {
+                    refresh,
+                    bindings,
+                    next_wait,
+                } => {
+                    tracing::info!(
+                        ?refresh,
+                        rebound = bindings.len(),
+                        first_transport = ?bindings.first().map(|b| b.transport),
+                        "Odin post-wake pad rebind triggering refresh"
+                    );
+                    self.apply_pad_refresh(refresh);
+                    ctx.request_repaint_after_for(next_wait, egui::ViewportId::ROOT);
+                }
+                crate::odin_resume::recovery::PadRebindStep::Settled { bindings } => {
+                    tracing::info!(
+                        pads = bindings.len(),
+                        first_transport = ?bindings.first().map(|b| b.transport),
+                        "Odin post-wake pad rebind settled"
+                    );
+                }
+                crate::odin_resume::recovery::PadRebindStep::Exhausted { bindings } => {
+                    tracing::warn!(
+                        pads = bindings.len(),
+                        "Odin post-wake pad rebind budget exhausted"
+                    );
+                }
+            }
+        }
 
         if let Some(exited) = self
             .resume_recovery

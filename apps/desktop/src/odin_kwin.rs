@@ -6,12 +6,7 @@
 //! clockwise -> `1920x1080` logical landscape) directly under `kwin_wayland --drm`
 //! without Gamescope or Plasma desktop shell processes.
 
-#![allow(dead_code)]
-
-use crate::bigpicture::quick_access::chord_bridge::{
-    MENU_CONTROLLER_ENV, ScanoutPhaseCounts, menu_controller_env,
-    verify_direct_scanout_recovery_contract,
-};
+use crate::bigpicture::quick_access::chord_bridge::{MENU_CONTROLLER_ENV, menu_controller_env};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -48,13 +43,6 @@ const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
 const PROBE_ENV: &str = "AURORA_ISOLATED_PROBE";
 const ROLLBACK_SCHEMA: &str = "aurora-kwin-rollback-v1";
 const TELEMETRY_SCHEMA: &str = "odin3-scanout-ab-v1";
-const DEFER_GRACE_MS: u64 = 2_000;
-
-/// Hardware presentation flags from `wp_presentation_feedback.kind`.
-pub(crate) const WP_KIND_VSYNC: u32 = 0x1;
-pub(crate) const WP_KIND_HW_CLOCK: u32 = 0x2;
-pub(crate) const WP_KIND_HW_COMPLETION: u32 = 0x4;
-pub(crate) const WP_KIND_ZERO_COPY: u32 = 0x8;
 
 /// KMS `rotation` property bitmask values from Linux DRM UAPI (`drm_blend.h`).
 pub(crate) const DRM_MODE_ROTATE_0: u64 = 0x1;
@@ -116,6 +104,7 @@ impl PanelTransform {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn wayland_transform(self) -> u32 {
         match self {
             Self::Clockwise90 => 3,
@@ -747,245 +736,6 @@ impl KwinRulesConfig {
     }
 }
 
-/// Identifies Wine/Proton console companion processes that must not steal
-/// fullscreen or trigger placeholder parking (parity with `odin_sway/focus.rs`).
-pub(crate) fn is_console_companion(comm: &str) -> bool {
-    ["conhost.exe", "wineconsole.exe"]
-        .iter()
-        .any(|n| comm.trim_end_matches('\n').eq_ignore_ascii_case(n))
-}
-
-/// Parse and validate an Aurora systemd game launch scope from `/proc/<pid>/cgroup`
-/// (exact parity with `odin_sway/focus.rs::launch_scope`).
-pub(crate) fn parse_game_launch_scope(cgroup: &str, launcher_pid: u32) -> Option<&str> {
-    if launcher_pid < 2 || cgroup.len() > 4096 {
-        return None;
-    }
-    let mut entries = cgroup.lines().filter_map(|s| s.strip_prefix("0::/"));
-    let path = entries.next()?;
-    if entries.next().is_some()
-        || path
-            .split('/')
-            .any(|part| matches!(part, "" | "." | ".."))
-    {
-        return None;
-    }
-    let (slice, leaf) = path.rsplit_once('/')?;
-    if slice.split('/').any(|p| p.ends_with(".scope")) {
-        return None;
-    }
-    let (app, owner) = leaf
-        .strip_prefix("app-aurora-game")?
-        .strip_suffix(".scope")?
-        .split_once('-')?;
-    let id = app.parse::<u32>().ok()?;
-    (id != 0 && id.to_string() == app && owner == launcher_pid.to_string()).then_some(path)
-}
-
-/// Window lifecycle event consumed by [`PlaceholderDeferralTracker`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DeferralEvent {
-    LauncherMapped {
-        window_id: u64,
-    },
-    GameWindowMapped {
-        window_id: u64,
-        pid: u32,
-        scope: String,
-        comm: String,
-        fullscreen: bool,
-    },
-    GameWindowClosed {
-        window_id: u64,
-        scope_populated: bool,
-    },
-    QamOverlayOpened,
-    QamOverlayClosed,
-    LauncherFocused,
-    Tick,
-}
-
-/// Action emitted by [`PlaceholderDeferralTracker`] for KWin window management.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DeferralAction {
-    None,
-    DeferLauncherPlaceholder {
-        launcher_window: u64,
-        game_window: u64,
-    },
-    RestoreGameFocusAndScanout {
-        game_window: u64,
-    },
-    RestoreLauncherFullscreen {
-        launcher_window: u64,
-    },
-}
-
-/// State machine mirroring `odin_sway/focus/split.rs` placeholder deferral:
-/// parks/defers Aurora while a verified game owns fullscreen, ignores console
-/// helpers, preserves launcher deferral across in-game QAM overlay show/hide
-/// cycles so direct scanout and game focus recover immediately, and restores
-/// Aurora after bounded grace once the game exits.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PlaceholderDeferralTracker {
-    launcher_window: Option<u64>,
-    active_game: Option<(u64, String)>,
-    launcher_deferred: bool,
-    qam_open: bool,
-    pending_restore_ready: bool,
-    pending_restore_since_ms: Option<u64>,
-}
-
-impl PlaceholderDeferralTracker {
-    pub(crate) fn new() -> Self {
-        Self {
-            launcher_window: None,
-            active_game: None,
-            launcher_deferred: false,
-            qam_open: false,
-            pending_restore_ready: false,
-            pending_restore_since_ms: None,
-        }
-    }
-
-    pub(crate) fn is_deferred(&self) -> bool {
-        self.launcher_deferred
-    }
-
-    pub(crate) fn is_qam_open(&self) -> bool {
-        self.qam_open
-    }
-
-    /// True iff a verified fullscreen game owns the output with the launcher
-    /// deferred and no in-game QAM layer surface mapped over it.
-    pub(crate) fn direct_scanout_eligible(&self) -> bool {
-        self.active_game.is_some() && self.launcher_deferred && !self.qam_open
-    }
-
-    pub(crate) fn on_event(&mut self, event: DeferralEvent, now_ms: u64) -> DeferralAction {
-        match event {
-            DeferralEvent::LauncherMapped { window_id } => {
-                self.launcher_window = Some(window_id);
-                DeferralAction::None
-            }
-            DeferralEvent::GameWindowMapped {
-                window_id,
-                pid: _,
-                scope,
-                comm,
-                fullscreen,
-            } => {
-                if is_console_companion(&comm) || !fullscreen {
-                    return DeferralAction::None;
-                }
-                self.active_game = Some((window_id, scope));
-                self.pending_restore_ready = false;
-                self.pending_restore_since_ms = None;
-                if let Some(launcher_window) = self.launcher_window {
-                    if !self.launcher_deferred {
-                        self.launcher_deferred = true;
-                        return DeferralAction::DeferLauncherPlaceholder {
-                            launcher_window,
-                            game_window: window_id,
-                        };
-                    }
-                }
-                DeferralAction::None
-            }
-            DeferralEvent::GameWindowClosed {
-                window_id,
-                scope_populated,
-            } => {
-                let matches_active = self
-                    .active_game
-                    .as_ref()
-                    .is_some_and(|(id, _)| *id == window_id);
-                if !matches_active {
-                    return DeferralAction::None;
-                }
-                self.active_game = None;
-                if !self.launcher_deferred {
-                    return DeferralAction::None;
-                }
-                if !scope_populated {
-                    if self.qam_open {
-                        // Wait until QAM finishes dismissing before restoring the launcher.
-                        self.pending_restore_ready = true;
-                        self.pending_restore_since_ms = None;
-                        return DeferralAction::None;
-                    }
-                    self.launcher_deferred = false;
-                    self.pending_restore_ready = false;
-                    self.pending_restore_since_ms = None;
-                    return self.launcher_window.map_or(DeferralAction::None, |w| {
-                        DeferralAction::RestoreLauncherFullscreen { launcher_window: w }
-                    });
-                }
-                self.pending_restore_since_ms = Some(now_ms);
-                DeferralAction::None
-            }
-            DeferralEvent::QamOverlayOpened => {
-                self.qam_open = true;
-                DeferralAction::None
-            }
-            DeferralEvent::QamOverlayClosed => {
-                if !self.qam_open {
-                    return DeferralAction::None;
-                }
-                self.qam_open = false;
-                if let Some((game_window, _)) = self.active_game {
-                    return DeferralAction::RestoreGameFocusAndScanout { game_window };
-                }
-                let grace_elapsed = self
-                    .pending_restore_since_ms
-                    .is_some_and(|since| now_ms.saturating_sub(since) >= DEFER_GRACE_MS);
-                if self.launcher_deferred && (self.pending_restore_ready || grace_elapsed) {
-                    self.launcher_deferred = false;
-                    self.pending_restore_ready = false;
-                    self.pending_restore_since_ms = None;
-                    return self.launcher_window.map_or(DeferralAction::None, |w| {
-                        DeferralAction::RestoreLauncherFullscreen { launcher_window: w }
-                    });
-                }
-                DeferralAction::None
-            }
-            DeferralEvent::LauncherFocused => {
-                // Ignore stray focus notifications hitting the deferred launcher
-                // while QAM is open over an active fullscreen game (prevents focus traps).
-                if self.qam_open && self.active_game.is_some() {
-                    return DeferralAction::None;
-                }
-                // User explicitly brought the launcher back: stop pending auto-restore.
-                self.launcher_deferred = false;
-                self.pending_restore_ready = false;
-                self.pending_restore_since_ms = None;
-                DeferralAction::None
-            }
-            DeferralEvent::Tick => {
-                if let Some(since) = self.pending_restore_since_ms {
-                    if self.active_game.is_none()
-                        && self.launcher_deferred
-                        && now_ms.saturating_sub(since) >= DEFER_GRACE_MS
-                    {
-                        if self.qam_open {
-                            self.pending_restore_ready = true;
-                            self.pending_restore_since_ms = None;
-                            return DeferralAction::None;
-                        }
-                        self.launcher_deferred = false;
-                        self.pending_restore_ready = false;
-                        self.pending_restore_since_ms = None;
-                        return self.launcher_window.map_or(DeferralAction::None, |w| {
-                            DeferralAction::RestoreLauncherFullscreen { launcher_window: w }
-                        });
-                    }
-                }
-                DeferralAction::None
-            }
-        }
-    }
-}
-
 /// Safe one-shot rollback record stored strictly inside private runtime storage.
 ///
 /// Because standalone KWin never mutates system display-manager files or the
@@ -1361,6 +1111,7 @@ impl FrameTimePercentiles {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn as_interval_ms_array(&self) -> Option<[f64; 3]> {
         Some([self.p50_ms?, self.p95_ms?, self.p99_ms?])
     }
@@ -1382,16 +1133,6 @@ pub(crate) struct FrameCounters {
     pub hardware: u64,
     pub vsync: u64,
     pub long_intervals: u64,
-}
-
-/// Parity snapshot with `odin_sway::feedback::Record`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct BeforeMenuSnapshot {
-    pub version: u8,
-    pub frames: u8,
-    pub hardware: u8,
-    pub direct: u8,
-    pub zero_copy: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1434,25 +1175,6 @@ pub(crate) struct ThreePhaseSummary {
     pub resumed: PhaseTelemetry,
 }
 
-impl ThreePhaseSummary {
-    /// Verify the `full -> menu -> resumed` direct-scanout recovery contract
-    /// (e.g. `149/149 -> 0/105 -> 213/213`).
-    pub(crate) fn verifies_qam_scanout_recovery(&self) -> bool {
-        let to_counts = |p: &PhaseTelemetry| ScanoutPhaseCounts {
-            presented: p.presented,
-            zero_copy: p.zero,
-            hardware: p.hardware,
-        };
-        self.full.verdict == "primary-consistent"
-            && self.resumed.verdict == "primary-consistent"
-            && verify_direct_scanout_recovery_contract(
-                to_counts(&self.full),
-                to_counts(&self.menu),
-                to_counts(&self.resumed),
-            )
-    }
-}
-
 /// Unified A/B telemetry report shared between KWin and Sway runs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct TelemetryReport {
@@ -1470,8 +1192,6 @@ pub(crate) struct TelemetryReport {
     pub frames: FrameCounters,
     pub metrics: SystemMetrics,
     pub display_flags: DisplayFeatureFlags,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub before_menu: Option<BeforeMenuSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phases: Option<ThreePhaseSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1658,7 +1378,6 @@ impl TelemetryReport {
                 compositor_pss_kib: pss,
             },
             display_flags: DisplayFeatureFlags::default(),
-            before_menu: None,
             phases: Some(ThreePhaseSummary {
                 full,
                 menu,
@@ -1739,50 +1458,6 @@ pub(crate) fn compare_ab(sway: &TelemetryReport, kwin: &TelemetryReport) -> AbCo
         cpu_delta_pct: diff_opt(sway.metrics.cpu_one_core_pct, kwin.metrics.cpu_one_core_pct),
         gpu_delta_pct: diff_opt(sway.metrics.gpu_busy_pct, kwin.metrics.gpu_busy_pct),
     }
-}
-
-/// Winner of a Sway-vs-KWin A/B telemetry comparison under strict priority:
-/// completeness gate (comparable + both direct scanout) > P95/P99 latency > power draw.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum AbRanking {
-    SwayPreferred,
-    KwinPreferred,
-    Tie,
-    Incomparable,
-}
-
-/// Rank a Sway baseline report against a KWin candidate report.
-///
-/// Fails closed (`Incomparable`) unless both reports are comparable and both
-/// prove direct scanout. Lower P95 breaks ties first, then lower P99, then lower
-/// power draw; exact equality at every tier yields `Tie`.
-pub(crate) fn rank_ab(sway: &TelemetryReport, kwin: &TelemetryReport) -> AbRanking {
-    let ab = compare_ab(sway, kwin);
-    if !ab.comparable {
-        return AbRanking::Incomparable;
-    }
-    match ab.scanout_parity {
-        ScanoutParity::BothDirect => {}
-        ScanoutParity::KwinOnly => return AbRanking::KwinPreferred,
-        ScanoutParity::SwayOnly => return AbRanking::SwayPreferred,
-        ScanoutParity::NeitherDirect | ScanoutParity::Unconfirmed => {
-            return AbRanking::Incomparable;
-        }
-    }
-    for delta in [ab.p95_delta_ms, ab.p99_delta_ms, ab.power_delta_watts]
-        .iter()
-        .copied()
-        .flatten()
-    {
-        if delta < 0.0 {
-            return AbRanking::KwinPreferred;
-        }
-        if delta > 0.0 {
-            return AbRanking::SwayPreferred;
-        }
-    }
-    AbRanking::Tie
 }
 
 /// Read-only sysfs probe helpers for power (Watts) and GPU utilization (%).
@@ -1883,7 +1558,6 @@ fn report_telemetry(args: &[impl AsRef<OsStr>]) -> Result<()> {
         frames,
         metrics: probe_host_metrics(),
         display_flags: DisplayFeatureFlags::default(),
-        before_menu: None,
         phases: None,
         planes,
     };
@@ -2352,74 +2026,6 @@ mod tests {
         assert!(rulesrc.contains("wmclass=conhost.exe|wineconsole.exe"));
         assert!(rulesrc.contains("acceptfocus=false"));
         assert!(rulesrc.contains("[aurora-placeholder-defer]"));
-
-        // Verify game cgroup scope matching parity with odin_sway/focus.rs.
-        assert_eq!(
-            parse_game_launch_scope("0::/app.slice/app-aurora-game42-777.scope\n", 777),
-            Some("app.slice/app-aurora-game42-777.scope")
-        );
-        assert_eq!(
-            parse_game_launch_scope("0::/app.slice/app-aurora-game42-778.scope\n", 777),
-            None
-        );
-
-        let mut tracker = PlaceholderDeferralTracker::new();
-        assert_eq!(
-            tracker.on_event(DeferralEvent::LauncherMapped { window_id: 1 }, 0),
-            DeferralAction::None
-        );
-        // Wine console companion must NOT defer the launcher.
-        assert_eq!(
-            tracker.on_event(
-                DeferralEvent::GameWindowMapped {
-                    window_id: 2,
-                    pid: 500,
-                    scope: "app.slice/app-aurora-game42-777.scope".into(),
-                    comm: "conhost.exe".into(),
-                    fullscreen: true,
-                },
-                100
-            ),
-            DeferralAction::None
-        );
-        assert!(!tracker.is_deferred());
-
-        // Real fullscreen game defers Aurora placeholder.
-        assert_eq!(
-            tracker.on_event(
-                DeferralEvent::GameWindowMapped {
-                    window_id: 3,
-                    pid: 501,
-                    scope: "app.slice/app-aurora-game42-777.scope".into(),
-                    comm: "VVVVVV".into(),
-                    fullscreen: true,
-                },
-                200
-            ),
-            DeferralAction::DeferLauncherPlaceholder {
-                launcher_window: 1,
-                game_window: 3,
-            }
-        );
-        assert!(tracker.is_deferred());
-
-        // Closing while launch scope is still populated waits for grace window.
-        assert_eq!(
-            tracker.on_event(
-                DeferralEvent::GameWindowClosed {
-                    window_id: 3,
-                    scope_populated: true,
-                },
-                1_000
-            ),
-            DeferralAction::None
-        );
-        assert_eq!(tracker.on_event(DeferralEvent::Tick, 2_500), DeferralAction::None);
-        assert_eq!(
-            tracker.on_event(DeferralEvent::Tick, 3_000),
-            DeferralAction::RestoreLauncherFullscreen { launcher_window: 1 }
-        );
-        assert!(!tracker.is_deferred());
     }
 
     #[test]
@@ -2597,13 +2203,6 @@ mod tests {
                 vrr_active: Some(false),
                 tearing_allowed: false,
             },
-            before_menu: Some(BeforeMenuSnapshot {
-                version: 1,
-                frames: 120,
-                hardware: 120,
-                direct: 120,
-                zero_copy: 120,
-            }),
             phases: None,
             planes: vec![make_plane(1_000_000, 301)],
         };
@@ -2675,12 +2274,7 @@ mod tests {
         assert_eq!(sway_report.compositor, CompositorKind::SwayVk);
         assert!(sway_report.direct_scanout_active);
         assert_eq!(sway_report.frames.dropped, 2);
-        assert!(
-            sway_report
-                .phases
-                .as_ref()
-                .is_some_and(ThreePhaseSummary::verifies_qam_scanout_recovery)
-        );
+        assert!(sway_report.phases.is_some());
 
         let ab = compare_ab(&sway_report, &kwin_report);
         assert!(ab.comparable);
@@ -2719,79 +2313,6 @@ mod tests {
             TelemetryReport::evaluate_scanout_state(false, &kwin_frames, &samples, 30),
             (DirectScanoutState::Virtual, "virtual")
         );
-    }
-
-    #[test]
-    fn kwin_qam_overlay_lifecycle_restores_game_focus_and_direct_scanout_without_focus_traps() {
-        let mut tracker = PlaceholderDeferralTracker::new();
-        tracker.on_event(DeferralEvent::LauncherMapped { window_id: 1 }, 0);
-        assert_eq!(
-            tracker.on_event(
-                DeferralEvent::GameWindowMapped {
-                    window_id: 9,
-                    pid: 512,
-                    scope: "app.slice/app-aurora-game42-777.scope".into(),
-                    comm: "game.bin".into(),
-                    fullscreen: true,
-                },
-                100
-            ),
-            DeferralAction::DeferLauncherPlaceholder {
-                launcher_window: 1,
-                game_window: 9,
-            }
-        );
-        assert!(tracker.direct_scanout_eligible());
-        assert!(!tracker.is_qam_open());
-
-        // Opening QAM keeps launcher deferred and marks direct scanout paused for compositing.
-        assert_eq!(
-            tracker.on_event(DeferralEvent::QamOverlayOpened, 200),
-            DeferralAction::None
-        );
-        assert!(tracker.is_qam_open());
-        assert!(tracker.is_deferred());
-        assert!(!tracker.direct_scanout_eligible());
-
-        // Stray LauncherFocused while QAM is over a live game must NOT un-defer or trap focus.
-        assert_eq!(
-            tracker.on_event(DeferralEvent::LauncherFocused, 250),
-            DeferralAction::None
-        );
-        assert!(tracker.is_deferred());
-
-        // Dismissing QAM immediately restores game focus and direct-scanout eligibility.
-        assert_eq!(
-            tracker.on_event(DeferralEvent::QamOverlayClosed, 300),
-            DeferralAction::RestoreGameFocusAndScanout { game_window: 9 }
-        );
-        assert!(!tracker.is_qam_open());
-        assert!(tracker.is_deferred());
-        assert!(tracker.direct_scanout_eligible());
-
-        // If the game exits while QAM is open, closing QAM restores launcher fullscreen cleanly.
-        assert_eq!(
-            tracker.on_event(DeferralEvent::QamOverlayOpened, 400),
-            DeferralAction::None
-        );
-        assert_eq!(
-            tracker.on_event(
-                DeferralEvent::GameWindowClosed {
-                    window_id: 9,
-                    scope_populated: false,
-                },
-                450
-            ),
-            DeferralAction::None
-        );
-        assert!(tracker.is_deferred());
-        assert_eq!(
-            tracker.on_event(DeferralEvent::QamOverlayClosed, 500),
-            DeferralAction::RestoreLauncherFullscreen { launcher_window: 1 }
-        );
-        assert!(!tracker.is_deferred());
-        assert!(!tracker.is_qam_open());
-        assert!(!tracker.direct_scanout_eligible());
     }
 
     #[test]
@@ -3161,14 +2682,13 @@ mod tests {
                 compositor_pss_kib: Some(52_000),
             },
             display_flags: DisplayFeatureFlags::default(),
-            before_menu: None,
             phases: None,
             planes: Vec::new(),
         }
     }
 
     #[test]
-    fn compare_ab_ranking_enforces_completeness_then_latency_then_power_tiebreaks() {
+    fn compare_ab_enforces_completeness_and_computes_latency_and_power_deltas() {
         let sway = test_telemetry_report(
             CompositorKind::SwayVk,
             DirectScanoutState::DirectScanoutActive,
@@ -3195,124 +2715,8 @@ mod tests {
         assert_eq!(ab.dropped_delta, 0);
         assert_eq!(ab.cpu_delta_pct, Some(0.3));
         assert_eq!(ab.gpu_delta_pct, Some(0.0));
-        // P95 latency outranks the worse P99 and higher power draw.
-        assert_eq!(rank_ab(&sway, &kwin), AbRanking::KwinPreferred);
 
-        // Equal P95 falls through to P99 even when KWin draws more power.
-        let sway_p95_tie = test_telemetry_report(
-            CompositorKind::SwayVk,
-            DirectScanoutState::DirectScanoutActive,
-            Some(8.40),
-            Some(8.50),
-            Some(5.0),
-        );
-        let kwin_p99_better = test_telemetry_report(
-            CompositorKind::Kwin,
-            DirectScanoutState::DirectScanoutActive,
-            Some(8.40),
-            Some(8.40),
-            Some(9.0),
-        );
-        assert_eq!(
-            rank_ab(&sway_p95_tie, &kwin_p99_better),
-            AbRanking::KwinPreferred
-        );
-        let kwin_p99_worse = test_telemetry_report(
-            CompositorKind::Kwin,
-            DirectScanoutState::DirectScanoutActive,
-            Some(8.40),
-            Some(8.60),
-            Some(1.0),
-        );
-        assert_eq!(
-            rank_ab(&sway_p95_tie, &kwin_p99_worse),
-            AbRanking::SwayPreferred
-        );
-
-        // Equal P95 and P99 falls through to lower power draw.
-        let sway_latency_power_tie = test_telemetry_report(
-            CompositorKind::SwayVk,
-            DirectScanoutState::DirectScanoutActive,
-            Some(8.40),
-            Some(8.50),
-            Some(6.0),
-        );
-        let kwin_low_power = test_telemetry_report(
-            CompositorKind::Kwin,
-            DirectScanoutState::DirectScanoutActive,
-            Some(8.40),
-            Some(8.50),
-            Some(5.5),
-        );
-        let ab_power = compare_ab(&sway_latency_power_tie, &kwin_low_power);
-        assert_eq!(ab_power.p95_delta_ms, Some(0.0));
-        assert_eq!(ab_power.p99_delta_ms, Some(0.0));
-        assert_eq!(ab_power.power_delta_watts, Some(-0.5));
-        assert_eq!(
-            rank_ab(&sway_latency_power_tie, &kwin_low_power),
-            AbRanking::KwinPreferred
-        );
-        let kwin_high_power = test_telemetry_report(
-            CompositorKind::Kwin,
-            DirectScanoutState::DirectScanoutActive,
-            Some(8.40),
-            Some(8.50),
-            Some(6.5),
-        );
-        assert_eq!(
-            rank_ab(&sway_latency_power_tie, &kwin_high_power),
-            AbRanking::SwayPreferred
-        );
-
-        // Exact equality at every tier yields a tie; missing power ties after equal latency.
-        let kwin_exact = test_telemetry_report(
-            CompositorKind::Kwin,
-            DirectScanoutState::DirectScanoutActive,
-            Some(8.40),
-            Some(8.50),
-            Some(6.0),
-        );
-        assert_eq!(rank_ab(&sway_latency_power_tie, &kwin_exact), AbRanking::Tie);
-        let kwin_no_power = test_telemetry_report(
-            CompositorKind::Kwin,
-            DirectScanoutState::DirectScanoutActive,
-            Some(8.40),
-            Some(8.50),
-            None,
-        );
-        assert_eq!(
-            compare_ab(&sway_latency_power_tie, &kwin_no_power).power_delta_watts,
-            None
-        );
-        assert_eq!(
-            rank_ab(&sway_latency_power_tie, &kwin_no_power),
-            AbRanking::Tie
-        );
-
-        // Missing P95 falls back to P99.
-        let sway_no_p95 = test_telemetry_report(
-            CompositorKind::SwayVk,
-            DirectScanoutState::DirectScanoutActive,
-            None,
-            Some(8.50),
-            Some(5.0),
-        );
-        let kwin_no_p95 = test_telemetry_report(
-            CompositorKind::Kwin,
-            DirectScanoutState::DirectScanoutActive,
-            None,
-            Some(8.40),
-            Some(8.0),
-        );
-        let ab_no_p95 = compare_ab(&sway_no_p95, &kwin_no_p95);
-        assert_eq!(ab_no_p95.p95_delta_ms, None);
-        assert_eq!(ab_no_p95.p99_delta_ms, Some(-0.1));
-        assert_eq!(
-            rank_ab(&sway_no_p95, &kwin_no_p95),
-            AbRanking::KwinPreferred
-        );
-
-        // Completeness gate: direct scanout evidence gates every latency/power tier.
+        // Completeness gate: scanout parity reflects direct-scanout evidence.
         let kwin_composited = test_telemetry_report(
             CompositorKind::Kwin,
             DirectScanoutState::GpuComposited,
@@ -3320,11 +2724,9 @@ mod tests {
             Some(7.0),
             Some(2.0),
         );
-        let ab_sway_direct = compare_ab(&sway, &kwin_composited);
-        assert_eq!(ab_sway_direct.scanout_parity, ScanoutParity::SwayOnly);
         assert_eq!(
-            rank_ab(&sway, &kwin_composited),
-            AbRanking::SwayPreferred
+            compare_ab(&sway, &kwin_composited).scanout_parity,
+            ScanoutParity::SwayOnly
         );
         let sway_composited = test_telemetry_report(
             CompositorKind::SwayVk,
@@ -3333,14 +2735,13 @@ mod tests {
             Some(7.0),
             Some(2.0),
         );
-        let ab_kwin_direct = compare_ab(&sway_composited, &kwin);
-        assert_eq!(ab_kwin_direct.scanout_parity, ScanoutParity::KwinOnly);
-        assert_eq!(rank_ab(&sway_composited, &kwin), AbRanking::KwinPreferred);
-        let neither = compare_ab(&sway_composited, &kwin_composited);
-        assert_eq!(neither.scanout_parity, ScanoutParity::NeitherDirect);
         assert_eq!(
-            rank_ab(&sway_composited, &kwin_composited),
-            AbRanking::Incomparable
+            compare_ab(&sway_composited, &kwin).scanout_parity,
+            ScanoutParity::KwinOnly
+        );
+        assert_eq!(
+            compare_ab(&sway_composited, &kwin_composited).scanout_parity,
+            ScanoutParity::NeitherDirect
         );
         let sway_unconfirmed = test_telemetry_report(
             CompositorKind::SwayVk,
@@ -3356,31 +2757,22 @@ mod tests {
             Some(9.0),
             Some(9.0),
         );
-        let ab_unconfirmed = compare_ab(&sway_unconfirmed, &kwin_intermittent);
-        assert_eq!(ab_unconfirmed.scanout_parity, ScanoutParity::Unconfirmed);
         assert_eq!(
-            rank_ab(&sway_unconfirmed, &kwin_intermittent),
-            AbRanking::Incomparable
+            compare_ab(&sway_unconfirmed, &kwin_intermittent).scanout_parity,
+            ScanoutParity::Unconfirmed
         );
 
-        // Comparable gate: schema/scope/hz/pre_rotated mismatches fail closed even when faster.
-        let mut mismatches = Vec::new();
+        // Comparable gate: schema/scope/hz/pre_rotated mismatches fail closed.
         let mut wrong_schema = kwin.clone();
         wrong_schema.schema = "odin3-scanout-ab-v0".to_owned();
-        mismatches.push(wrong_schema);
         let mut wrong_scope = kwin.clone();
         wrong_scope.scope = "virtual".to_owned();
-        mismatches.push(wrong_scope);
         let mut wrong_hz = kwin.clone();
         wrong_hz.output_hz = 60;
-        mismatches.push(wrong_hz);
         let mut wrong_pre_rotated = kwin.clone();
         wrong_pre_rotated.pre_rotated = true;
-        mismatches.push(wrong_pre_rotated);
-        for candidate in mismatches {
-            let ab_bad = compare_ab(&sway, &candidate);
-            assert!(!ab_bad.comparable);
-            assert_eq!(rank_ab(&sway, &candidate), AbRanking::Incomparable);
+        for candidate in [wrong_schema, wrong_scope, wrong_hz, wrong_pre_rotated] {
+            assert!(!compare_ab(&sway, &candidate).comparable);
         }
     }
 

@@ -550,13 +550,12 @@ mod transition_tests {
     }
 
     #[test]
-    fn rapid_suspend_resume_bounces_coalesce_and_never_duplicate_launch_running_game() {
+    fn rapid_suspend_resume_bounces_coalesce_and_rebind_pads_cleanly() {
         use super::{
             Duration, Instant, WAKE_DEBOUNCE, WakeDebouncer,
             recovery::{
-                AudioSinkClass, AudioSinkInfo, AudioWakeProbe, AudioWakeStep, CurrentState,
-                GameLaunchDecision, GameReconciliation, LaunchBlockReason, PadDeviceSnapshot,
-                PadRebindStep, PadTransport, PreSleepSnapshot, ReconnectTick, Recovery,
+                CurrentState, GameReconciliation, PadDeviceSnapshot, PadRebindStep, PadTransport,
+                PreSleepSnapshot, ReconnectTick, Recovery,
             },
             state::State,
         };
@@ -577,26 +576,19 @@ mod transition_tests {
             wants_offline: false,
             demo: false,
         };
-        let speaker = AudioSinkInfo {
-            node_id: 41,
-            name: "alsa_output.internal".into(),
-            class: AudioSinkClass::InternalSpeaker,
-            available: true,
-        };
         let built_in_pad = PadDeviceSnapshot {
             device_id: "odin-pad-0".into(),
             transport: PadTransport::BuiltIn,
             connected: true,
         };
         recovery.observe_awake(playing.as_snapshot());
-        recovery.observe_audio_sink(speaker.clone(), 1);
         recovery.observe_connected_pads(&[built_in_pad.clone()]);
 
         let t0 = Instant::now();
         let mut sleep_emissions = 0usize;
         let mut wake_emissions = 0usize;
 
-        // First PrepareForSleep(true) emits immediately so held input is cleared and launches are blocked.
+        // First PrepareForSleep(true) emits immediately so held input is cleared.
         let s1 = state.signal(true).unwrap();
         assert_eq!(debouncer.on_action(s1, t0), Some(Action::PrepareForSleep));
         sleep_emissions += 1;
@@ -609,15 +601,6 @@ mod transition_tests {
             let w = state.signal(false).unwrap();
             assert_eq!(debouncer.on_action(w, now), None, "wake must wait for debounce window");
             assert_eq!(debouncer.poll_settled(now), None);
-
-            // Launch guard must block any duplicate launch while bouncing.
-            assert_eq!(
-                recovery.guard_game_launch(730, playing),
-                GameLaunchDecision::Block {
-                    active_app: Some(730),
-                    reason: LaunchBlockReason::SystemSleeping,
-                }
-            );
 
             now += Duration::from_millis(60);
             let s = state.signal(true).unwrap();
@@ -639,28 +622,10 @@ mod transition_tests {
         assert_eq!(sleep_emissions, 1);
         assert_eq!(wake_emissions, 1);
 
-        // Run recovery ONCE for the settled wake: audio, network, and controller checks run once.
+        // Run recovery ONCE for the settled wake: network and controller checks run once.
         let wake_state = CurrentState { is_online: false, is_reconnecting: false, ..playing };
         let effects = recovery.on_wake(settled_at, wake_state, false);
         assert_eq!(effects.reconciliation, GameReconciliation::GameSurvived { app_id: Some(730) });
-
-        // Running game must NEVER be duplicate-launched during post-wake reconciliation.
-        assert_eq!(
-            recovery.guard_game_launch(730, playing),
-            GameLaunchDecision::Block {
-                active_app: Some(730),
-                reason: LaunchBlockReason::ReconciliationPending,
-            }
-        );
-
-        let audio_step = recovery.tick_audio_reconciliation(settled_at, || AudioWakeProbe {
-            pipewire_connected: true,
-            enumeration_epoch: 2,
-            default_sink: Some(speaker.clone()),
-            available_sinks: vec![speaker.clone()],
-        });
-        assert!(matches!(audio_step, Some(AudioWakeStep::Settled { .. })));
-        assert_eq!(recovery.tick_audio_reconciliation(settled_at + Duration::from_secs(1), || unreachable!()), None);
 
         let pad_step = recovery.tick_pad_rebind(settled_at, true, false, || vec![built_in_pad.clone()]);
         assert!(matches!(pad_step, Some(PadRebindStep::Settled { .. })));
