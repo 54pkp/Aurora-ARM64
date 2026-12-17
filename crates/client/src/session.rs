@@ -1650,6 +1650,17 @@ fn cloud_lock(account: SteamId, app: AppId) -> std::sync::Arc<tokio::sync::Mutex
     lock
 }
 
+/// Maximum number of recently retired/handled/cancelled handoff or exit
+/// `request_id`s retained per session for duplicate/late-response diagnostics.
+const RETIRED_HANDOFF_RING_CAP: usize = 64;
+
+/// Result of resolving a pending one-shot Steam handoff or Steam exit request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HandoffAnswerStatus {
+    Accepted { allow: bool },
+    DuplicateOrExpired,
+}
+
 // The process identity stays in this login. Launch consent never authorizes
 // shutdown. Even a repeated click cannot send a second global request, and
 // any disconnect or reconnect invalidates a pending close review.
@@ -1667,12 +1678,30 @@ struct PendingSteamExit {
 #[derive(Default)]
 struct SteamExitReview {
     pending: Option<PendingSteamExit>,
+    retired: std::collections::VecDeque<u64>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl SteamExitReview {
+    fn record_retired(&mut self, id: u64) {
+        if self.retired.contains(&id) {
+            return;
+        }
+        if self.retired.len() >= RETIRED_HANDOFF_RING_CAP {
+            self.retired.pop_front();
+        }
+        self.retired.push_back(id);
+    }
+
+    fn is_retired(&self, id: u64) -> bool {
+        self.retired.contains(&id)
+    }
+
     fn offer(&mut self, app_id: AppId, turn: u64, generation: u64, owner: (u32, u64)) -> Event {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if let Some(prev) = self.pending.take() {
+            self.record_retired(prev.request_id);
+        }
         let request_id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.pending = Some(PendingSteamExit { app_id, request_id, turn, generation, owner });
         Event::SteamExitRequested { app_id, request_id }
@@ -1680,13 +1709,37 @@ impl SteamExitReview {
 
     fn invalidate(&mut self) {
         self.pending = None;
+        self.retired.clear();
     }
 
-    fn answer(&mut self, app_id: AppId, request_id: u64, turn: u64, generation: u64, allow: bool) -> Option<(u32, u64)> {
-        let pending = self.pending?;
-        if (pending.app_id, pending.request_id) != (app_id, request_id) { return None; }
+    fn answer_with_status(
+        &mut self,
+        app_id: AppId,
+        request_id: u64,
+        turn: u64,
+        generation: u64,
+        allow: bool,
+    ) -> (HandoffAnswerStatus, Option<(u32, u64)>) {
+        let Some(pending) = self.pending else {
+            return (HandoffAnswerStatus::DuplicateOrExpired, None);
+        };
+        if (pending.app_id, pending.request_id) != (app_id, request_id) {
+            return (HandoffAnswerStatus::DuplicateOrExpired, None);
+        }
         self.pending = None;
-        (allow && pending.turn == turn && pending.generation == generation).then_some(pending.owner)
+        self.record_retired(request_id);
+        if pending.turn != turn || pending.generation != generation {
+            return (HandoffAnswerStatus::DuplicateOrExpired, None);
+        }
+        (
+            HandoffAnswerStatus::Accepted { allow },
+            allow.then_some(pending.owner),
+        )
+    }
+
+    #[cfg(test)]
+    fn answer(&mut self, app_id: AppId, request_id: u64, turn: u64, generation: u64, allow: bool) -> Option<(u32, u64)> {
+        self.answer_with_status(app_id, request_id, turn, generation, allow).1
     }
 }
 
@@ -1770,20 +1823,66 @@ struct PendingHandoff {
 }
 
 #[derive(Default)]
-struct Handoffs(HashMap<AppId, PendingHandoff>);
+struct Handoffs {
+    pending: HashMap<AppId, PendingHandoff>,
+    retired: std::collections::VecDeque<u64>,
+}
 
 impl Handoffs {
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    fn record_retired(&mut self, id: u64) {
+        if self.retired.contains(&id) {
+            return;
+        }
+        if self.retired.len() >= RETIRED_HANDOFF_RING_CAP {
+            self.retired.pop_front();
+        }
+        self.retired.push_back(id);
+    }
+
+    fn is_retired(&self, id: u64) -> bool {
+        self.retired.contains(&id)
+    }
+
     fn request(&mut self, app_id: AppId, dir: &std::path::Path, args: &crate::LaunchArgs, reason: &str, by_preference: bool) -> Option<Event> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let std::collections::hash_map::Entry::Vacant(slot) = self.0.entry(app_id) else { return None };
+        let std::collections::hash_map::Entry::Vacant(slot) = self.pending.entry(app_id) else { return None };
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         slot.insert(PendingHandoff { id, dir: dir.to_owned(), args: args.clone(), reason: reason.into(), by_preference });
         Some(Event::SteamHandoffRequested { app_id, request_id: id, reason: reason.into(), by_preference })
     }
 
+    fn answer_with_status(&mut self, app_id: AppId, id: u64, allow: bool) -> (HandoffAnswerStatus, Option<PendingHandoff>) {
+        let Some(current) = self.pending.get(&app_id) else {
+            return (HandoffAnswerStatus::DuplicateOrExpired, None);
+        };
+        if current.id != id {
+            return (HandoffAnswerStatus::DuplicateOrExpired, None);
+        }
+        let pending = self.pending.remove(&app_id);
+        self.record_retired(id);
+        (HandoffAnswerStatus::Accepted { allow }, pending.filter(|_| allow))
+    }
+
+    #[cfg(test)]
     fn answer(&mut self, app_id: AppId, id: u64, allow: bool) -> Option<PendingHandoff> {
-        if self.0.get(&app_id)?.id != id { return None; }
-        self.0.remove(&app_id).filter(|_| allow)
+        self.answer_with_status(app_id, id, allow).1
+    }
+
+    #[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "aarch64"))), allow(dead_code))]
+    fn cancel(&mut self, app_id: AppId) -> Option<u64> {
+        let removed = self.pending.remove(&app_id)?;
+        self.record_retired(removed.id);
+        Some(removed.id)
+    }
+
+    fn invalidate(&mut self) {
+        self.pending.clear();
+        self.retired.clear();
     }
 }
 
@@ -1802,6 +1901,99 @@ fn steam_handoff_is_per_game_per_launch_and_single_use() {
     assert!(q.answer(42, first, true).is_none());
     assert_eq!(q.answer(42, second, true).unwrap().reason, "Steam DRM");
     assert!(q.answer(42, second, true).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn g03_04_05_06_handoffs_guard_late_duplicate_and_cross_account_responses() {
+    let mut q = Handoffs::default();
+    let dir = std::path::Path::new("/games");
+    let args = crate::LaunchArgs::default();
+
+    // G03.04: Late response after cancel/timeout returns DuplicateOrExpired and never launches.
+    let Some(Event::SteamHandoffRequested { request_id: cancelled_id, .. }) =
+        q.request(100, dir, &args, "Steam DRM", false)
+    else {
+        panic!("expected handoff request");
+    };
+    assert_eq!(q.cancel(100), Some(cancelled_id));
+    assert!(q.is_retired(cancelled_id));
+    let (status, pending) = q.answer_with_status(100, cancelled_id, true);
+    assert_eq!(status, HandoffAnswerStatus::DuplicateOrExpired);
+    assert!(pending.is_none());
+
+    // G03.05: Duplicate response with same request_id is accepted once, then DuplicateOrExpired.
+    let Some(Event::SteamHandoffRequested { request_id: dup_id, .. }) =
+        q.request(100, dir, &args, "Steam DRM", false)
+    else {
+        panic!("expected second handoff request");
+    };
+    let (status1, pending1) = q.answer_with_status(100, dup_id, true);
+    assert_eq!(status1, HandoffAnswerStatus::Accepted { allow: true });
+    assert!(pending1.is_some());
+    assert!(q.is_retired(dup_id));
+    let (status2, pending2) = q.answer_with_status(100, dup_id, true);
+    assert_eq!(status2, HandoffAnswerStatus::DuplicateOrExpired);
+    assert!(pending2.is_none());
+
+    // Bounded ring cap (64) evicts oldest retired IDs without unbounded growth.
+    let mut ids = Vec::new();
+    for i in 0..70u32 {
+        let Some(Event::SteamHandoffRequested { request_id, .. }) =
+            q.request(1000 + i, dir, &args, "Steam DRM", false)
+        else {
+            panic!("expected request {i}");
+        };
+        let (st, _) = q.answer_with_status(1000 + i, request_id, false);
+        assert_eq!(st, HandoffAnswerStatus::Accepted { allow: false });
+        ids.push(request_id);
+    }
+    assert_eq!(q.retired.len(), RETIRED_HANDOFF_RING_CAP);
+    assert!(!q.is_retired(ids[0]));
+    assert!(q.is_retired(*ids.last().unwrap()));
+
+    // G03.06: Cross-account / disconnect / reconnect invalidation clears pending and retired IDs.
+    let Some(Event::SteamHandoffRequested { request_id: old_acct_id, .. }) =
+        q.request(200, dir, &args, "Easy Anti-Cheat", false)
+    else {
+        panic!("expected account A request");
+    };
+    q.invalidate();
+    assert!(q.is_empty());
+    assert!(q.retired.is_empty());
+    let (stale_status, stale_pending) = q.answer_with_status(200, old_acct_id, true);
+    assert_eq!(stale_status, HandoffAnswerStatus::DuplicateOrExpired);
+    assert!(stale_pending.is_none());
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn g03_04_05_06_steam_exit_review_tracks_retired_ids_and_status() {
+    let mut exit = SteamExitReview::default();
+    let owner = (321, 654);
+
+    let Event::SteamExitRequested { request_id: id1, .. } = exit.offer(42, 1, 1, owner) else {
+        panic!("expected exit offer");
+    };
+    let (st1, res1) = exit.answer_with_status(42, id1, 1, 1, true);
+    assert_eq!(st1, HandoffAnswerStatus::Accepted { allow: true });
+    assert_eq!(res1, Some(owner));
+    assert!(exit.is_retired(id1));
+
+    // Duplicate answer returns DuplicateOrExpired.
+    let (st_dup, res_dup) = exit.answer_with_status(42, id1, 1, 1, true);
+    assert_eq!(st_dup, HandoffAnswerStatus::DuplicateOrExpired);
+    assert_eq!(res_dup, None);
+
+    // Generation bump / invalidation rejects stale exit request.
+    let Event::SteamExitRequested { request_id: id2, .. } = exit.offer(42, 1, 1, owner) else {
+        panic!("expected second exit offer");
+    };
+    exit.invalidate();
+    assert!(exit.retired.is_empty());
+    let (st_inv, res_inv) = exit.answer_with_status(42, id2, 1, 1, true);
+    assert_eq!(st_inv, HandoffAnswerStatus::DuplicateOrExpired);
+    assert_eq!(res_inv, None);
 }
 
 // Only the online loop can publish a transfer, change the offline queue
@@ -3013,6 +3205,7 @@ async fn online(
                         events = rx;
                         quiet_tx = Some(tx);
                     } else {
+                        st.handoffs.invalidate();
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         st.steam_exit.invalidate();
                         st.set_link(Link::Offline, sink);
@@ -3236,10 +3429,20 @@ async fn online(
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(Command::ResolveSteamExit { app_id, request_id, allow }) => {
-                    let owner = st.steam_exit.answer(app_id, request_id, st.cloud_turn, st.generation, allow);
+                    let (status, owner) = st.steam_exit.answer_with_status(app_id, request_id, st.cloud_turn, st.generation, allow);
+                    if status == HandoffAnswerStatus::DuplicateOrExpired {
+                        tracing::info!(
+                            app_id,
+                            request_id,
+                            allow,
+                            retired = st.steam_exit.is_retired(request_id),
+                            "Launch request expired or already handled."
+                        );
+                        continue;
+                    }
                     if !allow { continue; }
                     if let Some(owner) = owner
-                        && st.running.is_empty() && st.pending_play.is_empty() && st.handoffs.0.is_empty()
+                        && st.running.is_empty() && st.pending_play.is_empty() && st.handoffs.is_empty()
                         && tokio::task::spawn_blocking(move || launch::request_reviewed_exit(app_id, owner)).await.unwrap_or(false)
                     {
                         continue;
@@ -3247,7 +3450,18 @@ async fn online(
                     sink(Event::StoreError("Steam exit not confirmed. Check Steam and exit manually.".into()));
                 }
                 Some(Command::ResolveSteamHandoff { app_id, request_id, allow }) => {
-                    let Some(request) = st.handoffs.answer(app_id, request_id, allow) else { continue };
+                    let (status, request) = st.handoffs.answer_with_status(app_id, request_id, allow);
+                    if status == HandoffAnswerStatus::DuplicateOrExpired {
+                        tracing::info!(
+                            app_id,
+                            request_id,
+                            allow,
+                            retired = st.handoffs.is_retired(request_id),
+                            "Launch request expired or already handled."
+                        );
+                        continue;
+                    }
+                    let Some(request) = request else { continue };
                     if st.verifying.contains_key(&app_id)
                         || st.active.as_ref().is_some_and(|(id, _)| *id == app_id)
                         || st.shader_jobs.contains_key(&app_id)
@@ -3359,6 +3573,7 @@ async fn online(
                 Some(Command::CancelLaunch { app_id } | Command::StopGame { app_id })
                     if !st.stop_routes.contains_key(&app_id) =>
                 {
+                    st.handoffs.cancel(app_id);
                     let Some(turn) = preparations.cancel(app_id, issued) else { continue };
                     // Revoke only this launch tail. Background installs and sync
                     // must settle normally. Skipping shaders alone still plays.
@@ -4525,7 +4740,7 @@ async fn online(
                 sink(Event::GameStopped { app_id });
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if let Some(owner) = review
-                    && st.running.is_empty() && st.pending_play.is_empty() && st.handoffs.0.is_empty()
+                    && st.running.is_empty() && st.pending_play.is_empty() && st.handoffs.is_empty()
                 {
                     sink(st.steam_exit.offer(app_id, st.cloud_turn, st.generation, owner));
                 }
@@ -7136,6 +7351,7 @@ impl Online {
         crate::state::retire_presence(self.me, self.personas.values_mut());
         self.conn = Connection::closed();
         self.generation += 1;
+        self.handoffs.invalidate();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.steam_exit.invalidate();
         self.probing = false;
@@ -7161,7 +7377,7 @@ impl Online {
         tracing::info!("reconnected to Steam");
         self.conn = conn;
         self.generation += 1;
-        self.handoffs.0.clear();
+        self.handoffs.invalidate();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.steam_exit.invalidate();
         self.last_rx = std::time::Instant::now();

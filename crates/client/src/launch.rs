@@ -200,6 +200,9 @@ pub fn offline_launch_prompt(app_name: &str) -> runtime_config::LaunchFailureDia
 
 /// Build an actionable stale/missing compatibility-preference diagnostic (`G02a.06`)
 /// without falsely requesting an official Steam DRM handoff.
+///
+/// Uses the pre-contracted English message template so desktop UI layers can
+/// translate it cleanly via `i18n` without coupling `client` to `i18n`.
 pub fn stale_compat_preference_prompt(saved_tool: Option<&str>) -> runtime_config::LaunchFailureDiagnostic {
     let cleaned = saved_tool
         .map(str::trim)
@@ -207,15 +210,23 @@ pub fn stale_compat_preference_prompt(saved_tool: Option<&str>) -> runtime_confi
     match cleaned {
         Some(tool) => runtime_config::LaunchFailureDiagnostic::ordinary(
             runtime_config::OrdinaryLaunchFault::MissingCompatTool,
-            format!("已保存的兼容工具「{tool}」已失效或不可用，普通启动错误不会切到官方 Steam。"),
-            "请确认所在游戏库或 SD 卡已挂载，或在「属性 → 兼容性」中重新选择已安装的 Proton 或本地版本。",
+            format!(
+                "Saved compatibility tool {tool} is no longer installed. Reset to automatic selection or choose another tool."
+            ),
+            "Reset compatibility preference",
         ),
         None => runtime_config::LaunchFailureDiagnostic::ordinary(
             runtime_config::OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions,
-            "已保存的兼容性或启动偏好已失效，普通启动错误不会切到官方 Steam。",
-            "请打开「属性 → 兼容性」重新选择有效的已安装平台或 Proton 版本。",
+            "The saved compatibility preference is invalid or stale. Reset to automatic selection or choose another tool.",
+            "Reset compatibility preference",
         ),
     }
+}
+
+/// Reset Aurora's local per-game compatibility tool preference back to automatic
+/// selection (`None`). Never writes to Steam's `config.vdf` or any Steam VDF.
+pub fn reset_compat_preference(app_id: AppId) -> std::io::Result<runtime_config::AppRuntimeConfig> {
+    runtime_config::reset_compat_preference(app_id)
 }
 
 /// Format an ordinary `G02a` launch diagnostic into clear Chinese troubleshooting
@@ -2408,6 +2419,47 @@ pub fn classify_handoff_failure(
         }
         Some(_) => None,
     }
+}
+
+/// Build an actionable English failure notice for an official Steam handoff failure (`G04.06`).
+/// Explicitly states that focus is returning to Aurora, the one-shot grant was cleared,
+/// Aurora's default standalone boundary was restored, and retrying will prompt again cleanly.
+pub fn handoff_failure_notice(
+    game: &str,
+    kind: HandoffFailureKind,
+    detail: Option<&str>,
+) -> (String, String) {
+    let clean_game: String = game.trim().chars().filter(|c| !c.is_control()).take(120).collect();
+    let title = if clean_game.is_empty() {
+        "Official Steam handoff failed".to_string()
+    } else {
+        format!("Official Steam handoff failed: {clean_game}")
+    };
+    let cause = match kind {
+        HandoffFailureKind::SteamUnavailable => {
+            "Official Steam handoff did not start. Returning focus to Aurora. Confirm Steam is installed and try again."
+        }
+        HandoffFailureKind::NotSignedIn => {
+            "Official Steam handoff did not start. Returning focus to Aurora. Sign in to the Steam window and try again."
+        }
+        HandoffFailureKind::ImmediateCrash => {
+            "The game exited immediately after launching through official Steam. Returning focus to Aurora. Check the Steam window or verify the game files."
+        }
+        HandoffFailureKind::LaunchFailed => {
+            "Official Steam handoff did not start. Returning focus to Aurora. Check the Steam window for details."
+        }
+    };
+    let tail = "Single-use authorization was cleared and Aurora's standalone boundary was restored. Pressing Play again will prompt for confirmation.";
+    let cleaned_detail = detail
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().filter(|c| !c.is_control()).take(240).collect::<String>())
+        .filter(|s| !s.trim().is_empty());
+    let body = match cleaned_detail {
+        Some(raw) => format!("{cause} ({raw}) {tail}"),
+        None => format!("{cause} {tail}"),
+    };
+    (title, body)
 }
 
 /// Build an actionable Chinese failure notice for an official Steam handoff failure.
@@ -6758,13 +6810,23 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
         assert!(!named.should_request_steam_handoff);
         assert!(!named.may_start_steam_or_host);
         assert!(!named.mutates_steam_vdf);
+        assert_eq!(
+            named.message,
+            "Saved compatibility tool GE-Proton9-Removed is no longer installed. Reset to automatic selection or choose another tool."
+        );
+        assert_eq!(named.recovery, "Reset compatibility preference");
         let full_named = named.full_message();
-        assert!(full_named.contains("GE-Proton9-Removed") && full_named.contains("兼容性"));
+        assert!(full_named.contains("GE-Proton9-Removed") && full_named.contains("Reset compatibility preference"));
+        let rediagnosed = diagnose_ordinary_launch_error(&named.message);
+        assert_eq!(rediagnosed.fault, runtime_config::OrdinaryLaunchFault::MissingCompatTool);
+        assert!(!rediagnosed.should_request_steam_handoff);
 
         let generic = stale_compat_preference_prompt(Some("   \n\0  "));
         assert_eq!(generic.fault, runtime_config::OrdinaryLaunchFault::InvalidLaunchPreferenceOrOptions);
         assert!(!generic.should_request_steam_handoff);
-        assert!(generic.full_message().contains("兼容性"));
+        assert!(!generic.may_start_steam_or_host);
+        assert!(!generic.mutates_steam_vdf);
+        assert!(generic.full_message().contains("Reset compatibility preference"));
 
         let diagnosed = diagnose_ordinary_launch_error(
             "The saved compatibility preference is invalid or stale. Open Compatibility and choose a valid tool.",
@@ -6872,6 +6934,29 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
         assert!(body.contains("已清除本次单次授权"));
         assert!(body.contains("恢复 Aurora 默认独立运行边界"));
         assert!(body.contains("重新弹出确认"));
+    }
+
+    #[test]
+    fn g04_06_handoff_failure_notice_localized_output_and_sanitization() {
+        for kind in [
+            HandoffFailureKind::SteamUnavailable,
+            HandoffFailureKind::NotSignedIn,
+            HandoffFailureKind::ImmediateCrash,
+            HandoffFailureKind::LaunchFailed,
+        ] {
+            let (title, body) = handoff_failure_notice("Hades\n\x07", kind, Some("  err\x00detail  "));
+            assert!(title.contains("Hades"));
+            assert!(!title.chars().any(char::is_control));
+            assert!(!body.chars().any(char::is_control));
+            assert!(body.contains("Returning focus to Aurora."));
+            assert!(body.contains("Single-use authorization was cleared"));
+            assert!(body.contains("(errdetail)"));
+        }
+
+        let (empty_title, empty_body) = handoff_failure_notice("   ", HandoffFailureKind::SteamUnavailable, Some("  \n "));
+        assert_eq!(empty_title, "Official Steam handoff failed");
+        assert!(empty_body.contains("Official Steam handoff did not start. Returning focus to Aurora."));
+        assert!(!empty_body.contains("()"));
     }
 
     #[test]

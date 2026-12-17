@@ -724,7 +724,7 @@ pub fn save(app_id: AppId, cfg: AppRuntimeConfig) -> std::io::Result<AppRuntimeC
     save_to(&crate::store::config_dir(), app_id, &normalized)?;
     cache_lock().insert(app_id, normalized.clone());
     super::set_app_proton(app_id, normalized.compat_tool.clone());
-    *super::MODE_CACHE.lock().unwrap() = None;
+    *super::MODE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     crate::preferences_changed();
     Ok(normalized)
 }
@@ -734,6 +734,23 @@ pub fn set_compat_tool(app_id: AppId, tool: Option<String>) -> std::io::Result<A
     let mut cfg = get(app_id);
     cfg.compat_tool = sanitize_tool_name(tool.as_deref());
     save(app_id, cfg)
+}
+
+/// Reset only Aurora's local per-game compatibility tool override back to
+/// automatic selection (`compat_tool = None`) inside `base_dir` while keeping
+/// other local per-game flags intact. Strictly never touches Steam VDF files.
+pub fn reset_compat_preference_in(base_dir: &Path, app_id: AppId) -> std::io::Result<AppRuntimeConfig> {
+    let mut cfg = load_from(base_dir, app_id);
+    cfg.compat_tool = None;
+    let normalized = cfg.sanitized();
+    save_to(base_dir, app_id, &normalized)?;
+    Ok(normalized)
+}
+
+/// Reset Aurora's local per-game compatibility tool override for `app_id` back
+/// to automatic selection (`None`). Strictly zero writes to Steam VDF files.
+pub fn reset_compat_preference(app_id: AppId) -> std::io::Result<AppRuntimeConfig> {
+    set_compat_tool(app_id, None)
 }
 
 /// Update and persist only the per-game `AURORA_ARM_GUEST_STEAMCLIENT` opt-in toggle.
@@ -1710,6 +1727,7 @@ pub(super) fn classify_launch_error_core(error: &str) -> LaunchFailureDiagnostic
     let fault = if lower.starts_with("the selected proton version '")
         || lower.starts_with("the proton version '")
         || lower.starts_with("selected compatibility tool '")
+        || lower.starts_with("saved compatibility tool ")
     {
         OrdinaryLaunchFault::MissingCompatTool
     } else if lower.contains("appmanifest")
@@ -3893,5 +3911,28 @@ mod tests {
                 "error: {error_text}"
             );
         }
+    }
+
+    #[test]
+    fn g02a_06_reset_compat_preference_clears_only_aurora_tool_override() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_id: AppId = 553420;
+        let initial = AppRuntimeConfig {
+            schema: SCHEMA_VERSION,
+            compat_tool: Some("GE-Proton9-Removed".into()),
+            arm_guest_steamclient: true,
+            prefer_wayland_proton: true,
+        };
+        save_to(dir.path(), app_id, &initial).expect("save initial config");
+        assert_eq!(load_from(dir.path(), app_id).compat_tool.as_deref(), Some("GE-Proton9-Removed"));
+
+        let reset = reset_compat_preference_in(dir.path(), app_id).expect("reset compat preference");
+        assert_eq!(reset.compat_tool, None);
+        assert!(reset.arm_guest_steamclient);
+        assert!(reset.prefer_wayland_proton);
+
+        let reloaded = load_from(dir.path(), app_id);
+        assert_eq!(reloaded, reset);
+        assert!(config_path_in(dir.path(), app_id).is_file());
     }
 }
