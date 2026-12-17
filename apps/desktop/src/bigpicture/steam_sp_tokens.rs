@@ -126,14 +126,14 @@ impl SpPalette {
     pub const GLASS_RADIAL_EDGE: Color32 = Color32::from_rgb(21, 22, 22);
 
     /// Translucent `.BasicFooter` fill (`rgba(0, 0, 0, 0.55)`).
-    pub const FOOTER_TRANSLUCENT_BG: Color32 = Color32::from_rgba_unmultiplied(0, 0, 0, 140);
+    pub const FOOTER_TRANSLUCENT_BG: Color32 = Color32::from_rgba_unmultiplied_const(0, 0, 0, 140);
     /// Opaque `.QuickAccessFooter` / high-contrast footer fill (`#000000`).
     pub const FOOTER_QAM_BG: Color32 = Color32::BLACK;
     /// Subtle `.BasicFooter` top border gradient peak (`rgba(255, 255, 255, 0.05)`).
-    pub const FOOTER_HAIRLINE_PEAK: Color32 = Color32::from_rgba_unmultiplied(255, 255, 255, 13);
+    pub const FOOTER_HAIRLINE_PEAK: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 13);
 
     /// `.SliderTrack` unfilled bar color (`rgba(255, 255, 255, 0.15)`).
-    pub const SLIDER_TRACK_UNFILLED: Color32 = Color32::from_rgba_unmultiplied(255, 255, 255, 38);
+    pub const SLIDER_TRACK_UNFILLED: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 38);
     /// `.SliderTrack` focused vertical-line handle (`#99d4ff`).
     pub const SLIDER_HANDLE_FOCUSED: Color32 = Color32::from_rgb(0x99, 0xd4, 0xff);
 
@@ -141,19 +141,19 @@ impl SpPalette {
     pub const SETTINGS_FOCUS_END: Color32 = Color32::from_rgb(0x38, 0x3a, 0x41);
 
     /// Translucent top header glass fill (`#0e141b` at 90% alpha).
-    pub const HEADER_GLASS_BG: Color32 = Color32::from_rgba_unmultiplied(0x0e, 0x14, 0x1b, 0xe6);
+    pub const HEADER_GLASS_BG: Color32 = Color32::from_rgba_unmultiplied_const(0x0e, 0x14, 0x1b, 0xe6);
     /// Dimmed modal backdrop scrim (`#060a0e` at 72% alpha).
-    pub const MODAL_SCRIM_BG: Color32 = Color32::from_rgba_unmultiplied(0x06, 0x0a, 0x0e, 0xb8);
+    pub const MODAL_SCRIM_BG: Color32 = Color32::from_rgba_unmultiplied_const(0x06, 0x0a, 0x0e, 0xb8);
     /// Soft ice-blue outer focus halo (`#1a9fff` at ~69% alpha).
-    pub const FOCUS_RING_HALO: Color32 = Color32::from_rgba_unmultiplied(0x1a, 0x9f, 0xff, 0xb0);
+    pub const FOCUS_RING_HALO: Color32 = Color32::from_rgba_unmultiplied_const(0x1a, 0x9f, 0xff, 0xb0);
     /// Translucent selection fill for lists and inputs (`#1a9fff` at ~28% alpha).
-    pub const SELECTION_FILL: Color32 = Color32::from_rgba_unmultiplied(0x1a, 0x9f, 0xff, 0x47);
+    pub const SELECTION_FILL: Color32 = Color32::from_rgba_unmultiplied_const(0x1a, 0x9f, 0xff, 0x47);
     /// Home hero gradient scrim top stop (`#141a21` at ~15% alpha).
-    pub const HERO_SCRIM_TOP: Color32 = Color32::from_rgba_unmultiplied(0x14, 0x1a, 0x21, 0x26);
+    pub const HERO_SCRIM_TOP: Color32 = Color32::from_rgba_unmultiplied_const(0x14, 0x1a, 0x21, 0x26);
     /// Home hero gradient scrim mid stop (`#141a21` at ~60% alpha).
-    pub const HERO_SCRIM_MID: Color32 = Color32::from_rgba_unmultiplied(0x14, 0x1a, 0x21, 0x99);
+    pub const HERO_SCRIM_MID: Color32 = Color32::from_rgba_unmultiplied_const(0x14, 0x1a, 0x21, 0x99);
     /// Game detail hero gradient scrim top stop (`#141a21` at ~20% alpha).
-    pub const DETAIL_HERO_SCRIM_TOP: Color32 = Color32::from_rgba_unmultiplied(0x14, 0x1a, 0x21, 0x33);
+    pub const DETAIL_HERO_SCRIM_TOP: Color32 = Color32::from_rgba_unmultiplied_const(0x14, 0x1a, 0x21, 0x33);
 
     // -------------------------------------------------------------------------
     // Canonical virtualkeyboard.css OSK tokens
@@ -166,7 +166,7 @@ impl SpPalette {
     /// OSK modifier / action key background (`--key-shift/caps/enter-background-color`: `#000000`).
     pub const OSK_MODIFIER_BG: Color32 = Color32::BLACK;
     /// OSK one-shot shift/modifier toggle background (`rgba(10, 70, 73, 0.439)`).
-    pub const OSK_ONESHOT_BG: Color32 = Color32::from_rgba_unmultiplied(10, 70, 73, 112);
+    pub const OSK_ONESHOT_BG: Color32 = Color32::from_rgba_unmultiplied_const(10, 70, 73, 112);
 
     /// Look up a 1-indexed neutral-grey stop (`1..=12`), clamping out-of-range
     /// indices to the nearest endpoint.

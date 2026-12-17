@@ -7,7 +7,6 @@ use std::cmp::Ordering;
 use std::sync::OnceLock;
 
 /// Installation location filter for the Steam Library Filter & Sort drawer.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LibraryInstallScope {
     #[default]
@@ -17,7 +16,6 @@ pub(crate) enum LibraryInstallScope {
     NotInstalled,
 }
 
-#[allow(dead_code)]
 impl LibraryInstallScope {
     pub(crate) const ALL: [Self; 4] = [
         Self::All,
@@ -26,6 +24,7 @@ impl LibraryInstallScope {
         Self::NotInstalled,
     ];
 
+    #[cfg(test)]
     pub(crate) fn next(self) -> Self {
         let idx = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
         Self::ALL[(idx + 1) % Self::ALL.len()]
@@ -42,7 +41,6 @@ impl LibraryInstallScope {
 }
 
 /// Steam Game Mode library sort modes (including Release Date and Review Score).
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LibrarySortMode {
     #[default]
@@ -54,7 +52,6 @@ pub(crate) enum LibrarySortMode {
     ReviewScore,
 }
 
-#[allow(dead_code)]
 impl LibrarySortMode {
     pub(crate) const ALL: [Self; 6] = [
         Self::Title,
@@ -65,6 +62,7 @@ impl LibrarySortMode {
         Self::ReviewScore,
     ];
 
+    #[cfg(test)]
     pub(crate) fn next(self) -> Self {
         let idx = Self::ALL.iter().position(|&v| v == self).unwrap_or(0);
         Self::ALL[(idx + 1) % Self::ALL.len()]
@@ -103,7 +101,6 @@ impl LibrarySortMode {
 }
 
 /// Borrowed per-game metadata evaluated by [`LibraryFilterState::matches`].
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LibraryFacetEntry<'a> {
     /// Steam Deck compatibility category (`3` = Verified, `2` = Playable, `1` = Unsupported).
@@ -119,7 +116,6 @@ pub(crate) struct LibraryFacetEntry<'a> {
 }
 
 /// Borrowed per-game sort keys evaluated by [`LibrarySortMode::cmp_entries`].
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LibrarySortKey<'a> {
     pub app_id: model::AppId,
@@ -132,7 +128,6 @@ pub(crate) struct LibrarySortKey<'a> {
 }
 
 /// Multi-facet filter and sort state for the Steam Library Filter & Sort drawer.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LibraryFilterState {
     pub deck_verified_only: bool,
@@ -143,7 +138,6 @@ pub(crate) struct LibraryFilterState {
     pub sort_mode: LibrarySortMode,
 }
 
-#[allow(dead_code)]
 impl LibraryFilterState {
     /// Number of active filter facets (excluding `sort_mode`).
     pub(crate) fn active_filter_count(&self) -> usize {

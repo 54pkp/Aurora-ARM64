@@ -2784,7 +2784,10 @@ impl BigPicture {
                 pin_modal::PinModalOutcome::Configured => {
                     modal.wipe_draft();
                     self.persist_pin_controller();
-                    f.actions.push(Action::Toast(t!("PIN saved securely on this device").to_owned()));
+                    let notice = modal
+                        .status_notice()
+                        .unwrap_or_else(|| t!("PIN saved securely on this device"));
+                    f.actions.push(Action::Toast(notice.to_owned()));
                 }
                 pin_modal::PinModalOutcome::Disabled => {
                     modal.wipe_draft();

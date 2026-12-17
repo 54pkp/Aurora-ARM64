@@ -239,6 +239,7 @@ impl PinLockModal {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn input_mode(&self) -> PinInputMode {
         self.input_mode
     }
@@ -249,6 +250,7 @@ impl PinLockModal {
         self.focus = KeypadCell::Digit(1);
     }
 
+    #[cfg(test)]
     pub(crate) fn set_input_mode(&mut self, mode: PinInputMode) {
         self.input_mode = mode;
         self.focus = KeypadCell::Digit(1);
@@ -275,12 +277,6 @@ impl PinLockModal {
         }
     }
 
-    /// Record the frame number when the modal was opened so stale `A` / `Enter`
-    /// presses on that same frame cannot immediately activate a keypad cell.
-    pub(crate) fn set_opened_frame(&mut self, frame: u64) {
-        self.opened_frame = Some(frame);
-    }
-
     /// Queue controller/keyboard [`Press`] events captured by `BigPicture::frame`.
     pub(crate) fn feed_presses(&mut self, presses: &[(Press, bool)], frame: u64) {
         let opened = *self.opened_frame.get_or_insert(frame);
@@ -293,14 +289,12 @@ impl PinLockModal {
         }
     }
 
-    pub(crate) fn purpose(&self) -> PinModalPurpose {
-        self.purpose
-    }
-
+    #[cfg(test)]
     pub(crate) fn entered_len(&self) -> usize {
         self.digits.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn focused_cell(&self) -> KeypadCell {
         self.focus
     }

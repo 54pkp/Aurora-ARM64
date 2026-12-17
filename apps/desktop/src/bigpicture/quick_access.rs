@@ -1080,11 +1080,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
                 };
                 #[cfg(not(target_arch = "aarch64"))]
                 let ready = true;
-                let lock_screen_active = bp.pin_modal_open()
-                    || bp.pin_controller.as_ref().is_some_and(|ctrl| {
-                        ctrl.is_configured()
-                            && !matches!(ctrl.state(), super::system::family_pin::PinLockState::Unlocked)
-                    });
+                let lock_screen_active = bp.pin_modal_open() || bp.is_lock_screen_active();
                 drawer.decky.set_lock_screen_active(lock_screen_active);
                 decky_nav = drawer.decky.show(&mut rows, f, bp.playback, detail, ready);
                 false

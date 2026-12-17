@@ -685,32 +685,22 @@ fn matches_steam_library_filter(
     if great_on_deck && !app.is_some_and(|o| is_great_on_deck_rating(o.deck)) {
         return false;
     }
-    if filter.deck_verified_only && !app.is_some_and(|o| o.deck >= 3) {
-        return false;
-    }
-    if filter.deck_playable_or_verified && !app.is_some_and(|o| o.deck >= 2) {
-        return false;
-    }
-    if filter.controller_full && !app.is_some_and(|o| o.categories.contains(&28)) {
-        return false;
-    }
-    let scope_ok = match filter.install_scope {
-        library_search::LibraryInstallScope::All => true,
-        library_search::LibraryInstallScope::InstalledLocal => installed_local,
-        library_search::LibraryInstallScope::InstalledRemote => installed_remote,
-        library_search::LibraryInstallScope::NotInstalled => !installed_local && !installed_remote,
-    };
-    if !scope_ok {
-        return false;
-    }
-    if let Some(tag) = filter.genre_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let tag_lower = tag.to_ascii_lowercase();
-        let matches_name = app.is_some_and(|o| o.name.to_ascii_lowercase().contains(&tag_lower));
-        if !matches_name {
-            return false;
+    let title_tags: [&str; 1];
+    let genres_and_tags: &[&str] = match app {
+        Some(o) if !o.name.is_empty() => {
+            title_tags = [o.name.as_str()];
+            &title_tags
         }
-    }
-    true
+        _ => &[],
+    };
+    let entry = library_search::LibraryFacetEntry {
+        deck_compat: app.map(|o| o.deck.min(3)),
+        controller_full: app.is_some_and(|o| o.categories.contains(&28)),
+        installed_local,
+        installed_remote,
+        genres_and_tags,
+    };
+    filter.matches(&entry)
 }
 
 fn deck_compat_from_rating(deck: u8) -> super::steam_skin_library::DeckCompatBadge {
@@ -1995,31 +1985,32 @@ fn ensure_library_cache(
         .collect();
 
     // Navigation is based on AppId. Even equal names keep a stable order.
-    if steam_skin && steam_filter.sort_mode == library_search::LibrarySortMode::ReleaseDate {
-        all_games.sort_by(|a, b| b.id.cmp(&a.id).then_with(|| a.name.cmp(&b.name)));
-    } else if steam_skin && steam_filter.sort_mode == library_search::LibrarySortMode::ReviewScore {
+    if steam_skin {
         let apps_ref = f.app.state.apps.as_ref();
+        let mode = steam_filter.sort_mode;
         all_games.sort_by(|a, b| {
-            let da = apps_ref.and_then(|m| m.get(&a.id)).map_or(0u8, |o| o.deck);
-            let db = apps_ref.and_then(|m| m.get(&b.id)).map_or(0u8, |o| o.deck);
-            db.cmp(&da)
-                .then_with(|| b.favorite.cmp(&a.favorite))
-                .then_with(|| b.playtime_minutes.cmp(&a.playtime_minutes))
-                .then_with(|| a.id.cmp(&b.id))
+            let key_a = library_search::LibrarySortKey {
+                app_id: a.id,
+                title: &a.name,
+                last_played: a.last_played,
+                playtime_mins: a.playtime_minutes.min(u64::from(u32::MAX)) as u32,
+                size_bytes: a.size_on_disk,
+                release_date: u64::from(a.id),
+                review_score: apps_ref.and_then(|m| m.get(&a.id)).map(|o| o.deck),
+            };
+            let key_b = library_search::LibrarySortKey {
+                app_id: b.id,
+                title: &b.name,
+                last_played: b.last_played,
+                playtime_mins: b.playtime_minutes.min(u64::from(u32::MAX)) as u32,
+                size_bytes: b.size_on_disk,
+                release_date: u64::from(b.id),
+                review_score: apps_ref.and_then(|m| m.get(&b.id)).map(|o| o.deck),
+            };
+            mode.cmp_entries(&key_a, &key_b)
         });
     } else {
-        let effective_sort = if steam_skin {
-            match steam_filter.sort_mode {
-                library_search::LibrarySortMode::Title => super::LibrarySort::Title,
-                library_search::LibrarySortMode::Recent => super::LibrarySort::Recent,
-                library_search::LibrarySortMode::Playtime => super::LibrarySort::Playtime,
-                library_search::LibrarySortMode::Size => super::LibrarySort::Size,
-                library_search::LibrarySortMode::ReleaseDate | library_search::LibrarySortMode::ReviewScore => bp.library_sort,
-            }
-        } else {
-            bp.library_sort
-        };
-        let sort_mode = match effective_sort {
+        let sort_mode = match bp.library_sort {
             super::LibrarySort::Title => crate::builtin::library::sort::SortMode::Alphabetical,
             super::LibrarySort::Recent => crate::builtin::library::sort::SortMode::RecentlyPlayed,
             super::LibrarySort::Playtime => crate::builtin::library::sort::SortMode::Playtime,
@@ -2693,7 +2684,6 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
                 use super::steam_skin_library as ssl;
                 use library_search::{LibraryInstallScope, LibrarySortMode};
 
-                x = left;
                 y += 82.0 * s;
                 let drawer_top = y;
                 let drawer_w = (right - left).max(200.0);
@@ -2763,20 +2753,14 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
                 // Install scope facets
                 dx = left + pad_in;
                 dy += 74.0 * s;
-                let scopes = [
-                    (LibraryInstallScope::All, "scope-all", t!("All")),
-                    (LibraryInstallScope::InstalledLocal, "scope-local", t!("Installed locally")),
-                    (LibraryInstallScope::InstalledRemote, "scope-remote", t!("Installed remotely")),
-                    (LibraryInstallScope::NotInstalled, "scope-uninstalled", t!("Not installed")),
-                ];
-                for (scope, tag, lbl) in scopes {
+                for (idx, scope) in LibraryInstallScope::ALL.into_iter().enumerate() {
                     if place_drawer_chip(
                         bp,
                         ui,
                         f,
-                        Id::unique(("bp-lib-drawer", tag)),
+                        Id::unique(("bp-lib-drawer-scope", idx)),
                         None,
-                        lbl,
+                        scope.localized_label(),
                         view.steam_filter.install_scope == scope,
                         &mut dx,
                         &mut dy,
@@ -2788,22 +2772,14 @@ fn library_contents(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, v
                 // Sort modes (all 6 Steam sort modes)
                 dx = left + pad_in;
                 dy += 74.0 * s;
-                let sorts = [
-                    (LibrarySortMode::Title, "sort-title", t!("A–Z")),
-                    (LibrarySortMode::Recent, "sort-recent", t!("Recently played")),
-                    (LibrarySortMode::Playtime, "sort-playtime", t!("Most played")),
-                    (LibrarySortMode::Size, "sort-size", t!("Size on disk")),
-                    (LibrarySortMode::ReleaseDate, "sort-release", t!("Sort by release date")),
-                    (LibrarySortMode::ReviewScore, "sort-review", t!("Sort by review score")),
-                ];
-                for (mode, tag, lbl) in sorts {
+                for (idx, mode) in LibrarySortMode::ALL.into_iter().enumerate() {
                     if place_drawer_chip(
                         bp,
                         ui,
                         f,
-                        Id::unique(("bp-lib-drawer", tag)),
+                        Id::unique(("bp-lib-drawer-sort", idx)),
                         Some(icons::SORT),
-                        lbl,
+                        mode.localized_label(),
                         view.steam_filter.sort_mode == mode,
                         &mut dx,
                         &mut dy,
@@ -5608,9 +5584,10 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         return y - top + 380.0 * s;
     }
 
+    let is_demo = f.app.demo;
     let editable = !bp.in_game()
         && with_store(f.app, f.actions, |st, cx| {
-            st.wishlist_editable(cx) && (!f.app.demo || cx.state.account == "demo")
+            st.wishlist_editable(cx) && (!is_demo || cx.state.account == "demo")
         })
         .unwrap_or(false);
     let row_h = (60.0 * s).max(44.0);
@@ -9716,7 +9693,7 @@ mod steam_skin_screens_tests {
 
     #[test]
     fn detail_subtab_lb_rb_dispatch_wraps_cleanly() {
-        use super::steam_skin_detail::GameDetailSubTab as Tab;
+        use super::super::steam_skin_detail::GameDetailSubTab as Tab;
 
         let mut tab = Tab::Activity;
         tab = step_detail_subtab(tab, false, true);
