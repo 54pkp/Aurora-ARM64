@@ -329,7 +329,7 @@ impl Context {
         if !displayable(&plugin.name) || plugin.name == NPU {
             return None;
         }
-        if plugin.api_version != Some(1) || plugin.status != Status::Loaded {
+        if !matches!(plugin.api_version, Some(0 | 1 | 2)) || plugin.status != Status::Loaded {
             return None;
         }
         if plugin.loaded_version.as_deref() != Some(version) {
@@ -1512,6 +1512,34 @@ mod tests {
         let mut disabled = loaded_plugin("Armada Store");
         disabled.status = Status::Disabled;
         assert!(Context::for_view(Some(42), &disabled, false, false).is_none());
+    }
+
+    #[test]
+    fn context_accepts_api_versions_0_1_2_and_rejects_v3_none_and_npu() {
+        for version in [0u32, 1, 2] {
+            let mut plugin = loaded_plugin("Armada Emulation");
+            plugin.api_version = Some(version);
+            assert!(
+                Context::for_view(Some(42), &plugin, false, false).is_some(),
+                "expected api_version Some({version}) to be accepted"
+            );
+
+            let mut npu = loaded_plugin(NPU);
+            npu.api_version = Some(version);
+            assert!(
+                Context::for_view(Some(42), &npu, false, false).is_none(),
+                "Odin3 NPU Power must remain denied for api_version Some({version})"
+            );
+        }
+
+        for rejected in [Some(3), None] {
+            let mut plugin = loaded_plugin("Armada Emulation");
+            plugin.api_version = rejected;
+            assert!(
+                Context::for_view(Some(42), &plugin, false, false).is_none(),
+                "expected api_version {rejected:?} to be rejected"
+            );
+        }
     }
 
     #[test]

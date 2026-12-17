@@ -228,6 +228,7 @@ enum StageReply {
         operation: staging::Operation,
         result: Result<staging::CommitOutcome, staging::StageError>,
         catalog: Option<Catalog>,
+        armada_tweaks_active: bool,
     },
     Unknown,
 }
@@ -404,7 +405,7 @@ fn installed_plugin_versions(catalog: Option<&Catalog>) -> Vec<(String, String)>
 }
 
 enum Reply {
-    Read(Catalog),
+    Read(Catalog, bool),
     Queued,
     Unknown,
 }
@@ -498,6 +499,7 @@ struct Grants {
 pub(super) struct Management {
     parent: Option<SectionState>,
     catalog: Option<Catalog>,
+    armada_tweaks_active: bool,
     selected: Option<Selection>,
     list: Option<SectionState>,
     review: Option<Review>,
@@ -538,6 +540,29 @@ async fn scan_staging() -> Option<staging::StagingState> {
         .ok()
         .and_then(Result::ok)
         .flatten()
+}
+
+async fn scan_armada_tweaks_active(active_app: Option<model::AppId>) -> bool {
+    let task = tokio::task::spawn_blocking(move || client::perf_profile::read_armada_tweaks_active(active_app));
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false)
+}
+
+fn active_app_for(f: &mut Frame<'_>, ctx: &egui::Context) -> Option<model::AppId> {
+    match super::context::live_playback(f) {
+        crate::bigpicture::Playback::Steam(id) if id != 0 => Some(id),
+        crate::bigpicture::Playback::Shortcut { profile: Some(id), .. } if id != 0 => Some(id),
+        _ => ctx
+            .data(|d| {
+                d.get_temp::<(Option<model::AppId>, Option<String>)>(Id::unique(
+                    super::super::perf_profile::ACTIVE_LAUNCH_OPTIONS_CTX_KEY,
+                ))
+            })
+            .and_then(|(app, _)| app.filter(|&id| id != 0)),
+    }
 }
 
 fn notice_for_stage_error(err: &staging::StageError) -> Notice {
@@ -1087,6 +1112,7 @@ impl Management {
         }
         self.abort();
         self.catalog = None;
+        self.armada_tweaks_active = false;
         self.selected = None;
         self.list = None;
         if matches!(
@@ -1105,6 +1131,7 @@ impl Management {
         }
         // A page switch can occur between back() and the next sync_picker().
         self.catalog = None;
+        self.armada_tweaks_active = false;
     }
 
     fn leave(&mut self) {
@@ -1185,7 +1212,7 @@ impl Management {
         CANCEL
     }
 
-    fn launch(&mut self, f: &Frame<'_>, ctx: egui::Context, plan: Option<Plan>) {
+    fn launch(&mut self, f: &mut Frame<'_>, ctx: egui::Context, plan: Option<Plan>) {
         if self.has_in_flight() || !self.is_open() || !available() {
             return;
         }
@@ -1200,6 +1227,7 @@ impl Management {
         // An aborted read or a write must not republish old local metadata.
         self.catalog = None;
         self.list = None;
+        let active_app = active_app_for(f, &ctx);
         let saved_order = f.app.prefs.decky_plugin_order.clone();
         let (tx, rx) = mpsc::channel();
         let task = f.app._rt.spawn(async move {
@@ -1219,12 +1247,20 @@ impl Management {
                         ..Default::default()
                     });
                     let staging = scan_staging().await;
-                    return Ok(Reply::Read(Catalog::new(local, state, staging, &saved_order)));
+                    let armada_tweaks_active = scan_armada_tweaks_active(active_app).await;
+                    return Ok(Reply::Read(
+                        Catalog::new(local, state, staging, &saved_order),
+                        armada_tweaks_active,
+                    ));
                 }
                 let local = scan_local().await?;
                 let state = manage::inspect().await?;
                 let staging = scan_staging().await;
-                Ok(Reply::Read(Catalog::new(local, state, staging, &saved_order)))
+                let armada_tweaks_active = scan_armada_tweaks_active(active_app).await;
+                Ok(Reply::Read(
+                    Catalog::new(local, state, staging, &saved_order),
+                    armada_tweaks_active,
+                ))
             }
             .await;
             if tx.send(result).is_ok() {
@@ -1434,7 +1470,7 @@ impl Management {
 
     fn launch_stage_commit(
         &mut self,
-        f: &Frame<'_>,
+        f: &mut Frame<'_>,
         ctx: egui::Context,
         owner: Option<u64>,
         plan: staging::StagedPlan,
@@ -1461,6 +1497,7 @@ impl Management {
         self.suppress = true;
         self.catalog = None;
         self.list = None;
+        let active_app = active_app_for(f, &ctx);
         let saved_order = f.app.prefs.decky_plugin_order.clone();
         let (tx, rx) = mpsc::channel();
         let task = f.app._rt.spawn(async move {
@@ -1469,6 +1506,7 @@ impl Management {
                     operation,
                     result: Err(staging::StageError::PreconditionChanged),
                     catalog: None,
+                    armada_tweaks_active: false,
                 }
             } else {
                 let commit = tokio::task::spawn_blocking(move || plan.commit(owner));
@@ -1489,19 +1527,23 @@ impl Management {
                             )
                             .await;
                         }
-                        let catalog = match (scan_local().await, manage::inspect().await) {
-                            (Ok(local), Ok(state)) => Some(Catalog::new(
-                                local,
-                                state,
-                                scan_staging().await,
-                                &saved_order,
-                            )),
-                            _ => None,
+                        let (catalog, armada_tweaks_active) = match (scan_local().await, manage::inspect().await) {
+                            (Ok(local), Ok(state)) => (
+                                Some(Catalog::new(
+                                    local,
+                                    state,
+                                    scan_staging().await,
+                                    &saved_order,
+                                )),
+                                scan_armada_tweaks_active(active_app).await,
+                            ),
+                            _ => (None, false),
                         };
                         StageReply::Committed {
                             operation,
                             result,
                             catalog,
+                            armada_tweaks_active,
                         }
                     }
                     _ => StageReply::Unknown,
@@ -1544,8 +1586,10 @@ impl Management {
                 operation,
                 result,
                 catalog,
+                armada_tweaks_active,
             } => {
                 self.catalog = catalog;
+                self.armada_tweaks_active = armada_tweaks_active;
                 self.selected = None;
                 self.list = None;
                 match result {
@@ -1584,8 +1628,9 @@ impl Management {
         let writing = pending.writing;
         self.pending = None;
         self.notice = match result {
-            Ok(Reply::Read(catalog)) => {
+            Ok(Reply::Read(catalog, armada_tweaks_active)) => {
                 self.catalog = Some(catalog);
+                self.armada_tweaks_active = armada_tweaks_active;
                 if writing { Notice::Verified } else { Notice::Ready }
             }
             Ok(Reply::Unknown) => Notice::Unknown,
@@ -2122,6 +2167,12 @@ impl Management {
                 failed: self.store.updates_checked && self.store.failed,
                 candidates: computed_updates.as_deref(),
             };
+            let active_app = active_app_for(f, &ctx);
+            let launch_options = super::context::read_launch_options(f, active_app);
+            let overlap = controls::OverlapContext {
+                launch_options: launch_options.as_deref(),
+                armada_tweaks_active: self.armada_tweaks_active,
+            };
             let list_intent = controls::list(
                 rows,
                 self.notice,
@@ -2129,6 +2180,7 @@ impl Management {
                 self.catalog.as_ref(),
                 owner.is_some(),
                 update_view,
+                overlap,
             );
             if let Some(controls::Intent::StageStoreUpdate(idx)) = list_intent {
                 if !blocked
